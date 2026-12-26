@@ -119,6 +119,6 @@ Where a feature type places a feature:
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | The states of a box, a little-endian `u32` each, by Y, then Z, then X. The largest `u32` where the feature may not write. | `bad_argument` for more than 33 blocks a side. |
 | `worldgen_blocks_write(blocks)` | Nothing. Puts states down as ores are: no heightmap or neighbour changes, and no block entity is made. | A row a block: X, Y, Z and the state. `out_of_region` where the feature may not write. |
 
-`world_name` also works in a worldgen call, for the world in `StageInfo`.
+`world_name` also works in a worldgen call, for the world in `StageInfo`. So do `block_info` and `block_shape`, from [What a block is like](worlds-and-blocks.md#what-a-block-is-like), though not in `init` or `shutdown`, where they return `wrong_phase`.
 
 Reference: [worldgen](api/worldgen.md), [the `"worldgen"` and `"feature"` providers](api/providers.md).

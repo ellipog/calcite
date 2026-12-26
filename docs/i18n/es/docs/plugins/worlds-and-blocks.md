@@ -220,6 +220,38 @@ Las escrituras reciben flags [`BlockUpdate`](../../../../../docs/plugins/api/typ
 | `block_entity_nbt_merge(world, pos, nbt)` | Combina NBT con el de una entidad de bloque, como hace `/data merge block`, y la envía a los clientes. | `out_of_region`. `not_found` donde no hay ninguna entidad de bloque. `bad_layout` para unos bytes que no son una sola etiqueta NBT, `bad_argument` para una que no es un compuesto. `denied` sin `console` para los bloques cuyos datos vanilla solo deja cambiar a los operadores: bloques de comandos, atriles, carteles, carteles colgantes, spawners y spawners de desafío. `budget_exceeded` al pasar de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Establece la tabla de botín aún sin generar y la semilla de un contenedor cargado de esta región, como `/data merge block`. Requiere `world_write`. Llámala después de `block_set` para preparar un contenedor recién colocado en la misma llamada. Cero usa la fuente aleatoria normal. | `bad_argument` si el ID no es válido o el bloque no admite una tabla de botín. |
 
+## Cómo es un bloque {#what-a-block-is-like}
+
+Estas dicen cómo es un estado de bloque dondequiera que se coloque, tanto para los bloques de vanilla como para los de los plugins. Llegaron con la API 1.27, no necesitan ningún mundo ni ninguna capacidad y funcionan en todos los ámbitos una vez cargados los plugins. Solo una llamada de almacenamiento, las operaciones `init` y `shutdown` de un proveedor de generación del mundo y los manejadores de los [eventos de registro de acciones](events.md#blocks-items-and-inventories) reciben `wrong_phase`.
+
+| Llamada | Devuelve | Falla con |
+| --- | --- | --- |
+| `block_info(state)` | Un [`BlockInfo`](api/types.md#blockinfo): el bloque, su dureza y su resistencia a explosiones, la luz que emite y la que quita, su fluido y su entidad de bloque, cómo arde, sus caras firmes, qué le hace un pistón, el objeto que lo coloca, cuánto resbala, su color en un mapa y bits `BLOCK_FLAG_` como sólido, reemplazable, que cae o que necesita herramienta. | `bad_argument` para un número que no es un estado. `wrong_phase` durante la carga. |
+| `block_shape(state, kind)` | Las cajas de su colisión, con `BLOCK_SHAPE_KIND_COLLISION`, o del contorno al que apunta un jugador, con `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes cada una, y ninguna para una forma vacía. | Lo mismo, y `bad_argument` para otro tipo de forma. |
+
+`calcite.blocks` lee las respuestas por ti. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` y `sturdy(info, face)` reciben un `BlockInfo`. `collision(ctx, state)` y `outline(ctx, state)` dan una lista de `ShapeBox`, y `top(boxes)`, hasta qué altura llegan.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+La forma es la del propio bloque, sin contar nada de lo que lo rodea. En el mundo, las flores, el bambú, la espeleotema puntiaguda y algunos más quedan algo descentrados, y las cajas de shulker, los pistones en movimiento, los andamios y la nieve polvo cambian de forma según lo que contienen o quién pregunta.
+
+La primera de estas llamadas hace que el servidor calcule todos los estados, una sola vez. Ese tiempo no cuenta para el presupuesto de tick de ningún plugin.
+
 ## Cuándo se fijan los bloques {#when-blocks-are-set}
 
 Las escrituras de una llamada no se fijan mientras corre. El host comprueba cada una cuando la llamada la hace y la guarda con la llamada. Solo una llamada que tiene éxito fija sus bloques: una que devuelve un error, falla o se queda sin tiempo no fija ninguno, mientras que una llamada anterior en el mismo paso sigue fijando los suyos.

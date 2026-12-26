@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | Blocktillståndets id vid körning. |
 
 Returnerar 0 vid framgång.
+
+## block_info
+
+Hur ett blocktillstånd är, vanillas eller en plugins: dess block, hårdhet, ljus, vätska, hur det brinner och mer. Det behöver ingen värld, och svaret för ett tillstånd är detsamma så länge servern körs. Returnerar `bad_argument` för ett tal som inte är ett tillstånd, och `wrong_phase` under laddningen, när alla egna block inte finns på plats ännu, och i ett lagringsanrop eller i `init` eller `shutdown` hos en världsgenereringsleverantör.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `state` | `u32` | Blocktillståndets id vid körning. |
+
+Resultat: [`layout:BlockInfo`](types.md#blockinfo). Hur det är.
+
+## block_shape
+
+Lådorna som utgör ett blocktillstånds form, utan någon entitet i åtanke och innan den flyttas efter sin plats. I världen kan den skilja sig: blommor, bambu, spetsig droppsten och några få till står lite vid sidan av mitten, byggnadsställningar och pudersnö beror på vem som frågar, och en öppen shulkerlåda och en kolv i rörelse på sin blockentitet. Returnerar `bad_argument` för ett tal som inte är ett tillstånd eller en `BlockShapeKind`, och `wrong_phase` där `block_info` gör det.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 428 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `state` | `u32` | Blocktillståndets id vid körning. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Vilken form. |
+
+Resultat: `bytes`. 48 byte per låda: X, Y och Z för dess minsta hörn och sedan för dess största, som little-endian `f64`, i block från blockets minsta hörn. Ingenting för en tom form. En låda kan nå utanför blocket, som ett stakets kollision gör.

@@ -220,6 +220,38 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `out_of_region`。该位置没有方块实体时返回 `not_found`。字节不是单个 NBT 标签时返回 `bad_layout`，标签不是复合标签时返回 `bad_argument`。对于原版只允许管理员设置数据的方块（命令方块、讲台、告示牌、悬挂式告示牌、刷怪笼和试炼刷怪笼），没有 `console` 时返回 `denied`。超过 1 MiB 时返回 `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | 像 `/data merge block` 一样，为本区域内已加载的容器方块设置尚未生成的战利品表和种子。需要 `world_write`。可以在同一次调用中先用 `block_set` 放置容器，再调用此函数。种子为零时使用常规随机源。 | 战利品表 ID 无效或方块不支持战利品表时返回 `bad_argument`。 |
 
+## 方块的性质 {#what-a-block-is-like}
+
+以下调用返回某个方块状态本身的性质，与放置位置无关，原版方块和插件自己的方块都适用。它们随 API 1.27 加入，不需要世界，也不需要任何能力，插件加载完成后可在所有作用域中使用。只有存储调用、世界生成提供者的 `init` 和 `shutdown`，以及[操作记录事件](events.md#blocks-items-and-inventories)的处理函数会返回 `wrong_phase`。
+
+| 调用 | 返回 | 失败情况 |
+| --- | --- | --- |
+| `block_info(state)` | 一个 [`BlockInfo`](api/types.md#blockinfo)：方块、硬度和爆炸抗性、发出和阻挡的光、流体和方块实体、燃烧特性、稳固的面、活塞对它的作用、放置它的物品、滑度、在地图上的颜色，以及表示实心、可替换、会下落、需要工具等的 `BLOCK_FLAG_` 位。 | 数字不是方块状态时返回 `bad_argument`。加载期间返回 `wrong_phase`。 |
+| `block_shape(state, kind)` | `BLOCK_SHAPE_KIND_COLLISION` 返回碰撞箱，`BLOCK_SHAPE_KIND_OUTLINE` 返回玩家指向的轮廓。每个框 48 字节，形状为空时不返回任何框。 | 同上，其他种类返回 `bad_argument`。 |
+
+`calcite.blocks` 可替你读取这些结果。`breakable`、`burns`、`waterlogged`、`pushable`、`has(info, flags)` 和 `sturdy(info, face)` 接受一个 `BlockInfo`。`collision(ctx, state)` 和 `outline(ctx, state)` 返回 `ShapeBox` 列表，`top(boxes)` 返回它们的最高处。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+返回的是方块自身的形状，不考虑周围的情况。在世界中，花、竹子、滴水石锥等少数方块会稍微偏离中心，潜影盒、移动中的活塞、脚手架和细雪的形状会随其内容或查询者而变化。
+
+首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
+
 ## 方块何时被设置 {#when-blocks-are-set}
 
 调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。

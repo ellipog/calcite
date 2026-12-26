@@ -767,6 +767,46 @@ What changed a world's state or a game rule. Later versions may add more.
 | `management` | 5 | The management server. |
 | `test` | 6 | A game test's environment. |
 
+### BlockFlag
+
+What holds for a block state, as the bits of `BlockInfo.flags`. Test the bits you need, as later versions may set more. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `air` | 1 | Air, cave air or void air. |
+| `solid` | 2 | Solid as the game's own rules have it, mostly by how big its collision shape is: a slab is and a carpet isn't. |
+| `replaceable` | 4 | A block placed there takes its place, as with short grass and water. |
+| `liquid` | 8 | Water, lava or a bubble column. A waterlogged block isn't, though it has a `fluid`. |
+| `fluid_source` | 16 | The fluid in it is a source. |
+| `full_cube` | 32 | All six faces of its collision shape match those of a unit cube. |
+| `opaque` | 64 | A whole cube that hides what's behind it, as stone does and glass doesn't. |
+| `conductor` | 128 | Redstone power passes through it. |
+| `needs_tool` | 256 | It drops nothing unless it's broken with the right tool. |
+| `lava_burns` | 512 | Lava nearby can set fire to it. |
+| `random_ticks` | 1024 | It gets random ticks, as crops do. |
+| `collides` | 2048 | Something can bump into it: its collision shape isn't empty. |
+| `falls` | 4096 | It falls when nothing holds it up, as sand, an anvil, scaffolding and hanging pointed dripstone do. |
+
+### PushReaction
+
+What a piston does to a block, for `BlockInfo.push`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `moves` | 0 | Pushes and pulls it. |
+| `pushes` | 1 | Pushes it and never pulls it, as with glazed terracotta. |
+| `breaks` | 2 | Breaks it. |
+| `blocked` | 3 | Can't move it, as with obsidian, bedrock, an extended piston and most blocks with a block entity. |
+
+### BlockShapeKind
+
+Which of a block's shapes `block_shape` gives.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `collision` | 0 | What entities bump into. Water and lava have none. |
+| `outline` | 1 | What a player points at, drawn around the block they look at. |
+
 ### SoundSource
 
 Which volume setting a sound follows.
@@ -1731,6 +1771,32 @@ A loaded world's time, weather and settings. 48 bytes, aligned to 8.
 | `difficulty` | `u32` | 32 | 0 peaceful, 1 easy, 2 normal, 3 hard. |
 | `flags` | `u32` | 36 | `WorldFlag` bits. |
 | `reserved` | `u32[2]` | 40 | Zero. |
+
+### BlockInfo
+
+What a block state is like, the same wherever it's placed. 96 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | The block's `registry_entry` handle. |
+| `block_entity` | `u64` | 8 | The `registry_entry` handle of its block entity's type, 0 for a block without one. |
+| `fluid` | `u64` | 16 | The `registry_entry` handle of the fluid in it, such as water in a waterlogged block, 0 for none. |
+| `state` | `u32` | 24 | The runtime block-state ID asked about. |
+| `default_state` | `u32` | 28 | The block's default state. |
+| `flags` | `u32` | 32 | `BlockFlag` bits. |
+| `push` | `u32` | 36 | The `PushReaction`. |
+| `hardness` | `f32` | 40 | How long it takes to break: 1.5 for stone, 0 for a block that breaks at once, -1 for one that can't be broken. |
+| `blast_resistance` | `f32` | 44 | How well it stands up to an explosion, 6 for stone. |
+| `light` | `u32` | 48 | The light it gives off, 0 through 15. |
+| `opacity` | `u32` | 52 | The light it takes from what passes through it, 0 through 15. |
+| `fluid_amount` | `u32` | 56 | How much fluid is in it: 0 for none, 8 for a source or a falling fluid. |
+| `ignite_odds` | `u32` | 60 | How easily fire next to it spreads to it, 0 for never. 5 for planks, 60 for short grass. |
+| `burn_odds` | `u32` | 64 | How easily fire next to it burns it away, 0 for never. 20 for planks. |
+| `sturdy` | `u32` | 68 | The faces that hold up a block that needs a whole one, such as a lever, a ladder or a wall torch, a bit each: 1 down, 2 up, 4 north, 8 south, 16 west, 32 east. A standing torch or a lantern needs only the middle of a face, so it can also be on a fence, which has none of these. |
+| `item` | `u64` | 72 | The `registry_entry` handle of the item that places it, such as a torch for a wall torch and wheat seeds for wheat, 0 for none, as with fire and water. |
+| `slipperiness` | `f32` | 80 | How far things slide on it: 0.6 for most blocks, 0.98 for ice, 0.989 for blue ice. |
+| `map_color` | `u32` | 84 | The base color maps show it in, 0 for none, 1 for grass and 12 for water. A map stores this times 4, plus its shade from 0 to 3. |
+| `reserved` | `u32[2]` | 88 | Zero. |
 
 ### DataFolderStat
 

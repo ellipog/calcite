@@ -220,6 +220,38 @@ Skrivningar tar [`BlockUpdate`](api/types.md#blockupdate)-flaggor, som vanillas 
 | `block_entity_nbt_merge(world, pos, nbt)` | Slår ihop NBT med en blockentitet, som `/data merge block` gör, och skickar den till klienter. | `out_of_region`. `not_found` där det inte finns någon blockentitet. `bad_layout` för bytes som inte är en NBT-tagg, `bad_argument` för en som inte är ett compound. `denied` utan `console` för blocken som vanilla bara låter operatörer sätta data på: kommandoblock, läspulpeter, skyltar, hängande skyltar, spawners och trial spawners. `budget_exceeded` över 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sätter den oslagna loot-tabellen och seeden för en inläst blockbehållare i den här regionen, som `/data merge block` gör. Kräver `world_write`. Ställ den i kö efter `block_set` för att utrusta en nyss placerad behållare i samma anrop. Noll använder den vanliga slumpkällan. | `bad_argument` för ett ogiltigt tabell-id eller ett block som inte behåller en loot-tabell. |
 
+## Hur ett block är {#what-a-block-is-like}
+
+De här säger hur ett blocktillstånd är var det än placeras, för vanillas block och plugins egna. De kom med API 1.27, behöver varken värld eller kapabilitet och fungerar i varje scope när plugins har laddats. Bara ett lagringsanrop, `init` och `shutdown` hos en världsgenereringsleverantör och hanterarna för [åtgärdsposthändelserna](events.md#blocks-items-and-inventories) får `wrong_phase`.
+
+| Anrop | Returnerar | Misslyckas med |
+| --- | --- | --- |
+| `block_info(state)` | En [`BlockInfo`](api/types.md#blockinfo): blocket, dess hårdhet och explosionsmotstånd, ljuset det ger och tar, dess vätska och blockentitet, hur det brinner, dess stadiga sidor, vad en kolv gör med det, föremålet som placerar det, hur halt det är, dess färg på en karta, och `BLOCK_FLAG_`-bitar som solitt, ersättningsbart, fallande eller kräver verktyg. | `bad_argument` för ett tal som inte är ett tillstånd. `wrong_phase` under laddningen. |
+| `block_shape(state, kind)` | Lådorna i dess kollision, för `BLOCK_SHAPE_KIND_COLLISION`, eller i konturen en spelare pekar på, för `BLOCK_SHAPE_KIND_OUTLINE`. 48 byte var, och inga för en tom form. | Detsamma, och `bad_argument` för en annan sorts form. |
+
+`calcite.blocks` läser svaren åt dig. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` och `sturdy(info, face)` tar en `BlockInfo`. `collision(ctx, state)` och `outline(ctx, state)` ger en lista med `ShapeBox`, och `top(boxes)` hur högt de når.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+Formen är blockets egen, utan hänsyn till det som finns runt om. I världen står blommor, bambu, spetsig droppsten och några få till lite vid sidan av mitten, och shulkerlådor, kolvar i rörelse, byggnadsställningar och pudersnö ändrar form efter vad de innehåller eller vem som frågar.
+
+Det första av de här anropen får servern att räkna ut alla tillstånd, en enda gång. Den tiden räknas inte in i en plugins tickbudget.
+
 ## När block sätts {#when-blocks-are-set}
 
 Ett anrops skrivningar sätts inte medan det körs. Värden kontrollerar var och en när anropet gör den och behåller den med anropet. Bara ett anrop som lyckas sätter sina block: ett som returnerar ett fel, kraschar eller får slut på tid sätter inga, medan ett anrop före det i samma steg ändå sätter sina egna.

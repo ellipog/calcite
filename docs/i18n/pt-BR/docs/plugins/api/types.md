@@ -767,6 +767,46 @@ O que mudou o estado de um mundo ou uma regra do jogo. Versões futuras podem ac
 | `management` | 5 | O servidor de gerenciamento. |
 | `test` | 6 | O ambiente de um teste do jogo. |
 
+### BlockFlag
+
+O que vale para um estado de bloco, como os bits de `BlockInfo.flags`. Teste os bits de que precisa, pois versões futuras podem definir outros. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `air` | 1 | Ar, ar de caverna ou ar do vazio. |
+| `solid` | 2 | Sólido pelas regras do próprio jogo, principalmente pelo tamanho da forma de colisão: uma laje é e um tapete não. |
+| `replaceable` | 4 | Um bloco colocado ali toma o lugar dele, como com a grama baixa e a água. |
+| `liquid` | 8 | Água, lava ou uma coluna de bolhas. Um bloco alagado não é, embora tenha um `fluid`. |
+| `fluid_source` | 16 | O fluido dentro dele é uma fonte. |
+| `full_cube` | 32 | As seis faces de colisão coincidem com as de um cubo de um bloco. |
+| `opaque` | 64 | Um cubo inteiro que esconde o que está atrás, como a pedra e ao contrário do vidro. |
+| `conductor` | 128 | A energia de redstone passa por ele. |
+| `needs_tool` | 256 | Não derruba nada se não for quebrado com a ferramenta certa. |
+| `lava_burns` | 512 | A lava por perto pode pôr fogo nele. |
+| `random_ticks` | 1024 | Recebe ticks aleatórios, como as plantações. |
+| `collides` | 2048 | Algo pode esbarrar nele: a forma de colisão não está vazia. |
+| `falls` | 4096 | Cai quando nada o sustenta, como areia, uma bigorna, andaimes e espeleotemas pontiagudos pendurados. |
+
+### PushReaction
+
+O que um pistão faz com um bloco, para `BlockInfo.push`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `moves` | 0 | Empurra e puxa. |
+| `pushes` | 1 | Empurra e nunca puxa, como com a terracota vitrificada. |
+| `breaks` | 2 | Quebra o bloco. |
+| `blocked` | 3 | Não consegue movê-lo, como com a obsidiana, a rocha-mãe, um pistão estendido e a maioria dos blocos com entidade de bloco. |
+
+### BlockShapeKind
+
+Qual das formas de um bloco `block_shape` retorna.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `collision` | 0 | Aquilo em que as entidades esbarram. Água e lava não têm. |
+| `outline` | 1 | Aquilo para o que um jogador aponta, desenhado em volta do bloco que ele olha. |
+
 ### SoundSource
 
 Que ajuste de volume um som segue.
@@ -1731,6 +1771,32 @@ A hora, o clima e as configurações de um mundo carregado. 48 bytes, com alinha
 | `difficulty` | `u32` | 32 | 0 pacífico, 1 fácil, 2 normal, 3 difícil. |
 | `flags` | `u32` | 36 | Bits de `WorldFlag`. |
 | `reserved` | `u32[2]` | 40 | Zero. |
+
+### BlockInfo
+
+Como é um estado de bloco, igual onde quer que ele seja colocado. 96 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | O handle `registry_entry` do bloco. |
+| `block_entity` | `u64` | 8 | O handle `registry_entry` do tipo da entidade de bloco dele, 0 para um bloco sem ela. |
+| `fluid` | `u64` | 16 | O handle `registry_entry` do fluido dentro dele, como a água em um bloco alagado, 0 se não houver. |
+| `state` | `u32` | 24 | O ID de estado de bloco em tempo de execução consultado. |
+| `default_state` | `u32` | 28 | O estado padrão do bloco. |
+| `flags` | `u32` | 32 | Bits de `BlockFlag`. |
+| `push` | `u32` | 36 | O valor de `PushReaction`. |
+| `hardness` | `f32` | 40 | Quanto custa quebrá-lo: 1.5 para a pedra, 0 para um bloco que quebra na hora, -1 para um que não pode ser quebrado. |
+| `blast_resistance` | `f32` | 44 | Quanto ele resiste a uma explosão, 6 para a pedra. |
+| `light` | `u32` | 48 | A luz que ele emite, de 0 a 15. |
+| `opacity` | `u32` | 52 | A luz que ele tira do que passa por ele, de 0 a 15. |
+| `fluid_amount` | `u32` | 56 | Quanto fluido há nele: 0 se não houver, 8 para uma fonte ou um fluido caindo. |
+| `ignite_odds` | `u32` | 60 | Com que facilidade o fogo ao lado se espalha para ele, 0 para nunca. 5 para tábuas, 60 para grama baixa. |
+| `burn_odds` | `u32` | 64 | Com que facilidade o fogo ao lado o consome, 0 para nunca. 20 para tábuas. |
+| `sturdy` | `u32` | 68 | As faces que sustentam um bloco que precisa de uma face inteira, como uma alavanca, uma escada de mão ou uma tocha de parede, um bit cada: 1 baixo, 2 cima, 4 norte, 8 sul, 16 oeste, 32 leste. Uma tocha em pé ou um lampião precisa só do meio de uma face, então também pode ficar em uma cerca, que não tem nenhuma destas. |
+| `item` | `u64` | 72 | O handle `registry_entry` do item que o coloca, como uma tocha para uma tocha de parede e sementes de trigo para o trigo, 0 se não houver, como com o fogo e a água. |
+| `slipperiness` | `f32` | 80 | O quanto as coisas deslizam nele: 0.6 para a maioria dos blocos, 0.98 para o gelo, 0.989 para o gelo azul. |
+| `map_color` | `u32` | 84 | A cor base com que os mapas o mostram, 0 para nenhuma, 1 para a grama e 12 para a água. Um mapa guarda este número vezes 4, mais o tom de 0 a 3. |
+| `reserved` | `u32[2]` | 88 | Zero. |
 
 ### DataFolderStat
 

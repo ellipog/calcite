@@ -111,6 +111,7 @@ import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
+import plugin.block_info.{BlockBook}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
@@ -820,7 +821,7 @@ fn ahead_in_turn(p: Plugin, bindings: Bindings, input: List<u8>, claim: u64, ms:
     var host = HostBox.new(p.manifest.id.copy(), p.granted, features, p.guard.budgets.limits(false))
     host.restore_targets(targets)
     let services = unsafe { services_at(bindings.services) }
-    let clock = AheadCall { tick: services.value.clock.tick, now_ms: services.value.clock.now_ms }
+    let clock = AheadCall { tick: services.value.clock.tick, now_ms: services.value.clock.now_ms, in_turn: true }
     unsafe { _ = services.into_ptr() }
     let job = AheadJob { at: 0, bindings: ahead_bindings(bindings.copy(), clock), input: input.copy(), claim: claim, until: 0 }
     return run_ahead(mut guard, mut host, mut store, List<u64>(), 0, 0, job, ms)
@@ -1677,7 +1678,7 @@ impl Plugin {
             limit: i32.wrap(self.guard.fault_limit()), seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
             reports_out: self.guard.reports_out.copy(),
             deadline_watch: self.guard.deadline_watch.copy(),
-            vanilla: b.vanilla, items: b.items, states: b.states, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
+            vanilla: b.vanilla, items: b.items, states: b.states, block_book: b.block_book, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
         })
     }
 
@@ -1736,6 +1737,7 @@ pub struct TerrainSlot {
     vanilla: Shared<Registries>?
     items: Shared<ItemCodecs>? = none
     states: Shared<StateCodec>? = none
+    block_book: BlockBook? = none
     custom: Shared<PluginRegistries>
     worlds: Shared<List<(u64, String)>>?
     plugin: u32
@@ -1857,11 +1859,13 @@ impl TerrainSlot {
             bindings.vanilla = some(updated.vanilla.copy())
             bindings.items = some(updated.items.copy())
             bindings.states = some(updated.states.copy())
+            bindings.block_book = updated.block_book.copy()
             bindings.custom = updated.custom.copy()
         } else {
             bindings.vanilla = self.vanilla.copy()
             bindings.items = self.items.copy()
             bindings.states = self.states.copy()
+            bindings.block_book = self.block_book.copy()
             bindings.custom = self.custom.copy()
         }
         bindings.worlds = self.worlds.copy()
@@ -5834,6 +5838,15 @@ impl PluginHost {
         return some(FeatureHook.new(FeatureChain { types: types, scratch: self.terrain_scratch!.copy(), quiet: self.settings.replays }))
     }
 
+    /// The registries the plugins' worldgen stages read, as its calls are bound now, none before
+    /// the packs are read.
+    pub fn terrain_registries(self) -> Shared<TerrainRegistries>? {
+        let vanilla = self.bindings.vanilla.copy() else return none
+        let items = self.bindings.items.copy() else return none
+        let states = self.bindings.states.copy() else return none
+        return some(Shared(TerrainRegistries { vanilla: vanilla, items: items, states: states, custom: self.bindings.custom.copy(), block_book: self.bindings.block_book.copy() }))
+    }
+
     /// Replaying, the IDs of the providers `terrain_hook` selects for the dimension, in order,
     /// reserved as it reserves them but never called, as a replay's generator takes the terrain
     /// they made from the log (CAL-1689).
@@ -5898,6 +5911,7 @@ impl PluginHost {
         b.vanilla = self.bindings.vanilla.copy()
         b.items = self.bindings.items.copy()
         b.states = self.bindings.states.copy()
+        b.block_book = self.bindings.block_book.copy()
         b.custom = self.bindings.custom.copy()
         b.plugin = claim.index()
         b.worlds = some(Shared(self.dimensions.copy()))
@@ -6068,6 +6082,7 @@ impl PluginHost {
         b.vanilla = self.bindings.vanilla.copy()
         b.items = self.bindings.items.copy()
         b.states = self.bindings.states.copy()
+        b.block_book = self.bindings.block_book.copy()
         b.custom = self.bindings.custom.copy()
         b.plugin = claim.index()
         b.worlds = some(Shared(self.dimensions.copy()))
@@ -9528,9 +9543,10 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
         }
     }
     let status_faults = entry == Entry.Call and statuses_fault
-    // A call that routes no services has no clock of its own to keep the time of data folder calls
-    // and of chunks it waits for off its budget, so it's on the loader's (CAL-2839).
-    let service_clock = if bindings.service_clock == 0 and (p.manifest.data_folder != none or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
+    // A call that routes no services has no clock of its own to keep the time of data folder calls,
+    // of chunks it waits for and of the block tables it's first to ask for off its budget, so it's
+    // on the loader's (CAL-2839).
+    let service_clock = if bindings.service_clock == 0 { bindings.folder_clock } else { bindings.service_clock }
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
     let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }

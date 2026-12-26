@@ -220,6 +220,38 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `out_of_region`. `not_found` onde não há entidade de bloco. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um compound. `denied` sem `console` para os blocos em que o vanilla só deixa operadores definir dados: blocos de comando, atris, placas, placas suspensas, geradores de criaturas e geradores do desafio. `budget_exceeded` acima de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
 
+## Como é um bloco {#what-a-block-is-like}
+
+Estas dizem como é um estado de bloco onde quer que ele seja colocado, tanto para os blocos do vanilla quanto para os dos plugins. Elas chegaram com a API 1.27, não precisam de mundo nem de capacidade e funcionam em todos os escopos depois que os plugins carregam. Só uma chamada de armazenamento, o `init` e o `shutdown` de um provedor de geração do mundo e os handlers dos [eventos de registro de ações](events.md#blocks-items-and-inventories) recebem `wrong_phase`.
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `block_info(state)` | Um [`BlockInfo`](api/types.md#blockinfo): o bloco, a dureza e a resistência a explosões, a luz que ele emite e a que ele tira, o fluido e a entidade de bloco, como ele queima, as faces firmes, o que um pistão faz com ele, o item que o coloca, o quanto ele escorrega, a cor dele em um mapa e bits `BLOCK_FLAG_` como sólido, substituível, que cai ou que precisa de ferramenta. | `bad_argument` para um número que não é um estado. `wrong_phase` durante o carregamento. |
+| `block_shape(state, kind)` | As caixas da colisão, com `BLOCK_SHAPE_KIND_COLLISION`, ou do contorno para o qual um jogador aponta, com `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes cada, e nenhuma para uma forma vazia. | O mesmo, e `bad_argument` para outro tipo de forma. |
+
+`calcite.blocks` lê as respostas para você. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` e `sturdy(info, face)` recebem um `BlockInfo`. `collision(ctx, state)` e `outline(ctx, state)` dão uma lista de `ShapeBox`, e `top(boxes)`, até que altura elas chegam.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+A forma é a do próprio bloco, sem contar nada do que está em volta. No mundo, flores, bambus, espeleotemas pontiagudos e alguns outros ficam um pouco fora do centro, e caixas de shulker, pistões em movimento, andaimes e neve fofa mudam de forma conforme o que contêm ou quem pergunta.
+
+A primeira dessas chamadas faz o servidor calcular todos os estados, uma única vez. Esse tempo não conta para o orçamento de tick de nenhum plugin.
+
 ## Quando os blocos são definidos {#when-blocks-are-set}
 
 As escritas de uma chamada não são definidas enquanto ela roda. O host confere cada uma quando a chamada a faz e a guarda com a chamada. Só uma chamada que dá certo define os blocos dela: uma que retorna um erro, falha ou fica sem tempo não define nenhum, enquanto uma chamada anterior no mesmo passo ainda define os dela.
