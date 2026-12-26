@@ -106,7 +106,7 @@ Das Plugin benötigt `events` und `world_write`. Am Rand einer Region kann der S
 
 ## Eigene Entitätstypen {#custom-entity-types}
 
-Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du mit `entity_spawn` erzeugen. Mit `/summon` geht das ebenfalls, wenn für den Typ `summonable` gesetzt ist. Die Entität hat wie jede andere eine Position, eine Ausrichtung, Tags und weitere Eigenschaften. Ihre Größe legt der Typ fest, auch 0 × 0 ist möglich. Sie bleibt an Ort und Stelle, sofern der Typ keinen [`physics`-Callback](registries.md#callbacks) hat, der sie in jedem Tick bewegt. Beim Speichern bleiben alle Schlüssel erhalten, die der Server selbst nicht ausliest, etwa die deines Plugins. Ist das Plugin beim Laden des Chunks nicht geladen, verwirft der Server die gespeicherte Entität. So verfährt auch Vanilla mit unbekannten Entitätstypen.
+Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du mit `entity_spawn` erzeugen. Mit `/summon` geht das ebenfalls, wenn für den Typ `summonable` gesetzt ist. Die Entität hat wie jede andere eine Position, eine Ausrichtung, Tags und weitere Eigenschaften. Ihre Größe legt der Typ fest, auch 0 × 0 ist möglich. Sie bleibt an Ort und Stelle, sofern der Typ keinen [`physics`-Callback](registries.md#callbacks) hat, der sie in jedem Tick bewegt. Beim Speichern bleiben alle Schlüssel erhalten, die der Server selbst nicht ausliest, etwa die deines Plugins.
 
 Kennt ein Client den eigenen Typ über seine [Registerzuordnung](raw-packets.md#registry-remapping), erhält er diesen Typ. Andere Clients sehen die Vanilla-Vorlage `template` in `add_entity` oder gar keine Entität, wenn die Vorlage fehlt. Ohne `modded_clients` müssen `width`, `height` und `eye_height` mit der Vorlage übereinstimmen, sonst gibt die Registrierung `bad_argument` zurück. Für einen eigenen `data`-Slot innerhalb der Vorlage musst du denselben Serializer verwenden wie die Vorlage an diesem Index. Zusätzliche Slots außerhalb der Vorlage erhalten Vanilla-Clients nicht. Beim Speichern bleibt die ID des eigenen Typs erhalten.
 
@@ -147,5 +147,12 @@ Neben `mob` sind für einen solchen Typ `category`, `summonable` und dieselben W
 - **Clients** sehen die Basis, sofern sie den Typ nicht über ihre Registerzuordnung kennen.
 
 Attribute werden mit jedem Mob gespeichert, eine geänderte Definition gilt also nur für später erzeugte.
+
+### Wenn das Plugin nicht geladen ist {#while-the-plugin-isnt-loaded}
+
+Ist dein Plugin aus irgendeinem Grund nicht geladen, bleiben die gespeicherten Entitäten seiner Typen im Speicherstand der Welt. In der Welt selbst sind sie nicht: Spieler sehen sie nicht, Selektoren finden sie nicht und Mob-Obergrenzen zählen sie nicht mit. Sobald das Plugin wieder da ist, kommen sie mit allem zurück, was sie hatten.
+
+- **Reiter:** Was auf einer solchen Entität reitet, kommt auf ihr zurück. Ist die Entität selbst auf etwas anderem geritten, kommt sie daneben zurück.
+- **Geänderte Typen:** Jede Entität wird zu dem, was dein Plugin dann unter ihrer ID registriert. Ein Mob behält seine gespeicherte Gesundheit und seine Attribute, eine einfache Entität alle ihre Schlüssel. Entitäten einer ID, die du nicht mehr registrierst, bleiben im Speicherstand.
 
 Referenz: [entity](api/entity.md).

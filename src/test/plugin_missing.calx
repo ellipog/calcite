@@ -1,0 +1,416 @@
+/// Checks that saved entities of a plugin that isn't there stay saved, out of the world, and are back
+/// when it is (CAL-3390, D2726), on real servers.
+///
+/// - `kept`: a mob, a plain entity, one of each that carries a zombie and one that rides a cow, in region
+///   files.
+///   The plugin goes over a restart, a hot one where there is one, and comes back over the third. What
+///   carried still carries, and what rode stands by itself. Then the types of two are changed in the
+///   save, and each is what the plugin makes of it now. One of a type no plugin had is gone, as in
+///   vanilla.
+/// - `full`: 3,000 more of them in one chunk, with a list of types that doesn't read, which takes every
+///   type outside `minecraft` for a plugin's. Every one of them is back.
+/// - `killed`: the list of types is there before the world is saved.
+/// - `provided`: the same as the first, in a world that a storage plugin keeps.
+/// - `ridden`: what a joining player saved they rode is kept with the chunk, once, and a donkey that
+///   carried it stays in the world.
+module test.plugin_missing
+
+import calcite.{main as server_main}
+import java.uuid.{Uuid}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.bundle.{native_ext}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.env.{os, variable}
+import std.fs.{copy, copy_dir_all, is_file, make_dir_all, remove_file, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.thread.{sleep}
+import storage.level.{Spawn}
+import storage.pin.{pin_first}
+import storage.players.{PlayerFiles}
+import storage.region.{Compression, RegionFile}
+import storage.regions.{encode_tag, read_root}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data, open_server, stopped}
+import test.support.kept_world.{build_keeper}
+import test.support.plugin_fixture.{build_plugin}
+import test.support.server_console.{Console, QUIET_MS, clear_folder, give_settings, give_vanilla}
+import world.pos.{BlockPos, ChunkPos}
+
+const GHOSTS: str = ##"
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "ghosts", name: "Ghosts", version: "1.0.0", api: "1.20")
+pub struct Ghosts {
+    brute: Brute
+    lamp: Lamp
+}
+
+@entity("ghosts:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d}}"#
+}
+
+@entity("ghosts:lamp")
+pub struct Lamp {
+    pub width: f32 = 0.5
+    pub height: f32 = 0.5
+}
+"##
+
+const GONE: str = "The plugin that adds ghosts:brute isn't loaded"
+const CHUNK: ChunkPos = ChunkPos { x: 0, z: 0 }
+
+// What becomes of the plugin before the next start.
+enum Change {
+    Gone
+    Back
+    Same
+}
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+// A server that runs in `startup`, up.
+fn started(startup: String) -> Console {
+    let server = Command.new(current_exe()).dir(startup).env("CALCITE_CI_ROLE", "server")
+    var console = Console { server: server.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    return console
+}
+
+// The server's answer to the test `command`.
+fn asked(console: mut Console, command: String) -> String {
+    let from = console.lines.len()
+    console.enter(command.copy())
+    loop {
+        let line = console.server.read_line(QUIET_MS) else console.give_up("{command} got no answer")
+        console.lines.push(line.copy())
+        for i in from..console.lines.len() {
+            if console.lines[i].contains("Test passed") or console.lines[i].contains("Test failed") { return console.lines[i].copy() }
+        }
+    }
+}
+
+// Asks `command` till it passes, as what it's about may still load.
+fn passes(console: mut Console, command: String) {
+    var said = String()
+    for _ in 0..240 {
+        said = asked(mut console, command.copy())
+        if said.contains("Test passed") { return }
+        unsafe { sleep(100000000) }
+    }
+    console.give_up("{command}: {said}")
+}
+
+fn fails(console: mut Console, command: String) {
+    let said = asked(mut console, command.copy())
+    if not said.contains("Test failed") { console.give_up("{command}: {said}") }
+}
+
+// The selector `s` must find `n`.
+fn finds(console: mut Console, s: str, n: i32) {
+    let said = asked(mut console, "execute if entity {s}")
+    if not said.ends_with("Count: {n}") { console.give_up("{s}, which should find {n}: {said}") }
+}
+
+// Eight entities in the chunk at 0 0, three of them on others.
+fn summon(console: mut Console) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set midnight", "difficulty normal", "forceload add 0 0"] { console.enter(String(c)) }
+    passes(mut console, "execute if loaded 4 -60 4")
+    let still = "NoAI:1b,PersistenceRequired:1b"
+    for c in [
+        "summon ghosts:brute 2.5 -60 2.5 \{Tags:[\"mine\",\"brute\"],Health:63.0f,{still}\}",
+        "summon ghosts:lamp 5.5 -60 2.5 \{Tags:[\"mine\",\"lamp\"],note:\"x\"\}",
+        "summon ghosts:brute 8.5 -60 2.5 \{Tags:[\"mine\",\"carrier\"],{still},Passengers:[\{id:\"minecraft:zombie\",Tags:[\"mine\",\"carried\"],{still}\}]\}",
+        "summon minecraft:cow 11.5 -60 2.5 \{Tags:[\"mine\",\"cow\"],{still},Passengers:[\{id:\"ghosts:brute\",Tags:[\"mine\",\"rider\"],{still}\}]\}",
+        "summon ghosts:lamp 14.5 -60 2.5 \{Tags:[\"mine\",\"shelf\"],Passengers:[\{id:\"minecraft:zombie\",Tags:[\"mine\",\"shelved\"],{still}\}]\}",
+    ] { console.enter(c.copy()) }
+    passes(mut console, "execute if entity @e[tag=cow]")
+    finds(mut console, "@e[tag=mine]", 8)
+    passes(mut console, "execute if data entity @e[tag=cow,limit=1] Passengers")
+}
+
+// Without the plugin only the cow is there.
+fn only_the_cow(console: mut Console) {
+    passes(mut console, "execute if entity @e[tag=cow]")
+    finds(mut console, "@e[tag=mine]", 1)
+    fails(mut console, "execute if data entity @e[tag=cow,limit=1] Passengers")
+}
+
+fn all_back(console: mut Console) {
+    passes(mut console, "execute if entity @e[tag=cow]")
+    finds(mut console, "@e[tag=mine]", 8)
+    passes(mut console, "execute as @e[tag=shelved] on vehicle if entity @s[tag=shelf]")
+    passes(mut console, "execute if data entity @e[tag=brute,limit=1] \{Health:63.0f\}")
+    passes(mut console, "execute if data entity @e[tag=lamp,limit=1] \{note:\"x\"\}")
+    passes(mut console, "execute as @e[tag=carried] on vehicle if entity @s[tag=carrier]")
+    fails(mut console, "execute if data entity @e[tag=cow,limit=1] Passengers")
+}
+
+fn put(startup: String, plugins: String) {
+    for file in [String("ghosts.toml"), "ghosts.{native_ext()}"] { copy(join(plugins.copy(), file.copy()), join(startup.copy(), "plugins/{file}"))! }
+}
+
+fn take(startup: String) {
+    for file in [String("ghosts.toml"), "ghosts.{native_ext()}"] {
+        let path = join(startup.copy(), "plugins/{file}")
+        for _ in 0..100 {
+            if let ok = remove_file(path.copy()) { break }
+            unsafe { sleep(100000000) }
+        }
+        check(not is_file(path.copy()), "{path} can't be deleted")
+    }
+}
+
+// The next server in `startup`: over a hot restart, but on Windows, which has none. The plugin goes or
+// comes back before it where `change`, on Windows once the server has ended, as that has its file open.
+fn next(startup: String, before: own Console, plugins: String, change: Change) -> Console {
+    var console = before
+    let windows = os() == "windows"
+    if windows { console.stop() }
+    match change {
+        Change.Gone => take(startup),
+        Change.Back => put(startup, plugins),
+        Change.Same => {},
+    }
+    if windows { return started(startup) }
+    let from = console.lines.len()
+    console.enter(String("restart"))
+    console.hear(from, "Handed ")
+    console.hear(from, "Done (")
+    console.answers()
+    return console
+}
+
+fn says(console: Console, text: str) -> usize {
+    return console.lines.filter(|l| l.contains(text)).len()
+}
+
+fn region_of(startup: String) -> RegionFile {
+    let folder = join(startup, "world/dimensions/minecraft/overworld/entities")
+    var lines = List<Entry>()
+    return RegionFile.open(join(folder.copy(), "r.0.0.mca"), folder, mut lines)!
+}
+
+// The saved entities of the chunk at 0 0 in `region`, and what else its record has.
+fn saved(region: RegionFile) -> (List<Tag>, JavaHashMap<String, Tag>) {
+    var lines = List<Entry>()
+    let bytes = region.read(CHUNK, mut lines)! ?? panic("no entity chunk at 0, 0")
+    let Tag.Compound(root) = read_root(bytes)! else panic("the entity chunk isn't a compound")
+    let Tag.List(list) = root["Entities"] else panic("no Entities")
+    return (list.copy(), root.copy())
+}
+
+fn save(startup: String, entities: own List<Tag>) {
+    var region = region_of(startup)
+    let (_, whole) = saved(region)
+    var root = whole
+    root.insert(String("Entities"), Tag.List(entities))
+    var lines = List<Entry>()
+    region.write([(CHUNK, encode_tag(Tag.Compound(root), Compression.Deflate))], 0, true, mut lines)!
+}
+
+fn types(entities: List<Tag>) -> List<String> {
+    var out = List<String>()
+    for e in entities {
+        let Tag.Compound(m) = e else continue
+        if let Tag.Str(id) = m["id"] { out.push(id.copy()) }
+    }
+    return out
+}
+
+fn world_for(dir: String, name: String, calcite: str) -> String {
+    let startup = join(dir, name)
+    make_dir_all(join(startup.copy(), "plugins"))!
+    give_vanilla(startup)
+    give_settings(startup, String(calcite))
+    return startup
+}
+
+fn kept(dir: String, plugins: String) -> String {
+    let startup = world_for(dir, String("kept"), "crash-guard=false\ntrusted-plugins=ghosts\n")
+    put(startup, plugins)
+    var console = started(startup)
+    summon(mut console)
+    console = next(startup, console, plugins, Change.Gone)
+    only_the_cow(mut console)
+    check(says(console, GONE) == 1, "one line for a type that's missing: {console.lines}")
+    check(says(console, "Couldn't read these entities") == 0, "they were taken for ones that don't read: {console.lines}")
+    let from = console.lines.len()
+    console.enter(String("save-all flush"))
+    console.hear(from, "Saved the game")
+    console = next(startup, console, plugins, Change.Same)
+    only_the_cow(mut console)
+    console = next(startup, console, plugins, Change.Back)
+    all_back(mut console)
+    console.stop()
+
+    // The plugin's back with its types changed: a mob is a plain one now, and the other way around.
+    var (entities, _) = saved(region_of(startup))
+    for i in 0..entities.len() {
+        let Tag.Compound(m) = entities[i].copy() else continue
+        let Tag.List(tags) = m["Tags"].copy() else continue
+        var changed = m
+        if tags.contains(Tag.Str("brute")) { changed.insert(String("id"), Tag.Str("ghosts:lamp")) }
+        if tags.contains(Tag.Str("lamp")) { changed.insert(String("id"), Tag.Str("ghosts:brute")) }
+        entities[i] = Tag.Compound(changed)
+    }
+    entities.push(parse(String("\{id:\"other:thing\",Pos:[4.5d,-60.0d,4.5d],UUID:[I;9,9,9,9]\}"))!)
+    save(startup, entities)
+    var last = started(startup)
+    passes(mut last, "execute if entity @e[type=ghosts:lamp,tag=brute]")
+    finds(mut last, "@e[type=ghosts:brute,tag=lamp]", 1)
+    passes(mut last, "execute if data entity @e[tag=lamp,limit=1] \{Health:100.0f\}")
+    check(says(last, "Skipping Entity with id other:thing") == 1, "a type no plugin had: {last.lines}")
+    last.stop()
+    let (then, _) = saved(region_of(startup))
+    check(not types(then).contains("other:thing"), "a type no plugin had is still saved")
+    return startup
+}
+
+const MANY: usize = 3000
+
+fn full(startup: String, plugins: String) {
+    var (entities, _) = saved(region_of(startup))
+    let before = types(entities).filter(|t| t.starts_with("ghosts:")).len()
+    check(before == 5, "{before} of the plugin's before there are many")
+    for i in 0..MANY { entities.push(parse("\{id:\"ghosts:lamp\",Tags:[\"many\"],Pos:[4.5d,-60.0d,4.5d],UUID:[I;7,7,7,{i}]\}")!) }
+    save(startup, entities)
+    take(startup)
+    write_text(join(startup.copy(), "world/data/calcite/plugin_entities.dat"), "not a list")!
+    var console = started(startup)
+    only_the_cow(mut console)
+
+    console.stop()
+    let (then, _) = saved(region_of(startup))
+    let left = types(then).filter(|t| t.starts_with("ghosts:")).len()
+    check(left == before + MANY, "{left} stayed")
+    put(startup, plugins)
+    var back = started(startup)
+    passes(mut back, "execute if entity @e[tag=cow]")
+    finds(mut back, "@e[tag=many]", i32.wrap(MANY))
+    finds(mut back, "@e[tag=mine]", 8)
+    back.stop()
+}
+
+// The list is written as the plugin's type is new, not with the world: a server that's killed before it
+// has saved anything itself has it.
+fn killed(dir: String, plugins: String) {
+    let startup = world_for(dir, String("killed"), "crash-guard=false\ntrusted-plugins=ghosts\n")
+    put(startup, plugins)
+    let console = started(startup)
+    let list = join(startup, "world/data/calcite/plugin_entities.dat")
+    for _ in 0..100 {
+        if is_file(list.copy()) { break }
+        unsafe { sleep(100000000) }
+    }
+    let there = is_file(list)
+    console.server.kill_tree()
+    _ = console.server.wait_timeout(QUIET_MS)
+    check(there, "no list 10 seconds after the start: {console.lines}")
+}
+
+fn provided(dir: String, plugins: String, keeper: String) {
+    let startup = world_for(dir, String("provided"), "crash-guard=false\ntrusted-plugins=ghosts,keeper\nplugin-tick-budget-ms=500\n")
+    let world = join(startup.copy(), "world")
+    make_dir_all(world.copy())!
+    _ = pin_first(world, "keeper", 1)!
+    copy_dir_all(keeper, join(startup.copy(), "plugins"))!
+    put(startup, plugins)
+    var console = started(startup)
+    summon(mut console)
+    console.stop()
+    take(startup)
+    for _ in 0..2 {
+        var without = started(startup)
+        only_the_cow(mut without)
+        without.stop()
+    }
+    put(startup, plugins)
+    var back = started(startup)
+    all_back(mut back)
+    back.stop()
+}
+
+// A player who saved that they rode one of the plugin's joins without it: twice with it at the bottom,
+// then with it on a donkey, which stays with what it has.
+fn ridden() {
+    var v: Vanilla = load_vanilla_data()
+    v.world.plugin_types.learn([String("ghosts:brute")])
+    let rsa = RsaKey.generate(1024)
+    let folder = "{WORLDS}/missing-ridden"
+    let files = PlayerFiles { folder: "{folder}/players/data" }
+    for round in 0..3 {
+        let net = Net.new()!
+        var server = open_server(v, net, rsa, folder.copy(), round != 1)
+        make_dir_all(files.folder.copy())!
+        let ghost = String("\{id:\"ghosts:brute\",UUID:[I;1,2,3,4],Pos:[0.5d,-60.0d,0.5d],Passengers:[\{id:\"minecraft:cow\",UUID:[I;5,6,7,8],Pos:[0.5d,-59.0d,0.5d]\}]\}")
+        let mount = if round < 2 { ghost } else { "\{id:\"minecraft:donkey\",UUID:[I;4,3,2,1],Pos:[0.5d,-61.0d,0.5d],NoAI:1b,ChestedHorse:1b,Items:[\{Slot:0b,id:\"minecraft:diamond\",count:5\}],Passengers:[{ghost}]\}" }
+        let player = parse("\{DataVersion:5141,Dimension:\"minecraft:overworld\",Pos:[0.5d,-60.0d,0.5d],Rotation:[0.0f,0.0f],Health:20.0f,RootVehicle:\{Attach:[I;1,2,3,4],Entity:{mount}\}\}")!
+        var lines = List<Entry>()
+        files.save(Uuid.name_based(String("OfflinePlayer:Rider").to_bytes()), String("Rider"), player, mut lines)
+
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: files.folder.copy() }))
+        server.open_saving(PlayerFiles { folder: files.folder.copy() }, folder.copy())
+        let port = server.listen("127.0.0.1", 0)!
+        var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+        rig.console("forceload add 0 0")
+        rig.tick_n(40)
+        let at = rig.join(String("Rider"))
+        rig.tick()
+        rig.accept_pending(at)
+        rig.tick_n(5)
+        rig.console("save-all flush")
+        rig.tick()
+        stopped(mut rig)
+        let stored = "{folder}/dim0/entities"
+        let (entities, _) = saved(RegionFile.open(join(stored.copy(), "r.0.0.mca"), stored, mut lines)!)
+        let mounts = entities.filter(|e| types([e.copy()]).contains("ghosts:brute"))
+        check(mounts.len() == 1, "round {round}: {entities}")
+        let Tag.Compound(m) = mounts[0] else panic("not a compound")
+        check(m.contains("Passengers"), "round {round}: what rode it is gone: {mounts}")
+        if round == 2 {
+            let donkeys = entities.filter(|e| types([e.copy()]).contains("minecraft:donkey"))
+            check(donkeys.len() == 1 and donkeys[0].to_snbt().contains("minecraft:diamond"), "the donkey: {entities}")
+        }
+    }
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "built/plugins")
+    let keeper = join(dir.copy(), "keeper/plugins")
+    if let root = variable("CALCITE_MISSING_FIXTURES") {
+        copy_dir_all(join(root.copy(), "ghosts"), plugins.copy())!
+        copy_dir_all(join(root, "keeper"), keeper.copy())!
+    } else {
+        check(build_plugin(join(dir.copy(), "built"), "ghosts", String(GHOSTS), "\"registries\"", api: "1.20"), "building the plugin needs calx")
+        build_keeper(join(dir.copy(), "keeper"))
+    }
+    if let root = variable("CALCITE_BUILD_MISSING_FIXTURES") {
+        make_dir_all(root.copy())!
+        copy_dir_all(plugins, join(root.copy(), "ghosts"))!
+        copy_dir_all(keeper, join(root, "keeper"))!
+        clear_folder(dir)
+        return
+    }
+    ridden()
+    let startup = kept(dir, plugins)
+    full(startup, plugins)
+    killed(dir, plugins)
+    provided(dir, plugins, keeper)
+    clear_folder(dir)
+    println("ok")
+}

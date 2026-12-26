@@ -106,7 +106,7 @@ Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa 
 
 ## Tipos de entidade personalizados {#custom-entity-types}
 
-Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela fica onde está, a menos que o tipo tenha um [callback `physics`](registries.md#callbacks), que a move a cada tick. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin. Uma salva cujo plugin não está carregado é descartada quando o chunk dela carrega, como o vanilla descarta uma entidade de um tipo que não conhece.
+Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela fica onde está, a menos que o tipo tenha um [callback `physics`](registries.md#callbacks), que a move a cada tick. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin.
 
 Um cliente que conhece o tipo personalizado pelo seu [remapeamento](raw-packets.md#registry-remapping) recebe esse tipo. Os demais recebem o `template` do vanilla em `add_entity`, ou não recebem a entidade se ele for omitido. Sem `modded_clients`, `width`, `height` e `eye_height` devem coincidir com os do modelo, ou o registro retorna `bad_argument`. Um slot de `data` dentro do modelo deve usar o mesmo serializador naquele índice; slots além do modelo não são enviados a clientes vanilla. Os salvamentos mantêm o ID do tipo personalizado.
 
@@ -147,5 +147,12 @@ Além de `mob`, um tipo assim aceita `category`, `summonable` e os mesmos `templ
 - **Os clientes** veem a base, a menos que conheçam o tipo pelo remapeamento.
 
 Os atributos são salvos com cada criatura, então uma definição alterada só vale para as criadas depois.
+
+### Enquanto o plugin não está carregado {#while-the-plugin-isnt-loaded}
+
+Se o seu plugin não estiver carregado, seja qual for o motivo, as entidades salvas dos tipos dele continuam no mundo salvo. Elas não ficam no mundo: os jogadores não as veem, os seletores não as encontram e os limites de criaturas não as contam. Elas voltam quando o plugin volta, com tudo o que tinham.
+
+- **Passageiros:** o que monta uma dessas entidades volta montado nela. Se a própria entidade estava montada em outra coisa, ela volta ao lado.
+- **Tipos alterados:** cada entidade vira o que o seu plugin registrar com o ID dela nesse momento. Uma criatura mantém a vida e os atributos salvos, e uma entidade simples mantém todas as chaves. As entidades de um ID que você não registra mais continuam salvas.
 
 Referência (em inglês): [entity](../../../../../docs/plugins/api/entity.md).
