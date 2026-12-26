@@ -17,7 +17,7 @@ Dette gjør hver innstilling:
 
 | Innstilling | Hva den gjør |
 | --- | --- |
-| `server-ip`, `server-port` | Hvor serveren lytter. 25565 som standard |
+| `server-ip`, `server-port` | Hvor serveren lytter. La `server-ip` stå tom for alle IPv4- og IPv6-adresser. Porten er 25565 som standard |
 | `online-mode` | Sjekker spillernes kontoer hos Mojang. På som standard |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | Det serverlisten viser |
 | `enable-legacy-status`, `status-contact-details` | Om serveren svarer på ping fra serverlisten i klienter fra før 1.7 (på som standard), og kontaktinformasjon som sendes med statusen |

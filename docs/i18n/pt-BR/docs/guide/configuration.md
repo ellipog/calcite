@@ -17,7 +17,7 @@ O que cada configuração faz:
 
 | Configuração | O que faz |
 | --- | --- |
-| `server-ip`, `server-port` | Onde ele escuta. 25565 por padrão |
+| `server-ip`, `server-port` | Onde ele escuta. Deixe `server-ip` vazio para todos os endereços IPv4 e IPv6. A porta é 25565 por padrão |
 | `online-mode` | Confere as contas dos jogadores na Mojang. Ligado por padrão |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | O que aparece na lista de servidores |
 | `enable-legacy-status`, `status-contact-details` | Se ele responde à lista de servidores de clientes anteriores à 1.7, ligado por padrão, e dados de contato enviados com o status |
