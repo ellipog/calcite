@@ -140,7 +140,7 @@ const STUDIO = {
 	opened: new Map<string, Draft>(),
 	openDraft: async () => {},
 	saveDraft: async (x: Draft) => x,
-	removeProject: async () => {},
+	removeProject: async () => true as const,
 	withdraw: async () => {},
 	profile: emptyProfile(),
 	saveProfile: async () => {},

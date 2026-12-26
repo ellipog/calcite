@@ -82,7 +82,10 @@ function RemoveProject({ id, name }: { id: string; name: string }) {
 					onAct={() => {
 						setAsking(false);
 						run(async () => {
-							await removeProject(id);
+							if ((await removeProject(id)) === 'draft') {
+								router.push(href(studioPath(id, 'overview')));
+								return s.draftRemoved;
+							}
 							router.push(href(STUDIO));
 						});
 					}}
@@ -227,13 +230,14 @@ function Releases({ p }: { p: StudioProject }) {
 	);
 }
 
-const approved = (p: StudioProject) => p.releases.some((u) => u.state === 'approved');
+const approved = (p: StudioProject) => p.releases.find((u) => u.state === 'approved');
 
 /** The listing's form, once the draft it starts from is whole. It stays from then on, so a refresh takes nothing that's typed. */
 function Listing({ p, draft }: { p: StudioProject; draft: Draft | null }) {
 	const [initial, setInitial] = useState<Draft | null>(p.draft ? draft : { ...emptyDraft(), id: p.id, name: p.name, port: p.port });
 	if (!initial && draft) setInitial(draft);
-	return initial && <DraftForm fixedId fixedType={approved(p)} initial={initial} />;
+	const release = approved(p);
+	return initial && <DraftForm fixedId approvedPort={release && !!release.entry.port} initial={initial} />;
 }
 
 export function ProjectStudio() {
@@ -253,7 +257,7 @@ export function ProjectStudio() {
 		if (listed && !draft) openDraft(listed.id).catch(fail);
 	}, [listed, draft, openDraft, fail]);
 	if (!p) return uploads === null ? null : <p className="empty">{s.noProject}</p>;
-	const owned = approved(p);
+	const owned = approved(p) !== undefined;
 	const name = labelOf(p.id, projects);
 	return (
 		<>

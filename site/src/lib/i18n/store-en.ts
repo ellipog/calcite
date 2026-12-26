@@ -289,6 +289,7 @@ export interface StudioDict {
 	withdrawn: string;
 	removeProject: string;
 	removePrompt: string;
+	draftRemoved: string;
 	typeFromBundle: string;
 	build: string;
 	minecraft: string;
@@ -731,6 +732,7 @@ export const STORE_EN: StoreDict = {
 		withdrawn: '{release} withdrawn',
 		removeProject: 'Remove project',
 		removePrompt: 'Remove {name}? Its draft and its releases in review go with it.',
+		draftRemoved: 'A release is approved, so only the draft was removed.',
 		typeFromBundle: 'After changing the type or category, upload a bundle with the new plugin.toml.',
 		build: 'Latest build',
 		minecraft: 'Minecraft',

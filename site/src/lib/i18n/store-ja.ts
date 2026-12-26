@@ -353,6 +353,7 @@ export const STORE_JA: StoreDict = {
 		withdrawn: '{release} を取り下げました',
 		removeProject: 'プロジェクトを削除',
 		removePrompt: '{name} を削除しますか？下書きと審査中のリリースも削除されます。',
+		draftRemoved: '承認済みのリリースがあるため、下書きだけを削除しました。',
 		typeFromBundle: '種類やカテゴリを変えたら、新しい plugin.toml を入れたバンドルをアップロードしてください。',
 		build: '最新のビルド',
 		minecraft: 'Minecraft',

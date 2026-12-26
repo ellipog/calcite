@@ -353,6 +353,7 @@ export const STORE_ZH: StoreDict = {
 		withdrawn: '{release} 已撤回',
 		removeProject: '移除项目',
 		removePrompt: '移除 {name}？其草稿和审核中的版本也会一并移除。',
+		draftRemoved: '已有版本获批，因此只移除了草稿。',
 		typeFromBundle: '更改类型或分类后，请上传包含新 plugin.toml 的插件包。',
 		build: '最新构建',
 		minecraft: 'Minecraft',

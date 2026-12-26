@@ -619,8 +619,8 @@ export const draft = (id: string) => api<{ project?: unknown }>('GET', `/project
 /** Saves the draft, answering it as the directory keeps it. */
 export const saveDraft = (token: string, d: Draft) => api<{ project?: unknown }>('PUT', `/projects/${enc(d.id)}`, token, fieldsOf(d)).then(answered);
 
-/** Removes the project: its draft and, until a release is approved, its uploads. */
-export const removeProject = (token: string, id: string) => api<{ removed: true | 'draft' }>('DELETE', `/projects/${enc(id)}`, token).then(() => undefined);
+/** Removes the project: its draft and, until a release is approved, its uploads. Answers `draft` when only the draft went. */
+export const removeProject = (token: string, id: string) => api<{ removed: true | 'draft' }>('DELETE', `/projects/${enc(id)}`, token).then((r) => r.removed);
 
 // The publisher profile. Nothing public shows it yet (CAL-1930).
 

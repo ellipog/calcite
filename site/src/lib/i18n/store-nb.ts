@@ -353,6 +353,7 @@ export const STORE_NB: StoreDict = {
 		withdrawn: '{release} er trukket tilbake',
 		removeProject: 'Fjern prosjektet',
 		removePrompt: 'Fjerne {name}? Utkastet og utgivelsene til vurdering fjernes også.',
+		draftRemoved: 'En utgivelse er godkjent, så bare utkastet ble fjernet.',
 		typeFromBundle: 'Når du har endret type eller kategori, laster du opp en pakke med den nye plugin.toml.',
 		build: 'Siste bygg',
 		minecraft: 'Minecraft',

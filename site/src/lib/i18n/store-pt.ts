@@ -358,6 +358,7 @@ export const STORE_PT: StoreDict = {
 		withdrawn: '{release} retirada',
 		removeProject: 'Remover projeto',
 		removePrompt: 'Remover {name}? O rascunho e as versões em análise também serão removidos.',
+		draftRemoved: 'Há uma versão aprovada, então só o rascunho foi removido.',
 		typeFromBundle: 'Depois de mudar o tipo ou a categoria, envie um pacote com o novo plugin.toml.',
 		build: 'Build mais recente',
 		minecraft: 'Minecraft',

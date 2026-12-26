@@ -129,8 +129,8 @@ const editOf = (draft: Draft): DraftEdit => ({
 	commands: draft.commands.join('\n'),
 });
 
-/** `fixedType` once a release is approved. */
-export function DraftForm({ initial, fixedId = false, fixedType = false }: { initial?: Draft; fixedId?: boolean; fixedType?: boolean }) {
+/** `approvedPort` once a release is approved: whether it's a port. A draft of the other type can only change to it. */
+export function DraftForm({ initial, fixedId = false, approvedPort }: { initial?: Draft; fixedId?: boolean; approvedPort?: boolean }) {
 	const { d, href, locale } = useStore();
 	const s = d.studio;
 	const f = s.fields;
@@ -182,7 +182,7 @@ export function DraftForm({ initial, fixedId = false, fixedType = false }: { ini
 		e.preventDefault();
 		const next = { ...typed };
 		// what was typed for a port before switching to a plugin, no longer shown
-		if (!fixedType && !next.port) Object.assign(next, { upstream: '', projectPage: '', authors: [], maintainers: [], permission: '' });
+		if (!next.port) Object.assign(next, { upstream: '', projectPage: '', authors: [], maintainers: [], permission: '' });
 		const taken = fixedId ? [] : projects.map((p) => p.id);
 		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
 		mark(problems);
@@ -222,7 +222,7 @@ export function DraftForm({ initial, fixedId = false, fixedType = false }: { ini
 						<legend>{f.kind}</legend>
 						{[false, true].map((port) => (
 							<label key={String(port)} className="check">
-								<input type="radio" name="kind" checked={draft.port === port} disabled={fixedType} onChange={() => set('port', port)} />
+								<input type="radio" name="kind" checked={draft.port === port} disabled={approvedPort !== undefined && (port !== approvedPort || draft.port === port)} onChange={() => set('port', port)} />
 								{port ? d.tabs.ports : d.tabs.plugins}
 							</label>
 						))}
@@ -253,7 +253,7 @@ export function DraftForm({ initial, fixedId = false, fixedType = false }: { ini
 							))}
 						</select>
 					</label>
-					{fixedId && !fixedType && <small>{s.typeFromBundle}</small>}
+					{fixedId && approvedPort === undefined && <small>{s.typeFromBundle}</small>}
 					<label>
 						{f.summary} <Requirement required />
 						<small className="count">
