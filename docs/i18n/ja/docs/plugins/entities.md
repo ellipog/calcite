@@ -333,6 +333,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | オオカミ | `interested` は首をかしげているかどうか。読み取り専用は `wet`。 |
 | キツネ | `interested`、`pouncing`、`faceplanted`、`defending`。 |
 | ネコ | `lying` と `head_up`。 |
+| ラクダ、ラクダのハスク | `sitting`。1 ですぐに座り、0 ですぐに立ちます。 |
+| オオカミ、ネコ、オウム、オウムガイ | 飼い主が誰でも `tame`。飼い主がいないと保存されません。 |
 | パンダ | `sitting`、`on_back`、`rolling`、`sneezing`。ティック数の `unhappy`、`sneeze`、`eating`。読み取り専用は、嵐におびえているかどうかの `thunder`。 |
 | 村人、行商人 | `unhappy` は首を振るティック数。 |
 | アレイ | `dancing` と `can_duplicate`。`keeps_dancing` を 1 にすると、ジュークボックスがなくても踊り続けます。`jukebox` は、合わせて踊っているジュークボックスの場所で、3 つの int の配列。 |

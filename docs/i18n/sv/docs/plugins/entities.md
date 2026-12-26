@@ -333,6 +333,8 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 | Vargar | `interested`, om den lägger huvudet på sned. Bara för läsning: `wet`. |
 | Rävar | `interested`, `pouncing`, `faceplanted` och `defending`. |
 | Katter | `lying` och `head_up`. |
+| Kameler, kamelhuskar | `sitting`, 1 för att sätta sig och 0 för att resa sig, genast. |
+| Vargar, katter, papegojor, nautilusar | `tame`, vem som än äger den. Utan ägare sparas det inte. |
 | Pandor | `sitting`, `on_back`, `rolling` och `sneezing`. `unhappy`, `sneeze` och `eating`, i tickar. Bara för läsning: `thunder`, om den är rädd för ett oväder. |
 | Bybor, kringresande handlare | `unhappy`, hur många tickar den skakar på huvudet. |
 | Allays | `dancing` och `can_duplicate`. `keeps_dancing`, 1 för att dansa vidare utan jukebox. `jukebox`, var jukeboxen den dansar till står, en int-array på tre. |

@@ -333,6 +333,8 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Wolves | `interested`, whether it tilts its head. Only to look at: `wet`. |
 | Foxes | `interested`, `pouncing`, `faceplanted` and `defending`. |
 | Cats | `lying` and `head_up`. |
+| Camels, camel husks | `sitting`, 1 to sit down and 0 to stand up, at once. |
+| Wolves, cats, parrots, nautiluses | `tame`, whoever owns it. Without an owner it isn't saved. |
 | Pandas | `sitting`, `on_back`, `rolling` and `sneezing`. `unhappy`, `sneeze` and `eating`, in ticks. Only to look at: `thunder`, whether it's afraid of a storm. |
 | Villagers, wandering traders | `unhappy`, how many ticks it shakes its head. |
 | Allays | `dancing` and `can_duplicate`. `keeps_dancing`, 1 to dance on without a jukebox. `jukebox`, where the one it dances to is, an int array of three. |

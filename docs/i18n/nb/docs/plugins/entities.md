@@ -333,6 +333,8 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Ulver | `interested`, om den legger hodet på skakke. Bare til å lese: `wet`. |
 | Rever | `interested`, `pouncing`, `faceplanted` og `defending`. |
 | Katter | `lying` og `head_up`. |
+| Kameler, kamelhusker | `sitting`, 1 for å sette seg og 0 for å reise seg, med en gang. |
+| Ulver, katter, papegøyer, nautiluser | `tame`, uansett hvem som eier den. Uten eier lagres det ikke. |
 | Pandaer | `sitting`, `on_back`, `rolling` og `sneezing`. `unhappy`, `sneeze` og `eating`, i tick. Bare til å lese: `thunder`, om den er redd for et uvær. |
 | Landsbyboere, omreisende handelsfolk | `unhappy`, hvor mange tick den rister på hodet. |
 | Allayer | `dancing` og `can_duplicate`. `keeps_dancing`, 1 for å danse videre uten platespiller. `jukebox`, hvor platespilleren den danser til står, en int-array på tre. |

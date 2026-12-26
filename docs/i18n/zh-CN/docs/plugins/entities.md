@@ -333,6 +333,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 狼 | `interested`，它是否歪着头。只读：`wet`。 |
 | 狐狸 | `interested`、`pouncing`、`faceplanted` 和 `defending`。 |
 | 猫 | `lying` 和 `head_up`。 |
+| 骆驼、骆驼尸壳 | `sitting`，1 立即坐下，0 立即站起。 |
+| 狼、猫、鹦鹉、鹦鹉螺 | `tame`，不论主人是谁。没有主人时不会保存。 |
 | 熊猫 | `sitting`、`on_back`、`rolling` 和 `sneezing`。`unhappy`、`sneeze` 和 `eating`，以游戏刻计。只读：`thunder`，它是否害怕雷暴。 |
 | 村民、流浪商人 | `unhappy`，它摇头多少游戏刻。 |
 | 悦灵 | `dancing` 和 `can_duplicate`。`keeps_dancing`，为 1 时没有唱片机也继续跳舞。`jukebox`，它随之跳舞的唱片机的位置，三个 int 的数组。 |

@@ -333,6 +333,8 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Lobos | `interested`, se inclina a cabeça. Só para ler: `wet`. |
 | Raposas | `interested`, `pouncing`, `faceplanted` e `defending`. |
 | Gatos | `lying` e `head_up`. |
+| Camelos, camelos husk | `sitting`, 1 para sentar e 0 para levantar, na hora. |
+| Lobos, gatos, papagaios, náutilos | `tame`, seja quem for o dono. Sem dono, não é salvo. |
 | Pandas | `sitting`, `on_back`, `rolling` e `sneezing`. `unhappy`, `sneeze` e `eating`, em ticks. Só para ler: `thunder`, se tem medo de uma tempestade. |
 | Aldeões, vendedores ambulantes | `unhappy`, por quantos ticks balança a cabeça. |
 | Allays | `dancing` e `can_duplicate`. `keeps_dancing`, 1 para continuar dançando sem jukebox. `jukebox`, onde está a jukebox com a qual dança, um array de int de três. |
