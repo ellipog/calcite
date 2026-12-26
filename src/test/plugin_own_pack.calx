@@ -1,0 +1,325 @@
+/// Checks a resource pack that comes in a plugin's own bundle, `PackSource.Bundle` (CAL-3414), on a
+/// plugin built as WebAssembly and as a native library: it's up once the plugin has loaded, a file
+/// that isn't there fails with its name, a version that's refused leaves the old one's files where
+/// they were, a new process publishes it once it has taken over, and a replay has it from the log
+/// alone. `test.plugin_packs` has the cases that need no plugin.
+module test.plugin_own_pack
+
+import plugin.async_io.{Completion}
+import plugin.bundle.{native_ext, target}
+import plugin.isolation.{Budget}
+import plugin.abi_v1.{SCOPE_GLOBAL, SCOPE_REGION}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
+import plugin.service_host.{Snapshot}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate, pin_for, this_target}
+import server.link.{Link}
+import std.bytes.{hex}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, make_dir_all, read, remove_dir_all, remove_file, write, write_text}
+import std.hash.{sha1}
+import std.nbt.{Tag, decode_any}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
+import std.time.{Instant}
+import std.zip.{Writer}
+import test.support.crash_child.{with_crash_dir}
+
+const META: str = "\{\"pack\":\{\"description\":\"\",\"min_format\":75,\"max_format\":75\}\}"
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+// Publishes `extra.zip` as `own` when it loads, and then what a call's input says, `name|path`. It
+// isn't loaded where its data folder holds `refuse`.
+const GUEST: str = #"
+import calcite.{PACK_SOURCE_BUNDLE}
+import calcite.abi
+
+fn publish(ctx: u64, name: String, path: String) -> i32 {
+    var op = 0u64
+    return abi.resource_pack_publish(ctx, name, PACK_SOURCE_BUNDLE, path.to_bytes(), String(), 7, mut op)
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    var out = List<u8>()
+    if abi.data_folder_stat(ctx, "refuse", mut out) >= 0 { return -1 }
+    return publish(ctx, "own", "extra.zip")
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    if kind != 2 { return 0 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 { return -1 }
+    let text = String.from_utf8(input) ?? String()
+    let (name, path) = text.split_once("|") else return -1
+    return publish(ctx, name, path)
+}
+"#
+
+struct Builds {
+    wasm: List<u8>
+    native: List<u8>
+}
+
+// Builds the plugin once, for each of the test's processes to read.
+fn build(dir: String, calx: String) {
+    copy_dir_all("plugins/sdk", join(dir, "sdk"))!
+    let src = join(dir, "guest")
+    make_dir_all(src)!
+    write_text(join(src, "calx.toml"), "[package]\nname = \"guest\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src, "guest.calx"), GUEST)!
+    let wasm_args: List<String> = ["build", "--target", "wasm32", "guest.calx", "-o", "plugin.wasm"]
+    let native_args: List<String> = ["build", "--plugin", "guest.calx", "-o", "guest.{native_ext()}"]
+    for args in [wasm_args, native_args] {
+        let result = Command.new(calx).args(args).dir(src).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").timeout(600000).output()!
+        if not result.status.success() { panic("{result.text()}{result.error_text()}") }
+    }
+}
+
+fn built(dir: String) -> Builds {
+    let src = join(dir, "guest")
+    return Builds { wasm: read(join(src, "plugin.wasm"))!, native: read(join(src, "guest.{native_ext()}"))! }
+}
+
+fn pack(words: str) -> List<u8> {
+    var zip = Writer.new()
+    zip.add("pack.mcmeta", META.to_bytes())
+    zip.add("assets/a/words.txt", words.to_bytes())
+    return zip.finish()
+}
+
+fn hash_of(words: str) -> String { return hex(sha1(pack(words))) }
+
+// The plugin's bundle in `dir`, with a pack that has `words` in it.
+fn package(dir: String, version: str, words: str, builds: Builds, wasm: bool) {
+    var zip = Writer.new()
+    zip.add("plugin.toml", "id = \"boxed\"\nversion = \"{version}\"\napi_version = \"1.20\"\ncapabilities = [\"data_folder\"]\ndata_folder = \"Boxed\"\n".to_bytes())
+    if wasm { zip.add("plugin.wasm", builds.wasm) } else { zip.add("native/{target()}.{native_ext()}", builds.native) }
+    zip.add("assets/extra.zip", pack(words))
+    write(join(dir, "boxed.calcite"), zip.finish())!
+}
+
+fn settings_at(dir: String, name: String, library: String) -> Settings {
+    let home = join(dir, name)
+    var s = Settings { dir: join(home, "plugins"), cache: join(home, "cache"), reports: join(home, "reports"), universe: join(home, "world") }
+    make_dir_all(s.dir)!
+    s.wasm = some(WasmConfig { library: some(library.copy()) })
+    s.budgets.tick_ms = 5000
+    return s
+}
+
+fn runs_on(wasm: bool) -> str { return if wasm { "WebAssembly" } else { "a native library" } }
+
+// The next operation that's done, as the ticks go by.
+fn next(host: mut PluginHost, link: mut Link) -> Completion {
+    let began = unsafe { Instant.now() }
+    loop {
+        let got = host.cut_io(mut link)
+        if not got.is_empty() {
+            check(got.len() == 1, "more than one operation was done: {got.len()}")
+            return got[0].copy()
+        }
+        check(unsafe { Instant.now() }.secs_since(began) < 30.0, "nothing was done in 30 seconds")
+        unsafe { sleep(5000000) }
+    }
+}
+
+fn field(c: Completion, name: str) -> String {
+    var at: usize = 0
+    let ok(Tag.Compound(m)) = decode_any(c.result, mut at) else panic("a result that isn't a compound")
+    let tag = m.find(name) else return String()
+    return match tag {
+        Tag.String(s) => s.copy(),
+        other => other.to_snbt(),
+    }
+}
+
+fn published(host: mut PluginHost, link: mut Link, name: str, words: str) {
+    let got = next(mut host, mut link)
+    check(field(got, "name") == name and field(got, "sha1") == hash_of(words), "{name} with {words}: {field(got, "sha1")} {field(got, "error")}")
+    check(host.published_packs().any(|p| p.sha1 == hash_of(words)), "{name} isn't up")
+}
+
+fn asks(host: mut PluginHost, script: str, scope: u32) {
+    let i = host.find("boxed") else panic("the plugin isn't loaded: {host.take_notices()}")
+    let out = host.call(i, "script", scope, Budget.Tick, 2, 40, script.to_bytes())
+    check(out.fault == none and out.status == some(0), "it asked for `{script}`: {out.status} {out.fault}")
+}
+
+fn comes_up(dir: String, builds: Builds, library: String, wasm: bool) {
+    let settings = settings_at(dir, if wasm { "wasm" } else { "native" }, library)
+    package(settings.dir, "1.0.0", "one", builds, wasm)
+    var link = Link.live(Net.new()!)
+    var host = PluginHost.before_packs_with_inputs(settings, mut link)
+    let i = host.find("boxed") else panic("the plugin isn't loaded: {host.take_notices()}")
+    check(host.plugins[i].runtime == if wasm { "wasm" } else { "native" }, "it runs as {host.plugins[i].runtime}")
+    published(mut host, mut link, "own", "one")
+    host.new_tick()
+    asks(mut host, "more|extra.zip", SCOPE_REGION)
+    host.barrier_services(Snapshot {})
+    published(mut host, mut link, "more", "one")
+    asks(mut host, "none|missing.zip", SCOPE_GLOBAL)
+    let missing = next(mut host, mut link)
+    check(field(missing, "ok") == "0b" and field(missing, "error").contains("assets/missing.zip"), "a file that isn't there: {field(missing, "error")}")
+    host.shutdown()
+    println("ok a pack of the plugin's own on {runs_on(wasm)}")
+}
+
+fn reload(host: mut PluginHost) -> List<Notice> {
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("boxed")]), false) else panic("the reload wasn't made ready")
+    let asked = unsafe { Instant.now() }
+    while host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(asked) < 60.0, "the reload was never made ready")
+        _ = host.finish_reloads()
+        if host.reloading() { unsafe { sleep(5000000) } }
+    }
+    return host.take_notices()
+}
+
+fn takes_over(dir: String, builds: Builds, library: String) {
+    let settings = settings_at(dir, "reload", library)
+    let refuse = join(settings.dir, "Boxed/refuse")
+    package(settings.dir, "1.0.0", "one", builds, true)
+    var link = Link.live(Net.new()!)
+    var host = PluginHost.before_packs_with_inputs(settings.copy(), mut link)
+    published(mut host, mut link, "own", "one")
+    make_dir_all(join(settings.dir, "Boxed"))!
+    write_text(refuse, "")!
+    package(settings.dir, "2.0.0", "two", builds, true)
+    let refused = reload(mut host)
+    check(refused.any(|n| if let Notice.NotReloaded(_, _, Problem.OnLoad(-1)) = n { true } else { false }), "the new version was refused: {refused}")
+    // The old version runs on. Its bundle isn't there any more, and the new one's files aren't its.
+    host.new_tick()
+    asks(mut host, "again|extra.zip", SCOPE_GLOBAL)
+    let gone = next(mut host, mut link)
+    check(field(gone, "error").contains("has changed since it was loaded"), "the old version got the new one's pack: {field(gone, "error")}")
+    check(host.published_packs().any(|p| p.sha1 == hash_of("one")), "the refused reload took the old pack down")
+    remove_file(refuse)!
+    let taken = reload(mut host)
+    check(taken.any(|n| if let Notice.Reloaded(_, _, _, _, _) = n { true } else { false }), "the new version took over: {taken}")
+    published(mut host, mut link, "own", "two")
+    host.shutdown()
+
+    // A hot restart's new process loads the plugin while the old one still runs, and does nothing
+    // outside until it has taken over.
+    var trying = settings.copy()
+    trying.probation = true
+    var later = Link.live(Net.new()!)
+    var heir = PluginHost.before_packs_with_inputs(trying, mut later)
+    for _ in 0..20 {
+        check(heir.cut_io(mut later).is_empty(), "a process on probation published a pack")
+        unsafe { sleep(5000000) }
+    }
+    heir.release_services()
+    published(mut heir, mut later, "own", "two")
+    heir.shutdown()
+    println("ok a pack across reloads and a restart")
+}
+
+fn recorded(dir: String, builds: Builds, library: String, wasm: bool) {
+    let name = if wasm { "log-wasm" } else { "log-native" }
+    let settings = settings_at(dir, name, library)
+    package(settings.dir, "1.0.0", "one", builds, wasm)
+    var link = Link.record(Net.new()!)
+    var host = PluginHost.before_packs_with_inputs(settings, mut link)
+    published(mut host, mut link, "own", "one")
+    host.new_tick()
+    asks(mut host, "none|missing.zip", SCOPE_GLOBAL)
+    _ = next(mut host, mut link)
+    write(join(dir, "{name}.inputs"), link.take_log())!
+    host.shutdown()
+    println("ok recorded on {runs_on(wasm)}")
+}
+
+fn replayed(dir: String, library: String, wasm: bool) {
+    let name = if wasm { "log-wasm" } else { "log-native" }
+    var settings = settings_at(dir, name, library)
+    settings.replays = true
+    remove_dir_all(join(settings.cache, "packs"))!
+    var link = Link.replay(read(join(dir, "{name}.inputs"))!)!
+    var host = PluginHost.before_packs_with_inputs(settings.copy(), mut link)
+    published(mut host, mut link, "own", "one")
+    host.new_tick()
+    asks(mut host, "none|missing.zip", SCOPE_GLOBAL)
+    check(field(next(mut host, mut link), "error").contains("assets/missing.zip"), "the failure isn't the recorded one")
+    check(link.report().differences == 0, "the replay differs: {link.report()}")
+    check(not exists(join(settings.cache, "packs")), "the replay made a pack")
+    host.shutdown()
+    println("ok replayed on {runs_on(wasm)}")
+}
+
+fn test_library() -> String? {
+    let ci = variable("CI") != none
+    var notes = List<String>()
+    match locate(none, ci, "cache", mut notes) {
+        ok(path) => return some(path),
+        err(e) => {
+            if ci { panic("Wasmtime sidecar: {e}") }
+            if let pin = pin_for(this_target()) {
+                if let kept = pin.cached("cache") { return some(kept) }
+            }
+            println("no Wasmtime sidecar ({e}), skipping the plugin")
+            return none
+        },
+    }
+}
+
+// One line of checks, each step in a process of its own, as a native library starts once in each.
+struct Steps {
+    dir: String
+    steps: List<str>
+    said: String = String()
+    failed: bool = false
+}
+
+impl Steps {
+    fn run(mut self) {
+        for step in self.steps {
+            if self.failed { return }
+            let out = Command.new(current_exe()).arg("plugin_own_pack").env("CALCITE_OWN_PACK_DIR", self.dir).env("CALCITE_OWN_PACK_STEP", step).timeout(300000).output()!
+            self.said.push_str("{out.text()}{out.error_text()}")
+            self.failed = not out.status.success()
+        }
+    }
+}
+
+fn take_step(name: String, dir: String) {
+    let library = test_library() else panic("the Wasmtime sidecar went")
+    let builds = built(dir)
+    let wasm = name.ends_with("wasm")
+    if name.starts_with("comes_up") { comes_up(dir, builds, library, wasm) }
+    if name.starts_with("recorded") { recorded(dir, builds, library, wasm) }
+    if name.starts_with("replayed") { replayed(dir, library, wasm) }
+    if name == "takes_over" { takes_over(dir, builds, library) }
+}
+
+pub fn main() {
+    if let name = variable("CALCITE_OWN_PACK_STEP") {
+        take_step(name, variable("CALCITE_OWN_PACK_DIR")!)
+        return
+    }
+    let given = variable("CALX") ?? String()
+    let compiler = if given.is_empty() { which("calx") } else { some(given) }
+    if compiler == none or which("wasm-ld") == none {
+        println("no calx or wasm-ld, skipping the plugin")
+    } else if test_library() != none {
+        with_crash_dir(|home| {
+            build(home, compiler!)
+            let lines: List<List<str>> = [["comes_up wasm"], ["comes_up native"], ["recorded wasm", "replayed wasm"], ["recorded native", "replayed native"], ["takes_over"]]
+            var all = List<Steps>()
+            for steps in lines { all.push(Steps { dir: home.copy(), steps: steps.copy() }) }
+            parallel for s in mut all { s.run() }
+            for s in all {
+                check(not s.failed, "the plugin's checks failed: {s.said}")
+                print(s.said)
+            }
+        })
+    }
+    println("ok")
+}

@@ -3,8 +3,10 @@
 /// unload, a stop, a hot restart, and a replay with no disk.
 module test.plugin_packs
 
-import plugin.abi_v1.{PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OK}
+import plugin.abi_v1.{PACK_SOURCE_BUNDLE, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OK}
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MemoryTape}
+import plugin.bundle.{Artifact, Kind, read_bundle}
+import plugin.resource_assets.{snapshot}
 import plugin.carry.{Carried}
 import plugin.packs.{MAX_PACK, MAX_PACKS, Pack}
 import plugin.reload.{prune_folders}
@@ -160,6 +162,73 @@ fn every_source_makes_a_pack() {
     let before = the(io, "file")
     place.file("packs/done.zip", "other".to_bytes())
     assert(read(before.file.copy())! == zip)
+    io.stop()
+    place.clean()
+}
+
+// Asks for the bundle's file `at`, which can't be had for `why`.
+fn refused(io: mut AsyncIo, at: str, why: str) {
+    let got = published(mut io, "main", PACK_SOURCE_BUNDLE, at.to_bytes())
+    assert(field(got, "ok") == "0b" and field(got, "error").contains(why), "wanted {why}, got {field(got, "error")}")
+}
+
+// A pack that comes with the plugin, in its bundle or in the folder the server builds it from (CAL-3414).
+fn a_pack_comes_from_the_plugins_own_assets() {
+    let place = Place.new()
+    var io = place.io()
+    let zip = a_zip([("pack.mcmeta", META), ("assets/a/b.txt", "hello")])
+    let hash = hex(sha1(zip))
+    refused(mut io, "extra.zip", "no files of its own")
+
+    let file = path.join(place.dir.copy(), "plugins/demo.calcite")
+    var whole = ZipWriter.new()
+    whole.add(String("plugin.toml"), "id = \"demo\"\nversion = \"1.0.0\"\napi_version = \"1.31\"\n".to_bytes())
+    whole.add(String("plugin.wasm"), [0, 97, 115, 109, 1, 0, 0, 0])
+    whole.add(String("assets/extra.zip"), zip)
+    whole.add(String("assets/deeper/other.zip"), zip)
+    whole.add(String("assets/words.txt"), "words".to_bytes())
+    write(file.copy(), whole.finish())!
+    let ok(bundle) = read_bundle(file.copy()) else panic("the bundle can't be read")
+    io.comes_from(String("demo"), some(bundle.copy()))
+    for at in ["extra.zip", "deeper/other.zip"] {
+        let got = published(mut io, "main", PACK_SOURCE_BUNDLE, at.to_bytes())
+        assert(field(got, "ok") == "1b" and field(got, "sha1") == hash, "{at}: {field(got, "error")}")
+        assert(read(the(io, "main").file.copy())! == zip, "a finished zip isn't served as it was")
+    }
+    refused(mut io, "missing.zip", "assets/missing.zip isn't in the plugin's bundle")
+    // Every player is offered what's in a folder of `assets/`, and nothing that's right in it.
+    let offered = snapshot(bundle)!!
+    var names = List<String>()
+    for (name, _) in offered.value { names.push(name.copy()) }
+    assert(names == [String("assets/deeper/other.zip")], "every player is offered {names}")
+    refused(mut io, "words.txt", "zip")
+    // Another plugin's file isn't this one's, nor is what's outside its assets.
+    var direct: IoQueue? = none
+    for at in ["../plugin.wasm", "/etc/passwd", "a/../../b", "C:/x", "a\\b", ""] {
+        assert(io.publish(mut direct, String("demo"), String("main"), PACK_SOURCE_BUNDLE, at.to_bytes(), String(), 1).0 == STATUS_DENIED, at)
+    }
+    // The file is read again, so one that was put in its place meanwhile isn't taken for it.
+    var later = ZipWriter.new()
+    later.add(String("plugin.toml"), "id = \"demo\"\nversion = \"2.0.0\"\napi_version = \"1.31\"\n".to_bytes())
+    later.add(String("plugin.wasm"), [0, 97, 115, 109, 1, 0, 0, 0])
+    later.add(String("assets/extra.zip"), a_zip([("pack.mcmeta", META)]))
+    write(file, later.finish())!
+    refused(mut io, "extra.zip", "has changed since it was loaded")
+    assert(the(io, "main").sha1 == hash, "a failed publish took the old pack down")
+
+    let source = path.join(place.dir.copy(), "source")
+    make_dir_all(path.join(source.copy(), "assets"))!
+    write(path.join(source.copy(), "assets/extra.zip"), zip)!
+    io.comes_from(String("demo"), some(Artifact { kind: Kind.Source, path: source }))
+    let built = published(mut io, "built", PACK_SOURCE_BUNDLE, "extra.zip".to_bytes())
+    assert(field(built, "ok") == "1b" and field(built, "sha1") == hash, field(built, "error"))
+    refused(mut io, "missing.zip", "not found")
+    io.comes_from(String("demo"), some(Artifact { kind: Kind.Native, path: String("demo.dll") }))
+    refused(mut io, "extra.zip", "loose library")
+
+    assert(io.origin(String("demo")) != none)
+    io.drop_plugin(String("demo"))
+    assert(io.origin(String("demo")) == none, "an unloaded plugin is still known")
     io.stop()
     place.clean()
 }
@@ -541,6 +610,7 @@ fn a_replay_has_the_same_packs_and_touches_no_disk() {
 
 pub fn main() {
     every_source_makes_a_pack()
+    a_pack_comes_from_the_plugins_own_assets()
     what_isnt_a_pack_is_refused_and_leaves_the_old_one()
     packs_go_when_they_are_replaced_taken_back_or_unloaded()
     a_region_publishes_and_takes_back_at_the_barrier()
