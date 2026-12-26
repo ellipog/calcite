@@ -7,7 +7,7 @@ description: Cómo funciona la API de plugins de Calcite, con la convención de 
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.28, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.30, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -189,8 +189,8 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `live` | 31 | no | Conserva memoria entre llamadas y cambia al instante cualquier mundo, entidad y jugador, en el hilo del servidor y sin presupuesto de tick. Un plugin que la recibe y no es nativo, o está compilado con un SDK anterior a 1.22, no se carga. |
 | `hold_tick` | 30 | no | Tardar hasta 5 segundos en un tick, como puede hacer el código escrito para Paper, donde otro plugin se detendría al agotar su presupuesto de tick. El servidor lo espera, y el registro dice cuándo ocurrió. Con `require-trusted-plugins=true`, necesita la concesión del operador o un plugin de confianza. |
 | `data_folder` | 29 | no | Lee y escribe la carpeta que `data_folder` indica en `plugin.toml`, `plugins/<data_folder>/`, con llamadas que responden al momento. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
-| `world_files` | 33 | no | Lee los archivos de todos los mundos del servidor con `world_file_open`. Eso incluye el inventario, el cofre de ender y la posición de cada jugador. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
-| `tcp_listen` | 32 | no | Abrir puertos TCP y aceptar las conexiones que lleguen, en lo que permita `listen` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `world_files` | 34 | no | Lee los archivos de todos los mundos del servidor con `world_file_open`. Eso incluye el inventario, el cofre de ender y la posición de cada jugador. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
+| `tcp_listen` | 33 | no | Abrir puertos TCP y aceptar las conexiones que lleguen, en lo que permita `listen` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 

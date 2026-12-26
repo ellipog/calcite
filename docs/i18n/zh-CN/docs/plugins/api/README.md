@@ -7,7 +7,7 @@ description: Calcite 插件 API 的工作方式：调用约定、版本、能力
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.28，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.30，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -189,8 +189,8 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `live` | 31 | 否 | 在调用之间保留内存，并在服务器线程上即时更改任何世界、实体和玩家，不受刻预算限制。获得此能力但不是原生插件，或用 1.22 之前的 SDK 构建的插件不会被加载。 |
 | `hold_tick` | 30 | 否 | 像为 Paper 编写的代码那样，在一刻内最多耗时 5 秒，而其他插件会在用完刻预算时被终止。服务器会等待它，并在日志中说明。`require-trusted-plugins=true` 时，需要管理员授予，或该插件受信任。 |
 | `data_folder` | 29 | 否 | 通过即时返回结果的调用，读写 `plugin.toml` 中 `data_folder` 指定的文件夹 `plugins/<data_folder>/`。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
-| `world_files` | 33 | 否 | 使用 `world_file_open` 读取本服务器上所有世界的文件，其中包括每位玩家的物品栏、末影箱和位置。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
-| `tcp_listen` | 32 | 否 | 打开 TCP 端口并接受到来的连接，范围以 `plugins/capabilities.toml` 中的 `listen` 所允许的为准。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
+| `world_files` | 34 | 否 | 使用 `world_file_open` 读取本服务器上所有世界的文件，其中包括每位玩家的物品栏、末影箱和位置。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
+| `tcp_listen` | 33 | 否 | 打开 TCP 端口并接受到来的连接，范围以 `plugins/capabilities.toml` 中的 `listen` 所允许的为准。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 

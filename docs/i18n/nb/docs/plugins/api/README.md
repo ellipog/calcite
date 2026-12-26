@@ -7,7 +7,7 @@ description: Slik virker plugin-API-et i Calcite, med kallkonvensjon, versjoner,
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.28 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.30 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -189,8 +189,8 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `live` | 31 | nei | Ta vare på minne mellom kall, og endre alle verdener, entiteter og spillere med en gang, på servertråden og uten tick-budsjett. En plugin som får dette og ikke er native, eller er bygd med en SDK fra før 1.22, lastes ikke. |
 | `hold_tick` | 30 | nei | Bruke opptil 5 sekunder på en tick, slik kode skrevet for Paper kan, der en annen plugin ville blitt stoppet ved tickbudsjettet sitt. Serveren venter på den, og loggen sier fra når det skjedde. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
 | `data_folder` | 29 | nei | Lese og skrive mappen `data_folder` navngir i `plugin.toml`, `plugins/<data_folder>/`, med kall som svarer med én gang. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
-| `world_files` | 33 | nei | Lese filene til alle verdener på serveren med `world_file_open`. Det omfatter alle spilleres inventar, enderkiste og posisjon. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
-| `tcp_listen` | 32 | nei | Åpne TCP-porter og ta imot tilkoblingene som kommer, på det `listen` i `plugins/capabilities.toml` tillater. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `world_files` | 34 | nei | Lese filene til alle verdener på serveren med `world_file_open`. Det omfatter alle spilleres inventar, enderkiste og posisjon. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
+| `tcp_listen` | 33 | nei | Åpne TCP-porter og ta imot tilkoblingene som kommer, på det `listen` i `plugins/capabilities.toml` tillater. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 
 ### Importer etter rettighet {#imports-by-capability}
 
