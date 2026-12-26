@@ -1,0 +1,114 @@
+module jrt.recipe_asks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{MINECRAFT_SMITHING_INPUT, SINGLE_RECIPE_INPUT}
+import jrt.game.{log_thrown}
+import jrt.minecraft_items.{around, item_in}
+import jrt.minecraft_levels.{level_of}
+import jrt.minecraft_recipe_table.{named_recipe, plugins_own}
+import jrt.minecraft_recipes.{crafting_input, default_left, is_matched_by_plugin, kind_of}
+import jrt.stack.{Stack, text_in}
+import jrt.vm.{Vm}
+import jrt.worlds.{all_worlds}
+import std.nbt.{Tag}
+
+// What the server asks a plugin whose own classes of recipes say what they match (D3003). `jrt.recipe_calls`
+// brings it here from the server and takes the answer back.
+
+/// Which recipe there is for what's put in, `ask`, where `next` has what there is without this plugin: a compound
+/// with the recipe's ID, or `Tag.End` for none. The first that fits counts, as in the server's table.
+///
+/// The server doesn't say where it's crafted, so the plugin is told it's in the first world.
+//@on . +net/minecraft/world/item/crafting/ShapedRecipe.matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z +net/minecraft/world/item/crafting/ShapelessRecipe.matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z +net/minecraft/world/item/crafting/SmeltingRecipe.matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z +net/minecraft/world/item/crafting/BlastingRecipe.matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z +net/minecraft/world/item/crafting/SmokingRecipe.matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z +net/minecraft/world/item/crafting/CampfireCookingRecipe.matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z +net/minecraft/world/item/crafting/SmithingTransformRecipe.matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z +net/minecraft/world/item/crafting/SmithingTrimRecipe.matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z
+pub fn asked(vm: mut Vm, ask: Tag, next: Tag) -> Tag {
+    let Compound(m) = ask else return next.copy()
+    let looked_for = (text_in(m, "type") ?? "").trim_prefix("minecraft:").copy()
+    let ok(all) = plugins_own(vm) else return next.copy()
+    // Those of this type that the plugin matches itself.
+    var theirs: List<(String, Ref)> = []
+    for one in all {
+        let ok(named) = named_recipe(vm, one) else continue
+        if let (_, its) = kind_of(vm, named.1) {
+            if looked_for == its and is_matched_by_plugin(vm, named.1) { theirs.push(named) }
+        }
+    }
+    if theirs.is_empty() { return next.copy() }
+    let input = input_of(mut vm, looked_for, m)
+    let worlds = all_worlds(mut vm)
+    var level = NULL
+    if not worlds.is_empty() {
+        if let ok(l) = level_of(mut vm, worlds[0]) { level = l }
+    }
+    for (name, recipe) in theirs {
+        match (vm.hooks.recipe_matches)(mut vm, recipe, input, level) {
+            ok(0) => {},
+            ok(_) => {
+                if is_first(vm, next, name) { return next.copy() }
+                return answer(mut vm, looked_for, name, recipe, input)
+            },
+            err(e) => log_thrown(mut vm, "ERROR", "The recipe {name} couldn't say whether it matches, so it doesn't", e),
+        }
+    }
+    return next.copy()
+}
+
+// Whether what's there without this plugin comes before `name` in the server's table.
+fn is_first(vm: Vm, next: Tag, name: String) -> bool {
+    let Compound(m) = next else return false
+    let theirs = text_in(m, "recipe") ?? ""
+    for one in vm.host.bags.recipe_names() {
+        if one == name { return false }
+        if one == theirs { return true }
+    }
+    return false
+}
+
+fn stack_in(vm: mut Vm, all: List<Tag>, i: usize) -> Ref {
+    return around(mut vm, if i < all.len() { Stack.from_nbt(all[i]) } else { Stack() })
+}
+
+fn input_of(vm: mut Vm, looked_for: String, m: LinkedMap<String, Tag>) -> Ref {
+    let all = if let List(given) = m.find("inputs") { given.copy() } else { List<Tag>() }
+    if looked_for == "crafting" {
+        var items: List<Ref> = []
+        for i in 0..all.len() { items.push(stack_in(mut vm, all, i)) }
+        let width = if let t = m.find("width") { i32.wrap(t.as_int() ?? 1) } else { 1 }
+        let height = if let t = m.find("height") { i32.wrap(t.as_int() ?? 1) } else { 1 }
+        return if let ok(made) = crafting_input(mut vm, width, height, items) { made } else { NULL }
+    }
+    let made = vm.new_object(if looked_for == "smithing" { MINECRAFT_SMITHING_INPUT } else { SINGLE_RECIPE_INPUT })
+    for i in 0..if looked_for == "smithing" { 3usize } else { 1 } {
+        let one = stack_in(mut vm, all, i)
+        vm.put_r(made, i, one)
+    }
+    return made
+}
+
+// The recipe `name`, and what it leaves where that isn't what any other would.
+fn answer(vm: mut Vm, looked_for: String, name: String, recipe: Ref, input: Ref) -> Tag {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert("recipe", Tag.String(name.copy()))
+    if looked_for == "crafting" {
+        match own_left(mut vm, recipe, input) {
+            ok(some(left)) => out.insert("remaining", Tag.List(left)),
+            ok(none) => {},
+            err(e) => log_thrown(mut vm, "ERROR", "The recipe {name} couldn't say what's left, so it's what any other leaves", e),
+        }
+    }
+    return Tag.Compound(out)
+}
+
+fn own_left(vm: mut Vm, recipe: Ref, input: Ref) -> List<Tag>? ! Thrown {
+    let said = try (vm.hooks.recipe_leaves)(mut vm, recipe, input)
+    let usual = try default_left(mut vm, input)
+    let theirs = try stacks_in(vm, said)
+    return if theirs == try stacks_in(vm, usual) { none } else { some(theirs) }
+}
+
+fn stacks_in(vm: Vm, list: Ref) -> List<Tag> ! Thrown {
+    var out: List<Tag> = []
+    for one in try vm.items(list) {
+        out.push((try item_in(vm, one)).to_nbt() ?? Tag.Compound(LinkedMap()))
+    }
+    return out
+}
