@@ -484,7 +484,7 @@ Una explosión está a punto de romper bloques y dañar entidades. Cancelarla lo
 
 ## entity_target
 
-Una criatura está eligiendo un nuevo objetivo. El servidor aún no dispara este evento.
+Una criatura está eligiendo un nuevo objetivo.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

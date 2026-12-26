@@ -484,7 +484,7 @@ En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt,
 
 ## entity_target
 
-En mobb väljer ett nytt mål. Servern utlöser inte den här händelsen ännu.
+En mobb väljer ett nytt mål.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

@@ -195,7 +195,7 @@ int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t 
 
 ## player_kick
 
-断开玩家连接并告知原因。宿主尚未实现：返回 `unsupported`。
+像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

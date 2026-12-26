@@ -77,7 +77,7 @@ Register namnges med `REGISTRY_*`-konstanter. Ett handtag från `id_resolve` fö
 | --- | --- | --- |
 | `id_resolve` | Ett handtag för ett id med namnrymd, som `minecraft:stone`, i ett register. | `not_found` |
 | `id_name` | Ett handtags id med namnrymd. | `bad_handle` |
-| `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. | `unsupported`, utom för ett block i ett anrop av [leverantören `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. Ett [återanrop för `"feature"`](worldgen.md#feature-types) kontrollerar bara block i ögonblicksbilden av registret på placeringsplatsen. En okänd tagg ger `0`. | `bad_handle` för en ogiltig post och `wrong_phase` under inläsning. I återanropet ger andra poster än block `unsupported`. Annars ger `loot_table` och `dimension` `unsupported`, ogiltigt tagg-ID ger `bad_argument` och okänd tagg ger `not_found`. |
 | `block_state_resolve` | Körnings-id:t för ett blocktillstånd skrivet som kommandon skriver det, som `minecraft:oak_stairs[facing=east]`. Utelämnade egenskaper får sina standardvärden. | `not_found` för ett block som inte finns. `bad_argument` för text som inte går att läsa. `wrong_phase` vid laddningen för ett eget block vars tillstånd inte har angetts ännu. |
 | `block_state_name` | Ett blocktillstånd utskrivet med varje egenskap, som `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` efter det sista tillståndet. |
 | `text_parse` | En textkomponent, som NBT, från markering som `<green>Hi <bold>{name}`. `kit.Text.parse` omsluter den. | `unsupported` på världsgenereringens arbetare. |
@@ -130,5 +130,6 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | `player_sound`, `world_sound` | Spelar ett ljud med samma namn som i `/playsound`, under ett `SOUND_CATEGORY_*`-reglage. Finns även i regionomfånget. | `bad_argument` för ett namn som inte är ett ID eller ett okänt reglage. |
 | `permission_check_default` | `permission_check`, med anroparens standard för en nod som inget plugin har registrerat. Finns även i region- och global-omfånget. | `stale_handle` |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` och `level-name`. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
+
 
 Signaturer, omfång och layouter finns i referensen: [Kärna](api/core.md), [Server, tid och slump](api/server.md), [Id:n med namnrymd](api/id.md) och [Text](api/text.md).

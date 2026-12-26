@@ -78,7 +78,7 @@ import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN,
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_TARGET, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
@@ -40246,15 +40246,25 @@ impl Network {
         // And what plugins are asked about in the middle of a turn, which needs the frames too, so
         // the turns that can ask are lent their driver, and has every mob tick here (CAL-2822).
         var hears = 0u32
+        var telling_targets = false
         if self.dry == none {
             if self.plugins_listen(EVENT_ENTITY_DAMAGE) { hears |= HEARS_DAMAGE }
             if self.plugins_listen(EVENT_ENTITY_HEAL) { hears |= HEARS_HEAL }
+            // Target changes are recorded for the barrier only
+            // where a plugin subscribes. A dry run tells nothing, as it asks nothing.
+            telling_targets = self.plugins_listen(EVENT_ENTITY_TARGET)
         }
         for d in 0..self.levels.len() {
             self.levels[d].hears = hears
             if d < self.entities.len() {
                 if let cx_bx = mut self.entities[d] {
-                    if let es = mut cx_bx.value { es.list.plugins_hear = hears != 0 }
+                    if let es = mut cx_bx.value {
+                        es.list.plugins_hear = hears != 0
+                        if es.list.telling_entity_targets != telling_targets {
+                            es.list.telling_entity_targets = telling_targets
+                            es.list.plugin_targets.clear()
+                        }
+                    }
                 }
             }
         }
@@ -40933,11 +40943,14 @@ impl Network {
             }
         }
         // A queued send fires `player_transfer`, whose handlers' changes are applied in turn, so
-        // it goes once the rest of what queued it is applied, inventories too (D2336).
+        // it goes once the rest of what queued it is applied, inventories too (D2336). A queued
+        // kick's `player_kick` is the same, and disconnecting the player mid-loop would stale
+        // the handles the rest of what queued it still holds.
         var sends = List<(usize, PlayerChange)>()
         for (owner, change) in pending {
             let send = match change {
                 PlayerChange.Transfer(_, _, _) => true,
+                PlayerChange.Kick(_, _) => true,
                 _ => false,
             }
             if send {
@@ -41401,6 +41414,33 @@ impl Network {
         self.send(mut con, ClientboundTransfer { host: to_host, port: to_port }, State.Play)
         self.put_conn(slot, con)
         return true
+    }
+
+    // Disconnects the player in `slot` with `reason` and closes their connection, unless the
+    // plugins' `player_kick` cancels it; its handlers may edit `reason`, and the reason shown
+    // is given back either way, none where they kept the player here or the player was already
+    // gone. Only a `kick` can be cancelled, never this hook on disconnect itself, which also
+    // handles bans and protocol errors. A prior kick can still be draining, so the slot is
+    // asked for again after the event, as `kick_command` had it. Never put this hook on
+    // `disconnect`.
+    fn kick_player(mut self, slot: usize, reason: own Component) -> Component? {
+        var shown = reason
+        if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
+            let raw = self.plugin_argument_handle(some(slot)) else return none
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
+            fields.insert(String("reason"), shown.to_nbt())
+            let outcome = self.slot_event(slot, EVENT_PLAYER_KICK, fields, client: raw)
+            if outcome.cancelled or self.plugin_slot(raw) != some(slot) { return none }
+            if let tag = outcome.field("reason") {
+                if let ok(replacement) = Component.from_nbt(tag) { shown = replacement }
+            }
+        }
+        var con = self.take_conn(slot) else return none
+        self.disconnect(mut con, shown.copy())
+        self.close(mut con)
+        self.put_conn(slot, con)
+        return some(shown)
     }
 
     fn preprocess_command(mut self, input: own String, slot: usize?) -> String? {
@@ -43307,6 +43347,9 @@ impl Network {
         self.callback_layouts = none
         self.tick_callbacks = none
         self.tell_state_changes()
+        // Tell subscribed plugins about target changes at this barrier,
+        // after the tick, never in the middle of a turn.
+        self.fire_entity_targets()
         if not self.has_plugin_services() {
             let kept = self.plugins_keep_owners()
             self.tell_departures(kept)
@@ -43323,6 +43366,94 @@ impl Network {
 
     fn plugins_keep_owners(self) -> bool {
         return if let d = self.driver.value { d.host.keeps_owners() } else { false }
+    }
+
+    // Resolve a replacement in the same ownership layout as the callback. Player
+    // handles are per login or respawn, so their index is never a world entity ID.
+    fn plugin_target_id(mut self, d: usize, id: i32, x: i32, z: i32, raw: u64) -> i32? {
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or raw == mob_handle(id) { return none }
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, laid) = self.player_directory(slots, false, mut joined, true)
+        let owners = laid else return none
+        let region = owners.value.of(d, x >> 4, z >> 4)
+        if region == 0 { return none }
+        if handle.generation() == MOB_HANDLE_GENERATION {
+            let other = i32.wrap(handle.index())
+            let bx = self.entities[d] else return none
+            let es = bx.value else return none
+            if not es.list.is_living(other) { return none }
+            let p = es.list.picking(other) else return none
+            if not p.alive { return none }
+            let (tx, _, tz) = es.list.place(other) else return none
+            if owners.value.of(d, mth_floor(tx) >> 4, mth_floor(tz) >> 4) != region { return none }
+            return some(other)
+        }
+        for p in directory.value {
+            if p.snapshot.entity == raw and not p.removed and not p.waiting_for_respawn and p.entity_id >= 0 and p.region == region and p.info.world == self.plugin_world_handle(d) {
+                return some(p.entity_id)
+            }
+        }
+        return none
+    }
+
+    // A turn may yield between choices. Preserve first-change order, then compare
+    // with the live target at the barrier. Undoing a choice cannot undo an attack
+    // already made during that turn.
+    fn fire_entity_targets(mut self) {
+        var told = List<(usize, i32, i32?)>()
+        for d in 0..self.entities.len() {
+            if let bx = mut self.entities[d] {
+                if let es = mut bx.value {
+                    if es.list.plugin_targets.is_empty() { continue }
+                    var seen = Map<i32, bool>()
+                    for (id, was) in es.list.plugin_targets {
+                        if seen.contains(id) { continue }
+                        seen.insert(id, true)
+                        told.push((d, id, was))
+                    }
+                    es.list.plugin_targets.clear()
+                }
+            }
+        }
+        if told.is_empty() or self.dry != none or not self.plugins_listen(EVENT_ENTITY_TARGET) { return }
+        for (d, id, was) in told {
+            let (now, x, z) = self.entities[d]!.value!.list.plugin_target_at(id) else continue
+            if was == now { continue }
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+            if let t = now {
+                let raw = self.entity_interact_handle(t) else continue
+                fields.insert(String("target"), Tag.Long(i64.wrap(raw)))
+            }
+            let outcome = self.located_region_event(d, EVENT_ENTITY_TARGET, fields, x, z, none, 0)
+            var final = now
+            if outcome.cancelled {
+                final = was
+                if let old = was {
+                    if let slot = self.slot_of_entity(old) {
+                        if self.connections[slot]!.value!.player.dim != d or self.connections[slot]!.value!.player.removed { final = none }
+                    } else if not self.entities[d]!.value!.list.is_living(old) { final = none }
+                }
+            } else if outcome.changed("target") {
+                if let Tag.Long(raw) = outcome.field("target") ?? Tag.End {
+                    let other = self.plugin_target_id(d, id, x, z, u64.wrap(raw)) else continue
+                    final = some(other)
+                } else {
+                    final = none
+                }
+            }
+            if final != now {
+                let bx = mut self.entities[d] else continue
+                let es = mut bx.value else continue
+                if let lent = es.list.lend_mob(id) {
+                    var mob = lent
+                    mob.plugin_retarget(final)
+                    es.list.give_back_mob(mob)
+                }
+            }
+        }
     }
 
     // With no plugin loaded, what those there were keep on the entities and chunks that went since
@@ -45268,6 +45399,16 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 _ = self.transfer_player(slot, host.copy(), port)
             },
+            // `player_kick`, disconnected from the player's region as `/kick` disconnects them;
+            // the reason is the checked wire NBT `player_kick` queued, read back as
+            // `PlayerChange.Send` reads its text. A handler's cancel keeps the player here.
+            PlayerChange.Kick(raw, reason) => {
+                let slot = self.plugin_slot(raw) else return
+                var reader = Reader.new(reason.copy())
+                let ok(message) = Component.read(mut reader) else return
+                if reader.left() != 0 { return }
+                _ = self.kick_player(slot, message)
+            },
             PlayerChange.Fx(target, world, at, effect) => self.plugin_fx(target, world, at, effect),
             PlayerChange.Level(raw, level) => {
                 let slot = self.plugin_slot(raw) else return
@@ -45788,7 +45929,7 @@ impl Network {
         return con.hooks.translator == none and not self.live_unshown.any(|u| u.2 == viewer)
     }
 
-    /// Region and global calls enqueue owned payloads. Only the network touches live slots.
+    /// Apply queued payloads and net callbacks' kicks with the connections back in their slots.
     pub fn flush_plugin_posts(mut self) {
         self.hold_posts()
         if self.live_posts.is_empty() { return }
@@ -45802,6 +45943,9 @@ impl Network {
                 Post.FrameEmit(plugin, connection, direction, raw) => self.post_frame_emit(plugin, connection, direction, raw.copy()),
                 Post.ConnState(plugin, connection, data) => self.post_conn_state(plugin, connection, data.copy()),
                 Post.Disconnect(plugin, connection, reason) => self.post_disconnect(plugin, connection, reason.copy()),
+                Post.Kick(plugin, raw, reason) => {
+                    if self.plugin_enabled(usize(plugin)) { self.player_change(usize(plugin), PlayerChange.Kick(raw, reason.copy())) }
+                },
                 Post.SetEncryption(plugin, connection, in_k, in_iv, out_k, out_iv) => self.post_set_encryption(plugin, connection, in_k.copy(), in_iv.copy(), out_k.copy(), out_iv.copy()),
                 Post.SetCompression(plugin, connection, threshold) => self.post_set_compression(plugin, connection, threshold),
                 Post.LoginComplete(plugin, connection, profile) => self.post_login_complete(plugin, connection, profile.copy()),
@@ -129578,6 +129722,10 @@ impl Network {
         let was_advancements = self.world.advancements.copy()
         let was_recipes = self.world.recipes.copy()
         self.world.registries = some(registries.copy())
+        // Tag lookups in reload handlers and subsequent calls must see the committed packs.
+        if let driver = mut self.driver.value {
+            driver.host.bindings.vanilla = some(registries.copy())
+        }
         self.refresh_anvil_opens()
         self.world.advancements = some(advancements.copy())
         self.advancement_rewards_cached = none
@@ -136770,24 +136918,7 @@ impl Network {
         }
         var count = 0
         for slot in who {
-            var shown = said.copy()
-            // Only the command can be cancelled. Never put this hook on disconnect, which
-            // also handles bans and protocol errors. A prior kick can still be draining.
-            if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
-                let raw = self.plugin_argument_handle(some(slot)) else continue
-                var fields = JavaHashMap<String, Tag>()
-                fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
-                fields.insert(String("reason"), shown.to_nbt())
-                let outcome = self.slot_event(slot, EVENT_PLAYER_KICK, fields, client: raw)
-                if outcome.cancelled or self.plugin_slot(raw) != some(slot) { continue }
-                if let tag = outcome.field("reason") {
-                    if let ok(replacement) = Component.from_nbt(tag) { shown = replacement }
-                }
-            }
-            var con = self.take_conn(slot) else continue
-            self.disconnect(mut con, shown.copy())
-            self.close(mut con)
-            self.put_conn(slot, con)
+            let shown = self.kick_player(slot, said.copy()) else continue
             let name = self.name_of(slot)
             self.success(source, Component.translatable_args(String("commands.kick.success"), [Argument.Text(name), Argument.Text(shown)]), true)
             count += 1
@@ -178367,6 +178498,13 @@ fn check_plugin_equipment(chest: bool) {
 }
 
 @test
+fn missed_kick_still_disconnects() {
+    let outcome = missed_player_event(EVENT_PLAYER_KICK)
+    assert(not outcome.cancelled and not outcome.skipped)
+    assert(missed_player_event(EVENT_ITEM_DROP).cancelled)
+}
+
+@test
 fn plugin_player_abilities() {
     let net = Net.new()!
     let (network, slot) = ticking_server(net)
@@ -178397,6 +178535,27 @@ fn plugin_player_abilities() {
     let reset = PluginAbilities { flags: 0, fly_speed: a.fly_speed, walk_speed: a.walk_speed }
     assert(plugin_abilities(changed.player.abilities) == reset and changed.player.abilities.may_build)
     assert(changed.carried.captured[changed.carried.captured.len() - 1] == encode_play(ClientboundPlayerAbilities { abilities: changed.player.abilities }))
+}
+
+@test
+fn plugin_player_kick_change() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    server.put_conn(slot, c)
+    var reason = List<u8>()
+    Component.literal("gone").to_nbt().write_any(mut reason)!
+    // A handle from another generation never reaches this session.
+    server.player_change(0, PlayerChange.Kick(h ^ (1u64 << 32), reason.copy()))
+    assert(not server.connections[slot]!.value!.closing, "a stale kick closed the connection")
+    server.player_change(0, PlayerChange.Kick(h, reason))
+    let kicked = server.take_conn(slot)!
+    assert(kicked.closing, "the kick left the connection open")
+    assert(kicked.carried.captured.contains(encode_play(ClientboundDisconnect { reason: Component.literal("gone") })), "the kick showed another reason")
 }
 
 @test

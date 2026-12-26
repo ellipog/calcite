@@ -484,7 +484,7 @@ An explosion is about to break blocks and hurt entities. Cancelling stops all of
 
 ## entity_target
 
-A mob is choosing a new target. The server doesn't fire this event yet.
+A mob is choosing a new target.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

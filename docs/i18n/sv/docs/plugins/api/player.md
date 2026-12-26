@@ -195,7 +195,7 @@ Returnerar 0 vid framgång.
 
 ## player_kick
 
-Kopplar från en spelare med en orsak. Saknas ännu i värden: den returnerar `unsupported`.
+Kopplar från en spelare med en orsak, som `/kick` gör. Frånkopplingen ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `player_kick` som för `/kick`, och ett avbrott behåller spelaren här. Anroparen ser utfallet i sin egen hanterare för `player_kick`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

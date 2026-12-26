@@ -92,7 +92,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_show_experience(player, level, progress)` | 仅在该玩家的客户端显示另一个等级和经验条，例如倒计时。其经验不变。显示会保留到下次发送真实经验为止。显示 `player_experience` 读取的值即可恢复。 | 等级为负或进度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_merchant_reset(player)` | 为玩家打开了交易界面的村民重新生成交易，方式与原版按职业和等级生成村民的首批交易相同，并连同价格显示给玩家。在调用返回时应用，前提是界面仍然打开。需要 `world_write`。哪些村民可以重置由插件决定：先读取 `player_merchant`。 | 没有打开交易界面时返回 `not_found`。流浪商人的返回 `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
-| `player_kick(player, reason)` | 以某个原因断开玩家的连接。 | `unsupported`。 |
+| `player_kick(player, reason)` | 像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。 | 如果原因不是 NBT 文本组件，则为 `bad_argument` 或 `bad_layout`；在 `"player_kick"` 或 `"player_transfer"` 处理器中为 `denied`；玩家正在离开时为 `stale_handle`。需要 `player_admin`。 |
 | `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。发送会排队：发起调用的处理器或回调返回后，`"player_transfer"` 会像 `/transfer` 时一样触发，被取消则不发送。调用方在自己的 `"player_transfer"` 处理器中看到结果。需要 `player_admin`。 | `server` 为空或超过 32767 字节，或端口不在 1 到 65535 之间时返回 `bad_argument`。在 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
 | `player_connection(player)` | 玩家的连接，用于[自定义负载和原始数据包](raw-packets.md)。在 `player_login` 和 `configuration_start` 处理器中，也适用于事件所涉及的、尚未在线的玩家。 | 玩家不在线或正在离开时返回 `stale_handle`。 |
 | `connection_player(connection)` | 反向查找，在网络线程上使用：返回当前调用所针对的连接上的玩家，例如自定义负载的发送者。 | 在网络调用之外，或连接进入游戏之前返回 `wrong_phase`。 |
@@ -100,8 +100,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 `calcite.experience` 负责换算。`spendable(xp)` 返回玩家可花费的点数，`to_reach(level)` 返回达到某等级所需的点数，`needed(level)` 返回从某等级到下一级所需的点数，`from_points(points)` 返回这些点数对应的 `ExperienceStatus`。`spend(ctx, player, points)` 仅在玩家付得起时扣除点数，并返回是否已扣除。它看不到尚未提交的更改，因此每次调用中对每位玩家只使用一次。`drop_points(ctx, world, at, points)` 会掉落等值的经验球。
 
 传送会触发 `"player_teleport"`，并带有其 `cause`：命令、末影珍珠、紫颂果、传送门或插件。
-
-宿主尚未实现：`player_kick`。它返回 `unsupported`。
 
 ## 玩家封禁 {#player-bans}
 

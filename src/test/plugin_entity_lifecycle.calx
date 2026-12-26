@@ -1,0 +1,149 @@
+/// Cancel a zombie's target at the barrier and replay the native and Wasm
+/// traces with one and four workers.
+module test.plugin_entity_lifecycle
+
+import plugin.loader.{Notice}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, run_child, run_child_on}
+
+const KEEPER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "lifecycle", api: "1.10")
+pub struct Keeper {
+    targeted: Targeted
+}
+
+@on("entity_target")
+pub fn targeted(ctx: RegionCtx, e: Event) ! AbiError {
+    let has = if let _ = e.fields.find(String("target")) { true } else { false }
+    try ctx.log(LOG_LEVEL_INFO, "target {has}")
+    if has { try Event.cancel(ctx, true) }
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
+    let got = heard(mut rig)
+    assert(got.join(", ") == row, "expected {row}, got {got}")
+    trace.extend(got)
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    rig.console("gamerule spawn_mobs false")
+    rig.console("difficulty normal")
+    let steve = rig.join("Steve")
+    rig.tick()
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 8 -60 0")
+    rig.accept_pending(steve)
+    rig.tick_n(64)
+    expect(mut rig, mut trace, "")
+
+    // A mob taking Steve as its target is told at the barrier, and cancelled back to none.
+    rig.console(String(#"summon minecraft:zombie 10 -60 0 {}"#))
+    rig.tick_n(30)
+    let hunted = heard(mut rig)
+    var saw = false
+    for line in hunted {
+        if line == "target true" { saw = true }
+        else { assert(line.starts_with("target "), "unexpected trace: {hunted}") }
+    }
+    assert(saw, "no target told of the zombie: {hunted}")
+    var zombies = 0
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind != "minecraft:zombie" { continue }
+        zombies += 1
+        assert(rig.server.mob_target(0, p.id) == none, "a cancelled target stuck")
+    }
+    assert(zombies == 1, "the summoned zombie must still be alive")
+    trace.extend(hunted)
+    return trace
+}
+
+fn wasm_built(dir: String) -> bool {
+    return exists("{dir}/plugins/lifecycle.wasm")
+}
+
+fn record(dir: String) {
+    let (v, host) = load_vanilla_data_for(plugin_host(dir.copy(), ["lifecycle"], wasm: wasm_built(dir)))
+    let net = Net.new()!
+    var server = open_server_on(v, Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "lifecycle.trace"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let (v, host) = load_vanilla_data_for(plugin_host(dir.copy(), ["lifecycle"], replays: true, wasm: wasm_built(dir)))
+    var server = open_server_on(v, Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "lifecycle.trace"))!!, "lifecycle on {workers} workers: {got}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIFECYCLE_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIFECYCLE_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_LIFECYCLE_FIXTURES")
+    let publish = "CALCITE_BUILD_LIFECYCLE_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["lifecycle"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "lifecycle", String(KEEPER), "\"events\"", runtime == "wasm", "1.10"), "building lifecycle needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_entity_lifecycle", "CALCITE_LIFECYCLE_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_entity_lifecycle", "CALCITE_LIFECYCLE_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} entity lifecycle, 1 and 4 worker replay")
+    }
+    println("ok")
+}

@@ -77,7 +77,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `id_resolve` | レジストリ内の名前空間付き ID（`minecraft:stone` など）のハンドル。 | `not_found` |
 | `id_name` | ハンドルの名前空間付き ID。 | `bad_handle` |
-| `id_in_tag` | エントリがタグに含まれるかどうか（現在のデータパックの定義に基づく）。 | `unsupported`。ただし、[`"feature"` プロバイダー](worldgen.md#feature-types)の呼び出し中のブロックを除く。 |
+| `id_in_tag` | エントリがタグに含まれるかどうか（現在のデータパックの定義に基づく）。[`"feature"` コールバック](worldgen.md#feature-types)では配置地点のレジストリのスナップショットを使い、ブロックのみを調べます。タグが存在しない場合は `0` を返します。 | 無効なエントリは `bad_handle`、ロード中は `wrong_phase`。コールバック内ではブロック以外は `unsupported`。それ以外では `loot_table` と `dimension` は `unsupported`、不正なタグ ID は `bad_argument`、未知のタグは `not_found`。 |
 | `block_state_resolve` | コマンドと同じ書式で書いたブロックステート（`minecraft:oak_stairs[facing=east]` など）のランタイム ID。省略したプロパティはデフォルト値になります。 | 存在しないブロックには `not_found`。読めないテキストには `bad_argument`。ロード中、ステートがまだ与えられていないカスタムブロックには `wrong_phase`。 |
 | `block_state_name` | すべてのプロパティを書き出したブロックステート（`minecraft:chest[facing=north,type=single,waterlogged=false]` など）。 | 最後のステートより後の ID には `bad_argument`。 |
 | `text_parse` | `<green>Hi <bold>{name}` などのマークアップから作った、NBT 形式のテキストコンポーネント。`kit.Text.parse` がこれをラップしています。 | ワールド生成ワーカーでは `unsupported`。 |
@@ -130,5 +130,6 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |
 | `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョンとグローバルのスコープでも使えます。 | `stale_handle` |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players`、`level-name`。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+
 
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

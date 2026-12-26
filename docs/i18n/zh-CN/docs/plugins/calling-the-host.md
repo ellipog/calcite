@@ -77,7 +77,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `id_resolve` | 注册表中某个命名空间 ID（如 `minecraft:stone`）的句柄。 | `not_found` |
 | `id_name` | 句柄对应的命名空间 ID。 | `bad_handle` |
-| `id_in_tag` | 某个条目是否属于某个标签（以数据包当前的定义为准）。 | `unsupported`，但 [`"feature"` 提供者](worldgen.md#feature-types)调用中的方块除外。 |
+| `id_in_tag` | 某个条目是否属于某个标签（以数据包当前的定义为准）。在 [`"feature"` 回调](worldgen.md#feature-types)中，仅使用放置位置的注册表快照查询方块。标签不存在时返回 `0`。 | 条目无效时返回 `bad_handle`，加载期间返回 `wrong_phase`。回调中查询非方块条目会返回 `unsupported`。在回调之外，`loot_table` 和 `dimension` 返回 `unsupported`，标签 ID 无效时返回 `bad_argument`，标签不存在时返回 `not_found`。 |
 | `block_state_resolve` | 以命令写法表示的方块状态（如 `minecraft:oak_stairs[facing=east]`）的运行时 ID。省略的属性取默认值。 | 方块不存在时返回 `not_found`。文本无法读取时返回 `bad_argument`。加载期间，状态尚未给出的自定义方块返回 `wrong_phase`。 |
 | `block_state_name` | 写出所有属性的方块状态（如 `minecraft:chest[facing=north,type=single,waterlogged=false]`）。 | 超出最后一个状态时返回 `bad_argument`。 |
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |
@@ -130,5 +130,6 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `player_sound`、`world_sound` | 播放声音，名称写法与 `/playsound` 相同，使用某个 `SOUND_CATEGORY_*` 滑块。在区域作用域中也可用。 | 名称不是 ID 或滑块未知时返回 `bad_argument`。 |
 | `permission_check_default` | 与 `permission_check` 相同，但对没有插件注册的节点使用调用者的默认值。在区域和全局作用域中也可用。 | `stale_handle` |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players` 和 `level-name`。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+
 
 签名、作用域和数据布局见参考文档（英文）：[核心](../../../../../docs/plugins/api/core.md)、[服务器、时间与随机数](../../../../../docs/plugins/api/server.md)、[命名空间 ID](../../../../../docs/plugins/api/id.md) 和[文本](../../../../../docs/plugins/api/text.md)。

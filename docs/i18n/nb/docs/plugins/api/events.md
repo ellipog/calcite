@@ -484,7 +484,7 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes a
 
 ## entity_target
 
-En mob velger et nytt mål. Serveren utløser ikke denne hendelsen ennå.
+En mob velger et nytt mål.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

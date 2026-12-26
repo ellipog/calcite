@@ -69,7 +69,7 @@ import world.tickets.{TicketStorage}
 import world.weather.{Weather}
 
 const MIXED: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_FLAG_CANCELLABLE, GlobalCtx, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, STATUS_NOT_FOUND, World}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_FLAG_CANCELLABLE, GlobalCtx, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_BLOCK, RegionCtx, STATUS_DENIED, STATUS_NOT_FOUND, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -268,7 +268,9 @@ pub fn saving(ctx: GlobalCtx, e: Event) ! AbiError {
 
 @on("datapack_reload")
 pub fn reloaded(ctx: GlobalCtx, e: Event) ! AbiError {
-    try notice(ctx, e, "datapack_reload")
+    let stone = try ctx.id_resolve(REGISTRY_BLOCK, "minecraft:stone")
+    let member = try ctx.id_in_tag(stone, "minecraft:logs")
+    if member { try notice(ctx, e, "datapack_reload true") } else { try notice(ctx, e, "datapack_reload false") }
 }
 
 fn tried(ctx: RegionCtx, field: str, value: List<u8>) -> i32 {
@@ -526,7 +528,7 @@ pub fn joined(_ctx: RegionCtx, _e: Event) ! AbiError {
 "#
 
 const KICK_WATCH: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_DENIED, STATUS_STALE_HANDLE}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -536,6 +538,7 @@ pub struct Kickwatch {
     decide: Decide
     observed: Observed
     quit: Quit
+    completed: Completed
 }
 
 fn reason(e: Event) -> String {
@@ -547,13 +550,35 @@ fn reason(e: Event) -> String {
     }
 }
 
+fn player_of(e: Event) -> Player {
+    let raw: u64? = e.get("player")
+    return Player { raw: raw ?? 0 }
+}
+
+fn command_of(e: Event) -> String {
+    let command = e.fields.find(String("command")) else return String("?")
+    return match command { Tag.String(s) => s.copy(), _ => String("?") }
+}
+
+// What a `player_kick` ask came back with, as a word for the log.
+fn ask_kick(ctx: RegionCtx, p: Player, bytes: List<u8>) -> String {
+    return match ctx.player_kick(p, bytes) {
+        ok => String("ok"),
+        err(f) => if f.code == STATUS_DENIED { String("denied") } else if f.code == STATUS_STALE_HANDLE { String("stale") } else { String("bad") },
+    }
+}
+
 @on("player_kick")
 pub fn decide(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let name = try ctx.player_name(player)
     let given = reason(e)
-    try ctx.log(LOG_LEVEL_INFO, "kick {name} {given}")
-    if given == "stay" or (given == "group" and name == "Steve") {
+    let nested = ask_kick(ctx, player, to_bytes(Tag.String("nested")))
+    try ctx.log(LOG_LEVEL_INFO, "kick {name} {given} nested {nested}")
+    if given == "redirect" {
+        try Event.cancel(ctx, true)
+        try ctx.player_transfer(player, String("lobby.example"), 25565)
+    } else if given == "stay" or (given == "group" and name == "Steve") {
         try Event.cancel(ctx, true)
     } else if given == "group" {
         try ctx.event_set_field("reason", to_bytes(Tag.String("changed")))
@@ -576,6 +601,30 @@ pub fn observed(ctx: RegionCtx, e: Event) ! AbiError {
 pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     try ctx.log(LOG_LEVEL_INFO, "quit {try ctx.player_name(player)}")
+}
+
+// `msg gone` kicks the suggester with that reason, queued until this handler returns;
+// `msg stay` is cancelled by `decide` above, so they stay. `msg bogus` is not a component
+// and `msg stale` names no session, so neither queues anything.
+@on("tab_complete")
+pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = player_of(e)
+    let name = try ctx.player_name(p)
+    let command = command_of(e)
+    if command == "msg gone" {
+        let result = ask_kick(ctx, p, to_bytes(Tag.String("gone")))
+        try ctx.log(LOG_LEVEL_INFO, "function kick {name} {result}")
+    } else if command == "msg stay" {
+        let result = ask_kick(ctx, p, to_bytes(Tag.String("stay")))
+        try ctx.log(LOG_LEVEL_INFO, "function kick {name} {result}")
+    } else if command == "msg bogus" {
+        let result = ask_kick(ctx, p, [255, 254, 253])
+        try ctx.log(LOG_LEVEL_INFO, "function kick {name} {result}")
+    } else if command == "msg stale" {
+        let stale = Player { raw: p.raw ^ (1u64 << 32) }
+        let result = ask_kick(ctx, stale, to_bytes(Tag.String("gone")))
+        try ctx.log(LOG_LEVEL_INFO, "function kick {name} {result}")
+    }
 }
 "#
 
@@ -618,7 +667,10 @@ pub fn login(ctx: NetCtx, e: Event) ! AbiError {
     let transferred: bool? = e.get("transferred")
     let cancelled = try ctx.event_cancelled()
     try ctx.log(LOG_LEVEL_INFO, "login {name} {text(e, "address")} {transferred ?? true} {cancelled}")
-    if name == "Eve" {
+    if name == "Visitor" {
+        let steve = try ctx.player_by_name(String("Steve"))
+        try ctx.player_kick(steve, to_bytes(Tag.String("from login")))
+    } else if name == "Eve" {
         let steve = match ctx.player_by_name(String("Steve")) {
             ok(p) => match ctx.player_online(p) {
                 ok(b) => "{b}",
@@ -643,6 +695,10 @@ pub fn sent(ctx: RegionCtx, e: Event) ! AbiError {
     let p = player_of(e)
     let port: i32? = e.get("port")
     let host = text(e, "host")
+    assert(match ctx.player_kick(p, to_bytes(Tag.String("nested"))) {
+        ok => false,
+        err(f) => f.code == STATUS_DENIED,
+    })
     let again = match ctx.player_transfer(p, String("nested.example"), 25565) {
         ok => String("ok"),
         err(f) => if f.code == STATUS_DENIED { String("denied") } else { "error {f.code}" },
@@ -2087,6 +2143,7 @@ fn server_lifecycle(dir: String) {
     let packs = join(dir.copy(), "datapacks")
     make_dir_all(packs.copy())!
     var v = load_vanilla_data()
+    host.bind_registries(v.world.registries!.copy())
     v.world.packs_setup = some(Setup {
         datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES,
         config: DataPacks { enabled: ["vanilla"], disabled: [] },
@@ -2126,6 +2183,8 @@ fn server_lifecycle(dir: String) {
     let pack = join(packs, "events")
     make_dir_all("{pack}/data/rig/loot_table")!
     write_text("{pack}/pack.mcmeta", String(#"{"pack":{"description":"events","min_format":129,"max_format":129}}"#))!
+    make_dir_all("{pack}/data/minecraft/tags/block")!
+    write_text("{pack}/data/minecraft/tags/block/logs.json", String(#"{"values":["minecraft:stone"]}"#))!
     let table = "{pack}/data/rig/loot_table/self.json"
     write_text(table.copy(), String(#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:loot_table","value":"rig:self"}]}]}"#))!
     _ = rig.server.take_logs()
@@ -2135,14 +2194,14 @@ fn server_lifecycle(dir: String) {
     write_text(table, String(#"{"pools":[]}"#))!
     rig.console("reload")
     let reloaded = logged(mut rig)
-    assert(reloaded == "datapack_reload", "reload callbacks: {reloaded}")
+    assert(reloaded == "datapack_reload true", "reload callbacks: {reloaded}")
     assert(rig.server.driver.value!.host.permission_tick == before + 3, "server event reset the tick budget")
     rig.console("datapack disable \"file/events\"")
-    assert(logged(mut rig) == "datapack_reload", "disabling a pack did not reload exactly once")
+    assert(logged(mut rig) == "datapack_reload false", "disabling a pack did not reload exactly once")
     rig.console("datapack disable \"file/events\"")
     assert(logged(mut rig).is_empty(), "refused selection fired reload")
     rig.console("datapack enable \"file/events\"")
-    assert(logged(mut rig) == "datapack_reload", "enabling a pack did not reload exactly once")
+    assert(logged(mut rig) == "datapack_reload true", "enabling a pack did not reload exactly once")
 
     for _ in 3..19 { rig.tick() }
     assert(logged(mut rig).is_empty(), "autosave before pause")
@@ -2965,12 +3024,19 @@ fn kick_commands(dir: String) {
     let refused = replied(mut rig, "execute store result score #one kicks run kick Steve stay")
     rig.tick()
     let kept = logged(mut rig)
-    assert(kept == "kick Steve stay, saw Steve stay true", "cancellation: {kept}")
+    assert(kept == "kick Steve stay nested denied, saw Steve stay true", "cancellation: {kept}")
     let zero = replied(mut rig, "execute if score #one kicks matches 0")
     assert(refused.is_empty() and zero.contains("Test passed"), "cancelled kick: {refused} / {zero}")
     let id = ClientboundDisconnect.id(State.Play)
     let cancelled = bodies(mut rig, steve, id)
     assert(cancelled.is_empty() and not rig.clients[steve].closed, "Steve disconnected after cancellation")
+
+    _ = replied(mut rig, "kick Steve redirect")
+    rig.tick()
+    let redirected = logged(mut rig)
+    assert(redirected == "kick Steve redirect nested denied, saw Steve redirect true", "redirect: {redirected}")
+    let sent = transfers(mut rig, steve)
+    assert(sent == [String("lobby.example:25565")] and not rig.clients[steve].closed, "redirect sent: {sent}")
 
     // The cancellation applies only to Steve. Both the moderator and Alex see the edit.
     let feedback = replied(mut rig, "execute store result score #two kicks run kick @a group")
@@ -2982,8 +3048,8 @@ fn kick_commands(dir: String) {
     let one = replied(mut rig, "execute if score #two kicks matches 1")
     assert(one.contains("Test passed"), "kick @a count: {one}")
     let group = logged(mut rig)
-    let kept_one = "kick Steve group, saw Steve group true"
-    let removed = "kick Alex group, saw Alex changed false"
+    let kept_one = "kick Steve group nested denied, saw Steve group true"
+    let removed = "kick Alex group nested denied, saw Alex changed false"
     assert(group == "{kept_one}, {removed}, quit Alex" or group == "{removed}, {kept_one}, quit Alex", "kick @a events: {group}")
     let skipped = bodies(mut rig, steve, id)
     assert(skipped.is_empty() and not rig.clients[steve].closed, "kick @a disconnected Steve")
@@ -2992,7 +3058,7 @@ fn kick_commands(dir: String) {
     _ = replied(mut rig, "kick Steve")
     kicked_with(mut rig, steve, Component.translatable("multiplayer.disconnect.kicked", []))
     let plain = logged(mut rig)
-    assert(plain == "kick Steve component, saw Steve component false, quit Steve", "default kick: {plain}")
+    assert(plain == "kick Steve component nested denied, saw Steve component false, quit Steve", "default kick: {plain}")
 
     // A ban and a peer closing their own socket still fire only player_quit.
     let sam = rig.join("Sam")
@@ -3006,6 +3072,26 @@ fn kick_commands(dir: String) {
     rig.tick()
     let mandatory = logged(mut rig)
     assert(mandatory == "quit Sam, quit Pat", "other disconnects: {mandatory}")
+
+    // The `player_kick` function: queued until the call's handler returns, then fired as
+    // `/kick`'s is. A bogus reason and a stale handle queue nothing; the event's cancel
+    // keeps Nia here, and its `gone` reason is the one she is disconnected with.
+    let nia = rig.join("Nia")
+    rig.tick()
+    rig.clients[nia].play_bytes = some([])
+    _ = completions(mut rig, nia, 6, "/msg bogus")
+    _ = completions(mut rig, nia, 7, "/msg stale")
+    _ = completions(mut rig, nia, 8, "/msg stay")
+    rig.tick()
+    let refused_kicks = logged(mut rig)
+    assert(refused_kicks == "function kick Nia bad, function kick Nia stale, function kick Nia ok, kick Nia stay nested denied, saw Nia stay true", "refused function kicks: {refused_kicks}")
+    assert(not rig.clients[nia].closed, "a cancelled function kick disconnected Nia")
+    // The kick closes the connection before suggestions can be sent.
+    rig.send(nia, packet(ServerboundCommandSuggestion { request: 9, command: String("/msg gone") }, State.Play))
+    rig.tick()
+    kicked_with(mut rig, nia, Component.literal("gone"))
+    let gone = logged(mut rig)
+    assert(gone == "function kick Nia ok, kick Nia gone nested denied, saw Nia gone false, quit Nia", "function kick: {gone}")
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "kick.log"), rig.server.take_log())!
@@ -3146,7 +3232,11 @@ fn ushered(dir: String) {
     assert(commands == "transfer Steve stay.example 25565 denied, transfer Steve old.example 25565 denied", "/transfer's sends: {commands}")
     let went_again = transfers(mut rig, steve)
     assert(went_again == [String("new.example:25570")], "/transfer sent Steve to {went_again}")
+    // A net callback can ask to kick an online player from the tick directory.
+    rig.clients[steve].play_bytes = some([])
+    _ = rig.join("Visitor")
     rig.tick()
+    kicked_with(mut rig, steve, Component.literal("from login"))
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "usher.log"), rig.server.take_log())!
@@ -3703,7 +3793,7 @@ fn kick_watchers(prebuilt: String?, publish: String?) {
             let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
             make_dir_all(plugins.copy())!
             copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-            build(dir.copy(), calx, "kickwatch", KICK_WATCH, "", wasm)
+            build(dir.copy(), calx, "kickwatch", KICK_WATCH, "", wasm, "\"events\", \"player_admin\"")
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), name))!
