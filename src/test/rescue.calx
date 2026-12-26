@@ -14,12 +14,14 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
+import std.bytes.{hex}
 import std.env.{os}
 import std.fs.{exists, is_dir, list, make_dir_all, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, write}
+import std.hash.{sha256}
 import std.thread.{Task, sleep}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.rescue.{AnvilRecovery, FORMAT, Header, Journal, JournalSetup, KIND_FILE, LiveJournal, MAGIC, Made, PROVIDER_PREFIX, ProviderMutation, Record, Recovery, RecoveryStores, StoreFor, file_hash, file_start, frame, journal_files, prepare_rescue_folder, provider_file_start, put_all_back, read_journal, record_problem, recover, recover_level, recover_through, remove_journals, remove_logs, rescue_folder, shared_provider_record, spatial_key, target_of}
+import storage.rescue.{AnvilRecovery, FORMAT, Header, Held, Journal, JournalSetup, KIND_FILE, LiveJournal, MAGIC, Made, PROVIDER_PREFIX, ProviderMutation, Record, Recovery, RecoveryStores, StoreFor, file_hash, file_start, frame, journal_files, prepare_rescue_folder, provider_file_start, put_all_back, read_journal, record_problem, recover, recover_level, recover_through, remove_journals, remove_logs, rescue_folder, shared_provider_record, spatial_key, target_of}
 import storage.store.{JournalRevision, RecordKind}
 import storage.world.{gzipped}
 import test.support.kept_file.{can_be_kept}
@@ -714,7 +716,11 @@ fn large_records(dir: String) {
 // names: neither the one that was there nor the one the recovery made.
 fn puts_back(dir: String) {
     let (region, own_file, made, stuck) = (String("region/r.0.0.mca"), String("region/c.0.0.mcc"), String("region/c.1.0.mcc"), String("data/stuck.dat"))
-    let before: List<(String, List<u8>?)> = [(stuck.copy(), some("stuck".to_bytes())), (made.copy(), none), (region.copy(), some("region".to_bytes())), (own_file.copy(), some("own".to_bytes()))]
+    let copies = "{dir}/copies"
+    make_dir_all("{copies}/region")!
+    write("{copies}/{region}", "region".to_bytes())!
+    write("{copies}/{own_file}", "own".to_bytes())!
+    let before: List<(String, Held)> = [(stuck.copy(), Held.Bytes("stuck".to_bytes())), (made.copy(), Held.Nothing), (region.copy(), Held.Copy("{copies}/{region}", hex(sha256("region".to_bytes())))), (own_file.copy(), Held.Copy("{copies}/{own_file}", hex(sha256("own".to_bytes()))))]
     for (name, blocked) in [("nothing", ""), ("own_file", "region/c.0.0.mcc"), ("region_file", "region/r.0.0.mca")] {
         let w = "{dir}/{name}"
         make_dir_all("{w}/region")!
@@ -749,6 +755,20 @@ fn puts_back(dir: String) {
             check_bool(bytes_of("{w}/{own_file}") == "own".to_bytes(), true, String("the chunk's own file before its region file"))
         }
     }
+    // A copy that can't be read, or isn't as it was made, is said, and what the recovery made stays (CAL-3227).
+    write("{copies}/changed", "regiom".to_bytes())!
+    for from in ["gone", "changed"] {
+        let w = "{dir}/{from}_copy"
+        make_dir_all("{w}/region")!
+        write("{w}/{made}", "made".to_bytes())!
+        write("{w}/{region}", "recovered".to_bytes())!
+        var stores = AnvilRecovery {}
+        var owned = Made()
+        owned.wrote(made, "made".to_bytes())
+        let left = put_all_back(w.copy(), [(made.copy(), Held.Nothing), (region.copy(), Held.Copy("{copies}/{from}", hex(sha256("region".to_bytes()))))], mut stores, owned)
+        let (key, _) = left ?? panic("a region file was put back from a copy that's {from}")
+        check_bool(key == region and exists("{w}/{made}") and bytes_of("{w}/{region}") == "recovered".to_bytes(), true, "a copy that's {from}: {key}")
+    }
     // What was there all along, and only couldn't be found for a moment, isn't removed: a file that holds something
     // else than the recovery wrote, and one it never wrote (CAL-3141).
     for wrote in [true, false] {
@@ -758,7 +778,7 @@ fn puts_back(dir: String) {
         var stores = AnvilRecovery {}
         var owned = Made()
         if wrote { owned.wrote(made, "made".to_bytes()) }
-        let left = put_all_back(w.copy(), [(made.copy(), none)], mut stores, owned)
+        let left = put_all_back(w.copy(), [(made.copy(), Held.Nothing)], mut stores, owned)
         check_bool(left == some((made.copy(), String("it was there before"))) and bytes_of("{w}/{made}") == "was there".to_bytes(), true, "a file the recovery couldn't find: {left}")
     }
     if os() != "linux" { return }
@@ -771,7 +791,7 @@ fn puts_back(dir: String) {
     var stores = AnvilRecovery {}
     var owned = Made()
     for key in [made.copy(), region.copy()] { owned.wrote(key, "made".to_bytes()) }
-    let left = put_all_back(w.copy(), [(made.copy(), none), (region.copy(), none)], mut stores, owned)
+    let left = put_all_back(w.copy(), [(made.copy(), Held.Nothing), (region.copy(), Held.Nothing)], mut stores, owned)
     set_mode("{w}/region", 0o755)!
     // Someone who may remove files anywhere, as root may, does.
     if exists("{w}/{made}") {
