@@ -1,7 +1,8 @@
 /// Checks what clients are sent of a live instance's own entities where that has to wait. One that's
 /// spawned and ridden in one call comes before who sits on it (CAL-3327). Once its plugin is disabled,
 /// a client that has the mod isn't sent one that needs the plugin's own packet, one that hasn't gets
-/// the stand-in still (CAL-3140).
+/// the stand-in still (CAL-3140). The one that isn't sent it isn't told who sits on it either, nor sits
+/// on it: they stand, and it stays (CAL-3372).
 module test.plugin_live_shown
 
 import plugin.abi_v1.{REGISTRY_ENTITY_TYPE}
@@ -10,17 +11,25 @@ import protocol.ids.{packet_names}
 import protocol.play.{ClientboundAddEntity, ClientboundRemoveEntities, ClientboundSetPassengers, ServerboundClientTickEnd, ServerboundMovePlayerPos}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
 import std.bytes.{put_u32_le}
 import std.env.{variable}
-import test.support.hostile.{Rig, chunks_received, packet, stopped}
+import std.fs.{make_dir_all}
+import std.path.{join}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, chunks_received, leave_heard, load_nether, packet, stopped}
 import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
+import world.pos.{BlockPos}
 
 const ID: str = "probe"
 
 // What the client that knows the plugin's type numbers it, and what one that doesn't is shown.
 const CLIENT_KIND: i32 = 500
 const STAND_IN: i32 = 72
+
+const EAST: str = "@e[type=probe:crate,limit=1,sort=nearest,x=7.5,y=-60,z=5.5]"
 
 const IMPORTS: str = "AbiError, Entity, LIVE_CALL_ENTITY_SEEN, LIVE_REMOVE_DISCARD, LiveEntityCall, Location, REGISTRY_ENTITY_TYPE"
 
@@ -76,6 +85,8 @@ impl Probe {
         } else if n == 5 or n == 6 {
             self.last = (try crate(ctx, world, 3.5)).raw
             self.then = n - 4
+        } else if n == 7 {
+            _ = try crate(ctx, world, 7.5)
         } else if n == 4 {
             _ = try crate(ctx, world, 5.5)
             panic("broken")
@@ -134,6 +145,17 @@ fn known(rig: mut Rig, kind: u32, knows: bool) {
     rig.server.set_net_hooks(hooks)
 }
 
+// Has the entity `who` ride the crate that's furthest east, and gives what the server says.
+fn ride(rig: mut Rig, who: str) -> String {
+    return answer(mut rig, "ride {who} mount {EAST}")
+}
+
+// Whether the player `who` rides anything, and how many crates there are.
+fn seated(rig: mut Rig, who: str) -> String {
+    let on = answer(mut rig, "data get entity {who} RootVehicle").contains("probe:crate")
+    return "{if on { "rides" } else { "stands" }}, {answer(mut rig, String("execute if entity @e[type=probe:crate]"))}"
+}
+
 // Sends the player `client` to `x`, gives them the chunks there and has them move, as who they see
 // is looked at then.
 fn go(rig: mut Rig, client: usize, x: i32) {
@@ -157,6 +179,11 @@ pub fn main() {
         return
     }
     var rig = probe_server(dir, ID)
+    // What a player rides as they leave is kept with them.
+    let players = join(dir.copy(), "world/players/data")
+    make_dir_all(players.copy())!
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players.copy() }))
+    rig.server.open_saving(PlayerFiles { folder: players }, join(dir.copy(), "world"))
     var got = List<String>()
     let steve = joined(mut rig, "Steve")
     let kind = u32.parse(step(mut rig, steve, 0)[0])!
@@ -181,6 +208,10 @@ pub fn main() {
     rig.tick_n(2)
     got.push("then {lines(mut rig)} {wire(mut rig, steve)}")
 
+    _ = step(mut rig, steve, 7)
+    rig.tick_n(2)
+    _ = wire(mut rig, steve)
+
     // The fifth fault disables it, in the call that spawns the last one.
     for i in 0..4 {
         let said = step(mut rig, steve, 4)
@@ -199,11 +230,47 @@ pub fn main() {
     rig.clients[alex].play_bytes = some(List<(i32, List<u8>)>())
     go(mut rig, alex, 2)
     got.push("disabled, without it {lines(mut rig)} {wire(mut rig, alex)}")
-    go(mut rig, alex, 600)
+    rig.console(String("summon minecraft:pig 5.5 -60 5.5 \{NoAI:1b\}"))
+    rig.tick_n(2)
+    got.push(answer(mut rig, String("ride @e[type=pig,limit=1] mount @e[type=probe:crate,limit=1,sort=nearest,x=5.5,y=-60,z=5.5]")))
+    got.push(ride(mut rig, "Alex"))
+    rig.accept_pending(alex)
+    rig.tick_n(2)
+    _ = wire(mut rig, alex)
     known(mut rig, kind, true)
     go(mut rig, steve, 2)
     _ = lines(mut rig)
     got.push("disabled, with it again {wire(mut rig, steve)}")
+    go(mut rig, alex, 600)
+    got.push(ride(mut rig, "Steve"))
+
+    // Steve sits on it as one without the mod, and comes back with it, then goes to the Nether.
+    go(mut rig, steve, 600)
+    known(mut rig, kind, false)
+    go(mut rig, steve, 2)
+    _ = ride(mut rig, "Steve")
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    got.push("Steve {seated(mut rig, "Steve")}")
+    known(mut rig, kind, true)
+    _ = leave_heard(mut rig, alex, steve)
+    rig.tick_n(2)
+    let again = rig.join(String("Steve"))
+    rig.tick_n(2)
+    got.push("back {seated(mut rig, "Steve")}")
+    go(mut rig, again, 600)
+    known(mut rig, kind, false)
+    go(mut rig, again, 2)
+    _ = ride(mut rig, "Steve")
+    rig.accept_pending(again)
+    rig.tick_n(2)
+    got.push("Steve {seated(mut rig, "Steve")}")
+    known(mut rig, kind, true)
+    load_nether(mut rig)
+    rig.console("execute as {EAST} in minecraft:the_nether run tp @s 2 100 2")
+    rig.tick_n(2)
+    let where = answer(mut rig, String("data get entity Steve Dimension")).contains("the_nether")
+    got.push("in the Nether {where}, {seated(mut rig, "Steve")}")
 
     stopped(mut rig)
     went(got, [
@@ -217,7 +284,14 @@ pub fn main() {
         "fault 2 1 [] [own]",
         "fault 3 1 [] []",
         "disabled, with the mod [] []",
-        "disabled, without it [] [stand-in, stand-in, stand-in, stand-in, stand-in]",
+        "disabled, without it [] [stand-in, stand-in, stand-in, stand-in, stand-in, stand-in]",
+        "Pig started riding entity.probe.crate",
+        "Alex started riding entity.probe.crate",
         "disabled, with it again []",
+        "Steve couldn't start riding entity.probe.crate",
+        "Steve rides, Test passed. Count: 6",
+        "back stands, Test passed. Count: 6",
+        "Steve rides, Test passed. Count: 6",
+        "in the Nether true, stands, Test passed. Count: 1",
     ])
 }

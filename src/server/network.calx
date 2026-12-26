@@ -11203,6 +11203,9 @@ pub struct Network {
     // The entity types that `live_entity_spawn_data` was called for, whose clients may not read a
     // plain `add_entity` (CAL-3140).
     live_spoken: Set<i32> = Set<i32>()
+    // What the entity being paired rides, where the client it's paired for never gets that,
+    // `live_kept_back`, noted for while the level's entities are lent out (CAL-3372).
+    live_seat_kept: i32? = none
     // The plugin whose live instance starts and wasn't told of all that's there yet (CAL-2676).
     live_starting: u32? = none
     // The plugins that opened a menu since the server started, till one is disabled (CAL-3167).
@@ -48659,6 +48662,8 @@ impl Network {
         going.push(first)
         self.put_entities(d, es)
         if let on = seat {
+            // One their client is never sent stays where it is, without them (CAL-3372).
+            if self.live_kept_back(con, on) { return }
             let who = player_id(con)
             _ = self.board_with(d, mut con, (who.most, who.least), on, none, true, false)
         }
@@ -58905,6 +58910,8 @@ impl Network {
         if con.player.vehicle == some(vehicle) {
             return false
         }
+        // Their client would stand where the server has them sit (CAL-3372).
+        if self.live_kept_back(con, vehicle) { return false }
         let pid = con.player.entity_id
         var es = self.take_entities(d)
         // An ender dragon's part too, as `ride` boards one, `ridden_place` (CAL-1155).
@@ -87391,6 +87398,7 @@ impl Network {
                         var viewer_box = self.connections[slot].take() else continue
                         if let viewer = mut viewer_box.value {
                             self.drain_fast_send(mut viewer)
+                            self.live_note_seat(es, viewer, con.player.vehicle)
                             self.player_seen_riding(mut tr, con, mut viewer, riding.copy(), mut pairing)
                         }
                         if let viewer = viewer_box.value {
@@ -87420,6 +87428,7 @@ impl Network {
                     let gen_before = self.seen_gen
                     if let target_box = self.connections[slot].take() {
                         if let target = target_box.value {
+                            self.live_note_seat(es, con, target.player.vehicle)
                             var pairing = PlayerPairing {}
                             self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target), mut pairing)
                         }
@@ -90244,6 +90253,7 @@ impl Network {
                 var pairing = PlayerPairing {}
                 for slot in changed_slots {
                     var viewer = self.take_conn(slot) else continue
+                    self.live_note_seat(es, viewer, con.player.vehicle)
                     self.player_seen_riding(mut tr, con, mut viewer, riding.copy(), mut pairing)
                     self.put_conn(slot, viewer)
                 }
@@ -90265,6 +90275,7 @@ impl Network {
                 }
                 var tr = es.trackers.remove(id) else continue
                 if let target = self.take_conn(slot) {
+                    self.live_note_seat(es, con, target.player.vehicle)
                     var pairing = PlayerPairing {}
                     self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target), mut pairing)
                     self.put_conn(slot, target)
@@ -90280,6 +90291,7 @@ impl Network {
     }
 
     fn update_tracked_entity(mut self, d: usize, es: mut LevelEntities, id: i32, tr: mut Tracker, con: mut Connection) {
+        if not self.live_spoken.is_empty() { self.live_note_seat(es, con, es.list.vehicle_of(id)) }
         match es.list.entity_kind(id) {
             1u8 => {
                 if let e = es.list.lend(id) {
@@ -99608,7 +99620,7 @@ impl Network {
     fn custom_seen(mut self, tr: mut Tracker, c: CustomEntity, con: mut Connection) {
         let custom = self.reads_entity_type(con, c.kind)
         // One who has it already keeps it.
-        if custom and self.live_custom == none and not tr.seen_set.contains(con.player.entity_id) and self.live_untold(c) {
+        if custom and self.live_custom == none and not tr.seen_set.contains(con.player.entity_id) and self.live_untold(c.kind, c.spawn) {
             return
         }
         if self.comes_to_see_if(mut tr, c.body, mut con, custom or c.facts.template != none) {
@@ -188157,22 +188169,55 @@ impl Network {
         return self.live_starting == some(plugin) or (not self.live_on.contains(plugin) and self.live_plugins().contains(plugin))
     }
 
-    // Whether what clients with the mod of the entity `c` need to read it can't be asked for: its
-    // plugin gave its type's clients a packet of its own, and is off now. A client may disconnect at
-    // the plain `add_entity`, so it's sent nothing (CAL-3140). What the plugin said for good still
-    // goes. Not known of a plugin that's disabled before it gave any since the server started.
-    fn live_untold(self, c: CustomEntity) -> bool {
-        if not self.live_spoken.contains(c.kind) or self.custom_plugin(c.kind) == none { return false }
-        if self.live_has(c.kind) or self.live_waits(c.kind) { return false }
-        return if let s = c.spawn { s.when_seen } else { true }
+    // Whether what clients with the mod of an entity of the type `kind` need to read it, `spawn`,
+    // can't be asked for: its plugin gave its type's clients a packet of its own, and is off now. A
+    // client may disconnect at the plain `add_entity`, so it's sent nothing (CAL-3140). What the
+    // plugin said for good still goes. Not known of a plugin that's disabled before it gave any since
+    // the server started.
+    fn live_untold(self, kind: i32, spawn: CustomSpawn?) -> bool {
+        if not self.live_spoken.contains(kind) or self.custom_plugin(kind) == none { return false }
+        if self.live_has(kind) or self.live_waits(kind) { return false }
+        return if let s = spawn { s.when_seen } else { true }
     }
 
-    // Whether the client of `con` waits for the entity `id` of its level, so what's said of it comes
-    // with it.
+    // Whether the client of `con` hasn't the entity `id` of its level: it waits for it, so what's said
+    // of it comes with it, or it never gets it.
     fn live_unsent(self, con: Connection, id: i32) -> bool {
-        if self.live_unshown.is_empty() and self.live_showing.is_empty() { return false }
-        let one = (con.player.dim, id, con.player.entity_id)
-        return self.live_unshown.contains(one) or self.live_showing.contains(one)
+        if not self.live_unshown.is_empty() or not self.live_showing.is_empty() {
+            let one = (con.player.dim, id, con.player.entity_id)
+            if self.live_unshown.contains(one) or self.live_showing.contains(one) { return true }
+        }
+        return self.live_kept_back(con, id)
+    }
+
+    // Whether the client of `con` has the mod of the plugin's entity `id` of its level and is never
+    // sent it, `live_untold`, so it can't be told who sits on it, nor sit on it (CAL-3372).
+    fn live_kept_back(self, con: Connection, id: i32) -> bool {
+        if self.live_spoken.is_empty() or con.player.dim >= self.entities.len() { return false }
+        if let held = self.entities[con.player.dim] {
+            let es = held.value else panic("empty es")
+            return self.live_kept_among(es, con, id)
+        }
+        return self.live_seat_kept == some(id)
+    }
+
+    // `live_kept_back`, of the entities `es` of its level.
+    fn live_kept_among(self, es: LevelEntities, con: Connection, id: i32) -> bool {
+        let (kind, spawn) = es.list.live_spawn(id) else return false
+        if not self.reads_entity_type(con, kind) or not self.live_untold(kind, spawn) { return false }
+        // One who had it before its plugin went off has it still.
+        if let tr = es.trackers.find(id) { return not tr.seen_set.contains(con.player.entity_id) }
+        return true
+    }
+
+    // Notes for `live_kept_back` whether `vehicle`, which what's paired for `con` next rides, is kept
+    // back from them, as the level's entities `es` are lent out.
+    fn live_note_seat(mut self, es: LevelEntities, con: Connection, vehicle: i32?) {
+        if self.live_spoken.is_empty() { return }
+        self.live_seat_kept = none
+        if let v = vehicle {
+            if self.live_kept_among(es, con, v) { self.live_seat_kept = some(v) }
+        }
     }
 
     // Has the players who came to see plugins' entities since get them, each plugin that asked for it
@@ -188306,7 +188351,7 @@ impl Network {
         self.put_entities(d, es)
         if let tr = mut kept {
             if let c = lent {
-                if knows and given == none and self.live_untold(c) {
+                if knows and given == none and self.live_untold(c.kind, c.spawn) {
                     // Off since they came to see it.
                     if tr.seen_set.contains(pid) {
                         tr.remove_viewer(pid, false)
