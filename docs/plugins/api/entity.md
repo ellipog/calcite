@@ -378,7 +378,7 @@ Makes a filter for entities while the plugin loads, or finds the one it made the
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | region, global, live | none | `core` | version-resilient |
+| 427 | 1.27 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -396,7 +396,7 @@ Whether an entity, a player or not, passes a filter.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | region, live | none | `core` | version-resilient |
+| 429 | 1.27 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);

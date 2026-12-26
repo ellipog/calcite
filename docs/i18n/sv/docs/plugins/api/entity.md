@@ -378,7 +378,7 @@ Skapar ett filter för entiteter medan pluginen laddas, eller hittar det som den
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | region, global, live | ingen | `core` | versionstålig |
+| 427 | 1.27 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -396,7 +396,7 @@ Om en entitet, spelare eller inte, går igenom ett filter.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | region, live | ingen | `core` | versionstålig |
+| 429 | 1.27 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);

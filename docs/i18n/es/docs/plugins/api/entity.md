@@ -378,7 +378,7 @@ Crea un filtro de entidades durante la carga del plugin, o encuentra el que cre�
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | region, global, live | ninguna | `core` | independiente de la versión del protocolo |
+| 427 | 1.27 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -396,7 +396,7 @@ Si una entidad, sea o no un jugador, pasa un filtro.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | region, live | ninguna | `core` | independiente de la versión del protocolo |
+| 429 | 1.27 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);

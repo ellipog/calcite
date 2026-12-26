@@ -378,7 +378,7 @@ Lager et filter for entiteter mens pluginen lastes inn, eller finner det den lag
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | region, global, live | ingen | `core` | versjonsuavhengig |
+| 427 | 1.27 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -396,7 +396,7 @@ Om en entitet, spiller eller ikke, slipper gjennom et filter.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | region, live | ingen | `core` | versjonsuavhengig |
+| 429 | 1.27 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
