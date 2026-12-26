@@ -3,13 +3,14 @@
 // new channel, which puts one on each side of the network in there once that's registered.
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BYTE_BUF, CONFIGURATION_LISTENER, JAVA_PLUGIN, PLAYER_CHANNEL, SERVER_CONNECTION_LISTENER, SERVER_HANDLER}
-import jrt.game.{listed}
+import jrt.classes.{BYTE_BUF, CONFIGURATION_LISTENER, JAVA_PLUGIN, PACKET_ENCODER, PAPER_PLAYER_CONFIGURATION_CONNECTION, PLAYER_CHANNEL, SERVER_CONNECTION_LISTENER, SERVER_HANDLER}
+import jrt.game.{add_to, listed, set_listed}
+import jrt.game_connections.{connection_of}
 import jrt.happenings.{Happening}
 import jrt.jobs.{is_main_thread}
 import jrt.minecraft_handles as handles
 import jrt.minecraft_network as network
-import jrt.minecraft_packets.{PLAY, body_in, packet_from}
+import jrt.minecraft_packets.{PLAY, body_in, packet_buffer, packet_from}
 import jrt.minecraft_server.{the_server}
 import jrt.minecraft_text.{from_json}
 import jrt.netty
@@ -46,6 +47,8 @@ fn main() {
         ("another_channel", another_channel),
         ("in_configuration", in_configuration),
         ("papers_way_in", papers_way_in),
+        ("held_until_they_join", held_until_they_join),
+        ("papers_connection", papers_connection),
     ]
     for (name, part) in parts {
         var faults: List<String> = []
@@ -84,6 +87,7 @@ fn set_up() -> Door {
     vm.hooks.channel_unregistered = unregistered
     vm.hooks.handler_read = reads
     vm.hooks.channel_read_done = read_done
+    vm.hooks.channel_event = told_event
     vm.hooks.handler_write = writes
     vm.hooks.channel_flush = flushes
     vm.hooks.write_and_flush = writes_instead
@@ -153,6 +157,15 @@ fn unregistered(vm: mut Vm, _this: Ref, context: Ref) ! Thrown {
     _ = try channels.fire(mut vm, "unregistered", context)
 }
 
+fn told_event(vm: mut Vm, this: Ref, context: Ref, event: Ref) ! Thrown {
+    let pipeline = try channels.context_pipeline(vm, context)
+    let name = vm.new_text("compress")
+    let compresses = (try channels.context_named(vm, pipeline, name)) != NULL
+    let what = try text_of(mut vm, event)
+    vm.host.done.push("{name_of(vm, this)} is told {what}{if compresses { "" } else { " too early" }}")
+    _ = try channels.fire_event(mut vm, context, event)
+}
+
 fn read_done(vm: mut Vm, _this: Ref, context: Ref) ! Thrown {
     _ = try channels.fire(mut vm, "read done", context)
 }
@@ -195,6 +208,11 @@ fn writes(vm: mut Vm, this: Ref, context: Ref, msg: Ref, promise: Ref) ! Thrown 
         try note(mut vm, this, msg)
     }
     if name_of(vm, this) == "drops" {
+        return
+    }
+    if name_of(vm, this) == "holds" {
+        let list = vm.peek_r(this, 1)
+        for one in [context, msg, promise] { add_to(mut vm, list, one) }
         return
     }
     _ = try channels.write(mut vm, context, msg, promise)
@@ -307,7 +325,7 @@ fn one_comes_in(faults: mut List<String>) {
     let done = s.arrives(-1, false)
     want(mut faults, done == ["door has a channel", "pre added", "pre registered", "in added", "out added", "pre removed", "in registered", "out registered", "in active", "out active", "in 000102", "out a packet 0 0102"], "{done}")
     let ch = s.channel()
-    want(mut faults, s.names(ch).join(", ") == "FlushConsolidationHandler#0, timeout, splitter, FlowControlHandler#0, in, decoder, prepender, out, encoder, unbundler, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0", "{s.names(ch)}")
+    want(mut faults, s.names(ch).join(", ") == "FlushConsolidationHandler#0, timeout, splitter, FlowControlHandler#0, in, decoder, prepender, out, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0", "{s.names(ch)}")
     want(mut faults, s.vm.host.packets.watched == [LINE] and s.vm.host.packets.replaced == none and not s.vm.host.packets.is_dropped, "the server shows its packets, and goes on with this one")
     want(mut faults, channels.parent(s.vm, ch)! == s.listening and channels.is_open(s.vm, ch)!, "it came in at the server's")
     let there = channels.remote_address(mut s.vm, ch)!
@@ -331,16 +349,17 @@ fn they_log_in(faults: mut List<String>) {
     // Its own packet comes after all of the login's.
     let done = s.show(3, false, 1, [9])
     let id = "00000000000040008000000000000001"
-    want(mut faults, done.len() == 7, "{done}")
-    if done.len() == 7 {
+    want(mut faults, done.len() == 9, "{done}")
+    if done.len() == 9 {
         want(mut faults, done[0] == "in 0003416e6e{id}", "hello: {done[0]}")
         want(mut faults, done[1] == "out a packet 0 03416e6e{id}", "past the decoder: {done[1]}")
         want(mut faults, done[2] == "out 038002", "compression: {done[2]}")
-        want(mut faults, done[3].starts_with("out 02{id}03416e6e0108746578747572657303616263010173") and done[3].ends_with("02"), "the profile: {done[3]}")
-        want(mut faults, done[4..].join(", ") == "in 03, out a packet 3 , out 0109", "{done[4..].join(", ")}")
+        want(mut faults, done[3..5].join(", ") == "in is told COMPRESSION_THRESHOLD_SET, out is told COMPRESSION_THRESHOLD_SET", "that it's on: {done[3..5].join(", ")}")
+        want(mut faults, done[5].starts_with("out 02{id}03416e6e0108746578747572657303616263010173") and done[5].ends_with("02"), "the profile: {done[5]}")
+        want(mut faults, done[6..].join(", ") == "in 03, out a packet 3 , out 0109", "{done[6..].join(", ")}")
     }
     let ch = s.channel()
-    want(mut faults, s.names(ch).join(", ").contains("splitter, decompress, FlowControlHandler#0") and s.names(ch).join(", ").contains("prepender, compress, out, encoder"), "{s.names(ch)}")
+    want(mut faults, s.names(ch).join(", ").contains("splitter, decompress, FlowControlHandler#0") and s.names(ch).join(", ").contains("prepender, compress, out, encoder, unbundler, hackfix"), "{s.names(ch)}")
     want(mut faults, s.vm.host.packets.said.is_empty() and s.vm.host.packets.sent_early.is_empty(), "nothing's said: {s.vm.host.packets.said}")
 
     // With encryption, of which nothing secret is shown, and no compression.
@@ -368,6 +387,10 @@ fn they_log_in(faults: mut List<String>) {
     let base = third.vm.new_text("encoder")
     _ = channels.add_before(mut third.vm, pipeline, base, text, made)!
     _ = third.show(3, false, 1, [9])
+    want(mut faults, third.vm.host.packets.said.is_empty(), "it could still send them: {third.vm.host.packets.said}")
+    for _ in 0..200 {
+        for work in third.vm.tickers.copy() { work(mut third.vm) }
+    }
     want(mut faults, third.vm.host.packets.said == ["A plugin held back setup_compression. The server shows it only once it's sent, so that changed nothing", "A plugin held back login_finished. The server shows it only once it's sent, so that changed nothing"], "{third.vm.host.packets.said}")
     want(mut faults, third.vm.host.packets.is_dropped, "and the server's next is held back")
 }
@@ -385,6 +408,9 @@ fn they_play(faults: mut List<String>) {
     let ch = s.channel()
     // It's theirs from here on, before the server says they're in the game.
     want(mut faults, channels.is_open(s.vm, ch)!, "it's open")
+    // A decoder that made nothing of a packet looks whether it has to ask for the next one.
+    let config = channels.config(mut s.vm, ch)!
+    want(mut faults, channels.reads_by_itself(s.vm, config)!, "it reads by itself")
     s.vm.host.players[0].online = true
     plugins.tick(mut s.vm)
     let player = player_ref(mut s.vm, s.ann)
@@ -510,6 +536,81 @@ fn papers_way_in(faults: mut List<String>) {
     want(mut faults, done == ["second meets one with its channel open", "out added", "out registered", "out active", "out a packet 0 0102"], "{done}")
     let gone = server.remove_meeter(mut s.vm, key)!
     want(mut faults, gone == second, "the one that was there is given back")
+}
+
+// PacketEvents holds what goes to somebody from their configuration's end until they've joined. What the server sent
+// all the same doesn't go a second time then, and what it didn't goes in its order.
+fn held_until_they_join(faults: mut List<String>) {
+    var s = set_up()
+    s.open("door")
+    _ = s.arrives(256, false)
+    s.logs_in()
+    _ = s.show(3, false, 1, [9])
+    let ch = s.channel()
+    let pipeline = channels.its_pipeline(s.vm, ch)!
+    let holds = s.vm.new_object(PACKET_ENCODER)
+    let text = s.vm.new_text("holds")
+    let held = s.vm.new_list([])
+    s.vm.put_r(holds, 0, text)
+    s.vm.put_r(holds, 1, held)
+    let base = s.vm.new_text("encoder")
+    _ = channels.add_before(mut s.vm, pipeline, base, text, holds)!
+    s.vm.host.packets.plays.push((LINE, s.ann))
+    s.vm.host.packets.has_to_go = true
+    _ = s.show(PLAY, false, 51, [7])
+    want(mut faults, not s.vm.host.packets.is_dropped, "the one that has to go goes")
+    s.vm.host.packets.has_to_go = false
+    _ = s.show(PLAY, false, 6, [9])
+    want(mut faults, s.vm.host.packets.is_dropped and s.vm.host.packets.sent.is_empty(), "the other is held")
+    // What it's changed to while it waits goes after it, where the client only goes by the last.
+    s.vm.host.packets.has_to_go = true
+    for id in [116, 74] {
+        _ = s.show(PLAY, false, id, [1])
+        var now = listed(s.vm, held)
+        let n = now.len()
+        let other = packet_from(mut s.vm, false, PLAY, id, [2])
+        now[n - 2] = packet_buffer(mut s.vm, other, PLAY)!
+        set_listed(mut s.vm, held, now)
+    }
+    want(mut faults, s.vm.host.packets.said.is_empty(), "that they wait is nothing to say: {s.vm.host.packets.said}")
+    s.vm.host.packets.has_to_go = false
+    let all = listed(s.vm, held)
+    want(mut faults, all.len() == 15, "the end of the configuration and the four are kept: {all.len()}")
+    for i in 0..all.len() / 3 {
+        _ = channels.write(mut s.vm, all[i * 3], all[i * 3 + 1], all[i * 3 + 2])!
+        want(mut faults, futures.is_success(s.vm, all[i * 3 + 2])!, "{i} isn't done")
+    }
+    want(mut faults, s.vm.host.packets.sent == [(s.ann, 6, [9]), (s.ann, 116, [2])], "then goes {s.vm.host.packets.sent}")
+    want(mut faults, s.vm.host.packets.said == ["A plugin kept the packet 74 and changed it, which the server doesn't allow, so it went as it was"], "{s.vm.host.packets.said}")
+}
+
+// The way from Paper's connection to the channel, in the configuration and in the game.
+fn papers_connection(faults: mut List<String>) {
+    var s = set_up()
+    s.open("door")
+    _ = s.arrives(256, false)
+    s.logs_in()
+    let theirs = s.vm.new_object(PAPER_PLAYER_CONFIGURATION_CONNECTION)
+    s.vm.put_l(theirs, 1, i64.wrap(LINE))
+    let behind = network.listener_behind(mut s.vm, theirs)!
+    want(mut faults, s.vm.class_at(behind) == CONFIGURATION_LISTENER and network.listener_behind(mut s.vm, theirs)! == behind, "one listener")
+    let connection = network.network(mut s.vm, behind)!
+    want(mut faults, network.its_channel(mut s.vm, connection)! == s.channel(), "it has the channel from before")
+    _ = s.show(3, false, 1, [9])
+    want(mut faults, network.packet_listener(mut s.vm, connection)! == behind, "and stays the listener")
+    // Nobody has looked at this one.
+    let other = s.vm.new_object(PAPER_PLAYER_CONFIGURATION_CONNECTION)
+    s.vm.put_l(other, 1, 77)
+    let new_one = network.listener_behind(mut s.vm, other)!
+    let its = network.network(mut s.vm, new_one)!
+    let made = network.its_channel(mut s.vm, its)!
+    want(mut faults, made != NULL and made != s.channel() and channels.is_configured(s.vm, made), "it gets one")
+    s.vm.host.players[0].online = true
+    let player = player_ref(mut s.vm, s.ann)
+    let game = connection_of(mut s.vm, player)!
+    let handle = handles.get_handle(mut s.vm, player)!
+    let their_listener = handles.connection(mut s.vm, handle)!
+    want(mut faults, network.listener_behind(mut s.vm, game)! == their_listener, "a player's is their own")
 }
 
 /// Writes down what's said if it isn't so.
