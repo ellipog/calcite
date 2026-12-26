@@ -482,7 +482,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
 import world.guards.{BLOCKS, ENTITIES, GuardMessage, GuardSet, Guards, ITEMS, Kinds, guard_bytes, guards_id}
-import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER, What}
+import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER, What, WhichBoxes}
 import plugin.abi_v1.{EVENT_EXPLOSION}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, category_names, SUMMON, living_types, types as type_facts}
@@ -39846,8 +39846,15 @@ impl Network {
                 }
             }
         }
+        // The old mobs field only names built-in entity types, even on a list shared with types.
+        var mobs = Map<String, i32>()
+        if let at = entities {
+            for name in given.value.named(mobs: true) {
+                if let id = registries.value.builtin[at].id_named(name) { mobs.insert(name.copy(), id) }
+            }
+        }
         var guards = given.value.copy()
-        guards.number(known)
+        guards.number(known, mobs)
         return Shared(guards)
     }
 
@@ -124426,9 +124433,12 @@ impl Network {
     }
 
     // What an act on the entity `id` is about, a part of a dragon the dragon.
-    fn what_entity(self, d: usize, list: Entities, id: i32) -> What {
-        if not self.levels[d].guards_typed() { return What() }
-        return What { entity: list.kind_at(if let (owner, _) = list.part_of(id) { owner } else { id }) }
+    // Plain boxes already guarded direct hits and projectiles on pickable objects in 1.0.
+    // Only typed boxes also guard a plugin's own damage and interaction callbacks.
+    fn what_entity(self, d: usize, list: Entities, id: i32, picked: bool = false) -> What {
+        let boxes = if not picked and list.custom_shown(id).0 { WhichBoxes.Typed } else { WhichBoxes.All }
+        if not self.levels[d].guards_typed() { return What { boxes: boxes } }
+        return What { entity: list.kind_at(if let (owner, _) = list.part_of(id) { owner } else { id }), boxes: boxes }
     }
 
     // Whether the player `con`, of `max_health`, heals from food or in peaceful where they are now.
@@ -124559,10 +124569,10 @@ impl Network {
 
     // Whether a guard refuses the player of the UUID `who` hurting the entity `id`, by whatever
     // they shot, threw or set off.
-    fn hurt_barred(self, list: Entities, d: usize, id: i32, who: (i64, i64)?) -> bool {
+    fn hurt_barred(self, list: Entities, d: usize, id: i32, who: (i64, i64)?, picked: bool = false) -> bool {
         if who == none or (self.levels[d].guards_idle(ACT_BREAK) and self.levels[d].guards_idle(ACT_HURT_ANIMAL) and self.levels[d].guards_idle(ACT_HURT_MONSTER)) { return false }
-        let (act, (x, y, z)) = hurt_act(list, id) else return false
-        return self.levels[d].refuse_player(act, x, y, z, who, self.what_entity(d, list, id)) != none
+        let (act, (x, y, z)) = hurt_act(list, id, picked) else return false
+        return self.levels[d].refuse_player(act, x, y, z, who, self.what_entity(d, list, id, picked)) != none
     }
 
     // Whether a guard refuses the player `con` hitting the entity `id` themself.
@@ -124572,8 +124582,9 @@ impl Network {
         var what = What()
         if let held = self.entities[d] {
             if let es = held.value {
-                hurt = hurt_act(es.list, id)
-                what = self.what_entity(d, es.list, id)
+                let picked = es.list.custom_pickable(id)
+                hurt = hurt_act(es.list, id, picked)
+                what = self.what_entity(d, es.list, id, picked)
             }
         }
         let (act, (x, y, z)) = hurt else return false
@@ -124593,12 +124604,12 @@ impl Network {
 
     // Whether a guard keeps the entity `id`, put up or left by a player, from the hurt `source`:
     // one another entity deals, but for a player's own hand.
-    fn placed_guarded(self, list: Entities, d: usize, id: i32, source: Damage) -> bool {
-        if self.hurt_barred(list, d, id, source.player) { return true }
+    fn placed_guarded(self, list: Entities, d: usize, id: i32, source: Damage, picked: bool = false) -> bool {
+        if self.hurt_barred(list, d, id, source.player, picked) { return true }
         if self.levels[d].guards_idle(ACT_PLACED_HURT) or source.direct == -1 { return false }
         if source.player != none and source.direct == source.cause { return false }
         let (x, y, z) = list.place(id) else return false
-        return self.levels[d].guarded(ACT_PLACED_HURT, mth_floor(x), mth_floor(y), mth_floor(z), none, self.what_entity(d, list, id))
+        return self.levels[d].guarded(ACT_PLACED_HURT, mth_floor(x), mth_floor(y), mth_floor(z), none, self.what_entity(d, list, id, picked))
     }
 
     // `handleInteract` (CAL-158): the player's sneak key held as the packet's last byte says,
@@ -143222,9 +143233,11 @@ impl Network {
 
     fn hurt_custom(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32) -> (LevelEntities, bool) {
         var all = es
-        let mob = if let (act, _) = hurt_act(all.list, id) { act != ACT_BREAK } else { false }
-        let kept = if mob { self.hurt_barred(all.list, d, id, source.player) } else { self.placed_guarded(all.list, d, id, source) }
-        if kept { return (all, false) }
+        if self.levels[d].guards_typed() {
+            let mob = if let (act, _) = hurt_act(all.list, id) { act != ACT_BREAK } else { false }
+            let kept = if mob { self.hurt_barred(all.list, d, id, source.player) } else { self.placed_guarded(all.list, d, id, source) }
+            if kept { return (all, false) }
+        }
         let types = self.damage_types() else return (all, false)
         if source.kind < 0 { return (all, false) }
         let taken = all.list.lend_custom(id) else return (all, false)
@@ -143282,7 +143295,7 @@ impl Network {
     // Primed TNT never does, and a falling block has only its motion sent. A plugin's entity is
     // first asked about of the guards, as `damage_hanging` asks of what hangs (CAL-2676).
     fn shot_unliving(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32, by: Shooter?) -> (LevelEntities, bool) {
-        if self.driver.value != none and es.list.custom_takes_hurt(id) and self.placed_guarded(es.list, d, id, source) { return (es, false) }
+        if self.driver.value != none and es.list.custom_takes_hurt(id) and self.placed_guarded(es.list, d, id, source, picked: es.list.custom_pickable(id)) { return (es, false) }
         let breaker = match by {
             some(o) => if o.player != none { o.slot } else { none },
             none => none,
@@ -157957,9 +157970,8 @@ impl Network {
             if not (match sturdy_at(shared.value, self.levels[d], x, y, z, c.face) { ok(b) => b, err(_) => false }) {
                 return false
             }
-            // Mostly seagrass, so that's asked of here, and each block again as it's set.
-            let seagrass = if let block = shared.value.facts.block_named(String("minecraft:seagrass")) { i32.wrap(block) } else { -1 }
-            if self.levels[d].guarded(CAUSE_GROWTH, wx, wy, wz, some((wx, wy, wz)), What { after: seagrass }) { return false }
+            // Which plant grows isn't known yet. Ask typed boxes as each block is set.
+            if self.levels[d].guarded(CAUSE_GROWTH, wx, wy, wz, some((wx, wy, wz)), What { boxes: WhichBoxes.Plain }) { return false }
             let water_ticks = self.world.random_ticks.take() else return false
             let lent_water_maps = self.maps_acquire(d)
             let was_water = self.growth_begins(d, wx, wy, wz, What())
@@ -171110,13 +171122,15 @@ fn tags_beyond(tags: List<u32>, others: List<u32>) -> Tag {
 // What a player's hurt of the entity `id` is to a guard, and where: breaking what's put up or
 // left, or hurting a mob. A plugin's own is what a client is shown it as, and one that's no mob is
 // left there. None for anything else, a player among them.
-fn hurt_act(list: Entities, id: i32) -> (i32, (i32, i32, i32))? {
+fn hurt_act(list: Entities, id: i32, picked: bool = false) -> (i32, (i32, i32, i32))? {
     var at = id
     if let (owner, _) = list.part_of(id) { at = owner }
     var act = ACT_BREAK
     let (custom, shown) = list.custom_shown(at)
     if list.is_mob(at) {
         act = if enemy_kind(list.mob(at).species) { ACT_HURT_MONSTER } else { ACT_HURT_ANIMAL }
+    } else if picked {
+        act = ACT_BREAK
     } else if custom {
         // A mob template can take damage even when projectiles pass through it.
         if let species = shown_species(shown) {

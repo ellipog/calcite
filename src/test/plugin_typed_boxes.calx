@@ -40,7 +40,7 @@ const KEEPER: str = ###"
 import calcite.{AbiError, BlockPos, EntityHurtCall, EntityInteractCall, LOG_LEVEL_INFO, Player, REGISTRY_ITEM, RegionCtx, Uuid, World}
 import calcite.attrs.{block, command, entity, item, plugin}
 import calcite.kit.{Phrase, Source, Text, to_bytes}
-import calcite.world_tools.{ACT_BREAK, ACT_BUILD, ACT_LEAVE, ACT_MOB_SPAWN, ACT_PVP, CAUSE_GROWTH, CAUSE_PISTON, CAUSE_SOIL, CAUSE_SPREAD, Guard, all_fluids, all_typed, mask_of, read_guards, set_guards}
+import calcite.world_tools.{ACT_BREAK, ACT_BUILD, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_SPAWN, ACT_PVP, ACT_USE_ENTITY, CAUSE_GROWTH, CAUSE_PISTON, CAUSE_SOIL, CAUSE_SPREAD, Guard, all_fluids, all_typed, mask_of, read_guards, set_guards}
 import std.bytes.{i32_le, i64_le}
 import std.nbt.{Tag, parse_snbt}
 
@@ -49,6 +49,7 @@ pub struct Keeper {
     rule: Rule
     only: Only
     nobody: Nobody
+    legacy: Legacy
     plots: Plots
     sizes: Sizes
     odd: Odd
@@ -128,6 +129,16 @@ fn nobodys(ctx: RegionCtx) ! AbiError {
     var open = strip(-10, 9).about([], allow: mask_of([ACT_BUILD]))
     open.priority = 1
     try set_guards(ctx, try overworld(ctx), [house, open])
+}
+
+@command("legacy")
+pub fn legacy(ctx: RegionCtx, mixed: bool) -> Text {
+    var old = strip(0, 9)
+    old.deny = mask_of([ACT_HURT_MONSTER, ACT_USE_ENTITY, ACT_BREAK, CAUSE_GROWTH])
+    old.mobs = ["bat"]
+    var boxes: List<Guard> = [old]
+    if mixed { boxes.push(strip(-9, 9).about(["minecraft:seagrass"], deny: mask_of([CAUSE_GROWTH]))) }
+    return match overworld(ctx) { ok(world) => Text.plain(code(ctx, world, boxes)), err(e) => failed(e) }
 }
 
 @command("nobody")
@@ -383,6 +394,10 @@ fn long_ones(ctx: RegionCtx) -> String ! AbiError {
     for more in [32768, 32769] {
         out.push(code(ctx, world, [strip(0, 1).about(names(0, 32768), deny: all_typed()), strip(2, 3).about(names(32768, more), deny: all_typed())]))
     }
+    var old = strip(0, 1)
+    old.deny = mask_of([ACT_MOB_SPAWN])
+    old.mobs = names(0, 65537)
+    out.push(code(ctx, world, [old]))
     return out.join(" ")
 }
 
@@ -966,10 +981,46 @@ fn hostile(rig: mut Rig, trace: mut List<String>) {
     assert(got == "-1 -1 -1 -1 -1 -1 -1 -1 ok -1 -1 -1 -1 -1 ok ok ok", got)
     trace.push(got)
     let long = answer_either(mut rig, String("long"))
-    assert(long == "ok -1 ok -1 ok -1 ok -1", long)
+    assert(long == "ok -1 ok -1 ok -1 ok -1 ok", long)
     trace.push(long)
     // A list is sent once however many boxes name it, and there's an end to how many there are.
     for (line, want) in [("sizes 5000 true", "sized"), ("sizes 4096 false", "sized"), ("sizes 4097 false", "failed -1")] { says(mut rig, String(line), want) }
+}
+
+// A plugin's own mob in a box from before types, alone and with a typed box over it.
+fn old_boxes(rig: mut Rig) {
+    for mixed in [false, true] {
+        says(mut rig, "legacy {mixed}", "ok")
+        stands(mut rig, 0)
+        cleared(mut rig, 0)
+        for deed in [Deed.Hit, Deed.Blast, Deed.Touch] {
+            rig.clients[0].seen.clear()
+            rig.console("summon keeper:husk 0.5 -60 2.5")
+            rig.tick_n(4)
+            _ = heard(mut rig)
+            does(mut rig, deed, 0)
+            assert(heard(mut rig).contains("husk"), "old box with a plugin's mob, mixed {mixed}")
+            rig.console("kill @e[type=!player]")
+            rig.tick_n(12)
+        }
+    }
+    // The first attempt on a wall in warm water grows coral. The typed box bars seagrass only,
+    // and where the old box also holds it, no plant should grow.
+    rig.console("fillbiome -12 -64 -4 11 -53 11 minecraft:warm_ocean")
+    for x in [-4, 0] {
+        stands(mut rig, x)
+        cleared(mut rig, x)
+        rig.console("setblock {x} -60 3 stone")
+        rig.console("setblock {x} -60 2 water")
+        rig.console("item replace entity Steve weapon.mainhand with bone_meal 4")
+        rig.tick()
+        rig.send(0, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: -60, z: 3 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 7 }, State.Play))
+        rig.tick_n(2)
+        let want = if x == 0 { "water" } else { "#minecraft:wall_corals" }
+        assert(passes(mut rig, "if block {x} -60 2 {want}"), "bone meal at {x}: {want}")
+        cleared(mut rig, x)
+    }
+    rig.console("fillbiome -12 -64 -4 11 -53 11 minecraft:plains")
 }
 
 fn scene(rig: mut Rig) -> List<String> {
@@ -986,6 +1037,7 @@ fn scene(rig: mut Rig) -> List<String> {
     nothing(mut rig, mut trace)
     reads(mut rig, mut trace)
     natural(mut rig, mut trace)
+    old_boxes(mut rig)
     return trace
 }
 
@@ -1136,6 +1188,7 @@ fn split(dir: String) {
     assert(rig.server.live_actor_count() == 2, "the world didn't split")
     beside(mut rig)
     natural(mut rig, mut trace)
+    old_boxes(mut rig)
 
     // Saved, and read again by a server whose plugin sets none.
     says(mut rig, String("only -10 9 \"#test:kept\""), "only")
