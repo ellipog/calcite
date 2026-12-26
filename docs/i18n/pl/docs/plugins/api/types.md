@@ -115,7 +115,7 @@ Sposób zastosowania zmiany bloku zgodny z flagami standardowej metody `setBlock
 | `suppress_drops` | 32 | Pomiń wyrzucanie łupów z zastępowanego bloku. |
 | `move_by_piston` | 64 | Tłok przesuwa blok. |
 | `skip_shape_update_on_wire` | 128 | Pomiń aktualizację kształtu przewodów z czerwonego kamienia wokół bloku. |
-| `skip_block_entity_sideeffects` | 256 | Usuwany byt bloku nie wykonuje żadnych działań. W przypadku kontenera jego zawartość nie wypada. |
+| `skip_block_entity_sideeffects` | 256 | Usuwany byt blokowy nie wykonuje żadnych działań. W przypadku kontenera jego zawartość nie wypada. |
 | `skip_on_place` | 512 | Pomiń wywołanie `onPlace` nowego bloku. |
 
 ### BlockPlaceFlag
@@ -125,7 +125,7 @@ Sposób postawienia lub usunięcia niestandardowego bloku zapisany w strukturze 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
 | `piston` | 1 | Tłok przesunął blok. |
-| `skip_side_effects` | 2 | W przypadku `remove` blok usunięto z flagą `BlockUpdate` o nazwie `skip_block_entity_sideeffects`, tak jak robią to komendy `/setblock`, `/fill`, `/clone` i tłoki. Zawartość bytu bloku nie wypada. |
+| `skip_side_effects` | 2 | W przypadku `remove` blok usunięto z flagą `BlockUpdate` o nazwie `skip_block_entity_sideeffects`, tak jak robią to komendy `/setblock`, `/fill`, `/clone` i tłoki. Zawartość bytu blokowego nie wypada. |
 
 ### Priority
 
@@ -179,7 +179,7 @@ Okres przechowywania rekordu.
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
-| `saved` | 0 | Rekord jest zapisywany obok danych świata przy automatycznym zapisie i wyłączaniu serwera, a także w dzienniku odzyskiwania danych. |
+| `saved` | 0 | Rekord jest zapisywany obok danych świata przy automatycznym zapisie i wyłączaniu serwera, a także w dzienniku ratunkowym. |
 | `session` | 1 | Rekord pozostaje w pamięci do chwili, gdy powiązany z nim gracz opuści grę, byt zniknie lub zostanie usunięty z pamięci, chunk lub świat zostanie usunięty z pamięci albo serwer się zatrzyma. Rekord jest zachowywany podczas restartów na gorąco. |
 
 ### TaskOwner
@@ -250,7 +250,7 @@ Rodzaj asynchronicznej operacji na plikach we własnym katalogu wtyczki.
 | `append` | 2 | Dopisuje dane na końcu pliku. |
 | `delete` | 3 | Usuwa plik. |
 | `list` | 4 | Zwraca nazwy pozycji w katalogu, po jednej w wierszu. |
-| `entries` | 5 | Zwraca zawartość katalogu w kolejności nazw, po jednej pozycji w wierszu. Każdy wiersz zawiera rozdzielone spacjami wartości — rozmiar w bajtach (-1 dla katalogu), czas ostatniej modyfikacji w milisekundach od początku 1970 roku i nazwę. Dowiązania są pomijane. Dostępne od wersji 1.22. |
+| `entries` | 5 | Zwraca zawartość katalogu w kolejności nazw, po jednej pozycji w wierszu. Każdy wiersz zawiera rozdzielone spacjami wartości: rozmiar w bajtach (-1 dla katalogu), czas ostatniej modyfikacji w milisekundach od początku 1970 roku i nazwę. Dowiązania są pomijane. Dostępne od wersji 1.22. |
 
 ### PackSource
 
@@ -336,11 +336,11 @@ Powody, dla których serwer wywołuje instancję live poza wywołaniami wspólny
 | --- | --- | --- |
 | `start` | 1 | Światy są otwarte. Jest to pierwsze wywołanie instancji. Po awarii lub przeładowaniu następuje ponownie, przed wszystkimi innymi wywołaniami. Jeśli poprzednie wywołanie zakończyło się paniką, przekroczyło limit czasu lub wyczerpało pamięć, serwer zwalnia pamięć starej instancji i tworzy nową. Po zwróceniu ujemnego kodu stanu ta sama instancja zachowuje pamięć i zaczyna pracę od początku. Serwer ponownie wywołuje `chunk_load`, `entity_load` i `player_join` dla wszystkich obecnych chunków, bytów i graczy. Zmiany wprowadzone podczas nieudanego wywołania przez funkcje `live_*` pozostają w mocy. Serwer odrzuca zlecenia przekazane pozostałym funkcjom, w tym `data_write`. Brak danych wejściowych. |
 | `stop` | 2 | Ostatnie wywołanie instancji, następujące po `save`. Serwer jest w trakcie wyłączania, tuż przed ostatnim zapisem, albo trwa przeładowywanie wtyczki. Jeśli po tym wywołaniu serwer odrzuci nową wersję wtyczki, poprzednia będzie nadal działać, a ta sama instancja ponownie otrzyma wywołanie `start`. Brak danych wejściowych. |
-| `level_tick` | 3 | Zakończył się tick bytów bloków danego świata. Na wejściu wtyczka otrzymuje uchwyt świata jako `u64` w porządku little-endian. |
+| `level_tick` | 3 | Zakończył się tick bytów blokowych danego świata. Na wejściu wtyczka otrzymuje uchwyt świata jako `u64` w porządku little-endian. |
 | `tick_end` | 4 | Wszystkie światy zakończyły przetwarzanie ticka. Brak danych wejściowych. |
-| `chunk_load` | 5 | W pełni wczytano chunk zawierający byty bloków wtyczki. Na wejściu wtyczka otrzymuje uchwyt świata jako `u64`, współrzędne X i Z chunku jako `i32`, a następnie dla każdego z tych bytów współrzędne X, Y i Z jako `i32` i stan bloku jako `u32`. Wszystkie liczby są zapisane w porządku little-endian. |
+| `chunk_load` | 5 | W pełni wczytano chunk zawierający byty blokowe wtyczki. Na wejściu wtyczka otrzymuje uchwyt świata jako `u64`, współrzędne X i Z chunku jako `i32`, a następnie dla każdego z tych bytów współrzędne X, Y i Z jako `i32` i stan bloku jako `u32`. Wszystkie liczby są zapisane w porządku little-endian. |
 | `save` | 6 | Serwer za chwilę zapisze wszystkie dane albo następnym wywołaniem będzie `stop`. Zapisz wprowadzone zmiany. Brak danych wejściowych. |
-| `chunk_unload` | 7 | Chunk zawierający byty bloków wtyczki nie jest już w pełni wczytany. Zapisz wprowadzone w nim zmiany. Dane wejściowe jak dla `chunk_load`. |
+| `chunk_unload` | 7 | Chunk zawierający byty blokowe wtyczki nie jest już w pełni wczytany. Zapisz wprowadzone w nim zmiany. Dane wejściowe jak dla `chunk_load`. |
 | `use_block` | 8 | Gracz używa dowolnego bloku, niezależnie od tego, co trzyma w ręce. Wywołanie następuje, zanim zareaguje blok lub trzymany przedmiot. Na wejściu wtyczka otrzymuje `BlockUseCall`. Zwróć jeden bajt o wartości 1, jeśli wtyczka obsłużyła akcję, lub 2, jeśli gracz ma użyć bloku mimo skradania się z przedmiotem w ręce. Zwykle użyłby wtedy tylko trzymanego przedmiotu. W pozostałych przypadkach zwróć 0. |
 | `item_use_on` | 9 | Gracz używa jednego z przedmiotów wtyczki na bloku, który nie obsłużył tej akcji. Na wejściu wtyczka otrzymuje `BlockUseCall`. Zwróć bajt o wartości 1, jeśli wtyczka obsłużyła akcję, lub 0 w przeciwnym razie. |
 | `item_use` | 10 | Gracz używa trzymanego przedmiotu w powietrzu. Na wejściu wtyczka otrzymuje `EntityInteractCall` bez wskazanego bytu. Zwróć bajt o wartości 1, jeśli wtyczka obsłużyła akcję, lub 0 w przeciwnym razie. |
@@ -357,14 +357,14 @@ Powody, dla których serwer wywołuje instancję live poza wywołaniami wspólny
 | `player_join` | 21 | Gracz dołączył do gry i jest już w świecie albo był w nim w chwili uruchomienia instancji. Na wejściu wtyczka otrzymuje uchwyt gracza jako `u64` w porządku little-endian. |
 | `player_leave` | 22 | Gracz za chwilę opuści grę. Jego dane nie zostały jeszcze zapisane, więc nadal można je odczytywać i zmieniać. Na wejściu wtyczka otrzymuje uchwyt gracza jako `u64` w porządku little-endian. |
 | `payload` | 23 | Klient gracza wysłał niestandardowe dane kanałem, którego przestrzeń nazw to ID wtyczki, niezależnie od tego, czy kanał został zarejestrowany. Na wejściu wtyczka otrzymuje uchwyt gracza jako `u64` w porządku little-endian, nazwę kanału poprzedzoną jej długością jako `u32` w porządku little-endian, a następnie przesłane dane. |
-| `block_entity_data` | 24 | Serwer zapisał dane NBT w jednym z bytów bloków wtyczki. Dane mogą pochodzić z komend `/data`, `/setblock`, `/fill` i `/clone`, ze struktury lub z przedmiotu użytego do postawienia bloku. Wywołanie następuje również, gdy byt pojawił się w świecie bez wywołania `place` bloku, z danymi NBT lub bez nich. Tak działa opcja `strict` komend `/setblock`, `/fill`, `/clone` i `/place template`. Powiadomienie trafia do wtyczki pod koniec danego kroku, po wywołaniu `place` bloku, jeśli miało ono miejsce. Dane umieszczone przez strukturę, również w generowanym chunku, zawierają pole `calcite:placed` typu bajt o wartości 1, dopóki `live_block_entity_write` nie zapisze w ich miejsce innych danych. Zapisy przez `live_block_entity_write` nie wywołują powiadomienia. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, współrzędne X, Y i Z jako `i32` i stan bloku jako `u32` (wszystko w porządku little-endian), a następnie bieżącą zawartość bytu bloku w formacie zwracanym przez `live_block_entity_read`. |
+| `block_entity_data` | 24 | Serwer zapisał dane NBT w jednym z bytów blokowych wtyczki. Dane mogą pochodzić z komend `/data`, `/setblock`, `/fill` i `/clone`, ze struktury lub z przedmiotu użytego do postawienia bloku. Wywołanie następuje również, gdy byt pojawił się w świecie bez wywołania `place` bloku, z danymi NBT lub bez nich. Tak działa opcja `strict` komend `/setblock`, `/fill`, `/clone` i `/place template`. Powiadomienie trafia do wtyczki pod koniec danego kroku, po wywołaniu `place` bloku, jeśli miało ono miejsce. Dane umieszczone przez strukturę, również w generowanym chunku, zawierają pole `calcite:placed` typu bajt o wartości 1, dopóki `live_block_entity_write` nie zapisze w ich miejsce innych danych. Zapisy przez `live_block_entity_write` nie wywołują powiadomienia. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, współrzędne X, Y i Z jako `i32` i stan bloku jako `u32` (wszystko w porządku little-endian), a następnie bieżącą zawartość bytu blokowego w formacie zwracanym przez `live_block_entity_read`. |
 | `container_read` | 25 | Lej, wagonik z lejem, podajnik lub wytwarzacz próbuje włożyć stos do jednego z bloków wtyczki z polem `container` w definicji albo wyjąć z niego stos. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, współrzędne X, Y i Z jako `i32`, stan bloku jako `u32` i stronę, z której następuje dostęp, jako `u32`. Wszystkie liczby są zapisane w porządku little-endian. Jeśli nie ma tam teraz kontenera, nie zwracaj nic. W przeciwnym razie zwróć bajt o wartości 1, a po nim dla każdego kolejnego slotu dostępnego z tej strony jego numer i długość stosu jako `u32` w porządku little-endian oraz sam stos. |
 | `container_may` | 26 | Czy do slotu zwróconego przez `container_read` można włożyć stos zgodnie z `canPlaceItem` i `canPlaceItemThroughFace` lub wyjąć go zgodnie z `canTakeItem` i `canTakeItemThroughFace`. Na wejściu wtyczka otrzymuje dane jak dla `container_read`, następnie numer slotu i wartość 1 przy wyjmowaniu lub 0 przy wkładaniu (obie liczby jako `u32` w porządku little-endian), a na końcu wkładany stos lub całą zawartość slotu przy wyjmowaniu. Zwróć bajt o wartości 1, jeśli operacja jest dozwolona, lub 0 w przeciwnym razie. Wtyczka obsługująca `container_fits` otrzymuje to zapytanie tylko przy wyjmowaniu stosu. |
 | `container_set` | 27 | Slot zwrócony przez `container_read` zawiera teraz inny stos. Na wejściu wtyczka otrzymuje dane jak dla `container_read`, a następnie numer slotu jako `u32` w porządku little-endian i stos. |
-| `chunk_watch` | 28 | Klient gracza za chwilę otrzyma chunk zawierający byty bloków wtyczki. Zapisz ostatnie zmiany w tych bytach za pomocą `live_block_entity_write`, aby klient otrzymał aktualne dane. Na wejściu wtyczka otrzymuje uchwyt gracza jako `u64` w porządku little-endian, a następnie dane jak dla `chunk_load`. |
+| `chunk_watch` | 28 | Klient gracza za chwilę otrzyma chunk zawierający byty blokowe wtyczki. Zapisz ostatnie zmiany w tych bytach za pomocą `live_block_entity_write`, aby klient otrzymał aktualne dane. Na wejściu wtyczka otrzymuje uchwyt gracza jako `u64` w porządku little-endian, a następnie dane jak dla `chunk_load`. |
 | `block_fit` | 29 | Komenda `/setblock` lub `/fill` za chwilę postawi jeden z bloków wtyczki, którego definicja zawiera funkcję zwrotną `shape`, albo blok taki właśnie postawiono w ramach struktury (`updateFromNeighbourShapes`). Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, współrzędne X, Y i Z jako `i32` i stan bloku jako `u32`, wszystko w porządku little-endian. Zwróć stan bloku dopasowany do sąsiednich bloków jako `u32` w porządku little-endian albo nie zwracaj nic, aby pozostawić stan bez zmian. Właściwości podane w komendzie zachowują swoje wartości. |
 | `projectile_hit` | 30 | Pocisk trafił w dowolny blok. Wtyczka otrzymuje powiadomienie, jeśli co najmniej jeden z jej bloków ma funkcję zwrotną `projectile`. Wywołanie następuje pod koniec kroku, w którym doszło do trafienia. Rzucony przedmiot już wtedy zniknął, a skutki trafienia już wystąpiły, chyba że blok pochłonął pocisk zgodnie z polem `absorbs` swojej definicji. Na wejściu wtyczka otrzymuje kolejno uchwyty świata, pocisku i jego właściciela jako `u64` (ostatni uchwyt ma wartość 0, jeśli właściciel nie jest obecnym tu graczem), współrzędne X, Y i Z bloku jako `i32`, stan bloku i trafioną ścianę jako `u32`, punkt trafienia jako trzy wartości `f64`, typ pocisku poprzedzony jego długością jako `u32`, a na końcu stos odpowiadający rzuconemu przedmiotowi lub strzale, jeśli taki stos istnieje. Wszystkie liczby są zapisane w porządku little-endian. |
-| `block_entity_read` | 31 | Serwer za chwilę odczyta jeden z bytów bloków wtyczki. Odczyt może wynikać z komendy `/data`, `/clone`, `/loot` lub `/execute if` albo z tego, że gracz zapisuje strukturę za pomocą bloku struktur, wybiera blok wraz z danymi lub kopiuje go skrótem F3+I. Zapisz zmiany za pomocą `live_block_entity_write`. Blok struktur, w którym zapis uruchamia sygnał czerwonego kamienia, odczytuje ostatnio zapisane dane. Dane wejściowe jak dla `block_fit`. Bez odpowiedzi. |
+| `block_entity_read` | 31 | Serwer za chwilę odczyta jeden z bytów blokowych wtyczki. Odczyt może wynikać z komendy `/data`, `/clone`, `/loot` lub `/execute if` albo z tego, że gracz zapisuje strukturę za pomocą bloku struktur, wybiera blok wraz z danymi lub kopiuje go skrótem F3+I. Zapisz zmiany za pomocą `live_block_entity_write`. Blok struktur, w którym zapis uruchamia sygnał czerwonego kamienia, odczytuje ostatnio zapisane dane. Dane wejściowe jak dla `block_fit`. Bez odpowiedzi. |
 | `block_mined` | 32 | Gracz zniszczył blok. Wywołanie następuje tuż po tym, jak `mineBlock` zmniejszyło trwałość trzymanego przedmiotu, ale zanim cokolwiek wypadnie z bloku. Na wejściu wtyczka otrzymuje kolejno uchwyty gracza i świata jako `u64`, współrzędne X, Y i Z jako `i32`, poprzedni stan bloku jako `u32`, wartość 1 typu `u32`, jeśli wywołano `mineBlock`, lub 0 w trybie kreatywnym, a następnie stos, który gracz trzyma teraz w głównej ręce. Wszystkie liczby są zapisane w porządku little-endian. Bez odpowiedzi. |
 | `entity_hit` | 33 | Żywy byt został trafiony w wyniku ataku gracza lub pchnięcia włócznią. Wywołanie następuje tuż przed metodą `hurtEnemy` broni, gdy obrażenia zostały już zadane, ale broń nie straciła jeszcze trwałości. Wskazana ręka to ta, w której znajduje się broń. Podczas wywołania nie można odczytywać ani zmieniać danych stojaka na zbroję. Na wejściu wtyczka otrzymuje `EntityInteractCall`. Bez odpowiedzi. |
 | `entity_seen` | 40 | Gracz zaczyna widzieć byt, dla którego wtyczka zażądała powiadomienia przez `live_entity_spawn_data`. Na wejściu wtyczka otrzymuje `LiveEntityCall`, a następnie uchwyt gracza jako `u64` w porządku little-endian. Zwróć dodatkowe dane, które gracz ma otrzymać wraz z bytem, albo nie zwracaj nic, jeśli ma otrzymać tylko standardowe pakiety bytu. |
@@ -392,13 +392,13 @@ Odbiorcy powiadomienia wysyłanego przez `live_block_update`.
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
-| `neighbors` | 0 | `updateNeighborsAt` — sześć sąsiednich bloków. |
-| `neighbors_except` | 1 | `updateNeighborsAtExceptFromFacing` — sąsiednie bloki z wyjątkiem bloku po stronie wskazanej przez `side`. |
-| `comparators` | 2 | `updateNeighbourForOutputSignal` — komparatory odczytujące sygnał z bloku. |
+| `neighbors` | 0 | `updateNeighborsAt`: sześć sąsiednich bloków. |
+| `neighbors_except` | 1 | `updateNeighborsAtExceptFromFacing`: sąsiednie bloki z wyjątkiem bloku po stronie wskazanej przez `side`. |
+| `comparators` | 2 | `updateNeighbourForOutputSignal`: komparatory odczytujące sygnał z bloku. |
 | `one` | 3 | `neighborChanged` dla samego bloku. |
-| `clients` | 4 | `sendBlockUpdated` — serwer ponownie wysyła klientom blok i jego byt. |
-| `shapes` | 5 | `updateNeighbourShapes` — sąsiednie bloki dopasowują swoje kształty do stanu `source` w danym miejscu. |
-| `indirect` | 6 | `updateIndirectNeighbourShapes` — dalsze bloki, na które wpływa stan `source` w danym miejscu, jak w przypadku pyłu czerwonego kamienia. |
+| `clients` | 4 | `sendBlockUpdated`: serwer ponownie wysyła klientom blok i jego byt. |
+| `shapes` | 5 | `updateNeighbourShapes`: sąsiednie bloki dopasowują swoje kształty do stanu `source` w danym miejscu. |
+| `indirect` | 6 | `updateIndirectNeighbourShapes`: dalsze bloki, na które wpływa stan `source` w danym miejscu, jak w przypadku pyłu czerwonego kamienia. |
 
 ### LiveSignal
 
@@ -406,11 +406,11 @@ Rodzaj sygnału czerwonego kamienia odczytywanego przez `live_signal`.
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
-| `best` | 0 | `getBestNeighborSignal` — najsilniejszy sygnał, jaki blok otrzymuje od sąsiednich bloków. |
-| `from` | 1 | `getSignal` — sygnał, który blok na podanej pozycji przekazuje blokowi po stronie przeciwnej do wskazanej przez `side`. |
-| `direct_from` | 2 | `getDirectSignal` — kierunek jak dla `from`. |
-| `direct_to` | 3 | `getDirectSignalTo` — najsilniejszy bezpośredni sygnał, jaki blok otrzymuje od sąsiednich bloków. |
-| `analog` | 4 | `getAnalogOutputSignal` — sygnał, który odczytuje z bloku komparator po stronie wskazanej przez `side`. |
+| `best` | 0 | `getBestNeighborSignal`: najsilniejszy sygnał, jaki blok otrzymuje od sąsiednich bloków. |
+| `from` | 1 | `getSignal`: sygnał, który blok na podanej pozycji przekazuje blokowi po stronie przeciwnej do wskazanej przez `side`. |
+| `direct_from` | 2 | `getDirectSignal`: kierunek jak dla `from`. |
+| `direct_to` | 3 | `getDirectSignalTo`: najsilniejszy bezpośredni sygnał, jaki blok otrzymuje od sąsiednich bloków. |
+| `analog` | 4 | `getAnalogOutputSignal`: sygnał, który odczytuje z bloku komparator po stronie wskazanej przez `side`. |
 
 ### TranslateFlag
 
@@ -448,25 +448,25 @@ Funkcje zwrotne niestandardowego bloku wymienione w polu `callbacks` jego defini
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
-| `neighbor` | 1 | `neighborChanged` — zmienił się sąsiedni blok. Wywołanie następuje po wykonaniu metody szablonu, o ile blok nadal jest w tym samym stanie. Na wejściu wtyczka otrzymuje `BlockNeighborCall`, a instancja live dodatkowo pozycję zmiany jako `BlockPos`. |
-| `tick` | 2 | `tick` — wykonano tick zaplanowany na pozycji bloku. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockTickCall`. |
-| `random_tick` | 4 | `randomTick` — blok otrzymał losowy tick. Stany tego bloku podlegają losowym tickom. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockTickCall`. |
-| `use` | 8 | `useWithoutItem` i `useItemOn` — gracz użył bloku. Wywołanie następuje przed wykonaniem metody szablonu. Na wejściu wtyczka otrzymuje `BlockUseCall`. |
-| `break` | 16 | `playerDestroy` — gracz zniszczył blok. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockBreakCall`. |
-| `place` | 32 | `onPlace` — postawiono blok. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockPlaceCall`. |
+| `neighbor` | 1 | `neighborChanged`: zmienił się sąsiedni blok. Wywołanie następuje po wykonaniu metody szablonu, o ile blok nadal jest w tym samym stanie. Na wejściu wtyczka otrzymuje `BlockNeighborCall`, a instancja live dodatkowo pozycję zmiany jako `BlockPos`. |
+| `tick` | 2 | `tick`: wykonano tick zaplanowany na pozycji bloku. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockTickCall`. |
+| `random_tick` | 4 | `randomTick`: blok otrzymał losowy tick. Stany tego bloku podlegają losowym tickom. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockTickCall`. |
+| `use` | 8 | `useWithoutItem` i `useItemOn`: gracz użył bloku. Wywołanie następuje przed wykonaniem metody szablonu. Na wejściu wtyczka otrzymuje `BlockUseCall`. |
+| `break` | 16 | `playerDestroy`: gracz zniszczył blok. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockBreakCall`. |
+| `place` | 32 | `onPlace`: postawiono blok. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockPlaceCall`. |
 | `remove` | 64 | Blok został zastąpiony innym blokiem. Na wejściu wtyczka otrzymuje `BlockPlaceCall`, gdzie `state` oznacza poprzedni stan bloku, a `old` stan obecny. Jeśli w polu `moved` ustawiono flagę `skip_side_effects`, zawartość bloku nie wypada. |
-| `shape` | 128 | `updateShape` — sąsiedni blok zmienił kształt. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockNeighborCall`, gdzie `source` wskazuje sąsiedni blok, a `orientation` określa jego położenie względem tego bloku (0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód). |
-| `inside` | 256 | `entityInside` — podczas ruchu w obrębie ticka obszar kolizji bytu wszedł w przestrzeń bloku, niezależnie od jego kształtu. Wywołanie następuje raz w danym ticku dla każdego takiego bloku, po przetworzeniu ticka wszystkich bytów w danym świecie, a w przypadku gracza po jego własnym ticku. Na wejściu wtyczka otrzymuje `BlockEntityCall`. |
+| `shape` | 128 | `updateShape`: sąsiedni blok zmienił kształt. Wywołanie następuje po wykonaniu metody szablonu. Na wejściu wtyczka otrzymuje `BlockNeighborCall`, gdzie `source` wskazuje sąsiedni blok, a `orientation` określa jego położenie względem tego bloku (0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód). |
+| `inside` | 256 | `entityInside`: podczas ruchu w obrębie ticka obszar kolizji bytu wszedł w przestrzeń bloku, niezależnie od jego kształtu. Wywołanie następuje raz w danym ticku dla każdego takiego bloku, po przetworzeniu ticka wszystkich bytów w danym świecie, a w przypadku gracza po jego własnym ticku. Na wejściu wtyczka otrzymuje `BlockEntityCall`. |
 | `land` | 512 | Byt poruszył się i znajduje się na tym bloku według `getOnPosLegacy`. Wywołanie następuje przy każdym własnym ruchu bytu, gdy stoi on na bloku, niezależnie od tego, czy na niego spadł. Odbywa się po tych samych tickach co `inside`. Na wejściu wtyczka otrzymuje `BlockEntityCall`. |
-| `step_on` | 1024 | `stepOn` — byt stoi na tym bloku w chwili, gdy gra w danym ticku przetwarza wpływ bloków na byt. Wywołanie następuje co tick, po tych samych tickach co `inside`. Na wejściu wtyczka otrzymuje `BlockEntityCall`. |
-| `fall_on` | 2048 | `fallOn` — byt upadł na blok. Na wejściu wtyczka otrzymuje `BlockEntityCall`, gdzie `amount` określa wysokość upadku. Wywołanie następuje przed zadaniem obrażeń od upadku, a w przypadku bytów innych niż gracz po tych samych tickach co `inside`. Odpowiedź 1 zapobiega obrażeniom, a w przypadku wagonika chroni jego pasażerów. W przeciwnym razie o tym, jaką część wysokości upadku uwzględnić, decyduje pole `fall_damage` bloku lub typ bloku wskazany w `counts_as`. Odpowiedź nie ma wpływu na spadający blok ani na wybuchający wagonik z TNT. |
-| `projectile` | 4096 | `onProjectileHit` — pocisk trafił w blok. Na wejściu wtyczka otrzymuje `BlockEntityCall`, gdzie `side` i `at` określają miejsce trafienia, a `by` wskazuje gracza, który wystrzelił pocisk. Sam pocisk może już nie istnieć. |
+| `step_on` | 1024 | `stepOn`: byt stoi na tym bloku w chwili, gdy gra w danym ticku przetwarza wpływ bloków na byt. Wywołanie następuje co tick, po tych samych tickach co `inside`. Na wejściu wtyczka otrzymuje `BlockEntityCall`. |
+| `fall_on` | 2048 | `fallOn`: byt upadł na blok. Na wejściu wtyczka otrzymuje `BlockEntityCall`, gdzie `amount` określa wysokość upadku. Wywołanie następuje przed zadaniem obrażeń od upadku, a w przypadku bytów innych niż gracz po tych samych tickach co `inside`. Odpowiedź 1 zapobiega obrażeniom, a w przypadku wagonika chroni jego pasażerów. W przeciwnym razie o tym, jaką część wysokości upadku uwzględnić, decyduje pole `fall_damage` bloku lub typ bloku wskazany w `counts_as`. Odpowiedź nie ma wpływu na spadający blok ani na wybuchający wagonik z TNT. |
+| `projectile` | 4096 | `onProjectileHit`: pocisk trafił w blok. Na wejściu wtyczka otrzymuje `BlockEntityCall`, gdzie `side` i `at` określają miejsce trafienia, a `by` wskazuje gracza, który wystrzelił pocisk. Sam pocisk może już nie istnieć. |
 | `minecart` | 8192 | Po bloku będącym torem przejechał wagonik. Wywołanie następuje w każdym ticku, a przy włączonym `minecart_improvements` na pierwszym torze w danym ticku. Odbywa się po tych samych tickach co `inside`. Na wejściu wtyczka otrzymuje `BlockEntityCall`. |
 | `neighbor_changed_entity` | 16384 | Zmieniła się wartość, którą komparator odczytuje z sąsiedniego bloku na północy, południu, zachodzie lub wschodzie, np. w wyniku zmiany zawartości kontenera. Na wejściu wtyczka otrzymuje `BlockNeighborCall`, gdzie `source` wskazuje sąsiedni blok, a instancja live dodatkowo jego pozycję jako `BlockPos`. |
-| `before_break` | 32768 | `playerWillDestroy` — gracz niszczy blok. Blok i jego byt wciąż istnieją. Na wejściu wtyczka otrzymuje `BlockBreakCall`. Po zwróceniu 1 blok pozostaje w stanie, w jakim zostawiła go wtyczka, i nic z niego nie wypada, tak jak wtedy, gdy `removeBlock` niczego nie zmienia. |
-| `drops` | 65536 | `getDrops` — przy włączonym `block_drops` wtyczka ustala, co za chwilę wypadnie z bloku, zastępując tabelę łupów. Na wejściu otrzymuje `BlockEntityCall`, gdzie `entity` wskazuje byt, który zniszczył blok, lub ma wartość 0, a `amount` podaje promień wybuchu, który zniszczył blok, lub ma wartość 0. Dalej znajduje się narzędzie w postaci stosu w formacie używanym przez funkcje live. Jeśli nie było narzędzia, dalszych danych nie ma. Gdy blok niszczy gracz, blok i jego byt wciąż istnieją. W pozostałych przypadkach wywołanie następuje pod koniec kroku, przed metodą `remove` bloku. Zwróć kolejno wszystkie stosy, które mają wypaść, poprzedzając każdy jego długością w postaci `u32` w porządku little-endian. Jeśli wywołanie się nie powiedzie, o łupach decyduje tabela łupów. Gdy wtyczka odbiera zdarzenie przez `live_event`, nie zwraca odpowiedzi i sama wyrzuca stosy. |
-| `pick` | 131072 | `getCloneItemStack` — gracz wybiera blok. Na wejściu wtyczka otrzymuje `BlockEntityCall`, gdzie `entity` wskazuje gracza, a `amount` ma wartość 1, jeśli na stos mają też trafić dane bloku, lub 0 w przeciwnym razie. Zwróć stos poprzedzony jego długością w postaci `u32` w porządku little-endian albo nie zwracaj nic, jeśli nie ma stosu. Jeśli wywołanie się nie powiedzie, gra wybiera przedmiot wskazany w polu `picked` danego stanu, a w razie jego braku przedmiot odpowiadający blokowi. |
-| `open` | 262144 | `DoorBlock.setOpen` — mob lub ładunek wiatru otwiera albo zamyka blok z polem `door` w definicji. Na wejściu wtyczka otrzymuje `BlockEntityCall`, gdzie `entity` wskazuje moba lub ma wartość 0, a `amount` wynosi 1 przy otwieraniu i 0 przy zamykaniu. Wtyczka ustawia stan bloku, odtwarza dźwięk i wywołuje zdarzenie gry. Bez tej funkcji zwrotnej zmienia się tylko pole `open`. |
+| `before_break` | 32768 | `playerWillDestroy`: gracz niszczy blok. Blok i jego byt wciąż istnieją. Na wejściu wtyczka otrzymuje `BlockBreakCall`. Po zwróceniu 1 blok pozostaje w stanie, w jakim zostawiła go wtyczka, i nic z niego nie wypada, tak jak wtedy, gdy `removeBlock` niczego nie zmienia. |
+| `drops` | 65536 | `getDrops`: przy włączonym `block_drops` wtyczka ustala, co za chwilę wypadnie z bloku, zastępując tabelę łupów. Na wejściu otrzymuje `BlockEntityCall`, gdzie `entity` wskazuje byt, który zniszczył blok, lub ma wartość 0, a `amount` podaje promień wybuchu, który zniszczył blok, lub ma wartość 0. Dalej znajduje się narzędzie w postaci stosu w formacie używanym przez funkcje live. Jeśli nie było narzędzia, dalszych danych nie ma. Gdy blok niszczy gracz, blok i jego byt wciąż istnieją. W pozostałych przypadkach wywołanie następuje pod koniec kroku, przed metodą `remove` bloku. Zwróć kolejno wszystkie stosy, które mają wypaść, poprzedzając każdy jego długością w postaci `u32` w porządku little-endian. Jeśli wywołanie się nie powiedzie, o łupach decyduje tabela łupów. Gdy wtyczka odbiera zdarzenie przez `live_event`, nie zwraca odpowiedzi i sama wyrzuca stosy. |
+| `pick` | 131072 | `getCloneItemStack`: gracz wybiera blok. Na wejściu wtyczka otrzymuje `BlockEntityCall`, gdzie `entity` wskazuje gracza, a `amount` ma wartość 1, jeśli na stos mają też trafić dane bloku, lub 0 w przeciwnym razie. Zwróć stos poprzedzony jego długością w postaci `u32` w porządku little-endian albo nie zwracaj nic, jeśli nie ma stosu. Jeśli wywołanie się nie powiedzie, gra wybiera przedmiot wskazany w polu `picked` danego stanu, a w razie jego braku przedmiot odpowiadający blokowi. |
+| `open` | 262144 | `DoorBlock.setOpen`: mob lub ładunek wiatru otwiera albo zamyka blok z polem `door` w definicji. Na wejściu wtyczka otrzymuje `BlockEntityCall`, gdzie `entity` wskazuje moba lub ma wartość 0, a `amount` wynosi 1 przy otwieraniu i 0 przy zamykaniu. Wtyczka ustawia stan bloku, odtwarza dźwięk i wywołuje zdarzenie gry. Bez tej funkcji zwrotnej zmienia się tylko pole `open`. |
 
 ### EntityCallback
 
@@ -486,12 +486,12 @@ Funkcje zwrotne niestandardowego przedmiotu wymienione w polu `callbacks` jego d
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
-| `use_tick` | 1 | `onUseTick` — gracz używał przedmiotu przez kolejny tick. Wywołanie następuje przed odjęciem tego ticka od pozostałego czasu użycia. W przypadku przedmiotów do spożycia najpierw pojawiają się cząsteczki i odtwarzany jest dźwięk. Dla stosu z komponentem `minecraft:kinetic_weapon` funkcja nie jest wywoływana. Na wejściu wtyczka otrzymuje `ItemUseCall`. |
-| `finish` | 2 | `finishUsingItem` — upłynęły wszystkie ticki potrzebne do użycia przedmiotu. Na wejściu wtyczka otrzymuje `ItemUseCall`. Zwróć 1, jeśli wtyczka obsłużyła użycie przedmiotu. W ręce gracza pozostanie wtedy to, co trzymał w niej po wywołaniu. W przeciwnym razie przedmiot zostanie zużyty zgodnie z komponentem `minecraft:consumable`. W obu przypadkach gra następnie stosuje czas odnowienia i komponent `minecraft:use_remainder`. |
-| `release` | 4 | `releaseUsing` — gracz zwolnił przycisk przed zakończeniem używania przedmiotu, nadal trzymając ten sam przedmiot. Na wejściu wtyczka otrzymuje `ItemUseCall`. Zwróć 1, jeśli wtyczka wykonała akcję. Gra zastosuje wtedy czas odnowienia i komponent `minecraft:use_remainder`. |
-| `stacked_on` | 8 | `overrideStackedOnOther` — gracz kliknął slot, trzymając ten przedmiot na kursorze. Na wejściu wtyczka otrzymuje `ItemClickCall`. Aby zachować standardowy efekt kliknięcia, nie zwracaj nic. Aby go zmienić, zwróć nową zawartość slotu, a następnie kursora. Każdy stos poprzedź jego długością jako `u32` w porządku little-endian. Jeśli slot nie dopuszcza takiej zmiany, gra jej nie wprowadza, a kliknięcie nie ma skutku. |
-| `stacked_on_me` | 16 | `overrideOtherStackedOnMe` — gracz kliknął slot zawierający ten przedmiot. Kursor był pusty albo znajdował się na nim inny stos, który nie obsłużył kliknięcia. Dane wejściowe i odpowiedź mają taki sam format jak dla `stacked_on`. |
-| `dispense` | 32 | `DispenseBehavior.execute` — dozownik wybrał ten przedmiot do wydania. Na wejściu wtyczka otrzymuje `ItemDispenseCall`. Zwróć 1, aby zużyć jeden przedmiot ze stosu i wywołać dźwięk oraz dym dozownika. W przeciwnym razie o wyniku decyduje komponent `minecraft:dispense_behavior` przedmiotu. |
+| `use_tick` | 1 | `onUseTick`: gracz używał przedmiotu przez kolejny tick. Wywołanie następuje przed odjęciem tego ticka od pozostałego czasu użycia. W przypadku przedmiotów do spożycia najpierw pojawiają się cząsteczki i odtwarzany jest dźwięk. Dla stosu z komponentem `minecraft:kinetic_weapon` funkcja nie jest wywoływana. Na wejściu wtyczka otrzymuje `ItemUseCall`. |
+| `finish` | 2 | `finishUsingItem`: upłynęły wszystkie ticki potrzebne do użycia przedmiotu. Na wejściu wtyczka otrzymuje `ItemUseCall`. Zwróć 1, jeśli wtyczka obsłużyła użycie przedmiotu. W ręce gracza pozostanie wtedy to, co trzymał w niej po wywołaniu. W przeciwnym razie przedmiot zostanie zużyty zgodnie z komponentem `minecraft:consumable`. W obu przypadkach gra następnie stosuje czas odnowienia i komponent `minecraft:use_remainder`. |
+| `release` | 4 | `releaseUsing`: gracz zwolnił przycisk przed zakończeniem używania przedmiotu, nadal trzymając ten sam przedmiot. Na wejściu wtyczka otrzymuje `ItemUseCall`. Zwróć 1, jeśli wtyczka wykonała akcję. Gra zastosuje wtedy czas odnowienia i komponent `minecraft:use_remainder`. |
+| `stacked_on` | 8 | `overrideStackedOnOther`: gracz kliknął slot, trzymając ten przedmiot na kursorze. Na wejściu wtyczka otrzymuje `ItemClickCall`. Aby zachować standardowy efekt kliknięcia, nie zwracaj nic. Aby go zmienić, zwróć nową zawartość slotu, a następnie kursora. Każdy stos poprzedź jego długością jako `u32` w porządku little-endian. Jeśli slot nie dopuszcza takiej zmiany, gra jej nie wprowadza, a kliknięcie nie ma skutku. |
+| `stacked_on_me` | 16 | `overrideOtherStackedOnMe`: gracz kliknął slot zawierający ten przedmiot. Kursor był pusty albo znajdował się na nim inny stos, który nie obsłużył kliknięcia. Dane wejściowe i odpowiedź mają taki sam format jak dla `stacked_on`. |
+| `dispense` | 32 | `DispenseBehavior.execute`: dozownik wybrał ten przedmiot do wydania. Na wejściu wtyczka otrzymuje `ItemDispenseCall`. Zwróć 1, aby zużyć jeden przedmiot ze stosu i wywołać dźwięk oraz dym dozownika. W przeciwnym razie o wyniku decyduje komponent `minecraft:dispense_behavior` przedmiotu. |
 
 ### GoalSelector
 
@@ -827,7 +827,7 @@ Rodzaj światła odczytywanego przez `live_light`.
 | --- | --- | --- |
 | `sky` | 0 | Światło nieba bez nocnego przyciemnienia. |
 | `block` | 1 | Światło emitowane przez bloki. |
-| `both` | 2 | `getMaxLocalRawBrightness` — wyższy z dwóch poziomów światła po uwzględnieniu bieżącego przyciemnienia nieba. |
+| `both` | 2 | `getMaxLocalRawBrightness`: wyższy z dwóch poziomów światła po uwzględnieniu bieżącego przyciemnienia nieba. |
 
 ### LiveEntities
 
@@ -857,7 +857,7 @@ Sposób przemieszczania bytu przez `live_entity_place`.
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
 | `set` | 0 | `setPos` wraz z ustawieniem obrotu bytu. Klienci widzą ruch bytu do nowej pozycji. W przypadku gracza zmiana zachodzi tylko po stronie serwera. |
-| `teleport` | 1 | `teleportTo` — klienci od razu widzą byt na nowej pozycji. |
+| `teleport` | 1 | `teleportTo`: klienci od razu widzą byt na nowej pozycji. |
 
 ### LiveMover
 

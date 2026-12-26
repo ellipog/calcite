@@ -34,7 +34,7 @@ export const SERVER_PL: ServerDict = {
 		},
 		profile: {
 			title: 'Profiler',
-			description: 'Sprawdź przebieg ticków w Calcite, wykresy płomieniowe, najbardziej obciążające byty i byty bloków, mapy cieplne chunków oraz nagłe skoki opóźnień.',
+			description: 'Sprawdź przebieg ticków w Calcite, wykresy płomieniowe, najbardziej obciążające byty i byty blokowe, mapy cieplne chunków oraz nagłe skoki opóźnień.',
 			kicker: 'Profil',
 			private: {
 				title: 'Profil prywatny',

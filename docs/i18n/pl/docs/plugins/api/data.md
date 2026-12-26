@@ -7,7 +7,7 @@ description: Zapisuj dane gracza, bytu, chunka, świata lub całego serwera i od
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Rekordy NBT zarządzane przez hosta dla poszczególnych graczy, bytów, chunków i światów lub dla instancji globalnej, zapisywane razem ze światem oraz w dzienniku odzyskiwania danych (D36).
+Rekordy NBT zarządzane przez hosta dla poszczególnych graczy, bytów, chunków i światów lub dla instancji globalnej, zapisywane razem ze światem oraz w dzienniku ratunkowym (D36).
 
 ## data_read
 
@@ -32,7 +32,7 @@ Wynik: `bytes`. Rekord w postaci złożonego znacznika NBT. Jeśli rekord jeszcz
 
 ## data_write
 
-Zapisuje rekord, który trafia do dziennika odzyskiwania i jest zapisywany wraz ze światem podczas automatycznego zapisu.
+Zapisuje rekord, który trafia do dziennika ratunkowego i jest zapisywany wraz ze światem podczas automatycznego zapisu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

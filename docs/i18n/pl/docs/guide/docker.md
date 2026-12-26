@@ -146,8 +146,8 @@ Aby zaktualizować serwer, zmień tag w polu `image:`, a następnie wykonaj `doc
 
 Każdy panel ma własny szablon (egg).
 
-- Pterodactyl — [`docker/eggs/pterodactyl/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pterodactyl/egg-calcite.json)
-- Pelican — [`docker/eggs/pelican/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pelican/egg-calcite.json)
+- Pterodactyl: [`docker/eggs/pterodactyl/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pterodactyl/egg-calcite.json)
+- Pelican: [`docker/eggs/pelican/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pelican/egg-calcite.json)
 
 Zaimportuj szablon w części administracyjnej panelu. W panelu Pterodactyl wybierz „Nests → Import Egg”, a w panelu Pelican „Eggs → Import”. Następnie utwórz serwer z tego szablonu. Serwery działają w obrazie `ghcr.io/ellipog/calcite-runtime:bookworm`. Instalator pobiera Calcite z GitHub Releases.
 

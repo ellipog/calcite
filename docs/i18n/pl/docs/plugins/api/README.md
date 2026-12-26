@@ -9,7 +9,7 @@ Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/ca
 
 Wersja 1.26 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
-Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM — liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
+Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM: liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
 
 ## Konwencja wywołań {#calling-convention}
 
@@ -44,7 +44,7 @@ Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne kor
 | [Funkcje obsługi zdarzeń](event.md) | Subskrypcje zdarzeń, modyfikowanie i anulowanie bieżącego zdarzenia oraz zdarzenia definiowane przez wtyczki. |
 | [Polecenia](command.md) | Drzewa poleceń Brigadier rejestrowane podczas ładowania, odpowiedzi dla nadawców i polecenia konsoli. |
 | [Uprawnienia](permission.md) | Węzły uprawnień, ich wartości domyślne dla poszczególnych poziomów operatora oraz sprawdzanie uprawnień. |
-| [Dane trwałe i dane sesji](data.md) | Rekordy NBT zarządzane przez hosta dla poszczególnych graczy, bytów, chunków i światów lub dla instancji globalnej, zapisywane razem ze światem oraz w dzienniku odzyskiwania danych (D36). |
+| [Dane trwałe i dane sesji](data.md) | Rekordy NBT zarządzane przez hosta dla poszczególnych graczy, bytów, chunków i światów lub dla instancji globalnej, zapisywane razem ze światem oraz w dzienniku ratunkowym (D36). |
 | [Konfiguracja](config.md) | Plik `config.toml` wtyczki. |
 | [Zadania](task.md) | Zadania opóźnione i cykliczne, które podążają za właścicielem między regionami. |
 | [Wiadomości](message.md) | Wiadomości przesyłane między instancjami wtyczki oraz do innych wtyczek, dostarczane w ustalonej kolejności na barierze synchronizacji (D16, D50). |
@@ -158,7 +158,7 @@ Wtyczka zgłasza zapotrzebowanie na uprawnienia w pliku `plugin.toml`. Domyślni
 | --- | --- | --- | --- |
 | `events` | 0 | tak | Wtyczka może subskrybować zdarzenia i zmieniać ich wynik. |
 | `commands` | 1 | tak | Wtyczka może rejestrować komendy i odpowiadać ich nadawcom. |
-| `world_write` | 2 | tak | Wtyczka może modyfikować bloki, byty bloków, byty i ekwipunki. |
+| `world_write` | 2 | tak | Wtyczka może modyfikować bloki, byty blokowe, byty i ekwipunki. |
 | `player_admin` | 3 | tak | Wtyczka może wyrzucać graczy z serwera, przenosić ich na inne serwery oraz zmieniać ich tryb gry lub umiejętności. |
 | `persistence` | 4 | tak | Wtyczka może przechowywać dane trwałe i dane sesji obok danych świata (D36). |
 | `messaging` | 5 | tak | Wtyczka może wysyłać wiadomości do innych wtyczek, definiować zdarzenia wtyczek oraz eksportować i wywoływać usługi. |
@@ -179,7 +179,7 @@ Wtyczka zgłasza zapotrzebowanie na uprawnienia w pliku `plugin.toml`. Domyślni
 | `moderation` | 20 | nie | Wtyczka może sprawdzać, którym graczom zablokowano dostęp do serwera, nakładać takie blokady i warunkowo je zdejmować. |
 | `mine_as_player` | 21 | nie | Po wydobyciu bloku przez gracza wtyczka może zlecić dodatkowe akcje wydobycia na zasadach trybu przetrwania. Przy ustawieniu `require-trusted-plugins=true` nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
 | `protect_mining` | 22 | nie | Wtyczka może zablokować wydobycie przez gracza, zanim blok zostanie usunięty. Przy ustawieniu `require-trusted-plugins=true` nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
-| `action_audit` | 23 | nie | Wtyczka może odczytywać dane bytów bloków i ekwipunków z zapisów poszczególnych akcji oraz blokować wydobycie przed rozpoczęciem symulacji. Przy ustawieniu `require-trusted-plugins=true` nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
+| `action_audit` | 23 | nie | Wtyczka może odczytywać dane bytów blokowych i ekwipunków z zapisów poszczególnych akcji oraz blokować wydobycie przed rozpoczęciem symulacji. Przy ustawieniu `require-trusted-plugins=true` nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
 | `udp_listen` | 24 | nie | Wtyczka może nasłuchiwać przychodzących datagramów UDP i odpowiadać nadawcom, od których niedawno odebrała dane. Przy ustawieniu `require-trusted-plugins=true` nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
 | `mine_from_origin` | 25 | nie | Wtyczka może wywołać `try_break_as_player` poza zwykłym zasięgiem gracza, w odległości do 16 bloków od pierwotnego miejsca wydobycia lub w zasięgu ustalonym przez operatora dla tej wtyczki. Wymagane jest też uprawnienie `mine_as_player`. Przy ustawieniu `require-trusted-plugins=true` nawet zaufana wtyczka musi otrzymać oba uprawnienia wprost. |
 | `mining_observer` | 26 | nie | Wtyczka ma ograniczony dostęp do danych o przebiegu wydobycia i o tym, jak wyświetlane są pobliskie bloki. W trybie ścisłym nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
