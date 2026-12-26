@@ -3868,6 +3868,10 @@ pub struct Level {
     // saved, or changed by a run since they were lit. Each is saved as it unloads, and as the
     // server stops, as vanilla saves a chunk it's marked unsaved (D258).
     unsaved: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The chunks with a comparator whose output changed since they were last saved, which alone has
+    // none saved, as in vanilla. Only a hot restart saves them for it, `save_all_kept`, as the world
+    // goes on there as it was (CAL-2937).
+    outputs_changed: OpenHashSet<i64> = OpenHashSet<i64>()
     // The blending data the generator worked out for old chunks, with their heights, which an
     // old chunk's save writes, as vanilla's chunk keeps the `BlendingData` its neighbours'
     // generation worked out (CAL-502).
@@ -23933,6 +23937,7 @@ impl Level {
             }
             let whole = self.promoted_snapshot(k) else continue
             self.unsaved.remove(k)
+            self.outputs_changed.remove(k)
             self.touched_tick = -1
             self.eager.remove(k)
             _ = self.settled.remove(k)
@@ -23984,6 +23989,10 @@ impl Level {
     /// for its light first where the level is lit, `saves_lighting`.
     pub fn save_all_kept(mut self) {
         if self.opened {
+            for k in self.outputs_changed {
+                if self.saves_whole(k) { self.unsaved.insert(k) }
+            }
+            self.outputs_changed.clear()
             var keys = List<i64>()
             for k in self.unsaved {
                 keys.push(k)
@@ -24042,6 +24051,7 @@ impl Level {
                 self.flush_pois(k)
                 let whole = self.promoted_snapshot(k) else continue
                 self.unsaved.remove(k)
+                self.outputs_changed.remove(k)
                 self.touched_tick = -1
                 self.eager.remove(k)
                 _ = self.settled.remove(k)
@@ -27614,6 +27624,7 @@ impl Level {
         self.inhabited_remove_k(k)
         _ = self.settled.remove(k)
         self.settled_saved.remove(k)
+        self.outputs_changed.remove(k)
         // Its block entities read again as it loads again (CAL-430).
         if let gone_made = self.block_entity_made_by_chunk.remove(k) {
             if not gone_made.is_empty() {
@@ -28548,6 +28559,7 @@ impl Level {
             _ = self.columns.save_orders.remove(k)
             let whole = snapped else continue
             self.unsaved.remove(k)
+            self.outputs_changed.remove(k)
             self.touched_tick = -1
             self.settled_saved.insert(k)
             cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_SETTLED_SAVED)
@@ -28630,6 +28642,7 @@ impl Level {
             // What waits in it promoted, as its save reads each place (CAL-913).
             let whole = self.promoted_snapshot(k) else continue
             self.unsaved.remove(k)
+            self.outputs_changed.remove(k)
             self.touched_tick = -1
             _ = self.settled.remove(k)
             self.settled_saved.remove(k)
@@ -36272,8 +36285,10 @@ impl BlockLevel for Level {
         return false
     }
 
-    // The toggles from the oldest on let go while each is more than 60 ticks old.
-    // The comparator's block entity, made where it has none, holding `output` (CAL-123).
+    // The comparator's block entity, made where it has none, holding `output` (CAL-123). Its chunk isn't
+    // marked unsaved for it, nor given to the rescue journal, as `setOutputSignal` marks none: it's saved
+    // where something else in it changes, such as the comparator turning on or off, or as a hot restart
+    // saves what's in play, `outputs_changed` (CAL-2937).
     fn set_comparator_output(mut self, x: i32, y: i32, z: i32, output: i32) {
         let some_env = self.env.copy()
         let shared = some_env else return
@@ -36292,11 +36307,14 @@ impl BlockLevel for Level {
         if not tags.contains("id") or tags["id"] != Tag.Str(String("minecraft:comparator")) {
             return
         }
+        if tags.contains("OutputSignal") and tags["OutputSignal"] == Tag.Int(output) { return }
         tags.insert("OutputSignal", Tag.Int(output))
         self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
-        self.touched(k)
+        self.mark_terrain_dirty(k)
+        self.outputs_changed.insert(k)
     }
 
+    // The toggles from the oldest on let go while each is more than 60 ticks old.
     fn forget_toggles(mut self) {
         var gone: usize = 0
         while gone < self.toggles.len() and self.game_time - self.toggles[gone].when > 60 {
