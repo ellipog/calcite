@@ -17,10 +17,11 @@ import {
 	profile as loadProfile,
 	projectsOf,
 	publisherName,
-	removeDraft as deleteDraft,
+	removeProject as deleteProject,
 	saveDraft as putDraft,
 	saveProfile as putProfile,
 	uploads as loadUploads,
+	withdrawUpload,
 	type Draft,
 	type ListedDraft,
 	type Profile,
@@ -54,7 +55,8 @@ interface StudioValue {
 	opened: ReadonlyMap<string, Draft>;
 	openDraft: (id: string) => Promise<void>;
 	saveDraft: (d: Draft) => Promise<Draft>;
-	removeDraft: (id: string) => Promise<void>;
+	removeProject: (id: string) => Promise<void>;
+	withdraw: (u: Upload) => Promise<void>;
 	profile: Profile;
 	saveProfile: (p: Profile) => Promise<void>;
 	reload: () => Promise<void>;
@@ -174,13 +176,18 @@ export function StudioShell({ children }: { children: ReactNode }) {
 		},
 		[token],
 	);
-	const removeDraft = useCallback(
-		async (id: string) => {
-			await deleteDraft(token, id);
-			setDrafts((xs) => xs.filter((x) => x.id !== id));
-		},
-		[token],
-	);
+	/** Both lists again after `action`, which an admin's decision can also have come before. */
+	const thenReload = useCallback(async (action: Promise<void>) => {
+		try {
+			await action;
+		} finally {
+			const [u, ds] = await Promise.all([loadUploads(), loadDrafts()]);
+			setList(u);
+			setDrafts(ds);
+		}
+	}, []);
+	const removeProject = useCallback((id: string) => thenReload(deleteProject(token, id)), [token, thenReload]);
+	const withdraw = useCallback((u: Upload) => thenReload(withdrawUpload(token, u.sha256)), [token, thenReload]);
 	const saveProfile = useCallback(async (p: Profile) => setProfile(await putProfile(token, p)), [token]);
 
 	const projects = useMemo(() => projectsOf(list ?? [], drafts), [list, drafts]);
@@ -203,7 +210,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 			outcomeRef={statusRef}
 		>
 			<StudioContext.Provider
-				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, opened, openDraft, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
+				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, opened, openDraft, saveDraft, removeProject, withdraw, profile, saveProfile, reload, version, run, fail, busy }}
 			>
 				{children}
 			</StudioContext.Provider>

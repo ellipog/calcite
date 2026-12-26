@@ -284,6 +284,12 @@ export interface StudioDict {
 	history: string;
 	releases: string;
 	noReleases: string;
+	withdraw: string;
+	withdrawPrompt: string;
+	withdrawn: string;
+	removeProject: string;
+	removePrompt: string;
+	typeFromBundle: string;
 	build: string;
 	minecraft: string;
 	none: string;
@@ -720,6 +726,12 @@ export const STORE_EN: StoreDict = {
 		history: 'Release history',
 		releases: 'Releases',
 		noReleases: 'No releases',
+		withdraw: 'Withdraw',
+		withdrawPrompt: 'Withdraw {release} from review?',
+		withdrawn: '{release} withdrawn',
+		removeProject: 'Remove project',
+		removePrompt: 'Remove {name}? Its draft and its releases in review go with it.',
+		typeFromBundle: 'After changing the type or category, upload a bundle with the new plugin.toml.',
 		build: 'Latest build',
 		minecraft: 'Minecraft',
 		none: 'None',
