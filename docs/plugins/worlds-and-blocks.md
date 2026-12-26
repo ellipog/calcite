@@ -309,7 +309,7 @@ Read pages with `read_changes` and store each before you read on from its `next`
 
 Each world has a log of its own, with its own numbers, and it isn't saved. A new one begins when the server starts, a hot restart included, when the world is loaded again, and when a plugin starts watching a world none was watching. A `next` from an earlier log gives a page from the oldest change kept, with `missed` set to `MISSED_UNKNOWN`, even if the plugin had read everything. A plugin reload doesn't begin a new log. `on_unload` can't read the log, and `"server_stopping"` only can for a plugin with `whole_world`, so if nothing may be lost, read to the end in `"tick_end"` and store with each page whether its `waiting` was 0. After a restart, that tells whether the plugin was behind. What changed after its last read, as players left and the server stopped, isn't kept for any plugin.
 
-`Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. An edit doesn't survive a server stop. Another plugin's boxes can stop an edit's blocks, which count as conflicts. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back.
+`Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. If an edit set some blocks twice and its undo takes more than one page, queue each page once the edit of the one before is done, or some of those blocks stay as they are. An edit doesn't survive a server stop. Another plugin's boxes can stop an edit's blocks, which count as conflicts and, from API 1.27, in `refused` as well. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back. A block or an entity whose data takes over 1 MiB, such as a chest full of the longest books, couldn't be brought back, so it stays and counts in `failed`, unless the edit keeps no undo. What breaks beside an edit isn't in its undo, such as a torch on a wall it took or the other half of a door. Pass `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` and those stay as they are.
 
 `copy_area` copies a box of any size up to 268,435,456 blocks, near or far, with its block entity data and, if asked, its biomes and entities. Read its rows with `read_edit` once it's done, then `paste` each page moved as far as you like, or go through `rows_in` to turn or filter them first. While an edit or a copy goes on in a world, paintings and item frames there don't fall if their wall is missing, so they can be pasted before it. A plugin's copies, edits and undo rows hold at most 64 MiB in a world, and one that finds no more room stops there with `EDIT_STOPPED`. Asking a box takes far less than a microsecond however many there are, watching adds a little to each block change, and nothing is recorded in a world no plugin watches.
 
@@ -372,6 +372,156 @@ fn list(ctx: RegionCtx) ! AbiError {
     }
 }
 ```
+
+### Replace and mix blocks in a large area
+
+`Edit.fill_box`, from API 1.28, is one row of an edit whatever its size, so the plugin does the same work for ten blocks as for ten million. `states` names the blocks it may replace and `mix` the ones it puts there, and the server picks for each block.
+
+- `states` takes ranges of state IDs. `states_of` gives a block's, whichever way it's turned. With `except: true` it's every state but those.
+- Blocks the set leaves out stay and aren't conflicts, but they do count towards `rate`, which is at most 65,536 blocks a tick for all edits in a world. A box of 100 by 100 by 100 blocks takes at least 16 ticks.
+- `mix` takes states with how much each weighs. The same mix and seed give a place the same block each time, so an area can be done in parts, or again.
+- What `states` and `mix` give is good only in the `Edit` they were called on, for blocks, lines and boxes added after it. An edit has at most 64 of each.
+- A box has at most 268,435,456 blocks in one row, and `fill_box` splits a larger one.
+- Undoing a mix takes about 24 bytes a block, so one of more than 2.8 million blocks reaches the 64 MiB. Queue it with `stream: true` and read its rows as it runs, as shown below, or with `undo: false`.
+
+`/weather_walls` turns the stone in an area into a mix that looks old, and leaves everything else:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+It requests `commands`, `permissions` and `world_write`.
+
+### Keep an edit's undo through a crash
+
+Rows read once an edit has ended are lost if the server stops or crashes before that, while the blocks it had changed stay. Queue the edit with `stream: true`, from API 1.27, and `read_edit` gives the rows as it runs. Read them each tick and keep each page with `save_rows` in the same call. Blocks change before `@every` and `tick_start` run, and the rescue journal saves a tick's blocks and records together, so a killed server comes back with both or neither. A stop saves both too.
+
+- Streamed rows come in the order the blocks changed. Undo with the last page first, each page turned by `last_first` and queued once the edit before it is done.
+- Reading on from `next` tells the server that you have the rows before it, which it then forgets. That frees their part of the 64 MiB, so an edit's undo can be of any size. The rows it was queued with still count until they're done. A read from before those it still has gives no rows, and `next` is then the first it has.
+- Rows a plugin hasn't kept are lost at a stop or a crash. So are those of the last tick if its call in it failed, or was skipped or stopped because [its time ran out](capabilities-and-budgets.md). If nobody reads them, the edit stops at 64 MiB like any other, and it stops once its plugin is turned off.
+- Reading and keeping a page takes your plugin's time, 10 ms a tick unless the server's owner gives it more. A plugin that goes over it five times in a minute is turned off, and its streamed edits stop where they are. Blocks that differ from the ones beside them each take a row of their own, so keep such an edit at a `rate` of 8,192 or less.
+- A streamed edit waits while the server is paused with nobody on it, since no plugin runs then.
+- The order of the two saves holds with the rescue journal, which is on by default. With `rescue-journal=false`, a crash can leave blocks without their rows.
+- All of a world's records are one file, written again whenever one changes. For more than a few MiB of rows, write each page to a [file](async-io.md) too, one at a time, and use `forget_rows` once `@io` says it's written, never before.
+
+An edit's number is only good until the server stops. Keep it in a `@session` record, and what's needed to undo it in saved ones.
+
+`/pave` lays a floor and keeps what was there, and `/unpave` puts it back, after a crash in the middle of `/pave` too:
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+It requests `commands`, `permissions`, `persistence` and `world_write`.
 
 ## Chunks
 

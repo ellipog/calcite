@@ -722,7 +722,7 @@ pub interface LentWorlds {
         return none
     }
     /// How far an edit of `plugin`'s got in world `dim`, as `Edits.page` says.
-    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> List<u8>? {
+    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> (List<u8>, bool)? {
         return none
     }
     /// How many more bytes of edits `plugin` may queue in world `dim`.
@@ -1517,6 +1517,8 @@ pub struct Effects {
     /// The edits it queued and ended, each with its world.
     pub edits: List<(u64, EditJob)> = []
     pub edits_ended: List<(u64, i64)> = []
+    /// How far it has read the rows of edits that forget those read.
+    pub edits_read: List<(u64, i64, i64)> = []
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -7186,7 +7188,7 @@ impl HostV1 for CoreHost {
     }
 
     fn world_edit(mut self, ctx: CtxToken, world: AbiHandle, flags: u32, rate: i32, actor_most: i64, actor_least: i64, rows: List<u8>, out: mut i64) -> i32 {
-        if rate < 1 or rate > MAX_EDIT_RATE or flags & 0x7FFFFC00 != 0 { return STATUS_BAD_ARGUMENT }
+        if rate < 1 or rate > MAX_EDIT_RATE or flags & 0x3FFFFC00 != 0 or flags & 0xC0000000 == 0xC0000000 { return STATUS_BAD_ARGUMENT }
         if rows.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
         let (levels, dim, id) = match self.own_world(world) {
             ok(found) => found,
@@ -7206,12 +7208,12 @@ impl HostV1 for CoreHost {
         if e.value.edits.len() >= MAX_CALL_EDITS or rows.len() > left or not s.value.reserve(rows.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         out = serial + i64.wrap(e.value.edits.len())
         let actor: (i64, i64)? = if actor_most == 0 and actor_least == 0 { none } else { some((actor_most, actor_least)) }
-        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, actor: actor, flags: i32.wrap(flags & 0x3FF), rate: rate, rows: rows.copy(), total: total, keep: flags & 0x80000000 == 0 }))
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, actor: actor, flags: i32.wrap(flags & 0x3FF), rate: rate, rows: rows.copy(), total: total, keep: flags & 0x80000000 == 0, stream: flags & 0x40000000 != 0 }))
         return leave(s, e, STATUS_OK)
     }
 
     fn world_copy(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, kinds: u32, rate: i32, out: mut i64) -> i32 {
-        if rate < 1 or rate > MAX_EDIT_RATE or kinds > 3 { return STATUS_BAD_ARGUMENT }
+        if rate < 1 or rate > MAX_EDIT_RATE or kinds > 7 { return STATUS_BAD_ARGUMENT }
         let (levels, dim, id) = match self.own_world(world) {
             ok(found) => found,
             err(status) => return status,
@@ -7232,8 +7234,8 @@ impl HostV1 for CoreHost {
         let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
         if e.value.edits.len() >= MAX_CALL_EDITS or left == 0 or not s.value.reserve(64) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         out = serial + i64.wrap(e.value.edits.len())
-        let area = Copying { min: (box.min_x, box.min_y, box.min_z), max: (box.max_x, box.max_y, box.max_z), kinds: kinds, chunk: (box.min_x >> 4, box.min_z >> 4), next: (box.min_x, box.min_y, box.min_z) }
-        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: rate, rows: [], total: floor_blocks * tall, copying: some(area) }))
+        let area = Copying { min: (box.min_x, box.min_y, box.min_z), max: (box.max_x, box.max_y, box.max_z), kinds: kinds & 3, chunk: (box.min_x >> 4, box.min_z >> 4), next: (box.min_x, box.min_y, box.min_z) }
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: rate, rows: [], total: floor_blocks * tall, stream: kinds & 4 != 0, copying: some(area) }))
         return leave(s, e, STATUS_OK)
     }
 
@@ -7243,9 +7245,14 @@ impl HostV1 for CoreHost {
             ok(found) => found,
             err(status) => return status,
         }
-        let page = levels.edit(dim, id, edit, from, usize.wrap(most)) else return STATUS_NOT_FOUND
+        let (page, forgets) = levels.edit(dim, id, edit, from, usize.wrap(most)) else return STATUS_NOT_FOUND
         out = page
-        return STATUS_OK
+        if not forgets { return STATUS_OK }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.edits_read.push((world.raw, edit, from))
+        return leave(s, e, STATUS_OK)
     }
 
     fn world_edit_end(mut self, ctx: CtxToken, world: AbiHandle, edit: i64) -> i32 {
@@ -7253,8 +7260,7 @@ impl HostV1 for CoreHost {
             ok(found) => found,
             err(status) => return status,
         }
-        let held: List<u8>? = levels.edit(dim, id, edit, 0, 0)
-        if held == none { return STATUS_NOT_FOUND }
+        if levels.edit(dim, id, edit, 0, 0) == none { return STATUS_NOT_FOUND }
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(0) { return exhausted(s) }
         var e = s.value.changes()

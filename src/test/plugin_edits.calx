@@ -1,0 +1,1248 @@
+/// Large edits for plugins past what `plugin_world_tools` covers: rows read while an edit runs,
+/// refusals counted apart, and an edit's undo when its server is killed or stopped in the middle.
+/// On native and wasm guests, replayed on 1 and 4 workers, over a split world, a reload, a paused
+/// server and a frozen one.
+module test.plugin_edits
+
+import auth.services.{Services}
+import chat.component.{Component}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND}
+import plugin.loader.{Notice}
+import resources.identifier.{Identifier}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.rpc.{Setting, Value as SettingValue}
+import server.status.{ServerStatus}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.io.{flush}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, Stdio, current_exe}
+import std.thread.{sleep}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup, Recovery, recover}
+import test.disconnect_journal_save.{stop_server, wait_saves}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+
+const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\", \"files\""
+
+const SMITH: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, STATUS_NOT_FOUND, Uuid, World}
+import calcite.abi
+import calcite.attrs.{Owner, command, every, io, plugin, save, session}
+import calcite.kit
+import calcite.kit.{FileOp, IoResult, Text, to_bytes}
+import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, copy_area, end_edit, forget_rows, last_first, queue_rows, read_edit, rows_in, save_rows, saved_rows, states_of}
+import std.nbt.{Tag}
+
+@plugin(id: "smith", api: "1.28")
+pub struct Smith {
+    pages: Pages
+    jobs: Jobs
+    back: Back
+    moving: Moving
+    carve: Carve
+    lift: Lift
+    keep: Keep
+    undo: Undo
+    go_back: GoBack
+    outcome: Outcome
+    read_on: ReadOn
+    stop: Stop
+    same: Same
+    put_back: PutBack
+    held: Held
+    long_books: LongBooks
+    empty_row: EmptyRow
+    crash: Crash
+    take: Take
+    clip: Clip
+    raw: Raw
+    shape: Shape
+    raw_rows: RawRows
+    file_written: FileWritten
+    file_read: FileRead
+}
+
+/// How many pages each edit's undo is kept in, and how many of those are in files by now.
+@save(per: Owner.Global)
+pub struct Pages {
+    pub names: List<String> = []
+    pub counts: List<i32> = []
+    pub filed: List<i32> = []
+}
+
+/// The edits whose rows are kept as they come.
+@session(per: Owner.Global)
+pub struct Jobs {
+    pub names: List<String> = []
+    pub numbers: List<i64> = []
+    pub next: List<i64> = []
+    pub most: List<i32> = []
+}
+
+/// The undo on its way back: the page it's at and that page's edit.
+@session(per: Owner.Global)
+pub struct Back {
+    pub name: String = ""
+    pub page: i32 = -1
+    pub number: i64 = 0
+    pub reading: bool = false
+    pub conflicts: i64 = 0
+}
+
+/// The edit whose pages go to files, one at a time.
+@session(per: Owner.Global)
+pub struct Moving {
+    pub name: String = ""
+    pub busy: bool = false
+}
+
+fn overworld(ctx: GlobalCtx) -> World ! AbiError { return try ctx.world_by_name(String("minecraft:overworld")) }
+
+fn state(ctx: GlobalCtx, name: str) -> u32 ! AbiError { return try ctx.block_state_resolve(String(name)) }
+
+fn at(x: i32, y: i32, z: i32) -> BlockPos { return BlockPos { x: x, y: y, z: z } }
+
+fn stand(mark: i32) -> Tag {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("id"), Tag.String(String("minecraft:armor_stand")))
+    fields.insert(String("NoGravity"), Tag.Byte(1))
+    fields.insert(String("UUID"), Tag.IntArray([7, 7, 7, mark]))
+    return Tag.Compound(fields)
+}
+
+fn stand_id(mark: i32) -> Uuid { return Uuid { most: 0x0000000700000007, least: 0x0000000700000000 | u64.wrap(mark) } }
+
+// What `carve` changes. Work 0 sets places twice and has a row of each kind, 1 lays the pattern
+// work 2 then changes all of, twice, and 3 is about the box `warden` guards.
+fn work(ctx: GlobalCtx, kind: i32) -> Edit ! AbiError {
+    let gold = try state(ctx, "minecraft:gold_block")
+    let diamond = try state(ctx, "minecraft:diamond_block")
+    let stone = try state(ctx, "minecraft:stone")
+    let desert = u32.wrap((try ctx.id_resolve(REGISTRY_BIOME, String("minecraft:desert"))).raw)
+    var e = Edit.new()
+    if kind == 0 {
+        let chest = try state(ctx, "minecraft:chest")
+        e.fill(at(0, -62, 0), at(40, -60, 20), gold)
+        var fields = LinkedMap<String, Tag>()
+        fields.insert(String("CustomName"), Tag.String(String("Carved")))
+        for i in 0..60 {
+            let pos = at(i % 20 * 2, -60, i / 20 + 2)
+            if i % 2 == 0 { try e.set_with(pos, chest, Tag.Compound(fields.copy())) } else { e.set(pos, diamond) }
+        }
+        e.fill(at(0, -60, 0), at(20, -60, 5), stone)
+        e.set_biome(at(0, -60, 0), desert, 9)
+        e.set_biome(at(4, -60, 0), desert)
+        try e.add_entity(at(4, -58, 4), stand(1))
+        e.remove_entity(at(4, -58, 4), stand_id(1))
+        try e.add_entity(at(6, -58, 4), stand(2))
+    } else if kind == 1 {
+        let states = [try state(ctx, "minecraft:dirt"), stone, 0u32]
+        for y in -60..-52 {
+            for z in 0..48 {
+                for x in 0..48 { e.set(at(x, y, z), states[usize.wrap((x * 7 + (y + 60) * 3 + z * 5) % 3)]) }
+            }
+        }
+        for i in 0..8 { try e.add_entity(at(i * 6, -50, 8), stand(10 + i)) }
+    } else if kind == 2 {
+        for turn in 0..2 {
+            for y in -60..-52 {
+                for z in 0..48 {
+                    for x in 0..48 { e.set(at(x, y, z), if (x + y + z + turn) & 1 == 0 { gold } else { diamond }) }
+                    if turn == 0 and z % 16 == 0 { try e.add_entity(at(z, -50, 20 + y + 60), stand(100 + (y + 60) * 48 + z)) }
+                }
+                if turn == 1 { e.remove_entity(at((y + 60) * 6, -50, 8), stand_id(10 + y + 60)) }
+                if turn == 1 { e.set_biome(at((y + 60) * 4, -60, 0), desert, 2) }
+            }
+        }
+    } else {
+        e.fill(at(0, -60, 32), at(9, -60, 32), gold)
+        e.set(at(0, -60, 33), gold, expect: some(diamond))
+        e.set_biome(at(0, -60, 32), desert, 2)
+        try e.add_entity(at(2, -59, 32), stand(3))
+        try e.add_entity(at(9, -59, 32), stand(4))
+        e.remove_entity(at(2, -59, 34), stand_id(5))
+        e.remove_entity(at(2, -59, 34), stand_id(6))
+    }
+    return e
+}
+
+fn tell(ctx: GlobalCtx, line: String) ! AbiError { try ctx.log(LOG_LEVEL_INFO, line) }
+
+fn begun(ctx: GlobalCtx, name: String, number: i64, most: i32) ! AbiError {
+    var pages = try Pages.of(ctx)
+    pages.names.push(name.copy())
+    pages.counts.push(0)
+    pages.filed.push(0)
+    try pages.put(ctx)
+    var jobs = try Jobs.of(ctx)
+    jobs.names.push(name.copy())
+    jobs.numbers.push(number)
+    jobs.next.push(0)
+    jobs.most.push(most)
+    try jobs.put(ctx)
+}
+
+fn carved(ctx: GlobalCtx, name: String, kind: i32, rate: i32, way: i32) -> String ! AbiError {
+    let edit = try work(ctx, kind)
+    let numbers = try edit.queue(ctx, try overworld(ctx), rate: rate, undo: way != 3, stream: way == 1 or way == 2 or way == 4)
+    if way == 1 or way == 2 { try begun(ctx, name, numbers[0], 65536) }
+    if way == 2 { try (Moving { name: name.copy() }).put(ctx) }
+    return "edit {numbers[0]} of {edit.len()} in {numbers.len()}."
+}
+
+/// `way` is 0 for an ordinary edit, 1 for one whose rows are kept as it runs, 2 for one whose kept
+/// rows go on to files, 3 for one with no undo, and 4 for one that streams rows nobody keeps.
+@command("carve")
+pub fn carve(ctx: GlobalCtx, name: String, kind: i32, rate: i32, way: i32) -> Text {
+    return Text.plain(match carved(ctx, name, kind, rate, way) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+fn copied(ctx: GlobalCtx, name: String, rate: i32, streamed: i32) -> String ! AbiError {
+    let number = try copy_area(ctx, try overworld(ctx), at(-3, -63, -3), at(43, -57, 23), biomes: true, entities: true, rate: rate, stream: streamed == 1)
+    if streamed == 1 { try begun(ctx, name, number, 90) }
+    return "copy {number}."
+}
+
+@command("lift")
+pub fn lift(ctx: GlobalCtx, name: String, rate: i32, streamed: i32) -> Text {
+    return Text.plain(match copied(ctx, name, rate, streamed) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+// Keeps what undoes each edit in the tick it changed its blocks in.
+@every(ticks: 1)
+pub fn keep(ctx: GlobalCtx) ! AbiError {
+    let jobs = try Jobs.of(ctx)
+    let world = try overworld(ctx)
+    if jobs.names.is_empty() {
+        try move_on(ctx, world)
+        return
+    }
+    var pages = try Pages.of(ctx)
+    var left = Jobs {}
+    for i in 0..jobs.names.len() {
+        let slot = pages.names.position(|n| n == jobs.names[i]) else continue
+        var next = jobs.next[i]
+        var going = true
+        while going {
+            let got = try read_edit(ctx, world, jobs.numbers[i], next, jobs.most[i])
+            if got.undo.is_empty() {
+                if got.phase >= EDIT_DONE {
+                    try tell(ctx, "kept {jobs.names[i]}: phase {got.phase} changed {got.changed} rows {next} of {got.undo_total}.")
+                } else {
+                    left.names.push(jobs.names[i].copy())
+                    left.numbers.push(jobs.numbers[i])
+                    left.next.push(next)
+                    left.most.push(jobs.most[i])
+                }
+                going = false
+            } else {
+                try save_rows(ctx, world, "{jobs.names[i]}-{pages.counts[slot]}", got.undo)
+                pages.counts[slot] += 1
+                next = got.next
+            }
+        }
+    }
+    try pages.put(ctx)
+    try left.put(ctx)
+    try move_on(ctx, world)
+}
+
+// A page's record goes only once its file is written.
+fn move_on(ctx: GlobalCtx, world: World) ! AbiError {
+    let moving = try Moving.of(ctx)
+    if moving.name == "" or moving.busy { return }
+    let pages = try Pages.of(ctx)
+    let slot = pages.names.position(|n| n == moving.name) else return
+    if pages.filed[slot] >= pages.counts[slot] { return }
+    let rows = try saved_rows(ctx, world, "{moving.name}-{pages.filed[slot]}")
+    _ = try kit.file(ctx, FileOp.Write, "{moving.name}-{pages.filed[slot]}.rows", rows, FileWritten.callback())
+    try (Moving { name: moving.name.copy(), busy: true }).put(ctx)
+}
+
+@io
+pub fn file_written(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    let moving = try Moving.of(ctx)
+    try (Moving { name: moving.name.copy() }).put(ctx)
+    if not r.ok {
+        try tell(ctx, "a page of {moving.name} wasn't written: {r.error}")
+        return
+    }
+    var pages = try Pages.of(ctx)
+    let slot = pages.names.position(|n| n == moving.name) else return
+    try forget_rows(ctx, try overworld(ctx), "{moving.name}-{pages.filed[slot]}")
+    pages.filed[slot] += 1
+    try tell(ctx, "filed {moving.name}: {pages.filed[slot]}.")
+    try pages.put(ctx)
+}
+
+@command("undoall")
+pub fn undo(ctx: GlobalCtx, name: String) -> Text { return Text.plain(match undone(ctx, name) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn undone(ctx: GlobalCtx, name: String) -> String ! AbiError {
+    let pages = try Pages.of(ctx)
+    let slot = pages.names.position(|n| n == name) else fail AbiError { code: STATUS_NOT_FOUND }
+    try (Moving {}).put(ctx)
+    try (Back { name: name.copy(), page: pages.counts[slot] }).put(ctx)
+    return "undoing {pages.counts[slot]} pages, {pages.filed[slot]} filed."
+}
+
+// Puts the pages back from the last to the first, each once the one before it is done.
+@every(ticks: 1)
+pub fn go_back(ctx: GlobalCtx) ! AbiError {
+    var back = try Back.of(ctx)
+    if back.page < 0 or back.reading { return }
+    let world = try overworld(ctx)
+    if back.number != 0 {
+        let got = try read_edit(ctx, world, back.number)
+        if got.phase < EDIT_DONE { return }
+        back.conflicts += got.conflicts + got.failed
+        back.number = 0
+    }
+    back.page -= 1
+    if back.page < 0 {
+        try tell(ctx, "undid {back.name}: {back.conflicts} left.")
+        try back.put(ctx)
+        return
+    }
+    match saved_rows(ctx, world, "{back.name}-{back.page}") {
+        ok(rows) => back.number = try queue_rows(ctx, world, try last_first(rows), rate: 65536),
+        err(e) => {
+            if e.code != STATUS_NOT_FOUND { fail e }
+            _ = try kit.file(ctx, FileOp.Read, "{back.name}-{back.page}.rows", [], FileRead.callback())
+            back.reading = true
+        },
+    }
+    try back.put(ctx)
+}
+
+@io
+pub fn file_read(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    var back = try Back.of(ctx)
+    assert(r.ok, "page {back.page} is nowhere: {r.error}")
+    back.reading = false
+    back.number = try queue_rows(ctx, try overworld(ctx), try last_first(r.data), rate: 65536)
+    try back.put(ctx)
+}
+
+fn shown(ctx: GlobalCtx, number: i64) -> String ! AbiError {
+    let s = try read_edit(ctx, try overworld(ctx), number)
+    return "phase {s.phase} done {s.done} of {s.total} changed {s.changed} conflicts {s.conflicts} refused {s.refused} failed {s.failed} undo {s.undo_total}."
+}
+
+@command("how")
+pub fn outcome(ctx: GlobalCtx, number: i32) -> Text { return Text.plain(match shown(ctx, i64(number)) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn read_from(ctx: GlobalCtx, number: i64, from: i64, most: i32) -> String ! AbiError {
+    let s = try read_edit(ctx, try overworld(ctx), number, from, most)
+    return "rows {(try rows_in(s.undo)).len()} next {s.next} of {s.undo_total}."
+}
+
+@command("readon")
+pub fn read_on(ctx: GlobalCtx, number: i32, from: i32, most: i32) -> Text { return Text.plain(match read_from(ctx, i64(number), i64(from), most) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+@command("stopedit")
+pub fn stop(ctx: GlobalCtx, number: i32) -> Text {
+    let ok(world) = overworld(ctx) else return Text.plain("failed.")
+    return Text.plain(match end_edit(ctx, world, i64(number)) { ok => "stopped.", err(e) => "failed {e.code}." })
+}
+
+// The rows one block or cell at a time, the last of a line first in what undoes an edit.
+fn singly(rows: List<EditRow>, copies: bool) -> List<String> {
+    var out = List<String>()
+    for r in rows {
+        for k in 0..r.count {
+            let i = if copies { k } else { r.count - 1 - k }
+            let (x, y) = if r.kind == ROW_BIOME { (r.pos.x, (r.pos.y & ~3) + i * 4) } else { (r.pos.x + i, r.pos.y) }
+            let kind = if r.kind == ROW_LINE { ROW_BLOCK } else { r.kind }
+            out.push("{x} {y} {r.pos.z} {r.expect} {r.state} {kind} {if r.kind == ROW_ADD_ENTITY { 0usize } else { r.data.len() }}")
+        }
+    }
+    return out
+}
+
+fn compared(ctx: GlobalCtx, name: String, number: i64, copies: bool) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let pages = try Pages.of(ctx)
+    let slot = pages.names.position(|n| n == name) else fail AbiError { code: STATUS_NOT_FOUND }
+    var joined = List<u8>()
+    for k in 0..pages.counts[slot] { joined.extend(try saved_rows(ctx, world, "{name}-{k}")) }
+    let kept = singly(try rows_in(if copies { joined.copy() } else { try last_first(joined) }), copies)
+    let whole = singly(try rows_in((try read_edit(ctx, world, number, 0, 65536)).undo), copies)
+    for i in 0..kept.len().min(whole.len()) {
+        if kept[i] != whole[i] { return "row {i} is {kept[i]}, not {whole[i]}." }
+    }
+    return if kept.len() == whole.len() { "the same {kept.len()} in {pages.counts[slot]} pages." } else { "{kept.len()} rows, not {whole.len()}." }
+}
+
+@command("same")
+pub fn same(ctx: GlobalCtx, name: String, number: i32, copies: i32) -> Text { return Text.plain(match compared(ctx, name, i64(number), copies == 1) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// Queues what undoes an ordinary edit.
+fn put(ctx: GlobalCtx, number: i64) -> String ! AbiError {
+    let world = try overworld(ctx)
+    var page = try read_edit(ctx, world, number, 0, 65536)
+    var last = try queue_rows(ctx, world, page.undo)
+    loop {
+        page = try read_edit(ctx, world, number, page.next, 65536)
+        if page.undo.is_empty() { return "queued {last}." }
+        last = try queue_rows(ctx, world, page.undo)
+    }
+}
+
+@command("putback")
+pub fn put_back(ctx: GlobalCtx, number: i32) -> Text { return Text.plain(match put(ctx, i64(number)) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn counted(ctx: GlobalCtx, name: String) -> String ! AbiError {
+    let pages = try Pages.of(ctx)
+    let slot = pages.names.position(|n| n == name) else fail AbiError { code: STATUS_NOT_FOUND }
+    var n: usize = 0
+    for k in 0..pages.counts[slot] { n += (try rows_in(try saved_rows(ctx, try overworld(ctx), "{name}-{k}"))).len() }
+    return "holds {n} rows."
+}
+
+@command("held")
+pub fn held(ctx: GlobalCtx, name: String) -> Text { return Text.plain(match counted(ctx, name) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn book(pages: i32, letters: i32) -> Tag {
+    var page = LinkedMap<String, Tag>()
+    var text = String()
+    for _ in 0..letters { text.push('a') }
+    page.insert(String("raw"), Tag.String(text))
+    var list = List<Tag>()
+    for _ in 0..pages { list.push(Tag.Compound(page.copy())) }
+    var content = LinkedMap<String, Tag>()
+    content.insert(String("pages"), Tag.List(list))
+    var parts = LinkedMap<String, Tag>()
+    parts.insert(String("minecraft:writable_book_content"), Tag.Compound(content))
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("id"), Tag.String(String("minecraft:writable_book")))
+    fields.insert(String("count"), Tag.Int(1))
+    fields.insert(String("components"), Tag.Compound(parts))
+    return Tag.Compound(fields)
+}
+
+// `count` full books from slot `first` on, in a new chest at x, -60, z.
+fn shelved(ctx: GlobalCtx, x: i32, z: i32, letters: i32, first: i32, count: i32) -> String ! AbiError {
+    var items = List<Tag>()
+    let Tag.Compound(one) = book(100, letters) else fail AbiError { code: STATUS_NOT_FOUND }
+    for slot in first..first + count {
+        var stack = one.copy()
+        stack.insert(String("Slot"), Tag.Byte(i8.wrap(slot)))
+        items.push(Tag.Compound(stack))
+    }
+    var chest = LinkedMap<String, Tag>()
+    chest.insert(String("Items"), Tag.List(items))
+    var e = Edit.new()
+    e.row(EditRow { pos: at(x, -60, z), state: try state(ctx, "minecraft:chest"), data: to_bytes(Tag.Compound(chest)) })
+    return "books {(try e.queue(ctx, try overworld(ctx)))[0]}."
+}
+
+@command("library")
+pub fn long_books(ctx: GlobalCtx, x: i32, z: i32, letters: i32, first: i32, count: i32) -> Text { return Text.plain(match shelved(ctx, x, z, letters, first, count) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn emptied(ctx: GlobalCtx, x: i32, z: i32, wide: i32, way: i32) -> String ! AbiError {
+    var e = Edit.new()
+    e.fill(at(x, -60, z), at(x + wide - 1, -60, z), 0)
+    return "row {(try e.queue(ctx, try overworld(ctx), undo: way != 2, stream: way == 1))[0]}."
+}
+
+/// `way` is 0 for an ordinary edit, 1 for one that streams its rows and 2 for one with no undo.
+@command("emptyrow")
+pub fn empty_row(ctx: GlobalCtx, x: i32, z: i32, wide: i32, way: i32) -> Text { return Text.plain(match emptied(ctx, x, z, wide, way) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+@command("crash")
+pub fn crash(_ctx: GlobalCtx) -> Text { panic("as asked") }
+
+// 0 a box of what stone and stairs there are, 1 of everything else, 2 a box of a mix, 3 the same in
+// lines, 4 in boxes a layer each with one queued apart, 5 block by block, which takes several MiB,
+// 6 a mix far away, 7 lines of a set, 8 a mix that leaves out what it's made of.
+fn shape_of(ctx: GlobalCtx, kind: i32, rate: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
+    let stone = try states_of(ctx, String("minecraft:stone"))
+    let stairs = try states_of(ctx, String("minecraft:oak_stairs"))
+    let planks = try ctx.block_state_resolve(String("minecraft:oak_planks"))
+    let wool = try ctx.block_state_resolve(String("minecraft:white_wool"))
+    var e = Edit.new()
+    let (low, high) = (at(-4, -58, 0), at(40, -52, 30))
+    var numbers = List<i64>()
+    if kind < 2 or kind == 7 {
+        let only = try e.states([stairs, stone], except: kind == 1)
+        if kind == 7 { e.fill(low, high, gold, some(only)) } else { e.fill_box(low, high, gold, some(only)) }
+    } else {
+        _ = try e.mix([(gold, 1)], 9)
+        _ = try e.mix([(gold, 1)], 10)
+        let mix = try e.mix([(gold, 1), (planks, 3), (wool, 6)], 0x123456789ABCDEF)
+        if kind == 2 {
+            e.fill_box(low, high, mix)
+        } else if kind == 3 {
+            e.fill(low, high, mix)
+        } else if kind == 4 {
+            for y in low.y..high.y { e.fill_box(at(low.x, y, low.z), at(high.x, y, high.z), mix) }
+            var apart = Edit.new()
+            let again = try apart.mix([(gold, 1), (planks, 3), (wool, 6)], 0x123456789ABCDEF)
+            apart.fill_box(at(low.x, high.y, low.z), high, again)
+            numbers.extend(try apart.queue(ctx, world, rate: rate))
+        } else if kind == 5 {
+            for _ in 0..5 { for y in low.y..high.y + 1 { for z in low.z..high.z + 1 { for x in low.x..high.x + 1 { e.set(at(x, y, z), mix) } } } }
+        } else if kind == 6 {
+            e.fill_box(at(3005, -60, 5), at(3044, -59, 44), mix)
+        } else {
+            let others = try e.states([(gold, gold), (planks, planks), (wool, wool)], except: true)
+            e.fill_box(low, high, mix, some(others))
+        }
+    }
+    numbers.extend(try e.queue(ctx, world, rate: rate))
+    return "in {numbers.len()} for {e.len()}: edit {numbers[0]} last {numbers[numbers.len() - 1]}."
+}
+
+@command("shape")
+pub fn shape(ctx: GlobalCtx, kind: i32, rate: i32) -> Text { return Text.plain(match shape_of(ctx, kind, rate) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn put_all(out: mut List<u8>, values: List<i32>) {
+    for v in values { for i in 0..4u32 { out.push(u8.wrap(u32.wrap(v) >> (i * 8))) } }
+}
+
+// Rows the SDK never makes, after a good one that mustn't be made either.
+@command("rawrows")
+pub fn raw_rows(ctx: GlobalCtx, kind: i32) -> Text {
+    let ok(world) = overworld(ctx) else return Text.plain("failed.")
+    var rows = List<u8>()
+    put_all(mut rows, [0, -58, 0, -1, 0, 0])
+    match kind {
+        // A set nothing named, a mix that's named only later, one as what's expected and a set to set.
+        0 => put_all(mut rows, [0, -58, 0, -1073741824, 1, 0]),
+        1 => put_all(mut rows, [0, -58, 0, -1, -1073741824, 0, 0, 0, 0, 0, 0, -8, 8, 1, 1]),
+        2 => put_all(mut rows, [0, 0, 0, 0, 0, -8, 8, 1, 1, 0, -58, 0, -1073741824, 1, 0]),
+        3 => put_all(mut rows, [0, 0, 0, 0, 0, -7, 8, 1, 1, 0, -58, 0, -1, -1073741824, 0]),
+        // A mix with a block entity's data.
+        4 => put_all(mut rows, [0, 0, 0, 0, 0, -8, 8, 1, 1, 0, -58, 0, -1, -1073741824, 4, 10]),
+        // A state there isn't, a number past the last, no weight, and boxes too tall, empty and too big.
+        5 => put_all(mut rows, [0, 0, 0, 0, 0, -7, 8, 1, 100000000]),
+        6 => put_all(mut rows, [64, 0, 0, 0, 0, -7, 8, 1, 1]),
+        7 => put_all(mut rows, [0, 0, 0, 0, 0, -8, 8, 1, 0]),
+        8 => put_all(mut rows, [0, 319, 0, -1, 1, -6, 12, 1, 2, 1]),
+        9 => put_all(mut rows, [0, 0, 0, -1, 1, -6, 12, 1, 0, 1]),
+        10 => put_all(mut rows, [0, 0, 0, -1, 1, -6, 12, 65536, 2, 2049]),
+        _ => put_all(mut rows, [0, 0, 0, -1, 1, -10, 0]),
+    }
+    var number = 0i64
+    let code = abi.world_edit(ctx.token, world.raw, 2, 10, 0, 0, rows, mut number)
+    return Text.plain("raw {code}.")
+}
+
+fn taken(ctx: GlobalCtx, mark: i32, back: bool) -> String ! AbiError {
+    var e = Edit.new()
+    e.remove_entity(at(0, -30, 50), stand_id(mark))
+    return "edit {(try e.queue(ctx, try overworld(ctx), undo: back))[0]}."
+}
+
+/// Takes out the entity with the UUID `stand_id` gives for `mark`, with what undoes that or not.
+@command("take")
+pub fn take(ctx: GlobalCtx, mark: i32, back: bool) -> Text { return Text.plain(match taken(ctx, mark, back) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+@command("clip")
+pub fn clip(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text {
+    let ok(world) = overworld(ctx) else return Text.plain("failed.")
+    return Text.plain(match copy_area(ctx, world, at(x, y, z), at(x + 7, y + 7, z + 7), biomes: true, entities: true) { ok(n) => "copy {n}.", err(e) => "failed {e.code}." })
+}
+
+// The raw calls, with what the SDK never sends.
+@command("rawedit")
+pub fn raw(ctx: GlobalCtx, call: i32, value: i32) -> Text {
+    let ok(world) = overworld(ctx) else return Text.plain("failed.")
+    var number = 0i64
+    var out = List<u8>()
+    var rows = List<u8>()
+    put_all(mut rows, [0, -40, 0, -1, 0, 0])
+    let code = match call {
+        0 => abi.world_edit(ctx.token, world.raw, u32.wrap(value), 10, 0, 0, rows, mut number),
+        1 => abi.world_copy(ctx.token, world.raw, BlockBox { min_x: 0, min_y: -60, min_z: 0, max_x: 0, max_y: -60, max_z: 0 }.encode(), u32.wrap(value), 10, mut number),
+        _ => abi.world_edit_read(ctx.token, world.raw, i64(value), -1, 10, mut out),
+    }
+    return Text.plain("raw {code}.")
+}
+"#
+
+const WARDEN: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CAUSE_PLUGIN, Guard, end_edit, mask_of, read_edit, set_guards}
+
+@plugin(id: "warden", api: "1.28")
+pub struct Warden {
+    fence: Fence
+    peek: Peek
+}
+
+fn guarded(ctx: GlobalCtx, on: i32) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var boxes = List<Guard>()
+    if on == 1 { boxes.push(Guard { min: BlockPos { x: 0, y: -64, z: 32 }, max: BlockPos { x: 3, y: 0, z: 35 }, deny: mask_of([CAUSE_PLUGIN]) }) }
+    try set_guards(ctx, world, boxes)
+}
+
+@command("guardhere")
+pub fn fence(ctx: GlobalCtx, on: i32) -> Text { return Text.plain(match guarded(ctx, on) { ok => "guarded.", err(e) => "failed {e.code}." }) }
+
+// Another plugin's edit.
+@command("peek")
+pub fn peek(ctx: GlobalCtx, number: i32) -> Text {
+    let ok(world) = ctx.world_by_name(String("minecraft:overworld")) else return Text.plain("failed.")
+    let read = match read_edit(ctx, world, i64(number)) { ok(_) => 0, err(e) => e.code }
+    let ended = match end_edit(ctx, world, i64(number)) { ok => 0, err(e) => e.code }
+    return Text.plain("peeked {read} {ended}.")
+}
+"#
+
+fn said(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn says(rig: mut Rig, command: String, want: String) -> String {
+    let got = answer(mut rig, command.copy())
+    assert(got.contains(want), "{command}: {got}, not {want}")
+    return got
+}
+
+fn test_passes(rig: mut Rig, command: String) -> bool { return answer(mut rig, command).contains("passed") }
+
+// The number in `got` after `word`.
+fn number_after(got: String, word: str) -> i64 {
+    let words = got.replace(".", " ").split(" ")
+    let k = words.position(|w| w == word) else panic("no {word} in {got}")
+    return i64.parse(words[k + 1]) ?? panic("no number after {word} in {got}")
+}
+
+// Ticks till a plugin has logged a line that starts with `want`, and gives it. A file is written in
+// its own time, which with a busy disk can be seconds, and thousands of ticks as short as these.
+fn until_said(rig: mut Rig, trace: mut List<String>, want: String) -> String {
+    for n in 0..8000 {
+        if n >= 1000 { unsafe { sleep(10000000) } }
+        rig.tick()
+        rig.wait_step()
+        let d = mut rig.server.driver.value else panic("no plugins")
+        let got = said(d.host.take_notices())
+        trace.extend(got)
+        if let line = got.find(|l| l.starts_with(want)) { return line.copy() }
+    }
+    panic("never logged {want}: {trace}")
+}
+
+fn until_ended(rig: mut Rig, number: i64) -> String {
+    for _ in 0..4000 {
+        let got = answer(mut rig, "how {number}")
+        if got.contains("phase 2") or got.contains("phase 3") { return got }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("edit {number} never ended")
+}
+
+fn loaded(rig: mut Rig) {
+    rig.console("gamerule random_tick_speed 0")
+    // A sheep would eat of the grass.
+    rig.console("gamerule spawn_mobs false")
+    rig.console("forceload add -8 -8 55 55")
+    for _ in 0..4000 {
+        var all = true
+        for (x, z) in [(-8, -8), (55, 55), (-8, 55), (55, -8), (20, 20)] { all = all and test_passes(mut rig, "execute if loaded {x} 0 {z}") }
+        if all { return }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("the area never loaded")
+}
+
+fn states(rig: Rig) -> List<u8> {
+    var out = List<u8>()
+    for y in -64..-50 {
+        for z in -4..50 {
+            for x in -4..50 {
+                let state = rig.server.block_state_for_test(0, x, y, z)
+                for i in 0..4u32 { out.push(u8.wrap(state >> (i * 8))) }
+            }
+        }
+    }
+    return out
+}
+
+fn blocks_apart(a: List<u8>, b: List<u8>) -> i32 {
+    assert(a.len() == b.len(), "two areas")
+    var n = 0
+    for i in 0..a.len() / 4 {
+        let at = i * 4
+        if a[at] != b[at] or a[at + 1] != b[at + 1] or a[at + 2] != b[at + 2] or a[at + 3] != b[at + 3] { n += 1 }
+    }
+    return n
+}
+
+// Everything a recording can hold. Gives what the plugins logged.
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    loaded(mut rig)
+    let before = states(rig)
+
+    // An ordinary edit gives nothing to undo till it ends.
+    var got = says(mut rig, "carve whole 0 200 0", "in 1.")
+    let whole = number_after(got, "edit")
+    rig.tick_n(3)
+    _ = says(mut rig, "how {whole}", "phase 1 ")
+    _ = says(mut rig, "how {whole}", "undo 0.")
+    got = until_ended(mut rig, whole)
+    assert(got.contains("phase 2 ") and got.contains("conflicts 0 refused 0 failed 0"), got.copy())
+    let after = states(rig)
+    assert(blocks_apart(before, after) > 2000, "nothing carved")
+
+    // The same edit streamed: its first rows are there in the tick it starts in, and all of them
+    // together undo it as the ordinary edit's do.
+    rig.console("kill @e[type=armor_stand]")
+    let back = number_after(says(mut rig, "putback {whole}", "queued "), "queued")
+    _ = until_ended(mut rig, back)
+    rig.console("kill @e[type=armor_stand]")
+    assert(blocks_apart(before, states(rig)) == 0, "the ordinary undo left {blocks_apart(before, states(rig))} blocks")
+    got = says(mut rig, "carve a 0 37 1", "in 1.")
+    let a = number_after(got, "edit")
+    rig.tick()
+    got = says(mut rig, "how {a}", "phase 1 ")
+    assert(number_after(got, "undo") > 0, "no rows in the tick of their blocks: {got}")
+    got = until_said(mut rig, mut trace, "kept a:")
+    assert(got.contains("phase 2 "), got.copy())
+    assert(states(rig) == after, "the streamed edit changed other blocks")
+    got = says(mut rig, "same a {whole} 0", "the same ")
+    assert(number_after(got, "in") > 50, "not a page each tick: {got}")
+    assert(test_passes(mut rig, "execute if entity @e[type=armor_stand]"), "no armor stand")
+    _ = says(mut rig, "undoall a", "undoing ")
+    got = until_said(mut rig, mut trace, "undid a:")
+    assert(got.contains(": 0 left"), got.copy())
+    assert(states(rig) == before, "the streamed undo left {blocks_apart(before, states(rig))} blocks")
+    assert(not test_passes(mut rig, "execute if entity @e[type=armor_stand]"), "an armor stand stayed")
+    assert(test_passes(mut rig, "execute if biome 1 -60 1 plains"), "the biome stayed")
+
+    // Two at once, one stopped half way: what it had done comes back.
+    let b = number_after(says(mut rig, "carve b 0 90 1", "in 1."), "edit")
+    _ = says(mut rig, "carve c 3 1 1", "in 1.")
+    rig.tick_n(9)
+    _ = says(mut rig, "stopedit {b}", "stopped.")
+    got = until_said(mut rig, mut trace, "kept b:")
+    assert(got.contains("phase 3 ") and number_after(got, "changed") < 1000, got.copy())
+    if not trace.any(|l| l.starts_with("kept c:")) { _ = until_said(mut rig, mut trace, "kept c:") }
+    for name in ["c", "b"] {
+        _ = says(mut rig, "undoall {name}", "undoing ")
+        assert(until_said(mut rig, mut trace, "undid {name}:").contains(": 0 left"), "{name}: {trace}")
+    }
+    assert(states(rig) == before, "a stopped edit's undo left {blocks_apart(before, states(rig))} blocks")
+
+    // A copy gives the same rows while it runs as it does at its end.
+    let copied = number_after(says(mut rig, "lift - 500 0", "copy "), "copy")
+    _ = until_ended(mut rig, copied)
+    _ = says(mut rig, "lift e 500 1", "copy ")
+    assert(until_said(mut rig, mut trace, "kept e:").contains("phase 2 "), "{trace}")
+    _ = says(mut rig, "same e {copied} 1", "the same ")
+
+    // What a box refuses is counted apart and still among the conflicts: 4 blocks, 2 biome cells, an
+    // entity added and one taken out. A block that isn't the expected one and an entity that isn't
+    // there are conflicts alone.
+    _ = says(mut rig, "guardhere 1", "guarded.")
+    rig.console(#"summon armor_stand 2.5 -59 34.5 {NoGravity:1b,UUID:[I;7,7,7,5]}"#)
+    rig.tick_n(2)
+    let f = number_after(says(mut rig, "carve - 3 65536 0", "in 1."), "edit")
+    got = until_ended(mut rig, f)
+    assert(got.contains("changed 7 conflicts 10 refused 8 failed 0"), got.copy())
+    _ = says(mut rig, "guardhere 0", "guarded.")
+    rig.tick()
+
+    // What no edit of ours takes: another's, both ways at once, bits there aren't, a read from
+    // before the start.
+    _ = says(mut rig, "peek {f}", "peeked {STATUS_NOT_FOUND} {STATUS_NOT_FOUND}.")
+    for (call, value) in [(0, 2), (0, 1073741826), (1, 7)] { _ = says(mut rig, "rawedit {call} {value}", "raw 0.") }
+    for flags in [-1073741822, 1026, 536870914] { _ = says(mut rig, "rawedit 0 {flags}", "raw {STATUS_BAD_ARGUMENT}.") }
+    for kinds in [8, 12, -1] { _ = says(mut rig, "rawedit 1 {kinds}", "raw {STATUS_BAD_ARGUMENT}.") }
+    _ = says(mut rig, "rawedit 2 {f}", "raw {STATUS_BAD_ARGUMENT}.")
+
+    // A frozen game still runs edits, and the plugin that keeps their rows.
+    rig.console("tick freeze")
+    _ = says(mut rig, "carve g 0 500 1", "in 1.")
+    got = until_said(mut rig, mut trace, "kept g:")
+    assert(got.contains("phase 2 "), got.copy())
+    rig.console("tick unfreeze")
+
+    // Pages that go on to files as they come undo it as well.
+    _ = says(mut rig, "undoall g", "undoing ")
+    assert(until_said(mut rig, mut trace, "undid g:").contains(": 0 left"), "{trace}")
+    let base = states(rig)
+    _ = says(mut rig, "carve h 0 150 2", "in 1.")
+    _ = until_said(mut rig, mut trace, "kept h:")
+    if not trace.any(|l| l.starts_with("filed h: 11.")) { _ = until_said(mut rig, mut trace, "filed h: 11.") }
+    _ = says(mut rig, "undoall h", "undoing ")
+    assert(until_said(mut rig, mut trace, "undid h:").contains(": 0 left"), "{trace}")
+    assert(states(rig) == base, "the undo from files left {blocks_apart(base, states(rig))} blocks")
+
+    // Rows read on past are gone, and a read from before them gives none and says where they start.
+    let d = number_after(says(mut rig, "carve - 0 65536 4", "in 1."), "edit")
+    got = until_ended(mut rig, d)
+    let rows = number_after(got, "undo")
+    _ = says(mut rig, "readon {d} 0 5", "rows 5 next 5 of {rows}.")
+    _ = says(mut rig, "readon {d} 0 5", "rows 5 next 5 of {rows}.")
+    _ = says(mut rig, "readon {d} 5 5", "rows 5 next 10 of {rows}.")
+    rig.tick()
+    _ = says(mut rig, "readon {d} 5 5", "rows 5 next 10 of {rows}.")
+    _ = says(mut rig, "readon {d} 0 5", "rows 0 next 5 of {rows}.")
+    _ = says(mut rig, "readon {d} {rows + 100} 5", "rows 0 next {rows} of {rows}.")
+    rig.tick()
+    _ = says(mut rig, "readon {d} {rows} 5", "rows 0 next {rows} of {rows}.")
+    _ = says(mut rig, "readon {d} 7 5", "rows 0 next {rows} of {rows}.")
+
+    long_rows(mut rig)
+    shapes(mut rig)
+    return trace
+}
+
+// Queues what an edit left to undo it, and how that ended.
+fn put_back(rig: mut Rig, number: i64) -> String {
+    let undo = number_after(says(mut rig, "putback {number}", "queued "), "queued")
+    return until_ended(mut rig, undo)
+}
+
+// How many long books the container at `where` has. What `data get` prints of so many is cut short.
+fn books_in(rig: mut Rig, where: String) -> i64 {
+    let got = answer(mut rig, "execute if items {where} container.* minecraft:writable_book")
+    return if got.contains("Count: ") { number_after(got, "Count:") } else { 0 }
+}
+
+// A chest of long books comes back, one too long for a row stays unless no undo is kept, and an
+// edit whose undo nobody reads stops where there's no more room for it.
+fn long_rows(rig: mut Rig) {
+    for (letters, fits) in [(400, false), (340, true)] {
+        // More than a row holds comes from two chests.
+        rig.console("setblock 0 -60 46 air")
+        let shelves: List<(i32, i32, i32)> = if fits { [(0, 0, 27)] } else { [(0, 0, 14), (1, 14, 13)] }
+        for (x, first, count) in shelves {
+            let filled = number_after(says(mut rig, "library {x} 46 {letters} {first} {count}", "books "), "books")
+            assert(until_ended(mut rig, filled).contains("changed 1 conflicts 0 refused 0 failed 0 "), "books at {x}")
+        }
+        if not fits { rig.console("data modify block 0 -60 46 Items append from block 1 -60 46 Items[]") }
+        assert(books_in(mut rig, "block 0 -60 46") == 27, "{books_in(mut rig, "block 0 -60 46")} books")
+        let taken = number_after(says(mut rig, "emptyrow 0 46 1 0", "row "), "row")
+        let got = until_ended(mut rig, taken)
+        assert(got.contains(if fits { "changed 1 conflicts 0 refused 0 failed 0 " } else { "changed 0 conflicts 0 refused 0 failed 1 " }), "{letters}: {got}")
+        assert(test_passes(mut rig, "execute if block 0 -60 46 chest") != fits, "{letters} letters")
+        if fits {
+            assert(put_back(mut rig, taken).contains("changed 1 conflicts 0 refused 0 failed 0 "), "not put back")
+        } else {
+            rig.console("summon chest_minecart 0.5 -59 46.5 \{NoGravity:1b,UUID:[I;7,7,7,901]\}")
+            rig.console("data modify entity 00000007-0000-0007-0000-000700000385 Items set from block 0 -60 46 Items")
+            let cart = number_after(says(mut rig, "take 901 true", "edit "), "edit")
+            assert(until_ended(mut rig, cart).contains("changed 0 conflicts 0 refused 0 failed 1 "), "the long cart")
+            assert(books_in(mut rig, "entity 00000007-0000-0007-0000-000700000385") == 27, "the long cart went")
+            // An edit that keeps no undo takes it.
+            let bare = number_after(says(mut rig, "take 901 false", "edit "), "edit")
+            assert(until_ended(mut rig, bare).contains("changed 1 conflicts 0 refused 0 failed 0 undo 0."), "the long cart without undo")
+            assert(not test_passes(mut rig, "execute if entity @e[type=chest_minecart]"), "the long cart stayed")
+            rig.console("kill @e[type=item]")
+        }
+        assert(books_in(mut rig, "block 0 -60 46") == 27, "{letters}: {books_in(mut rig, "block 0 -60 46")} books left")
+        if not fits {
+            let bare = number_after(says(mut rig, "emptyrow 0 46 1 2", "row "), "row")
+            assert(until_ended(mut rig, bare).contains("changed 1 conflicts 0 refused 0 failed 0 undo 0."), "the long chest without undo")
+            assert(test_passes(mut rig, "execute if block 0 -60 46 air"), "the long chest stayed")
+        }
+    }
+    rig.console("summon chest_minecart 0.5 -59 46.5 \{NoGravity:1b,UUID:[I;7,7,7,900]\}")
+    rig.console("data modify entity 00000007-0000-0007-0000-000700000384 Items set from block 0 -60 46 Items")
+    let cart = number_after(says(mut rig, "take 900 true", "edit "), "edit")
+    _ = until_ended(mut rig, cart)
+    assert(put_back(mut rig, cart).contains("changed 1 conflicts 0 refused 0 failed 0 "), "the cart")
+    assert(books_in(mut rig, "entity 00000007-0000-0007-0000-000700000384") == 27, "the cart's books")
+    rig.console("kill @e[type=chest_minecart]")
+    rig.console("kill @e[type=item]")
+
+    for x in 1..8 { rig.console("clone 0 -60 46 0 -60 46 {x} -60 46") }
+    var copies = List<i64>()
+    loop {
+        let copy = number_after(says(mut rig, "clip 0 -60 40", "copy "), "copy")
+        copies.push(copy)
+        if until_ended(mut rig, copy).contains("phase 3 ") { break }
+        assert(copies.len() < 12, "never full")
+    }
+    _ = says(mut rig, "stopedit {copies.pop()!}", "stopped.")
+    rig.tick()
+    let unread = number_after(says(mut rig, "emptyrow 0 46 8 1", "row "), "row")
+    let got = until_ended(mut rig, unread)
+    assert(got.contains("phase 3 ") and test_passes(mut rig, "execute if block 7 -60 46 chest") and not test_passes(mut rig, "execute if block 0 -60 46 chest"), "nobody read it, and it went on: {got}")
+    for number in copies { _ = says(mut rig, "stopedit {number}", "stopped.") }
+    rig.tick()
+    assert(put_back(mut rig, unread).contains("conflicts 0 refused 0 failed 0 ") and books_in(mut rig, "block 0 -60 46") == 27, "not all came back")
+    rig.console("fill 0 -60 46 7 -60 46 air")
+}
+
+fn is_wasm(dir: String) -> bool { return exists(join(dir, "plugins/smith.wasm")) }
+
+fn plugins() -> List<String> { return [String("smith"), String("warden")] }
+
+// The states of the box the shapes are in.
+fn shaped(rig: Rig) -> List<u32> {
+    var out = List<u32>()
+    for y in -58..-51 { for z in 0..31 { for x in -4..41 { out.push(rig.server.block_state_for_test(0, x, y, z)) } } }
+    return out
+}
+
+// Ends the edits `command` queued, and gives how the last of them went.
+fn shape(rig: mut Rig, command: String) -> (String, i64) {
+    let got = answer(mut rig, command.copy())
+    assert(got.contains(" edit "), "{command}: {got}")
+    let (first, last) = (number_after(got, "edit"), number_after(got, "last"))
+    _ = until_ended(mut rig, first)
+    return (until_ended(mut rig, last), last)
+}
+
+// Boxes, sets and mixes, each compared with what it's to be block by block.
+fn shapes(rig: mut Rig) {
+    for line in ["fill -4 -58 0 40 -52 30 stone", "fill 0 -58 3 30 -55 20 dirt", "fill 5 -56 5 25 -53 9 oak_stairs[facing=west,half=top]", "fill 26 -56 5 40 -53 9 oak_stairs", "fill 5 -52 5 12 -52 30 oak_planks", "setblock -4 -58 0 chest"] { rig.console(line) }
+    rig.tick_n(2)
+    let base = shaped(rig)
+    rig.console("setblock 0 -50 0 gold_block")
+    let gold = rig.server.block_state_for_test(0, 0, -50, 0)
+    rig.console("setblock 0 -50 0 air")
+    let left = [rig.server.block_state_for_test(0, 0, -58, 3), rig.server.block_state_for_test(0, 5, -52, 5), base[0]]
+    let volume = i64.wrap(base.len())
+
+    // Stone and stairs whichever way they face, then all but those; what's left isn't a conflict.
+    var changed = List<i64>()
+    for kind in 0..2 {
+        let (got, number) = shape(mut rig, "shape {kind} 1000")
+        assert(got.contains("conflicts 0 refused 0 failed 0"), got.copy())
+        changed.push(number_after(got, "changed"))
+        let now = shaped(rig)
+        for i in 0..base.len() {
+            let kept = left.contains(base[i]) == (kind == 0)
+            assert(now[i] == (if kept { base[i] } else { gold }), "kind {kind}, block {i}: {now[i]} from {base[i]}")
+        }
+        _ = put_back(mut rig, number)
+        assert(shaped(rig) == base, "kind {kind} wasn't undone")
+    }
+    assert(changed[0] + changed[1] == volume and changed[0] > 3000 and changed[1] > 1000, "{changed} of {volume}")
+    let (lines, number) = shape(mut rig, "shape 7 65536")
+    assert(number_after(lines, "changed") == changed[0], lines.copy())
+    _ = put_back(mut rig, number)
+
+    // A mix is the same however it's put together and as fast as it goes.
+    var first = List<u32>()
+    for (kind, rate) in [(2, 100), (2, 65536), (3, 5000), (4, 65536), (5, 65536)] {
+        let (got, last) = shape(mut rig, "shape {kind} {rate}")
+        assert(got.contains("phase 2 ") and got.contains("conflicts 0 refused 0 failed 0"), got.copy())
+        let now = shaped(rig)
+        if first.is_empty() {
+            first = now
+            var counts = Map<u32, i64>()
+            for state in first { counts.insert(state, (counts.get(state) ?? 0) + 1) }
+            let share = (counts.get(gold) ?? 0) * 1000 / volume
+            assert(counts.len() == 3 and share > 85 and share < 115, "{counts} of {volume}")
+            // Nothing of a mix is left to change where its own states are left out.
+            let (again, _) = shape(mut rig, "shape 8 65536")
+            assert(again.contains("changed 0 conflicts 0"), again.copy())
+        } else {
+            assert(now == first, "kind {kind} at {rate} isn't the same mix")
+        }
+        if kind == 2 {
+            _ = put_back(mut rig, last)
+            assert(shaped(rig) == base, "the mix wasn't undone")
+        }
+    }
+
+    // Across chunks that aren't loaded.
+    let (far, _) = shape(mut rig, "shape 6 700")
+    assert(far.contains("phase 2 done 3200 of 3200 changed 3200 conflicts 0 refused 0 failed 0"), far.copy())
+
+    let before = shaped(rig)
+    for kind in 0..12 { _ = says(mut rig, "rawrows {kind}", "raw {STATUS_BAD_ARGUMENT}.") }
+    rig.tick_n(2)
+    assert(shaped(rig) == before, "a refused edit changed something")
+    rig.console("fill -4 -58 0 40 -52 30 air")
+}
+
+fn record(dir: String, wasm: bool) {
+    let (started, _) = recorded_with_data(dir.copy(), plugins(), join(dir.copy(), "world"), wasm)
+    var rig = started
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "told"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String, wasm: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), plugins(), join(dir.copy(), "world-{workers}"), wasm)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = said(d.host.take_notices())
+    let want = read_text(join(dir, "told"))!!
+    assert(got.join("\n") == want, "{workers} workers logged {got}, not {want}")
+    d.host.shutdown()
+}
+
+// What a recording can't hold: a server paused with nobody on it, a world in regions and a reload.
+fn unrecorded(dir: String, wasm: bool) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), plugins(), 5, wasm: wasm))
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    var trace = List<String>()
+    loaded(mut rig)
+    let before = states(rig)
+
+    // A paused server calls no plugin, so a streamed edit waits with it, and an ordinary one goes on.
+    assert(rig.server.rpc_set(Setting.PauseWhenEmpty, SettingValue.Int(1)))
+    let slow = number_after(says(mut rig, "carve a 0 10 1", "in 1."), "edit")
+    let plain = number_after(says(mut rig, "carve - 3 1 0", "in 1."), "edit")
+    rig.tick_n(40)
+    let done = number_after(says(mut rig, "how {slow}", "phase 1 "), "done")
+    let undo = number_after(says(mut rig, "how {slow}", "phase 1 "), "undo")
+    rig.tick_n(20)
+    assert(done > 0 and done <= 200, "done {done} before the pause")
+    _ = says(mut rig, "how {slow}", "phase 1 done {done} ")
+    _ = says(mut rig, "how {plain}", "phase 2 ")
+    // All it changed had been read by the plugin when the server paused.
+    _ = says(mut rig, "readon {slow} {undo} 5", "rows 0 next {undo} of {undo}.")
+    _ = says(mut rig, "held a", "holds {undo} rows.")
+
+    // Over a split world, with a reload in the middle, it goes on where it was.
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.server.enable_live_actors()
+    rig.console("tp Alex 1024 -60 0")
+    rig.accept_pending(alex)
+    rig.console("tp Steve 20 -40 20")
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    let further = number_after(says(mut rig, "how {slow}", "phase 1 "), "done")
+    assert(further > done, "it stayed at {done} with players on")
+    _ = says(mut rig, "plugin reload smith", "ready to reload")
+    var swapped = false
+    for _ in 0..600 {
+        rig.wait_step()
+        rig.tick()
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Reloaded(_, _, _, _, _) = n { swapped = true }
+                if let Notice.Faulted(f) = n { panic("{f.handler}: {f.message}") }
+            }
+        }
+        if swapped { break }
+    }
+    assert(swapped, "the plugin didn't reload")
+    _ = says(mut rig, "how {slow}", "phase 1 ")
+    assert(until_said(mut rig, mut trace, "kept a:").contains("phase 2 "), "{trace}")
+    _ = says(mut rig, "undoall a", "undoing ")
+    assert(until_said(mut rig, mut trace, "undid a:").contains(": 0 left"), "{trace}")
+    let back = number_after(says(mut rig, "putback {plain}", "queued "), "queued")
+    _ = until_ended(mut rig, back)
+    assert(states(rig) == before, "the undo over a reload left {blocks_apart(before, states(rig))} blocks")
+
+    // Once its plugin is turned off nobody keeps what undoes a streamed edit, so it stops.
+    let untouched = states(rig)
+    _ = says(mut rig, "carve z 0 20 1", "in 1.")
+    rig.tick_n(5)
+    for _ in 0..5 { _ = answer(mut rig, "crash") }
+    rig.tick_n(3)
+    let then = states(rig)
+    rig.tick_n(40)
+    assert(then != untouched and then == states(rig), "with its plugin off it changed {blocks_apart(then, states(rig))} more blocks")
+    stopped(mut rig)
+}
+
+// --- killed in the middle ------------------------------------------------------------------------
+
+// A server whose world is in `dir` as a real one's is, `opened` anew or as an earlier one left it.
+fn saved_server(dir: String) -> Rig {
+    let net = Net.new()!
+    let (v, host) = load_vanilla_data_for(plugin_host(dir.copy(), [String("smith")]))
+    var world = v.world.copy()
+    world.sequences = some(RandomSequences())
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    var server = Network.new(Link.live(net), status, settings, v.lang.value.copy(), Services.offline(), v.configuration.copy(), world)
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    let folder = "{dir}/world"
+    var regions = List<String>()
+    var entities = List<String>()
+    var pois = List<String>()
+    for name in ["overworld", "the_nether", "the_end"] {
+        let dim = "{folder}/dimensions/minecraft/{name}"
+        make_dir_all(dim.copy())!
+        regions.push("{dim}/region")
+        entities.push("{dim}/entities")
+        pois.push("{dim}/poi")
+    }
+    server.open_world(regions)
+    server.open_entities(entities)
+    server.open_pois(pois)
+    server.prepare_levels()
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    if not exists("{folder}/level.dat") { write("{folder}/level.dat", [1u8, 2u8, 3u8])! }
+    make_dir_all("{dir}/rescue")!
+    server.open_journal(JournalSetup { folder: "{dir}/rescue", level: "world", max_bytes: 1 << 30, id: "2566", started_ms: 1, prefix: "journal" }, 5)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    loaded(mut rig)
+    return rig
+}
+
+// The server that's killed: it lays a pattern, saves it, and changes all of it twice, saying each
+// tick it's done, or with `way` 3 is in the middle of undoing that. It stops by itself after `stop`
+// ticks where that isn't 0.
+fn serve(dir: String, way: i32, stop: i32) {
+    var rig = saved_server(dir.copy())
+    let lay = number_after(says(mut rig, "carve lay 1 65536 3", "in 1."), "edit")
+    _ = until_ended(mut rig, lay)
+    rig.console("save-all")
+    rig.tick_n(12)
+    wait_saves(mut rig)
+    write(join(dir, "before"), states(rig))!
+    let edit = number_after(says(mut rig, "carve cut 2 300 {way.min(2)}", "in 1."), "edit")
+    if way == 3 {
+        rig.tick_n(100)
+        _ = says(mut rig, "stopedit {edit}", "stopped.")
+        rig.tick_n(3)
+        _ = says(mut rig, "undoall cut", "undoing ")
+    }
+    var n = 0
+    loop {
+        rig.tick()
+        rig.settle()
+        n += 1
+        if n == 25 { rig.console("save-all") }
+        println("tick {n}")
+        flush()
+        if n == stop {
+            stop_server(mut rig)
+            return
+        }
+    }
+}
+
+// The next start: the journal recovered into the world, and the edit undone from what was saved.
+fn mend(dir: String) {
+    var lines = List<Entry>()
+    match recover("{dir}/rescue", "{dir}/world", "world", "2026-12-22_10-00-00", none, mut lines) {
+        Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
+        _ => panic("not recovered: {lines.map(|e| e.message.copy())}"),
+    }
+    var rig = saved_server(dir.copy())
+    let before = read(join(dir, "before"))!
+    let cut = blocks_apart(before, states(rig))
+    assert(cut > 0, "nothing was changed when it ended")
+    var trace = List<String>()
+    let pages = says(mut rig, "undoall cut", "undoing ")
+    let line = until_said(mut rig, mut trace, "undid cut:")
+    let left = blocks_apart(before, states(rig))
+    assert(left == 0, "{left} of {cut} blocks weren't undone: {pages} {line}")
+    for i in 0..8 {
+        assert(test_passes(mut rig, "execute if biome {i * 4 + 1} -58 1 plains"), "biome {i} wasn't undone")
+        assert(test_passes(mut rig, "execute positioned {i * 6}.5 -50 8.5 if entity @e[type=armor_stand,distance=..0.6]"), "entity {i} wasn't undone")
+    }
+    let stands = answer(mut rig, "execute if entity @e[type=armor_stand]")
+    assert(stands.contains("Count: 8"), "entities the edit added stayed: {stands}")
+    println("undid {cut} blocks from {pages}")
+    stop_server(mut rig)
+}
+
+fn cut_short(dir: String, ticks: i32, way: i32, stop: bool) {
+    make_dir_all(dir.copy())!
+    var child = Command.new(current_exe()).arg("plugin_edits").env("CALCITE_EDITS_SERVE", dir.copy()).env("CALCITE_EDITS_WAY", "{way}").env("CALCITE_EDITS_STOP", if stop { "{ticks}" } else { "0" }).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var heard = List<String>()
+    var reached = false
+    while let line = child.read_line(300000) {
+        if line == "tick {ticks}" {
+            reached = true
+            break
+        }
+        heard.push(line)
+    }
+    if not stop { child.kill() }
+    let ended = child.wait()
+    assert(reached and (not stop or ended.status.success()), "tick {ticks} never came: {heard} {ended.text()}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_EDITS_RECORD") {
+        record(dir.copy(), is_wasm(dir))
+        return
+    }
+    if let dir = variable("CALCITE_EDITS_REPLAY") {
+        replay(dir.copy(), is_wasm(dir))
+        return
+    }
+    if let dir = variable("CALCITE_EDITS_LIVE") {
+        unrecorded(dir.copy(), is_wasm(dir))
+        return
+    }
+    if let dir = variable("CALCITE_EDITS_SERVE") {
+        serve(dir, i32.parse(variable("CALCITE_EDITS_WAY")!)!, i32.parse(variable("CALCITE_EDITS_STOP")!)!)
+        return
+    }
+    if let dir = variable("CALCITE_EDITS_MEND") {
+        mend(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_EDITS_FIXTURES")
+    let publish = "CALCITE_BUILD_EDITS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["smith", "warden"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            for (id, code) in [("smith", SMITH), ("warden", WARDEN)] {
+                assert(build_plugin(dir.copy(), id, String(code), CAPABILITIES, runtime == "wasm", "1.28"), "building {id} needs calx")
+            }
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        let apart = temp_dir()!
+        copy_dir_all(join(dir.copy(), "plugins"), join(apart.copy(), "plugins"))!
+        run_child("plugin_edits", "CALCITE_EDITS_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] { run_child_on("plugin_edits", "CALCITE_EDITS_REPLAY", dir.copy(), workers, true) }
+        println("{runtime} edits, 1 and 4 worker replay")
+        run_child_on("plugin_edits", "CALCITE_EDITS_LIVE", apart, 4)
+        if runtime == "native" {
+            // Killed early, after a full save with pages in files too, near the end and as it's being
+            // undone, and stopped.
+            for (i, (ticks, way, stop)) in [(7, 1, false), (45, 2, false), (90, 1, false), (30, 3, false), (40, 2, true)].enumerate() {
+                let case = join(dir.copy(), "cut-{i}")
+                copy_dir_all(join(dir.copy(), "plugins"), join(case.copy(), "plugins"))!
+                cut_short(case.copy(), ticks, way, stop)
+                run_child("plugin_edits", "CALCITE_EDITS_MEND", case)
+                println("{if stop { "stopped" } else { "killed" }} after {ticks} ticks, all undone")
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}
