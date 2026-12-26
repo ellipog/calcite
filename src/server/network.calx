@@ -15743,6 +15743,7 @@ impl Network {
                                 if self.link.recording() {
                                     j.hand_back_looks()
                                 }
+                                if not self.chunk_priority_allowed() { j.read_in_order() }
                                 if let link = templates {
                                     j.share_templates(link.share())
                                 }
@@ -42699,6 +42700,7 @@ impl Network {
                         var jobs = ChunkJobs.with_store(chunks, c.copy(), with_card(dim.gen.copy(), self.world.settings), waker, self.world.settings.chunk_workers)
                         if let room = self.room_for_jobs() { jobs.share_room(room) }
                         if self.link.recording() { jobs.hand_back_looks() }
+                        if not self.chunk_priority_allowed() { jobs.read_in_order() }
                         if anvil { jobs.close_permanently_on_stop() }
                         store_jobs = some(jobs)
                     }
@@ -104637,7 +104639,9 @@ impl Network {
         }
         let opened = self.pass_open(none, false) else return false
         var p = opened
+        var waiting: (usize, List<ChunkPos>)? = none
         loop {
+            if not ready { self.respawn_wait_first(mut p, con, mut waiting) }
             if not self.pass_more(mut p, ready) {
                 break
             }
@@ -164300,23 +164304,10 @@ impl Network {
         }
         let opened = self.pass_open(none, false) else return
         var p = opened
-        let prioritize = self.chunk_priority_allowed()
         var waiting: (usize, List<ChunkPos>)? = none
         loop {
             let done = not con.player.respawning
-            if prioritize and not done and not con.closing {
-                let next = self.respawn_wait(con)
-                if next != waiting {
-                    if let (d, light, generation) = p.chunk_wait.take() {
-                        _ = self.levels[d].prioritize_chunk_wait(light, generation)
-                    }
-                    if let (d, chunks) = next {
-                        let (light, generation) = self.levels[d].prioritize_chunk_wait(chunk_wait_keys(chunks, 1), chunk_wait_keys(chunks, 2))
-                        p.chunk_wait = some((d, light, generation))
-                    }
-                    waiting = next
-                }
-            }
+            if not done and not con.closing { self.respawn_wait_first(mut p, con, mut waiting) }
             if not self.pass_more(mut p, done) {
                 break
             }
@@ -164326,6 +164317,22 @@ impl Network {
             self.pass_suspend(p)
         }
         self.pass_close(p)
+    }
+
+    // Has the chunks that where `con` respawns waits for go before others while the pass `p` runs, where
+    // they aren't those it waited for before, `waiting`.
+    fn respawn_wait_first(mut self, p: mut Pass, con: Connection, waiting: mut (usize, List<ChunkPos>)?) {
+        if not self.chunk_priority_allowed() { return }
+        let next = self.respawn_wait(con)
+        if next == waiting { return }
+        if let (d, light, generation) = p.chunk_wait.take() {
+            _ = self.levels[d].prioritize_chunk_wait(light, generation)
+        }
+        if let (d, chunks) = next {
+            let (light, generation) = self.levels[d].prioritize_chunk_wait(chunk_wait_keys(chunks, 1), chunk_wait_keys(chunks, 2))
+            p.chunk_wait = some((d, light, generation))
+        }
+        waiting = next
     }
 
     fn respawn_wait(self, con: Connection) -> (usize, List<ChunkPos>)? {
@@ -164702,6 +164709,11 @@ impl Network {
         }
         let opened = self.pass_open(some(d), false) else return false
         var p = opened
+        if self.chunk_priority_allowed() {
+            let keys = chunk_wait_keys(reads, 0)
+            let (old_light, old_generation) = self.levels[d].prioritize_chunk_wait(keys.copy(), keys)
+            p.chunk_wait = some((d, old_light, old_generation))
+        }
         loop {
             let done = next == reads.len() or self.levels[d].terrain_blocked(some(reads[next]))
             if not self.pass_more(mut p, done) {
