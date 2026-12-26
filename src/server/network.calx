@@ -102,7 +102,7 @@ import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
-import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
+import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentDirectory, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
@@ -3554,6 +3554,39 @@ impl LentPlayers for PlayersNow {
     }
 }
 
+/// Everyone online as a move's event has them, of the network at `network`, for its calls that read
+/// more than the player who moved: `slots` in the order they joined, in the regions of `layout`.
+struct MoveDirectory {
+    network: u64
+    slots: Shared<List<usize>>
+    layout: Shared<Layout>
+    count: usize
+}
+
+impl LentDirectory for MoveDirectory {
+    fn total(self) -> usize { return self.count }
+
+    fn everyone(self, known: Shared<List<OnlinePlayer>>) -> Shared<List<OnlinePlayer>> {
+        var network = unsafe { network_at(self.network) }
+        let all = network.value.move_directory(self)
+        unsafe { _ = network.into_ptr() }
+        var players = all.value.copy()
+        for p in mut players {
+            for k in known.value {
+                if k.info.player == p.info.player { p = k.copy() }
+            }
+        }
+        return Shared(players)
+    }
+
+    fn connection(self, raw: u64) -> ConnSnapshot? {
+        let network = unsafe { network_at(self.network) }
+        let snap = network.value.conn_snapshot_of(raw)
+        unsafe { _ = network.into_ptr() }
+        return snap
+    }
+}
+
 // Shows the stacks of `changes`, which plugins put in inventories and which wait to be given, in
 // those of them that `items` is.
 fn put_stacks(changes: List<InventoryChange>, items: mut PlayerItems) {
@@ -4287,6 +4320,8 @@ struct CallbackLayouts {
     last: Shared<Layout>
     placed: List<Placed>
     tickets: List<TicketAnchor>
+    // Who owns each chunk in `last`, once asked for.
+    owners: Shared<Owners>? = none
 }
 
 struct ChunkEventFrame {
@@ -11229,6 +11264,8 @@ pub struct Network {
     tick_owners_revision: (u64, usize)? = none
     // The regions of plugins' callbacks since the last barrier, `callback_layout` (CAL-2907).
     callback_layouts: CallbackLayouts? = none
+    // Everyone online as the move event under way has them, once a call of it asked for them.
+    move_players: Shared<List<OnlinePlayer>>? = none
     rig_trace: List<String>? = none
     journal_opened_tick: u64 = 0
     journal_progress_slot: u64 = 0
@@ -34946,6 +34983,18 @@ impl Network {
         return made
     }
 
+    // The regions of players' callbacks now, `callback_layout`, and who owns each chunk in them.
+    fn callback_owners(mut self, leaving: usize? = none) -> (Shared<Layout>, Shared<Owners>) {
+        let placed = self.placed_players(leaving)
+        let layout = self.callback_layout(placed)
+        if let kept = self.callback_layouts {
+            if let owners = kept.owners { return (layout, owners.copy()) }
+        }
+        let owners = Shared(Owners.of_layout(layout.value, placed))
+        if let kept = mut self.callback_layouts { kept.owners = some(owners.copy()) }
+        return (layout, owners)
+    }
+
     // The region the callbacks of the player of `con` run in, who may be out of their slot.
     fn callback_region(mut self, con: Connection) -> u32 {
         var placed = self.placed_players()
@@ -38680,6 +38729,12 @@ impl Network {
     }
 
     fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>, regional: bool = false, leaving: usize? = none) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
+        return self.directory_in(slots, joins, mut joined, regional, leaving, none)
+    }
+
+    // `player_directory`, in the regions of `laid` where they're worked out already, and then without
+    // their owners.
+    fn directory_in(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>, regional: bool, leaving: usize?, laid: Shared<Layout>?) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
         var online = List<OnlinePlayer>()
         var online_slots = List<usize>()
         // Each joining player's callback is due where its own event has a listener (D2336).
@@ -38718,8 +38773,11 @@ impl Network {
         // moving any live actor state or allocating permanent region IDs.
         var snapshot: Shared<Owners>? = none
         if regional or not joined.is_empty() {
-            let placed = self.placed_players(leaving)
-            let layout = self.callback_layout(placed)
+            let layout = if let given = laid { given.copy() } else {
+                let (now, owned) = self.callback_owners(leaving)
+                snapshot = some(owned)
+                now
+            }
             // Use actor membership, not a nearest-chunk fallback for a moving player.
             var owners = Map<usize, u32>()
             for r in layout.value.regions {
@@ -38765,9 +38823,38 @@ impl Network {
                 }
                 online[i].merchant = self.plugin_merchant(online_slots[i])
             }
-            snapshot = some(Shared(Owners.of_layout(layout.value, placed)))
         }
         return (Shared(online), snapshot)
+    }
+
+    // What `player_directory` of everyone in `slots` does to them, without the directory: each has
+    // their entity's handle, in that order. How many the directory would have.
+    fn ready_directory(mut self, slots: List<usize>) -> usize {
+        var total: usize = 0
+        for slot in slots {
+            if let held = mut self.connections[slot] {
+                if let c = mut held.value {
+                    if c.profile == none or c.closing or c.gone { continue }
+                    total += 1
+                    if self.mining_clock != 0 {
+                        if let journal = mut c.mining_views {
+                            if journal.value.dim != c.player.dim { journal.value.reset(c.player.dim, self.mining_clock) }
+                        }
+                    }
+                    _ = player_handle(mut c.player, mut self.plugin_entities)
+                }
+            }
+        }
+        return total
+    }
+
+    // Everyone online for the calls of a move's event, made once for all of them.
+    fn move_directory(mut self, of: MoveDirectory) -> Shared<List<OnlinePlayer>> {
+        if let made = self.move_players { return made.copy() }
+        var joined = List<usize>()
+        let (all, _) = self.directory_in(of.slots.value, false, mut joined, true, none, some(of.layout.copy()))
+        self.move_players = some(all.copy())
+        return all
     }
 
     fn lend_region_entities(mut self, worlds: Shared<List<(u64, String)>>, owners: Shared<Owners>?, world: u64 = 0) -> LentEntities {
@@ -46123,6 +46210,25 @@ impl Network {
         self.expire_prefix_layers(mut c, true)
     }
 
+    // Whether `expire_player_change` would do anything to `c`.
+    fn player_change_expires(self, c: Connection) -> bool {
+        if c.item_lore != none { return true }
+        if let (owner, epoch, _, _) = c.own_time { if self.plugin_epoch(owner) != some(epoch) { return true } }
+        if let (owner, epoch, _) = c.own_weather { if self.plugin_epoch(owner) != some(epoch) { return true } }
+        if let origin = c.mining_origin {
+            if self.driver.value == none or self.driver.value!.host.permission_tick.wrapping_sub(origin.tick) > 200 { return true }
+        }
+        if let (owner, _) = c.player.session_level { if not self.plugin_enabled(owner) { return true } }
+        if self.permission_cleanup_pending { return false }
+        if let view = c.skins {
+            if view.value.layers.any(|entry| self.plugin_epoch(entry.0) != some(entry.1)) { return true }
+        }
+        let held = c.player.rank else return false
+        let owner = if let (owner, _) = held.value.base { owner } else { held.value.owner }
+        if (held.value.base != none or held.value.layers.is_empty()) and not self.plugin_enabled(owner) { return true }
+        return held.value.layers.any(|layer| self.plugin_epoch(layer.0) != some(layer.1))
+    }
+
     // A time or weather of theirs goes with the plugin, or the version of it, that set it.
     fn expire_own_sky(mut self, c: mut Connection) {
         if let (owner, epoch, _, _) = c.own_time {
@@ -46258,6 +46364,11 @@ impl Network {
 
     fn expire_player_changes(mut self, slots: List<usize>) {
         for slot in slots {
+            // This runs after every move plugins hear, and taking a player out moves all they have, so
+            // only those with something to expire are.
+            if let held = self.connections[slot] {
+                if let c = held.value { if not self.player_change_expires(c) { continue } }
+            }
             var c = self.take_conn(slot) else continue
             self.expire_player_change(mut c)
             self.put_conn(slot, c)
@@ -46597,6 +46708,16 @@ impl Network {
             // Only a translator's faults say it.
             player: if con.hooks.translator != none { who_closed(con) } else { String() },
         }
+    }
+
+    // The connection whose handle is `raw`, as `all_conn_snapshots` has it.
+    fn conn_snapshot_of(self, raw: u64) -> ConnSnapshot? {
+        let slot = usize(AbiHandle { raw: raw }.index())
+        if slot >= self.connections.len() or self.stands_in(slot) { return none }
+        let held = self.connections[slot] else return none
+        let con = held.value else return none
+        if con.gone or con.closing or connection_handle(slot, con.accepted).raw != raw { return none }
+        return some(self.conn_snapshot(con))
     }
 
     fn all_conn_snapshots(self, leaving: usize? = none) -> Map<u64, ConnSnapshot> {
@@ -150678,7 +150799,15 @@ impl Network {
         self.put_conn(slot, before)
         let slots = self.by_joining()
         var joined = List<usize>()
-        let (directory, snapshot) = self.player_directory(slots, false, mut joined, true)
+        // Nearly every call reads only the player who moved, if anyone. The rest are made as one asks for
+        // them, or each player's move would cost as much as there are players online.
+        let (layout, owners) = self.callback_owners()
+        let total = self.ready_directory(slots)
+        let mover: List<usize> = if slots.contains(slot) { [slot] } else { [] }
+        let (directory, _) = self.directory_in(mover, false, mut joined, true, none, some(layout.copy()))
+        let snapshot = some(owners)
+        let everyone = MoveDirectory { network: unsafe { u64(addr_of(mut self).addr()) }, slots: Shared(slots), layout: layout, count: total }
+        self.move_players = none
         let worlds = Shared(self.plugin_worlds())
         let world_handle = self.plugin_world_handle(con.player.dim)
         let entities = self.lend_region_entities(worlds.copy(), snapshot.copy(), world_handle)
@@ -150686,7 +150815,6 @@ impl Network {
         var drawn: EntityDraws? = none
         self.lend_players()
         var by: u32? = none
-        let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
             d.host.bindings.worlds = some(worlds)
             d.host.bindings.levels = some(LentLevels.of(self.levels))
@@ -150695,7 +150823,7 @@ impl Network {
             d.host.bindings.draws = some(draws)
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory.copy())
-            d.host.bindings.conn_snapshots = some(conn_snaps)
+            d.host.bindings.everyone = some(everyone)
             for player in directory.value {
                 if player.info.player != raw { continue }
                 d.host.bindings.region = player.region
@@ -150715,12 +150843,13 @@ impl Network {
             d.host.bindings.region_entities = none
             drawn = d.host.bindings.draws.take()
             d.host.bindings.online = none
-            d.host.bindings.conn_snapshots = none
+            d.host.bindings.everyone = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
             d.host.bindings.levels = none
         }
+        self.move_players = none
         // Set as the packet ends (CAL-2200, D2372).
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
