@@ -388,11 +388,11 @@ pub fn same(ctx: GlobalCtx, name: String, number: i32, copies: i32) -> Text { re
 fn put(ctx: GlobalCtx, number: i64) -> String ! AbiError {
     let world = try overworld(ctx)
     var page = try read_edit(ctx, world, number, 0, 65536)
-    var last = try queue_rows(ctx, world, page.undo)
+    var last = try queue_rows(ctx, world, page.undo, stream: true)
     loop {
         page = try read_edit(ctx, world, number, page.next, 65536)
         if page.undo.is_empty() { return "queued {last}." }
-        last = try queue_rows(ctx, world, page.undo)
+        last = try queue_rows(ctx, world, page.undo, stream: true)
     }
 }
 
@@ -441,7 +441,7 @@ fn shelved(ctx: GlobalCtx, x: i32, z: i32, letters: i32, first: i32, count: i32)
     chest.insert(String("Items"), Tag.List(items))
     var e = Edit.new()
     e.row(EditRow { pos: at(x, -60, z), state: try state(ctx, "minecraft:chest"), data: to_bytes(Tag.Compound(chest)) })
-    return "books {(try e.queue(ctx, try overworld(ctx)))[0]}."
+    return "books {(try e.queue(ctx, try overworld(ctx), stream: true))[0]}."
 }
 
 @command("library")
@@ -465,20 +465,20 @@ fn put_all(out: mut List<u8>, values: List<i32>) {
 }
 
 // Rows the SDK never makes, after a good one that mustn't be made either.
-fn taken(ctx: GlobalCtx, mark: i32, back: bool) -> String ! AbiError {
+fn taken(ctx: GlobalCtx, mark: i32, way: i32) -> String ! AbiError {
     var e = Edit.new()
     e.remove_entity(at(0, -30, 50), stand_id(mark))
-    return "edit {(try e.queue(ctx, try overworld(ctx), undo: back))[0]}."
+    return "edit {(try e.queue(ctx, try overworld(ctx), undo: way != 2, stream: way == 1))[0]}."
 }
 
-/// Takes out the entity with the UUID `stand_id` gives for `mark`, with what undoes that or not.
+/// Takes out the entity with the UUID `stand_id` gives for `mark`, with the same options as emptyrow.
 @command("take")
-pub fn take(ctx: GlobalCtx, mark: i32, back: bool) -> Text { return Text.plain(match taken(ctx, mark, back) { ok(s) => s, err(e) => "failed {e.code}." }) }
+pub fn take(ctx: GlobalCtx, mark: i32, way: i32) -> Text { return Text.plain(match taken(ctx, mark, way) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
 @command("clip")
-pub fn clip(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text {
+pub fn clip(ctx: GlobalCtx, x: i32, y: i32, z: i32, stream: bool) -> Text {
     let ok(world) = overworld(ctx) else return Text.plain("failed.")
-    return Text.plain(match copy_area(ctx, world, at(x, y, z), at(x + 7, y + 7, z + 7), biomes: true, entities: true) { ok(n) => "copy {n}.", err(e) => "failed {e.code}." })
+    return Text.plain(match copy_area(ctx, world, at(x, y, z), at(x + 7, y + 7, z + 7), biomes: true, entities: true, stream: stream) { ok(n) => "copy {n}.", err(e) => "failed {e.code}." })
 }
 
 // The raw calls, with what the SDK never sends.
@@ -689,7 +689,7 @@ fn scene(rig: mut Rig) -> List<String> {
     _ = says(mut rig, "guardhere 1", "guarded.")
     rig.console(#"summon armor_stand 2.5 -59 34.5 {NoGravity:1b,UUID:[I;7,7,7,5]}"#)
     rig.tick_n(2)
-    let f = number_after(says(mut rig, "carve - 3 65536 0", "in 1."), "edit")
+    let f = number_after(says(mut rig, "carve - 3 65536 4", "in 1."), "edit")
     got = until_ended(mut rig, f)
     assert(got.contains("changed 7 conflicts 10 refused 8 failed 0"), got.copy())
     _ = says(mut rig, "guardhere 0", "guarded.")
@@ -752,9 +752,19 @@ fn books_in(rig: mut Rig, where: String) -> i64 {
     return if got.contains("Count: ") { number_after(got, "Count:") } else { 0 }
 }
 
-// A chest of long books comes back, one too long for a row stays unless no undo is kept, and an
+// A chest of long books comes back, one too long for a streamed row stays, and an
 // edit whose undo nobody reads stops where there's no more room for it.
 fn long_rows(rig: mut Rig) {
+    // A string that cannot be written in Modified UTF-8 must not leave an empty undo row.
+    let long = "x".repeat(65536)
+    rig.console("setblock 0 -60 46 chest\{CustomName:'{long}'\}")
+    for way in [0, 1] {
+        let id = number_after(says(mut rig, "emptyrow 0 46 1 {way}", "row "), "row")
+        let got = until_ended(mut rig, id)
+        assert(got.contains("changed 0 conflicts 0 refused 0 failed 1 undo 0."), got.copy())
+        assert(test_passes(mut rig, "execute if data block 0 -60 46 CustomName"), "the name was lost")
+    }
+
     for (letters, fits) in [(400, false), (340, true)] {
         // More than a row holds comes from two chests.
         rig.console("setblock 0 -60 46 air")
@@ -765,26 +775,39 @@ fn long_rows(rig: mut Rig) {
         }
         if not fits { rig.console("data modify block 0 -60 46 Items append from block 1 -60 46 Items[]") }
         assert(books_in(mut rig, "block 0 -60 46") == 27, "{books_in(mut rig, "block 0 -60 46")} books")
-        let taken = number_after(says(mut rig, "emptyrow 0 46 1 0", "row "), "row")
+        let taken = number_after(says(mut rig, "emptyrow 0 46 1 1", "row "), "row")
         let got = until_ended(mut rig, taken)
         assert(got.contains(if fits { "changed 1 conflicts 0 refused 0 failed 0 " } else { "changed 0 conflicts 0 refused 0 failed 1 " }), "{letters}: {got}")
         assert(test_passes(mut rig, "execute if block 0 -60 46 chest") != fits, "{letters} letters")
         if fits {
             assert(put_back(mut rig, taken).contains("changed 1 conflicts 0 refused 0 failed 0 "), "not put back")
         } else {
+            let copy = number_after(says(mut rig, "clip 0 -60 46 true", "copy "), "copy")
+            let clipped = until_ended(mut rig, copy)
+            assert(clipped.contains("phase 3 done 0 ") and clipped.contains("undo 0."), clipped.copy())
             rig.console("summon chest_minecart 0.5 -59 46.5 \{NoGravity:1b,UUID:[I;7,7,7,901]\}")
             rig.console("data modify entity 00000007-0000-0007-0000-000700000385 Items set from block 0 -60 46 Items")
-            let cart = number_after(says(mut rig, "take 901 true", "edit "), "edit")
+            let cart = number_after(says(mut rig, "take 901 1", "edit "), "edit")
             assert(until_ended(mut rig, cart).contains("changed 0 conflicts 0 refused 0 failed 1 "), "the long cart")
             assert(books_in(mut rig, "entity 00000007-0000-0007-0000-000700000385") == 27, "the long cart went")
-            // An edit that keeps no undo takes it.
-            let bare = number_after(says(mut rig, "take 901 false", "edit "), "edit")
-            assert(until_ended(mut rig, bare).contains("changed 1 conflicts 0 refused 0 failed 0 undo 0."), "the long cart without undo")
+            // A copy starting above the chest still stops at the cart's row.
+            let carts = number_after(says(mut rig, "clip 0 -59 46 true", "copy "), "copy")
+            assert(until_ended(mut rig, carts).contains("phase 3 "), "copied the long cart")
+            // Without bit 30 the undo can still be larger than a page.
+            let ordinary = number_after(says(mut rig, "take 901 0", "edit "), "edit")
+            assert(until_ended(mut rig, ordinary).contains("changed 1 conflicts 0 refused 0 failed 0 undo 1."), "the ordinary cart edit")
             assert(not test_passes(mut rig, "execute if entity @e[type=chest_minecart]"), "the long cart stayed")
+            rig.console("summon chest_minecart 0.5 -59 46.5 \{NoGravity:1b,UUID:[I;7,7,7,901]\}")
+            rig.console("data modify entity 00000007-0000-0007-0000-000700000385 Items set from block 0 -60 46 Items")
+            let bare = number_after(says(mut rig, "take 901 2", "edit "), "edit")
+            assert(until_ended(mut rig, bare).contains("changed 1 conflicts 0 refused 0 failed 0 undo 0."), "the long cart without undo")
             rig.console("kill @e[type=item]")
         }
         assert(books_in(mut rig, "block 0 -60 46") == 27, "{letters}: {books_in(mut rig, "block 0 -60 46")} books left")
         if not fits {
+            rig.console("clone 0 -60 46 0 -60 46 2 -60 46")
+            let ordinary = number_after(says(mut rig, "emptyrow 2 46 1 0", "row "), "row")
+            assert(until_ended(mut rig, ordinary).contains("changed 1 conflicts 0 refused 0 failed 0 undo 1."), "the ordinary chest edit")
             let bare = number_after(says(mut rig, "emptyrow 0 46 1 2", "row "), "row")
             assert(until_ended(mut rig, bare).contains("changed 1 conflicts 0 refused 0 failed 0 undo 0."), "the long chest without undo")
             assert(test_passes(mut rig, "execute if block 0 -60 46 air"), "the long chest stayed")
@@ -792,7 +815,7 @@ fn long_rows(rig: mut Rig) {
     }
     rig.console("summon chest_minecart 0.5 -59 46.5 \{NoGravity:1b,UUID:[I;7,7,7,900]\}")
     rig.console("data modify entity 00000007-0000-0007-0000-000700000384 Items set from block 0 -60 46 Items")
-    let cart = number_after(says(mut rig, "take 900 true", "edit "), "edit")
+    let cart = number_after(says(mut rig, "take 900 1", "edit "), "edit")
     _ = until_ended(mut rig, cart)
     assert(put_back(mut rig, cart).contains("changed 1 conflicts 0 refused 0 failed 0 "), "the cart")
     assert(books_in(mut rig, "entity 00000007-0000-0007-0000-000700000384") == 27, "the cart's books")
@@ -802,7 +825,7 @@ fn long_rows(rig: mut Rig) {
     for x in 1..8 { rig.console("clone 0 -60 46 0 -60 46 {x} -60 46") }
     var copies = List<i64>()
     loop {
-        let copy = number_after(says(mut rig, "clip 0 -60 40", "copy "), "copy")
+        let copy = number_after(says(mut rig, "clip 0 -60 40 false", "copy "), "copy")
         copies.push(copy)
         if until_ended(mut rig, copy).contains("phase 3 ") { break }
         assert(copies.len() < 12, "never full")
