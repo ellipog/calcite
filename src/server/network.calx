@@ -2460,7 +2460,9 @@ struct CallbackFrame {
 /// which the turn's own add to. The host's clock tape decides `combat` calls, as it does every
 /// call on the tick budget, so they keep no record of their own.
 struct GoalTurn {
-    driver: Driver
+    /// The box itself, not what's in it: a turn is lent the driver for nearly every mob where a plugin
+    /// hears of hurts, and moving the host's thousands of bytes each time cost more than the turns.
+    driver: Box<Driver?>
     d: usize
     frame: GoalFrame?
     combat: CombatFrame? = none
@@ -2539,7 +2541,8 @@ impl PathCaller {
         if chain.is_empty() { return none }
         let snapshot = self.subjects.value.find(subject.id) else return none
         var turn = unsafe { turn_at(self.at) }
-        let result = path_call(mut turn.value.driver, self, subject, snapshot, chain, op, input, vanilla)
+        var result: List<u8>? = none
+        if let dr = mut turn.value.driver.value { result = path_call(mut dr, self, subject, snapshot, chain, op, input, vanilla) }
         unsafe { _ = turn.into_ptr() }
         return result
     }
@@ -2584,7 +2587,8 @@ impl TravelCalls for PhysicsCaller {
     fn move(self, here: u64, subject: LivingView, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
         let chain = self.kinds.value.find(subject.kind) else return none
         var turn = unsafe { turn_at(self.at) }
-        let answer = physics_call(mut turn.value.driver, self, here, chain, subject, wanted)
+        var answer: (f64, f64, f64)? = none
+        if let dr = mut turn.value.driver.value { answer = physics_call(mut dr, self, here, chain, subject, wanted) }
         unsafe { _ = turn.into_ptr() }
         return answer
     }
@@ -2647,6 +2651,11 @@ impl GoalCalls for GoalCaller {
     }
 }
 
+// How many changes to players, their inventories and their menus wait in `host`.
+fn changes_waiting(host: PluginHost) -> (usize, usize, usize) {
+    return (host.player_changes.len(), host.inventory_changes.len(), host.virtual_inventory_opens.len())
+}
+
 // The turn at `addr`, borrowed where it is, which the caller hands back with `into_ptr`.
 unsafe fn turn_at(addr: u64) -> Box<GoalTurn> {
     let cell: [u64; 1] = [addr]
@@ -2660,8 +2669,9 @@ unsafe fn turn_at(addr: u64) -> Box<GoalTurn> {
 // `can_use` and `can_continue`, and does nothing in `start` and `tick`, and in `stop` lets go of
 // what its controls hold, without the plugin.
 fn goal_call(turn: mut GoalTurn, c: GoalCaller, here: u64, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+    let dr = mut turn.driver.value else return none
     let i = usize(goal.plugin)
-    if i >= turn.driver.host.plugins.len() { return none }
+    if i >= dr.host.plugins.len() { return none }
     // Only a turn lent with a goal frame sets goal calls.
     let frame = turn.frame.copy() else return none
     let s = sight_of(mob)
@@ -2671,20 +2681,20 @@ fn goal_call(turn: mut GoalTurn, c: GoalCaller, here: u64, mob: Mob, goal: Plugi
     put_u32_le(mut rest, u32.wrap(phase))
     rest.extend(live.encode())
     let acting = phase >= GOAL_PHASE_START
-    bind_goals(mut turn.driver.host, frame, frame.worlds.value[c.d].0)
-    turn.driver.host.bindings.blocks = some(LentLevel { at: here })
-    turn.driver.host.bindings.region = if let o = frame.owners { o.value.of(c.d, cx, cz) } else { GLOBAL }
-    turn.driver.host.bindings.mob = some(MobCall { entity: live.entity, acting: acting, goal: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(c.seed, "{turn.driver.host.plugins[i].manifest.id}\0mob {s.id} {c.time} {PROVIDER_MOB_AI_OP_GOAL} {phase} {goal.handle}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
+    bind_goals(mut dr.host, frame, frame.worlds.value[c.d].0)
+    dr.host.bindings.blocks = some(LentLevel { at: here })
+    dr.host.bindings.region = if let o = frame.owners { o.value.of(c.d, cx, cz) } else { GLOBAL }
+    dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: acting, goal: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(c.seed, "{dr.host.plugins[i].manifest.id}\0mob {s.id} {c.time} {PROVIDER_MOB_AI_OP_GOAL} {phase} {goal.handle}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
     // A replay decides each call as the recording's clock did (CAL-1568).
-    _ = turn.driver.host.take_clock(i)
+    _ = dr.host.take_clock(i)
     var forced: Clocked? = none
     if let f = turn.forced {
         if turn.next < f.len() { forced = some(Clocked { ms: f[turn.next].0, fault: f[turn.next].1 }) }
     }
-    if forced != none { turn.driver.host.force_clock(i, forced) }
+    if forced != none { dr.host.force_clock(i, forced) }
     turn.next += 1
-    let out = turn.driver.host.call(i, String("mob_ai.goal"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, goal.handle, mob_ai_input(PROVIDER_MOB_AI_OP_GOAL, rest), slot: SLOT_MOB_GOAL)
-    let clock = turn.driver.host.take_clock(i)
+    let out = dr.host.call(i, String("mob_ai.goal"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, goal.handle, mob_ai_input(PROVIDER_MOB_AI_OP_GOAL, rest), slot: SLOT_MOB_GOAL)
+    let clock = dr.host.take_clock(i)
     turn.clocks.push((clock.ms, clock.fault))
     var answer: GoalAnswer? = none
     if out.fault == none and out.status != none and out.code() >= 0 {
@@ -2703,11 +2713,11 @@ fn goal_call(turn: mut GoalTurn, c: GoalCaller, here: u64, mob: Mob, goal: Plugi
             }
             answer = some(GoalAnswer { orders: out.effects.orders.copy(), named: named })
         } else {
-            let said = turn.driver.host.output(i)
+            let said = dr.host.output(i)
             answer = some(GoalAnswer { yes: said.len() >= 1 and said[0] == 1 })
         }
     }
-    unbind_mob_ai(mut turn.driver.host)
+    unbind_mob_ai(mut dr.host)
     return answer
 }
 
@@ -3688,7 +3698,9 @@ impl CombatCalls for CombatCaller {
             let input = damage_input(snapshot, hit_source(frame, d, types), r)
             let at = CombatAt { lent: LentLevel { at: here }, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
             turn.value.calls += 1
-            if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_DAMAGE, entity, victim.x, victim.z, input) { answer = damage_answer(out) }
+            if let dr = mut turn.value.driver.value {
+                if let out = combat_call(mut dr, frame, at, chain, COMBAT_DAMAGE, entity, victim.x, victim.z, input) { answer = damage_answer(out) }
+            }
         }
         unsafe { _ = turn.into_ptr() }
         return answer
@@ -3703,7 +3715,9 @@ impl CombatCalls for CombatCaller {
             let input = cooldown_input(snapshot, hit_source(frame, d, types), damage, last_hurt, cooldown)
             let at = CombatAt { lent: LentLevel { at: here }, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
             turn.value.calls += 1
-            if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_COOLDOWN, entity, victim.x, victim.z, input) { answer = cooldown_answer(out, damage, last_hurt) }
+            if let dr = mut turn.value.driver.value {
+                if let out = combat_call(mut dr, frame, at, chain, COMBAT_COOLDOWN, entity, victim.x, victim.z, input) { answer = cooldown_answer(out, damage, last_hurt) }
+            }
         }
         unsafe { _ = turn.into_ptr() }
         return answer
@@ -3718,7 +3732,9 @@ impl CombatCalls for CombatCaller {
             let input = knockback_input(snapshot, hit_source(frame, d, types), k)
             let at = CombatAt { lent: LentLevel { at: here }, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
             turn.value.calls += 1
-            if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_KNOCKBACK, entity, victim.x, victim.z, input) { answer = knockback_answer(out) }
+            if let dr = mut turn.value.driver.value {
+                if let out = combat_call(mut dr, frame, at, chain, COMBAT_KNOCKBACK, entity, victim.x, victim.z, input) { answer = knockback_answer(out) }
+            }
         }
         unsafe { _ = turn.into_ptr() }
         return answer
@@ -3791,7 +3807,8 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     if world == 0 { return none }
     let ok(input) = frame_event(fields) else return none
     if not turn.live { return turn_asked(mut turn, frame, d, here, mob, victim, event, input, by) }
-    if not turn.driver.host.heard_outside(event) or not turn.driver.host.step_out() { return none }
+    let out = if let dr = mut turn.driver.value { dr.host.heard_outside(event) and dr.host.step_out() } else { false }
+    if not out { return none }
     // A panic is contained, as `Network.step_back_from` has it.
     let at = unsafe { u64(addr_of(mut turn).addr()) }
     var asked: EventOutcome? = none
@@ -3807,13 +3824,16 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
         ok(outcome) => asked = outcome,
         err(p) => failed_as = some(p),
     }
-    turn.driver.host.step_back()
-    if let p = failed_as { turn.driver.host.asked_panics.push(p) }
+    if let dr = mut turn.driver.value {
+        dr.host.step_back()
+        if let p = failed_as { dr.host.asked_panics.push(p) }
+    }
     return asked
 }
 
 fn turn_asked(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, input: List<u8>, by: u64) -> EventOutcome? {
-    if turn.driver.host.bindings.service_ctx != 0 { return none }
+    let dr = mut turn.driver.value else return none
+    if dr.host.bindings.service_ctx != 0 { return none }
     let world = frame.worlds.value[d].0
     let (cx, cz) = (mth_floor(victim.x) >> 4, mth_floor(victim.z) >> 4)
     let owners = lent_chunks(frame.owners.copy(), d, [(cx, cz)])
@@ -3828,7 +3848,7 @@ fn turn_asked(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     // are in place while this one's are out.
     var levels = LentLevels { at: here, count: 1, first: d }
     var rest: LentEntities? = none
-    if turn.driver.host.whole_world() {
+    if dr.host.whole_world() {
         let network = unsafe { network_at(turn.network) }
         levels = LentLevels.of(network.value.levels)
         levels.active = some((d, here))
@@ -3838,29 +3858,29 @@ fn turn_asked(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     }
     let entities = TurnEntities { rest: rest, at: turn.entities, by: by, mob: mob, d: d, subject: subject, owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() }
     turn.asked = true
-    turn.driver.host.bindings.region = subject.region
-    turn.driver.host.bindings.region_world = world
-    turn.driver.host.bindings.worlds = some(frame.worlds.copy())
-    turn.driver.host.bindings.levels = some(levels)
-    turn.driver.host.bindings.in_level = true
-    turn.driver.host.bindings.owners = owners
-    turn.driver.host.bindings.region_entities = some(entities)
-    turn.driver.host.bindings.draws = turn.draws
-    turn.driver.host.bindings.online = some(frame.directory.copy())
-    turn.driver.host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
-    turn.driver.host.bindings.profiles = some(frame.profiles.copy())
-    turn.driver.host.bindings.inventories = some(Shared(List<PlayerItems>()))
-    var put = turn.driver.host.inventory_changes.copy()
-    put.extend(turn.driver.host.kept_inventory.copy())
-    turn.driver.host.bindings.players = some(PlayersNow { network: turn.network, put: put, alone: true })
-    let client = turn.driver.host.client
-    turn.driver.host.client = 0
-    let outcome = turn.driver.host.dispatch_fields(event, SCOPE_REGION, input, some(subject))
-    turn.driver.host.client = client
-    take_players(mut turn.driver.host)
-    turn.driver.host.bindings.region_entities = none
-    turn.draws = turn.driver.host.bindings.draws.take()
-    unbind_mob_ai(mut turn.driver.host)
+    dr.host.bindings.region = subject.region
+    dr.host.bindings.region_world = world
+    dr.host.bindings.worlds = some(frame.worlds.copy())
+    dr.host.bindings.levels = some(levels)
+    dr.host.bindings.in_level = true
+    dr.host.bindings.owners = owners
+    dr.host.bindings.region_entities = some(entities)
+    dr.host.bindings.draws = turn.draws
+    dr.host.bindings.online = some(frame.directory.copy())
+    dr.host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
+    dr.host.bindings.profiles = some(frame.profiles.copy())
+    dr.host.bindings.inventories = some(Shared(List<PlayerItems>()))
+    var put = dr.host.inventory_changes.copy()
+    put.extend(dr.host.kept_inventory.copy())
+    dr.host.bindings.players = some(PlayersNow { network: turn.network, put: put, alone: true })
+    let client = dr.host.client
+    dr.host.client = 0
+    let outcome = dr.host.dispatch_fields(event, SCOPE_REGION, input, some(subject))
+    dr.host.client = client
+    take_players(mut dr.host)
+    dr.host.bindings.region_entities = none
+    turn.draws = dr.host.bindings.draws.take()
+    unbind_mob_ai(mut dr.host)
     return some(outcome)
 }
 
@@ -3878,8 +3898,9 @@ fn turn_reads(turn: GoalTurn, raw: u64, id: i32) -> bool {
 // The combat frame lent to `turn` and the chain its op `op` calls for a hit on an entity of the
 // type `kind`, as `combat_chain` (CAL-2186).
 fn turn_chain(turn: GoalTurn, kind: u32, op: u32) -> (CombatFrame, List<(usize, u64)>)? {
+    let dr = turn.driver.value else return none
     let frame = turn.combat.copy() else return none
-    let chain = combat_chain(turn.driver.host, frame, kind, op) else return none
+    let chain = combat_chain(dr.host, frame, kind, op) else return none
     return some((frame, chain))
 }
 
@@ -4031,7 +4052,8 @@ impl BlockRuleCalls for RuleCaller {
         if unsafe { count_at(self.loans) } != self.loan { return RuleCall.Lent }
         if self.turn {
             var turn = unsafe { turn_at(self.at) }
-            let turned = rule_call(mut turn.value.driver, self, ask, LentLevel { at: here }, time)
+            var turned = RuleCall.Lent
+            if let dr = mut turn.value.driver.value { turned = rule_call(mut dr, self, ask, LentLevel { at: here }, time) }
             unsafe { _ = turn.into_ptr() }
             return turned
         }
@@ -4047,7 +4069,8 @@ impl BlockRuleCalls for RuleCaller {
         if unsafe { count_at(self.loans) } != self.loan { return false }
         if self.turn {
             var turn = unsafe { turn_at(self.at) }
-            let cancelled = dispatch_block_physics(mut turn.value.driver, self, here, pos, state, origin)
+            var cancelled = false
+            if let dr = mut turn.value.driver.value { cancelled = dispatch_block_physics(mut dr, self, here, pos, state, origin) }
             unsafe { _ = turn.into_ptr() }
             return cancelled
         }
@@ -4063,7 +4086,8 @@ impl BlockRuleCalls for RuleCaller {
         let pos = BlockPos { x: x, y: y, z: z }
         if self.turn {
             var turn = unsafe { turn_at(self.at) }
-            let power = dispatch_redstone_change(mut turn.value.driver, self, here, pos, old, proposed)
+            var power = proposed
+            if let dr = mut turn.value.driver.value { power = dispatch_redstone_change(mut dr, self, here, pos, old, proposed) }
             unsafe { _ = turn.into_ptr() }
             return power
         }
@@ -10458,6 +10482,8 @@ pub struct Network {
     // none of it; and where `driver` is, whose own address callers of the driver keep (CAL-2676).
     driver_away: Box<Driver?> = Box<Driver?>(none)
     driver_place: Box<u64> = Box<u64>(0)
+    // The empty box a mob's turn trades for the driver's, kept between turns.
+    driver_spare: Box<Driver?>? = none
     registry_reload_allowed: bool = false
     registry_reloaded: bool = false
     registry_join_gate: bool = false
@@ -11019,6 +11045,9 @@ pub struct Network {
     pathfinding_host: u64 = 0
     pathfinding_types: Shared<Map<u32, [List<(usize, u64)>; 2]>>? = none
     combat_moved: Shared<Map<i32, u64>>? = none
+    // The frame the last mob's turn was lent and the level it's of, for the next one there: a copy
+    // counts up a dozen shared values. `combat_frames` and `combat_moved` drop it as they change.
+    combat_spare: (usize, CombatFrame)? = none
     combat_calls: u64 = 0
     combat_time: i64 = -1
     combat_player: u32? = none
@@ -39124,7 +39153,13 @@ impl Network {
         if live { with_goals = false }
         var combat: CombatFrame? = none
         var with_combat = false
-        if not self.combat_frames.is_empty() {
+        if let (at, frame) = self.combat_spare.take() {
+            if at == d and not live and frame.host == self.plugin_hosts {
+                combat = some(frame)
+                with_combat = true
+            }
+        }
+        if not with_combat and not self.combat_frames.is_empty() {
             if let frame = self.combat_frames.find(d) {
                 if frame.host == self.plugin_hosts {
                     var lent = frame.copy()
@@ -39137,14 +39172,20 @@ impl Network {
         }
         let kinds = if physics and not live { self.physics_types.copy() } else { none }
         if not with_goals and not with_combat and kinds == none and (paths == none or live) { return false }
-        let from = if live { self.driver_away.value.take() } else { self.driver.value.take() }
-        let driver = from else return false
+        var found_waiting: (usize, usize, usize)? = none
+        if live {
+            if let away = self.driver_away.value { found_waiting = some(changes_waiting(away.host)) }
+        } else if let driver = self.driver.value {
+            found_waiting = some(changes_waiting(driver.host))
+        }
+        let waiting = found_waiting else return false
         let forced = if with_goals { self.link.mob_ai_clocks() } else { none }
         self.combat_clock()
         let hears = with_combat and self.levels[d].hears_of(HEARS_DAMAGE | HEARS_HEAL)
         let draws: EntityDraws? = if hears { some(self.lend_draws()) } else { none }
-        let waiting = (driver.host.player_changes.len(), driver.host.inventory_changes.len(), driver.host.virtual_inventory_opens.len())
-        self.goal_turn.push(GoalTurn { driver: driver, d: d, frame: found, combat: combat, forced: forced, calls: self.combat_calls, entities: entities, network: unsafe { u64(addr_of(self).addr()) }, draws: draws, waiting: waiting })
+        let spare = self.driver_spare.take() ?? Box<Driver?>(none)
+        self.goal_turn.push(GoalTurn { driver: spare, d: d, frame: found, combat: combat, forced: forced, calls: self.combat_calls, entities: entities, network: unsafe { u64(addr_of(self).addr()) }, draws: draws, waiting: waiting })
+        self.trade_driver(live)
         let at = unsafe { u64(self.goal_turn.as_ptr().addr()) }
         let seed = u64.wrap(self.world.seed)
         let time = self.world.game_time
@@ -39172,6 +39213,21 @@ impl Network {
         return true
     }
 
+    // Trades the driver's box, or in a live call the one it's away in, for the last turn's: the turn
+    // gets the driver as it starts, and the network gets it back as it ends.
+    fn trade_driver(mut self, live: bool) {
+        let last = self.goal_turn.len() - 1
+        unsafe {
+            // A box is the address of its value.
+            let here = if live { addr_of(mut self.driver_away).cast<u64>() } else { addr_of(mut self.driver).cast<u64>() }
+            let lent = addr_of(mut self.goal_turn[last].driver).cast<u64>()
+            let held = here.read()
+            here.write(lent.read())
+            lent.write(held)
+        }
+        self.driver_place.value = unsafe { u64(addr_of(mut self.driver.value).addr()) }
+    }
+
     // Ends the turn `lend_goal_turn` began in the level `d`, however it went: its level's goal and
     // `combat` calls taken away, and those of the level it was lent in where `end_items` ends it
     // from another, what the clock decided of its goal calls kept for a recording where it had a
@@ -39181,7 +39237,10 @@ impl Network {
         self.levels[d].plugin_combat = none
         self.levels[d].plugin_physics = none
         self.levels[d].plugin_paths = none
-        let turn = self.goal_turn.pop() else return
+        if self.goal_turn.is_empty() { return }
+        let lent_live = self.goal_turn[self.goal_turn.len() - 1].live
+        self.trade_driver(lent_live)
+        var turn = self.goal_turn.pop() else return
         self.levels[turn.d].plugin_goals = none
         self.levels[turn.d].plugin_combat = none
         self.levels[turn.d].plugin_physics = none
@@ -39189,8 +39248,11 @@ impl Network {
         if turn.frame != none { self.link.keep_mob_ai_clocks(turn.clocks) }
         self.combat_calls = turn.calls
         let (asked, draws, waiting, live) = (turn.asked, turn.draws, turn.waiting, turn.live)
+        self.driver_spare = some(turn.driver)
+        if not live {
+            if let frame = turn.combat.take() { self.combat_spare = some((turn.d, frame)) }
+        }
         if live {
-            self.driver_away.value = some(turn.driver)
             if asked {
                 self.swap_driver()
                 self.take_asked(turn.d, draws, waiting)
@@ -39199,7 +39261,6 @@ impl Network {
             if self.state_unbound { self.bind_world_rows() }
             return
         }
-        self.driver.value = some(turn.driver)
         if asked { self.take_asked(turn.d, draws, waiting) }
         if self.state_unbound { self.bind_world_rows() }
         // And through the box again, before any level call runs (CAL-2203).
@@ -40250,6 +40311,7 @@ impl Network {
     fn frame_combat(mut self) {
         if not self.combat_frames.is_empty() { self.combat_frames.clear() }
         self.combat_moved = none
+        self.combat_spare = none
         var chains = CombatChains()
         var asks = CombatAsks()
         var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
@@ -40371,6 +40433,7 @@ impl Network {
         var moved = if let m = self.combat_moved { m.value.copy() } else { Map<i32, u64>() }
         moved.insert(con.player.entity_id, handle)
         self.combat_moved = some(Shared(moved))
+        self.combat_spare = none
     }
 
     // The player `con` as a hit's `combat` calls see them, live, the snapshot `player_directory`
@@ -50555,13 +50618,19 @@ impl Network {
     // `forAllObjectives` of the criteria `criteria` for the player `p`, as `score_criteria` has
     // it: what every player's to be told, `ClientboundSetScorePacket`s, in turn.
     fn criteria_packets(mut self, p: GameProfile, criteria: String, count: i32, value: i32?) -> List<List<u8>> {
+        let packets = self.criteria_counted(p, criteria, count, value)
+        self.relend_world()
+        return packets
+    }
+
+    // `criteria_packets`, with the scores still to be lent to the levels again, `relend_world`.
+    fn criteria_counted(mut self, p: GameProfile, criteria: String, count: i32, value: i32?) -> List<List<u8>> {
         self.dry_save()
         let shown = if self.world.scoreboard.follows_names() { some(self.player_name(p).to_nbt()) } else { none }
         let sent = match value {
             some(v) => self.world.scoreboard.set_for(criteria, p.name.copy(), shown, v),
             none => self.world.scoreboard.add_for(criteria, p.name.copy(), shown, count),
         }
-        self.relend_world()
         return score_packets(sent, self.world.registries)
     }
 
@@ -50607,13 +50676,14 @@ impl Network {
         var out = List<List<u8>>()
         for (name, by) in scored {
             let packets = match by {
-                some(n) => self.criteria_packets(p, name.copy(), n, none),
-                none => self.criteria_packets(p, name.copy(), 0, some(0)),
+                some(n) => self.criteria_counted(p, name.copy(), n, none),
+                none => self.criteria_counted(p, name.copy(), 0, some(0)),
             }
             for packet in packets {
                 out.push(packet.copy())
             }
         }
+        if not scored.is_empty() { self.relend_world() }
         return out
     }
 
@@ -141457,7 +141527,7 @@ impl Network {
             let boxed = s.area() != none
             let ids = match s.area() {
                 some((x0, y0, z0, x1, y1, z1)) => es.list.in_box_order(Aabb { min_x: x0 + x, min_y: y0 + y, min_z: z0 + z, max_x: x1 + x, max_y: y1 + y, max_z: z1 + z }),
-                none => es.list.in_arrival_order(),
+                none => if let t = only { es.list.in_arrival_order_of(t) } else { es.list.in_arrival_order() },
             }
             for id in ids {
                 let over = es.list.passed_over(id, only, tags)
