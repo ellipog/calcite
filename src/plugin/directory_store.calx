@@ -23,7 +23,7 @@ import directory.public_blobs.{PublicBlobs}
 import plugin.bundle.{BUNDLE_MAX, open_upload, read_bundle_bytes}
 import plugin.directory_canonical.{SAFE_INTEGER, canonical, parse_strict}
 import plugin.directory_entry.{entry_problems}
-import plugin.directory_featured.{Event, Shelf, ShelfProblem, Tab, featured_text}
+import plugin.directory_featured.{Featured, ShelfProblem, featured_text}
 import plugin.directory_handover.{ForcedReason, Handover, Owner, handover_document, read_handover}
 import plugin.directory_inspect.{Draft, Inspection, Route, finish_entry}
 import plugin.directory_listing.{draft_listing, long_text, text_problem}
@@ -272,6 +272,12 @@ pub struct Listed {
     /// The plugin ID's downloads, of every release, and its trend, as `counted` gives them.
     pub downloads: i64 = 0
     pub trend: i64 = 0
+}
+
+/// What came of setting what's featured: when it was set, or why it wasn't.
+pub enum FeaturedSet {
+    Set(i64)
+    Refused(ShelfProblem)
 }
 
 /// What a plugin's owner takes out of the store (CAL-3353), or what they would.
@@ -1545,54 +1551,102 @@ impl DirectoryStore {
         return row[0].as_int() ?? 0
     }
 
-    /// The featured shelves and event an admin set last, as `featured_text` gives them, or none
-    /// before any.
-    pub fn featured(self) -> String? ! StoreError {
-        let row = try self.db.query_one("SELECT shelves FROM featured WHERE one=1") else return none
+    /// The featured shelves and event an admin set last, as text for `stored_featured`, and when
+    /// they were set, or none before any.
+    pub fn featured(self) -> (String, i64)? ! StoreError {
+        let row = try self.db.query_one("SELECT shelves,set_at FROM featured WHERE one=1") else return none
         let text = row[0].as_text() else fail StoreError.InvalidRecord
-        return some(text)
+        let at = row[1].as_int() else fail StoreError.InvalidRecord
+        return some((text, at))
     }
 
-    /// Sets the featured shelves to `shelves` and the event to `event`, which `shelves_of` and
-    /// `event_of` read, on `admin`'s say at `now`. Trusted input only: the caller checked `admin`
-    /// is an admin. Refused, with nothing changed, when a shelf or the event names a plugin ID that
-    /// isn't listed now, or is listed on the other tab: a Mod Port goes on the ports tab, any other
-    /// plugin on the plugins tab. Fails with `InvalidRecord` when `admin` isn't an account.
-    pub fn set_featured(self, shelves: List<Shelf>, event: Event?, admin: Owner, now: i64) -> ShelfProblem? ! StoreError {
+    /// Sets what's featured to `f`, which `featured_of` reads, in place of what was set at `seen`,
+    /// none for nothing yet, on `admin`'s say at `now`. Trusted input only: the caller checked
+    /// `admin` is an admin. Refused, with nothing changed, when it was set at another time than
+    /// `seen`, so whoever sets it from an old copy doesn't undo what they never saw, and when it
+    /// names a plugin ID that isn't listed now. No two are set at the same time: one set in the
+    /// second of the last, or with the clock behind it, is a second later. Fails with
+    /// `InvalidRecord` when `admin` isn't an account.
+    pub fn set_featured(self, f: Featured, seen: i64?, admin: Owner, now: i64) -> FeaturedSet ! StoreError {
         if admin.problem() != none {
             fail StoreError.InvalidRecord
         }
+        var at = now
+        var last: i64? = none
+        if let (_, set) = try self.featured() {
+            last = some(set)
+            at = now.max(set + 1)
+        }
+        if seen != last {
+            return FeaturedSet.Refused(ShelfProblem.Changed)
+        }
         var n: usize = 0
-        for s in shelves {
+        for s in f.shelves {
             n += 1
             for id in s.items {
-                let listed = try self.listing(id.copy())
-                if listed.is_empty() {
-                    return some(ShelfProblem.Unlisted(n, id.copy()))
-                }
-                let port = listed[0].entry.get(String("port")) != none
-                if port != (s.tab == Tab.Ports) {
-                    return some(ShelfProblem.Unlisted(n, id.copy()))
+                if not try self.is_listed(id.copy()) {
+                    return FeaturedSet.Refused(ShelfProblem.Unlisted(n, id.copy()))
                 }
             }
         }
-        if let e = event {
+        if let e = f.event {
             for id in e.entries {
-                let listed = try self.listing(id.copy())
-                if listed.is_empty() or (listed[0].entry.get(String("port")) != none) != (e.tab == Tab.Ports) {
-                    return some(ShelfProblem.EventUnlisted(id.copy()))
+                if not try self.is_listed(id.copy()) {
+                    return FeaturedSet.Refused(ShelfProblem.EventUnlisted(id.copy()))
                 }
             }
         }
-        var values = [Value.Text(featured_text(shelves, event))].to_list()
+        var values = [Value.Text(featured_text(f))].to_list()
         values.extend(owner_values(admin.copy()))
-        values.push(Value.Int(now))
+        values.push(Value.Int(at))
         _ = try self.db.execute(#"
             INSERT INTO featured(one,shelves,set_provider,set_account,set_at) VALUES(1,?,?,?,?)
             ON CONFLICT(one) DO UPDATE SET shelves=excluded.shelves,set_provider=excluded.set_provider,
                 set_account=excluded.set_account,set_at=excluded.set_at
             "#, values)
-        return none
+        return FeaturedSet.Set(at)
+    }
+
+    /// The listed plugins and Mod Ports with every word of `query` in their name, ID, creator or a
+    /// port's authors, with their creators, at most `limit`, and whether there are more. One whose
+    /// name or ID is the query comes first, then the most downloaded at `now`.
+    pub fn find_listed(self, query: String, limit: usize, now: i64) -> (List<(Listed, Creator?)>, bool) ! StoreError {
+        let whole = query.trim().to_lower_root()
+        let words = whole.split_whitespace()
+        var found: List<(i64, Listed, Creator?)> = []
+        var after: String? = none
+        loop {
+            let page = try self.counted(try self.listings(after, LISTINGS_MAX), now)
+            for l in page {
+                after = some(l.id.copy())
+                let creator = try self.creator_of(l.owner)
+                let name = ((l.entry.get(String("name")) ?? Json.Null).as_str() ?? String()).to_lower_root()
+                var text = "{name}\n{l.id}"
+                if let c = creator.copy() {
+                    text = "{text}\n{(c.name ?? String()).to_lower_root()}\n@{(c.login ?? String()).to_lower_root()}"
+                }
+                if let Json.Array(authors) = l.entry.pointer(String("/port/authors")) ?? Json.Null {
+                    for a in authors {
+                        text = "{text}\n{(a.as_str() ?? String()).to_lower_root()}"
+                    }
+                }
+                var every = true
+                for w in words {
+                    every = every and text.contains(w)
+                }
+                if every {
+                    found.push((if name == whole or l.id == whole { i64.MAX } else { l.downloads }, l.copy(), creator))
+                }
+            }
+            if page.len() < LISTINGS_MAX { break }
+        }
+        found.sort_by_key(|f| -f.0)
+        var out: List<(Listed, Creator?)> = []
+        for (_, l, c) in found {
+            if out.len() == limit { break }
+            out.push((l.copy(), c.copy()))
+        }
+        return (out, found.len() > limit)
     }
 
     /// The plugin ID's owner, or none before its first approval.

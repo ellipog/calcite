@@ -84,7 +84,17 @@ fn routes() {
     check(post("/api/v1/admin/takedown/{d}") == Route.TakeDown(d.copy()) and get("/api/v1/admin/takedown/{d}") == Route.WrongMethod("POST"), "takedown")
     check(post(String("/api/v1/admin/ids/my-plugin/force-handover")) == Route.ForceHandover(String("my-plugin")), "force handover")
     check(get("/api/v1/featured") == Route.Featured and get("/api/v1/admin/decisions") == Route.Decisions, "the featured shelves and the decisions")
-    check(route(String("PUT"), String("/api/v1/admin/featured"), String("/auth/callback")) == Route.SetFeatured and get("/api/v1/admin/featured") == Route.WrongMethod("PUT"), "setting the featured shelves")
+    check(route(String("PUT"), String("/api/v1/admin/featured"), String("/auth/callback")) == Route.SetFeatured and get("/api/v1/admin/featured") == Route.AdminFeatured and post(String("/api/v1/admin/featured")) == Route.WrongMethod("GET, PUT"), "reading and setting the featured shelves")
+    check(get("/api/v1/admin/plugins") == Route.FindPlugins and post(String("/api/v1/admin/plugins")) == Route.WrongMethod("GET"), "finding listed plugins")
+    let by_login = String("/api/v1/admin/verified/github/@Some-Body")
+    check(route(String("PUT"), by_login.copy(), String("/auth/callback")) == Route.VerifyLogin(String("Some-Body")) and route(String("DELETE"), by_login.copy(), String("/auth/callback")) == Route.UnverifyLogin(String("Some-Body")) and get(by_login) == Route.WrongMethod("PUT, DELETE"), "verifying by login")
+    for bad in ["@", "@-x", "@a_b", "@a%2Fb", "Some-Body"] {
+        check(route(String("PUT"), "/api/v1/admin/verified/github/{bad}", String("/auth/callback")) == Route.Unknown, "not a login: {bad}")
+    }
+    for by in [Route.AdminFeatured, Route.FindPlugins, Route.VerifyLogin(String("x")), Route.UnverifyLogin(String("x"))] {
+        check(by.admins_only(), "only an admin's")
+    }
+    check(not Route.AdminFeatured.writes() and not Route.FindPlugins.writes() and Route.VerifyLogin(String("x")).writes() and Route.UnverifyLogin(String("x")).writes(), "and which of them write")
     check(get("/api/v1/admin/webhooks") == Route.Webhooks and post(String("/api/v1/admin/webhooks")) == Route.AddWebhook, "webhooks, by method")
     check(route(String("DELETE"), String("/api/v1/admin/webhooks"), String("/auth/callback")) == Route.WrongMethod("GET, POST") and head("/api/v1/admin/webhooks") == Route.WrongMethod("GET, POST"), "only GET and POST there")
     check(route(String("DELETE"), String("/api/v1/admin/webhooks/12"), String("/auth/callback")) == Route.DeleteWebhook(12) and post(String("/api/v1/admin/webhooks/12")) == Route.WrongMethod("DELETE"), "deleting a webhook")
@@ -245,13 +255,34 @@ fn admin_pages(port: u16, admin: String, form: String, user: String, user_form: 
     // The featured shelves are public; only an admin sets them, and only with listed IDs.
     let featured = send("GET", port, String("/api/v1/featured"), [], [])
     check(featured.status == 200 and json_of(featured) == parsed(#"{"shelves":[],"event":null}"#), "no shelves or event before any are set")
-    let shelf = String(#"{"shelves":[{"id":"new","tab":"plugins","title":{"en":"New","zh":"新","ja":"新着","es":"Nuevos","pt":"Novos"},"items":["my-plugin"],"ranked":false}]}"#)
+    let shelf = String(#"{"shelves":[{"title":"Good","items":["not-an-id!"]},{"title":"New","items":["my-plugin"]}]}"#)
     refused(send("PUT", port, String("/api/v1/admin/featured"), as_user.copy(), shelf.to_bytes()), 403, "admins_only", "shelves set by someone who isn't an admin")
     refused(send("PUT", port, String("/api/v1/admin/featured"), admin_cookie.copy(), shelf.to_bytes()), 403, "cross_site", "shelves without the form token")
-    refused(send("PUT", port, String("/api/v1/admin/featured"), as_admin.copy(), shelf.to_bytes()), 400, "bad_shelves", "a shelf of what isn't listed")
+    let unlisted = send("PUT", port, String("/api/v1/admin/featured"), as_admin.copy(), shelf.replace("not-an-id!", "my-plugin").to_bytes())
+    refused(unlisted.copy(), 400, "bad_shelves", "a shelf of what isn't listed")
+    check(json_of(unlisted).get(String("field")) == some(Json.Str(String("shelves.0"))), "and which shelf")
     refused(send("PUT", port, String("/api/v1/admin/featured"), as_admin.copy(), String(#"{"shelves":{}}"#).to_bytes()), 400, "bad_shelves", "shelves that aren't a list")
     let none_set = send("PUT", port, String("/api/v1/admin/featured"), as_admin.copy(), String(#"{"shelves":[]}"#).to_bytes())
-    check(none_set.status == 200 and json_of(none_set) == parsed(#"{"changed":true}"#), "no shelves, set")
+    let set_at = (json_of(none_set).get(String("set_at")) ?? Json.Null).as_i64() ?? 0
+    check(none_set.status == 200 and "{json_of(none_set)}" == #"{"changed":true,"set_at":#{set_at}}"# and set_at > 0, "no shelves, set")
+    let now_set = send("GET", port, String("/api/v1/admin/featured"), admin_cookie.copy(), [])
+    check(now_set.status == 200 and "{json_of(now_set)}" == #"{"shelves":[],"event":null,"set_at":#{set_at}}"#, "and an admin reads when")
+    check(json_of(send("GET", port, String("/api/v1/featured"), [], [])) == parsed(#"{"shelves":[],"event":null}"#), "which anyone else doesn't")
+    refused(send("PUT", port, String("/api/v1/admin/featured"), as_admin.copy(), String(#"{"shelves":[]}"#).to_bytes()), 409, "changed", "shelves set from an old copy")
+    let again = send("PUT", port, String("/api/v1/admin/featured"), as_admin.copy(), #"{"shelves":[],"set_at":#{set_at}}"#.to_bytes())
+    check(again.status == 200 and ((json_of(again).get(String("set_at")) ?? Json.Null).as_i64() ?? 0) > set_at, "set again, later")
+    refused(send("GET", port, String("/api/v1/admin/featured"), user_cookie.copy(), []), 403, "admins_only", "what's featured, for the admin's page, to someone who isn't one")
+    refused(send("GET", port, String("/api/v1/admin/featured"), [], []), 401, "signed_out", "or to nobody")
+    refused(send("GET", port, String("/api/v1/admin/plugins?q=a"), user_cookie.copy(), []), 403, "admins_only", "a search by someone who isn't an admin")
+    refused(send("GET", port, String("/api/v1/admin/plugins?q=a"), [], []), 401, "signed_out", "or by nobody")
+    check(json_of(send("GET", port, String("/api/v1/admin/plugins?q=a"), admin_cookie.copy(), [])) == parsed(#"{"plugins":[],"more":false}"#), "nothing listed to find")
+    refused(send("GET", port, "/api/v1/admin/plugins?q={"a".repeat(201)}", admin_cookie.copy(), []), 400, "bad_request", "a search that's too long")
+    for method in ["PUT", "DELETE"] {
+        refused(send(method, port, String("/api/v1/admin/verified/github/@nobody-here"), as_user.copy(), []), 403, "admins_only", "a creator verified by login by someone who isn't an admin")
+        refused(send(method, port, String("/api/v1/admin/verified/github/@nobody-here"), [], []), 401, "signed_out", "or by nobody")
+        refused(send(method, port, String("/api/v1/admin/verified/github/@nobody-here"), admin_cookie.copy(), []), 403, "cross_site", "or without the form token")
+        refused(send(method, port, String("/api/v1/admin/verified/github/@nobody-here"), as_admin.copy(), []), 404, "unknown_login", "a login the directory doesn't know")
+    }
 
     // Webhooks.
     let hooks = String("/api/v1/admin/webhooks")

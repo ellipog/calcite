@@ -1,44 +1,27 @@
 /// The featured shelves an admin sets for the store's pages (CAL-1955): rows of listed plugin
-/// IDs, each on one store tab, titled in the languages the site speaks, and numbered when
-/// ranked, and beside them an event (CAL-2311). This module checks their shape; the store checks
-/// each item and entry is listed on its tab when an admin sets them.
+/// IDs, plugins and Mod Ports together (CAL-3406), titled once and in any of the other languages
+/// the site speaks, and numbered when ranked, and beside them an event (CAL-2311). This module
+/// checks their shape; the store checks each item and entry is listed when an admin sets them.
 module plugin.directory_featured
 
 import plugin.directory_canonical.{canonical}
 import plugin.directory_listing.{link_problem, text_problem}
 import plugin.escape.{clipped, escaped}
 import plugin.manifest.{id_problem}
-import server.i18n.{Locale, directory_featured_event_field, directory_featured_event_unlisted, directory_featured_field, directory_featured_same_id, directory_featured_shape, directory_featured_unlisted}
-import std.json.{Json}
+import server.i18n.{Locale, directory_featured_changed, directory_featured_event_field, directory_featured_event_twice, directory_featured_event_unlisted, directory_featured_field, directory_featured_shape, directory_featured_twice, directory_featured_unlisted}
+import std.json.{Json, parse}
 
-/// The most shelves an admin sets, across both tabs.
+/// The most shelves an admin sets.
 pub const SHELVES_MAX: usize = 12
 /// The most plugin IDs on one shelf.
 pub const SHELF_ITEMS_MAX: usize = 24
-/// The longest shelf ID, in bytes: ASCII lowercase letters, digits and `-`, from a letter.
-pub const SHELF_ID_MAX: usize = 40
 /// The longest shelf title in one language, in characters.
 pub const SHELF_TITLE_MAX: usize = 80
-/// Shelf and event title order. Older catalogs omit Swedish, or both Norwegian Bokmål and Swedish, at the end.
+/// The languages a shelf's or an event's title may be in. The first is the one a title always
+/// has, which the store shows wherever there's no translation.
 pub const TITLE_LANGUAGES: [str; 7] = ["en", "zh", "ja", "es", "pt", "nb", "sv"]
 
-/// Which store tab a shelf is on: plugins, or Mod Ports.
-pub enum Tab {
-    Plugins
-    Ports
-}
-
-impl Tab {
-    pub fn name(self) -> str {
-        return match self {
-            Tab.Plugins => "plugins",
-            Tab.Ports => "ports",
-        }
-    }
-}
-
-/// Where the store shows an event: as its tab's feature, in place of the shelves, or as a strip
-/// above them.
+/// Where the store shows an event: in place of the shelves, or as a strip above them.
 pub enum Placement {
     Feature
     Strip
@@ -53,15 +36,11 @@ impl Placement {
     }
 }
 
-/// The members an event takes.
-const EVENT_MEMBERS: [str; 7] = ["tab", "title", "starts", "ends", "art", "entries", "placement"]
-
-/// An event: its tab, its title in each of `TITLE_LANGUAGES`, its first and last UTC days as
-/// `YYYY-MM-DD`, its art, and its entries, plugin IDs listed on its tab, which the store tags
-/// with its title.
+/// An event: its title, its first and last UTC days as `YYYY-MM-DD`, its art, and its entries,
+/// listed plugin IDs, which the store tags with its title.
 pub struct Event {
-    pub tab: Tab
-    pub titles: List<String>
+    /// Each language the title is in with its text, in the order of `TITLE_LANGUAGES`.
+    pub titles: List<(String, String)>
     pub starts: String
     pub ends: String
     /// An https address of its art, or none.
@@ -72,31 +51,38 @@ pub struct Event {
 
 /// One featured shelf.
 pub struct Shelf {
-    pub id: String
-    pub tab: Tab
-    /// The title in each of `TITLE_LANGUAGES`, in that order.
-    pub titles: List<String>
+    /// Each language the title is in with its text, in the order of `TITLE_LANGUAGES`.
+    pub titles: List<(String, String)>
     /// Plugin IDs, in the order the shelf shows them.
     pub items: List<String>
     /// Whether the shelf numbers its items.
     pub ranked: bool
 }
 
-/// Why a shelf list can't be set.
+/// Everything an admin sets at once.
+pub struct Featured {
+    pub shelves: List<Shelf> = List<Shelf>()
+    pub event: Event? = none
+}
+
+/// Why it can't be set. A shelf is counted from 1.
 pub enum ShelfProblem {
     /// It isn't `{"shelves": [...]}` with at most `SHELVES_MAX` shelves.
     Shape
-    /// Shelf `n`, from 1, has a member that's missing, unknown or not valid: its name, such as
-    /// `title.ja`.
+    /// The shelf has a member that's missing, unknown or not valid: its name, such as `title.ja`.
     Field(usize, String)
-    /// Shelf `n` has an earlier shelf's ID.
-    SameId(usize)
-    /// Shelf `n` names a plugin ID that isn't listed on the shelf's tab: that ID.
+    /// The shelf names a plugin ID that isn't listed: that ID.
     Unlisted(usize, String)
+    /// The shelf names this plugin ID more than once.
+    Twice(usize, String)
     /// The event has a member that's missing, unknown or not valid: its name, such as `ends`.
     EventField(String)
-    /// The event names a plugin ID that isn't listed on its tab: that ID.
+    /// The event names a plugin ID that isn't listed: that ID.
     EventUnlisted(String)
+    /// The event names this plugin ID more than once.
+    EventTwice(String)
+    /// What's featured was set at another time than the one it was read with.
+    Changed
 }
 
 impl ShelfProblem {
@@ -105,84 +91,117 @@ impl ShelfProblem {
         return match self {
             ShelfProblem.Shape => directory_featured_shape(loc, SHELVES_MAX),
             ShelfProblem.Field(n, name) => directory_featured_field(loc, n, name.copy()),
-            ShelfProblem.SameId(n) => directory_featured_same_id(loc, n),
             ShelfProblem.Unlisted(n, id) => directory_featured_unlisted(loc, n, id.copy()),
+            ShelfProblem.Twice(n, id) => directory_featured_twice(loc, n, id.copy()),
             ShelfProblem.EventField(name) => directory_featured_event_field(loc, name.copy()),
             ShelfProblem.EventUnlisted(id) => directory_featured_event_unlisted(loc, id.copy()),
+            ShelfProblem.EventTwice(id) => directory_featured_event_twice(loc, id.copy()),
+            ShelfProblem.Changed => directory_featured_changed(loc),
+        }
+    }
+
+    /// The part of the document it's about: `shelves.` and the shelf's place from 0, or `event`,
+    /// or nothing when it's about the whole.
+    pub fn place(self) -> String {
+        return match self {
+            ShelfProblem.Field(n, _) => "shelves.{n - 1}",
+            ShelfProblem.Unlisted(n, _) => "shelves.{n - 1}",
+            ShelfProblem.Twice(n, _) => "shelves.{n - 1}",
+            ShelfProblem.EventField(_) | ShelfProblem.EventUnlisted(_) | ShelfProblem.EventTwice(_) => String("event"),
+            ShelfProblem.Shape | ShelfProblem.Changed => String(),
         }
     }
 }
 
-/// The shelves `doc` gives, or the first thing wrong with it. Every member is required and no
-/// other is taken, so a misspelt one is refused rather than dropped.
-pub fn shelves_of(doc: Json) -> List<Shelf> ! ShelfProblem {
+/// What `doc` features, or the first thing wrong with it. `ranked`, `art`, `placement` and
+/// `event` may be left out. A member there isn't is refused rather than dropped, since it may be
+/// a misspelt one. `set_at` beside them is for `set_at_in`.
+pub fn featured_of(doc: Json) -> Featured ! ShelfProblem {
     let Json.Object(top) = doc else fail ShelfProblem.Shape
-    var members: usize = 1
-    if let _ = top.find("event") {
-        members = 2
-    }
-    if top.len() != members {
+    if unknown_in(top, ["shelves", "event", "set_at"]) != none {
         fail ShelfProblem.Shape
     }
-    let Json.Array(items) = member(top, "shelves") else fail ShelfProblem.Shape
-    if items.len() > SHELVES_MAX {
+    let Json.Array(given) = member(top, "shelves") else fail ShelfProblem.Shape
+    if given.len() > SHELVES_MAX {
         fail ShelfProblem.Shape
     }
-    var out = List<Shelf>()
-    var ids = Set<String>()
+    var out = Featured {}
     var n: usize = 0
-    for item in items {
+    for shelf in given {
         n += 1
-        let shelf = try shelf_of(item.copy(), n)
-        if ids.contains(shelf.id.copy()) {
-            fail ShelfProblem.SameId(n)
-        }
-        ids.insert(shelf.id.copy())
-        out.push(shelf)
+        out.shelves.push(try shelf_of(shelf.copy(), n))
+    }
+    let event = member(top, "event")
+    if event != Json.Null {
+        out.event = some(try event_of(event))
     }
     return out
 }
 
+/// When `doc` says what's featured was set last, as whoever sends it read it, or none.
+pub fn set_at_in(doc: Json) -> i64? {
+    return (doc.get(String("set_at")) ?? Json.Null).as_i64()
+}
+
+/// What the store keeps as `text`, or why it can't be read. Before CAL-3406 a shelf had an ID,
+/// and it and the event were each on one of the store's two tabs. Nothing needs those any more.
+pub fn stored_featured(text: String) -> Featured ! String {
+    let doc = match parse(text.copy()) {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    let Json.Object(top) = doc else fail String("it isn't an object")
+    var out = LinkedMap<String, Json>()
+    if let Json.Array(given) = member(top, "shelves") {
+        var shelves = List<Json>()
+        for s in given {
+            shelves.push(untabbed(s))
+        }
+        out.insert(String("shelves"), Json.Array(shelves))
+    }
+    out.insert(String("event"), untabbed(member(top, "event")))
+    return match featured_of(Json.Object(out)) {
+        ok(f) => f,
+        err(p) => fail p.describe(Locale.En),
+    }
+}
+
+fn untabbed(value: Json) -> Json {
+    let Json.Object(m) = value else return value.copy()
+    var out = m.copy()
+    _ = out.remove(String("id"))
+    _ = out.remove(String("tab"))
+    return Json.Object(out)
+}
+
 fn shelf_of(value: Json, n: usize) -> Shelf ! ShelfProblem {
     let Json.Object(m) = value else fail ShelfProblem.Field(n, String())
-    for (name, _) in m {
-        if name != "id" and name != "tab" and name != "title" and name != "items" and name != "ranked" {
-            fail ShelfProblem.Field(n, escaped(clipped(name.copy())))
-        }
+    if let name = unknown_in(m, ["title", "items", "ranked"]) {
+        fail ShelfProblem.Field(n, name)
     }
-    let Json.Str(id) = member(m, "id") else fail ShelfProblem.Field(n, String("id"))
-    if not shelf_id_ok(id.copy()) {
-        fail ShelfProblem.Field(n, String("id"))
-    }
-    let tab = tab_of(member(m, "tab")) else fail ShelfProblem.Field(n, String("tab"))
     let titles = match titles_in(member(m, "title")) {
         ok(t) => t,
         err(field) => fail ShelfProblem.Field(n, field),
     }
-    let items = ids_in(member(m, "items")) else fail ShelfProblem.Field(n, String("items"))
-    let Json.Bool(ranked) = member(m, "ranked") else fail ShelfProblem.Field(n, String("ranked"))
-    return Shelf { id: id, tab: tab, titles: titles, items: items, ranked: ranked }
+    let items = match ids_in(member(m, "items")) {
+        ok(ids) => ids,
+        err(BadIds.Shape) => fail ShelfProblem.Field(n, String("items")),
+        err(BadIds.Unlisted(id)) => fail ShelfProblem.Unlisted(n, id),
+        err(BadIds.Twice(id)) => fail ShelfProblem.Twice(n, id),
+    }
+    let ranked = match member(m, "ranked") {
+        Json.Bool(b) => b,
+        Json.Null => false,
+        _ => fail ShelfProblem.Field(n, String("ranked")),
+    }
+    return Shelf { titles: titles, items: items, ranked: ranked }
 }
 
-/// The event `doc` gives beside its shelves, none when it gives none or null, or the first thing
-/// wrong with it. Every member is required, `art` being null when it has none.
-pub fn event_of(doc: Json) -> Event? ! ShelfProblem {
-    let Json.Object(top) = doc else fail ShelfProblem.Shape
-    let value = member(top, "event")
-    if value == Json.Null {
-        return none
-    }
+fn event_of(value: Json) -> Event ! ShelfProblem {
     let Json.Object(m) = value else fail ShelfProblem.EventField(String())
-    for (name, _) in m {
-        var known = false
-        for key in EVENT_MEMBERS {
-            known = known or name == key
-        }
-        if not known {
-            fail ShelfProblem.EventField(escaped(clipped(name.copy())))
-        }
+    if let name = unknown_in(m, ["title", "starts", "ends", "art", "entries", "placement"]) {
+        fail ShelfProblem.EventField(name)
     }
-    let tab = tab_of(member(m, "tab")) else fail ShelfProblem.EventField(String("tab"))
     let titles = match titles_in(member(m, "title")) {
         ok(t) => t,
         err(field) => fail ShelfProblem.EventField(field),
@@ -203,69 +222,94 @@ pub fn event_of(doc: Json) -> Event? ! ShelfProblem {
         }
         art = some(link)
     }
-    let entries = ids_in(member(m, "entries")) else fail ShelfProblem.EventField(String("entries"))
-    let Json.Str(place) = member(m, "placement") else fail ShelfProblem.EventField(String("placement"))
-    var placement = Placement.Feature
-    if place == "strip" {
-        placement = Placement.Strip
-    } else if place != "feature" {
-        fail ShelfProblem.EventField(String("placement"))
+    let entries = match ids_in(member(m, "entries")) {
+        ok(ids) => ids,
+        err(BadIds.Shape) => fail ShelfProblem.EventField(String("entries")),
+        err(BadIds.Unlisted(id)) => fail ShelfProblem.EventUnlisted(id),
+        err(BadIds.Twice(id)) => fail ShelfProblem.EventTwice(id),
     }
-    return some(Event { tab: tab, titles: titles, starts: starts, ends: ends, art: art, entries: entries, placement: placement })
+    var placement = Placement.Feature
+    let given_place = member(m, "placement")
+    if given_place != Json.Null {
+        let Json.Str(place) = given_place else fail ShelfProblem.EventField(String("placement"))
+        if place == "strip" {
+            placement = Placement.Strip
+        } else if place != "feature" {
+            fail ShelfProblem.EventField(String("placement"))
+        }
+    }
+    return Event { titles: titles, starts: starts, ends: ends, art: art, entries: entries, placement: placement }
 }
 
-fn tab_of(value: Json) -> Tab? {
-    let Json.Str(name) = value else return none
-    if name == "plugins" {
-        return some(Tab.Plugins)
-    }
-    if name == "ports" {
-        return some(Tab.Ports)
+// The first member of `m` that `known` doesn't name, safe to show, or none.
+fn unknown_in(m: LinkedMap<String, Json>, known: List<str>) -> String? {
+    for (name, _) in m {
+        var found = false
+        for k in known {
+            found = found or name == k
+        }
+        if not found {
+            return some(escaped(clipped(name.copy())))
+        }
     }
     return none
 }
 
-// 1 to SHELF_ITEMS_MAX plugin IDs, none twice, or none when they aren't.
-fn ids_in(value: Json) -> List<String>? {
-    let Json.Array(given) = value else return none
+// Why a list isn't 1 to SHELF_ITEMS_MAX plugin IDs, none twice.
+enum BadIds {
+    Shape
+    Unlisted(String)
+    Twice(String)
+}
+
+fn ids_in(value: Json) -> List<String> ! BadIds {
+    let Json.Array(given) = value else fail BadIds.Shape
     if given.is_empty() or given.len() > SHELF_ITEMS_MAX {
-        return none
+        fail BadIds.Shape
     }
     var items = List<String>()
     var seen = Set<String>()
     for g in given {
-        let Json.Str(plugin) = g else return none
-        if id_problem(plugin.copy()) != none or seen.contains(plugin.copy()) {
-            return none
+        let Json.Str(plugin) = g else fail BadIds.Shape
+        // What can't be a plugin's ID isn't listed either.
+        if id_problem(plugin.copy()) != none {
+            fail BadIds.Unlisted(escaped(clipped(plugin.copy())))
+        }
+        if seen.contains(plugin.copy()) {
+            fail BadIds.Twice(plugin.copy())
         }
         seen.insert(plugin.copy())
         items.push(plugin.copy())
     }
-    return some(items)
+    return items
 }
 
-// A title in each of TITLE_LANGUAGES, or the member that's wrong, such as `title.ja`.
-fn titles_in(value: Json) -> List<String> ! String {
-    let Json.Object(m) = value else fail String("title")
-    for (name, _) in m {
-        var known = false
-        for lang in TITLE_LANGUAGES {
-            known = known or name == lang
-        }
-        if not known {
-            fail "title.{escaped(clipped(name.copy()))}"
-        }
+// The title `value` gives, or the member that's wrong, such as `title.ja`. A string is a title
+// with no translations.
+fn titles_in(value: Json) -> List<(String, String)> ! String {
+    var m = LinkedMap<String, Json>()
+    match value {
+        Json.Object(given) => {
+            m = given.copy()
+        },
+        Json.Str(_) => {
+            m.insert(String(TITLE_LANGUAGES[0]), value.copy())
+        },
+        _ => fail String("title"),
     }
-    var out = List<String>()
+    if let name = unknown_in(m, TITLE_LANGUAGES.to_list()) {
+        fail "title.{name}"
+    }
+    var out: List<(String, String)> = []
     for lang in TITLE_LANGUAGES {
-        if (lang == "nb" or lang == "sv") and not m.contains(lang) {
-            break
+        if lang != TITLE_LANGUAGES[0] and not m.contains(lang) {
+            continue
         }
         let Json.Str(title) = member(m, lang) else fail "title.{lang}"
         if text_problem(title.copy()) != none or characters(title.copy()) > SHELF_TITLE_MAX {
             fail "title.{lang}"
         }
-        out.push(title)
+        out.push((String(lang), title))
     }
     return out
 }
@@ -325,99 +369,58 @@ fn characters(text: String) -> usize {
     return n
 }
 
-// 1 to SHELF_ID_MAX bytes of ASCII lowercase letters, digits and `-`, from a letter.
-fn shelf_id_ok(id: String) -> bool {
-    if id.is_empty() or id.len() > SHELF_ID_MAX {
-        return false
+fn title_json(titles: List<(String, String)>) -> Json {
+    var title = LinkedMap<String, Json>()
+    for (lang, text) in titles {
+        title.insert(lang.copy(), Json.Str(text.copy()))
     }
-    var first = true
-    for b in id.to_bytes() {
-        let letter = b >= 0x61u8 and b <= 0x7Au8
-        let digit = b >= 0x30u8 and b <= 0x39u8
-        if first and not letter {
-            return false
-        }
-        if not (letter or digit or b == 0x2Du8) {
-            return false
-        }
-        first = false
-    }
-    return true
+    return Json.Object(title)
 }
 
-/// `shelves` as the JSON document `shelves_of` reads, in canonical form.
-pub fn shelves_json(shelves: List<Shelf>) -> Json {
+fn ids_json(ids: List<String>) -> Json {
+    var out = List<Json>()
+    for id in ids {
+        out.push(Json.Str(id.copy()))
+    }
+    return Json.Array(out)
+}
+
+/// `f`'s shelves as the JSON array `featured_of` reads.
+pub fn shelves_json(f: Featured) -> Json {
     var list = List<Json>()
-    for s in shelves {
-        var title = LinkedMap<String, Json>()
-        var i: usize = 0
-        for lang in TITLE_LANGUAGES {
-            if i == s.titles.len() { break }
-            title.insert(String(lang), Json.Str(s.titles[i].copy()))
-            i += 1
-        }
-        var items = List<Json>()
-        for p in s.items {
-            items.push(Json.Str(p.copy()))
-        }
+    for s in f.shelves {
         var m = LinkedMap<String, Json>()
-        m.insert(String("id"), Json.Str(s.id.copy()))
-        m.insert(String("tab"), Json.Str(String(s.tab.name())))
-        m.insert(String("title"), Json.Object(title))
-        m.insert(String("items"), Json.Array(items))
+        m.insert(String("title"), title_json(s.titles))
+        m.insert(String("items"), ids_json(s.items))
         m.insert(String("ranked"), Json.Bool(s.ranked))
         list.push(Json.Object(m))
     }
+    return Json.Array(list)
+}
+
+/// `f`'s event as the JSON `featured_of` reads, null without one.
+pub fn event_json(f: Featured) -> Json {
+    let e = f.event else return Json.Null
+    var m = LinkedMap<String, Json>()
+    m.insert(String("title"), title_json(e.titles))
+    m.insert(String("starts"), Json.Str(e.starts.copy()))
+    m.insert(String("ends"), Json.Str(e.ends.copy()))
+    m.insert(String("art"), if let a = e.art { Json.Str(a.copy()) } else { Json.Null })
+    m.insert(String("entries"), ids_json(e.entries))
+    m.insert(String("placement"), Json.Str(String(e.placement.name())))
+    return Json.Object(m)
+}
+
+/// `f` as canonical text, as the store keeps it, with no `event` without one.
+pub fn featured_text(f: Featured) -> String {
     var top = LinkedMap<String, Json>()
-    top.insert(String("shelves"), Json.Array(list))
-    return Json.Object(top)
-}
-
-/// `shelves` and `event` as the JSON document `shelves_of` and `event_of` read, in canonical
-/// form, with no `event` without one.
-pub fn featured_json(shelves: List<Shelf>, event: Event?) -> Json {
-    let Json.Object(top) = shelves_json(shelves) else return Json.Null
-    var out = top.copy()
-    if let e = event {
-        var title = LinkedMap<String, Json>()
-        var i: usize = 0
-        for lang in TITLE_LANGUAGES {
-            if i == e.titles.len() { break }
-            title.insert(String(lang), Json.Str(e.titles[i].copy()))
-            i += 1
-        }
-        var entries = List<Json>()
-        for p in e.entries {
-            entries.push(Json.Str(p.copy()))
-        }
-        var m = LinkedMap<String, Json>()
-        m.insert(String("tab"), Json.Str(String(e.tab.name())))
-        m.insert(String("title"), Json.Object(title))
-        m.insert(String("starts"), Json.Str(e.starts.copy()))
-        m.insert(String("ends"), Json.Str(e.ends.copy()))
-        m.insert(String("art"), if let a = e.art { Json.Str(a.copy()) } else { Json.Null })
-        m.insert(String("entries"), Json.Array(entries))
-        m.insert(String("placement"), Json.Str(String(e.placement.name())))
-        out.insert(String("event"), Json.Object(m))
+    top.insert(String("shelves"), shelves_json(f))
+    if f.event != none {
+        top.insert(String("event"), event_json(f))
     }
-    return Json.Object(out)
-}
-
-/// `shelves` and `event` as canonical text, as the store keeps them.
-pub fn featured_text(shelves: List<Shelf>, event: Event?) -> String {
-    return match canonical(featured_json(shelves, event)) {
+    return match canonical(Json.Object(top)) {
         ok(t) => t,
-        // Every string came through `shelves_of` or `event_of`, so there's nothing canonical form
-        // refuses.
-        err(e) => panic("featured shelves: {e}"),
-    }
-}
-
-/// `shelves` as canonical text, as the store keeps them.
-pub fn shelves_text(shelves: List<Shelf>) -> String {
-    return match canonical(shelves_json(shelves)) {
-        ok(t) => t,
-        // Every string came through `shelves_of`, so there's nothing canonical form refuses.
-        err(e) => panic("featured shelves: {e}"),
+        // Every string came through `featured_of`, so there's nothing canonical form refuses.
+        err(e) => panic("what's featured: {e}"),
     }
 }
