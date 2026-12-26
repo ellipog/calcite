@@ -351,7 +351,7 @@ Un jugador está recogiendo el resultado de una fabricación.
 
 ## entity_spawn
 
-Una entidad está a punto de aparecer. Cancelar impide su aparición. El servidor aún no dispara este evento.
+Una entidad está a punto de llegar a un mundo, sea cual sea su origen. Cancelar impide que llegue. Todavía no está allí: solo los manejadores del evento pueden leerla, y lo que pidan se hace cuando ya está. No lo disparan lo que vuelve con un chunk guardado o con un jugador, lo que pasa por un portal ni los jugadores.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ Una entidad está a punto de aparecer. Cancelar impide su aparición. El servido
 
 ## entity_remove
 
-Se eliminó una entidad por muerte, descarte o desaparición. El servidor aún no dispara este evento.
+Una entidad desapareció para siempre: murió, se descartó o desapareció por sí sola. Se dispara después de los turnos de los mobs de ese tick, y solo sus manejadores pueden leer aún la entidad, tal como era al irse. No lo disparan lo que se descarga con su chunk o con su jugador, lo que pasa por un portal ni los jugadores.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ Se eliminó una entidad por muerte, descarte o desaparición. El servidor aún n
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
-| `reason` | `str` | no | El motivo de eliminación de vanilla, como `killed` o `discarded`. |
+| `reason` | `str` | no | El motivo de eliminación de vanilla: `killed`, también con `/kill`, o `discarded` para todo lo demás. |
 
 ## entity_damage
 

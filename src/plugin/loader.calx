@@ -34,7 +34,7 @@ import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
-import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
+import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_PLAYER_CHAT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
 import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
@@ -4128,6 +4128,9 @@ pub struct PluginHost {
     /// if its call succeeded, for the server to set at the end of the step that made them
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
+    /// How long the chain of `entity_spawn` handlers is that the server is carrying out something at the
+    /// end of, as `EntityOrder.chain`; 0 where it isn't (CAL-2896).
+    pub spawn_chain: u32 = 0
     // The time plugins with `hold_tick` have held this tick up, and how each has (CAL-2839).
     held_ns: u64 = 0
     // What that was when the hang guard last heard from the server, till the next tick starts.
@@ -4300,6 +4303,8 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM => true,
         EVENT_CHUNK_LOAD | EVENT_CHUNK_UNLOAD => true,
         EVENT_TICK_START | EVENT_TICK_END => true,
+        // What went as entities ticked is told once they have (CAL-2896).
+        EVENT_ENTITY_REMOVE => true,
         EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
         EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE => true,
         _ => false,
@@ -6531,6 +6536,37 @@ impl PluginHost {
         self.block_writes.clear()
         self.waiting_blocks = none
         return writes
+    }
+
+    /// How many block writes and entity orders wait, for `chain_asked`.
+    pub fn asked_so_far(self) -> (usize, usize) {
+        return (self.block_writes.len(), self.entity_orders.len())
+    }
+
+    /// Those past `before`, which handlers of `entity_spawn` asked for just now, one further along the
+    /// chain than what brought the entity about (CAL-2896).
+    pub fn chain_asked(mut self, before: (usize, usize)) {
+        let chain = self.spawn_chain + 1
+        for i in before.0..self.block_writes.len() { self.block_writes[i].chain = chain }
+        for i in before.1..self.entity_orders.len() { self.entity_orders[i].chain = chain }
+    }
+
+    /// `chain_asked` of what other events' handlers asked for as something at the end of a chain was
+    /// carried out, so a handler can't go on in one tick by way of another event. Nothing outside one.
+    pub fn chain_rest(mut self) {
+        if self.spawn_chain == 0 { return }
+        for i in 0..self.block_writes.len() {
+            if self.block_writes[i].chain == 0 { self.block_writes[i].chain = self.spawn_chain + 1 }
+        }
+        for i in 0..self.entity_orders.len() {
+            if self.entity_orders[i].chain == 0 { self.entity_orders[i].chain = self.spawn_chain + 1 }
+        }
+    }
+
+    /// Whether the plugin `id` is enabled.
+    pub fn runs(self, id: String) -> bool {
+        let i = self.find(id.copy()) else return false
+        return self.plugins[i].enabled
     }
 
     // Lends the next call the blocks and entity orders of those before it that the server hasn't

@@ -1,6 +1,7 @@
 /// A level's queue of plugin calls (CAL-2160): first in first out, what a drained entry's call
 /// queues a generation on and behind the rest, so a drain runs breadth first, and nothing queued
-/// past generation 512, only counted for the one line a step logs. The callback bits are the
+/// past generation 512, only counted for the one line a step logs. What `entity_spawn` handlers ask for
+/// in a chain waits for the ticks after, so much a tick. The callback bits are the
 /// ABI's, and a callback's answers are only those its kind takes.
 module test.level_queue
 
@@ -9,7 +10,9 @@ import plugin.callbacks.{MAX_CALLBACK_DELAY, answer_ok, delay_of, handled}
 import plugin.registries.{entry_handle}
 import std.bytes.{put_u32_le}
 import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BLOCK_USE, BlockAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK}
-import world.level_queue.{LevelQueue, MAX_GENERATION, PluginBlock, QueueEntry}
+import plugin.host.{EntityAction, EntityOrder, SpawnOrder}
+import server.regions.{Owners}
+import world.level_queue.{LATE_SPAWNS, LevelQueue, MAX_GENERATION, MAX_SPAWN_CHAIN, MOST_LATE, PluginBlock, QueueEntry}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -71,6 +74,39 @@ fn held() {
     var order = List<(i32, u32)>()
     while let e = q.pop() { order.push((x_of(e.entry), e.generation)) }
     check(order == [(3, 0), (-1, 0), (-2, 3)], "released: {order}")
+}
+
+// A spawn a plugin asked for.
+fn spawns() -> QueueEntry {
+    let order = SpawnOrder { world: 0, kind: "minecraft:pig", x: 0.0, y: 64.0, z: 0.0, nbt: none, id: 1, seed: 1, parts: [] }
+    return QueueEntry.Entity(EntityOrder { world: 0, region: 0, owners: Shared(Owners()), target: 1, action: EntityAction.Spawn(order) })
+}
+
+// What an `entity_spawn` handler asks for of an entity no handler brought about is queued now; further
+// along a chain it waits for the next tick, so many spawns a tick, and isn't kept past the longest chain
+// or behind too many (CAL-2896).
+fn asked_in_chains() {
+    var q = LevelQueue()
+    q.push_asked(spawns(), 1)
+    q.push_asked(set(1), 0)
+    check(q.len() == 2 and not q.has_late(), "what's asked for first waits")
+    q.push_asked(set(2), 2)
+    for _ in 1..MOST_LATE + 3 { q.push_asked(spawns(), MAX_SPAWN_CHAIN) }
+    q.push_asked(spawns(), MAX_SPAWN_CHAIN + 1)
+    check(q.len() == 2 and q.has_late() and q.waiting(), "what's asked for later doesn't wait")
+    let left_out = q.take_skipped_late()
+    check(left_out == 4 and q.take_skipped_late() == 0, "left out: {left_out}")
+    let first = q.take_late()
+    check(first.len() == LATE_SPAWNS + 1 and x_of(first[0]) == -2, "the first tick's: {first.len()}")
+    var kept = first.len()
+    var ticks = 1
+    while q.has_late() {
+        let next = q.take_late().len()
+        check(next <= LATE_SPAWNS, "more spawns than a tick's: {next}")
+        kept += next
+        ticks += 1
+    }
+    check(kept == MOST_LATE and ticks == i32.wrap(MOST_LATE / LATE_SPAWNS), "{kept} in {ticks} ticks")
 }
 
 // Each drained entry's call queues at its generation + 1 behind what's there: breadth first.
@@ -185,6 +221,7 @@ fn answers() {
 pub fn main() {
     fifo()
     held()
+    asked_in_chains()
     breadth_first()
     depth_limit()
     sets()

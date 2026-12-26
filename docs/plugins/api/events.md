@@ -351,7 +351,7 @@ A player is taking a crafting result.
 
 ## entity_spawn
 
-An entity is about to spawn. Cancelling stops it. The server doesn't fire this event yet.
+An entity is about to come into a world, whatever brings it. Cancelling keeps it out. It isn't there yet: only the event's handlers can read it, and what they ask for is done once it's there. What comes back with a saved chunk or with a player, what goes through a portal and players themselves don't fire it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ An entity is about to spawn. Cancelling stops it. The server doesn't fire this e
 
 ## entity_remove
 
-An entity was removed: killed, discarded or despawned. The server doesn't fire this event yet.
+An entity is gone for good: killed, discarded or despawned. It fires after the mobs' turns in that tick, and only its handlers can still read the entity, as it was when it went. What's unloaded with its chunk or its player, what goes through a portal and players don't fire it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ An entity was removed: killed, discarded or despawned. The server doesn't fire t
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
-| `reason` | `str` | no | Vanilla's removal reason, such as `killed` or `discarded`. |
+| `reason` | `str` | no | Vanilla's removal reason: `killed`, by `/kill` too, or `discarded` for all else. |
 
 ## entity_damage
 

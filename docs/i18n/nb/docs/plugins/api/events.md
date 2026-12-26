@@ -351,7 +351,7 @@ En spiller tar resultatet av en craftingoppskrift.
 
 ## entity_spawn
 
-En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke denne hendelsen ennå.
+En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, kommer den ikke. Den er ikke der ennå: Bare hendelsens handlere kan lese den, og det de ber om, gjøres når den er på plass. Det som kommer tilbake med en lagret chunk eller en spiller, det som går gjennom en portal, og spillere utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke de
 
 ## entity_remove
 
-En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren utløser ikke denne hendelsen ennå.
+En entitet er borte for godt: drept, forkastet eller despawnet. Hendelsen utløses etter mobenes turer i ticken, og bare handlerne kan fortsatt lese entiteten, slik den var da den forsvant. Det som lastes ut med chunken eller spilleren sin, det som går gjennom en portal, og spillere utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
-| `reason` | `str` | nei | Vanillas grunn til fjerning, for eksempel `killed` eller `discarded`. |
+| `reason` | `str` | nei | Vanillas grunn til fjerning: `killed`, også ved `/kill`, eller `discarded` for alt annet. |
 
 ## entity_damage
 

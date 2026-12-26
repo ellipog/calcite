@@ -613,16 +613,16 @@ Varför en entitet spawnade.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
-| `natural` | 0 | Naturlig spawning. |
+| `natural` | 0 | Naturlig spawning, inklusive patruller, phantoms, belägringar, katter och kringresande handelsmän. |
 | `spawner` | 1 | En spawner eller trial spawner. |
 | `spawn_egg` | 2 | Ett spawnägg. |
-| `breeding` | 3 | Avel. |
+| `breeding` | 3 | Avel, kläckning, eller en shulker eller allay som skapar en till. |
 | `command` | 4 | Ett kommando. |
 | `plugin` | 5 | En plugin. |
-| `chunk_generation` | 6 | Chunkgenerering. |
-| `structure` | 7 | En struktur. |
+| `chunk_generation` | 6 | Chunkgenerering, inklusive strukturerna i dem. |
+| `structure` | 7 | En struktur som placeras i världen, till exempel med `/place`. |
 | `conversion` | 8 | En annan entitet som omvandlas, som en zombiebybo som botas. |
-| `other` | 9 | Allt annat. |
+| `other` | 9 | Allt annat, som ett släppt föremål, en projektil, ett fallande block, en golem som byggs eller en räd. |
 
 ### WorldgenStage
 

@@ -613,16 +613,16 @@ Por que uma entidade foi gerada.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `natural` | 0 | Geração natural. |
+| `natural` | 0 | Geração natural, incluindo patrulhas, phantoms, cercos, gatos e vendedores ambulantes. |
 | `spawner` | 1 | Um gerador ou gerador de desafio. |
 | `spawn_egg` | 2 | Um ovo gerador. |
-| `breeding` | 3 | Reprodução. |
+| `breeding` | 3 | Reprodução, eclosão, ou um shulker ou allay que cria outro. |
 | `command` | 4 | Um comando. |
 | `plugin` | 5 | Um plugin. |
-| `chunk_generation` | 6 | Geração de chunks. |
-| `structure` | 7 | Uma estrutura. |
+| `chunk_generation` | 6 | Geração de chunks, incluindo as estruturas neles. |
+| `structure` | 7 | Uma estrutura colocada no mundo, por exemplo com `/place`. |
 | `conversion` | 8 | A conversão de outra entidade, como ao curar um aldeão zumbi. |
-| `other` | 9 | Qualquer outro caso. |
+| `other` | 9 | Qualquer outro caso, como um item solto, um projétil, um bloco que cai, um golem construído ou uma invasão. |
 
 ### WorldgenStage
 
