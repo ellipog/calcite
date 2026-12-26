@@ -1,0 +1,128 @@
+/// A crowd of armoured players teleported from far apart to one place, for the test and the
+/// benchmark of what each is sent of the others.
+module test.support.mass_teleport
+
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, chunks_received, open_server}
+
+pub struct Gathered {
+    /// The server's time in the commands and ticks, without its clients'.
+    pub ms: f64
+    pub pairings: u64
+    pub encoded: u64
+}
+
+/// A server that compresses, with `players` on it in enchanted armour, far apart.
+pub fn crowd(v: Vanilla, folder: String, players: i32) -> Rig {
+    let net = Net.new()!
+    var world = v.world.copy()
+    world.settings.max_players = 1000
+    let roomy = Vanilla { registries: v.registries.copy(), lang: v.lang.copy(), resources: v.resources.copy(), chat_types: v.chat_types.copy(), advancements: v.advancements.copy(), recipes: v.recipes.copy(), configuration: v.configuration.copy(), world: world }
+    let server = open_server(roomy, net, RsaKey.generate(1024), folder, true, 256)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    for i in 0..players {
+        _ = rig.join("Crowd{i}")
+        rig.console("gamemode creative Crowd{i}")
+        let worn = "[enchantments=\{protection:4,unbreaking:3,mending:1\},trim=\{material:\"minecraft:gold\",pattern:\"minecraft:silence\"\},custom_name=\"Crowd {i}'s armour\",lore=[\"Forged for the siege of the northern keep\"]]"
+        for (slot, item) in [("head", "helmet"), ("chest", "chestplate"), ("legs", "leggings"), ("feet", "boots")] {
+            rig.console("item replace entity Crowd{i} armor.{slot} with minecraft:netherite_{item}{worn}")
+        }
+        rig.console("item replace entity Crowd{i} weapon.mainhand with minecraft:netherite_sword[enchantments=\{sharpness:5,unbreaking:3,mending:1\}]")
+    }
+    for c in mut rig.clients {
+        c.listening = true
+    }
+    scatter(mut rig)
+    return rig
+}
+
+// Acknowledges each chunk batch the clients were sent, as a client must to be sent more: a player
+// in a chunk that a client wasn't sent isn't shown to it.
+fn acknowledge(rig: mut Rig) {
+    let net = rig.net
+    for c in mut rig.clients {
+        let heard = c.heard.copy()
+        c.heard.clear()
+        for name in heard {
+            if name == "chunk_batch_finished" {
+                c.send(net, chunks_received())
+            }
+        }
+    }
+    rig.settle()
+}
+
+/// Puts each player out of all the others' sight.
+pub fn scatter(rig: mut Rig) {
+    for i in 0..rig.clients.len() {
+        rig.console("tp Crowd{i} {(i % 8) * 200}.5 -60 {200 + i / 8 * 200}.5 0 0")
+        rig.accept_pending(i)
+    }
+    for _ in 0..10 {
+        rig.tick()
+        acknowledge(mut rig)
+    }
+}
+
+/// Teleports them all to one place, sharing what they're sent of each other where `share`.
+pub fn gather(rig: mut Rig, share: bool) -> Gathered {
+    // Come from afar, none's shown to a client that hasn't been sent the chunks there yet, so the
+    // teleport that's timed is a second one, once they have.
+    rig.console("tp @a 0.5 -60 0.5 0 0")
+    for i in 0..rig.clients.len() {
+        rig.accept_pending(i)
+    }
+    for _ in 0..4 {
+        rig.tick()
+        acknowledge(mut rig)
+    }
+    rig.server.share_player_pairings = share
+    let pairings = rig.server.player_pairings
+    let encoded = rig.server.player_pairings_encoded
+    var ms = 0.0
+    var start = unsafe { Instant.now() }
+    rig.server.rcon(String("tp @a 0.5 -60 0.5 0 0"))
+    ms += unsafe { Instant.now() }.secs_since(start) * 1000.0
+    _ = rig.server.rcon_reply()
+    rig.settle()
+    for i in 0..rig.clients.len() {
+        rig.accept_pending(i)
+    }
+    for _ in 0..4 {
+        rig.now += 50000000
+        start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        ms += unsafe { Instant.now() }.secs_since(start) * 1000.0
+        rig.settle()
+        acknowledge(mut rig)
+    }
+    return Gathered { ms: ms, pairings: rig.server.player_pairings - pairings, encoded: rig.server.player_pairings_encoded - encoded }
+}
+
+/// Each bundle that adds an entity among the play packets `sent`, its packets by name and bytes.
+pub fn bundles(sent: List<(i32, List<u8>)>) -> List<List<(String, List<u8>)>> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<List<(String, List<u8>)>>()
+    var open: List<(String, List<u8>)>? = none
+    for (id, body) in sent {
+        let name = names[usize.wrap(id)].copy()
+        if name == "bundle_delimiter" {
+            if let whole = open.take() {
+                if not whole.is_empty() and whole[0].0 == "add_entity" {
+                    out.push(whole)
+                }
+            } else {
+                open = some(List<(String, List<u8>)>())
+            }
+        } else if let whole = mut open {
+            whole.push((name, body.copy()))
+        }
+    }
+    return out
+}
