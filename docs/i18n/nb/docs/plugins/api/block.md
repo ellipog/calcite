@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | Blokktilstandens kjøretids-ID. |
 
 Returnerer 0 når kallet lykkes.
+
+## block_info
+
+Hvordan en blokktilstand er, enten den er vanillas eller en plugins: blokken, hardheten, lyset, væsken, hvordan den brenner og mer. Kallet trenger ingen verden, og svaret for en tilstand er det samme så lenge serveren kjører. Gir `bad_argument` for et tall som ikke er en tilstand, og `wrong_phase` ved innlasting, før alle egendefinerte blokker er på plass, og i et lagringskall eller i `init` eller `shutdown` hos en leverandør for verdensgenerering.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: [`layout:BlockInfo`](types.md#blockinfo). Hvordan den er.
+
+## block_shape
+
+Boksene som utgjør formen til en blokktilstand, uten tanke på noen entitet og før den forskyves etter plasseringen. I verdenen kan den være annerledes: blomster, bambus, spiss dryppstein og noen få andre står litt ute av midten, stillaser og puddersnø avhenger av hvem som spør, og en åpen shulkerboks og et stempel i bevegelse av blokkentiteten. Gir `bad_argument` for et tall som ikke er en tilstand eller en `BlockShapeKind`, og `wrong_phase` der `block_info` gjør det.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 428 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
+
+Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.

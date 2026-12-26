@@ -220,6 +220,38 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
+## ブロックの性質 {#what-a-block-is-like}
+
+次の呼び出しは、置かれた場所に関係なく、ブロックステートがどのようなものかを返します。バニラのブロックにもプラグイン独自のブロックにも使えます。API 1.27 で加わりました。ワールドもケイパビリティも不要で、プラグインのロードが終わればどのスコープでも使えます。ストレージ呼び出し、ワールド生成プロバイダーの `init` と `shutdown`、[操作記録のイベント](events.md#blocks-items-and-inventories)のハンドラーでだけ `wrong_phase` になります。
+
+| 呼び出し | 戻り値 | 失敗するステータス |
+| --- | --- | --- |
+| `block_info(state)` | [`BlockInfo`](api/types.md#blockinfo)。ブロック、硬さと爆発耐性、発する光と遮る光、液体とブロックエンティティ、燃えやすさ、しっかりした面、ピストンの影響、設置するアイテム、滑りやすさ、地図での色、そして固体、置き換え可能、落下する、道具が必要などの `BLOCK_FLAG_` ビットです。 | ステートでない数値には `bad_argument`。ロード中は `wrong_phase`。 |
+| `block_shape(state, kind)` | `BLOCK_SHAPE_KIND_COLLISION` なら当たり判定、`BLOCK_SHAPE_KIND_OUTLINE` ならプレイヤーが狙う輪郭のボックス。1 つ 48 バイトで、形が空なら何も返しません。 | 同上。ほかの種類には `bad_argument`。 |
+
+`calcite.blocks` を使うと答えを簡単に読めます。`breakable`、`burns`、`waterlogged`、`pushable`、`has(info, flags)`、`sturdy(info, face)` は `BlockInfo` を受け取ります。`collision(ctx, state)` と `outline(ctx, state)` は `ShapeBox` のリストを返し、`top(boxes)` はその高さを返します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+形はブロックそのもののもので、周囲の影響は含みません。ワールドでは、花、竹、鍾乳石などは中心から少しずれて立ち、シュルカーボックス、移動中のピストン、足場、粉雪は、中身や調べる相手によって形が変わります。
+
+これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。

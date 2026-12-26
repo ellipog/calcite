@@ -1,0 +1,205 @@
+/// What `block_info` and `block_shape` answer from: the facts and shapes the server's own rules go
+/// by, for vanilla's states and the custom blocks'. They're made when a plugin first asks and kept
+/// for every call after it, so a server where none asks has none.
+module plugin.block_info
+
+import plugin.abi_v1.{BLOCK_FLAG_AIR, BLOCK_FLAG_COLLIDES, BLOCK_FLAG_CONDUCTOR, BLOCK_FLAG_FALLS, BLOCK_FLAG_FLUID_SOURCE, BLOCK_FLAG_FULL_CUBE, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_LIQUID, BLOCK_FLAG_NEEDS_TOOL, BLOCK_FLAG_OPAQUE, BLOCK_FLAG_RANDOM_TICKS, BLOCK_FLAG_REPLACEABLE, BLOCK_FLAG_SOLID, BLOCK_SHAPE_KIND_COLLISION, BLOCK_SHAPE_KIND_OUTLINE, BlockInfo, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM}
+import plugin.registries.{PluginRegistries, entry_handle}
+import registry.registries.{Registries}
+import std.bytes.{put_f64_le}
+import world.block_facts.{items_of_blocks, needs_tool_blocks, state_map_colors}
+import world.block_flags.{RANDOMLY_TICKING}
+import world.chunk.{BlockStates}
+import world.movement.{BlockFactors}
+import world.outline.{Outlines}
+import world.pistons.{push_of}
+import world.state_shapes.{ShapeTable}
+import world.states.{StateCodec}
+import worldgen.facts.{BlockSet, FULL, Facts}
+
+/// The bytes of one of `block_shape`'s boxes: its least corner, then its greatest, an `f64` each.
+pub const SHAPE_BOX_SIZE: usize = 48
+
+/// Every block state's facts and shapes.
+pub struct BlockTables {
+    facts: Facts
+    total: u32
+    needs_tool: BlockSet
+    // The handle of each block's block entity type, for the blocks that have one.
+    entities: Map<u32, u64>
+    // The ID of the item each block is placed from, `asItem`, 0 for none.
+    items: List<u32>
+    factors: BlockFactors
+    colors: List<u32>
+    falling: BlockSet
+    // The blocks that fall only where they hang, as pointed dripstone does.
+    hanging: BlockSet
+    collision: ShapeTable
+    outlines: Outlines
+}
+
+impl BlockTables {
+    /// The tables of vanilla's blocks, as `vanilla` has them, with `custom`'s after them, `states`
+    /// numbering them all.
+    pub fn new(vanilla: Registries, custom: PluginRegistries, states: StateCodec) -> BlockTables {
+        // The heightmaps' tags and the biomes, which no answer here reads.
+        var table = BlockStates.new([], [], 1)
+        var facts = Facts.new(vanilla.builtin[vanilla.find_builtin(String("block"))!], vanilla.builtin[vanilla.find_builtin(String("fluid"))!], table.copy())!
+        if states.total() > table.len() {
+            table = custom.states_table(table, states)
+            facts = custom.world_facts(facts, states, table)
+        }
+        let kinds = vanilla.find_builtin(String("block_entity_type"))!
+        var entities = Map<u32, u64>()
+        for block in 0..facts.block_count {
+            let name = facts.block_entity_kind(block) else continue
+            let id = if let i = vanilla.builtin[kinds].id_named(name) { some(u32.wrap(i)) } else { custom.resolve(REGISTRY_BLOCK_ENTITY_TYPE, name) }
+            if let i = id { entities.insert(block, entry_handle(REGISTRY_BLOCK_ENTITY_TYPE, i).raw) }
+        }
+        var needs_tool = BlockSet.empty(facts.block_count)
+        for block in needs_tool_blocks() { needs_tool.add(block) }
+        var falling = BlockSet.empty(facts.block_count)
+        var hanging = BlockSet.empty(facts.block_count)
+        for block in 0..facts.block_count {
+            if facts.is_a(block, "SpeleothemBlock") { hanging.add(block) }
+            for kind in ["FallingBlock", "BrushableBlock", "ScaffoldingBlock"] {
+                if facts.is_a(block, String(kind)) { falling.add(block) }
+            }
+        }
+        var items = items_of_blocks()
+        custom.add_placing_items(vanilla, mut items)
+        var colors = state_map_colors()
+        table.extend_colors(mut colors)
+        return BlockTables {
+            total: states.total(), needs_tool: needs_tool, entities: entities, items: items,
+            factors: BlockFactors.new(facts), colors: colors, falling: falling, hanging: hanging,
+            collision: facts.movement_shapes(), outlines: Outlines.with_table(some(table)), facts: facts,
+        }
+    }
+
+    /// What `state` is like, none for a number that isn't a state.
+    pub fn info(self, state: u32) -> BlockInfo? {
+        return if state < self.total { some(self.described(self.facts, state)) } else { none }
+    }
+
+    fn described(self, f: Facts, state: u32) -> BlockInfo {
+        let block = f.block(state)
+        var flags = 0u32
+        if f.is_air(state) { flags |= BLOCK_FLAG_AIR }
+        if f.is_solid(state) { flags |= BLOCK_FLAG_SOLID }
+        if f.replaceable(state) { flags |= BLOCK_FLAG_REPLACEABLE }
+        if f.is_liquid(state) { flags |= BLOCK_FLAG_LIQUID }
+        if f.is_source(state) { flags |= BLOCK_FLAG_FLUID_SOURCE }
+        if f.collision_full_block(state) { flags |= BLOCK_FLAG_FULL_CUBE }
+        if f.solid_render(state) { flags |= BLOCK_FLAG_OPAQUE }
+        if f.redstone_conductor(state) { flags |= BLOCK_FLAG_CONDUCTOR }
+        // A custom block is dug as its template is.
+        if self.needs_tool.contains(f.template(block)) { flags |= BLOCK_FLAG_NEEDS_TOOL }
+        if f.ignited_by_lava(state) { flags |= BLOCK_FLAG_LAVA_BURNS }
+        if f.flags(state) & RANDOMLY_TICKING != 0 { flags |= BLOCK_FLAG_RANDOM_TICKS }
+        if not f.collision_empty(state) { flags |= BLOCK_FLAG_COLLIDES }
+        if self.falling.contains(block) or (self.hanging.contains(block) and f.get_name(state, String("vertical_direction")) == some(String("down"))) { flags |= BLOCK_FLAG_FALLS }
+        var sturdy = 0u32
+        for d in 0..6 {
+            if f.sturdy(state, d, FULL) { sturdy |= 1u32 << u32.wrap(d) }
+        }
+        let fluid = f.fluid(state)
+        return BlockInfo {
+            block: entry_handle(REGISTRY_BLOCK, block).raw,
+            block_entity: self.entities.get(block) ?? 0,
+            fluid: if fluid == 0 { 0u64 } else { entry_handle(REGISTRY_FLUID, fluid).raw },
+            state: state,
+            default_state: f.default_state(block),
+            flags: flags,
+            push: push_of(f, state),
+            hardness: f.hardness(block),
+            blast_resistance: f.blast_resistance(block),
+            light: u32.wrap(f.light_emission(state)),
+            opacity: u32.wrap(f.light_dampening(state)),
+            fluid_amount: u32.wrap(f.fluid_amount(state)),
+            ignite_odds: u32.wrap(f.ignite_odds(state)),
+            burn_odds: u32.wrap(f.burn_odds(state)),
+            sturdy: sturdy,
+            item: if self.items[usize(block)] == 0 { 0u64 } else { entry_handle(REGISTRY_ITEM, self.items[usize(block)]).raw },
+            slipperiness: self.factors.friction(block),
+            map_color: self.colors[usize(state)],
+        }
+    }
+
+    /// Writes the boxes of `state`'s shape of `kind` onto `out`, `SHAPE_BOX_SIZE` bytes each, before
+    /// any offset by its place; false for a state or a kind there isn't.
+    pub fn shape(self, state: u32, kind: u32, out: mut List<u8>) -> bool {
+        if state >= self.total { return false }
+        if kind == BLOCK_SHAPE_KIND_COLLISION {
+            let shape = usize(self.collision.shapes[usize(state)])
+            for at in usize(self.collision.starts[shape]) * 6..usize(self.collision.starts[shape + 1]) * 6 {
+                put_f64_le(mut out, self.collision.boxes[at])
+            }
+            return true
+        }
+        if kind != BLOCK_SHAPE_KIND_OUTLINE { return false }
+        for b in self.outlines.plain_boxes(state) {
+            for c in [b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z] { put_f64_le(mut out, c) }
+        }
+        return true
+    }
+}
+
+extern "C" fn calcite_once_load(at: u64) -> u64
+extern "C" fn calcite_once_keep(at: u64, value: u64) -> u64
+
+/// Where the tables are kept once they're made, for every thread that runs plugins' calls. A Calx
+/// queue can't be read in a native plugin's call or a `parallel for`, and this can.
+pub struct BlockBook {
+    kept: Shared<Page>
+}
+
+// The address of a word that has the tables' address, 0 before they're made.
+@handle
+struct Page {
+    at: u64
+}
+
+impl Page {
+    fn drop(mut self) {
+        unsafe {
+            let tables = calcite_once_load(self.at)
+            if tables != 0 { _ = tables_at(tables) }
+            let cell: [u64; 1] = [self.at]
+            _ = cell.as_ptr().cast<*u64>().read().to_box()
+        }
+    }
+}
+
+impl BlockBook {
+    /// A book with no tables made yet.
+    pub fn new() -> BlockBook {
+        return BlockBook { kept: Shared(Page { at: unsafe { u64(Box(0u64).into_ptr().addr()) } }) }
+    }
+
+    /// The tables, none until a call has made them.
+    pub fn look(self) -> Shared<BlockTables>? {
+        let at = unsafe { calcite_once_load(self.kept.value.at) }
+        if at == 0 { return none }
+        let held = unsafe { tables_at(at) }
+        let found = held.value.copy()
+        unsafe { _ = held.into_ptr() }
+        return some(found)
+    }
+
+    /// Keeps `tables` for the calls after this one. Two threads that ask first at once each make the
+    /// same ones, and the first to finish is kept.
+    pub fn keep(self, tables: Shared<BlockTables>) {
+        unsafe {
+            let made = Box(tables.copy()).into_ptr()
+            if calcite_once_keep(self.kept.value.at, u64(made.addr())) != 0 { _ = made.to_box() }
+        }
+    }
+}
+
+// The tables kept at `addr`, borrowed from their box, which the caller hands back with `into_ptr`
+// or drops.
+unsafe fn tables_at(addr: u64) -> Box<Shared<BlockTables>> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*Shared<BlockTables>>().read().to_box() }
+}

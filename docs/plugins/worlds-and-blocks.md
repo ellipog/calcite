@@ -220,6 +220,38 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `out_of_region`. `not_found` where there's no block entity. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `denied` without `console` for the blocks vanilla lets only operators set data on: command blocks, lecterns, signs, hanging signs, spawners and trial spawners. `budget_exceeded` over 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sets the unrolled loot table and seed of a loaded block container in this region, as `/data merge block` does. Needs `world_write`. Queue it after `block_set` to equip a newly placed container in the same call. Zero uses the normal random source. | `bad_argument` for an invalid table ID or a block that does not keep a loot table. |
 
+## What a block is like
+
+These say what a block state is like wherever it's placed, for vanilla's blocks and plugins' own. They came with API 1.27, need no world and no capability, and work in every scope once plugins have loaded. Only a storage call, a worldgen provider's `init` and `shutdown`, and the handlers of the [action record events](events.md#blocks-items-and-inventories) get `wrong_phase`.
+
+| Call | Returns | Fails with |
+| --- | --- | --- |
+| `block_info(state)` | A [`BlockInfo`](api/types.md#blockinfo): the block, its hardness and blast resistance, the light it gives off and takes, its fluid and block entity, how it burns, its sturdy faces, what a piston does to it, the item that places it, how slippery it is, its color on a map, and `BLOCK_FLAG_` bits such as solid, replaceable, falling or needing a tool. | `bad_argument` for a number that isn't a state. `wrong_phase` during the load. |
+| `block_shape(state, kind)` | The boxes of its collision, for `BLOCK_SHAPE_KIND_COLLISION`, or of the outline a player points at, for `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes each, and none for an empty shape. | The same, and `bad_argument` for another kind. |
+
+`calcite.blocks` reads the answers for you. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` and `sturdy(info, face)` take a `BlockInfo`. `collision(ctx, state)` and `outline(ctx, state)` give a list of `ShapeBox`es, and `top(boxes)` how high they reach.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.blocks.{breakable, collision, top}
+
+fn drills(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    let state = try ctx.block_get(world, pos)
+    let info = try ctx.block_info(state)
+    return breakable(info) and info.hardness <= 1.5f32
+}
+
+// How high someone stands on the block there, none for one they'd fall through.
+fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError {
+    let high = top(try collision(ctx, try ctx.block_get(world, pos))) else return none
+    return some(f64(pos.y) + high)
+}
+```
+
+The shape is the block's own, before anything around it counts. In the world, flowers, bamboo, pointed dripstone and a few others stand a little off center, and shulker boxes, moving pistons, scaffolding and powder snow change shape with what they hold or who asks.
+
+The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
+
 ## When blocks are set
 
 A call's writes aren't set while it runs. The host checks each one as the call makes it and keeps it with the call. Only a call that succeeds sets its blocks: one that returns an error, faults or runs out of time sets none, while a call before it in the same step still sets its own.

@@ -1,0 +1,961 @@
+/// What blocks are like, for plugins: `block_info` and `block_shape` for vanilla's states, whose
+/// answers are vanilla's own, and for custom blocks.
+/// The refusals, what's made only once it's asked for, a call running
+/// ahead and its replay, and a first ask that isn't charged for the making. On native and wasm
+/// guests, replayed on 1 and 4 workers, and in a worldgen stage.
+module test.plugin_block_info
+
+import nbt.snbt.{parse}
+import pack.repository.{Setup}
+import plugin.abi_v1.{AbiHandle, BLOCK_FLAG_AIR, BLOCK_FLAG_COLLIDES, BLOCK_FLAG_CONDUCTOR, BLOCK_FLAG_FALLS, BLOCK_FLAG_FLUID_SOURCE, BLOCK_FLAG_FULL_CUBE, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_LIQUID, BLOCK_FLAG_NEEDS_TOOL, BLOCK_FLAG_OPAQUE, BLOCK_FLAG_RANDOM_TICKS, BLOCK_FLAG_REPLACEABLE, BLOCK_FLAG_SOLID, BLOCK_INFO_SIZE, BLOCK_SHAPE_KIND_COLLISION, BLOCK_SHAPE_KIND_OUTLINE, BlockInfo, CAP_MODDED_CLIENTS, CAP_REGISTRIES, CtxToken, FEATURES_ALL, FN_BLOCK_INFO, FN_BLOCK_SHAPE, Invocation, PUSH_REACTION_BLOCKED, PUSH_REACTION_BREAKS, PUSH_REACTION_MOVES, PUSH_REACTION_PUSHES, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, SCOPE_SERVER, SCOPE_STORAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_OK, STATUS_WRONG_PHASE, check_call}
+import plugin.block_info.{BlockBook}
+import plugin.capabilities.{DEFAULT_TICK_BUDGET_MS}
+import plugin.host.{AheadCall, Bindings, HostBox, collect_effects}
+import plugin.isolation.{clock_ns, routed_clock}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.registries.{PluginRegistries, entry_handle}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import registry.registries.{Registries, builtin_registries}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.bytes.{f64_le}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, VanillaBoot, answer, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.modes.{Difficulty, GameType}
+import world.outline.{Outlines}
+import world.outline_shapes.{moved_states}
+import world.states.{StateCodec}
+import worldgen.facts.{Facts}
+
+const ID: str = "geologist"
+const CAPABILITIES: str = "\"commands\", \"registries\", \"modded_clients\", \"providers\""
+// A tick's budget no call here is past.
+const LONG_MS: i32 = 5000
+
+const GEOLOGIST: str = #"
+import calcite.{AbiError, BLOCK_FLAG_FALLS, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_SOLID, GlobalCtx, PROVIDER_MOB_AI_OP_SENSE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_WRONG_PHASE}
+import calcite.attrs.{block, command, override, plugin}
+import calcite.blocks.{DOWN, EAST, ShapeBox, UP, breakable, burns, collision, has, outline, pushable, sturdy, top, waterlogged}
+import calcite.kit.{Greedy, Part, Source, Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "geologist", api: "1.27")
+pub struct Geologist {
+    rocks: Rocks
+    crystal: Crystal
+    ask: Ask
+    near: Near
+    cows: Cows
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+
+fn info_code(ctx: GlobalCtx, state: u32) -> i32 { return match ctx.block_info(state) { ok(_) => 0, err(e) => e.code } }
+
+fn shape_code(ctx: GlobalCtx, state: u32, kind: u32) -> i32 { return match ctx.block_shape(state, kind) { ok(_) => 0, err(e) => e.code } }
+
+@block("geologist:crystal", template: "minecraft:redstone_lamp")
+pub struct Crystal {
+    pub lit: bool = false
+}
+
+pub struct Rocks {}
+
+impl Part for Rocks {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, String("ore"), try nbt("\{blocks:['geologist:ore']\}"))
+        _ = try ctx.registry_register(REGISTRY_BLOCK, String("ore"), try nbt("\{template:'minecraft:oak_planks',hardness:12.5f,resistance:99.0f,light:5,opacity:3,collision:[[0,0,0,16,8,16]],outline:[[0,0,0,16,8,16],[4,8,4,12,12,12]],block_entity:'geologist:ore'\}"))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("ore"), try nbt("\{block:'geologist:ore'\}"))
+        for got in [info_code(ctx, 1), shape_code(ctx, 1, 0)] {
+            if got != STATUS_WRONG_PHASE { fail AbiError { code: -1000 + got } }
+        }
+    }
+}
+
+fn named(ctx: GlobalCtx, raw: u64) -> String ! AbiError {
+    return if raw == 0 { String("none") } else { try ctx.id_name(RegistryEntry { raw: raw }) }
+}
+
+fn about(ctx: GlobalCtx, name: String) -> String ! AbiError {
+    let state = try ctx.block_state_resolve(name)
+    let i = try ctx.block_info(state)
+    assert(i.state == state and (try ctx.block_state_name(state)).starts_with(try named(ctx, i.block)))
+    var traits = String()
+    if breakable(i) { traits.push_str(" breakable") }
+    if burns(i) { traits.push_str(" burns") }
+    if pushable(i) { traits.push_str(" pushable") }
+    if waterlogged(i) { traits.push_str(" waterlogged") }
+    if sturdy(i, UP) { traits.push_str(" floor") }
+    if sturdy(i, DOWN) { traits.push_str(" ceiling") }
+    if sturdy(i, EAST) { traits.push_str(" wall") }
+    if has(i, BLOCK_FLAG_SOLID | BLOCK_FLAG_LAVA_BURNS) { traits.push_str(" fuel") }
+    let hard = i32.saturate(i.hardness * 10.0f32)
+    let blast = i32.saturate(i.blast_resistance * 10.0f32)
+    return "{try named(ctx, i.block)} entity {try named(ctx, i.block_entity)} fluid {try named(ctx, i.fluid)} {i.fluid_amount} flags {i.flags} push {i.push} hard {hard} blast {blast} light {i.light} {i.opacity} fire {i.ignite_odds} {i.burn_odds} is{traits}."
+}
+
+fn pixels(v: f64) -> i32 { return i32.saturate(v * 16.0) }
+
+fn boxes(all: List<ShapeBox>) -> String {
+    var out = "{all.len()}"
+    for b in all {
+        out.push_str(" {pixels(b.min_x)},{pixels(b.min_y)},{pixels(b.min_z)}-{pixels(b.max_x)},{pixels(b.max_y)},{pixels(b.max_z)}")
+    }
+    return out
+}
+
+fn shaped(ctx: GlobalCtx, name: String) -> String ! AbiError {
+    let state = try ctx.block_state_resolve(name)
+    let (bump, point) = (try collision(ctx, state), try outline(ctx, state))
+    let high = if let h = top(bump) { "{i32.saturate(h * 16.0)}" } else { "none" }
+    return "bump {boxes(bump)} high {high} point {boxes(point)}."
+}
+
+fn more(ctx: GlobalCtx, name: String) -> String ! AbiError {
+    let i = try ctx.block_info(try ctx.block_state_resolve(name))
+    return "from {try named(ctx, i.item)} slides {i32.saturate(i.slipperiness * 1000.0f32 + 0.5f32)} color {i.map_color}{if has(i, BLOCK_FLAG_FALLS) { " falls" } else { "" }}."
+}
+
+// Every state's answers in one number, so a guest of each kind, and each replay, can be held to the
+// same.
+fn surveyed(ctx: GlobalCtx, from: u32, to: u32) -> String ! AbiError {
+    var sum = 0u64
+    for state in from..to {
+        for b in (try ctx.block_info(state)).encode() { sum = (sum ^ u64(b)).wrapping_mul(1099511628211) }
+        for kind in 0u32..2 {
+            for b in try ctx.block_shape(state, kind) { sum = (sum ^ u64(b)).wrapping_mul(1099511628211) }
+        }
+    }
+    return "sum {sum}."
+}
+
+fn answered(ctx: GlobalCtx, line: String) -> String ! AbiError {
+    let (verb, rest) = line.split_once(" ") ?? (line.copy(), String())
+    let words = rest.split_whitespace()
+    return match verb {
+        "about" => try about(ctx, rest),
+        "more" => try more(ctx, rest),
+        "shape" => try shaped(ctx, rest),
+        "survey" => try surveyed(ctx, u32.parse(words[0])!, u32.parse(words[1])!),
+        "codes" => "{info_code(ctx, u32.parse(words[0])!)} {shape_code(ctx, u32.parse(words[0])!, u32.parse(words[1])!)}.",
+        _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+    }
+}
+
+@command("ask")
+pub fn ask(ctx: GlobalCtx, line: Greedy) -> Text { return Text.plain(match answered(ctx, line.text) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// The same calls, from a player's region.
+@command("near")
+pub fn near(ctx: RegionCtx, src: Source, line: Greedy) -> Text {
+    _ = src
+    return Text.plain(match answered(GlobalCtx { token: ctx.token }, line.text) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+// Cows look at what stone is like and stand still.
+@override("mob_ai", target: "minecraft:cow", replace: true)
+pub fn cows(ctx: RegionCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return if op == PROVIDER_MOB_AI_OP_SENSE { (try ctx.block_info(1)).encode() } else { [] }
+}
+"#
+
+const MASON_ID: str = "mason"
+
+// A stone floor, after asking what the state and its collision are like.
+const MASON: str = #"
+import calcite.{AbiError, STATUS_BAD_ARGUMENT, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.blocks.{collision, top}
+
+@plugin(id: "mason", api: "1.27")
+pub struct Mason {
+    floor: Floor
+}
+
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn floor(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let state = try ctx.block_state_resolve(String("minecraft:stone"))
+    if top(try collision(ctx, state)) != some(1.0) or (try ctx.block_info(state)).state != state { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    let y = stage.min_y / 16
+    var section = try ctx.worldgen_section_read(y)
+    for i in 0usize..1024 { section.states[i] = state }
+    try ctx.worldgen_section_write(y, section)
+    return []
+}
+"#
+
+fn builtins() -> Shared<Registries> {
+    return Shared(Registries { builtin: builtin_registries(), synced: [] })
+}
+
+fn codec_of(regs: Shared<Registries>) -> StateCodec {
+    return StateCodec.new(regs.value.builtin[regs.value.find_builtin(String("block"))!])
+}
+
+// A definition, from SNBT, in network form.
+fn def(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    parse(String(snbt))!.write_any(mut out)!
+    return out
+}
+
+// A block with keys of its own, one with states, and an entry made before the packs are read.
+struct Custom {
+    regs: PluginRegistries
+    ore: u32
+    lamp: u32
+}
+
+fn customs(regs: Shared<Registries>) -> Custom {
+    var h = HostBox.new(String("demo"), (1u64 << u64(CAP_REGISTRIES)) | (1u64 << u64(CAP_MODDED_CLIENTS)), FEATURES_ALL)
+    var bindings = Bindings.empty(some(regs.copy()))
+    bindings.before_packs = true
+    let state = h.attach(bindings)
+    let ctx = h.begin_load()
+    var host = h.wasm_host()
+    var kind = AbiHandle { raw: 0 }
+    var ore = AbiHandle { raw: 0 }
+    var lamp = AbiHandle { raw: 0 }
+    var first = 0u32
+    assert(host.registry_register(ctx, REGISTRY_BLOCK_ENTITY_TYPE, String("ore"), def("\{blocks:['demo:ore']\}"), mut kind) == STATUS_OK, "the ore's block entity")
+    assert(host.registry_register(ctx, REGISTRY_BLOCK, String("ore"), def("\{template:'minecraft:iron_ore',hardness:12.5f,resistance:99.0f,light:5,opacity:3,collision:[[0,0,0,16,8,16]],outline:[[0,0,0,16,8,16],[4,8,4,12,12,12]],block_entity:'demo:ore'\}"), mut ore) == STATUS_OK, "the ore")
+    assert(host.registry_register(ctx, REGISTRY_BLOCK, String("lamp"), def("\{template:'minecraft:redstone_lamp',replaceable:1b\}"), mut lamp) == STATUS_OK, "the lamp")
+    assert(host.block_states_register(ctx, lamp, def("\{properties:\{lit:['false','true'],tall:['false','true']\},states:[\{when:\{tall:'true'\},collision:[[0,0,0,16,24,16]],random_ticks:1b\}]\}"), mut first) == STATUS_OK, "the lamp's states")
+
+    var made_id = AbiHandle { raw: 0 }
+    assert(host.registry_register(ctx, REGISTRY_ITEM, String("ore"), def("\{block:'demo:ore'\}"), mut made_id) == STATUS_OK, "the ore's item")
+    assert(host.registry_register(ctx, REGISTRY_BLOCK, String("dune"), def("\{template:'minecraft:sand',item:'minecraft:stick'\}"), mut made_id) == STATUS_OK, "the dune")
+    assert(host.registry_register(ctx, REGISTRY_BLOCK, String("rink"), def("\{template:'minecraft:blue_ice',item:'demo:ore'\}"), mut made_id) == STATUS_OK, "the rink")
+
+    // Nothing is known while plugins load, of vanilla's blocks or of these.
+    var info = BlockInfo()
+    var bytes = List<u8>()
+    for s in [1u32, first] {
+        assert(host.block_info(ctx, s, mut info) == STATUS_WRONG_PHASE and host.block_shape(ctx, s, 0, mut bytes) == STATUS_WRONG_PHASE, "{s} while loading")
+    }
+    let effects = collect_effects(state, true)
+    h.end()
+    var made = effects.load!.custom.copy()
+    made.freeze()
+    return Custom { regs: made, ore: STATE_COUNT, lamp: first }
+}
+
+fn bound(regs: Shared<Registries>, custom: PluginRegistries, prepared: bool) -> Bindings {
+    var b = Bindings.empty(some(regs.copy()))
+    b.custom = Shared(custom.copy())
+    if prepared { b.prepare_states() }
+    return b
+}
+
+// One call's answers.
+struct Asked {
+    h: HostBox
+    ctx: CtxToken
+    codec: StateCodec
+}
+
+impl Asked {
+    fn new(b: Bindings, codec: StateCodec, scope: u32 = SCOPE_REGION) -> Asked {
+        var h = HostBox.new(String("demo"), 0, FEATURES_ALL)
+        _ = h.attach(b.copy())
+        let ctx = h.begin(scope, false, [])
+        return Asked { h: h, ctx: ctx, codec: codec.copy() }
+    }
+
+    fn info(self, state: u32) -> BlockInfo {
+        var out = BlockInfo()
+        var host = self.h.wasm_host()
+        let status = host.block_info(self.ctx, state, mut out)
+        assert(status == STATUS_OK and out.state == state, "{state}: {status}")
+        return out
+    }
+
+    fn named(self, text: str) -> BlockInfo {
+        var state = 0u32
+        var host = self.h.wasm_host()
+        assert(host.block_state_resolve(self.ctx, String(text), mut state) == STATUS_OK, "no {text}")
+        return self.info(state)
+    }
+
+    // The six corners of each box.
+    fn shape(self, state: u32, kind: u32) -> List<f64> {
+        var bytes = List<u8>()
+        var host = self.h.wasm_host()
+        let status = host.block_shape(self.ctx, state, kind, mut bytes)
+        assert(status == STATUS_OK and bytes.len() % 48 == 0, "{state} {kind}: {status} {bytes.len()}")
+        var out = List<f64>()
+        for at in 0..bytes.len() / 8 { out.push(f64_le(bytes, at * 8)) }
+        return out
+    }
+}
+
+// The time the first ask takes to make the tables is no plugin's: it goes on the loader's clock, and
+// nothing after it does, not in that call and not in one after it. A call with no such clock, as on
+// a set one, makes them all the same.
+fn making_time(b: Bindings) {
+    var cells: [u64; 5] = [0; 5]
+    let clock = unsafe { u64(cells.as_mut_ptr().addr()) }
+    var h = HostBox.new(String("demo"), 0, FEATURES_ALL)
+    var info = BlockInfo()
+    var bytes = List<u8>()
+    var took = 0u64
+    for call in 0..2 {
+        var given = b.copy()
+        given.block_book = some(BlockBook.new())
+        given.folder_clock = if call == 0 { clock } else { 0 }
+        _ = h.attach(given)
+        let ctx = h.begin(SCOPE_REGION, false, [])
+        var host = h.wasm_host()
+        let start = unsafe { Instant.now() }
+        assert(host.block_info(ctx, 1, mut info) == STATUS_OK, "no answer in call {call}")
+        let whole = unsafe { Instant.now() }.nanos_since(start)
+        if call == 0 {
+            took = clock_ns(clock)
+            assert(took > 0 and took <= whole and clock_ns(routed_clock(clock)) == took, "the making took {took} of {whole}, and {clock_ns(routed_clock(clock))}")
+        }
+        assert(host.block_info(ctx, 2, mut info) == STATUS_OK and host.block_shape(ctx, 1, 0, mut bytes) == STATUS_OK)
+        assert(clock_ns(clock) == took, "a later ask took the host's time: {took} then {clock_ns(clock)}")
+        h.end()
+    }
+}
+
+// What vanilla's own blocks say: the flags, push reaction, hardness, blast resistance, light,
+// opacity, fluid amount, fire odds and sturdy faces.
+struct Known {
+    name: str
+    flags: u32
+    push: u32 = PUSH_REACTION_MOVES
+    hard: f32
+    blast: f32
+    light: u32 = 0
+    opacity: u32 = 0
+    amount: u32 = 0
+    fire: (u32, u32) = (0, 0)
+    sturdy: u32 = 0
+}
+
+// None for air, which is no item.
+fn item_handle(name: str) -> u64 {
+    if name == "air" { return 0 }
+    let r = builtins()
+    return entry_handle(REGISTRY_ITEM, u32.wrap(r.value.builtin[r.value.find_builtin(String("item"))!].id_named(String(name))!)).raw
+}
+
+// FNV-1a over whole numbers.
+fn mixed(sum: u64, v: u32) -> u64 { return (sum ^ u64(v)).wrapping_mul(1099511628211) }
+
+fn known_blocks(a: Asked) {
+    let cube = BLOCK_FLAG_SOLID | BLOCK_FLAG_FULL_CUBE | BLOCK_FLAG_OPAQUE | BLOCK_FLAG_CONDUCTOR | BLOCK_FLAG_COLLIDES
+    let rows: List<Known> = [
+        Known { name: "air", flags: BLOCK_FLAG_AIR | BLOCK_FLAG_REPLACEABLE, hard: 0.0f32, blast: 0.0f32 },
+        Known { name: "stone", flags: cube | BLOCK_FLAG_NEEDS_TOOL, hard: 1.5f32, blast: 6.0f32, opacity: 15, sturdy: 63 },
+        Known { name: "oak_planks", flags: cube | BLOCK_FLAG_LAVA_BURNS, hard: 2.0f32, blast: 3.0f32, opacity: 15, fire: (5, 20), sturdy: 63 },
+        Known { name: "bedrock", flags: cube, push: PUSH_REACTION_BLOCKED, hard: -1.0f32, blast: 3600000.0f32, opacity: 15, sturdy: 63 },
+        Known { name: "obsidian", flags: cube | BLOCK_FLAG_NEEDS_TOOL, push: PUSH_REACTION_BLOCKED, hard: 50.0f32, blast: 1200.0f32, opacity: 15, sturdy: 63 },
+        Known { name: "white_glazed_terracotta", flags: cube | BLOCK_FLAG_NEEDS_TOOL, push: PUSH_REACTION_PUSHES, hard: 1.4f32, blast: 1.4f32, opacity: 15, sturdy: 63 },
+        Known { name: "glass", flags: BLOCK_FLAG_SOLID | BLOCK_FLAG_FULL_CUBE | BLOCK_FLAG_COLLIDES, hard: 0.3f32, blast: 0.3f32, sturdy: 63 },
+        Known { name: "torch", flags: 0, push: PUSH_REACTION_BREAKS, hard: 0.0f32, blast: 0.0f32, light: 14 },
+        Known { name: "redstone_lamp[lit=true]", flags: cube, hard: 0.3f32, blast: 0.3f32, light: 15, opacity: 15, sturdy: 63 },
+        Known { name: "short_grass", flags: BLOCK_FLAG_REPLACEABLE | BLOCK_FLAG_LAVA_BURNS, push: PUSH_REACTION_BREAKS, hard: 0.0f32, blast: 0.0f32, fire: (60, 100) },
+        Known { name: "wheat[age=3]", flags: BLOCK_FLAG_RANDOM_TICKS, push: PUSH_REACTION_BREAKS, hard: 0.0f32, blast: 0.0f32 },
+        Known { name: "white_carpet", flags: BLOCK_FLAG_LAVA_BURNS | BLOCK_FLAG_COLLIDES, hard: 0.1f32, blast: 0.1f32, fire: (60, 20), sturdy: 1 },
+        Known { name: "oak_slab[type=bottom]", flags: BLOCK_FLAG_SOLID | BLOCK_FLAG_LAVA_BURNS | BLOCK_FLAG_COLLIDES, hard: 2.0f32, blast: 3.0f32, fire: (5, 20), sturdy: 1 },
+        Known { name: "oak_stairs[facing=east]", flags: BLOCK_FLAG_SOLID | BLOCK_FLAG_LAVA_BURNS | BLOCK_FLAG_COLLIDES, hard: 2.0f32, blast: 3.0f32, fire: (5, 20), sturdy: 33 },
+        Known { name: "ladder[facing=north]", flags: BLOCK_FLAG_COLLIDES, push: PUSH_REACTION_BREAKS, hard: 0.4f32, blast: 0.4f32, sturdy: 8 },
+        Known { name: "oak_fence[waterlogged=true]", flags: BLOCK_FLAG_SOLID | BLOCK_FLAG_FLUID_SOURCE | BLOCK_FLAG_LAVA_BURNS | BLOCK_FLAG_COLLIDES, hard: 2.0f32, blast: 3.0f32, opacity: 1, amount: 8 },
+        Known { name: "oak_leaves", flags: BLOCK_FLAG_SOLID | BLOCK_FLAG_FULL_CUBE | BLOCK_FLAG_LAVA_BURNS | BLOCK_FLAG_RANDOM_TICKS | BLOCK_FLAG_COLLIDES, push: PUSH_REACTION_BREAKS, hard: 0.2f32, blast: 0.2f32, opacity: 1, fire: (30, 60) },
+        Known { name: "chest", flags: BLOCK_FLAG_SOLID | BLOCK_FLAG_LAVA_BURNS | BLOCK_FLAG_COLLIDES, push: PUSH_REACTION_BLOCKED, hard: 2.5f32, blast: 2.5f32 },
+        Known { name: "water", flags: BLOCK_FLAG_REPLACEABLE | BLOCK_FLAG_LIQUID | BLOCK_FLAG_FLUID_SOURCE, push: PUSH_REACTION_BREAKS, hard: 100.0f32, blast: 100.0f32, opacity: 1, amount: 8 },
+        Known { name: "water[level=3]", flags: BLOCK_FLAG_REPLACEABLE | BLOCK_FLAG_LIQUID, push: PUSH_REACTION_BREAKS, hard: 100.0f32, blast: 100.0f32, opacity: 1, amount: 5 },
+        Known { name: "bubble_column", flags: BLOCK_FLAG_REPLACEABLE | BLOCK_FLAG_LIQUID | BLOCK_FLAG_FLUID_SOURCE, push: PUSH_REACTION_BREAKS, hard: 0.0f32, blast: 0.0f32, opacity: 1, amount: 8 },
+        Known { name: "lava", flags: BLOCK_FLAG_REPLACEABLE | BLOCK_FLAG_LIQUID | BLOCK_FLAG_FLUID_SOURCE | BLOCK_FLAG_RANDOM_TICKS, push: PUSH_REACTION_BREAKS, hard: 100.0f32, blast: 100.0f32, light: 15, opacity: 1, amount: 8 },
+    ]
+    var wrong = List<String>()
+    for k in rows {
+        let i = a.named(k.name)
+        let got = (i.flags, i.push, i.hardness, i.blast_resistance, i.light, i.opacity, i.fluid_amount, (i.ignite_odds, i.burn_odds), i.sturdy)
+        let want = (k.flags, k.push, k.hard, k.blast, k.light, k.opacity, k.amount, k.fire, k.sturdy)
+        if got != want { wrong.push("{k.name}: {got}, not {want}") }
+        // The room for later is sent as nothing.
+        let sent = i.encode()
+        assert(sent.len() == BLOCK_INFO_SIZE and BlockInfo.decode(sent)!.reserved == [0u32; 2], "{k.name} is {sent}")
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+
+    // What it's placed from, how it slides, its color on a map, and whether it falls.
+    for (name, item, slides, color, falls) in [
+        ("stone", "stone", 0.6f32, 11u32, false), ("sand", "sand", 0.6f32, 2, true), ("suspicious_gravel", "suspicious_gravel", 0.6f32, 11, true),
+        ("dragon_egg", "dragon_egg", 0.6f32, 29, true), ("scaffolding", "scaffolding", 0.6f32, 2, true), ("wall_torch", "torch", 0.6f32, 0, false),
+        ("pointed_dripstone[vertical_direction=down]", "pointed_dripstone", 0.6f32, 48, true), ("pointed_dripstone[vertical_direction=up]", "pointed_dripstone", 0.6f32, 48, false),
+        ("wheat[age=3]", "wheat_seeds", 0.6f32, 7, false), ("redstone_wire", "redstone", 0.6f32, 0, false), ("water", "air", 0.6f32, 12, false),
+        ("ice", "ice", 0.98f32, 5, false), ("slime_block", "slime_block", 0.8f32, 1, false), ("piston_head", "air", 0.6f32, 11, false),
+        ("oak_log[axis=y]", "oak_log", 0.6f32, 13, false), ("oak_log[axis=x]", "oak_log", 0.6f32, 34, false),
+    ] {
+        let i = a.named(name)
+        assert(i.item == item_handle(item) and i.slipperiness == slides and i.map_color == color and (i.flags & BLOCK_FLAG_FALLS != 0) == falls, "{name} comes from {i.item}, slides {i.slipperiness}, is {i.map_color} on a map, flags {i.flags}")
+    }
+
+    let regs = builtins()
+    let fluids = regs.value.builtin[regs.value.find_builtin(String("fluid"))!].copy()
+    let kinds = regs.value.builtin[regs.value.find_builtin(String("block_entity_type"))!].copy()
+    let water = entry_handle(REGISTRY_FLUID, u32.wrap(fluids.id_named(String("water"))!)).raw
+    let lava = entry_handle(REGISTRY_FLUID, u32.wrap(fluids.id_named(String("lava"))!)).raw
+    let chest = entry_handle(REGISTRY_BLOCK_ENTITY_TYPE, u32.wrap(kinds.id_named(String("chest"))!)).raw
+    for (name, fluid, entity) in [("stone", 0u64, 0u64), ("water", water, 0), ("oak_fence[waterlogged=true]", water, 0), ("lava", lava, 0), ("chest", 0, chest)] {
+        let i = a.named(name)
+        assert(i.fluid == fluid and i.block_entity == entity, "{name}: {i.fluid} {i.block_entity}")
+    }
+
+    // A piston's own say, not only the block's reaction: a piston that's out stays put and one
+    // that's in moves, and a block entity holds a block unless a piston breaks it.
+    for (name, push) in [
+        ("piston", PUSH_REACTION_MOVES), ("piston[extended=true]", PUSH_REACTION_BLOCKED), ("sticky_piston", PUSH_REACTION_MOVES),
+        ("furnace", PUSH_REACTION_BLOCKED), ("shulker_box", PUSH_REACTION_BREAKS), ("moving_piston", PUSH_REACTION_BLOCKED), ("slime_block", PUSH_REACTION_MOVES),
+        ("command_block", PUSH_REACTION_BLOCKED), ("crying_obsidian", PUSH_REACTION_BLOCKED), ("respawn_anchor", PUSH_REACTION_BLOCKED), ("cave_air", PUSH_REACTION_MOVES),
+    ] {
+        let i = a.named(name)
+        assert(i.push == push, "a piston: {name} {i.push}, not {push}")
+    }
+
+    // Shapes, before a plant's offset by its place.
+    let whole: List<f64> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let half: List<f64> = [0.0, 0.0, 0.0, 1.0, 0.5, 1.0]
+    let post: List<f64> = [0.375, 0.0, 0.375, 0.625, 1.5, 0.625]
+    let low: List<f64> = [0.375, 0.0, 0.375, 0.625, 1.0, 0.625]
+    let grass: List<f64> = [0.125, 0.0, 0.125, 0.875, 0.8125, 0.875]
+    let nothing = List<f64>()
+    for (name, bump, point) in [("stone", whole.copy(), whole), ("oak_slab[type=bottom]", half.copy(), half), ("oak_fence", post, low), ("short_grass", nothing.copy(), grass), ("water", nothing.copy(), nothing.copy()), ("air", nothing.copy(), nothing)] {
+        let state = a.named(name).state
+        let (b, p) = (a.shape(state, BLOCK_SHAPE_KIND_COLLISION), a.shape(state, BLOCK_SHAPE_KIND_OUTLINE))
+        assert(b == bump and p == point, "{name}: {b} and {p}")
+    }
+}
+
+// What each state's answers say of one another, and the refusals on either side of them.
+fn every_state(a: Asked) {
+    let total = a.codec.total()
+    var most = 0usize
+    let empty = 14695981039346656037u64
+    var (items, slides, falls, colors) = (empty, empty, empty, empty)
+    var last = u32.MAX
+    for s in 0..total {
+        let i = a.info(s)
+        let block = a.codec.block_of(s)
+        assert(i.block == entry_handle(REGISTRY_BLOCK, block).raw and i.default_state == a.codec.default_state(block), "{s} is another block's")
+        if s < STATE_COUNT {
+            if block != last {
+                items = mixed(items, AbiHandle { raw: i.item }.index())
+                slides = mixed(slides, i.slipperiness.to_bits())
+                last = block
+            }
+            falls = mixed(falls, if i.flags & BLOCK_FLAG_FALLS != 0 { 1 } else { 0 })
+            colors = mixed(colors, i.map_color)
+        }
+        let bump = a.shape(s, BLOCK_SHAPE_KIND_COLLISION)
+        let point = a.shape(s, BLOCK_SHAPE_KIND_OUTLINE)
+        most = most.max(bump.len() / 6).max(point.len() / 6)
+        assert((i.flags & BLOCK_FLAG_COLLIDES != 0) == not bump.is_empty(), "{s} collides {i.flags} with {bump}")
+        // A tall lamp extends beyond the cube, so its side faces are not a match.
+        let covers = bump == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        assert((i.flags & BLOCK_FLAG_FULL_CUBE != 0) == covers, "{s} is whole {i.flags} with {bump}")
+        for shape in [bump, point] {
+            for k in 0..shape.len() / 6 {
+                for c in 0..3usize { assert(shape[k * 6 + c] < shape[k * 6 + c + 3], "{s} has an empty box in {shape}") }
+            }
+        }
+        assert((i.fluid == 0) == (i.fluid_amount == 0) and i.fluid_amount <= 8 and i.light <= 15 and i.opacity <= 15 and i.sturdy < 64 and i.push <= PUSH_REACTION_BLOCKED, "{s} is out of range")
+    }
+    // The same sums over the game's own answers for 26.4.1: `Block.asItem` and `getFriction` of each
+    // block, and for each state `getMapColor` and whether its block is a `Fallable` or scaffolding,
+    // a speleothem only where it points down.
+    assert(items == 13163370569429505543u64, "a block comes from another item: {items}")
+    assert(slides == 9486117251332751827u64, "a block slides another way: {slides}")
+    assert(falls == 6930116389141519039u64, "a state falls or doesn't: {falls}")
+    assert(colors == 17953925685797298882u64, "a state has another color: {colors}")
+    assert(most >= 6, "no shape is past the SDK's first buffer: {most} boxes")
+
+    var info = BlockInfo()
+    var bytes = List<u8>()
+    var host = a.h.wasm_host()
+    for s in [total, total + 1, 0x80000000, u32.MAX] {
+        assert(host.block_info(a.ctx, s, mut info) == STATUS_BAD_ARGUMENT, "{s} is a state")
+        for kind in [0u32, 1, 2] { assert(host.block_shape(a.ctx, s, kind, mut bytes) == STATUS_BAD_ARGUMENT, "{s} has a shape") }
+    }
+    for kind in [2u32, 3, u32.MAX] { assert(host.block_shape(a.ctx, 1, kind, mut bytes) == STATUS_BAD_ARGUMENT, "{kind} is a shape") }
+    assert(bytes.is_empty(), "a refusal wrote {bytes.len()} bytes")
+}
+
+// The outline the server draws at a place is the one a plugin's told of, moved by the state's offset
+// there where vanilla moves it, as a poppy's is and short grass's isn't.
+fn placed_outlines(a: Asked) {
+    let r = builtins()
+    let f = Facts.new(r.value.builtin[r.value.find_builtin(String("block"))!], r.value.builtin[r.value.find_builtin(String("fluid"))!], BlockStates.new([], [], 1))!
+    let outlines = Outlines.new()
+    var moved = Set<u32>()
+    for s in moved_states() { moved.insert(s) }
+    var shifted = 0
+    for s in 0..STATE_COUNT {
+        let plain = a.shape(s, BLOCK_SHAPE_KIND_OUTLINE)
+        for (x, z) in [(3, 7), (-120, 45)] {
+            let (dx, dy, dz) = if moved.contains(s) { f.offset(s, x, z) } else { (0.0, 0.0, 0.0) }
+            if dx != 0.0 and dz != 0.0 and not plain.is_empty() { shifted += 1 }
+            var want = List<f64>()
+            for k in 0..plain.len() { want.push(plain[k] + [dx, dy, dz][k % 3]) }
+            var got = List<f64>()
+            for b in outlines.state_boxes(f, s, x, z) { got.extend([b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z]) }
+            assert(got == want, "{s} at {x} {z} is {got}, not {want}")
+        }
+    }
+    assert(shifted > 0, "no outline moved")
+}
+
+fn custom_blocks(a: Asked, c: Custom) {
+    let ore = a.info(c.ore)
+    let kinds = builtins().value.builtin[builtins().value.find_builtin(String("block_entity_type"))!].entries.len()
+    assert(ore.block_entity == entry_handle(REGISTRY_BLOCK_ENTITY_TYPE, u32.wrap(kinds)).raw, "the ore's block entity is {ore.block_entity}")
+    assert(ore.hardness == 12.5f32 and ore.blast_resistance == 99.0f32 and ore.light == 5 and ore.opacity == 3, "the ore is {ore.hardness} {ore.blast_resistance} {ore.light} {ore.opacity}")
+    assert(ore.flags & (BLOCK_FLAG_FULL_CUBE | BLOCK_FLAG_OPAQUE) == 0 and ore.flags & BLOCK_FLAG_NEEDS_TOOL != 0 and ore.flags & BLOCK_FLAG_COLLIDES != 0 and ore.sturdy == 1, "the ore is {ore.flags}, sturdy {ore.sturdy}")
+    assert(a.shape(c.ore, BLOCK_SHAPE_KIND_COLLISION) == [0.0, 0.0, 0.0, 1.0, 0.5, 1.0], "the ore's collision")
+    assert(a.shape(c.ore, BLOCK_SHAPE_KIND_OUTLINE).len() == 12, "the ore's outline")
+    let mine = entry_handle(REGISTRY_ITEM, u32.wrap(builtins().value.builtin[builtins().value.find_builtin(String("item"))!].entries.len())).raw
+    assert(ore.item == mine and ore.slipperiness == 0.6f32 and ore.map_color == a.named("iron_ore").map_color, "the ore comes from {ore.item}, {ore.slipperiness} {ore.map_color}")
+    let (dune, rink) = (a.info(c.lamp + 4), a.info(c.lamp + 5))
+    assert(dune.item == item_handle("stick") and dune.flags & BLOCK_FLAG_FALLS != 0 and dune.map_color == 2, "the dune is {dune.item} {dune.flags} {dune.map_color}")
+    assert(rink.item == mine and rink.slipperiness == 0.989f32 and rink.flags & BLOCK_FLAG_FALLS == 0, "the rink is {rink.item} {rink.slipperiness} {rink.flags}")
+    // lit, then tall, the last changing fastest.
+    for k in 0u32..4 {
+        let lamp = a.info(c.lamp + k)
+        let (lit, tall) = (k >= 2, k % 2 == 1)
+        assert(lamp.item == 0, "lamp {k} comes from {lamp.item}")
+        assert(lamp.default_state == c.lamp and lamp.light == (if lit { 15 } else { 0 }) and lamp.flags & BLOCK_FLAG_REPLACEABLE != 0, "lamp {k} is {lamp.light} {lamp.flags}")
+        assert((lamp.flags & BLOCK_FLAG_RANDOM_TICKS != 0) == tall and (lamp.flags & BLOCK_FLAG_FULL_CUBE == 0) == tall, "lamp {k} is {lamp.flags}")
+        assert(a.shape(c.lamp + k, BLOCK_SHAPE_KIND_COLLISION)[4] == (if tall { 1.5 } else { 1.0 }), "lamp {k} is another height")
+    }
+}
+
+fn unit() {
+    let regs = builtins()
+    let c = customs(regs.copy())
+    let codec = c.regs.states_codec(codec_of(regs.copy()))
+    let b = bound(regs.copy(), c.regs, true)
+
+    // A state's name alone makes no tables.
+    var a = Asked.new(b, codec)
+    var name = String()
+    var api = a.h.wasm_host()
+    assert(api.block_state_name(a.ctx, 1, mut name) == STATUS_OK)
+    let book = b.block_book.copy()!
+    assert(book.look() == none, "tables made for no one")
+
+    making_time(b)
+    known_blocks(a)
+    every_state(a)
+    placed_outlines(a)
+    custom_blocks(a, c)
+    a.h.end()
+    let kept = book.look() else panic("the tables weren't kept")
+
+    // Every scope, with the tables made once, and a host whose bindings keep none.
+    for scope in [SCOPE_REGION, SCOPE_GLOBAL, SCOPE_SERVER, SCOPE_WORLDGEN, SCOPE_NET] {
+        for given in [b.copy(), bound(regs.copy(), c.regs, false)] {
+            var again = Asked.new(given, codec, scope)
+            assert(again.named("stone").hardness == 1.5f32 and again.info(c.ore).light == 5, "scope {scope}")
+            again.h.end()
+        }
+    }
+
+    // A call in a lane doesn't make the tables, which other lanes would make too: it's left for its
+    // turn. Once they're made, it runs there.
+    for ready in [false, true] {
+        var lane = b.copy()
+        lane.ahead = some(AheadCall { tick: 1, now_ms: 50 })
+        let lanes = BlockBook.new()
+        if ready {
+            // The first tables kept stay, so a second thread's do no harm.
+            lanes.keep(kept)
+            lanes.keep(kept)
+        }
+        lane.block_book = some(lanes.copy())
+        var h = HostBox.new(String("demo"), 0, FEATURES_ALL)
+        _ = h.attach(lane)
+        let ctx = h.begin(SCOPE_REGION, false, [])
+        var info = BlockInfo()
+        var host = h.wasm_host()
+        let status = host.block_info(ctx, 1, mut info)
+        assert(status == (if ready { STATUS_OK } else { STATUS_WRONG_PHASE }), "a lane's call gave {status}")
+        assert((h.ahead_run(0, 1) != none) == ready, "a lane's call that found no tables stands")
+        h.end()
+    }
+
+    // A terrain provider's init has no registries.
+    var early = HostBox.new(String("demo"), 0, FEATURES_ALL)
+    _ = early.attach(Bindings.empty(none))
+    let ctx = early.begin(SCOPE_WORLDGEN, false, [])
+    var info = BlockInfo()
+    var bytes = List<u8>()
+    var host = early.wasm_host()
+    assert(host.block_info(ctx, 1, mut info) == STATUS_WRONG_PHASE and host.block_shape(ctx, 1, 0, mut bytes) == STATUS_WRONG_PHASE, "a block without registries")
+    early.end()
+
+    // The calls reach the host from every scope, a storage call's too, with no capability, and from
+    // a call that may only read, but for an action record's handlers, which look nothing up.
+    for id in [FN_BLOCK_INFO, FN_BLOCK_SHAPE] {
+        for scope in [SCOPE_REGION, SCOPE_GLOBAL, SCOPE_SERVER, SCOPE_WORLDGEN, SCOPE_NET, SCOPE_STORAGE] {
+            let token = CtxToken.make(scope, false, 1, 0)
+            assert(check_call(id, token, Invocation { token: token, granted: 0, features: 1 }) == STATUS_OK, "{id} in scope {scope}")
+            assert(check_call(id, token, Invocation { token: token, granted: 0, features: 1, query: true }) == STATUS_OK, "{id} in a query in scope {scope}")
+            assert(check_call(id, token, Invocation { token: token, granted: 0, features: 1, audit: true }) == STATUS_WRONG_PHASE, "{id} for an action record in scope {scope}")
+        }
+    }
+
+    // A reload that adds a block starts a new book, so its states aren't missing from the old one.
+    var grown = bound(regs.copy(), PluginRegistries.of(regs.value, STATE_COUNT), true)
+    var before = Asked.new(grown, codec_of(regs.copy()))
+    assert(before.named("stone").hardness == 1.5f32, "stone without customs")
+    var api_before = before.h.wasm_host()
+    assert(api_before.block_info(before.ctx, c.ore, mut info) == STATUS_BAD_ARGUMENT, "a state before its block")
+    before.h.end()
+    grown.custom = Shared(c.regs.copy())
+    grown.prepare_states()
+    var after = Asked.new(grown, codec)
+    assert(after.info(c.ore).light == 5, "a state the reload added")
+    after.h.end()
+}
+
+fn packs() -> DataPacks {
+    return DataPacks { enabled: ["vanilla"], disabled: [] }
+}
+
+fn host_in(dir: String, replays: bool, trusted: List<String>) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: trusted.copy(), wasm: some(WasmConfig { allow_download: true }), replays: replays, live_terrain: true }
+    settings.budgets.tick_ms = LONG_MS
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+fn no_faults(rig: mut Rig) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("{f.handler}: {f.message}") }
+    }
+}
+
+fn says(rig: mut Rig, command: String, want: String) -> String {
+    let got = answer(mut rig, command.copy())
+    if not got.contains(want) {
+        for e in rig.server.take_logs() { println("{e.message}") }
+        no_faults(mut rig)
+    }
+    assert(got.contains(want), "{command}: {got}, not {want}")
+    return got
+}
+
+// What Steve is told after running `line`.
+fn asked(rig: mut Rig, line: String) -> String {
+    rig.clients[0].command_packets = some([])
+    rig.send(0, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    for _ in 0..400 {
+        if let packets = mut rig.clients[0].command_packets {
+            while let (name, body) = packets.pop() {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body)
+                return ClientboundSystemChat.read(mut r)!.content.to_json()
+            }
+        }
+        rig.wait_step()
+    }
+    panic("{line}: no reply")
+}
+
+// Vanilla's data with the plugins' items among its own, as the server loads its registries.
+fn vanilla_for(host: own PluginHost) -> (Vanilla, PluginHost) {
+    let boot = VanillaBoot.load()
+    let regs = host.bindings.custom.value.with_items(boot.registries.copy())!
+    var ready = host
+    ready.bind_registries(regs.copy())
+    return (boot.world_with(regs, some(ready.bindings.custom.copy())), ready)
+}
+
+// The server with `host`'s plugins and Steve on it, its chunks opened after them with `terrain`, as
+// the real one's are, so a worldgen plugin makes them.
+fn started(dir: String, link: own Link, net: Net, host: own PluginHost, terrain: bool = false) -> Rig {
+    let (vanilla, ready) = vanilla_for(host)
+    var v = vanilla
+    let config = packs()
+    v.world.packs_setup = some(Setup {
+        datapacks: join(dir.copy(), "datapacks"), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy(),
+    })
+    v.world.allow = some(AllowList.nothing())
+    let folder = join(dir.copy(), "world")
+    var server = open_server_on(v, link, folder.copy(), true, not terrain)
+    server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)), String("world"), String("calcite"))
+    server.find_packs_at_start()
+    server.install_plugins(ready)
+    if terrain {
+        var folders: List<List<String>> = [[], [], []]
+        for (i, kind) in ["region", "entities", "poi"].enumerate() {
+            for d in 0..3 { folders[i].push("{folder}/dim{d}/{kind}") }
+        }
+        for d in 0..3 { make_dir_all("{folder}/dim{d}")! }
+        server.open_world(folders[0])
+        server.open_entities(folders[1])
+        server.open_pois(folders[2])
+        server.prepare_levels()
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
+    rig.console("op Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(0)
+    rig.tick_n(3)
+    return rig
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    trace.push(says(mut rig, "ask about stone", "minecraft:stone entity none fluid none 0 flags 2530 push 0 hard 15 blast 60 light 0 15 fire 0 0 is breakable pushable floor ceiling wall."))
+    trace.push(says(mut rig, "ask about chest[waterlogged=true]", "minecraft:chest entity minecraft:chest fluid minecraft:water 8 "))
+    trace.push(says(mut rig, "ask about bubble_column", "fluid minecraft:water 8 "))
+    // Neither these nor air can be broken, though most have the hardness of a block that can.
+    for name in ["bubble_column", "water", "lava"] { trace.push(says(mut rig, "ask about {name}", " is.")) }
+    trace.push(says(mut rig, "ask about air", " is pushable."))
+    trace.push(says(mut rig, "ask about oak_fence[waterlogged=true]", " is breakable pushable waterlogged fuel."))
+    trace.push(says(mut rig, "ask about bedrock", " hard -10 blast 36000000 light 0 15 fire 0 0 is floor ceiling wall."))
+    trace.push(says(mut rig, "ask about oak_planks", " fire 5 20 is breakable burns pushable floor ceiling wall fuel."))
+    trace.push(says(mut rig, "ask about geologist:ore", "geologist:ore entity geologist:ore fluid none 0 "))
+    trace.push(says(mut rig, "ask about geologist:ore", " hard 125 blast 990 light 5 3 "))
+    trace.push(says(mut rig, "ask about geologist:crystal[lit=true]", "geologist:crystal entity none fluid none 0 "))
+    trace.push(says(mut rig, "ask about geologist:crystal[lit=true]", " light 15 15 "))
+    trace.push(says(mut rig, "ask more blue_ice", "from minecraft:blue_ice slides 989 color 5."))
+    trace.push(says(mut rig, "ask more wall_torch", "from minecraft:torch slides 600 color 0."))
+    trace.push(says(mut rig, "ask more anvil", "from minecraft:anvil slides 600 color 6 falls."))
+    trace.push(says(mut rig, "ask more water", "from none slides 600 color 12."))
+    trace.push(says(mut rig, "ask more geologist:ore", "from geologist:ore slides 600 color 13."))
+    trace.push(says(mut rig, "ask shape stone", "bump 1 0,0,0-16,16,16 high 16 point 1 0,0,0-16,16,16."))
+    trace.push(says(mut rig, "ask shape geologist:ore", "bump 1 0,0,0-16,8,16 high 8 point 2 0,0,0-16,8,16 4,8,4-12,12,12."))
+    trace.push(says(mut rig, "ask shape water", "bump 0 high none point 0."))
+    // More boxes than the SDK's first buffer holds.
+    let hopper = says(mut rig, "ask shape hopper[facing=east]", "bump ")
+    let (count, _) = hopper.split_once("bump ")!.1.split_once(" ")!
+    assert(i32.parse(count.copy())! >= 6, hopper.copy())
+    trace.push(hopper)
+
+    // A player's region gives what the console's call does.
+    for line in ["about stone", "shape oak_fence[east=true,north=true]", "codes 4294967295 0"] {
+        let (here, there) = (asked(mut rig, "near {line}"), answer(mut rig, "ask {line}"))
+        assert(here.contains(there.trim()), "{line}: {here} and {there}")
+        trace.push(there)
+    }
+
+    let past = rig.server.driver.value!.host.bindings.states!.value.total()
+    trace.push(says(mut rig, "ask codes {past} 0", "{STATUS_BAD_ARGUMENT} {STATUS_BAD_ARGUMENT}."))
+    trace.push(says(mut rig, "ask codes 1 2", "0 {STATUS_BAD_ARGUMENT}."))
+    // The custom blocks' states, and every eleventh thousand of vanilla's.
+    trace.push(says(mut rig, "ask survey {past - 200} {past}", "sum "))
+    trace.push(says(mut rig, "ask survey 11000 11400", "sum "))
+
+    no_faults(mut rig)
+    return trace
+}
+
+// A mob's `sense` calls, which run ahead on the workers with the tables a worldgen stage made. A
+// replay runs no stage, so there the first of them to find none makes them in its turn.
+fn sensed(rig: mut Rig, dir: String) {
+    assert(not tables_made(rig), "tables before anyone asked")
+    var stage = HostBox.new(String(ID), 0, FEATURES_ALL)
+    _ = stage.attach(rig.server.driver.value!.host.bindings)
+    let ctx = stage.begin(SCOPE_WORLDGEN, false, [])
+    var info = BlockInfo()
+    var host = stage.wasm_host()
+    assert(host.block_info(ctx, 1, mut info) == STATUS_OK, "a stage's ask")
+    stage.end()
+    rig.console("summon cow 3.5 -60 3.5")
+    rig.tick_n(4)
+    no_faults(mut rig)
+    // A trusted library's calls all run in their turns.
+    let ahead = rig.server.driver.value!.host.plugins[rig.server.driver.value!.host.find(String(ID))!].ahead_taken
+    assert((ahead > 0) == exists(join(dir, "plugins/{ID}.wasm")), "{ahead} calls ran ahead")
+}
+
+fn record(dir: String) {
+    let net = Net.new()!
+    var rig = started(dir.copy(), Link.record(net), net, host_in(dir.copy(), false, [String(ID)]))
+    sensed(mut rig, dir.copy())
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "told"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let (vanilla, host) = vanilla_for(host_in(dir.copy(), true, [String(ID)]))
+    var v = vanilla
+    let config = packs()
+    v.world.packs_setup = some(Setup {
+        datapacks: join(dir.copy(), "datapacks"), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy(),
+    })
+    v.world.allow = some(AllowList.nothing())
+    var server = open_server_on(v, Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)), String("world"), String("calcite"))
+    server.find_packs_at_start()
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("{f.handler}: {f.message}") }
+    }
+    d.host.shutdown()
+}
+
+fn tables_made(rig: Rig) -> bool {
+    return rig.server.driver.value!.host.bindings.block_book!.look() != none
+}
+
+// What a recording can't hold: a first ask on a budget its making can be past, a world in
+// regions, a plugin's reload, and on Wasmtime a worldgen stage.
+fn unrecorded(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    var rig = started(dir.copy(), Link.live(net), net, host_in(dir.copy(), false, [String(ID)]), true)
+    // A command that asks nothing first, as a guest's first call can be slow.
+    _ = says(mut rig, "ask survey 0 0", "sum 0.")
+    // The stages keep the tables where every other call finds them.
+    let masoned = rig.server.driver.value!.host.find(String(MASON_ID)) != none
+    assert(tables_made(rig) == masoned, "tables made for no one, or not kept for all")
+    // Made again, on the budget a server gives by default, which the making alone can be past.
+    if let d = mut rig.server.driver.value { d.host.bindings.block_book = some(BlockBook.new()) }
+    set_budget(mut rig, DEFAULT_TICK_BUDGET_MS)
+    _ = says(mut rig, "ask about stone", "minecraft:stone ")
+    set_budget(mut rig, LONG_MS)
+    assert(tables_made(rig), "no tables kept")
+    no_faults(mut rig)
+
+    rig.server.enable_live_actors()
+    let alex = rig.join("Alex")
+    go_to(mut rig, alex, 1024)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    if masoned {
+        floor_is(mut rig, 1024, "stone")
+    }
+    assert(asked(mut rig, "near about stone").contains("minecraft:stone "), "no answer in a split world")
+
+    _ = says(mut rig, "plugin reload geologist", "ready to reload")
+    var swapped = false
+    for _ in 0..600 {
+        rig.wait_step()
+        rig.tick()
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Reloaded(_, _, _, _, _) = n { swapped = true }
+                if let Notice.NotReloaded(id, _, _) = n { panic("{id} didn't reload") }
+            }
+        }
+        if swapped { break }
+    }
+    assert(swapped, "the plugin didn't reload")
+    _ = says(mut rig, "ask about geologist:ore", " hard 125 blast 990 light 5 3 ")
+    no_faults(mut rig)
+    stopped(mut rig)
+
+    rig.server.install_plugins(PluginHost.empty())
+    assert(rig.server.driver.value!.host.bindings.block_book == none, "a book for no plugin")
+}
+
+fn set_budget(rig: mut Rig, ms: i32) {
+    if let d = mut rig.server.driver.value {
+        let at = d.host.find(String(ID))!
+        d.host.plugins[at].guard.budgets.tick_ms = ms
+    }
+}
+
+fn go_to(rig: mut Rig, alex: usize, x: i32) {
+    rig.console("tp Alex {x} -60 0")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+}
+
+fn floor_is(rig: mut Rig, x: i32, block: str) {
+    let got = answer(mut rig, "execute if block {x} -61 0 minecraft:{block}")
+    if not got.contains("Test passed") { no_faults(mut rig) }
+    assert(got.contains("Test passed"), "the floor at {x} isn't {block}: {got}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BLOCK_INFO_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_BLOCK_INFO_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_BLOCK_INFO_LIVE") {
+        unrecorded(dir)
+        return
+    }
+    unit()
+    println("every state")
+    let prebuilt = variable("CALCITE_BLOCK_INFO_FIXTURES")
+    let publish = "CALCITE_BUILD_BLOCK_INFO_FIXTURES"
+    var told: String? = none
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), ID, String(GEOLOGIST), CAPABILITIES, runtime == "wasm", "1.27"), "building geologist needs calx")
+            // A prebuilt library can't make terrain.
+            if runtime == "wasm" { assert(build_plugin(dir.copy(), MASON_ID, String(MASON), "\"providers\"", true, "1.27"), "building mason needs calx") }
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.{ID}]\ngrant = [\"registries\", \"modded_clients\", \"providers\"]\n[plugins.{MASON_ID}]\ngrant = [\"providers\"]\n")!
+        let apart = temp_dir()!
+        copy_dir_all(join(dir.copy(), "plugins"), join(apart.copy(), "plugins"))!
+        if runtime == "wasm" {
+            for file in ["mason.wasm", "mason.toml"] { remove_file(join(dir.copy(), "plugins/{file}"))! }
+        }
+        run_child("plugin_block_info", "CALCITE_BLOCK_INFO_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_block_info", "CALCITE_BLOCK_INFO_REPLAY", dir.copy(), workers, true)
+        }
+        // Each kind of guest reads the same.
+        let said = read_text(join(dir.copy(), "told"))!!
+        if let first = told { assert(first == said, "{runtime} says otherwise") }
+        told = some(said)
+        remove_dir_all(dir)!
+        run_child_on("plugin_block_info", "CALCITE_BLOCK_INFO_LIVE", apart, 4, false)
+        println("{runtime} block info, 1 and 4 worker replay")
+    }
+    println("ok")
+}

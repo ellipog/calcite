@@ -119,6 +119,6 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 箱の中のステート。それぞれリトルエンディアンの `u32` で、Y、Z、X の順に並びます。地物が書き込めない場所は最大の `u32` です。 | 1 辺が 33 ブロックを超えると `bad_argument`。 |
 | `worldgen_blocks_write(blocks)` | なし。鉱石と同じようにステートを置きます。高さマップや隣のブロックは変わらず、ブロックエンティティも作られません。 | 1 ブロックにつき 1 行：X、Y、Z、ステート。地物が書き込めない場所では `out_of_region`。 |
 
-`world_name` もワールド生成の呼び出し内で使え、`StageInfo` のワールドについて返します。
+`world_name` もワールド生成の呼び出し内で使え、`StageInfo` のワールドについて返します。[ブロックの性質](worlds-and-blocks.md#what-a-block-is-like)にある `block_info`、`block_shape` も使えます。ただし `init` と `shutdown` では `wrong_phase` を返します。
 
 リファレンス（英語）：[ワールド生成](../../../../../docs/plugins/api/worldgen.md)、[`"worldgen"` と `"feature"` のプロバイダー](../../../../../docs/plugins/api/providers.md)。

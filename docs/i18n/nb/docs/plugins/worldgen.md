@@ -119,6 +119,6 @@ Når en feature-type plasserer en feature:
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Tilstandene i en boks, hver som en `u32` i little-endian, etter Y, så Z, så X. Den største `u32` der featuren ikke kan skrive. | `bad_argument` for mer enn 33 blokker per side. |
 | `worldgen_blocks_write(blocks)` | Ingenting. Setter tilstander slik malmer settes: høydekart og naboer endres ikke, og ingen blokkentitet opprettes. | Én rad per blokk: X, Y, Z og tilstanden. `out_of_region` der featuren ikke kan skrive. |
 
-`world_name` virker også i et kall for verdensgenerering, for verdenen i `StageInfo`.
+`world_name` virker også i et kall for verdensgenerering, for verdenen i `StageInfo`. Det gjør også `block_info` og `block_shape`, fra [Hvordan en blokk er](worlds-and-blocks.md#what-a-block-is-like), men ikke i `init` eller `shutdown`, der de gir `wrong_phase`.
 
 Se referansen for [verdensgenerering](../../../../../docs/plugins/api/worldgen.md) og [leverandørene `"worldgen"` og `"feature"`](../../../../../docs/plugins/api/providers.md).

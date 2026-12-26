@@ -767,6 +767,46 @@ Qué cambió el estado de un mundo o una regla de juego. Versiones posteriores p
 | `management` | 5 | El servidor de administración. |
 | `test` | 6 | El entorno de una prueba del juego. |
 
+### BlockFlag
+
+Lo que se cumple para un estado de bloque, como los bits de `BlockInfo.flags`. Comprueba los bits que necesites, ya que versiones posteriores pueden añadir otros. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `air` | 1 | Aire, aire de cueva o aire del vacío. |
+| `solid` | 2 | Sólido según las reglas del propio juego, sobre todo por el tamaño de su forma de colisión: una losa lo es y una alfombra no. |
+| `replaceable` | 4 | Un bloque colocado allí ocupa su lugar, como con la hierba corta y el agua. |
+| `liquid` | 8 | Agua, lava o una columna de burbujas. Un bloque anegado no lo es, aunque tenga un `fluid`. |
+| `fluid_source` | 16 | El fluido que contiene es una fuente. |
+| `full_cube` | 32 | Sus seis caras de colisión coinciden con las de un cubo de un bloque. |
+| `opaque` | 64 | Un cubo entero que oculta lo que hay detrás, como la piedra y a diferencia del cristal. |
+| `conductor` | 128 | La energía de redstone lo atraviesa. |
+| `needs_tool` | 256 | No deja caer nada si no se rompe con la herramienta adecuada. |
+| `lava_burns` | 512 | La lava cercana puede prenderle fuego. |
+| `random_ticks` | 1024 | Recibe ticks aleatorios, como los cultivos. |
+| `collides` | 2048 | Algo puede chocar con él: su forma de colisión no está vacía. |
+| `falls` | 4096 | Cae cuando nada lo sostiene, como la arena, un yunque, un andamio y la espeleotema puntiaguda que cuelga. |
+
+### PushReaction
+
+Lo que un pistón le hace a un bloque, para `BlockInfo.push`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `moves` | 0 | Lo empuja y tira de él. |
+| `pushes` | 1 | Lo empuja y nunca tira de él, como con la terracota esmaltada. |
+| `breaks` | 2 | Lo rompe. |
+| `blocked` | 3 | No puede moverlo, como con la obsidiana, la piedra base, un pistón extendido y la mayoría de los bloques con entidad de bloque. |
+
+### BlockShapeKind
+
+Cuál de las formas de un bloque da `block_shape`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `collision` | 0 | Con lo que chocan las entidades. El agua y la lava no tienen. |
+| `outline` | 1 | A lo que apunta un jugador, dibujado alrededor del bloque que mira. |
+
 ### SoundSource
 
 Qué ajuste de volumen sigue un sonido.
@@ -1731,6 +1771,32 @@ La hora, el clima y los ajustes de un mundo cargado. 48 bytes, con alineación d
 | `difficulty` | `u32` | 32 | 0 pacífico, 1 fácil, 2 normal, 3 difícil. |
 | `flags` | `u32` | 36 | Bits de `WorldFlag`. |
 | `reserved` | `u32[2]` | 40 | Cero. |
+
+### BlockInfo
+
+Cómo es un estado de bloque, igual dondequiera que se coloque. 96 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | El handle `registry_entry` del bloque. |
+| `block_entity` | `u64` | 8 | El handle `registry_entry` del tipo de su entidad de bloque, 0 para un bloque sin ella. |
+| `fluid` | `u64` | 16 | El handle `registry_entry` del fluido que contiene, como el agua en un bloque anegado, 0 si no hay. |
+| `state` | `u32` | 24 | El ID del estado de bloque en ejecución por el que se preguntó. |
+| `default_state` | `u32` | 28 | El estado por defecto del bloque. |
+| `flags` | `u32` | 32 | Bits de `BlockFlag`. |
+| `push` | `u32` | 36 | El valor de `PushReaction`. |
+| `hardness` | `f32` | 40 | Cuánto cuesta romperlo: 1.5 para la piedra, 0 para un bloque que se rompe al instante, -1 para uno que no se puede romper. |
+| `blast_resistance` | `f32` | 44 | Cuánto resiste una explosión, 6 para la piedra. |
+| `light` | `u32` | 48 | La luz que emite, de 0 a 15. |
+| `opacity` | `u32` | 52 | La luz que quita a la que lo atraviesa, de 0 a 15. |
+| `fluid_amount` | `u32` | 56 | Cuánto fluido contiene: 0 si no hay, 8 para una fuente o un fluido que cae. |
+| `ignite_odds` | `u32` | 60 | Con qué facilidad se le propaga el fuego de al lado, 0 si nunca. 5 para los tablones, 60 para la hierba corta. |
+| `burn_odds` | `u32` | 64 | Con qué facilidad lo consume el fuego de al lado, 0 si nunca. 20 para los tablones. |
+| `sturdy` | `u32` | 68 | Las caras que sostienen un bloque que necesita una cara entera, como una palanca, una escalera de mano o una antorcha de pared, un bit cada una: 1 abajo, 2 arriba, 4 norte, 8 sur, 16 oeste, 32 este. Una antorcha de pie o un farol solo necesitan el centro de una cara, así que también pueden ir en una valla, que no tiene ninguna de estas. |
+| `item` | `u64` | 72 | El handle `registry_entry` del objeto que lo coloca, como una antorcha para una antorcha de pared y semillas de trigo para el trigo, 0 si no hay, como con el fuego y el agua. |
+| `slipperiness` | `f32` | 80 | Cuánto resbalan las cosas sobre él: 0.6 para la mayoría de los bloques, 0.98 para el hielo, 0.989 para el hielo azul. |
+| `map_color` | `u32` | 84 | El color base con el que lo muestran los mapas, 0 si no tiene, 1 para la hierba y 12 para el agua. Un mapa guarda este número por 4, más su tono de 0 a 3. |
+| `reserved` | `u32[2]` | 88 | Cero. |
 
 ### DataFolderStat
 

@@ -119,6 +119,6 @@ Donde un tipo de característica coloca una característica:
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Los estados de una caja, un `u32` little-endian cada uno, por Y, luego Z, luego X. El `u32` más grande donde la característica no puede escribir. | `bad_argument` para más de 33 bloques por lado. |
 | `worldgen_blocks_write(blocks)` | Nada. Pone los estados como se ponen los minerales: no cambia mapas de altura ni vecinos, y no se crea ninguna entidad de bloque. | Una fila por bloque: X, Y, Z y el estado. `out_of_region` donde la característica no puede escribir. |
 
-`world_name` también funciona en una llamada de worldgen, para el mundo de `StageInfo`.
+`world_name` también funciona en una llamada de worldgen, para el mundo de `StageInfo`. También `block_info` e `block_shape`, de [Cómo es un bloque](worlds-and-blocks.md#what-a-block-is-like), aunque no en `init` ni en `shutdown`, donde devuelven `wrong_phase`.
 
 Referencia (en inglés): [worldgen](../../../../../docs/plugins/api/worldgen.md), [los proveedores `"worldgen"` y `"feature"`](../../../../../docs/plugins/api/providers.md).

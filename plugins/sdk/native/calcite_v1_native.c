@@ -3456,4 +3456,20 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
     return t->connection_resend_chunk(t->host, ctx, connection, chunk_x, chunk_z);
 }
 
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 427u || (size_t)t->struct_size < offsetof(CalciteHostV1, block_info) + sizeof(t->block_info) || t->block_info == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->block_info(t->host, ctx, state, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 428u || (size_t)t->struct_size < offsetof(CalciteHostV1, block_shape) + sizeof(t->block_shape) || t->block_shape == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->block_shape(t->host, ctx, state, kind, out_ptr, out_cap);
+}
+
 #endif

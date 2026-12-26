@@ -38,9 +38,10 @@ import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
-import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, PluginLimits, Uuid}
+import plugin.abi_v1.{BlockInfo, HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, PluginLimits, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
 import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
+import plugin.block_info.{BlockBook, BlockTables}
 import plugin.block_rules.{RULE_NAMED, encode_power, power_call, vanilla_rule_answer}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPAWNING_OP_RAID_WAVE}
 import plugin.spawning.{SPAWNING_OPS, raid_wave_layer_answer_ok, spawning_answer_ok, spawning_routes, vanilla_spawning}
@@ -541,6 +542,8 @@ pub struct MobCall {
 pub struct AheadCall {
     pub tick: i64
     pub now_ms: i64
+    /// Whether it runs in its turn after all, on the host's thread, as a replay's can (CAL-2551).
+    pub in_turn: bool = false
 }
 
 /// A `sense` call that ran ahead on a worker to its end (CAL-1801): its status, its output, its
@@ -2029,8 +2032,8 @@ pub struct Bindings {
     /// made, so no world is made or opened: both calls' could get one handle (CAL-2676).
     pub midway: bool = false
     /// The address of the loader's own service clock, 0 for none, as on a set clock: what the time
-    /// of data folder calls is kept off, for a call no other service clock times and for the end of
-    /// the tick (CAL-2839).
+    /// of data folder calls and of making the block tables is kept off, for a call no other service
+    /// clock times and for the end of the tick (CAL-2839).
     pub folder_clock: u64 = 0
     /// Whether this is a service's call.
     pub serving: bool = false
@@ -2050,6 +2053,8 @@ pub struct Bindings {
     /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
     /// `block_state_name` read once loading is over (CAL-2140).
     pub states: Shared<StateCodec>? = none
+    /// Where the calls keep what those states are like, for `block_info` and `block_shape`.
+    pub block_book: BlockBook? = none
     pub custom: Shared<PluginRegistries>
     pub hooks: Shared<Declarations>
     pub next_subscription: u32 = 0
@@ -2380,10 +2385,11 @@ impl Bindings {
     }
 
     /// Shares one codec of vanilla's block states and the custom blocks' across calls, once the
-    /// custom blocks are frozen (CAL-2140).
+    /// custom blocks are frozen (CAL-2140), with an empty book of what they're like.
     pub fn prepare_states(mut self) {
         let (_, blocks, _) = self.custom.value.numbered_blocks(true)
         self.states = some(Shared(vanilla_states(self.vanilla).with_blocks(blocks)))
+        self.block_book = some(BlockBook.new())
     }
 
     pub fn commit(mut self, registration: own Registration, keeping_contract: bool = false) {
@@ -2493,6 +2499,8 @@ pub struct CoreState {
     // The block states a load's calls read, with how many custom blocks were numbered when it
     // was made, until the load ends (CAL-2140).
     load_states: (usize, StateCodec)? = none
+    // The block tables, once a call has read them, until it ends.
+    tables: Shared<BlockTables>? = none
     // Whether a call running ahead on a worker asked for what only its turn has (CAL-1801).
     reached: bool = false
 }
@@ -2641,6 +2649,7 @@ impl CoreState {
             self.kept_set = false
         }
         if self.load_states != none { self.load_states = none }
+        if self.tables != none { self.tables = none }
     }
 
     // Why the last call that failed did, in words, empty if none has.
@@ -2780,6 +2789,47 @@ impl CoreState {
         }
         let (_, blocks, _) = b.custom.value.numbered_blocks(true)
         return (vanilla_states(b.vanilla).with_blocks(blocks), none)
+    }
+
+    // What `block_info` and `block_shape` answer from, made here if no call has asked before. The
+    // time that takes is kept off the plugin's budgets, as a data folder call's is, but for a
+    // worldgen call on a worker, which has no clock for it. None for a call without registries, and
+    // for one in a lane that has no tables yet, which runs again in its turn. A replay's run in its
+    // turn makes them: the recording's found them, made by a worldgen stage or a query service,
+    // neither of which a replay runs.
+    fn block_tables(mut self, ctx: CtxToken) -> Shared<BlockTables>? {
+        if let kept = self.tables { return some(kept.copy()) }
+        if not self.has_registries() { return none }
+        let book = self.bindings!.block_book.copy()
+        var found = if let kept = book { kept.look() } else { none }
+        if found == none {
+            if let lane = self.bindings!.ahead {
+                if not lane.in_turn {
+                    self.reached = true
+                    return none
+                }
+            }
+            let wall = unsafe { cx_clock_ns() }
+            let cpu = unsafe { cx_clock_thread_cpu_ns() }
+            let (states, _) = self.block_states(ctx)
+            let made = Shared(BlockTables.new(self.bindings!.vanilla!.value, self.bindings!.custom.value, states))
+            if let kept = book { kept.keep(made) }
+            found = some(made)
+            let (at, service) = (self.bindings!.folder_clock, self.bindings!.service_clock)
+            if at != 0 {
+                var clocks: List<u64> = [at]
+                if service != 0 { clocks.push(service) }
+                off_budget(clocks, unsafe { cx_clock_ns() }.saturating_sub(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+            }
+        }
+        self.tables = found.copy()
+        return found
+    }
+
+    // Whether the call has the server's registries. A storage provider's calls and a terrain
+    // provider's `init` and `shutdown` have only their input.
+    fn has_registries(self) -> bool {
+        return if let b = self.bindings { b.vanilla != none } else { false }
     }
 
     // `PluginRegistries.numbered_blocks` of the custom blocks a load sees: its own registration,
@@ -8054,6 +8104,26 @@ impl HostV1 for CoreHost {
         let name = found else return STATUS_BAD_HANDLE
         out.push_str(name)
         return STATUS_OK
+    }
+    // The custom blocks aren't numbered until every plugin has loaded, nor are the packs read.
+    fn block_info(mut self, ctx: CtxToken, state: u32, out: mut BlockInfo) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        var s = unsafe { state_at(self.state) }
+        let tables = s.value.block_tables(ctx)
+        unsafe { _ = s.into_ptr() }
+        let known = tables else return STATUS_WRONG_PHASE
+        let info = known.value.info(state) else return STATUS_BAD_ARGUMENT
+        out = info
+        return STATUS_OK
+    }
+
+    fn block_shape(mut self, ctx: CtxToken, state: u32, kind: u32, out: mut List<u8>) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        var s = unsafe { state_at(self.state) }
+        let tables = s.value.block_tables(ctx)
+        unsafe { _ = s.into_ptr() }
+        let known = tables else return STATUS_WRONG_PHASE
+        return if known.value.shape(state, kind, mut out) { STATUS_OK } else { STATUS_BAD_ARGUMENT }
     }
 
     // `BlockStateParser.parseForBlock` of `state` with no NBT, which must read all of it, over

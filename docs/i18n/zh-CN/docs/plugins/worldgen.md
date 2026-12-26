@@ -119,6 +119,6 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 一个盒子内的状态，每个为小端序 `u32`，依次按 Y、Z、X 排列。特征不能写入的位置为最大的 `u32`。 | 每边超过 33 个方块时返回 `bad_argument`。 |
 | `worldgen_blocks_write(blocks)` | 无。像矿石那样放下状态：不改变高度图和相邻方块，也不创建方块实体。 | 每个方块一行：X、Y、Z 和状态。特征不能写入的位置返回 `out_of_region`。 |
 
-`world_name` 在世界生成调用中同样可用，针对的是 `StageInfo` 中的世界。
+`world_name` 在世界生成调用中同样可用，针对的是 `StageInfo` 中的世界。[方块的性质](worlds-and-blocks.md#what-a-block-is-like)中的 `block_info` 和 `block_shape` 也可用，但在 `init` 和 `shutdown` 中返回 `wrong_phase`。
 
 参考文档（英文）：[worldgen](../../../../../docs/plugins/api/worldgen.md)、[`"worldgen"` 和 `"feature"` 提供者](../../../../../docs/plugins/api/providers.md)。

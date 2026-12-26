@@ -213,6 +213,18 @@ void calcite_report_inbox_release(uint64_t inbox) {
     free(q);
 }
 
+/* A word one thread sets once and every thread reads, with what it points at. */
+uint64_t calcite_once_load(uint64_t at) {
+    return __atomic_load_n((uint64_t *)(uintptr_t)at, __ATOMIC_ACQUIRE);
+}
+
+/* Sets the word if it's still 0, and gives what it had. */
+uint64_t calcite_once_keep(uint64_t at, uint64_t value) {
+    uint64_t had = 0;
+    __atomic_compare_exchange_n((uint64_t *)(uintptr_t)at, &had, value, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    return had;
+}
+
 uint64_t calcite_next_report(void) {
     static uint64_t next;
     return __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);

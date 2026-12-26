@@ -767,6 +767,46 @@ Hva som endret en verdens tilstand eller en spillregel. Senere versjoner kan leg
 | `management` | 5 | Administrasjonsserveren. |
 | `test` | 6 | Miljøet til en spilltest. |
 
+### BlockFlag
+
+Det som gjelder for en blokktilstand, som bitene i `BlockInfo.flags`. Test bitene du trenger, for senere versjoner kan sette flere. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `air` | 1 | Luft, huleluft eller tomromsluft. |
+| `solid` | 2 | Solid etter spillets egne regler, mest ut fra hvor stor kollisjonsformen er: en helle er det, og et teppe er det ikke. |
+| `replaceable` | 4 | En blokk som plasseres der, tar plassen dens, som med kort gress og vann. |
+| `liquid` | 8 | Vann, lava eller en boblekolonne. En vannfylt blokk er det ikke, selv om den har en `fluid`. |
+| `fluid_source` | 16 | Væsken i den er en kilde. |
+| `full_cube` | 32 | Alle seks kollisjonsflatene samsvarer med sidene på en hel blokk. |
+| `opaque` | 64 | En hel kube som skjuler det som er bak, slik stein gjør og glass ikke gjør. |
+| `conductor` | 128 | Redstone-strøm går gjennom den. |
+| `needs_tool` | 256 | Den slipper ingenting uten at den ødelegges med riktig verktøy. |
+| `lava_burns` | 512 | Lava i nærheten kan sette fyr på den. |
+| `random_ticks` | 1024 | Den får tilfeldige ticks, slik avlinger gjør. |
+| `collides` | 2048 | Noe kan støte mot den: kollisjonsformen er ikke tom. |
+| `falls` | 4096 | Den faller når ingenting holder den oppe, slik sand, en ambolt, stillas og hengende spiss dryppstein gjør. |
+
+### PushReaction
+
+Hva et stempel gjør med en blokk, for `BlockInfo.push`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `moves` | 0 | Dytter og trekker den. |
+| `pushes` | 1 | Dytter den og trekker den aldri, som med glasert terrakotta. |
+| `breaks` | 2 | Ødelegger den. |
+| `blocked` | 3 | Kan ikke flytte den, som med obsidian, grunnfjell, et utstrakt stempel og de fleste blokker med blokkentitet. |
+
+### BlockShapeKind
+
+Hvilken av blokkens former `block_shape` gir.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `collision` | 0 | Det entiteter støter mot. Vann og lava har ingen. |
+| `outline` | 1 | Det en spiller peker på, tegnet rundt blokken de ser på. |
+
 ### SoundSource
 
 Hvilken voluminnstilling en lyd følger.
@@ -1731,6 +1771,32 @@ Tiden, været og innstillingene i en innlastet verden. 48 byte, justert til 8 by
 | `difficulty` | `u32` | 32 | 0 fredelig, 1 lett, 2 normal, 3 vanskelig. |
 | `flags` | `u32` | 36 | Biter fra `WorldFlag`. |
 | `reserved` | `u32[2]` | 40 | Null. |
+
+### BlockInfo
+
+Hvordan en blokktilstand er, likt uansett hvor den plasseres. 96 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | Blokkens `registry_entry`-handle. |
+| `block_entity` | `u64` | 8 | `registry_entry`-handlet til typen blokkentitet den har, 0 for en blokk uten. |
+| `fluid` | `u64` | 16 | `registry_entry`-handlet til væsken i den, for eksempel vann i en vannfylt blokk, 0 for ingen. |
+| `state` | `u32` | 24 | Kjøretids-ID-en til blokktilstanden det ble spurt om. |
+| `default_state` | `u32` | 28 | Blokkens standardtilstand. |
+| `flags` | `u32` | 32 | `BlockFlag`-biter. |
+| `push` | `u32` | 36 | Verdien fra `PushReaction`. |
+| `hardness` | `f32` | 40 | Hvor lang tid den tar å ødelegge: 1.5 for stein, 0 for en blokk som går i stykker med en gang, -1 for en som ikke kan ødelegges. |
+| `blast_resistance` | `f32` | 44 | Hvor godt den tåler en eksplosjon, 6 for stein. |
+| `light` | `u32` | 48 | Lyset den gir, 0 til 15. |
+| `opacity` | `u32` | 52 | Lyset den tar fra det som passerer gjennom den, 0 til 15. |
+| `fluid_amount` | `u32` | 56 | Hvor mye væske den inneholder: 0 for ingen, 8 for en kilde eller en fallende væske. |
+| `ignite_odds` | `u32` | 60 | Hvor lett ild ved siden av sprer seg til den, 0 for aldri. 5 for planker, 60 for kort gress. |
+| `burn_odds` | `u32` | 64 | Hvor lett ild ved siden av brenner den opp, 0 for aldri. 20 for planker. |
+| `sturdy` | `u32` | 68 | Sidene som holder oppe en blokk som trenger en hel side, for eksempel en spak, en stige eller en veggfakkel, én bit hver: 1 ned, 2 opp, 4 nord, 8 sør, 16 vest, 32 øst. En stående fakkel eller en lykt trenger bare midten av en side, så den kan også stå på et gjerde, som ikke har noen av disse. |
+| `item` | `u64` | 72 | `registry_entry`-handlet til gjenstanden som plasserer den, for eksempel en fakkel for en veggfakkel og hvetefrø for hvete, 0 for ingen, som med ild og vann. |
+| `slipperiness` | `f32` | 80 | Hvor langt ting glir på den: 0.6 for de fleste blokker, 0.98 for is, 0.989 for blå is. |
+| `map_color` | `u32` | 84 | Grunnfargen kart viser den i, 0 for ingen, 1 for gress og 12 for vann. Et kart lagrer dette ganger 4, pluss nyansen fra 0 til 3. |
+| `reserved` | `u32[2]` | 88 | Null. |
 
 ### DataFolderStat
 

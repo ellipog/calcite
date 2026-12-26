@@ -767,6 +767,46 @@ Vad som ändrade en världs tillstånd eller en spelregel. Senare versioner kan 
 | `management` | 5 | Hanteringsservern. |
 | `test` | 6 | Ett speltests miljö. |
 
+### BlockFlag
+
+Det som gäller för ett blocktillstånd, som bitarna i `BlockInfo.flags`. Testa bitarna du behöver, eftersom senare versioner kan sätta fler. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `air` | 1 | Luft, grottluft eller tomrumsluft. |
+| `solid` | 2 | Solitt enligt spelets egna regler, mest efter hur stor dess kollisionsform är: en platta är det och en matta är det inte. |
+| `replaceable` | 4 | Ett block som placeras där tar dess plats, som med kort gräs och vatten. |
+| `liquid` | 8 | Vatten, lava eller en bubbelpelare. Ett vattenfyllt block är det inte, även om det har en `fluid`. |
+| `fluid_source` | 16 | Vätskan i det är en källa. |
+| `full_cube` | 32 | Alla sex kollisionsytorna motsvarar sidorna på ett helt block. |
+| `opaque` | 64 | En hel kub som döljer det som finns bakom, som sten gör och glas inte gör. |
+| `conductor` | 128 | Redstoneström går genom det. |
+| `needs_tool` | 256 | Det släpper ingenting om det inte förstörs med rätt verktyg. |
+| `lava_burns` | 512 | Lava i närheten kan sätta eld på det. |
+| `random_ticks` | 1024 | Det får slumpmässiga ticks, som grödor får. |
+| `collides` | 2048 | Något kan stöta i det: dess kollisionsform är inte tom. |
+| `falls` | 4096 | Det faller när inget håller det uppe, som sand, ett städ, byggnadsställningar och hängande spetsig droppsten gör. |
+
+### PushReaction
+
+Vad en kolv gör med ett block, för `BlockInfo.push`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `moves` | 0 | Knuffar och drar det. |
+| `pushes` | 1 | Knuffar det och drar det aldrig, som med glaserad terrakotta. |
+| `breaks` | 2 | Förstör det. |
+| `blocked` | 3 | Kan inte flytta det, som med obsidian, berggrund, en utskjuten kolv och de flesta block med en blockentitet. |
+
+### BlockShapeKind
+
+Vilken av ett blocks former som `block_shape` ger.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `collision` | 0 | Det entiteter stöter i. Vatten och lava har ingen. |
+| `outline` | 1 | Det en spelare pekar på, ritat runt blocket de tittar på. |
+
 ### SoundSource
 
 Vilken volyminställning ett ljud följer.
@@ -1731,6 +1771,32 @@ Tiden, vädret och inställningarna i en inläst värld. 48 byte, justerat till 
 | `difficulty` | `u32` | 32 | 0 fredligt, 1 lätt, 2 normalt, 3 svårt. |
 | `flags` | `u32` | 36 | Bitar från `WorldFlag`. |
 | `reserved` | `u32[2]` | 40 | Noll. |
+
+### BlockInfo
+
+Hur ett blocktillstånd är, likadant var det än placeras. 96 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | Blockets handtag `registry_entry`. |
+| `block_entity` | `u64` | 8 | Handtaget `registry_entry` för dess blockentitets typ, 0 för ett block utan. |
+| `fluid` | `u64` | 16 | Handtaget `registry_entry` för vätskan i det, som vatten i ett vattenfyllt block, 0 för ingen. |
+| `state` | `u32` | 24 | Id vid körning för blocktillståndet som frågan gällde. |
+| `default_state` | `u32` | 28 | Blockets standardtillstånd. |
+| `flags` | `u32` | 32 | `BlockFlag`-bitar. |
+| `push` | `u32` | 36 | Värdet i `PushReaction`. |
+| `hardness` | `f32` | 40 | Hur lång tid det tar att ha sönder: 1.5 för sten, 0 för ett block som går sönder direkt, -1 för ett som inte kan förstöras. |
+| `blast_resistance` | `f32` | 44 | Hur väl det står emot en explosion, 6 för sten. |
+| `light` | `u32` | 48 | Ljuset det ger, 0 till 15. |
+| `opacity` | `u32` | 52 | Ljuset det tar från det som passerar genom det, 0 till 15. |
+| `fluid_amount` | `u32` | 56 | Hur mycket vätska som finns i det: 0 för ingen, 8 för en källa eller en fallande vätska. |
+| `ignite_odds` | `u32` | 60 | Hur lätt eld bredvid sprider sig till det, 0 för aldrig. 5 för plankor, 60 för kort gräs. |
+| `burn_odds` | `u32` | 64 | Hur lätt eld bredvid bränner upp det, 0 för aldrig. 20 för plankor. |
+| `sturdy` | `u32` | 68 | Sidorna som håller uppe ett block som behöver en hel sida, som en spak, en stege eller en väggfackla, en bit var: 1 ner, 2 upp, 4 norr, 8 söder, 16 väster, 32 öster. En stående fackla eller en lykta behöver bara mitten av en sida, så den kan också stå på ett staket, som inte har någon av de här. |
+| `item` | `u64` | 72 | Handtaget `registry_entry` för föremålet som placerar det, som en fackla för en väggfackla och vetefrön för vete, 0 för inget, som med eld och vatten. |
+| `slipperiness` | `f32` | 80 | Hur långt saker glider på det: 0.6 för de flesta block, 0.98 för is, 0.989 för blå is. |
+| `map_color` | `u32` | 84 | Grundfärgen kartor visar det i, 0 för ingen, 1 för gräs och 12 för vatten. En karta sparar det här talet gånger 4, plus nyansen från 0 till 3. |
+| `reserved` | `u32[2]` | 88 | Noll. |
 
 ### DataFolderStat
 

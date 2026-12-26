@@ -353,3 +353,40 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | El ID del estado de bloque en ejecución. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## block_info
+
+Cómo es un estado de bloque, sea de vanilla o de un plugin: su bloque, dureza, luz, fluido, cómo arde y más. No necesita ningún mundo, y la respuesta para un estado es la misma mientras el servidor esté en marcha. Devuelve `bad_argument` para un número que no es un estado y `wrong_phase` durante la carga, cuando aún no están todos los bloques personalizados, y en una llamada de almacenamiento o en `init` o `shutdown` de un proveedor de generación del mundo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `state` | `u32` | El ID del estado de bloque en ejecución. |
+
+Resultado: [`layout:BlockInfo`](types.md#blockinfo). Cómo es.
+
+## block_shape
+
+Las cajas que componen la forma de un estado de bloque, sin ninguna entidad en mente y antes de desplazarla según su posición. En el mundo puede cambiar: las flores, el bambú, la espeleotema puntiaguda y algunos más quedan algo descentrados, los andamios y la nieve polvo dependen de quién pregunta, y una caja de shulker abierta y un pistón en movimiento, de su entidad de bloque. Devuelve `bad_argument` para un número que no es un estado o un `BlockShapeKind`, y `wrong_phase` donde lo devuelve `block_info`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 428 | 1.27 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `state` | `u32` | El ID del estado de bloque en ejecución. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Qué forma. |
+
+Resultado: `bytes`. 48 bytes por caja: X, Y y Z de su esquina menor y luego de la mayor, como `f64` en little-endian, en bloques desde la esquina menor del bloque. Nada para una forma vacía. Una caja puede salirse del bloque, como la colisión de una valla.
