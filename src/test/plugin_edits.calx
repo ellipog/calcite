@@ -67,6 +67,7 @@ pub struct Smith {
     raw: Raw
     shape: Shape
     raw_rows: RawRows
+    part_size: PartSize
     file_written: FileWritten
     file_read: FileRead
 }
@@ -464,7 +465,7 @@ pub fn crash(_ctx: GlobalCtx) -> Text { panic("as asked") }
 
 // 0 a box of what stone and stairs there are, 1 of everything else, 2 a box of a mix, 3 the same in
 // lines, 4 in boxes a layer each with one queued apart, 5 block by block, which takes several MiB,
-// 6 a mix far away, 7 lines of a set, 8 a mix that leaves out what it's made of.
+// 6 a mix far away, 7 lines of a set, 8 a mix that leaves out what it's made of, 9 stone across a guard.
 fn shape_of(ctx: GlobalCtx, kind: i32, rate: i32) -> String ! AbiError {
     let world = try overworld(ctx)
     let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
@@ -475,7 +476,10 @@ fn shape_of(ctx: GlobalCtx, kind: i32, rate: i32) -> String ! AbiError {
     var e = Edit.new()
     let (low, high) = (at(-4, -58, 0), at(40, -52, 30))
     var numbers = List<i64>()
-    if kind < 2 or kind == 7 {
+    if kind == 9 {
+        let only = try e.states([stone])
+        e.fill_box(at(0, -53, 34), at(7, -53, 35), gold, some(only))
+    } else if kind < 2 or kind == 7 {
         let only = try e.states([stairs, stone], except: kind == 1)
         if kind == 7 { e.fill(low, high, gold, some(only)) } else { e.fill_box(low, high, gold, some(only)) }
     } else {
@@ -501,7 +505,7 @@ fn shape_of(ctx: GlobalCtx, kind: i32, rate: i32) -> String ! AbiError {
             e.fill_box(low, high, mix, some(others))
         }
     }
-    numbers.extend(try e.queue(ctx, world, rate: rate))
+    numbers.extend(try e.queue(ctx, world, rate: rate, stream: kind == 9))
     return "in {numbers.len()} for {e.len()}: edit {numbers[0]} last {numbers[numbers.len() - 1]}."
 }
 
@@ -510,6 +514,25 @@ pub fn shape(ctx: GlobalCtx, kind: i32, rate: i32) -> Text { return Text.plain(m
 
 fn put_all(out: mut List<u8>, values: List<i32>) {
     for v in values { for i in 0..4u32 { out.push(u8.wrap(u32.wrap(v) >> (i * 8))) } }
+}
+
+// The next part starts with both definitions, 28 bytes and one pair apiece. Leave exactly
+// enough room for the row, or go one byte over. An empty byte array in this compound takes 12 bytes.
+fn large_row(entity: bool, extra: i32) ! AbiError {
+    var e = Edit.new()
+    _ = try e.states([(1u32, 1u32)])
+    _ = try e.mix([(2u32, 1u32)])
+    let pos = at(0, -60, 0)
+    e.set(pos, 1)
+    let bytes = 1048576 - 2 * 36 - 28 - 12 + extra
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("pad"), Tag.ByteArray(kit.signed("x".repeat(usize.wrap(bytes)).to_bytes())))
+    if entity { try e.add_entity(pos, Tag.Compound(fields)) } else { try e.set_with(pos, 1, Tag.Compound(fields)) }
+}
+
+@command("partsize")
+pub fn part_size(_ctx: GlobalCtx, entity: bool, extra: i32) -> Text {
+    return Text.plain(match large_row(entity, extra) { ok => String("fits."), err(e) => "failed {e.code}." })
 }
 
 // Rows the SDK never makes, after a good one that mustn't be made either.
@@ -916,6 +939,36 @@ fn shape(rig: mut Rig, command: String) -> (String, i64) {
 
 // Boxes, sets and mixes, each compared with what it's to be block by block.
 fn shapes(rig: mut Rig) {
+    // A box that finds no stone still spends its rate on the blocks it looks at.
+    rig.console("fill 0 -53 34 7 -53 35 dirt")
+    let empty = number_after(says(mut rig, "shape 9 3", " edit "), "edit")
+    var previous = 0i64
+    var progress = String()
+    for _ in 0..20 {
+        rig.tick()
+        progress = says(mut rig, "how {empty}", "done ")
+        let done = number_after(progress, "done")
+        assert(done >= previous and done - previous <= 3, "from {previous} to {progress}")
+        previous = done
+        if progress.contains("phase 2 ") { break }
+    }
+    assert(progress.contains("phase 2 done 16 of 16 changed 0 conflicts 0 refused 0 failed 0 undo 0."), progress.copy())
+
+    // Warden guards half of each row. Only the stone row passes the filter.
+    rig.console("fill 0 -53 35 7 -53 35 stone")
+    _ = says(mut rig, "guardhere 1", "guarded.")
+    rig.tick()
+    let (guarded, _) = shape(mut rig, "shape 9 3")
+    assert(guarded.contains("phase 2 done 16 of 16 changed 4 conflicts 4 refused 4 failed 0"), guarded.copy())
+    for x in 0..8 {
+        assert(test_passes(mut rig, "execute if block {x} -53 34 dirt"), "filtered dirt at {x}")
+        let block = if x < 4 { "stone" } else { "gold_block" }
+        assert(test_passes(mut rig, "execute if block {x} -53 35 {block}"), "expected {block} at {x}")
+    }
+    _ = says(mut rig, "guardhere 0", "guarded.")
+    rig.tick()
+    rig.console("fill 0 -53 34 7 -53 35 air")
+
     for line in ["fill -4 -58 0 40 -52 30 stone", "fill 0 -58 3 30 -55 20 dirt", "fill 5 -56 5 25 -53 9 oak_stairs[facing=west,half=top]", "fill 26 -56 5 40 -53 9 oak_stairs", "fill 5 -52 5 12 -52 30 oak_planks", "setblock -4 -58 0 chest"] { rig.console(line) }
     rig.tick_n(2)
     let base = shaped(rig)
@@ -973,6 +1026,10 @@ fn shapes(rig: mut Rig) {
     assert(far.contains("phase 2 done 3200 of 3200 changed 3200 conflicts 0 refused 0 failed 0"), far.copy())
 
     let before = shaped(rig)
+    for entity in ["false", "true"] {
+        _ = says(mut rig, "partsize {entity} 0", "fits.")
+        _ = says(mut rig, "partsize {entity} 1", "failed {STATUS_BAD_ARGUMENT}.")
+    }
     for kind in 0..12 { _ = says(mut rig, "rawrows {kind}", "raw {STATUS_BAD_ARGUMENT}.") }
     rig.tick_n(2)
     assert(shaped(rig) == before, "a refused edit changed something")
