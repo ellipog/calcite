@@ -8,7 +8,7 @@ import plugin.isolation.{Budget, DeadlineWatch, Guard, Outcome, StageAccount, Wo
 import plugin.native.{run_call}
 import plugin.native_v1.{table as native_table}
 import plugin.storage_files.{StorageFiles}
-import plugin.storage_wire.{Revision, StorageReply, StorageRequest, decode_reply, encode_request}
+import plugin.storage_wire.{BatchReply, Revision, StorageReply, StorageRequest, begin_save_batch, decode_reply, decode_save_batch_reply, encode_request, push_batch_delete, push_batch_save, push_batch_save_sections}
 import plugin.wasm.{WasmInstance, WasmStores}
 import server.i18n.{Locale}
 import server.log.{Entry, Log}
@@ -179,12 +179,18 @@ struct ProviderSession {
 
 unsafe impl Send for ProviderSession {}
 
+// The most mutations and wire bytes packed into one wire-v1 `SaveBatch` call: keeps each
+// invocation well under `MAX_BYTES` (16 MiB) and within a single call budget.
+const BATCH_CALL_MAX_ITEMS: usize = 512
+const BATCH_CALL_MAX_BYTES: usize = 12 * 1024 * 1024
+
 struct ProviderInstance {
     factory: StorageFactory
     session: Shared<Receiver<ProviderSession>>
     sequence: u64 = 0
     opened: bool = false
     sections: bool = false
+    batch_mutations: bool = false
     callback_fault: String? = none
     // What the last load read of its record's revision.
     read: Known? = none
@@ -227,7 +233,7 @@ impl ProviderInstance {
         }
     }
 
-    fn call(mut self, request: StorageRequest) -> StorageReply ! String {
+    fn call_raw(mut self, input: own List<u8>) -> List<u8> ! String {
         var live = self.take() else fail "the storage instance is not live"
         let (disabled, faulted) = self.factory.account.standing()
         if disabled {
@@ -241,7 +247,6 @@ impl ProviderInstance {
             self.put(live)
             fail why
         }
-        let input = encode_request(request)
         let len = u32.wrap(input.len())
         let target = self.factory.target
         let serial = self.factory.account.next_invocation()
@@ -277,13 +282,125 @@ impl ProviderInstance {
             self.callback_fault = some(String("the storage callback did not finish"))
             fail "the storage callback did not finish"
         }
-        let result = decode_reply(request, live.host.output()) else {
-            self.end(mut live.host)
+        let raw_out = live.host.output()
+        self.put(live)
+        return raw_out
+    }
+
+    fn call(mut self, request: StorageRequest) -> StorageReply ! String {
+        let raw_out = try self.call_raw(encode_request(request))
+        let result = decode_reply(request, raw_out) else {
+            self.let_go()
             self.callback_fault = some(String("invalid storage wire v1 reply"))
             fail "invalid storage wire v1 reply"
         }
-        self.put(live)
         return result
+    }
+
+    fn call_save_batch(mut self, wire: own List<u8>, expected: List<Revision>) -> StorageReply ! String {
+        let raw_out = try self.call_raw(wire)
+        let result = decode_save_batch_reply(expected, raw_out) else {
+            self.let_go()
+            self.callback_fault = some(String("invalid storage wire v1 reply"))
+            fail "invalid storage wire v1 reply"
+        }
+        return result
+    }
+
+    // Validates `mutation` and returns its wire entry size (without copying payload bytes).
+    fn batch_item_size(self, mutation: JournalWrite) -> usize ! String {
+        if mutation.provider == none { fail String("the provider requires a synced revision") }
+        if let raw = mutation.section_bytes {
+            if not self.sections { fail String("the provider did not negotiate section saves") }
+            if raw.len() > MAX_BYTES - 72 { fail String("section mutation is too large") }
+            return 64 + raw.len()
+        }
+        if let entry = mutation.sections {
+            if not self.sections { fail String("the provider did not negotiate section saves") }
+            let sz = entry.encoded_size()
+            if sz > MAX_BYTES - 72 { fail String("section mutation is too large") }
+            return 64 + sz
+        }
+        if self.sections and mutation.kind == RecordKind.Chunk {
+            fail String("the provider requires section saves")
+        }
+        if let bytes = mutation.nbt {
+            if bytes.len() > MAX_BYTES - 72 { fail String("provider mutation is too large") }
+            return 64 + bytes.len()
+        }
+        return 64usize
+    }
+
+    fn dispatch_batch_slice(mut self, mutations: List<JournalWrite>, sent_idx: mut List<usize>, sent_bytes: usize, out: mut List<RevisionWrite>) {
+        if sent_idx.is_empty() { return }
+        var wire = begin_save_batch(sent_bytes, sent_idx.len())
+        var expected = List<Revision>()
+        var sent_seq = List<u64>()
+        expected.reserve(sent_idx.len())
+        sent_seq.reserve(sent_idx.len())
+        var encoded_idx = List<usize>()
+        encoded_idx.reserve(sent_idx.len())
+        for j in 0..sent_idx.len() {
+            let idx = sent_idx[j]
+            let revision = mutations[idx].provider!
+            let seq = self.sequence + 1 + u64(encoded_idx.len())
+            if let raw = mutations[idx].section_bytes {
+                let snapshot = if let entry = mutations[idx].sections { entry.snapshot } else { true }
+                push_batch_save_sections(mut wire, mutations[idx].pos, seq, revision.base, revision.next, snapshot, raw)
+            } else if let entry = mutations[idx].sections {
+                match entry.encode() {
+                    ok(payload) => push_batch_save_sections(mut wire, mutations[idx].pos, seq, revision.base, revision.next, entry.snapshot, payload),
+                    err(why) => {
+                        out[idx] = RevisionWrite.Failed(why)
+                        continue
+                    },
+                }
+            } else if let bytes = mutations[idx].nbt {
+                push_batch_save(mut wire, mutations[idx].kind, mutations[idx].pos, seq, revision.base, revision.next, bytes)
+            } else {
+                push_batch_delete(mut wire, mutations[idx].kind, mutations[idx].pos, seq, revision.base, revision.next)
+            }
+            encoded_idx.push(idx)
+            expected.push(revision.next)
+            sent_seq.push(seq)
+        }
+        sent_idx.clear()
+        if encoded_idx.is_empty() { return }
+        // `wire[8..12]` holds the batch count; update if any `entry.encode()` failed above.
+        let count_u32 = u32.wrap(encoded_idx.len())
+        wire[8] = u8.wrap(count_u32)
+        wire[9] = u8.wrap(count_u32 >> 8)
+        wire[10] = u8.wrap(count_u32 >> 16)
+        wire[11] = u8.wrap(count_u32 >> 24)
+        match self.call_save_batch(wire, expected) {
+            ok(StorageReply.BatchResults(replies)) => {
+                var max_seq = self.sequence
+                for j in 0..encoded_idx.len() {
+                    let idx = encoded_idx[j]
+                    if j < replies.len() {
+                        match replies[j] {
+                            BatchReply.Accepted(_) => {
+                                if sent_seq[j] > max_seq { max_seq = sent_seq[j] }
+                                out[idx] = RevisionWrite.Accepted
+                            },
+                            BatchReply.Conflict => out[idx] = RevisionWrite.Conflict,
+                            BatchReply.Corrupt(w) => out[idx] = RevisionWrite.Failed(w.copy()),
+                            BatchReply.Failed(_, w) => out[idx] = RevisionWrite.Failed(w.copy()),
+                        }
+                    } else {
+                        out[idx] = RevisionWrite.Failed(String("no answer"))
+                    }
+                }
+                self.sequence = max_seq
+            },
+            ok(r) => {
+                let why = problem(r)
+                for idx in encoded_idx { out[idx] = RevisionWrite.Failed(why.copy()) }
+            },
+            err(e) => {
+                for idx in encoded_idx { out[idx] = RevisionWrite.Failed(e.copy()) }
+            },
+        }
     }
 }
 
@@ -332,6 +449,7 @@ impl StorageInstance for ProviderInstance {
         self.put(ProviderSession { host: host, guard: guard, table: words, store: store })
         self.sequence = 0
         self.sections = false
+        self.batch_mutations = false
         self.callback_fault = none
         let request = StorageRequest.Open(revision, id.dimension.copy(), self.factory.format, handle)
         let why = match self.call(request) {
@@ -341,6 +459,17 @@ impl StorageInstance for ProviderInstance {
             },
             ok(StorageReply.SectionDeltas) => {
                 self.sections = true
+                self.opened = true
+                return none
+            },
+            ok(StorageReply.BatchMutations) => {
+                self.batch_mutations = true
+                self.opened = true
+                return none
+            },
+            ok(StorageReply.SectionDeltasAndBatch) => {
+                self.sections = true
+                self.batch_mutations = true
                 self.opened = true
                 return none
             },
@@ -394,6 +523,8 @@ impl StorageInstance for ProviderInstance {
     }
 
     fn batches(self) -> bool { return false }
+
+    fn batches_revisions(self) -> bool { return self.batch_mutations }
 
     fn takes_raw_sections(self) -> bool { return self.sections }
 
@@ -453,6 +584,59 @@ impl StorageInstance for ProviderInstance {
             ok(r) => RevisionWrite.Failed(problem(r)),
             err(e) => RevisionWrite.Failed(e),
         }
+    }
+
+    fn write_revisions_checked(mut self, mutations: List<JournalWrite>) -> List<RevisionWrite> {
+        var out = List<RevisionWrite>()
+        if mutations.is_empty() { return out }
+        if not self.batch_mutations or mutations.len() == 1 {
+            out.reserve(mutations.len())
+            for i in 0..mutations.len() { out.push(self.write_revision_checked(mutations[i])) }
+            return out
+        }
+        out.reserve(mutations.len())
+        for _ in mutations { out.push(RevisionWrite.Failed(String("no answer"))) }
+        var sent_idx = List<usize>()
+        var sent_bytes = 0usize
+        var i = 0usize
+        while i < mutations.len() {
+            if let fault = self.callback_fault {
+                while i < mutations.len() {
+                    out[i] = RevisionWrite.Failed(fault.copy())
+                    i += 1
+                }
+                break
+            }
+            match self.batch_item_size(mutations[i]) {
+                err(why) => {
+                    if not sent_idx.is_empty() {
+                        self.dispatch_batch_slice(mutations, mut sent_idx, sent_bytes, mut out)
+                        sent_bytes = 0usize
+                    }
+                    out[i] = RevisionWrite.Failed(why)
+                    i += 1
+                },
+                ok(sz) => {
+                    if not sent_idx.is_empty() and (sent_idx.len() >= BATCH_CALL_MAX_ITEMS or sent_bytes + sz > BATCH_CALL_MAX_BYTES) {
+                        self.dispatch_batch_slice(mutations, mut sent_idx, sent_bytes, mut out)
+                        sent_bytes = 0usize
+                        continue
+                    }
+                    if sent_idx.is_empty() and sz > BATCH_CALL_MAX_BYTES {
+                        out[i] = self.write_revision_checked(mutations[i])
+                        i += 1
+                        continue
+                    }
+                    sent_idx.push(i)
+                    sent_bytes += sz
+                    i += 1
+                },
+            }
+        }
+        if not sent_idx.is_empty() {
+            self.dispatch_batch_slice(mutations, mut sent_idx, sent_bytes, mut out)
+        }
+        return out
     }
 
     fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {

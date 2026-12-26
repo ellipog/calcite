@@ -324,6 +324,7 @@ struct MemoryInstance {
     by_section: bool = false
     // Whether it takes a chunk's sections as bytes alone.
     raw: bool = true
+    batch_revisions: bool = false
     fault: String? = none
     read: Known? = none
 }
@@ -407,6 +408,24 @@ impl StorageInstance for MemoryInstance {
         return self.write_revision_checked(mutation).problem()
     }
 
+    fn batches_revisions(self) -> bool { return self.batch_revisions }
+
+    fn write_revisions_checked(mut self, mutations: List<JournalWrite>) -> List<RevisionWrite> {
+        var (disk, put) = self.provider.take()
+        disk.calls.push("batch {mutations.len()}")
+        put.send(disk)
+        var out = List<RevisionWrite>()
+        out.reserve(mutations.len())
+        for i in 0..mutations.len() {
+            if self.fault != none {
+                out.push(RevisionWrite.Failed(self.fault!.copy()))
+            } else {
+                out.push(self.write_revision_checked(mutations[i]))
+            }
+        }
+        return out
+    }
+
     fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
         if let why = self.asked("save", some(mutation.pos.x)) { return RevisionWrite.Failed(why) }
         var (disk, put) = self.provider.take()
@@ -487,11 +506,12 @@ pub struct MemoryFactory {
     pub provider: Provider
     pub by_section: bool
     pub raw: bool = true
+    pub batch_revisions: bool = false
 }
 
 impl InstanceFactory for MemoryFactory {
     fn make(mut self) -> dyn StorageInstance {
-        return MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, raw: self.raw }
+        return MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, raw: self.raw, batch_revisions: self.batch_revisions }
     }
 }
 
@@ -557,7 +577,7 @@ pub struct World {
 
 /// Opens one in a new world, its journal of `most` bytes before it's too big. With `whole` the journal
 /// keeps what a flush covers.
-pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false, packed: u64 = PACKED_LIMIT) -> World {
+pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false, packed: u64 = PACKED_LIMIT, batch_revisions: bool = false) -> World {
     let case = "{dir}/{name}"
     new_world(case)
     let folder = "{case}/world"
@@ -571,7 +591,7 @@ pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u6
     let provider = Provider.new()
     var owners = StoreOwners.new()
     owners.set_retries_for_test(limit, retry, packed)
-    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw }
+    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw, batch_revisions: batch_revisions }
     var stores = if whole {
         owners.open_pinned(folder, pin.world, id.dimension, factory, WholeJournal { of: journal.copy() })!
     } else {
@@ -3334,6 +3354,47 @@ fn level_at(time: i64) -> Tag {
     return compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))])
 }
 
+// A provider that negotiates batched revisions receives multi-record saves in one batch call,
+// handling per-item accept, refusal (held for retry), and delta conflict (retried whole).
+fn batched_revisions_mixed_outcomes(dir: String) {
+    var w = open_world(dir, "batched-mixed", by_section: true, batch_revisions: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    let s0 = sections_with([(0, 9u8)])
+    check(chunks.write([(at(0), some(s0.encode_snapshot()!))], 1, mut lines).all_written(), "warmup save failed: {lines}")
+    let s1 = sections_with([(0, 1u8), (1, 1u8)])
+    let s2 = sections_with([(0, 2u8), (1, 2u8)])
+    let s3 = sections_with([(0, 3u8), (1, 3u8)])
+    _ = w.provider.calls()
+    check(chunks.write([(at(1), some(s1.encode_snapshot()!)), (at(2), some(s2.encode_snapshot()!)), (at(3), some(s3.encode_snapshot()!))], 1, mut lines).all_written(), "initial batched save failed: {lines}")
+    let first_calls = w.provider.calls()
+    check(first_calls.contains("batch 3"), "initial multi-chunk save did not use batched revisions: {first_calls}")
+    check(chunks.sync() == none, "flush after batched save failed")
+    check(w.provider.calls().contains("flush"), "flush after batched save was skipped")
+    holds_chunk(w.provider, 1, s1, "initial batch 1")
+    holds_chunk(w.provider, 2, s2, "initial batch 2")
+    holds_chunk(w.provider, 3, s3, "initial batch 3")
+
+    // Mixed batch: 1 accepted, 2 refused (held), 3 delta conflict (retried whole and accepted).
+    let u1 = sections_with([(0, 11u8), (1, 1u8)])
+    let u2 = sections_with([(0, 22u8), (1, 2u8)])
+    let u3 = sections_with([(0, 33u8), (1, 3u8)])
+    w.provider.refuse(["save 2", "changes 3"])
+    _ = w.provider.calls()
+    check(chunks.write([(at(1), some(u1.encode_snapshot()!)), (at(2), some(u2.encode_snapshot()!)), (at(3), some(u3.encode_snapshot()!))], 2, mut lines).all_written(), "mixed batched save failed: {lines}")
+    let mixed_calls = w.provider.calls()
+    check(mixed_calls.contains("batch 3"), "mixed multi-chunk save did not use batched revisions: {mixed_calls}")
+    holds_chunk(w.provider, 1, u1, "mixed batch accepted 1")
+    holds_chunk(w.provider, 2, s2, "mixed batch refused 2 stays old")
+    holds_chunk(w.provider, 3, u3, "mixed batch conflict 3 retried whole")
+
+    // Once refusal clears, held chunk 2 is delivered and flushed.
+    w.provider.refuse([])
+    told(mut chunks, ["refused", "taken"], "a batched refused chunk", mut lines)
+    holds_chunk(w.provider, 2, u2, "held chunk 2 after retry")
+    check(chunks.close() == none and w.close() == none, "the batched store didn't close")
+}
+
 pub fn main() {
     let dir = temp_dir()!
     for ends in [false, true] { stop_without_a_mark(dir, ends) }
@@ -3345,6 +3406,7 @@ pub fn main() {
     flushed_with_a_broken_journal(dir)
     refused_sections(dir, true)
     refused_sections(dir, false)
+    batched_revisions_mixed_outcomes(dir)
     first_saves_through_a_crash(dir)
     journal_checks_the_bytes(dir)
     past_the_limit(dir)
