@@ -15,7 +15,7 @@ Feldtypen entsprechen NBT-Tags. Ganzzahlen, Gleitkommazahlen und boolesche Werte
 
 ## status_ping
 
-Ein Client hat den Serverstatus für die Serverliste abgefragt. Änderungen an den Feldern ändern die Antwort.
+Ein Client hat den Serverstatus für die Serverliste abgefragt. Änderungen an den Feldern ändern die Antwort. Seit 1.21 schließt ein Abbruch die Verbindung ohne Antwort.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -29,10 +29,10 @@ Ein Client hat den Serverstatus für die Serverliste abgefragt. Änderungen an d
 | `online` | `i32` | ja | Die angezeigte Spielerzahl. |
 | `max_players` | `i32` | ja | Die angezeigte maximale Spielerzahl. |
 | `version_name` | `str` | ja | Der angezeigte Versionsname. |
-| `sample` | `list:str` | ja | Navnene en klient viser under pekeren på spillertallet. De første 100 sendes, på opptil 256 byte hver. |
-| `hide_players` | `bool` | ja | Om tallene og navnene skal utelates, slik at klientene viser `???`. |
-| `icon` | `str` | ja | Et ikon som vises i stedet for serverens eget: en PNG på 64 × 64 i base64. Det utelates til en behandler gir et. Et tomt viser ingen, og et som ikke er base64 eller er over 64 KiB, endrer ingenting. Optional. |
-| `contact` | `str` | ja | Hvordan man når dem som driver serveren, `status-contact-details` i `server.properties`. Tom for ingen, og en på over 1 KiB endrer ingenting. Lagt til i Calcite 1.31. |
+| `sample` | `list:str` | ja | Die Namen, die ein Client beim Zeigen auf die Spielerzahl auflistet. Gesendet werden die ersten 100 mit je höchstens 256 Bytes. |
+| `hide_players` | `bool` | ja | Ob Zahlen und Namen weggelassen werden, sodass Clients `???` zeigen. |
+| `icon` | `str` | ja | Ein Symbol anstelle des servereigenen, ein PNG mit 64 mal 64 Pixeln in Base64. Entfällt, bis ein Handler eines angibt. Ein leeres zeigt keines. Eines, das kein Base64 oder größer als 64 KiB ist, ändert nichts. Optional. |
+| `contact` | `str` | ja | Wie der Serverbetreiber zu erreichen ist, `status-contact-details` in `server.properties`. Leer für keine Angabe. Ein Wert über 1 KiB ändert nichts. Neu in Calcite 1.31. |
 
 ## pre_auth
 
@@ -74,7 +74,7 @@ Ein Spieler ist dem Server beigetreten und befindet sich in der Welt. Bei Spiele
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `message` | `text` | ja | Die Beitrittsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
-| `to_player` | `bool` | ja | Sendes aldri. Sett den til true for at meldingen også skal gå til spilleren som kom inn, som ellers ikke får den, som i vanilla. Siden 1.31. Optional. |
+| `to_player` | `bool` | ja | Wird nie gesendet. Setze true, damit auch der beitretende Spieler die Nachricht erhält. Sonst erhält er sie wie in Vanilla nicht. Neu in Calcite 1.31. Optional. |
 
 ## player_quit
 
@@ -88,7 +88,7 @@ Ein Spieler hat den Server verlassen.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `message` | `text` | ja | Die Abschiedsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
-| `kicked` | `bool` | nein | Om spilleren forlater spillet fordi noen kastet ut spilleren. Utelates ellers. Siden 1.31. Optional. |
+| `kicked` | `bool` | nein | Ob er geht, weil er geworfen wurde. Entfällt sonst. Seit 1.31. Optional. |
 
 ## player_kick
 
@@ -102,9 +102,9 @@ Ein Spieler soll vom Server geworfen werden. Bei einem Abbruch bleibt er verbund
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `reason` | `text` | ja | Der Grund, den der Spieler sieht. |
-| `by_plugin` | `bool` | nein | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.31. |
-| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet. Mens en plugin som følger Paper kjører, er navnet i den uten noe å klikke på, som der. Utelates det, får ingen beskjed. Siden 1.31. Optional. |
-| `cause` | `str` | nein | Hvorfor: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` når de ikke står på en hviteliste som håndheves, `idle` når de ikke har gjort noe på for lenge, eller `flying`, når serveren kaster ut noen som svever for lenge. Alle unntatt de to første kommer bare mens en plugin med `whole_world` er lastet. Siden 1.31. Optional. |
+| `by_plugin` | `bool` | nein | Ob ein Plugin es mit `player_kick` verlangt hat und nicht `/kick`. Seit 1.31. |
+| `leave_message` | `text` | ja | Was alle anderen erfahren, wenn er geht. Solange ein Plugin läuft, das sich nach Paper richtet, ist der Name darin wie dort nicht anklickbar. Ohne Angabe erfährt es niemand. Seit 1.31. Optional. |
+| `cause` | `str` | nein | Der Grund: `command` für `/kick`, `plugin`, `ban` für `/ban`, `ip_ban` für `/ban-ip`, `whitelist`, wenn er auf einer durchgesetzten Whitelist fehlt, `idle` nach zu langer Untätigkeit oder `flying`, wenn der Server jemanden wirft, der zu lange schwebt. Alle außer den ersten beiden kommen nur, solange ein Plugin mit `whole_world` geladen ist. Seit 1.31. Optional. |
 
 ## player_move_block
 
@@ -136,9 +136,9 @@ Ein Spieler wird gleich teleportiert.
 | `to` | `vec3` | ja | Das Ziel. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Die Zielwelt des Spielers. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nein | Der Grund für die Teleportation. |
-| `gateway` | `block_pos` | nein | Ende-porten som sender dem, i verdenen de er i. Sendes av verter fra 1.31. Optional. |
-| `yaw` | `f32` | ja | Hvilken vei de kommer til å se, i grader. Med `facing` i `/tp` snur de seg først når de er framme, så da er det veien de ser før det. Sendes av verter fra 1.31. Optional. |
-| `pitch` | `f32` | ja | Hvor langt opp eller ned de kommer til å se, i grader. Sendes av verter fra 1.31. Optional. |
+| `gateway` | `block_pos` | nein | Das Endtransitportal in seiner jetzigen Welt, das ihn mitnimmt. Hosts ab 1.31 senden es. Optional. |
+| `yaw` | `f32` | ja | In welche Richtung er blicken wird, in Grad. Mit `facing` in `/tp` dreht er sich erst am Ziel. Dann ist es die Blickrichtung davor. Hosts ab 1.31 senden es. Optional. |
+| `pitch` | `f32` | ja | Wie weit er nach oben oder unten blicken wird, in Grad. Hosts ab 1.31 senden es. Optional. |
 
 ## player_change_world
 
@@ -167,12 +167,12 @@ Ein Spieler respawnt.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `world` | [`handle:world`](README.md#handles) | ja | Die Welt, in der der Spieler respawnt. |
 | `at` | `vec3` | ja | Die Respawn-Position des Spielers. |
-| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. Siden 1.31. |
-| `pitch` | `f32` | ja | Hvor langt opp eller ned. Siden 1.31. |
-| `kind` | `str` | nein | Hva de kommer tilbake ved: `bed`, `anchor`, `forced` for et sted en kommando eller en plugin ga dem, eller `world`. Siden 1.31. |
-| `missing` | `bool` | nein | Om sengen eller ankeret deres er borte. Siden 1.31. |
-| `ends` | `bool` | nein | Om de kommer fra rulleteksten i Enden og ikke fra døden. Siden 1.31. |
-| `asked` | `bool` | nein | Om det er en plugin som får spilleren til å gjenoppstå, og ikke klienten. Siden 1.31. |
+| `yaw` | `f32` | ja | In welche Richtung er blicken wird. Seit 1.31. |
+| `pitch` | `f32` | ja | Wie weit nach oben oder unten. Seit 1.31. |
+| `kind` | `str` | nein | Woran er wieder einsteigt: `bed`, `anchor`, `forced` für einen von Befehl oder Plugin festgelegten Ort oder `world`. Seit 1.31. |
+| `missing` | `bool` | nein | Ob sein Bett oder Anker fehlt. Seit 1.31. |
+| `ends` | `bool` | nein | Ob er aus dem Abspann des Endes kommt und nicht nach dem Tod. Seit 1.31. |
+| `asked` | `bool` | nein | Ob ein Plugin den Wiedereinstieg auslöst und nicht der Client. Seit 1.31. |
 
 ## player_chat
 
@@ -201,7 +201,7 @@ Ein Befehl wird gleich ausgeführt, entweder von einem Spieler in seiner Region 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Befehl gesendet hat. Bei Konsolenbefehlen entfällt dieses Feld. Optional. |
 | `command` | `str` | ja | Der Befehl ohne den vom Spieler eingegebenen Schrägstrich `/`. Beginnt er nach einer Änderung mit `/`, wird er nur ausgeführt, wenn ein Plugin einen entsprechenden Befehl wie `//set` registriert hat. Andernfalls wird er verworfen. |
-| `rcon` | `bool` | nein | Om den kom over RCON. Utelates ellers. Optional. |
+| `rcon` | `bool` | nein | Ob er über RCON kam. Entfällt, wenn nicht. Optional. |
 
 ## player_interact_block
 
@@ -218,7 +218,7 @@ Ein Spieler hat einen Gegenstand auf einen Block angewendet oder den Block mit l
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Blockseite. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
 | `item` | `item` | nein | Der Gegenstand in der Hand. Entfällt bei leerer Hand. Optional. |
-| `at` | `vec3` | nein | Hvor på blokken vedkommende klikket, som et sted i verdenen. Siden 1.31. |
+| `at` | `vec3` | nein | Die angeklickte Stelle des Blocks als Position in der Welt. Seit 1.31. |
 
 ## player_interact_entity
 
@@ -233,7 +233,7 @@ Ein Spieler hat einen Gegenstand auf eine Entität angewendet oder sie mit leere
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
-| `at` | `vec3` | nein | Hvor på entiteten vedkommende klikket, målt fra føttene dens. Siden 1.31. |
+| `at` | `vec3` | nein | Die angeklickte Stelle der Entität, von ihren Füßen aus. Seit 1.31. |
 
 ## block_break
 
@@ -266,8 +266,8 @@ Ein Spieler platziert einen Block. Das Ereignis tritt ein, bevor der Server den 
 | `pos` | `block_pos` | nein | Position des platzierten Blocks. |
 | `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands. |
 | `against` | `block_pos` | nein | Der Block, an dem der neue Block platziert wurde. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder blokken. Siden 1.31. |
-| `data` | `nbt` | ja | Det blokkentiteten kommer til å ha, slik gjenstanden gir den det og slik `block_entity_nbt_read` ville vist det. Mangler for en blokk uten en. Det en behandler setter, får den når blokken er plassert. `id`, `x`, `y` og `z` kan ikke endres. Siden 1.31. Optional. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die den Block hält. Seit 1.31. |
+| `data` | `nbt` | ja | Was seine Blockentität enthalten wird, wie der Gegenstand es vorgibt und `block_entity_nbt_read` es zeigen würde. Fehlt bei einem Block ohne Blockentität. Was ein Handler setzt, erhält sie, sobald der Block gesetzt ist. `id`, `x`, `y` und `z` lassen sich nicht ändern. Seit 1.31. Optional. |
 
 ## item_drop
 
@@ -281,10 +281,10 @@ Ein Spieler lässt einen Gegenstand fallen. Bei einem Abbruch bleibt der Gegenst
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `item` | `item` | ja | Der fallen gelassene Stapel. |
-| `uuid` | `str` | nein | UUID-en gjenstandsenheten kommer til å ha. Den er ikke i verdenen ennå. Optional. |
-| `entity_id` | `i32` | nein | Nummeret klientene kommer til å kjenne den under. Optional. |
-| `nbt` | `nbt` | ja | Det den enheten kommer til å lagre, slik `entity_nbt_read` ville gitt det, men uten stabelen. Endringer flettes inn i den når den kommer til verden. `id`, `UUID` og `Pos` kan ikke endres. Optional. |
-| `spawns` | `bool` | ja | Sett til usann for å la stabelen forsvinne: den går ut av inventaret, og ingenting kommer til verden. Avbryting går foran. Optional. |
+| `uuid` | `str` | nein | Die UUID, die die Gegenstandsentität haben wird. Sie ist noch nicht in der Welt. Optional. |
+| `entity_id` | `i32` | nein | Die Nummer, unter der Clients sie kennen werden. Optional. |
+| `nbt` | `nbt` | ja | Was diese Entität speichern wird, in der Form von `entity_nbt_read`, aber ohne den Stapel. Änderungen werden beim Spawnen damit zusammengeführt. `id`, `UUID` und `Pos` lassen sich nicht ändern. Optional. |
+| `spawns` | `bool` | ja | Setze false, damit der Stapel verschwindet: Er verlässt das Inventar, und nichts spawnt. Ein Abbruch hat Vorrang. Optional. |
 
 ## item_pickup
 
@@ -311,9 +311,9 @@ Ein Spieler hat etwas gegessen oder getrunken. Bei einem Abbruch behält er den 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
-| `item` | `item` | ja | Der Gegenstandsstapel. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden den er i. Optional. |
-| `replacement` | `item` | ja | Det som er i den hånden etterpå, hvis det skal være noe annet enn vanlig. Optional. |
+| `item` | `item` | ja | Der Stapel. Ein anderer wird an seiner Stelle gegessen, und dessen Rest liegt danach in der Hand. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, in der er ist. Optional. |
+| `replacement` | `item` | ja | Was danach in dieser Hand liegt, wenn es etwas anderes als sonst sein soll. Optional. |
 
 ## inventory_click
 
@@ -331,10 +331,10 @@ Ein Spieler hat in einen geöffneten Behälter oder in sein Inventar geklickt. D
 | `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die mit dem Klick ausgeführte Aktion. |
 | `carried` | `item` | nein | Der Stapel am Mauszeiger. Entfällt bei leerem Stapel. Optional. |
-| `menu` | `i64` | nein | Tallet til menyen, slik `menu_info` gir det. Optional. |
-| `accepts` | `bool` | nein | Om plassen tar imot det klikket ville lagt der: det på pekeren eller, ved et bytte, det i den andre plassen. Utelates utenfor vinduet. Optional. |
-| `gives` | `bool` | nein | Om spilleren kan ta det som ligger i plassen. Optional. |
-| `most` | `i32` | nein | Hvor mange av det klikket ville lagt der, plassen har rom til. Optional. |
+| `menu` | `i64` | nein | Die Nummer des Menüs, wie `menu_info` sie liefert. Optional. |
+| `accepts` | `bool` | nein | Ob der Slot annimmt, was der Klick hineinlegen würde: was am Cursor hängt oder bei einem Tausch im anderen Slot liegt. Entfällt außerhalb des Fensters. Optional. |
+| `gives` | `bool` | nein | Ob der Spieler nehmen darf, was im Slot liegt. Optional. |
+| `most` | `i32` | nein | Wie viele Gegenstände der Slot von dem fasst, was der Klick hineinlegen würde. Optional. |
 
 ## container_open
 
@@ -349,8 +349,8 @@ Ein Spieler öffnet einen Container.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `pos` | `block_pos` | nein | Der Block des Containers. Bei Containern ohne Block, etwa dem einer Entität, entfällt dieses Feld. Optional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nein | Das Inventar des Containers. |
-| `info` | `nbt` | nein | Det `menu_info` kommer til å si om menyen, utelatt for en virtuell. Optional. |
-| `title` | `text` | ja | Tittelen spilleren ser. Optional. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagen wird. Entfällt bei einem virtuellen Menü. Optional. |
+| `title` | `text` | ja | Der Titel, den der Spieler sieht. Optional. |
 
 ## container_close
 
@@ -364,8 +364,8 @@ Ein Spieler hat einen Container geschlossen.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nein | Das Inventar des Containers. |
-| `info` | `nbt` | nein | Det `menu_info` sa om menyen. Optional. |
-| `reason` | `str` | nein | Hvorfor den ble lukket: `player`, `open_new` for en annen meny, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` eller `unknown`. Optional. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü gesagt hat. Optional. |
+| `reason` | `str` | nein | Warum es geschlossen wurde: `player`, `open_new` für ein anderes Menü, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` oder `unknown`. Optional. |
 
 ## craft_item
 
@@ -427,15 +427,15 @@ Ein Spieler oder Mob erleidet gleich Schaden. Ein Abbruch macht den Treffer voll
 | `attacker` | [`handle:entity`](README.md#handles) | nein | Die angreifende Entität, sofern vorhanden. Optional. |
 | `amount` | `f32` | ja | Schaden vor Berücksichtigung von Schild und Rüstung. Während der Unverwundbarkeitszeit zählt nur der Schaden, der den des letzten Treffers übersteigt. Der Wert muss endlich und mindestens 0 sein. |
 | `knockback` | `f64` | ja | Stärke des mit dem Schaden verbundenen Rückstoßes. Der Wert muss endlich und mindestens 0 sein. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.31. Optional. |
-| `guards` | `nbt` | nein | Det som beskytter den, hver del en double som mangler når den ikke gjør noe. Det som fortsatt skal trekkes fra `amount`, i denne rekkefølgen: `shield`, delen et hevet skjold tar, `armor` og `toughness`, poengene, `resistance` og `enchantments`, delen hver av dem tar, og `absorption`, poengene. Det som allerede er med i `amount`: `last`, det forrige treff dekker, `cold`, hvor mye mer kulde skader den, og `hat`, delen hjelmen tar. Lagt til i Calcite 1.31. Optional. |
-| `final` | `f32` | ja | Sendes aldri. Sett det for å få trukket fra akkurat så mye, uansett beskyttelse, men absorpsjon tar fortsatt sin del først. Et endelig tall på minst 0. Lagt til i Calcite 1.31. Optional. |
-| `critical` | `bool` | nein | Om det er et kritisk treff fra en spiller. Lagt til i Calcite 1.31. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | nein | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.31. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
+| `guards` | `nbt` | nein | Was die Entität schützt, jeweils als Double und ausgelassen, wenn es nichts bewirkt. Noch von `amount` abzuziehen sind in dieser Reihenfolge: `shield`, der Anteil eines erhobenen Schilds, `armor` und `toughness`, jeweils in Punkten, `resistance` und `enchantments`, jeweils als Anteil, und `absorption` in Punkten. In `amount` schon enthalten sind `last`, was der letzte Treffer abdeckt, `cold`, wie viel stärker Kälte schadet, und `hat`, der Anteil des Helms. Neu in Calcite 1.31. Optional. |
+| `final` | `f32` | ja | Wird nie gesendet. Setze es, damit genau so viel Schaden abgezogen wird, egal was die Entität schützt. Nur Absorption nimmt weiterhin zuerst ihren Teil. Endlich und mindestens 0. Neu in Calcite 1.31. Optional. |
+| `critical` | `bool` | nein | Ob es ein kritischer Treffer eines Spielers ist. Neu in Calcite 1.31. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | nein | Was die Entität getroffen hat, wenn das nicht `attacker` ist, etwa der Pfeil. Hosts ab 1.21 senden es. Optional. |
 
 ## entity_death
 
-Ein Mob ist gestorben.
+Ein Mob stirbt gerade. Bei einem Abbruch bleibt er mit `revive` Gesundheit am Leben und lässt nichts fallen (neu in Calcite 1.31). Der Abschuss ist dann schon angerechnet, und ein Plünderer hat seinen Überfall verlassen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -451,11 +451,11 @@ Ein Mob ist gestorben.
 | `source` | [`handle:registry_entry`](README.md#handles) | nein | Die tödliche Schadensart, sofern bekannt. Optional. |
 | `attacker` | [`handle:player`](README.md#handles) | nein | Der verbundene Spieler, der den tödlichen Schaden verursacht hat, sofern bekannt. Die Tötung kann jemand anderem angerechnet werden. Optional. |
 | `direct` | `bool` | nein | Ob die verursachende Entität den Schaden selbst zugefügt hat, sofern beide Entitäten bekannt sind. Optional. |
-| `revive` | `f32` | ja | Helsen den sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste den kan ha. Mangler feltet, får den full helse. Lagt til i Calcite 1.31. Optional. |
-| `sound` | `str` | ja | ID-en til lyden den dør med, for eksempel `minecraft:entity.zombie.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.31. Optional. |
-| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `hostile`. Lagt til i Calcite 1.31. Optional. |
-| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.31. Optional. |
-| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.31. Optional. |
+| `revive` | `f32` | ja | Die Gesundheit, die ihm bei einem Abbruch bleibt, mehr als 0 und höchstens sein Maximum. Ohne Angabe das Maximum. Neu in Calcite 1.31. Optional. |
+| `sound` | `str` | ja | Die ID des Todesgeräuschs, etwa `minecraft:entity.zombie.death`. Ohne Angabe ist nichts zu hören. Neu in Calcite 1.31. Optional. |
+| `sound_category` | `str` | ja | Als was das Geräusch abgespielt wird, mit dem Namen aus `/playsound`, etwa `hostile`. Neu in Calcite 1.31. Optional. |
+| `sound_volume` | `f32` | ja | Seine Lautstärke, 1 ist normal. Neu in Calcite 1.31. Optional. |
+| `sound_pitch` | `f32` | ja | Seine Tonhöhe, 1 ist normal. Neu in Calcite 1.31. Optional. |
 
 ## entity_heal
 
@@ -509,11 +509,11 @@ Ein Projektil trifft gleich eine Entität oder einen Block. Brichst du einen Tre
 | `projectile` | [`handle:entity`](README.md#handles) | nein | Das Projektil. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die getroffene Entität, sofern vorhanden. Optional. |
 | `pos` | `block_pos` | nein | Der getroffene Block, sofern vorhanden. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Siden av den blokken. Lagt til i Calcite 1.31. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite dieses Blocks. Neu in Calcite 1.31. Optional. |
 
 ## explosion
 
-Eine Explosion steht bevor, die Blöcke zerstört und Entitäten Schaden zufügt. Ein Abbruch verhindert auch das Explosionsgeräusch. Ein Handler kann Blöcke aus `blocks` entfernen. Hinzugefügte Blöcke werden ignoriert. Wenn du `power` änderst, berechnet der Server die betroffenen Blöcke neu und ignoriert `blocks`. Mit `world_guards_set` kannst du Explosionen in einem Gebiet ohne Handler-Aufruf verhindern.
+Eine Explosion steht bevor, die Blöcke zerstört und Entitäten Schaden zufügt. Ein Abbruch verhindert sie vollständig, auch das Geräusch. Ein Creeper, dessen Explosion abgebrochen wird, bleibt und ist nicht mehr gezündet. Ein Handler kann Blöcke aus `blocks` entfernen. Hinzugefügte Blöcke werden ignoriert. Wenn du `power` änderst, berechnet der Server die betroffenen Blöcke neu und ignoriert `blocks`. Mit `world_guards_set` kannst du Explosionen in einem Gebiet ohne Handler-Aufruf verhindern.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -529,14 +529,14 @@ Eine Explosion steht bevor, die Blöcke zerstört und Entitäten Schaden zufügt
 | `cause` | `i32` | nein | Explosionsursache nach der Nummerierung von `world_guards_set`. 4 steht für TNT, 5 für einen Creeper, 6 für einen Feuerball, 7 für den Wither und 8 für alle anderen Ursachen. Hosts ab 1.11 senden dieses Feld. Optional. |
 | `source` | `str` | nein | Typ der explodierten Entität, etwa `minecraft:tnt`. Das Feld bleibt leer, wenn keine Entität explodiert ist, etwa bei einem Bett. Hosts ab 1.11 senden dieses Feld. Optional. |
 | `actor` | `nbt` | nein | Wer die Explosion ausgelöst hat, sofern dem Server bekannt. Der Compound enthält die `uuid` als vier Ganzzahlen. Hosts ab 1.11 senden dieses Feld. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Tent TNT og enderkrystaller er borte da. Sendes av verter fra 1.31. Optional. |
-| `uuid` | `str` | nein | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Sendes av verter fra 1.31. Optional. |
-| `fire` | `bool` | ja | Om den etterlater ild der den ødelegger blokker. Sendes av verter fra 1.31. Optional. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.31. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die explodierte Entität, wenn sie noch in der Welt ist. Gezündetes TNT und Enderkristalle sind dann schon verschwunden. Hosts ab 1.21 senden es. Optional. |
+| `uuid` | `str` | nein | Die UUID der explodierten Entität, verschwunden oder nicht, sofern der Server sie kennt. Hosts ab 1.21 senden es. Optional. |
+| `fire` | `bool` | ja | Ob sie dort Feuer hinterlässt, wo sie Blöcke zerstört. Hosts ab 1.21 senden es. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
 
 ## entity_target
 
-Ein Mob wählt ein neues Ziel. Der Server löst dieses Ereignis bisher nicht aus.
+Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,8 @@ Ein Mob wählt ein neues Ziel. Der Server löst dieses Ereignis bisher nicht aus
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Das neue Ziel. Entfällt, wenn es kein Ziel gibt. Optional. |
-| `was` | [`handle:entity`](README.md#handles) | nein | Målet den har. Utelates hvis den ikke har noe. Sendes av verter fra 1.31. Optional. |
-| `why` | `str` | nein | Hvorfor: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` når den gir opp målet. Sendes av verter fra 1.31. Optional. |
+| `was` | [`handle:entity`](README.md#handles) | nein | Das bisherige Ziel, entfällt ohne Ziel. Hosts ab 1.21 senden es. Optional. |
+| `why` | `str` | nein | Der Grund: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` oder `reinforcement_target`. Lässt der Mob ab, `forgot_target` oder `target_died`. Hosts ab 1.21 senden es. Optional. |
 
 ## portal_use
 
@@ -561,12 +561,12 @@ Ein Spieler oder eine andere Entität steht kurz vor dem Durchqueren eines Porta
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
-| `to` | [`handle:world`](README.md#handles) | ja | Die Zielwelt der Entität. |
-| `kind` | `str` | nein | Hva slags: `nether`, `end` eller `gateway`. Sendes av verter fra 1.31. Optional. |
-| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal, som da sender dem til akkurat det stedet. Sendes av verter fra 1.31. Optional. |
-| `search_radius` | `i32` | ja | Hvor langt unna den leter etter en portal der, i blokker, høyst 256. Bare for en Nether-portal, siden 1.31. Optional. |
-| `creates` | `bool` | ja | Om det bygges en portal når ingen finnes. Uten en går de ingen steder. Bare for en Nether-portal, siden 1.31. Optional. |
-| `creation_radius` | `i32` | ja | Hvor langt unna den leter etter plass til å bygge en, høyst 64. Bare for en Nether-portal, siden 1.31. Optional. |
+| `to` | [`handle:world`](README.md#handles) | ja | Die Zielwelt der Entität. Änderbar bei einem Netherportal und wenn ein Spieler durch ein Endportal geht. Sonst liefert die Änderung `denied`. Nur ein Spieler kann innerhalb seiner jetzigen Welt versetzt werden, eine andere Entität bleibt, wo sie ist. |
+| `kind` | `str` | nein | Welche Art: `nether`, `end` oder `gateway`. Hosts ab 1.21 senden es. Optional. |
+| `at` | `vec3` | ja | Wohin es führt, bevor dort nach einem Ausgang gesucht wird. Änderbar bei einem Netherportal und wenn ein Spieler durch ein Endportal geht, das dann genau an diese Stelle führt. Hosts ab 1.21 senden es. Optional. |
+| `search_radius` | `i32` | ja | Wie weit dort nach einem Portal gesucht wird, in Blöcken, höchstens 256. Nur bei einem Netherportal, seit 1.21. Optional. |
+| `creates` | `bool` | ja | Ob ein Portal gebaut wird, wenn dort keines ist. Ohne Portal geht es nirgendwohin. Nur bei einem Netherportal, seit 1.21. Optional. |
+| `creation_radius` | `i32` | ja | Wie weit nach Platz für einen Bau gesucht wird, höchstens 64. Nur bei einem Netherportal, seit 1.21. Optional. |
 
 ## chunk_load
 
@@ -581,8 +581,8 @@ Ein Chunk wurde in die Region geladen.
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nein | Der Chunk. |
 | `generated` | `bool` | nein | Ob der Chunk gerade erst generiert wurde. |
-| `x` | `i32` | nein | X-en dens, i chunker. Sendes av verter fra 1.31. Optional. |
-| `z` | `i32` | nein | Z-en dens, i chunker. Sendes av verter fra 1.31. Optional. |
+| `x` | `i32` | nein | Sein X, in Chunks. Hosts ab 1.21 senden es. Optional. |
+| `z` | `i32` | nein | Sein Z, in Chunks. Hosts ab 1.21 senden es. Optional. |
 
 ## chunk_unload
 
@@ -596,8 +596,8 @@ Ein Chunk wird gleich entladen.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nein | Der Chunk. |
-| `x` | `i32` | nein | X-en dens, i chunker. Sendes av verter fra 1.31. Optional. |
-| `z` | `i32` | nein | Z-en dens, i chunker. Sendes av verter fra 1.31. Optional. |
+| `x` | `i32` | nein | Sein X, in Chunks. Hosts ab 1.21 senden es. Optional. |
+| `z` | `i32` | nein | Sein Z, in Chunks. Hosts ab 1.21 senden es. Optional. |
 
 ## block_physics
 
@@ -659,9 +659,9 @@ Das Wetter der Welt ändert sich.
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `raining` | `bool` | ja | Ob es regnet. |
 | `thundering` | `bool` | ja | Ob es donnert. |
-| `was_raining` | `bool` | nein | Om det regnet før. Sendes av verter fra 1.31. Optional. |
-| `was_thundering` | `bool` | nein | Om det tordnet før. Sendes av verter fra 1.31. Optional. |
-| `cause` | `i32` | nein | Hva som endrer det: 0 for været selv, 1 for en natt noen sov gjennom, 2 for en plugin og 3 for en kommando. Sendes av verter fra 1.31. Optional. |
+| `was_raining` | `bool` | nein | Ob es vorher geregnet hat. Hosts ab 1.21 senden es. Optional. |
+| `was_thundering` | `bool` | nein | Ob es vorher gewittert hat. Hosts ab 1.21 senden es. Optional. |
+| `cause` | `i32` | nein | Was es ändert: 0 das Wetter selbst, 1 eine durchschlafene Nacht, 2 ein Plugin und 3 ein Befehl. Hosts ab 1.21 senden es. Optional. |
 
 ## tick_start
 
@@ -686,8 +686,8 @@ Die Weltphase eines Ticks ist in allen Regionen und in der globalen Phase abgesc
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
 | `tick` | `i64` | nein | Die Spielzeit. |
-| `took` | `i64` | nein | Hvor lenge ticken har vart til nå, i nanosekunder. Lagt til i Calcite 1.31. |
-| `left` | `i64` | nein | Hvor lenge det er til neste tick skal starte, i nanosekunder. Under 0 hvis den er forsinket. Lagt til i Calcite 1.31. |
+| `took` | `i64` | nein | Wie lange der Tick bisher gedauert hat, in Nanosekunden. Neu in Calcite 1.31. |
+| `left` | `i64` | nein | Wie lange es bis zum nächsten Tick dauert, in Nanosekunden, unter 0 bei Verspätung. Neu in Calcite 1.31. |
 
 ## datapack_reload
 
@@ -752,7 +752,7 @@ Ein weiteres Plugin wurde deaktiviert oder entladen.
 
 ## player_login
 
-Ein Client hat sich angemeldet. Der Server hat Sperrliste, Whitelist und freie Plätze geprüft. Lehnt der Server die Anmeldung ab, ist das Ereignis bereits mit der Begründung des Servers als abgebrochen markiert. Wenn du das Ereignis abbrichst, wird die Anmeldung mit dem angegebenen Grund abgelehnt. Hebst du den Abbruch auf, darf der Client die fehlgeschlagene Prüfung passieren. Alle anderen Prüfungen gelten weiterhin.
+Ein Client hat sich angemeldet. Der Server hat Sperrliste, Whitelist und freie Plätze geprüft. Lehnt der Server die Anmeldung ab, ist das Ereignis bereits mit der Begründung des Servers als abgebrochen markiert. Wenn du das Ereignis abbrichst, wird die Anmeldung mit dem angegebenen Grund abgelehnt. Hebst du den Abbruch auf, darf der Client die fehlgeschlagene Prüfung passieren. Alle anderen Prüfungen gelten weiterhin. Der Server steht für die Handler still. Sie können also eine Datenbank oder das Web abfragen und mit `async_wait` auf die Antwort warten. Kein anderes Anmeldeereignis erlaubt das.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -792,9 +792,9 @@ Dieser Prozess hat bei einem Hot Restart einen Spieler übernommen. Das Ereignis
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `how` | [`enum:Adoption`](types.md#adoption) | nein | Wie der Spieler in diesen Prozess gelangt ist. |
-| `connection` | [`handle:connection`](README.md#handles) | nein | Tilkoblingen. |
-| `address` | `str` | nein | Klientens adresse, eller den videresendte adressen bak en proxy. |
-| `transferred` | `bool` | nein | Om klienten kom via en overføring. |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Seine Verbindung. |
+| `address` | `str` | nein | Die Adresse des Clients, hinter einem Proxy die weitergeleitete Adresse. |
+| `transferred` | `bool` | nein | Ob die Verbindung durch einen Servertransfer zustande kam. |
 
 ## player_move
 
@@ -827,9 +827,9 @@ Ein Spieler hat Vorschläge für einen Befehl angefordert. Der Host sendet die e
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `command` | `str` | nein | Die Eingabe des Spielers ohne den führenden Schrägstrich. |
 | `suggestions` | `list:str` | ja | Die Vorschläge, die jeweils den gleichen Bereich des Befehls ersetzen. |
-| `from` | `i32` | ja | Hvor den delen begynner i `command`, talt i UTF-16-enheter. Den holdes innenfor kommandoen. Lagt til i Calcite 1.31. |
-| `length` | `i32` | ja | Hvor lang den delen er, i UTF-16-enheter. Lagt til i Calcite 1.31. |
-| `tooltips` | `list:nbt` | ja | Det klienten viser om et forslag under pekeren: en liste med compounds, hver med forslaget som `text` og en tekstkomponent som `tooltip`. Forslag uten slik tekst er ikke med. Lagt til i Calcite 1.31. |
+| `from` | `i32` | ja | Wo dieser Bereich in `command` beginnt, in UTF-16-Einheiten. Er wird auf den Befehl begrenzt. Neu in Calcite 1.31. |
+| `length` | `i32` | ja | Wie lang dieser Bereich ist, in UTF-16-Einheiten. Neu in Calcite 1.31. |
+| `tooltips` | `list:nbt` | ja | Was der Client beim Zeigen auf einen Vorschlag anzeigt: eine Liste von Compounds mit dem Vorschlag als `text` und einer Textkomponente als `tooltip`. Vorschläge ohne Hinweis stehen nicht darin. Neu in Calcite 1.31. |
 
 ## virtual_interact
 
@@ -850,7 +850,7 @@ Ein Spieler hat eine vom Plugin erzeugte virtuelle Entität angegriffen oder mit
 
 ## player_death
 
-Ein Spieler ist gestorben. Gegenstände mit dem Fluch des Verschwindens sind bereits verschwunden, andere Gegenstände noch nicht gefallen. Bei aktiviertem `keepInventory` oder im Zuschauermodus bleibt `drops` leer und `xp` beträgt 0. Beute aus separaten Beutetabellen ist in `drops` nicht enthalten.
+Ein Spieler stirbt gerade. Noch hat es niemand erfahren, und nichts ist gefallen. Bei einem Abbruch bleibt er mit `revive` Gesundheit am Leben, und sonst geschieht nichts (neu in Calcite 1.31). Bei aktiviertem `keepInventory` oder im Zuschauermodus bleibt `drops` leer und `xp` beträgt 0. Gegenstände mit dem Fluch des Verschwindens und Beute aus separaten Beutetabellen sind in `drops` nicht enthalten.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -867,20 +867,20 @@ Ein Spieler ist gestorben. Gegenstände mit dem Fluch des Verschwindens sind ber
 | `direct` | `bool` | nein | Ob die verursachende Entität den Schaden selbst zugefügt hat, sofern beide Entitäten bekannt sind. Optional. |
 | `killer` | [`handle:player`](README.md#handles) | nein | Der verbundene Spieler, dem die Tötung angerechnet wird, sofern vorhanden. Optional. |
 | `weapon` | `item` | nein | Momentaufnahme der Waffe des Spielers, dem die Tötung angerechnet wird, zum Todeszeitpunkt. Optional. |
-| `message` | `text` | ja | Det alle får vite, og som dødsskjermen viser. Mangler feltet, får ingen vite noe, og skjermen gir ingen grunn. Lagt til i Calcite 1.31. Optional. |
-| `screen_message` | `text` | ja | Det dødsskjermen viser i stedet for `message`. Lagt til i Calcite 1.31. Optional. |
-| `show_messages` | `bool` | ja | Om `message` vises i det hele tatt, slik `showDeathMessages` sier hvis ingen håndterer endrer det. Lagt til i Calcite 1.31. Optional. |
-| `keep_inventory` | `bool` | ja | Om spilleren beholder det de bærer, slik `keepInventory` sier hvis ingen håndterer endrer det. `drops` slippes uansett. Lagt til i Calcite 1.31. Optional. |
-| `keep_level` | `bool` | ja | Om spilleren beholder erfaringen sin, slik `keepInventory` sier hvis ingen håndterer endrer det. `xp` slippes uansett. Lagt til i Calcite 1.31. Optional. |
-| `keep_items` | `list:item` | ja | Items spilleren sitter igjen med når de mister resten. Ta dem ut av `drops`, ellers blir det to av hver. Lagt til i Calcite 1.31. Optional. |
-| `respawn_xp` | `i32` | ja | Erfaringspoeng spilleren får når de respawner, med mindre `keep_level` er på. Lagt til i Calcite 1.31. Optional. |
-| `respawn_level` | `i32` | ja | Nivået spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.31. Optional. |
-| `respawn_total_xp` | `i32` | ja | Den samlede erfaringen spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.31. Optional. |
-| `revive` | `f32` | ja | Helsen spilleren sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste de kan ha. Mangler feltet, får de full helse. Lagt til i Calcite 1.31. Optional. |
-| `sound` | `str` | ja | ID-en til lyden andre hører når spilleren dør, for eksempel `minecraft:entity.player.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.31. Optional. |
-| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `player`. Lagt til i Calcite 1.31. Optional. |
-| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.31. Optional. |
-| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.31. Optional. |
+| `message` | `text` | ja | Was alle erfahren und der Todesbildschirm zeigt. Ohne Angabe erfährt es niemand, und der Bildschirm nennt keinen Grund. Neu in Calcite 1.31. Optional. |
+| `screen_message` | `text` | ja | Was der Todesbildschirm anstelle von `message` zeigt. Neu in Calcite 1.31. Optional. |
+| `show_messages` | `bool` | ja | Ob `message` überhaupt gezeigt wird. Entspricht `showDeathMessages`, solange kein Handler es ändert. Neu in Calcite 1.31. Optional. |
+| `keep_inventory` | `bool` | ja | Ob er behält, was er bei sich trägt. Entspricht `keepInventory`, solange kein Handler es ändert. `drops` fällt in jedem Fall. Neu in Calcite 1.31. Optional. |
+| `keep_level` | `bool` | ja | Ob er seine Erfahrung behält. Entspricht `keepInventory`, solange kein Handler es ändert. `xp` fällt in jedem Fall. Neu in Calcite 1.31. Optional. |
+| `keep_items` | `list:item` | ja | Gegenstände, die ihm bleiben, wenn er den Rest verliert. Nimm sie aus `drops` heraus, sonst gibt es jeden doppelt. Neu in Calcite 1.31. Optional. |
+| `respawn_xp` | `i32` | ja | Erfahrungspunkte, die er beim Wiedereinstieg erhält, wenn `keep_level` nicht gesetzt ist. Neu in Calcite 1.31. Optional. |
+| `respawn_level` | `i32` | ja | Das Level beim Wiedereinstieg, vor `respawn_xp`, wenn `keep_level` nicht gesetzt ist. Neu in Calcite 1.31. Optional. |
+| `respawn_total_xp` | `i32` | ja | Die gesamte Erfahrung beim Wiedereinstieg, vor `respawn_xp`, wenn `keep_level` nicht gesetzt ist. Neu in Calcite 1.31. Optional. |
+| `revive` | `f32` | ja | Die Gesundheit, die ihm bei einem abgebrochenen Tod bleibt, mehr als 0 und höchstens sein Maximum. Ohne Angabe das Maximum. Neu in Calcite 1.31. Optional. |
+| `sound` | `str` | ja | Die ID des Geräuschs, das andere beim Tod hören, etwa `minecraft:entity.player.death`. Ohne Angabe ist nichts zu hören. Neu in Calcite 1.31. Optional. |
+| `sound_category` | `str` | ja | Als was das Geräusch abgespielt wird, mit dem Namen aus `/playsound`, etwa `player`. Neu in Calcite 1.31. Optional. |
+| `sound_volume` | `f32` | ja | Seine Lautstärke, 1 ist normal. Neu in Calcite 1.31. Optional. |
+| `sound_pitch` | `f32` | ja | Seine Tonhöhe, 1 ist normal. Neu in Calcite 1.31. Optional. |
 
 ## player_swing
 
@@ -896,9 +896,9 @@ Ein Client hat eine Schlagbewegung angefordert. Der Server hat sie noch nicht ve
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Haupthand. |
 | `item` | `item` | nein | Der Stapel in der Haupthand. Entfällt bei leerer Hand. Optional. |
 | `sneaking` | `bool` | nein | Ob der Spieler aus Sicht des Servers schleicht. |
-| `block` | `block_pos` | nein | Blokken spilleren ser på, hvis en er innen rekkevidde og ingen entitet er foran den. Siden 1.31. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Siden av den spilleren ser på. Siden 1.31. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten vedkommende ser på, hvis en er innen rekkevidde og ingen blokk er foran den. Siden 1.31. Optional. |
+| `block` | `block_pos` | nein | Der Block, den er anblickt, wenn einer in Reichweite ist und keine Entität davor steht. Seit 1.31. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite davon, die er anblickt. Seit 1.31. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, die er anblickt, wenn eine in Reichweite ist und kein Block davor steht. Seit 1.31. Optional. |
 
 ## player_slot_change
 
@@ -1094,7 +1094,7 @@ Im letzten Tick eines gültigen Brauvorgangs, bevor die Zutat verbraucht wird. B
 | `recipes` | `nbt` | nein | Passende Rezept-IDs mit dem Flaschenslot als Schlüssel. |
 | `results` | `nbt` | ja | Ausgabestapel mit dem Flaschenslot als Schlüssel. Ersetze das gesamte Compound in einem Schritt. Behalte die Schlüssel bei und verwende pro geändertem Slot genau einen Gegenstand. |
 | `ticks` | `i32` | nein | Gesamte Braudauer dieses Durchgangs in Ticks. |
-| `fuel` | `i32` | nein | Hvor mange brygg til brenselet holder til. |
+| `fuel` | `i32` | nein | Für wie viele weitere Brauvorgänge der Brennstoff reicht. |
 
 ## brew_start
 
@@ -1129,9 +1129,9 @@ Ein Spieler will den Stapel in seiner Hand verwenden, ohne gezielt mit einem Blo
 | `sneaking` | `bool` | nein | Ob der Spieler aus Sicht des Servers schleicht. |
 | `handled` | `bool` | ja | Setze den Wert auf true, um die normale Verwendung zu ersetzen. Der Gegenstand bleibt erhalten und der Server wendet nur die angeforderte Abklingzeit an. |
 | `cooldown_ticks` | `i32` | ja | Ein Wert von 1 bis 72000 legt die Abklingzeit in Ticks für die normale Gruppe des Stapels fest, unabhängig davon, ob das Plugin die Verwendung übernimmt. Sie beginnt mit der Verwendung und ersetzt die eigene Abklingzeit des Gegenstands. Bei 0 startet keine Ersatzabklingzeit. Bei normaler Verwendung gilt dann die eigene Abklingzeit des Gegenstands. |
-| `block` | `block_pos` | nein | Blokken innen rekkevidde som vedkommende ser på, bak en eventuell entitet. Siden 1.31. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Siden av den som vedkommende ser på. Siden 1.31. Optional. |
-| `at` | `vec3` | nein | Hvor på den vedkommende ser, som et sted i verdenen. Siden 1.31. Optional. |
+| `block` | `block_pos` | nein | Der angeblickte Block in Reichweite, auch hinter einer Entität. Seit 1.31. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite davon, die er anblickt. Seit 1.31. Optional. |
+| `at` | `vec3` | nein | Die angeblickte Stelle darauf als Position in der Welt. Seit 1.31. Optional. |
 
 ## player_crafted
 
@@ -1270,7 +1270,7 @@ Ein Spieler holt zu einem Nahkampftreffer gegen eine Entität in Reichweite aus.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, gegebenenfalls ein Spieler. |
-| `aimed` | `bool` | nein | Om det er selve slaget, og ikke et sveip som også når entiteten. Et støt med spyd er det for hver entitet det treffer, rett før den skades. Lagt til i Calcite 1.31. Optional. |
+| `aimed` | `bool` | nein | Ob es der Treffer selbst ist und nicht ein Schwung, der die Entität mit erreicht. Der Stoß eines Speers ist einer für jede getroffene Entität, unmittelbar bevor sie Schaden nimmt. Neu in Calcite 1.31. Optional. |
 
 ## player_boxes_changed
 
@@ -1344,7 +1344,7 @@ Eine Spielregel hat einen neuen Wert. Der Server meldet die Änderung an der nä
 | `cause` | [`enum:StateCause`](types.md#statecause) | nein | Die Ursache der Änderung, bei mehreren die letzte. |
 | `before` | `str` | nein | Der vorherige Wert, also `true`, `false` oder eine ganze Zahl. |
 | `after` | `str` | nein | Der aktuelle Wert. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen som har regelen for seg selv, en som en plugin har laget. Utelatt for en av serverens regler, som de andre verdenene deler. Sendes av verter fra 1.31. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, deren eigene Regel es ist, also eine von einem Plugin erstellte. Entfällt bei einer Regel des Servers, die sich die anderen Welten teilen. Hosts ab 1.31 senden es. Optional. |
 
 ## player_advancement_awarded
 
@@ -1394,7 +1394,7 @@ Ein Spieler hat im Rezeptbuch ein Rezept gewählt, und der Server verschiebt gle
 
 ## explosion_blocks
 
-En eksplosjon har skadet og skjøvet det den nådde, og skal til å ødelegge blokker. Avbryter du, blir de stående, og eksplosjonen verken ses eller høres. Vil du stoppe hele, avbryt `explosion`, som kommer før noen blir skadet.
+Eine Explosion hat verletzt und weggestoßen, was sie erreicht hat, und zerstört gleich Blöcke. Bei einem Abbruch bleiben die Blöcke, und die Explosion ist weder zu sehen noch zu hören. Um sie ganz zu verhindern, brich `explosion` ab. Das kommt, bevor jemand Schaden nimmt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1402,21 +1402,21 @@ En eksplosjon har skadet og skjøvet det den nådde, og skal til å ødelegge bl
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `center` | `vec3` | nein | Midtpunktet. |
-| `power` | `f32` | nein | Styrken. |
-| `blocks` | `list:block_pos` | ja | Blokkene den ødelegger, uten luft. En håndterer kan ta noen ut og legge andre til. |
-| `effect` | `str` | nein | Hva den gjør med dem: `destroy`, `destroy_with_decay`, der noe av det de slipper går tapt, eller `trigger`, slik en vindladning åpner dører. |
-| `yield` | `f32` | ja | Hvor mye av det blokkene slipper som blir igjen, fra 0 for ingenting til 1 for alt. Med `destroy_with_decay` er det 1 delt på styrken. Et endelig tall på minst 0. |
-| `source` | `str` | nein | Typen til entiteten som eksploderte, eller tom uten noen. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Optional. |
-| `uuid` | `str` | nein | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Optional. |
-| `actor` | `nbt` | nein | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Optional. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `center` | `vec3` | nein | Das Zentrum der Explosion. |
+| `power` | `f32` | nein | Die Stärke der Explosion. |
+| `blocks` | `list:block_pos` | ja | Die Blöcke, die sie zerstört, ohne Luft. Ein Handler kann welche herausnehmen und andere hinzufügen. |
+| `effect` | `str` | nein | Was sie mit ihnen macht: `destroy`, `destroy_with_decay`, wobei ein Teil der Drops verloren geht, oder `trigger`, wie eine Windkugel Türen öffnet. |
+| `yield` | `f32` | ja | Welcher Anteil der Block-Drops erhalten bleibt, von 0 für nichts bis 1 für alles. Bei `destroy_with_decay` ist es 1 geteilt durch die Stärke. Endlich und mindestens 0. |
+| `source` | `str` | nein | Der Typ der explodierten Entität oder leer für keine. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die explodierte Entität, wenn sie noch in der Welt ist. Optional. |
+| `uuid` | `str` | nein | Die UUID der explodierten Entität, verschwunden oder nicht, sofern der Server sie kennt. Optional. |
+| `actor` | `nbt` | nein | Wer sie ausgelöst hat, als Compound mit der `uuid` als vier Ints, sofern der Server es weiß. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## entity_change_block
 
-En entitet som ikke er en spiller, skal til å endre en blokk: en enderman tar eller setter ned en, en fallende blokk lander, en sau gresser, en zombie bryter ned en dør, en mob tråkker ned åkerjord, en ravager eller en wither knuser det som står i veien, eller en båt en vannlilje. Avbryter du, blir blokken som den er. En fallende blokk som nektes, blir borte og slipper ingenting.
+Eine Entität, die kein Spieler ist, ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob zertrampelt Ackerboden, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1424,15 +1424,15 @@ En entitet som ikke er en spiller, skal til å endre en blokk: en enderman tar e
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `from` | `u32` | nein | Tilstanden den har nå. |
-| `state` | `u32` | nein | Tilstanden den får. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `from` | `u32` | nein | Sein jetziger Zustand. |
+| `state` | `u32` | nein | Der Zustand, den er erhält. |
 
 ## entity_shoot
 
-En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før `entity_coming` for det som skytes. Avbryter du, kommer prosjektilet ikke inn i verdenen. Det som ble spent på, brukes opp likevel. `entity_coming` kommer ikke for et prosjektil som en plugin fjerner her.
+Ein Spieler oder Mob schießt gleich mit einem Bogen oder einer Armbrust. Das Ereignis kommt vor dem `entity_coming` des Geschosses. Bei einem Abbruch gelangt das Geschoss nicht in die Welt, die Munition ist trotzdem verbraucht. Entfernt ein Plugin hier das Geschoss, folgt kein `entity_coming`.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1440,17 +1440,17 @@ En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Den som skyter. |
-| `projectile` | [`handle:entity`](README.md#handles) | nein | Det som skytes. Det kan leses og endres som enhver annen entitet. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `weapon` | `item` | nein | Buen eller armbrøsten. |
-| `ammo` | `item` | nein | Det den skyter med. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder våpenet. |
-| `force` | `f32` | nein | Hvor langt buen ble spent, fra 0 til 1, eller en tredel av farten en armbrøst eller en mob skyter med. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Wer schießt. |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das Geschoss, lesbar und änderbar wie jede andere Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `weapon` | `item` | nein | Der Bogen oder die Armbrust. |
+| `ammo` | `item` | nein | Was verschossen wird. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die die Waffe hält. |
+| `force` | `f32` | nein | Wie weit ein Bogen gespannt war, von 0 bis 1, oder ein Drittel der Geschwindigkeit, mit der eine Armbrust oder ein Mob schießt. |
 
 ## player_toggle
 
-En spiller skal til å begynne eller slutte å snike, sprinte, fly, glidefly eller svømme, slik klienten eller bevegelsen deres sier. Avbryter du, blir de som de er, og klienten får beskjed.
+Ein Spieler beginnt oder beendet gleich Schleichen, Sprinten, Fliegen, Gleiten oder Schwimmen, wie es sein Client oder seine Bewegung vorgibt. Bei einem Abbruch bleibt es, wie es ist, und der Client erfährt es.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1458,13 +1458,13 @@ En spiller skal til å begynne eller slutte å snike, sprinte, fly, glidefly ell
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `what` | `str` | nein | `sneak`, `sprint`, `fly`, `glide` eller `swim`. |
-| `on` | `bool` | nein | Om de begynner. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `what` | `str` | nein | `sneak`, `sprint`, `fly`, `glide` oder `swim`. |
+| `on` | `bool` | nein | Ob die Benutzung beginnen soll. |
 
 ## player_food
 
-Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller har en metningseffekt. Avbryter du, blir mat og metning som de er.
+Der Hunger eines Spielers ändert sich gleich, weil er isst, hungrig wird oder einen Sättigungseffekt hat. Bei einem Abbruch bleiben Hunger und Sättigung, wie sie sind.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1472,15 +1472,15 @@ Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller ha
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `food` | `i32` | ja | Hvor mye mat de har etterpå. En endret verdi holdes mellom 0 og 20. |
-| `item` | `item` | nein | Det de spiser. Optional. |
-| `why` | `str` | nein | `eat`, `hunger` eller `effect`. |
-| `whole` | `i32` | nein | Det `food` ville vært hvis ingenting holdt det på 20. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `food` | `i32` | ja | Der Hungerwert danach. Ein geänderter Wert wird zwischen 0 und 20 gehalten. |
+| `item` | `item` | nein | Was der Spieler isst. Optional. |
+| `why` | `str` | nein | `eat`, `hunger` oder `effect`. |
+| `whole` | `i32` | nein | Wie hoch `food` ohne die Grenze von 20 wäre. |
 
 ## entity_combust
 
-En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr, før det begynner å brenne. Avbryter du, får de tilbake ilden de hadde før, som oftest ingen.
+Ein Mob, ein Spieler, ein fallengelassener Gegenstand oder eine Erfahrungskugel wurde angezündet, brennt aber noch nicht. Bei einem Abbruch brennt sie nur so lange wie vorher, also meist gar nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1488,15 +1488,15 @@ En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr,
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Den som brenner. |
-| `seconds` | `f32` | ja | Hvor lenge, før rustningen gjør det kortere. |
-| `by` | [`handle:entity`](README.md#handles) | nein | Entiteten som gjorde det, for eksempel en brennende zombie, en pil eller et lyn. Optional. |
-| `why` | `str` | nein | `entity`, `fire`, `lava` eller `sun`. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Wer brennt. |
+| `seconds` | `f32` | ja | Wie lange, bevor die Rüstung es verkürzt. |
+| `by` | [`handle:entity`](README.md#handles) | nein | Die Entität, die es getan hat, etwa ein brennender Zombie, ein Pfeil oder ein Blitz. Optional. |
+| `why` | `str` | nein | `entity`, `fire`, `lava` oder `sun`. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## player_fish
 
-En spiller kaster ut en fiskestang eller drar den inn. Avbryter du et kast, kommer kroken ikke inn i verdenen, og avbryter du resten, blir kroken der den er.
+Ein Spieler wirft eine Angel aus oder holt sie ein. Bricht man das Auswerfen ab, gelangt der Haken nicht in die Welt. In allen anderen Fällen bleibt der Haken, wo er ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1504,16 +1504,16 @@ En spiller kaster ut en fiskestang eller drar den inn. Avbryter du et kast, komm
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `hook` | [`handle:entity`](README.md#handles) | nein | Kroken. |
-| `state` | `str` | nein | `fishing` når de kaster, `caught_fish`, `caught_entity`, `in_ground` eller `reel_in`. |
-| `caught` | [`handle:entity`](README.md#handles) | nein | Entiteten de drar inn, eller gjenstanden de fikk, som ikke er i verdenen ennå og kan endres. Optional. |
-| `xp` | `i32` | ja | Erfaringen en fangst gir. Ikke under 0. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder stangen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `hook` | [`handle:entity`](README.md#handles) | nein | Der Haken. |
+| `state` | `str` | nein | `fishing` beim Auswerfen, `caught_fish`, `caught_entity`, `in_ground` oder `reel_in`. |
+| `caught` | [`handle:entity`](README.md#handles) | nein | Die herangezogene Entität oder der gefangene Gegenstand, der noch nicht in der Welt ist und geändert werden kann. Optional. |
+| `xp` | `i32` | ja | Die Erfahrung für einen Fang. Nicht unter 0. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die die Angel hält. |
 
 ## entity_shear
 
-En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de er.
+Ein Spieler schert gleich einen Mob. Bei einem Abbruch bleiben Mob und Schere unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1521,15 +1521,15 @@ En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de e
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Moben. |
-| `item` | `item` | nein | Saksen. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder den. |
-| `items` | `list:item` | ja | Det som klippes av. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `item` | `item` | nein | Die Schere. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die sie hält. |
+| `items` | `list:item` | ja | Was dabei abfällt. |
 
 ## player_bed
 
-En spiller skal til å legge seg i en seng, prøvde å legge seg i en som ikke kan brukes, eller går ut av en. Avbryter du, blir de stående, og for en seng som ikke kan brukes, uteblir også beskjeden og eksplosjonen. At de går ut, kan ikke avbrytes.
+Ein Spieler legt sich gleich in ein Bett, hat es bei einem ungeeigneten versucht oder steht auf. Bei einem Abbruch bleibt er wach. Bei einem ungeeigneten Bett bleiben dann auch Meldung und Explosion aus. Das Aufstehen lässt sich nicht abbrechen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1537,18 +1537,18 @@ En spiller skal til å legge seg i en seng, prøvde å legge seg i en som ikke k
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Sengen. |
-| `what` | `str` | nein | `enter` eller `leave`. |
-| `result` | `str` | nein | Om de får sove: `ok`, `not_possible_now`, `not_possible_here`, `not_safe`, `too_far_away`, `obstructed` eller `explosion`. |
-| `allows` | `bool` | ja | Om de får legge seg. True for `ok` og false for de andre, med mindre en håndterer endrer det. |
-| `explodes` | `bool` | ja | Om sengen eksploderer, eller en halmseng går i stykker. Mangler der den ikke ville gjort det. Optional. |
-| `message` | `text` | ja | Det de får beskjed om når sengen ikke kan brukes. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Das Bett. |
+| `what` | `str` | nein | `enter` oder `leave`. |
+| `result` | `str` | nein | Ob er schlafen würde: `ok`, `not_possible_now`, `not_possible_here`, `not_safe`, `too_far_away`, `obstructed` oder `explosion`. |
+| `allows` | `bool` | ja | Ob er hineinkommt. True bei `ok` und sonst false, solange kein Handler es ändert. |
+| `explodes` | `bool` | ja | Ob das Bett explodiert oder ein Strohbett kaputtgeht. Fehlt, wenn das nicht vorkommt. Optional. |
+| `message` | `text` | ja | Was er zu einem ungeeigneten Bett erfährt. Optional. |
 
 ## player_hide
 
-En plugin skjulte en spiller eller entitet for en spiller, eller viser den for dem igjen. Fortelles på slutten av samme tick. Så lenge en plugin lytter til dette, vises en spiller som blir med, ikke for noen, og ingen for dem, før pluginene har hørt `player_join`. En som skjules der, har derfor aldri vært synlig.
+Ein Plugin hat einen Spieler oder eine Entität vor einem Spieler verborgen oder zeigt sie ihm wieder. Das wird am Ende des Ticks gemeldet. Solange ein Plugin auf dieses Ereignis hört, sieht einen beitretenden Spieler niemand und er sieht niemanden, bis die Plugins `player_join` erhalten haben. Wer dort verborgen wird, war also nie zu sehen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1556,13 +1556,13 @@ En plugin skjulte en spiller eller entitet for en spiller, eller viser den for d
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren den skjules for. |
-| `uuid` | `str` | nein | UUID-en til den eller det som skjules, med små bokstaver og bindestreker. |
-| `hidden` | `bool` | nein | Om de ikke lenger kan se den. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, vor dem verborgen wird. |
+| `uuid` | `str` | nein | Die UUID des oder der Verborgenen, in Kleinbuchstaben mit Bindestrichen. |
+| `hidden` | `bool` | nein | Ob er ihn oder sie nicht mehr sehen kann. |
 
 ## entity_interact
 
-En entitet som ikke er en spiller, skal til å utløse en blokk ved å være på den, i den eller ved den. Avbryter du, blir blokken som den er.
+Eine Entität, die kein Spieler ist, löst gleich einen Block aus, weil sie darauf, darin oder daran ist. Bei einem Abbruch bleibt der Block, wie er ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1570,14 +1570,14 @@ En entitet som ikke er en spiller, skal til å utløse en blokk ved å være på
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `how` | `str` | nein | Hva den gjør: tråkker på en trykkplate (`plate`), trykker inn en treknapp (`button`), drar i en snubletråd (`tripwire`), vipper et dryppblad (`dripleaf`), får malm til å lyse (`ore`), åpner en dør (`door`), tråkker ned åkerjord (`trample`) eller tråkker på et egg (`egg`). |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `how` | `str` | nein | Was sie tut: eine Druckplatte (`plate`) oder einen Holzknopf (`button`) drücken, einen Stolperdraht auslösen (`tripwire`), ein Tropfblatt neigen (`dripleaf`), ein Erz zum Leuchten bringen (`ore`), eine Tür öffnen (`door`), Ackerboden zertrampeln (`trample`) oder auf ein Ei treten (`egg`). |
 
 ## entity_mount
 
-En entitet eller en spiller setter seg på en annen entitet, eller går av den. Avbryter du, hindres det hvis `asked` er sant. Ellers skjer det uansett, eller det har allerede skjedd.
+Eine Entität oder ein Spieler steigt auf eine andere Entität auf oder davon ab. Ist `asked` true, verhindert ein Abbruch das. Sonst geschieht es trotzdem oder ist schon geschehen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1585,14 +1585,14 @@ En entitet eller en spiller setter seg på en annen entitet, eller går av den. 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Den som rir. |
-| `vehicle` | [`handle:entity`](README.md#handles) | nein | Det den rir på. |
-| `on` | `bool` | nein | Om den setter seg på. |
-| `asked` | `bool` | nein | Om det kan hindres ved å avbryte. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Reiter. |
+| `vehicle` | [`handle:entity`](README.md#handles) | nein | Worauf er reitet. |
+| `on` | `bool` | nein | Ob er aufsteigt. |
+| `asked` | `bool` | nein | Ob ein Abbruch es verhindert. |
 
 ## vehicle_damage
 
-En båt eller en gruvevogn skal til å bli skadet av et angrep, et prosjektil eller en eksplosjon. Går den i stykker av det, kommer hendelsen en gang til med `breaks`, og avbryter du den, blir den hel.
+Ein Boot oder eine Lore nimmt gleich Schaden durch einen Angriff, ein Geschoss oder eine Explosion. Geht es dadurch kaputt, kommt das Ereignis ein zweites Mal mit `breaks`. Brichst du dieses ab, bleibt es ganz.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1600,17 +1600,17 @@ En båt eller en gruvevogn skal til å bli skadet av et angrep, et prosjektil el
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Båten eller gruvevognen. |
-| `source` | [`handle:registry_entry`](README.md#handles) | nein | Skadetype. |
-| `attacker` | [`handle:entity`](README.md#handles) | nein | Den som gjorde det. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | nein | Det som traff, når det ikke er `attacker`, for eksempel pilen. Optional. |
-| `amount` | `f32` | ja | Skaden. Endres den når `breaks` er sant, har det ingen virkning. |
-| `breaks` | `bool` | nein | Om den skal til å gå i stykker. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Boot oder die Lore. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nein | Die Schadensart. |
+| `attacker` | [`handle:entity`](README.md#handles) | nein | Wer es getan hat. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | nein | Was ihn getroffen hat, wenn das nicht `attacker` ist, etwa der Pfeil. Optional. |
+| `amount` | `f32` | ja | Der Schaden. Eine Änderung bei wahrem `breaks` zählt nicht. |
+| `breaks` | `bool` | nein | Ob es gleich kaputtgeht. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## hanging_break
 
-Et maleri, en ramme, en knute på et bånd eller en pute skal til å gå i stykker, eller gjenstanden i en ramme skal til å slås ut. Avbryter du, blir det som det er.
+Ein Gemälde, ein Rahmen, ein Leinenknoten oder ein Kissen geht gleich kaputt, oder der Gegenstand wird aus einem Rahmen geschlagen. Bei einem Abbruch bleibt alles, wie es ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1618,17 +1618,17 @@ Et maleri, en ramme, en knute på et bånd eller en pute skal til å gå i stykk
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Det som henger der. |
-| `cause` | `str` | nein | `physics` når ingenting holder det lenger, `obstruction` når noe er i veien, `entity`, `explosion` eller `default`. |
-| `by` | [`handle:entity`](README.md#handles) | nein | Den eller det som ødelegger det. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | nein | Det som traff, når det ikke er `by`, for eksempel pilen. Optional. |
-| `source` | [`handle:registry_entry`](README.md#handles) | nein | Skadetypen, når det blir skadet. Optional. |
-| `item` | `bool` | nein | Om bare gjenstanden i en ramme slås ut, og rammen blir. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Was dort hängt. |
+| `cause` | `str` | nein | `physics`, wenn es keinen Halt mehr hat, `obstruction`, wenn etwas an seiner Stelle steht, `entity`, `explosion` oder `default`. |
+| `by` | [`handle:entity`](README.md#handles) | nein | Wer oder was es zerstört. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | nein | Was es getroffen hat, wenn das nicht `by` ist, etwa der Pfeil. Optional. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nein | Der Schadenstyp, wenn es Schaden nimmt. Optional. |
+| `item` | `bool` | nein | Ob nur der Gegenstand aus einem Rahmen geschlagen wird und der Rahmen bleibt. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## entity_air
 
-Luften til en spiller eller en mob skal til å endre seg: mindre under vann, mer over vann. Avbryter du, blir den som den er.
+Die Atemluft eines Spielers oder Mobs ändert sich gleich: Unter Wasser wird sie weniger, außerhalb mehr. Bei einem Abbruch bleibt sie, wie sie ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1636,13 +1636,13 @@ Luften til en spiller eller en mob skal til å endre seg: mindre under vann, mer
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Spilleren eller moben. |
-| `had` | `i32` | nein | Hvor mye den har nå, i ticks. |
-| `air` | `i32` | ja | Hvor mye den får. Ved -20 blir den skadet og har 0 igjen. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Spieler oder Mob. |
+| `had` | `i32` | nein | Wie viel sie jetzt hat, in Ticks. |
+| `air` | `i32` | ja | Wie viel sie gleich hat. Bei -20 nimmt sie Schaden und hat wieder 0. |
 
 ## entity_leash
 
-Båndet til en entitet skal til å festes til noe, eller løsner. Gjør en spiller det, hindres det ved å avbryte. Ellers har det allerede skjedd.
+Die Leine einer Entität wird gleich an etwas befestigt oder löst sich. Tut das ein Spieler, verhindert es ein Abbruch. Sonst ist es schon geschehen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1650,15 +1650,15 @@ Båndet til en entitet skal til å festes til noe, eller løsner. Gjør en spill
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten i båndet. |
-| `holder` | [`handle:entity`](README.md#handles) | nein | Den eller det den festes til, en spiller eller knuten på et gjerde. Utelates når båndet løsner. Optional. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren som gjør det. Optional. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden de bruker. Optional. |
-| `why` | `str` | nein | `tie`, eller når det løsner `player`, `distance` eller `holder_gone`. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität an der Leine. |
+| `holder` | [`handle:entity`](README.md#handles) | nein | Woran sie befestigt ist, an einem Spieler oder einem Zaunknoten. Entfällt, wenn sich die Leine löst. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der es tut. Optional. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die der Spieler benutzt. Optional. |
+| `why` | `str` | nein | `tie` oder beim Lösen `player`, `distance` oder `holder_gone`. |
 
 ## entity_tame
 
-En spiller har temmet en mob. Avbryter du, er den fortsatt vill, som om det ikke hadde virket.
+Ein Spieler hat einen Mob gezähmt. Bei einem Abbruch bleibt er wild, als hätte es nicht geklappt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1666,12 +1666,12 @@ En spiller har temmet en mob. Avbryter du, er den fortsatt vill, som om det ikke
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Moben. |
-| `owner` | [`handle:player`](README.md#handles) | nein | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `owner` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 
 ## creeper_charge
 
-Et lyn skal til å lade en creeper. Avbryter du, blir den som den er, men den blir fortsatt skadet.
+Ein Blitz lädt gleich einen Creeper auf. Bei einem Abbruch bleibt er, wie er ist, nimmt aber trotzdem Schaden.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1679,12 +1679,12 @@ Et lyn skal til å lade en creeper. Avbryter du, blir den som den er, men den bl
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Creeperen. |
-| `bolt` | [`handle:entity`](README.md#handles) | nein | Lynet. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Creeper. |
+| `bolt` | [`handle:entity`](README.md#handles) | nein | Der Blitz. Optional. |
 
 ## entity_knockback
 
-Et treff eller en eksplosjon skal til å dytte en mob eller en spiller. Avbryter du, blir bevegelsen deres som den er. Utløses ikke av et dytt som ikke endrer noe, for eksempel ett de motstår, og heller ikke for rustningsstativer.
+Ein Treffer oder eine Explosion stößt gleich einen Mob oder Spieler weg. Bei einem Abbruch bleibt die Bewegung unverändert. Ein Stoß, der nichts ändert, etwa weil er abgefangen wird, oder der eines Rüstungsständers löst nichts aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1692,18 +1692,18 @@ Et treff eller en eksplosjon skal til å dytte en mob eller en spiller. Avbryter
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Den som blir dyttet. |
-| `by` | [`handle:entity`](README.md#handles) | nein | Den som forårsaket det: den som slo, eller den som skjøt det som traff. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | nein | Det som traff, når det ikke er `by`, for eksempel pilen. Optional. |
-| `source` | [`handle:registry_entry`](README.md#handles) | nein | Skadetypen til treffet det er en del av. Optional. |
-| `why` | `str` | nein | `hurt` for dyttet ethvert treff gir, `attack` for det en spurt eller en fortryllelse legger til, `sweep`, `shield`, `projectile` for en pils eget, eller `explosion`. |
-| `strength` | `f64` | nein | Hvor kraftig det er, før motstanden deres. |
-| `push` | `vec3` | ja | Det som legges til bevegelsen deres, i blokker per tick. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Wer weggestoßen wird. |
+| `by` | [`handle:entity`](README.md#handles) | nein | Wer ihn verursacht hat: wer zugeschlagen oder das Geschoss abgefeuert hat. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | nein | Was getroffen hat, wenn das nicht `by` ist, etwa der Pfeil. Optional. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nein | Der Schadenstyp des Treffers, zu dem er gehört. Optional. |
+| `why` | `str` | nein | `hurt` für den Stoß jedes Treffers, `attack` für den zusätzlichen durch Sprinten oder eine Verzauberung, `sweep`, `shield`, `projectile` für den eines Pfeils selbst oder `explosion`. |
+| `strength` | `f64` | nein | Wie stark er ist, vor dem Rückstoßwiderstand. |
+| `push` | `vec3` | ja | Was zur Bewegung hinzukommt, in Blöcken pro Tick. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## client_payload
 
-En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `channel_open` eller `channel_open_quietly`. Alle plugins hører det, uansett hvem som åpnet kanalen.
+Ein Client in der Spielphase hat eigene Nutzdaten auf einem Kanal gesendet, den Plugins mit `channel_open` oder `channel_open_quietly` geöffnet haben. Jedes Plugin erhält sie, egal wer den Kanal geöffnet hat.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1711,13 +1711,13 @@ En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `channel` | `str` | nein | ID-en til kanalen. |
-| `payload` | `nbt` | nein | Innholdet, en rekke byte. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `channel` | `str` | nein | Die ID des Kanals. |
+| `payload` | `nbt` | nein | Die Nutzdaten als Byte-Array. |
 
 ## client_channels
 
-En klient i spill meldte fra om kanaler for egne datapakker den ikke hadde, eller tok noen tilbake.
+Ein Client in der Spielphase hat Kanäle für eigene Nutzdaten angemeldet, die er noch nicht hatte, oder welche zurückgenommen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1725,13 +1725,13 @@ En klient i spill meldte fra om kanaler for egne datapakker den ikke hadde, elle
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `channels` | `list:str` | nein | ID-ene til kanalene, i rekkefølgen klienten nevnte dem. |
-| `added` | `bool` | nein | Om den har dem nå. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `channels` | `list:str` | nein | Die IDs der Kanäle in der Reihenfolge, in der der Client sie genannt hat. |
+| `added` | `bool` | nein | Ob er sie jetzt hat. |
 
 ## unknown_command
 
-En spiller, konsollen, RCON, en kommandoblokk eller en gruvevogn med en ga en kommando ingen kjenner, eller bare starten på en, og er i ferd med å få vite det. Endres meldingen, får de den i stedet for serverens egen, og utelates den, får de ingenting.
+Ein Spieler, die Konsole, RCON, ein Befehlsblock oder eine Befehlsblocklore hat einen unbekannten oder unvollständigen Befehl gegeben und erfährt das gleich. Eine geänderte Nachricht ersetzt die des Servers. Lässt du sie weg, kommt keine.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1739,18 +1739,18 @@ En spiller, konsollen, RCON, en kommandoblokk eller en gruvevogn med en ga en ko
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren, utelatt for alle andre. Optional. |
-| `command` | `str` | nein | Kommandoen uten `/`. |
-| `message` | `text` | ja | Det de får vite. Optional. |
-| `rcon` | `bool` | nein | Om den kom over RCON. Utelates ellers. Optional. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen til kommandoblokken eller gruvevognen. Utelates for alle andre. Optional. |
-| `pos` | `block_pos` | nein | Kommandoblokken. Optional. |
-| `minecart` | [`handle:entity`](README.md#handles) | nein | Gruvevognen med en kommandoblokk. Optional. |
-| `name` | `str` | nein | Navnet den går under: navnet den har fått, eller `@`. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. Entfällt bei allen anderen. Optional. |
+| `command` | `str` | nein | Der Befehl ohne führendes `/`. |
+| `message` | `text` | ja | Was er erfährt. Optional. |
+| `rcon` | `bool` | nein | Ob er über RCON kam. Entfällt sonst. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Befehlsblocks oder der Lore. Entfällt bei allen anderen. Optional. |
+| `pos` | `block_pos` | nein | Der Befehlsblock. Optional. |
+| `minecart` | [`handle:entity`](README.md#handles) | nein | Die Befehlsblocklore. Optional. |
+| `name` | `str` | nein | Der Name, unter dem er auftritt: sein eigener Name oder `@`. Optional. |
 
 ## commands_sent
 
-Klienten til en spiller er i ferd med å få sendt kommandoene den viser og fullfører. Et navn som tas av listen, vises ikke, men virker fortsatt for en spiller som skriver det og har lov. Navn som ikke var der, legges ikke til.
+Der Client eines Spielers erhält gleich die Befehle, die er anzeigt und vervollständigt. Ein aus der Liste entfernter Name wird nicht angezeigt, läuft aber weiterhin, wenn ein berechtigter Spieler ihn eintippt. Namen, die nicht darin standen, kommen nicht hinzu.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1758,13 +1758,13 @@ Klienten til en spiller er i ferd med å få sendt kommandoene den viser og full
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `commands` | `list:str` | ja | Navnene på kommandoene, uten `/`. |
-| `trees` | `list:nbt` | ja | Argumentene klienten viser for kommandoene dine i stedet for dem de ble registrert med: en liste, tom til å begynne med, der du legger til compounds med `commands`, handlene deres, og `nodes`. Uten noder viser klienten ingen av dem. En node med `names` vises som kommandoene med de navnene, uansett hvem de tilhører og om de finnes eller ikke. Serveren leser fortsatt en kommando slik den ble registrert. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `commands` | `list:str` | ja | Die Namen der Befehle ohne `/`. |
+| `trees` | `list:nbt` | ja | Die Argumente, die der Client für deine Befehle anstelle der registrierten zeigt: eine anfangs leere Liste, der du Compounds aus `commands`, deren Handles, und `nodes` hinzufügst. Ohne Knoten zeigt der Client keine davon. Ein Knoten mit `names` erscheint wie die Befehle dieser Namen, egal wem sie gehören und ob es sie gibt. Der Server liest einen Befehl weiterhin so, wie er registriert wurde. |
 
 ## client_options
 
-En spiller i spillet endret innstillingene i klienten sin.
+Ein Spieler im Spiel hat die Optionen seines Clients geändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1772,13 +1772,13 @@ En spiller i spillet endret innstillingene i klienten sin.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `options` | `nbt` | nein | Innstillingene, slik `connection_info` gir dem. |
-| `before` | `nbt` | nein | Hva de var. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `options` | `nbt` | nein | Die Optionen, wie `connection_info` sie liefert. |
+| `before` | `nbt` | nein | Die vorherigen Optionen. |
 
 ## bucket_use
 
-En spiller er i ferd med å fylle en bøtte fra en blokk, eller tømme en.
+Ein Spieler füllt gleich einen Eimer aus einem Block oder leert einen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1786,19 +1786,19 @@ En spiller er i ferd med å fylle en bøtte fra en blokk, eller tømme en.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som tømmes, eller der det helles. |
-| `clicked` | `block_pos` | nein | Blokken spilleren klikket på. |
-| `face` | [`enum:Face`](types.md#face) | nein | Siden spilleren klikket på. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden den er i. |
-| `fills` | `bool` | nein | Om den fylles, og ikke tømmes. |
-| `item` | `item` | nein | Bøtten. |
-| `result` | `item` | ja | Det spilleren får for den. En spiller i kreativ modus beholder den som tømmes. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der geleert wird, oder die Stelle, an der ausgegossen wird. |
+| `clicked` | `block_pos` | nein | Der angeklickte Block. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Seite. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, in der er ist. |
+| `fills` | `bool` | nein | Ob er gefüllt und nicht geleert wird. |
+| `item` | `item` | nein | Der Eimer. |
+| `result` | `item` | ja | Was der Spieler dafür erhält. Im Kreativmodus behält er den Eimer, den er leert. |
 
 ## player_hit_block
 
-En spiller klikket på en blokk for å grave den. Skjer én gang per klikk, før blokken får vite om det og før `player_break_check`. Avbrytes den, blir blokken stående. Blokker spilleren ikke kan grave, for eksempel under spawn-beskyttelsen, meldes ikke.
+Ein Spieler hat einen Block angeklickt, um ihn abzubauen. Das Ereignis kommt einmal pro Klick, bevor der Block davon erfährt und vor `player_break_check`. Bei einem Abbruch bleibt der Block. Blöcke, die der Spieler nicht abbauen darf, etwa im Spawnschutz, werden nicht gemeldet.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1806,15 +1806,15 @@ En spiller klikket på en blokk for å grave den. Skjer én gang per klikk, før
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `face` | [`enum:Face`](types.md#face) | nein | Siden spilleren klikket på. |
-| `item` | `item` | nein | Itemet i hovedhånden. Utelates hvis hånden er tom. Optional. |
-| `instant` | `bool` | ja | Om blokken knuses med en gang, slik gress gjør, og alle blokker i kreativ modus. Sett den til true for å knuse en som ellers ikke ville gjort det. False har ingen virkning. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Seite. |
+| `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |
+| `instant` | `bool` | ja | Ob der Block sofort zerbricht, wie Gras und im Kreativmodus jeder Block. Setze true, um einen zu zerbrechen, der es sonst nicht täte. False wird ignoriert. |
 
 ## player_dig_abort
 
-En spiller slapp en blokk innen rekkevidde før den ble ødelagt, også en som spilleren ikke fikk grave i.
+Ein Spieler hat von einem Block in Reichweite abgelassen, bevor er zerbrach, auch von einem, den er nicht abbauen durfte.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1822,13 +1822,13 @@ En spiller slapp en blokk innen rekkevidde før den ble ødelagt, også en som s
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `item` | `item` | nein | Gjenstanden i hovedhånden, utelatt hvis den er tom. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |
 
 ## player_release_item
 
-En spiller slapp en gjenstand vedkommende brukte, som en bue eller et skjold, før den gjør det den gjør da. En gjenstand som brukes opp, som mat, slippes ikke.
+Ein Spieler hat einen benutzten Gegenstand losgelassen, etwa einen Bogen oder Schild, bevor dieser seine Wirkung entfaltet. Ein aufgebrauchter Gegenstand wie Nahrung wird nicht losgelassen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1836,14 +1836,14 @@ En spiller slapp en gjenstand vedkommende brukte, som en bue eller et skjold, f�
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden den er i. |
-| `item` | `item` | nein | Gjenstanden. |
-| `ticks` | `i32` | nein | Hvor mange ticks den ble brukt. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, in der er ist. |
+| `item` | `item` | nein | Der Gegenstand. |
+| `ticks` | `i32` | nein | Wie viele Ticks er ihn benutzt hat. |
 
 ## player_step
 
-En spillers skritt er i ferd med å trykke ned en trykkplate, tråkke ned dyrket jord eller knuse et skilpaddeegg. Avbrytes hendelsen, blir blokken som den er, og for en plate spilleren blir stående på, kommer spørsmålet igjen hvert tick. Et skritt på en snubletråd meldes ikke.
+Der Schritt eines Spielers drückt gleich eine Druckplatte, zertrampelt Ackerboden oder zerbricht ein Schildkrötenei. Bei einem Abbruch bleibt der Block, wie er ist. Bei einer Platte, auf der er stehen bleibt, kommt das Ereignis in jedem Tick erneut. Ein Schritt auf Stolperdraht wird nicht gemeldet.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1851,12 +1851,12 @@ En spillers skritt er i ferd med å trykke ned en trykkplate, tråkke ned dyrket
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Blokken. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block. |
 
 ## restart_handoff
 
-En hot restart er i ferd med å lagre verdenen og overlate spillerne til den nye prosessen. `on_unload` kommer etter at den siste pluginens handler er ferdig. Det en handler endrer, blir lagret og tatt med over. Handlerne kjøres fra den sist lastede pluginen til den første. Mislykkes omstarten, fortsetter denne prosessen, og en plugin som har fått `whole_world`, får `on_reload` med sin egen versjon.
+Ein Hot Restart speichert gleich die Welt und übergibt die Spieler an den neuen Prozess. `on_unload` folgt nach dem Handler des letzten Plugins. Was ein Handler ändert, wird gespeichert und übernommen. Die Handler laufen vom zuletzt geladenen Plugin zum ersten. Schlägt der Neustart fehl, läuft dieser Prozess weiter, und ein Plugin mit `whole_world` erhält `on_reload` mit seiner eigenen Version.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1864,7 +1864,7 @@ En hot restart er i ferd med å lagre verdenen og overlate spillerne til den nye
 
 ## item_despawn
 
-En gjenstand har ligget der i fem minutter og skal til å forsvinne. Avbryter du, blir den liggende like lenge til.
+Ein Gegenstand liegt seit fünf Minuten da und verschwindet gleich. Bei einem Abbruch bleibt er noch einmal so lange.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1872,12 +1872,12 @@ En gjenstand har ligget der i fem minutter og skal til å forsvinne. Avbryter du
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Gjenstanden. |
-| `at` | `vec3` | nein | Der den ligger. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Gegenstand. |
+| `at` | `vec3` | nein | Wo er liegt. |
 
 ## potion_splash
 
-En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virker verken effektene eller vannet, og en dvelende eliksir etterlater ingen sky. Ild på stedet den traff, er slukket allerede.
+Ein geworfener Trank ist zerbrochen, hat aber noch nichts bewirkt. Bei einem Abbruch erreichen seine Effekte und sein Wasser niemanden, und ein Verweiltrank hinterlässt keine Wolke. Feuer an der Aufprallstelle ist schon gelöscht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1885,24 +1885,24 @@ En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virk
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Eliksiren. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den er i. |
-| `at` | `vec3` | nein | Der den er. |
-| `hit` | [`handle:entity`](README.md#handles) | nein | Entiteten den traff. Optional. |
-| `pos` | `block_pos` | nein | Blokken den traff. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Siden av den blokken. Optional. |
-| `lingering` | `bool` | nein | Om det er en dvelende eliksir. |
-| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effektene, hvis den har noen: mober og spillere i nærheten. En håndterer kan legge til andre i samme verden. Tom for en dvelende eliksir. |
-| `strengths` | `list:f64` | ja | En liste med desimaltall, ett for hver av `targets`: hvor sterkt den når dem, opptil 1. De med 0 får ingenting. |
-| `hurt` | [`list:handle:entity`](README.md#handles) | ja | De som vannet skader. En håndterer kan ta ut noen og legge til andre mober. Optional. |
-| `put_out` | [`list:handle:entity`](README.md#handles) | ja | De som brenner og slukkes av vannet. Optional. |
-| `refreshed` | [`list:handle:entity`](README.md#handles) | ja | Aksolotlene som får luft av vannet. Optional. |
-| `cloud` | [`handle:entity`](README.md#handles) | nein | Skyen en dvelende eliksir etterlater. Den er ikke i verdenen ennå, og en håndterer kan endre den. Optional. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Trank. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
+| `at` | `vec3` | nein | Die Position. |
+| `hit` | [`handle:entity`](README.md#handles) | nein | Die getroffene Entität. Optional. |
+| `pos` | `block_pos` | nein | Der getroffene Block. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite dieses Blocks. Optional. |
+| `lingering` | `bool` | nein | Ob es ein Verweiltrank ist. |
+| `targets` | [`list:handle:entity`](README.md#handles) | ja | Wer die Effekte erhält, falls es welche gibt: Mobs und Spieler in der Nähe. Ein Handler kann andere aus derselben Welt hinzufügen. Leer bei einem Verweiltrank. |
+| `strengths` | `list:f64` | ja | Eine Liste von Doubles, eines für jedes Ziel in `targets`: wie stark es erreicht wird, höchstens 1. Bei 0 gibt es nichts. |
+| `hurt` | [`list:handle:entity`](README.md#handles) | ja | Wen sein Wasser verletzt. Ein Handler kann welche herausnehmen und andere Mobs hinzufügen. Optional. |
+| `put_out` | [`list:handle:entity`](README.md#handles) | ja | Die Brennenden, die sein Wasser löscht. Optional. |
+| `refreshed` | [`list:handle:entity`](README.md#handles) | ja | Die Axolotl, denen sein Wasser Luft gibt. Optional. |
+| `cloud` | [`handle:entity`](README.md#handles) | nein | Die Wolke, die ein Verweiltrank hinterlässt. Sie ist noch nicht in der Welt, und ein Handler kann sie ändern. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## entity_breed
 
-To dyr eller landsbyboere skal til å få en unge. Avbryter du, blir den ikke født. `entity_coming` kommer etterpå. Sendes ikke for dem som legger egg eller gyter: skilpadder, frosker og snusere.
+Zwei Tiere oder Dorfbewohner bekommen gleich Nachwuchs. Ein Abbruch verhindert die Geburt. Danach folgt `entity_coming`. Bei Tieren, die Eier legen oder laichen, also Schildkröten, Fröschen und Schnüfflern, tritt das Ereignis nicht auf.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1910,15 +1910,15 @@ To dyr eller landsbyboere skal til å få en unge. Avbryter du, blir den ikke f�
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Ungen. Den er ikke i verdenen ennå, og en håndterer kan endre den. |
-| `mother` | [`handle:entity`](README.md#handles) | nein | Den som får den. |
-| `father` | [`handle:entity`](README.md#handles) | nein | Den andre. |
-| `breeder` | [`handle:player`](README.md#handles) | nein | Spilleren som matet dem. Optional. |
-| `xp` | `i32` | ja | Erfaringen det gir, 0 for ingen. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Junge. Es ist noch nicht in der Welt, und ein Handler kann es ändern. |
+| `mother` | [`handle:entity`](README.md#handles) | nein | Das Elternteil, das den Nachwuchs bekommt. |
+| `father` | [`handle:entity`](README.md#handles) | nein | Das andere Elternteil. |
+| `breeder` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sie gefüttert hat. Optional. |
+| `xp` | `i32` | ja | Die Erfahrung, die es gibt, 0 für keine. |
 
 ## player_totem
 
-En spiller er i ferd med å dø hvis ikke en udødelighetstotem redder dem. Sendes enten de holder en eller ikke, men ikke for det en totem aldri redder noen fra, som tomrommet og `/kill`.
+Ein Spieler stirbt gleich, wenn ihn kein Totem der Unsterblichkeit rettet. Das Ereignis kommt, egal ob er eines hält, aber nicht bei Todesursachen, vor denen ein Totem nie rettet, etwa der Leere oder `/kill`.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1926,13 +1926,13 @@ En spiller er i ferd med å dø hvis ikke en udødelighetstotem redder dem. Send
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder totemen, utelatt når ingen av dem gjør det. Optional. |
-| `saves` | `bool` | ja | Om de overlever, noe som bruker opp totemen. En håndterer kan redde dem uten en også. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand mit dem Totem. Entfällt, wenn keine eines hält. Optional. |
+| `saves` | `bool` | ja | Ob er überlebt, was das Totem verbraucht. Ein Handler kann ihn auch ohne eines retten. |
 
 ## slime_split
 
-En slim, en magmakube eller en svovelkube døde og skal til å dele seg i mindre. Avbryter du, blir det ingen.
+Ein Schleim, Magmawürfel oder Schwefelwürfel ist gestorben und teilt sich gleich in kleinere. Bei einem Abbruch entsteht keiner.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1940,13 +1940,13 @@ En slim, en magmakube eller en svovelkube døde og skal til å dele seg i mindre
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `body` | `nbt` | nein | Hva den var, slik `entity_body` har det, uten alt den hadde på seg eller gjorde. Den er borte allerede. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den var i. |
-| `count` | `i32` | ja | Hvor mange den deler seg i, opptil 1024. |
+| `body` | `nbt` | nein | Was er war, in der Form von `entity_body`, ohne Ausrüstung und Verhalten. Er ist schon verschwunden. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
+| `count` | `i32` | ja | In wie viele er sich teilt, höchstens 1024. |
 
 ## stand_swap
 
-En spiller skal til å gi et rustningsstativ noe, ta noe fra det, eller begge deler. Avbryter du, blir begge som de er.
+Ein Spieler gibt einem Rüstungsständer gleich etwas, nimmt ihm etwas ab oder beides. Bei einem Abbruch bleibt beides, wie es ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1954,16 +1954,16 @@ En spiller skal til å gi et rustningsstativ noe, ta noe fra det, eller begge de
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Rustningsstativet. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden de bruker. |
-| `slot` | `str` | nein | Hvor på stativet: `mainhand`, `offhand`, `feet`, `legs`, `chest` eller `head`. |
-| `held` | `item` | nein | Det de holder. Optional. |
-| `has` | `item` | nein | Det stativet har der. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Rüstungsständer. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die der Spieler benutzt. |
+| `slot` | `str` | nein | Wo am Ständer: `mainhand`, `offhand`, `feet`, `legs`, `chest` oder `head`. |
+| `held` | `item` | nein | Was er hält. Optional. |
+| `has` | `item` | nein | Was der Ständer dort hat. Optional. |
 
 ## vehicle_move
 
-En båt eller en gruvevogn flyttet eller snudde seg. Utløses én gang når ticken slutter.
+Ein Boot oder eine Lore hat sich bewegt oder gedreht. Das Ereignis kommt einmal am Ende des Ticks.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1971,18 +1971,18 @@ En båt eller en gruvevogn flyttet eller snudde seg. Utløses én gang når tick
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Båten eller gruvevognen. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den er i. |
-| `from` | `vec3` | nein | Hvor den var. |
-| `to` | `vec3` | nein | Hvor den er. |
-| `from_yaw` | `f32` | nein | Hvor den vendte. |
-| `from_pitch` | `f32` | nein | Hvor langt opp eller ned den pekte. |
-| `yaw` | `f32` | nein | Hvor den vender. |
-| `pitch` | `f32` | nein | Hvor langt opp eller ned den peker. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Boot oder die Lore. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
+| `from` | `vec3` | nein | Wo er war. |
+| `to` | `vec3` | nein | Die Position. |
+| `from_yaw` | `f32` | nein | Wohin es zeigte. |
+| `from_pitch` | `f32` | nein | Wie weit es nach oben oder unten zeigte. |
+| `yaw` | `f32` | nein | Wohin es zeigt. |
+| `pitch` | `f32` | nein | Wie weit es nach oben oder unten zeigt. |
 
 ## menu_drag
 
-En spiller slapp etter å ha dratt en stabel over plassene i en meny, før den legges i dem. Én plass teller også.
+Ein Spieler hat losgelassen, nachdem er einen Stapel über die Slots eines Menüs gezogen hat. Verteilt ist noch nichts. Auch ein einzelner Slot zählt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1990,16 +1990,16 @@ En spiller slapp etter å ha dratt en stabel over plassene i en meny, før den l
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `menu` | `i64` | nein | Tallet til menyen, slik `menu_info` gir det. |
-| `kind` | `i32` | nein | 0 for å fordele den jevnt, 1 for én i hver, 2 for en full stabel i hver i kreativ modus. |
-| `slots` | `nbt` | nein | Det hver plass ville hatt, etter nummeret i menyen. |
-| `carried` | `item` | nein | Stabelen på pekeren. Optional. |
-| `left` | `item` | ja | Det som blir igjen på pekeren, utelatt for ingenting. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `menu` | `i64` | nein | Die Nummer des Menüs, wie `menu_info` sie liefert. |
+| `kind` | `i32` | nein | 0 für gleichmäßiges Verteilen, 1 für je einen, 2 für je einen vollen Stapel im Kreativmodus. |
+| `slots` | `nbt` | nein | Was jeder Slot erhalten würde, nach seiner Nummer im Menü. |
+| `carried` | `item` | nein | Der Stapel am Cursor. Optional. |
+| `left` | `item` | ja | Was am Cursor bleibt. Entfällt, wenn nichts bleibt. Optional. |
 
 ## creative_slot
 
-En spiller i kreativ modus legger en stabel i inventaret sitt, eller slipper en, fra den kreative menyen.
+Ein Spieler im Kreativmodus legt über das Kreativmenü einen Stapel in sein Inventar oder lässt einen fallen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2007,13 +2007,13 @@ En spiller i kreativ modus legger en stabel i inventaret sitt, eller slipper en,
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `slot` | `i32` | nein | Plassen i menyen til inventaret, eller -1 for å slippe den. |
-| `item` | `item` | ja | Stabelen, utelatt for å tømme plassen. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `slot` | `i32` | nein | Der Slot im Menü des Inventars oder -1 zum Fallenlassen. |
+| `item` | `item` | ja | Der Stapel. Entfällt, wenn der Slot geleert wird. Optional. |
 
 ## inventory_close
 
-En spiller lukket sitt eget inventar, før det som ligger i håndverksrutenettet, legges tilbake.
+Ein Spieler hat sein eigenes Inventar geschlossen. Was im Herstellungsraster liegt, ist noch nicht zurückgelegt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2021,11 +2021,11 @@ En spiller lukket sitt eget inventar, før det som ligger i håndverksrutenettet
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 
 ## swap_hands
 
-En spiller bytter det de holder, med det i den andre hånden.
+Ein Spieler tauscht, was er hält, mit seiner Nebenhand.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2033,13 +2033,13 @@ En spiller bytter det de holder, med det i den andre hånden.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `main` | `item` | ja | Det som kommer i hovedhånden, utelatt for ingenting. Optional. |
-| `off` | `item` | ja | Det som kommer i den andre hånden, utelatt for ingenting. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `main` | `item` | ja | Was danach in der Haupthand liegt. Entfällt, wenn nichts. Optional. |
+| `off` | `item` | ja | Was danach in der Nebenhand liegt. Entfällt, wenn nichts. Optional. |
 
 ## item_damage
 
-En gjenstand en spiller bruker eller har på seg, er i ferd med å slites.
+Ein Gegenstand, den ein Spieler benutzt oder trägt, verliert gleich Haltbarkeit.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2047,15 +2047,15 @@ En gjenstand en spiller bruker eller har på seg, er i ferd med å slites.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `item` | `item` | nein | Stabelen, før det. |
-| `slot` | `i32` | nein | Plassen i inventaret til spilleren, eller -1 for pekeren. |
-| `amount` | `i32` | ja | Hvor mye holdbarhet den mister. |
-| `asked` | `i32` | nein | Hvor mye den ville mistet uten fortryllelsene sine. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Stapel davor. |
+| `slot` | `i32` | nein | Sein Slot im Inventar des Spielers oder -1 für den Cursor. |
+| `amount` | `i32` | ja | Wie viel er verlieren wird. |
+| `asked` | `i32` | nein | Wie viel er ohne seine Verzauberungen verlieren würde. |
 
 ## item_break
 
-En gjenstand en spiller bruker eller har på seg, er utslitt og i ferd med å gå i stykker.
+Ein Gegenstand, den ein Spieler benutzt oder trägt, ist abgenutzt und geht gleich kaputt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2063,13 +2063,13 @@ En gjenstand en spiller bruker eller har på seg, er utslitt og i ferd med å g�
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `item` | `item` | nein | Stabelen. |
-| `slot` | `i32` | nein | Plassen i inventaret til spilleren, eller -1 for pekeren. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Gegenstandsstapel. |
+| `slot` | `i32` | nein | Sein Slot im Inventar des Spielers oder -1 für den Cursor. |
 
 ## item_mend
 
-Erfaring er i ferd med å reparere en gjenstand en spiller holder eller har på seg. Avbryting lar gjenstanden være, og spilleren får all erfaringen.
+Erfahrung repariert gleich einen Gegenstand, den ein Spieler hält oder trägt. Bei einem Abbruch bleibt der Gegenstand, und der Spieler erhält die gesamte Erfahrung.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2077,16 +2077,16 @@ Erfaring er i ferd med å reparere en gjenstand en spiller holder eller har på 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `item` | `item` | nein | Stabelen, før det. |
-| `slot` | `i32` | nein | Plassen i inventaret til spilleren. |
-| `orb` | [`handle:entity`](README.md#handles) | nein | Erfaringskulen, utelatt for erfaring fra utvinning. Optional. |
-| `points` | `i32` | nein | Erfaringen det er. |
-| `amount` | `i32` | ja | Hvor mye holdbarhet den får tilbake. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Stapel davor. |
+| `slot` | `i32` | nein | Sein Slot im Inventar des Spielers. |
+| `orb` | [`handle:entity`](README.md#handles) | nein | Die Erfahrungskugel. Entfällt bei Erfahrung aus dem Abbau. Optional. |
+| `points` | `i32` | nein | Die vorhandene Erfahrung. |
+| `amount` | `i32` | ja | Wie viel Haltbarkeit er zurückerhält. |
 
 ## menu_result
 
-Det som ligger i et håndverksrutenett, en ambolt, et smibord, en slipestein, et kartografbord, en vevstol eller en steinsag, er endret, eller navnet i en ambolt er det, og resultatet blir funnet på nytt. Når ett klikk lager flere, kommer den før hver av dem. `menu_info` og plassene i menyen viser den slik den er nå.
+Der Inhalt eines Herstellungsrasters, Ambosses, Schmiedetischs, Schleifsteins, Kartentischs, Webstuhls oder einer Steinsäge hat sich geändert oder der Name im Amboss, und das Ergebnis wird neu berechnet. Stellt ein Klick mehrere her, kommt es vor jedem. `menu_info` und die Slots des Menüs zeigen den jetzigen Stand.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2094,15 +2094,15 @@ Det som ligger i et håndverksrutenett, en ambolt, et smibord, en slipestein, et
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `slot` | `i32` | nein | Plassen til resultatet i menyen. |
-| `result` | `item` | ja | Det den lager, utelatt for ingenting. Optional. |
-| `recipe` | `str` | nein | ID-en til oppskriften, for et håndverksrutenett eller et smibord som lager noe. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `slot` | `i32` | nein | Der Slot des Ergebnisses im Menü. |
+| `result` | `item` | ja | Was entsteht. Entfällt, wenn nichts entsteht. Optional. |
+| `recipe` | `str` | nein | Die ID des Rezepts, wenn ein Herstellungsraster oder Schmiedetisch etwas ergibt. Optional. |
 
 ## item_move
 
-En trakt, en gruvevogn med trakt, en utmater eller en håndverksmaskin er i ferd med å flytte en gjenstand fra én beholder til en annen. Avbryting lar den ligge, og en trakt venter før den prøver igjen.
+Ein Trichter, eine Trichterlore, ein Spender oder ein Crafter schiebt gleich einen Gegenstand von einem Container in einen anderen. Bei einem Abbruch bleibt er, und ein Trichter wartet bis zum nächsten Versuch.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2110,15 +2110,15 @@ En trakt, en gruvevogn med trakt, en utmater eller en håndverksmaskin er i ferd
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `from` | `nbt` | nein | Beholderen den forlater: `pos` for en blokk, den første halvdelen for en stor kiste, eller en `entity`. |
-| `to` | `nbt` | nein | Beholderen den går inn i, på samme måte. |
-| `item` | `item` | ja | Det som flyttes. Noe annet som settes her, går inn i stedet, og beholderen det ville forlatt, beholder sitt. |
-| `pushes` | `bool` | nein | Om det er beholderen den forlater som flytter den, og ikke den den går inn i. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `from` | `nbt` | nein | Der Container, aus dem er kommt: `pos` eines Blocks, bei einer großen Truhe die der ersten Hälfte, oder eine `entity`. |
+| `to` | `nbt` | nein | Der Container, in den er kommt, ebenso. |
+| `item` | `item` | ja | Was verschoben wird. Trägst du hier etwas anderes ein, kommt das stattdessen hinein, und der Ausgangscontainer behält seinen Gegenstand. |
+| `pushes` | `bool` | nein | Ob der Container, aus dem er kommt, ihn verschiebt und nicht der, in den er kommt. |
 
 ## hopper_pickup
 
-En trakt eller en gruvevogn med en er i ferd med å ta inn en gjenstand som ligger på den eller over den. Avbryting lar gjenstanden ligge, og trakten spør igjen neste gang den prøver.
+Ein Trichter oder eine Trichterlore nimmt gleich einen Gegenstand auf, der darauf oder darüber liegt. Bei einem Abbruch bleibt der Gegenstand, und beim nächsten Versuch kommt das Ereignis erneut.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2126,15 +2126,15 @@ En trakt eller en gruvevogn med en er i ferd med å ta inn en gjenstand som ligg
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Trakten, eller blokken gruvevognen er i. |
-| `minecart` | [`handle:entity`](README.md#handles) | nein | Gruvevognen med en trakt, der det ikke er en blokk. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Gjenstandsenheten. |
-| `item` | `item` | nein | Stabelen dens. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Trichter oder der Block, in dem die Lore ist. |
+| `minecart` | [`handle:entity`](README.md#handles) | nein | Die Trichterlore, wenn es kein Block ist. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Gegenstandsentität. |
+| `item` | `item` | nein | Der Stapel der Gegenstandsentität. |
 
 ## furnace_burn
 
-En smelteovn, en masovn eller en røykovn er i ferd med å brenne brensel. Avbryting lar brenselet ligge, og ovnen spør igjen neste tikk.
+Ein Ofen, Schmelzofen oder Räucherofen verbrennt gleich Brennstoff. Bei einem Abbruch bleibt der Brennstoff, und der Ofen fragt im nächsten Tick erneut.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2142,15 +2142,15 @@ En smelteovn, en masovn eller en røykovn er i ferd med å brenne brensel. Avbry
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Ovnen. |
-| `item` | `item` | nein | Brenselet, før den tar ett. |
-| `burn_time` | `i32` | ja | Hvor mange tikk det brenner. |
-| `consume` | `bool` | ja | Om den tar ett av brenselet. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Ofen. |
+| `item` | `item` | nein | Der Brennstoff, bevor er etwas davon nimmt. |
+| `burn_time` | `i32` | ja | Wie viele Ticks er brennt. |
+| `consume` | `bool` | ja | Ob er eine Einheit des Brennstoffs verbraucht. |
 
 ## furnace_start
 
-En smelteovn, en masovn eller en røykovn begynner på en gjenstand.
+Ein Ofen, Schmelzofen oder Räucherofen beginnt mit einem Gegenstand.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2158,15 +2158,15 @@ En smelteovn, en masovn eller en røykovn begynner på en gjenstand.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Ovnen. |
-| `item` | `item` | nein | Det den tilbereder. |
-| `recipe` | `str` | nein | ID-en til oppskriften. |
-| `ticks` | `i32` | ja | Hvor mange tikk det tar. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Ofen. |
+| `item` | `item` | nein | Was er verarbeitet. |
+| `recipe` | `str` | nein | Die ID des Rezepts. |
+| `ticks` | `i32` | ja | Wie viele Ticks es dauert. |
 
 ## furnace_smelt
 
-En smelteovn, en masovn eller en røykovn er ferdig med en gjenstand. Avbryting lar gjenstanden ligge, og ovnen begynner på den igjen.
+Ein Ofen, Schmelzofen oder Räucherofen ist mit einem Gegenstand fertig. Bei einem Abbruch bleibt der Gegenstand, und der Ofen beginnt von vorn.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2174,15 +2174,15 @@ En smelteovn, en masovn eller en røykovn er ferdig med en gjenstand. Avbryting 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Ovnen. |
-| `item` | `item` | nein | Det den tilberedte, før den tar ett. |
-| `result` | `item` | ja | Det det blir til. Hvis det ikke går sammen med det som alt ligger i ovnen, blir det ingenting. |
-| `recipe` | `str` | nein | ID-en til oppskriften. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Ofen. |
+| `item` | `item` | nein | Was er verarbeitet hat, bevor er einen davon abzieht. |
+| `result` | `item` | ja | Was dabei herauskommt. Passt es nicht zu dem, was schon im Ofen liegt, entsteht nichts. |
+| `recipe` | `str` | nein | Die ID des Rezepts. |
 
 ## furnace_extract
 
-En spiller tok det en ovn har laget, og får erfaringen for det. Den kommer én gang for hver oppskrift som ble brukt.
+Ein Spieler hat das Ergebnis aus einem Ofen genommen und erhält die Erfahrung dafür. Das Ereignis kommt einmal für jedes verwendete Rezept.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2190,17 +2190,17 @@ En spiller tok det en ovn har laget, og får erfaringen for det. Den kommer én 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Ovnen. |
-| `recipe` | `str` | nein | ID-en til oppskriften. |
-| `item` | `item` | nein | Det som ble tatt, alt sammen. |
-| `amount` | `i32` | nein | Hvor mange som ble tatt. |
-| `xp` | `i32` | ja | Erfaringen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Ofen. |
+| `recipe` | `str` | nein | Die ID des Rezepts. |
+| `item` | `item` | nein | Alles, was herausgenommen wurde. |
+| `amount` | `i32` | nein | Wie viele herausgenommen wurden. |
+| `xp` | `i32` | ja | Die Erfahrung. |
 
 ## brew_fuel
 
-Et bryggestativ er i ferd med å ta brensel. Avbryting lar brenselet ligge, og stativet spør igjen neste tikk.
+Ein Braustand nimmt gleich Brennstoff. Bei einem Abbruch bleibt der Brennstoff, und der Braustand fragt im nächsten Tick erneut.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2208,15 +2208,15 @@ Et bryggestativ er i ferd med å ta brensel. Avbryting lar brenselet ligge, og s
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Bryggestativet. |
-| `item` | `item` | nein | Brenselet, før det tar ett. |
-| `power` | `i32` | ja | Hvor mange brygg det holder til. |
-| `consume` | `bool` | ja | Om det tar ett av brenselet. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Braustand. |
+| `item` | `item` | nein | Der Brennstoff, bevor er etwas davon nimmt. |
+| `power` | `i32` | ja | Für wie viele Brauvorgänge er reicht. |
+| `consume` | `bool` | ja | Ob er eine Einheit des Brennstoffs verbraucht. |
 
 ## enchant_offers
 
-Et fortryllelsesbord er i ferd med å vise en spiller hva det kan gjøre med en gjenstand. Avbryting viser ingen tilbud.
+Ein Zaubertisch zeigt einem Spieler gleich, was er mit einem Gegenstand tun kann. Bei einem Abbruch erscheinen keine Angebote.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2224,15 +2224,15 @@ Et fortryllelsesbord er i ferd med å vise en spiller hva det kan gjøre med en 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `item` | `item` | nein | Gjenstanden på bordet. |
-| `offers` | `nbt` | ja | `offers`, en liste med tre sammensetninger med `enchantment`, ID-en, `level` og `cost`, erfaringsnivået som kreves. En tom sammensetning er ikke noe tilbud. |
-| `shelves` | `i32` | nein | Hvor mange bokhyller bordet har. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `item` | `item` | nein | Der Gegenstand im Tisch. |
+| `offers` | `nbt` | ja | `offers`, eine Liste aus drei Compounds mit `enchantment`, der ID der Verzauberung, `level` und `cost`, dem benötigten Erfahrungslevel. Ein leeres Compound ist kein Angebot. |
+| `shelves` | `i32` | nein | Wie viele Bücherregale der Tisch hat. |
 
 ## enchant_item
 
-En spiller fortryller en gjenstand ved et fortryllelsesbord. Avbryting lar gjenstanden, nivåene og lapis lazulien være.
+Ein Spieler verzaubert einen Gegenstand an einem Zaubertisch. Bei einem Abbruch bleiben Gegenstand, Level und Lapislazuli erhalten.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2240,18 +2240,18 @@ En spiller fortryller en gjenstand ved et fortryllelsesbord. Avbryting lar gjens
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `item` | `item` | nein | Gjenstanden. |
-| `cost` | `i32` | ja | Erfaringsnivået som kreves. Færre blir brukt opp. |
-| `button` | `i32` | nein | Tilbudet de valgte, 0 til 2. |
-| `enchantments` | `nbt` | ja | Nivået til hver fortryllelse den får, etter ID. |
-| `hint` | `str` | nein | Fortryllelsen tilbudet viste. Optional. |
-| `hint_level` | `i32` | nein | Nivået det viste. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `item` | `item` | nein | Der Gegenstand. |
+| `cost` | `i32` | ja | Das benötigte Erfahrungslevel. Verbraucht werden weniger. |
+| `button` | `i32` | nein | Das gewählte Angebot, 0 bis 2. |
+| `enchantments` | `nbt` | ja | Die Stufe jeder Verzauberung, die er erhält, nach ihrer ID. |
+| `hint` | `str` | nein | Die Verzauberung, die das Angebot gezeigt hat. Optional. |
+| `hint_level` | `i32` | nein | Die angezeigte Stufe. Optional. |
 
 ## trade_select
 
-En spiller velger et tilbud i menyen til en handelsmann, som flytter betalingen inn fra inventaret. Avbryting lar den ligge.
+Ein Spieler wählt im Händlermenü ein Angebot, wodurch die Bezahlung aus seinem Inventar hineingelegt wird. Bei einem Abbruch bleibt sie dort.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2259,13 +2259,13 @@ En spiller velger et tilbud i menyen til en handelsmann, som flytter betalingen 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `index` | `i32` | nein | Plassen til tilbudet, fra 0. Det kan være et som ikke finnes. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `index` | `i32` | nein | Der Platz des Angebots, ab 0. Es muss dort keines geben. |
 
 ## entity_add
 
-En entitet kom inn i verdenen: den spawnet, ble lastet inn med chunken sin eller kom fra en annen verden. Utløses når ticken slutter, for de som fortsatt er der.
+Eine Entität ist in ihre Welt gekommen: gespawnt, mit ihrem Chunk geladen oder aus einer anderen Welt. Das Ereignis kommt am Ende des Ticks für alle, die dann noch da sind.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2273,12 +2273,12 @@ En entitet kom inn i verdenen: den spawnet, ble lastet inn med chunken sin eller
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den er i. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
 
 ## merchant_offer
 
-En landsbyboer eller en omreisende handelsmann skal til å få en ting til å handle med. Avbryter du, blir den utelatt.
+Ein Dorfbewohner oder fahrender Händler erhält gleich ein weiteres Angebot. Bei einem Abbruch entfällt es.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2286,12 +2286,12 @@ En landsbyboer eller en omreisende handelsmann skal til å få en ting til å ha
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Landsbyboeren eller handelsmannen. |
-| `offer` | `nbt` | ja | Tilbudet slik spillet lagrer det: `buy`, `buyB`, `sell` og resten. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Dorfbewohner oder Händler. |
+| `offer` | `nbt` | ja | Das Angebot, wie das Spiel es speichert: `buy`, `buyB`, `sell` und der Rest. |
 
 ## xp_bottle
 
-En erfaringsflaske gikk i stykker og skal til å gi erfaringen sin.
+Ein Erfahrungsfläschchen ist zerbrochen und gibt gleich seine Erfahrung ab.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2299,17 +2299,17 @@ En erfaringsflaske gikk i stykker og skal til å gi erfaringen sin.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Flasken. |
-| `hit` | [`handle:entity`](README.md#handles) | nein | Entiteten den traff. Optional. |
-| `pos` | `block_pos` | nein | Blokken den traff. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Siden av den blokken. Optional. |
-| `xp` | `i32` | ja | Erfaringen, 0 for ingen. |
-| `shows` | `bool` | ja | Om spruten synes og høres. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Fläschchen. |
+| `hit` | [`handle:entity`](README.md#handles) | nein | Die getroffene Entität. Optional. |
+| `pos` | `block_pos` | nein | Der getroffene Block. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite dieses Blocks. Optional. |
+| `xp` | `i32` | ja | Die Erfahrung, 0 für keine. |
+| `shows` | `bool` | ja | Ob sein Zerplatzen zu sehen und zu hören ist. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## item_merge
 
-En gjenstand som ligger der, skal til å slå seg sammen med en annen av samme slag. Avbryter du, holdes de fra hverandre, og det spørres igjen så lenge de ligger nær hverandre.
+Ein liegender Gegenstand vereint sich gleich mit einem gleichen. Bei einem Abbruch bleiben sie getrennt, und das Ereignis kommt erneut, solange sie nah beieinanderliegen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2317,12 +2317,12 @@ En gjenstand som ligger der, skal til å slå seg sammen med en annen av samme s
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Gjenstanden som går inn i den andre. |
-| `target` | [`handle:entity`](README.md#handles) | nein | Den andre gjenstanden. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Gegenstand, der sich mit dem anderen vereint. |
+| `target` | [`handle:entity`](README.md#handles) | nein | Der andere Gegenstand. |
 
 ## cloud_apply
 
-En sky av effekter, for eksempel fra en dvelende eliksir, skal til å gi dem til de som er i den.
+Eine Effektwolke, etwa die eines Verweiltranks, wirkt gleich auf alle darin.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2330,12 +2330,12 @@ En sky av effekter, for eksempel fra en dvelende eliksir, skal til å gi dem til
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Skyen. |
-| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effektene. En håndterer kan ta bort noen og legge til andre i samme verden. Tom når ingen av dem som er i den, får dem. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Wolke. |
+| `targets` | [`list:handle:entity`](README.md#handles) | ja | Wer ihre Effekte erhält. Ein Handler kann welche herausnehmen und andere aus derselben Welt hinzufügen. Leer, wenn niemand darin welche erhält. |
 
 ## entity_moved
 
-En entitet som ikke er en spiller, skal til å være et annet sted med én gang: med `/teleport`, eller fordi en endermann, en shulker eller et kjæledyr gjør det selv. Utløses ikke for portaler og for det plugins teleporterer.
+Eine Entität, die kein Spieler ist, ist gleich sofort an einem anderen Ort: durch `/teleport` oder von sich aus wie ein Enderman, ein Shulker oder ein Haustier. Portale und Teleportationen durch Plugins lösen es nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2343,15 +2343,15 @@ En entitet som ikke er en spiller, skal til å være et annet sted med én gang:
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den er i. |
-| `from` | `vec3` | nein | Hvor den er. |
-| `to_world` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. |
-| `to` | `vec3` | ja | Hvor i den. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sie ist. |
+| `from` | `vec3` | nein | Die Position. |
+| `to_world` | [`handle:world`](README.md#handles) | ja | Die Zielwelt der Entität. |
+| `to` | `vec3` | ja | Wo darin. |
 
 ## portal_touch
 
-En spiller eller en annen entitet er i en portal. Utløses når hver tick slutter så lenge de er der, med en av blokkene i den. Avbryter du, teller ikke den tiden med mot å gå gjennom.
+Ein Spieler oder eine andere Entität steht in einem Portal. Das Ereignis kommt dann am Ende jedes Ticks mit einem der Portalblöcke. Bei einem Abbruch zählt diese Zeit nicht für den Durchgang.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2359,14 +2359,14 @@ En spiller eller en annen entitet er i en portal. Utløses når hver tick slutte
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Spilleren eller entiteten. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den er i. |
-| `pos` | `block_pos` | nein | Blokken i portalen. |
-| `kind` | `str` | nein | `nether`, `end` eller `gateway`. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Spieler oder die Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
+| `pos` | `block_pos` | nein | Der Block des Portals. |
+| `kind` | `str` | nein | `nether`, `end` oder `gateway`. |
 
 ## arrow_pickup
 
-En spiller skal til å plukke opp en pil eller en trefork. Avbryter du, blir den liggende.
+Ein Spieler hebt gleich einen Pfeil oder einen Dreizack auf. Bei einem Abbruch bleibt er liegen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2374,13 +2374,13 @@ En spiller skal til å plukke opp en pil eller en trefork. Avbryter du, blir den
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Pilen eller treforken. |
-| `item` | `item` | nein | Det de får. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Pfeil oder Dreizack. |
+| `item` | `item` | nein | Was der Spieler erhält. |
 
 ## player_exhaustion
 
-Noe en spiller gjorde, eller som skjedde med dem, skal til å gjøre dem mer sultne.
+Was ein Spieler getan hat oder was ihm zugestoßen ist, macht ihn gleich hungriger.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2388,13 +2388,13 @@ Noe en spiller gjorde, eller som skjedde med dem, skal til å gjøre dem mer sul
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `why` | `str` | nein | `mined`, `hunger`, `hurt`, `attack`, `jump`, `sprint_jump`, `swim`, `under_water`, `on_water`, `sprint`, `sneak`, `walk`, `healing`, `enchantment` eller `unknown`. |
-| `amount` | `f32` | ja | Hvor mye. Ved 4 mister de et poeng metthet eller mat. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `why` | `str` | nein | `mined`, `hunger`, `hurt`, `attack`, `jump`, `sprint_jump`, `swim`, `under_water`, `on_water`, `sprint`, `sneak`, `walk`, `healing`, `enchantment` oder `unknown`. |
+| `amount` | `f32` | ja | Wie viel. Bei 4 verliert er einen Punkt Sättigung oder Hunger. |
 
 ## orb_pickup
 
-En spiller skal til å ta en erfaringskule. Avbryter du, blir den der den er.
+Ein Spieler nimmt gleich eine Erfahrungskugel auf. Bei einem Abbruch bleibt sie, wo sie ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2402,12 +2402,12 @@ En spiller skal til å ta en erfaringskule. Avbryter du, blir den der den er.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Kulen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kugel. |
 
 ## block_ignite
 
-Ild er i ferd med å tennes der det ikke var noen. Det en plugin eller en kommando setter der, utløser den ikke.
+Gleich wird Feuer entzündet, wo keines war. Was ein Plugin oder ein Befehl dort hinsetzt, löst es nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2415,18 +2415,18 @@ Ild er i ferd med å tennes der det ikke var noen. Det en plugin eller en komman
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som endres. |
-| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
-| `was` | `u32` | nein | ID-en til blokktilstanden den har nå, under kjøring. |
-| `cause` | `i32` | nein | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
-| `from` | `block_pos` | nein | Blokken det kommer fra, hvis det er noen. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der sich ändert. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands, zu dem er wird. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `cause` | `i32` | nein | Was es verursacht, mit den Nummern der Ursachen von `world_guards_set`. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
+| `from` | `block_pos` | nein | Der Block, von dem es ausgeht, falls es einen gibt. Optional. |
 
 ## block_burn
 
-Ild er i ferd med å brenne opp en blokk.
+Feuer verbrennt gleich einen Block.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2434,17 +2434,17 @@ Ild er i ferd med å brenne opp en blokk.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som endres. |
-| `was` | `u32` | nein | ID-en til blokktilstanden den har nå, under kjøring. |
-| `cause` | `i32` | nein | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
-| `from` | `block_pos` | nein | Blokken det kommer fra, hvis det er noen. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der sich ändert. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `cause` | `i32` | nein | Was es verursacht, mit den Nummern der Ursachen von `world_guards_set`. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
+| `from` | `block_pos` | nein | Der Block, von dem es ausgeht, falls es einen gibt. Optional. |
 
 ## block_spread
 
-En blokk er i ferd med å spre seg til et annet sted, slik ild, gress og sopp gjør.
+Ein Block breitet sich gleich an eine andere Stelle aus, wie Feuer, Gras und Pilze.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2452,18 +2452,18 @@ En blokk er i ferd med å spre seg til et annet sted, slik ild, gress og sopp gj
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som endres. |
-| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
-| `was` | `u32` | nein | ID-en til blokktilstanden den har nå, under kjøring. |
-| `cause` | `i32` | nein | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
-| `from` | `block_pos` | nein | Blokken det kommer fra, hvis det er noen. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der sich ändert. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands, zu dem er wird. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `cause` | `i32` | nein | Was es verursacht, mit den Nummern der Ursachen von `world_guards_set`. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
+| `from` | `block_pos` | nein | Der Block, von dem es ausgeht, falls es einen gibt. Optional. |
 
 ## block_form
 
-En blokk er i ferd med å dannes: snø og is i kulden, stein der lava og vann møtes, betong, eldre kobber, og det en snøgolem eller frostvandrer etterlater.
+Ein Block entsteht gleich: Schnee und Eis bei Kälte, Stein, wo Lava und Wasser aufeinandertreffen, Beton, oxidierendes Kupfer und was ein Schneegolem oder Eisläufer hinterlässt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2471,18 +2471,18 @@ En blokk er i ferd med å dannes: snø og is i kulden, stein der lava og vann m�
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som endres. |
-| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
-| `was` | `u32` | nein | ID-en til blokktilstanden den har nå, under kjøring. |
-| `cause` | `i32` | nein | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
-| `from` | `block_pos` | nein | Blokken det kommer fra, hvis det er noen. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der sich ändert. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands, zu dem er wird. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `cause` | `i32` | nein | Was es verursacht, mit den Nummern der Ursachen von `world_guards_set`. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
+| `from` | `block_pos` | nein | Der Block, von dem es ausgeht, falls es einen gibt. Optional. |
 
 ## block_fade
 
-En blokk er i ferd med å smelte, dø, tørke ut eller slukne: is og snø, gress, koraller, åkerjord, løv og ild.
+Ein Block schmilzt, stirbt, trocknet aus oder erlischt gleich: Eis und Schnee, Gras, Korallen, Ackerboden, Laub und Feuer.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2490,18 +2490,18 @@ En blokk er i ferd med å smelte, dø, tørke ut eller slukne: is og snø, gress
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som endres. |
-| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
-| `was` | `u32` | nein | ID-en til blokktilstanden den har nå, under kjøring. |
-| `cause` | `i32` | nein | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
-| `from` | `block_pos` | nein | Blokken det kommer fra, hvis det er noen. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der sich ändert. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands, zu dem er wird. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `cause` | `i32` | nein | Was es verursacht, mit den Nummern der Ursachen von `world_guards_set`. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
+| `from` | `block_pos` | nein | Der Block, von dem es ausgeht, falls es einen gibt. Optional. |
 
 ## block_grow
 
-En plante er i ferd med å vokse et trinn eller en blokk. Trær og annet som vokser mange blokker på én gang, utløser den ikke.
+Eine Pflanze wächst gleich um eine Stufe oder einen Block. Bäume und anderes, das viele Blöcke auf einmal wachsen lässt, lösen es nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2509,18 +2509,18 @@ En plante er i ferd med å vokse et trinn eller en blokk. Trær og annet som vok
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som endres. |
-| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
-| `was` | `u32` | nein | ID-en til blokktilstanden den har nå, under kjøring. |
-| `cause` | `i32` | nein | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
-| `from` | `block_pos` | nein | Blokken det kommer fra, hvis det er noen. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der sich ändert. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands, zu dem er wird. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `cause` | `i32` | nein | Was es verursacht, mit den Nummern der Ursachen von `world_guards_set`. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
+| `from` | `block_pos` | nein | Der Block, von dem es ausgeht, falls es einen gibt. Optional. |
 
 ## fluid_flow
 
-Vann eller lava er i ferd med å flyte fra én blokk til den neste.
+Wasser oder Lava fließt gleich von einem Block zum nächsten.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2528,17 +2528,17 @@ Vann eller lava er i ferd med å flyte fra én blokk til den neste.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som endres. |
-| `was` | `u32` | nein | ID-en til blokktilstanden den har nå, under kjøring. |
-| `cause` | `i32` | nein | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
-| `from` | `block_pos` | nein | Blokken det kommer fra, hvis det er noen. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der sich ändert. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `cause` | `i32` | nein | Was es verursacht, mit den Nummern der Ursachen von `world_guards_set`. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
+| `from` | `block_pos` | nein | Der Block, von dem es ausgeht, falls es einen gibt. Optional. |
 
 ## structure_grow
 
-Noe er i ferd med å vokse mange blokker på én gang: et tre, en kjempesopp, eller det beinmel lager. Ingen av dem er der ennå.
+Gleich wachsen viele Blöcke auf einmal: ein Baum, ein Riesenpilz oder was Knochenmehl hervorbringt. Noch steht keiner davon.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2546,17 +2546,17 @@ Noe er i ferd med å vokse mange blokker på én gang: et tre, en kjempesopp, el
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som vokser. |
-| `feature` | `str` | nein | Featuren det er, for eksempel `minecraft:fancy_oak`, eller tom uten noen. |
-| `meal` | `bool` | nein | Om beinmel gjør det. |
-| `states` | `nbt` | ja | `blocks`, fire heltall for hver blokk som endres: x, y og z og ID-en til blokktilstanden den får, under kjøring. Det en handler tar ut, blir som det er. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der wächst. |
+| `feature` | `str` | nein | Das Merkmal, um das es geht, etwa `minecraft:fancy_oak`, oder leer für keines. |
+| `meal` | `bool` | nein | Ob Knochenmehl es auslöst. |
+| `states` | `nbt` | ja | `blocks`, vier Ints für jeden geänderten Block: x, y und z sowie die Laufzeit-ID des neuen Blockzustands. Was ein Handler herausnimmt, bleibt unverändert. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## block_dispense
 
-En dispenser eller dropper er i ferd med å gjøre noe med en gjenstand. Avbrytes den, blir gjenstanden liggende. Det en dropper flytter til en beholder, utløser `item_move` i stedet.
+Ein Werfer oder Spender tut gleich etwas mit einem Gegenstand. Bei einem Abbruch bleibt der Gegenstand darin. Was ein Spender in einen Container schiebt, löst stattdessen `item_move` aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2564,20 +2564,20 @@ En dispenser eller dropper er i ferd med å gjøre noe med en gjenstand. Avbryte
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Dispenseren eller dropperen. |
-| `item` | `item` | ja | Én av gjenstanden den trakk. En annen som gjør det samme, brukes i stedet, for én av det som ble trukket. En som gjør noe annet, brukes for seg selv: Hendelsen utløses på nytt for den, og ingenting brukes opp. |
-| `slot` | `i32` | nein | Plassen den ligger i, 0 til 8. |
-| `count` | `i32` | nein | Hvor mange av den det er i plassen. |
-| `behavior` | `str` | nein | Hva som gjøres med den, for eksempel `minecraft:shoot_projectile` eller `minecraft:drop_item`. |
-| `to` | `block_pos` | nein | Blokken foran den. |
-| `dropper` | `bool` | nein | Om det er en dropper. |
-| `velocity` | `vec3` | ja | Hvor fort gjenstanden går, bare når den slippes. Optional. |
-| `wearer` | `nbt` | nein | Den som ville tatt den på, bare når noen gjør det, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Werfer oder Spender. |
+| `item` | `item` | ja | Einer der gezogenen Gegenstände. Ein anderer, der dasselbe bewirkt, wird an seiner Stelle ausgeworfen, und einer der gezogenen wird verbraucht. Einer, der etwas anderes bewirkt, wird für sich ausgeworfen: Das Ereignis kommt für ihn erneut, und nichts wird verbraucht. |
+| `slot` | `i32` | nein | Der Slot, in dem er liegt, von 0 bis 8. |
+| `count` | `i32` | nein | Wie viele davon im Slot liegen. |
+| `behavior` | `str` | nein | Was damit geschieht, etwa `minecraft:shoot_projectile` oder `minecraft:drop_item`. |
+| `to` | `block_pos` | nein | Der Block davor. |
+| `dropper` | `bool` | nein | Ob es ein Spender ist. |
+| `velocity` | `vec3` | ja | Wie schnell der Gegenstand fliegt, nur wenn er ausgeworfen wird. Optional. |
+| `wearer` | `nbt` | nein | Wer ihn anlegen würde, nur wenn es jemanden gibt, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## sign_change
 
-En spiller er i ferd med å skrive på et skilt. Avbrytes den, blir teksten som den var.
+Ein Spieler beschriftet gleich ein Schild. Bei einem Abbruch bleibt der alte Text.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2585,15 +2585,15 @@ En spiller er i ferd med å skrive på et skilt. Avbrytes den, blir teksten som 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Skiltet. |
-| `front` | `bool` | nein | Om det er forsiden av skiltet. |
-| `lines` | `nbt` | ja | `lines`, de fire linjene ovenfra, hver som en tekstkomponent i NBT. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Das Schild. |
+| `front` | `bool` | nein | Ob es die Vorderseite des Schilds ist. |
+| `lines` | `nbt` | ja | `lines`, die vier Zeilen von oben, jede als Textkomponente in NBT. |
 
 ## portal_create
 
-En portal er i ferd med å dannes: tent i rammen sin, bygd der en annen leder, eller plattformen i End. Den som ville gått gjennom en som ikke blir bygd, blir stående.
+Ein Portal entsteht gleich: im Rahmen entzündet, am Ziel eines anderen gebaut oder die Plattform im Ende. Wird eines nicht gebaut, bleibt, wer hindurchgegangen wäre, wo er ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2601,16 +2601,16 @@ En portal er i ferd med å dannes: tent i rammen sin, bygd der en annen leder, e
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Det laveste hjørnet inni en netherportal, eller midten av plattformen. |
-| `reason` | `str` | nein | `fire`, `nether_pair` eller `end_platform`. |
-| `states` | `nbt` | ja | `blocks`, fire heltall for hver blokk som endres: x, y og z og ID-en til blokktilstanden den får, under kjøring. Det en handler tar ut, blir som det er. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Die unterste Ecke des Inneren eines Netherportals oder die Mitte der Plattform. |
+| `reason` | `str` | nein | `fire`, `nether_pair` oder `end_platform`. |
+| `states` | `nbt` | ja | `blocks`, vier Ints für jeden geänderten Block: x, y und z sowie die Laufzeit-ID des neuen Blockzustands. Was ein Handler herausnimmt, bleibt unverändert. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## sponge_absorb
 
-En svamp er i ferd med å suge opp vannet rundt seg. Avbrytes den, blir vannet der, og svampen er tørr.
+Ein Schwamm saugt gleich das Wasser um sich herum auf. Bei einem Abbruch bleiben das Wasser und der Schwamm trocken.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2618,15 +2618,15 @@ En svamp er i ferd med å suge opp vannet rundt seg. Avbrytes den, blir vannet d
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Svampen. |
-| `states` | `nbt` | ja | `blocks`, fire heltall for hver blokk som endres: x, y og z og ID-en til blokktilstanden den får, under kjøring. Det en handler tar ut, blir som det er. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Schwamm. |
+| `states` | `nbt` | ja | `blocks`, vier Ints für jeden geänderten Block: x, y und z sowie die Laufzeit-ID des neuen Blockzustands. Was ein Handler herausnimmt, bleibt unverändert. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## cauldron_change
 
-En gryte er i ferd med å fylles eller tømmes. Avbrytes den, blir den som den er, og det samme gjør gjenstanden som ble brukt på den.
+Ein Kessel füllt oder leert sich gleich. Bei einem Abbruch bleiben er und der daran benutzte Gegenstand unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2634,17 +2634,17 @@ En gryte er i ferd med å fylles eller tømmes. Avbrytes den, blir den som den e
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Gryta. |
-| `was` | `u32` | nein | ID-en til blokktilstanden den har nå, under kjøring. |
-| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
-| `reason` | `str` | nein | `bucket_fill`, `bucket_empty`, `bottle_fill`, `bottle_empty`, `banner_wash`, `armor_wash`, `shulker_wash`, `extinguish` for den som brant i den, eller `natural_fill`. Det er bøtta eller flasken som fylles eller tømmes, ikke gryta. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Kessel. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands, zu dem er wird. |
+| `reason` | `str` | nein | `bucket_fill`, `bucket_empty`, `bottle_fill`, `bottle_empty`, `banner_wash`, `armor_wash`, `shulker_wash`, `extinguish`, wenn jemand darin gelöscht wird, oder `natural_fill`. Bei Eimer und Flasche ist gemeint, was mit ihnen geschieht, nicht mit dem Kessel. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## tnt_prime
 
-En TNT-blokk er i ferd med å tennes. Avbrytes den, blir blokken stående, eller bare TNT-en utent der blokken uansett er borte.
+Ein TNT-Block wird gleich gezündet. Bei einem Abbruch bleibt der Block, oder das TNT bleibt nur ungezündet, wenn der Block ohnehin verschwindet.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2652,16 +2652,16 @@ En TNT-blokk er i ferd med å tennes. Avbrytes den, blir blokken stående, eller
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | TNT-en. |
-| `reason` | `str` | nein | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` eller `dispenser`. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
-| `from` | `block_pos` | nein | Dispenseren som tente den, hvis en gjorde det. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Das TNT. |
+| `reason` | `str` | nein | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` oder `dispenser`. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
+| `from` | `block_pos` | nein | Der Werfer, der es gezündet hat, falls es einer war. Optional. |
 
 ## chunk_view
 
-En spiller fikk sendt chunker, eller gikk fra noen som klienten glemmer. Den kommer på slutten av ticken, så det en plugin da sender selv, kommer etter dem.
+Ein Spieler hat Chunks erhalten oder welche hinter sich gelassen, die sein Client vergisst. Das Ereignis kommt am Ende des Ticks. Was ein Plugin dann selbst sendet, trifft also nach ihnen ein.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2669,14 +2669,14 @@ En spiller fikk sendt chunker, eller gikk fra noen som klienten glemmer. Den kom
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen chunkene er i. |
-| `sent` | `bool` | nein | Om de ble sendt, og ikke forlatt. |
-| `chunks` | `nbt` | nein | `chunks`, to heltall for hver: X-en og Z-en dens, i chunker. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der die Chunks liegen. |
+| `sent` | `bool` | nein | Ob sie gesendet und nicht zurückgelassen wurden. |
+| `chunks` | `nbt` | nein | `chunks`, zwei Ints für jeden: X und Z, in Chunks. |
 
 ## game_event
 
-Noe skjedde som sculk-sensorer, wardener og allayer kan høre, for eksempel et skritt eller en blokk som settes ut. Avbrytes det, hører ingen av dem det, og det som skjedde, blir som det er. Det kommer svært ofte, så gjør lite i den.
+Es ist etwas geschehen, das Sculk-Sensoren, Wärter und Hilfsgeister hören können, etwa ein Schritt oder ein gesetzter Block. Bei einem Abbruch hört keiner von ihnen etwas, das Geschehene bleibt aber bestehen. Das Ereignis kommt sehr oft. Tu darin nur wenig.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2684,16 +2684,16 @@ Noe skjedde som sculk-sensorer, wardener og allayer kan høre, for eksempel et s
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken det er i. |
-| `at` | `vec3` | nein | Hvor nøyaktig. |
-| `event` | `str` | nein | Spillhendelsen, for eksempel `minecraft:step`. |
-| `radius` | `i32` | ja | Hvor langt det høres, i blokker. Høyst 128. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, in dem es ist. |
+| `at` | `vec3` | nein | Wo genau. |
+| `event` | `str` | nein | Das Spielereignis, etwa `minecraft:step`. |
+| `radius` | `i32` | ja | Wie weit es zu hören ist, in Blöcken. Höchstens 128. |
+| `actor` | `nbt` | nein | Wer es ausgelöst hat, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## rule_change
 
-En kommando, en spiller eller en plugin er i ferd med å endre en spillregel. Avbrytes det, blir den som den er. Det plugins endrer, utløses når ticken er over.
+Ein Befehl, ein Spieler oder ein Plugin ändert gleich eine Spielregel. Bei einem Abbruch bleibt sie, wie sie ist. Bei Änderungen durch Plugins kommt das Ereignis nach dem Tick.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2701,16 +2701,16 @@ En kommando, en spiller eller en plugin er i ferd med å endre en spillregel. Av
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen til den som endrer den. Regelen endres i alle verdener, men `pvp` og `spawn_mobs` bare i den hvis en plugin har laget den. |
-| `rule` | `str` | nein | Regelen, for eksempel `keep_inventory`. |
-| `was` | `i32` | nein | Hva den er nå. En av/på-regel er 1 eller 0. |
-| `value` | `i32` | ja | Hva den skal bli. En verdi regelen ikke kan ha, blir den nærmeste den kan ha. |
-| `reason` | `str` | nein | `command`, `screen` for regelskjermen i en klient, eller `plugin`. |
-| `actor` | `nbt` | nein | Spilleren eller entiteten som endrer den, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt dessen, der sie ändert. Die Regel ändert sich in jeder Welt, `pvp` und `spawn_mobs` aber nur in dieser, wenn ein Plugin sie erstellt hat. |
+| `rule` | `str` | nein | Die Regel, etwa `keep_inventory`. |
+| `was` | `i32` | nein | Der jetzige Wert. Bei einer Regel, die an oder aus ist, 1 oder 0. |
+| `value` | `i32` | ja | Der künftige Wert. Ein nicht erlaubter Wert wird zum nächstliegenden erlaubten. |
+| `reason` | `str` | nein | `command`, `screen` für den Regelbildschirm eines Clients oder `plugin`. |
+| `actor` | `nbt` | nein | Der Spieler oder die Entität, die sie ändert, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## time_skip
 
-Klokken til en verden er i ferd med å hoppe, på grunn av en kommando, en plugin eller at alle sov. Avbrytes det, blir klokken som den er. Det plugins endrer, utløses når ticken er over.
+Die Uhr einer Welt springt gleich, durch einen Befehl, ein Plugin oder weil alle geschlafen haben. Bei einem Abbruch bleibt sie, wie sie ist. Bei Änderungen durch Plugins kommt das Ereignis nach dem Tick.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2718,15 +2718,15 @@ Klokken til en verden er i ferd med å hoppe, på grunn av en kommando, en plugi
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen der spillerne sov eller som en plugin endrer, eller verdenen til den som kjørte kommandoen. |
-| `clock` | `str` | nein | Klokken, for eksempel `minecraft:overworld`. |
-| `reason` | `str` | nein | `command`, `sleep` eller `plugin`. |
-| `time` | `i64` | nein | Tikkene klokken har nå. |
-| `amount` | `i64` | ja | Hvor mange tikk den hopper, bakover når det er under 0. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, deren Spieler geschlafen haben oder die ein Plugin ändert, sonst die Welt dessen, der den Befehl ausgeführt hat. |
+| `clock` | `str` | nein | Die Uhr, etwa `minecraft:overworld`. |
+| `reason` | `str` | nein | `command`, `sleep` oder `plugin`. |
+| `time` | `i64` | nein | Die Ticks, die die Uhr jetzt hat. |
+| `amount` | `i64` | ja | Um wie viele Ticks sie springt, rückwärts bei einem Wert unter 0. |
 
 ## chunk_entities
 
-Entitetene i en chunk kom inn i verdenen, eller er i ferd med å lagres og forlate den sammen med chunken. De kan komme noen tikk etter `chunk_load`, og den utløses også for en chunk uten noen.
+Die Entitäten eines Chunks sind in die Welt gekommen oder werden gleich gespeichert und verlassen sie mit ihrem Chunk. Sie können einige Ticks nach `chunk_load` kommen. Das Ereignis tritt auch bei einem Chunk ohne Entitäten auf.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2734,15 +2734,15 @@ Entitetene i en chunk kom inn i verdenen, eller er i ferd med å lagres og forla
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `x` | `i32` | nein | X-en til chunken, i chunker. |
-| `z` | `i32` | nein | Z-en til chunken, i chunker. |
-| `loaded` | `bool` | nein | Om de kom, og ikke forsvinner. |
-| `entities` | [`list:handle:entity`](README.md#handles) | nein | Entitetene i den. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `x` | `i32` | nein | X des Chunks, in Chunks. |
+| `z` | `i32` | nein | Z des Chunks, in Chunks. |
+| `loaded` | `bool` | nein | Ob sie gekommen sind und nicht gehen. |
+| `entities` | [`list:handle:entity`](README.md#handles) | nein | Die Entitäten darin. |
 
 ## fluid_change
 
-Vann eller lava som ikke får mer tilsig, er i ferd med å synke eller tørke opp. Avbrytes det, blir den så høy som den er.
+Wasser oder Lava ohne Zufluss sinkt oder versiegt gleich. Bei einem Abbruch bleibt der Stand, wie er ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2750,17 +2750,17 @@ Vann eller lava som ikke får mer tilsig, er i ferd med å synke eller tørke op
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Væsken. |
-| `was` | `u32` | nein | ID-en til blokktilstanden dens, under kjøring. |
-| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
-| `cause` | `i32` | nein | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Die Flüssigkeit. |
+| `was` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands, zu dem er wird. |
+| `cause` | `i32` | nein | Was sie ändert, ein `CAUSE_`-Wert. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## world_load
 
-En verden ble åpnet mens serveren kjører. Hendelsen utløses når kallet som åpnet den, er over, også for pluginen som gjorde det. Er verdenen lukket igjen innen da, utløses verken denne eller `world_unload`.
+Eine Welt wurde im laufenden Betrieb geöffnet. Das Ereignis kommt nach dem Aufruf, der sie geöffnet hat, auch für dieses Plugin. Ist die Welt bis dahin schon wieder geschlossen, kommen weder dieses Ereignis noch `world_unload`.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2768,13 +2768,13 @@ En verden ble åpnet mens serveren kjører. Hendelsen utløses når kallet som �
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `name` | `str` | nein | ID-en dens. |
-| `plugin` | `str` | nein | ID-en til pluginen som åpnet den. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `name` | `str` | nein | Die ID des Plugins. |
+| `plugin` | `str` | nein | Die ID des Plugins, das sie geöffnet hat. |
 
 ## world_unload
 
-En verden ble lukket mens serveren kjører, og er borte. Hendelsen utløses når kallet som lukket den, er over, også for pluginen som gjorde det.
+Eine Welt wurde im laufenden Betrieb geschlossen und ist weg. Das Ereignis kommt nach dem Aufruf, der sie geschlossen hat, auch für dieses Plugin.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2782,13 +2782,13 @@ En verden ble lukket mens serveren kjører, og er borte. Hendelsen utløses når
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Handlet den hadde. |
-| `name` | `str` | nein | ID-en dens. |
-| `plugin` | `str` | nein | ID-en til pluginen som lukket den. |
+| `world` | [`handle:world`](README.md#handles) | nein | Das Handle, das sie hatte. |
+| `name` | `str` | nein | Die ID des Plugins. |
+| `plugin` | `str` | nein | Die ID des Plugins, das sie geschlossen hat. |
 
 ## terrain_wanted
 
-Chunker i verdener som en plugin åpnet med `made`, venter på den. Pluginen henter dem med `terrain_next` og svarer på hver med `terrain_make`. Hendelsen kommer mellom tickene, og midt i en når serveren ikke kommer videre uten chunken. En plugin som lar chunker vente, blir spurt om dem igjen et sekund senere.
+Chunks von Welten, die ein Plugin mit `made` geöffnet hat, warten auf das Plugin. Es holt sie mit `terrain_next` ab und beantwortet jeden mit `terrain_make`. Das Ereignis kommt zwischen den Ticks und mitten in einem, wenn der Server ohne den Chunk nicht weiterkann. Lässt ein Plugin Chunks warten, wird es eine Sekunde später erneut danach gefragt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2796,11 +2796,11 @@ Chunker i verdener som en plugin åpnet med `made`, venter på den. Pluginen hen
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `plugin` | `str` | nein | ID-en til pluginen de venter på. |
+| `plugin` | `str` | nein | Die ID des Plugins, auf das sie warten. |
 
 ## map_ready
 
-Et kart ble laget, eller lest for første gang siden serveren startet. Den kommer på slutten av ticken.
+Eine Karte wurde erstellt oder zum ersten Mal seit dem Serverstart gelesen. Das Ereignis kommt am Ende des Ticks.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2808,11 +2808,11 @@ Et kart ble laget, eller lest for første gang siden serveren startet. Den komme
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `map` | `i32` | nein | Kartets nummer. |
+| `map` | `i32` | nein | Die Nummer der Karte. |
 
 ## map_wanted
 
-En spiller har et kart som en plugin tegner, i inventaret eller i en ramme i nærheten. Den kommer på slutten av hver tick for hvert av dem, og hver tiende for et i en ramme.
+Ein Spieler hat eine von einem Plugin gezeichnete Karte im Inventar oder in einem Rahmen in seiner Nähe. Das Ereignis kommt am Ende jedes Ticks für jede davon, bei einer im Rahmen nur in jedem zehnten.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2820,14 +2820,14 @@ En spiller har et kart som en plugin tegner, i inventaret eller i en ramme i næ
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `map` | `i32` | nein | Kartets nummer. |
-| `whole` | `bool` | nein | Om de aldri har fått det. |
-| `due` | `bool` | nein | Om det er deres tur til å få det som er på det, hver femte gang. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `map` | `i32` | nein | Die Nummer der Karte. |
+| `whole` | `bool` | nein | Ob der Spieler sie noch nie erhalten hat. |
+| `due` | `bool` | nein | Ob der Spieler an der Reihe ist, ihren Inhalt zu erhalten, jedes fünfte Mal. |
 
 ## loot_generate
 
-Looten til en kiste, en annen beholder eller et kistekjøretøy er trukket fra loot tablen, fordi noen åpner det eller noe ser i det, og skal legges i. Avbrytes den, er det tomt.
+Die Beute einer Truhe, eines anderen Containers oder eines Truhenfahrzeugs wurde aus der Beutetabelle ausgelost, weil jemand es öffnet oder etwas hineinschaut, und wird gleich hineingelegt. Bei einem Abbruch bleibt es leer.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2835,19 +2835,19 @@ Looten til en kiste, en annen beholder eller et kistekjøretøy er trukket fra l
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Beholderen, eller blokken et kjøretøy er i. |
-| `at` | `vec3` | nein | Stedet looten lages for: midten av beholderen, eller der kjøretøyet er. |
-| `table` | `str` | nein | Loot tablen, som `minecraft:chests/simple_dungeon`. |
-| `items` | `list:item` | ja | Det som kom ut av den, før det deles opp og spres over plassene. |
-| `luck` | `f32` | nein | Hellet den ble trukket med. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Kjøretøyet, der det er et. Optional. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Container oder der Block, in dem ein Fahrzeug steht. |
+| `at` | `vec3` | nein | Wofür die Beute gilt: die Mitte des Containers oder die Position des Fahrzeugs. |
+| `table` | `str` | nein | Die Beutetabelle, etwa `minecraft:chests/simple_dungeon`. |
+| `items` | `list:item` | ja | Was dabei herauskam, bevor es aufgeteilt und auf die Slots verteilt wird. |
+| `luck` | `f32` | nein | Das Glück, mit dem ausgelost wurde. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Fahrzeug, wenn es eines ist. Optional. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## crafter_craft
 
-En crafter er i ferd med å lage noe. Avbrytes den, blir det som er i den, der.
+Ein Crafter stellt gleich etwas her. Bei einem Abbruch bleibt sein Inhalt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2855,14 +2855,14 @@ En crafter er i ferd med å lage noe. Avbrytes den, blir det som er i den, der.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Crafteren. |
-| `recipe` | `str` | nein | Oppskriften. |
-| `result` | `item` | ja | Det den lager. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Crafter. |
+| `recipe` | `str` | nein | Das Rezept. |
+| `result` | `item` | ja | Was er herstellt. |
 
 ## block_cook
 
-Mat begynner å steke på et bål eller er ferdig der, eller et bryggestativ begynner å brygge. Avbrytes den, blir mat som er ferdig, liggende på bålet, der det spørres om den igjen neste tick, og for det som begynner, skjer ingenting. Ovner har `furnace_start` og `furnace_smelt`.
+Nahrung beginnt auf einem Lagerfeuer zu garen oder ist dort fertig, oder ein Braustand beginnt zu brauen. Bei einem Abbruch bleibt fertige Nahrung auf dem Lagerfeuer, und das Ereignis kommt im nächsten Tick erneut. Bei etwas, das beginnt, bewirkt der Abbruch nichts. Für Öfen gibt es `furnace_start` und `furnace_smelt`.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2870,21 +2870,21 @@ Mat begynner å steke på et bål eller er ferdig der, eller et bryggestativ beg
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Bålet eller bryggestativet. |
-| `what` | `str` | nein | `campfire_start`, `campfire` for mat som er ferdig, eller `brewing_start`. |
-| `item` | `item` | nein | Maten, eller ingrediensen i det som brygges. |
-| `result` | `item` | ja | Det maten som er ferdig, blir til. Optional. |
-| `recipe` | `str` | nein | Oppskriften, eller tom for et bryggestativ. |
-| `slot` | `i32` | nein | Plassen på bålet eller i bryggestativet den er i. |
-| `ticks` | `i32` | ja | Hvor mange ticks det tar fra nå, for det som begynner. |
-| `total` | `i32` | ja | Hvor mange ticks pilen i et bryggestativ regner som det hele. |
-| `source` | `str` | nein | Typen til entiteten som la mat på et bål, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som la den der, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Das Lagerfeuer oder der Braustand. |
+| `what` | `str` | nein | `campfire_start`, `campfire` für fertige Nahrung oder `brewing_start`. |
+| `item` | `item` | nein | Die Nahrung oder die Zutat dessen, was gebraut wird. |
+| `result` | `item` | ja | Was aus fertiger Nahrung wird. Optional. |
+| `recipe` | `str` | nein | Das Rezept oder leer bei einem Braustand. |
+| `slot` | `i32` | nein | Der Slot des Lagerfeuers oder Braustands, in dem es liegt. |
+| `ticks` | `i32` | ja | Wie viele Ticks es ab jetzt dauert, bei etwas, das beginnt. |
+| `total` | `i32` | ja | Wie viele Ticks der Pfeil eines Braustands als das Ganze zählt. |
+| `source` | `str` | nein | Der Typ der Entität, die Nahrung auf ein Lagerfeuer gelegt hat, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer es dort hingelegt hat, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## block_destroy
 
-En blokk er i ferd med å ryke uten at noen hakker den ut, for eksempel en fakkel som mister veggen, en plante vannet når, eller en som en kommando ødelegger. Avbrytes den, blir blokken stående.
+Ein Block zerbricht gleich, ohne dass ihn jemand abbaut, etwa eine Fackel, deren Wand fehlt, eine von Wasser erreichte Pflanze oder ein durch einen Befehl zerstörter Block. Bei einem Abbruch bleibt er stehen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2892,18 +2892,18 @@ En blokk er i ferd med å ryke uten at noen hakker den ut, for eksempel en fakke
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `was` | `u32` | nein | ID-en til blokktilstanden den har nå, under kjøring. |
-| `state` | `u32` | nein | ID-en til blokktilstanden den etterlater seg, under kjøring: luft, eller vannet den sto i. |
-| `effect` | `u32` | ja | ID-en til blokktilstanden, under kjøring, som partiklene og lyden er fra. Luft har ingen. |
-| `drops` | `bool` | ja | Om den slipper gjenstandene sine. |
-| `source` | `str` | nein | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som står bak, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands, den er hinterlässt: Luft oder das Wasser, in dem er stand. |
+| `effect` | `u32` | ja | Die Laufzeit-ID des Blockzustands, dessen Partikel und Geräusch abgespielt werden. Bei Luft gibt es keine. |
+| `drops` | `bool` | ja | Ob er seine Gegenstände fallen lässt. |
+| `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## block_ring
 
-En noteblokk skal til å spille eller en klokke til å ringe, eller en klokke som har ringt, viser raiderne i nærheten. Avbrytes den, er de to første stille.
+Ein Notenblock erklingt oder eine Glocke läutet gleich, oder eine geläutete Glocke zeigt die Plünderer in ihrer Nähe. Bei einem Abbruch bleiben die ersten beiden stumm.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2911,19 +2911,19 @@ En noteblokk skal til å spille eller en klokke til å ringe, eller en klokke so
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `what` | `str` | nein | `note`, `bell`, eller `resonate` for raiderne. |
-| `instrument` | `str` | ja | Instrumentet til en noteblokk, slik blokktilstanden kaller det, som `harp`. Optional. |
-| `note` | `i32` | ja | Noten, fra 0 til 24. Optional. |
-| `side` | [`enum:Face`](types.md#face) | nein | Siden en klokke blir truffet på. Optional. |
-| `entities` | [`list:handle:entity`](README.md#handles) | ja | Raiderne som skal lyse. Bare de som alt er blant dem, kan bli igjen. Optional. |
-| `source` | `str` | nein | Typen til entiteten som ringer en klokke, for eksempel `minecraft:player`, eller tom uten noen. |
-| `actor` | `nbt` | nein | Den som ringer den, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `what` | `str` | nein | `note`, `bell` oder `resonate` für die Plünderer. |
+| `instrument` | `str` | ja | Das Instrument eines Notenblocks, wie sein Blockzustand es nennt, etwa `harp`. Optional. |
+| `note` | `i32` | ja | Seine Note von 0 bis 24. Optional. |
+| `side` | [`enum:Face`](types.md#face) | nein | Die Seite, auf der eine Glocke angeschlagen wird. Optional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | ja | Die Plünderer, die leuchten werden. Nur wer schon in der Liste ist, kann darin bleiben. Optional. |
+| `source` | `str` | nein | Der Typ der Entität, die eine Glocke läutet, etwa `minecraft:player`, oder leer für keine. |
+| `actor` | `nbt` | nein | Wer sie läutet, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## lectern_take
 
-En spiller er i ferd med å ta boken ut av en lesepult. Avbrytes hendelsen, blir den liggende.
+Ein Spieler nimmt das Buch von einem Lesepult. Bei einem Abbruch bleibt es dort.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2931,13 +2931,13 @@ En spiller er i ferd med å ta boken ut av en lesepult. Avbrytes hendelsen, blir
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Lesepulten. |
-| `item` | `item` | nein | Boken. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Das Lesepult. |
+| `item` | `item` | nein | Das Buch. |
 
 ## book_edit
 
-En spiller har skrevet i en bok eller signert den, og serveren er i ferd med å lagre det. Avbrytes hendelsen, blir boken som den var.
+Ein Spieler hat in ein Buch geschrieben oder es signiert, und der Server speichert das gleich. Bei einem Abbruch bleibt das Buch, wie es war.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2945,15 +2945,15 @@ En spiller har skrevet i en bok eller signert den, og serveren er i ferd med å 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `slot` | `i32` | nein | Plassen i hurtiglinjen der boken ligger, fra 0, eller 40 for den andre hånden. |
-| `before` | `item` | nein | Boken slik den er. |
-| `after` | `item` | ja | Boken slik den blir. |
-| `signing` | `bool` | nein | Om spilleren signerte den, som gjør den til en skrevet bok. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `slot` | `i32` | nein | Der Slot der Schnellzugriffsleiste mit dem Buch, ab 0, oder 40 für die Nebenhand. |
+| `before` | `item` | nein | Das Buch, wie es ist. |
+| `after` | `item` | ja | Das Buch, wie es sein wird. |
+| `signing` | `bool` | nein | Ob es signiert wurde und dadurch zum beschriebenen Buch wird. |
 
 ## player_game_mode
 
-Spillmodusen til en spiller er i ferd med å endre seg. Avbrytes hendelsen, blir spilleren i den nåværende.
+Der Spielmodus eines Spielers ändert sich gleich. Bei einem Abbruch bleibt der bisherige.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2961,15 +2961,15 @@ Spillmodusen til en spiller er i ferd med å endre seg. Avbrytes hendelsen, blir
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `from` | [`enum:GameMode`](types.md#gamemode) | nein | Spillmodusen spilleren er i. |
-| `to` | [`enum:GameMode`](types.md#gamemode) | nein | Spillmodusen spilleren er i ferd med å få. |
-| `cause` | `str` | nein | Hvorfor: `command`, `switcher` for klientens egen meny, `default` for en spillmodus serveren setter alle i, `hardcore` for en død i hardcore, eller `plugin`. |
-| `message` | `text` | ja | Det den som ga kommandoen får vite hvis hendelsen avbrytes. Uten den får de ikke vite noe. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | nein | Der jetzige Spielmodus. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | nein | Der künftige Spielmodus. |
+| `cause` | `str` | nein | Der Grund: `command`, `switcher` für das Umschaltmenü des Clients, `default` für einen Spielmodus, den der Server allen gibt, `hardcore` für einen Tod im Hardcore-Modus oder `plugin`. |
+| `message` | `text` | ja | Was der Absender des Befehls bei einem Abbruch erfährt. Ohne Angabe erfährt er nichts. Optional. |
 
 ## player_jump
 
-En spiller hoppet, før `player_move` for den samme bevegelsen. Avbrytes hendelsen, sendes spilleren tilbake og ser samme vei som før.
+Ein Spieler ist gesprungen. Das Ereignis kommt vor `player_move` für dieselbe Bewegung. Ein Abbruch setzt ihn mit der vorherigen Blickrichtung zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2977,17 +2977,17 @@ En spiller hoppet, før `player_move` for den samme bevegelsen. Avbrytes hendels
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `from` | `vec3` | nein | Hvor spilleren var. |
-| `to` | `vec3` | nein | Hvor spilleren skal. |
-| `from_yaw` | `f32` | nein | Vannrett synsvinkel før. |
-| `from_pitch` | `f32` | nein | Loddrett synsvinkel før. |
-| `to_yaw` | `f32` | nein | Vannrett synsvinkel etterpå. |
-| `to_pitch` | `f32` | nein | Loddrett synsvinkel etterpå. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `from` | `vec3` | nein | Die vorherige Position des Spielers. |
+| `to` | `vec3` | nein | Das Ziel. |
+| `from_yaw` | `f32` | nein | Der vorherige horizontale Blickwinkel. |
+| `from_pitch` | `f32` | nein | Der vorherige vertikale Blickwinkel. |
+| `to_yaw` | `f32` | nein | Der neue horizontale Blickwinkel. |
+| `to_pitch` | `f32` | nein | Der neue vertikale Blickwinkel. |
 
 ## elytra_boost
 
-En spiller som svever, er i ferd med å bruke en fyrverkerirakett for å få mer fart. Avbrytes hendelsen, fortsetter spilleren som før med raketten i hånden.
+Ein gleitender Spieler benutzt gleich eine Feuerwerksrakete, um schneller zu werden. Bei einem Abbruch bleibt alles, wie es ist, und die Rakete in der Hand.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2995,17 +2995,17 @@ En spiller som svever, er i ferd med å bruke en fyrverkerirakett for å få mer
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `item` | `item` | nein | Stabelen raketten er fra. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder den. |
-| `uuid` | `str` | nein | UUID-en raketten får som entitet. Den er ikke i verdenen ennå. |
-| `entity_id` | `i32` | nein | Nummeret klientene kommer til å kjenne den under. |
-| `nbt` | `nbt` | nein | Det raketten kommer til å lagre. |
-| `spends` | `bool` | ja | Om raketten tas fra stabelen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Stapel, aus dem die Rakete stammt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die sie hält. |
+| `uuid` | `str` | nein | Die UUID, die die Rakete als Entität haben wird. Sie ist noch nicht in der Welt. |
+| `entity_id` | `i32` | nein | Die Nummer, unter der Clients sie kennen werden. |
+| `nbt` | `nbt` | nein | Was die Rakete speichern wird. |
+| `spends` | `bool` | ja | Ob die Rakete vom Stapel abgezogen wird. |
 
 ## egg_throw
 
-Et egg en spiller kastet, traff noe, enten det klekkes eller ikke.
+Ein von einem Spieler geworfenes Ei hat etwas getroffen, egal ob etwas daraus schlüpft.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3013,16 +3013,16 @@ Et egg en spiller kastet, traff noe, enten det klekkes eller ikke.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Den som kastet det. |
-| `uuid` | `str` | nein | UUID-en egget har som entitet. |
-| `entity_id` | `i32` | nein | Nummeret klientene kjente det under. |
-| `nbt` | `nbt` | nein | Det egget lagrer. |
-| `hatches` | `bool` | ja | Om noe klekkes. |
-| `count` | `i32` | ja | Hvor mange som klekkes, høyst 127. |
+| `player` | [`handle:player`](README.md#handles) | nein | Wer es geworfen hat. |
+| `uuid` | `str` | nein | Die UUID des Eis als Entität. |
+| `entity_id` | `i32` | nein | Die Nummer, unter der Clients es kannten. |
+| `nbt` | `nbt` | nein | Was das Ei speichert. |
+| `hatches` | `bool` | ja | Ob etwas schlüpft. |
+| `count` | `i32` | ja | Wie viele schlüpfen, höchstens 127. |
 
 ## sign_open
 
-En spiller er i ferd med å redigere et skilt, og klienten med å åpne redigeringen av det. Avbrytes hendelsen, åpnes den ikke.
+Ein Spieler bearbeitet gleich ein Schild, und sein Client öffnet den Editor. Bei einem Abbruch bleibt er zu.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3030,14 +3030,14 @@ En spiller er i ferd med å redigere et skilt, og klienten med å åpne redigeri
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Skiltet. |
-| `front` | `bool` | nein | Om det er forsiden det skrives på. |
-| `cause` | `str` | nein | Hvorfor: `place` for et skilt spilleren nettopp satte ut, `use` for et som ble klikket på, eller `plugin` for et en plugin åpnet. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Das Schild. |
+| `front` | `bool` | nein | Ob die Vorderseite beschriftet wird. |
+| `cause` | `str` | nein | Der Grund: `place` für ein gerade gesetztes Schild, `use` für ein angeklicktes oder `plugin` für ein von einem Plugin geöffnetes. |
 
 ## deep_sleep
 
-En spiller har sovet lenge nok til å hjelpe natten med å gå. Avbrytes hendelsen, teller ikke spilleren med før de har stått opp og lagt seg igjen.
+Ein Spieler hat lange genug geschlafen, um zum Ende der Nacht beizutragen. Bei einem Abbruch zählt er nicht mit, bis er aufsteht und sich erneut hinlegt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3045,11 +3045,11 @@ En spiller har sovet lenge nok til å hjelpe natten med å gå. Avbrytes hendels
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 
 ## flower_pot
 
-En spiller er i ferd med å sette en plante i en blomsterpotte eller ta en ut. Avbrytes hendelsen, blir potten og det spilleren holder, som de er.
+Ein Spieler setzt gleich eine Pflanze in einen Blumentopf oder nimmt eine heraus. Bei einem Abbruch bleiben der Topf und der Gegenstand in der Hand unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3057,14 +3057,14 @@ En spiller er i ferd med å sette en plante i en blomsterpotte eller ta en ut. A
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Potten. |
-| `item` | `item` | nein | Planten. |
-| `places` | `bool` | nein | Om den settes i, og ikke tas ut. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Topf. |
+| `item` | `item` | nein | Die Pflanze. |
+| `places` | `bool` | nein | Ob sie hineinkommt und nicht heraus. |
 
 ## move_failed
 
-Serveren er i ferd med å avvise en spillers bevegelse og sende spilleren tilbake.
+Der Server lehnt gleich die Bewegung eines Spielers ab und schickt ihn zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3072,20 +3072,20 @@ Serveren er i ferd med å avvise en spillers bevegelse og sende spilleren tilbak
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `from` | `vec3` | nein | Hvor spilleren var. |
-| `to` | `vec3` | nein | Hvor spilleren skal. |
-| `from_yaw` | `f32` | nein | Vannrett synsvinkel før. |
-| `from_pitch` | `f32` | nein | Loddrett synsvinkel før. |
-| `to_yaw` | `f32` | nein | Vannrett synsvinkel etterpå. |
-| `to_pitch` | `f32` | nein | Loddrett synsvinkel etterpå. |
-| `reason` | `str` | nein | Hvorfor: `too_quickly`, `wrongly` når serveren ender et annet sted enn klienten, eller `into_block`. |
-| `allowed` | `bool` | ja | Sett den til true for å godta bevegelsen likevel. |
-| `logged` | `bool` | ja | Om serveren logger advarselen sin. Den har ingen for `into_block`. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `from` | `vec3` | nein | Die vorherige Position des Spielers. |
+| `to` | `vec3` | nein | Das Ziel. |
+| `from_yaw` | `f32` | nein | Der vorherige horizontale Blickwinkel. |
+| `from_pitch` | `f32` | nein | Der vorherige vertikale Blickwinkel. |
+| `to_yaw` | `f32` | nein | Der neue horizontale Blickwinkel. |
+| `to_pitch` | `f32` | nein | Der neue vertikale Blickwinkel. |
+| `reason` | `str` | nein | Der Grund: `too_quickly`, `wrongly`, wenn der Server zu einer anderen Position kommt als der Client, oder `into_block`. |
+| `allowed` | `bool` | ja | Setze true, um die Bewegung doch anzunehmen. |
+| `logged` | `bool` | ja | Ob der Server seine Warnung ins Log schreibt. Für `into_block` gibt es keine. |
 
 ## player_velocity
 
-Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger seg, for eksempel etter et slag, en eksplosjon eller et dytt fra en plugin. Avbrytes hendelsen, får klienten ikke vite det og fortsetter som før. Serveren beholder bevegelsen og spør igjen hver tick med det som er igjen av den, til den ikke avbrytes.
+Der Server teilt dem Client eines Spielers gleich mit, wie sich dieser bewegt, etwa nach einem Treffer, einer Explosion oder einem Stoß durch ein Plugin. Bei einem Abbruch erfährt der Client nichts und macht weiter wie bisher. Der Server behält die Bewegung und fragt in jedem Tick mit dem verbliebenen Rest erneut, bis nicht mehr abgebrochen wird.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3093,13 +3093,13 @@ Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger s
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `velocity` | `vec3` | ja | Bevegelsen, i blokker per tick. |
-| `before` | `vec3` | nein | Hva den var før slaget dette gjelder. Utelates for alt annet. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `velocity` | `vec3` | ja | Seine Bewegung in Blöcken pro Tick. |
+| `before` | `vec3` | nein | Wie sie vor dem Treffer war, um den es geht. Entfällt bei allem anderen. Optional. |
 
 ## player_riptide
 
-En spiller slipper en trefork med Strømdrag og er i ferd med å bli kastet av gårde. Klienten har allerede begynt på egen hånd, så avbrytes hendelsen, er det bare serveren som lar være.
+Ein Spieler lässt einen Dreizack mit Sog los und wird gleich mitgerissen. Sein Client hat schon von sich aus damit begonnen. Ein Abbruch verhindert es also nur auf dem Server.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3107,13 +3107,13 @@ En spiller slipper en trefork med Strømdrag og er i ferd med å bli kastet av g
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `item` | `item` | nein | Treforken. |
-| `velocity` | `vec3` | nein | Det som legges til bevegelsen, i blokker per tick. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Dreizack. |
+| `velocity` | `vec3` | nein | Was zu seiner Bewegung hinzukommt, in Blöcken pro Tick. |
 
 ## advancement_done
 
-En spiller har fullført en advancement. Så får spilleren belønningene, og deretter får alle beskjed. Advancements som bare gir oppskrifter, kommer også hit.
+Ein Spieler hat einen Fortschritt abgeschlossen. Danach erhält er die Belohnungen, und dann erfahren es alle. Auch Fortschritte, die nur Rezepte geben, lösen das Ereignis aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3121,13 +3121,13 @@ En spiller har fullført en advancement. Så får spilleren belønningene, og de
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `advancement` | `str` | nein | ID-en til advancementen. |
-| `message` | `text` | ja | Det alle får beskjed om. Utelates hvis advancementen ikke kunngjøres. Feltet er her også når spillregelen `show_advancement_messages` er av, og da får ingen beskjed. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `advancement` | `str` | nein | Die ID des Fortschritts. |
+| `message` | `text` | ja | Was allen mitgeteilt wird. Entfällt, wenn der Fortschritt nicht angekündigt wird. Das Feld ist auch vorhanden, wenn die Spielregel `show_advancement_messages` aus ist und niemand etwas erfährt. Optional. |
 
 ## advancement_criterion
 
-En spiller fikk et av kriteriene i en advancement, eller mistet det igjen. Avbrytes hendelsen, gjøres det om, før advancementen kriteriet ville ha fullført, blir fullført.
+Ein Spieler hat ein Kriterium eines Fortschritts erhalten oder es wurde ihm wieder entzogen. Ein Abbruch macht das rückgängig, bevor der Fortschritt abgeschlossen wird, den es vervollständigen würde.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3135,14 +3135,14 @@ En spiller fikk et av kriteriene i en advancement, eller mistet det igjen. Avbry
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `advancement` | `str` | nein | ID-en til advancementen. |
-| `criterion` | `str` | nein | Navnet på kriteriet. |
-| `granted` | `bool` | nein | Om spilleren fikk det. Usann når det tas tilbake. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `advancement` | `str` | nein | Die ID des Fortschritts. |
+| `criterion` | `str` | nein | Der Name des Kriteriums. |
+| `granted` | `bool` | nein | Ob der Spieler es erhalten hat. False, wenn es ihm entzogen wird. |
 
 ## block_harvest
 
-En spiller er i ferd med å plukke bærene av en søtbærbusk eller huleranker, som blir stående. Avbrytes hendelsen, blir bærene hengende.
+Ein Spieler pflückt gleich die Beeren eines Süßbeerenstrauchs oder von Höhlenranken, die stehen bleiben. Bei einem Abbruch bleiben sie dran.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3150,14 +3150,14 @@ En spiller er i ferd med å plukke bærene av en søtbærbusk eller huleranker, 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Busken eller ranken. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden spilleren bruker. |
-| `items` | `list:item` | ja | Det som plukkes av. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Strauch oder die Ranke. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die der Spieler benutzt. |
+| `items` | `list:item` | ja | Was dabei abfällt. |
 
 ## bucket_entity
 
-En spiller er i ferd med å ta en fisk, en aksolotl, et rumpetroll eller en svovelkube opp i en bøtte. Avbrytes hendelsen, blir den der den er, og bøtta er som før.
+Ein Spieler nimmt gleich einen Fisch, einen Axolotl, eine Kaulquappe oder einen Schwefelwürfel in einen Eimer. Bei einem Abbruch bleibt das Tier, wo es ist, und der Eimer, wie er war.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3165,15 +3165,15 @@ En spiller er i ferd med å ta en fisk, en aksolotl, et rumpetroll eller en svov
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Moben. |
-| `item` | `item` | nein | Bøtta spilleren holder. |
-| `result` | `item` | nein | Bøtta med moben i. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder bøtta. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `item` | `item` | nein | Der Eimer in der Hand. |
+| `result` | `item` | nein | Der Eimer mit dem Mob darin. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die den Eimer hält. |
 
 ## recipe_discover
 
-En spiller er i ferd med å få en oppskrift i oppskriftsboka som de ikke hadde. Avbrytes hendelsen, kommer den ikke inn.
+Ein Spieler erhält gleich ein neues Rezept in seinem Rezeptbuch. Bei einem Abbruch kommt es nicht hinein.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3181,13 +3181,13 @@ En spiller er i ferd med å få en oppskrift i oppskriftsboka som de ikke hadde.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `recipe` | `str` | nein | ID-en til oppskriften. |
-| `notify` | `bool` | ja | Om klienten viser det til spilleren. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `recipe` | `str` | nein | Die ID des Rezepts. |
+| `notify` | `bool` | ja | Ob sein Client es anzeigt. |
 
 ## inventory_slot_change
 
-Det en plass i inventaret til en spiller holder, har endret seg, uansett hva som endret det. Serveren merker det når den oppdaterer klienten til spilleren, så en plass som endres to ganger før det, kommer én gang.
+Der Inhalt eines Slots im eigenen Inventar eines Spielers hat sich geändert, egal wodurch. Der Server bemerkt das beim Abgleich mit dem Client. Ändert sich ein Slot vorher zweimal, kommt das Ereignis nur einmal.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3195,16 +3195,16 @@ Det en plass i inventaret til en spiller holder, har endret seg, uansett hva som
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `slot` | `i32` | nein | Plassen, slik inventarkallene teller dem. |
-| `raw_slot` | `i32` | nein | Plassen i menyen spilleren har åpen, eller i menyen til sitt eget inventar. |
-| `old` | `item` | nein | Det plassen holdt. Utelates hvis den var tom. Optional. |
-| `item` | `item` | nein | Det plassen holder nå. Utelates hvis den er tom. Optional. |
-| `triggers` | `bool` | ja | Om advancements som ser på inventaret, får vite om det. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `slot` | `i32` | nein | Der Slot, gezählt wie bei den Inventaraufrufen. |
+| `raw_slot` | `i32` | nein | Der Slot im geöffneten Menü oder im Menü des eigenen Inventars. |
+| `old` | `item` | nein | Der vorherige Inhalt. Entfällt, wenn der Slot leer war. Optional. |
+| `item` | `item` | nein | Der jetzige Inhalt. Entfällt, wenn der Slot leer ist. Optional. |
+| `triggers` | `bool` | ja | Ob Fortschritte, die das Inventar prüfen, davon erfahren. |
 
 ## container_closing
 
-Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassene og på pekeren. Det en håndterer tar ut av den, får ikke spilleren tilbake.
+Das geöffnete Menü eines Spielers wird gleich geschlossen. In seinen Slots und am Cursor liegt noch alles. Was ein Handler herausnimmt, erhält der Spieler nicht zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3212,13 +3212,13 @@ Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassen
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `reason` | `str` | nein | Hvorfor den lukkes, som i `container_close`. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `reason` | `str` | nein | Warum es geschlossen wird, wie bei `container_close`. |
 
 ## player_op_change
 
-Operatørnivået til en pålogget spiller er et annet, uansett hva som endret det. Serveren har glemt det den har fått svar på om tillatelsene til spilleren, og det en handler sier med `player_set_permissions`, gjelder for kommandoene spilleren får tilsendt nå, og for om spilleren får høre om kommandoen som gjorde det. Hvis et kall fra en plugin kjørte kommandoen, kommer dette når kallet er over.
+Die Operatorstufe eines verbundenen Spielers hat sich geändert, egal wodurch. Der Server hat frühere Antworten zu seinen Berechtigungen verworfen. Was ein Handler mit `player_set_permissions` festlegt, gilt für die Befehle, die der Spieler jetzt erhält, und dafür, ob er von dem auslösenden Befehl erfährt. Hat der Aufruf eines Plugins den Befehl ausgeführt, kommt das Ereignis nach diesem Aufruf.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3226,13 +3226,13 @@ Operatørnivået til en pålogget spiller er et annet, uansett hva som endret de
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `old_level` | `i32` | nein | Nivået spilleren hadde, 0 for ingen. |
-| `new_level` | `i32` | nein | Nivået spilleren har nå, 0 for ingen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `old_level` | `i32` | nein | Die vorherige Stufe, 0 für keine. |
+| `new_level` | `i32` | nein | Die jetzige Stufe, 0 für keine. |
 
 ## player_arriving
 
-En spiller som er på vei inn, er i ferd med å få sendt sin første liste over kommandoer. Spilleren er pålogget nå, men ingen andre har hørt om det ennå, og `player_join` kommer senere. Det en handler sier med `player_set_permissions`, gjelder for den listen, som sendes én gang. Den utløses også for en spiller som en varm omstart tok med seg.
+Ein beitretender Spieler erhält gleich seine erste Befehlsliste. Er ist schon online, aber noch hat niemand sonst davon erfahren, und `player_join` kommt später. Was ein Handler mit `player_set_permissions` festlegt, gilt für diese Liste, die einmal gesendet wird. Das Ereignis kommt auch für einen Spieler, den ein Hot Restart übernommen hat.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3240,11 +3240,11 @@ En spiller som er på vei inn, er i ferd med å få sendt sin første liste over
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 
 ## entity_act
 
-En mob, en spiller eller en annen entitet skal til å gjøre noe eller har nettopp begynt. `act` sier hva, og guiden om hendelser har en liste med hva de andre feltene betyr for hver av dem. Avbryter du, skjer det ikke.
+Ein Mob, ein Spieler oder eine andere Entität tut gleich etwas oder hat gerade damit begonnen. `act` sagt, was. Die Anleitung zu den Ereignissen führt jede Handlung mit der Bedeutung der übrigen Felder auf. Ein Abbruch verhindert sie.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3252,19 +3252,19 @@ En mob, en spiller eller en annen entitet skal til å gjøre noe eller har netto
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den er i. |
-| `act` | `str` | nein | Hva den gjør, for eksempel `fall_in_love` eller `cast_spell`. |
-| `other` | [`handle:entity`](README.md#handles) | nein | Den andre entiteten i det, for eksempel spilleren som matet den. Optional. |
-| `at` | `vec3` | nein | Hvor, når det har et sted. Optional. |
-| `word` | `str` | ja | Et ord som hører til, for eksempel det nye yrket til en bygding. Tomt når det ikke er noe. |
-| `amount` | `f64` | ja | Et tall som hører til, for eksempel i hvor mange ticks. 0 når det ikke er noe. |
-| `was` | `f64` | nein | Hva tallet var før, når det endrer seg, for eksempel hvor sint en forvarer er. Optional. |
-| `data` | `nbt` | ja | Gjenstanden, byttehandelen eller teksten det gjelder, slik den lagres. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sie ist. |
+| `act` | `str` | nein | Was sie tut, etwa `fall_in_love` oder `cast_spell`. |
+| `other` | [`handle:entity`](README.md#handles) | nein | Die andere beteiligte Entität, etwa der Spieler, der sie gefüttert hat. Optional. |
+| `at` | `vec3` | nein | Wo, bei einer Handlung mit einem Ort. Optional. |
+| `word` | `str` | ja | Ein Wort, das zur Handlung gehört, etwa der neue Beruf eines Dorfbewohners. Leer, wenn es keines gibt. |
+| `amount` | `f64` | ja | Eine Zahl, die zur Handlung gehört, etwa für wie viele Ticks. 0, wenn es keine gibt. |
+| `was` | `f64` | nein | Welchen Wert die Zahl vorher hatte, bei einer Handlung, die einen ändert, etwa die Wut eines Wärters. Optional. |
+| `data` | `nbt` | ja | Der Gegenstand, Handel oder Text, um den es geht, wie er gespeichert wird. Optional. |
 
 ## entity_go
 
-En mob skal til å bevege seg. `act` sier hvordan: `find_path`, `jump`, eller `wander`, `swim`, `chase` eller `turn` for en slim. Avbryter du, lar den være. Mobber gjør dette hele tiden, så lytt bare der du trenger det.
+Ein Mob bewegt sich gleich fort. `act` sagt, wie: `find_path`, `jump` oder bei einem Schleim `wander`, `swim`, `chase` oder `turn`. Ein Abbruch hält ihn davon ab. Mobs tun das ständig. Höre also nur dort zu, wo du es brauchst.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3272,16 +3272,16 @@ En mob skal til å bevege seg. `act` sier hvordan: `find_path`, `jump`, eller `w
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Moben. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den er i. |
-| `act` | `str` | nein | Hva den gjør. |
-| `other` | [`handle:entity`](README.md#handles) | nein | Hvem den er ute etter, for en vei eller når en slim jager noen. Optional. |
-| `at` | `vec3` | nein | Hvor en vei fører. Optional. |
-| `amount` | `f64` | ja | Retningen en slim snur seg i, i grader. 0 for de andre. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sie ist. |
+| `act` | `str` | nein | Was er tut. |
+| `other` | [`handle:entity`](README.md#handles) | nein | Wen er verfolgt, bei einem Pfad oder der Verfolgung durch einen Schleim. Optional. |
+| `at` | `vec3` | nein | Wohin ein Pfad führt. Optional. |
+| `amount` | `f64` | ja | Die Richtung, in die sich ein Schleim dreht, in Grad. Sonst 0. |
 
 ## player_statistic
 
-En av statistikkene til en spiller gikk opp i den siste ticken. Tider og avstander, som går opp hele tiden, utløser den ikke. Avbryter du, blir det gjort om.
+Eine Statistik eines Spielers ist im letzten Tick gestiegen. Zeiten und Entfernungen, die ständig steigen, lösen es nicht aus. Ein Abbruch nimmt die Änderung zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3289,15 +3289,15 @@ En av statistikkene til en spiller gikk opp i den siste ticken. Tider og avstand
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `kind` | `str` | nein | Hva slags statistikk, for eksempel `minecraft:mined` eller `minecraft:custom`. |
-| `value` | `str` | nein | Hva som telles, for eksempel `minecraft:stone` eller `minecraft:jump`. |
-| `was` | `i32` | nein | Hvor mange det var. |
-| `now` | `i32` | nein | Hvor mange det er. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `kind` | `str` | nein | Die Art der Statistik, etwa `minecraft:mined` oder `minecraft:custom`. |
+| `value` | `str` | nein | Was gezählt wird, etwa `minecraft:stone` oder `minecraft:jump`. |
+| `was` | `i32` | nein | Der vorherige Wert. |
+| `now` | `i32` | nein | Der jetzige Wert. |
 
 ## piglin_barter
 
-En piglin skal til å kaste det den gir i en byttehandel. Avbryter du, gir den ingenting, og gjenstanden den fikk, er borte.
+Ein Piglin wirft gleich, was er beim Tauschhandel gibt. Bei einem Abbruch gibt er nichts, und der erhaltene Gegenstand ist weg.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3305,14 +3305,14 @@ En piglin skal til å kaste det den gir i en byttehandel. Avbryter du, gir den i
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Piglinen. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen dens. |
-| `item` | `item` | nein | Hva den fikk. |
-| `items` | `list:item` | ja | Hva den gir for det. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Piglin. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
+| `item` | `item` | nein | Was er erhalten hat. |
+| `items` | `list:item` | ja | Was er dafür gibt. |
 
 ## player_trade
 
-En spiller skal til å ta det en byttehandel gir, i menyen til en handler. Et skiftklikk utløser den én gang for hver handel. Avbryter du, blir byttehandelen og det de betaler med, som de er.
+Ein Spieler nimmt gleich das Ergebnis eines Handels aus dem Händlermenü. Ein Klick mit Umschalttaste löst es für jeden Handel einmal aus. Bei einem Abbruch bleiben Handel und Bezahlung unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3320,15 +3320,15 @@ En spiller skal til å ta det en byttehandel gir, i menyen til en handler. Et sk
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `merchant` | [`handle:entity`](README.md#handles) | nein | Bygdingen eller vandrehandleren. Mangler for en handler som en plugin har laget. Optional. |
-| `offer` | `nbt` | ja | Byttehandelen, slik en bygding lagrer den. Endrer du den, endres det som betales, ikke det som gis. |
-| `gives_xp` | `bool` | ja | Om den gir erfaring, også til handleren. |
-| `counts` | `bool` | ja | Om byttehandelen regnes som brukt. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `merchant` | [`handle:entity`](README.md#handles) | nein | Der Dorfbewohner oder fahrende Händler. Fehlt bei einem Händler, den ein Plugin erstellt hat. Optional. |
+| `offer` | `nbt` | ja | Der Handel, wie ein Dorfbewohner ihn speichert. Eine Änderung betrifft die Bezahlung, nicht die Ware. |
+| `gives_xp` | `bool` | ja | Ob er Erfahrung gibt, auch dem Händler. |
+| `counts` | `bool` | ja | Ob der Handel als benutzt zählt. |
 
 ## player_spawn_set
 
-Gjenoppstandelsespunktet til en spiller skal til å settes, av en seng, et livsanker eller `/spawnpoint`. Avbryter du, blir det der det var.
+Der Spawnpunkt eines Spielers wird gleich gesetzt, durch ein Bett, einen Seelenanker oder `/spawnpoint`. Bei einem Abbruch bleibt der bisherige.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3336,19 +3336,19 @@ Gjenoppstandelsespunktet til en spiller skal til å settes, av en seng, et livsa
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `why` | `str` | nein | Hva som setter det: `bed`, `anchor` eller `command`. |
-| `world` | [`handle:world`](README.md#handles) | ja | Verdenen det er i. |
-| `to` | `vec3` | ja | Blokken. |
-| `yaw` | `f32` | ja | Yaw-en de gjenoppstår med. |
-| `pitch` | `f32` | ja | Pitch-en de gjenoppstår med. |
-| `forced` | `bool` | ja | Om de gjenoppstår der uten seng eller livsanker. |
-| `tells` | `bool` | ja | Om de får beskjed. |
-| `message` | `text` | ja | Hva de får beskjed om. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `why` | `str` | nein | Wodurch er gesetzt wird: `bed`, `anchor` oder `command`. |
+| `world` | [`handle:world`](README.md#handles) | ja | Die Welt, in der sie ist. |
+| `to` | `vec3` | ja | Der Block. |
+| `yaw` | `f32` | ja | Die Drehung beim Einstieg. |
+| `pitch` | `f32` | ja | Die Neigung beim Einstieg. |
+| `forced` | `bool` | ja | Ob er dort ohne Bett oder Anker einsteigt. |
+| `tells` | `bool` | ja | Ob er es erfährt. |
+| `message` | `text` | ja | Was er erfährt. |
 
 ## vehicle_meet
 
-En båt eller en gruvevogn kjørte på en entitet eller en blokk i den siste ticken, eller en entitet gikk på den. Den utløses hver tick de er borti hverandre. Avbryter du, dytter ikke de to hverandre i neste tick, og en mob kommer ikke opp i en gruvevogn. Et fartøy slipper ikke gjennom en blokk av det.
+Ein Boot oder eine Lore ist im letzten Tick gegen eine Entität oder einen Block gestoßen oder eine Entität dagegen. Das Ereignis kommt in jedem Tick, in dem sie sich berühren. Bei einem Abbruch schieben sich beide im nächsten Tick nicht weg, und ein Mob steigt nicht in eine Lore. Durch einen Block kommt ein Fahrzeug dadurch nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3356,16 +3356,16 @@ En båt eller en gruvevogn kjørte på en entitet eller en blokk i den siste tic
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Båten eller gruvevognen. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen dens. |
-| `other` | [`handle:entity`](README.md#handles) | nein | Den andre entiteten, som også kan være en spiller. Optional. |
-| `pos` | `block_pos` | nein | Blokken, når det er en. Optional. |
-| `motion` | `vec3` | nein | Hvordan den beveget seg da den kjørte på blokken. Optional. |
-| `boards` | `bool` | nein | Om den andre entiteten ville gått om bord. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Boot oder die Lore des Ereignisses. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
+| `other` | [`handle:entity`](README.md#handles) | nein | Die andere Entität, auch ein Spieler. Optional. |
+| `pos` | `block_pos` | nein | Der Block, falls es einer ist. Optional. |
+| `motion` | `vec3` | nein | Wie es sich beim Aufprall auf den Block bewegt hat. Optional. |
+| `boards` | `bool` | nein | Ob die andere Entität einsteigen würde. |
 
 ## mob_move
 
-En mob eller et rustningsstativ flyttet eller snudde seg i den siste ticken. Avbryter du, settes den tilbake der den var. Den utløses hver tick for hver mob som beveger seg, så lytt bare der du trenger det.
+Ein Mob oder ein Rüstungsständer hat sich im letzten Tick bewegt oder gedreht. Ein Abbruch setzt ihn zurück. Das Ereignis kommt in jedem Tick für jeden Mob, der sich bewegt. Höre also nur dort zu, wo du es brauchst.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3373,18 +3373,18 @@ En mob eller et rustningsstativ flyttet eller snudde seg i den siste ticken. Avb
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Moben eller rustningsstativet. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen dens. |
-| `from` | `vec3` | nein | Hvor den var. |
-| `to` | `vec3` | ja | Hvor den er nå. |
-| `from_yaw` | `f32` | nein | Yaw-en den hadde. |
-| `from_pitch` | `f32` | nein | Pitch-en den hadde. |
-| `yaw` | `f32` | ja | Yaw-en den har nå. |
-| `pitch` | `f32` | ja | Pitch-en den har nå. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob oder der Rüstungsständer. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
+| `from` | `vec3` | nein | Wo er war. |
+| `to` | `vec3` | ja | Wo er jetzt ist. |
+| `from_yaw` | `f32` | nein | Die vorherige Drehung. |
+| `from_pitch` | `f32` | nein | Die vorherige Neigung. |
+| `yaw` | `f32` | ja | Die jetzige Drehung. |
+| `pitch` | `f32` | ja | Die jetzige Neigung. |
 
 ## vehicle_tick
 
-En båt eller en gruvevogn hadde ticken sin, enten den beveget seg eller ikke. Den utløses hver tick for hver eneste en, så lytt bare der du trenger det.
+Ein Boot oder eine Lore hatte ihren Tick, egal ob sie sich bewegt hat. Das Ereignis kommt in jedem Tick für jedes Fahrzeug. Höre also nur dort zu, wo du es brauchst.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3392,12 +3392,12 @@ En båt eller en gruvevogn hadde ticken sin, enten den beveget seg eller ikke. D
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Båten eller gruvevognen. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen dens. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das Boot oder die Lore des Ereignisses. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
 
 ## entity_track
 
-En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for dem. Utløses når ticken er over, og det de får se, vises da. Avbryter du det første, skjules den for dem til de har vært utenfor synsvidde av den. Det andre kan ikke avbrytes. Det utløses også for en som ble skjult slik, og for en som er borte fra verdenen, men ikke når spilleren selv forlater spillet.
+Eine Entität ist einem Spieler so nah gekommen, dass er sie sieht, oder aus seiner Sicht verschwunden. Das Ereignis kommt am Ende des Ticks. Was neu sichtbar wird, erscheint dann. Beim ersten Fall verbirgt ein Abbruch sie vor ihm, bis er außer Sichtweite war. Der zweite Fall lässt sich nicht abbrechen. Er tritt auch bei so verborgenen und aus der Welt verschwundenen Entitäten auf, aber nicht, wenn der Spieler selbst geht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3405,14 +3405,14 @@ En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten, som også kan være en spiller. |
-| `on` | `bool` | nein | True når de skal til å se den, false når de ikke gjør det lenger. |
-| `gone` | `nbt` | nein | Hva entiteten var, hvis den er borte fra verdenen: en liste med ett compound, med `entity`, `world` og `body`, de lagrede dataene. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, auch ein Spieler. |
+| `on` | `bool` | nein | True, wenn der Spieler sie gleich sieht, false, wenn er sie nicht mehr sieht. |
+| `gone` | `nbt` | nein | Was die Entität war, wenn sie aus der Welt verschwunden ist: eine Liste mit einem Compound aus `entity`, `world` und `body`, ihren gespeicherten Daten. Optional. |
 
 ## equipment_change
 
-Det en mob, et rustningsstativ eller en spiller holder eller har på seg, endret seg i den siste ticken, eller den kom inn i verdenen med noe. Slitasje på en gjenstand er også en endring.
+Was ein Mob, ein Rüstungsständer oder ein Spieler hält oder trägt, hat sich im letzten Tick geändert, oder er kam mit etwas in die Welt. Auch Schaden an einem Gegenstand ist eine Änderung.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3420,13 +3420,13 @@ Det en mob, et rustningsstativ eller en spiller holder eller har på seg, endret
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Hvem det gjelder, som også kan være en spiller. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen dens. |
-| `changes` | `nbt` | nein | En liste over det som endret seg. Hver har `slot`, for eksempel `mainhand` eller `chest`, gjenstanden `from` og gjenstanden `to`. En gjenstand mangler der plassen var eller er tom. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Wem sie gehört, auch einem Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
+| `changes` | `nbt` | nein | Eine Liste der Änderungen. Jede hat `slot`, etwa `mainhand` oder `chest`, den Gegenstand `from` und den Gegenstand `to`. Ein Gegenstand fehlt, wenn der Slot leer war oder ist. |
 
 ## player_input
 
-En spiller trykket på eller slapp en bevegelsestast. `player_state` gir fortsatt det de trykket på før.
+Ein Spieler hat eine Bewegungstaste gedrückt oder losgelassen. `player_state` liefert noch die vorherige Eingabe.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3434,12 +3434,12 @@ En spiller trykket på eller slapp en bevegelsestast. `player_state` gir fortsat
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `input` | `i32` | nein | Hva de trykker på nå, én bit for hver: 1 fram, 2 bak, 4 venstre, 8 høyre, 16 hopp, 32 snik, 64 sprint. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `input` | `i32` | nein | Was er jetzt drückt, ein Bit je Taste: 1 vorwärts, 2 rückwärts, 4 links, 8 rechts, 16 springen, 32 schleichen, 64 sprinten. |
 
 ## player_use_unknown
 
-En spiller klikket på en entitet serveren ikke har, for eksempel en som en plugin bare har sendt i pakker. Virtuelle objekter utløser `virtual_interact` i stedet.
+Ein Spieler hat eine Entität angeklickt, die der Server nicht hat, etwa eine, die ein Plugin nur in Paketen gesendet hat. Virtuelle Objekte lösen stattdessen `virtual_interact` aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3447,15 +3447,15 @@ En spiller klikket på en entitet serveren ikke har, for eksempel en som en plug
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `entity_id` | `i32` | nein | Nummeret klienten deres kjenner den under. |
-| `attack` | `bool` | nein | Om de slo den i stedet for å bruke den. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden de brukte. Mangler for et slag. Optional. |
-| `at` | `vec3` | nein | Hvor de klikket, sett fra entiteten. Mangler for et slag. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity_id` | `i32` | nein | Die Nummer, unter der sein Client sie kennt. |
+| `attack` | `bool` | nein | Ob er sie geschlagen und nicht benutzt hat. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die dabei benutzte Hand. Fehlt bei einem Schlag. Optional. |
+| `at` | `vec3` | nein | Wo er geklickt hat, relativ zur Entität. Fehlt bei einem Schlag. Optional. |
 
 ## mob_totem
 
-En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelsen kommer enten den holder en eller ikke, men ikke for det en totem aldri redder fra, som tomrommet og `/kill`.
+Ein Mob stirbt gleich, wenn ihn kein Totem der Unsterblichkeit rettet. Das Ereignis kommt, egal ob er eines hält, aber nicht bei Todesursachen, vor denen ein Totem nie rettet, etwa der Leere oder `/kill`.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3463,13 +3463,13 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Moben. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder totemet. Mangler hvis ingen av dem gjør det. Optional. |
-| `saves` | `bool` | ja | Om den overlever, noe som bruker opp totemet. En håndterer kan også redde den uten et totem. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand mit dem Totem. Entfällt, wenn keine eines hält. Optional. |
+| `saves` | `bool` | ja | Ob er überlebt, was das Totem verbraucht. Ein Handler kann ihn auch ohne Totem retten. |
 
 ## object_damage
 
-En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en endekrystall, et shulkerprosjektil eller et rustningsstativ, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober og spillere utløser `entity_damage`. Et rustningsstativ utløser den også for skade som ikke gjør det noe, men ikke for `/kill` eller tomrommet. Avbryter du, blir den ikke skadet.
+Eine nicht lebende Entität, etwa ein fallengelassener Gegenstand, eine Erfahrungskugel, ein Enderkristall, ein Shulkergeschoss oder ein Rüstungsständer, nimmt gleich Schaden. Boote und Loren lösen `vehicle_damage` aus, Hängendes `hanging_break`, Mobs und Spieler `entity_damage`. Ein Rüstungsständer löst es auch bei Schaden ohne Wirkung aus, aber nicht bei `/kill` oder der Leere. Bei einem Abbruch bleibt sie unversehrt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3477,16 +3477,16 @@ En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en end
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Det som blir skadet. |
-| `source` | [`handle:registry_entry`](README.md#handles) | nein | Skadetype. |
-| `attacker` | [`handle:entity`](README.md#handles) | nein | Den som gjorde det. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | nein | Det som traff, når det ikke er `attacker`, for eksempel pilen. Optional. |
-| `amount` | `f32` | ja | Skaden. En endekrystall eller et shulkerprosjektil forsvinner uansett hvor stor den er. For et rustningsstativ er det bare om den er 0 som betyr noe, og da skjer det ingenting med det. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Was Schaden nimmt. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nein | Die Schadensart. |
+| `attacker` | [`handle:entity`](README.md#handles) | nein | Wer es getan hat. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | nein | Was ihn getroffen hat, wenn das nicht `attacker` ist, etwa der Pfeil. Optional. |
+| `amount` | `f32` | ja | Der Schaden. Ein Enderkristall oder Shulkergeschoss verschwindet unabhängig vom Wert. Bei einem Rüstungsständer zählt nur, ob er 0 ist und damit nichts bewirkt. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## slime_pieces
 
-De mindre som en slim, en magmakube eller en svovelkube deler seg i, er laget og skal til å komme inn i verdenen, etter `slime_split`. Det en håndterer endrer på dem, kommer de med. Avbryter du, blir det ingen.
+Die kleineren Teile eines Schleims, Magmawürfels oder Schwefelwürfels sind erstellt und kommen gleich in die Welt, nach `slime_split`. Sie erscheinen mit den Änderungen eines Handlers. Bei einem Abbruch entsteht keiner.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3494,13 +3494,13 @@ De mindre som en slim, en magmakube eller en svovelkube deler seg i, er laget og
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `body` | `nbt` | nein | Hva den som delte seg var, slik `entity_body` har det, uten alt den hadde på seg eller gjorde. Den er borte allerede. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den var i. |
-| `pieces` | [`list:handle:entity`](README.md#handles) | nein | De mindre. |
+| `body` | `nbt` | nein | Was sich geteilt hat, in der Form von `entity_body`, ohne Ausrüstung und Verhalten. Es ist schon verschwunden. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. |
+| `pieces` | [`list:handle:entity`](README.md#handles) | nein | Die kleineren Teile. |
 
 ## item_spill
 
-En gjenstand er i ferd med å falle fra en spiller som døde, uten at spilleren kaster den: det som var på pekeren eller i et arbeidsrutenett når spilleren tas ut av verdenen, eller en stabel en håndterer la til i `drops` i `player_death`. Avbryter du, får spilleren den tilbake.
+Ein Gegenstand fällt gleich von einem gestorbenen Spieler, ohne dass dieser ihn wirft: was beim Entfernen aus der Welt am Cursor oder in einem Herstellungsraster lag oder ein Stapel, den ein Handler den `drops` von `player_death` hinzugefügt hat. Bei einem Abbruch erhält der Spieler ihn zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3508,16 +3508,16 @@ En gjenstand er i ferd med å falle fra en spiller som døde, uten at spilleren 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `item` | `item` | ja | Stabelen. |
-| `uuid` | `str` | nein | UUID-en gjenstandsenheten kommer til å ha. Den er ikke i verdenen ennå. Optional. |
-| `entity_id` | `i32` | nein | Nummeret klientene kommer til å kjenne den under. Optional. |
-| `nbt` | `nbt` | ja | Det den enheten kommer til å lagre, slik `item_drop` har det. Optional. |
-| `spawns` | `bool` | ja | Sett til usann for å la stabelen forsvinne. Avbryting går foran. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | ja | Der Gegenstandsstapel. |
+| `uuid` | `str` | nein | Die UUID, die die Gegenstandsentität haben wird. Sie ist noch nicht in der Welt. Optional. |
+| `entity_id` | `i32` | nein | Die Nummer, unter der Clients sie kennen werden. Optional. |
+| `nbt` | `nbt` | ja | Was diese Entität speichern wird, wie bei `item_drop`. Optional. |
+| `spawns` | `bool` | ja | Setze false, damit der Stapel verschwindet. Ein Abbruch hat Vorrang. Optional. |
 
 ## armor_stand_death
 
-Et rustningsstativ er i ferd med å gå i stykker eller bli drept. Det har fortsatt på seg det det bærer. Avbryter du, blir det stående som det var.
+Ein Rüstungsständer zerbricht gleich oder wird getötet. Er trägt noch, was er anhat. Bei einem Abbruch bleibt er, wie er war.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3525,17 +3525,17 @@ Et rustningsstativ er i ferd med å gå i stykker eller bli drept. Det har forts
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Rustningsstativet. |
-| `source` | [`handle:registry_entry`](README.md#handles) | nein | Skadetypen. |
-| `attacker` | [`handle:entity`](README.md#handles) | nein | Den som gjorde det. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | nein | Det som traff, når det ikke er `attacker`, for eksempel pilen. Optional. |
-| `drops` | `list:item` | ja | Det som faller: selve stativet når en spiller eller en pil knuser det, så det det har på seg. Tomt når det blir drept, eller når en spiller i kreativ modus knuser det. Det loot-tabellen har, faller i tillegg. |
-| `xp` | `i32` | ja | Erfaringen det legger igjen, 0 hvis ingen handler setter den. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Rüstungsständer. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nein | Die Schadensart. |
+| `attacker` | [`handle:entity`](README.md#handles) | nein | Wer es getan hat. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | nein | Was ihn getroffen hat, wenn das nicht `attacker` ist, etwa der Pfeil. Optional. |
+| `drops` | `list:item` | ja | Was herunterfällt: der Rüstungsständer selbst, wenn ein Spieler oder ein Pfeil ihn zerbricht, danach seine Ausrüstung. Leer, wenn er getötet wird oder ein Spieler im Kreativmodus ihn zerbricht. Der Inhalt seiner Beutetabelle fällt zusätzlich. |
+| `xp` | `i32` | ja | Die Erfahrung, die er hinterlässt. 0, solange kein Handler sie setzt. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## block_fall
 
-En blokk skal til å falle: sand, grus, en ambolt, stillas, en stalaktitt og lignende. Den fallende blokken det blir, finnes ikke ennå, og `entity_coming` forteller om den. Avbrytes den, blir blokken som den er, til noe ved siden av den endres. `entity_change_block` forteller når den lander.
+Ein Block fällt gleich: Sand, Kies, ein Amboss, ein Gerüst, ein Stalaktit und Ähnliches. Die dabei entstehende Fallblock-Entität gibt es noch nicht, `entity_coming` meldet sie. Bei einem Abbruch bleibt der Block, bis sich etwas neben ihm ändert. `entity_change_block` meldet seine Landung.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3543,14 +3543,14 @@ En blokk skal til å falle: sand, grus, en ambolt, stillas, en stalaktitt og lig
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `state` | `u32` | nein | ID-en til blokktilstanden som faller, under kjøring. |
-| `left` | `u32` | nein | ID-en til blokktilstanden den etterlater, under kjøring, luft eller vann. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands, der fällt. |
+| `left` | `u32` | nein | Die Laufzeit-ID des Blockzustands, den er hinterlässt, Luft oder Wasser. |
 
 ## player_respawned
 
-En spiller har respawnet og er der spilleren skal være. I en hardcore-verden settes spilleren i tilskuermodus rett etter.
+Ein Spieler ist wieder eingestiegen und an seinem Ziel. In einer Hardcore-Welt kommt er unmittelbar danach in den Zuschauermodus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3558,11 +3558,11 @@ En spiller har respawnet og er der spilleren skal være. I en hardcore-verden se
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 
 ## player_join_place
 
-Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.
+Wo ein beitretender Spieler ins Spiel kommt, bevor die Chunks dort geladen sind. Er ist noch nicht online, aber sein Handle liefert schon Name und UUID. Für einen durch einen Hot Restart übernommenen Spieler tritt das Ereignis nicht auf.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3570,17 +3570,17 @@ Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er l
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | nein | Tilkoblingen deres. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `world` | [`handle:world`](README.md#handles) | ja | Verdenen de kommer inn i. |
-| `at` | `vec3` | ja | Hvor i den. Et sted utenfor verdenens grenser endrer ingenting. |
-| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. |
-| `pitch` | `f32` | ja | Hvor langt opp eller ned. |
-| `first` | `bool` | nein | Om de ikke har lagrede data her, så det er et sted ved verdenens startpunkt. |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Seine Verbindung. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | ja | Die Welt, in die er kommt. |
+| `at` | `vec3` | ja | Wo darin. Eine Position außerhalb der Weltgrenzen ändert nichts. |
+| `yaw` | `f32` | ja | In welche Richtung er blicken wird. |
+| `pitch` | `f32` | ja | Wie weit nach oben oder unten. |
+| `first` | `bool` | nein | Ob es hier keine gespeicherten Daten über ihn gibt und er deshalb am Weltspawn beginnt. |
 
 ## login_profile
 
-Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, en proxy eller, i offline-modus, klientens eget navn, og ingenting annet er sjekket. Avbrytes hendelsen, avvises klienten med begrunnelsen. Profilen kan endres, og da går utestengelsene, hvitelisten, plassen, operatørlisten, spillerfilen og `player_login` etter den nye. En klient avvises også hvis en behandler feiler, eller etterlater et navn eller en UUID ingen spiller kan ha. En behandler som må vente på noe, for eksempel en database, setter `hold`: Da venter denne innloggingen, og ingenting annet, til pluginen kaller `connection_go_on`. Så får den samme behandleren hendelsen igjen, med det den etterlot første gang, og de etter den følger på. Den kan holde den på nytt. En innlogging varer i høyst 30 sekunder, og klienten avvises etter det, eller hvis pluginen som holder den, slås av eller lastes på nytt.
+Es steht fest, wer ein Client ist, durch den Sitzungsserver, den Authentifizierungsprovider, einen Proxy oder im Offline-Modus durch seinen eigenen Namen. Sonst ist noch nichts geprüft. Ein Abbruch weist ihn mit dem Grund ab. Das Profil lässt sich ändern. Sperren, Whitelist, freie Plätze, Operatorliste, Spielerdatei und `player_login` richten sich dann nach dem neuen. Ein Client wird auch abgewiesen, wenn ein Handler fehlschlägt oder einen Namen oder eine UUID hinterlässt, die kein Spieler haben kann. Ein Handler, der auf etwas warten muss, etwa eine Datenbank, setzt `hold`: Dann wartet nur diese Anmeldung, bis das Plugin `connection_go_on` aufruft. Danach erhält derselbe Handler das Ereignis erneut mit dem, was er beim ersten Mal hinterlassen hat, und die nächsten Handler folgen. Er kann die Anmeldung wieder aufhalten. Eine Anmeldung dauert höchstens 30 Sekunden. Danach wird der Client abgewiesen, ebenso, wenn das Plugin, das ihn aufhält, deaktiviert oder neu geladen wird.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3588,20 +3588,20 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | nein | Tilkoblingen. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. Håndtaket gir navnet og UUID-en de kom med. |
-| `address` | `str` | nein | Klientens adresse, eller den videresendte bak en proxy. |
-| `transferred` | `bool` | nein | Om den kom ved en overføring. |
-| `name` | `str` | ja | Navnet, 1 til 16 skrivbare ASCII-tegn uten mellomrom. Bare en plugin med `auth` kan endre det. |
-| `uuid` | `str` | ja | UUID-en som tekst. Bare en plugin med `auth` kan endre den. |
-| `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
-| `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |
-| `hold` | `bool` | ja | Om denne pluginen holder innloggingen. Hvert kall starter med false. |
-| `left` | `bool` | nein | Om klienten forsvant mens en plugin holdt innloggingen. Behandlerne får likevel hendelsen helt til slutt, i opptil et minutt etter at innloggingen begynte, og det de etterlater, fører ikke til noe. |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. Das Handle liefert Name und UUID, mit denen er gekommen ist. |
+| `address` | `str` | nein | Die Adresse des Clients, hinter einem Proxy die weitergeleitete Adresse. |
+| `transferred` | `bool` | nein | Ob die Verbindung durch einen Servertransfer zustande kam. |
+| `name` | `str` | ja | Der Name, 1 bis 16 druckbare ASCII-Zeichen ohne Leerzeichen. Nur ein Plugin mit `auth` kann ihn ändern. |
+| `uuid` | `str` | ja | Die UUID als Text. Nur ein Plugin mit `auth` kann sie ändern. |
+| `properties` | `list:nbt` | ja | Was der Sitzungsserver über ihn sagt: eine Liste von Compounds mit `name`, `value` und, falls signiert, `signature`. Der Skin steht im Compound namens `textures`. |
+| `reason` | `text` | ja | Warum er bei einem Abbruch abgewiesen wird. |
+| `hold` | `bool` | ja | Ob dieses Plugin die Anmeldung aufhält. Jeder Aufruf beginnt mit false. |
+| `left` | `bool` | nein | Ob der Client gegangen ist, während ein Plugin seine Anmeldung aufhielt. Die Handler erhalten das Ereignis trotzdem bis zum Ende, höchstens eine Minute nach Beginn der Anmeldung. Was sie hinterlassen, hat keine Wirkung. |
 
 ## sign_written
 
-En klient sendte det spilleren skrev i redigeringen av et skilt. Den utløses før noe er sjekket, så det trenger ikke å være noe skilt der, som når bare klienten ble vist et. Avbrytes hendelsen, skjer det ikke noe mer med teksten, og `sign_change` utløses ikke.
+Ein Client hat gesendet, was der Spieler im Schildeditor geschrieben hat. Das Ereignis kommt vor jeder Prüfung. Möglicherweise steht dort also gar kein Schild, etwa wenn nur der Client eines gezeigt bekam. Bei einem Abbruch geschieht nichts weiter, und `sign_change` folgt nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3609,15 +3609,15 @@ En klient sendte det spilleren skrev i redigeringen av et skilt. Den utløses f�
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen spilleren er i. |
-| `pos` | `block_pos` | nein | Hvor skiltet er, slik klienten sier det. |
-| `front` | `bool` | nein | Om det er forsiden av skiltet. |
-| `lines` | `nbt` | nein | `lines`, de fire linjene ovenfra, hver som en tekstkomponent i NBT. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sich der Spieler befindet. |
+| `pos` | `block_pos` | nein | Wo das Schild laut Client steht. |
+| `front` | `bool` | nein | Ob es die Vorderseite des Schilds ist. |
+| `lines` | `nbt` | nein | `lines`, die vier Zeilen von oben, jede als Textkomponente in NBT-Form. |
 
 ## player_entering
 
-Konfigurasjonen til en spiller er ferdig, og de er i ferd med å bli med. Hendelsen starter som avbrutt, med serverens begrunnelse, der serveren avviser dem nå: for en utestengelse som er gitt eller en plass som er tatt etter at de logget inn. Avbryter du, avvises de med begrunnelsen. Opphever du avbrytelsen, slipper de forbi kontrollen som avviste dem, og serverens øvrige kontroller gjelder fortsatt. De avvises også hvis en håndterer ikke fikk kjøre. Den utløses ikke for en spiller en varm omstart tok med seg.
+Die Konfiguration eines Spielers ist fertig, und er tritt gleich bei. Lehnt der Server ihn jetzt ab, weil er seit der Anmeldung gesperrt wurde oder der Platz vergeben ist, beginnt das Ereignis abgebrochen und mit dem Grund des Servers. Ein Abbruch weist ihn mit dem Grund ab. Nimmst du den Abbruch zurück, kommt er an der Prüfung vorbei, die ihn abgelehnt hat. Die übrigen Prüfungen des Servers gelten weiterhin. Er wird auch abgewiesen, wenn ein Handler nicht laufen konnte. Für einen durch einen Hot Restart übernommenen Spieler tritt es nicht auf.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3625,16 +3625,16 @@ Konfigurasjonen til en spiller er ferdig, og de er i ferd med å bli med. Hendel
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | nein | Tilkoblingen. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `address` | `str` | nein | Klientens adresse, eller den videresendte adressen bak en proxy. |
-| `transferred` | `bool` | nein | Om klienten kom via en overføring. |
-| `reason` | `text` | ja | Hvorfor de avvises, hvis hendelsen avbrytes. |
-| `waived` | `text` | nein | Hvorfor serveren ville ha avvist dem hvis ikke en plugin hadde sluppet dem forbi den kontrollen ved `player_login`. Optional. |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `address` | `str` | nein | Die Adresse des Clients, hinter einem Proxy die weitergeleitete Adresse. |
+| `transferred` | `bool` | nein | Ob die Verbindung durch einen Servertransfer zustande kam. |
+| `reason` | `text` | ja | Warum er bei einem Abbruch abgewiesen wird. |
+| `waived` | `text` | nein | Warum der Server ihn abgelehnt hätte, wenn ein Plugin ihn bei `player_login` nicht an dieser Prüfung vorbeigelassen hätte. Optional. |
 
 ## block_command
 
-En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen sin. Avbryter du, kjøres den ikke, og den får 0 vellykkede kjøringer. Å endre `command` krever `console`, og gir `missing_capability` uten.
+Ein Befehlsblock oder eine Befehlsblocklore führt gleich den Befehl aus. Bei einem Abbruch läuft er nicht und zählt 0 Erfolge. Das Ändern von `command` braucht `console` und liefert sonst `missing_capability`.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3642,15 +3642,15 @@ En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den er i. |
-| `pos` | `block_pos` | nein | Kommandoblokken. Optional. |
-| `minecart` | [`handle:entity`](README.md#handles) | nein | Gruvevognen med en kommandoblokk. Optional. |
-| `name` | `str` | nein | Navnet den går under: navnet den har fått, eller `@`. |
-| `command` | `str` | ja | Kommandoen slik den er skrevet, med eller uten en `/` først. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sie ist. |
+| `pos` | `block_pos` | nein | Der Befehlsblock. Optional. |
+| `minecart` | [`handle:entity`](README.md#handles) | nein | Die Befehlsblocklore. Optional. |
+| `name` | `str` | nein | Der Name, unter dem er auftritt: sein eigener Name oder `@`. |
+| `command` | `str` | ja | Der Befehl, wie er geschrieben ist, mit oder ohne `/` am Anfang. |
 
 ## player_lunge
 
-En spiller er i ferd med å gjøre et utfall med spydet sitt, etter det selve støtet gjorde. Avbryter du, blir de stående der de er, uten slitasjen, utmattelsen og lyden fra utfallet.
+Ein Spieler macht mit seinem Speer gleich einen Ausfall, nachdem der Stich selbst gewirkt hat. Bei einem Abbruch bleibt er, wo er ist, ohne Abnutzung, Erschöpfung und Geräusch des Ausfalls.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3658,12 +3658,12 @@ En spiller er i ferd med å gjøre et utfall med spydet sitt, etter det selve st
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `power` | `i32` | ja | Hvor kraftig det er: nivået på fortryllelsen på spydet. Dyttet og utmattelsen øker med det. Alle tall går an: 0 dytter dem ikke, og et tall under det dytter dem bakover. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `power` | `i32` | ja | Wie stark er ist: die Stufe der Verzauberung des Speers. Stoß und Erschöpfung wachsen damit. Jede Zahl ist erlaubt: 0 stößt nicht, eine negative stößt nach hinten. |
 
 ## player_effect_end
 
-En spiller har ikke lenger en effekt. Ved død kommer den når spilleren tas ut av verdenen, før det som ligger i markøren og byggerutenettet faller, og ellers ved neste plugin-barriere. En bonus fra det spilleren har på seg, regnes ikke med.
+Ein Spieler hat einen Effekt nicht mehr. Beim Tod kommt das Ereignis, wenn er aus der Welt genommen wird, bevor der Inhalt von Cursor und Herstellungsraster fällt, sonst an der nächsten Plugin-Barriere. Ein Bonus durch getragene Ausrüstung zählt nicht dazu.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3671,17 +3671,17 @@ En spiller har ikke lenger en effekt. Ved død kommer den når spilleren tas ut 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Effekten. |
-| `duration` | `i32` | nein | Antall tick den hadde igjen, -1 for ubegrenset. |
-| `amplifier` | `i32` | nein | Forsterkningen, 0 for første nivå. |
-| `flags` | `i32` | nein | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
-| `cause` | `str` | nein | Hvorfor den er borte: `expired`, `death`, `totem`, `consume`, `command`, `plugin` eller `other`. |
-| `all` | `bool` | nein | Om alle effektene forsvant på én gang, som med melk. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der Effekt. |
+| `duration` | `i32` | nein | Die verbliebenen Ticks, -1 für unbegrenzt. |
+| `amplifier` | `i32` | nein | Seine Verstärkung, 0 für die erste Stufe. |
+| `flags` | `i32` | nein | 1 für Umgebungseffekt, 2 für Partikel, 4 für das Symbol, zusammengezählt. |
+| `cause` | `str` | nein | Warum er weg ist: `expired`, `death`, `totem`, `consume`, `command`, `plugin` oder `other`. |
+| `all` | `bool` | nein | Ob alle Effekte auf einmal verschwunden sind, wie bei Milch. |
 
 ## player_effect_give
 
-Serveren er i ferd med å gi en spiller en effekt: fra en kommando, et beacon, en conduit, en totem eller et vesen. Avbrytes den, blir effektene som de er. Potions, mat, skyer og piler med potion har `effect_apply` i stedet, og det en plugin gir har ingen av dem.
+Der Server gibt einem Spieler gleich einen Effekt: durch einen Befehl, ein Leuchtfeuer, einen Aquisator, ein Totem oder einen Mob. Bei einem Abbruch bleiben seine Effekte unverändert. Tränke, Nahrung, Wolken und getränkte Pfeile haben stattdessen `effect_apply`. Was ein Plugin gibt, löst keines von beiden aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3689,21 +3689,21 @@ Serveren er i ferd med å gi en spiller en effekt: fra en kommando, et beacon, e
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Effekten. |
-| `duration` | `i32` | nein | Antall tick, -1 for ubegrenset. |
-| `amplifier` | `i32` | nein | Forsterkningen, 0 for første nivå. |
-| `flags` | `i32` | nein | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
-| `cause` | `str` | nein | Hva som gir den: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (en spektralpil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` eller `other`. |
-| `replaces` | `bool` | nein | Om den endrer det spilleren har. Usann når effekten spilleren har av denne typen er sterkere eller varer lenger. |
-| `source` | [`handle:entity`](README.md#handles) | nein | Entiteten den kommer fra, hvis det finnes en. Optional. |
-| `current_duration` | `i32` | nein | Gjenværende tick av effekten spilleren har av denne typen. Optional. |
-| `current_amplifier` | `i32` | nein | Forsterkningen til effekten spilleren har av denne typen. Optional. |
-| `current_flags` | `i32` | nein | Flaggene til effekten spilleren har av denne typen. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der Effekt. |
+| `duration` | `i32` | nein | Seine Ticks, -1 für unbegrenzt. |
+| `amplifier` | `i32` | nein | Seine Verstärkung, 0 für die erste Stufe. |
+| `flags` | `i32` | nein | 1 für Umgebungseffekt, 2 für Partikel, 4 für das Symbol, zusammengezählt. |
+| `cause` | `str` | nein | Wodurch er kommt: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (ein Spektralpfeil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` oder `other`. |
+| `replaces` | `bool` | nein | Ob er etwas am Vorhandenen ändert. False, wenn der vorhandene Effekt dieses Typs stärker ist oder länger dauert. |
+| `source` | [`handle:entity`](README.md#handles) | nein | Die Entität, von der er kommt, falls es eine gibt. Optional. |
+| `current_duration` | `i32` | nein | Die restlichen Ticks des vorhandenen Effekts dieses Typs. Optional. |
+| `current_amplifier` | `i32` | nein | Die Verstärkung des vorhandenen Effekts dieses Typs. Optional. |
+| `current_flags` | `i32` | nein | Die Flags des vorhandenen Effekts dieses Typs. Optional. |
 
 ## player_effect_expire
 
-En spillers effekt har løpt ut og er i ferd med å forsvinne. Avbrytes den, blir effekten værende uten tick igjen og gjør ingenting, og hendelsen kommer igjen på neste tick til den får forsvinne. En effekt som skjuler en lengre av samme type, viker for den uten denne hendelsen.
+Der Effekt eines Spielers ist abgelaufen und verschwindet gleich. Bei einem Abbruch bleibt er ohne restliche Ticks und ohne Wirkung, und das Ereignis kommt in jedem weiteren Tick erneut, bis er gehen darf. Verdeckt ein Effekt einen längeren desselben Typs, tritt er ohne dieses Ereignis hinter ihn zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3711,15 +3711,15 @@ En spillers effekt har løpt ut og er i ferd med å forsvinne. Avbrytes den, bli
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Effekten. |
-| `duration` | `i32` | nein | Antall tick igjen: 0, eller flere når den slutter tidlig, slik absorpsjon gjør når den er brukt opp. |
-| `amplifier` | `i32` | nein | Forsterkningen, 0 for første nivå. |
-| `flags` | `i32` | nein | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der Effekt. |
+| `duration` | `i32` | nein | Die restlichen Ticks: 0 oder mehr, wenn er vorzeitig endet wie Absorption, sobald sie aufgebraucht ist. |
+| `amplifier` | `i32` | nein | Seine Verstärkung, 0 für die erste Stufe. |
+| `flags` | `i32` | nein | 1 für Umgebungseffekt, 2 für Partikel, 4 für das Symbol, zusammengezählt. |
 
 ## block_shear
 
-En spiller er i ferd med å bruke saks på en blokk: for å skjære ut et gresskar, ta voksplater fra en bikube eller hindre en plante i å vokse.
+Ein Spieler benutzt gleich eine Schere an einem Block: Er schnitzt einen Kürbis, nimmt Honigwaben aus einem Bienenstock oder stoppt das Wachstum einer Pflanze.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3727,15 +3727,15 @@ En spiller er i ferd med å bruke saks på en blokk: for å skjære ut et gressk
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `item` | `item` | nein | Saksen. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder den. |
-| `items` | `list:item` | ja | Det som faller. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `item` | `item` | nein | Die Schere. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die sie hält. |
+| `items` | `list:item` | ja | Was herunterfällt. |
 
 ## structure_locate
 
-Serveren er i ferd med å lete etter den nærmeste strukturen, for en kommando, en delfin eller et enderøye. Avbryting finner ingenting.
+Der Server sucht gleich das nächste Bauwerk, für einen Befehl, einen Delfin oder ein Enderauge. Bei einem Abbruch wird nichts gefunden.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3743,15 +3743,15 @@ Serveren er i ferd med å lete etter den nærmeste strukturen, for en kommando, 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `from` | `block_pos` | nein | Hvor den leter fra. |
-| `structures` | `list:str` | ja | Strukturene den leter etter, som en liste av ID-er. |
-| `radius` | `i32` | ja | Hvor langt ut den leter, i celler av strukturenes plassering, hver så bred som `spacing`. En kommando går videre forbi den hvis den ikke endres. |
-| `found` | `nbt` | ja | Et svar som tas uten å lete: `structure`, og `pos` som tre heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `from` | `block_pos` | nein | Von wo aus gesucht wird. |
+| `structures` | `list:str` | ja | Die gesuchten Bauwerke als Liste von IDs. |
+| `radius` | `i32` | ja | Wie weit gesucht wird, in Zellen der Platzierung der Bauwerke, jede so breit wie ihr `spacing`. Ein Befehl sucht darüber hinaus weiter, wenn der Wert nicht geändert wird. |
+| `found` | `nbt` | ja | Eine Antwort, die ohne Suche übernommen wird: `structure` und `pos` als drei Ints. Optional. |
 
 ## difficulty_change
 
-Vanskelighetsgraden ble endret. Den kommer for hver verden.
+Die Schwierigkeit hat sich geändert. Das Ereignis tritt für jede Welt auf.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3759,14 +3759,14 @@ Vanskelighetsgraden ble endret. Den kommer for hver verden.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `difficulty` | `i32` | nein | Vanskelighetsgraden: 0 fredelig, 1 lett, 2 normal, 3 vanskelig. |
-| `reason` | `str` | nein | `command`, `player` for en operatørs egen meny, eller `plugin`. |
-| `actor` | `nbt` | nein | Den som endret den, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `difficulty` | `i32` | nein | Die Schwierigkeit: 0 friedlich, 1 einfach, 2 normal, 3 schwer. |
+| `reason` | `str` | nein | `command`, `player` für das eigene Menü eines Operators oder `plugin`. |
+| `actor` | `nbt` | nein | Wer sie geändert hat, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## beacon_change
 
-En spiller er i ferd med å betale et fyrlys for effektene det gir. Avbryting lar fyrlyset og betalingen være som de er.
+Ein Spieler bezahlt gleich ein Leuchtfeuer für seine Effekte. Bei einem Abbruch bleiben Leuchtfeuer und Bezahlung unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3774,15 +3774,15 @@ En spiller er i ferd med å betale et fyrlys for effektene det gir. Avbryting la
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Fyrlyset. |
-| `primary` | `str` | ja | Den første effekten, for eksempel `minecraft:speed`, eller tom for ingen. |
-| `secondary` | `str` | ja | Den andre effekten, eller tom for ingen. |
-| `consume` | `bool` | ja | Om betalingen brukes opp. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Das Leuchtfeuer. |
+| `primary` | `str` | ja | Der erste Effekt, etwa `minecraft:speed`, oder leer für keinen. |
+| `secondary` | `str` | ja | Der zweite Effekt oder leer für keinen. |
+| `consume` | `bool` | ja | Ob die Bezahlung verbraucht wird. |
 
 ## raid_change
 
-Et raid er i ferd med å starte eller bli verre, sendte en bølge eller tok slutt. Avbryting gjør bare noe for det første, og spilleren mister raidvarselet.
+Ein Überfall beginnt oder verschärft sich gleich, hat eine Welle geschickt oder ist zu Ende. Ein Abbruch wirkt nur im ersten Fall und nimmt dem Spieler das Omen des Überfalls.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3790,18 +3790,18 @@ Et raid er i ferd med å starte eller bli verre, sendte en bølge eller tok slut
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `what` | `str` | nein | `trigger` for en spillers raidvarsel, `wave`, `finish` for et som er vunnet eller tapt, eller `stop` for et som er over og forsvinner. |
-| `raid` | `nbt` | nein | Raidet, slik `raids` i `world_look` har det. |
-| `reason` | `str` | nein | Hvorfor det stopper: `peace`, `timeout`, `finished`, `unspawnable`, `not_in_village` eller `rule` for spillregelen. Tom for de andre. |
-| `actor` | `nbt` | nein | Spilleren med varselet, som et compound med `uuid` i fire heltall. Optional. |
-| `raiders` | [`list:handle:entity`](README.md#handles) | nein | Raiderne i bølgen. Optional. |
-| `leader` | [`handle:entity`](README.md#handles) | nein | Hvem av dem som bærer banneret. Optional. |
-| `winners` | `nbt` | nein | Spillerne som vant det, som en liste av UUID-er, hver i fire heltall. Tom for et tapt raid. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `what` | `str` | nein | `trigger` für das Omen eines Spielers, `wave`, `finish` für einen gewonnenen oder verlorenen oder `stop` für einen beendeten Überfall, der verschwindet. |
+| `raid` | `nbt` | nein | Der Überfall in der Form von `raids` aus `world_look`. |
+| `reason` | `str` | nein | Warum er aufhört: `peace`, `timeout`, `finished`, `unspawnable`, `not_in_village` oder `rule` für die Spielregel. Sonst leer. |
+| `actor` | `nbt` | nein | Der Spieler mit dem Omen, als Compound mit der `uuid` als vier Ints. Optional. |
+| `raiders` | [`list:handle:entity`](README.md#handles) | nein | Die Plünderer der Welle. Optional. |
+| `leader` | [`handle:entity`](README.md#handles) | nein | Wer von ihnen das Banner trägt. Optional. |
+| `winners` | `nbt` | nein | Die siegreichen Spieler als Liste von UUIDs, jede als vier Ints. Leer bei einem verlorenen Überfall. Optional. |
 
 ## border_change
 
-En kommando eller en plugin er i ferd med å endre en verdens grense, eller grensen er ferdig med å vokse eller krympe. Avbryting av de to første lar den være som den er.
+Ein Befehl oder Plugin ändert gleich die Grenze einer Welt, oder die Grenze ist fertig gewachsen oder geschrumpft. Bei den ersten beiden bleibt sie nach einem Abbruch unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3809,17 +3809,17 @@ En kommando eller en plugin er i ferd med å endre en verdens grense, eller gren
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `what` | `str` | nein | `size`, `center`, eller `finish` når det er ferdig. |
-| `was` | `f64` | nein | Hvor bred den er nå, eller var før den flyttet seg. |
-| `size` | `f64` | ja | Hvor bred den blir. Holdes mellom 1 og 59999968. |
-| `ticks` | `i64` | ja | Over hvor mange tick, eller 0 med en gang. |
-| `from` | `vec3` | nein | Midten nå, med `y` lik 0. |
-| `to` | `vec3` | ja | Midten den får. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `what` | `str` | nein | `size`, `center` oder `finish`, wenn sie fertig ist. |
+| `was` | `f64` | nein | Wie breit sie jetzt ist oder vor der Bewegung war. |
+| `size` | `f64` | ja | Wie breit sie wird. Auf 1 bis 59999968 begrenzt. |
+| `ticks` | `i64` | ja | Über wie viele Ticks, oder 0 für sofort. |
+| `from` | `vec3` | nein | Ihr jetziger Mittelpunkt, mit 0 als `y`. |
+| `to` | `vec3` | ja | Der Mittelpunkt, den sie erhält. |
 
 ## beacon_effect
 
-Et fyrlys er i ferd med å gi en spiller en effekt, slik det gjør hvert fjerde sekund.
+Ein Leuchtfeuer gibt einem Spieler gleich einen Effekt, wie es alle vier Sekunden geschieht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3827,15 +3827,15 @@ Et fyrlys er i ferd med å gi en spiller en effekt, slik det gjør hvert fjerde 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Fyrlyset. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `effect` | `nbt` | ja | Effekten, slik en entitets lagrede data har den: `id`, `amplifier`, `duration`, `ambient`, `show_particles` og `show_icon`. |
-| `primary` | `bool` | nein | Om det er fyrlysets første effekt og ikke den andre. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Das Leuchtfeuer. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `effect` | `nbt` | ja | Der Effekt in der Form, in der er in den gespeicherten Daten einer Entität steht: `id`, `amplifier`, `duration`, `ambient`, `show_particles` und `show_icon`. |
+| `primary` | `bool` | nein | Ob es der erste Effekt des Leuchtfeuers ist und nicht der zweite. |
 
 ## anvil_damage
 
-En ambolt er i ferd med å bli slitt av det en spiller gjorde på den. Avbryting lar den være som den er.
+Ein Amboss wird gleich abgenutzt, weil ein Spieler ihn benutzt hat. Bei einem Abbruch bleibt er unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3843,15 +3843,15 @@ En ambolt er i ferd med å bli slitt av det en spiller gjorde på den. Avbryting
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Ambolten. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `was` | `u32` | nein | Blokktilstands-ID-en under kjøring den har nå. |
-| `state` | `u32` | ja | Blokktilstands-ID-en under kjøring den får. Luft der den går i stykker. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Amboss. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands, zu dem er wird. Luft, wenn er zerbricht. |
 
 ## target_hit
 
-Noe som ble kastet eller skutt traff en blink, som er i ferd med å gi signalet sitt. Avbryting holder den stille.
+Etwas Geworfenes oder Geschossenes hat einen Zielblock getroffen, der gleich sein Signal gibt. Bei einem Abbruch bleibt es aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3859,15 +3859,15 @@ Noe som ble kastet eller skutt traff en blink, som er i ferd med å gi signalet 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blinken. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Det som traff den. |
-| `side` | [`enum:Face`](types.md#face) | nein | Siden det traff. |
-| `signal` | `i32` | ja | Hvor sterkt signalet er, fra 0 til 15. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Zielblock. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Was ihn getroffen hat. |
+| `side` | [`enum:Face`](types.md#face) | nein | Die getroffene Seite. |
+| `signal` | `i32` | ja | Wie stark das Signal ist, von 0 bis 15. |
 
 ## vault_change
 
-Et hvelv er i ferd med å skifte tilstand eller vise en annen gjenstand. Avbryting lar det være som det er.
+Ein Tresor ändert gleich seinen Zustand oder zeigt einen anderen Gegenstand. Bei einem Abbruch bleibt er, wie er ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3875,17 +3875,17 @@ Et hvelv er i ferd med å skifte tilstand eller vise en annen gjenstand. Avbryti
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Hvelvet. |
-| `what` | `str` | nein | `state` eller `display`. |
-| `was` | `str` | nein | Tilstanden nå, for eksempel `inactive`. |
-| `state` | `str` | nein | Tilstanden det får. |
-| `item` | `item` | ja | Gjenstanden det er i ferd med å vise. Optional. |
-| `actor` | `nbt` | nein | Spilleren som satte inn nøkkelen sin, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Tresor. |
+| `what` | `str` | nein | `state` oder `display`. |
+| `was` | `str` | nein | Sein jetziger Zustand, etwa `inactive`. |
+| `state` | `str` | nein | Der Zustand, den er erhält. |
+| `item` | `item` | ja | Der Gegenstand, den er gleich zeigt. Optional. |
+| `actor` | `nbt` | nein | Der Spieler, der seinen Schlüssel hineingesteckt hat, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## block_loot
 
-Byttet som et hvelv eller en prøvelsesspawner gir, er trukket og er i ferd med å komme ut. Avbryting lar ingenting være igjen av det.
+Die Beute eines Tresors oder Prüfungsspawners wurde ausgelost und kommt gleich heraus. Bei einem Abbruch bleibt nichts davon.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3893,15 +3893,15 @@ Byttet som et hvelv eller en prøvelsesspawner gir, er trukket og er i ferd med 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `table` | `str` | nein | Byttetabellen, for eksempel `minecraft:chests/trial_chambers/reward`. |
-| `items` | `list:item` | ja | Det som kom av den. |
-| `actor` | `nbt` | nein | Spilleren som åpnet et hvelv, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `table` | `str` | nein | Die Beutetabelle, etwa `minecraft:chests/trial_chambers/reward`. |
+| `items` | `list:item` | ja | Was dabei herauskam. |
+| `actor` | `nbt` | nein | Der Spieler, der einen Tresor geöffnet hat, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## block_hears
 
-En spillhendelse når en skulksensor, en skulkskriker, en warden eller en allay som ikke er opptatt med en annen. Den kommer før det sjekkes om det er en vegg mellom dem.
+Ein Spielereignis erreicht einen Sculk-Sensor, einen Kreischer, einen Wärter oder einen Hilfsgeist, der nicht mit einem anderen beschäftigt ist. Es kommt, bevor nach einer Wand dazwischen gesucht wird.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3909,15 +3909,15 @@ En spillhendelse når en skulksensor, en skulkskriker, en warden eller en allay 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Sensoren eller skrikeren, eller blokken øynene til en warden eller en allay er i. |
-| `event` | `str` | nein | Spillhendelsen, for eksempel `minecraft:step`. |
-| `hears` | `bool` | ja | Om den hører det. |
-| `actor` | `nbt` | nein | Den som lagde det, som et compound med `uuid` i fire heltall. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Sensor oder Kreischer oder der Block, in dem sich die Augen eines Wärters oder Hilfsgeists befinden. |
+| `event` | `str` | nein | Das Spielereignis, etwa `minecraft:step`. |
+| `hears` | `bool` | ja | Ob es gehört wird. |
+| `actor` | `nbt` | nein | Wer es ausgelöst hat, als Compound mit der `uuid` als vier Ints. Optional. |
 
 ## lock_check
 
-En spiller er i ferd med å åpne en blokk som kan ha lås, for eksempel en kiste, en ovn eller et fyrlys. Den kommer før låsen og gjenstanden de holder blir sett på, én gang for hver halvdel av en stor kiste.
+Ein Spieler öffnet gleich einen Block, der ein Schloss haben kann, etwa eine Truhe, einen Ofen oder ein Leuchtfeuer. Das Ereignis kommt, bevor das Schloss und der Gegenstand in der Hand geprüft werden, bei einer großen Truhe einmal für jede Hälfte.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3925,17 +3925,17 @@ En spiller er i ferd med å åpne en blokk som kan ha lås, for eksempel en kist
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Beholderen. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `item` | `item` | ja | Det som prøves som nøkkel, der den har lås. Optional. |
-| `result` | `i32` | ja | Om den åpnes: 0 etter låsen og nøkkelen, 1 uansett, 2 ikke i det hele tatt. |
-| `message` | `text` | ja | Teksten de får der den forblir lukket, eller ingen. Optional. |
-| `sound` | `str` | ja | Lyden de hører da, eller tom for ingen. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Container. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | ja | Was als Schlüssel versucht wird, wenn es ein Schloss gibt. Optional. |
+| `result` | `i32` | ja | Ob es sich öffnet: 0 je nach Schloss und Schlüssel, 1 auf jeden Fall, 2 gar nicht. |
+| `message` | `text` | ja | Der Text, den der Spieler erhält, wenn es zubleibt, oder keiner. Optional. |
+| `sound` | `str` | ja | Das Geräusch, das der Spieler dann hört, oder leer für keines. |
 
 ## egg_form
 
-Drageegget er i ferd med å dukke opp, idet den første dragen dør.
+Das Drachenei erscheint gleich, weil der erste Drache stirbt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3943,14 +3943,14 @@ Drageegget er i ferd med å dukke opp, idet den første dragen dør.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Stedet. |
-| `was` | `u32` | nein | Blokktilstands-ID-en under kjøring den har nå. |
-| `state` | `u32` | ja | Blokktilstands-ID-en under kjøring den får. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Die Stelle. |
+| `was` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands, zu dem er wird. |
 
 ## block_break_block
 
-Vann som renner inn eller et stempel ødelegger en blokk, og det blokken slipper er i ferd med å komme ut.
+Einströmendes Wasser oder ein Kolben zerbricht einen Block, und was er fallen lässt, erscheint gleich.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3958,15 +3958,15 @@ Vann som renner inn eller et stempel ødelegger en blokk, og det blokken slipper
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken som ryker. |
-| `state` | `u32` | nein | Blokktilstands-ID-en dens under kjøring. |
-| `from` | `block_pos` | nein | Vannet eller stempelet som ødelegger den. |
-| `items` | `list:item` | ja | Det den slipper. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, der zerbricht. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+| `from` | `block_pos` | nein | Das Wasser oder der Kolben, der ihn zerbricht. |
+| `items` | `list:item` | ja | Die fallengelassene Beute. |
 
 ## block_act
 
-En blokk gjør noe av seg selv som ingen annen hendelse forteller om. Bare `bloom` kan avbrytes.
+Ein Block tut von sich aus etwas, das kein anderes Ereignis meldet. Nur `bloom` lässt sich abbrechen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3974,16 +3974,16 @@ En blokk gjør noe av seg selv som ingen annen hendelse forteller om. Bare `bloo
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken, eller for `bloom` stedet ladningen starter fra. |
-| `what` | `str` | nein | `beacon_on` og `beacon_off` når et fyrlys begynner og slutter å virke, `dispense_fail` for en tom utskyter eller dropper, eller `bloom` for en sculk-katalysator som tar opp en ladning. |
-| `effect` | `bool` | ja | Om klikket til `dispense_fail` høres. Optional. |
-| `from` | `block_pos` | nein | Katalysatoren til `bloom`. Optional. |
-| `charge` | `i32` | ja | Ladningen til `bloom`, høyst 1000. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block oder bei `bloom` die Stelle, von der die Ladung ausgeht. |
+| `what` | `str` | nein | `beacon_on` und `beacon_off`, wenn ein Leuchtfeuer zu arbeiten beginnt oder aufhört, `dispense_fail` bei einem leeren Werfer oder Spender oder `bloom` bei einem Sculk-Katalysator, der eine Ladung aufnimmt. |
+| `effect` | `bool` | ja | Ob das Klicken von `dispense_fail` zu hören ist. Optional. |
+| `from` | `block_pos` | nein | Der Katalysator von `bloom`. Optional. |
+| `charge` | `i32` | ja | Die Ladung von `bloom`, höchstens 1000. Optional. |
 
 ## block_can_build
 
-En spiller prøver å plassere en blokk, og serveren har funnet ut om den får plass. Den utløses før `block_place`, og også når blokken ikke får plass.
+Ein Spieler versucht, einen Block zu setzen, und der Server hat ermittelt, ob er passt. Das Ereignis kommt vor `block_place` und auch dann, wenn der Block nicht passt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3991,15 +3991,15 @@ En spiller prøver å plassere en blokk, og serveren har funnet ut om den får p
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Hvor den skal stå. |
-| `state` | `u32` | nein | Blokktilstands-ID-en dens under kjøring. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden som holder blokken. |
-| `allowed` | `bool` | ja | Om den kan stå der. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Das Nachrichtenziel. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die den Block hält. |
+| `allowed` | `bool` | ja | Ob er dort stehen kann. |
 
 ## block_crack
 
-Sprekkene i en blokk noen hogger på, eller i en dør en zombie ødelegger, endrer seg.
+Die Risse auf einem Block, der gerade abgebaut wird, oder auf einer Tür, die ein Zombie aufbricht, ändern sich.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4007,15 +4007,15 @@ Sprekkene i en blokk noen hogger på, eller i en dør en zombie ødelegger, endr
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Blokken. |
-| `stage` | `i32` | nein | Hvor langt det er kommet, fra 0 til 10, eller -1 når sprekkene forsvinner. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren som hogger. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Vesenet som ødelegger den. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `stage` | `i32` | nein | Wie weit es ist, von 0 bis 10, oder -1, wenn die Risse verschwinden. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der ihn abbaut. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob, der ihn aufbricht. Optional. |
 
 ## spawn_change
 
-Startpunktet til en verden ble flyttet, eller en plugin satte det der det alt var.
+Der Spawnpunkt einer Welt wurde verschoben, oder ein Plugin hat ihn an dieselbe Stelle gesetzt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4023,15 +4023,15 @@ Startpunktet til en verden ble flyttet, eller en plugin satte det der det alt va
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen det er i nå. |
-| `was_world` | [`handle:world`](README.md#handles) | nein | Verdenen det var i. |
-| `was` | `block_pos` | nein | Hvor det var. |
-| `was_yaw` | `f32` | nein | Hvilken vei det vendte. |
-| `was_pitch` | `f32` | nein | Hvor langt opp eller ned det vendte. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der er jetzt ist. |
+| `was_world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der er war. |
+| `was` | `block_pos` | nein | Wo er war. |
+| `was_yaw` | `f32` | nein | Die vorherige Blickrichtung. |
+| `was_pitch` | `f32` | nein | Die vorherige Neigung. |
 
 ## brew_mix
 
-Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.
+Fragt nach einem Stapel in einem Braustand, für eine Mischung, die `brew_mix_add` mit `calcite:asks` erhalten hat. Eine Antwort gilt für diese Art von Stapel in diesem Braustand eine Sekunde lang.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4039,16 +4039,16 @@ Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `c
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Bryggestativet. |
-| `mix` | `str` | nein | ID-en til blandingen. La blandingene til andre plugins være. |
-| `ingredient` | `bool` | nein | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
-| `item` | `item` | nein | Stabelen. Den mangler for en plass uten flaske, som en brygging som er ferdig, også fyller hvis blandingen tar den. Optional. |
-| `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Braustand. |
+| `mix` | `str` | nein | Die ID der Mischung. Lass die anderer Plugins aus. |
+| `ingredient` | `bool` | nein | Ob er im Slot für die Zutat liegt und nicht in einem für Flaschen. |
+| `item` | `item` | nein | Der Stapel. Entfällt bei einem Platz ohne Flasche, den ein fertiger Brauvorgang ebenfalls füllt, wenn die Mischung ihn annimmt. Optional. |
+| `takes` | `bool` | ja | Ob die Mischung ihn annimmt, anfangs false. |
 
 ## custom_click
 
-En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk av typen `custom`. Klienten sender ID-en og innholdet selv, så ingen av dem beviser hva spilleren ble vist. Klikk i virtuelle dialoger meldes ikke, og heller ikke dem en klient sender mens den konfigureres, før spilleren kommer inn.
+Ein Client in der Spielphase hat einen Text oder in einem Dialog eine Schaltfläche angeklickt, deren Klick vom Typ `custom` ist. ID und Daten sendet der Client selbst. Keines von beiden beweist also, was der Spieler zu sehen bekam. Klicks in virtuellen Dialogen werden nicht gemeldet und auch nicht solche, die ein Client während der Konfiguration sendet, bevor der Spieler beitritt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4056,13 +4056,13 @@ En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk a
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `id` | `str` | nein | ID-en til klikket. |
-| `payload` | `nbt` | nein | Det klikket har med seg, en tag av en hvilken som helst type. Det som er fylt ut i en dialog, kommer som en compound. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `id` | `str` | nein | Die ID des Klicks. |
+| `payload` | `nbt` | nein | Was der Klick mitbringt, ein Tag beliebigen Typs. Die Eingaben eines Dialogs kommen als Compound. Optional. |
 
 ## whitelist_toggled
 
-Hvitelisten er i ferd med å bli slått på eller av, med `/whitelist`, fra administrasjonsserveren eller av en plugin.
+Die Whitelist wird gleich ein- oder ausgeschaltet, durch `/whitelist`, den Verwaltungsserver oder ein Plugin.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4070,11 +4070,11 @@ Hvitelisten er i ferd med å bli slått på eller av, med `/whitelist`, fra admi
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `on` | `bool` | nein | Om den er på etterpå. |
+| `on` | `bool` | nein | Ob sie danach aktiv ist. |
 
 ## whitelist_change
 
-En spiller er i ferd med å bli satt på hvitelisten eller tatt av den, med `/whitelist`, fra administrasjonsserveren eller av en plugin. Avbryter du, blir hvitelisten som den er. Den utløses ikke når filen leses på nytt eller hele listen tømmes.
+Ein Spieler kommt gleich auf die Whitelist oder wird davon entfernt, durch `/whitelist`, den Verwaltungsserver oder ein Plugin. Bei einem Abbruch bleibt sie, wie sie ist. Das erneute Einlesen der Datei und das Leeren der ganzen Liste lösen es nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4082,13 +4082,13 @@ En spiller er i ferd med å bli satt på hvitelisten eller tatt av den, med `/wh
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `name` | `str` | nein | Navnet deres, tomt hvis det ikke er kjent. |
-| `uuid` | `str` | nein | UUID-en deres, med små bokstaver og bindestreker. |
-| `add` | `bool` | nein | True hvis de blir satt på den, false hvis de blir tatt av. |
+| `name` | `str` | nein | Sein Name, leer, wenn er nicht bekannt ist. |
+| `uuid` | `str` | nein | Seine UUID in Kleinbuchstaben mit Bindestrichen. |
+| `add` | `bool` | nein | True beim Hinzufügen, false beim Entfernen. |
 
 ## query
 
-Et program ba om statusen til serveren over GameSpy4-query, som slås på med `enable-query`. Endrer du feltene, endres svaret. En tick utløser høyst 16, og en forespørsel utover det får serverens eget svar. Den fulle statusen beholdes i 5 sekunder, slik Minecraft gjør, og sendes på nytt uten å spørre.
+Ein Programm hat den Serverstatus über die GameSpy4-Abfrage angefordert, die `enable-query` einschaltet. Änderungen an den Feldern ändern die Antwort. Ein Tick löst es höchstens 16 Mal aus. Weitere Anfragen erhalten die Antwort des Servers. Der vollständige Status wird wie in Minecraft 5 Sekunden vorgehalten und ohne neues Ereignis erneut gesendet.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4096,22 +4096,22 @@ Et program ba om statusen til serveren over GameSpy4-query, som slås på med `e
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `address` | `str` | nein | Adressen den kom fra. |
-| `full` | `bool` | nein | Om den ba om den fulle statusen. Den enkle har ikke med `game_version`, `server_version`, `players` og `plugins`. |
-| `motd` | `str` | ja | Dagens melding. |
-| `game_version` | `str` | ja | Minecraft-versjonen. |
-| `map` | `str` | ja | Navnet på verdenen. |
-| `online` | `i32` | ja | Antall spillere. |
-| `max_players` | `i32` | ja | Hvor mange spillere det er plass til. |
-| `port` | `i32` | ja | Porten til serveren. |
-| `host` | `str` | ja | Adressen til serveren. |
-| `server_version` | `str` | ja | Serverprogrammet og versjonen av det. Tom hvis `query-plugins` er av eller det ikke er noen plugins. |
-| `players` | `list:str` | ja | Navnene på spillerne. |
-| `plugins` | `list:str` | ja | Pluginene, hver med navn, et mellomrom og versjonen. |
+| `address` | `str` | nein | Die Adresse, von der die Anfrage kam. |
+| `full` | `bool` | nein | Ob der vollständige Status verlangt wurde. Beim einfachen fehlen `game_version`, `server_version`, `players` und `plugins`. |
+| `motd` | `str` | ja | Die Nachricht des Tages. |
+| `game_version` | `str` | ja | Die Minecraft-Version. |
+| `map` | `str` | ja | Der Name der Welt. |
+| `online` | `i32` | ja | Die Spielerzahl. |
+| `max_players` | `i32` | ja | Wie viele Spieler höchstens Platz haben. |
+| `port` | `i32` | ja | Der Port des Servers. |
+| `host` | `str` | ja | Die Adresse des Servers. |
+| `server_version` | `str` | ja | Die Serversoftware und ihre Version. Leer, wenn `query-plugins` aus ist oder es keine Plugins gibt. |
+| `players` | `list:str` | ja | Die Namen der Spieler. |
+| `plugins` | `list:str` | ja | Die Plugins, jeweils mit Name, Leerzeichen und Version. |
 
 ## connection_configured
 
-En klient er ferdig med konfigurasjonen, bortsett fra plassen spilleren får i verdenen, som gjøres klar etterpå. En plugin som setter `hold`, holder klienten her til den kaller `connection_go_on`. Holder flere plugins den, går den videre når alle har sluppet den. En plugin som slås av eller lastes på nytt, slipper alle tilkoblingene den holdt. Serveren sender fortsatt keep-alive og kobler fra en klient som ikke svarer. En klient som holdes, er ikke pålogget og regnes ikke med i `max-players`, som sjekkes ved innlogging og igjen når spilleren kommer inn. Holdes en klient i 5 minutter, står det én gang i loggen.
+Ein Client ist mit der Konfiguration fertig, bis auf den Platz seines Spielers in der Welt, der als Nächstes vorbereitet wird. Setzt ein Plugin `hold`, bleibt der Client hier, bis es `connection_go_on` aufruft. Halten ihn mehrere Plugins auf, geht es weiter, sobald alle ihn freigegeben haben. Ein deaktiviertes oder neu geladenes Plugin gibt alle Verbindungen frei, die es aufgehalten hat. Der Server sendet weiterhin Keep-Alive-Pakete und trennt einen Client, der nicht antwortet. Ein aufgehaltener Client ist nicht online und zählt nicht für `max-players`. Das Limit wird bei der Anmeldung und beim Beitritt geprüft. Wird ein Client 5 Minuten aufgehalten, steht das einmal im Log.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4119,13 +4119,13 @@ En klient er ferdig med konfigurasjonen, bortsett fra plassen spilleren får i v
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | nein | Tilkoblingen, under konfigurasjon. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren som logger inn. De er ikke pålogget ennå. |
-| `hold` | `bool` | ja | Om denne pluginen holder tilkoblingen. Hver plugin får false til å begynne med. |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung in der Konfigurationsphase. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sich anmeldet. Er ist noch nicht online. |
+| `hold` | `bool` | ja | Ob dieses Plugin die Verbindung aufhält. Jedes Plugin erhält anfangs false. |
 
 ## configuration_click
 
-En klient under konfigurasjon klikket på en knapp i en dialog med et klikk av typen `custom`. I spill er det `custom_click`. Klienten sender ID-en og innholdet selv, så ingen av dem beviser hva spilleren ble vist.
+Ein Client in der Konfigurationsphase hat in einem Dialog eine Schaltfläche angeklickt, deren Klick vom Typ `custom` ist. In der Spielphase ist das `custom_click`. ID und Daten sendet der Client selbst. Keines von beiden beweist also, was der Spieler zu sehen bekam.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4133,14 +4133,14 @@ En klient under konfigurasjon klikket på en knapp i en dialog med et klikk av t
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | nein | Tilkoblingen, under konfigurasjon. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren som logger inn. De er ikke pålogget ennå. |
-| `id` | `str` | nein | ID-en til klikket. |
-| `payload` | `nbt` | nein | Det klikket har med seg, en tag av en hvilken som helst type. Det som er fylt ut i en dialog, kommer som en compound. Optional. |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung in der Konfigurationsphase. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sich anmeldet. Er ist noch nicht online. |
+| `id` | `str` | nein | Die ID des Klicks. |
+| `payload` | `nbt` | nein | Was der Klick mitbringt, ein Tag beliebigen Typs. Die Eingaben eines Dialogs kommen als Compound. Optional. |
 
 ## cookie_answer
 
-En klient svarte på en informasjonskapsel denne pluginen spurte etter med `connection_act`. Ingen andre plugins hører det.
+Ein Client hat auf die Frage nach einem Cookie geantwortet, die dieses Plugin mit `connection_act` gestellt hat. Kein anderes Plugin erfährt davon.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4148,14 +4148,14 @@ En klient svarte på en informasjonskapsel denne pluginen spurte etter med `conn
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | nein | Tilkoblingen, under konfigurasjon eller i spill. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren til tilkoblingen. Under konfigurasjon er de ikke pålogget ennå. |
-| `key` | `str` | nein | Nøkkelen til informasjonskapselen. |
-| `value` | `nbt` | nein | Innholdet i informasjonskapselen, en rekke byte. Mangler hvis klienten ikke har den. Optional. |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung in der Konfigurations- oder Spielphase. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler der Verbindung. In der Konfigurationsphase ist er noch nicht online. |
+| `key` | `str` | nein | Der Schlüssel des Cookies. |
+| `value` | `nbt` | nein | Der Inhalt des Cookies als Byte-Array. Fehlt, wenn der Client kein solches Cookie hat. Optional. |
 
 ## code_of_conduct
 
-En klient under konfigurasjon er i ferd med å få reglene for oppførsel, som spilleren må godta for å komme inn. Den utløses også når serveren ikke har noen, så en håndterer kan gi noen.
+Ein Client in der Konfigurationsphase erhält gleich den Verhaltenskodex, den der Spieler zum Beitreten annehmen muss. Das Ereignis kommt auch, wenn der Server keinen hat, damit ein Handler einen vorgeben kann.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4163,13 +4163,13 @@ En klient under konfigurasjon er i ferd med å få reglene for oppførsel, som s
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | nein | Tilkoblingen, under konfigurasjon. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren som logger inn. De er ikke pålogget ennå. |
-| `text` | `str` | ja | Teksten, på språket til klienten hvis serveren har den. Mangler hvis serveren ikke har noen. En tom ber ikke om noe, og en på over 32767 tegn endrer ingenting. Optional. |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung in der Konfigurationsphase. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sich anmeldet. Er ist noch nicht online. |
+| `text` | `str` | ja | Der Text, in der Sprache des Clients, wenn der Server ihn hat. Fehlt, wenn der Server keinen hat. Ein leerer Text verlangt nichts, und einer mit mehr als 32767 Zeichen ändert nichts. Optional. |
 
 ## player_loaded
 
-Klienten til en spiller sier at den har lastet inn verdenen rundt spilleren, eller har ikke sagt det innen 60 ticks etter at spilleren kom inn eller gjenoppsto. Fram til da ser serveren bort fra hvordan spilleren beveger seg og hva spilleren gjør.
+Der Client eines Spielers meldet, dass er die Umgebung geladen hat, oder hat das innerhalb von 60 Ticks nach Beitritt oder Wiedereinstieg nicht getan. Bis dahin ignoriert der Server Bewegungen und Aktionen des Spielers.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4177,12 +4177,12 @@ Klienten til en spiller sier at den har lastet inn verdenen rundt spilleren, ell
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `timeout` | `bool` | nein | Om de 60 tickene er gått uten at klienten har sagt det. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `timeout` | `bool` | nein | Ob die 60 Ticks ohne diese Meldung des Clients vergangen sind. |
 
 ## bundle_select
 
-En spiller gikk til en annen gjenstand i en bunt i menyen som er åpen, eller i inventaret. Den kommer ut først.
+Ein Spieler hat in einem Bündel im geöffneten Menü oder in seinem Inventar einen anderen Gegenstand ausgewählt. Dieser kommt zuerst heraus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4190,16 +4190,16 @@ En spiller gikk til en annen gjenstand i en bunt i menyen som er åpen, eller i 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `slot` | `i32` | nein | Plassen til bunten i menyen. |
-| `item` | `item` | nein | Bunten. |
-| `from` | `i32` | nein | Plassen til gjenstanden som var valgt før, fra 0, eller -1 for ingen. |
-| `to` | `i32` | nein | Plassen til den som er valgt nå, på samme måte. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `slot` | `i32` | nein | Der Slot des Bündels im Menü. |
+| `item` | `item` | nein | Das Bündel. |
+| `from` | `i32` | nein | Der Platz des vorher ausgewählten Gegenstands, ab 0, oder -1 für keinen. |
+| `to` | `i32` | nein | Der Platz des jetzt ausgewählten, ebenso. |
 
 ## trade_result
 
-Det en handelsmann gir for betalingen i menyen ble funnet på nytt, fordi en betaling eller det valgte tilbudet endret seg.
+Was ein Händler für die Bezahlung in seinem Menü gibt, wurde neu berechnet, weil sich die Bezahlung oder das gewählte Angebot geändert hat.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4207,14 +4207,14 @@ Det en handelsmann gir for betalingen i menyen ble funnet på nytt, fordi en bet
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren som handler. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `index` | `i32` | nein | Plassen til tilbudet betalingen kjøper, fra 0, eller -1 for ingen. |
-| `result` | `item` | nein | Det den gir. Det mangler når betalingen ikke kjøper noe. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der handelnde Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `index` | `i32` | nein | Der Platz des Angebots, das zur Bezahlung passt, ab 0, oder -1 für keines. |
+| `result` | `item` | nein | Was er gibt. Entfällt, wenn die Bezahlung zu nichts passt. Optional. |
 
 ## hopper_transfer
 
-En trakt eller en gruvevogn med trakt er i ferd med å lete gjennom en beholder etter en gjenstand å flytte. Den kommer før `item_move`, én gang for alle plassene i beholderen.
+Ein Trichter oder eine Trichterlore durchsucht gleich einen Container nach einem Gegenstand zum Verschieben. Das Ereignis kommt vor `item_move`, einmal für alle Slots des Containers.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4222,16 +4222,16 @@ En trakt eller en gruvevogn med trakt er i ferd med å lete gjennom en beholder 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Trakten, eller blokken gruvevognen er i. |
-| `from` | `nbt` | nein | Beholderen den leter gjennom, som i `item_move`. |
-| `to` | `nbt` | nein | Beholderen gjenstanden ville gått inn i, på samme måte. |
-| `pushes` | `bool` | nein | Om det er den første beholderen som flytter den, og ikke den andre. |
-| `blocked` | `list:i32` | ja | Plassene i den første beholderen som ingenting får forlate. Til å begynne med er den tom. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Trichter oder der Block, in dem die Lore ist. |
+| `from` | `nbt` | nein | Der durchsuchte Container wie bei `item_move`. |
+| `to` | `nbt` | nein | Der Container, in den der Gegenstand käme, ebenso. |
+| `pushes` | `bool` | nein | Ob der erste Container verschiebt und nicht der zweite. |
+| `blocked` | `list:i32` | ja | Die Slots des ersten Containers, aus denen nichts heraus darf. Anfangs leer. |
 
 ## hopper_search
 
-En trakt eller en gruvevogn med trakt ser etter en beholder å ta fra eller legge i. Den kommer ved hvert forsøk, så gjør lite her.
+Ein Trichter oder eine Trichterlore sucht einen Container, um etwas herauszunehmen oder hineinzulegen. Das Ereignis kommt bei jedem Versuch. Tu hier also nur wenig.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4239,15 +4239,15 @@ En trakt eller en gruvevogn med trakt ser etter en beholder å ta fra eller legg
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Trakten, eller blokken gruvevognen er i. |
-| `pushes` | `bool` | nein | Om den ser etter en å legge i, og ikke en å ta fra. |
-| `search` | `block_pos` | nein | Der den ser. |
-| `found` | `nbt` | ja | Beholderen som er der, som i `item_move`, eller en tom compound for ingen. En blokk i denne verdenen som settes her, brukes i stedet. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Trichter oder der Block, in dem die Lore ist. |
+| `pushes` | `bool` | nein | Ob er einen Container zum Hineinlegen sucht und nicht einen zum Herausnehmen. |
+| `search` | `block_pos` | nein | Wo er sucht. |
+| `found` | `nbt` | ja | Der gefundene Container wie bei `item_move` oder ein leeres Compound, wenn es keinen gibt. Trägst du hier einen Block dieser Welt ein, wird stattdessen dieser verwendet. |
 
 ## item_cooldown
 
-Gjenstander hos en spiller er i ferd med å kjøles ned. Avbryting lar dem være klare til bruk.
+Gegenstände eines Spielers erhalten gleich eine Abklingzeit. Bei einem Abbruch bleiben sie einsatzbereit.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4255,14 +4255,14 @@ Gjenstander hos en spiller er i ferd med å kjøles ned. Avbryting lar dem være
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `group` | `str` | nein | Gruppen av gjenstander som kjøles ned: ID-en gjenstandene oppgir, eller gjenstandens egen. |
-| `item` | `str` | nein | Gjenstanden som ble brukt. Den mangler når bare en gruppe ble oppgitt. Optional. |
-| `ticks` | `i32` | ja | I hvor mange ticks. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `group` | `str` | nein | Die Gruppe von Gegenständen, die abklingt: die in den Gegenständen genannte ID oder die eigene eines Gegenstands. |
+| `item` | `str` | nein | Der benutzte Gegenstand. Entfällt, wenn nur eine Gruppe genannt wurde. Optional. |
+| `ticks` | `i32` | ja | Für wie viele Ticks. |
 
 ## loom_select
 
-En spiller velger et mønster i en vevstol. Avbryting lar det som var valgt før, stå.
+Ein Spieler wählt an einem Webstuhl ein Muster. Bei einem Abbruch bleibt das zuvor gewählte.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4270,13 +4270,13 @@ En spiller velger et mønster i en vevstol. Avbryting lar det som var valgt før
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `pattern` | `str` | ja | ID-en til mønsteret. Et annet som settes her, veves i stedet. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `pattern` | `str` | ja | Die ID des Musters. Trägst du hier ein anderes ein, wird dieses gewebt. |
 
 ## stonecutter_select
 
-En spiller velger en oppskrift i en steinsag. Avbryting lar den som var valgt før, stå.
+Ein Spieler wählt an einer Steinsäge ein Rezept. Bei einem Abbruch bleibt das zuvor gewählte.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4284,13 +4284,13 @@ En spiller velger en oppskrift i en steinsag. Avbryting lar den som var valgt f�
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `recipe` | `str` | ja | ID-en til oppskriften. En annen for den samme gjenstanden som settes her, velges i stedet. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `recipe` | `str` | ja | Die ID des Rezepts. Trägst du hier ein anderes für dieselbe Zutat ein, wird dieses gewählt. |
 
 ## lectern_page
 
-En spiller blar i en bok på en lesepult. Avbryting lar siden stå.
+Ein Spieler blättert in einem Buch auf einem Lesepult. Bei einem Abbruch bleibt die Seite.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4298,16 +4298,16 @@ En spiller blar i en bok på en lesepult. Avbryting lar siden stå.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Lesepulten. |
-| `item` | `item` | nein | Boken. |
-| `from` | `i32` | nein | Siden den er åpen på, fra 0. |
-| `to` | `i32` | ja | Siden den blir åpen på. |
-| `jump` | `bool` | nein | Om spilleren valgte siden, og ikke bladde til den neste eller den forrige. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Das Lesepult. |
+| `item` | `item` | nein | Das Buch. |
+| `from` | `i32` | nein | Die aufgeschlagene Seite, ab 0. |
+| `to` | `i32` | ja | Die Seite, die danach aufgeschlagen ist. |
+| `jump` | `bool` | nein | Ob der Spieler die Seite gewählt und nicht eine vor- oder zurückgeblättert hat. |
 
 ## lectern_insert
 
-En spiller legger en bok på en lesepult. Avbryting lar den bli i hånden.
+Ein Spieler legt ein Buch auf ein Lesepult. Bei einem Abbruch bleibt es in der Hand.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4315,13 +4315,13 @@ En spiller legger en bok på en lesepult. Avbryting lar den bli i hånden.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Lesepulten. |
-| `item` | `item` | ja | Boken. En annen som settes her, legges på lesepulten i stedet. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Das Lesepult. |
+| `item` | `item` | ja | Das Buch. Trägst du hier ein anderes ein, kommt dieses auf das Lesepult. |
 
 ## map_fill
 
-En spiller brukte et tomt kart, og et nytt kart ble laget.
+Ein Spieler hat eine leere Karte benutzt, und eine neue wurde für ihn erstellt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4329,13 +4329,13 @@ En spiller brukte et tomt kart, og et nytt kart ble laget.
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `item` | `item` | nein | Det tomme kartet, slik det var. |
-| `map` | `item` | ja | Det nye kartet. En annen gjenstand som settes her, får spilleren i stedet. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Die leere Karte, wie sie war. |
+| `map` | `item` | ja | Die neue Karte. Trägst du hier einen anderen Gegenstand ein, erhält der Spieler diesen. |
 
 ## item_pick
 
-En spiller plukker en blokk eller en enhet med den midterste museknappen, for å få gjenstanden. Avbryting lar inventaret være som det er.
+Ein Spieler wählt einen Block oder eine Entität mit der mittleren Maustaste aus, um den Gegenstand dafür zu erhalten. Bei einem Abbruch bleibt das Inventar unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4343,17 +4343,17 @@ En spiller plukker en blokk eller en enhet med den midterste museknappen, for å
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `pos` | `block_pos` | nein | Blokken. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Enheten. Optional. |
-| `item` | `item` | nein | Gjenstanden den plukkes som. |
-| `data` | `bool` | nein | Om spilleren også ba om det blokken inneholder. |
-| `to` | `i32` | ja | Plassen på hurtiglinjen den havner på, fra 0 til 8. |
-| `from` | `i32` | ja | Plassen i inventaret den kommer fra, eller -1 når spilleren ikke har den. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. Optional. |
+| `item` | `item` | nein | Der Gegenstand, der dafür ausgewählt wird. |
+| `data` | `bool` | nein | Ob der Spieler auch den Inhalt des Blocks haben wollte. |
+| `to` | `i32` | ja | Der Slot der Schnellzugriffsleiste, in den er kommt, von 0 bis 8. |
+| `from` | `i32` | ja | Der Inventarslot, aus dem er kommt, oder -1, wenn der Spieler ihn nicht hat. |
 
 ## equipment_swap
 
-En spiller tar på seg det som er i hånden, ved å bruke det. Avbryting lar det bli i hånden.
+Ein Spieler legt an, was er hält, indem er es benutzt. Bei einem Abbruch bleibt es in der Hand.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4361,14 +4361,14 @@ En spiller tar på seg det som er i hånden, ved å bruke det. Avbryting lar det
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `item` | `item` | nein | Det som er i hånden. |
-| `slot` | `str` | nein | Der det havner: `head`, `chest`, `legs`, `feet`, `body`, `saddle` eller `offhand`. |
-| `worn` | `item` | nein | Det spilleren har på seg der. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Was er hält. |
+| `slot` | `str` | nein | Wohin es kommt: `head`, `chest`, `legs`, `feet`, `body`, `saddle` oder `offhand`. |
+| `worn` | `item` | nein | Was er dort trägt. Optional. |
 
 ## recipe_place
 
-En spiller klikket på en oppskrift i oppskriftsboken, som legger ingrediensene i rutenettet. Avbryting lar rutenettet være som det er.
+Ein Spieler hat im Rezeptbuch ein Rezept angeklickt, das die Zutaten ins Raster legt. Bei einem Abbruch bleibt das Raster.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4376,14 +4376,14 @@ En spiller klikket på en oppskrift i oppskriftsboken, som legger ingrediensene 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `info` | `nbt` | nein | Det `menu_info` sier om menyen. |
-| `recipe` | `str` | ja | ID-en til oppskriften. En annen som settes her, brukes i stedet. |
-| `all` | `bool` | ja | Om så mange som det er plass til, går inn, og ikke én til av hver. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `info` | `nbt` | nein | Was `menu_info` über das Menü sagt. |
+| `recipe` | `str` | ja | Die ID des Rezepts. Trägst du hier ein anderes ein, wird dieses verwendet. |
+| `all` | `bool` | ja | Ob so viele hineinkommen, wie passen, und nicht nur je eine mehr. |
 
 ## recipe_book_settings
 
-En spiller åpnet eller lukket en oppskriftsbok, eller endret om den bare viser det spilleren kan lage.
+Ein Spieler hat ein Rezeptbuch geöffnet oder geschlossen oder umgestellt, ob es nur Herstellbares zeigt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4391,14 +4391,14 @@ En spiller åpnet eller lukket en oppskriftsbok, eller endret om den bare viser 
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren. |
-| `book` | `str` | nein | Hvilken: `crafting`, `furnace`, `blast_furnace` eller `smoker`. |
-| `open` | `bool` | nein | Om den er åpen. |
-| `filtering` | `bool` | nein | Om den bare viser det spilleren kan lage. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `book` | `str` | nein | Welches: `crafting`, `furnace`, `blast_furnace` oder `smoker`. |
+| `open` | `bool` | nein | Ob es geöffnet ist. |
+| `filtering` | `bool` | nein | Ob es nur Herstellbares zeigt. |
 
 ## compost
 
-En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller eller en trakt. Avbryting lar gjenstanden og kompostbingen være som de er. Det som kommer fra en trakt, kan ikke avbrytes, for da har gjenstanden alt forlatt den. Det en bonde legger i, meldes ikke.
+Ein Gegenstand kommt gleich aus der Hand eines Spielers oder einem Trichter in einen Komposter. Bei einem Abbruch bleiben Gegenstand und Komposter unverändert. Bei einem Trichter ist kein Abbruch möglich, weil der Gegenstand dann schon aus ihm verschwunden ist. Was ein Bauer hineingibt, löst nichts aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4406,15 +4406,15 @@ En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller eller en t
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Kompostbingen. |
-| `item` | `item` | nein | Gjenstanden. |
-| `player` | [`handle:player`](README.md#handles) | nein | Spilleren den er fra. Optional. |
-| `levels` | `i32` | ja | Hvor mange lag den legger til. Med 0 forsvinner gjenstanden, og kompostbingen blir som den er. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Komposter. |
+| `item` | `item` | nein | Der Gegenstand. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, von dem er stammt. Optional. |
+| `levels` | `i32` | ja | Wie viele Schichten er hinzufügt. Bei 0 ist der Gegenstand weg, und der Komposter bleibt, wie er ist. |
 
 ## dispenser_shear
 
-En dispenser skal til å klippe en mob foran seg. Avbryter du, blir moben og saksen som de er.
+Ein Werfer schert gleich einen Mob vor sich. Bei einem Abbruch bleiben Mob und Schere unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4422,15 +4422,15 @@ En dispenser skal til å klippe en mob foran seg. Avbryter du, blir moben og sak
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Moben. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. |
-| `pos` | `block_pos` | nein | Dispenseren. |
-| `item` | `item` | nein | Saksen. |
-| `items` | `list:item` | ja | Det som klippes av. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Werfer. |
+| `item` | `item` | nein | Die Schere. |
+| `items` | `list:item` | ja | Was dabei abfällt. |
 
 ## entity_coming
 
-En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den ikke inn, og det samme skjer om du fjerner den. En håndterer kan lese og endre den gjennom håndtaket som enhver annen entitet, og ingen ser den før alle er ferdige. Utløses ikke for det som er lagret eller generert med en chunk eller en spiller, det som kommer fra en annen dimensjon, eller det en plugin spawner midt i sitt eget kall.
+Eine Entität kommt gleich in ihre Welt. Ein Abbruch verhindert das, das Entfernen der Entität ebenso. Ein Handler kann sie über ihr Handle wie jede andere Entität lesen und ändern. Niemand sieht sie, bevor alle Handler gelaufen sind. Das Ereignis entfällt für alles, was mit einem Chunk oder Spieler gespeichert oder generiert wurde, aus einer anderen Dimension kommt oder von einem Plugin mitten in dessen eigenem Aufruf gespawnt wird.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4438,28 +4438,28 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten. |
-| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nein | Hvorfor entiteten spawner. |
-| `why` | `str` | nein | Hvorfor den spawner, mer nøyaktig enn `reason`: et ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for en plugins, eller `default` når ingen av dem passer. Det kan komme flere. Optional. |
-| `kind` | `str` | nein | Typen, for eksempel `minecraft:zombie`. Optional. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen. Optional. |
-| `at` | `vec3` | nein | Hvor den kommer. Optional. |
-| `placer` | [`handle:player`](README.md#handles) | nein | Spilleren som setter den ned, for det som settes ned fra en gjenstand: et maleri, en ramme, en båt, en gruvevogn, et rustningsstativ, en enderkrystall eller en pute. Optional. |
-| `on` | `block_pos` | nein | Blokken `placer` setter den ned på. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Siden av den blokken. Optional. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Hånden `placer` bruker. Optional. |
-| `stack` | `item` | nein | Gjenstanden `placer` holder. Optional. |
-| `made_of` | [`handle:entity`](README.md#handles) | nein | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Optional. |
-| `dropper` | [`handle:entity`](README.md#handles) | nein | Entiteten som slipper den, for en gjenstand. Optional. |
-| `bolt` | [`handle:entity`](README.md#handles) | nein | Lynet som gjør `made_of` til denne. Optional. |
-| `spawner` | `block_pos` | nein | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Optional. |
-| `thrower` | [`handle:player`](README.md#handles) | nein | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Optional. |
-| `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Optional. |
-| `gone` | `nbt` | nein | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nein | Warum die Entität spawnt. |
+| `why` | `str` | nein | Warum sie spawnt, genauer als `reason`: ein Wort wie `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` bei einem Plugin oder `default`, wenn nichts davon zutrifft. Weitere können hinzukommen. Hosts ab 1.21 senden es. Optional. |
+| `kind` | `str` | nein | Ihr Typ, etwa `minecraft:zombie`. Hosts ab 1.21 senden es. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. Hosts ab 1.21 senden es. Optional. |
+| `at` | `vec3` | nein | Wo sie erscheint. Hosts ab 1.21 senden es. Optional. |
+| `placer` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sie platziert, bei allem, was aus einem Gegenstand entsteht: ein Gemälde, ein Rahmen, ein Boot, eine Lore, ein Rüstungsständer, ein Enderkristall oder ein Kissen. Hosts ab 1.21 senden es. Optional. |
+| `on` | `block_pos` | nein | Der Block, an dem `placer` sie platziert. Hosts ab 1.21 senden es. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite dieses Blocks. Hosts ab 1.21 senden es. Optional. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die `placer` benutzt. Hosts ab 1.21 senden es. Optional. |
+| `stack` | `item` | nein | Der Gegenstand, den `placer` hält. Hosts ab 1.21 senden es. Optional. |
+| `made_of` | [`handle:entity`](README.md#handles) | nein | Die Entität, die sich in sie verwandelt. `why` sagt, wie: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` oder `sheared`. Sie ist noch da und bleibt bei einem Abbruch. Hosts ab 1.21 senden es. Optional. |
+| `dropper` | [`handle:entity`](README.md#handles) | nein | Die Entität, die ihn fallen lässt, bei einem Gegenstand. Hosts ab 1.21 senden es. Optional. |
+| `bolt` | [`handle:entity`](README.md#handles) | nein | Der Blitz, durch den sich `made_of` in sie verwandelt. Hosts ab 1.21 senden es. Optional. |
+| `spawner` | `block_pos` | nein | Der Spawner oder Prüfungsspawner, aus dem sie kommt, sofern das ein Block ist. Hosts ab 1.21 senden es. Optional. |
+| `thrower` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sie wirft, bei allem, was aus einem Gegenstand geworfen wird: ein Schneeball, ein Ei, eine Enderperle, ein Trank, ein Erfahrungsfläschchen, eine Windkugel, ein Dreizack oder eine Feuerwerksrakete. `hand` und `stack` gehören dann diesem Spieler. Hosts ab 1.21 senden es. Optional. |
+| `spends` | `bool` | ja | Ob das Werfen einen Gegenstand aus `stack` verbraucht. Hosts ab 1.21 senden es. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
 
 ## entity_left
 
-En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på vei til en annen verden. Utløses når ticken slutter.
+Eine Entität hat ihre Welt verlassen: getötet, entfernt, despawnt, entladen oder in eine andere Welt gewechselt. Das Ereignis kommt am Ende des Ticks.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4467,9 +4467,9 @@ En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Entiteten. Den er borte, så bare `body` sier hva den var. |
-| `reason` | `str` | nein | Vanillas grunn til fjerning: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
-| `why` | `str` | nein | Hvorfor den ble borte, mer nøyaktig enn `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Optional. |
-| `body` | `nbt` | nein | Hva den var: de lagrede dataene med `id` og `UUID`. Optional. |
-| `world` | [`handle:world`](README.md#handles) | nein | Verdenen den var i. Optional. |
-| `at` | `vec3` | nein | Hvor den var. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. Sie ist verschwunden. Was sie war, sagt nur noch `body`. |
+| `reason` | `str` | nein | Der Entfernungsgrund aus Vanilla: `killed`, `discarded`, `unloaded_to_chunk` oder `changed_dimension`. |
+| `why` | `str` | nein | Warum sie verschwunden ist, genauer als `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` oder `discard`. Hosts ab 1.21 senden es. Optional. |
+| `body` | `nbt` | nein | Was sie war: ihre gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sie war. Hosts ab 1.21 senden es. Optional. |
+| `at` | `vec3` | nein | Wo sie war. Hosts ab 1.21 senden es. Optional. |

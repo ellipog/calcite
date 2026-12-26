@@ -152,7 +152,7 @@ Wynik: [`enum:EventFlag`](types.md#eventflag). Bity `EventFlag`.
 
 ## event_levels
 
-Sier på hvilke av de seks nivåene i `EventLevel` pluginen hører en innebygd hendelse den abonnerer på, i stedet for prioritetene i `event_subscribe`. Det gjelder fra kallet er over, også mens serveren kjører, og et tomt sett gjør at pluginen ikke kalles for hendelsen. På samme nivå går handlere i den rekkefølgen de kom. `early`, `normal` og `late` er de samme som i `Priority`, og `observe` kommer etter alle seks. Hvert kall sier hvilke nivåer det gjelder: Målet er hendelsens ID pluss settet ganger 2^40. Nivåer som følger etter hverandre uten at andre lytter imellom, kommer i ett kall. En `@on`-håndterer for hendelsen kalles for hvert av dem.
+Określa, na których z sześciu poziomów `EventLevel` wtyczka otrzymuje subskrybowane zdarzenie wbudowane, zamiast priorytetów z `event_subscribe`. Obowiązuje po zakończeniu wywołania, także podczas działania serwera, a przy pustym zbiorze wtyczka nie jest wywoływana dla zdarzenia. W obrębie poziomu funkcje obsługi działają w kolejności zgłoszenia. `early`, `normal` i `late` odpowiadają tym z `Priority`, a `observe` następuje po wszystkich sześciu. Każde wywołanie mówi, których poziomów dotyczy: jego cel to ID zdarzenia plus zbiór pomnożony przez 2^40. Kolejne poziomy, pomiędzy którymi nikt inny nie nasłuchuje, przychodzą w jednym wywołaniu. Funkcja obsługi `@on` tego zdarzenia jest wywoływana dla każdego z nich.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `event` | `event` | Hendelsens ID. En plugins egen hendelse gir `bad_argument`, og en pluginen ikke abonnerer på, gir `not_found`. |
-| `levels` | [`enum:EventLevel`](types.md#eventlevel) | Bitene i `EventLevel`, 0 for ingen. Andre biter gir `bad_argument`. |
+| `event` | `event` | ID zdarzenia. Dla własnego zdarzenia wtyczki zwraca `bad_argument`, a dla niesubskrybowanego `not_found`. |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | Bity `EventLevel`, 0 oznacza żaden. Inne bity zwracają `bad_argument`. |
 
 W razie powodzenia zwraca 0.

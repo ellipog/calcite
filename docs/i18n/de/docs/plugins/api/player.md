@@ -195,7 +195,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## player_kick
 
-Trennt die Verbindung eines Spielers unter Angabe eines Grundes. Der Host unterstützt dies noch nicht und gibt `unsupported` zurück.
+Trennt die Verbindung eines Spielers mit einem Grund, wie `/kick`. Nach dem Aufruf kommt `player_kick`, dessen Handler den Grund ändern oder den Spieler behalten können. `denied` in einem Handler dieses Ereignisses. Im Netzwerkbereich gilt es für jeden verbundenen Spieler.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1274,7 +1274,7 @@ Ergebnis: `bytes`. Das Suffix als NBT-Textkomponente oder eine leere Textkompone
 
 ## players_known
 
-Alle med lagrede data på denne serveren, pålogget eller ikke. Kallet leser navnene på filene, så det er for en liste noen har bedt om, og ikke for hvert tick. En spiller som er her for første gang, er ikke med før vedkommende er lagret.
+Alle mit gespeicherten Daten auf diesem Server, online oder nicht. Es werden die Dateinamen gelesen. Nimm es also für eine angeforderte Liste und nicht in jedem Tick. Wer zum ersten Mal hier ist, fehlt darin, bis er gespeichert ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1284,11 +1284,11 @@ Alle med lagrede data på denne serveren, pålogget eller ikke. Kallet leser nav
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Ergebnis: `bytes`. En NBT-liste med samlinger som har `uuid` og `seen`, når de sist ble lagret, i millisekunder siden 1970.
+Ergebnis: `bytes`. Eine NBT-Liste von Compounds mit `uuid` und `seen`, dem Zeitpunkt der letzten Speicherung in Millisekunden seit 1970.
 
 ## player_advancement_read
 
-Hvor langt en spiller har kommet med en advancement, etter det dette kallet har gitt og tatt tilbake. `not_found` hvis ingen har denne ID-en.
+Wie weit ein Spieler mit einem Fortschritt ist, einschließlich der Änderungen dieses Aufrufs. `not_found`, wenn es keinen mit dieser ID gibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1300,14 +1300,14 @@ int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const 
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `id` | `str` | ID-en til advancementen. Standard navnerom er `minecraft`. |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `id` | `str` | Die ID des Fortschritts. Ohne Angabe gilt der Namensraum `minecraft`. |
 
-Ergebnis: `bytes`. En NBT-sammensetning med `done` og `criteria`, en sammensetning av kriteriene spilleren har, etter navn, hvert med når det ble oppnådd, i millisekunder siden 1970.
+Ergebnis: `bytes`. Ein NBT-Compound mit `done` und `criteria`, einem Compound der erhaltenen nach ihrem Namen, jeweils mit dem Zeitpunkt in Millisekunden seit 1970.
 
 ## player_advancement_change
 
-Gir en spiller ett kriterium i en advancement, eller tar det tilbake. Det siste en advancement trenger, fullfører den, med belønninger og melding. `not_found` hvis ingen advancement har denne ID-en.
+Gibt einem Spieler ein Kriterium eines Fortschritts oder entzieht es ihm. Das letzte fehlende schließt den Fortschritt mit Belohnungen und Nachricht ab. `not_found`, wenn es keinen Fortschritt mit dieser ID gibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1319,16 +1319,16 @@ int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, cons
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `id` | `str` | ID-en til advancementen. Standard navnerom er `minecraft`. |
-| `criterion` | `str` | Navnet på kriteriet. |
-| `grant` | `bool` | Om det skal gis. |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `id` | `str` | Die ID des Fortschritts. Ohne Angabe gilt der Namensraum `minecraft`. |
+| `criterion` | `str` | Der Name des Kriteriums. |
+| `grant` | `bool` | Ob es vergeben wird. |
 
-Ergebnis: `bool`. Om det endrer noe: usann for et kriterium advancementen ikke har, et spilleren alt har, eller et spilleren ikke har når det skal tas tilbake.
+Ergebnis: `bool`. Ob sich dadurch etwas ändert: false bei einem Kriterium, das der Fortschritt nicht hat, das der Spieler schon hat oder das er beim Entziehen nicht hat.
 
 ## player_select_slot
 
-Får en spiller til å holde en annen plass på hurtiglinjen.
+Lässt einen Spieler einen anderen Slot seiner Schnellzugriffsleiste halten.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1340,14 +1340,14 @@ int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slo
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `slot` | `i32` | Plassen, 0 til 8. |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `slot` | `i32` | Der Slot, 0 bis 8. |
 
 Gibt bei Erfolg 0 zurück.
 
 ## player_cooldown
 
-Hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igjen.
+Wie lange ein Spieler warten muss, bis er eine Gruppe von Gegenständen wieder benutzen kann.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1359,14 +1359,14 @@ int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t*
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `group` | `str` | Gruppen: ID-en til en gjenstand, eller den i `use_cooldown`. |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `group` | `str` | Die Gruppe: die ID eines Gegenstands oder die in seinem `use_cooldown`. |
 
-Gibt die Anzahl zurück. Tick, 0 hvis spilleren ikke må vente.
+Gibt die Anzahl zurück. Ticks, 0, wenn er nicht warten muss.
 
 ## player_set_cooldown
 
-Setter hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igjen.
+Legt fest, wie lange ein Spieler warten muss, bis er eine Gruppe von Gegenständen wieder benutzen kann.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1378,15 +1378,15 @@ int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `group` | `str` | Gruppen: ID-en til en gjenstand, eller den i `use_cooldown`. |
-| `ticks` | `i32` | Tick, eller 0 for å avslutte ventetiden. |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `group` | `str` | Die Gruppe: die ID eines Gegenstands oder die in seinem `use_cooldown`. |
+| `ticks` | `i32` | Ticks oder 0 zum Beenden. |
 
 Gibt bei Erfolg 0 zurück.
 
 ## recipe_book_read
 
-Oppskriftene i oppskriftsboka til en spiller.
+Die Rezepte im Rezeptbuch eines Spielers.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1398,13 +1398,13 @@ int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
 
-Ergebnis: `bytes`. En NBT-liste med ID-en til hver, i rekkefølgen de kom.
+Ergebnis: `bytes`. Eine NBT-Liste mit der ID jedes Rezepts, in der Reihenfolge, in der sie hinzukamen.
 
 ## recipe_book_change
 
-Legger oppskrifter i oppskriftsboka til en spiller, eller tar dem ut av den. ID-er som ikke hører til noen oppskrift, hoppes over.
+Fügt Rezepte in das Rezeptbuch eines Spielers ein oder entfernt sie daraus. IDs ohne Rezept werden übersprungen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1416,8 +1416,8 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `recipes` | `bytes` | En NBT-liste med ID-ene til oppskriftene. |
-| `learn` | `bool` | Om de skal legges i boka. |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `recipes` | `bytes` | Eine NBT-Liste mit den IDs der Rezepte. |
+| `learn` | `bool` | Ob sie eingefügt werden. |
 
-Ergebnis: `i32`. Hvor mange oppskrifter det endret.
+Ergebnis: `i32`. Bei wie vielen Rezepten sich etwas geändert hat.

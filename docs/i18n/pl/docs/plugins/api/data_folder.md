@@ -7,7 +7,7 @@ description: W jednym z podfolderów plugins/ możesz wyświetlać listę plikó
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Synchroniczny odczyt i zapis w jednym folderze w `plugins/`. Ścieżki są względne wobec tego folderu, a nazwy rozdziela znak `/`. Jeśli wywołanie się nie powiedzie, funkcja zwraca `not_found`, gdy brakuje pliku lub któregoś folderu na ścieżce, `denied`, gdy ścieżka prowadzi poza folder lub system odmawia dostępu, `budget_exceeded` po przekroczeniu limitu wywołań lub bajtów oraz `io_error` w pozostałych przypadkach. Funkcja `last_error` podaje wtedy opis przyczyny. Czas spędzony w tych wywołaniach nie wlicza się do limitów wtyczki.
+Synchroniczny odczyt i zapis w jednym folderze w `plugins/`. Ścieżki są względne wobec tego folderu, a nazwy rozdziela znak `/`. Jeśli `data_folder` w `plugin.toml` jest listą, ścieżka zaczyna się od nazwy swojego folderu. Jeśli wywołanie się nie powiedzie, funkcja zwraca `not_found`, gdy brakuje pliku lub któregoś folderu na ścieżce, `denied`, gdy ścieżka prowadzi poza folder lub system odmawia dostępu, `budget_exceeded` po przekroczeniu limitu wywołań lub bajtów oraz `io_error` w pozostałych przypadkach. Funkcja `last_error` podaje wtedy opis przyczyny. Czas spędzony w tych wywołaniach nie wlicza się do limitów wtyczki.
 
 ## data_folder_read
 
@@ -158,7 +158,7 @@ W razie powodzenia zwraca 0.
 
 ## data_folder_space
 
-Sier hvor stor disken en fil eller mappe ligger på, er, og hvor mye av den som er ledig. Selve datamappen har et svar før den finnes, og enhver annen sti gir `not_found` når det ikke er noe der.
+Podaje rozmiar dysku, na którym znajduje się plik lub katalog, i ilość wolnego miejsca. Dla samego katalogu danych odpowiedź jest dostępna, zanim powstanie, a każda inna ścieżka zwraca `not_found`, gdy niczego tam nie ma.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -170,13 +170,13 @@ int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `path` | `str` | Stien, eller tom for selve datamappen. |
+| `path` | `str` | Ścieżka lub pusta wartość oznaczająca sam katalog danych. |
 
-Wynik: [`layout:DataFolderSpace`](types.md#datafolderspace). Plassen på disken.
+Wynik: [`layout:DataFolderSpace`](types.md#datafolderspace). Miejsce na dysku.
 
 ## data_folder_set_modified
 
-Setter når en fil eller mappe sist ble endret, uten å endre innholdet. Stiene er de samme som `data_folder_write` tar. Gir `not_found` når det ikke er noe der, og `denied` for en skrivebeskyttet fil.
+Ustawia czas ostatniej zmiany pliku lub katalogu bez zmiany zawartości. Przyjmuje te same ścieżki co `data_folder_write`. Zwraca `not_found`, gdy niczego tam nie ma, oraz `denied` dla pliku tylko do odczytu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -188,14 +188,14 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `path` | `str` | Filen eller mappen. |
-| `modified` | `i64` | Tidspunktet, i millisekunder siden 1970. |
+| `path` | `str` | Plik lub katalog. |
+| `modified` | `i64` | Czas w milisekundach od 1970 roku. |
 
 W razie powodzenia zwraca 0.
 
 ## world_file_open
 
-Åpner en fil i serverens verdensmappe for lesing og gir nummeret dens, større enn 0. Det som leses, er en kopi av filen slik den er nå, med alt serveren har gitt fra seg for å skrives til den. En regionfil er derfor hel, uansett hvor lang tid pluginen bruker og hva serveren lagrer imens. Om flere filer passer sammen, er opp til pluginen: `save-off`, `save-all flush`, filene og så `save-on`. Kopien lages utenfor ticken, så dette kallet venter aldri. Høyst 16 filer om gangen, og over grensene for kopier og ledig plass på disken gir det `budget_exceeded`. `not_found` når det ikke finnes noen slik fil, og `denied` for verdenens egen hemmelighet, `worldgen_secret.dat`.
+Otwiera do odczytu plik w folderze świata serwera i podaje jego numer, większy od 0. Odczytywana jest kopia pliku w obecnym stanie, ze wszystkim, co serwer przekazał do zapisania w nim, więc plik regionu jest kompletny niezależnie od tego, ile czasu zajmie to wtyczce i co serwer w tym czasie zapisze. O spójność kilku plików dba wtyczka: `save-off`, `save-all flush`, pliki, a potem `save-on`. Kopia powstaje poza tickiem, więc wywołanie nigdy nie czeka. Najwyżej 16 plików naraz, a po przekroczeniu limitów kopii i wolnego miejsca na dysku zwraca `budget_exceeded`. Zwraca `not_found`, jeśli nie ma takiego pliku, oraz `denied` dla sekretu świata, `worldgen_secret.dat`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -207,13 +207,13 @@ int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `path` | `str` | Filen, slik `world_folder_list` har den. |
+| `path` | `str` | Plik w postaci podawanej przez `world_folder_list`. |
 
-Wynik: `u32`. Filens nummer.
+Wynik: `u32`. Numer pliku.
 
 ## world_file_read
 
-Leser fra en åpen fil. Gir færre byte enn det ble bedt om bare ved slutten av filen, og ingen etter den. Så lenge kopien ikke er klar, gir det `pending`, og `io_error` hvis den ikke kan lages. Et opptak tar vare på hvor mange byte som ble lest og kontrollsummen deres, ikke selve bytene, så en avspilling som kommer til en lesing, er ikke lenger den samme derfra.
+Odczytuje z otwartego pliku. Zwraca mniej bajtów, niż żądano, tylko na końcu pliku, a za nim żadnych. Dopóki kopii jeszcze nie ma, zwraca `pending`, a jeśli nie można jej utworzyć, `io_error`. Nagranie zachowuje liczbę odczytanych bajtów i ich sumę kontrolną, a nie same bajty, więc odtwarzanie, które dojdzie do odczytu, przestaje być od tego miejsca zgodne.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,16 +225,16 @@ int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, u
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `file` | `u32` | Nummeret `world_file_open` ga. |
-| `from` | `u64` | Plassen til den første byten i filen. |
-| `length` | `u32` | Hvor mange byte, høyst 16 MiB. |
-| `wait` | `bool` | Om kallet skal vente på kopien, så lenge en tick fortsatt kan vente. Serveren står stille imens, så en plugins egen tråd bør heller spørre igjen. |
+| `file` | `u32` | Numer zwrócony przez `world_file_open`. |
+| `from` | `u64` | Miejsce pierwszego bajtu w pliku. |
+| `length` | `u32` | Liczba bajtów, najwyżej 16 MiB. |
+| `wait` | `bool` | Czy czekać na kopię, tak długo, jak tick może jeszcze czekać. Serwer w tym czasie stoi, więc własny wątek wtyczki powinien raczej zapytać ponownie. |
 
-Wynik: `bytes`. Det som er der.
+Wynik: `bytes`. Informacje o pliku lub katalogu.
 
 ## world_file_close
 
-Gir slipp på en åpen fil. Alle filene til en plugin slippes når den avsluttes eller en ny versjon av den tar over.
+Zwalnia otwarty plik. Wszystkie pliki wtyczki zostają zwolnione, gdy kończy ona działanie lub przejmuje je nowa wersja.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -246,13 +246,13 @@ int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `file` | `u32` | Nummeret `world_file_open` ga. |
+| `file` | `u32` | Numer zwrócony przez `world_file_open`. |
 
 W razie powodzenia zwraca 0.
 
 ## world_folder_stat
 
-Sier om en sti i serverens verdensmappe er en fil eller en mappe, hvor stor den er, og når den sist ble endret. Det er for en plugin som leter etter verdener, slik Bukkits gjør: `dimensions/minecraft/the_nether` er mappen til Nether. En åpen verden har mappene `region`, `entities`, `poi` og `data` også før noe er lagret i dem, og det har også en lukket verden som en plugin laget. Utenfor `dimensions` forteller den bare om det som ligger rett i mappen. Innholdet i filer gis ikke. Gir `not_found` når ingenting er der. En plugin med `world_files` får vite om alt som er i den.
+Informuje, czy ścieżka w folderze świata serwera to plik, czy folder, jaki ma rozmiar i kiedy ostatnio ją zmieniono. Służy wtyczkom szukającym światów, tak jak te dla Bukkit: `dimensions/minecraft/the_nether` to folder Netheru. Otwarty świat ma foldery `region`, `entities`, `poi` i `data`, nawet zanim coś w nich zapisano, podobnie jak zamknięty świat utworzony przez wtyczkę. Poza `dimensions` informuje tylko o tym, co leży bezpośrednio w folderze. Nie podaje zawartości plików. Zwraca `not_found`, jeśli nic tam nie ma. Wtyczka z `world_files` dowiaduje się o wszystkim, co jest w folderze.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -264,13 +264,13 @@ int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `path` | `str` | Stien, eller tomt for selve verdensmappen. |
+| `path` | `str` | Ścieżka lub pusta wartość dla samego folderu świata. |
 
-Wynik: [`layout:DataFolderStat`](types.md#datafolderstat). Det som er der.
+Wynik: [`layout:DataFolderStat`](types.md#datafolderstat). Informacje o pliku lub katalogu.
 
 ## world_folder_list
 
-Lister navnene i en mappe i serverens verdensmappe, sortert etter bytene, etter reglene for `world_folder_stat`.
+Wymienia nazwy w folderze wewnątrz folderu świata serwera, posortowane według bajtów, zgodnie z zasadami `world_folder_stat`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -282,6 +282,6 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `path` | `str` | Mappen, eller tomt for selve verdensmappen. |
+| `path` | `str` | Folder lub pusta wartość dla samego folderu świata. |
 
-Wynik: `str`. Navnene med en nullbyte mellom seg, tomt for en tom mappe.
+Wynik: `str`. Nazwy oddzielone bajtem zerowym. Dla pustego katalogu wynik jest pusty.

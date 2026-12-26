@@ -189,6 +189,8 @@ export const STORE_PL: StoreDict = {
 		protect_mining: 'Może uniemożliwić graczom wydobywanie bloków',
 		action_audit: 'Sprawdza, kto zmienia bloki i przedmioty, odczytuje zawartość pojemników i ekwipunków oraz może blokować wydobywanie',
 		udp_listen: 'Odbiera komunikaty UDP na porcie sieciowym i na nie odpowiada',
+		tcp_listen: 'Otwiera własne porty sieciowe, na potrzeby strony internetowej lub połączeń z innych programów',
+		world_files: 'Odczytuje pliki wszystkich światów, a więc także ekwipunek, skrzynię Endu i pozycję każdego gracza',
 		mine_from_origin: 'Kontynuuje wydobywanie po odejściu gracza, domyślnie w odległości do 16 bloków od pierwszego bloku',
 		mining_observer: 'Sprawdza, co wydobywają gracze i co pokazuje im w pobliżu ochrona przed X-ray',
 		visibility_control: 'Tymczasowo zaostrza ochronę przed X-ray dla danego gracza',

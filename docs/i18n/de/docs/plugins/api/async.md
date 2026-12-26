@@ -11,7 +11,7 @@ Ein- und Ausgabe außerhalb des Ticks. Die Ergebnisse fließen als aufgezeichnet
 
 ## async_http
 
-Startet eine HTTP- oder HTTPS-Anfrage außerhalb des Ticks. Im Netzwerkbereich dürfen nur der Anmelde-Callback des Authentifizierungsproviders und die `frame`-Aufrufe eines Übersetzungsplugins während der Anmeldung eine Anfrage starten. Ausgenommen sind `closed` und `accepted`.
+Startet eine HTTP- oder HTTPS-Anfrage außerhalb des Ticks. Im Netzwerkbereich dürfen nur der Anmelde-Callback des Authentifizierungsproviders und die `frame`-Aufrufe eines Übersetzungsplugins während der Anmeldung eine Anfrage starten. Ausgenommen sind `closed` und `accepted`. Auch ein Handler für `player_login` darf das.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Ergebnis: [`handle:async_op`](README.md#handles). Der Vorgang.
 
 ## async_sql
 
-Führt außerhalb des Ticks eine Anweisung in der eigenen SQLite-Datenbank des Plugins aus. Im Netzwerkbereich dürfen nur der Anmelde-Callback des Authentifizierungsproviders und die `frame`-Aufrufe eines Übersetzungsplugins während der Anmeldung eine Anweisung starten. Ausgenommen sind `closed` und `accepted`.
+Führt außerhalb des Ticks eine Anweisung in der eigenen SQLite-Datenbank des Plugins aus. Im Netzwerkbereich dürfen nur der Anmelde-Callback des Authentifizierungsproviders und die `frame`-Aufrufe eines Übersetzungsplugins während der Anmeldung eine Anweisung starten. Ausgenommen sind `closed` und `accepted`. Auch ein Handler für `player_login` darf das.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,7 +71,7 @@ Ergebnis: [`handle:async_op`](README.md#handles). Der Vorgang.
 
 ## async_socket
 
-Öffnet einen Socket außerhalb des Ticks. Jede eingehende Nachricht löst erneut eine Abschlussmeldung für den Vorgang aus.
+Öffnet einen Socket außerhalb des Ticks. Jede eingehende Nachricht löst erneut eine Abschlussmeldung für den Vorgang aus. Im Netzwerkbereich darf das nur ein Handler für `player_login`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -83,7 +83,7 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `kind` | [`enum:SocketKind`](types.md#socketkind) | TCP, UDP oder WebSocket. |
+| `kind` | [`enum:SocketKind`](types.md#socketkind) | TCP, UDP, WebSocket oder TLS. |
 | `address` | `str` | `host:port` oder eine URL mit `ws://` oder `wss://`. |
 | `callback` | `u32` | Die Callback-Nummer. |
 
@@ -91,7 +91,7 @@ Ergebnis: [`handle:async_op`](README.md#handles). Der Socket.
 
 ## async_send
 
-Sendet Bytes über einen offenen Socket.
+Sendet Bytes über einen offenen Socket. Im Netzwerkbereich darf das nur ein Handler für `player_login`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -110,7 +110,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## async_result
 
-Das Ergebnis eines abgeschlossenen Vorgangs laut Eingabeprotokoll. Bis zum Abschluss liefert der Aufruf `pending`.
+Das Ergebnis eines abgeschlossenen Vorgangs laut Eingabeprotokoll. Bis zum Abschluss liefert der Aufruf `pending`. Im Netzwerkbereich darf das nur ein Handler für `player_login` aufrufen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ Ergebnis: `bytes`. Ein NBT-Compound mit `ok` und je nach Vorgang `status`, `head
 
 ## async_cancel
 
-Bricht einen Vorgang ab oder schließt einen Socket.
+Bricht einen Vorgang ab oder schließt einen Socket. Im Netzwerkbereich darf das nur ein Handler für `player_login`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -165,7 +165,7 @@ Ergebnis: [`handle:async_op`](README.md#handles). Der Listener. Verwende kit.udp
 
 ## async_wait
 
-Holder serveren igjen til en av pluginens operasjoner har et resultat eller en av dens socketer en melding, eller til `timeout_ms` er over. Kode skrevet for Paper gjør dette når den spør nettet eller en database på hovedtråden. `async_result` gir deretter resultatet, og callbacken kalles ikke for det. Det neste kallet gir det neste. Tiden teller ikke mot pluginens budsjetter. I en tick kan en plugin vente like lenge som `hold_tick` lar den bruke på en tick, 5 sekunder, og alle plugins til sammen 15 med filene og chunkene sine, mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. Mens serveren starter, før den første ticken, har en plugin ett minutt. En native plugin får `unsupported`. I net-konteksten kan bare en behandler av `player_login` kalle den.
+Hält den Server an, bis ein Vorgang des Plugins ein Ergebnis oder einer seiner Sockets eine Nachricht hat oder `timeout_ms` vorbei ist. Für Paper geschriebener Code tut das, wenn er im Hauptthread das Web oder eine Datenbank abfragt. `async_result` liefert dann das Ergebnis, der Callback wird dafür nicht aufgerufen. Der nächste Aufruf liefert das nächste. Die Zeit zählt nicht zum Budget des Plugins. In einem Tick kann ein Plugin so lange warten, wie `hold_tick` es über einen Tick hinaus erlaubt, also 5 Sekunden, alle Plugins zusammen mit ihren Dateien und Chunks 15. Es ist weniger, wenn `crash-hang-seconds` oder `max-tick-time` unter 25 Sekunden liegt. Beim Serverstart, vor dem ersten Tick, hat ein Plugin eine Minute. Ein natives Plugin erhält `unsupported`. Im Netzwerkbereich darf das nur ein Handler für `player_login`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -177,13 +177,13 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `timeout_ms` | `u32` | Det lengste den skal vente, i millisekunder. |
+| `timeout_ms` | `u32` | Die längste Wartezeit in Millisekunden. |
 
-Ergebnis: [`layout:AsyncWait`](types.md#asyncwait). Hva som kom, og hvor lang tid det tok.
+Ergebnis: [`layout:AsyncWait`](types.md#asyncwait). Was eingetroffen ist und wie lange es gedauert hat.
 
 ## async_tcp_listen
 
-Lytter etter TCP-tilkoblinger. Det første resultatet sier at porten er åpen, med `address` og `port`, eller hvorfor den ikke er det. Hver tilkobling som kommer, er et resultat med `connection`, en egen operasjon med samme callback, og `address` og `port` den kommer fra. Det den sender, og at den tar slutt, er resultater av den operasjonen, som for en TCP-socket. Avbrytes lytteren, lukkes porten, mens tilkoblingene forblir åpne. `denied` for en adresse operatørens `listen` ikke tillater, og ved opptak eller avspilling. Serveren logger hver port en plugin åpner.
+Lauscht auf TCP-Verbindungen. Das erste Ergebnis meldet, dass der Port offen ist, mit `address` und `port`, oder warum nicht. Jede eingehende Verbindung ist ein Ergebnis mit `connection`, einem eigenen Vorgang mit demselben Callback, und mit `address` und `port` der Gegenstelle. Was sie sendet und ihr Ende sind Ergebnisse dieses Vorgangs, wie bei einem TCP-Socket. Wird der Listener abgebrochen, schließt sich der Port, und seine Verbindungen bleiben offen. `denied` für eine Adresse, die `listen` des Operators nicht erlaubt, sowie bei Aufzeichnung und Wiedergabe. Der Server protokolliert jeden Port, den ein Plugin öffnet.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -195,14 +195,14 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `address` | `str` | `vert:port`, med en av maskinens IP-adresser, `localhost`, eller `*` for alle adresser. Port 0 er en systemet velger. En under 1024 krever operatørens `listen`. |
-| `callback` | `u32` | Callbacknummeret. |
+| `address` | `str` | `host:port` mit einer IP-Adresse des Rechners, `localhost` oder `*` für alle Adressen. Bei Port 0 wählt das System einen. Ein Port unter 1024 braucht `listen` des Operators. |
+| `callback` | `u32` | Die Callback-Nummer. |
 
-Ergebnis: [`handle:async_op`](README.md#handles). Lytteren. `async_cancel` lukker porten.
+Ergebnis: [`handle:async_op`](README.md#handles). Der Listener. `async_cancel` schließt den Port.
 
 ## between_ask
 
-Ber om et `between`-kall så snart serveren har tid mellom to tick. Å be igjen før det kommer, endrer ingenting. Returnerer `unsupported` til en plugin uten `between_ticks = true` i `plugin.toml`.
+Fordert einen `between`-Aufruf an, sobald der Server zwischen zwei Ticks Zeit hat. Eine weitere Anforderung davor ändert nichts. Liefert `unsupported` für ein Plugin ohne `between_ticks = true` in `plugin.toml`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -216,7 +216,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## between_left
 
-Hvor mye lenger `between`-kallet kan vare, slik det står i inndataloggen. En plugin med mer å gjøre enn det er plass til, ser på dette mellom stegene sine og ber så om et nytt kall. Det den bruker utover dette, trekkes fra de senere kallene. 0 i alle andre kall.
+Wie lange der `between`-Aufruf noch dauern darf, laut Eingabeprotokoll. Ein Plugin mit mehr Arbeit, als hineinpasst, prüft das zwischen seinen Schritten und fordert dann einen weiteren Aufruf an. Was es darüber hinaus braucht, wird von späteren Aufrufen abgezogen. In jedem anderen Aufruf 0.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -226,11 +226,11 @@ Hvor mye lenger `between`-kallet kan vare, slik det står i inndataloggen. En pl
 int32_t calcite_v1_between_left(uint64_t ctx);
 ```
 
-Gibt die Anzahl zurück. Tiden som er igjen, i mikrosekunder.
+Gibt die Anzahl zurück. Die verbleibende Zeit in Mikrosekunden.
 
 ## async_hash
 
-Hasher et passord utenfor ticken, siden det å lagre og sjekke et skal ta tid: med Argon2, BCrypt eller PBKDF2. Noen få hasher kjører samtidig, med 256 MiB minne til sammen, og de andre venter på tur. `bad_argument` for en forespørsel som ikke kan leses, eller som ber om mer enn én hash får koste. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) starte en. En behandler av `player_login` kan også gjøre det.
+Hasht ein Passwort außerhalb des Ticks mit Argon2, BCrypt oder PBKDF2, da das Speichern und Prüfen lange dauern soll. Einige Hashes laufen gleichzeitig mit zusammen 256 MiB Speicher, die übrigen warten. `bad_argument` für eine nicht lesbare Anfrage oder eine, die mehr verlangt, als ein Hash kosten darf. Im Netzwerkbereich dürfen nur der Anmelde-Callback des Authentifizierungsproviders und die `frame`-Aufrufe eines Übersetzungsplugins während der Anmeldung einen Hash starten, ausgenommen `closed` und `accepted`. Auch ein Handler für `player_login` darf das.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -242,14 +242,14 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `request` | `bytes` | En NBT-compound: `algorithm`, én av `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384` og `pbkdf2_sha512`, `password` og `salt`, bytearrayer, `rounds`, hvor mange ganger, og `length`, hvor mange byte som skal gis, 32 når den utelates. Argon2 har også `memory` i KiB, 65536 når den utelates, `lanes`, 1 når den utelates, og bytearrayene `secret` og `data`. |
-| `callback` | `u32` | Callbacknummeret pluginens `on_call` får når den er ferdig. `async_result` har da hashens byte i `data`. |
+| `request` | `bytes` | Ein NBT-Compound: `algorithm`, eines von `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384` und `pbkdf2_sha512`, `password` und `salt` als Byte-Arrays, `rounds`, die Anzahl der Durchläufe, und `length`, die Anzahl der gewünschten Bytes, ohne Angabe 32. Argon2 hat außerdem `memory` in KiB, ohne Angabe 65536, `lanes`, ohne Angabe 1, und die Byte-Arrays `secret` und `data`. |
+| `callback` | `u32` | Die Callback-Nummer, die `on_call` des Plugins beim Abschluss erhält. `async_result` enthält dann die Bytes des Hashes in `data`. |
 
-Ergebnis: [`handle:async_op`](README.md#handles). Operasjonen.
+Ergebnis: [`handle:async_op`](README.md#handles). Der Vorgang.
 
 ## async_start_tls
 
-Fortsetter med TLS over en åpen TCP-socket, for en protokoll som begynner ukryptert og så bytter, når pluginen har lest serverens svar på det. Socketen beholder handlen sin. Det neste resultatet sier at den er åpen igjen, med det som ble avtalt, som for en socket av typen `tls`, eller hvorfor ikke, og da er socketen lukket: den går aldri tilbake til ukryptert. Fram til det resultatet gir `async_send` `pending` og sender ingenting. Det som ble sendt før, går først. `conflict` så lenge pluginen ikke har fått noe serveren har sendt, `pending` før socketen er åpen, `bad_handle` for alt annet enn en TCP-tilkobling pluginen åpnet, og `bad_argument` for en vert som ikke kan være en. Sier serveren mer før håndtrykket, avvises det, siden det kom ukryptert, og socketen lukkes. I net-konteksten kan bare en behandler av `player_login` kalle den.
+Setzt einen offenen TCP-Socket unter TLS fort, für ein Protokoll, das unverschlüsselt beginnt und dann umschaltet, sobald das Plugin die Antwort des Servers darauf gelesen hat. Der Socket behält sein Handle. Sein nächstes Ergebnis sagt, dass er wieder offen ist und was vereinbart wurde, wie bei einem Socket vom Typ `tls`, oder warum nicht. Dann wird er geschlossen und kehrt nie zur unverschlüsselten Verbindung zurück. Bis zu diesem Ergebnis liefert `async_send` `pending` und sendet nichts. Zuvor Gesendetes geht zuerst hinaus. `conflict`, solange etwas vom Server Gesendetes noch nicht an das Plugin übergeben ist, `pending`, bevor der Socket offen ist, `bad_handle` für alles außer einer vom Plugin geöffneten TCP-Verbindung und `bad_argument` für einen ungültigen Host. Sendet der Server vor dem Handshake noch etwas, wird das abgelehnt, weil es unverschlüsselt kam, und der Socket geschlossen. Im Netzwerkbereich darf das nur ein Handler für `player_login`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -261,8 +261,8 @@ int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* ser
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `op` | [`handle:async_op`](README.md#handles) | Socketen. |
-| `server` | `str` | Hvem serverens sertifikat må gjelde for: navnet pluginen koblet til, uten porten. Sertifikater i PEM etter et linjeskift stoles på i stedet for systemets. |
-| `own_check` | `bool` | Om pluginen klarer seg uten Calcites kontroll av det sertifikatet, fordi den kontrollerer det selv eller godtar et hvilket som helst. Det gjelder bare for en server på denne maskinen eller på en privat adresse, etter hvor socketen faktisk er koblet til. Da er `checked` i resultatet 0, med IP-adressen i `address`. Alle andre steder kontrolleres det uansett. |
+| `op` | [`handle:async_op`](README.md#handles) | Der Socket. |
+| `server` | `str` | Für wen das Zertifikat des Servers gelten muss: der Name, mit dem sich das Plugin verbunden hat, ohne Port. Zertifikaten im PEM-Format nach einem Zeilenumbruch wird statt denen des Systems vertraut. |
+| `own_check` | `bool` | Ob das Plugin auf die Zertifikatsprüfung durch Calcite verzichtet, weil es selbst prüft oder jedes annimmt. Das gilt nur für einen Server auf diesem Rechner oder an einer privaten Adresse, je nachdem, womit der Socket tatsächlich verbunden ist. `checked` im Ergebnis ist dann 0, mit der IP in `address`. Überall sonst wird trotzdem geprüft. |
 
 Gibt bei Erfolg 0 zurück.

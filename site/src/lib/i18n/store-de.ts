@@ -189,6 +189,8 @@ export const STORE_DE: StoreDict = {
 		protect_mining: 'Kann Spieler am Abbau von Blöcken hindern',
 		action_audit: 'Erfasst, wer Blöcke und Gegenstände verändert, liest dabei den Inhalt von Behältern und Inventaren und kann Spieler am Abbau hindern',
 		udp_listen: 'Empfängt UDP-Nachrichten an einem Netzwerkport und beantwortet sie',
+		tcp_listen: 'Öffnet eigene Netzwerkports, für eine Webseite oder damit sich andere Programme verbinden können',
+		world_files: 'Liest die Dateien aller Welten und damit Inventar, Endertruhe und Position jedes Spielers',
 		mine_from_origin: 'Baut für einen Spieler weiter ab, der sich entfernt hat. Ohne abweichende Einstellung beträgt der maximale Abstand zum ersten Block 16 Blöcke',
 		mining_observer: 'Liest, was Spieler abbauen und was Anti-Xray ihnen in der Nähe zeigt',
 		visibility_control: 'Verschärft Anti-Xray vorübergehend für einen Spieler',

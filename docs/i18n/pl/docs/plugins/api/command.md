@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `spec` | `bytes` | Złożony znacznik NBT. Pole `path` zawiera dosłowne słowa polecenia, z których pierwsze może zaczynać się od własnego znaku `/`. Pole `args` zawiera argumenty z odpowiadającymi im parserami Brigadier, `optional_from` to indeks pierwszego opcjonalnego argumentu, a `permission` to węzeł uprawnienia. Pole `scope` określa zakres. Wartość `region` udostępnia polecenie graczom, `global` również konsoli, a `live` zarówno graczom, jak i konsoli. W tym ostatnim przypadku polecenie wykonuje aktywna instancja wtyczki. Pole logiczne `replace` pozwala przejąć nazwę wbudowanego polecenia gry, co wymaga `whole_world`. |
+| `spec` | `bytes` | Złożony znacznik NBT. Pole `path` zawiera dosłowne słowa polecenia, z których pierwsze może zaczynać się od własnego znaku `/`. Pole `args` zawiera argumenty z odpowiadającymi im parserami Brigadier, `optional_from` to indeks pierwszego opcjonalnego argumentu, a `permission` to węzeł uprawnienia. Pole `scope` określa zakres. Wartość `region` udostępnia polecenie graczom, `global` również konsoli, a `live` zarówno graczom, jak i konsoli. W tym ostatnim przypadku polecenie wykonuje aktywna instancja wtyczki. Pole logiczne `replace` pozwala przejąć nazwę wbudowanego polecenia gry, a `replace_calcite` nazwę polecenia Calcite. Oba wymagają `whole_world`. Pole `namespace` to jeden z katalogów danych wtyczki zapisany małymi literami, umieszczany przed nazwą zamiast ID wtyczki. |
 
 Wynik: [`handle:command`](README.md#handles). Polecenie.
 
@@ -66,7 +66,7 @@ W razie powodzenia zwraca 0.
 
 ## command_add
 
-Registrerer en kommando, slik `command_register` gjør, etter at pluginen er lastet inn. Spillerne har den i kommandoene de får neste gang, senest neste tick. Hvis kallet feiler, registreres den ikke. En plugin kan ha 4096 kommandoer.
+Rejestruje polecenie tak jak `command_register`, ale po wczytaniu wtyczki. Gracze mają je w następnej wysłanej liście poleceń, najpóźniej w kolejnym ticku. Jeśli wywołanie ulegnie awarii, polecenie nie zostanie zarejestrowane. Wtyczka może mieć 4096 poleceń.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -78,13 +78,13 @@ int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spe
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `spec` | `bytes` | Kommandoens spesifikasjon, slik `command_register` tar imot den. |
+| `spec` | `bytes` | Specyfikacja polecenia w postaci przyjmowanej przez `command_register`. |
 
-Wynik: [`handle:command`](README.md#handles). Kommandoen.
+Wynik: [`handle:command`](README.md#handles). Polecenie.
 
 ## command_remove
 
-Tar tilbake en kommando pluginen har registrert. Gir `stale_handle` for en den ikke har.
+Wycofuje polecenie zarejestrowane przez wtyczkę. Zwraca `stale_handle` dla polecenia, którego ona nie ma.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -96,13 +96,13 @@ int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `command` | [`handle:command`](README.md#handles) | Kommandoen. |
+| `command` | [`handle:command`](README.md#handles) | Polecenie. |
 
 W razie powodzenia zwraca 0.
 
 ## player_run_command
 
-Kjører en kommando som en spiller, med det spilleren har lov til, ved barrieren. Det er som om spilleren hadde skrevet den, men `command_preprocess` utløses ikke. En kommando som signerer meldingen sin, for eksempel `/msg`, kjøres ikke på en server som krever signaturer. Spilleren har det `player_set_permissions` og operatørlisten ga vedkommende da kommandoen ble bedt om, også om det samme kallet tar det tilbake.
+Na barierze wykonuje polecenie jako gracz, z jego uprawnieniami. Działa to tak, jakby gracz je wpisał, ale `command_preprocess` nie jest wywoływane. Polecenie z podpisaną wiadomością, np. `/msg`, nie zostanie wykonane na serwerze wymuszającym podpisy. Gracz ma to, co dawały mu `player_set_permissions` i lista operatorów w chwili zlecenia, nawet jeśli to samo wywołanie to odbierze.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -114,14 +114,14 @@ int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `line` | `str` | Kommandoen uten `/`. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `line` | `str` | Polecenie bez znaku `/`. |
 
 W razie powodzenia zwraca 0.
 
 ## command_names
 
-Navnene på alle kommandoer som finnes, serverens egne og pluginenes. En plugins kommando er også med etter navnerommet sitt, som `shop:balance`. En kommando dette kallet har lagt til, er med.
+Nazwy wszystkich poleceń, własnych serwera i wtyczek, te drugie także z przestrzenią nazw, np. `shop:balance`. Jest wśród nich polecenie dodane w tym wywołaniu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -131,11 +131,11 @@ Navnene på alle kommandoer som finnes, serverens egne og pluginenes. En plugins
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Wynik: `bytes`. En NBT-liste med strenger, uten `/`.
+Wynik: `bytes`. Lista NBT wartości string, bez `/`.
 
 ## command_run_now
 
-Kjører en kommando som konsollen, en entitet eller en kommandoblokk før funksjonen returnerer, etter alt kallet har gjort så langt, slik at neste kall leser det som kom av den. Det blir stående selv om kallet feiler etterpå. `command_preprocess` utløses ikke. Mens en kommando kjører, som i en av pluginens egne eller i en hendelse den utløste, går denne inn i køen til den, som i spillet: Den kjører når kallet og det som ble gitt før den, er over, `later` er `command`, og `known` sier om det er en kommando de har. Med `hears` venter den ikke på det. Ellers: Kan den ikke kjøre ennå, legges den i kø slik `command_run_console` gjør, og `later` sier hvorfor: `heard`, en plugin lytter til noe kommandoen kan utløse, og serveren kaller ingen plugin mens kallet til en annen pågår; `before`, en kommando gitt før den venter fortsatt; `packets`, en plugin fanger opp det klientene sendes; `busy`, serveren er midt i noe; `plugin`, kommandoen er en annen plugins; eller `native`, den som kaller, er en native plugin. En linje som ikke kan leses, kjøres ikke, ingen får vite noe, og `fault` sier hva som er galt med den.
+Wykonuje polecenie jako konsola, byt lub blok poleceń przed powrotem, po wszystkim, co wywołanie zrobiło do tej pory, więc następne wywołanie odczyta już jego skutki. Pozostają one, nawet jeśli wywołanie potem się nie powiedzie. `command_preprocess` nie jest wywoływane. Gdy trwa inne polecenie, np. własne polecenie wtyczki lub zdarzenie przez nie wywołane, to trafia do jego kolejki, tak jak w grze: wykona się po zakończeniu wywołania i wszystkiego, co wydano wcześniej, `later` ma wartość `command`, a `known` mówi, czy wykonujący ma to polecenie. Z `hears` nie czeka na to. Jeśli z innego powodu nie może się jeszcze wykonać, trafia do kolejki tak jak w `command_run_console`, a `later` podaje powód: `heard`, wtyczka nasłuchuje czegoś, co polecenie może wywołać, a serwer nie wywołuje żadnej wtyczki w trakcie wywołania innej; `before`, czeka jeszcze wcześniejsze polecenie; `packets`, wtyczka przechwytuje dane wysyłane klientom; `busy`, serwer jest w trakcie innej czynności; `plugin`, jest to polecenie innej wtyczki; lub `native`, wywołuje wtyczka natywna. Wiersz, którego nie można odczytać, nie jest wykonywany, nikt nie jest powiadamiany, a `fault` mówi, co jest z nim nie tak.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -147,14 +147,14 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `from` | `bytes` | Hvem som kjører den, et NBT-compound. Tomt er konsollen. `entity`, et håndtak, er en entitet, og en gruvevogn med kommandoblokk kjører den som en slik. `block`, en posisjon, og `world`, et håndtak, er en kommandoblokk. `at`, tre doubler, `yaw`, `pitch`, `world` og `level`, 0 til 4, endrer hvor konsollen eller en entitet kjører den og hva den har lov til. Med `hears` 1 kommer det kommandoen sier, tilbake i `said`, og ingen andre får det. |
-| `line` | `str` | Kommandoen uten `/`. |
+| `from` | `bytes` | Kto je wykonuje, złożony tag NBT. Pusty oznacza konsolę. `entity`, czyli uchwyt, to byt, a wagonik z blokiem poleceń wykonuje je jako byt. `block`, czyli pozycja, i `world`, czyli uchwyt, to blok poleceń. `at`, czyli trzy wartości double, `yaw`, `pitch`, `world` i `level` od 0 do 4 zmieniają miejsce, w którym konsola lub byt je wykonuje, i to, co im wolno. Z `hears` równym 1 komunikaty wracają w `said` i nikt inny ich nie otrzymuje. |
+| `line` | `str` | Polecenie bez znaku `/`. |
 
-Wynik: `bytes`. Et NBT-compound. `fault` hvis linjen ikke kan leses, spillets egne ord på engelsk og hvor i linjen det er, med `known` 1. `later` hvis den er lagt i kø, og `known` sammen med den hvis den er `command`. Ellers `known`, om det er en kommando de har, `success` og `result`, det som kom av den, og med `hears` også `said`, en liste over tekstkomponenter.
+Wynik: `bytes`. Złożony tag NBT. `fault`, jeśli wiersza nie można odczytać, z angielskim komunikatem gry i miejscem w wierszu, a do tego `known` równe 1. `later`, jeśli polecenie trafiło do kolejki, a przy `command` także `known`. W pozostałych przypadkach `known`, czyli czy wykonujący ma to polecenie, `success` i `result`, czyli wynik, a z `hears` także `said`, czyli lista komponentów tekstowych.
 
 ## player_run_command_now
 
-Kjører en kommando som en spiller, med det spilleren har lov til, før funksjonen returnerer, slik `command_run_now` gjør for konsollen. Kan den ikke kjøre ennå, legges den i kø slik `player_run_command` gjør, og `later` sier hvorfor.
+Wykonuje polecenie jako gracz, z jego uprawnieniami, przed powrotem, tak jak `command_run_now` dla konsoli. Jeśli nie może się jeszcze wykonać, trafia do kolejki tak jak w `player_run_command`, a `later` podaje powód.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -166,14 +166,14 @@ int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const u
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `line` | `str` | Kommandoen uten `/`. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `line` | `str` | Polecenie bez znaku `/`. |
 
-Wynik: `bytes`. Som for `command_run_now`, uten `said`.
+Wynik: `bytes`. Tak jak w `command_run_now`, bez `said`.
 
 ## argument_look
 
-Ser på ett argument i en kommando, for en plugin som leser kommandoene sine selv. `read` sier hvor langt Minecrafts leser kommer fra et sted i en tekst og hva den får ut av det, eller hva som er galt og hvor. `suggest` sier hva Minecraft fullfører der, `find` hvilke entiteter, profiler eller hvilket sted det betyr for den som spør, og `test` om et predikat stemmer for en blokk eller en gjenstand. Den endrer ingenting. Om selektorer kan brukes, sier den som kaller, med `selectors` under `by`: serveren sjekker ingen tillatelse. Guiden om kommandoer sier hva du kan spørre om, og hva du får. Returnerer `bad_argument` for et spørsmål eller en type som ikke finnes, `stale_handle` for en entitet eller en verden som er borte, `budget_exceeded` for en tekst på mer enn 32 767 UTF-16-enheter eller en selektor som velger mer enn 65 536 entiteter, og `wrong_phase` der serveren er midt i noe og ikke kan se seg rundt. En native plugin får `unsupported` for `find` av en `game_profile`, som kan måtte vente på svar fra Mojang.
+Analizuje jeden argument polecenia dla wtyczki, która sama odczytuje swoje polecenia. `read` mówi, jak daleko w tekście dociera parser Minecrafta i co z niego odczytuje albo co i gdzie jest błędne. `suggest` podaje, co Minecraft tam podpowiada, `find`, które byty, profile lub miejsce oznacza to dla pytającego, a `test`, czy predykat jest spełniony dla bloku lub przedmiotu. Funkcja niczego nie zmienia. To, czy wolno używać selektorów, określa wywołujący w `selectors` pod `by`, a serwer nie sprawdza uprawnień. Przewodnik po poleceniach wymienia pytania i odpowiedzi. Zwraca `bad_argument` dla nieistniejącego pytania lub typu, `stale_handle` dla bytu lub świata, którego już nie ma, `budget_exceeded` dla tekstu dłuższego niż 32,767 jednostek UTF-16 lub selektora wybierającego ponad 65,536 bytów oraz `wrong_phase`, gdy serwer jest w trakcie innej czynności i nie może się rozejrzeć. Wtyczka natywna otrzymuje `unsupported` dla `find` z `game_profile`, bo może to wymagać oczekiwania na odpowiedź Mojang.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -185,13 +185,13 @@ int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t as
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `ask` | `bytes` | Hva den skal se på, et NBT-compound. |
+| `ask` | `bytes` | Co przeanalizować, złożony tag NBT. |
 
-Wynik: `bytes`. Hva det er, et NBT-compound.
+Wynik: `bytes`. Wynik analizy, złożony tag NBT.
 
 ## command_turn
 
-Mens en kommando kjører, får køen til å kalle pluginen tilbake når den kommer dit, etter det som ble gitt før: et kall for en kommando der input har `turn`, tallet, og `command` er tom. Slik holder en plugin som kjører sin egen kommando, spillets rekkefølge. Usant hvis ingen kommando kjører, og da skjer ingenting.
+W trakcie wykonywania polecenia sprawia, że jego kolejka wywoła wtyczkę, gdy do tego dojdzie, po wszystkim, co wydano wcześniej: będzie to wywołanie polecenia, którego dane wejściowe zawierają `turn`, czyli numer, i puste `command`. Dzięki temu wtyczka wykonująca własne polecenie zachowuje kolejność gry. Zwraca false, jeśli żadne polecenie nie trwa, i wtedy nic nie robi.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -203,13 +203,13 @@ int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `number` | `i64` | Det kallet får, som pluginen kjenner det igjen på. |
+| `number` | `i64` | Co otrzyma wywołanie, aby wtyczka mogła je rozpoznać. |
 
-Wynik: `bool`. Om en kommando kjører og har det nå.
+Wynik: `bool`. Czy trwa polecenie, które teraz to ma.
 
 ## command_check
 
-Om en linje kunne vært kjørt: om den som ville kjørt den, har kommandoen det første ordet er navnet på, og hva som er galt med resten, slik `command_run_now` ville sett det. Ingenting kjøres, og ingen får vite noe.
+Czy można by wykonać dany wiersz: czy wykonujący ma polecenie wskazane pierwszym słowem i co jest nie tak z resztą, z punktu widzenia `command_run_now`. Nic nie jest wykonywane i nikt nie jest powiadamiany.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -221,7 +221,7 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `from` | `bytes` | Hvem som ville kjørt den, som for `command_run_now`, eller `player`, et håndtak, for en spiller. |
-| `line` | `str` | Kommandoen uten `/`. |
+| `from` | `bytes` | Kto miałby go wykonać, tak jak w `command_run_now`, lub `player`, czyli uchwyt, dla gracza. |
+| `line` | `str` | Polecenie bez znaku `/`. |
 
-Wynik: `bytes`. Et NBT-compound: `known`, om de har den, og `fault`, hva som er galt med linjen, hvis den ikke kan leses.
+Wynik: `bytes`. Złożony tag NBT: `known`, czyli czy ma to polecenie, oraz `fault`, czyli co jest nie tak z wierszem, jeśli nie można go odczytać.

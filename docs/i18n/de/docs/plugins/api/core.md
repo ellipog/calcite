@@ -206,7 +206,7 @@ Ergebnis: [`layout:PluginLimits`](types.md#pluginlimits). Die Grenzen.
 
 ## console_send
 
-Sender konsollen en melding: en linje i serverloggen uten pluginens navn foran, slik serveren skriver sine egne. En konsoll som viser farger, har meldingens, og loggfilen bare teksten, med oversettbare deler på serverens språk. Ett kall gir én linje, med linjeskiftene meldingen har. Den teller mot det et kall kan logge, akkurat som `log`. Det som svarer på en kommando, går med `command_reply`, som RCON også får.
+Sendet der Konsole eine Nachricht: eine Zeile im Serverlog ohne den Namen des Plugins davor, wie der Server selbst schreibt. Eine Konsole mit Farben zeigt die der Nachricht, die Logdatei nur den Text, übersetzbare Teile in den Worten des Servers. Ein Aufruf ergibt eine Zeile mit den Zeilenumbrüchen der Nachricht. Er zählt wie `log` zu dem, was ein Aufruf protokollieren darf. Antworten auf einen Befehl gehören in `command_reply`, die auch RCON erhält.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -218,13 +218,13 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `message` | `bytes` | Meldingen som en NBT-tekstkomponent. |
+| `message` | `bytes` | Die Nachricht als NBT-Textkomponente. |
 
 Gibt bei Erfolg 0 zurück.
 
 ## part_running
 
-Sier hvilken del av pluginen som kjører herfra i dette kallet, for en plugin som består av flere, slik en pakke med konverterte plugins gjør. Hvis kallet feiler eller stoppes for tiden, drivstoffet eller minnet sitt, står navnet på delen som kjørte i loggen og rapporten, og den som brukte mest av kallets tid hvis det er en annen. Et tomt navn avslutter det, og hvert kall begynner uten noe.
+Sagt, welcher Teil des Plugins ab hier in diesem Aufruf läuft, für ein Plugin aus mehreren Teilen wie ein Bündel konvertierter Plugins. Schlägt der Aufruf fehl oder wird er wegen Zeit, Fuel oder Speicher gestoppt, nennen Log und Bericht den laufenden Teil und den mit dem größten Zeitanteil, falls das ein anderer ist. Ein leerer Name beendet das, und jeder Aufruf beginnt ohne einen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,13 +236,13 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `name` | `str` | Navnet på delen, høyst 256 byte. Et kall kan navngi 256 deler. |
+| `name` | `str` | Der Name des Teils, höchstens 256 Bytes. Ein Aufruf kann 256 Teile nennen. |
 
 Gibt bei Erfolg 0 zurück.
 
 ## guards_logins
 
-Sier at pluginen sjekker hvem som får spille, slik en som ber spillerne om et passord gjør, eller at den ikke gjør det lenger. Når en plugin som har sagt det går av, på grunn av feilene sine eller fordi den sier det selv, får loggen og operatørene vite at innlogginger ikke sjekkes, eller hvilken annen plugin som fortsatt gjør det. En ny versjon sier det igjen når den lastes.
+Sagt, dass das Plugin prüft, wer spielen darf, etwa weil es Spieler nach einem Passwort fragt, oder dass es das nicht mehr tut. Wird ein solches Plugin deaktiviert, wegen seiner Fehler oder auf eigenen Wunsch, erfahren Log und Operatoren, dass Anmeldungen nicht geprüft werden oder welches andere Plugin es noch tut. Eine neue Version sagt es beim Laden erneut.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -254,7 +254,7 @@ int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `name` | `str` | Hva linjene kaller den, for en plugin som er satt sammen av flere, høyst 256 byte. Tomt for pluginens ID. |
-| `on` | `bool` | Om den sjekker dem. |
+| `name` | `str` | Wie die Meldungen es nennen, bei einem Plugin aus mehreren Teilen, höchstens 256 Bytes. Leer für die Plugin-ID. |
+| `on` | `bool` | Ob es sie prüft. |
 
 Gibt bei Erfolg 0 zurück.
