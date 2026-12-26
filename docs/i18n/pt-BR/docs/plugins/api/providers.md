@@ -140,7 +140,7 @@ Sorteios da tabela de saque que a reivindicação nomeia.
 
 ## recipes
 
-Correspondência e resultados de receitas de fabricação, fundição, ferraria, corte de pedra e tipos personalizados.
+Correspondência e resultados de receitas. Reivindique `minecraft:crafting`, `minecraft:smithing`, `minecraft:smelting`, `minecraft:blasting`, `minecraft:smoking` ou `minecraft:campfire_cooking`.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -148,7 +148,7 @@ Correspondência e resultados de receitas de fabricação, fundição, ferraria,
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | Busca a receita para as entradas fornecidas. | ID da operação, seguido de um composto NBT com `type` e `inputs`. | Um composto NBT com `recipe` e `result`, ou nada se não houver correspondência. |
+| `match` | 0 | Chamada depois que a vanilla procura a receita. A resposta é guardada até que as receitas ou as reivindicações mudem, mas uma fornalha ou uma fogueira pergunta de novo após 20 ticks. Em caso de falha, o host usa a correspondência da vanilla, e uma receita com `calcite:by_claim` não corresponde. | O ID da operação em little-endian, seguido de um composto NBT binário sem nome: `type` (string) e `inputs`, uma lista com uma pilha de itens salva para cada espaço, sempre com quantidade 1, ou um composto vazio para um espaço vazio. A fabricação tem a grade sem as bordas vazias, e `width` e `height` (inteiros) e `crafter` (byte, 1 se um fabricador pergunta). A ferraria tem o molde, a base e a adição. O cozimento tem um item. | Nada se não houver correspondência, ou um composto NBT binário sem nome: `recipe`, o ID de uma receita deste tipo (string), um `result` opcional, a pilha de itens que ela faz, e para a fabricação um `remaining` opcional, uma lista do que sobra em cada espaço, com um composto vazio para nada. Sem `result`, é o que a própria receita faz com esses itens, e sem `remaining` cada item deixa o mesmo que na vanilla. |
 
 ## trades
 

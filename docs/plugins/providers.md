@@ -504,7 +504,7 @@ Return no bytes if no recipe fits. Otherwise return a nameless NBT compound.
 | Field | Type | What it is |
 | --- | --- | --- |
 | `recipe` | string | The ID of a recipe that exists and has this type. |
-| `result` | compound | The item stack it makes, with any components. |
+| `result` | compound | Optional. The item stack it makes, with any components. Without it, what the recipe itself makes of these items. |
 | `remaining` | list of compounds | Optional, crafting only: what's left in each place, in the order of `inputs`, or an empty compound for nothing. Without it, each item leaves what it does in vanilla. |
 
 Answer from the input alone. The server keeps an answer until the recipes or the claims change, and it doesn't say who crafts or where. A furnace or a campfire asks again after 20 ticks.

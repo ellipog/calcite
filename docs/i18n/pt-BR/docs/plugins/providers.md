@@ -504,7 +504,7 @@ Não retorne nenhum byte se nenhuma receita corresponder. Caso contrário, retor
 | Campo | Tipo | O que é |
 | --- | --- | --- |
 | `recipe` | texto | O ID de uma receita que existe e é deste tipo. |
-| `result` | composto | A pilha de itens que ela faz, com qualquer componente. |
+| `result` | composto | Opcional. A pilha de itens que ela faz, com qualquer componente. Sem ele, o que a própria receita faz com esses itens. |
 | `remaining` | lista de compostos | Opcional, só na fabricação: o que sobra em cada espaço, na ordem de `inputs`, ou um composto vazio para nada. Sem ele, cada item deixa o que deixa na vanilla. |
 
 Responda só com base na entrada. O servidor guarda uma resposta até as receitas ou as reivindicações mudarem, e não diz quem fabrica nem onde. Uma fornalha ou uma fogueira pergunta de novo depois de 20 ticks.

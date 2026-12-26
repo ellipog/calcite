@@ -140,7 +140,7 @@ Trekninger fra tabellen en registrering navngir.
 
 ## recipes
 
-Oppslag og resultater for oppskrifter til crafting, smelting, smiing, steinkutting og egne oppskriftstyper.
+Oppskriftstreff og resultater. Registrer deg for `minecraft:crafting`, `minecraft:smithing`, `minecraft:smelting`, `minecraft:blasting`, `minecraft:smoking` eller `minecraft:campfire_cooking`.
 
 | ID | Siden | Kontekst | Funksjon | Eksklusiv |
 | --- | --- | --- | --- | --- |
@@ -148,7 +148,7 @@ Oppslag og resultater for oppskrifter til crafting, smelting, smiing, steinkutti
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | Finner oppskriften som passer til de angitte ingrediensene. | Operasjons-ID-en, deretter en NBT-compound med `type` og `inputs`. | En NBT-compound med `recipe` og `result`, eller ingenting hvis ingen oppskrift passer. |
+| `match` | 0 | Kalles etter at vanilla har lett etter oppskriften. Svaret beholdes til oppskriftene eller registreringene endres, men en ovn eller et leirbål spør på nytt etter 20 ticks. Ved feil bruker verten treffet i vanilla, og en oppskrift med `calcite:by_claim` passer ikke. | Operasjons-ID-en i little-endian, deretter en binær NBT-compound uten navn: `type` (streng) og `inputs`, en liste med en lagret itemstabel for hver plass, alltid med antallet 1, eller en tom compound for en tom plass. Crafting har rutenettet uten de tomme kantene, og `width` og `height` (heltall) og `crafter` (byte, 1 hvis en crafter spør). Smiing har malen, basen og tillegget. Tilberedning har ett item. | Ingenting hvis ingen oppskrift passer, ellers en binær NBT-compound uten navn: `recipe`, ID-en til en oppskrift av denne typen (streng), en valgfri `result`, itemstabelen den lager, og for crafting en valgfri `remaining`, en liste over det som blir igjen på hver plass, med en tom compound for ingenting. Uten `result` gjelder det oppskriften selv lager av disse itemene, og uten `remaining` etterlater hvert item det samme som i vanilla. |
 
 ## trades
 

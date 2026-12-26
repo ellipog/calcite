@@ -504,7 +504,7 @@ Returner ingen byte hvis ingen oppskrift passer. Ellers returnerer du en navnlø
 | Felt | Type | Hva det er |
 | --- | --- | --- |
 | `recipe` | streng | ID-en til en oppskrift som finnes og har denne typen. |
-| `result` | compound | Itemstabelen den lager, med hvilke komponenter som helst. |
+| `result` | compound | Valgfritt. Itemstabelen den lager, med hvilke komponenter som helst. Uten den gjelder det oppskriften selv lager av disse itemene. |
 | `remaining` | liste med compounds | Valgfritt, bare ved crafting: det som blir igjen på hver plass, i samme rekkefølge som `inputs`, eller en tom compound for ingenting. Uten feltet etterlater hvert item det samme som i vanilla. |
 
 Svar bare ut fra inndataene. Serveren beholder et svar til oppskriftene eller registreringene endres, og den sier ikke hvem som lager noe eller hvor. En ovn eller et leirbål spør på nytt etter 20 ticks.

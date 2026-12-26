@@ -504,7 +504,7 @@ Returnera inga byte om inget recept passar. Returnera annars ett namnlöst NBT-c
 | Fält | Typ | Vad det är |
 | --- | --- | --- |
 | `recipe` | sträng | Id för ett recept som finns och har den här typen. |
-| `result` | compound | Föremålsstacken som det ger, med vilka komponenter som helst. |
+| `result` | compound | Valfritt. Föremålsstacken som det ger, med vilka komponenter som helst. Utan den gäller det som receptet självt gör av de här föremålen. |
 | `remaining` | lista med compounds | Valfritt, bara vid tillverkning: det som blir kvar på varje plats, i samma ordning som `inputs`, eller ett tomt compound för ingenting. Utan fältet lämnar varje föremål samma sak som i vanilla. |
 
 Svara bara utifrån indatan. Servern behåller ett svar tills recepten eller anspråken ändras, och den säger inte vem som tillverkar något eller var. En ugn eller en lägereld frågar igen efter 20 ticks.

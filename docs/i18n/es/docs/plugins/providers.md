@@ -504,7 +504,7 @@ No devuelvas ningún byte si ninguna receta corresponde. Si no, devuelve un comp
 | Campo | Tipo | Qué es |
 | --- | --- | --- |
 | `recipe` | cadena | El ID de una receta que existe y es de este tipo. |
-| `result` | compuesto | La pila de objetos que hace, con cualquier componente. |
+| `result` | compuesto | Opcional. La pila de objetos que hace, con cualquier componente. Sin él, lo que la propia receta hace con estos objetos. |
 | `remaining` | lista de compuestos | Opcional, solo en la fabricación: lo que queda en cada hueco, en el orden de `inputs`, o un compuesto vacío si no queda nada. Sin este campo, cada objeto deja lo mismo que en vanilla. |
 
 Responde solo según la entrada. El servidor guarda cada respuesta hasta que cambian las recetas o las reclamaciones, y no dice quién fabrica ni dónde. Un horno o una hoguera vuelve a preguntar después de 20 ticks.

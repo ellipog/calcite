@@ -140,7 +140,7 @@ description: 插件可以替换的所有游戏系统，例如世界生成、战�
 
 ## recipes
 
-合成、烧炼、锻造、切石和自定义配方类型的匹配及结果。
+配方匹配及结果。可声明 `minecraft:crafting`、`minecraft:smithing`、`minecraft:smelting`、`minecraft:blasting`、`minecraft:smoking` 或 `minecraft:campfire_cooking`。
 
 | ID | 引入版本 | 作用域 | 特性 | 独占 |
 | --- | --- | --- | --- | --- |
@@ -148,7 +148,7 @@ description: 插件可以替换的所有游戏系统，例如世界生成、战�
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | 为给定输入查找配方。 | 操作 ID，后跟包含 `type` 和 `inputs` 的 NBT 复合标签。 | 包含 `recipe` 和 `result` 的 NBT 复合标签；不匹配时无返回。 |
+| `match` | 0 | 在原版查找配方之后调用。答案会保留到配方或声明变动为止，但熔炉和营火会在 20 刻后再次询问。失败时宿主使用原版的匹配结果，带 `calcite:by_claim` 的配方不相符。 | 小端操作 ID，后跟一个无名的二进制 NBT 复合标签：`type`（字符串）和 `inputs`，后者为列表，每个位置一个已保存的物品堆叠，数量始终为 1，空位置为空复合标签。合成给出去掉空边的网格，以及 `width` 和 `height`（整数）和 `crafter`（字节，由合成器询问时为 1）。锻造给出模板、基底和添加物。烹饪给出一个物品。 | 不匹配时无返回，否则为一个无名的二进制 NBT 复合标签：`recipe` 为该类型的一个配方的 ID（字符串），可选的 `result` 为制成的物品堆叠，合成还可带可选的 `remaining`，按位置列出剩下的物品，什么都不剩则为空复合标签。省略 `result` 时为配方本身用这些物品制成的结果，省略 `remaining` 时每个物品剩下的与原版相同。 |
 
 ## trades
 
