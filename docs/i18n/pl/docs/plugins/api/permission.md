@@ -88,7 +88,7 @@ Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
 
 ## player_set_permissions
 
-Gir en spiller tillatelser eller tar dem fra spilleren, uansett hva nivået, standardverdiene og tillatelsesleverandøren sier, slik Bukkits vedlegg gjør. De oppgitte tillatelsene er alt pluginen sier om spilleren fra nå av: en tom samling tar tilbake det den sa før. Når flere plugins sier noe om samme tillatelse, bestemmer den som kalte sist. Det gjelder til spilleren går, eller pluginen deaktiveres eller lastes på nytt. Det gjelder også Minecrafts egne kommandoer, med navnene de har i Paper: med `minecraft.command.op` kan en som ikke er operatør, kjøre `/op` og gjøre seg selv til operatør. Med `require-trusted-plugins=true` krever det også `session_op` å gi Minecrafts kommandoer, men ikke å ta dem bort.
+Nadaje graczowi węzły uprawnień lub je odbiera, niezależnie od jego poziomu, domyślnych wartości węzłów i dostawcy uprawnień, tak jak załączniki uprawnień w Bukkit. Podane węzły to od tej chwili wszystko, co wtyczka mówi o tym graczu: pusty złożony tag cofa wcześniejsze ustalenia. Jeśli kilka wtyczek mówi coś o jednym węźle, decyduje ta, która wywołała funkcję ostatnia. Obowiązuje, dopóki gracz nie wyjdzie lub wtyczka nie zostanie wyłączona albo przeładowana. Dotyczy to także poleceń Minecrafta, pod nazwami z Paper: `minecraft.command.op` pozwala komuś, kto nie jest operatorem, użyć `/op`, a więc uczynić operatorem samego siebie. Przy `require-trusted-plugins=true` nadawanie poleceń Minecrafta wymaga też `session_op`, a ich odbieranie nie.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,14 +100,14 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `nodes` | `bytes` | En NBT-samling med en byte for hver tillatelse, opptil 4096: 1 hvis spilleren har den, 0 hvis ikke. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `nodes` | `bytes` | Złożony tag NBT z bajtem dla każdego węzła, najwyżej 4096: 1, jeśli gracz go ma, 0, jeśli nie. |
 
 W razie powodzenia zwraca 0.
 
 ## permission_answers
 
-Får serveren til å spørre pluginen om en spiller har en tillatelsesnode den ikke har sagt noe om med `player_set_permissions`, eller til å slutte med det. Spørsmålet kommer i et kall av typen `provider` med tomt mål. Inndataene er operasjonen, 0, som `u32`, spillerens håndtak som `u64` og noden, og resultatet er én byte: 1 hvis spilleren har den, 0 hvis ikke og 2 for ingen mening. Bare en annen plugins sjekk i global- eller server-omfanget venter på svaret, aldri en i en region. Svaret gjelder til pluginen kaller `player_set_permissions` for spilleren eller denne funksjonen. Svarer flere plugins, blir den som kalte denne sist, spurt.
+Sprawia, że serwer pyta wtyczkę, czy gracz ma węzeł uprawnień, o którym nic nie powiedziała przez `player_set_permissions`, albo przestaje pytać. Pytanie to wywołanie rodzaju `provider` z pustym celem: dane wejściowe to operacja 0 jako `u32`, uchwyt gracza jako `u64` i węzeł, a wyjściowe to jeden bajt: 1, jeśli gracz go ma, 0, jeśli nie, i 2 w przypadku braku zdania. Na odpowiedź czeka tylko sprawdzenie przez inną wtyczkę w zakresie globalnym lub serwera, nigdy w regionie. Odpowiedź jest pamiętana, dopóki wtyczka nie wywoła `player_set_permissions` dla tego gracza lub tej funkcji. Jeśli odpowiada kilka wtyczek, pytana jest ta, która wywołała tę funkcję ostatnia.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -119,13 +119,13 @@ int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `on` | `bool` | Om den skal spørres. |
+| `on` | `bool` | Czy ją pytać. |
 
 W razie powodzenia zwraca 0.
 
 ## permission_nodes
 
-Tillatelsesnodene pluginene har registrert, og de kommandoene deres krever, for en plugin som sier hvem som har dem. En NBT-samling: `version`, en long som endres når en node kommer til eller forsvinner, og med mindre den er `seen`, `nodes`, en samling med en byte for hver node, dens `PermissionDefault`. En node ingen plugin har registrert, har `op_level_4`.
+Węzły uprawnień zarejestrowane przez wtyczki i wymagane przez ich polecenia, dla wtyczki określającej, kto je ma. Złożony tag NBT: `version`, czyli long zmieniający się przy dodaniu lub usunięciu węzła, a jeśli nie jest równy `seen`, także `nodes`, czyli złożony tag z bajtem dla każdego węzła, jego `PermissionDefault`. Węzeł, którego nie zarejestrowała żadna wtyczka, ma `op_level_4`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -137,13 +137,13 @@ int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_pt
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `seen` | `u64` | Versjonen pluginen allerede har, eller 0. |
+| `seen` | `u64` | Wersja, którą wtyczka już ma, lub 0. |
 
-Wynik: `bytes`. Nodene, en NBT-samling.
+Wynik: `bytes`. Węzły, złożony tag NBT.
 
 ## permission_set_default
 
-Registrerer en tillatelsesnode etter at pluginen er lastet, eller endrer standardverdien til en den har registrert. Det gjelder med en gang, også for kommandoene spillerne ser, og blir tatt tilbake hvis kallet feiler.
+Rejestruje węzeł uprawnień po wczytaniu wtyczki lub zmienia domyślną wartość zarejestrowanego przez nią. Obowiązuje od razu, także dla poleceń widocznych dla graczy, i zostaje cofnięte, jeśli wywołanie się nie powiedzie.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -155,7 +155,7 @@ int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr,
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `node` | `str` | Noden, for eksempel `homes.use`. |
-| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Hvem som har tillatelsen som standard. |
+| `node` | `str` | Węzeł uprawnienia, np. `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Kto domyślnie ma to uprawnienie. |
 
 W razie powodzenia zwraca 0.

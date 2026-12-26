@@ -30,7 +30,7 @@ Wynik: `u32`. ID stanu bloku w bieżącej sesji serwera.
 
 ## block_set
 
-Ustawia stan bloku w danej pozycji tak jak funkcja `setBlock` w podstawowej wersji gry z uwzględnieniem `flags`. Zmiana następuje po zakończeniu kroku, w którym wykonano wywołanie, i tylko w razie jego powodzenia. Zwrócenie błędu, awaria lub przekroczenie limitu czasu pozostawia bloki bez zmian. Serwer stosuje zmiany w kolejności wywołań w danym kroku. Ani samo wywołanie, ani kolejne funkcje obsługi w tym kroku nie odczytają jeszcze nowych stanów. Funkcja zwraca `out_of_region` dla innego świata lub pozycji poza regionem wywołania, `bad_argument` dla pozycji powyżej lub poniżej granic świata, nieprawidłowego stanu lub nieznanej flagi, `not_found`, jeśli chunk nie jest w pełni wczytany, `budget_exceeded` po przekroczeniu 32,768 bloków w jednym wywołaniu, wliczając wywołane usługi, oraz `wrong_phase` w wywołaniu `mob_ai`, `combat`, `block_rules` lub dostawcy uprawnień. Jeśli inna wtyczka zabrania zmiany na danym obszarze (`world_guards_set`), blok pozostaje bez zmian.
+Ustawia stan bloku na podanej pozycji tak jak `setBlock` z `flags` w podstawowej wersji gry, na końcu kroku, w którym nastąpiło wywołanie, i tylko wtedy, gdy się ono powiedzie. Wywołanie, które zwróci błąd, ulegnie awarii lub przekroczy czas, niczego nie ustawia. Wywołania z jednego kroku ustawiają bloki w swojej kolejności, więc ani to wywołanie, ani kolejne funkcje obsługi w tym kroku nie odczytają jeszcze zmian. Zwraca `out_of_region` dla innego świata lub pozycji poza regionem wywołania, `bad_argument` dla pozycji nad światem lub pod nim, nieprawidłowego stanu albo nieznanej flagi, `not_found`, gdy chunk nie jest w pełni wczytany, `budget_exceeded` powyżej 32,768 bloków w jednym wywołaniu razem z jego usługami lub powyżej 262,144 w zakresie `server`, a także `wrong_phase` w wywołaniu `mob_ai`, `combat` lub `block_rules` albo wywołaniu dostawcy uprawnień. Jeśli zmianę blokuje obszar innej wtyczki (`world_guards_set`), blok pozostaje bez zmian.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -356,7 +356,7 @@ W razie powodzenia zwraca 0.
 
 ## block_look
 
-Biomet, lyset, redstone-signalene og klimaet til en blokk, og om en tilstand kunne stått der. Det er slik verdenen er mens kallet kjører, så det kallet selv gjorde med blokker er ikke med. Gir det `block_get` gir når den ikke kan lese blokken, og det gjelder over og under verdenen også.
+Biom, światło, sygnały czerwonego kamienia i klimat bloku oraz to, czy dany stan mógłby się tam utrzymać. Odpowiada stanowi świata w trakcie wywołania, więc nie uwzględnia zmian bloków dokonanych przez to wywołanie. Zwraca to samo co `block_get`, jeśli nie można odczytać bloku, także nad światem i pod nim.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -368,15 +368,15 @@ int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_p
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
-| `state` | `u32` | Tilstanden `stands` handler om. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym regionie. |
+| `state` | `u32` | Stan, którego dotyczy `stands`. |
 
-Wynik: [`layout:BlockLook`](types.md#blocklook). Hvordan blokken er.
+Wynik: [`layout:BlockLook`](types.md#blocklook). Właściwości tego miejsca.
 
 ## block_act
 
-Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er ferdig, i tur og orden med blokkene kallet setter. Gir det samme som `block_set`, og `bad_argument` for noe annet enn det som står her. Uten `console` gir `data` `denied` for de samme blokkene som `block_entity_nbt_merge`.
+Wykonuje na bloku czynność tak, jak robi to gra, na końcu kroku, w którym nastąpiło wywołanie, w kolejności wspólnej z blokami ustawianymi przez wywołanie. Zwraca to samo co `block_set` oraz `bad_argument` dla wszystkiego, czego tu nie wymieniono. Bez `console` akcja `data` zwraca `denied` dla tych samych bloków co `block_entity_nbt_merge`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -388,15 +388,15 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
-| `act` | `bytes` | Et NBT-compound der `act` sier hva. `break` knuser blokken med gjenstanden `tool`, som kan utelates, og lar væsken den holdt bli igjen: med det den slipper for verktøyet hvis `drop` er 1, partiklene og lyden hvis `effect` er det, og erfaringen hvis `experience` er det. `meal` bruker beinmel på siden `face`: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst. `tick`, `random_tick` og `fluid_tick` ticker den. `data` gir blokkentiteten alle dataene i `data` i stedet for dem den har. `event` viser nivåhendelsen `event` der, med `data` til den, eller med sangen på platen `record`. `biome` gir den biomet med registeroppføringen `biome`. `work` får den til å gjøre det den er til for, etter `what`: `ring` ringer med en klokke på siden `face`, `play` og `stop` starter og stopper platen i en platespiller, `eject` tar den ut, `bloom` får en sculk-katalysator til å spre `charge` med sculk, høyst 32000, fra stedet `at`, en int-array med x, y og z, `shriek` får en sculk-hyler til å varsle spilleren `by`, og `wobble` får en dekorert krukke til å vugge som når noe legges i, eller med `face` 1 som når ingenting gjør det. `by` er håndtaket til en enhet og kan utelates for en klokke. `lid` holder lokket på en kiste, en tønne eller en shulkerboks åpent hvis `open` er 1, som om én spiller til hadde den åpen, og slipper det hvis det er 0. `neighbor` sier fra til den om at blokken ved siden av, som var i tilstanden `state`, er endret. `place` lar den gjøre det den gjør når den settes i stedet for tilstanden `state`. `placed` lar den gjøre det den gjør når den er plassert med gjenstanden `item`, som kan utelates: sette den andre halvdelen av en seng eller en dør, eller la en forsterker se på inngangen sin. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym regionie. |
+| `act` | `bytes` | Złożony tag NBT, którego `act` określa czynność. `break` niszczy blok przedmiotem `tool`, który można pominąć, i zostawia zawarty w nim płyn: z łupami odpowiednimi dla narzędzia, jeśli `drop` ma wartość 1, z cząsteczkami i dźwiękiem, jeśli `effect` ma wartość 1, oraz z doświadczeniem, jeśli `experience` ma wartość 1. `meal` używa mączki kostnej na ścianie `face`: 0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód. `tick`, `random_tick` i `fluid_tick` wykonują odpowiedni tick. `data` nadaje bytowi blokowemu wszystkie dane z `data` zamiast obecnych. `event` pokazuje tam zdarzenie poziomu `event` z `data` albo z utworem z płyty `record`. `biome` nadaje mu biom o wpisie rejestru `biome`. `work` każe mu zrobić to, do czego służy, zależnie od `what`: `ring` uderza w dzwon od strony `face`, `play` i `stop` włączają i wyłączają płytę w szafie grającej, `eject` ją wysuwa, `bloom` każe sculkowemu katalizatorowi rozprzestrzenić `charge` sculku, najwyżej 32000, z miejsca `at`, czyli tablicy int z x, y i z, `shriek` każe wrzeszczącemu blokowi ostrzec gracza `by`, a `wobble` kołysze ozdobnym dzbanem tak, jak gdy coś do niego trafia, lub z `face` 1, jak gdy nic nie trafia. `by` to uchwyt bytu i można go pominąć dla dzwonu. `lid` trzyma otwarte wieko skrzyni, beczki lub skrzyni shulkera, jeśli `open` ma wartość 1, jakby otworzył je jeszcze jeden gracz, a przy 0 je puszcza. `neighbor` informuje blok, że zmienił się sąsiedni blok, który miał stan `state`. `place` każe mu zrobić to, co robi, gdy zastępuje stan `state`. `placed` każe mu zrobić to, co robi po postawieniu z przedmiotu `item`, który można pominąć: ustawić drugą połowę łóżka lub drzwi albo sprawdzić wejście przekaźnika. |
 
 W razie powodzenia zwraca 0.
 
 ## block_drops
 
-Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. Det som er tilfeldig, trekkes på nytt hver gang. Gir det `block_get` gir når den ikke kan lese blokken, `budget_exceeded` for mer enn det er plass til, og `bad_argument` for en tilstand som ikke finnes.
+Co wypadłoby z bloku po zniszczeniu, bez jego niszczenia. Wartości losowe są za każdym razem losowane od nowa. Zwraca to samo co `block_get`, jeśli nie można odczytać bloku, `budget_exceeded`, jeśli wynik się nie mieści, oraz `bad_argument` dla nieprawidłowego stanu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -408,16 +408,16 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
-| `state` | `u32` | Tilstanden til blokken. |
-| `how` | `bytes` | Et NBT-compound: `tool`, gjenstanden den knuses med, `entity`, håndtaket til den som knuser den, og `data`, dataene til blokkentiteten. Alle kan utelates, og da er dataene de som er der, hvis blokken er det. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym regionie. |
+| `state` | `u32` | Stan bloku. |
+| `how` | `bytes` | Złożony tag NBT: `tool`, czyli użyty przedmiot, `entity`, czyli uchwyt tego, kto niszczy blok, i `data`, czyli dane bytu blokowego. Każde z nich można pominąć. Używane są wtedy dane z tego miejsca, jeśli blok tam jest. |
 
-Wynik: `bytes`. Et NBT-compound der `items` er gjenstandene.
+Wynik: `bytes`. Złożony tag NBT, którego `items` to przedmioty.
 
 ## block_outline
 
-Omrisset av en blokktilstand, slik en spiller som ser på den, ser det. `block_facts` har det man kan støte mot.
+Obrys stanu bloku widoczny dla patrzącego na niego gracza. Kształt kolizji podaje `block_facts`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -429,15 +429,15 @@ int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `state` | `u32` | Tilstanden. |
-| `x` | `i32` | X for blokken, som flytter noen planter. |
-| `z` | `i32` | Z for blokken. |
+| `state` | `u32` | Stan. |
+| `x` | `i32` | Współrzędna X bloku, która przesuwa niektóre rośliny. |
+| `z` | `i32` | Współrzędna Z bloku. |
 
-Wynik: `bytes`. Det laveste og det høyeste hjørnet av hver av boksene i blokken, seks little-endian `f64` hver.
+Wynik: `bytes`. Najniższy i najwyższy narożnik każdego z prostopadłościanów wewnątrz bloku, po sześć `f64` w formacie little-endian.
 
 ## block_update
 
-Gjør det som å sette blokken som står der med `flags` ville gjort, uten å sette den, når steget som gjorde kallet er ferdig: Naboene får vite om endringen, spillere som har chunken får blokken, og uten `known_shape` finner blokkene rundt formen sin på nytt. Rett etter at `block_set` satte blokken, er det den som får flaggene, så den settes én gang med alle sammen, men blokken den erstatter gjør ikke det den ellers gjør når den blir borte. Gir det samme som `block_set`.
+Robi to, co ustawienie z `flags` bloku, który już tam jest, ale bez jego ustawiania, na końcu kroku, w którym nastąpiło wywołanie: sąsiedzi dowiadują się o zmianie, gracze mający ten chunk otrzymują blok, a bez `known_shape` otaczające bloki na nowo przyjmują kształt. Tuż po ustawieniu tego bloku przez `block_set` to on przejmuje flagi, więc blok jest ustawiany raz z nimi wszystkimi, ale zastąpiony blok nie robi tego, co zwykle przy znikaniu. Zwraca to samo co `block_set`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -449,8 +449,8 @@ int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
-| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Hva som gjøres. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym regionie. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Co zostanie zrobione. |
 
 W razie powodzenia zwraca 0.

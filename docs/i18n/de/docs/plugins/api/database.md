@@ -1,17 +1,17 @@
 ---
-title: Databaser i datamappen
-description: Åpne SQLite-databaser i datamappen til pluginen, og les og endre det som ligger i dem.
+title: Datenbanken im Datenordner
+description: SQLite-Datenbanken im Datenordner öffnen und ihren Inhalt lesen und ändern.
 ---
 
-# Databaser i datamappen
+# Datenbanken im Datenordner
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-SQLite-databaser i pluginens datamappe, styrt ett kall om gangen slik SQLites eget grensesnitt er. Det er for kode som har med sin egen databasedriver, som en plugin konvertert fra Java. `async_sql` er enklere, og holder ikke ticken igjen. SQL når ingen filer utenfor mappen: en `ATTACH` som `database_run` får alene, tar en sti i den, og enhver annen, som `VACUUM INTO`, bare en database i minnet. Hvert kall gir et svar som begynner med 33 byte, little-endian: resultatkoden fra SQLite (`i32`), flagg (`u8`: 1 for en åpen transaksjon, 2 der kallet mislyktes fordi SQLite ville ha ventet på en lås, som en annen av pluginens tilkoblinger kan ha, 4 for et kall som fortsetter utenfor ticken), `changes()`, `total_changes()` og ID-en til raden som sist ble satt inn (`i64` hver), og lengden på det SQLite sier om en feil (`u32`), som står på slutten av svaret. En feil i SQLite er også et slikt svar. Et kall som mislykkes, gir `bad_handle` for en database eller en setning som ikke finnes, `denied` for en sti utenfor mappen, og `budget_exceeded` over datamappens grenser. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter.
+SQLite-Datenbanken im Datenordner des Plugins, Aufruf für Aufruf gesteuert wie über die eigene Schnittstelle von SQLite. Das ist für Code gedacht, der einen Datenbanktreiber mitbringt, etwa ein aus Java konvertiertes Plugin. `async_sql` ist einfacher und hält den Tick nicht auf. SQL erreicht keine Datei außerhalb des Ordners: Ein `ATTACH`, das `database_run` allein erhält, nimmt einen Pfad darin an, und jedes andere, ebenso wie `VACUUM INTO`, nur eine Datenbank im Speicher. Jeder Aufruf liefert eine Antwort, die mit 33 Bytes in Little-Endian-Reihenfolge beginnt: der Ergebniscode von SQLite (`i32`), Flags (`u8`: 1 für eine offene Transaktion, 2, wenn der Aufruf fehlschlug, weil SQLite auf eine Sperre gewartet hätte, die eine andere Verbindung des Plugins haben kann, 4 für einen Aufruf, der außerhalb des Ticks weiterläuft), `changes()`, `total_changes()` und die ID der zuletzt eingefügten Zeile (je `i64`) sowie die Länge des Fehlertexts von SQLite (`u32`), der am Ende der Antwort steht. Auch ein Fehler von SQLite ist eine solche Antwort. Ein fehlgeschlagener Aufruf liefert `bad_handle` für eine unbekannte Datenbank oder Anweisung, `denied` für einen Pfad außerhalb des Ordners und `budget_exceeded` jenseits der Grenzen des Datenordners. Die Dauer dieser Aufrufe wird nicht auf die Budgets des Plugins angerechnet.
 
 ## database_open
 
-Åpner en database, eller lager den. Mappen den ligger i, må finnes. En plugin kan ha 64 åpne, og de lukkes sammen med den.
+Öffnet eine Datenbank oder legt sie an. Ihr Ordner muss vorhanden sein. Ein Plugin kann 64 offen haben. Sie werden mit ihm geschlossen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t p
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `path` | `str` | Filen, eller tomt for en database i minnet. |
-| `flags` | `u32` | Flaggene til SQLite: 1 for bare å lese, 2 for å lese og skrive, og 4 sammen med 2 for å lage en fil som mangler. 0 er det samme som 6. |
+| `path` | `str` | Die Datei oder leer für eine Datenbank im Arbeitsspeicher. |
+| `flags` | `u32` | Die Flags von SQLite: 1 nur lesen, 2 lesen und schreiben und 4 zusammen mit 2 eine fehlende Datei anlegen. 0 entspricht 6. |
 
-Ergebnis: `bytes`. Et svar med nummeret til databasen (`u32`), til de andre kallene.
+Ergebnis: `bytes`. Eine Antwort mit der Nummer der Datenbank (`u32`) für die anderen Aufrufe.
 
 ## database_close
 
-Lukker en database og fjerner setningene dens. En transaksjon som står åpen, rulles tilbake.
+Schließt eine Datenbank und verwirft ihre Anweisungen. Eine offene Transaktion wird zurückgerollt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,13 +42,13 @@ int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `database` | `u32` | Databasen. |
+| `database` | `u32` | Die Datenbank. |
 
-Ergebnis: `bytes`. Et svar.
+Ergebnis: `bytes`. Eine Antwort.
 
 ## database_run
 
-Kjører alle setningene i en tekst, uten å gi radene deres.
+Führt alle Anweisungen eines Texts aus, ohne ihre Zeilen zu liefern.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,15 +60,15 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `database` | `u32` | Databasen. |
-| `sql` | `bytes` | Setningene, i UTF-8. |
-| `later` | `bool` | Om den kan fortsette utenfor ticken der den tar lang tid, slik en commit som venter på disken gjør. Svaret har da flagg 4 og et nummer (`u32`) til `database_result`, og andre kall på databasen venter på den. Et kall fra en native plugin gjør det aldri. |
+| `database` | `u32` | Die Datenbank. |
+| `sql` | `bytes` | Die Anweisungen in UTF-8. |
+| `later` | `bool` | Ob der Aufruf außerhalb des Ticks weiterlaufen darf, wenn er lange dauert, etwa bei einem Commit, der auf den Datenträger wartet. Die Antwort hat dann Flag 4 und eine Nummer (`u32`) für `database_result`, und andere Aufrufe für die Datenbank warten darauf. Bei einem nativen Plugin geschieht das nie. |
 
-Ergebnis: `bytes`. Et svar med hvor mange byte av teksten som er ferdige (`u32`), fram til setningen som mislyktes, hvis en gjorde det.
+Ergebnis: `bytes`. Eine Antwort damit, wie viele Bytes des Texts erledigt sind (`u32`), gegebenenfalls bis zur fehlgeschlagenen Anweisung.
 
 ## database_prepare
 
-Kompilerer den første setningen i en tekst.
+Kompiliert die erste Anweisung eines Texts.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -80,14 +80,14 @@ int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `database` | `u32` | Databasen. |
-| `sql` | `bytes` | Setningen, i UTF-8. |
+| `database` | `u32` | Die Datenbank. |
+| `sql` | `bytes` | Die Anweisung in UTF-8. |
 
-Ergebnis: `bytes`. Et svar med nummeret til setningen (`u32`), 0 der teksten ikke har noen, og så hvor mange parametere den har (`u32`), om den bare leser (`u8`), hvor mange kolonner radene har (`u32`), og navnet på hver av dem, med lengden (`u32`) først.
+Ergebnis: `bytes`. Eine Antwort mit der Nummer der Anweisung (`u32`), 0, wenn der Text keine enthält, dann der Anzahl ihrer Parameter (`u32`), ob sie nur liest (`u8`), der Anzahl der Spalten ihrer Zeilen (`u32`) und deren Namen mit vorangestellter Länge (`u32`).
 
 ## database_step
 
-Kjører en setning til den er ferdig eller har gitt nok rader. Koden i svaret er 100 fra SQLite der det kan være flere, og 101 ved slutten.
+Führt eine Anweisung aus, bis sie endet oder genug Zeilen geliefert hat. Der Code der Antwort ist 100 von SQLite, wenn es mehr geben kann, und am Ende 101.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -99,17 +99,17 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `statement` | `u32` | Setningen. |
-| `start` | `bool` | Om den begynner på nytt, med verdiene i `values`. Ellers fortsetter den der den stoppet. |
-| `values` | `bytes` | En verdi for hver parameter: en byte for hva den er, og så verdien. 0 er null, 1 et heltall (`i64`), 2 et desimaltall (`f64`), og 3 en tekst og 4 en blob, hver med lengden (`u32`) først. |
-| `most` | `u32` | Den stopper etter raden som får dem over så mange byte, så 0 er én rad. |
-| `later` | `bool` | Om den kan fortsette utenfor ticken der den tar lang tid, slik en commit som venter på disken gjør. Svaret har da flagg 4 og et nummer (`u32`) til `database_result`, og andre kall på databasen venter på den. Et kall fra en native plugin gjør det aldri. |
+| `statement` | `u32` | Die Anweisung. |
+| `start` | `bool` | Ob sie neu beginnt, mit den Werten in `values`. Sonst macht sie dort weiter, wo sie angehalten hat. |
+| `values` | `bytes` | Ein Wert für jeden Parameter: ein Byte für seine Art, dann der Wert. 0 ist null, 1 eine Ganzzahl (`i64`), 2 eine Kommazahl (`f64`), 3 ein Text und 4 ein Blob, beide mit vorangestellter Länge (`u32`). |
+| `most` | `u32` | Sie stoppt nach der Zeile, mit der so viele Bytes überschritten werden. 0 ergibt also eine Zeile. |
+| `later` | `bool` | Ob der Aufruf außerhalb des Ticks weiterlaufen darf, wenn er lange dauert, etwa bei einem Commit, der auf den Datenträger wartet. Die Antwort hat dann Flag 4 und eine Nummer (`u32`) für `database_result`, und andere Aufrufe für die Datenbank warten darauf. Bei einem nativen Plugin geschieht das nie. |
 
-Ergebnis: `bytes`. Et svar med hvor mange kolonner radene har og hvor mange rader det er (`u32` hver), og så verdiene i hver rad, som i `values`. Et desimaltall har teksten SQLite har for det, etter seg, med lengden (`u32`) først.
+Ergebnis: `bytes`. Eine Antwort mit der Anzahl der Spalten und der Anzahl der Zeilen (je `u32`), dann den Werten jeder Zeile wie in `values`. Auf eine Kommazahl folgt ihr Text laut SQLite mit vorangestellter Länge (`u32`).
 
 ## database_reset
 
-Lar en setning gå tilbake til starten og gi fra seg låsene sine, eller fjerner den. Koden i svaret er det det siste steget mislyktes med, eller 0.
+Setzt eine Anweisung auf den Anfang zurück und gibt ihre Sperren frei oder verwirft sie. Der Code der Antwort ist der Fehler ihres letzten Schritts oder 0.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -121,14 +121,14 @@ int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t dro
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `statement` | `u32` | Setningen. |
-| `drop` | `bool` | Om den skal fjernes. |
+| `statement` | `u32` | Die Anweisung. |
+| `drop` | `bool` | Ob sie verworfen wird. |
 
-Ergebnis: `bytes`. Et svar.
+Ergebnis: `bytes`. Eine Antwort.
 
 ## database_set
 
-Endrer en innstilling for tilkoblingen til en database.
+Ändert eine Einstellung der Verbindung einer Datenbank.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -140,15 +140,15 @@ int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t settin
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `database` | `u32` | Databasen. |
-| `setting` | `u32` | 0 for hvor mange millisekunder den venter på låsen til et annet program, 1 for å stoppe setningene som er i gang, og fra 16 for grensene i SQLite, etter numrene deres i SQLite pluss 16. |
-| `value` | `i64` | Den nye verdien. En negativ endrer ingenting. |
+| `database` | `u32` | Die Datenbank. |
+| `setting` | `u32` | 0 für die Anzahl der Millisekunden, die sie auf die Sperre eines anderen Programms wartet, 1 zum Stoppen laufender Anweisungen und ab 16 für die Grenzen von SQLite, mit deren Nummern in SQLite plus 16. |
+| `value` | `i64` | Der neue Wert. Ein negativer ändert nichts. |
 
-Ergebnis: `bytes`. Et svar med det den var før (`i64`).
+Ergebnis: `bytes`. Eine Antwort mit dem vorherigen Wert (`i64`).
 
 ## database_columns
 
-Sier hvor kolonnene i radene til en setning kommer fra.
+Sagt, woher die Spalten der Zeilen einer Anweisung kommen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -160,13 +160,13 @@ int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* o
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `statement` | `u32` | Setningen. |
+| `statement` | `u32` | Die Anweisung. |
 
-Ergebnis: `bytes`. Et svar med hvor mange det er (`u32`), og for hver flagg (`u8`: 1 der den ikke kan være null, 2 for en primærnøkkel, 4 der den teller opp av seg selv), typen den ble laget med, og tabellen, hver med lengden (`u32`) først. De er tomme for en kolonne som ikke er rett fra en tabell.
+Ergebnis: `bytes`. Eine Antwort mit der Anzahl (`u32`) und für jede Spalte ihren Flags (`u8`: 1, wenn sie nicht null sein darf, 2 für einen Primärschlüssel, 4, wenn sie automatisch hochzählt), dem Typ, mit dem sie angelegt wurde, und ihrer Tabelle, beide mit vorangestellter Länge (`u32`). Bei einer Spalte, die nicht direkt aus einer Tabelle stammt, sind sie leer.
 
 ## database_copy
 
-Kopierer en database til en fil i datamappen, eller en slik fil over databasen, slik sikkerhetskopieringen i SQLite gjør.
+Kopiert eine Datenbank in eine Datei im Datenordner oder eine solche Datei über die Datenbank, wie die Sicherung von SQLite.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -178,16 +178,16 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `database` | `u32` | Databasen. |
-| `name` | `str` | Hvilken av databasene i tilkoblingen, som `main`. |
-| `path` | `str` | Filen. |
-| `restore` | `bool` | Om det går fra filen til databasen. |
+| `database` | `u32` | Die Datenbank. |
+| `name` | `str` | Welche Datenbank der Verbindung, etwa `main`. |
+| `path` | `str` | Die Datei. |
+| `restore` | `bool` | Ob von der Datei in die Datenbank kopiert wird. |
 
-Ergebnis: `bytes`. Et svar med hvor mange sider som ble kopiert (`u32`).
+Ergebnis: `bytes`. Eine Antwort mit der Anzahl der kopierten Seiten (`u32`).
 
 ## database_result
 
-Gir svaret på et kall som fortsatte utenfor ticken, én gang.
+Liefert einmal die Antwort eines Aufrufs, der außerhalb des Ticks weiterlief.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -199,7 +199,7 @@ int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, u
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `call` | `u32` | Nummeret til kallet. |
-| `wait` | `bool` | Om det skal ventes på det, noe som holder ticken igjen. |
+| `call` | `u32` | Die Nummer des Aufrufs. |
+| `wait` | `bool` | Ob darauf gewartet wird, was den Tick aufhält. |
 
-Ergebnis: `bytes`. Svaret på kallet, eller et nytt med flagg 4 mens det er i gang.
+Ergebnis: `bytes`. Die Antwort des Aufrufs oder, solange er läuft, erneut eine mit Flag 4.

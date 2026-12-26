@@ -206,7 +206,7 @@ Wynik: [`layout:PluginLimits`](types.md#pluginlimits). Limity.
 
 ## console_send
 
-Sender konsollen en melding: en linje i serverloggen uten pluginens navn foran, slik serveren skriver sine egne. En konsoll som viser farger, har meldingens, og loggfilen bare teksten, med oversettbare deler på serverens språk. Ett kall gir én linje, med linjeskiftene meldingen har. Den teller mot det et kall kan logge, akkurat som `log`. Det som svarer på en kommando, går med `command_reply`, som RCON også får.
+Wysyła wiadomość do konsoli: wiersz w dzienniku serwera bez nazwy wtyczki na początku, tak jak pisze sam serwer. Konsola obsługująca kolory pokazuje kolory wiadomości, a plik dziennika sam tekst, z częściami do tłumaczenia w słowach serwera. Jedno wywołanie tworzy jeden wpis z takimi podziałami wierszy, jakie ma wiadomość. Wlicza się do limitu wpisów wywołania tak samo jak `log`. Odpowiedź na polecenie wysyłaj przez `command_reply`, które otrzymuje także RCON.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -218,13 +218,13 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `message` | `bytes` | Meldingen som en NBT-tekstkomponent. |
+| `message` | `bytes` | Wiadomość jako komponent tekstowy NBT. |
 
 W razie powodzenia zwraca 0.
 
 ## part_running
 
-Sier hvilken del av pluginen som kjører herfra i dette kallet, for en plugin som består av flere, slik en pakke med konverterte plugins gjør. Hvis kallet feiler eller stoppes for tiden, drivstoffet eller minnet sitt, står navnet på delen som kjørte i loggen og rapporten, og den som brukte mest av kallets tid hvis det er en annen. Et tomt navn avslutter det, og hvert kall begynner uten noe.
+Informuje, która część wtyczki działa od tego miejsca w wywołaniu, dla wtyczki złożonej z kilku, np. pakietu przekonwertowanych. Jeśli wywołanie się nie powiedzie lub zostanie zatrzymane z powodu czasu, paliwa lub pamięci, dziennik i raport podają nazwę działającej części oraz tej, która zajęła najwięcej czasu wywołania, jeśli to inna. Pusta nazwa to kończy, a każde wywołanie zaczyna się bez nazwy.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,13 +236,13 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `name` | `str` | Navnet på delen, høyst 256 byte. Et kall kan navngi 256 deler. |
+| `name` | `str` | Nazwa części, najwyżej 256 bajtów. Wywołanie może podać 256 części. |
 
 W razie powodzenia zwraca 0.
 
 ## guards_logins
 
-Sier at pluginen sjekker hvem som får spille, slik en som ber spillerne om et passord gjør, eller at den ikke gjør det lenger. Når en plugin som har sagt det går av, på grunn av feilene sine eller fordi den sier det selv, får loggen og operatørene vite at innlogginger ikke sjekkes, eller hvilken annen plugin som fortsatt gjør det. En ny versjon sier det igjen når den lastes.
+Zgłasza, że wtyczka sprawdza, kto może grać, np. prosząc graczy o hasło, albo że już tego nie robi. Gdy taka wtyczka zostanie wyłączona z powodu błędów lub na własne żądanie, dziennik i operatorzy dowiadują się, że logowania nie są sprawdzane albo która inna wtyczka nadal to robi. Nowa wersja zgłasza to ponownie podczas wczytywania.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -254,7 +254,7 @@ int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `name` | `str` | Hva linjene kaller den, for en plugin som er satt sammen av flere, høyst 256 byte. Tomt for pluginens ID. |
-| `on` | `bool` | Om den sjekker dem. |
+| `name` | `str` | Jak nazywają ją komunikaty, w przypadku wtyczki złożonej z kilku, najwyżej 256 bajtów. Pusta wartość oznacza ID wtyczki. |
+| `on` | `bool` | Czy je sprawdza. |
 
 W razie powodzenia zwraca 0.
