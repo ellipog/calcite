@@ -246,7 +246,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | A client that has closed its half of a connection still gets its answer. | It doesn't: the connection counts as closed. Browsers, game clients and `curl` don't do that. | A half-closed connection in Calx's `std.net`. |
 | `ServerSocket` throws as soon as a port is taken. | The same, but while a plugin is reloaded or after a hot restart the server only opens the port once the new version has taken over. Then the first `accept` throws, and an `HttpServer` says so in the log. | Knowing sooner whether the port will be free. |
 | `HttpsServer` serves HTTPS. | `HttpsServer.create` throws an `IOException` that says so. A plain `HttpServer` works, and a proxy in front of it can have the certificate. | A plugin's certificate handed to the server, whose TLS then has it. |
-| `supportedOptions()` of a channel has 14 options on Linux, among them how often the system asks whether the other side is still there. | It has eight, and three for a `ServerSocketChannel`. | The rest, which the server would have to set. |
+| `supportedOptions()` of a socket or a channel, and that of `jdk.net.Sockets`, have 14 options on Linux, among them how often the system asks whether the other side is still there. | They have eight, and three for a `ServerSocket` or its channel. Setting one of the others throws, as Java does on a system without it. | The rest, which the server would have to set. |
 
 ## Arguments of commands
 
