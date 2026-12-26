@@ -9,7 +9,7 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 
 [ダウンロード](https://calcitemc.com/ja/download) · [ドキュメント](https://calcitemc.com/ja/docs) · [プラグイン](https://calcitemc.com/ja/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
+[English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## できること
 

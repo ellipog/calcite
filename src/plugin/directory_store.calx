@@ -31,6 +31,7 @@ import plugin.directory_members.{Creator, entry_head, entry_members, listed_apar
 import plugin.directory_review.{Decision, ReleaseVersion, Review, submission}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_TEXT_MAX, KeySet, TrustedKey, check_signature, lower_hex}
 import plugin.escape.{clipped, escaped}
+import plugin.manifest.{Version, VersionReq}
 import server.i18n.{Locale, directory_catalog_format, directory_catalog_old, directory_pin_not_release, directory_upload_changed, directory_upload_ci_account, directory_upload_ci_first, directory_upload_ci_repository, directory_upload_ci_token_used, directory_upload_ci_trigger, directory_upload_not_publisher, directory_upload_owned, directory_upload_taken, directory_upload_taken_down, directory_upload_version_taken}
 import std.bytes.{from_hex, hex}
 import std.fs
@@ -94,8 +95,11 @@ const UNIQUE_FAILED: i32 = 2067
 
 // The reviews columns `details_at` reads, in its order: these, and then `WHOLE_TEXTS` or
 // `SHORT_TEXTS`.
-const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at,revoked_provider,revoked_account,revoked_reason,taken_down"
+const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at,revoked_provider,revoked_account,revoked_reason,taken_down,(taken_down=0 AND sha256 IN (SELECT sha256 FROM creator_removals))"
 const WHOLE_TEXTS: str = "creator_submission,page"
+// The reviews the creator with provider ?1 and account ?2 sees: their own uploads, and what's
+// approved of the plugins they own.
+const CREATORS: str = "((provider=?1 AND account=?2) OR (decision='approved' AND id IN (SELECT id FROM owners WHERE provider=?1 AND account=?2)))"
 // Without the listing's description and translations, which can be 640 kB together.
 const SHORT_TEXTS: str = "json_remove(creator_submission,'$.listing.description','$.listing.translations'),NULL"
 
@@ -270,6 +274,19 @@ pub struct Listed {
     pub trend: i64 = 0
 }
 
+/// What a plugin's owner takes out of the store (CAL-3353), or what they would.
+pub struct TakenOut {
+    /// The approved releases, the first published first.
+    pub releases: List<Review> = List<Review>()
+    /// The uploads in review that go with the whole plugin.
+    pub uploads: List<Review> = List<Review>()
+    /// The version the store offers then, or none.
+    pub offered: String? = none
+    /// The plugins whose newest release needs one of `releases` and can't use any that's left, as ID
+    /// and name.
+    pub needed_by: List<(String, String)> = List<(String, String)>()
+}
+
 /// Everything the catalog keeps about one review that an admin reviews it by (CAL-1955).
 pub struct ReviewDetails {
     pub review: Review
@@ -299,6 +316,10 @@ pub struct ReviewDetails {
     pub revoked_reason: String?
     /// Whether it was taken down, which removed its bytes, rather than revoked.
     pub taken_down: bool
+    /// Whether its plugin's owner withdrew it (`take_out`), rather than an admin.
+    pub by_creator: bool
+    /// Whether another account than the one asking owns its plugin ID, in a creator's own lists.
+    pub another_owns: bool = false
     /// What its publisher sent with it, as `UploadDraft` gives it: `{"listing", "notes"}` from
     /// MCP, the draft's listing at its revision, `notes` and `tag` when they aren't empty, or none.
     pub submission: Json?
@@ -357,6 +378,10 @@ fn open_catalog(root: String) -> LiveDb ! StoreError {
         if let err(_) = db.close() {}
         fail e
     }
+    if let err(e) = add_creator_removals(db) {
+        if let err(_) = db.close() {}
+        fail e
+    }
     if let err(e) = add_media_pixels(db) {
         if let err(_) = db.close() {}
         fail e
@@ -383,6 +408,15 @@ fn add_media_pixels(db: Database) ! StoreError {
 // lists them.
 fn add_removed_reviews(db: Database) ! StoreError {
     try db.execute_script("CREATE TABLE IF NOT EXISTS removed_reviews (sha256 TEXT PRIMARY KEY NOT NULL);")
+}
+
+// creator_removals (CAL-3353): the releases their plugin's owner took out of the store, by SHA-256.
+// `revoked_at` and the account beside it say when and who. An admin's revoke or takedown removes
+// the row, as the withdrawal is theirs from then on. It isn't part of the format, as media_pixels
+// isn't: a store from before it takes each for an admin's revoke, and one it takes down keeps its
+// row, so a release taken down is never the creator's.
+fn add_creator_removals(db: Database) ! StoreError {
+    try db.execute_script("CREATE TABLE IF NOT EXISTS creator_removals (sha256 TEXT PRIMARY KEY NOT NULL);")
 }
 
 // media_removals (CAL-2113): the listing images whose public file is still to be removed, by
@@ -1091,22 +1125,38 @@ impl DirectoryStore {
         return some(try json_record(row[0].as_text() ?? String()))
     }
 
-    /// The publisher's uploads, or those of the plugin with ID `id` when it isn't empty, the
-    /// newest first, without their listings' descriptions and translations.
+    /// The publisher's uploads and the approved releases of the plugins they own, whoever uploaded
+    /// them (CAL-3362), or those of the plugin with ID `id` when it isn't empty, the newest first,
+    /// without their listings' descriptions and translations.
     pub fn creator_releases(self, owner: Owner, id: String) -> List<ReviewDetails> ! StoreError {
         var out: List<ReviewDetails> = []
-        for row in try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE provider=? AND account=? AND (?='' OR id=?) AND sha256 NOT IN (SELECT sha256 FROM removed_reviews) ORDER BY staged_at DESC, sha256 LIMIT 100",
-            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy())]) {
-            out.push(try details_at(row))
+        for row in try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE {CREATORS} AND (?3='' OR id=?3) AND sha256 NOT IN (SELECT sha256 FROM removed_reviews) ORDER BY staged_at DESC, sha256 LIMIT 100",
+            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy())]) {
+            out.push(try self.for_creator(try details_at(row), owner))
         }
         return out
     }
 
-    /// The publisher's upload `digest`, whole, or none when they have no such one.
+    /// The release `digest`, whole, when it's their upload, whatever its decision, or an approved
+    /// release of a plugin they own, or none.
     pub fn creator_release(self, owner: Owner, digest: String) -> ReviewDetails? ! StoreError {
-        let row = try self.db.query_one("SELECT {DETAIL_COLUMNS},{WHOLE_TEXTS} FROM reviews WHERE provider=? AND account=? AND sha256=?",
+        let row = try self.db.query_one("SELECT {DETAIL_COLUMNS},{WHOLE_TEXTS} FROM reviews WHERE {CREATORS} AND sha256=?3",
             [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(digest.copy())]) else return none
-        return some(try details_at(row))
+        return some(try self.for_creator(try details_at(row), owner))
+    }
+
+    // `d` as the creator `asker` reads it: who owns its ID now, and when another account uploaded
+    // it, without the draft, notes and tag that account sent with it, what an admin told that
+    // account and which CI run it came from.
+    fn for_creator(self, d: own ReviewDetails, asker: Owner) -> ReviewDetails ! StoreError {
+        var out = d
+        if let owner = try self.owner(out.review.id.copy()) { out.another_owns = owner != asker }
+        if out.publisher != asker {
+            out.submission = none
+            out.feedback = none
+            out.ci = none
+        }
+        return out
     }
 
     /// One writer, including across processes. Readers need no lock. Published blobs go to
@@ -1429,25 +1479,18 @@ impl DirectoryStore {
         return out
     }
 
-    /// The review of `digest` when `asker` is the publisher it's staged for, or none.
-    pub fn upload_state(self, digest: String, asker: Owner) -> Review? ! StoreError {
-        if not digest_ok(digest.copy()) { return none }
-        let row = try self.db.query_one("SELECT id,release,decision FROM reviews WHERE sha256=? AND provider=? AND account=?",
-            [Value.Text(digest.copy()), Value.Text(asker.provider.copy()), Value.Text(asker.account.copy())]) else return none
-        return some(try review_at(row, digest))
-    }
-
     /// Up to `limit`, at most `PAGE_MAX`, of the reviews staged for `asker`, whatever their
-    /// decision, by SHA-256, after `after` when given: the uploads `upload_state` gives them, but
-    /// for rejected ones whose entry they removed, without their listings' descriptions and
-    /// translations.
+    /// decision, by SHA-256, after `after` when given: what `creator_release` gives them, but for
+    /// rejected ones whose entry they removed, without their listings' descriptions and
+    /// translations. The approved releases of the plugins they own are among them, whoever
+    /// uploaded those (CAL-3362).
     pub fn uploads_of(self, asker: Owner, after: String?, limit: usize) -> List<ReviewDetails> ! StoreError {
         let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
-        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE provider=?1 AND account=?2 AND (?3 IS NULL OR sha256 > ?3) AND sha256 NOT IN (SELECT sha256 FROM removed_reviews) ORDER BY sha256 LIMIT ?4",
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE {CREATORS} AND (?3 IS NULL OR sha256 > ?3) AND sha256 NOT IN (SELECT sha256 FROM removed_reviews) ORDER BY sha256 LIMIT ?4",
             [Value.Text(asker.provider.copy()), Value.Text(asker.account.copy()), from, Value.Int(i64.wrap(u64(limit.min(PAGE_MAX))))])
         var out: List<ReviewDetails> = []
         for row in rows {
-            out.push(try details_at(row))
+            out.push(try self.for_creator(try details_at(row), asker))
         }
         return out
     }
@@ -1487,7 +1530,7 @@ impl DirectoryStore {
 
     /// The last `limit`, at most `DECIDED_MAX`, reviews decided, newest decision first.
     pub fn decided(self, limit: usize) -> List<ReviewDetails> ! StoreError {
-        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{WHOLE_TEXTS} FROM reviews WHERE decision<>'pending' ORDER BY decided_at DESC, sha256 LIMIT ?",
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{WHOLE_TEXTS} FROM reviews WHERE decision<>'pending' ORDER BY max(decided_at,coalesce(revoked_at,0)) DESC, sha256 LIMIT ?",
             [Value.Int(i64.wrap(u64(limit.min(DECIDED_MAX))))])
         var out: List<ReviewDetails> = []
         for row in rows {
@@ -1771,11 +1814,128 @@ impl DirectoryStore {
         return true
     }
 
+    /// What `take_out` would do now, changing nothing.
+    pub fn taking_out(self, owner: Owner, id: String, digest: String?) -> TakenOut? ! StoreError {
+        if try self.owner(id.copy()) != some(owner.copy()) { return none }
+        var out = TakenOut {}
+        var before: List<Version> = []
+        var left: List<Version> = []
+        for row in try self.db.query("SELECT sha256,release,published FROM reviews WHERE id=? AND decision='approved' AND revoked_at IS NULL ORDER BY publication_order, sha256", [Value.Text(id.copy())]) {
+            let sha = row[0].as_text() else fail StoreError.InvalidRecord
+            let text = row[1].as_text() else fail StoreError.InvalidRecord
+            let version = match Version.parse(text.copy()) {
+                ok(v) => v,
+                err(_) => fail StoreError.InvalidRecord,
+            }
+            let listed = row[2].as_int() == some(1)
+            if listed { before.push(version.copy()) }
+            if digest == none or digest == some(sha.copy()) {
+                out.releases.push(Review { id: id.copy(), version: text, sha256: sha, decision: Decision.ManuallyApproved })
+            } else if listed {
+                left.push(version)
+                out.offered = some(text)
+            }
+        }
+        if out.releases.is_empty() { return none }
+        if digest == none {
+            // What another account has in review isn't the owner's to see or withdraw, as a former
+            // owner's, and can't be approved while the ID isn't that account's.
+            for row in try self.db.query("SELECT sha256,release FROM reviews WHERE id=? AND decision='pending' AND provider=? AND account=? ORDER BY sha256",
+                [Value.Text(id.copy()), Value.Text(owner.provider.copy()), Value.Text(owner.account.copy())]) {
+                let sha = row[0].as_text() else fail StoreError.InvalidRecord
+                let text = row[1].as_text() else fail StoreError.InvalidRecord
+                out.uploads.push(Review { id: id.copy(), version: text, sha256: sha, decision: Decision.Pending })
+            }
+        }
+        out.needed_by = try self.left_without(id, before, left)
+        return some(out)
+    }
+
+    // The plugins whose newest listed release needs `id` at a version that's in `before` and at none
+    // in `left`, as ID and name. A soft dependency isn't in an entry.
+    fn left_without(self, id: String, before: List<Version>, left: List<Version>) -> List<(String, String)> ! StoreError {
+        var out: List<(String, String)> = []
+        for row in try self.db.query(#"
+            SELECT r.id,r.entry FROM reviews r WHERE r.id<>?1 AND r.published=1 AND r.revoked_at IS NULL AND instr(r.entry,'"' || ?1 || '"')>0
+            AND r.publication_order=(SELECT max(publication_order) FROM reviews WHERE id=r.id AND published=1 AND revoked_at IS NULL) ORDER BY r.id
+            "#, [Value.Text(id.copy())]) {
+            let other = row[0].as_text() else fail StoreError.InvalidRecord
+            let entry = try json_record(row[1].as_text() ?? String())
+            let Json.Array(rows) = entry.get(String("compatibility")) ?? Json.Null else continue
+            var stuck = false
+            for line in rows {
+                let needs = (line.pointer(String("/server/dependencies")) ?? Json.Null).get(id.copy()) ?? Json.Null
+                let text = needs.as_str() else continue
+                let req = match VersionReq.parse(text) {
+                    ok(r) => r,
+                    err(_) => continue,
+                }
+                stuck = stuck or (before.any(|v| req.matches(v)) and not left.any(|v| req.matches(v)))
+            }
+            if stuck {
+                let name = (entry.get(String("name")) ?? Json.Null).as_str() ?? other.copy()
+                out.push((other, name))
+            }
+        }
+        return out
+    }
+
+    /// Takes the approved release `digest` of the plugin `id` out of the store for good at `now`, or
+    /// all of them with `owner`'s uploads in review when there's no digest, for `owner`, who has to
+    /// own the ID (CAL-3353). They're withdrawn as `revoke` withdraws them, and the next index says that their
+    /// creator did it. An admin can still revoke one or take it down, which it is from then on. The
+    /// ID stays theirs. None, and nothing done, when it isn't theirs or nothing of it is left to take
+    /// out.
+    pub fn take_out(self, owner: Owner, id: String, digest: String?, now: i64) -> TakenOut? ! StoreError {
+        try self.db.begin()
+        var public: List<(String, MediaType)> = []
+        let out = match self.out_taken(owner, id, digest, now, mut public) {
+            ok(t) => t,
+            err(e) => {
+                self.db.undo_unmended()
+                fail e
+            },
+        }
+        try self.db.commit_unmended()
+        let done = out else return none
+        self.note_hidden(public)
+        // The next open removes one that can't be removed now.
+        for u in done.uploads {
+            if let err(_) = self.drop_staged(u.sha256.copy()) {}
+        }
+        return some(done)
+    }
+
+    // In a transaction: what `take_out` does to the catalog, and the images shown with it until then.
+    fn out_taken(self, owner: Owner, id: String, digest: String?, now: i64, public: mut List<(String, MediaType)>) -> TakenOut? ! StoreError {
+        let plan = try self.taking_out(owner, id.copy(), digest) else return none
+        // The images are the ID's, so any of its releases gives them.
+        public.extend(self.shown_with(plan.releases[0].sha256.copy()))
+        for r in plan.releases {
+            let changed = try self.db.execute("UPDATE reviews SET revoked_at=?,revoked_provider=?,revoked_account=?,revoked_reason=NULL WHERE sha256=? AND decision='approved' AND revoked_at IS NULL",
+                [Value.Int(now), Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(r.sha256.copy())])
+            if changed != 1 { fail StoreError.InvalidRecord }
+            _ = try self.db.execute("INSERT INTO creator_removals(sha256) VALUES(?)", [Value.Text(r.sha256.copy())])
+        }
+        for u in plan.uploads {
+            _ = try self.db.execute("DELETE FROM reviews WHERE sha256=? AND decision='pending'", [Value.Text(u.sha256.copy())])
+        }
+        try self.forget_activity(plan.releases[0].sha256.copy())
+        return some(plan)
+    }
+
+    /// Whether the index lists the release `digest`, or says that its creator took it out: then an
+    /// admin's revoke or takedown changes what it says.
+    pub fn index_follows(self, digest: String) -> bool ! StoreError {
+        return try self.db.query_one("SELECT 1 FROM reviews WHERE sha256=? AND published=1 AND (revoked_at IS NULL OR (taken_down=0 AND sha256 IN (SELECT sha256 FROM creator_removals)))",
+            [Value.Text(digest.copy())]) != none
+    }
+
     /// Withdraws the approved release `digest` for good, by `admin` at `now`: it's no longer
     /// installed, offered as an update or downloaded, and the next index lists it as withdrawn
     /// if it was published. Its ID and release version stay taken, and its bytes are kept. The
-    /// catalog records `reason`, when one is given. False when it isn't approved or is revoked
-    /// already. Once none of its plugin ID's releases is listed, the ID's page views and saves go,
+    /// catalog records `reason`, when one is given. One its creator took out is the admin's withdrawal
+    /// from then on. False when it isn't approved or an admin withdrew it already. Once none of its plugin ID's releases is listed, the ID's page views and saves go,
     /// and each image that was public with it is noted, for the operator to purge from caches.
     pub fn revoke(self, digest: String, admin: Owner, reason: String?, now: i64) -> bool ! StoreError {
         if admin.problem() != none or not digest_ok(digest.copy()) {
@@ -1783,16 +1943,30 @@ impl DirectoryStore {
         }
         let public = self.shown_with(digest.copy())
         let why = if let r = reason { Value.Text(r.copy()) } else { Value.Null }
+        try self.db.begin()
+        let changed = match self.revoked(digest.copy(), admin, why, now) {
+            ok(c) => c,
+            err(e) => {
+                self.db.undo_unmended()
+                fail e
+            },
+        }
+        try self.db.commit_unmended()
+        if changed { self.note_hidden(public) }
+        return changed
+    }
+
+    // In a transaction: what `revoke` does to the catalog.
+    fn revoked(self, digest: String, admin: Owner, reason: Value, now: i64) -> bool ! StoreError {
         let changed = try self.db.execute(#"
             UPDATE reviews SET revoked_at=?,revoked_provider=?,revoked_account=?,revoked_reason=?
-            WHERE sha256=? AND decision='approved' AND revoked_at IS NULL
+            WHERE sha256=? AND decision='approved' AND (revoked_at IS NULL OR (taken_down=0 AND sha256 IN (SELECT sha256 FROM creator_removals)))
             "#,
-            [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), why, Value.Text(digest.copy())])
-        if changed == 1 {
-            self.note_hidden(public)
-            try self.forget_activity(digest.copy())
-        }
-        return changed == 1
+            [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), reason.copy(), Value.Text(digest.copy())])
+        if changed != 1 { return false }
+        _ = try self.db.execute("DELETE FROM creator_removals WHERE sha256=?", [Value.Text(digest.copy())])
+        try self.forget_activity(digest)
+        return true
     }
 
     // The images and trailers anyone may see on the listing the release `digest` is part of, and
@@ -1858,8 +2032,9 @@ impl DirectoryStore {
     // the removal its public bytes are owed.
     fn release_taken_down(self, digest: String, changes: bool, admin: Owner, reason: String, now: i64) ! StoreError {
         if changes {
-            _ = try self.db.execute("UPDATE reviews SET revoked_at=coalesce(revoked_at,?1),revoked_provider=?2,revoked_account=?3,revoked_reason=?4,taken_down=1 WHERE sha256=?5",
+            _ = try self.db.execute("UPDATE reviews SET revoked_at=CASE WHEN revoked_at IS NULL OR sha256 IN (SELECT sha256 FROM creator_removals) THEN ?1 ELSE revoked_at END,revoked_provider=?2,revoked_account=?3,revoked_reason=?4,taken_down=1 WHERE sha256=?5",
                 [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Text(reason.copy()), Value.Text(digest.copy())])
+            _ = try self.db.execute("DELETE FROM creator_removals WHERE sha256=?", [Value.Text(digest.copy())])
             try self.forget_activity(digest.copy())
         }
         try self.owe_removal(digest, BUNDLE_EXT)
@@ -2044,7 +2219,7 @@ impl DirectoryStore {
             listed.push(Json.Object(m))
         }
         var pulled: List<Json> = []
-        for row in try self.db.query("SELECT publication_order,id,release,sha256 FROM reviews WHERE published=1 AND revoked_at IS NOT NULL ORDER BY publication_order") {
+        for row in try self.db.query("SELECT publication_order,id,release,sha256,taken_down=0 AND sha256 IN (SELECT sha256 FROM creator_removals) FROM reviews WHERE published=1 AND revoked_at IS NOT NULL ORDER BY publication_order") {
             let order = row[0].as_int() else fail StoreError.InvalidRecord
             if pulled.len() == INDEX_RELEASES_MAX {
                 fail StoreError.Signing("the index would list more than {INDEX_RELEASES_MAX} withdrawn releases")
@@ -2057,6 +2232,7 @@ impl DirectoryStore {
             m.insert(String("id"), Json.Str(id))
             m.insert(String("version"), Json.Str(version))
             m.insert(String("sha256"), Json.Str(digest))
+            if row[4].as_int() == some(1) { m.insert(String("by"), Json.Str(String("creator"))) }
             pulled.push(Json.Object(m))
         }
         var doc = LinkedMap<String, Json>()
@@ -2686,8 +2862,8 @@ fn details_at(row: List<Value>) -> ReviewDetails ! StoreError {
     let publisher = owner_at(row, 9) else fail StoreError.InvalidRecord
     let staged_at = row[11].as_int() else fail StoreError.InvalidRecord
     let published_at = if row[17].as_int() == some(1) { row[18].as_int() } else { none }
-    let sent = if let raw = row[24].as_text() { some(try json_record(raw)) } else { none }
-    let translations = if let raw = row[25].as_text() { (try json_record(raw)).get(String("translations")) } else { none }
+    let sent = if let raw = row[25].as_text() { some(try json_record(raw)) } else { none }
+    let translations = if let raw = row[26].as_text() { (try json_record(raw)).get(String("translations")) } else { none }
     return ReviewDetails {
         review: review,
         size: size,
@@ -2706,6 +2882,7 @@ fn details_at(row: List<Value>) -> ReviewDetails ! StoreError {
         revoked_by: owner_at(row, 20),
         revoked_reason: row[22].as_text(),
         taken_down: row[23].as_int() == some(1),
+        by_creator: row[24].as_int() == some(1),
         submission: sent,
         translations: translations,
     }

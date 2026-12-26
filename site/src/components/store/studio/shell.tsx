@@ -18,6 +18,7 @@ import {
 	projectsOf,
 	publisherName,
 	removeProject as deleteProject,
+	takeOut as takeOutOfStore,
 	saveDraft as putDraft,
 	saveProfile as putProfile,
 	uploads as loadUploads,
@@ -58,6 +59,8 @@ interface StudioValue {
 	/** Answers `draft` when a release is approved, so only the draft went. */
 	removeProject: (id: string) => Promise<true | 'draft'>;
 	withdraw: (u: Upload) => Promise<void>;
+	/** Takes a release out of the store, or without one the whole plugin, and says whether the store's index shows it. */
+	takeOut: (id: string, sha256?: string) => Promise<boolean>;
 	profile: Profile;
 	saveProfile: (p: Profile) => Promise<void>;
 	reload: () => Promise<void>;
@@ -209,6 +212,16 @@ export function StudioShell({ children }: { children: ReactNode }) {
 		},
 		[token, reloadBoth],
 	);
+	const takeOut = useCallback(
+		async (id: string, sha256?: string) => {
+			try {
+				return (await takeOutOfStore(token, id, sha256)).served !== false;
+			} finally {
+				await reloadBoth();
+			}
+		},
+		[token, reloadBoth],
+	);
 	const saveProfile = useCallback(async (p: Profile) => setProfile(await putProfile(token, p)), [token]);
 
 	const projects = useMemo(() => projectsOf(list ?? [], drafts), [list, drafts]);
@@ -231,7 +244,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 			outcomeRef={statusRef}
 		>
 			<StudioContext.Provider
-				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, opened, openDraft, saveDraft, removeProject, withdraw, profile, saveProfile, reload, version, run, fail, busy }}
+				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, opened, openDraft, saveDraft, removeProject, withdraw, takeOut, profile, saveProfile, reload, version, run, fail, busy }}
 			>
 				{children}
 			</StudioContext.Provider>

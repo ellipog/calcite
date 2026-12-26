@@ -265,6 +265,62 @@ pub fn on_result(ctx: ServerCtx, e: Event) ! AbiError {
 }
 "#
 
+// Changes someone who isn't moving, for `crowd` to see after it.
+const NUDGER: str = #"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "nudger", api: "1.20")
+pub struct Nudger { on_move: OnMove }
+
+@on("player_move", priority: Priority.Early)
+pub fn on_move(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.player_set_food(try ctx.player_by_name("Bob"), 7, 1.0f32)
+}
+"#
+
+// Reads others as someone moves: by their handle before anything has listed them, then all of them.
+const CROWD: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "crowd", api: "1.20")
+pub struct Crowd {
+    on_move: OnMove
+    on_block: OnBlock
+}
+
+fn about(ctx: RegionCtx, p: Player) -> String ! AbiError {
+    let at = try ctx.player_location(p)
+    let same = (try ctx.entity_snapshot(try ctx.player_entity(p))).x == at.x
+    let linked = (try ctx.connection_info(try ctx.player_connection(p))).len() > 0
+    return "{try ctx.player_name(p)} at {at.x} with {(try ctx.player_food(p)).food}, {same}, {linked}"
+}
+
+fn tell(ctx: RegionCtx, e: Event, what: String) ! AbiError {
+    let p = e.player("player") else return
+    var names = List<String>()
+    let me = try about(ctx, p)
+    for one in try ctx.server_players() {
+        let other = Player { raw: one.player }
+        names.push(try about(ctx, other))
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{what}: {me} of {names.join("; ")}")
+}
+
+@on("player_move")
+pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
+    try tell(ctx, e, "move")
+}
+
+@on("player_move_block")
+pub fn on_block(ctx: RegionCtx, e: Event) ! AbiError {
+    try tell(ctx, e, "block")
+}
+"#
+
 fn copy_plugins(from: String, home: String, ids: List<str>) {
     let to = join(home.copy(), "plugins")
     make_dir_all(to.copy())!
@@ -551,19 +607,52 @@ fn rules(dir: String, runtime: String) {
     finished(mut rig)
 }
 
+// What a move's handlers read of the players who don't move: each as they are then, in the order they
+// joined, with what an earlier handler did to them, and again in the move's next event.
+fn crowd(dir: String, runtime: String) {
+    var rig = started(dir, runtime, ["crowd", "nudger"])
+    rig.console("gamerule spawn_mobs false")
+    let ann = rig.join("Ann")
+    let bob = rig.join("Bob")
+    let cat = rig.join("Cat")
+    for (name, x) in [("Ann", 0.5), ("Bob", 4.5), ("Cat", 8.5)] { rig.console("tp {name} {x} -60 0.5") }
+    rig.tick_n(3)
+    for c in [ann, bob, cat] { rig.accept_pending(c) }
+    rig.tick_n(2)
+    _ = said(mut rig)
+    // Bob's change is given as the packet ends, and Bob steps before Ann does again.
+    let to = |x: f64| packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: 0.5, flags: 1u8 }, State.Play)
+    rig.send(ann, to(0.75))
+    rig.tick()
+    let first = said(mut rig)
+    let cat_at = "Cat at 8.5 with 20, true, true"
+    assert(first == ["move: Ann at 0.5 with 20, true, true of Ann at 0.5 with 20, true, true; Bob at 4.5 with 7, true, true; {cat_at}"], "a move: {first}")
+    rig.send(bob, to(4.75))
+    rig.tick()
+    _ = said(mut rig)
+    rig.send(ann, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(ann, to(1.25))
+    rig.tick()
+    let second = said(mut rig)
+    let seen = "Ann at 0.75 with 20, true, true of Ann at 0.75 with 20, true, true; Bob at 4.75 with 7, true, true; {cat_at}"
+    assert(second == ["move: {seen}", "block: {seen}"], "a move into a block: {second}")
+    finished(mut rig)
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_PLAYER_READS_DIR") {
         let runtime = variable("CALCITE_PLAYER_READS_RUNTIME")!
         let workers = case_workers()
         set_workers(workers)
         exercise(dir.copy(), runtime.copy())
-        rules(join(dir, "rules"), runtime.copy())
+        rules(join(dir.copy(), "rules"), runtime.copy())
+        crowd(join(dir, "crowd"), runtime.copy())
         println("{runtime} reads of players, {workers} workers")
         return
     }
     let prebuilt = variable("CALCITE_PLAYER_READS_FIXTURES")
     let publish = "CALCITE_BUILD_PLAYER_READS_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["giver", "reader", "wide"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["giver", "reader", "wide", "nudger", "crowd"]) {
         let dir = temp_dir()!
         let plugins = join(dir.copy(), "plugins")
         if let root = prebuilt {
@@ -573,6 +662,8 @@ pub fn main() {
             assert(build_plugin(dir.copy(), "giver", String(GIVER), "\"events\", \"world_write\"", wasm, "1.20"), "building giver needs calx")
             assert(build_plugin(dir.copy(), "reader", String(READER), "\"commands\", \"events\"", wasm, "1.20"), "building reader needs calx")
             assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"events\", \"whole_world\", \"mine_as_player\"", wasm, "1.20"), "building wide needs calx")
+            assert(build_plugin(dir.copy(), "nudger", String(NUDGER), "\"events\", \"world_write\"", wasm, "1.20"), "building nudger needs calx")
+            assert(build_plugin(dir.copy(), "crowd", String(CROWD), "\"events\"", wasm, "1.20"), "building crowd needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
@@ -582,6 +673,7 @@ pub fn main() {
                 let home = temp_dir()!
                 copy_plugins(plugins, home, ["giver", "reader"])
                 copy_plugins(plugins, join(home.copy(), "rules"), ["wide"])
+                copy_plugins(plugins, join(home.copy(), "crowd"), ["nudger", "crowd"])
                 let child = Command.new(current_exe()).arg("plugin_player_reads").env("CALCITE_PLAYER_READS_DIR", home.copy()).env("CALCITE_PLAYER_READS_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
                 assert(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
                 print(child.text())

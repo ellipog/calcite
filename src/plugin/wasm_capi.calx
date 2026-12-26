@@ -34,9 +34,43 @@ pub const UPDATE_DEADLINE_CONTINUE: u8 = 0
 pub const EXTERN_WORDS: usize = 4
 /// The words of a `wasmtime_instance_t`.
 pub const INSTANCE_WORDS: usize = 2
+/// How much address space has to be free for each memory to have 4 GiB of its own: 1 TiB, enough for 250. A plugin has
+/// one for each thread that calls it.
+/// Where there's that much there's far more, unless somebody set a limit in between.
+const PLENTY: u64 = 1099511627776
+/// How far a memory can grow in place where it hasn't got that: 16 MiB.
+const GROWTH: u64 = 16777216
+
+/// Whether this process can take `PLENTY` of address space. It can't under a limit on that (`ulimit -v`), nor on some
+/// small boards, whose kernel gives a process less.
+pub unsafe fn has_space() -> bool {
+    unsafe {
+        if os() == "windows" {
+            let ok(kernel) = CLibrary.open("kernel32.dll") else return false
+            let take = kernel.symbol("VirtualAlloc")
+            let give = kernel.symbol("VirtualFree")
+            if take.is_null() or give.is_null() { return false }
+            // MEM_RESERVE and PAGE_NOACCESS, then MEM_RELEASE.
+            let at = take.to_fn<extern "C" fn(*u8, usize, u32, u32) -> *u8>()(null().p, usize.wrap(PLENTY), 0x2000, 1)
+            if at.addr() == 0 { return false }
+            _ = give.to_fn<extern "C" fn(*u8, usize, u32) -> i32>()(at, 0, 0x8000)
+            return true
+        }
+        let ok(libc) = CLibrary.open(if os() == "macos" { "/usr/lib/libSystem.B.dylib" } else { "libc.so.6" }) else return false
+        let take = libc.symbol("mmap")
+        let give = libc.symbol("munmap")
+        if take.is_null() or give.is_null() { return false }
+        // No access, and MAP_PRIVATE, MAP_ANON and MAP_NORESERVE.
+        let flags = if os() == "macos" { 0x1042 } else { 0x4022 }
+        let at = take.to_fn<extern "C" fn(*u8, usize, i32, i32, i32, i64) -> *u8>()(null().p, usize.wrap(PLENTY), 0, flags, -1, 0)
+        if at.addr() == usize.wrap(-1) { return false }
+        _ = give.to_fn<extern "C" fn(*u8, usize) -> i32>()(at, usize.wrap(PLENTY))
+        return true
+    }
+}
 
 /// Gives the system back what the C library keeps of the memory that's free, where it's glibc's: whether there was any.
-/// Cranelift compiles with about fifty times a module's size, and without this most of it stays the process's. Whoever
+/// Cranelift compiles with up to twenty times a module's size, and without this most of it stays the process's. Whoever
 /// asks the C library for memory meanwhile waits up to 0.17 s, after a module of 108 MiB.
 pub unsafe fn give_back_memory() -> bool {
     if os() != "linux" { return false }
@@ -85,6 +119,9 @@ pub struct Api {
     config_consume_fuel: extern "C" fn(*u8, bool)
     config_epoch_interruption: extern "C" fn(*u8, bool)
     config_signals_based_traps: extern "C" fn(*u8, bool)
+    config_memory_reservation: extern "C" fn(*u8, u64)
+    config_memory_guard_size: extern "C" fn(*u8, u64)
+    config_memory_reservation_for_growth: extern "C" fn(*u8, u64)
     config_wasm_simd: extern "C" fn(*u8, bool)
     config_wasm_relaxed_simd: extern "C" fn(*u8, bool)
     config_wasm_function_references: extern "C" fn(*u8, bool)
@@ -163,14 +200,14 @@ pub struct Wasmtime {
 
 /// What `engine_new` sets besides fuel, for the name of a compiled module that's kept (D2994). It changes with that. If
 /// it's forgotten, Wasmtime refuses the ones kept from before, and they're made again.
-pub const ENGINE_SETTINGS: str = "epochs, no signals, no simd, no relaxed simd, no function references, no gc, no exceptions, no stack switching, no threads, no multi memory, 2 MiB of stack"
+pub const ENGINE_SETTINGS: str = "epochs, signals, no simd, no relaxed simd, no function references, no gc, no exceptions, no stack switching, no threads, no multi memory, 2 MiB of stack"
 
 /// For the upgrade probe process. Neither a store nor an instance is created.
 pub fn compile_probe(library: String, bytes: List<u8>) ! String {
     unsafe {
         let wasmtime = try Wasmtime.open(library)
         let api = wasmtime.api
-        let engine = api.engine_new()
+        let engine = api.engine_new(has_space())
         if engine.is_null() { fail String("Wasmtime could not create an engine") }
         match api.compile(engine, bytes) {
             ok(compiled) => {
@@ -209,6 +246,9 @@ impl Wasmtime {
                 config_consume_fuel: (try find(lib, "wasmtime_config_consume_fuel_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_epoch_interruption: (try find(lib, "wasmtime_config_epoch_interruption_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_signals_based_traps: (try find(lib, "wasmtime_config_signals_based_traps_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_memory_reservation: (try find(lib, "wasmtime_config_memory_reservation_set", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
+                config_memory_guard_size: (try find(lib, "wasmtime_config_memory_guard_size_set", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
+                config_memory_reservation_for_growth: (try find(lib, "wasmtime_config_memory_reservation_for_growth_set", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
                 config_wasm_simd: (try find(lib, "wasmtime_config_wasm_simd_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_wasm_relaxed_simd: (try find(lib, "wasmtime_config_wasm_relaxed_simd_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_wasm_function_references: (try find(lib, "wasmtime_config_wasm_function_references_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
@@ -418,16 +458,22 @@ impl Api {
         }
     }
 
-    /// A new engine with epoch interruption on, fuel where `counts_fuel`, and signal-based traps
-    /// off: WebAssembly checks its own bounds and stack, so Wasmtime installs no `SIGSEGV` handler
-    /// beside the crash guard's.
+    /// A new engine with epoch interruption on, fuel where `counts_fuel`, and signal-based traps: WebAssembly's memory
+    /// lies in address space of its own, so an access past its end is a fault instead of a check in the code. Wasmtime's
+    /// handler takes those, and leaves every other fault to the crash guard's (D2717). Where it isn't `roomy`, as
+    /// `has_space` tells, a memory has what it uses and `GROWTH` more, and the code checks each access.
     /// `ENGINE_SETTINGS` says what it sets.
-    pub unsafe fn engine_new(self, counts_fuel: bool = true) -> Raw {
+    pub unsafe fn engine_new(self, roomy: bool, counts_fuel: bool = true) -> Raw {
         unsafe {
             let cfg = (self.config_new)()
             (self.config_consume_fuel)(cfg, counts_fuel)
             (self.config_epoch_interruption)(cfg, true)
-            (self.config_signals_based_traps)(cfg, false)
+            (self.config_signals_based_traps)(cfg, true)
+            if not roomy {
+                (self.config_memory_reservation)(cfg, 0)
+                (self.config_memory_guard_size)(cfg, 0)
+                (self.config_memory_reservation_for_growth)(cfg, GROWTH)
+            }
             (self.config_wasm_simd)(cfg, false)
             (self.config_wasm_relaxed_simd)(cfg, false)
             (self.config_wasm_function_references)(cfg, false)

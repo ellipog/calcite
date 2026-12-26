@@ -771,6 +771,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_GAME_RULE_CHANGE 81u
 #define CALCITE_V1_EVENT_PLAYER_ADVANCEMENT_AWARDED 82u
 #define CALCITE_V1_EVENT_PROJECTILE_LAUNCH 83u
+#define CALCITE_V1_EVENT_RECIPE_BOOK_PLACE 84u
 #define CALCITE_V1_EVENT_EXPLOSION_BLOCKS 85u
 #define CALCITE_V1_EVENT_ENTITY_CHANGE_BLOCK 86u
 #define CALCITE_V1_EVENT_ENTITY_SHOOT 87u
@@ -2566,7 +2567,9 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
     int32_t (*web_route)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
     int32_t (*web_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_429[72];
+    int32_t (*player_set_suffix)(void* host, uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+    int32_t (*player_suffix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_431[70];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -4708,6 +4711,17 @@ CALCITE_V1_IMPORT("web_route") int32_t calcite_v1_web_route(uint64_t ctx, const 
  * reaches. (ID 428)
  */
 CALCITE_V1_IMPORT("web_url") int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Queues markup to show after a player's name as chat's sender and in the tab list, after what a
+ * team adds to the name. In the label above the head, which is a line of its own over the name, it
+ * follows the prefix. Teams and signed messages stay as they are. One plugin's suffix shows at a
+ * time: setting one replaces another plugin's. It lasts through a reload of the plugin, and goes
+ * when the player disconnects or the plugin is disabled. (ID 429)
+ */
+CALCITE_V1_IMPORT("player_set_suffix") int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+/* Reads the suffix plugins gave a player, from the player snapshot. Does not include what a team
+ * adds after the name or look at queued writes. (ID 430)
+ */
+CALCITE_V1_IMPORT("player_suffix") int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)

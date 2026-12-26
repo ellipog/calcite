@@ -207,6 +207,7 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 		revoked_by: null,
 		revoked_reason: null,
 		taken_down: false,
+		by_creator: false,
 	};
 	const html = renderToStaticMarkup(createElement(Release, { r, onDone: async () => {} }));
 	assert.ok(!html.includes('<img'), html);
@@ -242,6 +243,7 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 		revoked_by: { provider: 'github', account_id: '3', login: 'mod-ann' },
 		revoked_reason: '<b>Malware</b>',
 		taken_down: true,
+		by_creator: false,
 		release_notes: null,
 		tag: null,
 	};
@@ -266,6 +268,9 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 	assert.ok(revoked.includes('>Take down<') && !revoked.includes('>Revoke<'), revoked);
 	const live = render({ revoked_at: null, revoked_by: null, revoked_reason: null, taken_down: false });
 	assert.ok(live.includes('>Revoke<') && live.includes('>Take down<'), live);
+	const own = render({ taken_down: false, revoked_reason: null, by_creator: true, revoked_by: { provider: 'github', account_id: '1' } });
+	assert.ok(own.includes('>Taken out</small>') && own.includes('<dt>Taken out</dt>') && own.includes('<dt>Withdrawn by</dt><dd>Creator</dd>'), own);
+	assert.ok(own.includes('>Revoke<') && own.includes('>Take down<'), 'an admin can still withdraw it');
 });
 
 test('revoke sends its reason or none, and a takedown always sends one', async () => {

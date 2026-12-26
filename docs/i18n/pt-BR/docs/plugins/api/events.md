@@ -1377,6 +1377,21 @@ Este evento ocorre antes que um jogador lance uma flecha, um foguete com uma bes
 | `pos` | `vec3` | não | A posição de lançamento, em blocos. |
 | `velocity` | `vec3` | sim | A velocidade inicial, em blocos por tick. Cada componente alterado deve ser finito e estar entre -10 e 10, inclusive. |
 
+## recipe_book_place
+
+Um jogador escolheu uma receita no livro de receitas, então o servidor está prestes a mover os itens dele para a grade de fabricação ou a fornalha aberta. Chega mesmo quando ele tem itens de menos e só veria o que falta. Cancelar não move nada. Nenhum `inventory_click` chega por isso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário aberto. |
+| `recipe` | `str` | não | O ID da receita. |
+| `all` | `bool` | não | Se pediu tantos quanto couberem, com shift-clique. |
+
 ## explosion_blocks
 
 Uma explosão feriu e empurrou o que alcançou e está prestes a quebrar blocos. Cancelar mantém os blocos, e a explosão não é vista nem ouvida. Para impedir tudo, cancele `explosion`, que vem antes de alguém se ferir.

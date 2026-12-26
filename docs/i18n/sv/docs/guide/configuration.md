@@ -146,14 +146,14 @@ Vill du stänga av det sätter du `parallel-regions=false` i `calcite.properties
 
 ## Språk {#language}
 
-Calcites egna kommandon, meddelanden i spelet (meddelanden i snabbfältet om omstart och krasch, orsaker till återanslutning och uppgradering, besked om förgenerering), och Calcites konsolgränssnitt och serverloggar finns på engelska (`en`), förenklad kinesiska (`zh`), japanska (`ja`), spanska (`es`), brasiliansk portugisiska (`pt`), norskt bokmål (`nb`) och svenska (`sv`).
+Calcites egna kommandon, meddelanden i spelet (meddelanden i snabbfältet om omstart och krasch, orsaker till återanslutning och uppgradering, besked om förgenerering), och Calcites konsolgränssnitt och serverloggar finns på engelska (`en`), förenklad kinesiska (`zh`), japanska (`ja`), spanska (`es`), brasiliansk portugisiska (`pt`), norskt bokmål (`nb`), svenska (`sv`), tyska (`de`) och polska (`pl`).
 
 Som standard är `language=auto` i `calcite.properties`:
 
 - Varje spelare i spelet ser Calcites meddelanden på sin Minecraft-klients språk, och på engelska om Calcite inte har det språket ännu.
 - Interaktiva terminaler känner av systemets språk (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hostingpaneler och `logs/latest.log` förblir kompatibla med vanilla.
-- `language=zh`, `ja`, `es`, `pt`, `nb`, `sv` eller `en` (eller taggar som `zh-CN`, `pt-BR`, `nb-NO` och `sv-SE`) anger serverns språk uttryckligen.
-- Operatörer och konsolen kan byta språk direkt med `/language [auto|en|zh|ja|es|pt|nb|sv]`.
+- `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl` eller `en` (eller taggar som `zh-CN`, `pt-BR`, `nb-NO` och `sv-SE`) anger serverns språk uttryckligen.
+- Operatörer och konsolen kan byta språk direkt med `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]`.
 - Ett eget meddelande för omstart eller krasch som ändrats i `calcite.properties` behålls ordagrant i stället för att översättas.
 
 ## Heartbeat {#heartbeat}
@@ -295,7 +295,7 @@ Allt annat är som i spelet, och på en server utan en sådan plugin är det hä
 
 Konvertera flera pluginer med `--each`, till exempel `calx tools/jar2calcite.calx MAPP --each plugins`. Pluginer som behöver varandra hamnar då i samma paket, och var och en av de andra får sitt eget. I ett enda paket tar pluginer som inte behöver varandra mer minne och längre tid att läsa in.
 
-Första starten med en ny eller uppdaterad plugin kompilerar den, och det tar längre tid och kräver mer minne än senare starter. Sex pluginer tog ungefär en minut på en i9-13900K med 8 trådar, och som mest 2,2 GiB med var sitt paket. I ett enda paket behövde de 5,5 GiB, så en server med 4 GB kunde inte starta med det. Senare starter tog ungefär en sekund och som mest 0,6 GiB. Loggen varnar innan servern kompilerar en plugin som behöver mer minne än vad som är ledigt.
+Första starten med en ny eller uppdaterad plugin kompilerar den, och det tar längre tid och kräver mer minne än senare starter. Sex pluginer tog ungefär 30 sekunder på en i9-13900K med 8 trådar, och som mest 0,8 GiB med var sitt paket. I ett enda paket tog de ungefär 40 sekunder och 2 GiB. Senare starter tog under en sekund och som mest 0,4 GiB. Loggen varnar innan servern kompilerar en plugin som behöver mer minne än vad som är ledigt.
 
 Om loggen säger att en plugin konverterades med en äldre konverterare ska du konvertera dess jar igen.
 

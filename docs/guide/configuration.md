@@ -146,14 +146,14 @@ To turn it off, set `parallel-regions=false` in `calcite.properties` and restart
 
 ## Language
 
-Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), Brazilian Portuguese (`pt`), Norwegian Bokmål (`nb`), and Swedish (`sv`).
+Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), Brazilian Portuguese (`pt`), Norwegian Bokmål (`nb`), Swedish (`sv`), German (`de`), and Polish (`pl`).
 
 By default `language=auto` in `calcite.properties`:
 
 - Each player in game sees Calcite messages in their Minecraft client's language, falling back to English if Calcite doesn't have it yet.
 - Interactive terminals detect the system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hosting panels, and `logs/latest.log` stay vanilla-compatible.
-- Setting `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, or `en` (or tags like `zh-CN`, `pt-BR`, `nb-NO` and `sv-SE`) sets the server language explicitly.
-- Operators and the console can switch language live with `/language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Setting `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl`, or `en` (or tags like `zh-CN`, `pt-BR`, `nb-NO` and `sv-SE`) sets the server language explicitly.
+- Operators and the console can switch language live with `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]`.
 - Any custom restart or crash message edited in `calcite.properties` is kept verbatim instead of being localized.
 
 ## Heartbeat
@@ -295,7 +295,7 @@ Everything else stays as in the game, and so does all of it on a server without 
 
 Convert several plugins with `--each`, as in `calx tools/jar2calcite.calx FOLDER --each plugins`. Plugins that need each other then go into one bundle, and each of the others gets its own. In one bundle, plugins that don't need each other take more memory and longer to load.
 
-The first start with a new or updated plugin compiles it, which takes longer and needs more memory than later starts. Six plugins took about a minute on an i9-13900K with 8 threads, and at most 2.2 GiB with a bundle each. As one bundle they needed 5.5 GiB, so a server with 4 GB couldn't start with it. Later starts took about a second and at most 0.6 GiB. The log warns before the server compiles a plugin that needs more memory than is free.
+The first start with a new or updated plugin compiles it, which takes longer and needs more memory than later starts. Six plugins took about 30 seconds on an i9-13900K with 8 threads, and at most 0.8 GiB with a bundle each. As one bundle they took about 40 seconds and 2 GiB. Later starts took less than a second and at most 0.4 GiB. The log warns before the server compiles a plugin that needs more memory than is free.
 
 If the log says that a plugin was converted with an older converter, convert its jar again.
 

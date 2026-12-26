@@ -237,6 +237,6 @@ En hot restart för vidare varje objekt utom dialoger, med dess handtag och vem 
 
 En spelare som lämnar ser ingenting när hen återansluter. Visa objekten för hen igen.
 
-En behållarskärm utan något block bakom är `inventory_open_virtual`, under [Inventarier](inventories.md). `player_set_prefix`, under [Spelare](players.md), använder också behörigheten `virtual`.
+En behållarskärm utan något block bakom är `inventory_open_virtual`, under [Inventarier](inventories.md). `player_set_prefix` och `player_set_suffix`, under [Spelare](players.md), använder också behörigheten `virtual`.
 
 Referens: [virtual](api/virtual.md).

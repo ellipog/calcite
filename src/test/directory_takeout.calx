@@ -1,0 +1,526 @@
+module test.directory_takeout
+
+// Published plugins their owners take out of the store (CAL-3353), one release or all of them: in
+// the store, where an admin's revoke or takedown wins over it in both orders, and through the
+// service, from the creator pages' routes and over MCP.
+
+import plugin.directory_handover.{Owner}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_store.{DirectoryStore, ReviewDetails, Staged, TakenOut}
+import std.fs.{exists, remove_dir_all, temp_dir, write_text}
+import std.http
+import std.http.{Header}
+import std.json.{Json, parse}
+import std.sqlite.{Database, Value}
+import std.thread.{sleep}
+import server.i18n.{Locale}
+import test.support.directory_uploads.{NOW, account, admin, ci_run, inspected, key_list, loaded, needing_upload, online, stage_by, stage_from, staged, unlisted, upload}
+import test.support.directory_web.{ADMIN, ANSWER_MS, DISK_BLOBS, answer, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
+import test.support.fake_github.{FakeGitHub}
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+fn published(store: DirectoryStore, bytes: List<u8>, who: Owner, now: i64) -> Review {
+    let r = staged(store, bytes, who)
+    check(store.decide(r, Decision.ManuallyApproved, false, admin(), now)!, "{r.id} {r.version} approved")
+    check(store.publish(r.sha256.copy(), unlisted(9, "online-1"), now)!, "{r.id} {r.version} published")
+    return r
+}
+
+fn versions(rs: List<Review>) -> List<String> {
+    return rs.map(|r| r.version.copy())
+}
+
+fn taken(t: own TakenOut?) -> TakenOut {
+    return t ?? panic("nothing was taken out")
+}
+
+// How an index has `digest`: listed, withdrawn by the store, by its creator, or not at all.
+fn standing(index: Json, digest: String) -> str {
+    let Json.Array(gone) = index.get(String("withdrawn"))! else panic("no withdrawn releases")
+    for w in gone {
+        if w.get(String("sha256")) == some(Json.Str(digest.copy())) {
+            return match w.get(String("by")) {
+                none => "store",
+                some(by) => if by == Json.Str(String("creator")) { "creator" } else { panic("by {by}") },
+            }
+        }
+    }
+    let Json.Array(there) = index.get(String("releases"))! else panic("no releases")
+    for r in there {
+        if r.pointer(String("/entry/approval/sha256")) == some(Json.Str(digest.copy())) { return "listed" }
+    }
+    return "nowhere"
+}
+
+fn standing_in(store: DirectoryStore, digest: String, now: i64) -> str {
+    return standing(parse(store.sign_index(unlisted(9, "online-1"), now, 3600)!)!, digest)
+}
+
+fn detail(store: DirectoryStore, r: Review) -> ReviewDetails {
+    return store.details(r.sha256.copy())! ?? panic("{r.id} {r.version} is gone")
+}
+
+// One release of several, then the last one, and who may.
+fn releases() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let bob = account("200")
+    let first = published(store, upload("cups", "1.0.0", "one"), alice, NOW)
+    let second = published(store, upload("cups", "1.1.0", "two"), alice, NOW + 1)
+    let third = published(store, upload("cups", "2.0.0", "three"), alice, NOW + 2)
+    _ = published(store, needing_upload("caret", "1.0.0", "cups", "^1.0.0"), bob, NOW + 3)
+    _ = published(store, needing_upload("exact", "1.0.0", "cups", "=2.0.0"), bob, NOW + 4)
+    // Only its newest release counts.
+    _ = published(store, needing_upload("moved", "1.0.0", "cups", "=2.0.0"), bob, NOW + 5)
+    _ = published(store, upload("moved", "1.1.0", "needs nothing"), bob, NOW + 6)
+    // It could use none before either.
+    _ = published(store, needing_upload("broken", "1.0.0", "cups", "^7.0.0"), bob, NOW + 7)
+
+    check(store.take_out(bob, String("cups"), some(third.sha256.copy()), NOW + 10)! == none, "another's release")
+    check(store.take_out(bob, String("cups"), none, NOW + 10)! == none, "another's plugin")
+    check(store.take_out(alice, String("cups"), some("ab".repeat(32)), NOW + 10)! == none, "a release that isn't there")
+    check(store.take_out(alice, String("exact"), some(third.sha256.copy()), NOW + 10)! == none, "their release under another's ID")
+    let plan = taken(store.taking_out(alice, String("cups"), some(third.sha256.copy()))!)
+    check(versions(plan.releases) == [String("2.0.0")] and plan.offered == some(String("1.1.0")) and plan.uploads.is_empty(), "what it would do")
+    check(plan.needed_by == [(String("exact"), String("Sample exact"))], "who needs it: {plan.needed_by}")
+    check(standing_in(store, third.sha256.copy(), NOW + 11) == "listed", "asking changes nothing")
+
+    let done = taken(store.take_out(alice, String("cups"), some(third.sha256.copy()), NOW + 12)!)
+    check(versions(done.releases) == [String("2.0.0")] and done.needed_by == plan.needed_by, "it did that")
+    check(standing_in(store, third.sha256.copy(), NOW + 13) == "creator" and standing_in(store, second.sha256.copy(), NOW + 14) == "listed", "the index says who")
+    let d = detail(store, third)
+    check(d.by_creator and d.revoked_by == some(alice.copy()) and d.revoked_at == some(NOW + 12) and d.revoked_reason == none and not d.taken_down, "the catalog too")
+    check((store.lookup(String("cups"))! ?? panic("nothing is offered")).version == "1.1.0" and store.download(third.sha256.copy())! == none, "the older one is offered, and it isn't downloaded")
+    check(store.decided(1)![0].review.sha256 == third.sha256, "it's first in the admins' list")
+    check(store.take_out(alice, String("cups"), some(third.sha256.copy()), NOW + 15)! == none, "once")
+
+    // Its number stays taken, and a higher one is free.
+    check(match stage_by(store, upload("cups", "2.0.0", "other bytes"), alice) { Staged.Refused(_) => true, Staged.Accepted(_) => false }, "the version with other bytes")
+    let fourth = published(store, upload("cups", "2.0.1", "four"), alice, NOW + 20)
+    check(standing_in(store, fourth.sha256.copy(), NOW + 21) == "listed" and standing_in(store, third.sha256.copy(), NOW + 22) == "creator", "a higher version")
+
+    // One that isn't the newest leaves the offer as it is.
+    let older = taken(store.take_out(alice, String("cups"), some(first.sha256.copy()), NOW + 23)!)
+    check(older.offered == some(String("2.0.1")) and older.needed_by.is_empty(), "an older one: {older.offered}")
+    let caret = taken(store.take_out(alice, String("cups"), some(second.sha256.copy()), NOW + 24)!)
+    check(caret.needed_by == [(String("caret"), String("Sample caret"))], "the last that fits: {caret.needed_by}")
+    let last = taken(store.take_out(alice, String("cups"), some(fourth.sha256.copy()), NOW + 25)!)
+    check(last.offered == none and store.listing(String("cups"))!.is_empty() and store.owner(String("cups"))! == some(alice.copy()), "the last one, and the ID stays theirs")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// All of a plugin, with its uploads in review.
+fn whole() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let bob = account("200")
+    let first = published(store, upload("cups", "1.0.0", "one"), alice, NOW)
+    let revoked = published(store, upload("cups", "1.1.0", "two"), alice, NOW + 1)
+    let second = published(store, upload("cups", "1.2.0", "three"), alice, NOW + 2)
+    let other = published(store, needing_upload("needy", "1.0.0", "cups", "^1.0.0"), bob, NOW + 3)
+    // Approved, and not published yet.
+    let ready = staged(store, upload("cups", "1.3.0", "four"), alice)
+    check(store.decide(ready, Decision.ManuallyApproved, false, admin(), NOW + 4)!, "approved")
+    let waiting = staged(store, upload("cups", "1.4.0", "five"), alice)
+    let theirs = staged(store, upload("needy", "1.1.0", "six"), bob)
+    check(store.revoke(revoked.sha256.copy(), admin(), some(String("Harmful")), NOW + 5)!, "an admin's revoke")
+
+    let done = taken(store.take_out(alice, String("cups"), none, NOW + 10)!)
+    var out = versions(done.releases)
+    out.sort()
+    check(out == [String("1.0.0"), "1.2.0", "1.3.0"] and versions(done.uploads) == [String("1.4.0")] and done.offered == none, "all that was left: {out}")
+    check(done.needed_by == [(String("needy"), String("Sample needy"))], "who needs it")
+    let index = parse(store.sign_index(unlisted(9, "online-1"), NOW + 11, 3600)!)!
+    check(standing(index, first.sha256.copy()) == "creator" and standing(index, second.sha256.copy()) == "creator" and standing(index, ready.sha256.copy()) == "nowhere", "the creator's")
+    check(standing(index, revoked.sha256.copy()) == "store" and detail(store, revoked).revoked_reason == some(String("Harmful")), "the admin's revoke stays theirs")
+    check(standing(index, other.sha256.copy()) == "listed" and store.review(theirs.sha256.copy())! != none, "another's plugin is left alone")
+    check(store.review(waiting.sha256.copy())! == none and not exists("{dir}/staging/{waiting.sha256}.calcite"), "the upload is gone with its bytes")
+    check(not store.publish(ready.sha256.copy(), unlisted(9, "online-1"), NOW + 12)!, "the approved one isn't published after")
+    check(not store.decide(waiting, Decision.ManuallyApproved, false, admin(), NOW + 12)!, "nor the upload approved")
+    check(store.take_out(alice, String("cups"), none, NOW + 13)! == none, "once")
+    let again = published(store, upload("cups", "2.0.0", "seven"), alice, NOW + 14)
+    check(standing_in(store, again.sha256.copy(), NOW + 15) == "listed", "it comes back with a higher version")
+    store.close()!
+
+    // What's kept outlasts the store, and a catalog from before the table opens.
+    let reopened = DirectoryStore.open(dir)!
+    check(standing_in(reopened, first.sha256.copy(), NOW + 16) == "creator", "after a restart")
+    reopened.close()!
+    let catalog = Database.open("{dir}/catalog.sqlite")!
+    catalog.execute_script("DROP TABLE creator_removals;")!
+    catalog.close()!
+    let before = DirectoryStore.open(dir)!
+    check(standing_in(before, first.sha256.copy(), NOW + 17) == "store", "with no record of who, it's the store's")
+    before.close()!
+    remove_dir_all(dir)!
+}
+
+// An admin's withdrawal wins in both orders.
+fn admins() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let a = published(store, upload("cups", "1.0.0", "one"), alice, NOW)
+    let b = published(store, upload("cups", "1.1.0", "two"), alice, NOW + 1)
+    let c = published(store, upload("cups", "1.2.0", "three"), alice, NOW + 2)
+    let d = published(store, upload("cups", "1.3.0", "four"), alice, NOW + 3)
+
+    _ = taken(store.take_out(alice, String("cups"), some(a.sha256.copy()), NOW + 10)!)
+    check(store.index_follows(a.sha256.copy())! and store.revoke(a.sha256.copy(), admin(), some(String("Steals")), NOW + 11)!, "a revoke after the creator")
+    let revoked = detail(store, a)
+    check(not revoked.by_creator and revoked.revoked_by == some(admin()) and revoked.revoked_reason == some(String("Steals")) and revoked.revoked_at == some(NOW + 11), "is the admin's")
+    check(standing_in(store, a.sha256.copy(), NOW + 12) == "store", "in the index too")
+    check(not store.index_follows(a.sha256.copy())! and not store.revoke(a.sha256.copy(), admin(), none, NOW + 13)!, "and once")
+
+    _ = taken(store.take_out(alice, String("cups"), some(b.sha256.copy()), NOW + 14)!)
+    check(store.index_follows(b.sha256.copy())! and store.take_down(b.sha256.copy(), admin(), String("Stolen"), NOW + 15)!, "a takedown after the creator")
+    let down = detail(store, b)
+    check(not down.by_creator and down.taken_down and down.revoked_at == some(NOW + 15) and standing_in(store, b.sha256.copy(), NOW + 16) == "store", "is the admin's")
+
+    check(store.revoke(c.sha256.copy(), admin(), none, NOW + 17)! and store.take_down(d.sha256.copy(), admin(), String("Stolen"), NOW + 18)!, "an admin first")
+    check(store.take_out(alice, String("cups"), some(c.sha256.copy()), NOW + 19)! == none and store.take_out(alice, String("cups"), some(d.sha256.copy()), NOW + 19)! == none and store.take_out(alice, String("cups"), none, NOW + 19)! == none, "leaves the creator nothing")
+    check(standing_in(store, c.sha256.copy(), NOW + 20) == "store" and standing_in(store, d.sha256.copy(), NOW + 21) == "store", "and stays the store's")
+    // A takedown of one that was revoked keeps when it was withdrawn.
+    check(store.take_down(c.sha256.copy(), admin(), String("Stolen"), NOW + 22)! and detail(store, c).revoked_at == some(NOW + 17), "a takedown after a revoke")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// `sql` run on the catalog in `dir` beside the open store.
+fn beside(dir: String, sql: str) {
+    let catalog = Database.open("{dir}/catalog.sqlite")!
+    catalog.execute_script(sql)!
+    catalog.close()!
+}
+
+// One that fails after its first write leaves nothing of it.
+fn halfway() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let a = published(store, upload("cups", "1.0.0", "one"), alice, NOW)
+    let b = published(store, upload("cups", "1.1.0", "two"), alice, NOW + 1)
+    let waiting = staged(store, upload("cups", "1.2.0", "three"), alice)
+
+    beside(dir, "CREATE TRIGGER stop_uploads BEFORE DELETE ON reviews BEGIN SELECT RAISE(ABORT, 'stopped'); END;")
+    if let ok(_) = store.take_out(alice, String("cups"), none, NOW + 2) { panic("all of it, stopped at the upload") }
+    beside(dir, "DROP TRIGGER stop_uploads;")
+    check(detail(store, a).revoked_at == none and detail(store, b).revoked_at == none and not detail(store, a).by_creator, "neither release is taken out")
+    check(store.review(waiting.sha256.copy())! != none and exists("{dir}/staging/{waiting.sha256}.calcite"), "the upload is still in review")
+    check(standing_in(store, a.sha256.copy(), NOW + 3) == "listed", "the index lists it")
+
+    _ = taken(store.take_out(alice, String("cups"), some(a.sha256.copy()), NOW + 4)!)
+    beside(dir, "CREATE TRIGGER stop_removals BEFORE DELETE ON creator_removals BEGIN SELECT RAISE(ABORT, 'stopped'); END;")
+    if let ok(_) = store.revoke(a.sha256.copy(), admin(), some(String("Steals")), NOW + 5) { panic("a revoke, stopped at who did it") }
+    if let ok(_) = store.take_down(a.sha256.copy(), admin(), String("Stolen"), NOW + 5) { panic("a takedown too") }
+    beside(dir, "DROP TRIGGER stop_removals;")
+    let d = detail(store, a)
+    check(d.by_creator and d.revoked_by == some(alice.copy()) and d.revoked_reason == none and d.revoked_at == some(NOW + 4) and not d.taken_down, "it's still the creator's")
+    check(store.revoke(a.sha256.copy(), admin(), none, NOW + 6)! and standing_in(store, a.sha256.copy(), NOW + 7) == "store", "a revoke after it")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// An older directory service takes one down without knowing the table, and leaves its row.
+fn older_program() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let a = published(store, upload("cups", "1.0.0", "one"), alice, NOW)
+    _ = taken(store.take_out(alice, String("cups"), some(a.sha256.copy()), NOW + 1)!)
+    beside(dir, "UPDATE reviews SET taken_down=1,revoked_reason='Stolen';")
+    check(standing_in(store, a.sha256.copy(), NOW + 2) == "store" and not detail(store, a).by_creator, "it's the store's")
+    check(not store.index_follows(a.sha256.copy())! and not store.revoke(a.sha256.copy(), admin(), none, NOW + 3)!, "and a revoke changes nothing")
+    check(detail(store, a).revoked_reason == some(String("Stolen")), "its reason is kept")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// With an online key that no longer signs, it's done and the answer says the index isn't there yet.
+fn unsigned() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    var svc = started(settings.copy())
+    let (admin_session, admin_form) = signed_in(svc.port, ADMIN)
+    let (alice_session, alice_form) = signed_in(svc.port, "100")
+    let boss = write_headers(admin_session, admin_form)
+    let alice = write_headers(alice_session, alice_form)
+    let cups = approved(svc.port, boss, alice, upload("cups", "1.0.0", "one"))
+    let pots = approved(svc.port, boss, alice, upload("pots", "1.0.0", "two"))
+    let token = json_of(send("POST", svc.port, String("/api/v1/creator-keys"), alice.copy(), [])).get(String("token"))!.as_str()!
+    svc.stop()
+
+    let end = unix_now() + 5
+    write_text("{dir}/keys.json", key_list(1, 1, end - 86400, 90, [online(7, "online-1", end)]))!
+    svc = started(settings.copy())
+    while unix_now() <= end {
+        unsafe { sleep(100000000) }
+    }
+    let would = json_of(send("GET", svc.port, String("/api/v1/ids/cups/removal"), alice.copy(), []))
+    check(would.pointer("/removal/versions") != none and would.pointer("/removal/served") == none, "asking says nothing of the index: {would}")
+    let resp = send("POST", svc.port, String("/api/v1/ids/cups/removal"), alice.copy(), [])
+    let body = json_of(resp)
+    check(resp.status == 200 and body.pointer("/removal/served") == some(Json.Bool(false)), "taken out: HTTP {resp.status}, {body}")
+    refused(send("GET", svc.port, "/blobs/{cups}.calcite", [], []), 404, "not_found", "it isn't downloaded, though no index says so yet")
+    let over = tool(svc.port, token, #"{"project":"pots","confirm":true}"#)
+    check(over.pointer("/result/structuredContent/data/served") == some(Json.Bool(false)), "over MCP: {over}")
+    svc.stop()
+
+    // The next key that signs has the index say it.
+    write_text("{dir}/keys.json", key_list(1, 2, unix_now() - 60, 90, [online(7, "online-1", unix_now() + 86400)]))!
+    svc = started(settings)
+    check(served(svc.port, cups) == "creator" and served(svc.port, pots) == "creator", "the index after")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+}
+
+// After a hand-over it's the new owner's to take out, with what the old one published.
+fn handed_over() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let bob = account("200")
+    let first = upload("cups", "1.0.0", "one")
+    let sent_with = String(#"{"listing":{"name":"Cups","description":"Not public"},"notes":"For the reviewer","tag":"v1.0.0"}"#)
+    let Staged.Accepted(r) = store.stage(inspected(first), first.copy(), alice, none, NOW, Locale.En, some(sent_with))! else panic("refused")
+    check(store.decide(r, Decision.ManuallyApproved, false, admin(), NOW)! and store.publish(r.sha256.copy(), unlisted(9, "online-1"), NOW)!, "sent with a draft, and published")
+    let list = key_list(1, 1, NOW - 60, 30, [online(9, "online-1", NOW + 20 * 86400)])
+    let signer = loaded(dir, 9, "online-1", list, NOW)
+    check(store.offer_handover(String("cups"), alice, bob, NOW + 1)! and store.take_out(bob, String("cups"), none, NOW + 2)! == none, "not theirs before they accept")
+    let refused_one = staged(store, upload("cups", "1.1.0", "refused"), alice)
+    check(store.decide_with_feedback(refused_one, Decision.Rejected, false, String("Not this one"), admin(), NOW + 2)!, "one rejected")
+    let waiting = staged(store, upload("cups", "1.2.0", "waiting"), alice)
+    check(store.creator_releases(bob, String())!.is_empty() and store.uploads_of(bob, none, 10)!.is_empty() and store.creator_release(bob, r.sha256.copy())! == none, "nor listed for them")
+    check(store.creator_releases(alice, String("cups"))!.all(|d| not d.another_owns), "it's alice's")
+    check(store.accept_handover(String("cups"), bob, signer, NOW + 3)!, "handed over")
+    // The new owner sees what's approved of it, and the old one all they uploaded, as another's (CAL-3362).
+    for rows in [store.creator_releases(bob, String())!, store.creator_releases(bob, String("cups"))!, store.uploads_of(bob, none, 10)!] {
+        check(rows.len() == 1 and rows[0].review.sha256 == r.sha256 and not rows[0].another_owns and rows[0].publisher == alice and rows[0].feedback == none and rows[0].ci == none and rows[0].submission == none, "the new owner's list")
+    }
+    let his = store.creator_release(bob, r.sha256.copy())!!
+    check(his.submission == none and his.ci == none and his.feedback == none, "nor whole")
+    let hers = store.creator_release(alice, r.sha256.copy())!!
+    check(hers.submission?.get(String("notes")) == some(Json.Str(String("For the reviewer"))), "what she sent is still hers")
+    check(store.creator_release(bob, r.sha256.copy())!?.another_owns == some(false) and store.creator_release(bob, refused_one.sha256.copy())! == none, "one of them, and not what was rejected")
+    for rows in [store.creator_releases(alice, String())!, store.uploads_of(alice, none, 10)!] {
+        check(rows.len() == 3 and rows.all(|d| d.another_owns) and rows.any(|d| d.feedback == some(String("Not this one"))), "the old owner's list")
+    }
+    check(store.creator_releases(account("300"), String("cups"))!.is_empty() and store.creator_releases(bob, String("other"))!.is_empty(), "nobody else's")
+    check(store.take_out(alice, String("cups"), some(r.sha256.copy()), NOW + 4)! == none, "no longer the old owner's")
+    // Nor which CI run a release came from, which can't be a plugin's first.
+    _ = published(store, upload("mugs", "1.0.0", "mugs"), alice, NOW)
+    let Staged.Accepted(built) = stage_from(store, upload("mugs", "1.1.0", "built"), alice, ci_run(7, alice, "token")) else panic("refused")
+    check(store.decide(built, Decision.ManuallyApproved, false, admin(), NOW)!, "the one from CI approved")
+    check(store.offer_handover(String("mugs"), alice, bob, NOW + 1)! and store.accept_handover(String("mugs"), bob, signer, NOW + 3)!, "mugs handed over")
+    check(store.creator_release(alice, built.sha256.copy())!!.ci != none and store.creator_release(bob, built.sha256.copy())!!.ci == none, "the CI run")
+    // What the old owner has in review is neither named nor withdrawn.
+    _ = staged(store, upload("cups", "1.3.0", "his"), bob)
+    check(versions(taken(store.taking_out(bob, String("cups"), none)!).uploads) == [String("1.3.0")], "only his own")
+    let out = taken(store.take_out(bob, String("cups"), none, NOW + 5)!)
+    check(versions(out.uploads) == [String("1.3.0")] and store.creator_release(alice, waiting.sha256.copy())!!.review.decision == Decision.Pending, "hers stays in review")
+    check(versions(out.releases) == [String("1.0.0")] and detail(store, r).revoked_by == some(bob.copy()), "the new owner's")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+fn sent(port: u16, who: List<Header>, bytes: List<u8>) -> String {
+    let resp = send("POST", port, String("/api/v1/uploads"), who.copy(), bytes)
+    check(resp.status == 202 or resp.status == 200, "an upload: HTTP {resp.status}, {json_of(resp)}")
+    return json_of(resp).pointer("/upload/sha256")!.as_str()!
+}
+
+fn approved(port: u16, boss: List<Header>, who: List<Header>, bytes: List<u8>) -> String {
+    let digest = sent(port, who, bytes)
+    let resp = send("POST", port, "/api/v1/admin/reviews/{digest}", boss.copy(), String(#"{"decision":"approve"}"#).to_bytes())
+    check(resp.status == 200, "approved: HTTP {resp.status}")
+    return digest
+}
+
+fn served(port: u16, digest: String) -> str {
+    return standing(json_of(send("GET", port, String("/index.json"), [], [])), digest)
+}
+
+fn tool(port: u16, token: String, args: String, name: str = "take_out_of_store") -> Json {
+    let body = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"#{name}","arguments":#{args}}}"#
+    let headers: List<Header> = [Header { name: String("Authorization"), value: "Bearer {token}" }, Header { name: String("Content-Type"), value: String("application/json") }]
+    return json_of(send("POST", port, String("/mcp"), headers, body.to_bytes()))
+}
+
+// What `who`'s list of uploads says of `digest`, or none when it isn't there.
+fn another_owns(port: u16, who: List<Header>, digest: String) -> bool? {
+    let Json.Array(uploads) = json_of(send("GET", port, String("/api/v1/uploads?limit=100"), who.copy(), [])).get(String("uploads"))! else panic("no uploads")
+    for u in uploads {
+        if u.get(String("sha256")) == some(Json.Str(digest.copy())) { return some(u.get(String("another_owns")) == some(Json.Bool(true))) }
+    }
+    return none
+}
+
+fn begun(port: u16, path: String, who: List<Header>, body: List<u8>) -> http.Request {
+    return http.request(String("POST"), "http://127.0.0.1:{port}{path}", who.copy(), body.copy(), ANSWER_MS, 1 << 20, http.Version.Http1, 0)
+}
+
+fn service() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, false, "{DISK_BLOBS}\n[limits]\nuploads_per_hour = 200\nuploads_per_day = 200\n"))
+    let port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (alice_session, alice_form) = signed_in(port, "100")
+    let (bob_session, bob_form) = signed_in(port, "200")
+    let boss = write_headers(admin_session, admin_form)
+    let alice = write_headers(alice_session.copy(), alice_form)
+    let bob = write_headers(bob_session, bob_form)
+
+    // Paused, so nothing is sent.
+    let hook = send("POST", port, String("/api/v1/admin/webhooks"), boss.copy(), String(#"{"name":"All","url":"https://hooks.example.com/calcite","events":["project.updated"]}"#).to_bytes())
+    let hook_id = json_of(hook).pointer("/hook/id")!.as_i64()!
+    check(send("POST", port, "/api/v1/admin/webhooks/{hook_id}/pause", boss.copy(), []).status == 200, "the webhook paused")
+
+    let one = approved(port, boss, alice, upload("cups", "1.0.0", "one"))
+    let two = approved(port, boss, alice, upload("cups", "1.1.0", "two"))
+    _ = approved(port, boss, bob, needing_upload("needy", "1.0.0", "cups", "=1.1.0"))
+    let at = "/api/v1/ids/cups/removal/{two}"
+    refused(send("POST", port, at.copy(), [], []), 401, "signed_out", "by no one")
+    refused(send("POST", port, at.copy(), [Header { name: String("Cookie"), value: "calcite_directory_session={alice_session}" }], []), 403, "cross_site", "without the form token")
+    refused(send("POST", port, at.copy(), bob.copy(), []), 404, "not_found", "another's release")
+    refused(send("GET", port, at.copy(), bob.copy(), []), 404, "not_found", "asked about by another")
+    refused(send("POST", port, "/api/v1/ids/cups/removal/{"ab".repeat(32)}", alice.copy(), []), 404, "not_found", "one that isn't there")
+    let want = parse(#"{"removal":{"versions":["1.1.0"],"uploads":[],"needed_by":[{"id":"needy","name":"Sample needy"}],"offered":"1.0.0"}}"#)!
+    let asked = send("GET", port, at.copy(), alice.copy(), [])
+    check(asked.status == 200 and json_of(asked) == want and served(port, two.copy()) == "listed", "what it would do: {json_of(asked)}")
+    let done = send("POST", port, at.copy(), alice.copy(), [])
+    check(done.status == 200 and json_of(done) == want, "done: {json_of(done)}")
+    check(served(port, two.copy()) == "creator" and served(port, one.copy()) == "listed", "the index has it by the time it's answered")
+    check(send("GET", port, "/blobs/{two}.calcite", [], []).status == 404, "it isn't downloaded any more")
+    refused(send("POST", port, at.copy(), alice.copy(), []), 404, "not_found", "twice")
+    let mine = json_of(send("GET", port, String("/api/v1/uploads"), alice.copy(), []))
+    let Json.Array(uploads) = mine.get(String("uploads"))! else panic("no uploads")
+    for u in uploads {
+        let gone = u.get(String("sha256")) == some(Json.Str(two.copy()))
+        check(u.get(String("by_creator")) == some(Json.Bool(gone)) and (u.get(String("revoked_at")) != some(Json.Null)) == gone, "their list says so: {u}")
+    }
+    // All of it can fall in one second, so it isn't always the first of them.
+    let Json.Array(decided) = json_of(send("GET", port, String("/api/v1/admin/decisions"), boss.copy(), [])).get(String("decided"))! else panic("no decisions")
+    var told = 0
+    for d in decided {
+        if d.get(String("sha256")) != some(Json.Str(two.copy())) { continue }
+        check(d.get(String("by_creator")) == some(Json.Bool(true)) and d.pointer("/revoked_by/account_id") == some(Json.Str(String("100"))), "and the admins': {d}")
+        told += 1
+    }
+    check(told == 1, "it's in the admins' list {told} times")
+
+    // An admin's revoke is in the index at once, though the release wasn't listed any more.
+    check(send("POST", port, "/api/v1/admin/revoke/{two}", boss.copy(), String(#"{"reason":"Steals"}"#).to_bytes()).status == 200, "revoked after")
+    check(served(port, two.copy()) == "store", "the index says it's the store's")
+    let three = approved(port, boss, alice, upload("cups", "1.2.0", "three"))
+    check(send("POST", port, "/api/v1/ids/cups/removal/{three}", alice.copy(), []).status == 200 and served(port, three.copy()) == "creator", "another taken out")
+    check(send("POST", port, "/api/v1/admin/takedown/{three}", boss.copy(), String(#"{"reason":"Stolen"}"#).to_bytes()).status == 200 and served(port, three.copy()) == "store", "and taken down after")
+
+    // Over MCP, and all of it.
+    let token = json_of(send("POST", port, String("/api/v1/creator-keys"), alice.copy(), [])).get(String("token"))!.as_str()!
+    let stranger = json_of(send("POST", port, String("/api/v1/creator-keys"), bob.copy(), [])).get(String("token"))!.as_str()!
+    let waiting = sent(port, alice, upload("cups", "1.3.0", "four"))
+    let would = tool(port, token, #"{"project":"cups"}"#)
+    check(would.pointer("/result/structuredContent/data/versions") == some(parse(#"["1.0.0"]"#)!) and would.pointer("/result/structuredContent/data/uploads") == some(parse(#"["1.3.0"]"#)!) and served(port, one.copy()) == "listed", "asked over MCP: {would}")
+    check(tool(port, token, #"{"project":"cups","confirm":false}"#) == would and served(port, one.copy()) == "listed", "not confirmed")
+    for args in [#"{"project":"cups","confirm":"true"}"#, #"{"project":"cups","sha256":"","confirm":true}"#, #"{"project":"cups","sha256":null,"confirm":true}"#, #"{"project":"cups","digest":"x","confirm":true}"#, #"{"confirm":true}"#] {
+        let bad = tool(port, token, String(args))
+        check(bad.pointer("/result/structuredContent/data") == none and served(port, one.copy()) == "listed", "{args}: {bad}")
+    }
+    check(tool(port, stranger, #"{"project":"cups","confirm":true}"#).pointer("/result/content/0/text") == some(Json.Str(String("project_not_found"))), "another's over MCP")
+    check(tool(port, stranger, #"{"project":"cups","sha256":"#{one}","confirm":true}"#).pointer("/result/content/0/text") == some(Json.Str(String("release_not_found"))), "another's release over MCP")
+    let all = tool(port, token, #"{"project":"cups","confirm":true}"#)
+    check(all.pointer("/result/structuredContent/data") == would.pointer("/result/structuredContent/data") and served(port, one.copy()) == "creator", "all of it: {all}")
+    check(send("GET", port, "/api/v1/uploads/{waiting}", alice.copy(), []).status == 404 and send("GET", port, String("/api/v1/listings/cups"), [], []).status == 404, "with its upload and its page")
+    // An event for each that was taken out.
+    let Json.Array(events) = json_of(send("GET", port, String("/api/v1/admin/webhooks"), boss.copy(), [])).get(String("events"))! else panic("no events")
+    var out_of: List<String> = []
+    for e in events {
+        if e.pointer("/data/change") == some(Json.Str(String("taken_out"))) { out_of.push(e.pointer("/data/version")!.as_str()!) }
+    }
+    out_of.sort()
+    check(out_of == [String("1.0.0"), "1.1.0", "1.2.0"], "the events: {out_of}")
+
+    // At once with an admin's revoke, whichever is first, it's the admin's in the end.
+    var before = 0
+    for (i, id) in ["race-a", "race-b", "race-c", "race-d", "race-e", "race-f", "race-g", "race-h"].enumerate() {
+        let raced = approved(port, boss, alice, upload(id, "1.0.0", "race"))
+        let out = "/api/v1/ids/{id}/removal"
+        let revoke = "/api/v1/admin/revoke/{raced}"
+        var calls: List<http.Request> = []
+        if i % 2 == 0 { calls.push(begun(port, out.copy(), alice, [])) }
+        calls.push(begun(port, revoke, boss, []))
+        if i % 2 == 1 { calls.push(begun(port, out, alice, [])) }
+        let last = answer(calls.remove(1), String("the second"))
+        let first = answer(calls.remove(0), String("the first"))
+        let (took, revoked) = if i % 2 == 0 { (first, last) } else { (last, first) }
+        check(revoked.status == 200 and (took.status == 200 or took.status == 404), "round {i}: the owner got HTTP {took.status}, the admin {revoked.status}")
+        check(served(port, raced) == "store", "round {i}: the index")
+        if took.status == 200 { before += 1 }
+    }
+    println("{before} of 8 taken out before their revoke")
+
+    // At once with a new upload: it goes with the rest, or is in review after.
+    for (i, id) in ["late-a", "late-b", "late-c", "late-d", "late-e", "late-f"].enumerate() {
+        let old = approved(port, boss, alice, upload(id, "1.0.0", "old"))
+        let bytes = upload(id, "1.1.0", "new")
+        var calls: List<http.Request> = []
+        if i % 2 == 0 { calls.push(begun(port, "/api/v1/ids/{id}/removal", alice, [])) }
+        calls.push(begun(port, String("/api/v1/uploads"), alice, bytes))
+        if i % 2 == 1 { calls.push(begun(port, "/api/v1/ids/{id}/removal", alice, [])) }
+        let last = answer(calls.remove(1), String("the second"))
+        let first = answer(calls.remove(0), String("the first"))
+        let (took, new) = if i % 2 == 0 { (first, last) } else { (last, first) }
+        check(took.status == 200 and new.status == 202, "round {i}: HTTP {took.status} and {new.status}")
+        let went = json_of(took).pointer("/removal/uploads") == some(parse(#"["1.1.0"]"#)!)
+        let digest = json_of(new).pointer("/upload/sha256")!.as_str()!
+        let there = send("GET", port, "/api/v1/uploads/{digest}", alice.copy(), []).status == 200
+        check(there != went and served(port, old) == "creator", "round {i}: it went {went}, it's there {there}")
+    }
+    // Handed over, it's the new owner's to see and take out, and history for the old one (CAL-3362).
+    let gift = upload("given", "1.0.0", "given")
+    check(send("POST", port, String("/api/v1/uploads?notes=Hers&tag=v1"), alice.copy(), gift).status == 202, "with notes and a tag")
+    let given = approved(port, boss, alice, gift)
+    check(send("POST", port, String("/api/v1/admin/ids/given/force-handover"), boss.copy(), String(#"{"to":{"provider":"github","account_id":"200"},"reason":"account_lost"}"#).to_bytes()).status == 200, "handed over")
+    check(another_owns(port, alice, given) == some(true) and another_owns(port, bob, given) == some(false), "who owns it, in each one's list")
+    for who in [alice.copy(), bob.copy()] {
+        check(send("GET", port, "/api/v1/uploads/{given}", who.copy(), []).status == 200, "and each reads it by its digest")
+    }
+    refused(send("POST", port, "/api/v1/ids/given/removal/{given}", alice.copy(), []), 404, "not_found", "the old owner")
+    check(send("POST", port, "/api/v1/ids/given/removal/{given}", bob.copy(), []).status == 200 and served(port, given) == "creator", "the new owner takes it out")
+    // What she sent with it stays hers, and who withdrew it isn't said.
+    for (who, notes) in [(alice.copy(), Json.Str(String("Hers"))), (bob.copy(), Json.Null)] {
+        let key = json_of(send("POST", port, String("/api/v1/creator-keys"), who.copy(), [])).get(String("token"))!.as_str()!
+        let got = tool(port, key, #"{"sha256":"#{given}"}"#, name: "get_release")
+        let shown = got.pointer("/result/structuredContent/data") ?? Json.Null
+        check(shown.get(String("release_notes")) == some(notes.copy()) and shown.get(String("sha256")) == some(Json.Str(given.copy())), "the notes: {got}")
+        check((shown.get(String("submission")) == none) == (notes == Json.Null) and shown.get(String("revoked_by")) == none and shown.get(String("by_creator")) == some(Json.Bool(true)), "the rest: {got}")
+    }
+    svc.stop()
+    // The upload that went with it no longer counts against their storage.
+    let log = Database.open("{dir}/store/service.sqlite")!
+    check(log.query_one("SELECT kept FROM uploads WHERE sha256=?", [Value.Text(waiting)])!![0] == Value.Int(0), "its bytes still count")
+    log.close()!
+    remove_dir_all(dir)!
+    gh.stop()
+}
+
+pub fn main() {
+    releases()
+    whole()
+    admins()
+    halfway()
+    older_program()
+    handed_over()
+    service()
+    unsigned()
+    println("ok")
+}
