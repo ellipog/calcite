@@ -70,7 +70,7 @@ export function Featured({ label, shelves, projects }: { label: string; shelves:
 			{filled.length > 1 ? (
 				<div className="shelves">
 					{filled.map(({ shelf }, i) => (
-						<button key={shelf.id} type="button" aria-pressed={shelf === current.shelf} onClick={() => setChosen(i)}>
+						<button key={i} type="button" aria-pressed={shelf === current.shelf} onClick={() => setChosen(i)}>
 							{title(shelf)}
 						</button>
 					))}
@@ -78,7 +78,7 @@ export function Featured({ label, shelves, projects }: { label: string; shelves:
 			) : (
 				<h2>{title(current.shelf)}</h2>
 			)}
-			<Row key={current.shelf.id} shelf={current.shelf} entries={current.entries} />
+			<Row key={shelves.indexOf(current.shelf)} shelf={current.shelf} entries={current.entries} />
 		</section>
 	);
 }

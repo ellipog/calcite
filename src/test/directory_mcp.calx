@@ -16,6 +16,7 @@ import std.json.{Json, parse}
 import std.memory.{trim}
 import std.net.{Conn, Event, Net}
 import std.process.{Command, current_exe}
+import std.sqlite.{Database, Value}
 import test.support.directory_uploads.{large_upload, translated_upload, upload}
 import test.support.directory_web.{ADMIN, DISK_BLOBS, answered, h, header, json_of, send, service_settings, signed_in, started, write_headers}
 import test.support.fake_github.{FakeGitHub}
@@ -327,7 +328,80 @@ fn quota() {
 // Admin MCP keys and verified publishers: only an admin issues an admin key, it reaches only the
 // admin tools and creator keys don't, and a verified publisher's release and image are approved
 // and published without review.
-fn admin_tools(port: u16, admin_headers: List<Header>, alice_headers: List<Header>, bob_headers: List<Header>, bob_token: String, alice_token: String) {
+// Finding plugins, featuring them, and verifying a creator by login, with the key `admin`. `other`
+// is listed, by account 200, and the fake GitHub calls everybody `someone`.
+fn featuring(port: u16, dir: String, admin: String, bob_token: String) {
+    let service = Database.open("{dir}/store/service.sqlite")!
+    for (tool, args) in NEW_TOOLS {
+        assert(rejected(call(port, bob_token.copy(), tool, String(args))), "a creator key has no {tool}")
+    }
+
+    let shared = call(port, admin.copy(), "verify_creator", #"{"login":"someone"}"#)
+    assert(rejected(shared) and text_of(shared).starts_with("shared_login: ") and text_of(shared).contains("200"), "a login of several accounts: {shared}")
+    _ = service.execute("UPDATE logins SET login = 'Bob-Dev' WHERE account = '200'")!
+    let unknown = call(port, admin.copy(), "verify_creator", #"{"login":"nobody-here"}"#)
+    assert(rejected(unknown) and text_of(unknown).starts_with("unknown_login: ") and text_of(unknown).contains("nobody-here"), "a login nobody has: {unknown}")
+    for bad in [#"{}"#, #"{"login":"bob-dev","account":"200"}"#, #"{"login":"-bob"}"#, #"{"login":"../x"}"#, #"{"login":7}"#, #"{"account":"@bob-dev"}"#] {
+        assert(rejected(call(port, admin.copy(), "verify_creator", String(bad))), "verified by {bad}")
+    }
+    let by_login = data(call(port, admin.copy(), "verify_creator", #"{"login":"bob-dev"}"#))
+    assert("{by_login}" == #"{"verified":true,"changed":true,"account":{"provider":"github","account_id":"200"},"login":"Bob-Dev"}"#, "verified by login: {by_login}")
+
+    let found = data(call(port, admin.copy(), "find_plugins", #"{"query":"BOB"}"#))
+    assert(found.pointer("/plugins")!.len() == 1 and found.pointer("/plugins/0/id") == some(Json.Str(String("other"))) and found.pointer("/more") == some(Json.Bool(false)), "found by creator: {found}")
+    assert("{found.pointer("/plugins/0/creator")!}" == #"{"provider":"github","account_id":"200","login":"Bob-Dev","name":null,"verified":true}"#, "whose it is: {found}")
+    assert(found.pointer("/plugins/0/version") == some(Json.Str(String("1.1.0"))) and found.pointer("/plugins/0/port") == some(Json.Bool(false)), "the newest release: {found}")
+    assert(data(call(port, admin.copy(), "find_plugins", #"{"query":"other elsewhere"}"#)).pointer("/plugins")!.len() == 0, "every word has to match")
+    assert(rejected(call(port, admin.copy(), "find_plugins", #"{}"#)))
+    assert(data(call(port, admin.copy(), "unverify_creator", #"{"login":"BOB-DEV"}"#)).pointer("/account/account_id") == some(Json.Str(String("200"))), "unverified by login")
+
+    let before = data(call(port, admin.copy(), "get_featured", #"{}"#))
+    assert("{before}" == #"{"shelves":[],"event":null,"set_at":null}"#, "nothing featured yet: {before}")
+    for (args, why) in [
+        (#"{"shelves":[{"title":"Picks","items":["other"]},{"title":"More","items":["othr"]}],"set_at":null}"#, "`othr`"),
+        (#"{"shelves":[{"title":"Picks","items":["other","other"]}],"set_at":null}"#, "`other`"),
+        (#"{"shelves":[{"title":"Picks","plugins":["other"]}],"set_at":null}"#, "`plugins`"),
+        (#"{"shelves":[],"event":{"title":"Jam","starts":"2026-12-01","ends":"2026-12-14","entries":["othr"]},"set_at":null}"#, "`othr`"),
+    ] {
+        let refused = call(port, admin.copy(), "set_featured", String(args))
+        assert(rejected(refused) and text_of(refused).starts_with("bad_shelves: ") and text_of(refused).contains(why), "why {args} is refused: {refused}")
+    }
+    let set = data(call(port, admin.copy(), "set_featured", #"{"shelves":[{"title":"Picks","items":["other"]}],"set_at":null}"#))
+    let at = set.pointer("/set_at")!.as_i64()!
+    let after = data(call(port, admin.copy(), "get_featured", #"{}"#))
+    assert("{after}" == #"{"shelves":[{"title":{"en":"Picks"},"items":["other"],"ranked":false}],"event":null,"set_at":#{at}}"#, "featured over MCP: {after}")
+    for stale in [String("null"), "{at - 1}"] {
+        let old = call(port, admin.copy(), "set_featured", #"{"shelves":[],"set_at":#{stale}}"#)
+        assert(rejected(old) and text_of(old).starts_with("changed: "), "set from an old copy: {old}")
+    }
+    // What `get_featured` gave goes back as it is.
+    assert(data(call(port, admin.copy(), "set_featured", "{after}")).pointer("/set_at")!.as_i64()! > at, "set again")
+    service.close()!
+
+    // Text the catalog kept before shelves lost their tabs is still shown, and text that can't be
+    // read shows as nothing.
+    let catalog = Database.open("{dir}/store/catalog.sqlite")!
+    for (kept, shown) in [
+        (#"{"event":null,"shelves":[{"id":"picks","items":["other"],"ranked":true,"tab":"plugins","title":{"en":"Picks","ja":"おすすめ"}}]}"#, #"{"shelves":[{"title":{"en":"Picks","ja":"おすすめ"},"items":["other"],"ranked":true}],"event":null}"#),
+        ("not JSON", #"{"shelves":[],"event":null}"#),
+    ] {
+        _ = catalog.execute("UPDATE featured SET shelves = ?", [Value.Text(String(kept))])!
+        let public = send("GET", port, String("/api/v1/featured"), [], [])
+        assert(public.status == 200 and "{json_of(public)}" == shown, "featured from {kept}: {json_of(public)}")
+    }
+    catalog.close()!
+}
+
+// This card's tools, each with arguments that fit it.
+const NEW_TOOLS: [(str, str); 5] = [
+    ("find_plugins", #"{"query":"other"}"#),
+    ("get_featured", #"{}"#),
+    ("set_featured", #"{"shelves":[],"set_at":null}"#),
+    ("verify_creator", #"{"login":"bob-dev"}"#),
+    ("unverify_creator", #"{"login":"bob-dev"}"#),
+]
+
+fn admin_tools(port: u16, dir: String, admin_headers: List<Header>, alice_headers: List<Header>, bob_headers: List<Header>, bob_token: String, alice_token: String) {
     let admin_keys = "/api/v1/admin/mcp-keys"
     assert(send("POST", port, String(admin_keys), alice_headers.copy(), []).status == 403, "a publisher can't issue an admin key")
     assert(send("POST", port, String(admin_keys), [h("Cookie", admin_headers[0].value.copy())], []).status == 403, "an admin key needs the form token")
@@ -441,9 +515,21 @@ fn admin_tools(port: u16, admin_headers: List<Header>, alice_headers: List<Heade
     assert(data(call(port, admin.copy(), "reject_release", #"{#{held_as},"feedback":"Not this one"}"#)).pointer("/changed") == some(Json.Bool(true)))
     assert(rejected(call(port, alice_token, "list_pending", #"{}"#)))
 
+    featuring(port, dir, admin, bob_token)
+
     // A revoked admin key is refused at once.
-    assert(send("DELETE", port, "{admin_keys}/{key_id}", admin_headers, []).status == 204)
+    assert(send("DELETE", port, "{admin_keys}/{key_id}", admin_headers.copy(), []).status == 204)
     assert(request(port, admin, String(listing)).status == 401, "a revoked admin key is refused")
+
+    // And so is an expired one, by every tool.
+    let last = json_of(send("POST", port, String(admin_keys), admin_headers, [])).pointer("/token")!.as_str()!
+    assert(request(port, last.copy(), String(listing)).status == 200, "a new admin key")
+    let service = Database.open("{dir}/store/service.sqlite")!
+    _ = service.execute("UPDATE admin_keys SET expires = 1")!
+    service.close()!
+    for (tool, args) in NEW_TOOLS {
+        assert(request(port, last.copy(), line(tool, String(args))).status == 401, "an expired admin key for {tool}")
+    }
     println("ok admin MCP and verified publishers")
 }
 
@@ -670,7 +756,7 @@ pub fn main() {
     let later = data(call(port, token, "list_events", #"{"project":"sample","after":#{cursor}}"#))
     assert(later.pointer("/0/cursor")!.as_i64()! > cursor)
     assert(data(call(port, other, "list_events", #"{}"#)).len() == 0)
-    admin_tools(port, admin_headers.copy(), alice_headers.copy(), bob_headers, other.copy(), token.copy())
+    admin_tools(port, dir.copy(), admin_headers.copy(), alice_headers.copy(), bob_headers, other.copy(), token.copy())
     assert(send("DELETE", port, "{KEY_PATH}/{id}", alice_headers, []).status == 204)
     assert(request(port, token, initialize).status == 401)
     server.stop()
