@@ -613,16 +613,16 @@ Przyczyna pojawienia się bytu.
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
-| `natural` | 0 | Naturalne pojawienie się bytu. |
+| `natural` | 0 | Naturalne pojawienie się bytu, w tym patrole, fantomy, oblężenia, koty i wędrowni handlarze. |
 | `spawner` | 1 | Spawner lub próbny spawner. |
 | `spawn_egg` | 2 | Jajo przyzywające. |
-| `breeding` | 3 | Rozmnażanie. |
+| `breeding` | 3 | Rozmnażanie, wyklucie się lub powielenie się shulkera albo otuszka. |
 | `command` | 4 | Polecenie. |
 | `plugin` | 5 | Wtyczka. |
-| `chunk_generation` | 6 | Generowanie chunka. |
-| `structure` | 7 | Struktura. |
+| `chunk_generation` | 6 | Generowanie chunka wraz ze strukturami. |
+| `structure` | 7 | Struktura umieszczona w świecie, np. poleceniem `/place`. |
 | `conversion` | 8 | Przemiana innego bytu, np. wyleczenie osadnika zombie. |
-| `other` | 9 | Inna przyczyna. |
+| `other` | 9 | Wszystko inne, np. upuszczony przedmiot, pocisk, spadający blok, zbudowany golem lub najazd. |
 
 ### WorldgenStage
 

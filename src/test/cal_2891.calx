@@ -22,7 +22,7 @@ import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{Ask, ChunkGate}
 import server.entity_io.{Ask as EntityAsk, EntityDone, open_entity_io_state, step_entity_io}
-import server.i18n.{Locale, log_files_waiting, log_files_written_again, log_rescue_lost, log_rescue_no_room, log_rescue_write_failed, log_rescue_written_again}
+import server.i18n.{Locale, log_files_waiting, log_files_written_again, log_rescue_lost, log_rescue_no_room, log_rescue_put_back, log_rescue_write_failed, log_rescue_written_again}
 import server.link.{Link}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
@@ -181,6 +181,8 @@ impl Files {
                 Ask.Durable(t) => out.push("durable {t}"),
                 Ask.Failed(t) => out.push("failed {t}"),
                 Ask.StopDurable(t) => out.push("stop {t}"),
+                // How much it holds, which the saver asks while the journal waits (CAL-2984).
+                Ask.Held(_) => {},
                 _ => out.push(String("something else")),
             }
         }
@@ -552,11 +554,16 @@ fn numbers(folder: String) -> List<u64> {
 
 // What the journal's files in `folder` have of `key`, as a recovery reads them.
 fn records_of(folder: String, key: String) -> List<List<u8>> {
-    var out = List<List<u8>>()
-    for (_, file) in journal_files("{folder}/rescue", String("journal")) {
+    return places_of(folder, key).map(|p| p.1.copy())
+}
+
+// The same, each with the number of the file it's in.
+fn places_of(folder: String, key: String) -> List<(u64, List<u8>)> {
+    var out = List<(u64, List<u8>)>()
+    for (n, file) in journal_files("{folder}/rescue", String("journal")) {
         for batch in read_journal(read(file)!).batches {
             for r in batch.records {
-                if r.key == key { out.push(r.payload.copy()) }
+                if r.key == key { out.push((n, r.payload.copy())) }
             }
         }
     }
@@ -670,6 +677,157 @@ fn one_file_gone(dir: String) {
     check(j.took() and lines.is_empty() and said == [log_rescue_lost(Locale.En, oldest)], "a journal whose oldest file is gone logs {said} and {lines}")
     check(records_of(folder, chunk_of(2)).is_empty() and records_of(folder, chunk_of(4)) == [[5u8]] and records_of(folder, chunk_of(5)) == [[6u8]], "without its oldest file the journal lost another's records")
     j.close()
+}
+
+// Something else removes, replaces or cuts short the journal's files while they can be written (CAL-3239).
+fn files_removed(dir: String) {
+    let folder = "{dir}/removed"
+    let rescue = "{folder}/rescue"
+    var lines = List<Entry>()
+    var j = watched(folder.copy(), 0)
+    for i in 1u64..21 { j.add(i, [(chunk_of(1), i, [u8.wrap(i)])], mut lines) }
+    check(lines.is_empty() and j.notes.is_empty() and numbers(folder) == [1], "a journal nobody touches logs {lines} and {j.notes}")
+    // With its folder.
+    let file = newest_file(folder)
+    let back: List<String> = [log_rescue_put_back(Locale.En, file.copy())]
+    remove_dir_all(rescue.copy())!
+    j.add(21, [(chunk_of(2), 21u64, [21u8])], mut lines)
+    check(j.took() and lines.is_empty() and j.notes.map(|l| l.message.copy()) == back, "a journal whose folder was removed logs {lines} and {j.notes}")
+    check(numbers(folder) == [1] and records_of(folder, chunk_of(1)).len() == 20 and records_of(folder, chunk_of(2)) == [[21u8]], "a journal that was put back has {records_of(folder, chunk_of(1))} and {records_of(folder, chunk_of(2))} in {numbers(folder)}")
+    // Another in its place, that's longer.
+    j.notes = []
+    remove_file(file.copy())!
+    write(file.copy(), "seven".repeat(20000).to_bytes())!
+    j.add(22, [(chunk_of(3), 22u64, [22u8])], mut lines)
+    check(j.took() and lines.is_empty() and j.notes.map(|l| l.message.copy()) == back, "a journal that was replaced logs {lines} and {j.notes}")
+    check(records_of(folder, chunk_of(1)).len() == 20 and records_of(folder, chunk_of(3)) == [[22u8]], "a journal that was replaced has {records_of(folder, chunk_of(1))} and {records_of(folder, chunk_of(3))}")
+    // It can't be put back at first: the batch isn't on the disk till it is.
+    j.notes = []
+    remove_dir_all(rescue.copy())!
+    write(rescue.copy(), [1u8])!
+    j.add(23, [(chunk_of(4), 23u64, [23u8])], mut lines)
+    check(not j.took() and lines.len() == 1 and j.notes.is_empty(), "a journal that can't be put back logs {lines} and {j.notes}")
+    lines = []
+    remove_file(rescue.copy())!
+    j.add(24, [(chunk_of(4), 24u64, [24u8])], mut lines)
+    check(j.took() and lines.map(|l| l.message.copy()) == [log_rescue_written_again(Locale.En, rescue.copy())] and j.notes.map(|l| l.message.copy()) == back, "a journal put back later logs {lines} and {j.notes}")
+    check(records_of(folder, chunk_of(1)).len() == 20 and records_of(folder, chunk_of(4)) == [[24u8]], "a journal put back later has {records_of(folder, chunk_of(1))} and {records_of(folder, chunk_of(4))}")
+    // Emptied and written on, which leaves nothing where its records were. Windows doesn't let `write` empty
+    // a file that's open.
+    if os() != "windows" {
+        lines = []
+        j.notes = []
+        write(file.copy(), List<u8>())!
+        j.add(25, [(chunk_of(5), 25u64, [25u8])], mut lines)
+        check(j.took() and lines.map(|l| l.message.copy()) == [log_rescue_lost(Locale.En, file.copy())] and j.notes.is_empty(), "a journal that was emptied logs {lines} and {j.notes}")
+        check(records_of(folder, chunk_of(1)).is_empty() and records_of(folder, chunk_of(5)) == [[25u8]], "a journal that was emptied has {records_of(folder, chunk_of(1))} and {records_of(folder, chunk_of(5))}")
+    }
+    j.close()
+
+    // It looks only now and then, but always before a full save goes on in a new file.
+    let seldom = "{dir}/removed-seldom"
+    lines = []
+    var s = watched(seldom.copy(), 1 << 62)
+    s.add(1, [(chunk_of(1), 1u64, [1u8])], mut lines)
+    let first = newest_file(seldom)
+    remove_file(first.copy())!
+    s.add(2, [(chunk_of(2), 2u64, [2u8])], mut lines)
+    check(s.took() and lines.is_empty() and s.notes.is_empty() and numbers(seldom).is_empty(), "a journal looks for its file with each batch")
+    s.base(mut lines, 1)
+    check(lines.is_empty() and s.notes.map(|l| l.message.copy()) == [log_rescue_put_back(Locale.En, first)], "a full save after the file was removed logs {lines} and {s.notes}")
+    check(numbers(seldom) == [1, 3] and records_of(seldom, chunk_of(1)) == [[1u8]] and records_of(seldom, chunk_of(2)) == [[2u8]], "after a full save the journal has {records_of(seldom, chunk_of(1))} and {records_of(seldom, chunk_of(2))} in {numbers(seldom)}")
+    s.close()
+
+    // Something it can't replace is at its path: after some tries it's let go of, and a new one starts.
+    let taken = "{dir}/removed-taken"
+    lines = []
+    var t = watched(taken.copy(), 0)
+    t.add(1, [(chunk_of(1), 1u64, [1u8])], mut lines)
+    let place = newest_file(taken)
+    remove_file(place.copy())!
+    make_dir_all("{place}/in the way")!
+    for i in 2u64..5 {
+        t.add(i, [(chunk_of(2), i, [2u8])], mut lines)
+        check(not t.took() and t.notes.is_empty() and lines.len() == 1, "try {i} to put a journal back logs {lines} and {t.notes}")
+    }
+    lines = []
+    t.add(5, [(chunk_of(2), 5u64, [5u8])], mut lines)
+    check(t.took() and lines.map(|l| l.message.copy()) == [log_rescue_lost(Locale.En, place.copy()), log_rescue_written_again(Locale.En, "{taken}/rescue")], "a journal that can't be put back logs {lines}")
+    remove_dir_all(place)!
+    check(numbers(taken) == [2] and records_of(taken, chunk_of(1)).is_empty() and records_of(taken, chunk_of(2)) == [[5u8]], "after a journal that can't be put back there's {records_of(taken, chunk_of(2))} in {numbers(taken)}")
+    t.close()
+
+    // Nor is a batch taken where the file is only missed as another is to start for it, before or after it's
+    // written.
+    for merge_from in [0u64, 1 << 30] {
+        let full = "{dir}/removed-full-{merge_from}"
+        lines = []
+        make_dir_all(full.copy())!
+        var setup = setup_of(full)
+        setup.merge_from = merge_from
+        setup.max_bytes = 600
+        setup.look_every = 1 << 62
+        var f = Journal.open(setup, full.copy(), mut lines)
+        let long = "abcdefgh".repeat(50).to_bytes()
+        f.add(1, [(chunk_of(1), 1u64, long.copy())], mut lines)
+        let lost_file = newest_file(full)
+        remove_file(lost_file.copy())!
+        make_dir_all("{lost_file}/in the way")!
+        var tries: u64 = 1
+        while f.took() and tries < 5 {
+            tries += 1
+            f.add(tries, [(chunk_of(i32.wrap(tries)), tries, long.copy())], mut lines)
+        }
+        check(not f.took() and lines.len() == 1 and lines[0].message.starts_with(log_rescue_write_failed(Locale.En, "{full}/rescue", String())[..40]), "a full journal whose file is gone took {tries} batches: {lines} and {f.notes}")
+        remove_dir_all(lost_file)!
+        lines = []
+        f.add(6, [(chunk_of(6), 6u64, [6u8])], mut lines)
+        // A merge that's done by now has a copy of it as well, until the next batch removes the file it's from.
+        let kept = places_of(full, chunk_of(1))
+        let once = kept.len() == 1 or (merge_from == 0 and kept.map(|p| p.0) == [1, 2])
+        check(f.took() and once and kept.all(|p| p.1 == long) and records_of(full, chunk_of(6)) == [[6u8]], "a full journal that was put back has {kept} and {records_of(full, chunk_of(6))} in {numbers(full)}: {lines}")
+        f.close()
+    }
+
+    // One that's closed isn't open to be put back: the others are written again without older records of
+    // what it had.
+    let closed = "{dir}/removed-closed"
+    lines = []
+    var c = watched(closed.copy(), 0)
+    c.add(1, [(chunk_of(1), 1u64, [1u8]), (chunk_of(2), 1u64, [1u8])], mut lines)
+    c.base(mut lines, 1)
+    c.add(2, [(chunk_of(1), 2u64, [2u8])], mut lines)
+    c.base(mut lines, 2)
+    c.add(3, [(chunk_of(3), 3u64, [3u8])], mut lines)
+    check(lines.is_empty() and numbers(closed) == [1, 3, 5], "the journal's in {numbers(closed)}: {lines}")
+    let middle = journal_files("{closed}/rescue", String("journal"))[1].1.copy()
+    remove_file(middle.copy())!
+    c.fail_next_start()
+    c.add(4, [(chunk_of(4), 4u64, [4u8])], mut lines)
+    check(not c.took() and lines.len() == 1, "a batch was written though the files couldn't be written again: {lines}")
+    lines = []
+    c.add(5, [(chunk_of(4), 5u64, [5u8])], mut lines)
+    check(c.took() and lines.map(|l| l.message.copy()) == [log_rescue_written_again(Locale.En, "{closed}/rescue")] and c.notes.map(|l| l.message.copy()) == [log_rescue_lost(Locale.En, middle)], "a journal whose closed file is gone logs {lines} and {c.notes}")
+    check(numbers(closed).len() == 1 and records_of(closed, chunk_of(1)).is_empty(), "an older record than the lost one is the newest: {records_of(closed, chunk_of(1))} in {numbers(closed)}")
+    check(records_of(closed, chunk_of(2)) == [[1u8]] and records_of(closed, chunk_of(3)) == [[3u8]] and records_of(closed, chunk_of(4)) == [[5u8]], "without a closed file the journal has {records_of(closed, chunk_of(2))}, {records_of(closed, chunk_of(3))} and {records_of(closed, chunk_of(4))}")
+    c.close()
+}
+
+fn newest_file(folder: String) -> String {
+    let all = journal_files("{folder}/rescue", String("journal"))
+    return all[all.len() - 1].1.copy()
+}
+
+// A journal of several files that looks for them every `every` nanoseconds.
+fn watched(folder: String, every: u64) -> Journal {
+    make_dir_all(folder.copy())!
+    var setup = setup_of(folder)
+    setup.merge_from = 0
+    setup.look_every = every
+    var lines = List<Entry>()
+    let j = Journal.open(setup, folder.copy(), mut lines)
+    check(lines.is_empty(), "a journal logs {lines} as it opens")
+    return j
 }
 
 // Several files with one ID are all older than a world written past them, and stay as they are while the
@@ -1309,9 +1467,9 @@ fn entities_stop_without_a_log(dir: String) {
     while step_entity_io(mut s, mut asks, false) {}
     s.fail_wal_syncs(ALL)
     to.send(EntityAsk.Durable(1))
-    to.send(EntityAsk.WriteGated(ChunkPos { x: 0, z: 0 }, some(entities_tag(0, 1)), 1, 1))
+    to.send(EntityAsk.WriteGated(ChunkPos { x: 0, z: 0 }, some(entities_tag(0, 1)), 1, 1, none))
     to.send(EntityAsk.Failed(2))
-    to.send(EntityAsk.WriteGated(ChunkPos { x: 1, z: 0 }, some(entities_tag(1, 2)), 2, 2))
+    to.send(EntityAsk.WriteGated(ChunkPos { x: 1, z: 0 }, some(entities_tag(1, 2)), 2, 2, none))
     to.send(EntityAsk.Close)
     while step_entity_io(mut s, mut asks, false) {}
     var closed = List<bool>()
@@ -1678,6 +1836,8 @@ pub fn main() {
     println("ok several_files_go_on")
     one_file_gone(dir)
     println("ok one_file_gone")
+    files_removed(dir)
+    println("ok files_removed")
     several_files_passed(dir)
     println("ok several_files_passed")
     level_after_the_journal_failed(dir)

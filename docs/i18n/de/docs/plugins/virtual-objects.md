@@ -237,6 +237,6 @@ Bei einem Hot-Restart übernimmt der neue Prozess alle Objekte außer Dialogen s
 
 Wer den Server verlässt und erneut beitritt, sieht die Objekte zunächst nicht mehr. Blende sie für diesen Spieler erneut ein.
 
-Mit `inventory_open_virtual` öffnest du ein Containerfenster ohne zugehörigen Block. Mehr dazu findest du unter [Inventare](inventories.md). Auch `player_set_prefix` benötigt die Berechtigung `virtual`, siehe [Spieler](players.md).
+Mit `inventory_open_virtual` öffnest du ein Containerfenster ohne zugehörigen Block. Mehr dazu findest du unter [Inventare](inventories.md). Auch `player_set_prefix` und `player_set_suffix` benötigen die Berechtigung `virtual`, siehe [Spieler](players.md).
 
 Referenz: [virtual](api/virtual.md).

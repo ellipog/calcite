@@ -1234,3 +1234,40 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | Der Versatz entlang jeder Achse. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_set_suffix
+
+Merkt Markup vor, das im Chat beim Absender und in der Tab-Liste nach dem Namen eines Spielers erscheint, und zwar nach dem Zusatz eines Teams. In der Beschriftung über dem Kopf, einer eigenen Zeile über dem Namen, folgt es auf das Präfix. Teams und signierte Nachrichten bleiben unverändert. Es ist immer nur das Suffix eines Plugins zu sehen. Ein neues ersetzt das eines anderen Plugins. Es übersteht ein Neuladen des Plugins und entfällt, wenn der Spieler die Verbindung trennt oder das Plugin deaktiviert wird.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Ein verbundener Spieler. |
+| `suffix` | `str` | Markup mit höchstens 256 Bytes ohne Steuerzeichen. Ein leerer Wert löscht dein Suffix. Das eines anderen Plugins bleibt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_suffix
+
+Liest das von Plugins gesetzte Suffix aus dem Spieler-Snapshot. Der Zusatz eines Teams nach dem Namen und vorgemerkte Schreibvorgänge bleiben unberücksichtigt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Ein verbundener Spieler. |
+
+Ergebnis: `bytes`. Das Suffix als NBT-Textkomponente oder eine leere Textkomponente, wenn es kein Suffix gibt.

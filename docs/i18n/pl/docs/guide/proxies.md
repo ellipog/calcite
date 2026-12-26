@@ -26,6 +26,8 @@ Następnie dodaj serwer do sekcji `[servers]` w konfiguracji Velocity tak jak ka
 
 Gracze nie mogą pobierać paczek zasobów wtyczek przez proxy. Jeśli twoje wtyczki udostępniają takie paczki, ustaw `plugin-resource-pack-url` na adres dostępny dla graczy. Więcej informacji znajdziesz w sekcji [Paczki zasobów wtyczek](configuration.md#plugin-resource-packs).
 
+To samo dotyczy stron internetowych wtyczek. Ustaw `plugin-web-url` na adres dostępny dla przeglądarek. Zobacz [Strony internetowe wtyczek](configuration.md#plugin-web-pages).
+
 ## Jak działa przekazywanie danych {#what-it-does}
 
 - Gdy klient gracza wyśle pakiet powitalny, Calcite prosi proxy o dane gracza na kanale `velocity:player_info` w wersji 4 i sprawdza podpis za pomocą wspólnego klucza.

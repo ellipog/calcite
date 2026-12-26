@@ -42,6 +42,12 @@ Wtyczka Pack links publikuje paczki zasobów i udostępnia graczom odnośniki do
 
 Skompiluj [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) w katalogu `packlink/` poleceniem `calx build --plugin packlink.calx` lub `calx build --target wasm32 packlink.calx`. Zainstaluj plik binarny obok pliku [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Umieść gotowe archiwa ZIP lub katalogi z plikiem `pack.mcmeta` w `plugins/packlink/files/` i wpisz ich nazwy w pliku `plugins/packlink/config.toml`, np. `packs = ["blocks.zip", "sounds"]`. Gracze pobierają paczki przez ten sam port, przez który łączą się z grą. Zobacz [Paczki zasobów](../../docs/plugins/resource-packs.md).
 
+## Odnośnik do strony {#web-link}
+
+Wtyczka Web link udostępnia strony programu działającego na tym komputerze pod adresem, przez który gracze dołączają do gry, i podaje graczom odnośnik do nich. Polecenie `/web` wyświetla odnośnik, a kliknięcie otwiera go w przeglądarce. Polecenie wymaga uprawnienia `weblink.use`.
+
+Skompiluj [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) w katalogu `weblink/` poleceniem `calx build --plugin weblink.calx` lub `calx build --target wasm32 weblink.calx`. Zainstaluj plik binarny obok pliku [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). W pliku `plugins/weblink/config.toml` ustaw ścieżkę `path`, np. `"/"`, i adres programu `address`, np. `"127.0.0.1:8000"`. Przy `require-trusted-plugins=true` wtyczka wymaga przyznania uprawnienia `web`. Zobacz [Strony internetowe](../../docs/plugins/web-pages.md).
+
 ## Przykład obsługi klienta z modem {#modded-client-showcase}
 
 Skompiluj [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) w katalogu `modded_showcase/` poleceniem `calx build --plugin modded_showcase.calx` lub `calx build --target wasm32 modded_showcase.calx`. Zainstaluj plik binarny obok pliku [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Przyznaj wtyczce uprawnienia `registries` i `modded_clients` w sekcji `[plugins.modded_showcase]` pliku `plugins/capabilities.toml`.

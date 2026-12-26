@@ -14,7 +14,7 @@ Calcite to serwer Minecraft: Java Edition 26.4.1 napisany od podstaw w języku [
 ## Co już działa
 
 - **Tryb przetrwania.** Moby, walka, redstone, uprawy, handel, zaklinanie, najazdy, Nether, End i bossowie działają jak w Vanilla.
-- **Światy.** To samo ziarno daje taki sam teren jak w Vanilla. Świat można przenieść z serwera Vanilla do Calcite i z powrotem.
+- **Światy.** To samo ziarno daje taki sam teren jak w Vanilla. Świat można [przenieść z serwera Vanilla do Calcite i z powrotem](https://calcitemc.com/pl/docs/vanilla#moving-a-world). Najpierw zrób jego kopię zapasową.
 - **Polecenia i paczki danych.** Calcite obsługuje polecenia Vanilla oraz paczki danych z funkcjami, recepturami, tabelami łupów i regułami generowania świata.
 - **Konta i czat.** Działa tryb online z kontami Mojang, podpisywanie wiadomości na czacie i obsługa serwerów proxy Velocity.
 - **Restarty.** W systemach Linux i macOS gracze pozostają połączeni podczas restartu serwera i przejścia na nową wersję.
@@ -24,10 +24,9 @@ Calcite to serwer Minecraft: Java Edition 26.4.1 napisany od podstaw w języku [
 
 ## Ograniczenia
 
-- **Nie ma jeszcze stabilnego wydania.** Dostępne są tylko wersje nocne. Zanim otworzysz świat w takiej wersji, zrób jego kopię zapasową.
-- **Jeden wątek aktualizuje wszystkie byty w każdym ticku**, tak jak w Vanilla. Inne wątki generują, oświetlają, wczytują i zapisują chunki oraz kodują i kompresują pakiety. Gdy serwer ma do dyspozycji co najmniej trzy procesory, a gracze są daleko od siebie, inne wątki obsługują też naturalne pojawianie się mobów, losowe ticki, deszcz i śnieg.
+- **Jeden wątek aktualizuje wszystkie byty w każdym ticku**, tak jak w Vanilla. Inne wątki generują, oświetlają, wczytują i zapisują chunki oraz kodują i kompresują pakiety. Gdy serwer ma do dyspozycji co najmniej trzy procesory, a gracze są daleko od siebie, inne wątki obsługują też naturalne pojawianie się mobów, losowe ticki, deszcz i śnieg. Przy ustawieniu [`parallel-regions=false`](https://calcitemc.com/pl/docs/configuration#multithreading) również to wykonuje jeden wątek.
 - **Wtyczki i mody do innych serwerów nie działają w Calcite.** Dotyczy to m.in. wtyczek do Bukkit, Spigot i Paper oraz modów do Fabric, Forge i NeoForge.
-- **Prace nad API wtyczek wciąż trwają.** Niektóre zdarzenia i funkcje [jeszcze nie działają](https://calcitemc.com/pl/docs/host-api#status). Przed pierwszym wydaniem mogą pojawić się kolejne.
+- **Niektóre zdarzenia i funkcje API wtyczek [jeszcze nie działają](https://calcitemc.com/pl/docs/host-api#status).** Wtyczka stworzona dla Calcite 1.0 działa dalej w każdej wersji 1.x.
 - **W systemie Windows** po restarcie wszyscy gracze muszą połączyć się ponownie. Po awarii serwer pozostaje wyłączony, dopóki go nie uruchomisz.
 
 ## Jak uruchomić serwer
@@ -45,6 +44,18 @@ W systemie Linux użyj terminala.
 ```sh
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
+
+Instalator używa wersji nocnych, chyba że wybierzesz stabilne wydania. Wersja nocna powstaje co noc z najnowszych zmian. Stabilne wydanie jest dla ciebie, jeśli od najnowszych funkcji wolisz wersję, która od pewnego czasu dostaje tylko poprawki. Wybierzesz je opcją `-Release` w systemie Windows i `--release` w Linuksie.
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+Później możesz [przełączyć serwer między nimi](https://calcitemc.com/pl/docs/start#nightlies-and-stable-releases).
 
 W poradniku [Gra ze znajomymi](pl/docs/guide/friends.md) znajdziesz instrukcje dołączania do serwera. Jeśli wolisz zainstalować serwer ręcznie, wykonaj poniższe kroki.
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+Powyższe polecenia pobierają najnowszą wersję nocną. Aby dostać najnowsze stabilne wydanie, pobierz plik z `https://calcitemc.com/download/archive/release/` zamiast z `https://calcitemc.com/download/archive/` lub użyj obrazu Dockera `ghcr.io/ellipog/calcite:latest`.
 
 Przy pierwszym uruchomieniu serwer pobiera od Mojang kilka megabajtów danych gry i tworzy nowy świat. Gdy zobaczysz poniższy komunikat, możesz już połączyć się z serwerem pod adresem `localhost`.
 

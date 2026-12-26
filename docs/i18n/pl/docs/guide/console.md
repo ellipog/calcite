@@ -62,6 +62,7 @@ Po poleceniach z wersji Vanilla na liście pojawiają się polecenia Calcite. Do
 | `pregen ...` | Generuje teren z wyprzedzeniem ([Wstępne generowanie chunków](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Uruchamia serwer ponownie i w miarę możliwości zachowuje połączenia graczy. Polecenia `restart into` możesz użyć tylko w konsoli, a przy ustawieniu `restart-into-from-rcon=true` również przez RCON ([Restarty bez rozłączania graczy](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Instaluje najnowsze wydanie Calcite dla tej samej wersji Minecrafta, sprawdza jego dostępność lub przywraca poprzednie wydanie ([Aktualizacje Calcite i Minecrafta](configuration.md#updates-and-upgrades)) |
+| `update channel [release\|nightly]` | Pokazuje, czy serwer korzysta z nocnych, czy ze stabilnych wydań, lub to zmienia |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Przechodzi na nowszą wersję Minecrafta lub wyświetla listę nowszych wersji ([Aktualizacje Calcite i Minecrafta](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Wyświetla listę elementów odizolowanych od świata po tym, jak spowodowały awarię serwera, lub przywraca jeden z nich ([Kwarantanna](../hosting.md#the-crash-report-and-the-quarantine)) |
 | `plugin ...` | Wyszukuje, instaluje, aktualizuje, usuwa i ponownie wczytuje wtyczki ([Instalowanie wtyczek](installing-plugins.md)) |

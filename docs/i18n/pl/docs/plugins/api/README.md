@@ -7,7 +7,7 @@ description: Zasady działania API wtyczek Calcite, w tym konwencja wywołań, w
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Wersja 1.26 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Wersja 1.29 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM: liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
 
@@ -59,6 +59,7 @@ Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne kor
 | [Paczki zasobów](resource_pack.md) | Paczki publikowane przez wtyczkę podczas pracy serwera i adresy, z których gracze pobierają poszczególne paczki. |
 | [Aktywna instancja](live.md) | Funkcje wywoływane przez aktywną instancję wtyczki. Każda działa natychmiast i widzi skutki poprzednich wywołań. Pozycje mogą leżeć w dowolnym wczytanym chunku dowolnego świata. Gdy funkcja przyjmuje lub zwraca stos, najpierw przekazuje się bieżący identyfikator przedmiotu jako `u32` w formacie little-endian, potem liczbę sztuk jako `i32` w formacie little-endian, a na końcu ewentualne zmiany komponentów w postaci bezimiennego złożonego tagu NBT w formacie binarnym. Usunięty komponent zapisuje się jako `!` i jego identyfikator. Brak bajtów oznacza pusty stos. W zwracanym stosie pomija się komponent, którego nie da się zakodować. Jeśli przedmiot nie jest zarejestrowany, zwracany stos jest pusty. Pozycja oddalona od zera o więcej niż 30,000,000 bloków wzdłuż osi x lub z albo 20,000,000 wzdłuż osi y oraz dane NBT o głębokości przekraczającej 496 poziomów powodują błąd `bad_argument`. Jeśli inna wtyczka za pomocą `world_guards_set` chroni obszar przed działaniami wtyczek, próba zabronionej zmiany zwraca `conflict` lub false, gdy funkcja informuje, czy coś się zmieniło. Ochrona nie blokuje działań własnych bytów i bloków tej wtyczki, ale uniemożliwia umieszczanie tam nowych. |
 | [Folder danych](data_folder.md) | Synchroniczny odczyt i zapis w jednym folderze w `plugins/`. Ścieżki są względne wobec tego folderu, a nazwy rozdziela znak `/`. Jeśli wywołanie się nie powiedzie, funkcja zwraca `not_found`, gdy brakuje pliku lub któregoś folderu na ścieżce, `denied`, gdy ścieżka prowadzi poza folder lub system odmawia dostępu, `budget_exceeded` po przekroczeniu limitu wywołań lub bajtów oraz `io_error` w pozostałych przypadkach. Funkcja `last_error` podaje wtedy opis przyczyny. Czas spędzony w tych wywołaniach nie wlicza się do limitów wtyczki. |
+| [Strony internetowe](web.md) | Ścieżki na porcie serwera, z których żądania trafiają do programu na tym komputerze, oraz adres, pod którym znajdzie je przeglądarka gracza. |
 | [Zdarzenia](events.md) | Wszystkie zdarzenia, ich zakresy i pola. |
 | [Dostawcy](providers.md) | Wszystkie wymienne mechanizmy gry i ich operacje. |
 | [Typy](types.md) | Typy wyliczeniowe i układy rekordów do operacji zbiorczych. |
@@ -149,6 +150,7 @@ Uchwyt to liczba typu `u64`. Bity od 0 do 31 zawierają indeks slotu, bity od 32
 | `live` | 14 | 1.22 | Aktywna instancja z pamięcią zachowywaną między wywołaniami wtyczki (z wyjątkiem wywołań dotyczących generowania świata i surowych pakietów) oraz funkcjami bezpośredniego odczytu i zmiany świata. Tylko dla wtyczek natywnych. |
 | `feature_types` | 15 | 1.22 | Własne typy elementów terenu udostępniane przez wtyczkę paczkom danych do generowania świata. Biblioteka natywna w `trusted-plugins` również ma tę możliwość, choć nie ma dostępu do `worldgen`. |
 | `data_folder` | 13 | 1.20 | Jeden katalog w `plugins/`, w którym wtyczka może bezpośrednio odczytywać i zapisywać dane. Może to być np. katalog, z którego korzystała wcześniej jako wtyczka Java. |
+| `web` | 16 | 1.28 | Strony internetowe na porcie serwera lub na porcie ustawionym przez operatora, obsługiwane przez program na tym komputerze. Host z ustawieniem `plugin-web=false` nie udostępnia tej funkcji. |
 
 ## Uprawnienia wtyczek {#capabilities}
 
@@ -188,6 +190,7 @@ Wtyczka zgłasza zapotrzebowanie na uprawnienia w pliku `plugin.toml`. Domyślni
 | `live` | 31 | nie | Wtyczka może zachowywać zawartość pamięci między wywołaniami i natychmiast zmieniać stan wszystkich światów, bytów i graczy bezpośrednio w wątku serwera, bez limitu czasu na tick. Serwer nie wczyta wtyczki z tym uprawnieniem, jeśli nie jest ona natywna lub zbudowano ją za pomocą SDK w wersji wcześniejszej niż 1.22. |
 | `hold_tick` | 30 | nie | Wtyczka ma do 5 sekund na obsługę ticka. Tak długiego czasu może wymagać kod napisany dla Paper. Inne wtyczki są zatrzymywane po wyczerpaniu budżetu czasu na tick. Serwer czeka na zakończenie pracy wtyczki i odnotowuje takie sytuacje w dzienniku. Przy ustawieniu `require-trusted-plugins=true` wtyczka musi mieć to uprawnienie od operatora lub należeć do zaufanych. |
 | `data_folder` | 29 | nie | Wtyczka może synchronicznie odczytywać i zapisywać dane w katalogu wskazanym przez `data_folder` w pliku `plugin.toml`, czyli `plugins/<data_folder>/`. Przy ustawieniu `require-trusted-plugins=true` wtyczka musi mieć to uprawnienie od operatora lub należeć do zaufanych. |
+| `web` | 32 | nie | Wtyczka może przekazywać żądania WWW z zewnątrz do programu na tym komputerze, który wcześniej był dostępny tylko z niego. |
 
 ### Importy według uprawnień {#imports-by-capability}
 
@@ -201,7 +204,7 @@ Jeśli plik `plugin.wasm` importuje jedną z tych funkcji `calcite_v1`, wtyczka 
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive`, `player_set_suffix` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |
@@ -223,6 +226,7 @@ Jeśli plik `plugin.wasm` importuje jedną z tych funkcji `calcite_v1`, wtyczka 
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
 | `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed`, `live_guarded` |
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
+| `web` | `web_route`, `web_url` |
 
 ## Eksporty {#exports}
 

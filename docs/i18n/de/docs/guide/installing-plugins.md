@@ -11,7 +11,7 @@ Mit `/plugin` installierst du Plugins aus dem [Plugin-Store](https://calcitemc.c
 
 | Befehl | Wirkung |
 | --- | --- |
-| `/plugin list` oder `/plugin` | Zeigt alle installierten Plugins mit Version an. Du siehst, für welche es Updates gibt, welche der Store zurückgezogen hat und welche Änderungen noch auf einen Neustart warten |
+| `/plugin list` oder `/plugin` | Zeigt alle installierten Plugins mit Version an. Du siehst, für welche es Updates gibt, welche nicht mehr im Store sind und welche Änderungen noch auf einen Neustart warten |
 | `/plugin browse [<page>]` | Listet die Plugins im Store auf |
 | `/plugin search <words>` | Durchsucht den Store. Hänge für die nächste Seite `--page 2` an |
 | `/plugin info <id>` | Zeigt, wer das Plugin entwickelt hat, welche Versionen es gibt, womit es kompatibel ist, was es benötigt und welche Rechte es anfordert |

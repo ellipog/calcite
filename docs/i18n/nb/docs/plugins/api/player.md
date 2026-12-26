@@ -971,7 +971,7 @@ int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t af
 | `player` | [`handle:player`](README.md#handles) | Spilleren som er tilkoblet i denne regionen. |
 | `after` | `i64` | Les etter dette sekvensnummeret. Begynn på null. Negative verdier er ugyldige. |
 
-Resultat: `bytes`. En navnløs NBT-forbindelse med økt, verden, markør, tegn på hull og ordnede oppføringer. Hendelsesveiledningen beskriver feltene.
+Resultat: `bytes`. En navnløs NBT-compound med økt, verden, markør, tegn på hull og ordnede oppføringer. Hendelsesguiden beskriver feltene.
 
 ## mining_visibility_settings
 
@@ -985,7 +985,7 @@ Les gjeldende innstillinger for malmsynlighet uten å vise verdensfrø eller nø
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultat: `bytes`. En navnløs NBT-forbindelse med innstillingene.
+Resultat: `bytes`. En navnløs NBT-compound med innstillingene.
 
 ## mining_visibility_stats
 
@@ -999,7 +999,7 @@ Les samlede tellere for malmsynlighet uten spilleridentiteter eller posisjoner.
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultat: `bytes`. En navnløs NBT-forbindelse med tellerne.
+Resultat: `bytes`. En navnløs NBT-compound med tellerne.
 
 ## player_visibility_profile
 
@@ -1017,7 +1017,7 @@ int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spillerens gjeldende økt. |
 
-Resultat: `bytes`. Navnløs NBT-struktur med verden, revisjon, profil, gjenstående ticker, stråler, lokkeblokker og støtte for streng modus.
+Resultat: `bytes`. Navnløs NBT-struktur med verden, revisjon, profil, gjenstående tick, stråler, lokkeblokker og støtte for streng modus.
 
 ## player_set_visibility_profile
 
@@ -1195,7 +1195,7 @@ Returnerer antallet. 1 til 4, eller 0 for en spiller som ikke er operatør.
 
 ## player_sound
 
-Spiller en lyd for én spiller, med samme navn som i `/playsound`, så en lyd som bare finnes i en ressurspakke virker også.
+Spiller en lyd for én spiller, med samme navn som i `/playsound`, så en lyd som bare finnes i en resource pack virker også.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1234,3 +1234,40 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | Hvor langt langs hver akse. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_set_suffix
+
+Legger markering i kø som vises etter navnet på en spiller, både for avsenderen i chatten og i tab-listen, bak det et lag legger til navnet. I teksten over hodet, som er en egen linje over navnet, står det etter prefikset. Lag og signerte meldinger forblir som de er. Bare suffikset fra én plugin vises om gangen: å sette et erstatter det fra en annen plugin. Det overlever at pluginen lastes på nytt, og forsvinner når spilleren kobler fra eller pluginen slås av.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Pålogget spiller. |
+| `suffix` | `str` | Markering på opptil 256 byte uten kontrolltegn, eller tomt for å fjerne suffikset ditt. Suffikset fra en annen plugin blir stående. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_suffix
+
+Leser suffikset pluginer har gitt en spiller, fra øyeblikksbildet av spilleren. Tar ikke med det et lag legger til etter navnet, eller endringer som står i kø.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Pålogget spiller. |
+
+Resultat: `bytes`. Suffikset som en NBT-tekstkomponent, eller en tom tekstkomponent hvis det ikke finnes noe suffiks.

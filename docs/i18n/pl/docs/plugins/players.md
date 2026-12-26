@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Wtyczka prosi o uprawnienia `events`, `player_admin` i `world_write` w pliku `plugin.toml`. Serwer przyznaje je na żądanie.
 
-Serwer umieszcza zmiany w kolejce. Po zakończeniu obsługi zdarzenia wprowadza je w kolejności zgłoszeń. Kolejne odczyty w tym samym wywołaniu uwzględniają już większość zmian. Na przykład `player_game_mode` zwraca nowy tryb gry od razu po wywołaniu `player_set_game_mode`. Wyjątki dotyczą m.in. doświadczenia, prefiksów i skórek. Opisano je poniżej.
+Serwer umieszcza zmiany w kolejce. Po zakończeniu obsługi zdarzenia wprowadza je w kolejności zgłoszeń. Kolejne odczyty w tym samym wywołaniu uwzględniają już większość zmian. Na przykład `player_game_mode` zwraca nowy tryb gry od razu po wywołaniu `player_set_game_mode`. Wyjątki dotyczą m.in. doświadczenia, prefiksów, sufiksów i skórek. Opisano je poniżej.
 
 ## Regiony {#regions}
 
@@ -156,8 +156,53 @@ Te funkcje działają w regionie i w instancji globalnej. Możesz ich użyć dla
 | `player_set_prefix(player, prefix)` | Wyświetla sformatowany tekst przed nazwą gracza na czacie, na liście graczy i na etykiecie nad jego głową. Aby usunąć prefiks, przekaż `""`. Funkcja nie zmienia drużyn ani podpisanych wiadomości na czacie. Wymaga `virtual`. | `bad_argument` po przekroczeniu 256 bajtów. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | Działa podobnie, ale ustawia tymczasowy prefiks, np. `[AFK]`, niezależnie od prefiksu podstawowego. Najnowsza warstwa pojawia się przed starszymi i przed prefiksem podstawowym. Aktualizacja warstwy nie zmienia jej pozycji, a `""` usuwa tylko warstwę tej wtyczki. Warstwa znika po rozłączeniu gracza, usunięciu wtyczki z pamięci lub jej przeładowaniu. Wymaga `virtual`. | `bad_argument` po przekroczeniu 256 bajtów. `stale_handle`. |
 | `player_prefix(player)` | Zwraca prefiks nadany graczowi przez wtyczki wraz ze wszystkimi warstwami jako komponent tekstowy NBT. Pomija prefiksy drużyn i zmiany oczekujące w kolejce. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Wyświetla sformatowany tekst za nazwą gracza na czacie i na liście graczy, po tym, co dodaje jego drużyna. Etykieta nad głową jest osobnym wierszem nad nazwą, więc tam sufiks następuje po prefiksie. Funkcja nie zmienia drużyn ani podpisanych wiadomości na czacie. Widoczny jest sufiks tylko jednej wtyczki naraz. Ostatnio ustawiony zastępuje sufiks innej wtyczki, a `""` usuwa tylko własny. Wymaga `virtual`. | `bad_argument` po przekroczeniu 256 bajtów lub przy znaku sterującym, np. znaku nowego wiersza. `stale_handle`. |
+| `player_suffix(player)` | Zwraca sufiks nadany graczowi przez wtyczki jako komponent tekstowy NBT. Pomija drużyny i zmiany oczekujące w kolejce. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Nadaje graczowi poziom uprawnień operatora od 0 do 4. Ustawienie obowiązuje do jego cofnięcia, rozłączenia gracza lub usunięcia wtyczki z pamięci. Nie zmienia pliku `ops.json`. Wymaga `session_op`. | `bad_argument` dla wartości spoza zakresu od 0 do 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Cofa poziom uprawnień operatora nadany przez wtyczkę i przywraca zapisany poziom gracza. Wymaga `session_op`. | `stale_handle`. |
+
+Prefiks i sufiks obowiązują do ich usunięcia, rozłączenia gracza lub wyłączenia wtyczki. Przeładowanie wtyczki ich nie usuwa. Usuwa je też restart na gorąco, po którym zdarzenie `"player_join"` nie występuje. Ustawiaj więc oba, gdy gracz dołącza, przy `"hot_restart_adopt"` i przy każdej zmianie jego rangi. Ponowne ustawienie tej samej wartości niczego nie wysyła.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 Wtyczka otrzymuje uprawnienie `session_op`, jeśli poprosi o nie w manifeście, chyba że operator jej go odmówi. Przy ustawieniu `require-trusted-plugins=true` wymagany jest wpis `grant` w pliku `plugins/capabilities.toml`, nawet jeśli wtyczka jest na liście `trusted-plugins`. Więcej informacji znajdziesz w sekcji [Uprawnienia](capabilities-and-budgets.md#capabilities).
 

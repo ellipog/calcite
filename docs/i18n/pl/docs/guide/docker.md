@@ -13,6 +13,8 @@ Obraz `ghcr.io/ellipog/calcite` jest dostępny dla x86-64 i ARM64. Uruchom serwe
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
+To polecenie uruchamia najnowsze nocne wydanie. Aby użyć najnowszego stabilnego, wpisz zamiast tego `ghcr.io/ellipog/calcite:latest`. Wybierz je, jeśli od najnowszych funkcji wolisz wersję, która od pewnego czasu dostaje tylko poprawki ([Nocne i stabilne wydania](start.md#nightlies-and-stable-releases)).
+
 Ustawiając `EULA=true`, akceptujesz [umowę licencyjną Minecrafta](https://aka.ms/MinecraftEULA). Jeśli pominiesz `EULA=true`, serwer odczyta plik `eula.txt`. Gdy w tym pliku nie ma jeszcze zgody na warunki umowy, serwer poprosi o ich akceptację i zakończy działanie. Pierwsze uruchomienie trwa dłużej niż kolejne, ponieważ serwer pobiera dane wersji vanilla z serwerów Mojang.
 
 Aby zatrzymać serwer, wykonaj poniższe polecenie.
@@ -28,12 +30,15 @@ Polecenie `docker stop` wysyła sygnał SIGTERM. Serwer reaguje tak samo jak na 
 | Tag | Co oznacza |
 | --- | --- |
 | `nightly` | Zawsze wskazuje najnowsze opublikowane nocne wydanie z gałęzi `main` |
-| `nightly-2026-12-13`, `nightly-2026-12-17` | Konkretne wydanie Calcite |
+| `nightly-2026-12-13`, `nightly-2026-12-17` | Konkretne nocne wydanie |
+| `latest` | Zawsze wskazuje najnowsze stabilne wydanie |
+| `1.0` | Zawsze wskazuje najnowsze stabilne wydanie, którego numer zaczyna się od 1.0 |
+| `1.0.0` | Konkretne stabilne wydanie |
 | `sha-<commit>` | Wersja z konkretnego commitu Calcite. Podaj pierwsze 7 cyfr szesnastkowych identyfikatora commitu, np. `sha-fb7e603` |
 
-Jeśli procesor hosta x86-64 nie obsługuje zestawu instrukcji x86-64-v3 (w tym AVX2), użyj `ghcr.io/ellipog/calcite:nightly-legacy` lub tagu z datą, np. `nightly-2026-12-16-legacy`. Warianty `-legacy` są dostępne wyłącznie dla AMD64 i tylko dla wydań, które mają archiwum Legacy (`x86-64-v2`).
+Jeśli procesor hosta x86-64 nie obsługuje zestawu instrukcji x86-64-v3 (w tym AVX2), dodaj do tagu `-legacy`, np. `ghcr.io/ellipog/calcite:nightly-legacy`, `latest-legacy` lub `nightly-2026-12-16-legacy`. Warianty `-legacy` są dostępne wyłącznie dla AMD64 i tylko dla wydań, które mają archiwum Legacy (`x86-64-v2`).
 
-Nie ma tagu `latest`. Jeśli gracze już korzystają z serwera, użyj tagu z datą. Jeśli zawsze potrzebujesz dokładnie tego samego obrazu, wskaż go za pomocą sumy kontrolnej, np. `ghcr.io/ellipog/calcite@sha256:<digest>`. Nocne wydania przechodzą tylko testy Calcite, więc przed przejściem na nowe wydanie zrób kopię zapasową świata.
+Jeśli gracze już korzystają z serwera, użyj tagu, który zawsze wskazuje to samo wydanie, np. tagu z datą lub `1.0.0`. Dzięki temu sam decydujesz o zmianie. Jeśli zawsze potrzebujesz dokładnie tego samego obrazu, wskaż go za pomocą sumy kontrolnej, np. `ghcr.io/ellipog/calcite@sha256:<digest>`. Przed przejściem na nowe wydanie zrób kopię zapasową świata. Stabilne wydanie może być starsze od nocnego, z którego korzystasz, i może wtedy nie odczytać wszystkiego, co tamto zapisało. Serwer ostrzega, gdy świat był ostatnio otwarty w nowszej wersji.
 
 Aby zaktualizować serwer, zatrzymaj i usuń kontener. Następnie uruchom kontener ponownie, podając nowy tag obrazu i ten sam wolumin.
 
@@ -151,10 +156,12 @@ Każdy panel ma własny szablon (egg).
 
 Zaimportuj szablon w części administracyjnej panelu. W panelu Pterodactyl wybierz „Nests → Import Egg”, a w panelu Pelican „Eggs → Import”. Następnie utwórz serwer z tego szablonu. Serwery działają w obrazie `ghcr.io/ellipog/calcite-runtime:bookworm`. Instalator pobiera Calcite z GitHub Releases.
 
+Szablon zaimportowany przed wydaniem 1.0 nie zna stabilnych wydań, więc instalacja z `CALCITE_BUILD=release` się nie powiedzie. Najpierw zaimportuj w jego miejsce nowy szablon.
+
 | Zmienna | Wartość domyślna | Działanie |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | Wartość `latest` oznacza najnowsze nocne wydanie z gałęzi `main`. Jeśli podasz wersję Minecrafta, dla której są dostępne wydania Calcite, np. `26.3`, instalator wybierze najnowsze z nich. Jeśli nie ma takiego wydania, instalacja zakończy się błędem i zobaczysz listę dostępnych wersji. |
-| `CALCITE_BUILD` | `latest` | Tag wydania, np. `nightly-2026-12-13` lub `nightly-26.3`, wskazuje konkretne wydanie do zainstalowania niezależnie od wartości `MINECRAFT_VERSION`. Przy ustawieniu `latest` o wyborze decyduje `MINECRAFT_VERSION`. |
+| `CALCITE_BUILD` | `latest` | Tag, np. `1.0.0`, `nightly-2026-12-13` lub `nightly-26.3`, wskazuje konkretne wydanie do zainstalowania niezależnie od wartości `MINECRAFT_VERSION`. Wartość `release` instaluje najnowsze stabilne wydanie. Przy ustawieniu `latest` o wyborze decyduje `MINECRAFT_VERSION`. |
 | `CALCITE_CPU` | `auto` | Na x86-64 przy ustawieniu `auto` instalator sprawdza obsługę x86-64-v3 i wybiera wariant Legacy, jeśli host jej nie zapewnia. Ustawienie `standard` wymusza x86-64-v3, a `legacy` wymusza x86-64-v2. Na ARM64 ta zmienna nie ma wpływu na instalację. |
 
 Po zmianie `CALCITE_CPU` zainstaluj serwer ponownie. Jeśli starsze wydanie, np. 26.3, nie ma archiwum Legacy, wybierz wydanie, które je udostępnia. Wariantu `standard` używaj tylko na hoście z obsługą x86-64-v3.
@@ -180,11 +187,11 @@ Polecenie `restart` w konsoli uruchamia serwer ponownie na gorąco. Kontener nad
 
 ### Automatyczne aktualizacje w panelu {#auto-update-on-a-panel}
 
-Domyślnie automatyczne aktualizacje są w panelu wyłączone, ponieważ szablon aktualizuje serwer przy ponownej instalacji. Aby je włączyć, ustaw `auto-update=apply` w pliku `calcite.properties` i uruchom serwer ponownie. Calcite pobierze najnowsze wydanie dla swojej wersji Minecrafta, sprawdzi sumę kontrolną SHA-256, zachowa dotychczasowy program i bibliotekę `libwasmtime.so` jako `calcite.prev` i `libwasmtime.so.prev`, a następnie uruchomi nowe wydanie przez restart na gorąco. Przy ustawieniu `auto-update=check` w konsoli pojawi się tylko informacja o dostępności nowego wydania. Wydania dla wersji 26.3 nie obsługują automatycznych aktualizacji.
+Domyślnie automatyczne aktualizacje są w panelu wyłączone, ponieważ szablon aktualizuje serwer przy ponownej instalacji. Aby je włączyć, ustaw `auto-update=apply` w pliku `calcite.properties` i uruchom serwer ponownie. Calcite pobierze najnowsze nocne wydanie dla swojej wersji Minecrafta lub najnowsze stabilne, jeśli na takim działa, sprawdzi sumę kontrolną SHA-256, zachowa dotychczasowy program i bibliotekę `libwasmtime.so` jako `calcite.prev` i `libwasmtime.so.prev`, a następnie uruchomi nowe wydanie przez restart na gorąco. Przy ustawieniu `auto-update=check` w konsoli pojawi się tylko informacja o dostępności nowego wydania. Wydania dla wersji 26.3 nie obsługują automatycznych aktualizacji.
 
 - Polecenie `update check` w konsoli pokazuje, które wydanie jest uruchomione. W pliku `.calcite-build` pozostaje tag zapisany przy instalacji, więc po aktualizacji wskazuje on starsze wydanie.
 - Aktualizacja zastępuje pliki `calcite` i `libwasmtime.so`. Ponowna instalacja zastępuje też pliki z informacjami licencyjnymi.
-- Przy ponownej instalacji o wyborze wydania decydują `MINECRAFT_VERSION` i `CALCITE_BUILD`. Pozostaw `CALCITE_BUILD` ustawione na `latest`, inaczej ponowna instalacja przywróci wskazane tam wydanie.
+- Przy ponownej instalacji o wyborze wydania decydują `MINECRAFT_VERSION` i `CALCITE_BUILD`. Pozostaw `CALCITE_BUILD` ustawione na `latest` lub `release`, inaczej ponowna instalacja przywróci wskazane tam wydanie.
 
 ## Ograniczenia {#limits}
 

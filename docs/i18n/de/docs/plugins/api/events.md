@@ -351,7 +351,7 @@ Ein Spieler entnimmt das Ergebnis eines Handwerksvorgangs.
 
 ## entity_spawn
 
-Eine Entität wird gleich spawnen. Ein Abbruch verhindert das Spawnen. Der Server löst dieses Ereignis noch nicht aus.
+Eine Entität kommt gleich in eine Welt, unabhängig vom Auslöser. Ein Abbruch hält sie fern. Sie ist noch nicht da. Nur die Handler des Ereignisses können sie lesen, und was sie anfordern, geschieht, sobald sie da ist. Was mit einem gespeicherten Chunk oder einem Spieler zurückkehrt, was durch ein Portal kommt und Spieler selbst lösen das Ereignis nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ Eine Entität wird gleich spawnen. Ein Abbruch verhindert das Spawnen. Der Serve
 
 ## entity_remove
 
-Eine Entität wurde getötet, verworfen oder ist despawnt. Der Server löst dieses Ereignis noch nicht aus.
+Eine Entität ist endgültig verschwunden. Sie wurde getötet, verworfen oder ist despawnt. Das Ereignis tritt nach den Zügen der Mobs in diesem Tick auf. Nur seine Handler können die Entität noch lesen, und zwar in dem Zustand, in dem sie verschwand. Was mit seinem Chunk oder Spieler entladen wird, was durch ein Portal geht und Spieler lösen es nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ Eine Entität wurde getötet, verworfen oder ist despawnt. Der Server löst dies
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
-| `reason` | `str` | nein | Grund für das Entfernen gemäß Vanilla, etwa `killed` oder `discarded`. |
+| `reason` | `str` | nein | Grund für das Entfernen gemäß Vanilla: `killed`, auch bei `/kill`, oder `discarded` in allen anderen Fällen. |
 
 ## entity_damage
 
@@ -1248,3 +1248,34 @@ Eine Spielregel hat einen neuen Wert. Der Server meldet die Änderung an der nä
 | `cause` | [`enum:StateCause`](types.md#statecause) | nein | Die Ursache der Änderung, bei mehreren die letzte. |
 | `before` | `str` | nein | Der vorherige Wert, also `true`, `false` oder eine ganze Zahl. |
 | `after` | `str` | nein | Der aktuelle Wert. |
+
+## player_advancement_awarded
+
+Meldet das Kriterium, mit dem ein Fortschritt abgeschlossen wurde. Das Ereignis tritt vor Belohnungen und Bekanntgaben auf, die sich verzögern können. Wird der Fortschritt entzogen und erneut abgeschlossen, folgt eine weitere Meldung. Eine doppelte Vergabe bewirkt nichts. Abschlüsse während Live-Aufrufen eines Plugins, auch durch `live_player_grant`, lösen das Ereignis nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Fortschritt abgeschlossen hat. |
+| `advancement` | `str` | nein | Die Register-ID des Fortschritts, etwa `minecraft:story/root`. |
+| `criterion` | `str` | nein | Das Kriterium, dessen Vergabe den Fortschritt abgeschlossen hat. |
+
+## projectile_launch
+
+Tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, eine Enderperle, einen Schneeball, eine Eiskugel, ein Ei, ein Erfahrungsfläschchen, eine Windkugel oder einen Angelhaken abschießt oder wirft. Jeder Schuss lässt sich einzeln abbrechen. Ein Abbruch verhindert das Spawnen und die dabei wirkenden Verzauberungen. Der Gegenstand gilt trotzdem als benutzt, samt Verbrauch und Abnutzung der Waffe. Nur `velocity` lässt sich ändern. Für das Handle `projectile` gibt es keine Momentaufnahme, bis die Entität in die Welt kommt. Bei einem Angelhaken fehlt `item`. Ein geworfener Dreizack löst das Ereignis nicht aus, Inventar und Projektil verhalten sich dabei wie üblich. Schüsse von Mobs, Werfer, von Hand gezündete Raketen, beschworene Entitäten, Übertragungen und geladene Entitäten lösen es ebenfalls nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der das Projektil abschießt. |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das Projektil, das gleich abgeschossen wird. Sein Handle wird vergeben, bevor es in die Welt kommt. |
+| `shooter` | [`handle:entity`](README.md#handles) | nein | Der abschießende Spieler als Entitäts-Handle. |
+| `item` | `str` | nein | Die Register-ID des Projektilgegenstands oder des Stapels, aus dem es entstanden ist, etwa `minecraft:arrow`. Fehlt bei einem Angelhaken. Optional. |
+| `pos` | `vec3` | nein | Die Startposition in Blöcken. |
+| `velocity` | `vec3` | ja | Die Anfangsgeschwindigkeit in Blöcken pro Tick. Jede geänderte Komponente muss endlich sein und zwischen -10 und 10 liegen, beide Werte eingeschlossen. |

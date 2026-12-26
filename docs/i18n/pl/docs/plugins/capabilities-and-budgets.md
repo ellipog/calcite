@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Domyślnie (`require-trusted-plugins=false`) serwer przyznaje każde znane uprawnienie wymienione w pliku `plugin.toml`, o ile nie figuruje ono na liście `deny` w pliku `plugins/capabilities.toml`. Jeśli wtyczka automatycznie otrzyma rozszerzone uprawnienia, których operator sam jej wcześniej nie przyznał, Calcite wypisze je w dzienniku przy starcie. Są to uprawnienia spoza grupy 9 podstawowych.
 
-Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 32 uprawnień. Pozostałe 23 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
+Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 33 uprawnień. Pozostałe 24 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
 
 ```toml
 [plugins.notes]
@@ -49,7 +49,7 @@ Serwer wczyta wtyczkę, nawet jeśli nie otrzymała wszystkich wymaganych uprawn
 
 Gdy wtyczka wyczerpie budżet na dany tick, serwer pomija jej kolejne wywołania w tym ticku. Nie liczy tego jako awarii. Wiadomości i zadania jednorazowe nie przepadają, tylko [czekają do następnego ticka](tasks-and-messages.md#messages).
 
-Serwer ma własny limit czasu na zakończenie ticka, niezależny od budżetu wtyczki. Limit ten nie dotyczy poleceń wydanych z konsoli lub przez RCON. Serwer wykonuje je nawet wtedy, gdy tick już się opóźnia. Jeśli limit czasu serwera przerwie wywołanie, zanim wtyczka wyczerpie swój budżet, host odrzuci oczekujące zmiany z tego wywołania. Takie przerwanie nie liczy się jako awaria i nie powoduje wyłączenia wtyczki. Podczas odtwarzania serwer przerwie wywołanie w zarejestrowanym miejscu.
+Serwer ma własny limit czasu na zakończenie ticka, niezależny od budżetu wtyczki. Limit ten nie dotyczy poleceń wydanych z konsoli lub przez RCON. Serwer wykonuje je nawet wtedy, gdy tick już się opóźnia. Jeśli limit czasu serwera przerwie wywołanie, zanim wtyczka wyczerpie swój budżet, host odrzuci oczekujące zmiany z tego wywołania. Takie przerwanie nie liczy się jako awaria i nie powoduje wyłączenia wtyczki. Podczas odtwarzania serwer przerwie wywołanie w zarejestrowanym miejscu. Na serwerze, który nie nadąża, wtyczki nadal mają do dyspozycji pierwszą dziesiątą część każdego ticka, czyli 5 ms przy 20 tickach na sekundę. Limit nie dotyczy funkcji obsługi zdarzeń, które mogą anulować. Serwer wywołuje je nawet w spóźnionym ticku, ale nie robi tego z funkcjami `Observe`. Własny budżet wtyczki nadal obowiązuje. Po jego wyczerpaniu serwer pomija jej funkcje obsługi, a to, co mogłyby anulować, dochodzi do skutku, chyba że spowodował to pakiet gracza.
 
 Domyślne budżety operator ustawia za pomocą `plugin-tick-budget-ms` (od 1 do 1000) i `plugin-worldgen-budget-ms` (od 1 do 60000) w pliku `calcite.properties`. Dla poszczególnych wtyczek może je zmienić w pliku `plugins/capabilities.toml`. Tam `tick-budget-ms` może wynosić do 60000, a `worldgen-budget-ms` do 600000.
 

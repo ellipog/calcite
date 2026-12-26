@@ -351,7 +351,7 @@ Gracz odbiera wytworzony przedmiot.
 
 ## entity_spawn
 
-Ma się pojawić byt. Anulowanie zapobiega jego pojawieniu się. Serwer jeszcze nie wywołuje tego zdarzenia.
+Byt ma się pojawić w świecie, niezależnie od przyczyny. Anulowanie temu zapobiega. Bytu jeszcze tam nie ma. Mogą go odczytać tylko funkcje obsługi tego zdarzenia, a zlecone przez nie zmiany zostaną wykonane, gdy byt się pojawi. Zdarzenia nie wywołują byty wracające z zapisanym chunkiem lub z graczem, byty przechodzące przez portal ani sami gracze.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ Ma się pojawić byt. Anulowanie zapobiega jego pojawieniu się. Serwer jeszcze 
 
 ## entity_remove
 
-Byt usunięto wskutek zabicia, odrzucenia lub naturalnego zniknięcia. Serwer jeszcze nie wywołuje tego zdarzenia.
+Byt zniknął na dobre, bo został zabity, odrzucony lub zniknął naturalnie. Zdarzenie następuje po turach mobów w danym ticku. Tylko jego funkcje obsługi mogą jeszcze odczytać byt, w stanie z chwili zniknięcia. Zdarzenia nie wywołują byty usuwane z pamięci wraz z chunkiem lub graczem, byty przechodzące przez portal ani gracze.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ Byt usunięto wskutek zabicia, odrzucenia lub naturalnego zniknięcia. Serwer je
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
-| `reason` | `str` | nie | Przyczyna usunięcia według podstawowej wersji gry, np. `killed` lub `discarded`. |
+| `reason` | `str` | nie | Przyczyna usunięcia według podstawowej wersji gry: `killed`, także po użyciu `/kill`, lub `discarded` we wszystkich innych przypadkach. |
 
 ## entity_damage
 
@@ -1248,3 +1248,34 @@ Reguła gry ma nową wartość. Host przekazuje zdarzenie na następnej barierze
 | `cause` | [`enum:StateCause`](types.md#statecause) | nie | Przyczyna zmiany. Jeśli zmian było kilka, podawana jest przyczyna ostatniej. |
 | `before` | `str` | nie | Poprzednia wartość, czyli `true`, `false` lub liczba całkowita. |
 | `after` | `str` | nie | Bieżąca wartość. |
+
+## player_advancement_awarded
+
+Podaje kryterium, którego spełnienie ukończyło postęp. Zdarzenie następuje przed nagrodami i ogłoszeniami, które mogą się opóźnić. Po odebraniu postępu i ponownym ukończeniu go zdarzenie wystąpi jeszcze raz. Powtórne przyznanie nic nie zmienia. Zdarzenia nie wywołuje ukończenie postępu podczas wywołań live wtyczki, także przez `live_player_grant`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który ukończył postęp. |
+| `advancement` | `str` | nie | Identyfikator postępu w rejestrze, np. `minecraft:story/root`. |
+| `criterion` | `str` | nie | Kryterium, którego przyznanie ukończyło postęp. |
+
+## projectile_launch
+
+Zdarzenie następuje, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kuszy, miotaną miksturę, perłę Endu, śnieżkę, kulę lodu, jajko, butelkę doświadczenia, ładunek wiatru lub haczyk wędki. Każdy strzał można anulować osobno. Anulowanie zapobiega pojawieniu się pocisku i działaniu zaklęć uruchamianych w tym momencie. Użycie przedmiotu nadal się liczy, łącznie z jego zużyciem i zużyciem broni. Zmienić można tylko `velocity`. Uchwyt `projectile` nie ma migawki, dopóki byt nie pojawi się w świecie. Haczyk wędki nie ma pola `item`. Rzut trójzębem omija to zdarzenie, a ekwipunek i pocisk zachowują się wtedy jak zwykle. Omijają je też strzały mobów, dozowniki, rakiety użyte z ręki, byty przywołane, przeniesione i wczytane.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz wystrzeliwujący pocisk. |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Pocisk, który za chwilę zostanie wystrzelony. Otrzymuje uchwyt, zanim pojawi się w świecie. |
+| `shooter` | [`handle:entity`](README.md#handles) | nie | Uchwyt bytu gracza wystrzeliwującego pocisk. |
+| `item` | `str` | nie | Identyfikator w rejestrze przedmiotu będącego pociskiem lub stosu, z którego pocisk powstał, np. `minecraft:arrow`. Brak w przypadku haczyka wędki. Opcjonalne. |
+| `pos` | `vec3` | nie | Miejsce wystrzelenia, w blokach. |
+| `velocity` | `vec3` | tak | Prędkość początkowa w blokach na tick. Każda zmieniona składowa musi być skończoną liczbą od -10 do 10 włącznie. |

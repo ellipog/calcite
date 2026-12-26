@@ -1,11 +1,11 @@
 ---
 title: Pierwsze kroki
-description: Pobierz nocne wydanie Calcite lub skompiluj program ze źródeł, uruchom serwer i dołącz do niego w Minecrafcie.
+description: Zainstaluj nocne lub stabilne wydanie Calcite albo skompiluj program ze źródeł, uruchom serwer i dołącz do niego w Minecrafcie.
 ---
 
 # Pierwsze kroki
 
-Calcite nie ma jeszcze stabilnego wydania. Możesz pobrać nocne wydanie lub samodzielnie skompilować Calcite z kodu źródłowego. Po zainstalowaniu Calx wystarczy do tego jedno polecenie.
+Zainstaluj [nocne lub stabilne wydanie](#nightlies-and-stable-releases) albo samodzielnie skompiluj Calcite z kodu źródłowego. Po zainstalowaniu Calx wystarczy do tego jedno polecenie.
 
 ## Instalacja jednym poleceniem {#install-it-with-one-command}
 
@@ -21,7 +21,19 @@ W Linuksie wykonaj w terminalu poniższe polecenie.
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Instalator pobierze najnowsze nocne wydanie dla twojego procesora i sprawdzi jego sumę kontrolną SHA-256. Zapyta o folder instalacji, nazwę serwera i twoją nazwę gracza w Minecrafcie. Wskażesz też, kto może dołączyć do serwera i czy akceptujesz umowę licencyjną Minecrafta (EULA). Naciśnij Enter, żeby przyjąć proponowaną odpowiedź. Jeśli zdecydujesz się przejść do dodatkowych ustawień, możesz też wybrać tryb gry, poziom trudności, typ i ziarno świata, limit graczy, zasięg widzenia oraz port. Jeśli inny serwer zajmuje już port 25565, instalator zaproponuje kolejny wolny port. Na koniec wyświetli adres serwera albo wyjaśni, dlaczego nie udało się go uruchomić. Za pasek u dołu okna serwera odpowiada ustawienie [`console-dashboard`](console.md#the-dashboard). W poradniku [Gra ze znajomymi](friends.md) znajdziesz instrukcje dla osób, które chcą dołączyć do serwera.
+Tak zainstalujesz najnowsze nocne wydanie. Aby zainstalować najnowsze stabilne, dodaj `-Release` w systemie Windows lub `--release` w Linuksie.
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+Wybierz stabilne wydanie, jeśli od najnowszych funkcji wolisz wersję, która od pewnego czasu dostaje tylko poprawki. W sekcji [Nocne i stabilne wydania](#nightlies-and-stable-releases) przeczytasz, jak później zmienić ten wybór.
+
+Instalator pobierze wydanie dla twojego procesora i sprawdzi jego sumę kontrolną SHA-256. Zapyta o folder instalacji, wybór między nocnymi a stabilnymi wydaniami, nazwę serwera i twoją nazwę gracza w Minecrafcie. Wskażesz też, kto może dołączyć do serwera i czy akceptujesz umowę licencyjną Minecrafta (EULA). Naciśnij Enter, żeby przyjąć proponowaną odpowiedź. Jeśli zdecydujesz się przejść do dodatkowych ustawień, możesz też wybrać tryb gry, poziom trudności, typ i ziarno świata, limit graczy, zasięg widzenia oraz port. Jeśli inny serwer zajmuje już port 25565, instalator zaproponuje kolejny wolny port. Na koniec wyświetli adres serwera albo wyjaśni, dlaczego nie udało się go uruchomić. Za pasek u dołu okna serwera odpowiada ustawienie [`console-dashboard`](console.md#the-dashboard). W poradniku [Gra ze znajomymi](friends.md) znajdziesz instrukcje dla osób, które chcą dołączyć do serwera.
 
 - W systemie Windows instalator umieszcza serwer w folderze `calcite` w twoim katalogu użytkownika. Tworzy też skróty na pulpicie i w menu Start. Nie potrzebujesz uprawnień administratora.
 - W Linuksie serwer trafia do folderu `~/calcite`. Dzięki systemd może działać w tle i uruchamiać się razem z systemem. Za pomocą `~/calcite/manage` możesz uruchamiać i zatrzymywać serwer, śledzić dziennik i wykonywać polecenia konsoli. Jeśli uruchomisz instalator jako root, utworzy on dla serwera osobne konto `calcite` i usługę systemową, a pliki umieści w `/opt/calcite`. Do zarządzania serwerem służy wtedy polecenie `sudo /usr/local/bin/calcite`.
@@ -46,15 +58,41 @@ Aby odinstalować serwer w Linuksie, wykonaj `~/calcite/manage uninstall` lub `s
 
 W obu systemach pojawi się pytanie, czy usunąć też świat, ustawienia i wtyczki. Zostaną zachowane, chyba że wpiszesz `delete`.
 
+## Nocne i stabilne wydania {#nightlies-and-stable-releases}
+
+- **Nocne wydanie** powstaje co noc z najnowszego commitu z gałęzi `main`, który przeszedł testy, więc zawiera najnowsze funkcje i poprawki. Ma w nazwie datę, np. `nightly-2026-12-24`, i jest dostępne przez 30 dni.
+- **Stabilne wydanie** ma numer wersji, np. Calcite 1.0.0. Wersje, które zaczynają się od tych samych dwóch liczb, np. 1.0.1, dodają do niego tylko poprawki.
+
+Nowe stabilne wydania ukazują się w soboty. Tydzień wcześniej powstaje dla nich osobna gałąź z `main`, która w tym tygodniu dostaje tylko poprawki. Wersja taka jak 1.0.1 ukazuje się w międzyczasie tylko z powodu awarii, utraty danych lub luki w zabezpieczeniach i tylko dla najnowszego stabilnego wydania.
+
+Dla nowej wersji Minecrafta najpierw pojawia się nocne wydanie, zwykle w ciągu kilku godzin. Stabilne ukazuje się kilka dni później, w dowolny dzień tygodnia, gdy Calcite jest zgodny z nową wersją, stare światy aktualizują się bez problemów, a gracze przez dwa lub trzy dni używali nocnego wydania bez awarii i utraty świata. Ostatnie stabilne wydanie dla starej wersji Minecrafta można nadal pobrać, ale nie dostaje już aktualizacji.
+
+Polecenie `update` i automatyczne aktualizacje instalują nowsze nocne wydania na serwerze z nocnym wydaniem, a nowsze stabilne na serwerze ze stabilnym. Aby przejść z nocnych wydań na stabilne, zrób kopię zapasową świata, a potem wpisz w konsoli lub w grze jako operator z poziomem 4:
+
+```text
+update channel release
+update
+```
+
+Polecenie `update channel nightly` przywraca nocne wydania, a `update channel` pokazuje, z których korzysta serwer. Sama zmiana niczego nie instaluje. Robi to dopiero `update`. Ustawienie nazywa się `update-channel` i znajduje się w pliku `calcite.properties` ([Aktualizacje Calcite i Minecrafta](configuration.md#updates-and-upgrades)).
+
+- Nocne wydanie sprzed 1.0 nie zna jeszcze stabilnych wydań. Najpierw wpisz `update`, aby zainstalować nowsze nocne.
+- Nocne wydanie często zawiera zmiany, których nie ma jeszcze żadne stabilne. Polecenie `update` informuje wtedy o tym i niczego nie instaluje, a serwer dostanie pierwsze stabilne wydanie, które zawiera wszystkie te zmiany.
+- Polecenie `update --force` mimo to instaluje najnowsze stabilne wydanie. Jest ono starsze od nocnego i może nie odczytać wszystkiego, co tamto zapisało. Serwer ostrzega, gdy świat był ostatnio otwarty w nowszej wersji.
+
+Aby wybrać konkretne wydanie, użyj `update 1.0.0` lub `update nightly-2026-12-24`. Instalator ma do tego opcje `--build 1.0.0` i `-Build 1.0.0`. W Dockerze i panelach hostingowych służą do tego [tagi](docker.md#tags) i [zmienne](docker.md#pterodactyl-and-pelican).
+
 ## Pobieranie nocnego wydania {#download-a-nightly}
 
-Co noc powstają wersje Calcite dla systemów Windows, Linux i macOS (x86-64 i ARM64). Podstawą jest najnowszy commit z gałęzi `main`, który przeszedł testy. Każde wydanie testowe ma w nazwie datę (`nightly-YYYY-MM-DD`), zawiera automatycznie wygenerowaną listę zmian i jest dostępne przez 30 dni. Na stronie [calcitemc.com/pl/download](https://calcitemc.com/pl/download) znajdziesz najnowsze wydanie i kilka poprzednich. W serwisie [GitHub Releases](https://github.com/ellipog/calcite/releases) sprawdzisz commit, listę zmian i sumy kontrolne każdego wydania. Poniższe adresy są stałe i zawsze prowadzą do najnowszego nocnego wydania.
+Co noc powstają wersje Calcite dla systemów Windows, Linux i macOS (x86-64 i ARM64). Podstawą jest najnowszy commit z gałęzi `main`, który przeszedł testy. Każde wydanie testowe ma w nazwie datę (`nightly-YYYY-MM-DD`), zawiera automatycznie wygenerowaną listę zmian i jest dostępne przez 30 dni. Na stronie [calcitemc.com/pl/download](https://calcitemc.com/pl/download) znajdziesz ostatnie nocne wydania i wydania stabilne. W serwisie [GitHub Releases](https://github.com/ellipog/calcite/releases) sprawdzisz commit, listę zmian i sumy kontrolne każdego wydania. Poniższe adresy są stałe i zawsze prowadzą do najnowszego nocnego wydania.
 
 - [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
 - [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
 - [Linux (x86-64)](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz)
 - [Linux (ARM64)](https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz)
 - [macOS (Apple Silicon)](https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz)
+
+Najnowsze stabilne wydanie znajduje się w `release/`, np. <https://calcitemc.com/download/archive/release/calcite-linux-x64.tar.gz>, a konkretne wydanie pod swoim tagiem, np. <https://calcitemc.com/download/archive/v1.0.0/calcite-linux-x64.tar.gz>. Pliki mają te same nazwy.
 
 Powyższe wersje dla x86-64 wymagają procesora z obsługą AVX2 (x86-64-v3, czyli Intel Haswell z 2013 r., AMD Excavator z 2015 r. lub nowsze). Na starszym procesorze, np. w laptopie z układem Ivy Bridge, serwer od razu zakończy działanie z błędem niedozwolonej instrukcji. W takim przypadku wybierz wariant Legacy dla x86-64-v2.
 
@@ -63,7 +101,7 @@ Powyższe wersje dla x86-64 wymagają procesora z obsługą AVX2 (x86-64-v3, czy
 
 W Linuksie polecenie `grep -c avx2 /proc/cpuinfo` zwróci `0`, jeśli procesor nie obsługuje AVX2. Na serwerze w wariancie Legacy polecenia `update` i `upgrade` instalują wyłącznie wydania Legacy.
 
-Nocne wydania przechodzą tylko testy Calcite. Zanim otworzysz świat w takim wydaniu, zrób jego kopię zapasową. Po rozpakowaniu archiwum otrzymasz folder `calcite`. Znajdziesz w nim serwer, bibliotekę Wasmtime do uruchamiania wtyczek WASM (`libwasmtime.so`, `wasmtime.dll` lub `libwasmtime.dylib`), pliki `LICENSE`, `NOTICE` i `THIRD_PARTY.txt`, krótką instrukcję, a w systemie Windows także plik `start.cmd`. Pozostaw bibliotekę Wasmtime w tym samym folderze co program serwera. Wydania dla wersji 26.3 nie obsługują wtyczek WASM, więc nie zawierają tej biblioteki. Uruchom serwer w rozpakowanym folderze lub skopiuj go tam, gdzie chcesz przechowywać pliki serwera. Dalej postępuj zgodnie z instrukcją w sekcji [Uruchamianie serwera](#start-it).
+Zanim otworzysz świat w nowym wydaniu, zrób jego kopię zapasową. Po rozpakowaniu archiwum otrzymasz folder `calcite`. Znajdziesz w nim serwer, bibliotekę Wasmtime do uruchamiania wtyczek WASM (`libwasmtime.so`, `wasmtime.dll` lub `libwasmtime.dylib`), pliki `LICENSE`, `NOTICE` i `THIRD_PARTY.txt`, krótką instrukcję, a w systemie Windows także plik `start.cmd`. Pozostaw bibliotekę Wasmtime w tym samym folderze co program serwera. Wydania dla wersji 26.3 nie obsługują wtyczek WASM, więc nie zawierają tej biblioteki. Uruchom serwer w rozpakowanym folderze lub skopiuj go tam, gdzie chcesz przechowywać pliki serwera. Dalej postępuj zgodnie z instrukcją w sekcji [Uruchamianie serwera](#start-it).
 
 Na stronie pobierania możesz też [wcześniej skonfigurować serwer](https://calcitemc.com/pl/download#setup). Wybierz gotowy zestaw ustawień, np. grę ze znajomymi w trybie przetrwania lub płaski świat w trybie kreatywnym. Dostosuj ustawienia i wskaż graczy, którzy mogą dołączyć. Przeglądarka przygotuje archiwum z plikami `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` i `server-icon.png`. Po rozpakowaniu otrzymasz folder o nazwie serwera.
 
@@ -179,7 +217,7 @@ Aby zatrzymać serwer, wpisz `stop` w konsoli lub naciśnij Ctrl+C. Tak samo dzi
 
 Calcite ma własny obraz `ghcr.io/ellipog/calcite` oraz szablony (eggs) dla paneli Pterodactyl i Pelican. Szczegóły znajdziesz w poradniku [Docker i panele hostingowe](docker.md). Możesz też samodzielnie przygotować obraz na innej bazie.
 
-Do minimalnego obrazu musisz dodać libcurl i certyfikaty CA. Poniższy plik `Dockerfile` pozwala uruchomić nocne wydanie z plikami serwera w `/data`. Skrypt wybiera archiwum `calcite-linux-x64.tar.gz` lub `calcite-linux-arm64.tar.gz` na podstawie wartości `TARGETARCH` przekazanej przez Dockera. Dzięki temu ten sam plik działa na x86-64 i ARM64.
+Do minimalnego obrazu musisz dodać libcurl i certyfikaty CA. Poniższy plik `Dockerfile` pozwala uruchomić najnowsze nocne wydanie z plikami serwera w `/data` lub najnowsze stabilne, jeśli przed nazwą pliku dodasz `release/`. Skrypt wybiera archiwum `calcite-linux-x64.tar.gz` lub `calcite-linux-arm64.tar.gz` na podstawie wartości `TARGETARCH` przekazanej przez Dockera. Dzięki temu ten sam plik działa na x86-64 i ARM64.
 
 ```dockerfile
 FROM ubuntu:26.04

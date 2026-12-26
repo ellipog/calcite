@@ -11,7 +11,7 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 | 命令 | 作用 |
 | --- | --- |
-| `/plugin list` 或 `/plugin` | 列出已安装的插件：版本、哪些有更新、哪些已被商店撤下，以及哪些在等待重启 |
+| `/plugin list` 或 `/plugin` | 列出已安装的插件：版本、哪些有更新、哪些已不在商店中，以及哪些在等待重启 |
 | `/plugin browse [<page>]` | 列出商店中的插件 |
 | `/plugin search <words>` | 搜索商店。在末尾加上 `--page 2` 查看下一页 |
 | `/plugin info <id>` | 显示插件的创作者、版本、适用环境、依赖和所需权限 |

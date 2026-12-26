@@ -26,6 +26,8 @@ Füge den Server anschließend wie gewohnt unter `[servers]` in Velocity hinzu. 
 
 Spieler können Ressourcenpakete von Plugins nicht über den Proxy herunterladen. Falls deine Plugins solche Pakete anbieten, setze `plugin-resource-pack-url` auf eine für die Spieler erreichbare Adresse. Siehe [Ressourcenpakete von Plugins](configuration.md#plugin-resource-packs).
 
+Dasselbe gilt für Webseiten von Plugins. Setze `plugin-web-url` auf eine Adresse, die Browser erreichen. Siehe [Webseiten von Plugins](configuration.md#plugin-web-pages).
+
 ## So funktioniert die Weiterleitung {#what-it-does}
 
 - Nach der ersten Anmeldungsmeldung des Spielers fordert Calcite über `velocity:player_info` (Version 4) die Spielerdaten beim Proxy an und prüft die Signatur mit dem gemeinsamen Schlüssel.

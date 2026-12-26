@@ -21,11 +21,38 @@ W [pliku README systemu testowego](../../../../../rig/README.md) znajdziesz opis
 
 ## Przenoszenie świata {#moving-a-world}
 
-Calcite odczytuje i zapisuje światy w formacie vanilla. Dotyczy to plików regionów, pliku `level.dat`, danych graczy i wszystkich pozostałych plików. Możesz więc przenieść świat z serwera vanilla do Calcite i z powrotem. Na wszelki wypadek zrób kopię zapasową, bo Calcite nie ma jeszcze stabilnego wydania.
+Calcite odczytuje i zapisuje światy w formacie vanilla. Dotyczy to plików regionów, pliku `level.dat`, danych graczy i wszystkich pozostałych plików. Możesz więc przenieść świat z serwera vanilla lub Paper do Calcite i z powrotem.
 
-Świat z serwera Paper 26.4.1 możesz otworzyć bez żadnych zmian. Paper zapisuje ziarno świata, reguły gry, pogodę, czas, dane wędrownego handlarza i zaplanowane funkcje osobno w folderze każdego wymiaru. Calcite stosuje dane z wymiaru podstawowego do całego świata. Pliki specyficzne dla Paper pozostają bez zmian.
+### Do Calcite {#to-calcite}
 
-Calcite aktualizuje starsze światy tak samo jak serwer vanilla, stosując poprawki do danych wprowadzone w Minecrafcie od wersji 1.9. Podobnie jak serwer vanilla traktuje wcześniejsze dane tak, jakby pochodziły z wersji 1.9. Nie otwiera światów sprzed wersji 1.2, które nadal są zapisane w formacie McRegion.
+1. Zatrzymaj stary serwer i skopiuj cały jego folder w bezpieczne miejsce.
+2. [Zainstaluj Calcite](start.md) w nowym folderze, uruchom go raz i zatrzymaj.
+3. Usuń nowy świat, czyli folder `world` w folderze Calcite, i skopiuj w jego miejsce stary. Jeśli ma inną nazwę, wpisz ją w `level-name` w pliku `server.properties`.
+4. Aby zachować ustawienia i listy graczy, skopiuj też `server.properties`, `ops.json`, `whitelist.json`, `banned-players.json` i `banned-ips.json`.
+5. Uruchom Calcite.
+
+Jeśli Calcite zainstalowano w Linuksie jako root lub używasz Dockera, skopiowane pliki muszą należeć do użytkownika, na którego koncie działa serwer. W przypadku instalatora jest to `calcite`, a w [obrazie Dockera](docker.md#data) użytkownik o UID 1000.
+
+Przy przejściu z serwera Paper:
+
+- Wtyczki do Paper, ich dane i własne ustawienia Paper nie działają w Calcite.
+- Świat z serwera Paper 26.4.1 możesz otworzyć bez żadnych zmian. Paper zapisuje ziarno świata, reguły gry, pogodę, czas, dane wędrownego handlarza i zaplanowane funkcje osobno w folderze każdego wymiaru. Calcite stosuje dane z wymiaru podstawowego do całego świata. Pliki specyficzne dla Paper pozostają bez zmian.
+- Paper w wersjach starszych niż 26.1 przechowuje Nether i End poza folderem świata. Zanim Calcite po raz pierwszy otworzy świat, skopiuj do jego folderu `world_nether/DIM-1` i `world_the_end/DIM1` jako `DIM-1` i `DIM1`. Bez nich Calcite utworzy nowy Nether i End.
+- Jeśli Calcite otworzył już taki świat, a w nowym Netherze i Endzie nikogo jeszcze nie było, zatrzymaj serwer. Skopiuj istniejące foldery spośród `region`, `entities` i `poi` z `world_nether/DIM-1` do `world/dimensions/minecraft/the_nether` oraz z `world_the_end/DIM1` do `world/dimensions/minecraft/the_end`. W ten sposób nie przeniesiesz chunków wczytanych na stałe ani granic świata.
+
+### Z powrotem na serwer vanilla lub Paper {#back-to-vanilla-or-paper}
+
+1. Zatrzymaj Calcite poleceniem `stop`. Jeśli uległ awarii, uruchom go ponownie i dopiero wtedy zatrzymaj, bo przy uruchamianiu przywraca w świecie ostatnie chwile sprzed awarii.
+2. Skopiuj cały jego folder w bezpieczne miejsce.
+3. Skopiuj folder świata na drugi serwer w miejsce jego świata. Serwer ten musi używać tej samej wersji Minecrafta co Calcite lub nowszej.
+
+Nie będzie tam bloków dodanych przez wtyczki Calcite.
+
+Świat pochodzący z serwera Paper 26.4.1 zachowa tam reguły gry, czas, pogodę i zaplanowane funkcje, które Paper zapisał jako ostatnie. Zmiany wprowadzone w nich w Calcite nie zostaną przeniesione.
+
+### Starsze światy {#older-worlds}
+
+Calcite aktualizuje starsze światy tak samo jak serwer vanilla, stosując poprawki do danych wprowadzone w Minecrafcie od wersji 1.9. Podobnie jak serwer vanilla traktuje wcześniejsze dane tak, jakby pochodziły z wersji 1.9. Nie otwiera światów sprzed wersji 1.2, które nadal są zapisane w formacie McRegion. Zaktualizowanego świata nie otworzysz już w starszej wersji.
 
 ## Paczki danych {#data-packs}
 

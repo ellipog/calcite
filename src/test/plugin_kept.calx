@@ -1,0 +1,162 @@
+/// Plugins built with an earlier release and never built again get the same answers from this server
+/// as from that one, native and on Wasmtime (CAL-3273, D2688): what an open world answers, each call
+/// on a closed one's handle, the plugin's own data, and handles and names that aren't right.
+///
+/// `src/test/kept/` has a folder for each release, such as `1.0.0`, with `kept.toml`, `kept.wasm`,
+/// each system's native library and `expected.txt`, what that release answered. To make one, check
+/// that release out, build this test there and run it with `CALCITE_KEEP` naming the folder to
+/// write. Never write one again: an answer that differs is a change that breaks plugins.
+module test.plugin_kept
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy, current_dir, exists, is_dir, list, make_dir_all, read_text, temp_dir, write_text}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, load_vanilla_data, stopped}
+import test.support.live_probe.{plugin_server}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{build_plugin, run_child}
+
+const RUN: str = "CALCITE_KEPT_RUN"
+const CAPS: str = "\"commands\", \"events\", \"world_write\", \"whole_world\", \"hold_tick\", \"dynamic_worlds\", \"persistence\", \"action_audit\""
+
+fn server(dir: String) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("kept")], live_terrain: false }
+    settings.budgets.tick_ms = 5000
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.configure_dynamic_worlds()
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order.len() == 1, "{host.load_order}")
+    var rig = plugin_server(host, dir, true, worldgen: true, saving: true)
+    rig.server.server_started()
+    rig.console(String("tick freeze"))
+    return rig
+}
+
+// Ticks till `command` answers `want`.
+fn till(rig: mut Rig, command: String, want: str) {
+    var got = String()
+    for _ in 0..4000 {
+        got = answer(mut rig, command.copy())
+        if got == want { return }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("{command} says {got}, not {want}")
+}
+
+// Everything the plugin in `dir` is answered.
+fn answers(dir: String) -> String {
+    var rig = server(dir)
+    var said = List<String>()
+    for part in ["data", "wrong"] {
+        said.push("[{part}]\n{answer(mut rig, "kept:{part}")}")
+    }
+    let world = answer(mut rig, String("kept:make"))
+    till(mut rig, "kept:state {world}", "1")
+    till(mut rig, "kept:load {world}", "true")
+    said.push("[open]\n{answer(mut rig, "kept:open {world}")}")
+    said.push("[closing]\n{answer(mut rig, "kept:close {world}")}")
+    till(mut rig, "kept:close {world}", "ok")
+    said.push("[closed]\n{answer(mut rig, "kept:gone {world}")}")
+    rig.tick()
+    said.push("[closed, a tick later]\n{answer(mut rig, "kept:gone {world}")}")
+    stopped(mut rig)
+    let all = "{said.join("\n\n")}\n"
+    // An answer that's only a refusal says nothing of the call.
+    assert(not all.contains("the server refused it") and not all.contains("missing_capability"), all)
+    return all
+}
+
+// Each line that isn't what it was.
+fn differences(was: String, now: String) -> String {
+    let old = was.lines()
+    let new = now.lines()
+    var out = List<String>()
+    for i in 0..old.len().max(new.len()) {
+        let a = if i < old.len() { old[i].copy() } else { String("nothing") }
+        let b = if i < new.len() { new[i].copy() } else { String("nothing") }
+        if a != b { out.push("line {i + 1} was `{a}` and is `{b}`") }
+    }
+    return out.join("\n")
+}
+
+fn text_of(file: String) -> String {
+    return read_text(file.copy())! ?? panic("{file} isn't UTF-8")
+}
+
+// Builds the plugin here into `dir`'s `plugins`.
+fn build(dir: String, wasm: bool) {
+    let code = text_of(join(current_dir()!, "src/test/kept/kept.calx")).replace("\nmodule kept\n", "\n")
+    assert(build_plugin(dir.copy(), "kept", code, CAPS, wasm), "building the plugin needs calx")
+}
+
+// Runs the plugin in `dir` in a process of its own, which binds a native one once, and gives what
+// it was answered.
+fn told(dir: String) -> String {
+    run_child("plugin_kept", RUN, dir.copy(), keep: true)
+    return text_of(join(dir, "answers.txt"))
+}
+
+pub fn main() {
+    if let dir = variable(RUN) {
+        let said = answers(dir.copy())
+        write_text(join(dir, "answers.txt"), said)!
+        return
+    }
+    let root = join(current_dir()!, "src/test/kept")
+    let library = "kept.{native_ext()}"
+    if let to = variable("CALCITE_KEEP") {
+        assert(not exists(join(to.copy(), "expected.txt")), "{to} is kept already")
+        make_dir_all(to.copy())!
+        var first = String()
+        for wasm in [false, true] {
+            let dir = temp_dir()!
+            build(dir.copy(), wasm)
+            let said = told(dir.copy())
+            if wasm { assert(said == first, differences(first, said)) } else { first = said }
+            let file = if wasm { String("kept.wasm") } else { library.copy() }
+            copy(join(dir.copy(), "plugins/{file}"), join(to.copy(), file))!
+            copy(join(dir, "plugins/kept.toml"), join(to.copy(), "kept.toml"))!
+        }
+        write_text(join(to, "expected.txt"), first)!
+        println("ok")
+        return
+    }
+    var ran = 0
+    for release in list(root.copy())! {
+        let kept = join(root.copy(), release.copy())
+        if not is_dir(kept.copy()) { continue }
+        for file in [library.copy(), String("kept.wasm")] {
+            if not exists(join(kept.copy(), file.copy())) { continue }
+            let dir = temp_dir()!
+            make_dir_all(join(dir.copy(), "plugins"))!
+            for f in [file.copy(), String("kept.toml")] {
+                copy(join(kept.copy(), f.copy()), join(dir.copy(), "plugins/{f}"))!
+            }
+            let off = differences(text_of(join(kept.copy(), "expected.txt")), told(dir))
+            assert(off.is_empty(), "a plugin built for {release}, {file}, gets other answers:\n{off}")
+            ran += 1
+        }
+    }
+    // With none kept for this system, one that's built here still has to get the same answers either way.
+    if ran == 0 and has_wasm_ld() {
+        let native = temp_dir()!
+        let guest = temp_dir()!
+        build(native.copy(), false)
+        build(guest.copy(), true)
+        let said = told(native)
+        let off = differences(said, told(guest))
+        assert(off.is_empty(), "native and WebAssembly get other answers:\n{off}")
+        println(said)
+    }
+    println("ok")
+}

@@ -11,7 +11,7 @@ Poleceniem `/plugin` zainstalujesz wtyczki ze [sklepu z wtyczkami](https://calci
 
 | Polecenie | Działanie |
 | --- | --- |
-| `/plugin list` lub `/plugin` | Wyświetla zainstalowane wtyczki i ich wersje. Pokazuje, dla których wtyczek są dostępne aktualizacje, które wycofano ze sklepu i które zmiany czekają na ponowne uruchomienie serwera |
+| `/plugin list` lub `/plugin` | Wyświetla zainstalowane wtyczki i ich wersje. Pokazuje, dla których wtyczek są dostępne aktualizacje, których nie ma już w sklepie i które zmiany czekają na ponowne uruchomienie serwera |
 | `/plugin browse [<page>]` | Wyświetla listę wtyczek w sklepie |
 | `/plugin search <words>` | Przeszukuje sklep. Aby przejść do następnej strony, dopisz na końcu `--page 2` |
 | `/plugin info <id>` | Pokazuje, kto jest autorem wtyczki, jakie są jej wersje, z czym jest zgodna, czego wymaga i o jakie uprawnienia prosi |

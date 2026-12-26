@@ -1234,3 +1234,40 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | Przesunięcie wzdłuż każdej osi. |
 
 W razie powodzenia zwraca 0.
+
+## player_set_suffix
+
+Dodaje do kolejki ustawienie tekstu ze znacznikami, który pojawia się za nazwą gracza jako nadawcy na czacie i na liście graczy pod klawiszem Tab, po tym, co dodaje drużyna. Na etykiecie nad głową, która jest osobnym wierszem nad nazwą, następuje po prefiksie. Nie zmienia drużyn ani podpisanych wiadomości. Widoczny jest sufiks tylko jednej wtyczki naraz, a ustawienie nowego zastępuje sufiks innej wtyczki. Sufiks zostaje zachowany po przeładowaniu wtyczki, a znika po rozłączeniu gracza lub wyłączeniu wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz online. |
+| `suffix` | `str` | Tekst ze znacznikami o długości do 256 bajtów, bez znaków sterujących, lub pusty ciąg, aby usunąć sufiks tej wtyczki. Sufiks innej wtyczki pozostaje. |
+
+W razie powodzenia zwraca 0.
+
+## player_suffix
+
+Odczytuje z migawki gracza sufiks nadany przez wtyczki. Nie uwzględnia tego, co drużyna dodaje za nazwą, ani zapisów oczekujących w kolejce.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz online. |
+
+Wynik: `bytes`. Sufiks jako komponent tekstowy NBT lub pusty komponent tekstowy, jeśli nie ma sufiksu.

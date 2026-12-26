@@ -237,6 +237,6 @@ Przy restarcie na gorąco serwer przenosi wszystkie obiekty poza oknami dialogow
 
 Po rozłączeniu i ponownym dołączeniu do gry gracz nie widzi żadnego z tych obiektów. Pokaż mu je ponownie.
 
-Ekran pojemnika bez powiązanego z nim bloku otworzysz za pomocą `inventory_open_virtual` zgodnie z opisem w rozdziale [Ekwipunki](inventories.md). Funkcja `player_set_prefix` z rozdziału [Gracze](players.md) również wymaga uprawnienia `virtual`.
+Ekran pojemnika bez powiązanego z nim bloku otworzysz za pomocą `inventory_open_virtual` zgodnie z opisem w rozdziale [Ekwipunki](inventories.md). Funkcje `player_set_prefix` i `player_set_suffix` z rozdziału [Gracze](players.md) również wymagają uprawnienia `virtual`.
 
 Zobacz też [opis funkcji virtual](api/virtual.md).

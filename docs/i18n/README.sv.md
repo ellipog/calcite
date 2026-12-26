@@ -14,7 +14,7 @@ Calcite är en server för Minecraft: Java Edition 26.4.1, skriven från grunden
 ## Det här fungerar
 
 - **Överlevnad:** mobbar, strid, redstone, odling, handel, förtrollning, räder, Nether, End och bossarna, som i vanilla.
-- **Världar:** samma terräng som i vanilla från samma seed. En värld kan flyttas från vanilla till Calcite och tillbaka.
+- **Världar:** samma terräng som i vanilla från samma seed. En värld kan [flyttas från vanilla till Calcite och tillbaka](https://calcitemc.com/sv/docs/vanilla#moving-a-world). Säkerhetskopiera den först.
 - **Kommandon och datapaket:** vanillas kommandon, och datapaket med funktioner, recept, loot tables och världsgenerering.
 - **Konton och chatt:** onlineläge med Mojang-konton, signerad chatt och Velocity-proxyer.
 - **Omstarter:** spelarna är kvar medan servern startar om eller byter till en ny version, på Linux och macOS.
@@ -24,10 +24,9 @@ Calcite är en server för Minecraft: Java Edition 26.4.1, skriven från grunden
 
 ## Begränsningar
 
-- **Det finns ingen stabil utgåva än**, bara nightly-versioner. Säkerhetskopiera världen innan du öppnar den med en av dem.
-- **En enda tråd kör alla entiteters tick**, som i vanilla. Chunkar genereras, ljussätts, laddas och sparas på andra trådar, och paket kodas och komprimeras också där. Med minst tre processorer gäller det även naturlig spawning, slumpmässiga tick, regn och snö när spelarna är långt ifrån varandra.
+- **En enda tråd kör alla entiteters tick**, som i vanilla. Chunkar genereras, ljussätts, laddas och sparas på andra trådar, och paket kodas och komprimeras också där. Med minst tre processorer gäller det även naturlig spawning, slumpmässiga tick, regn och snö när spelarna är långt ifrån varandra. Med [`parallel-regions=false`](https://calcitemc.com/sv/docs/configuration#multithreading) körs även det på en enda tråd.
 - **Pluginer och moddar för andra servrar fungerar inte på Calcite.** Det gäller bland annat pluginer för Bukkit, Spigot och Paper, och moddar för Fabric, Forge och NeoForge.
-- **Plugin-API:t är inte färdigt.** Några av dess händelser och funktioner [fungerar inte än](https://calcitemc.com/sv/docs/host-api#status), och fler kan tillkomma före den första utgåvan.
+- **Några av plugin-API:ts händelser och funktioner [fungerar inte än](https://calcitemc.com/sv/docs/host-api#status).** En plugin som gjorts för Calcite 1.0 fortsätter att fungera i alla 1.x-versioner.
 - **På Windows** måste alla spelare ansluta på nytt efter en omstart, och en server som kraschar ligger nere tills du startar den igen.
 
 ## Kör en server
@@ -45,6 +44,18 @@ På Linux:
 ```sh
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
+
+Installationsprogrammet använder nightlyer om du inte väljer stabila versioner. En nightly byggs varje natt av de senaste ändringarna. En stabil version är för dig som hellre vill ha en version som bara har fått rättningar ett tag än de senaste funktionerna. Du väljer den med `-Release` på Windows och `--release` på Linux:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+Du kan [byta mellan de två](https://calcitemc.com/sv/docs/start#nightlies-and-stable-releases) senare.
 
 [Spela med vänner](sv/docs/guide/friends.md) förklarar hur andra ansluter. Stegen nedan gör samma sak för hand.
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+De här kommandona hämtar den senaste nightlyn. Vill du ha den senaste stabila versionen laddar du ner från `https://calcitemc.com/download/archive/release/` i stället för `https://calcitemc.com/download/archive/`, eller använder Docker-avbildningen `ghcr.io/ellipog/calcite:latest`.
 
 Vid första starten laddar servern ner några megabyte speldata från Mojang och skapar en ny värld. När den är klar skriver den det här, och du kan ansluta på `localhost`:
 

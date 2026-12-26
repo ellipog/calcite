@@ -239,7 +239,7 @@ W razie paniki lub wyczerpania budżetu czasu serwer przerywa wywołanie i zwaln
 
 Ujemny kod stanu zwrócony przez wywołanie też oznacza awarię, ale serwer zachowuje pamięć instancji. Ta sama instancja ponownie otrzymuje `start`, `chunk_load` i kolejne wywołania. Wyczyść więc cały stan przy `start`, inaczej każdy byt blokowy pojawi się dwukrotnie. Najlepiej w ogóle nie zwracaj ujemnego kodu stanu. Tak jak w przykładzie zapisz błąd w dzienniku i zwróć 0.
 
-Po 5 awariach w ciągu 60 sekund serwer [wyłącza wtyczkę](capabilities-and-budgets.md#faults) do następnego restartu. Przestaje wykonywać jej kod, więc instancja nie otrzymuje ani `save`, ani `stop`. Wszystko, czego nie zdążyła zapisać w bytach blokowych, bytach lub rekordach, przepada. Bloki wtyczki pozostają w świecie, ale przestają działać.
+Po 5 awariach w ciągu 60 sekund serwer [wyłącza wtyczkę](capabilities-and-budgets.md#faults) do następnego restartu. Przestaje wykonywać jej kod, więc instancja nie otrzymuje ani `save`, ani `stop`. Wszystko, czego nie zdążyła zapisać w bytach blokowych, bytach lub rekordach, przepada. Bloki wtyczki pozostają w świecie, ale przestają działać. Pozostają też jej byty. Jeśli jednak dla ich typu użyto `live_entity_spawn_data`, serwer nie wysyła ich już klientom, które mają odpowiedni mod. Wyjątkiem są klienty, które już je mają, oraz byty, dla których od wczytania podano dane bez `when_seen`.
 
 ## Skutki zmian {#what-a-change-sets-off}
 
