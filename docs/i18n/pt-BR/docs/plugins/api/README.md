@@ -7,7 +7,7 @@ description: Como funciona a API de plugins do Calcite, com a convenção de cha
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.26, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.27, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -128,6 +128,7 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 | `provider` | 15 | sim | Uma reivindicação de um sistema de jogo. |
 | `command` | 16 | sim | Um comando registrado. |
 | `rpc_method` | 17 | sim | Um método registrado na API JSON-RPC do servidor de gerenciamento. |
+| `filter` | 18 | não | Quais entidades um plugin quer, criado durante o carregamento. |
 
 ## Recursos {#features}
 
@@ -195,7 +196,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 
 | Capacidade | Importações |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
+| `events` | `event_subscribe`, `event_lookup`, `event_subscribe_filtered` |
 | `commands` | `command_register` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |

@@ -149,6 +149,36 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 热重载会保留事件的 ID 和订阅者。新版本可以添加字段，但删除字段、改变字段类型或改变其是否可变的新版本不会被重载。
 
+## 实体过滤器 {#entity-filters}
+
+有些事件与实体有关，而插件往往只关心少数几种类型。在空结构体上使用 `@entity_filter` 指明是哪些，`@on` 用 `filter` 接受该结构体的名称。这样处理函数只针对通过的实体运行，其他实体不会给插件带来开销。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.27")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+实体必须满足给出的每个参数。`types` 是一个或多个实体类型 ID，符合其中任意一个即可。`type_tag` 是实体类型标签，不带 `#`。`category` 是生物类别，例如 `monster` 或 `creature`；`misc` 表示不会自行生成的实体，例如物品、船、村民和玩家。不带命名空间的 ID 属于原版，插件自己的实体类型也可以使用。服务器没有的类型或标签不匹配任何实体，并会记录到日志。`/reload` 之后会重新读取标签。`Livestock.has(ctx, entity)` 可在任何区域调用中查询单个实体。
+
+`filter` 适用于 `"entity_death"`、`"player_attack_entity"`、`"player_interact_entity"`、`"effect_apply"`、`"projectile_hit"` 和 `"portal_use"`。对于 `"projectile_hit"`，它查看的是弹射物，而不是它击中的东西。在同一插件内，带过滤器的处理函数独占其事件和优先级，因此请为第二个处理函数指定其他优先级。一个插件最多可以创建 64 个过滤器。
+
 ## 调用 {#calls}
 
 属性会发起这些调用。不使用 SDK 的插件需要自己调用。
@@ -156,6 +186,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
 | `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 事件[需要某项能力](#events-that-need-another-capability)而插件没有该能力时返回 `missing_capability`，在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，没有任何插件定义过的插件事件返回 `not_found`，此服务器没有的内置事件返回 `unsupported`，优先级超过 `Observe` 返回 `bad_argument`，加载之后调用返回 `wrong_phase`。 |
+| `event_subscribe_filtered` | 在加载时订阅事件，但只针对[过滤器](#entity-filters)接受的实体。带有 `filter` 时 `@on` 会调用它。 | 与 `event_subscribe` 相同；此外，事件不支持过滤器时返回 `bad_argument`，过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。 |
 | `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中、对无法取消的事件调用，或试图撤回对 `"player_break_check"` 或 `"block_break_check"` 的否决时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
 | `event_cancelled` | 当前事件到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |
 | `event_flags` | 处理函数可以对当前事件做什么，以 `EVENT_FLAG_` 位表示：能否取消它或更改某个字段，以及它到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |

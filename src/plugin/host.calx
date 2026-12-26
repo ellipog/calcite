@@ -8,6 +8,8 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import plugin.abi_v1.{HANDLE_FILTER}
+import plugin.filters.{FilterSpec, HeldFilter, MAX_FILTERS, filter_handle, filter_slot, filterable}
 import protocol.legacy_login.{legacy_protocol}
 
 import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
@@ -300,6 +302,9 @@ pub struct Registration {
     pub auth_claimed: bool = false
     pub local_identity_claimed: bool = false
     pub events: Map<u32, u32> = Map<u32, u32>()
+    /// The entity filters it made, and the one a subscription has, by `filter_slot`.
+    pub filters: List<HeldFilter> = List<HeldFilter>()
+    pub event_filters: Map<u32, u32> = Map<u32, u32>()
     recipe_reader: Box<RecipeReader>? = none
     pub custom: PluginRegistries
     pub hooks: Declarations
@@ -2059,6 +2064,8 @@ pub struct Bindings {
     pub brain_edits: Shared<List<(u32, i32, BrainEdit)>> = Shared([])
     /// The enabled plugins' path edits, in the same order (CAL-2138).
     pub path_edits: Shared<List<PathEditReg>> = Shared(List<PathEditReg>())
+    /// The enabled plugins' entity filters, by the plugin's number.
+    pub filters: Shared<Map<u32, List<HeldFilter>>> = Shared(Map<u32, List<HeldFilter>>())
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub active_translators: Set<u32> = Set<u32>()
@@ -5143,6 +5150,61 @@ impl CoreHost {
         let levels = b.levels.copy() ?? b.terrain_levels.copy() else fail STATUS_WRONG_PHASE
         return (levels, dim, id)
     }
+
+    fn subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, filter: AbiHandle?, out: mut AbiHandle) -> i32 {
+        if event == EVENT_VIRTUAL_MENU and self.has_capability(ctx, CAP_VIRTUAL) == 0 { return STATUS_MISSING_CAPABILITY }
+        if event == EVENT_PLAYER_BREAK_CHECK and priority < PRIORITY_OBSERVE and self.has_capability(ctx, CAP_PROTECT_MINING) == 0 {
+            return STATUS_MISSING_CAPABILITY
+        }
+        if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED or
+            event == EVENT_WORLD_RESTORE_RESULT {
+            // Observers also receive the full record.
+            if self.has_capability(ctx, CAP_ACTION_AUDIT) == 0 { return STATUS_MISSING_CAPABILITY }
+        }
+        if event == EVENT_PLAYER_MINED or event == EVENT_PLAYER_BREAK_RESULT {
+            if self.has_capability(ctx, CAP_MINE_AS_PLAYER) == 0 { return STATUS_MISSING_CAPABILITY }
+        }
+        if event >= PLUGIN_EVENT_BASE {
+            if self.has_feature(ctx, FEATURE_PLUGIN_EVENTS) == 0 { return STATUS_UNSUPPORTED }
+            let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
+            // A plugin's call runs none of its own handlers, so it doesn't hear its own events.
+            let st = unsafe { state_at(self.state) }
+            let own_event = defined.owner == st.value.id
+            unsafe { _ = st.into_ptr() }
+            if own_event { return STATUS_DENIED }
+        } else {
+            let info = event_info(event) else return STATUS_UNSUPPORTED
+            if self.has_feature(ctx, info.feature) == 0 { return STATUS_UNSUPPORTED }
+        }
+        if priority > PRIORITY_OBSERVE { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if not s.value.reserve(0) { return exhausted(s) }
+        let owner = s.value.bindings!.plugin
+        let epoch = s.value.reload_epoch
+        var e = s.value.registration()
+        let status = if let reg = mut e.value.load {
+            let mask = reg.events.get(event) ?? 0
+            let bit = 1u32 << priority
+            var known = true
+            if let f = filter { known = usize(f.index()) < reg.filters.len() and filter_handle(usize(f.index()), owner, epoch).raw == f.raw }
+            if not known {
+                STATUS_STALE_HANDLE
+            } else if mask & bit != 0 {
+                STATUS_CONFLICT
+            } else {
+                if let f = filter { reg.event_filters.insert(filter_slot(event, priority), f.index()) }
+                reg.events.insert(event, mask | bit)
+                out = AbiHandle.make(HANDLE_SUBSCRIPTION, reg.next_subscription, 1)
+                reg.next_subscription += 1
+                STATUS_OK
+            }
+        } else { panic("no load") }
+        return leave(s, e, status)
+    }
 }
 
 // How many of `room` bytes of edits a call may still queue in `world`: `queued` are its own so far,
@@ -6901,6 +6963,56 @@ impl HostV1 for CoreHost {
         return self.queue_entity(entity, EntityAction.Teleport(to), valid)
     }
 
+    fn entity_filter(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
+        if spec.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let fields = match generation_nbt(spec) { ok(v) => v, err(e) => return e }
+        let wanted = FilterSpec.read(fields) else return STATUS_BAD_ARGUMENT
+        var s = unsafe { state_at(self.state) }
+        let epoch = s.value.reload_epoch
+        let b = s.value.bindings.copy() else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if not ctx.in_load() {
+            unsafe { _ = s.into_ptr() }
+            let made = b.filters.value.find(b.plugin) else return STATUS_NOT_FOUND
+            let at = made.position(|f| f.spec.same(wanted)) else return STATUS_NOT_FOUND
+            out = filter_handle(at, b.plugin, epoch)
+            return STATUS_OK
+        }
+        if not s.value.reserve(spec.len()) { return exhausted(s) }
+        var e = s.value.registration()
+        let status = if let reg = mut e.value.load {
+            let known = reg.filters.position(|f| f.spec.same(wanted))
+            if known == none and reg.filters.len() >= MAX_FILTERS {
+                STATUS_BUDGET_EXCEEDED
+            } else {
+                out = filter_handle(known ?? reg.filters.len(), b.plugin, epoch)
+                if known == none { reg.filters.push(HeldFilter { spec: wanted }) }
+                STATUS_OK
+            }
+        } else { panic("no load") }
+        return leave(s, e, status)
+    }
+
+    fn entity_matches(mut self, ctx: CtxToken, entity: AbiHandle, filter: AbiHandle, out: mut bool) -> i32 {
+        if not filter.is(HANDLE_FILTER) { return STATUS_BAD_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let epoch = s.value.reload_epoch
+        let bound = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bound else return STATUS_WRONG_PHASE
+        let made = b.filters.value.find(b.plugin) else return STATUS_STALE_HANDLE
+        let at = usize(filter.index())
+        if at >= made.len() or filter_handle(at, b.plugin, epoch).raw != filter.raw { return STATUS_STALE_HANDLE }
+        var seen = EntitySnapshot {}
+        let status = self.entity_snapshot(ctx, entity, mut seen)
+        if status != STATUS_OK { return status }
+        let (_, kind) = entry_of(AbiHandle { raw: seen.kind }) else return STATUS_INTERNAL
+        out = made[at].kinds.has(kind)
+        return STATUS_OK
+    }
+
     fn entity_nbt_read(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
         let (_, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
         if player != 0 {
@@ -8176,51 +8288,13 @@ impl HostV1 for CoreHost {
     }
 
     fn event_subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, out: mut AbiHandle) -> i32 {
-        if event == EVENT_VIRTUAL_MENU and self.has_capability(ctx, CAP_VIRTUAL) == 0 { return STATUS_MISSING_CAPABILITY }
-        if event == EVENT_PLAYER_BREAK_CHECK and priority < PRIORITY_OBSERVE and self.has_capability(ctx, CAP_PROTECT_MINING) == 0 {
-            return STATUS_MISSING_CAPABILITY
-        }
-        if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED or
-            event == EVENT_WORLD_RESTORE_RESULT {
-            // Observers also receive the full record.
-            if self.has_capability(ctx, CAP_ACTION_AUDIT) == 0 { return STATUS_MISSING_CAPABILITY }
-        }
-        if event == EVENT_PLAYER_MINED or event == EVENT_PLAYER_BREAK_RESULT {
-            if self.has_capability(ctx, CAP_MINE_AS_PLAYER) == 0 { return STATUS_MISSING_CAPABILITY }
-        }
-        if event >= PLUGIN_EVENT_BASE {
-            if self.has_feature(ctx, FEATURE_PLUGIN_EVENTS) == 0 { return STATUS_UNSUPPORTED }
-            let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
-            // A plugin's call runs none of its own handlers, so it doesn't hear its own events.
-            let st = unsafe { state_at(self.state) }
-            let own_event = defined.owner == st.value.id
-            unsafe { _ = st.into_ptr() }
-            if own_event { return STATUS_DENIED }
-        } else {
-            let info = event_info(event) else return STATUS_UNSUPPORTED
-            if self.has_feature(ctx, info.feature) == 0 { return STATUS_UNSUPPORTED }
-        }
-        if priority > PRIORITY_OBSERVE { return STATUS_BAD_ARGUMENT }
-        var s = unsafe { state_at(self.state) }
-        if s.value.bindings == none {
-            unsafe { _ = s.into_ptr() }
-            return STATUS_WRONG_PHASE
-        }
-        if not s.value.reserve(0) { return exhausted(s) }
-        var e = s.value.registration()
-        let status = if let reg = mut e.value.load {
-            let mask = reg.events.get(event) ?? 0
-            let bit = 1u32 << priority
-            if mask & bit != 0 {
-                STATUS_CONFLICT
-            } else {
-                reg.events.insert(event, mask | bit)
-                out = AbiHandle.make(HANDLE_SUBSCRIPTION, reg.next_subscription, 1)
-                reg.next_subscription += 1
-                STATUS_OK
-            }
-        } else { panic("no load") }
-        return leave(s, e, status)
+        return self.subscribe(ctx, event, priority, none, mut out)
+    }
+
+    fn event_subscribe_filtered(mut self, ctx: CtxToken, event: u32, priority: u32, filter: AbiHandle, out: mut AbiHandle) -> i32 {
+        if not filter.is(HANDLE_FILTER) { return STATUS_BAD_HANDLE }
+        if not filterable(event) { return STATUS_BAD_ARGUMENT }
+        return self.subscribe(ctx, event, priority, some(filter), mut out)
     }
 
     fn event_cancel(mut self, ctx: CtxToken, cancelled: bool) -> i32 {

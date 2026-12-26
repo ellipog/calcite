@@ -149,6 +149,36 @@ Handlers run in the firer's scope, and only those whose context fits it: `Region
 
 A live reload keeps an event's ID and subscribers. The new version may add fields, but one that drops a field or changes its type or whether it's mutable isn't reloaded.
 
+## Entity filters
+
+Some events are about entities, and a plugin often cares about a few types only. `@entity_filter` on an empty struct says which, and `@on` takes the struct's name as its `filter`. The handler then runs for the entities that pass, and the others cost the plugin nothing.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.27")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+An entity has to meet each argument given. `types` is one or more entity type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`. `category` is a mob category, such as `monster` or `creature`; `misc` is for what doesn't spawn by itself, such as items, boats, villagers and players. IDs without a namespace are vanilla's, and a plugin's own entity types work too. A type or tag the server doesn't have matches nothing, and is logged. Tags are read again after `/reload`. `Livestock.has(ctx, entity)` asks about one entity in any region call.
+
+`filter` works for `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` and `"portal_use"`. For `"projectile_hit"` it looks at the projectile, not at what it hits. In a plugin, a handler with a filter has its event and priority to itself, so give a second one another priority. A plugin can make up to 64 filters.
+
 ## Calls
 
 The attributes make these calls; a plugin without the SDK makes them itself.
@@ -156,6 +186,7 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 | Call | Returns | Fails with |
 | --- | --- | --- |
 | `event_subscribe` | Subscribes to an event at a priority, at load. `@on` calls it. | `missing_capability` for an event that [needs one](#events-that-need-another-capability) the plugin doesn't have, `conflict` for a second subscription at the same priority, `denied` for the plugin's own event, `not_found` for a plugin event nobody defined, `unsupported` for a built-in event this server doesn't have, `bad_argument` for a priority past `Observe`, `wrong_phase` after the load. |
+| `event_subscribe_filtered` | Subscribes to an event for the entities a [filter](#entity-filters) takes, at load. `@on` calls it for a `filter`. | As `event_subscribe`, and `bad_argument` for an event that takes no filter, `bad_handle` or `stale_handle` for a filter that isn't the plugin's. |
 | `event_cancel` | Cancels or uncancels the current event. | `denied` in an `Observe` handler, for an event that can't be cancelled, or to take back a veto of a `"player_break_check"` or `"block_break_check"`, `wrong_phase` outside an event handler. |
 | `event_cancelled` | Whether the current event is cancelled so far. | `wrong_phase` outside an event handler. |
 | `event_flags` | What the handler can do about the current event, as `EVENT_FLAG_` bits: whether it can cancel it or change a field, and whether it's cancelled so far. | `wrong_phase` outside an event handler. |

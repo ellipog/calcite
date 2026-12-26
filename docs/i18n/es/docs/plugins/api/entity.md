@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID. |
 
 Resultado: [`handle:entity`](README.md#handles). La entidad.
+
+## entity_filter
+
+Crea un filtro de entidades durante la carga del plugin, o encuentra el que creó entonces con el mismo `spec`. Una entidad pasa cuando cumple todas las claves dadas. `types` es una lista de ID de tipos de entidad, de los que basta uno. `type_tag` es una etiqueta de tipos de entidad, sin su `#`. `category` es una categoría de criaturas, como `monster`, `creature` o `misc`. Sin claves pasan todas. Los ID sin espacio de nombres son los de vanilla. Un tipo o una etiqueta que el servidor no tiene no coincide con nada, y se registra una vez. Las etiquetas se vuelven a leer tras `/reload`. Devuelve `bad_argument` para una clave o categoría desconocida, `budget_exceeded` a partir de 64 filtros en un plugin y, después de la carga, `not_found` para un filtro que el plugin no creó. El filtro de otro plugin da `stale_handle`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `spec` | `bytes` | Un compuesto NBT con lo que se busca: `types`, `type_tag` y `category`, todos opcionales. |
+
+Resultado: [`handle:filter`](README.md#handles). El filtro. El mismo `spec` siempre da el mismo.
+
+## entity_matches
+
+Si una entidad, sea o no un jugador, pasa un filtro.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.27 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `filter` | [`handle:filter`](README.md#handles) | El filtro, uno de este plugin. |
+
+Resultado: `bool`. Si pasa.

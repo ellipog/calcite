@@ -26,6 +26,10 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
+import plugin.filters.{HeldFilter, KindSet, filter_slot, filterable}
+import plugin.host.{MOB_HANDLE_GENERATION}
+import plugin.abi_v1.{EVENT_PROJECTILE_HIT}
+import plugin.registries.{entry_of}
 import chat.component.{Component}
 import chat.language.{Language}
 import plugin.abi_v1.{EVENT_PLAYER_LEVEL_CHANGE, CALL_KIND_DIALOG, CAP_WHOLE_WORLD, SCOPE_SERVER, CAP_DATA_FOLDER, FEATURE_DATA_FOLDER}
@@ -493,6 +497,8 @@ enum Backend {
 
 /// A plugin the loader found and, where it could, loaded.
 pub struct Plugin {
+    filters: List<HeldFilter> = List<HeldFilter>()
+    event_filters: Map<u32, u32> = Map<u32, u32>()
     pub manifest: Manifest
     pub artifact: Artifact
     pub assets: Assets? = none
@@ -556,6 +562,12 @@ fn whole_kind(kind: u32) -> bool {
 }
 
 impl Plugin {
+    fn wanted_by(self, event: u32, priority: u32) -> KindSet? {
+        if self.event_filters.is_empty() { return none }
+        let at = self.event_filters.get(filter_slot(event, priority)) else return none
+        return some(self.filters[usize(at)].kinds.copy())
+    }
+
     // Whether its call of `kind` in `scope` runs in its live instance, whose memory lasts: with the
     // `live` capability, all but those of worldgen, which run on workers, and of raw packets.
     fn keeps_live(self, scope: u32, kind: u32) -> bool {
@@ -4106,6 +4118,8 @@ pub struct PluginHost {
     plugin_subs: Shared<Map<u32, List<(usize, u32)>>> = Shared(Map<u32, List<(usize, u32)>>())
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
+    // Whether a filter hasn't been worked out against the server's registries yet.
+    filters_new: bool = false
     pub bindings: Bindings
     // The server's language, for the services' `text_plain`, once it's read.
     language: Language? = none
@@ -4512,6 +4526,7 @@ impl PluginHost {
             var compiled = if c.foreign { ready.modules.remove(c.artifact.hash.copy()) } else { none }
             if host.load_one(mut c, policy, mut tape, compiled.take()) {
                 let slot = host.plugins.len() - 1
+                host.rebuild_filters()
                 host.queue_change(slot, PluginChange.Enabled)
                 host.publish_changes(true)
                 continue
@@ -4839,6 +4854,9 @@ impl PluginHost {
             if let registration = out.effects.load.take() {
                 p.permission_priority = registration.permission_priority
                 p.storage = registration.storage.copy()
+                p.filters = registration.filters.copy()
+                p.event_filters = registration.event_filters.copy()
+                if not p.filters.is_empty() { self.filters_new = true }
                 p.features = registration.features.copy()
                 p.worldgen = not registration.worldgen.is_empty() or not registration.worldgen_stages.is_empty() or not p.features.is_empty()
                 if not registration.worldgen.is_empty() {
@@ -6851,6 +6869,7 @@ impl PluginHost {
             }
         }
         self.hooks = hooks
+        self.rebuild_filters()
     }
 
     fn worldgen_claim_count(self) -> usize {
@@ -7119,6 +7138,7 @@ impl PluginHost {
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         var unjudged = false
+        let filters = filterable(event)
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
             if let r = retry { if r & bit == 0 { continue } }
@@ -7132,6 +7152,12 @@ impl PluginHost {
                     // No self notification. During reverse shutdown, later plugins
                     // have already run on_unload and cannot be called again.
                     if plugin == n.subject or plugin >= n.before or not self.calls_run(plugin) { continue }
+                }
+                let wants = if filters { self.plugins[plugin].wanted_by(event, priority) } else { none }
+                if let kinds = wants {
+                    // What passes no filter isn't skipped: the handler never asked for it.
+                    let kind = self.event_kind(event, entity, current) else continue
+                    if not kinds.has(kind) { continue }
                 }
                 let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
@@ -7208,6 +7234,61 @@ impl PluginHost {
             }
         }
         return outcome
+    }
+
+    // The type of the entity an event is about, for its filters: `entity`'s, or a player's where
+    // the event's `entity` is a player's own handle.
+    fn event_kind(self, event: u32, entity: EventEntity?, input: List<u8>) -> u32? {
+        if let e = entity {
+            let (_, kind) = entry_of(AbiHandle { raw: e.snapshot.kind }) else return none
+            return some(kind)
+        }
+        let fields = compound_of(input)
+        // What's hit is `entity` there, and may be a block.
+        let field = if event == EVENT_PROJECTILE_HIT { "projectile" } else { "entity" }
+        let Tag.Long(raw) = fields.find(String(field)) else return none
+        let handle = AbiHandle { raw: u64.wrap(raw) }
+        if handle.generation() == MOB_HANDLE_GENERATION {
+            let entities = self.bindings.region_entities else return none
+            let seen = entities.entity(handle.raw, self.bindings.region_world) else return none
+            let (_, kind) = entry_of(AbiHandle { raw: seen.snapshot.kind }) else return none
+            return some(kind)
+        }
+        let items = self.bindings.items else return none
+        let id = items.value.builtin_id("entity_type", String("minecraft:player")) else return none
+        return some(u32.wrap(id))
+    }
+
+    fn rebuild_filters(mut self) {
+        var made = Map<u32, List<HeldFilter>>()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].enabled and not self.plugins[i].filters.is_empty() { made.insert(u32.wrap(i), self.plugins[i].filters.copy()) }
+        }
+        self.bindings.filters = Shared(made)
+    }
+
+    /// Whether a plugin made a filter whose names haven't been looked up yet.
+    pub fn filters_waiting(self) -> bool {
+        return self.filters_new
+    }
+
+    /// Looks up what the plugins' filters name in the server's registries, as the data packs have
+    /// them now. A name that isn't there is logged.
+    pub fn resolve_filters(mut self) {
+        let items = self.bindings.items.copy() else return
+        self.filters_new = false
+        let custom = self.bindings.custom.copy()
+        var any = false
+        for i in 0..self.plugins.len() {
+            for at in 0..self.plugins[i].filters.len() {
+                any = true
+                if self.plugins[i].filters[at].resolve(items.value, custom.value) {
+                    let names = self.plugins[i].filters[at].missing.join(", ")
+                    self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), LOG_LEVEL_WARN, "an entity filter names what this server doesn't have, so nothing matches it: {names}"))
+                }
+            }
+        }
+        if any { self.rebuild_filters() }
     }
 
     /// The output plugin `i`'s last call set.
@@ -7929,6 +8010,7 @@ impl PluginHost {
         self.events.clear()
         self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
+        self.rebuild_filters()
         if let s = mut self.services { s.value.stop() }
     }
 
@@ -10569,6 +10651,9 @@ impl PluginHost {
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
             }
+            fresh.filters = reg.filters.copy()
+            fresh.event_filters = reg.event_filters.copy()
+            if not fresh.filters.is_empty() { self.filters_new = true }
             // Its mobs' goals are edited again between ticks: a goal the new version adds as the
             // old one did keeps its place, running or not, and its calls go to the new version.
             if had_goals or reg.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }

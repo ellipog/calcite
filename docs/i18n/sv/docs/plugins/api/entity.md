@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | UUID:t. |
 
 Resultat: [`handle:entity`](README.md#handles). Entiteten.
+
+## entity_filter
+
+Skapar ett filter för entiteter medan pluginen laddas, eller hittar det som den skapade då med samma `spec`. En entitet går igenom när den uppfyller alla nycklar som anges. `types` är en lista med id:n för entitetstyper, där en räcker. `type_tag` är en tagg för entitetstyper, utan `#`. `category` är en mobbkategori, som `monster`, `creature` eller `misc`. Utan nycklar går alla igenom. Id:n utan namnrymd är vanillas. En typ eller tagg som servern inte har matchar ingenting och loggas en gång. Taggar läses om efter `/reload`. Returnerar `bad_argument` för en okänd nyckel eller kategori, `budget_exceeded` vid fler än 64 filter i en plugin, och efter laddningen `not_found` för ett filter som pluginen aldrig skapade. En annan plugins filter ger `stale_handle`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `spec` | `bytes` | Ett NBT-compound med det som söks: `types`, `type_tag` och `category`, alla valfria. |
+
+Resultat: [`handle:filter`](README.md#handles). Filtret. Samma `spec` ger alltid samma.
+
+## entity_matches
+
+Om en entitet, spelare eller inte, går igenom ett filter.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.27 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtret, ett av pluginens egna. |
+
+Resultat: `bool`. Om den går igenom.

@@ -149,6 +149,36 @@ Hanterare körs i utlösarens omfång, och bara de vars kontext passar det: `Reg
 
 En live-omladdning behåller en händelses id och prenumeranter. Den nya versionen kan lägga till fält, men en som tar bort ett fält eller ändrar dess typ eller om det är föränderligt laddas inte om.
 
+## Entitetsfilter {#entity-filters}
+
+Vissa händelser handlar om entiteter, och ofta bryr sig en plugin bara om några få typer. `@entity_filter` på en tom struct säger vilka, och `@on` tar structens namn som sitt `filter`. Hanteraren körs då för de entiteter som går igenom, och de andra kostar inte pluginen något.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.27")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+En entitet måste uppfylla varje argument som anges. `types` är ett eller flera id:n för entitetstyper, där en räcker. `type_tag` är en tagg för entitetstyper, utan `#`. `category` är en mobbkategori, som `monster` eller `creature`; `misc` är det som inte uppstår av sig självt, som föremål, båtar, bybor och spelare. Id:n utan namnrymd är vanillas, och en plugins egna entitetstyper fungerar också. En typ eller tagg som servern inte har matchar ingenting och loggas. Taggar läses om efter `/reload`. `Livestock.has(ctx, entity)` frågar om en entitet i vilket regionanrop som helst.
+
+`filter` fungerar för `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` och `"portal_use"`. För `"projectile_hit"` tittar det på projektilen, inte på det den träffar. I en plugin har en hanterare med filter sin händelse och prioritet för sig själv, så ge nästa en annan prioritet. En plugin kan skapa upp till 64 filter.
+
 ## Anrop {#calls}
 
 Attributen gör de här anropen; en plugin utan SDK:n gör dem själv.
@@ -156,6 +186,7 @@ Attributen gör de här anropen; en plugin utan SDK:n gör dem själv.
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |
 | `event_subscribe` | Prenumererar på en händelse med en prioritet, vid laddningen. `@on` anropar det. | `missing_capability` för en händelse som [kräver en behörighet](#events-that-need-another-capability) som pluginen inte har, `conflict` för en andra prenumeration med samma prioritet, `denied` för pluginens egen händelse, `not_found` för en pluginhändelse som ingen har definierat, `unsupported` för en inbyggd händelse som den här servern inte har, `bad_argument` för en prioritet bortom `Observe`, `wrong_phase` efter laddningen. |
+| `event_subscribe_filtered` | Prenumererar på en händelse för de entiteter som ett [filter](#entity-filters) släpper igenom, vid laddningen. `@on` anropar det när det finns ett `filter`. | Som `event_subscribe`, och `bad_argument` för en händelse som inte tar något filter, `bad_handle` eller `stale_handle` för ett filter som inte är pluginens. |
 | `event_cancel` | Avbryter eller häver avbrottet av den aktuella händelsen. | `denied` i en `Observe`-hanterare, för en händelse som inte kan avbrytas, eller för att ta tillbaka ett veto mot en `"player_break_check"` eller `"block_break_check"`, `wrong_phase` utanför en händelsehanterare. |
 | `event_cancelled` | Om den aktuella händelsen hittills är avbruten. | `wrong_phase` utanför en händelsehanterare. |
 | `event_flags` | Vad hanteraren kan göra med den aktuella händelsen, som `EVENT_FLAG_`-bitar: om den kan avbryta den eller ändra ett fält, och om den hittills är avbruten. | `wrong_phase` utanför en händelsehanterare. |

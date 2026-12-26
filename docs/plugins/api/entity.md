@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | The UUID. |
 
 Result: [`handle:entity`](README.md#handles). The entity.
+
+## entity_filter
+
+Makes a filter for entities while the plugin loads, or finds the one it made then from the same `spec`. An entity passes when it meets every key given. `types` is a list of entity type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`. `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have matches nothing, and is logged once. Tags are read again after `/reload`. Returns `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's filter is `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `spec` | `bytes` | An NBT compound of what to look for: `types`, `type_tag` and `category`, all optional. |
+
+Result: [`handle:filter`](README.md#handles). The filter. The same `spec` always gives the same one.
+
+## entity_matches
+
+Whether an entity, a player or not, passes a filter.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.27 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `filter` | [`handle:filter`](README.md#handles) | The filter, one of this plugin's. |
+
+Result: `bool`. Whether it passes.

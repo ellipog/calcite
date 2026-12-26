@@ -149,6 +149,36 @@ Os handlers rodam no escopo de quem dispara o evento, e só aqueles cujo context
 
 Uma recarga ao vivo mantém o ID do evento e seus inscritos. A nova versão pode adicionar campos, mas uma que remove um campo ou muda seu tipo ou se ele é mutável não é recarregada.
 
+## Filtros de entidades {#entity-filters}
+
+Alguns eventos são sobre entidades, e um plugin costuma se importar só com alguns tipos. `@entity_filter` em uma struct vazia diz quais, e `@on` recebe o nome da struct como seu `filter`. O handler então roda para as entidades que passam, e as outras não custam nada ao plugin.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ledger", name: "Ledger", version: "0.1.0", api: "1.27")
+pub struct Ledger {
+    livestock: Livestock
+    lost: Lost
+}
+
+@entity_filter(types: "cow, sheep, pig")
+pub struct Livestock {}
+
+@on("entity_death", filter: "Livestock")
+pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
+    let animal = e.entity("entity") else return
+    let at = try ctx.entity_snapshot(animal)
+    try ctx.log(LOG_LEVEL_INFO, "livestock died at {at.x} {at.y} {at.z}")
+}
+```
+
+Uma entidade precisa atender a cada argumento dado. `types` é um ou mais IDs de tipos de entidade, dos quais basta um. `type_tag` é uma tag de tipos de entidade, sem o `#`. `category` é uma categoria de mobs, como `monster` ou `creature`; `misc` é para o que não surge sozinho, como itens, barcos, aldeões e jogadores. IDs sem namespace são os do vanilla, e os tipos de entidade de um plugin também funcionam. Um tipo ou uma tag que o servidor não tem não corresponde a nada e vai para o log. As tags são lidas de novo depois de `/reload`. `Livestock.has(ctx, entity)` consulta uma entidade em qualquer chamada de região.
+
+`filter` funciona com `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` e `"portal_use"`. Em `"projectile_hit"`, ele olha o projétil, não o que ele atinge. Em um plugin, um handler com filtro tem o evento e a prioridade só para ele, então dê outra prioridade ao segundo. Um plugin pode criar até 64 filtros.
+
 ## Chamadas {#calls}
 
 Os atributos fazem estas chamadas. Um plugin sem o SDK as faz por conta própria.
@@ -156,6 +186,7 @@ Os atributos fazem estas chamadas. Um plugin sem o SDK as faz por conta própria
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
 | `event_subscribe` | Inscreve-se em um evento com uma prioridade, no carregamento. `@on` a chama. | `missing_capability` para um evento que [exige uma](#events-that-need-another-capability) que o plugin não tem, `conflict` para uma segunda inscrição com a mesma prioridade, `denied` para um evento do próprio plugin, `not_found` para um evento de plugin que ninguém definiu, `unsupported` para um evento nativo que este servidor não tem, `bad_argument` para uma prioridade além de `Observe`, `wrong_phase` depois do carregamento. |
+| `event_subscribe_filtered` | Inscreve-se em um evento para as entidades que um [filtro](#entity-filters) aceita, no carregamento. `@on` a chama quando há um `filter`. | Como `event_subscribe`, e `bad_argument` para um evento que não aceita filtro, `bad_handle` ou `stale_handle` para um filtro que não é do plugin. |
 | `event_cancel` | Cancela o evento atual ou desfaz o cancelamento. | `denied` em um handler `Observe`, para um evento que não pode ser cancelado ou ao tentar desfazer o veto de um `"player_break_check"` ou `"block_break_check"`, `wrong_phase` fora de um handler de evento. |
 | `event_cancelled` | Se o evento atual está cancelado até o momento. | `wrong_phase` fora de um handler de evento. |
 | `event_flags` | O que o handler pode fazer com o evento atual, como bits `EVENT_FLAG_`: se pode cancelá-lo ou alterar um campo, e se ele está cancelado até o momento. | `wrong_phase` fora de um handler de evento. |

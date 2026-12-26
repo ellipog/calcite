@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | UUID。 |
 
 結果: [`handle:entity`](README.md#handles). エンティティ。
+
+## entity_filter
+
+プラグインの読み込み中にエンティティのフィルターを作るか、そのとき同じ `spec` で作ったものを返します。指定したすべてのキーを満たすエンティティが通ります。`types` はエンティティタイプの ID のリストで、どれか一つに当てはまれば十分です。`type_tag` はエンティティタイプのタグで、`#` は付けません。`category` は `monster`、`creature`、`misc` などのモブのカテゴリーです。キーがなければすべてのエンティティが通ります。名前空間のない ID はバニラのものです。サーバーにないタイプやタグは何にも一致せず、一度だけログに記録されます。タグは `/reload` の後に読み直されます。知らないキーやカテゴリーは `bad_argument`、1 つのプラグインで 64 個を超えると `budget_exceeded`、読み込み後にプラグインが作っていないフィルターを求めると `not_found` を返します。他のプラグインのフィルターは `stale_handle` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `spec` | `bytes` | 探すものを表す NBT コンパウンド：`types`、`type_tag`、`category`。どれも省略できます。 |
+
+結果: [`handle:filter`](README.md#handles). フィルター。同じ `spec` からは常に同じものが返ります。
+
+## entity_matches
+
+プレイヤーを含むエンティティがフィルターを通るかどうか。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.27 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。このリージョンにいるもの。 |
+| `filter` | [`handle:filter`](README.md#handles) | フィルター。このプラグインのもの。 |
+
+結果: `bool`. 通るかどうか。

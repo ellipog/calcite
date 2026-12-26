@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | UUID。 |
 
 结果： [`handle:entity`](README.md#handles). 实体。
+
+## entity_filter
+
+在插件加载时创建实体过滤器，或找到当时用相同 `spec` 创建的过滤器。实体满足给出的每个键才能通过。`types` 是实体类型 ID 的列表，符合其中任意一个即可。`type_tag` 是实体类型标签，不带 `#`。`category` 是生物类别，例如 `monster`、`creature` 或 `misc`。没有键时，所有实体都能通过。不带命名空间的 ID 属于原版。服务器没有的类型或标签不匹配任何实体，并记录一次日志。`/reload` 之后会重新读取标签。未知的键或类别返回 `bad_argument`，一个插件超过 64 个过滤器返回 `budget_exceeded`，加载之后查找插件从未创建过的过滤器返回 `not_found`。其他插件的过滤器返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `spec` | `bytes` | 描述查找内容的 NBT 复合标签：`types`、`type_tag` 和 `category`，均可省略。 |
+
+结果： [`handle:filter`](README.md#handles). 过滤器。相同的 `spec` 总是得到同一个。
+
+## entity_matches
+
+实体（无论是否为玩家）是否通过过滤器。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.27 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体，必须在此区域内。 |
+| `filter` | [`handle:filter`](README.md#handles) | 过滤器，必须是本插件的。 |
+
+结果： `bool`. 是否通过。

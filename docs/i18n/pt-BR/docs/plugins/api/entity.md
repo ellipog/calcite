@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID. |
 
 Resultado: [`handle:entity`](README.md#handles). A entidade.
+
+## entity_filter
+
+Cria um filtro de entidades durante o carregamento do plugin, ou encontra o que ele criou então com o mesmo `spec`. Uma entidade passa quando atende a todas as chaves dadas. `types` é uma lista de IDs de tipos de entidade, dos quais basta um. `type_tag` é uma tag de tipos de entidade, sem o `#`. `category` é uma categoria de criaturas, como `monster`, `creature` ou `misc`. Sem chaves, todas passam. IDs sem namespace são os do vanilla. Um tipo ou uma tag que o servidor não tem não corresponde a nada e é registrado no log uma vez. As tags são lidas de novo depois de `/reload`. Retorna `bad_argument` para uma chave ou categoria desconhecida, `budget_exceeded` acima de 64 filtros em um plugin e, depois do carregamento, `not_found` para um filtro que o plugin nunca criou. O filtro de outro plugin dá `stale_handle`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `spec` | `bytes` | Um composto NBT com o que procurar: `types`, `type_tag` e `category`, todos opcionais. |
+
+Resultado: [`handle:filter`](README.md#handles). O filtro. O mesmo `spec` sempre dá o mesmo.
+
+## entity_matches
+
+Se uma entidade, jogador ou não, passa em um filtro.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.27 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, nesta região. |
+| `filter` | [`handle:filter`](README.md#handles) | O filtro, um dos deste plugin. |
+
+Resultado: `bool`. Se ela passa.

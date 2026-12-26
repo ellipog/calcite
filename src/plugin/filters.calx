@@ -1,0 +1,286 @@
+/// Which entities a plugin's handlers and calls want, as `entity_filter` takes it: what the plugin
+/// asked for, by name, and that against this server's entity types. Only an entity's type counts,
+/// so asking a filter about one is a test of a bit.
+module plugin.filters
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{EVENT_EFFECT_APPLY, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT}
+import plugin.abi_v1.{AbiHandle, EVENT_ENTITY_DEATH, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_INTERACT_ENTITY, HANDLE_FILTER, PRIORITY_OBSERVE, REGISTRY_ENTITY_TYPE}
+import plugin.registries.{Def, PluginRegistries}
+import registry.components.{ItemCodecs}
+import world.entity_facts.{category_names, types as type_facts}
+
+/// How many filters one plugin may make.
+pub const MAX_FILTERS: usize = 64
+// How many types one filter may name.
+const MAX_TYPES: usize = 1024
+
+/// Only events with a single, identifiable subject can use a filter.
+const FILTERED_EVENTS: [u32; 6] = [EVENT_EFFECT_APPLY, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_ENTITY_DEATH, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_INTERACT_ENTITY]
+
+/// Whether a subscription to `event` can have a filter.
+pub fn filterable(event: u32) -> bool {
+    for e in FILTERED_EVENTS {
+        if e == event { return true }
+    }
+    return false
+}
+
+/// Where the filter of a subscription to `event` at `priority` is kept.
+pub fn filter_slot(event: u32, priority: u32) -> u32 {
+    return event * (PRIORITY_OBSERVE + 1) + priority
+}
+
+/// What a plugin asked for. A key it left out is none, and lets every entity pass.
+pub struct FilterSpec {
+    pub types: List<String>? = none
+    pub type_tag: String? = none
+    pub category: String? = none
+}
+
+impl FilterSpec {
+    /// What `spec` asks for, or none where it isn't a filter: a key or a category that isn't one,
+    /// or a value of another type. A name without a namespace gets vanilla's, and types are kept
+    /// sorted, each once, so that the same types in another order are the same filter.
+    pub fn read(spec: JavaHashMap<String, Tag>) -> FilterSpec? {
+        var out = FilterSpec()
+        for (key, value) in spec {
+            match key {
+                "types" => {
+                    let Tag.List(all) = value else return none
+                    if all.len() > MAX_TYPES { return none }
+                    var types = List<String>()
+                    for n in all {
+                        let Tag.Str(name) = n else return none
+                        let whole = qualified(name) else return none
+                        if not types.contains(whole) { types.push(whole) }
+                    }
+                    types.sort()
+                    out.types = some(types)
+                },
+                "type_tag" => {
+                    let Tag.Str(name) = value else return none
+                    let whole = qualified(name) else return none
+                    out.type_tag = some(whole)
+                },
+                "category" => {
+                    let Tag.Str(name) = value else return none
+                    if not category_names().contains(name) { return none }
+                    out.category = some(name.copy())
+                },
+                _ => return none,
+            }
+        }
+        return some(out)
+    }
+
+    /// Whether both ask for the same.
+    pub fn same(self, other: FilterSpec) -> bool {
+        return self.types == other.types and self.type_tag == other.type_tag and self.category == other.category
+    }
+}
+
+fn qualified(name: String) -> String? {
+    if name.is_empty() or name.starts_with("#") or name.len() > 256 { return none }
+    return some(if name.contains(":") { name.copy() } else { "minecraft:{name}" })
+}
+
+/// A set of entity types, by their runtime IDs.
+pub struct KindSet {
+    /// Whether every type is in it, those of plugins loaded later too.
+    pub every: bool = false
+    words: List<u64> = List<u64>()
+}
+
+impl KindSet {
+    pub fn all() -> KindSet {
+        return KindSet { every: true }
+    }
+
+    pub fn has(self, kind: u32) -> bool {
+        if self.every { return true }
+        let at = usize(kind >> 6)
+        return at < self.words.len() and self.words[at] & (1u64 << u64(kind & 63)) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        return not self.every and self.words.is_empty()
+    }
+
+    pub fn add(mut self, kind: u32) {
+        // A runtime ID is a place in a registry, so it's never near this.
+        if self.every or kind >= 1048576 { return }
+        let at = usize(kind >> 6)
+        while self.words.len() <= at { self.words.push(0) }
+        self.words[at] = self.words[at] | (1u64 << u64(kind & 63))
+    }
+
+    /// Adds what's in `other`.
+    pub fn join(mut self, other: KindSet) {
+        if other.every {
+            self.every = true
+            self.words.clear()
+        }
+        if self.every { return }
+        for at in 0..other.words.len() {
+            if at < self.words.len() {
+                self.words[at] = self.words[at] | other.words[at]
+            } else {
+                self.words.push(other.words[at])
+            }
+        }
+    }
+
+    /// Leaves only what's in `other` too.
+    pub fn keep(mut self, other: KindSet) {
+        if other.every { return }
+        if self.every {
+            self.every = false
+            self.words = other.words.copy()
+            return
+        }
+        while self.words.len() > other.words.len() { _ = self.words.pop() }
+        for at in 0..self.words.len() { self.words[at] = self.words[at] & other.words[at] }
+    }
+}
+
+/// A filter a plugin made: what it asked for, and the types that come to on this server, none till
+/// its registries are read.
+pub struct HeldFilter {
+    pub spec: FilterSpec
+    pub kinds: KindSet = KindSet()
+    /// The names in it the server doesn't have, as they were last logged.
+    pub missing: List<String> = List<String>()
+}
+
+impl HeldFilter {
+    /// Works out its types against the server's registries. Whether names are missing that weren't
+    /// before.
+    pub fn resolve(mut self, items: ItemCodecs, custom: PluginRegistries) -> bool {
+        var missing = List<String>()
+        var kinds = KindSet.all()
+        if let types = self.spec.types {
+            var named = KindSet()
+            for name in types {
+                if let kind = type_of(name, items, custom) { named.add(kind) } else { missing.push(name.copy()) }
+            }
+            kinds.keep(named)
+        }
+        if let tag = self.spec.type_tag {
+            if not items.has_tag("entity_type", tag.copy()) { missing.push("#{tag}") }
+            kinds.keep(in_tag(tag, items, custom))
+        }
+        if let category = self.spec.category { kinds.keep(in_category(category, custom)) }
+        self.kinds = kinds
+        var fresh = false
+        for name in missing {
+            if not self.missing.contains(name) { fresh = true }
+        }
+        self.missing = missing
+        return fresh
+    }
+}
+
+// The runtime ID of the entity type `name`, vanilla's or a plugin's.
+fn type_of(name: String, items: ItemCodecs, custom: PluginRegistries) -> u32? {
+    if let id = items.builtin_id("entity_type", name.copy()) { return some(u32.wrap(id)) }
+    return custom.resolve(REGISTRY_ENTITY_TYPE, name)
+}
+
+fn in_tag(tag: String, items: ItemCodecs, custom: PluginRegistries) -> KindSet {
+    let set = Tag.Str("#{tag}")
+    var out = KindSet()
+    for id in 0..type_facts().len() {
+        let name = items.builtin_name("entity_type", i32.wrap(id)) else continue
+        if items.entity_allowed(set, name) { out.add(u32.wrap(id)) }
+    }
+    for entry in custom.custom(REGISTRY_ENTITY_TYPE) {
+        if items.entity_allowed(set, entry.name.copy()) { out.add(entry.id) }
+    }
+    return out
+}
+
+fn in_category(category: String, custom: PluginRegistries) -> KindSet {
+    var out = KindSet()
+    let categories = category_names()
+    let facts = type_facts()
+    for id in 0..facts.len() {
+        if categories[usize.wrap(facts[id].category)] == category { out.add(u32.wrap(id)) }
+    }
+    for entry in custom.custom(REGISTRY_ENTITY_TYPE) {
+        if let Def.Entity(en) = entry.def {
+            if en.category == category { out.add(entry.id) }
+        }
+    }
+    return out
+}
+
+/// The handle of a plugin's filter at `at`, for the plugin numbered `plugin` in its version
+/// `epoch`. Its generation holds both, so another plugin's filter, or one from before a reload,
+/// isn't taken for it.
+pub fn filter_handle(at: usize, plugin: u32, epoch: u64) -> AbiHandle {
+    return AbiHandle.make(HANDLE_FILTER, u32.wrap(at), (((plugin + 1) & 0xfff) << 12) | (u32.wrap(epoch) & 0xfff))
+}
+
+fn asked(rows: List<(String, Tag)>) -> FilterSpec? {
+    var spec = JavaHashMap<String, Tag>()
+    for (key, value) in rows { spec.insert(key.copy(), value.copy()) }
+    return FilterSpec.read(spec)
+}
+
+fn names(all: List<str>) -> Tag {
+    var out = List<Tag>()
+    for name in all { out.push(Tag.Str(String(name))) }
+    return Tag.List(out)
+}
+
+@test
+fn a_spec_is_the_same_however_its_types_are_written() {
+    let one = asked([(String("types"), names(["zombie", "minecraft:cow", "zombie"]))])!
+    assert(one.types == some([String("minecraft:cow"), String("minecraft:zombie")]))
+    assert(one.same(asked([(String("types"), names(["cow", "minecraft:zombie"]))])!))
+    assert(not one.same(asked([(String("types"), names(["cow"]))])!))
+    assert(not one.same(asked([])!))
+    let tagged = asked([(String("type_tag"), Tag.Str(String("skeletons"))), (String("category"), Tag.Str(String("monster")))])!
+    assert(tagged.type_tag == some(String("minecraft:skeletons")) and tagged.category == some(String("monster")))
+}
+
+@test
+fn a_spec_with_anything_else_in_it_is_refused() {
+    assert(asked([(String("type"), names(["cow"]))]) == none, "a key that isn't one")
+    assert(asked([(String("types"), Tag.Str(String("cow")))]) == none, "types that aren't a list")
+    assert(asked([(String("types"), Tag.List([Tag.Int(4)]))]) == none, "a type that isn't a name")
+    assert(asked([(String("types"), names([""]))]) == none, "an empty name")
+    assert(asked([(String("types"), names(["#minecraft:skeletons"]))]) == none, "a tag among the types")
+    assert(asked([(String("category"), Tag.Str(String("monsters")))]) == none, "a category that isn't one")
+}
+
+@test
+fn sets_of_types_add_up_and_narrow_down() {
+    var low = KindSet()
+    assert(low.is_empty() and not low.has(0))
+    low.add(3)
+    low.add(70)
+    var high = KindSet()
+    high.add(70)
+    high.add(200)
+    var both = low.copy()
+    both.join(high)
+    assert(both.has(3) and both.has(70) and both.has(200) and not both.has(4) and not both.has(100000))
+    var shared = low.copy()
+    shared.keep(high)
+    assert(shared.has(70) and not shared.has(3) and not shared.has(200))
+    var all = KindSet.all()
+    assert(all.has(9) and not all.is_empty())
+    all.keep(low)
+    assert(all.has(3) and not all.has(4))
+    low.join(KindSet.all())
+    assert(low.every and low.has(100000))
+}
+
+@test
+fn a_filter_is_only_its_own_plugins_in_its_own_version() {
+    let mine = filter_handle(2, 5, 1).raw
+    assert(mine == filter_handle(2, 5, 1).raw)
+    assert(mine != filter_handle(2, 6, 1).raw and mine != filter_handle(2, 5, 2).raw and mine != filter_handle(3, 5, 1).raw)
+}
