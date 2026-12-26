@@ -305,6 +305,15 @@ Boxar kan också neka att gå in (`ACT_ENTER`) och ut (`ACT_LEAVE`), att släppa
 
 `watch_changes` sparar varje senare ändring av ett block i världen, och av platser i behållare och blockentitetsdata om inte `data` är false. Varje ändring anger sin orsak och, när servern vet dem, spelaren eller entiteten, pluginen och blocket den kom från. Ett kommandos ändring anger spelaren som körde det. Världsgenerering loggas inte. Med `items` sparas också vad som händer med varje föremål på marken: släppt, taget, sammanslaget med ett annat eller förlorat, med dess UUID från `ItemIds.of`. Det en spelare kastar har spelaren som orsak, och det har också det som faller från ett block de bryter eller en mobb de dödar i närstrid. Bara ett föremål som kastats har en `thrower` i sin `ItemIds`: spelaren eller mobben som kastade det. Är orsaken en annan spelare än `thrower` var det en mobb som kastade det på grund av spelaren, som en allay eller en koppargolem kan göra. Ett som går genom en portal är förlorat i den ena världen och skapat i den andra, båda med `CAUSE_PORTAL`, och behåller sin `thrower`. Tas det dit av ett kommando eller en plugin är det orsaken. Med `entities` sparas ramar, tavlor, rustningsställ, båtar, gruvvagnar och End-kristaller som sätts upp och går förlorade, med de data som sätter tillbaka dem.
 
+Med `held`, från API 1.27, sparas också varje plats som ändras i en ram, ett rustningsställ, en båt med kista, en gruvvagn med kista eller tratt och en spelares enderkista. `HeldChange.of` läser en sådan ändring: entitetens UUID eller enderkistans ägare, platsen, stapeln före och efter och hur mycket en rams föremål är vridet. Den slår också på `entities`, eftersom en som sätts upp eller går förlorad med föremål i ger en enda ändring, med allt den innehåller i sina data. En chunk som laddas in eller ut ändrar inget. När en stapel går mellan en entitet och ett block eller ett föremål på marken kan entitetens ändring komma efter den andra. En enderkistas ändring är där ägaren är, i världen som ägaren är i. Åsnor och andra djur med kistor, och det som mobbar har på sig, sparas inte. En äldre server nekar `held` med `bad_argument`.
+
+För att lägga tillbaka en sådan stapel tittar du först om platsen fortfarande har det som ändringen lämnade i den, eftersom inget av de här anropen gör det.
+
+- En ram: `entity_nbt_merge` med `Item` och `ItemRotation`. Ett `Item` som är `minecraft:air` tömmer den.
+- En båt med kista eller en gruvvagn: `entity_nbt_merge` med `Items`, som ersätter hela listan. Ta listan från `entity_nbt_read` och ändra platsen i den.
+- En som är borta: `Edit.add_entity` med de data som finns i dess `CHANGE_ENTITY_GONE`, som har allt den innehöll.
+- En enderkista, medan ägaren är online: `item replace entity <name> enderchest.<slot> with <item>`, kört med `command_run_console`.
+
 Läs sidor med `read_changes` och spara varje sida innan du läser vidare från dess `next`, som låter servern glömma de tidigare. Är `missed` inte 0 läste pluginen för långsamt och så många ändringar är borta. `MISSED_UNKNOWN` är inget antal, utan står för ett nummer från en tidigare logg.
 
 Varje värld har sin egen ändringslogg med egna nummer, och den sparas inte på disk. En ny börjar när servern startar, även vid en hot restart, när världen laddas in igen och när en plugin börjar bevaka en värld som ingen bevakade. Ett `next` från en tidigare logg ger en sida från den äldsta ändringen som finns kvar, med `missed` satt till `MISSED_UNKNOWN`, även om pluginen hade läst allt. En omladdning av en plugin börjar inte en ny logg. `on_unload` kan inte läsa loggen, och `"server_stopping"` kan det bara för en plugin med `whole_world`. Om inget får gå förlorat läser du därför till slutet i `"tick_end"` och sparar med varje sida om dess `waiting` var 0. Efter en omstart visar det om pluginen låg efter. Det som ändrades efter den sista läsningen, medan spelarna lämnade servern och den stoppades, finns inte kvar för någon plugin.
@@ -369,6 +378,45 @@ fn list(ctx: RegionCtx) ! AbiError {
     for change in page.changes {
         let cause = page.causes[change.cause].copy()
         try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
+Den här säger vem som tog vad ur båtar med kista, gruvvagnar, ramar, ställ och enderkistor:
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
     }
 }
 ```

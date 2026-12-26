@@ -305,6 +305,15 @@ Boxes can also refuse going in (`ACT_ENTER`) and out (`ACT_LEAVE`), dropping and
 
 `watch_changes` keeps every later change of a block in the world, and of container slots and block entity data unless `data` is false. Each change names its cause and, where the server knows them, the player or entity, the plugin and the block it came from. A command's names the player who ran it. World generation isn't recorded. With `items`, it also keeps each dropped item's way: dropped, taken, joined to another or lost, with its UUID from `ItemIds.of`. What a player throws has that player as its cause, and so does what drops from a block they mine or a mob they kill in melee. Only a thrown item has a `thrower` in its `ItemIds`, the player or mob who threw it. Where the cause is a player who isn't the `thrower`, a mob threw it because of them, as an allay or a copper golem may. One that goes through a portal is lost in one world and made in the other, both with `CAUSE_PORTAL`, and keeps its thrower. One a command or a plugin takes there has that as its cause. With `entities`, it keeps item frames, paintings, armor stands, boats, minecarts and end crystals put up and lost, with the data that puts one back.
 
+With `held`, from API 1.27 on, it also keeps each slot that changes in an item frame, an armor stand, a chest boat, a minecart with a chest or a hopper and a player's ender chest. `HeldChange.of` reads such a change: the entity's UUID or the ender chest's owner, the slot, the stack before and after and how far a frame's item is turned. It turns on `entities` as well, because one put up or lost with items in it gives a single change, with all it holds in its data. A chunk that loads or unloads changes nothing. Where a stack goes between an entity and a block or a dropped item, the entity's change can come after the other's. An ender chest's change is at its owner's place, in the world they're in. Donkeys and other animals with chests, and what mobs wear, aren't kept. An older server refuses `held` with `bad_argument`.
+
+To put such a stack back, look first whether the slot still holds what the change left in it, as none of these calls does.
+
+- An item frame: `entity_nbt_merge` with `Item` and `ItemRotation`. An `Item` of `minecraft:air` empties it.
+- A chest boat or a minecart: `entity_nbt_merge` with `Items`, which replaces the whole list. Take the list from `entity_nbt_read` and change the slot in it.
+- One that's gone: `Edit.add_entity` with the data of its `CHANGE_ENTITY_GONE`, which has all it held.
+- An ender chest, while its owner is online: `item replace entity <name> enderchest.<slot> with <item>`, run with `command_run_console`.
+
 Read pages with `read_changes` and store each before you read on from its `next`, which lets the server forget the earlier ones. If `missed` isn't 0, the plugin read too slowly and that many changes are gone. `MISSED_UNKNOWN` is no count, but stands for a number from an earlier log.
 
 Each world has a log of its own, with its own numbers, and it isn't saved. A new one begins when the server starts, a hot restart included, when the world is loaded again, and when a plugin starts watching a world none was watching. A `next` from an earlier log gives a page from the oldest change kept, with `missed` set to `MISSED_UNKNOWN`, even if the plugin had read everything. A plugin reload doesn't begin a new log. `on_unload` can't read the log, and `"server_stopping"` only can for a plugin with `whole_world`, so if nothing may be lost, read to the end in `"tick_end"` and store with each page whether its `waiting` was 0. After a restart, that tells whether the plugin was behind. What changed after its last read, as players left and the server stopped, isn't kept for any plugin.
@@ -369,6 +378,45 @@ fn list(ctx: RegionCtx) ! AbiError {
     for change in page.changes {
         let cause = page.causes[change.cause].copy()
         try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
+This one says who took what out of chest boats, minecarts, frames, stands and ender chests:
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
     }
 }
 ```

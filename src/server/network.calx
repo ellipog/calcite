@@ -479,7 +479,7 @@ import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
 import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position}
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
-import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
+import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, HeldView, ItemNote, held_changes}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
 import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
@@ -1686,6 +1686,12 @@ fn pickup_snapshot(con: Connection, uuid: (i64, i64), stack: Tag, before: List<T
 }
 
 // Positions as event fields read them, three ints each.
+// The ender chest of the player of `con`, where they are.
+fn ender_view(con: Connection) -> HeldView {
+    let who = player_id(con)
+    return HeldView { id: (who.most, who.least), kind: String("minecraft:player"), at: (mth_floor(con.player.x), mth_floor(con.player.y), mth_floor(con.player.z)), slots: con.player.ender.items.copy() }
+}
+
 // Who the entity `id` is, for what it changes: whoever shot it where it's a projectile.
 fn entity_cause(es: LevelEntities, id: i32) -> ChangeCause {
     let source = es.list.event_source(id)
@@ -39794,7 +39800,13 @@ impl Network {
                 guards = numbered
                 self.levels[d].protected_as = version
                 self.levels[d].set_guards(guards)
-                self.levels[d].watch_changes(kinds != 0, kinds & 2 != 0, kinds & 4 != 0, kinds & 8 != 0, self.log_start())
+                self.levels[d].watch_changes(kinds != 0, kinds & 2 != 0, kinds & 4 != 0, kinds & 24 != 0, kinds & 16 != 0, self.log_start())
+                let (items, placed, held) = self.levels[d].changes.asked()
+                if d < self.entities.len() {
+                    if let cx_eb = mut self.entities[d] {
+                        if let all = mut cx_eb.value { all.list.keep_notes(items, placed, held) }
+                    }
+                }
             }
             if kinds != 0 and least > 0 { self.levels[d].changes.trim(least) }
         }
@@ -44573,6 +44585,13 @@ impl Network {
                 if kept { return }
             }
         }
+        let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
+        self.plugin_entity_do(d, id, order)
+        self.levels[d].end_cause(was)
+    }
+
+    // `plugin_entity_act` once nothing refuses it.
+    fn plugin_entity_do(mut self, d: usize, id: i32, order: EntityOrder) {
         match order.action {
             EntityAction.Teleport(to) => {
                 let dest = self.plugin_world_slot(to.world) else return
@@ -54468,9 +54487,16 @@ impl Network {
         }
     }
 
+    // Records what changed in the ender chest of the player of `con` since it was `was`.
+    fn note_ender(mut self, con: Connection, was: HeldView) {
+        self.levels[con.player.dim].note_items(held_changes(was, ender_view(con), ChangeCause {}))
+    }
+
     fn container_written(mut self, con: mut Connection, o: Opening, held: List<Tag?>) -> bool {
         if o.ender {
+            let was = if self.levels[con.player.dim].changes.held { some(ender_view(con)) } else { none }
             con.player.ender.set_all(held.copy())
+            if let view = was { self.note_ender(con, view) }
             return false
         }
         if let horse = o.mount {
@@ -62459,12 +62485,17 @@ impl Network {
             Shown.Pressed(_) => cause.kind = CAUSE_REDSTONE,
             Shown.Door(_) => cause.kind = CAUSE_REDSTONE,
             Shown.Hopper(_) => cause.kind = CAUSE_HOPPER,
+            Shown.CartPull(_) => cause.kind = CAUSE_HOPPER,
             _ => {},
         }
+        // What changed before is none of its, and what it changed is before anything else is.
+        var all = es
+        self.tell_notes(d, mut all.list)
         let was = self.levels[d].begin_cause(cause)
-        let back = self.show_one(es, d, id, what)
+        all = self.show_one(all, d, id, what)
+        self.tell_notes(d, mut all.list)
         self.levels[d].end_cause(was)
-        return back
+        return all
     }
 
     // What `show` does of `what`, before the bursts it queued go off. Each kind is in a group,
@@ -90639,6 +90670,17 @@ impl Network {
         return bx
     }
 
+    // Records what happened to the entities `all` of the level `d` that a plugin asked to be told
+    // of, and which of it they're to keep from now on. A dry run's private level keeps no log, so what
+    // it says isn't to turn that off for the entities, which are the real ones.
+    fn tell_notes(mut self, d: usize, all: mut Entities) {
+        if self.dry != none { return }
+        all.settle_held()
+        if not all.item_notes.is_empty() { self.levels[d].note_items(all.take_item_notes()) }
+        let (items, placed, held) = self.levels[d].changes.asked()
+        all.keep_notes(items, placed, held)
+    }
+
     fn put_entities_box(mut self, d: usize, bx: own Box<LevelEntities?>) {
         self.put_entities_box_inner(d, bx, true)
     }
@@ -90656,9 +90698,7 @@ impl Network {
         var held = bx
         if let all = mut held.value {
             if d < self.levels.len() {
-                all.list.noting = self.levels[d].changes.items
-                all.list.noting_placed = self.levels[d].changes.placed
-                if not all.list.item_notes.is_empty() { self.levels[d].note_items(all.list.take_item_notes()) }
+                self.tell_notes(d, mut all.list)
             }
         }
         var rider_told = List<(List<usize>, List<i32>, i32, List<RiderTold>)>()
@@ -91562,9 +91602,7 @@ impl Network {
             all.bump_see_mut()
         }
         if d < self.levels.len() {
-            all.list.noting = self.levels[d].changes.items
-            all.list.noting_placed = self.levels[d].changes.placed
-            if not all.list.item_notes.is_empty() { self.levels[d].note_items(all.list.take_item_notes()) }
+            self.tell_notes(d, mut all.list)
         }
         self.crossbow_sounds = all.list.crossbow_sounds
         // What moved into a chunk that ticks its entities while they were out, at the tick list's
@@ -121052,6 +121090,7 @@ impl Network {
             b.loot_seed = 0
         }
         let (x, y, z) = (i32.saturate(b.body.x.floor()), i32.saturate(b.body.y.floor()), i32.saturate(b.body.z.floor()))
+        b.spilled = true
         for k in 0..b.items.len() {
             spill_stack(mut self.levels[d], x, y, z, b.items[k].copy())
             b.items[k] = none
@@ -121142,6 +121181,7 @@ impl Network {
             c.loot_seed = 0
         }
         let (x, y, z) = (i32.saturate(c.body.x.floor()), i32.saturate(c.body.y.floor()), i32.saturate(c.body.z.floor()))
+        c.spilled = true
         for k in 0..c.items.len() {
             spill_stack(mut self.levels[d], x, y, z, c.items[k].copy())
             c.items[k] = none
@@ -134709,7 +134749,9 @@ impl Network {
                 if notify { self.equip_sound(mut con, worn, old, stack) }
             }
         } else if id >= 200 and id < 227 {
+            let was = if self.levels[con.player.dim].changes.held { some(ender_view(con)) } else { none }
             con.player.ender.set(usize.wrap(id - 200), stack)
+            if let view = was { self.note_ender(con, view) }
         } else if id == 499 {
             // The cursor of the menu they have open, `containerMenu.setCarried` (CAL-1109).
             if not notify { return false }

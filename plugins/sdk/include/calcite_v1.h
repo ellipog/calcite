@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 26u
-#define CALCITE_V1_ABI_VERSION 0x1001au
+#define CALCITE_V1_ABI_MINOR 27u
+#define CALCITE_V1_ABI_VERSION 0x1001bu
 #define CALCITE_V1_FN_COUNT 427u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -3468,7 +3468,8 @@ CALCITE_V1_IMPORT("world_changes_watch") int32_t calcite_v1_world_changes_watch(
  * watching a world none was watching. A number from an earlier log gives a page from the oldest
  * change kept and 9,223,372,036,854,775,807 missed, as nobody counted what changed in between.
  * Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that
- * can't read the world. (ID 259)
+ * can't read the world. A page also has the kinds of change only another plugin asked for, and
+ * later servers may add kinds, so skip those you don't know. (ID 259)
  */
 CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
 /* Replaces the boxes of a world this plugin guards. The server refuses what a box denies by
