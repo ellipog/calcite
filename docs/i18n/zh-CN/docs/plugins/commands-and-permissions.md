@@ -115,7 +115,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `replace` | 布尔值，用于拥有 `whole_world` 的插件：即使原版已有 `/<name>` 也占用它，与 Bukkit 插件的命令一样。此时原版命令为 `/minecraft:<name>`，函数仍照旧使用它。|
 | `replace_calcite` | 对 Calcite 自己的名称（例如 `/health`）作用相同。此时 Calcite 的命令为 `/calcite:<name>`，日志会提示一次。 |
 | `blocks` | 布尔值：命令方块和命令方块矿车也可以运行该命令，作用域须为 `"global"`。`CommandInput.block` 说明是哪一个运行的，`sender` 为 `Source.Console`。如果该命令占用了游戏命令的名称，命令方块也会以该名称运行插件的命令，游戏的命令则加上 `minecraft:`。没有 `blocks` 时，该名称在其中仍属于游戏。`block.name` 是它显示的名称：自定义名称，没有时为 `@`，通过 `execute as` 运行时则为该实体的名称。 |
-| `namespace` | 插件某个[数据文件夹](data-and-config.md)的小写名称，例如 `shop`：此时命令为 `/shop:<name>`，而不是 `/<plugin>:<name>`。`path` 相同而 `namespace` 不同的是不同的命令，第一个使用短名称。需要 `data_folder` 能力。 |
+| `namespace` | 插件某个[数据文件夹](data-and-config.md)的小写名称，例如 `shop`：此时命令为 `/shop:<name>`，而不是 `/<plugin>:<name>`。`path` 相同而 `namespace` 不同的是不同的命令，第一个使用短名称。需要 `data_folder` 能力。 有 `whole_world` 时也可以是任何其他单词，但不能是 `minecraft`、`calcite`，也不能是其他插件的 ID 或文件夹名。 |
 
 命令调用返回 `COMMAND_ANSWER_UNKNOWN` 时，表示对发送者来说没有这个命令，服务器会像对待未知命令那样回答。
 
