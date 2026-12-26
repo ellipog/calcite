@@ -100,7 +100,8 @@ struct Disk {
     flushed_sections: Map<i64, SectionState> = Map<i64, SectionState>()
     // `save`, `read`, `flush` and `presence`, or `save 9` for the record at x = 9 alone. With
     // `corrupt 9` what it has at x = 9 doesn't read, and with `changes 9` it wants the chunk there
-    // whole.
+    // whole. With `breaks 9` a save it refuses at x = 9 leaves the record so that it doesn't read, and
+    // with `swaps 9` something else changes it then.
     refuses: List<String> = List<String>()
     // The next saves it takes though it says it doesn't.
     lies: u32 = 0
@@ -190,7 +191,19 @@ impl Provider {
         put.send(disk)
     }
 
-    fn lie(self, times: u32) {
+    // What a save it refused at `x` does to the record.
+    fn after_refusal(self, x: i32) {
+        let (disk, back) = self.take()
+        let swaps = disk.refuses.contains("swaps {x}")
+        let breaks = disk.refuses.contains("breaks {x}")
+        var put = back
+        put.send(disk)
+        if swaps { self.change(x, "another") }
+        if breaks { self.refuse_all(["corrupt {x}"]) }
+    }
+
+    /// Has it say of the next `times` saves that it doesn't take them, though it does.
+    pub fn lie(self, times: u32) {
         var (disk, put) = self.take()
         disk.lies = times
         put.send(disk)
@@ -287,10 +300,18 @@ impl Provider {
     }
 
     // Something other than the server changes the entity chunk at `x`.
-    fn change(self, x: i32, name: str) {
+    pub fn change(self, x: i32, name: str) {
         var (disk, put) = self.take()
         disk.nbt.insert(key_of(RecordKind.Entities, at(x)), ([99u8; 16], some(nbt_of(at(x), String(name)))))
         put.send(disk)
+    }
+
+    /// Another provider with what this one has now, that refuses the same.
+    pub fn copied(self) -> Provider {
+        let other = Provider.new()
+        var (_, put) = other.take()
+        put.send(self.copy_disk())
+        return other
     }
 
     /// The provider after a crash of its machine: only what it flushed.
@@ -344,6 +365,8 @@ struct MemoryInstance {
     by_section: bool = false
     // Whether it takes a chunk's sections as bytes alone.
     raw: bool = true
+    // Whether it's a recovery's, whose store flushes it as it closes whatever it came to.
+    recovers: bool = false
     fault: String? = none
     read: Known? = none
 }
@@ -351,6 +374,7 @@ struct MemoryInstance {
 impl MemoryInstance {
     // Notes the call `what`, of the record at `x` where it's of one: why it's refused, if it is.
     fn asked(mut self, what: str, x: i32?) -> String? {
+        if self.recovers and what == "flush" and self.fault != none { return self.fault.copy() }
         check(self.fault == none, "a faulted instance was asked to {what}")
         var (disk, put) = self.provider.take()
         let whole = if let i = x { "{what} {i}" } else { String(what) }
@@ -434,6 +458,7 @@ impl StorageInstance for MemoryInstance {
         if let said = why {
             disk.refused.insert(key)
             put.send(disk)
+            self.provider.after_refusal(mutation.pos.x)
             return RevisionWrite.Failed(said)
         }
         var result = RevisionWrite.Accepted
@@ -539,7 +564,7 @@ impl RecoveryStores for MemoryStores {
     fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String {
         if folder.contains("the_nether") { return StoreFor.Anvil }
         if self.opened == none {
-            self.opened = some(try self.owners.open_instance(StoreId { world: self.named.copy(), dimension: dimension_of(folder) }, MemoryInstance { provider: self.provider.copy(), by_section: self.by_section }))
+            self.opened = some(try self.owners.open_instance(StoreId { world: self.named.copy(), dimension: dimension_of(folder) }, MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, recovers: true }))
         }
         let stores = mut self.opened else fail "no store"
         let store = stores.take(kind) else fail "the {kind.folder()} store was taken already"
