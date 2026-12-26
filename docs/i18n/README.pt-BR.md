@@ -14,7 +14,7 @@ O Calcite é um servidor para Minecraft: Java Edition 26.4.1, escrito do zero em
 ## O que funciona
 
 - **Sobrevivência:** mobs, combate, redstone, plantações, comércio, encantamentos, invasões, o Nether, o End e os chefes, como no vanilla.
-- **Mundos:** o mesmo terreno do vanilla a partir da mesma seed. Um mundo pode ir do vanilla para o Calcite e voltar.
+- **Mundos:** o mesmo terreno do vanilla a partir da mesma seed. Um mundo pode [ir do vanilla para o Calcite e voltar](https://calcitemc.com/pt/docs/vanilla#moving-a-world). Faça backup antes.
 - **Comandos e datapacks:** os comandos do vanilla, e datapacks com funções, receitas, loot tables e geração de mundo.
 - **Contas e chat:** modo online com contas da Mojang, chat assinado e proxies Velocity.
 - **Reinícios:** os jogadores continuam conectados enquanto o servidor reinicia ou passa para uma build nova, no Linux e no macOS.
@@ -24,10 +24,9 @@ O Calcite é um servidor para Minecraft: Java Edition 26.4.1, escrito do zero em
 
 ## Limites
 
-- **Ainda não há versão estável**, só builds nightly. Faça backup do mundo antes de abri-lo com uma delas.
-- **Uma única thread executa o tick de todas as entidades**, como no vanilla. Gerar, iluminar, carregar e salvar chunks, e codificar e comprimir pacotes, acontece em outras threads. Com três processadores ou mais, também a geração natural de mobs, os ticks aleatórios, a chuva e a neve, se os jogadores estiverem longe uns dos outros.
+- **Uma única thread executa o tick de todas as entidades**, como no vanilla. Gerar, iluminar, carregar e salvar chunks, e codificar e comprimir pacotes, acontece em outras threads. Com três processadores ou mais, também a geração natural de mobs, os ticks aleatórios, a chuva e a neve, se os jogadores estiverem longe uns dos outros. Com [`parallel-regions=false`](https://calcitemc.com/pt/docs/configuration#multithreading), isso também fica em uma única thread.
 - **Plugins e mods de outros servidores não funcionam no Calcite.** Isso inclui plugins de Bukkit, Spigot e Paper, e mods de Fabric, Forge e NeoForge.
-- **A API de plugins não está pronta.** Alguns dos eventos e funções [ainda não funcionam](https://calcitemc.com/pt/docs/host-api#status), e outros podem ser adicionados antes da primeira versão.
+- **Alguns eventos e funções da API de plugins [ainda não funcionam](https://calcitemc.com/pt/docs/host-api#status).** Um plugin feito para o Calcite 1.0 continua funcionando em todas as versões 1.x.
 - **No Windows**, um reinício faz todos os jogadores se reconectarem, e um servidor que sofre um crash fica fora do ar até você iniciá-lo de novo.
 
 ## Rode um servidor
@@ -45,6 +44,18 @@ No Linux:
 ```sh
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
+
+O instalador usa as nightlies, a não ser que você escolha as versões estáveis. Uma nightly é compilada toda noite com as mudanças mais recentes. Uma versão estável é para você se prefere uma build que há algum tempo só recebe correções a ter as últimas novidades. `-Release` no Windows e `--release` no Linux escolhem a versão estável:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+Depois dá para [trocar de uma para a outra](https://calcitemc.com/pt/docs/start#nightlies-and-stable-releases).
 
 [Jogar com amigos](pt-BR/docs/guide/friends.md) explica como os outros entram. Os passos abaixo fazem o mesmo à mão.
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+Esses comandos baixam a nightly mais recente. Para a última versão estável, baixe de `https://calcitemc.com/download/archive/release/` em vez de `https://calcitemc.com/download/archive/`, ou use a imagem Docker `ghcr.io/ellipog/calcite:latest`.
 
 Na primeira vez, o servidor baixa da Mojang alguns megabytes de dados do jogo e cria um mundo novo. Quando está pronto, ele mostra isto, e você pode entrar em `localhost`:
 
