@@ -13,7 +13,8 @@ import std.fs.{exists, list, remove_dir_all, temp_dir, write}
 import std.http
 import std.http.{Header}
 import std.json.{Json, parse}
-import std.sqlite.{Database}
+import std.sqlite.{Database, Value}
+import std.thread.{sleep}
 import test.support.directory_uploads.{NOW, account, admin, port_upload, staged, unlisted, upload}
 import test.support.directory_web.{ANSWER_MS, DISK_BLOBS, answer, json_of, refused, send, service_settings, signed_in, started, write_headers}
 import test.support.fake_github.{FakeGitHub}
@@ -321,11 +322,63 @@ fn storage() {
     gh.stop()
 }
 
+// How the upload log in `dir` counts `digest`: its rows kept.
+fn counted(dir: String, digest: String) -> i64 {
+    let log = Database.open_read("{dir}/store/service.sqlite")!
+    let row = log.query_one("SELECT coalesce(sum(kept), 0) FROM uploads WHERE sha256=?", [Value.Text(digest.copy())])! ?? panic("no count")
+    log.close()!
+    return row[0].as_int()!
+}
+
+// A stop between the catalog's change and the upload log's leaves an upload counted that nothing is
+// kept of. The next start frees it, and leaves what's kept (CAL-3355).
+fn left_counted() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    var svc = started(settings.copy())
+    let (admin_session, admin_form) = signed_in(svc.port, ADMIN)
+    let (session, form) = signed_in(svc.port, "100")
+    let boss = write_headers(admin_session, admin_form)
+    let alice = write_headers(session, form)
+    let withdrawn = sent(svc.port, alice, upload("teacup", "1.0.0", "withdrawn"))
+    let rejected = sent(svc.port, alice, upload("teacup", "1.1.0", "rejected"))
+    let approved = sent(svc.port, alice, upload("teacup", "1.2.0", "approved"))
+    let revoked = sent(svc.port, alice, upload("teacup", "1.3.0", "revoked"))
+    let pending = sent(svc.port, alice, upload("teacup", "1.4.0", "pending"))
+    check(send("DELETE", svc.port, "/api/v1/uploads/{withdrawn}", alice.copy(), []).status == 200, "withdrawn")
+    for (digest, decision) in [(rejected.copy(), "reject"), (approved.copy(), "approve"), (revoked.copy(), "approve")] {
+        check(send("POST", svc.port, "/api/v1/admin/reviews/{digest}", boss.copy(), #"{"decision":"#{decision}"}"#.to_bytes()).status == 200, "{decision}")
+    }
+    check(send("POST", svc.port, "/api/v1/admin/revoke/{revoked}", boss.copy(), []).status == 200, "revoked")
+    svc.stop()
+    check(counted(dir, withdrawn) == 0 and counted(dir, rejected) == 0, "neither counts")
+
+    // As the stop leaves it.
+    let log = Database.open("{dir}/store/service.sqlite")!
+    log.execute_script("UPDATE uploads SET kept = 1;")!
+    log.close()!
+    svc = started(settings)
+    var waited = 0
+    while counted(dir, withdrawn) + counted(dir, rejected) != 0 {
+        check(waited < 200, "the start frees them")
+        unsafe { sleep(50000000) }
+        waited += 1
+    }
+    // The same bytes count again once they're sent again. By then all that the start freed is.
+    check(sent(svc.port, alice, upload("teacup", "1.0.0", "withdrawn")) == withdrawn and counted(dir, withdrawn) == 1, "sent again")
+    check(counted(dir, approved) == 1 and counted(dir, revoked) == 1 and counted(dir, pending) == 1, "what's kept still counts")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     withdrawals()
     stops()
     entries()
     routes()
     storage()
+    left_counted()
     println("ok")
 }
