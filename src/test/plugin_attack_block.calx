@@ -1,0 +1,522 @@
+/// A left click on a block, `player_attack_block`: what it tells and when, and what cancelling it
+/// leaves of a dig, a block broken at once, a sign's text, a note block and redstone ore, for the
+/// player and for who watches. Handlers that move the player, and clicks that ask
+/// nobody. On native and wasm guests, replayed on 1 and 4 workers, over a reload and in a world
+/// split into regions.
+module test.plugin_attack_block
+
+import chat.language.{Language}
+import plugin.loader.{Notice}
+import plugin.notices.{why}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat, ServerboundPlayerAction}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import world.pos.{BlockPos}
+
+// Tells of each hit and break. It cancels a hit at z 3 or with a stick, and at z -2 it does
+// something to who hits.
+const STRIKER: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, Location, RegionCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text, str_field}
+import calcite.world_tools.{ACT_BREAK, Guard, mask_of, set_guards}
+import std.nbt.{Tag}
+
+@plugin(id: "striker", api: "1.27")
+pub struct Striker {
+    hit: Hit
+    asked: Asked
+    broke: Broke
+    fence: Fence
+}
+
+fn held(e: Event) -> String {
+    let Tag.Compound(item) = e.fields.find("item") else return String("nothing")
+    let ok(id) = str_field(item, ["id"]) else return String("nothing")
+    return (id ?? "nothing").replace("minecraft:", "")
+}
+
+@on("player_attack_block")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player")!
+    let world = World { raw: e.get<u64>("world")! }
+    let at = e.get<BlockPos>("pos")!
+    let same = (try ctx.block_get(world, at)) == e.get<u32>("state")!
+    let with = held(e)
+    try ctx.log(LOG_LEVEL_INFO, "hit {at.x} {at.z} on {e.get<i32>("face")!} with {with}{if same { "" } else { ", another block" }}")
+    if at.z == 3 or with == "stick" { try Event.cancel(ctx, true) }
+    if at.z != -2 { return }
+    if at.x == 0 { try ctx.player_teleport(player, Location { world: world.raw, x: 0.5, y: -60.0, z: 1.5, yaw: 0.0f32, pitch: 0.0f32 }) }
+    if at.x == 1 { try ctx.player_teleport(player, Location { world: (try ctx.world_by_name("minecraft:the_end")).raw, x: 0.5, y: 80.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32 }) }
+}
+
+@on("player_break_check")
+pub fn asked(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<BlockPos>("pos")!
+    try ctx.log(LOG_LEVEL_INFO, "asked {at.x} {at.z}")
+}
+
+@on("block_break")
+pub fn broke(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<BlockPos>("pos")!
+    try ctx.log(LOG_LEVEL_INFO, "broke {at.x} {at.z}")
+}
+
+fn fenced(ctx: RegionCtx) ! AbiError {
+    try set_guards(ctx, try ctx.world_by_name("minecraft:overworld"), [Guard { min: BlockPos { x: -8, y: -64, z: 4 }, max: BlockPos { x: 8, y: 100, z: 4 }, deny: mask_of([ACT_BREAK]) }])
+}
+
+// Nobody breaks anything at z 4.
+@command("fence")
+pub fn fence(ctx: RegionCtx) -> Text { return Text.plain(match fenced(ctx) { ok => String("fenced."), err(e) => "refused {e.code}." }) }
+"#
+
+const START: i32 = 0
+const TURN: i32 = 1
+const ABORT: i32 = 2
+const STOP: i32 = 3
+
+fn trusted() -> List<String> { return [String("striker")] }
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, rows: List<str>) {
+    let got = heard(mut rig)
+    assert(got.join("; ") == rows.join("; "), "expected {rows}, got {got}")
+    trace.extend(got)
+}
+
+fn says(rig: mut Rig, command: String, want: String) {
+    let got = answer(mut rig, command.copy())
+    assert(got.contains(want), "{command}: {got}, not {want}")
+}
+
+fn put(rig: mut Rig, block: String, x: i32, z: i32) { rig.console("setblock {x} -60 {z} minecraft:{block}") }
+
+fn holds(rig: mut Rig, block: String, x: i32, z: i32) { says(mut rig, "execute if block {x} -60 {z} minecraft:{block}", String("Test passed")) }
+
+fn hold(rig: mut Rig, item: String) { rig.console("item replace entity Steve weapon.mainhand with minecraft:{item}") }
+
+// What a client does to the block at `x`, `z`.
+fn does(rig: mut Rig, action: i32, x: i32, z: i32, sequence: i32 = 0, client: usize = 0, face: u8 = 1u8) {
+    rig.send(client, packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: x, y: -60, z: z }, direction: face, sequence: sequence }, State.Play))
+    rig.tick()
+}
+
+fn watch(rig: mut Rig) { for c in [0usize, 1usize] { rig.clients[c].play_bytes = some([]) } }
+
+// What the client was sent of the blocks at y -60 since it was watched, in order.
+fn seen(rig: mut Rig, client: usize = 0) -> String {
+    rig.settle()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<String>()
+    for (kind, body) in rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>() {
+        let name = names[usize.wrap(kind)].copy()
+        var r = Reader.new(body.copy())
+        if name == "block_changed_ack" {
+            out.push("ack {r.varint()!}")
+            continue
+        }
+        if name == "block_destruction" { _ = r.varint()! }
+        if name != "block_destruction" and name != "block_update" and name != "block_entity_data" and name != "block_event" { continue }
+        let at = r.i64()!
+        if at << 52 >> 52 != -60 { continue }
+        let what = if name == "block_update" { "block" } else if name == "block_event" { "plays" } else if name == "block_destruction" { "crack" } else { "data" }
+        out.push("{what} {at >> 38} {at << 26 >> 38}{if name == "block_destruction" { " {r.u8()!}" } else { "" }}")
+    }
+    rig.clients[client].play_bytes = none
+    return out.join(", ")
+}
+
+fn sees(rig: mut Rig, trace: mut List<String>, want: str, client: usize = 0) {
+    let got = seen(mut rig, client)
+    assert(got == want, "client {client} saw {got}, not {want}")
+    trace.push(got)
+}
+
+fn prepared(rig: mut Rig) {
+    _ = rig.join("Steve")
+    rig.console("op Steve")
+    for rule in ["spawn_mobs false", "random_tick_speed 0", "advance_time false", "block_drops false"] { rig.console("gamerule {rule}") }
+    rig.console("fill -8 -61 -8 8 -61 8 minecraft:grass_block")
+    rig.console("fill -8 -60 -8 8 -55 8 minecraft:air")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.console("gamemode survival Steve")
+    rig.tick_n(3)
+    rig.accept_pending(0)
+    _ = heard(mut rig)
+}
+
+fn watched(rig: mut Rig) {
+    let alex = rig.join("Alex")
+    assert(alex == 1)
+    rig.console("gamemode creative Alex")
+    rig.console("tp Alex 0.5 -60 6.5 180 0")
+    rig.tick_n(3)
+    rig.accept_pending(alex)
+    _ = heard(mut rig)
+}
+
+fn digs(rig: mut Rig, trace: mut List<String>) {
+    // Let: once for the dig, before anything else is asked.
+    put(mut rig, "dirt", 0, 2)
+    does(mut rig, START, 0, 2, 1, face: 2u8)
+    does(mut rig, ABORT, 0, 2, 1)
+    expect(mut rig, mut trace, ["hit 0 2 on 2 with nothing"])
+    does(mut rig, START, 0, 2, 1)
+    expect(mut rig, mut trace, ["hit 0 2 on 1 with nothing"])
+    does(mut rig, TURN, 0, 2)
+    rig.tick_n(16)
+    expect(mut rig, mut trace, [])
+    does(mut rig, STOP, 0, 2, 2)
+    expect(mut rig, mut trace, ["asked 0 2", "broke 0 2"])
+    holds(mut rig, "air", 0, 2)
+    does(mut rig, START, 0, 2, 3)
+    expect(mut rig, mut trace, [])
+
+    // Cancelled: the block comes back, nobody sees a crack, and going on until it's broken breaks
+    // nothing. The next click asks again.
+    put(mut rig, "dirt", 0, 3)
+    rig.tick()
+    watch(mut rig)
+    does(mut rig, START, 0, 3, 4)
+    expect(mut rig, mut trace, ["hit 0 3 on 1 with nothing"])
+    rig.tick_n(16)
+    does(mut rig, STOP, 0, 3, 5)
+    rig.tick_n(2)
+    sees(mut rig, mut trace, "block 0 3, ack 4, ack 5")
+    sees(mut rig, mut trace, "", 1)
+    does(mut rig, START, 0, 3, 6)
+    does(mut rig, ABORT, 0, 3, 7)
+    rig.tick_n(40)
+    expect(mut rig, mut trace, ["hit 0 3 on 1 with nothing"])
+    holds(mut rig, "dirt", 0, 3)
+
+    // A dig that had begun, and one the server was finishing by itself, end with the hit cancelled,
+    // their cracks taken off.
+    for early in [false, true] {
+        put(mut rig, "dirt", 0, 2)
+        hold(mut rig, "air")
+        does(mut rig, START, 0, 2, 8)
+        rig.tick_n(6)
+        if early { does(mut rig, STOP, 0, 2, 9) }
+        rig.tick()
+        hold(mut rig, "stick")
+        watch(mut rig)
+        does(mut rig, START, 0, 2, 10)
+        if not early { does(mut rig, STOP, 0, 2, 11) }
+        rig.tick_n(40)
+        expect(mut rig, mut trace, ["hit 0 2 on 1 with nothing", "hit 0 2 on 1 with stick"])
+        holds(mut rig, "dirt", 0, 2)
+        sees(mut rig, mut trace, "crack 0 2 255", 1)
+        _ = seen(mut rig)
+    }
+    // And another block's is let.
+    hold(mut rig, "air")
+    does(mut rig, START, 0, 2, 12)
+    rig.tick_n(16)
+    does(mut rig, STOP, 0, 2, 13)
+    expect(mut rig, mut trace, ["hit 0 2 on 1 with nothing", "asked 0 2", "broke 0 2"])
+}
+
+fn at_once(rig: mut Rig, trace: mut List<String>) {
+    // A plant breaks in one hit, and in creative everything does.
+    for creative in [false, true] {
+        if creative { rig.console("gamemode creative Steve") }
+        for z in [2, 3] {
+            put(mut rig, "short_grass", 2, z)
+            rig.tick()
+            watch(mut rig)
+            does(mut rig, START, 2, z, 20)
+            rig.tick()
+            if z == 2 {
+                expect(mut rig, mut trace, ["hit 2 2 on 1 with nothing", "asked 2 2", "broke 2 2"])
+                holds(mut rig, "air", 2, 2)
+                _ = seen(mut rig)
+            } else {
+                expect(mut rig, mut trace, ["hit 2 3 on 1 with nothing"])
+                holds(mut rig, "short_grass", 2, 3)
+                sees(mut rig, mut trace, "block 2 3, ack 20")
+            }
+        }
+    }
+    // What a sign says follows the ack, as the client only then has the sign back: at once in
+    // creative, and after the STOP of a dig their client went on with.
+    rig.console("setblock 1 -60 3 minecraft:oak_sign\{front_text:\{messages:[\"kept\",\"\",\"\",\"\"]\}\}")
+    rig.tick()
+    watch(mut rig)
+    does(mut rig, START, 1, 3, 21)
+    rig.tick()
+    sees(mut rig, mut trace, "block 1 3, ack 21, data 1 3")
+    rig.console("gamemode survival Steve")
+    does(mut rig, START, 1, 3, 22)
+    rig.tick_n(3)
+    watch(mut rig)
+    rig.tick_n(30)
+    does(mut rig, STOP, 1, 3, 23)
+    rig.tick()
+    sees(mut rig, mut trace, "ack 23, data 1 3")
+    expect(mut rig, mut trace, ["hit 1 3 on 1 with nothing", "hit 1 3 on 1 with nothing"])
+
+    // Neither rung nor lit.
+    for z in [2, 3] {
+        put(mut rig, "note_block", -1, z)
+        put(mut rig, "redstone_ore", -2, z)
+        rig.tick_n(2)
+        watch(mut rig)
+        does(mut rig, START, -1, z, 24)
+        does(mut rig, ABORT, -1, z, 25)
+        does(mut rig, START, -2, z, 26)
+        does(mut rig, ABORT, -2, z, 27)
+        rig.tick()
+        let told = seen(mut rig)
+        assert(told.contains("plays -1 {z}") == (z == 2), told)
+        holds(mut rig, "redstone_ore[lit={z == 2}]", -2, z)
+    }
+    expect(mut rig, mut trace, ["hit -1 2 on 1 with nothing", "hit -2 2 on 1 with nothing", "hit -1 3 on 1 with nothing", "hit -2 3 on 1 with nothing"])
+}
+
+fn unasked(rig: mut Rig, trace: mut List<String>) {
+    put(mut rig, "dirt", 0, 2)
+    for how in ["adventure", "spectator"] {
+        rig.console("gamemode {how} Steve")
+        does(mut rig, START, 0, 2, 30)
+        rig.tick()
+        expect(mut rig, mut trace, [])
+    }
+    rig.console("gamemode adventure Steve")
+    hold(mut rig, "iron_shovel[can_break=\{blocks:\"minecraft:dirt\"\}]")
+    does(mut rig, START, 0, 2, 31)
+    does(mut rig, ABORT, 0, 2, 32)
+    expect(mut rig, mut trace, ["hit 0 2 on 1 with iron_shovel"])
+    rig.console("gamemode creative Steve")
+    hold(mut rig, "air")
+
+    // Air, too far off, past the border, and what a box keeps.
+    put(mut rig, "dirt", 0, 8)
+    does(mut rig, START, 0, 1, 33)
+    does(mut rig, START, 0, 8, 34)
+    rig.console("worldborder center 1000 1000")
+    rig.console("worldborder set 10")
+    does(mut rig, START, 0, 2, 35)
+    rig.console("worldborder center 0 0")
+    rig.console("worldborder set 59999968")
+    put(mut rig, "dirt", 0, 4)
+    let reply = typed(mut rig, 0, "fence")
+    assert(reply.contains("fenced."), "fence: {reply}")
+    rig.tick_n(2)
+    does(mut rig, START, 0, 4, 36)
+    rig.tick()
+    expect(mut rig, mut trace, [])
+    holds(mut rig, "dirt", 0, 4)
+    holds(mut rig, "dirt", 0, 2)
+    // A sign a box keeps has its text sent after the ack too, once it's hit and once the client is done.
+    rig.console("setblock 1 -60 4 minecraft:oak_sign\{front_text:\{messages:[\"kept\",\"\",\"\",\"\"]\}\}")
+    rig.tick()
+    watch(mut rig)
+    does(mut rig, START, 1, 4, 37)
+    rig.tick()
+    sees(mut rig, mut trace, "block 1 4, ack 37, data 1 4")
+    watch(mut rig)
+    does(mut rig, STOP, 1, 4, 38)
+    rig.tick()
+    sees(mut rig, mut trace, "ack 38, data 1 4")
+    expect(mut rig, mut trace, [])
+}
+
+fn moved(rig: mut Rig, trace: mut List<String>) {
+    // Moved on the spot: the hit was from where they no longer are.
+    rig.console("gamemode creative Steve")
+    for x in 0..2 { put(mut rig, "dirt", x, -2) }
+    rig.tick()
+    does(mut rig, START, 0, -2, 40)
+    rig.tick()
+    rig.accept_pending(0)
+    expect(mut rig, mut trace, ["hit 0 -2 on 1 with nothing"])
+    does(mut rig, START, 1, -2, 41)
+    rig.tick_n(3)
+    rig.accept_pending(0)
+    // Another world takes them once the packet's done, and nobody cancelled this one.
+    expect(mut rig, mut trace, ["hit 1 -2 on 1 with nothing", "asked 1 -2", "broke 1 -2"])
+    says(mut rig, "execute in minecraft:the_end if entity @a[name=Steve,distance=0..]", "Test passed")
+    rig.console("execute in minecraft:overworld run tp Steve 0.5 -60 0.5 0 0")
+    rig.tick_n(5)
+    rig.accept_pending(0)
+    rig.tick_n(2)
+    holds(mut rig, "dirt", 0, -2)
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    prepared(mut rig)
+    watched(mut rig)
+    digs(mut rig, mut trace)
+    at_once(mut rig, mut trace)
+    unasked(mut rig, mut trace)
+    moved(mut rig, mut trace)
+    return trace
+}
+
+fn wasm_built(dir: String) -> bool { return exists("{dir}/plugins/striker.wasm") }
+
+fn record(dir: String) {
+    let (started, _) = recorded_with_data(dir.copy(), trusted(), join(dir.copy(), "world"), wasm_built(dir))
+    var rig = started
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "hits"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), trusted(), join(dir.copy(), "world-{workers}"), wasm_built(dir))
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    let told = read_text(join(dir, "hits"))!!
+    let hits = told.split("\n").filter(|l| l.starts_with("hit ") or l.starts_with("asked ") or l.starts_with("broke "))
+    assert(got.join("\n") == hits.join("\n"), "{workers} workers told {got}")
+    d.host.shutdown()
+}
+
+// A dig stopped before the plugin is reloaded stays stopped, then two regions' clicks at once.
+fn split(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), trusted(), wasm: wasm_built(dir)))
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "split-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    prepared(mut rig)
+    var trace = List<String>()
+    put(mut rig, "dirt", 0, 3)
+    does(mut rig, START, 0, 3, 1)
+    says(mut rig, "plugin reload striker", "ready to reload")
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick_n(20)
+    does(mut rig, STOP, 0, 3, 2)
+    rig.tick_n(2)
+    holds(mut rig, "dirt", 0, 3)
+    does(mut rig, START, 0, 3, 3)
+    expect(mut rig, mut trace, ["hit 0 3 on 1 with nothing", "hit 0 3 on 1 with nothing"])
+
+    rig.server.enable_live_actors()
+    let alex = rig.join("Alex")
+    rig.console("tp Alex 1024.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(5)
+    rig.console("gamemode creative @a")
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    for round in 0..3 {
+        for (client, x) in [(0usize, 0), (alex, 1024)] {
+            for z in [2, 3] {
+                put(mut rig, "dirt", x, z)
+                does(mut rig, START, x, z, 10 + round, client)
+            }
+        }
+        rig.tick()
+        var told = heard(mut rig)
+        told.sort()
+        assert(told == ["asked 0 2", "asked 1024 2", "broke 0 2", "broke 1024 2", "hit 0 2 on 1 with nothing", "hit 0 3 on 1 with nothing", "hit 1024 2 on 1 with nothing", "hit 1024 3 on 1 with nothing"], "round {round}: {told}")
+        for x in [0, 1024] {
+            holds(mut rig, "air", x, 2)
+            holds(mut rig, "dirt", x, 3)
+        }
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HITS_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_HITS_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_HITS_SPLIT") {
+        split(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_STRIKER_FIXTURES")
+    let publish = "CALCITE_BUILD_STRIKER_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["striker"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "striker", String(STRIKER), "\"commands\", \"events\", \"protect_mining\", \"world_write\"", runtime == "wasm", "1.27"), "building striker needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_attack_block", "CALCITE_HITS_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_attack_block", "CALCITE_HITS_REPLAY", dir.copy(), workers, true)
+        }
+        run_child_on("plugin_attack_block", "CALCITE_HITS_SPLIT", dir.copy(), 4, true)
+        remove_dir_all(dir)!
+        println("{runtime} hits on blocks, 1 and 4 worker replay, reload and split world")
+    }
+    println("ok")
+}
+
+fn typed(rig: mut Rig, client: usize, command: String) -> String {
+    rig.clients[client].command_packets = some([])
+    rig.send(client, packet(ServerboundChatCommand { command: command.copy() }, State.Play))
+    for _ in 0..20 {
+        var said = String()
+        if let packets = rig.clients[client].command_packets {
+            for (name, body) in packets {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body.copy())
+                said.push_str(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+            }
+        }
+        if not said.is_empty() {
+            rig.clients[client].command_packets = none
+            return said
+        }
+        rig.tick()
+    }
+    panic("{command}: no answer")
+}

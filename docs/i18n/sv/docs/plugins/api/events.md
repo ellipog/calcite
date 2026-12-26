@@ -1248,3 +1248,20 @@ En spelregel har fått ett nytt värde. Levereras vid nästa pluginbarriär, i o
 | `cause` | [`enum:StateCause`](types.md#statecause) | nej | Vad som ändrade den, det sista där det var flera. |
 | `before` | `str` | nej | Värdet före: `true`, `false` eller ett heltal. |
 | `after` | `str` | nej | Värdet nu. |
+
+## player_attack_block
+
+En spelare vänsterklickade på ett block: spelaren börjar gräva i det, eller bryter det direkt i kreativt läge eller där det går av en enda träff. Den tillfrågas innan något händer med det, alltså innan ett notblock spelar, redstonemalm lyser upp eller ett verktygs träffeffekter körs, och före `player_break_check`. Att avbryta lämnar blocket som det är och avslutar grävandet, så det bryts inte heller av att knappen hålls nere. Blocket och det som finns i det, som en skylts text, skickas till spelaren igen. Den tillfrågas inte för ett block utom räckhåll, i skyddet runt spawn eller utanför världsgränsen, för ett som en skyddsbox hindrar spelaren från att bryta eller som är dolt för spelaren, eller där äventyrsläget inte låter spelaren bryta det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen de är i. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
+| `state` | `u32` | nej | Dess blocktillstånds-id vid körning. |
+| `item` | `item` | nej | Föremålet i huvudhanden, utelämnat om den är tom. Valfritt. |
