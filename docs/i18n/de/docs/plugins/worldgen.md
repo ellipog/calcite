@@ -38,7 +38,7 @@ Mit der Bitmaske `stages:` wählst du die Phasen aus. Verwende `1 << stage` für
 
 ## Wann der Server den Provider aufruft {#when-it-runs}
 
-Native Provider muss der Server selbst aus dem Quellcode kompilieren. Setze dazu `compile-source-plugins=true` und trage die ID in `trusted-source-plugins` ein, nicht in `trusted-plugins`. Eine vorkompilierte native Bibliothek kann kein Gelände erzeugen. Für WASM-Provider brauchst du keine der beiden Einstellungen. Aufzeichnungen enthalten die übernommenen Geländedaten. Bei der Wiedergabe liest der Server diese Daten, ohne den Provider aufzurufen.
+Native Bibliotheken können Gelände erzeugen, egal ob du sie kompilierst oder der Server. Für eine vorkompilierte gilt dasselbe wie für jede andere: Mit `require-trusted-plugins=true` muss ihre ID in `trusted-plugins` stehen. Soll der Server sie aus dem Quellcode kompilieren, setze `compile-source-plugins=true` und trage die ID in `trusted-source-plugins` ein. Für WASM-Provider brauchst du keine dieser Einstellungen. Unter Calcite 1.0 kann eine vorkompilierte native Bibliothek kein Gelände erzeugen. Aufzeichnungen enthalten die übernommenen Geländedaten. Bei der Wiedergabe liest der Server diese Daten, ohne den Provider aufzurufen.
 
 Fehlt die Funktion, schlägt `provider_claim` mit `unsupported` fehl und das Plugin wird nicht geladen. `@override` registriert den Provider beim Laden unabhängig davon, ob die Funktion verfügbar ist. Soll der Provider optional sein, musst du ihn separat registrieren. Du kannst ihn in ein eigenes Plugin auslagern oder im selben Plugin `Part` selbst implementieren. Im zweiten Fall lässt du dessen `part_target` nur dann das `part_target` des generierten Providers aufrufen, wenn `has_feature(FEATURE_WORLDGEN)` wahr ist. Leite auch `part_call` an den Provider weiter.
 
@@ -86,7 +86,7 @@ Die Eingabe beginnt mit der Operations-ID, den X-, Y- und Z-Koordinaten des Ursp
 
 Die Funktionen `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` und `worldgen_blocks_write` stehen nur beim Platzieren eines Features zur Verfügung. In einer Chunk-Phase liefern sie `wrong_phase`. Umgekehrt gilt das auch für die Funktionen der Chunk-Phasen. Das Feature erhält denselben Zufallszahlengenerator wie in Vanilla. Wie viele Zufallszahlen du abrufst, beeinflusst also die nachfolgenden Platzierungen. Rufe bei gleichen Eingaben immer gleich viele Zufallszahlen ab. Mehrere Chunks platzieren gleichzeitig Features auf eigenen Threads. Speichere deshalb zwischen den Aufrufen keinen Zustand.
 
-Eine vorkompilierte native Bibliothek in `trusted-plugins` kann Feature-Typen hinzufügen, aber kein Gelände erzeugen. Ihr steht `feature_types` zur Verfügung, `worldgen` dagegen nicht. Da der Server die Bibliothek auf mehreren Threads gleichzeitig aufruft, muss ihr Code threadsicher sein. Wird das Plugin deaktiviert, übernimmt das nächste Plugin mit diesem Typ die Platzierung. Gibt es keines, wird nichts platziert.
+Auch eine vorkompilierte native Bibliothek kann Feature-Typen hinzufügen. Da der Server die Bibliothek auf mehreren Threads gleichzeitig aufruft, muss ihr Code threadsicher sein. Wird das Plugin deaktiviert, übernimmt das nächste Plugin mit diesem Typ die Platzierung. Gibt es keines, wird nichts platziert.
 
 Bei der Wiedergabe einer Aufzeichnung ruft der Server das Plugin erneut auf.
 

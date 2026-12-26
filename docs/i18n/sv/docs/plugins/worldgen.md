@@ -38,7 +38,7 @@ Anspråket fungerar som under [Leverantörer](providers.md): det kräver behöri
 
 ## När den körs {#when-it-runs}
 
-Native leverantörer måste byggas från källkod av servern, med `compile-source-plugins=true` och id:t i `trusted-source-plugins`, inte `trusted-plugins`. Ett färdigbyggt native bibliotek kan inte generera terräng. En WASM-leverantör behöver ingen av inställningarna. Inspelningar behåller bekräftade terrängresultat; uppspelning läser de resultaten utan att anropa leverantören.
+Native bibliotek kan generera terräng, oavsett om du bygger dem själv eller låter servern göra det. Ett färdigbyggt behöver samma sak som alla andra färdigbyggda: med `require-trusted-plugins=true` ska id:t stå i `trusted-plugins`. Servern bygger ett från källkod med `compile-source-plugins=true` och id:t i `trusted-source-plugins`. En WASM-leverantör behöver ingen av de här inställningarna. På Calcite 1.0 kan ett färdigbyggt native bibliotek inte generera terräng. Inspelningar behåller bekräftade terrängresultat; uppspelning läser de resultaten utan att anropa leverantören.
 
 Utan featuren misslyckas `provider_claim` med `unsupported` och pluginen laddas inte. `@override` gör sitt anspråk medan pluginen laddas, oavsett om featuren finns eller inte, så en leverantör som ska vara valfri behöver en egen registrering. Ett sätt är en egen plugin för leverantören. Ett annat behåller en plugin: implementera `Part` för hand, låt dess `part_target` anropa den genererade leverantörens `part_target` bara när `has_feature(FEATURE_WORLDGEN)` är sant, och skicka vidare `part_call` till den.
 
@@ -86,7 +86,7 @@ Indata är operationens id, ursprungets X, Y och Z, världens lägsta Y och dess
 
 Anropen är `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` och `worldgen_blocks_write`. De fungerar bara i de här anropen: i ett chunksteg misslyckas de med `wrong_phase`, och det gör också chunkstegets anrop här. Slumptalen är de som vanilla skulle ge featuren, så det som placeras efter den beror på hur många den drar. Dra lika många för samma indata. Flera chunkar placerar features samtidigt, var och en på sin egen tråd, så behåll inget tillstånd mellan anrop.
 
-Ett förbyggt native-bibliotek i `trusted-plugins` kan lägga till featuretyper, även om det inte kan generera terräng: det har funktionen `feature_types` men inte `worldgen`. Servern anropar det från flera trådar samtidigt, så dess kod måste vara redo för det. Om pluginen stängs av placerar nästa plugin med typen dess features, och utan en sådan placerar de ingenting.
+Ett förbyggt native-bibliotek kan också lägga till featuretyper. Servern anropar det från flera trådar samtidigt, så dess kod måste vara redo för det. Om pluginen stängs av placerar nästa plugin med typen dess features, och utan en sådan placerar de ingenting.
 
 En uppspelning av en inspelning anropar pluginen igen.
 
