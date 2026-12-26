@@ -22,9 +22,14 @@ import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write,
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
-import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data_for, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
-import world.entities.{parse_check_entities}
+import world.chunk.{BlockStates}
+import world.entities.{Entities, EntityTicking, IsoMobLane, parse_check_entities}
+import world.living.{LivingFacts}
+import world.mob.{COW, Mob, MobOrder}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
 
 // Where both of the crowd's servers' new entities' seeds start.
 const SEEDS: i64 = 7919
@@ -650,9 +655,41 @@ fn replay(dir: String) {
     d.host.shutdown()
 }
 
-fn live_rig(dir: String, world: String) -> Rig {
+struct Pasture {}
+
+impl EntityTicking for Pasture {
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+}
+
+// The herder's mob_ai claims rule out the isolated wave. Ask its collector directly without
+// claims. Of 49 cows five blocks apart, the 24 with orders need their ordinary turn to see prey.
+fn isolated(v: Vanilla) {
+    let blocks = v.registries.value.find_builtin(String("block"))!
+    let fluids = v.registries.value.find_builtin(String("fluid"))!
+    let facts = Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(facts)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var list = Entities.new()
+    for k in 0..49 {
+        list.add_mob(Mob.made(lf, mf, COW, 0, k + 1, i64(k), f64(k % 7 * 5), -60.0, f64(k / 7 * 5)))
+    }
+    list.begin_tick()
+    for id in 1..50 {
+        if id % 2 == 0 { list.add_order(id, MobOrder.Target(some(25))) }
+    }
+    var lanes = List<IsoMobLane>()
+    let (count, _) = list.collect_iso_mob_wave(u64.MAX, 0, Pasture {}, [], -64, false, false, mut lanes, 4)
+    assert(count == 25 and lanes.len() == 4, "{count} cows in {lanes.len()} lanes")
+    for lane in lanes {
+        for job in lane.jobs { assert(job.id % 2 == 1, "cow {job.id} had a target order") }
+    }
+}
+
+fn live_rig(dir: String, world: String, check_wave: bool = false) -> Rig {
     let net = Net.new()!
     let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), ["herder"], wasm: wasm_built(dir)))
+    if check_wave { isolated(vanilla) }
     var server = open_server_on(vanilla, Link.live(net), join(dir, world), true)
     server.seed_entities_from(SEEDS)
     server.install_plugins(host)
@@ -664,7 +701,7 @@ fn live_rig(dir: String, world: String) -> Rig {
 fn crowd(dir: String) {
     let workers = case_workers()
     set_workers(workers)
-    var rig = live_rig(dir.copy(), "crowd-world-{workers}")
+    var rig = live_rig(dir.copy(), "crowd-world-{workers}", check_wave: workers == 4)
     prepared(mut rig)
     for k in 0..60 { rig.console_fast("summon minecraft:zombie {(k % 10) * 2}.5 -60 {(k / 10) * 2}.5 \{PersistenceRequired:1b\}") }
     summon(mut rig, "cow", 10.5, 18.5, "NoAI:1b,attributes:[\{id:\"minecraft:max_health\",base:1024.0\}],Health:1024.0f")
@@ -683,6 +720,24 @@ fn crowd(dir: String) {
     }
     assert(at.len() == 60 and by > 40, "{by} of {at.len()} zombies are by the cow")
     write_text(join(dir, "crowd-{workers}"), at.join("\n"))!
+    cleared(mut rig, mut at)
+
+    // Cows have no goal that would pick the pig. Each must take and keep the target it was given.
+    for k in 0..30 { rig.console_fast("summon minecraft:cow {k % 6 * 5 - 5}.5 -60 {k / 6 * 5 + 3}.5") }
+    summon(mut rig, "pig", 8.0, 11.0, "NoAI:1b")
+    rig.tick()
+    let (pig, _, _) = found(rig, "pig") else panic("no pig")
+    says(mut rig, "rally cow pig 8.5 -60 12.5", "sent 30.")
+    for _ in 0..3 {
+        rig.tick()
+        var cows = 0
+        for (p, _, _, _, _) in rig.server.entity_turns(0) {
+            if p.kind != "minecraft:cow" { continue }
+            assert(rig.server.mob_target(0, p.id) == some(pig), "cow {p.id} didn't keep the pig on {workers} workers")
+            cows += 1
+        }
+        assert(cows == 30, "only {cows} cows")
+    }
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }

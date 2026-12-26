@@ -147,7 +147,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 在调用返回时生效的命令，按它们各自最后一次调用的顺序生效；一旦某条命令杀死了该生物，它的其他命令都不再生效。目标或攻击者是本区域中的生物或玩家：在其他区域的返回 `out_of_region`，已经不在的返回 `stale_handle`，把生物自身作为目标返回 `bad_argument`。插件造成的伤害和它命令的攻击都不会记在任何玩家名下：攻击者是玩家，或是有主人的被驯服动物或马时，返回 `bad_argument`；类型被插件替换的被驯服的狼造成的伤害，也不会记在它主人名下。仅有包装时，只有给它的命令所造成的攻击不会记在它主人名下。被某个玩家在最近 100 刻内伤害过的生物，死亡时仍算作该玩家的击杀，与原版中的 `/damage` 相同。
 
-事件、任务和命令也可以对 AI 未被任何插件替换的生物使用 `mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target` 和 `mob_attack`。参见[给生物的命令](entities.md#mob-orders)。
+事件、任务和命令也可以对生物使用 `mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target` 和 `mob_attack`，即使插件替换了该生物的 AI 也可以。若双方发出同类命令，则以提供者的命令为准。参见[给生物的命令](entities.md#mob-orders)。
 
 当不再有插件替换某种类型，或由另一个插件接管时，这些生物会在下一个游戏刻开始时放弃插件给它们的目标；在此之前，在游戏刻中途被禁用的插件仍保有声明，但没有命令。只是某种类型的包装发生变化时，什么也不会放弃，因为它的 goal 仍在运行。插件给予的效果会保留，与 `/effect give` 相同。
 
