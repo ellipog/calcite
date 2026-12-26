@@ -22,6 +22,7 @@ import std.path.{join}
 import std.pool.{set_workers}
 import std.time.{Timestamp}
 import test.support.hostile.{Rig, answer, chunks_received, click_slot, load_vanilla_data_for, named, open_server_on, packet, stopped, use_item}
+import test.support.live_probe.{joined, probe, probe_server, says}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
 import world.digging.{RELEASE_USE_ITEM}
 import world.item_tracker.{lp_vec3}
@@ -135,13 +136,13 @@ fn row_lines(ctx: RegionCtx, world: World, from: i64) -> String ! AbiError {
             let framed = h.entity.ends_with("item_frame")
             let was = if framed { "{bytes_text(h.before)}@{h.turned_from}" } else { bytes_text(h.before) }
             let is = if framed { "{bytes_text(h.after)}@{h.turned_to}" } else { bytes_text(h.after) }
-            lines.push("9|{id_text(h.holder)}|{h.entity}|{h.slot}|{was}|{is}|{cause}|{r.pos.x} {r.pos.y} {r.pos.z}")
+            lines.push("9|{id_text(h.holder)}|{h.entity}|{h.slot}|{was}|{is}|{cause}|{r.pos.x} {r.pos.y} {r.pos.z}|{r.time}")
         } else if r.kind == CHANGE_ENTITY_PUT or r.kind == CHANGE_ENTITY_GONE {
             let ids = ItemIds.of(r) else return "an entity nobody can read"
             let data = try one_tag(r.after)
             let Tag.Compound(m) = data else return "no data"
             let kind = if let Tag.String(s) = m.find("id") { s.copy() } else { "?" }
-            lines.push("{r.kind}|{id_text(ids.item)}|{kind}|-1|{contents(data, kind)}||{cause}|{r.pos.x} {r.pos.y} {r.pos.z}")
+            lines.push("{r.kind}|{id_text(ids.item)}|{kind}|-1|{contents(data, kind)}||{cause}|{r.pos.x} {r.pos.y} {r.pos.z}|{r.time}")
         }
     }
     return "next {page.next} missed {page.missed} waiting {page.waiting} [{lines.join(";")}]"
@@ -366,6 +367,7 @@ struct Row {
     after: String
     cause: String
     at: String
+    time: i64
 }
 
 // What each holder has in each slot, as the rows read so far tell it.
@@ -413,8 +415,8 @@ fn entered(rig: mut Rig, book: mut Book, what: String, far: bool = false) -> Lis
         if far { book.far = next } else { book.next = next }
         for line in inside(page.copy()) {
             let f = line.split("|")
-            assert(f.len() == 8, "{what}: {line}")
-            let r = Row { kind: f[0].copy(), holder: f[1].copy(), entity: f[2].copy(), slot: number_of(f[3]), before: f[4].copy(), after: f[5].copy(), cause: f[6].copy(), at: f[7].copy() }
+            assert(f.len() == 9, "{what}: {line}")
+            let r = Row { kind: f[0].copy(), holder: f[1].copy(), entity: f[2].copy(), slot: number_of(f[3]), before: f[4].copy(), after: f[5].copy(), cause: f[6].copy(), at: f[7].copy(), time: i64.parse(f[8].copy())! }
             if r.kind == "7" { book.held.insert(r.holder.copy(), slots_of(r.before)) }
             if r.kind == "8" {
                 let had = if let s = book.held.find(r.holder) { s.copy() } else { panic("{what}: gone without having come: {line}") }
@@ -736,6 +738,24 @@ fn machine_scenes(rig: mut Rig, book: mut Book) {
     rig.console("setblock 6 -60 6 air")
     let rolled = balanced(mut rig, mut book, "loot under a hopper")
     all_by(rolled.filter(|r| r.kind == "9"), "19~", "loot under a hopper")
+    // The furnace goes out and the comparator reads the unopened cart. It straddles the
+    // detector rail and the block the hopper points at, so the hopper isn't powered too.
+    cleared(mut rig, mut book)
+    rig.console("setblock 10 -60 6 detector_rail[powered=true]")
+    rig.console("summon chest_minecart 11.0 -60 6.5 \{NoGravity:1b,LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:12345L\}")
+    rig.tick()
+    rig.console("setblock 9 -60 7 furnace[lit=true]\{lit_time_remaining:1s\}")
+    rig.console("setblock 10 -60 7 comparator[facing=north]")
+    rig.console("setblock 12 -60 6 hopper[facing=west]\{Items:[\{Slot:0b,id:\"minecraft:gold_block\",count:1\}]\}")
+    assert(answer(mut rig, "data get entity @e[type=chest_minecart,limit=1] LootTable").contains("abandoned_mineshaft"))
+    rig.tick()
+    let together = balanced(mut rig, mut book, "a comparator and hopper").filter(|r| r.kind == "9")
+    let rolled_first = together.filter(|r| not r.after.contains("gold_block"))
+    let inserted = together.filter(|r| r.after.contains("gold_block"))
+    all_by(rolled_first, "0~~~~9 -60 7", "the comparator's read")
+    all_by(inserted, "19~~~~12 -60 6", "the hopper after the read")
+    assert(inserted.len() == 1 and together[together.len() - 1].after.contains("gold_block"))
+    for r in rolled_first { assert(r.holder == inserted[0].holder and r.time == inserted[0].time) }
     // A dispenser dresses a stand, and another puts one up.
     cleared(mut rig, mut book)
     _ = summoned(mut rig, "armor_stand 7.5 -60 6.5")
@@ -954,6 +974,16 @@ fn vehicle_scenes(rig: mut Rig, book: mut Book) {
     all_by(by_command, "3~", "a cart's commands")
     has(told_of(by_command), ["26:2xgunpowder>4xgold_ingot c3", "26:4xgold_ingot>- c3"], "a cart's commands")
     assert(told_of(by_command).split("26:").len() == 3, "told twice: {told_of(by_command)}")
+    // A command rolls a cart's loot on its first write. It breaks before the next tick.
+    cleared(mut rig, mut book)
+    _ = summoned(mut rig, "chest_minecart 6.5 -60 4.5 \{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:7L\}")
+    rig.console("item replace entity @e[type=chest_minecart] container.0 with gold_block")
+    rig.console("kill @e[type=chest_minecart]")
+    let broken = balanced(mut rig, mut book, "filled and broken together")
+    let filled = broken.filter(|r| r.kind == "9")
+    let lost = broken.filter(|r| r.kind == "8")
+    assert(lost.len() == 1 and lost[0].before.contains("0=1xminecraft:gold_block") and filled.len() > 1, "filled and broken: {told_of(broken)}")
+    for r in filled { assert(r.holder == lost[0].holder and r.time == lost[0].time) }
     // Broken, burnt, blown up and killed, with what they have.
     for kind in ["birch_chest_boat", "chest_minecart", "hopper_minecart"] {
         for (what, how) in [("broken", ""), ("shot", "summon arrow 3.5 -59.8 2.8 \{damage:20.0,Motion:[0.0,0.0,2.0]\}"), ("blown up", "summon tnt 3.5 -60 5.5 \{fuse:1\}"), ("burnt", "setblock 3 -60 4 lava"), ("killed", "kill")] {
@@ -1107,12 +1137,55 @@ fn elder_scene(rig: mut Rig) {
     rig.console("item replace entity @e[type=chest_minecart] container.2 with stick 6")
     rig.console("item replace entity Steve enderchest.8 with stick 6")
     rig.tick_n(2)
+    // Only ledger asked for bit 16. The shared page has both slot changes for each reader.
     expect(mut rig, "heard", "puts 2 gone 1 held 2 odd 0")
+    let shared = inside(asked(mut rig, "rows 0")).filter(|line| line.starts_with("9|"))
+    assert(shared.len() == 2 and shared[0].contains("|minecraft:chest_minecart|2|") and shared[1].contains("|minecraft:player|8|"), "{shared}")
     rig.console("kill @e[type=chest_minecart]")
     rig.tick_n(2)
     expect(mut rig, "heard", "puts 2 gone 2 held 2 odd 0")
     // Every kind it doesn't have is refused.
     for how in ["32", "63", "2147483647"] { expect(mut rig, "keep {how}", "failed -1") }
+}
+
+// A live plugin equips a stand in the call that Steve's use of a block sets off.
+const DRESS: str = #"
+struct Probe {}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(self, ctx: LiveCtx, _n: i32, world: World, _player: Player) ! AbiError {
+        _ = self
+        let box = Aabb { min_x: 5.0, min_y: -60.0, min_z: 4.0, max_x: 6.0, max_y: -58.0, max_z: 5.0 }
+        let stand = (try ctx.live_entities(world, box, LIVE_ENTITIES_LIVING))[0]
+        let helmet = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_helmet")
+        try ctx.live_entity_stack_set(Entity { raw: stand.entity }, LIVE_SLOT_HEAD, stack(u32.wrap(helmet.raw), 1, ""))
+    }
+}
+"#
+
+fn grants(dir: String) {
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.ledger]\ngrant = [\"events\", \"action_audit\", \"world_write\", \"console\"]\n[plugins.elder]\ngrant = [\"action_audit\", \"world_write\"]\n")!
+}
+
+fn live_equipment(dir: String) {
+    grants(dir)
+    var rig = probe_server(dir, "dresser", beside: [LEDGER, ELDER])
+    let steve = joined(mut rig, "Steve")
+    expect(mut rig, "keep 1", "keeping 1")
+    _ = summoned(mut rig, "armor_stand 5.5 -60 4.5")
+    says(mut rig, steve, 0, [])
+    var book = Book()
+    let rows = entered(mut rig, mut book, "a live plugin").filter(|r| r.kind == "9")
+    assert(told_of(rows) == "5:->1xiron_helmet c2", "a live plugin: {told_of(rows)}")
+    all_by(rows, "2~~~dresser~", "a live plugin")
+    stopped(mut rig)
 }
 
 fn host_in(dir: String, replays: bool) -> PluginHost {
@@ -1238,8 +1311,12 @@ fn split(dir: String) {
 pub fn main() {
     // A native library stays loaded till its process exits, so each run is a child of its own.
     if let dir = variable("CALCITE_HELD_DIR") {
-        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.ledger]\ngrant = [\"events\", \"action_audit\", \"world_write\", \"console\"]\n[plugins.elder]\ngrant = [\"action_audit\", \"world_write\"]\n")!
+        grants(dir)
         run(dir)
+        return
+    }
+    if let dir = variable("CALCITE_HELD_LIVE") {
+        live_equipment(dir)
         return
     }
     if let dir = variable("CALCITE_HELD_SPLIT") {
@@ -1259,6 +1336,17 @@ pub fn main() {
         } else {
             assert(build_plugin(dir.copy(), LEDGER, String(LEDGER_CODE), CAPABILITIES, runtime == "wasm", "1.27"), "building ledger needs calx")
             assert(build_plugin(dir.copy(), ELDER, String(ELDER_CODE), CAPABILITIES, runtime == "wasm", "1.11"), "building elder needs calx")
+        }
+        if runtime == "native" {
+            let live = temp_dir()!
+            if let root = prebuilt {
+                copy_dir_all(join(root.copy(), "live"), join(live.copy(), "plugins"))!
+            } else {
+                copy_dir_all(join(dir.copy(), "plugins"), join(live.copy(), "plugins"))!
+                let code = probe("Aabb, AbiError, Entity, LIVE_ENTITIES_LIVING, LIVE_SLOT_HEAD, REGISTRY_ITEM", DRESS)
+                assert(build_plugin(live.copy(), "dresser", code, "\"live\""), "building dresser needs calx")
+            }
+            if not published(live.copy(), publish, "live") { run_child("plugin_held_changes", "CALCITE_HELD_LIVE", live) }
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_held_changes", "CALCITE_HELD_DIR", dir.copy(), true)
