@@ -309,7 +309,7 @@ API 1.11 には、範囲の保護、変更の記録、大規模な編集のた�
 
 変更の記録はワールドごとに別々で、番号もそれぞれ独立しています。ディスクには保存されません。新しい記録が始まるのは、サーバーの起動時（ホットリスタートを含む）、ワールドが読み込み直されたとき、そしてどのプラグインも監視していなかったワールドの監視が始まったときです。以前の記録の `next` を渡すと、保存中で最も古い変更からのページが返り、すべて読み終えていた場合でも `missed` は `MISSED_UNKNOWN` になります。プラグインをリロードしても、新しい記録は始まりません。`on_unload` では記録を読めず、`"server_stopping"` で読めるのは `whole_world` を持つプラグインだけです。何も失いたくない場合は、`"tick_end"` で最後まで読み、各ページと一緒に `waiting` が 0 だったかどうかを保存してください。再起動後、それを見ればプラグインの読み取りが遅れていたかどうかがわかります。最後に読んだ後、プレイヤーが退出してサーバーが停止するまでの変更は、どのプラグインにも残りません。
 
-`Edit` にブロックを集めて `queue` に渡すと、複数のティックに分けて変更し、必要なチャンクも読み込みます。大きな編集は分割されて並行に進むので、各ブロックは一度だけ設定してください。`read_edit` は進み具合と、終了後は取り消し用の行を返します。`queue_rows` はその行を適用し、その後に変わったブロックは残します。編集はサーバーの停止後には続きません。ほかのプラグインの範囲は編集のブロックを止めることがあり、競合として数えます。`set_line` と `fill` は東へ並ぶ1列ごとに1ブロック分の容量しか使いません。`set_biome` はバイオームを設定し、`add_entity` と `remove_entity` はエンティティを追加・削除します。どれも取り消しで元に戻ります。
+`Edit` にブロックを集めて `queue` に渡すと、複数のティックに分けて変更し、必要なチャンクも読み込みます。大きな編集は分割されて並行に進むので、各ブロックは一度だけ設定してください。`read_edit` は進み具合と、終了後は取り消し用の行を返します。`queue_rows` はその行を適用し、その後に変わったブロックは残します。編集が同じブロックを 2 回設定し、取り消しが 1 ページに収まらない場合は、前のページの編集が終わってから次のページをキューに入れてください。そうしないと、そのブロックの一部が元に戻りません。編集はサーバーの停止後には続きません。ほかのプラグインの範囲は編集のブロックを止めることがあり、競合として数え、API 1.27 以降は `refused` にも数えます。`set_line` と `fill` は東へ並ぶ1列ごとに1ブロック分の容量しか使いません。`set_biome` はバイオームを設定し、`add_entity` と `remove_entity` はエンティティを追加・削除します。どれも取り消しで元に戻ります。最も長い本でいっぱいのチェストのように、データが 1 MiB を超えるブロックやエンティティは元に戻せないため、編集が取り消し用の行を残さない場合を除き、そのまま残して `failed` に数えます。取り除いた壁に付いていた松明や、ドアの残り半分など、編集に伴って壊れたものは、取り消しに含まれません。`flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` を渡すと、それらはそのまま残ります。
 
 `copy_area` は、近くても遠くても最大 268,435,456 ブロックの範囲を、ブロックエンティティのデータと、指定があればバイオームやエンティティも含めてコピーします。終わったら `read_edit` で行を読み、各ページを `paste` で好きなだけずらして貼り付けます。先に回転や選別をするなら `rows_in` を使います。編集やコピーが進んでいる間、そのワールドの絵画と額縁は壁がなくても落ちないので、壁より先に貼り付けられます。1つのプラグインのコピー、編集、取り消し用の行は、1つのワールドで合計 64 MiB までで、空きがなくなったものは `EDIT_STOPPED` でそこで止まります。範囲の確認は数がいくら多くても1マイクロ秒を大きく下回り、監視はブロックの変更ごとに少し時間がかかります。どのプラグインも監視していないワールドでは何も記録しません。
 
@@ -372,6 +372,111 @@ fn list(ctx: RegionCtx) ! AbiError {
     }
 }
 ```
+
+### クラッシュ後も編集の取り消しを残す {#keep-an-edits-undo-through-a-crash}
+
+編集が終わってから行を読む場合、その前にサーバーが停止またはクラッシュすると行は失われ、変更済みのブロックは残ります。API 1.27 以降、`stream: true` で編集をキューに入れると、`read_edit` は実行中に行を返します。毎ティック読み取り、同じ呼び出しの中で各ページを `save_rows` で保存してください。ブロックは `@every` と `tick_start` の実行より前に変わり、レスキュージャーナルは 1 ティックのブロックとレコードをまとめて保存するので、強制終了されたサーバーは、両方があるか、どちらもない状態で戻ります。通常の停止でも両方を保存します。
+
+- `stream` の行は、ブロックが変わった順に届きます。取り消すときは最後のページから始め、各ページを `last_first` で逆順にし、前のページの編集が終わってからキューに入れます。
+- `next` から続きを読むと、それより前の行を受け取ったことがサーバーに伝わり、サーバーはそれを破棄します。64 MiB のうちその分が空くので、取り消し用の行はどれだけ多くても収まります。キューに入れた行は、処理が済むまで引き続き数えます。まだ残っている行より前から読もうとすると行は返らず、`next` は残っている最初の行になります。
+- プラグインが保存していない行は、サーバーの停止やクラッシュで失われます。最後のティックの呼び出しが失敗した場合や、[時間切れ](capabilities-and-budgets.md)で飛ばされたり止められたりした場合は、そのティックの行も同じです。誰も読まなければ、編集はほかと同じく 64 MiB で止まり、プラグインが無効になったときも止まります。
+- ページの読み取りと保存にはプラグインの時間を使います。サーバーの所有者が増やさない限り、1 ティックに 10 ミリ秒です。1 分間に 5 回超えたプラグインは無効になり、`stream` の編集はそこで止まります。隣と違うブロックは 1 つずつ別の行になるので、そのような編集の `rate` は 8,192 以下にしてください。
+- 誰もいなくてサーバーが一時停止している間は、どのプラグインも動かないので、`stream` の編集は待機します。
+- 2 つの保存の順序は、既定で有効なレスキュージャーナルによって守られます。`rescue-journal=false` では、クラッシュ後にブロックだけが残り、行が失われることがあります。
+- ワールドのレコードはすべて 1 つのファイルで、どれかが変わるたびに書き直されます。行が数 MiB を超える場合は、各ページを 1 つずつ[ファイル](async-io.md)にも書き込み、`@io` が書き込みの完了を知らせてから `forget_rows` を使ってください。その前には使わないでください。
+
+編集の番号は、サーバーが停止するまでしか使えません。番号は `@session` のレコードに、取り消しに必要なものは保存されるレコードに入れてください。
+
+`/pave` は床を敷いて元のブロックを残し、`/unpave` は元に戻します。`/pave` の途中でクラッシュした後でも使えます：
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+`commands`、`permissions`、`persistence`、`world_write` を要求します。
 
 ## チャンク {#chunks}
 

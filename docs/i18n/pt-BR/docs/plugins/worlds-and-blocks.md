@@ -309,7 +309,7 @@ Leia as páginas com `read_changes` e guarde cada uma antes de continuar a parti
 
 Cada mundo tem seu próprio registro de mudanças, com seus próprios números, e esse registro não é salvo em disco. Um novo começa quando o servidor inicia, inclusive num reinício a quente, quando o mundo é carregado de novo e quando um plugin começa a observar um mundo que nenhum observava. Um `next` de um registro anterior dá uma página a partir da mudança mais antiga guardada, com `missed` igual a `MISSED_UNKNOWN`, mesmo que o plugin tivesse lido tudo. Recarregar um plugin não começa um registro novo. `on_unload` não pode ler o registro, e `"server_stopping"` só pode para um plugin com `whole_world`. Então, se nada pode se perder, leia até o fim em `"tick_end"` e guarde com cada página se o `waiting` dela era 0. Depois de um reinício, isso diz se o plugin estava atrasado. O que mudou depois da última leitura, enquanto os jogadores saíam e o servidor parava, não é guardado para nenhum plugin.
 
-`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Uma edição não sobrevive à parada do servidor. As caixas de outro plugin podem impedir blocos de uma edição, que contam como conflitos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer.
+`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. As caixas de outro plugin podem impedir blocos de uma edição, que contam como conflitos e, a partir da API 1.27, também em `refused`. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Um bloco ou uma entidade com mais de 1 MiB de dados, como um baú cheio dos livros mais longos, não poderia ser trazido de volta, então fica e conta em `failed`, a menos que a edição não guarde como desfazê-la. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
 
 `copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
 
@@ -372,6 +372,111 @@ fn list(ctx: RegionCtx) ! AbiError {
     }
 }
 ```
+
+### Manter depois de um crash como desfazer uma edição {#keep-an-edits-undo-through-a-crash}
+
+As linhas lidas quando uma edição já terminou se perdem se o servidor parar ou sofrer um crash antes disso, enquanto os blocos que ela já tinha mudado ficam. Ponha a edição na fila com `stream: true`, a partir da API 1.27, e `read_edit` dá as linhas enquanto ela roda. Leia-as a cada tick e guarde cada página com `save_rows` na mesma chamada. Os blocos mudam antes que `@every` e `tick_start` rodem, e o diário de resgate salva juntos os blocos e os registros de um tick, então um servidor encerrado à força volta com os dois ou com nenhum. Uma parada também salva os dois.
+
+- As linhas com `stream` vêm na ordem em que os blocos mudaram. Desfaça começando pela última página, cada uma invertida com `last_first` e posta na fila quando a edição anterior terminar.
+- Continuar a leitura a partir de `next` diz ao servidor que você já tem as linhas anteriores, e ele então as esquece. Isso libera a parte delas dos 64 MiB, então o que desfaz uma edição pode ter qualquer tamanho. As linhas com que ela foi posta na fila ainda contam até serem feitas. Uma leitura de antes das que ele ainda tem não dá linhas, e `next` é então a primeira que ele tem.
+- As linhas que um plugin não guardou se perdem se o servidor parar ou sofrer um crash. Também as do último tick, se a chamada dele nesse tick falhou, ou foi pulada ou interrompida porque [o tempo dele acabou](capabilities-and-budgets.md). Se ninguém as lê, a edição para nos 64 MiB como qualquer outra, e também para quando o plugin dela é desativado.
+- Ler e guardar uma página gasta o tempo do seu plugin, 10 ms por tick, a menos que o dono do servidor lhe dê mais. Um plugin que passa disso cinco vezes em um minuto é desativado, e as edições dele com `stream` param onde estão. Blocos diferentes dos que estão ao lado ocupam cada um uma linha própria, então mantenha uma edição assim em um `rate` de 8192 ou menos.
+- Uma edição com `stream` espera enquanto o servidor está pausado sem ninguém online, porque nenhum plugin roda nesse momento.
+- A ordem dos dois salvamentos vale com o diário de resgate, que vem ativado por padrão. Com `rescue-journal=false`, um crash pode deixar blocos sem as linhas deles.
+- Todos os registros de um mundo são um só arquivo, escrito de novo sempre que um deles muda. Para mais do que alguns MiB de linhas, escreva cada página também em um [arquivo](async-io.md), uma de cada vez, e use `forget_rows` quando `@io` disser que está escrita, nunca antes.
+
+O número de uma edição só vale até o servidor parar. Guarde-o em um registro `@session`, e o que é preciso para desfazê-la em registros salvos.
+
+`/pave` põe um piso e guarda o que havia ali, e `/unpave` o põe de volta, também depois de um crash no meio de `/pave`:
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+Ele pede `commands`, `permissions`, `persistence` e `world_write`.
 
 ## Chunks {#chunks}
 

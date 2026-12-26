@@ -38,6 +38,14 @@ pub const EDIT_HEAD_BYTES: usize = 64
 /// The most bytes one plugin's edits hold in one world, those waiting and what they replaced.
 pub const MAX_EDIT_BYTES: usize = 67108864
 
+/// The longest row that undoes a change, as long as a page of them, so that a plugin can keep it and
+/// give it back.
+pub const MAX_UNDO_ROW: usize = 1048576 - EDIT_HEAD_BYTES
+
+/// The most memory a row's NBT may take as it's read. Vanilla's 2 MiB for a packet is less than a chest
+/// of long books takes, which a row can hold.
+pub const ROW_NBT_BYTES: i64 = 67108864
+
 /// How many of those an edit takes besides its rows, so that many small ones are held to it too.
 pub const JOB_BYTES: usize = 256
 
@@ -181,6 +189,9 @@ pub struct EditJob {
     pub total: i64
     /// Whether what it replaces is kept.
     pub keep: bool = true
+    /// Whether the rows it gives back come in the order it made them and while it still runs, those
+    /// read forgotten.
+    pub stream: bool = false
     // The next row's first byte.
     pub at: usize = 0
     // How much of that row is done.
@@ -190,12 +201,17 @@ pub struct EditJob {
     pub done: i64 = 0
     pub changed: i64 = 0
     pub conflicts: i64 = 0
+    /// How many of `conflicts` another plugin's box refused.
+    pub refused: u32 = 0
     pub failed: i64 = 0
     pub phase: i32 = EDIT_WAITING
     ended: i64 = 0
     // The rows that put back what it replaced, and where each starts.
     undo: List<u8> = []
     undo_at: List<u32> = []
+    // How many rows were forgotten, and how many of those `undo` still starts with.
+    forgotten: i64 = 0
+    stale: usize = 0
     // The last of `undo` while blocks after it could still join it as a line.
     tail: (i32, i32, i32, u32, u32, i32)? = none
 }
@@ -240,24 +256,59 @@ impl EditJob {
         self.tail = some((r.x, r.y, r.z, r.expect, r.state, 1))
     }
 
+    /// Counts a block another plugin's box refuses.
+    pub fn refuse(mut self) {
+        self.conflicts += 1
+        self.refused = self.refused.saturating_add(1)
+    }
+
+    /// Lets no later block join the last row where rows are read as it runs, so none changes once
+    /// it could have been read.
+    pub fn close_row(mut self) {
+        if self.stream { self.tail = none }
+    }
+
     /// How many bytes it holds of rows still to do and of what it gives back.
     pub fn held(self) -> usize {
-        return self.rows.len() - self.at.min(self.rows.len()) + self.undo.len() + self.undo_at.len() * 4
+        return self.rows.len() - self.at.min(self.rows.len()) + self.undo.len() - self.row_start(self.stale) + (self.undo_at.len() - self.stale) * 4
+    }
+
+    // Where the `i`th row of `undo` starts, or its end past the last.
+    fn row_start(self, i: usize) -> usize {
+        return if i < self.undo_at.len() { usize(self.undo_at[i]) } else { self.undo.len() }
+    }
+
+    // Forgets the rows before the `from`th, which its plugin has.
+    fn forget(mut self, from: i64) {
+        let held = i64.wrap(self.undo_at.len() - self.stale)
+        let n = (from - self.forgotten).min(held)
+        if not self.stream or n <= 0 { return }
+        self.forgotten += n
+        self.stale += usize.wrap(n)
+        // They leave `undo` once they're half of it, so each byte is moved about once at most.
+        let start = self.row_start(self.stale)
+        if start * 2 < self.undo.len() { return }
+        var starts = List<u32>()
+        for i in self.stale..self.undo_at.len() { starts.push(self.undo_at[i] - u32.wrap(start)) }
+        self.undo = self.undo[start..].copy()
+        self.undo_at = starts
+        self.stale = 0
     }
 
     // Its outcome, then what undoes it from the `from`th row back on, the last changed first, or
     // what it copied from there on, as many as fit in `room` bytes and `most` rows once it has
-    // ended. A row that takes more than `room` by itself comes alone.
+    // ended. A row that takes more than `room` by itself comes alone. One that streams gives its
+    // rows in order and before it ends, none from before those it still has.
     fn page(self, from: i64, most: usize, room: usize) -> List<u8> {
-        let count = i64.wrap(self.undo_at.len())
-        var next = from.max(0).min(count)
+        let count = self.forgotten + i64.wrap(self.undo_at.len() - self.stale)
+        let ready = self.stream or self.ended_now()
+        var next = from.max(self.forgotten).min(count)
         var body = List<u8>()
-        if self.ended_now() {
+        if ready and from >= self.forgotten {
             var taken: usize = 0
             while next < count and taken < most {
-                let i = usize.wrap(if self.copying != none { next } else { count - 1 - next })
-                let start = usize(self.undo_at[i])
-                let end = if i + 1 < self.undo_at.len() { usize(self.undo_at[i + 1]) } else { self.undo.len() }
+                let i = if self.stream or self.copying != none { usize.wrap(next - self.forgotten) + self.stale } else { usize.wrap(count - 1 - next) }
+                let (start, end) = (self.row_start(i), self.row_start(i + 1))
                 if taken > 0 and EDIT_HEAD_BYTES + body.len() + end - start > room { break }
                 for b in start..end { body.push(self.undo[b]) }
                 next += 1
@@ -267,14 +318,14 @@ impl EditJob {
         var out = List<u8>()
         out.reserve(EDIT_HEAD_BYTES + body.len())
         put_i32(mut out, self.phase)
-        put_i32(mut out, 0)
+        put_i32(mut out, i32.wrap(self.refused))
         put_i64(mut out, self.done)
         put_i64(mut out, self.total)
         put_i64(mut out, self.changed)
         put_i64(mut out, self.conflicts)
         put_i64(mut out, self.failed)
         put_i64(mut out, next)
-        put_i64(mut out, if self.ended_now() { count } else { 0 })
+        put_i64(mut out, if ready { count } else { 0 })
         out.extend(body)
         return out
     }
@@ -297,11 +348,19 @@ impl Edits {
         return if held >= MAX_EDIT_BYTES { 0 } else { MAX_EDIT_BYTES - held }
     }
 
-    pub fn page(self, plugin: String, id: i64, from: i64, most: usize, room: usize) -> List<u8>? {
+    /// What `plugin`'s edit `id` answers a read, and whether reading on from there forgets rows.
+    pub fn page(self, plugin: String, id: i64, from: i64, most: usize, room: usize) -> (List<u8>, bool)? {
         for j in self.jobs {
-            if j.id == id and j.plugin == plugin { return some(j.page(from, most, room)) }
+            if j.id == id and j.plugin == plugin { return some((j.page(from, most, room), j.stream and from > j.forgotten)) }
         }
         return none
+    }
+
+    /// Forgets the rows of `plugin`'s edit `id` before the `from`th, where it streams them.
+    pub fn forget(mut self, plugin: String, id: i64, from: i64) {
+        for i in 0..self.jobs.len() {
+            if self.jobs[i].id == id and self.jobs[i].plugin == plugin { self.jobs[i].forget(from) }
+        }
     }
 
     /// Stops `plugin`'s edit `id` where it is, or forgets it where it has ended.
@@ -357,12 +416,12 @@ fn an_undo_comes_back_last_first_and_only_once_done() {
     job.replaced(EditRow { x: 1, y: 2, z: -3, expect: 9, state: 1 })
     job.replaced(EditRow { x: 1, y: 2, z: -3, expect: 8, state: 9 })
     edits.jobs.push(job)
-    assert(edits.page("ward", 3, 0, 10, 4096)!.len() == EDIT_HEAD_BYTES, "nothing to undo while it runs")
+    assert(edits.page("ward", 3, 0, 10, 4096)!.0.len() == EDIT_HEAD_BYTES, "nothing to undo while it runs")
     assert(edits.page("other", 3, 0, 10, 4096) == none, "another plugin's")
     edits.end("ward", 3, 100)
-    let page = edits.page("ward", 3, 0, 1, 4096)!
+    let (page, _) = edits.page("ward", 3, 0, 1, 4096)!
     assert(row_at(page, EDIT_HEAD_BYTES)!.0.expect == 8, "last first")
-    assert(row_at(edits.page("ward", 3, 1, 1, 4096)!, EDIT_HEAD_BYTES)!.0.state == 1, "then the first")
+    assert(row_at(edits.page("ward", 3, 1, 1, 4096)!.0, EDIT_HEAD_BYTES)!.0.state == 1, "then the first")
     edits.expire(100 + EDIT_KEPT_TICKS - 1)
     assert(not edits.is_empty() and edits.working() == 0, "kept")
     edits.expire(100 + EDIT_KEPT_TICKS)
@@ -384,9 +443,9 @@ fn edits_are_held_to_what_is_left_to_do_and_undo() {
     edits.jobs[0].replaced(EditRow { x: 0, y: 1, z: 1, state: 1, data: big.copy() })
     edits.jobs[0].replaced(EditRow { x: 2, y: 1, z: 1, state: 1 })
     edits.end("ward", 1, 5)
-    let first = edits.page("ward", 1, 0, 10, 100)!
+    let (first, _) = edits.page("ward", 1, 0, 10, 100)!
     assert(row_at(first, EDIT_HEAD_BYTES)!.0.x == 2 and first.len() == EDIT_HEAD_BYTES + EDIT_BYTES, "the big one waits")
-    let second = edits.page("ward", 1, 1, 10, 100)!
+    let (second, _) = edits.page("ward", 1, 1, 10, 100)!
     assert(row_at(second, EDIT_HEAD_BYTES)!.0.data == big, "the big one alone")
 }
 
@@ -425,4 +484,64 @@ fn rows_of_other_kinds_are_read_back() {
     var cut = List<u8>()
     put_row(mut cut, EditRow { x: 0, y: 0, z: 0, state: 0, kind: ROW_LINE, count: 0 })
     assert(count_rows(cut, 1, 1, 0, 16) == none, "an empty line")
+}
+
+@test
+fn a_streamed_edit_gives_its_rows_in_order_as_it_runs() {
+    var edits = Edits()
+    edits.jobs.push(EditJob { id: 1, plugin: "ward", flags: 2, rate: 10, rows: [], total: 0, stream: true })
+    // Two blocks of a line in each of 20 ticks. A tick's end closes the row it made.
+    var kept = List<List<u8>>()
+    var next = 0i64
+    for tick in 0..20 {
+        for x in 0..2 { edits.jobs[0].replaced(EditRow { x: tick * 2 + x, y: 1, z: 1, expect: 3, state: 2 }) }
+        edits.jobs[0].close_row()
+        let (page, forgets) = edits.page("ward", 1, next, 100, 4096)!
+        assert(forgets == (next > i64(tick) - 1 and tick > 0), "tick {tick} forgets")
+        let (r, end) = row_at(page, EDIT_HEAD_BYTES)!
+        assert(r.kind == ROW_LINE and r.x == tick * 2 and r.count == 2 and end == page.len(), "tick {tick} alone")
+        assert(i64.wrap(u64_at(page, 48)) == i64(tick) + 1 and u64_at(page, 48) == u64_at(page, 56), "rows are counted from the first")
+        kept.push(page)
+        edits.forget("ward", 1, next)
+        next = i64(tick) + 1
+        assert(edits.jobs[0].held() == 28 + 4, "tick {tick} holds {edits.jobs[0].held()}")
+        assert(edits.jobs[0].undo.len() <= 28 * 3, "forgotten rows pile up")
+    }
+    // The same rows again until they're let go of, and none from before.
+    let (again, _) = edits.page("ward", 1, 19, 100, 4096)!
+    assert(again == kept[19], "a row changed after it was read")
+    let (old, forgets) = edits.page("ward", 1, 0, 100, 4096)!
+    assert(old.len() == EDIT_HEAD_BYTES and i64.wrap(u64_at(old, 48)) == 19 and not forgets, "a read from before those kept")
+    // Another plugin's word and a number past the end forget nothing they shouldn't.
+    edits.forget("other", 1, 20)
+    assert(edits.jobs[0].held() == 32, "another plugin's")
+    edits.forget("ward", 1, 5000)
+    assert(edits.jobs[0].held() == 0 and i64.wrap(u64_at(edits.page("ward", 1, 5000, 100, 4096)!.0, 48)) == 20, "past the end")
+    edits.jobs[0].replaced(EditRow { x: 90, y: 1, z: 1, expect: 3, state: 2 })
+    assert(row_at(edits.page("ward", 1, 20, 100, 4096)!.0, EDIT_HEAD_BYTES)!.0.x == 90, "it goes on after")
+    // Those forgotten take no room, though the bytes stay until they're half of it.
+    for x in 0..9 { edits.jobs[0].replaced(EditRow { x: 100 + x * 2, y: 1, z: 1, expect: 3, state: 2 }) }
+    edits.forget("ward", 1, 21)
+    assert(edits.jobs[0].undo.len() == 10 * 24 and edits.jobs[0].held() == 9 * 28, "holds {edits.jobs[0].held()}")
+    assert(row_at(edits.page("ward", 1, 21, 1, 4096)!.0, EDIT_HEAD_BYTES)!.0.x == 100, "the first one left")
+    // One that doesn't stream keeps them all.
+    edits.jobs[0].stream = false
+    edits.forget("ward", 1, 25)
+    assert(edits.jobs[0].held() == 9 * 28, "an ordinary edit's")
+}
+
+@test
+fn refusals_are_counted_apart_and_among_conflicts() {
+    var job = EditJob { id: 1, plugin: "ward", flags: 2, rate: 10, rows: [], total: 0 }
+    job.conflicts += 2
+    for _ in 0..3 { job.refuse() }
+    let page = job.page(0, 0, 4096)
+    assert(i32_at(page, 4) == 3 and i64.wrap(u64_at(page, 32)) == 5, "{i32_at(page, 4)} of {u64_at(page, 32)}")
+    job.refused = 0xFFFFFFFE
+    for _ in 0..3 { job.refuse() }
+    assert(u32.wrap(i32_at(job.page(0, 0, 4096), 4)) == 0xFFFFFFFF, "it stops at its maximum")
+}
+
+fn u64_at(bytes: List<u8>, at: usize) -> u64 {
+    return u64(u32.wrap(i32_at(bytes, at))) | u64(u32.wrap(i32_at(bytes, at + 4))) << 32
 }
