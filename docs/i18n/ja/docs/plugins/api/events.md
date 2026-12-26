@@ -388,7 +388,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_spawn
 
-エンティティがワールドに入る直前です。キャンセルするか取り除くと、入りません。ハンドラーはハンドルを通して、ほかのエンティティと同じように読み書きできます。すべてのハンドラーが終わるまで、誰にも見えません。チャンクやプレイヤーと一緒に保存または生成されたもの、別のディメンションから来るもの、プラグインが自分の呼び出しの途中で出現させたものでは発火しません。
+原因を問わず、エンティティがワールドに現れる直前です。キャンセルすると現れません。まだワールドにはいないため、読み取れるのはこのイベントのハンドラーだけで、ハンドラーが頼んだことは現れた後に行われます。保存済みのチャンクやプレイヤーと一緒に戻るもの、ポータルを通るもの、プレイヤー自身では発火しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -398,26 +398,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | いいえ | エンティティが出現する理由。 |
-| `why` | `str` | いいえ | 出現する理由。`reason` より詳しく、`natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`、プラグインによる `custom`、どれでもない `default` などの語です。今後増えることがあります。1.30 以降のホストが送ります。 省略できます。 |
-| `kind` | `str` | いいえ | その種類（`minecraft:zombie` など）。1.30 以降のホストが送ります。 省略できます。 |
-| `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。1.30 以降のホストが送ります。 省略できます。 |
-| `at` | `vec3` | いいえ | 出現する位置。1.30 以降のホストが送ります。 省略できます。 |
-| `placer` | [`handle:player`](README.md#handles) | いいえ | アイテムから置かれるもの（絵画、額縁、ボート、トロッコ、防具立て、エンドクリスタル、クッション）の場合、それを置くプレイヤー。1.30 以降のホストが送ります。 省略できます。 |
-| `on` | `block_pos` | いいえ | `placer` が置く先のブロック。1.30 以降のホストが送ります。 省略できます。 |
-| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。1.30 以降のホストが送ります。 省略できます。 |
-| `hand` | [`enum:Hand`](types.md#hand) | いいえ | `placer` が使う手。1.30 以降のホストが送ります。 省略できます。 |
-| `stack` | `item` | いいえ | `placer` が持つアイテム。1.30 以降のホストが送ります。 省略できます。 |
-| `made_of` | [`handle:entity`](README.md#handles) | いいえ | これに変わる元のエンティティ。どう変わるかは `why` が示します：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis`、`sheared`。まだそこにいて、キャンセルするとそのまま残ります。1.30 以降のホストが送ります。 省略できます。 |
-| `dropper` | [`handle:entity`](README.md#handles) | いいえ | アイテムの場合、それを落とすエンティティ。1.30 以降のホストが送ります。 省略できます。 |
-| `bolt` | [`handle:entity`](README.md#handles) | いいえ | `made_of` をこれに変える雷。1.30 以降のホストが送ります。 省略できます。 |
-| `spawner` | `block_pos` | いいえ | ブロックから出てくる場合、そのスポナーまたはトライアルスポナー。1.30 以降のホストが送ります。 省略できます。 |
-| `thrower` | [`handle:player`](README.md#handles) | いいえ | アイテムから投げられるもの（雪玉、卵、エンダーパール、ポーション、エンチャントの瓶、ウィンドチャージ、トライデント、ロケット花火）の場合、それを投げるプレイヤー。このとき `hand` と `stack` はそのプレイヤーのものです。1.30 以降のホストが送ります。 省略できます。 |
-| `spends` | `bool` | はい | 投げると `stack` が 1 つ減るかどうか。1.30 以降のホストが送ります。 省略できます。 |
-| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.30 以降のホストが送ります。 省略できます。 |
 
 ## entity_remove
 
-エンティティがワールドからいなくなりました。死んだか、破棄されたか、デスポーンしたか、アンロードされたか、別のワールドへ移ったかです。ティックの終わりに発火します。
+エンティティが死亡、破棄、デスポーンのいずれかで完全にいなくなりました。そのティックのモブの処理がすべて終わってから発火し、いなくなった時点の状態を読み取れるのはこのイベントのハンドラーだけです。チャンクやプレイヤーと一緒にアンロードされるもの、ポータルを通るもの、プレイヤーでは発火しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -425,12 +409,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。もういないため、何だったかは `body` でしかわかりません。 |
-| `reason` | `str` | いいえ | バニラの削除理由。`killed`、`discarded`、`unloaded_to_chunk`、`changed_dimension` のいずれかです。 |
-| `why` | `str` | いいえ | いなくなった理由。`reason` より詳しく、`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world`、`discard` のいずれかです。1.30 以降のホストが送ります。 省略できます。 |
-| `body` | `nbt` | いいえ | 何だったか。`id` と `UUID` を含む保存データです。1.30 以降のホストが送ります。 省略できます。 |
-| `world` | [`handle:world`](README.md#handles) | いいえ | いたワールド。1.30 以降のホストが送ります。 省略できます。 |
-| `at` | `vec3` | いいえ | いた位置。1.30 以降のホストが送ります。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `reason` | `str` | いいえ | バニラの削除理由。`/kill` を含めて倒された場合は `killed`、それ以外は `discarded`。 |
 
 ## entity_damage
 
@@ -1437,7 +1417,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_shoot
 
-プレイヤーかモブが弓かクロスボウを撃つ直前です。撃ち出されるものの `entity_spawn` より前に発火します。キャンセルすると飛翔体はワールドに入りません。矢弾はそれでも消費されます。ここでプラグインが取り除いた飛翔体については、`entity_spawn` は発火しません。
+プレイヤーかモブが弓かクロスボウを撃つ直前です。撃ち出されるものの `entity_coming` より前に発火します。キャンセルすると飛翔体はワールドに入りません。矢弾はそれでも消費されます。ここでプラグインが取り除いた飛翔体については、`entity_coming` は発火しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -1907,7 +1887,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_breed
 
-2 匹の動物か 2 人の村人に子どもが生まれる直前です。キャンセルすると生まれません。`entity_spawn` はこのあとに発火します。卵を産むカメ、カエル、スニッファーでは発火しません。
+2 匹の動物か 2 人の村人に子どもが生まれる直前です。キャンセルすると生まれません。`entity_coming` はこのあとに発火します。卵を産むカメ、カエル、スニッファーでは発火しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -3540,7 +3520,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 ## block_fall
 
-ブロックが落ちる直前です。砂、砂利、金床、足場、鍾乳石などです。そこから生まれる落下中のブロックはまだ存在せず、`entity_spawn` が知らせます。キャンセルすると、隣の何かが変わるまでブロックはそのままです。着地は `entity_change_block` が知らせます。
+ブロックが落ちる直前です。砂、砂利、金床、足場、鍾乳石などです。そこから生まれる落下中のブロックはまだ存在せず、`entity_coming` が知らせます。キャンセルすると、隣の何かが変わるまでブロックはそのままです。着地は `entity_change_block` が知らせます。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -4432,3 +4412,49 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `pos` | `block_pos` | いいえ | ディスペンサー。 |
 | `item` | `item` | いいえ | ハサミ。 |
 | `items` | `list:item` | はい | 刈り取られるもの。 |
+
+## entity_coming
+
+エンティティがワールドに入る直前です。キャンセルするか取り除くと、入りません。ハンドラーはハンドルを通して、ほかのエンティティと同じように読み書きできます。すべてのハンドラーが終わるまで、誰にも見えません。チャンクやプレイヤーと一緒に保存または生成されたもの、別のディメンションから来るもの、プラグインが自分の呼び出しの途中で出現させたものでは発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 336 | 1.30 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | いいえ | エンティティが出現する理由。 |
+| `why` | `str` | いいえ | 出現する理由。`reason` より詳しく、`natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`、プラグインによる `custom`、どれでもない `default` などの語です。今後増えることがあります。 省略できます。 |
+| `kind` | `str` | いいえ | その種類（`minecraft:zombie` など）。 省略できます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。 省略できます。 |
+| `at` | `vec3` | いいえ | 出現する位置。 省略できます。 |
+| `placer` | [`handle:player`](README.md#handles) | いいえ | アイテムから置かれるもの（絵画、額縁、ボート、トロッコ、防具立て、エンドクリスタル、クッション）の場合、それを置くプレイヤー。 省略できます。 |
+| `on` | `block_pos` | いいえ | `placer` が置く先のブロック。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。 省略できます。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | `placer` が使う手。 省略できます。 |
+| `stack` | `item` | いいえ | `placer` が持つアイテム。 省略できます。 |
+| `made_of` | [`handle:entity`](README.md#handles) | いいえ | これに変わる元のエンティティ。どう変わるかは `why` が示します：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis`、`sheared`。まだそこにいて、キャンセルするとそのまま残ります。 省略できます。 |
+| `dropper` | [`handle:entity`](README.md#handles) | いいえ | アイテムの場合、それを落とすエンティティ。 省略できます。 |
+| `bolt` | [`handle:entity`](README.md#handles) | いいえ | `made_of` をこれに変える雷。 省略できます。 |
+| `spawner` | `block_pos` | いいえ | ブロックから出てくる場合、そのスポナーまたはトライアルスポナー。 省略できます。 |
+| `thrower` | [`handle:player`](README.md#handles) | いいえ | アイテムから投げられるもの（雪玉、卵、エンダーパール、ポーション、エンチャントの瓶、ウィンドチャージ、トライデント、ロケット花火）の場合、それを投げるプレイヤー。このとき `hand` と `stack` はそのプレイヤーのものです。 省略できます。 |
+| `spends` | `bool` | はい | 投げると `stack` が 1 つ減るかどうか。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## entity_left
+
+エンティティがワールドからいなくなりました。死んだか、破棄されたか、デスポーンしたか、アンロードされたか、別のワールドへ移ったかです。ティックの終わりに発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 337 | 1.30 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。もういないため、何だったかは `body` でしかわかりません。 |
+| `reason` | `str` | いいえ | バニラの削除理由。`killed`、`discarded`、`unloaded_to_chunk`、`changed_dimension` のいずれかです。 |
+| `why` | `str` | いいえ | いなくなった理由。`reason` より詳しく、`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world`、`discard` のいずれかです。 省略できます。 |
+| `body` | `nbt` | いいえ | 何だったか。`id` と `UUID` を含む保存データです。 省略できます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | いたワールド。 省略できます。 |
+| `at` | `vec3` | いいえ | いた位置。 省略できます。 |

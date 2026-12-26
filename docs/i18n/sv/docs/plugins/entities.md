@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 En handling är ett ord och ett NBT-compound med det den behöver, vars nycklar kan utelämnas där inget annat sägs. En entitet i det är dess handtag som en long, `at` och `to` är listor med tre double-värden, `pos` är en int-array med tre tal och en text är en komponents NBT.
 
-En handling görs direkt, efter det som anropet redan har köat för entiteter, så att det anropet läser härnäst har med resultatet. Den står kvar om anropet misslyckas senare, och plugins får inga händelser om den, förutom att det den skapade utlöser `"entity_spawn"` när anropet är slut. Hanterar en annan plugin `"entity_damage"` väntar även `hurt` till dess, så att den kan stoppa det. Med `after` i compoundet görs den när anropet är slut, och då får plugins händelser.
+En handling görs direkt, efter det som anropet redan har köat för entiteter, så att det anropet läser härnäst har med resultatet. Den står kvar om anropet misslyckas senare, och plugins får inga händelser om den, förutom att det den skapade utlöser `"entity_coming"` när anropet är slut. Hanterar en annan plugin `"entity_damage"` väntar även `hurt` till dess, så att den kan stoppa det. Med `after` i compoundet görs den när anropet är slut, och då får plugins händelser.
 
 I en händelses hanterare är servern mitt i ett steg, så där görs en handling när steget är slut och svaret är `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` och `"player_join"` är undantag: där görs handlingar direkt. En native-plugins handlingar väntar alltid tills dess anrop är slut.
 

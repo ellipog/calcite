@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 Uma ação é uma palavra e um composto NBT com o que ela precisa, cujas chaves podem ser omitidas onde nada mais for dito. Nele, uma entidade é o handle como long, `at` e `to` são listas de três double, `pos` é um array de três int e um texto é o NBT de um componente.
 
-Uma ação é feita na hora, depois do que a chamada já tinha posto na fila para entidades, então o que a chamada ler em seguida inclui o resultado. Ela continua feita se a chamada falhar depois, e os plugins não recebem eventos dela, exceto que o que ela gerou dispara `"entity_spawn"` quando a chamada termina. Se outro plugin trata `"entity_damage"`, `hurt` também espera até lá, para que ele possa impedir. Com `after` no composto, ela é feita quando a chamada termina, e aí os plugins recebem.
+Uma ação é feita na hora, depois do que a chamada já tinha posto na fila para entidades, então o que a chamada ler em seguida inclui o resultado. Ela continua feita se a chamada falhar depois, e os plugins não recebem eventos dela, exceto que o que ela gerou dispara `"entity_coming"` quando a chamada termina. Se outro plugin trata `"entity_damage"`, `hurt` também espera até lá, para que ele possa impedir. Com `after` no composto, ela é feita quando a chamada termina, e aí os plugins recebem.
 
 No handler de um evento, o servidor está no meio de um passo, então ali uma ação é feita quando o passo termina, e a resposta é `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` e `"player_join"` são diferentes: ali as ações são feitas na hora. As ações de um plugin nativo sempre esperam o fim da chamada.
 

@@ -388,7 +388,7 @@ Um jogador está retirando o resultado de uma fabricação.
 
 ## entity_spawn
 
-Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e removê-la também. Um handler pode lê-la e mudá-la pelo identificador como qualquer outra entidade, e ninguém a vê até que todos tenham rodado. Não dispara para o que é salvo ou gerado com um chunk ou um jogador, para o que vem de outra dimensão nem para o que um plugin faz surgir no meio da própria chamada.
+Uma entidade está prestes a chegar a um mundo, seja qual for a origem. Cancelar impede que ela chegue. Ela ainda não está lá: só os manipuladores do evento podem lê-la, e o que eles pedem é feito quando ela já está. O que volta com um chunk salvo ou com um jogador, o que passa por um portal e os próprios jogadores não o disparam.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -398,26 +398,10 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
-| `why` | `str` | não | Por que ela surge, com mais detalhes que `reason`: uma palavra como `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` para a de um plugin, ou `default` quando não é nenhuma delas. Podem surgir outras. Enviado por hosts a partir da 1.30. Opcional. |
-| `kind` | `str` | não | O tipo dela, como `minecraft:zombie`. Enviado por hosts a partir da 1.30. Opcional. |
-| `world` | [`handle:world`](README.md#handles) | não | O mundo dela. Enviado por hosts a partir da 1.30. Opcional. |
-| `at` | `vec3` | não | Onde ela surge. Enviado por hosts a partir da 1.30. Opcional. |
-| `placer` | [`handle:player`](README.md#handles) | não | O jogador que a coloca, para o que é colocado a partir de um item: uma pintura, uma moldura, um barco, um carrinho de mina, um suporte de armaduras, um cristal do End ou uma almofada. Enviado por hosts a partir da 1.30. Opcional. |
-| `on` | `block_pos` | não | O bloco em que `placer` a coloca. Enviado por hosts a partir da 1.30. Opcional. |
-| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Enviado por hosts a partir da 1.30. Opcional. |
-| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que `placer` usa. Enviado por hosts a partir da 1.30. Opcional. |
-| `stack` | `item` | não | O item que `placer` segura. Enviado por hosts a partir da 1.30. Opcional. |
-| `made_of` | [`handle:entity`](README.md#handles) | não | A entidade que se transforma nesta. `why` diz como: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` ou `sheared`. Ela ainda está lá, e fica se isto for cancelado. Enviado por hosts a partir da 1.30. Opcional. |
-| `dropper` | [`handle:entity`](README.md#handles) | não | A entidade que o solta, para um item. Enviado por hosts a partir da 1.30. Opcional. |
-| `bolt` | [`handle:entity`](README.md#handles) | não | O raio que faz `made_of` se transformar nesta. Enviado por hosts a partir da 1.30. Opcional. |
-| `spawner` | `block_pos` | não | O gerador ou o gerador de desafio de onde ela vem, quando é um bloco. Enviado por hosts a partir da 1.30. Opcional. |
-| `thrower` | [`handle:player`](README.md#handles) | não | O jogador que o arremessa, para o que é arremessado a partir de um item: uma bola de neve, um ovo, uma pérola do End, uma poção, um frasco de experiência, uma carga de vento, um tridente ou um foguete de fogos de artifício. Nesse caso, `hand` e `stack` são os dele. Enviado por hosts a partir da 1.30. Opcional. |
-| `spends` | `bool` | sim | Se arremessá-lo gasta um de `stack`. Enviado por hosts a partir da 1.30. Opcional. |
-| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.30. Opcional. |
 
 ## entity_remove
 
-Uma entidade saiu do mundo dela: morta, descartada, sumida, descarregada ou a caminho de outro mundo. Disparado quando o tick termina.
+Uma entidade se foi de vez: morreu, foi descartada ou desapareceu. É disparado depois dos turnos dos mobs daquele tick, e só os manipuladores dele ainda podem ler a entidade, como ela era ao sair. O que é descarregado com o chunk ou com o jogador, o que passa por um portal e os jogadores não o disparam.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -425,12 +409,8 @@ Uma entidade saiu do mundo dela: morta, descartada, sumida, descarregada ou a ca
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. Ela não está mais lá, então só `body` diz o que era. |
-| `reason` | `str` | não | O motivo de remoção do vanilla: `killed`, `discarded`, `unloaded_to_chunk` ou `changed_dimension`. |
-| `why` | `str` | não | Por que ela se foi, com mais detalhes que `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` ou `discard`. Enviado por hosts a partir da 1.30. Opcional. |
-| `body` | `nbt` | não | O que ela era: os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.30. Opcional. |
-| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ela estava. Enviado por hosts a partir da 1.30. Opcional. |
-| `at` | `vec3` | não | Onde ela estava. Enviado por hosts a partir da 1.30. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `reason` | `str` | não | O motivo de remoção do jogo vanilla: `killed`, também com `/kill`, ou `discarded` para todo o resto. |
 
 ## entity_damage
 
@@ -1437,7 +1417,7 @@ Uma entidade que não é um jogador está prestes a mudar um bloco: um enderman 
 
 ## entity_shoot
 
-Um jogador ou uma criatura está prestes a atirar com um arco ou uma besta. Dispara antes do `entity_spawn` do que é atirado. Cancelar impede que o projétil entre no mundo. A munição é gasta mesmo assim. `entity_spawn` não vem para um projétil que um plugin remove aqui.
+Um jogador ou uma criatura está prestes a atirar com um arco ou uma besta. Dispara antes do `entity_coming` do que é atirado. Cancelar impede que o projétil entre no mundo. A munição é gasta mesmo assim. `entity_coming` não vem para um projétil que um plugin remove aqui.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1907,7 +1887,7 @@ Uma poção arremessada quebrou, antes de fazer algo a alguém. Cancelar evita o
 
 ## entity_breed
 
-Dois animais ou aldeões estão prestes a ter um filhote. Cancelar impede que ele nasça. `entity_spawn` vem depois. Não é enviado para os que põem ovos ou desovam: tartarugas, sapos e farejadores.
+Dois animais ou aldeões estão prestes a ter um filhote. Cancelar impede que ele nasça. `entity_coming` vem depois. Não é enviado para os que põem ovos ou desovam: tartarugas, sapos e farejadores.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3540,7 +3520,7 @@ Um suporte de armadura está prestes a quebrar ou a ser morto. Ele ainda está c
 
 ## block_fall
 
-Um bloco está prestes a cair: areia, cascalho, uma bigorna, um andaime, uma estalactite e similares. O bloco em queda que resulta dele ainda não existe, e `entity_spawn` avisa dele. Cancelar deixa o bloco como está, até que algo ao lado dele mude. `entity_change_block` avisa quando ele se assenta.
+Um bloco está prestes a cair: areia, cascalho, uma bigorna, um andaime, uma estalactite e similares. O bloco em queda que resulta dele ainda não existe, e `entity_coming` avisa dele. Cancelar deixa o bloco como está, até que algo ao lado dele mude. `entity_change_block` avisa quando ele se assenta.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -4432,3 +4412,49 @@ Um ejetor está prestes a tosquiar uma criatura à sua frente. Cancelar deixa a 
 | `pos` | `block_pos` | não | O ejetor. |
 | `item` | `item` | não | A tesoura. |
 | `items` | `list:item` | sim | O que sai dela. |
+
+## entity_coming
+
+Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e removê-la também. Um handler pode lê-la e mudá-la pelo identificador como qualquer outra entidade, e ninguém a vê até que todos tenham rodado. Não dispara para o que é salvo ou gerado com um chunk ou um jogador, para o que vem de outra dimensão nem para o que um plugin faz surgir no meio da própria chamada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 336 | 1.30 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
+| `why` | `str` | não | Por que ela surge, com mais detalhes que `reason`: uma palavra como `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` para a de um plugin, ou `default` quando não é nenhuma delas. Podem surgir outras. Opcional. |
+| `kind` | `str` | não | O tipo dela, como `minecraft:zombie`. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dela. Opcional. |
+| `at` | `vec3` | não | Onde ela surge. Opcional. |
+| `placer` | [`handle:player`](README.md#handles) | não | O jogador que a coloca, para o que é colocado a partir de um item: uma pintura, uma moldura, um barco, um carrinho de mina, um suporte de armaduras, um cristal do End ou uma almofada. Opcional. |
+| `on` | `block_pos` | não | O bloco em que `placer` a coloca. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Opcional. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que `placer` usa. Opcional. |
+| `stack` | `item` | não | O item que `placer` segura. Opcional. |
+| `made_of` | [`handle:entity`](README.md#handles) | não | A entidade que se transforma nesta. `why` diz como: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` ou `sheared`. Ela ainda está lá, e fica se isto for cancelado. Opcional. |
+| `dropper` | [`handle:entity`](README.md#handles) | não | A entidade que o solta, para um item. Opcional. |
+| `bolt` | [`handle:entity`](README.md#handles) | não | O raio que faz `made_of` se transformar nesta. Opcional. |
+| `spawner` | `block_pos` | não | O gerador ou o gerador de desafio de onde ela vem, quando é um bloco. Opcional. |
+| `thrower` | [`handle:player`](README.md#handles) | não | O jogador que o arremessa, para o que é arremessado a partir de um item: uma bola de neve, um ovo, uma pérola do End, uma poção, um frasco de experiência, uma carga de vento, um tridente ou um foguete de fogos de artifício. Nesse caso, `hand` e `stack` são os dele. Opcional. |
+| `spends` | `bool` | sim | Se arremessá-lo gasta um de `stack`. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
+
+## entity_left
+
+Uma entidade saiu do mundo dela: morta, descartada, sumida, descarregada ou a caminho de outro mundo. Disparado quando o tick termina.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 337 | 1.30 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. Ela não está mais lá, então só `body` diz o que era. |
+| `reason` | `str` | não | O motivo de remoção do vanilla: `killed`, `discarded`, `unloaded_to_chunk` ou `changed_dimension`. |
+| `why` | `str` | não | Por que ela se foi, com mais detalhes que `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` ou `discard`. Opcional. |
+| `body` | `nbt` | não | O que ela era: os dados salvos com `id` e `UUID`. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ela estava. Opcional. |
+| `at` | `vec3` | não | Onde ela estava. Opcional. |

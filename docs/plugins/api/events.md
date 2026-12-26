@@ -388,7 +388,7 @@ A player is taking a crafting result.
 
 ## entity_spawn
 
-An entity is about to come into its world. Cancelling keeps it out, and so does removing it. A handler can read and change it by its handle as any other entity, and nobody sees it until all have run. Not fired for what's saved or generated with a chunk or a player, for what comes from another dimension, or for what a plugin spawns in the middle of its own call.
+An entity is about to come into a world, whatever brings it. Cancelling keeps it out. It isn't there yet: only the event's handlers can read it, and what they ask for is done once it's there. What comes back with a saved chunk or with a player, what goes through a portal and players themselves don't fire it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -398,26 +398,10 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
-| `why` | `str` | no | Why it spawns, in more detail than `reason`: a word such as `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for a plugin's, or `default` for none of them. More may come. Hosts from 1.21 on send it. Optional. |
-| `kind` | `str` | no | Its type, such as `minecraft:zombie`. Hosts from 1.21 on send it. Optional. |
-| `world` | [`handle:world`](README.md#handles) | no | Its world. Hosts from 1.21 on send it. Optional. |
-| `at` | `vec3` | no | Where it comes. Hosts from 1.21 on send it. Optional. |
-| `placer` | [`handle:player`](README.md#handles) | no | The player who puts it down, for what's put down from an item: a painting, a frame, a boat, a minecart, an armor stand, an end crystal or a cushion. Hosts from 1.21 on send it. Optional. |
-| `on` | `block_pos` | no | The block `placer` puts it down at. Hosts from 1.21 on send it. Optional. |
-| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Hosts from 1.21 on send it. Optional. |
-| `hand` | [`enum:Hand`](types.md#hand) | no | The hand `placer` uses. Hosts from 1.21 on send it. Optional. |
-| `stack` | `item` | no | The item `placer` holds. Hosts from 1.21 on send it. Optional. |
-| `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.21 on send it. Optional. |
-| `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.21 on send it. Optional. |
-| `bolt` | [`handle:entity`](README.md#handles) | no | The lightning that makes `made_of` turn into it. Hosts from 1.21 on send it. Optional. |
-| `spawner` | `block_pos` | no | The spawner or trial spawner it comes from, where that's a block. Hosts from 1.21 on send it. Optional. |
-| `thrower` | [`handle:player`](README.md#handles) | no | The player who throws it, for what's thrown from an item: a snowball, an egg, an ender pearl, a potion, a bottle o' enchanting, a wind charge, a trident or a firework rocket. `hand` and `stack` are theirs then. Hosts from 1.21 on send it. Optional. |
-| `spends` | `bool` | yes | Whether throwing it uses up one of `stack`. Hosts from 1.21 on send it. Optional. |
-| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
 
 ## entity_remove
 
-An entity went out of its world: killed, discarded, despawned, unloaded or off to another world. Fired as the tick ends.
+An entity is gone for good: killed, discarded or despawned. It fires after the mobs' turns in that tick, and only its handlers can still read the entity, as it was when it went. What's unloaded with its chunk or its player, what goes through a portal and players don't fire it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -425,12 +409,8 @@ An entity went out of its world: killed, discarded, despawned, unloaded or off t
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | no | The entity. It's gone, so only `body` says what it was. |
-| `reason` | `str` | no | Vanilla's removal reason: `killed`, `discarded`, `unloaded_to_chunk` or `changed_dimension`. |
-| `why` | `str` | no | Why it went, in more detail than `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` or `discard`. Hosts from 1.21 on send it. Optional. |
-| `body` | `nbt` | no | What it was: its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
-| `world` | [`handle:world`](README.md#handles) | no | The world it was in. Hosts from 1.21 on send it. Optional. |
-| `at` | `vec3` | no | Where it was. Hosts from 1.21 on send it. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `reason` | `str` | no | Vanilla's removal reason: `killed`, by `/kill` too, or `discarded` for all else. |
 
 ## entity_damage
 
@@ -1437,7 +1417,7 @@ An entity that isn't a player is about to change a block: an enderman takes or l
 
 ## entity_shoot
 
-A player or a mob is about to shoot a bow or a crossbow. Fired before `entity_spawn` of what it shoots. Cancelling keeps the projectile out of the world. What was drawn is used up all the same. `entity_spawn` doesn't follow for a projectile that a plugin removes here.
+A player or a mob is about to shoot a bow or a crossbow. Fired before `entity_coming` of what it shoots. Cancelling keeps the projectile out of the world. What was drawn is used up all the same. `entity_coming` doesn't follow for a projectile that a plugin removes here.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1907,7 +1887,7 @@ A thrown potion broke, before it does anything to anybody. Cancelling keeps its 
 
 ## entity_breed
 
-Two animals or villagers are about to have a baby. Cancelling keeps it from being born. `entity_spawn` comes after. Not fired for those that lay eggs or spawn: turtles, frogs and sniffers.
+Two animals or villagers are about to have a baby. Cancelling keeps it from being born. `entity_coming` comes after. Not fired for those that lay eggs or spawn: turtles, frogs and sniffers.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3540,7 +3520,7 @@ An armor stand is about to break or be killed. It still has what it wears. Cance
 
 ## block_fall
 
-A block is about to fall: sand, gravel, an anvil, scaffolding, a stalactite and the like. The falling block that comes of it isn't there yet, and `entity_spawn` tells of it. Cancelling leaves the block as it is, until something beside it changes. `entity_change_block` tells of it landing.
+A block is about to fall: sand, gravel, an anvil, scaffolding, a stalactite and the like. The falling block that comes of it isn't there yet, and `entity_coming` tells of it. Cancelling leaves the block as it is, until something beside it changes. `entity_change_block` tells of it landing.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -4432,3 +4412,49 @@ A dispenser is about to shear a mob in front of it. Cancelling leaves the mob an
 | `pos` | `block_pos` | no | The dispenser. |
 | `item` | `item` | no | The shears. |
 | `items` | `list:item` | yes | What comes off it. |
+
+## entity_coming
+
+An entity is about to come into its world. Cancelling keeps it out, and so does removing it. A handler can read and change it by its handle as any other entity, and nobody sees it until all have run. Not fired for what's saved or generated with a chunk or a player, for what comes from another dimension, or for what a plugin spawns in the middle of its own call.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 336 | 1.30 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
+| `why` | `str` | no | Why it spawns, in more detail than `reason`: a word such as `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for a plugin's, or `default` for none of them. More may come. Hosts from 1.21 on send it. Optional. |
+| `kind` | `str` | no | Its type, such as `minecraft:zombie`. Hosts from 1.21 on send it. Optional. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. Hosts from 1.21 on send it. Optional. |
+| `at` | `vec3` | no | Where it comes. Hosts from 1.21 on send it. Optional. |
+| `placer` | [`handle:player`](README.md#handles) | no | The player who puts it down, for what's put down from an item: a painting, a frame, a boat, a minecart, an armor stand, an end crystal or a cushion. Hosts from 1.21 on send it. Optional. |
+| `on` | `block_pos` | no | The block `placer` puts it down at. Hosts from 1.21 on send it. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Hosts from 1.21 on send it. Optional. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand `placer` uses. Hosts from 1.21 on send it. Optional. |
+| `stack` | `item` | no | The item `placer` holds. Hosts from 1.21 on send it. Optional. |
+| `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.21 on send it. Optional. |
+| `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.21 on send it. Optional. |
+| `bolt` | [`handle:entity`](README.md#handles) | no | The lightning that makes `made_of` turn into it. Hosts from 1.21 on send it. Optional. |
+| `spawner` | `block_pos` | no | The spawner or trial spawner it comes from, where that's a block. Hosts from 1.21 on send it. Optional. |
+| `thrower` | [`handle:player`](README.md#handles) | no | The player who throws it, for what's thrown from an item: a snowball, an egg, an ender pearl, a potion, a bottle o' enchanting, a wind charge, a trident or a firework rocket. `hand` and `stack` are theirs then. Hosts from 1.21 on send it. Optional. |
+| `spends` | `bool` | yes | Whether throwing it uses up one of `stack`. Hosts from 1.21 on send it. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
+
+## entity_left
+
+An entity went out of its world: killed, discarded, despawned, unloaded or off to another world. Fired as the tick ends.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 337 | 1.30 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. It's gone, so only `body` says what it was. |
+| `reason` | `str` | no | Vanilla's removal reason: `killed`, `discarded`, `unloaded_to_chunk` or `changed_dimension`. |
+| `why` | `str` | no | Why it went, in more detail than `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` or `discard`. Hosts from 1.21 on send it. Optional. |
+| `body` | `nbt` | no | What it was: its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
+| `world` | [`handle:world`](README.md#handles) | no | The world it was in. Hosts from 1.21 on send it. Optional. |
+| `at` | `vec3` | no | Where it was. Hosts from 1.21 on send it. Optional. |
