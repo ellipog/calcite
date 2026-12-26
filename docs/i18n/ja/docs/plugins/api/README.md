@@ -7,7 +7,7 @@ description: Calcite のプラグイン API の仕組み。呼び出し規約、
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.27。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.28。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -150,7 +150,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `live` | 14 | 1.22 | live インスタンス。ワールド生成と生パケットの呼び出しを除く、プラグインの呼び出しの間で残るメモリと、ワールドを即座に読み取り変更する関数です。ネイティブプラグインだけが使えます。 |
 | `feature_types` | 15 | 1.22 | データパックがワールド生成で使える、プラグインの地物タイプ。`trusted-plugins` のネイティブライブラリでも使えますが、`worldgen` は使えません。 |
 | `data_folder` | 13 | 1.20 | プラグインがその場で読み書きする `plugins/` 内の 1 つのフォルダー。Java プラグインだったときに使っていたフォルダーなど。 |
-| `web` | 16 | 1.27 | サーバー自身のポート、または運営者が設定したポートで公開し、同じマシンのプログラムが応答するウェブページ。`plugin-web=false` のサーバーにはありません。 |
+| `web` | 16 | 1.28 | サーバー自身のポート、または運営者が設定したポートで公開し、同じマシンのプログラムが応答するウェブページ。`plugin-web=false` のサーバーにはありません。 |
 
 ## 権限 {#capabilities}
 

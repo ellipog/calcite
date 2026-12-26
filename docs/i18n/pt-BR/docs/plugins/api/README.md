@@ -7,7 +7,7 @@ description: Como funciona a API de plugins do Calcite, com a convenção de cha
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.27, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.28, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -150,7 +150,7 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 | `live` | 14 | 1.22 | Uma instância live: memória que dura entre as chamadas do plugin, exceto as de geração do mundo e as de pacotes brutos, e funções que leem e alteram o mundo na hora. Só para plugins nativos. |
 | `feature_types` | 15 | 1.22 | Tipos de característica do plugin que os pacotes de dados podem usar na geração do mundo. Uma biblioteca nativa em `trusted-plugins` também a tem, embora não tenha `worldgen`. |
 | `data_folder` | 13 | 1.20 | Uma pasta em `plugins/` que um plugin lê e grava na hora, como a que ele tinha quando era um plugin Java. |
-| `web` | 16 | 1.27 | Páginas web na própria porta do servidor, ou em uma que o operador configurar, respondidas por um programa desta máquina. Um servidor com `plugin-web=false` não tem este recurso. |
+| `web` | 16 | 1.28 | Páginas web na própria porta do servidor, ou em uma que o operador configurar, respondidas por um programa desta máquina. Um servidor com `plugin-web=false` não tem este recurso. |
 
 ## Capacidades {#capabilities}
 

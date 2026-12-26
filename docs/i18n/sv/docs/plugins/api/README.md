@@ -7,7 +7,7 @@ description: Så fungerar plugin-API:et i Calcite, med anropskonvention, version
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.27, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.28, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -150,7 +150,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `live` | 14 | 1.22 | En liveinstans: minne som varar mellan pluginens anrop, utom de för worldgen och råpaket, och funktioner som läser och ändrar världen direkt. Bara native-pluginer. |
 | `feature_types` | 15 | 1.22 | Feature-typer från pluginen som datapaket kan använda i världsgenereringen. Ett native-bibliotek i `trusted-plugins` har det också, men inte `worldgen`. |
 | `data_folder` | 13 | 1.20 | En mapp i `plugins/` som en plugin läser och skriver direkt, till exempel den den hade som Java-plugin. |
-| `web` | 16 | 1.27 | Webbsidor på serverns egen port, eller på en port som operatören anger, som ett program på den här maskinen svarar på. En server med `plugin-web=false` har den inte. |
+| `web` | 16 | 1.28 | Webbsidor på serverns egen port, eller på en port som operatören anger, som ett program på den här maskinen svarar på. En server med `plugin-web=false` har den inte. |
 
 ## Behörigheter {#capabilities}
 

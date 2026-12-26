@@ -75,6 +75,7 @@ import std.plugin.{Stop}
 import plugin.mining_views.{CAUSE_DIG, CAUSE_EDIT, CAUSE_NEAR, CAUSE_RAY, CAUSE_REFRESH, VisibilityLease, VisibilitySnapshot, PresentationCause, MiningViews, RepairTally, Presentation, VIEW_ABORT, VIEW_MINED, VIEW_START, VIEW_STOP}
 import server.mining_samples.{sparse_samples}
 import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
@@ -14917,6 +14918,28 @@ impl Network {
     /// Sets the players known by name, from usercache.json (CAL-361).
     pub fn set_users(mut self, users: own UserCache) {
         self.users = users
+        if self.saving != none { self.users.hands_over() }
+    }
+
+    // `UserCache.add`, now, with the file left to the saver (D2706).
+    fn user_known(mut self, named: Named) {
+        self.users.add(named, self.clock.unix_ms)
+        self.save_users()
+    }
+
+    // `UserCache.resolved`, with the file left to the saver.
+    fn user_resolved(mut self, name: String, found: Named?, now: i64) -> Named? {
+        let known = self.users.resolved(name, found, now)
+        self.save_users()
+        return known
+    }
+
+    // Hands the saver usercache.json where it's to be written.
+    fn save_users(mut self) {
+        // Without a saver the change stays noted, for the next time.
+        let saving = mut self.saving else return
+        let known = self.users.take_unsaved() else return
+        saving.save(Save.Users(Shared(known)))
     }
 
     pub fn set_access(mut self, access: own Access) {
@@ -19473,6 +19496,10 @@ impl Network {
         saving.save(save)
         self.saving = some(saving)
     }
+
+    /// For a test: the chunk IO thread of the level `d` keeps `most` of the saves that their store didn't
+    /// take (CAL-3083).
+    pub fn keep_lost_for_test(mut self, d: usize, most: usize) { self.levels[d].keep_lost_for_test(most) }
 
     /// For a test: what the chunk IO thread of the level `d` holds, if it's started (CAL-2891).
     pub fn chunk_io_for_test(mut self, d: usize) -> IoDiag? {
@@ -41980,6 +42007,34 @@ impl Network {
         return self.located_region_event(d, event, fields, i32.saturate(entity.x.floor()), i32.saturate(entity.z.floor()), some(entity), client)
     }
 
+    // Ask once per player shot, before adding the body. The same add functions also
+    // restore projectiles and move them between levels. Neither is a new launch.
+    fn launch_event(mut self, con: mut Connection, id: i32, body: mut Body, stack: Tag) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_PROJECTILE_LAUNCH) { return true }
+        let shooter = player_handle(mut con.player, mut self.plugin_entities)
+        // One who has left has no handle to tell. The shot goes as without a plugin.
+        if shooter == 0 { return true }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("projectile"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("shooter"), Tag.Long(i64.wrap(shooter)))
+        if stack != Tag.End { fields.insert(String("item"), Tag.Str(stack_item(some(stack.copy())))) }
+        fields.insert(String("pos"), Tag.List([Tag.Double(body.x), Tag.Double(body.y), Tag.Double(body.z)]))
+        fields.insert(String("velocity"), Tag.List([Tag.Double(body.vx), Tag.Double(body.vy), Tag.Double(body.vz)]))
+        let outcome = self.client_player_event(mut con, EVENT_PROJECTILE_LAUNCH, fields)
+        if outcome.cancelled { return false }
+        let Tag.List(v) = outcome.field("velocity") else return true
+        if v.len() != 3 { return true }
+        let Tag.Double(x) = v[0] else return true
+        let Tag.Double(y) = v[1] else return true
+        let Tag.Double(z) = v[2] else return true
+        if x.is_finite() and y.is_finite() and z.is_finite() {
+            body.vx = x
+            body.vy = y
+            body.vz = z
+        }
+        return true
+    }
+
     // Plugins asked, `projectile_hit`, about what the projectile `id` of the level `d` met before
     // anything comes of it, the entity `target`, an ender dragon for its part, else the block at
     // `pos`: whether it hits it (CAL-2763). What they ask for in the level as they hear of it is
@@ -47269,7 +47324,7 @@ impl Network {
             some(n) => n.name,
             none => profile.name.copy(),
         }
-        self.users.add(Named { id: profile.id, name: profile.name.copy() }, self.clock.unix_ms)
+        self.user_known(Named { id: profile.id, name: profile.name.copy() })
         let joined = if profile.name.to_lower_root() == old_name.to_lower_root() {
             Component.translatable("multiplayer.player.joined", [self.player_name(profile)]).colored("yellow")
         } else {
@@ -50235,6 +50290,14 @@ impl Network {
         let done = con.player.advancements.award(a.value, at, criterion, now)
         if not done.finished {
             return done.granted
+        }
+        // Only the criterion that completes this advancement reaches here. Rewards may wait
+        // for the level's entities, so notify now while the criterion is still known.
+        if self.dry == none and self.plugins_listen(EVENT_PLAYER_ADVANCEMENT_AWARDED) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("advancement"), Tag.Str(a.value.all[at].id.copy()))
+            fields.insert(String("criterion"), Tag.Str(criterion.copy()))
+            _ = self.client_player_event(mut con, EVENT_PLAYER_ADVANCEMENT_AWARDED, fields)
         }
         if self.grant_waits(con.player.dim, a.value, at) {
             self.held_grants.push(HeldGrant { player: con.player.entity_id, advancements: a, at: at })
@@ -93665,7 +93728,7 @@ impl Network {
                 found = some(Named { id: id, name: named })
             }
         }
-        if let resolved = self.users.resolved(owner.copy(), found, now) {
+        if let resolved = self.user_resolved(owner.copy(), found, now) {
             for e in lines {
                 self.logs.push(e.copy())
             }
@@ -93682,7 +93745,7 @@ impl Network {
             for looked in self.ask(page, mut lines) {
                 match looked {
                     Looked.Found(id, name) => {
-                        self.users.add(Named { id: id, name: name.copy() }, self.clock.unix_ms)
+                        self.user_known(Named { id: id, name: name.copy() })
                         if first == none {
                             first = some(id)
                         }
@@ -132609,7 +132672,7 @@ impl Network {
                 f.id = some(known.id)
             } else if let a = self.services.ask_named(f.name, mut lines, self.link) {
                 f.asked.push(a)
-            } else if let r = self.users.resolved(f.name, none, now) {
+            } else if let r = self.user_resolved(f.name, none, now) {
                 f.id = some(r.id)
             } else {
                 f.done = true
@@ -132659,7 +132722,8 @@ impl Network {
                 if let (id, named) = named_answer(f.name, mut asked, mut lines, mut self.link) {
                     found = some(Named { id: id, name: named })
                 }
-                match self.users.resolved(f.name, found, self.clock.unix_ms) {
+                let now = self.clock.unix_ms
+                match self.user_resolved(f.name, found, now) {
                     some(r) => {
                         f.id = some(r.id)
                         match self.services.ask_profile(r.id, mut lines, self.link) {
@@ -137877,7 +137941,7 @@ impl Network {
                         self.logs.push(e.copy())
                     }
                 }
-                let resolved = self.users.resolved(name, found, now) else fail Failure.alone(Component.translatable("argument.player.unknown", []))
+                let resolved = self.user_resolved(name, found, now) else fail Failure.alone(Component.translatable("argument.player.unknown", []))
                 out.push(resolved)
             },
         }
@@ -146138,6 +146202,12 @@ impl Network {
 
     pub fn get_fill_sent_scans_for_test(self) -> u64 {
         return self.fill_sent_scans_for_test
+    }
+
+    /// Has `to` sent each chunk that level `d`'s generator decorates, in the order they're done.
+    /// Call it before the first chunk is asked for (CAL-3345).
+    pub fn tell_decorated_for_test(mut self, d: usize, to: own Sender<ChunkPos>) {
+        self.levels[d].tell_decorated_for_test(to)
     }
 
     pub fn chunk_full_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
@@ -155882,13 +155952,15 @@ impl Network {
         var thrown = ThrownItem.thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         thrown.lingering = lingering
         thrown.shoot_from_rotation(con.player.y_rot, con.player.x_rot, -20.0f32, 0.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, thrown)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut thrown.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, thrown)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -157173,13 +157245,15 @@ impl Network {
             a.sound = String("minecraft:item.crossbow.hit")
             a.shoot(f64(shot.x), f64(shot.y), f64(shot.z), power, 1.0f32)
             self.crossbow_shot_heard(mut con, i)
-            self.thrower = some((owner, con.player.entity_id))
-            self.add_arrow(d, a)
-            self.thrower = none
-            if not con.player.removed {
-                self.item_sees(d, id, mut con)
+            if self.launch_event(mut con, id, mut a.body, item) {
+                self.thrower = some((owner, con.player.entity_id))
+                self.add_arrow(d, a)
+                self.thrower = none
+                if not con.player.removed {
+                    self.item_sees(d, id, mut con)
+                }
+                _ = self.projectile_spawned_by(mut con, d, id, item.copy(), some(crossbow.copy()), none)
             }
-            _ = self.projectile_spawned_by(mut con, d, id, item.copy(), some(crossbow.copy()), none)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
             let now = held_in(con, hand) else break
             if count_of(now.copy()) <= 0 {
@@ -157232,16 +157306,18 @@ impl Network {
         let (sx, sy, sz) = shot
         r.shoot(sx, sy, sz, power, 1.0f32)
         self.crossbow_shot_heard(mut con, index)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, r)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut r.body, stack) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, r)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            // The launcher identifies the item to observers. Rockets still
+            // have no weapon argument for vanilla enchantment processing.
+            let launcher = if self.hooks.has(EVENT_PLAYER_ACTION) { stack_item(some(crossbow.copy())) } else { String() }
+            _ = self.projectile_spawned_by(mut con, d, id, stack.copy(), none, none, launcher: launcher)
         }
-        // The launcher identifies the item to observers. Rockets still
-        // have no weapon argument for vanilla enchantment processing.
-        let launcher = if self.hooks.has(EVENT_PLAYER_ACTION) { stack_item(some(crossbow.copy())) } else { String() }
-        _ = self.projectile_spawned_by(mut con, d, id, stack.copy(), none, none, launcher: launcher)
     }
 
     // `BowItem.use` of the bow in the player's hand `hand` (CAL-214): where they've something to
@@ -157415,13 +157491,15 @@ impl Network {
                 a.set_crit(true)
             }
             a.shoot_from_rotation(con.player.y_rot + angle, con.player.x_rot, 0.0f32, power, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-            self.thrower = some((owner, con.player.entity_id))
-            self.add_arrow(d, a)
-            self.thrower = none
-            if not con.player.removed {
-                self.item_sees(d, id, mut con)
+            if self.launch_event(mut con, id, mut a.body, item) {
+                self.thrower = some((owner, con.player.entity_id))
+                self.add_arrow(d, a)
+                self.thrower = none
+                if not con.player.removed {
+                    self.item_sees(d, id, mut con)
+                }
+                _ = self.projectile_spawned_by(mut con, d, id, item.copy(), some(bow.copy()), none)
             }
-            _ = self.projectile_spawned_by(mut con, d, id, item.copy(), some(bow.copy()), none)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
             let now = held_in(con, hand) else break
             if count_of(now.copy()) <= 0 {
@@ -158240,17 +158318,20 @@ impl Network {
         let id = self.take_entity_id()
         let seed = self.entity_seed(id)
         let eyes = eyes_of(con.player)
-        let hook = ThrownItem.hook_cast(id, seed, x, y + eyes, z, con.player.y_rot, con.player.x_rot, owner, luck, lure)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, hook)
-        self.thrower = none
-        con.player.fishing = some(id)
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        var hook = ThrownItem.hook_cast(id, seed, x, y + eyes, z, con.player.y_rot, con.player.x_rot, owner, luck, lure)
+        var worn = false
+        if self.launch_event(mut con, id, mut hook.body, Tag.End) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, hook)
+            self.thrower = none
+            con.player.fishing = some(id)
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            // What its enchantments wear is the rod in their hand, `spawnProjectile`'s `itemStack`
+            // (CAL-681).
+            worn = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand), cast: true)
         }
-        // What its enchantments wear is the rod in their hand, `spawnProjectile`'s `itemStack`
-        // (CAL-681).
-        let worn = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand), cast: true)
         con.player.stats.award(String("minecraft:used"), String("minecraft:fishing_rod"), 1)
         // `ITEM_INTERACT_START` of the rod as it's left, `causeUseVibration` (CAL-635, CAL-681).
         if let left = held_in(con, hand) {
@@ -159106,13 +159187,15 @@ impl Network {
         // Among the thrower's pearls, as `setOwner` registers it (D580).
         pearl.registered = con.player.serial
         pearl.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, pearl)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut pearl.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, pearl)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -159140,13 +159223,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var ball = ThrownItem.snowball_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         ball.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, ball)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut ball.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, ball)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -159169,13 +159254,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var ball = ThrownItem.ice_ball_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         ball.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, ball)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut ball.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, ball)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -159201,13 +159288,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var egg = ThrownItem.egg_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         egg.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, egg)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut egg.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, egg)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -159281,13 +159370,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var bottle = ThrownItem.xp_bottle_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         bottle.shoot_from_rotation(con.player.y_rot, con.player.x_rot, -20.0f32, 0.7f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, bottle)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut bottle.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, bottle)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -159334,13 +159425,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var charge = Fireball.wind_thrown(id, seed, x, y + eyes, z, owner)
         shoot_body_from(mut charge.body, con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_fireball(d, charge)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut charge.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_fireball(d, charge)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         var random = self.levels[d].lend_level_random()
         let pitch = 0.4f32 / (random.next_float() * 0.4f32 + 0.8f32)
         self.levels[d].give_back_level_random(random)
@@ -170244,9 +170337,10 @@ fn update_options(data: mut EntityData, information: ClientInformation) {
 // A handler must have the chance to veto the transfer. If an item is too
 // large to frame, leave it with its owner or on the ground.
 // A dose, a hurt, a heal or an orb can arrive inside an entity's step or with its player taken out
-// of their slot, so what its handlers ask for waits until that step ends.
+// of their slot. An advancement can finish in the same step, and a launch can happen while an
+// item is being used. In each case wait for the step to end before applying handler writes.
 fn defers_writes(event: u32) -> bool {
-    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN
+    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH
 }
 
 // `owners` with one region for those of `chunks` of the dimension `d` that none owns: that of the
@@ -170262,7 +170356,7 @@ fn lent_chunks(owners: own Shared<Owners>?, d: usize, chunks: List<(i32, i32)>) 
 }
 
 fn missed_player_event(event: u32) -> EventOutcome {
-    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM
+    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }
 
@@ -175180,7 +175274,7 @@ impl Admin for Network {
                 self.logs.push(e.copy())
             }
         }
-        return self.users.resolved(wanted, found, now)
+        return self.user_resolved(wanted, found, now)
     }
 
     // `PlayerList.remove`, as `players/kick` takes the player out of the list before it

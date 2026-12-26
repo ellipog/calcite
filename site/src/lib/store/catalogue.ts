@@ -38,7 +38,7 @@ export function bundleUrl(release: ProjectRelease): string | null {
 /** Unix seconds as the YYYY-MM-DD day the store shows, in UTC. */
 export const ymd = (seconds: number) => new Date(Math.floor(seconds) * 1000).toISOString().slice(0, 10);
 
-/** A project from its releases, newest first. A port's newest release puts it under Mod Ports. */
+/** A project from its releases, newest first. Whether it's a mod port is up to the newest. */
 export function projectOf(releases: ApiListing[], locale: Locale = 'en'): Project {
 	const latest = releases[0];
 	return {
@@ -56,15 +56,8 @@ export function projectOf(releases: ApiListing[], locale: Locale = 'en'): Projec
 	};
 }
 
-/** Each ID's newest release as a project, by tab, in the order given. */
-export function catalogueOf(listings: ApiListing[], locale: Locale = 'en'): Record<Tab, Project[]> {
-	const out: Record<Tab, Project[]> = { plugins: [], ports: [] };
+/** Each ID's newest release as a project, in the order given. */
+export function catalogueOf(listings: ApiListing[], locale: Locale = 'en'): Project[] {
 	const seen = new Set<string>();
-	for (const l of listings) {
-		if (seen.has(l.id)) continue;
-		seen.add(l.id);
-		const p = projectOf([l], locale);
-		out[p.tab].push(p);
-	}
-	return out;
+	return listings.filter((l) => !seen.has(l.id) && seen.add(l.id)).map((l) => projectOf([l], locale));
 }
