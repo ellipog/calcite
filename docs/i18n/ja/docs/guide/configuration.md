@@ -17,7 +17,7 @@ Calcite サーバーのフォルダ構成はバニラサーバーと同じであ
 
 | 設定 | 内容 |
 | --- | --- |
-| `server-ip`, `server-port` | 待ち受けアドレスとポート。デフォルトは 25565 |
+| `server-ip`, `server-port` | 待ち受けアドレスとポート。`server-ip` を空欄にすると、すべての IPv4 アドレスと IPv6 アドレスで待ち受けます。ポートのデフォルトは 25565 |
 | `online-mode` | Mojang でプレイヤーのアカウントを検証します。デフォルトは有効 |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | サーバーリストに表示される情報 |
 | `enable-legacy-status`, `status-contact-details` | 1.7 より前のクライアントのサーバーリストに応答するかどうか（デフォルトは有効）と、ステータスと一緒に送る連絡先 |

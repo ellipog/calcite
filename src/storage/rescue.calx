@@ -188,7 +188,8 @@
 ///
 /// **Plugins' data** (D36, CAL-1564) is journaled too: a record keyed `plugins-data/<plugin>/...`,
 /// its payload the file as `plugin.storage` writes it, or nothing for one whose records are all
-/// gone, is replayed into `plugins-data/` beside the world's folder, not inside it.
+/// gone, is replayed into `plugins-data/` beside the world's folder, not inside it. What a removal cut
+/// short left there is removed once the recovery is done.
 module storage.rescue
 
 import java.uuid.{Uuid}
@@ -2695,6 +2696,44 @@ pub fn mark_past(world: String, id: String) ! String {
     }
 }
 
+/// Says in the world's folder that the journals in `rescue` which a storage provider's stores keep themselves
+/// are the world's, though they don't know its `level.dat`: only the saver's know the newest, and those are
+/// gone. What's in them is told apart by its revisions, so none of it counts as older for that. Whether it's
+/// said of each (CAL-3265).
+pub fn mark_stores_past(world: String, rescue: String) -> bool {
+    let ok(all) = listed_journals(rescue) else return false
+    var said = true
+    for (prefix, _, file) in all {
+        if not prefix.starts_with(PROVIDER_PREFIX) and not prefix.starts_with(SECTION_PREFIX) { continue }
+        let format = if prefix.starts_with(SECTION_PREFIX) { SECTION_FORMAT } else { PROVIDER_FORMAT }
+        let ok(m) = metadata(file.copy()) else {
+            said = false
+            continue
+        }
+        // Its header is all that's needed.
+        let ok(start) = read_part(file, 0, usize.wrap(m.size.min(4096))) else {
+            said = false
+            continue
+        }
+        let h = read_journal_format(start, format).header else {
+            said = false
+            continue
+        }
+        let mark = join(world.copy(), "{PAST}{h.id}-{PAST_ALL}")
+        if exists(mark.copy()) { continue }
+        let temp = "{mark}{PART}"
+        if let err(_) = write_parts(temp.copy(), [], true) {
+            said = false
+            continue
+        }
+        if let err(_) = rename_synced(temp.copy(), mark) {
+            forget(temp)
+            said = false
+        }
+    }
+    return said
+}
+
 /// Says that nothing the journal `id` holds is newer than the world, once everything is written past
 /// it. Where that can't be said, what `mark_past` said still holds.
 pub fn mark_all_past(world: String, id: String) {
@@ -2733,6 +2772,26 @@ fn marks_in(world: String) -> List<Past> ! String {
 fn clear_cut_journals(rescue: String) {
     let ok(names) = listed(rescue.copy()) else return
     for name in names { if name.ends_with(".bin.tmp") or name.ends_with(".bin.gone") { forget(join(rescue.copy(), name.copy())) } }
+}
+
+// What a removal of a plugin's data file cut short left beside it, as `remove_for_good` names it. Nothing reads
+// it, but it would stay on the disk, and in each backup, with what the plugin has removed (CAL-3310). Only beside
+// a name the journal gives such a file, and never a folder. A link inside a plugin's folder isn't followed.
+fn clear_cut_removals(world: String) {
+    let base = join(path.parent_dir(world) ?? String("."), String(PLUGIN_FOLDER))
+    let ok(plugins) = list(base.copy()) else return
+    for plugin in plugins {
+        let folder = join(base.copy(), plugin.copy())
+        // One that can't be read is left for the next start, and the others aren't.
+        let ok(found) = walk(folder.copy()) else continue
+        for e in found {
+            if e.kind != Kind.File { continue }
+            let stem = e.path.trim_suffix(REMOVED).trim_suffix(REMOVING)
+            if stem == e.path { continue }
+            let rel = stem[folder.len() + 1..].replace("\\", "/")
+            if let Target.Plugin(_) = target_of("{PLUGIN_FOLDER}/{plugin}/{rel}") { forget(e.path.copy()) }
+        }
+    }
 }
 
 // The marks removed from the world's folder, once no journal is there that they could be of.
@@ -2867,6 +2926,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         if not previewed {
             forget_marks(rescue, world)
             clear_cut_journals(rescue)
+            clear_cut_removals(world)
         }
         return result
     }
@@ -4632,18 +4692,23 @@ pub fn remove_plugin_file(file: String, anew: bool) ! FsError {
     try remove_for_good(file, mut stores)
 }
 
+// What a plugin's data file is called once it's moved to be removed, and the empty one moved in place of a file
+// that seems to be gone.
+const REMOVED: str = ".gone"
+const REMOVING: str = ".going"
+
 // Removes a plugin's data file, and has the disk know it before the journal is let go of. A removal alone isn't
 // there once another folder is synced, on btrfs for one, so after a power cut the file would be back with nothing
 // left to remove it. So it's moved first, which syncs its folder. One that's gone already may only seem to be,
 // so a file made for that is moved in its place (CAL-3208). After a power cut the moved one may be back, which
-// nothing reads.
+// nothing reads and the next start removes.
 fn remove_for_good<S: RecoveryStores>(file: String, stores: mut S) ! FsError {
-    let aside = "{file}.gone"
+    let aside = "{file}{REMOVED}"
     var from = file.copy()
     if try file_kind(file.copy()) == none {
         // With no folder there's no file in it.
         if not is_dir(path.parent_dir(file.copy()) ?? String(".")) { return }
-        from = "{file}.going"
+        from = "{file}{REMOVING}"
         if let err(e) = write_anew(from, List<u8>()) {
             forget(from)
             fail e
@@ -6065,23 +6130,24 @@ impl JournalReplay for LiveProviderJournal {
     }
 
     fn sync_sections_encoded_batch(mut self, id: StoreId, items: own List<(ChunkPos, SectionEntry?, List<u8>)>) -> List<JournalWrite> ! String {
+        var pending = items
+        return try self.sync_sections_encoded_batch_or_restore(id, mut pending)
+    }
+
+    fn sync_sections_encoded_batch_or_restore(mut self, id: StoreId, items: mut List<(ChunkPos, SectionEntry?, List<u8>)>) -> List<JournalWrite> ! String {
         if items.is_empty() { return List<JournalWrite>() }
         if id.world != self.live.world or id.dimension != self.dimension { fail "the journal belongs to another store" }
         let names = id.dimension.split(":")
         if names.len() != 2 { fail "invalid provider dimension" }
         let folder = "dimensions/{names[0]}/{names[1]}/region"
         let count = items.len()
-        var pending = items
-        pending.reverse()
-        var meta = List<(ChunkPos, SectionEntry?)>()
-        var entries = List<(String, u64, List<u8>)>()
-        var force = List<bool>()
+        // Validate every item before taking payloads out of `items` so a mid-batch failure leaves
+        // `items` completely intact in its original order.
+        var keys = List<String>()
         var kinds = List<u8>()
-        meta.reserve(count)
-        entries.reserve(count)
-        force.reserve(count)
+        keys.reserve(count)
         kinds.reserve(count)
-        while let (pos, entry, payload) = pending.pop() {
+        for (pos, entry, payload) in items {
             let key = spatial_key(folder.copy(), pos)
             if not section_key(key) { fail "a section entry needs a chunk record key" }
             if payload.len() > usize(4294967295u32) - key.len() - RECORD_HEAD - BATCH_HEAD {
@@ -6090,11 +6156,22 @@ impl JournalReplay for LiveProviderJournal {
             // What a restart couldn't read would stop it from reading any save after this one.
             let (base, revision, snapshot) = if let e = entry { (e.base, e.revision, e.snapshot) } else { (0u64, 1u64, true) }
             if (try validate_section_entry(payload, snapshot)) != (base, revision) { fail "the section journal has mismatched revisions" }
-            let kind = if snapshot { KIND_SECTION_SNAPSHOT } else { KIND_SECTION_DELTA }
+            keys.push(key)
+            kinds.push(if snapshot { KIND_SECTION_SNAPSHOT } else { KIND_SECTION_DELTA })
+        }
+        items.reverse()
+        var meta = List<(ChunkPos, SectionEntry?)>()
+        var entries = List<(String, u64, List<u8>)>()
+        var force = List<bool>()
+        meta.reserve(count)
+        entries.reserve(count)
+        force.reserve(count)
+        var k = 0usize
+        while let (pos, entry, payload) = items.pop() {
             meta.push((pos, entry))
-            entries.push((key, 0u64, payload))
+            entries.push((keys[k].copy(), 0u64, payload))
             force.push(true)
-            kinds.push(kind)
+            k += 1
         }
         var lines = List<Entry>()
         var section_queue = self.sections.value.share()
@@ -6112,6 +6189,12 @@ impl JournalReplay for LiveProviderJournal {
             var section_log = Journal.open(setup, world, mut lines)
             if not section_log.active() {
                 send_section.send(none)
+                meta.reverse()
+                entries.reverse()
+                while let (pos, entry) = meta.pop() {
+                    let (_, _, payload) = entries.pop()!
+                    items.push((pos, entry, payload))
+                }
                 fail "the section journal could not be opened"
             }
             section_log.publish_to(self.live.copy())
@@ -6124,7 +6207,15 @@ impl JournalReplay for LiveProviderJournal {
         let file = section_log.number
         let batch = section_log.seq
         send_section.send(some(section_log))
-        if not synced { fail "the provider section mutation could not be synced" }
+        if not synced {
+            meta.reverse()
+            entries.reverse()
+            while let (pos, entry) = meta.pop() {
+                let (_, _, payload) = entries.pop()!
+                items.push((pos, entry, payload))
+            }
+            fail "the provider section mutation could not be synced"
+        }
         var out = List<JournalWrite>()
         out.reserve(count)
         meta.reverse()
@@ -8101,8 +8192,9 @@ fn whole_file(file: String, size: u64) -> bool {
 /// written all they were handed. The logs go only once no file of the saver's is left, as a
 /// recovery reading one without them would put a chunk's entities back to a snapshot older than
 /// their last write (CAL-1945), and where one of the saver's can't be removed, those after it stay as
-/// well (CAL-3004); a warning says why they're kept.
-pub fn remove_journals(folder: String, loc: Locale, lines: mut List<Entry>) {
+/// well (CAL-3004); a warning says why they're kept. With `running`, those that a storage provider's
+/// stores keep themselves stay, as they're still written (CAL-3265).
+pub fn remove_journals(folder: String, loc: Locale, lines: mut List<Entry>, running: bool = false) {
     remove_oldest_first(folder.copy(), String(SAVER))
     match listed_journals(folder.copy()) {
         ok(left) => {
@@ -8113,11 +8205,17 @@ pub fn remove_journals(folder: String, loc: Locale, lines: mut List<Entry>) {
                 }
             }
             for (prefix, _, file) in left {
-                if not prefix.starts_with(DEFERRED) { forget(file.copy()) }
+                if not prefix.starts_with(DEFERRED) and not (running and of_store(prefix)) { forget(file.copy()) }
             }
         },
         err(why) => lines.push(Entry.warn(log_rescue_prune_unlisted(loc, folder.copy(), why))),
     }
+}
+
+// Whether the journals of `prefix` are a storage provider's store's own, which it writes as long as it's
+// open.
+fn of_store(prefix: String) -> bool {
+    return prefix.starts_with(POI_PREFIX) or prefix.starts_with(PROVIDER_PREFIX) or prefix.starts_with(SECTION_PREFIX)
 }
 
 // Removes the files of `prefix` in `folder`, up to the first that can't be: those after it have the

@@ -14,6 +14,19 @@ export function snippet(text: string, n = 160) {
 	return `${(space > n * 0.5 ? cut.slice(0, space) : cut).replace(/[,;:，；：]$/, '')}…`;
 }
 
+/** The size of every page's card, the picture a link to it shows. */
+export const CARD = { width: 1200, height: 630 };
+
+/** The card of the page at `path`, drawn by the opengraph-image.tsx beside it, with `alt` as its
+ *  description. That file could only give one description for every language, so a page names its
+ *  card here, which Next takes over the file's own tags. */
+const cardImage = (locale: Locale, path: string, alt: string) => ({
+	url: `/${locale}${path === '/' ? '' : path}/opengraph-image`,
+	...CARD,
+	type: 'image/png',
+	alt,
+});
+
 /** A public page's metadata: its localized title and description, canonical URL, hreflang alternates
  *  for all locales, and OpenGraph/Twitter tags. */
 export function meta({
@@ -38,7 +51,10 @@ export function meta({
 	const canonical = localePath(locale, path);
 	const languages: Record<string, string> = { 'x-default': localePath(DEFAULT_LOCALE, path) };
 	for (const l of LOCALES) languages[HREFLANG[l]] = localePath(l, path);
+	const name = whole ?? title;
+	const alt = name ? `${name}${locale === 'zh' || locale === 'ja' ? '：' : ': '}${about}` : d.site.title;
 	const og = {
+		images: [cardImage(locale, path, alt)],
 		siteName: 'calcite',
 		title: full,
 		description: about,

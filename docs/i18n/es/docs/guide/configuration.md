@@ -17,7 +17,7 @@ Qué hace cada ajuste:
 
 | Ajuste | Qué hace |
 | --- | --- |
-| `server-ip`, `server-port` | Dónde escucha. 25565 por defecto |
+| `server-ip`, `server-port` | Dónde escucha. Deja `server-ip` vacío para todas las direcciones IPv4 e IPv6. El puerto es 25565 por defecto |
 | `online-mode` | Verifica las cuentas de los jugadores con Mojang. Activado por defecto |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | Qué muestra la lista de servidores |
 | `enable-legacy-status`, `status-contact-details` | Si responde a la lista de servidores de clientes anteriores a 1.7, activado por defecto, y los datos de contacto que se envían con el estado |

@@ -17,7 +17,7 @@ What each setting does:
 
 | Setting | What it does |
 | --- | --- |
-| `server-ip`, `server-port` | Where it listens. 25565 by default |
+| `server-ip`, `server-port` | Where it listens. Leave `server-ip` empty for every IPv4 and IPv6 address. The port is 25565 by default |
 | `online-mode` | Checks players' accounts with Mojang. On by default |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | What the server list shows |
 | `enable-legacy-status`, `status-contact-details` | Whether it answers the server list of clients from before 1.7, on by default, and contact details sent with the status |
