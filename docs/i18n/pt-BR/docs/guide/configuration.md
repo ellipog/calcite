@@ -279,6 +279,7 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | A distância percorrida desde o último som de passo de um jogador, depois que ele morre e renasce | Contada do zero | Continua sendo contada |
 | O que o cliente de um jogador recebe com o inventário ao renascer ou mudar de mundo | Sem atributos | Também os atributos do jogador |
 | Seletores, pontuações e dados de um livro ao abri-lo ou colocá-lo em um atril | São substituídos pelos seus valores e o livro é marcado como resolvido | O livro fica como está |
+| O que `/time` e dormir mudam em um mundo ao qual um plugin deu um horário próprio | O horário desse mundo e o que todos os outros compartilham | Só o horário desse mundo |
 
 Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
 
