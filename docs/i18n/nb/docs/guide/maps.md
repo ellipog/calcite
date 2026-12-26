@@ -135,7 +135,7 @@ Alene gir det et isometrisk bilde med hele området i. Disse valgene hører til:
 | `--structures` | Tegner en boks rundt hver struktur og en rundt hver av delene. | Ingen bokser |
 | `--structure ID` | Viser én struktur og ingenting rundt den. | Hele området |
 
-- **Hver blokk har én farge,** den samme som på et kart, lysere på toppen enn på sidene. Det er ingen teksturer, lys eller skygger, og ingen mobber eller andre entiteter.
+- **Hver blokk har én farge,** den samme som på et kart, lysere på toppen enn på sidene. Det er ingen teksturer, lys eller skygger, og ingen mobs eller andre entiteter.
 - **Vann, glass, is og slim er gjennomsiktige,** like mye der de er tykke som der de er tynne.
 - **Vil du se hva som er i bakken,** tar du av toppen med `--y`, for eksempel `--y -64,30`.
 - **Vil du nærmere,** tegner du først med `--fov`. Da skrives det ut hvor kameraet står, og `--from` tar et sted videre derfra.
