@@ -20263,7 +20263,7 @@ impl Network {
             let at = if alone { 0u64 } else { self.entities_from(d) }
             if at != 0 {
                 let es = unsafe { level_entities_at(at) }
-                if let (vx, _, vz) = es.value.list.place(v) { ridden = some((vx, vz)) }
+                if let (vx, _, vz) = es.value.list.ridden_place(v) { ridden = some((vx, vz)) }
                 unsafe { _ = es.into_ptr() }
             }
         }
@@ -20297,7 +20297,7 @@ impl Network {
             if d < self.entities.len() {
                 if let cx_eb = self.entities[d] {
                     let es = cx_eb.value else panic("empty es")
-                    if let (vx, _, vz) = es.list.place(v) {
+                    if let (vx, _, vz) = es.list.ridden_place(v) {
                         ridden = some((vx, vz))
                     }
                 }
@@ -29621,6 +29621,7 @@ impl Network {
         self.player_effects_shown(mut con)
         let id = con.player.entity_id
         var b = tracked_body(con)
+        if self.is_bearer(con.player.dim, id) { b.passengers = self.entities[con.player.dim]!.value!.list.passengers_of(id) }
         if let kept = con.player.body.take() {
             var l = kept
             b.sync_position = l.value.body.sync_position
@@ -29658,6 +29659,12 @@ impl Network {
                     // Their health is among those values as it is, so what it's scaled to comes after.
                     if con.health_scale != none { self.sync_health(mut con, true) }
                 },
+                // They see who rides them too, whom nobody else tells them of.
+                Sent.Passengers(riders) => {
+                    let packet = encode_play(ClientboundSetPassengers { vehicle: id, passengers: riders.copy() })
+                    self.send_to_viewers(tr, packet)
+                    self.send_bytes(mut con, packet)
+                },
                 Sent.Velocity(_, _, _) => {
                     let (x, y, z) = self.told_motion(mut con) else {
                         // They're asked again next tick, with what's left of it.
@@ -29687,7 +29694,7 @@ impl Network {
 
     // `player_seen`, with what the player `target` rides and all that rides it, `riding`, given,
     // for where their level's entities are lent out (CAL-758).
-    fn player_seen_riding(mut self, tr: mut Tracker, target: Connection, viewer: mut Connection, riding: (i32, List<i32>)?) {
+    fn player_seen_riding(mut self, tr: mut Tracker, target: Connection, viewer: mut Connection, riding: List<(i32, List<i32>)>) {
         if viewer.player.entity_id == target.player.entity_id {
             return
         }
@@ -29697,14 +29704,13 @@ impl Network {
         }
     }
 
-    // What the player `con` rides and what rides it, in order, `getPassengers`, where they ride
-    // something and their level's entities aren't lent out (CAL-758).
-    fn riding_of(self, con: Connection) -> (i32, List<i32>)? {
+    // `rides_in` of the player `con`, where their level's entities aren't lent out (CAL-758).
+    fn riding_of(self, con: Connection) -> List<(i32, List<i32>)> {
         let d = con.player.dim
-        if con.player.vehicle == none or d >= self.entities.len() {
-            return none
+        if d >= self.entities.len() {
+            return []
         }
-        let cx_eb_17985 = self.entities[d] else return none
+        let cx_eb_17985 = self.entities[d] else return []
         let es = cx_eb_17985.value else panic("empty es")
         return rides_in(es.list, con)
     }
@@ -29712,11 +29718,12 @@ impl Network {
     // `addPairing` of the player `target` (CAL-174), as a living entity's: their `add_entity`
     // from their tracker, of the player type; their values as they were last sent, where any
     // aren't their defaults; their attributes that are sent to clients; what they hold and
-    // wear, by slot, `getItemBySlot`; and, where they ride something, `riding`, what rides it,
-    // `isPassenger`'s `ClientboundSetPassengersPacket` of their vehicle (CAL-758). Their own
-    // passengers', `sendPairingData`'s first, never come: nothing rides a player, as `ride`
-    // refuses one, `ERROR_MOUNTING_PLAYER`, and no `startRiding` mounts one (CAL-1353).
-    fn pair_player(mut self, con: mut Connection, tr: Tracker, target: Connection, riding: (i32, List<i32>)?) {
+    // wear, by slot, `getItemBySlot`; and `riding`: their own passengers, `sendPairingData`'s first,
+    // which only a plugin that follows Paper gives a player, as `ride` refuses one,
+    // `ERROR_MOUNTING_PLAYER`, and no `startRiding` mounts one (CAL-1353, CAL-2839); then, where they
+    // ride something, what rides it, `isPassenger`'s `ClientboundSetPassengersPacket` of their vehicle
+    // (CAL-758).
+    fn pair_player(mut self, con: mut Connection, tr: Tracker, target: Connection, riding: List<(i32, List<i32>)>) {
         let id = target.player.entity_id
         let kind = self.entity_type("minecraft:player")
         let body = tr.add_entity_body(tracked_body(target), kind)
@@ -29738,7 +29745,7 @@ impl Network {
         if not worn.is_empty() {
             self.send(mut con, ClientboundSetEquipment { entity_id: id, slots: WornSlots { slots: worn } }, State.Play)
         }
-        if let (vehicle, riders) = riding {
+        for (vehicle, riders) in riding {
             self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders.copy() }, State.Play)
         }
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
@@ -52837,7 +52844,7 @@ impl Network {
             },
             "ride" => {
                 let onto = self.handled_in(m, "on")
-                let on = self.plugin_ride(picked, d, onto)
+                let on = self.plugin_ride(picked, d, onto, int_or(m, "on_player", 0) != 0)
                 return if on { done } else { LiveAnswer.Refused(STATUS_CONFLICT, "it can't get on") }
             },
             "state" => {
@@ -54010,16 +54017,66 @@ impl Network {
         return if let all = found { some(Tag.Compound(all)) } else { none }
     }
 
-    // `ride`: on `onto`, or off what it rides where that's none. Whether it's so now.
-    fn plugin_ride(mut self, who: Picked, d: usize, onto: Picked?) -> bool {
+    // The player at `slot` of the level `d` made one something may ride, `Entities.bear`, or where they
+    // are now where something does: their ID, none where they aren't there (CAL-2839).
+    fn let_bear(mut self, d: usize, slot: usize) -> i32? {
+        let b = self.bearer_at(d, slot) else return none
+        let id = b.id
+        var es = self.take_entities(d)
+        es.list.bear(b)
+        self.put_entities(d, es)
+        return some(id)
+    }
+
+    fn bearer_at(self, d: usize, slot: usize) -> Body? {
+        let bx = self.connections[slot] else return none
+        let con = bx.value else return none
+        return if con.player.removed or con.player.dim != d or not in_world(con) { none } else { some(bearer_body(con)) }
+    }
+
+    // Whether anything rides the player `id` of the level `d`, or may.
+    fn is_bearer(self, d: usize, id: i32) -> bool {
+        if d >= self.entities.len() { return false }
+        let bx = self.entities[d] else return false
+        let es = bx.value else return false
+        return es.list.bears(id)
+    }
+
+    // `ride`: on `onto`, or off what it rides where that's none. Whether it's so now. On a player only
+    // where `on_player`, which the host says of a plugin that follows Paper: vanilla has nothing ride one
+    // (CAL-2839).
+    fn plugin_ride(mut self, who: Picked, d: usize, onto: Picked?, on_player: bool) -> bool {
         let under = match who {
             Picked.Player(slot) => self.connections[slot]!.value!.player.vehicle,
             Picked.Entity(_, id) => self.entities[d]!.value!.list.vehicle_of(id),
         }
         if let v = under { self.off_now(who, d, v) }
         let vehicle = onto else return true
-        let Picked.Entity(vd, vid) = vehicle else return false
-        if vd != d { return false }
+        var vid = 0
+        var is_player = false
+        match vehicle {
+            Picked.Entity(vd, id) => {
+                if vd != d { return false }
+                vid = id
+            },
+            Picked.Player(slot) => {
+                if not on_player { return false }
+                let id = self.let_bear(d, slot) else return false
+                vid = id
+                is_player = true
+            },
+        }
+        let boards = self.ride_it(who, d, vid)
+        if is_player and not boards {
+            var es = self.take_entities(d)
+            es.list.unbear_idle(vid)
+            self.put_entities(d, es)
+        }
+        return boards
+    }
+
+    // `plugin_ride`'s, off what it rode already, onto `vid`, which is there.
+    fn ride_it(mut self, who: Picked, d: usize, vid: i32) -> bool {
         // Not what it carries itself, `getSelfAndPassengers`.
         var at: i32? = some(vid)
         let me = self.picked_id(who)
@@ -70677,7 +70734,7 @@ impl Network {
             let lent = self.lend_player(con)
             let may = self.mount_let(d, pid, vehicle, true, true)
             self.take_lent(mut con, lent)
-            if not may or not self.entity_present(d, vehicle) { return false }
+            if not may or not (self.entity_present(d, vehicle) or self.is_bearer(d, vehicle)) { return false }
             es = self.take_entities(d)
         }
         if con.player.vehicle != none {
@@ -70717,8 +70774,8 @@ impl Network {
         let effects = es.list.effects_on(vehicle)
         let riders = es.list.passengers_of(vehicle)
         let indirect = if triggers { es.list.indirect_player_riders(vehicle) } else { List<i32>() }
-        // Where an ender dragon's part is, which `entity_at` doesn't find (CAL-1155).
-        let part_at = if es.list.part_of(vehicle) != none { es.list.ridden_place(vehicle) } else { none }
+        // Where an ender dragon's part is, which `entity_at` doesn't find (CAL-1155), nor a player.
+        let part_at = if es.list.part_of(vehicle) != none or es.list.bears(vehicle) { es.list.ridden_place(vehicle) } else { none }
         let said = es.list.take_said()
         let synced = es.list.take_synced()
         self.put_entities(d, es)
@@ -70841,7 +70898,7 @@ impl Network {
             }
         }
         self.leave_mount(mut con)
-        if self.plugins_listen(EVENT_ENTITY_MOUNT) and not self.told_left(con.player.entity_id, off.vehicle) and self.entity_present(d, off.vehicle) {
+        if self.plugins_listen(EVENT_ENTITY_MOUNT) and not self.told_left(con.player.entity_id, off.vehicle) and (self.entity_present(d, off.vehicle) or self.slot_of_entity(off.vehicle) != none) {
             let lent = self.lend_player(con)
             _ = self.mount_let(d, con.player.entity_id, off.vehicle, false, false)
             self.take_lent(mut con, lent)
@@ -72445,6 +72502,11 @@ impl Network {
                     },
                     EntityMail.Mount(id, vehicle, force, at) => {
                         _ = self.mount_entity(d, id, vehicle, force, some(at))
+                        if self.is_bearer(d, vehicle) {
+                            var here = self.take_entities(d)
+                            here.list.unbear_idle(vehicle)
+                            self.put_entities(d, here)
+                        }
                     },
                     EntityMail.Pearl(od, id, uuid, at) => {
                         if self.entities[od] != none and self.entities[od]!.value!.list.id_with_uuid(uuid) == some(id) {
@@ -110531,11 +110593,21 @@ impl Network {
         return false
     }
 
+    // Where the player of the entity ID `id` is, where that's in the level `d`.
+    fn player_place_in(self, d: usize, id: i32) -> (f64, f64, f64)? {
+        let slot = self.slot_of_entity(id) else return none
+        let bx = self.connections[slot] else return none
+        let con = bx.value else return none
+        return if con.player.dim == d { some((con.player.x, con.player.y, con.player.z)) } else { none }
+    }
+
     // The block column that the entity `id` of the level `d` is in, or none where it's not there.
     fn entity_column(self, d: usize, id: i32) -> (i32, i32)? {
         let bx = self.entities[d] else return none
         let es = bx.value else return none
-        let (x, _, z) = es.list.place(id) else return none
+        // A player's too, whom something rides or just got off (CAL-2839).
+        let at = if let p = es.list.place(id) { some(p) } else { self.player_place_in(d, id) }
+        let (x, _, z) = at else return none
         return some((i32.saturate(x.floor()), i32.saturate(z.floor())))
     }
 
@@ -118680,7 +118752,7 @@ impl Network {
             // does nothing, `isPassengerOfSameVehicle` (CAL-1403).
             fellows = match con.player.vehicle {
                 some(v) => es.list.riding_with(v, other_ids.copy()),
-                none => List<i32>(),
+                none => if es.list.bears(me) { es.list.riding_with(me, other_ids.copy()) } else { List<i32>() },
             }
             // The mobs, boats and minecarts their team's collision rule lets them push, with theirs
             // (CAL-517).
@@ -181310,6 +181382,13 @@ impl Network {
                 }
             }
         }
+        // A player's is their own, as anyone's (CAL-2839).
+        if es.list.bears(vehicle) {
+            let slot = self.slot_of_entity(vehicle) else return none
+            let bx = self.connections[slot] else return none
+            let under = bx.value else return none
+            return some(self.ridden_known(under, speed) ?? (under.player.known_x, under.player.known_y, under.player.known_z))
+        }
         return if speed { es.list.known_speed_of(vehicle) } else { es.list.known_movement_of(vehicle) }
     }
 
@@ -188288,6 +188367,17 @@ fn tracked_body(con: Connection) -> Body {
     return b
 }
 
+// The player's body as what rides them is seated by it: where they are and how they're turned, as
+// wide and tall as they are now (CAL-2839).
+fn bearer_body(con: Connection) -> Body {
+    var b = tracked_body(con)
+    let (width, height) = size_of_player(con.player)
+    b.width = width
+    b.height = height
+    b.lava = con.player.lava
+    return b
+}
+
 // The player's body as the server moves them (D419), their own, `Living.player_body`, made as
 // it's first needed with their synced data: where they are, turned as they are, with their
 // motion, their pose's size, on the ground, in what and against what as they last were, their
@@ -188382,15 +188472,16 @@ fn body_of(con: mut Connection, lf: LivingFacts, portal: bool) -> Box<Living> {
     return boxed
 }
 
-// What the player `con` rides, of `list`, and what rides it, in order, for a pairing of them to
-// send (CAL-758); none where they ride nothing or it isn't there.
-fn rides_in(list: Entities, con: Connection) -> (i32, List<i32>)? {
-    let vehicle = con.player.vehicle else return none
+// What a pairing of the player `con` of `list` says of who rides what, each with what rides it, in
+// order: themselves, where anything rides them, then what they ride, where it's there (CAL-758).
+fn rides_in(list: Entities, con: Connection) -> List<(i32, List<i32>)> {
+    var out = List<(i32, List<i32>)>()
+    let id = con.player.entity_id
+    if list.bears(id) { out.push((id, list.passengers_of(id))) }
+    let vehicle = con.player.vehicle else return out
     let riders = list.passengers_of(vehicle)
-    if riders.is_empty() {
-        return none
-    }
-    return some((vehicle, riders))
+    if not riders.is_empty() { out.push((vehicle, riders)) }
+    return out
 }
 
 // `PowderSnowBlock.canEntityWalkOnPowderSnow` of the player (D698): in leather boots, as worn in
@@ -203873,7 +203964,7 @@ fn live_inventory_slot(slot: u32) -> i32? {
 }
 
 // A player as `live_entity` has them.
-fn live_as_entity(p: Player, id: Uuid, entity: u64, kind: u64, world: u64) -> LiveEntity {
+fn live_as_entity(p: Player, id: Uuid, entity: u64, kind: u64, world: u64, vehicle: u64) -> LiveEntity {
     let bounds = box_of(p, p.x, p.y, p.z)
     let shared = i32(p.entity_data.byte(SHARED_FLAGS))
     let health = p.entity_data.float(HEALTH)
@@ -203898,7 +203989,7 @@ fn live_as_entity(p: Player, id: Uuid, entity: u64, kind: u64, world: u64) -> Li
     let step = attribute_id_str("step_height") ?? 0
     return LiveEntity {
         entity: entity, kind: kind, uuid_most: u64.wrap(id.most), uuid_least: u64.wrap(id.least),
-        world: world, vehicle: if let v = p.vehicle { mob_handle(v) } else { 0 },
+        world: world, vehicle: vehicle,
         x: p.x, y: p.y, z: p.z, vx: p.known_x, vy: p.known_y, vz: p.known_z,
         min_x: bounds.min_x, min_y: bounds.min_y, min_z: bounds.min_z, max_x: bounds.max_x, max_y: bounds.max_y, max_z: bounds.max_z,
         fall_distance: p.fall, yaw: p.y_rot, pitch: p.x_rot, head_yaw: p.y_head_rot,
@@ -204047,7 +204138,7 @@ impl Network {
         out.entity = mob_handle(id)
         out.world = self.plugin_world_handle(d)
         out.kind = self.live_kind(seen.kind, seen.custom)
-        if seen.vehicle >= 0 { out.vehicle = mob_handle(seen.vehicle) }
+        if seen.vehicle >= 0 { out.vehicle = self.live_handle_of(seen.vehicle) }
         if seen.leash >= 0 { out.leash_holder = self.live_handle_of(seen.leash) }
         out.category = self.live_category(out.kind, seen.custom)
         out.item = self.live_item_id(seen.item)
@@ -204070,9 +204161,11 @@ impl Network {
     fn live_player_seen(mut self, slot: usize) -> LiveEntity? {
         let kind = self.live_kind(String("minecraft:player"), -1)
         let entity = self.live_player_entity(slot) else return none
+        let rides = if let held = self.connections[slot] { if let c = held.value { c.player.vehicle } else { none } } else { none }
+        let vehicle = if let v = rides { self.live_handle_of(v) } else { 0u64 }
         let held = self.connections[slot] else return none
         let c = held.value else return none
-        return some(live_as_entity(c.player, player_id(c), entity, kind, self.plugin_world_handle(c.player.dim)))
+        return some(live_as_entity(c.player, player_id(c), entity, kind, self.plugin_world_handle(c.player.dim), vehicle))
     }
     fn on_live_entities(mut self, world: AbiHandle, box: AbiAabb, what: u32, out: mut List<LiveEntity>) -> i32 {
         let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
@@ -205204,7 +205297,7 @@ impl Network {
         let ids = match found {
             LiveFound.Player(slot) => {
                 let (pd, pid) = self.live_player_at(slot)
-                self.entities[pd]!.value!.list.riders_of_player(pid)
+                if self.is_bearer(pd, pid) { self.entities[pd]!.value!.list.passengers_of(pid) } else { self.entities[pd]!.value!.list.riders_of_player(pid) }
             },
             LiveFound.Mob(d, id) => self.entities[d]!.value!.list.passengers_of(id),
         }

@@ -1,0 +1,149 @@
+/// A converted plugin that has players and an armor stand ride a player, which only a plugin that follows Paper may
+/// (CAL-2839), on a live server: who rides whom, what every client's told of it, also one that comes to see them
+/// later, and that a player gets no one on them any other way.
+module test.plugin_java_carried
+
+import protocol.play.{ClientboundSetPassengers}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field ArmorStand stand
+on EntityMountEvent
+  log "mounts", e.getEntity().getName(), e.getMount().getName()
+on EntityDismountEvent
+  log "leaves", e.getEntity().getName(), e.getDismounted().getName()
+command ids
+  for Player p : Bukkit.getOnlinePlayers()
+    log "id", p.getName(), p.getEntityId()
+  end
+command rides
+  Player ann = Bukkit.getPlayer("Ann")
+  Player bob = Bukkit.getPlayer("Bob")
+  log "on", ann.addPassenger(bob), ann.getPassengers().size(), bob.isInsideVehicle(), bob.getVehicle().getName(), ann.isEmpty()
+command back
+  log "back", Bukkit.getPlayer("Bob").addPassenger(Bukkit.getPlayer("Ann"))
+command again
+  log "again", Bukkit.getPlayer("Ann").addPassenger(Bukkit.getPlayer("Bob"))
+command stands
+  Player ann = Bukkit.getPlayer("Ann")
+  stand = ann.getWorld().spawn(ann.getLocation(), ArmorStand.class) as ArmorStand
+  log "stands", ann.addPassenger(stand), ann.getPassengers().size(), stand.getVehicle().getName(), stand.getEntityId()
+command leaves
+  Player bob = Bukkit.getPlayer("Bob")
+  log "off", bob.leaveVehicle(), bob.isInsideVehicle(), Bukkit.getPlayer("Ann").getPassengers().size()
+command ejects
+  Player ann = Bukkit.getPlayer("Ann")
+  log "ejects", ann.eject(), ann.getPassengers().size(), stand.isInsideVehicle(), stand.isValid()
+"#
+
+/// The plugin as a jar.
+pub fn made() -> List<u8> {
+    return plugin_jar("Carried", PLUGIN)
+}
+
+// What the plugin logs of one command and of `ticks` ticks after it.
+fn said(s: mut Server, command: str, ticks: i32 = 2) -> List<String> {
+    s.log.clear()
+    s.rig.console(String(command))
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[carried] ")).map(|l| l.trim_prefix("[carried] ").copy())
+}
+
+// Each vehicle the player `at` was told the riders of since, with them.
+fn carries(s: mut Server, at: usize) -> List<(i32, List<i32>)> {
+    var out = List<(i32, List<i32>)>()
+    for (name, body) in s.sent(at) {
+        if name != "set_passengers" { continue }
+        var r = Reader.new(body.copy())
+        let packet = ClientboundSetPassengers.read(mut r)!
+        out.push((packet.vehicle, packet.passengers.copy()))
+    }
+    return out
+}
+
+fn id_of(lines: List<String>, name: str) -> i32 {
+    for l in lines { if l.starts_with("id {name} ") { return i32.parse(l.trim_prefix("id {name} "))! } }
+    panic("no {name} in {lines}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Carried.jar")
+    write(jar, made())!
+    _ = convert(calx.copy(), [jar], join(plugins.copy(), "carried.calcite"))
+
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    let ann = s.join("Ann")
+    let bob = s.join("Bob")
+    let cid = s.join("Cid")
+    s.rig.tick_n(20)
+    let ids = said(mut s, "ids")
+    let (a, b) = (id_of(ids, "Ann"), id_of(ids, "Bob"))
+    for who in [ann, bob, cid] { _ = s.sent(who) }
+
+    // `/ride` has nothing ride a player.
+    s.rig.console("ride Bob mount Ann")
+    s.rig.tick_n(2)
+    for who in [ann, bob, cid] {
+        let told = carries(mut s, who)
+        s.want(told.is_empty(), "nobody rides her by a command: {told}")
+    }
+
+    let on = said(mut s, "rides")
+    s.want(on == ["mounts Bob Ann", "on true 1 true Ann false"], "Bob sits on her: {on}")
+    for who in [ann, bob, cid] {
+        let told = carries(mut s, who)
+        s.want(told.contains((a, [b])), "{who} is told so: {told}")
+        s.want(told.all(|t| t == (a, [b])), "and of nothing else: {told}")
+    }
+    let back = said(mut s, "back")
+    s.want(back == ["back false"], "she can't sit on who sits on her: {back}")
+    let again = said(mut s, "again")
+    s.want(again.any(|l| l.starts_with("again ")), "asked again, it says something: {again}")
+    for who in [ann, bob, cid] { _ = s.sent(who) }
+
+    // Who comes later is told as they come to see her.
+    let dan = s.join("Dan")
+    s.rig.tick_n(10)
+    let late = carries(mut s, dan)
+    s.want(late.contains((a, [b])), "Dan's told too: {late}")
+    for who in [ann, bob, cid] { _ = s.sent(who) }
+
+    let stands = said(mut s, "stands")
+    let line = stands.find(|l| l.starts_with("stands ")) ?? String()
+    s.want(line.starts_with("stands true 2 Ann "), "an armor stand as well: {stands}")
+    let stand = i32.parse(line.trim_prefix("stands true 2 Ann ")) ?? -1
+    let two = carries(mut s, cid)
+    s.want(two.any(|t| t.0 == a and t.1.len() == 2 and t.1.contains(stand)), "Cid's told of both: {two}")
+    for who in [ann, bob, dan] { _ = s.sent(who) }
+
+    let off = said(mut s, "leaves")
+    s.want(off == ["leaves Bob Ann", "off true false 1"], "Bob leaves her: {off}")
+    for who in [ann, bob, cid, dan] {
+        let told = carries(mut s, who)
+        s.want(told.contains((a, [stand])), "{who} is told so: {told}")
+    }
+    let ejects = said(mut s, "ejects")
+    s.want(ejects.any(|l| l == "ejects true 0 false true"), "and the stand: {ejects}")
+    let none_left = carries(mut s, cid)
+    s.want(none_left.contains((a, List<i32>())), "nobody rides her now: {none_left}")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

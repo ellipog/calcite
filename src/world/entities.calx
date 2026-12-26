@@ -3062,6 +3062,11 @@ pub struct Entities {
     // among its passengers, never ticked, and saves it, and what rides it stays on it (CAL-914).
     // One is let go of once it neither rides nor is ridden.
     kept_parts: Map<i32, Body> = Map<i32, Body>()
+    // The players here something rides, each as a body of where they are, what rides them in it, by
+    // their entity IDs. Vanilla lets nothing ride a player, so it's empty but where a plugin that
+    // follows Paper put something on one (CAL-2839). What they ride themselves isn't in it: that's
+    // `riding_players`', as any player's. One is let go of once nothing rides them.
+    bearers: Map<i32, Body> = Map<i32, Body>()
     // The mob whose tick stopped after its AI for its attack on a player, its handle,
     // whether it entered its `aiStep`'s own part and whether it bred, which the next `tick_next`
     // goes on with once its level's dealt the hit (CAL-159).
@@ -6391,6 +6396,8 @@ impl Entities {
     /// The box of the entity `id`, where it's here (CAL-315).
     pub fn bounds_of(self, id: i32) -> Aabb? {
         if not self.at.contains(id) {
+            // A player's something rides, as what rides them asks of what it rides (CAL-2839).
+            if self.bearers.contains(id) { return some(self.bearers[id].bounding_box()) }
             return none
         }
         let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
@@ -6448,7 +6455,7 @@ impl Entities {
     /// minecart or a mob, as a vehicle predicate reads it (CAL-470).
     pub fn ridden_kind(self, id: i32) -> String? {
         if not self.at.contains(id) {
-            return none
+            return if self.bearers.contains(id) { some(String("minecraft:player")) } else { none }
         }
         let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
         return match slot.value! {
@@ -6465,6 +6472,7 @@ impl Entities {
     /// Whether the entity `id` is here and in lava, `isInLava` (CAL-470).
     pub fn in_lava(self, id: i32) -> bool {
         if not self.at.contains(id) {
+            if self.bearers.contains(id) { return self.bearers[id].in_lava() }
             return false
         }
         let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
@@ -9235,7 +9243,7 @@ impl Entities {
         if let v = self.vehicle_of(id) {
             let across = match self.place(v) {
                 some((vx, _, vz)) => some((vx, vz)),
-                none => match self.part_body(v) {
+                none => match self.riding_body(v) {
                     some(part) => some((part.x, part.z)),
                     none => none,
                 },
@@ -12065,6 +12073,7 @@ impl Entities {
         if not self.players_in.contains(id) {
             return
         }
+        self.unbear(id)
         _ = self.arrival.remove(id)
         if self.section_of.contains(id) {
             let key = self.section_of[id]
@@ -12072,6 +12081,40 @@ impl Entities {
             _ = self.section_of.remove(id)
         }
         self.players_in.remove(id)
+    }
+
+    /// The player of the body `b`, here, made one something may ride, or where they are now where
+    /// something does already (CAL-2839).
+    pub fn bear(mut self, b: own Body) {
+        var now = b
+        now.vehicle = none
+        now.passengers = List<i32>()
+        now.riding_with = List<i32>()
+        if self.bearers.contains(now.id) { now.passengers = self.bearers[now.id].passengers.copy() }
+        self.bearers.insert(now.id, now)
+    }
+
+    /// Whether the player `id` is one something rides, or may as `bear` has it.
+    pub fn bears(self, id: i32) -> bool {
+        return self.bearers.contains(id)
+    }
+
+    /// Whether anything rides any player here.
+    pub fn any_bearers(self) -> bool {
+        return not self.bearers.is_empty()
+    }
+
+    /// The player `id` no longer one to ride, where nothing boarded them after all.
+    pub fn unbear_idle(mut self, id: i32) {
+        if self.bearers.contains(id) and self.bearers[id].passengers.is_empty() { _ = self.bearers.remove(id) }
+    }
+
+    // What rides the player `id` off them, gone from here as they are, so that nothing's left on one
+    // who isn't in the level.
+    fn unbear(mut self, id: i32) {
+        if not self.bearers.contains(id) { return }
+        for r in self.passengers_of(id) { self.leave(r, true) }
+        _ = self.bearers.remove(id)
     }
 
     /// Takes the kept entity `id` out of its section, as it's let go of.
@@ -12342,6 +12385,7 @@ impl Entities {
                 Entity.Custom(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
             }
         }
+        if self.bearers.contains(id) { return self.bearers[id].passengers.copy() }
         let b = self.part_body(id) else return List<i32>()
         return b.passengers.copy()
     }
@@ -12396,6 +12440,7 @@ impl Entities {
                 Entity.Custom(p) => not p.body.passengers.is_empty(),
             }
         }
+        if self.bearers.contains(id) { return not self.bearers[id].passengers.is_empty() }
         let b = self.part_body(id) else return false
         return not b.passengers.is_empty()
     }
@@ -13470,6 +13515,8 @@ impl Entities {
     /// What the entity `id` rides, `getVehicle` (D708), none where it isn't here or rides nothing.
     pub fn vehicle_of(self, id: i32) -> i32? {
         if not self.at.contains(id) {
+            // A player something rides, who may ride something themselves (CAL-2839).
+            if self.bearers.contains(id) { return self.player_vehicle(id) }
             // An ender dragon's part, which `ride` may put on something (CAL-896).
             let part = self.part_body(id) else return none
             return part.vehicle
@@ -13557,6 +13604,10 @@ impl Entities {
     pub fn entity_known_speed(self, id: i32, players: List<Follower>) -> (f64, f64, f64)? {
         if let p = self.steering_player(id, players) {
             return some((p.known_dx, p.known_dy, p.known_dz))
+        }
+        // A player's is their own, or that of what they ride and don't steer.
+        if self.bearers.contains(id) {
+            for p in players { if p.id == id { return some(self.player_kinetic_known(p, players)) } }
         }
         return self.known_speed_of(id)
     }
@@ -13740,7 +13791,11 @@ impl Entities {
     /// Where the entity `id` is and how tall it is, `position` and `getBbHeight`, where it's here
     /// and not lent (CAL-944).
     pub fn place_and_height(self, id: i32) -> (f64, f64, f64, f64)? {
-        let idx = self.at.get(id) else return none
+        let idx = self.at.get(id) else {
+            if not self.bearers.contains(id) { return none }
+            let b = self.bearers[id].copy()
+            return some((b.x, b.y, b.z, f64(b.height)))
+        }
         let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
         return some(match e.value! {
             Entity.Item(i) => (i.body.x, i.body.y, i.body.z, f64(i.body.height)),
@@ -14038,6 +14093,7 @@ impl Entities {
         if self.at.contains(id) {
             return self.body_at(id)
         }
+        if self.bearers.contains(id) { return some(self.bearers[id].copy()) }
         return self.part_body(id)
     }
 
@@ -14048,6 +14104,8 @@ impl Entities {
         }
         if self.at.contains(id) {
             self.put_body(id, b)
+        } else if self.bearers.contains(id) {
+            if b.passengers.is_empty() { _ = self.bearers.remove(id) } else { self.bearers.insert(id, b) }
         } else {
             self.put_part_body(id, b)
         }
@@ -14339,8 +14397,9 @@ impl Entities {
             return false
         }
         // `couldAcceptPassenger` and `type.canSerialize` (CAL-492): nothing rides an ominous item
-        // spawner, a leash knot, a lightning bolt or a player, even forced.
-        if self.players_in.contains(vehicle) {
+        // spawner, a leash knot, a lightning bolt or a player, even forced, but for a player a
+        // plugin that follows Paper has it ride (CAL-2839).
+        if self.players_in.contains(vehicle) and not self.bearers.contains(vehicle) {
             return false
         }
         if self.at.contains(vehicle) {
@@ -14867,11 +14926,12 @@ impl Entities {
     /// Whether the entity `vehicle` here could carry anything, `couldAcceptPassenger` and, on the
     /// server, its type's `canSerialize` (CAL-537): not a marker (CAL-484) or an ominous item
     /// spawner, which take none, nor a leash knot, a lightning bolt or a fishing bobber, which
-    /// aren't saved, `noSave`. A player, the other unsaved type, isn't in the list.
+    /// aren't saved, `noSave`. A player, the other unsaved type, isn't in the list, and carries only
+    /// where `bear` says so.
     pub fn could_carry(self, vehicle: i32) -> bool {
         if not self.at.contains(vehicle) {
             // An ender dragon's part, which `couldAcceptPassenger` doesn't refuse (CAL-896).
-            return self.part_of(vehicle) != none
+            return self.bearers.contains(vehicle) or self.part_of(vehicle) != none
         }
         let e = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] else return false
         return match e.value! {
@@ -15303,6 +15363,7 @@ impl Entities {
                 Entity.Custom(p) => not p.body.removed and p.body.passengers.contains(player),
             }
         }
+        if self.bearers.contains(vehicle) { return self.bearers[vehicle].passengers.contains(player) }
         let b = self.part_body(vehicle) else return false
         return not b.removed and b.passengers.contains(player)
     }
@@ -15755,8 +15816,9 @@ impl Entities {
     pub fn player_seat(self, vehicle: i32, player: i32, y_rot: f32) -> ((f64, f64, f64), f32?)? {
         if not self.at.contains(vehicle) {
             // An ender dragon's part, `Entity.positionRider`: atop its box, its passengers'
-            // default attachment, `createDefault`, less where a player's held (CAL-1155).
-            let vb = self.part_body(vehicle) else return none
+            // default attachment, `createDefault`, less where a player's held (CAL-1155). A
+            // player's the same (CAL-2839).
+            let vb = self.riding_body(vehicle) else return none
             if not vb.passengers.contains(player) {
                 return none
             }
@@ -15803,7 +15865,7 @@ impl Entities {
     /// its seat's for `rider`, as `position_rider` has it, before anything's taken off for where
     /// `rider` is held. None where it doesn't carry `rider`.
     pub fn riding_y(self, vehicle: i32, rider: i32) -> f64? {
-        if not self.at.contains(vehicle) {
+        if not self.at.contains(vehicle) and not self.bearers.contains(vehicle) {
             return none
         }
         let (vb, seat, _, rise) = self.seat_info(vehicle, rider) else return none
@@ -16238,14 +16300,17 @@ impl Entities {
     // turned as it is, `yBodyRot`; a boat's turning it as `AbstractBoat.positionRider` has it,
     // `boat_turned` (CAL-315). Nothing where `rider` doesn't ride it.
     fn position_rider(mut self, vehicle: i32, rider: i32, snap: bool) {
-        if not self.at.contains(vehicle) or not self.at.contains(rider) {
+        let on_player = self.bearers.contains(vehicle)
+        if (not on_player and not self.at.contains(vehicle)) or not self.at.contains(rider) {
             return
         }
         var boat_turn: (f32, f32, bool)? = none
-        if let cx_eb = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] {
-            if let Entity.Boat(bt) = cx_eb.value {
-                let seats: usize = if bt.has_chest() { 1 } else { 2 }
-                boat_turn = some((bt.delta_rotation, bt.body.y_rot, bt.body.passengers.len() == seats))
+        if not on_player {
+            if let cx_eb = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] {
+                if let Entity.Boat(bt) = cx_eb.value {
+                    let seats: usize = if bt.has_chest() { 1 } else { 2 }
+                    boat_turn = some((bt.delta_rotation, bt.body.y_rot, bt.body.passengers.len() == seats))
+                }
             }
         }
         let (vb, seat, turn, rise) = self.seat_info(vehicle, rider) else return
@@ -16316,6 +16381,12 @@ impl Entities {
     // a horse's rise as it stands moves the seat up and back before its turn, by its rise last
     // tick, `standAnimO`, and its age's scale (D710); a boat's seat as its riders sit (CAL-315).
     fn seat_info(self, vehicle: i32, rider: i32) -> (SeatBase, (f64, f64, f64), f32?, (f64, f64, f64))? {
+        // A player: atop their box, their passengers' default attachment (CAL-2839).
+        if self.bearers.contains(vehicle) {
+            let b = self.bearers[vehicle].copy()
+            let base = SeatBase { x: b.x, y: b.y, z: b.z, y_rot: b.y_rot, width: b.width, carries: b.passengers.contains(rider) }
+            return some((base, (0.0, f64(b.height), 0.0), none, (0.0, 0.0, 0.0)))
+        }
         let ve = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] else return none
         return self.seat_info_of(ve.value!, rider)
     }
@@ -16431,6 +16502,7 @@ impl Entities {
     // `hasPassenger` (D708).
     fn carries(self, vehicle: i32, rider: i32) -> bool {
         if not self.at.contains(vehicle) {
+            if self.bearers.contains(vehicle) { return self.bearers[vehicle].passengers.contains(rider) }
             // An ender dragon's part, which `ride` may put something on (CAL-896).
             let part = self.part_body(vehicle) else return false
             return not part.removed and part.passengers.contains(rider)
