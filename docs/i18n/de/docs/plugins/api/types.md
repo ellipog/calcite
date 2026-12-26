@@ -146,7 +146,7 @@ Rückgabewert eines erfolgreichen Befehlsaufrufs im Plugin.
 | --- | --- | --- |
 | `done` | 0 | Der Befehl wurde ausgeführt. Das gilt auch für alle anderen nicht negativen Rückgabewerte. |
 | `unknown` | 1313820229 | Für den Absender existiert dieser Befehl nicht. Er erhält die Standardantwort des Servers für unbekannte Befehle. Der Zahlenwert ist so gewählt, dass er kaum versehentlich zurückgegeben wird. |
-| `threw` | 1414025815 | Det kom et unntak ut av den. Den som ga den ytterste kommandoen som kjører, får vite at den feilet, med det kallet ga ut som grunn, og det som fortsatt venter i køen, droppes, som når en av spillets egne kommandoer kaster et unntak. |
+| `threw` | 1414025815 | Der Aufruf hat eine Ausnahme ausgelöst. Wer den äußersten laufenden Befehl gegeben hat, erfährt, dass er fehlgeschlagen ist, mit der Ausgabe des Aufrufs als Grund. Was in dessen Warteschlange noch wartet, entfällt, wie bei einem Befehl des Spiels, der eine Ausnahme auslöst. |
 
 ### PermissionDefault
 
@@ -273,7 +273,7 @@ Arten asynchroner Sockets.
 | `tcp` | 0 | Eine TCP-Verbindung. |
 | `udp` | 1 | Ein UDP-Socket. |
 | `websocket` | 2 | Eine WebSocket-Verbindung. |
-| `tls` | 3 | En TCP-tilkobling kryptert med TLS, til en server som alltid får sertifikatet sitt kontrollert. Sertifikater i PEM etter et linjeskift i adressen brukes i stedet for systemets. |
+| `tls` | 3 | Eine mit TLS verschlüsselte TCP-Verbindung zu einem Server, dessen Zertifikat immer geprüft wird. Stehen nach einem Zeilenumbruch in der Adresse Zertifikate im PEM-Format, wird diesen statt denen des Systems vertraut. |
 
 ### ProtocolState
 
@@ -329,7 +329,7 @@ Anlass für den Aufruf von `calcite_v1_on_call` durch den Host. Eine etwaige Ein
 | `service_undo` | 13 | Ein Dienstaufruf mit aktivierter Rückabwicklung wurde rückgängig gemacht. Die Benachrichtigung erfolgt nach Ende des äußersten Aufrufs im Gültigkeitsbereich des Dienstaufrufs mit dem ursprünglichen Dienst-Handle und der ursprünglichen Eingabe. |
 | `frame` | 14 | Ein unverarbeiteter Protokollframe einer mit `connection_translate` übernommenen Verbindung oder eine Meldung über deren Schließung oder die erfolgreiche Anmeldung. `target` enthält den Protokollzustand (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF` mit 0 serverbound, 1 clientbound, 2 closed, 3 accepted) und die übertragene Paket-ID (`target >> 16` oder 0 bei `closed` und `accepted`). Die Eingabe (`packet_read` oder `invocation_input`) enthält die Paketdaten ohne Länge und Paket-ID, bei `closed` nichts und bei `accepted` das aufgelöste Profil als NBT. Mit `packet_cancel` verwirfst du das Paket, mit `packet_replace` ersetzt du nur die Daten, mit `frame_replace` die Paket-ID und die Daten. Mit `frame_emit` sendest du zusätzliche Frames in beide Richtungen (`clientbound` nur bei `accepted`). Bei `closed` ist nur Lesen erlaubt. Schlägt ein `frame`-Aufruf fehl oder löst er einen Trap aus, trennt Calcite vorsorglich die Verbindung zum Client. |
 | `live` | 15 | Aufruf der Live-Instanz des Plugins. Ziel ist ein `LiveCall`, der auch das Eingabeformat vorgibt. |
-| `between` | 16 | Serveren har tid mellom to tick, og noe kom av pluginens operasjoner eller den ba om dette kallet med `between_ask`. Bare for en plugin med `between_ticks = true` i `plugin.toml`. Målet er 0, og det er ingen inndata. Det som kom, ble levert rett før, hvert resultat til sin callback. `between_left` sier hvor mye lenger kallet kan vare. |
+| `between` | 16 | Der Server hat zwischen zwei Ticks Zeit, und eine Operation des Plugins hat etwas ergeben oder das Plugin hat diesen Aufruf mit `between_ask` angefordert. Nur für Plugins mit `between_ticks = true` in `plugin.toml`. Das Ziel ist 0, eine Eingabe gibt es nicht. Was eingetroffen ist, wurde unmittelbar davor übergeben, jedes Ergebnis an seinen Callback. `between_left` gibt an, wie lange der Aufruf noch dauern darf. |
 
 ### LiveCall
 
@@ -439,27 +439,27 @@ Was `event_flags` über das aktuelle Ereignis sagt. Eine Bitmenge.
 
 ### EventLevel
 
-Når en plugin hører en hendelse blant andre plugins, for `event_levels`. Alle seks kan endre og avbryte utfallet. Eine Bitmenge.
+Wann ein Plugin ein Ereignis im Verhältnis zu anderen erhält, für `event_levels`. Alle sechs Stufen können das Ergebnis ändern und das Ereignis abbrechen. Eine Bitmenge.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
-| `first` | 1 | Først av alle. |
-| `early` | 2 | Samtidig med `early` i `Priority`. |
-| `normal` | 4 | Samtidig med `normal` i `Priority`. |
-| `late` | 8 | Samtidig med `late` i `Priority`. |
-| `last` | 16 | Etter `late`. |
-| `monitor` | 32 | Etter alle de andre, men før `observe` i `Priority`. |
+| `first` | 1 | Vor allen anderen. |
+| `early` | 2 | Zusammen mit `early` von `Priority`. |
+| `normal` | 4 | Zusammen mit `normal` von `Priority`. |
+| `late` | 8 | Zusammen mit `late` von `Priority`. |
+| `last` | 16 | Nach `late`. |
+| `monitor` | 32 | Nach allen anderen, aber vor `observe` von `Priority`. |
 
 ### EntityTypeFlag
 
-Hva `entity_type_flags` sier om en entitetstype. Det kan komme flere biter, så se bort fra dem du ikke kjenner. Eine Bitmenge.
+Was `entity_type_flags` über einen Entitätstyp sagt. Es können Bits hinzukommen. Ignoriere daher unbekannte Bits. Eine Bitmenge.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
-| `summon` | 1 | `/summon` og `entity_spawn` kan spawne den. |
-| `fire_immune` | 2 | Ild og lava skader den ikke. |
-| `far` | 4 | Den spawner uansett hvor langt unna spillerne er. |
-| `peaceful` | 8 | Den kan være i en verden på fredelig. |
+| `summon` | 1 | `/summon` und `entity_spawn` können diesen Typ erzeugen. |
+| `fire_immune` | 2 | Nimmt keinen Schaden durch Feuer und Lava. |
+| `far` | 4 | Erscheint unabhängig von der Entfernung zu Spielern. |
+| `peaceful` | 8 | Kann in einer Welt mit friedlichem Schwierigkeitsgrad existieren. |
 
 ### ParticleFlag
 
@@ -1017,36 +1017,36 @@ Welcher Lautstärkeregler des Clients für einen Ton gilt.
 
 ### ChunkLayer
 
-Hva `chunk_layer` leser av en chunk.
+Was `chunk_layer` von einem Chunk liest.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
-| `biomes` | 0 | Biomene. |
-| `sky_light` | 1 | Lyset fra himmelen. |
-| `block_light` | 2 | Lyset fra blokker. |
-| `blocks` | 3 | Blokkene. |
+| `biomes` | 0 | Seine Biome. |
+| `sky_light` | 1 | Sein Licht vom Himmel. |
+| `block_light` | 2 | Sein Licht von Blöcken. |
+| `blocks` | 3 | Seine Blöcke. |
 
 ### AccessList
 
-En liste som sier hvem som får bli med, eller hva de får gjøre.
+Eine Liste, die festlegt, wer beitreten darf oder was jemand darf.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
-| `operators` | 0 | Operatørene. |
-| `whitelist` | 1 | Hvitelisten. |
-| `bans` | 2 | De utestengte spillerne. |
-| `ip_bans` | 3 | De utestengte IP-adressene. |
+| `operators` | 0 | Die Operatoren. |
+| `whitelist` | 1 | Die Whitelist. |
+| `bans` | 2 | Die gesperrten Spieler. |
+| `ip_bans` | 3 | Die gesperrten IP-Adressen. |
 
 ### AsyncWaitEnd
 
-Hva som avsluttet en `async_wait`.
+Was ein `async_wait` beendet hat.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
-| `result` | 0 | En av pluginens operasjoner har et resultat, eller en socket en melding. |
-| `time_up` | 1 | Ingenting kom i løpet av tiden det ble bedt om. |
-| `limit` | 2 | Ingenting kom i løpet av tiden serveren har til det. |
-| `nothing` | 3 | Ingen av pluginens operasjoner pågår, så ingenting kan komme. |
+| `result` | 0 | Eine der Operationen des Plugins hat ein Ergebnis oder ein Socket eine Nachricht. |
+| `time_up` | 1 | In der verlangten Zeit ist nichts eingetroffen. |
+| `limit` | 2 | In der Zeit, die der Server dafür vorsieht, ist nichts eingetroffen. |
+| `nothing` | 3 | Es läuft keine Operation des Plugins, also kann nichts eintreffen. |
 
 ## Layouts {#layouts}
 
@@ -1805,38 +1805,38 @@ Ergebnis von `data_folder_stat`. 24 Byte, ausgerichtet auf 8.
 
 ### BlockLook
 
-Hvordan en blokk er der den står, utenom tilstanden. 48 Byte, ausgerichtet auf 8.
+Wie ein Block an seiner Stelle ist, abgesehen von seinem Zustand. 48 Byte, ausgerichtet auf 8.
 
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |
-| `biome` | `u64` | 0 | Biomet dens, en registeroppføring. |
-| `light` | `i32` | 8 | Det sterkeste av lyset fra himmelen og fra blokker, 0 til 15, om natten som om dagen. |
-| `sky_light` | `i32` | 12 | Lyset fra himmelen. |
-| `block_light` | `i32` | 16 | Lyset fra blokker. |
-| `power` | `u32` | 20 | Redstone-signalet blokken gir mot hver side, fire bit hver: ned, opp, nord, sør, vest og øst. |
-| `around` | `u32` | 24 | Signalet blokken ved hver side gir mot denne, på samme måte. |
-| `direct_power` | `i32` | 28 | Det sterkeste signalet blokkene rundt gir den direkte. |
-| `temperature` | `f32` | 32 | Hvor varmt det er der. Det blir kaldere med høyden. |
-| `downfall` | `f32` | 36 | Hvor vått biomet er. |
-| `stands` | `u32` | 40 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
-| `working` | `u32` | 44 | For en beholder med lokk, hvor mange spillere som har den åpen, og 65536 i tillegg så lenge en plugin holder den åpen. For en kanaliserer, 1 så lenge den er aktiv. For en klokke, to tall på 16 biter: i den nedre halvdelen hvor mange tikk den har ristet pluss 1, i den øvre hvor mange tikk den har gitt gjenklang pluss 1, hvert av dem 0 så lenge den ikke gjør det. 0 for alle andre blokker. |
+| `biome` | `u64` | 0 | Sein Biom, ein Registry-Eintrag. |
+| `light` | `i32` | 8 | Das hellere aus Himmelslicht und Blocklicht, 0 bis 15, nachts wie tags. |
+| `sky_light` | `i32` | 12 | Sein Licht vom Himmel. |
+| `block_light` | `i32` | 16 | Sein Licht von Blöcken. |
+| `power` | `u32` | 20 | Das Redstone-Signal des Blocks zu jeder Seite, je vier Bits: unten, oben, Norden, Süden, Westen und Osten. |
+| `around` | `u32` | 24 | Das Signal, das der Block neben jeder Seite zu diesem hin hat, in derselben Form. |
+| `direct_power` | `i32` | 28 | Das stärkste Signal, mit dem die Blöcke ringsum ihn direkt versorgen. |
+| `temperature` | `f32` | 32 | Wie warm es dort ist. Mit der Höhe wird es kälter. |
+| `downfall` | `f32` | 36 | Wie feucht das Biom ist. |
+| `stands` | `u32` | 40 | 1, wenn der abgefragte Zustand dort bleiben kann, sonst 0. |
+| `working` | `u32` | 44 | Bei einem Container mit Deckel, wie viele Spieler ihn geöffnet haben, und 65536 mehr, solange ein Plugin ihn offen hält. Bei einem Aquisator 1, solange er aktiv ist. Bei einer Glocke zwei Zahlen zu 16 Bits: in der unteren Hälfte, seit wie vielen Ticks sie schwingt, plus 1, in der oberen, seit wie vielen Ticks sie nachhallt, plus 1, jeweils 0, solange sie es nicht tut. 0 bei jedem anderen Block. |
 
 ### AsyncWait
 
-Hva `async_wait` førte til. 16 Byte, ausgerichtet auf 8.
+Was `async_wait` ergeben hat. 16 Byte, ausgerichtet auf 8.
 
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |
-| `op` | `u64` | 0 | Operasjonen, for `async_result`, eller 0 når ingenting kom. |
-| `waited_ms` | `u32` | 8 | Hvor lenge serveren ble holdt igjen, i millisekunder, slik det er registrert i inndataloggen. `server_now_millis` forblir det den var. |
-| `end` | `u32` | 12 | En `AsyncWaitEnd`. |
+| `op` | `u64` | 0 | Die Operation für `async_result` oder 0, wenn nichts kam. |
+| `waited_ms` | `u32` | 8 | Wie lange der Server aufgehalten wurde, in Millisekunden, wie im Eingabelog aufgezeichnet. `server_now_millis` bleibt, was es war. |
+| `end` | `u32` | 12 | Ein `AsyncWaitEnd`. |
 
 ### DataFolderSpace
 
-Det `data_folder_space` fant, alt i byte. 24 Byte, ausgerichtet auf 8.
+Was `data_folder_space` ermittelt hat, jeweils in Bytes. 24 Byte, ausgerichtet auf 8.
 
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |
-| `total` | `u64` | 0 | Hvor stor disken er. |
-| `free` | `u64` | 8 | Hvor mye av den som er ledig, medregnet det systemet holder av til seg selv. |
-| `usable` | `u64` | 16 | Hvor mye av den serveren kan fylle. |
+| `total` | `u64` | 0 | Wie groß der Datenträger ist. |
+| `free` | `u64` | 8 | Wie viel davon frei ist, einschließlich dessen, was das System für sich zurückhält. |
+| `usable` | `u64` | 16 | Wie viel davon der Server belegen kann. |

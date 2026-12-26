@@ -188,7 +188,7 @@ Wynik: `str`. Nazwa, np. `world`.
 
 ## scoreboard_read
 
-Verdenens resultattavle slik den er nå, uten det dette kallet har bedt om å endre: NBT-samlingen spillet lagrer den som, med `Objectives`, `PlayerScores`, `DisplaySlots` og `Teams`, hver av dem utelatt når den er tom.
+Obecna tablica wyników świata, bez zmian zleconych w tym wywołaniu: złożony tag NBT, w jakim zapisuje ją gra, z `Objectives`, `PlayerScores`, `DisplaySlots` i `Teams`, z których każde jest pomijane, dopóki jest puste.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -198,11 +198,11 @@ Verdenens resultattavle slik den er nå, uten det dette kallet har bedt om å en
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Wynik: `bytes`. Resultattavlen.
+Wynik: `bytes`. Tablica wyników.
 
 ## scoreboard_change
 
-Endrer verdenens resultattavle når kallet er over, i den oppgitte rekkefølgen, slik `/scoreboard` og `/team` gjør, men uten et ord til noen. En endring som ikke kan gjøres, slik som poeng i et mål som ikke finnes, utelates.
+Po zakończeniu wywołania zmienia tablicę wyników świata w podanej kolejności, tak jak `/scoreboard` i `/team`, ale nikogo o tym nie informując. Zmiana, której nie da się wykonać, np. wynik nieistniejącego celu, zostaje pominięta.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -214,13 +214,13 @@ int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, s
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `changes` | `bytes` | En NBT-liste med samlinger som hver har en `op`, i de formene veiledningen om spillere gir. |
+| `changes` | `bytes` | Lista NBT złożonych tagów, każdy z `op`, w postaciach podanych w przewodniku po graczach. |
 
 W razie powodzenia zwraca 0.
 
 ## access_read
 
-En av listene som sier hvem som får bli med, og hva de får gjøre, uten det dette kallet har bedt om å endre.
+Jedna z list określających, kto może dołączyć do gry i co wolno graczom, bez zmian zażądanych w tym wywołaniu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -232,13 +232,13 @@ int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, si
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `list` | [`enum:AccessList`](types.md#accesslist) | Listen. |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Lista. |
 
-Wynik: `bytes`. En NBT-liste med samlinger. En operatør har `uuid`, `name`, `level` og `bypass`, en spiller på hvitelisten `uuid` og `name`, en utestengelse `uuid` og `name` eller ellers `ip`, `created` og `source`, og `expires` og `reason` der den har dem. Tider er i millisekunder siden 1970.
+Wynik: `bytes`. Lista NBT złożonych tagów. Operator ma `uuid`, `name`, `level` i `bypass`, gracz na białej liście `uuid` i `name`, a ban `uuid` i `name` albo `ip`, a do tego `created` i `source` oraz `expires` i `reason`, jeśli je ma. Czas jest podany w milisekundach od 1970 roku.
 
 ## access_change
 
-Endrer en av disse listene når kallet er over, og lagrer den. Ingen får beskjed, og ingen som er her, kobles fra: det gjør `player_kick`.
+Zmienia jedną z tych list po zakończeniu wywołania i zapisuje ją. Nikt nie otrzymuje powiadomienia i nikt obecny na serwerze nie zostaje rozłączony. Do tego służy `player_kick`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -250,15 +250,15 @@ int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* ent
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `list` | [`enum:AccessList`](types.md#accesslist) | Listen. |
-| `entry` | `bytes` | En NBT-samling slik `access_read` gir en. `uuid`, eller `ip`, sier hvem det gjelder, og resten kan utelates. |
-| `add` | `bool` | Om den skal legges til, over en som er der, eller tas av. |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Lista. |
+| `entry` | `bytes` | Złożony tag NBT w postaci zwracanej przez `access_read`. `uuid` lub `ip` określa, kogo dotyczy wpis, a resztę można pominąć. |
+| `add` | `bool` | Czy dodać wpis, zastępując istniejący, czy go usunąć. |
 
 W razie powodzenia zwraca 0.
 
 ## server_settings
 
-Innstillingene serveren kjører med nå, etter navnene i `server.properties`. En kommando eller administrasjonsgrensesnittet kan ha endret en siden serveren startet. Alle innstillingene vanilla kjenner er med, bortsett fra passord, nøkler og lignende.
+Ustawienia, z którymi serwer teraz działa, według nazw w `server.properties`. Polecenie lub API zarządzania mogło zmienić któreś od uruchomienia serwera. Zawiera wszystkie ustawienia znane podstawowej wersji gry oprócz haseł, kluczy i podobnych.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -268,11 +268,11 @@ Innstillingene serveren kjører med nå, etter navnene i `server.properties`. En
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Wynik: `bytes`. En NBT-samling: en byte for hver som er av eller på, en int for et tall og en streng for resten. `server-port` er 0 til serveren lytter.
+Wynik: `bytes`. Złożony tag NBT: bajt dla każdego ustawienia włączonego lub wyłączonego, int dla liczby i ciąg znaków dla pozostałych. `server-port` ma wartość 0, dopóki serwer nie zacznie przyjmować połączeń.
 
 ## server_set_setting
 
-Endrer en innstilling og det den gjør når kallet er over, og skriver den til `server.properties`, slik administrasjonsgrensesnittet gjør. `not_found` for en som ikke kan endres mens serveren kjører, og `bad_argument` for en verdi den ikke kan ha.
+Po zakończeniu wywołania zmienia ustawienie wraz z jego działaniem i zapisuje je w `server.properties`, tak jak API zarządzania. Zwraca `not_found` dla ustawienia, którego nie można zmienić podczas działania serwera, oraz `bad_argument` dla niedozwolonej wartości.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -284,14 +284,14 @@ int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, siz
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `name` | `str` | Navnet i `server.properties`, for eksempel `max-players` eller `white-list`. |
-| `value` | `bytes` | Verdien, slik `server_settings` gir den. |
+| `name` | `str` | Jego nazwa w `server.properties`, np. `max-players` lub `white-list`. |
+| `value` | `bytes` | Wartość w postaci zwracanej przez `server_settings`. |
 
 W razie powodzenia zwraca 0.
 
 ## server_data_version
 
-Nummeret spillet gir formatet på de lagrede dataene sine, som øker med hver versjon: 5141 for 26.4.1.
+Numer, jaki gra nadaje formatowi zapisywanych danych. Rośnie z każdą wersją: 5141 dla 26.4.1.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -301,11 +301,11 @@ Nummeret spillet gir formatet på de lagrede dataene sine, som øker med hver ve
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
 ```
 
-Wynik: `i32`. Nummeret.
+Wynik: `i32`. Liczba.
 
 ## server_data_packs
 
-Datapakkene serveren har funnet, og hvilke av dem som er på, slik `/datapack list` har dem. Et NBT-compound med to lister. `packs` har et compound for hver pakke i rekkefølgen til ID-ene: `id`, `title` og `description` som tekstkomponenter, `shown`, teksten den kommandoen viser av den, `source` (`built_in`, `feature`, `world` eller `plugin`), `compatibility` (`compatible`, `too_old`, `too_new` eller `unknown`) og `features`, funksjonsflaggene den trenger. `enabled` har ID-ene til dem som er på, i rekkefølgen de lastes. Kjør `datapack` med `command_run_console` for å slå en på eller av.
+Paczki danych znalezione przez serwer wraz z informacją, które są włączone, tak jak w `/datapack list`. Złożony tag NBT z dwiema listami. `packs` zawiera złożony tag dla każdej paczki, w kolejności ID: `id`, `title` i `description` jako komponenty tekstowe, `shown`, czyli tekst pokazywany przez to polecenie, `source` (`built_in`, `feature`, `world` lub `plugin`), `compatibility` (`compatible`, `too_old`, `too_new` lub `unknown`) i `features`, czyli wymagane flagi funkcji. `enabled` zawiera ID włączonych w kolejności wczytywania. Aby włączyć lub wyłączyć paczkę, wykonaj `datapack` za pomocą `command_run_console`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -317,13 +317,13 @@ int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* ou
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `refresh` | `bool` | Om den skal lete etter pakker på nytt først, som `/datapack list` gjør. Det går bare i server-scopet, ellers blir det `wrong_scope`. En pakke som er borte, er av etterpå, og ellers endres ingenting før neste omlasting. |
+| `refresh` | `bool` | Czy najpierw ponownie wyszukać paczki, tak jak `/datapack list`. Jest to możliwe tylko w zakresie serwera, a gdzie indziej zwraca `wrong_scope`. Paczka, której już nie ma, jest potem wyłączona, a nic innego nie zmienia się do następnego przeładowania. |
 
-Wynik: `bytes`. Pakkene, et NBT-compound.
+Wynik: `bytes`. Paczki, złożony tag NBT.
 
 ## server_time_zone
 
-Navnet på tidssonen serverens maskin er i, slik tz-databasen har det, for eksempel `Europe/Oslo`. Det er for en plugin som viser et klokkeslett eller venter på et. Hvor langt sonen ligger foran UTC, endrer seg i løpet av året, så slå det opp for tidspunktet det gjelder. Navnet er `UTC` når maskinen ikke oppgir noe. Det leses når serveren starter, og registreres i inndataloggen, så `--replay` gir det samme.
+Nazwa strefy czasowej komputera, na którym działa serwer, według bazy tz, np. `Europe/Oslo`. Służy wtyczkom, które pokazują godzinę lub na nią czekają. Różnica między strefą a UTC zmienia się w ciągu roku, więc sprawdzaj ją dla chwili, o którą chodzi. Nazwa to `UTC`, jeśli komputer jej nie podaje. Jest odczytywana podczas uruchamiania serwera i zapisywana w dzienniku danych wejściowych, więc `--replay` zwraca tę samą.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -333,4 +333,4 @@ Navnet på tidssonen serverens maskin er i, slik tz-databasen har det, for eksem
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Wynik: `str`. Navnet, for eksempel `Europe/Oslo`.
+Wynik: `str`. Nazwa, np. `Europe/Oslo`.

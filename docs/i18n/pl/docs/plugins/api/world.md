@@ -29,7 +29,7 @@ Wynik: [`handle:world`](README.md#handles). Świat.
 
 ## world_name
 
-Identyfikator wymiaru świata.
+Identyfikator wymiaru świata. Zamknięty świat ma go jeszcze w swoim `world_unload` oraz w `player_change_world` graczy, którzy musieli go opuścić.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
-| `particle` | `bytes` | Bezimienny tag złożony w binarnym formacie NBT zawierający `type` i opcje tego typu, jak w `/particle`. |
+| `particle` | `bytes` | Bezimienny tag złożony w binarnym formacie NBT zawierający `type` i opcje tego typu, jak w `/particle`. Od wersji 1.21 także `speeds`, czyli trzy wartości float dla osi zamiast `speed`, oraz `randomization` o wartości `default`, `alternative` lub `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Punkt środkowy. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
 | `count` | `i32` | Liczba cząsteczek. Wartość 0 oznacza jedną cząsteczkę poruszającą się w kierunku `spread` z prędkością `speed`. |
@@ -703,7 +703,7 @@ Wynik: [`layout:WorldState`](types.md#worldstate). Stan świata.
 
 ## world_game_rule
 
-Odczytuje regułę gry we wczytanym świecie. Światy mają wspólne reguły, ale `pvp` i `spawn_mobs` zwracają wartości ustawione dla danego świata przez `world_set_pvp` i `world_set_spawning`. Funkcja zwraca `not_found`, jeśli serwer nie zna reguły lub wymagany przez nią eksperyment jest wyłączony, `stale_handle`, jeśli świat nie jest wczytany, `pending`, jeśli nadal trwa otwieranie świata, `io_error`, jeśli nie udało się go otworzyć, `bad_handle`, jeśli uchwyt nie wskazuje świata, oraz `wrong_phase` podczas ładowania wtyczki.
+Odczytuje regułę gry we wczytanym świecie. Światy mają wspólne reguły, ale `pvp` i `spawn_mobs` zwracają wartości ustawione dla danego świata przez `world_set_pvp` i `world_set_spawning` lub przez `/gamerule` w świecie utworzonym przez wtyczkę. Funkcja zwraca `not_found`, jeśli serwer nie zna reguły lub wymagany przez nią eksperyment jest wyłączony, `stale_handle`, jeśli świat nie jest wczytany, `pending`, jeśli nadal trwa otwieranie świata, `io_error`, jeśli nie udało się go otworzyć, `bad_handle`, jeśli uchwyt nie wskazuje świata, oraz `wrong_phase` podczas ładowania wtyczki.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -722,7 +722,7 @@ Wynik: `str`. Wartość `true`, `false` lub liczba całkowita w postaci wyświet
 
 ## world_look
 
-Leser én del av en innlastet verden, der det dette kallet og kallene før det har gjort med den er regnet med. `time` har `clock`, klokken den går etter, der den har en, `time`, tikkene på den klokken, eller 0 uten klokke, `paused` der den står stille, `rate`, hvor fort den går, `game_time`, `fixed` der dagen står stille, og `bright` der himmelen er så lys at ingen kan sove. `weather` har `raining`, `thundering` og hvor mange tikk klarværet, `clear`, regnet, `rain`, og tordenen, `thunder`, varer til. `rules` har serverens spillregler, der av/på-regler er en byte. `settings` har `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, som er 1 der det lages strukturer, `weather`, som er 1 der det kan regne, og `made` og `without` slik `world_open` fikk dem, eller 0. `spawning` har `monsters` og `animals`, 1 der de dukker opp av seg selv, og `limits` og `every`, hvor mange det kan være per spiller og hvor mange tick det går mellom hver gang det kommer flere, for `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` og `water_ambient` i tur og orden. `ticks` har serverens tickhastighet, `rate`, om den er frosset, `frozen`, eller spurter, `sprinting`, hvor mange `steps` og hvor mye av en `sprint` som gjenstår, hvor lang tid de siste tickene tok, `times`, og snittet, `average`, i nanosekunder. `raids` har `raids`, hvert med nummeret sitt, `raid`, `started`, `status`, som er `ongoing`, `victory`, `loss` eller `stopped`, `ticks`, `omen`, hvor mange av bølgene, `waves`, som har kommet, `spawned`, `pos`, UUID-ene til heltene, `heroes`, handlene til angriperne, `raiders`, og helsen deres til sammen, `health`. `battle` har, i en verden med en dragekamp, `killed`, `previously_killed`, UUID-en til dragen, `dragon`, hvor utgangsportalen er, `portal`, hvor langt den er kommet med å vende tilbake, `stage`, 0 til 4, hvor mange `gateways` som gjenstår, og UUID-ene til krystallene som henter den tilbake, `crystals`. Begge har en `bar`, bosslinjen på skjermen til spillerne: `title`, `color` og `style`, hver et tall, `flags`, 1 for mørk himmel, 2 for musikk og 4 for tåke, lagt sammen, `visible`, `progress` og UUID-ene til spillerne som ser den, `players`. `border` har `damage` for hver blokk forbi `buffer`, `warning_distance` og `warning_time` i tikk. `spawn` har `pos`, `yaw` og `pitch`, eller bare `height`, Y-en generatoren ville hatt den på, der verdenen ikke har fått noen. `spawn` sier også med `first` om spillere kommer til denne verdenen først. `generator` har `stem`, som er verdenens `type` og `generator` slik en dimensjon i en datapakke har dem, `seed`, `structures` og `server`, som er 1 for en verden serveren lager av seg selv. `chunks` har chunkene som er lastet inn, `loaded`, og de som holdes innlastet, `forced`, pakket som `x & 0xFFFFFFFF | z << 32`. Gir `bad_argument` for andre deler.
+Odczytuje jedną część wczytanego świata, z uwzględnieniem tego, co zrobiły z nim to wywołanie i wcześniejsze. `time` zawiera `clock`, czyli zegar, według którego działa świat, jeśli go ma, `time`, czyli ticki tego zegara lub 0 bez niego, `paused`, jeśli stoi, `rate`, czyli jego tempo, `game_time`, `fixed`, jeśli pora dnia się nie zmienia, i `bright`, jeśli niebo jest tak jasne, że nikt nie może spać. `weather` zawiera `raining`, `thundering` oraz to, ile ticków potrwają jeszcze bezchmurna pogoda (`clear`), deszcz (`rain`) i burza (`thunder`). `rules` zawiera reguły gry serwera, a reguły typu tak/nie jako bajt. `settings` zawiera `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, równe 1, jeśli powstają struktury, `weather`, równe 1, jeśli może padać, oraz `made` i `without` w postaci przekazanej do `world_open` lub 0. `spawning` zawiera `monsters` i `animals`, równe 1, jeśli pojawiają się samoczynnie, oraz `limits` i `every`, czyli ile może ich być na gracza i co ile ticków pojawiają się kolejne, po kolei dla `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` i `water_ambient`. `ticks` zawiera tempo ticków serwera `rate`, informację, czy jest `frozen` lub `sprinting`, ile `steps` i ile ze `sprint` jeszcze pozostało, jak długo trwały ostatnie ticki, `times`, oraz ich średnią `average`, w nanosekundach. `raids` zawiera `raids`, każdy z numerem `raid`, `started`, stanem `status`, czyli `ongoing`, `victory`, `loss` lub `stopped`, `ticks`, `omen`, liczbą fal `waves`, które się pojawiły (`spawned`), `pos`, UUID bohaterów `heroes`, uchwytami najeźdźców `raiders` i ich łącznym zdrowiem `health`. `battle` w świecie z walką ze smokiem zawiera `killed`, `previously_killed`, UUID smoka `dragon`, miejsce portalu wyjściowego `portal`, etap `stage` powrotu smoka od 0 do 4, liczbę `gateways`, które jeszcze się pojawią, oraz UUID kryształów `crystals`, które go przywracają. Oba mają `bar`, czyli pasek bossa na ekranach graczy: `title`, `color` i `style`, każde jako liczbę, `flags`, czyli sumę 1 dla przyciemnienia nieba, 2 dla muzyki i 4 dla mgły, `visible`, `progress` i UUID graczy `players`, którzy go widzą. `border` zawiera `damage` za każdy blok poza `buffer`, `warning_distance` i `warning_time` w tickach. `spawn` zawiera `pos`, `yaw` i `pitch` lub tylko `height`, czyli Y wybrane przez generator, jeśli świat nie ma go ustawionego. `spawn` podaje też w `first`, czy gracze trafiają najpierw do tego świata. `generator` zawiera `stem`, czyli `type` i `generator` świata w postaci, jaką ma wymiar w paczce danych, `seed`, `structures` i `server`, równe 1 dla świata tworzonego samodzielnie przez serwer. `chunks` zawiera chunki wczytane (`loaded`) i wczytane na stałe (`forced`), spakowane jako `x & 0xFFFFFFFF | z << 32`. Dla innej części zwraca `bad_argument`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -734,14 +734,14 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
-| `part` | `str` | Hvilken del. |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `part` | `str` | Która część. |
 
-Wynik: `bytes`. Delen som et NBT-compound.
+Wynik: `bytes`. Ta część jako złożony tag NBT.
 
 ## world_change
 
-Endrer noe ved en innlastet verden ved tick-barrieren etter et vellykket kall. `world_look` viser det med en gang. Gir `not_found` for en spillregel som ikke finnes, `unsupported` for en klokke eller et vær verdenen ikke har, og `bad_argument` for alt annet som ikke går.
+Po udanym wywołaniu zmienia na barierze ticka właściwość wczytanego świata. `world_look` uwzględnia ją od razu. Zwraca `not_found` dla nieistniejącej reguły gry, `unsupported` dla zegara lub pogody, których świat nie ma, oraz `bad_argument` dla wszystkiego innego, co jest niemożliwe.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -753,14 +753,14 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
-| `act` | `bytes` | Et NBT-compound der `act` sier hva. `rule` setter serverens spillregel `rule` til `value`, 1 eller 0 for av/på, eller verdenens egen hvis det er `pvp` eller `spawn_mobs` og en plugin har laget verdenen. `time` stiller klokken i verdenen til `time` tikk. `weather` setter `raining`, `thundering` og hvor mange tikk klarværet, `clear`, regnet, `rain`, og tordenen, `thunder`, varer til. `spawn` setter startstedet: `pos`, `yaw` og `pitch`. Spillere starter bare der i oververdenen. Med `first` satt til 1 kommer spillere til den verdenen først fra nå av. `border` setter `damage`, `buffer`, `warning_distance` og `warning_time`. `clock` stanser verdenens klokke med `paused` eller gir den en annen `rate`. `autosave` sier om verdenen lagres av seg selv. `distances` setter hvor langt spillerne ser i den, `view`, og hvor langt fra dem den går, `simulation`, 2 til 32 chunker, eller -1 for serverens egen. `spawning` sier om `monsters` og `animals` dukker opp av seg selv, og setter `limit` og `every` for én `category`, for eksempel `minecraft:monster`, eller -1 for spillets egne. `ticks` setter serverens tickhastighet, `rate`, fryser den med `frozen`, og lar den gå `steps` tick mens den er frosset eller en `sprint` på så mange tick, der 0 stopper begge. `raid` setter `omen` og `waves` for raidet med nummeret `raid`. `battle` setter `previously_killed`, henter dragen tilbake med `respawn`, med krystallene som har disse UUID-ene, `crystals`, eller dem rundt portalen, tar det til et trinn, `stage`, 0 til 4, eller avslutter det med -1, setter krystallene på tårnene tilbake med `reset`, lager en `gateway`, ved `pos` hvis den er der, og lager utgangsportalen, `portal`, åpen hvis den er 1. `bar` endrer bosslinjen til raidet med nummeret `raid`, eller uten nummer den til dragekampen: alt det linjen har, og hvem den vises for med `add` og `remove`, lister med UUID-er til spillere. `game_event` lager spillhendelsen `event`, som `minecraft:step`, ved de tre doublene `at`, av entiteten med håndtaket `by` hvis det er med, så sculk hører den. `force` holder chunken `x`, `z` innlastet hvis `forced` er 1, og slipper den hvis det er 0. `ticket` gjør det for pluginen, med `held`, til den slippes eller pluginen stopper. `load` laster chunken `x`, `z` i senere tikk og slipper den kort tid etter: `chunk_loaded` sier når den er der. `inhabited` setter hvor mange tikk, `ticks`, spillere har vært i nærheten av den. `resend` sender den én gang til til spillerne som har den. `save` lagrer verdenene. Det som utelates i `weather` og `border`, blir som det er. |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `act` | `bytes` | Złożony tag NBT, którego `act` określa czynność. `rule` ustawia regułę gry serwera `rule` na `value`, 1 lub 0 dla reguły typu tak/nie, albo własną regułę świata, jeśli jest to `pvp` lub `spawn_mobs`, a świat utworzyła wtyczka. `time` ustawia zegar świata na `time` ticków. `weather` ustawia `raining`, `thundering` oraz to, ile ticków potrwają jeszcze bezchmurna pogoda (`clear`), deszcz (`rain`) i burza (`thunder`). `spawn` ustawia punkt startowy, `pos`, `yaw` i `pitch`, w którym gracze pojawiają się tylko w Nadziemiu. Gdy `first` ma wartość 1, od tej chwili gracze trafiają najpierw do tego świata. `border` ustawia `damage`, `buffer`, `warning_distance` i `warning_time`. `clock` zatrzymuje zegar świata, `paused`, lub zmienia jego tempo `rate`. `autosave` określa, czy świat zapisuje się samoczynnie. `distances` ustawia, jak daleko gracze w nim widzą, `view`, i jak daleko od nich świat wykonuje ticki, `simulation`, od 2 do 32 chunków lub -1 dla wartości serwera. `spawning` określa, czy `monsters` i `animals` pojawiają się samoczynnie, oraz `limit` i `every` jednej kategorii `category`, np. `minecraft:monster`, lub -1 dla wartości z gry. `ticks` ustawia tempo ticków serwera `rate`, zamraża go przez `frozen` i pozwala wykonać `steps` ticków podczas zamrożenia lub `sprint` o podanej liczbie ticków, a 0 kończy jedno i drugie. `raid` ustawia `omen` i `waves` najazdu o numerze `raid`. `battle` ustawia `previously_killed`, przywraca smoka przez `respawn`, za pomocą kryształów `crystals` o tych UUID lub tych wokół jego portalu, przenosi to do etapu `stage` od 0 do 4 lub kończy przy -1, przez `reset` przywraca kryształy na kolumnach, tworzy `gateway`, w `pos`, jeśli je podano, oraz tworzy portal wyjściowy `portal`, otwarty przy 1. `bar` zmienia pasek bossa najazdu o numerze `raid`, a bez niego pasek walki ze smokiem: dowolne z jego właściwości oraz to, komu jest pokazywany, przez `add` i `remove`, czyli listy UUID graczy. `game_event` wywołuje zdarzenie gry `event`, np. `minecraft:step`, w miejscu podanym trzema wartościami double `at`, pochodzące od bytu o uchwycie `by`, jeśli go podano, tak aby usłyszał je sculk. `force` utrzymuje chunk `x`, `z` wczytany, jeśli `forced` ma wartość 1, i zwalnia go przy 0. `ticket` robi to dla wtyczki przez `held`, dopóki go nie zwolni lub nie zakończy działania. `load` wczytuje chunk `x`, `z` w późniejszych tickach i wkrótce potem go zwalnia: `chunk_loaded` informuje, kiedy jest gotowy. `inhabited` ustawia, przez ile ticków `ticks` w pobliżu byli gracze. `resend` wysyła go ponownie graczom, którzy go mają. `save` zapisuje światy. To, co pominięto w `weather` i `border`, pozostaje bez zmian. |
 
 W razie powodzenia zwraca 0.
 
 ## feature_look
 
-Hva en feature, som et tre, ville satt på et sted, uten å sette det. Det blir forskjellig hver gang. Chunker rundt som ikke er lastet inn, regnes som luft. Gir det samme som `block_get` der blokken ikke kan leses, `not_found` for en feature som ikke finnes, og `budget_exceeded` for en med flere blokker enn det er plass til. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+Co element terenu, np. drzewo, ustawiłby w danym miejscu, bez ustawiania go. Za każdym razem wynik jest inny. Niewczytane chunki wokół liczą się jako powietrze. Zwraca to samo co `block_get`, jeśli nie można odczytać bloku, `not_found` dla nieistniejącego elementu oraz `budget_exceeded` dla elementu z większą liczbą bloków, niż się mieści. Mogą o to pytać tylko wtyczki WebAssembly, a wtyczka natywna otrzymuje `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -772,16 +772,16 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen. |
-| `feature` | `str` | ID-en til featuren. |
-| `is_placed` | `bool` | Om det er ID-en til en plassert feature, som selv velger steder rundt posisjonen. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja. |
+| `feature` | `str` | ID elementu terenu. |
+| `is_placed` | `bool` | Czy jest to ID rozmieszczonego elementu, który sam wybiera miejsca wokół pozycji. |
 
-Wynik: `bytes`. Et NBT-compound: `placed`, 1 hvis den ville blitt plassert der, `blocks`, X, Y, Z og tilstanden til hver blokk etter tur, `data`, en liste med blokkentitetene, hver med `pos` og `data`, og `entities`, entitetenes data.
+Wynik: `bytes`. Złożony tag NBT: `placed`, równe 1, jeśli element zostałby tam umieszczony, `blocks`, czyli kolejno X, Y, Z i stan każdego bloku, `data`, czyli lista bytów blokowych, każdy z `pos` i `data`, oraz `entities`, czyli dane bytów.
 
 ## chunk_look
 
-Leser én del av hvordan en chunk er akkurat nå, uten å laste den inn. `state` har `loaded`, `generated`, `forced`, `inhabited`, tikkene spillere har vært i nærheten, `ticking`, hvor mye av den som tikker: 0 ingenting, 1 blokkene, 2 entitetene også, og `tickets`, ID-ene til pluginene som holder den innlastet. Chunker i en flat verden der ingenting er satt, lagres ikke, så de regnes bare som `generated` fra serveren startet. `contents` har `block_entities`, X, Y og Z for hver blokkentitet etter tur. `viewers` har `players`, håndtakene til spillerne som har den i klienten. `structures` har `structures`, en liste over strukturene som når inn i den, hver med sin `id`, chunken `x`, `z` den begynner i, og `pieces`, det laveste og det høyeste hjørnet av hver del, seks tall hver. Gir `bad_argument` for en annen del. En native plugin får `unsupported` for `state` til en chunk som ikke er lastet inn.
+Odczytuje jedną część obecnego stanu chunka bez wczytywania go. `state` zawiera `loaded`, `generated`, `forced`, `inhabited`, czyli liczbę ticków z graczami w pobliżu, `ticking`, czyli jaka jego część wykonuje ticki: 0 żadna, 1 bloki, 2 także byty, oraz `tickets`, czyli ID wtyczek utrzymujących go wczytanym. Chunki płaskiego świata, w których nic nie ustawiono, nie są zapisywane, więc liczą się jako `generated` tylko od uruchomienia serwera. `contents` zawiera `block_entities`, czyli kolejno X, Y i Z każdego bytu blokowego. `viewers` zawiera `players`, czyli uchwyty graczy, których klienci go mają. `structures` zawiera `structures`, czyli listę sięgających do niego struktur, każda z `id`, chunkiem początkowym `x`, `z` oraz `pieces`, czyli najniższym i najwyższym narożnikiem każdego elementu, po sześć liczb. Zwraca `bad_argument` dla innej części. Wtyczka natywna otrzymuje `unsupported` dla `state` niewczytanego chunka.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -793,16 +793,16 @@ int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `chunk_x` | `i32` | X for chunken. |
-| `chunk_z` | `i32` | Z for chunken. |
-| `part` | `str` | Hvilken del. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `chunk_x` | `i32` | Współrzędna X chunka. |
+| `chunk_z` | `i32` | Współrzędna Z chunku. |
+| `part` | `str` | Która część. |
 
-Wynik: `bytes`. Delen, som et NBT-compound.
+Wynik: `bytes`. Ta część jako złożony tag NBT.
 
 ## chunk_layer
 
-Blokkene, biomene eller lyset i en hel innlastet chunk i ett kall. Gir `not_found` der chunken ikke er innlastet.
+Bloki, biomy lub światło całego wczytanego chunka w jednym wywołaniu. Zwraca `not_found`, jeśli chunk nie jest wczytany.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -814,16 +814,16 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `chunk_x` | `i32` | X for chunken. |
-| `chunk_z` | `i32` | Z for chunken. |
-| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Hvilket av dem. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `chunk_x` | `i32` | Współrzędna X chunka. |
+| `chunk_z` | `i32` | Współrzędna Z chunku. |
+| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Które z nich. |
 
-Wynik: `bytes`. Seksjonene i chunken fra den laveste. Hver begynner med en byte: 1 der én verdi for hele seksjonen følger, 0 der det er én for hver blokk, med indeksen `(y * 16 + z) * 16 + x`. En blokk er en little-endian `u32`, tilstanden, et biom også, nummeret i registeret, og et lysnivå en byte.
+Wynik: `bytes`. Sekcje chunka od najniższej. Każda zaczyna się od bajtu: 1, gdy następuje jedna wartość dla całej sekcji, 0, gdy następuje po jednej dla każdego bloku, o indeksie `(y * 16 + z) * 16 + x`. Blok to `u32` w formacie little-endian z numerem stanu, biom tak samo z numerem w rejestrze, a poziom światła to jeden bajt.
 
 ## world_open
 
-Åpner en verden mens kallet venter, og lager den hvis det ikke finnes noen med det navnet. Den er der resten av kallet. En verden som har vært åpnet før, beholder innstillingene den ble laget med, uansett hva som gis nå: de i `data/minecraft/world_gen_settings.dat`, så det en plugin har endret der mens verdenen var lukket, gjelder. En ny får spawnen sin der vanilla ville lagt en ny verdens, med mindre pluginen lager noe av terrenget. Returnerer `conflict` når en verden med det navnet er åpen, `io_error` når den ikke kan lages eller leses, med årsaken i loggen, og `wrong_phase` midt i annet arbeid med verdenene, som i en hendelse om en blokk som endrer seg av seg selv. Native plugins, opptak og avspillinger får `unsupported`: for dem åpner `world_create` en verden.
+Otwiera świat, a wywołanie na to czeka, i tworzy go, jeśli nie ma świata o tej nazwie. Jest dostępny do końca wywołania. Świat otwierany już wcześniej zachowuje ustawienia, z którymi go utworzono, niezależnie od podanych teraz: te z jego `data/minecraft/world_gen_settings.dat`, więc liczy się to, co wtyczka zmieniła tam, gdy był zamknięty. Nowy otrzymuje punkt startowy tam, gdzie umieściłaby go podstawowa wersja gry, chyba że wtyczka tworzy część jego terenu. Zwraca `conflict`, jeśli świat o tej nazwie jest otwarty, `io_error`, jeśli nie można go utworzyć lub odczytać, z powodem w dzienniku, oraz `wrong_phase` w trakcie innej pracy ze światami, np. w zdarzeniu dotyczącym bloku, który zmienia się samoczynnie. Wtyczki natywne, nagrania i odtworzenia otrzymują `unsupported`: dla nich świat otwiera `world_create`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -835,14 +835,14 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `name` | `str` | Verdenens ID, i et hvilket som helst navnerom. |
-| `settings` | `bytes` | En NBT-compound med strengen `dimension_type`, strengen `generator` (en ID for støyinnstillinger, `minecraft:flat` eller `minecraft:debug`, verdenen med alle blokktilstander), `seed` som long, compounden `flat` med innstillingene til en flat verden, slik `generator_settings` har dem i `server.properties`, eventuelt strengen `biome`, det eneste biomet i en verden med støyinnstillinger, og eventuelt byten `structures`, som er 0 for en verden uten strukturer. Strengen `like` kan navngi en lastet verden i stedet for `dimension_type`, `generator`, `seed` og `flat`. Compounden `stem` kan stå i stedet for `dimension_type`, `generator` og `flat`, men ikke sammen med `like`: `type` og `generator` for verdenen, slik en dimensjon i en datapakke har dem. Byten `temporary` er 1 for en verden som slettes når den lukkes, eller ved neste start etter et krasj: da gir en verden med det navnet som er lagret fra før, `io_error`, og verken `world_load` eller `world_unload` sier fra om den. Inten `made` er det pluginen lager av verdenen selv, `1 << stage` for stegene `biomes`, `terrain` og `surface_and_carvers` i `WorldgenStage`: `terrain_wanted` sier fra om chunker som venter på den. Inten `without` er det vanilla ikke lager: 1 for støyen, 2 for overflaten, 4 for huler, 8 for features og det strukturer bygges av, og 16 for mobbene en chunk kommer med. Ingen av dem lagres med verdenen, som er vanilla sin når den åpnes uten dem. `rules` er en compound med en byte, 1 eller 0, for `pvp`, `spawn_mobs` eller begge, som en ny verden da har for seg selv. En som finnes fra før eller er kopiert fra en eldre, beholder det den har. Strengen `older` er navnet på en verden som en plugin laget på en Bukkit-server fra før 26.1, med mappen ved siden av serverens verden. Har `name` ingen mappe ennå, kopierer serveren den, i dagens oppsett og med seeden, spawnen, tiden, været, vanskelighetsgraden, grensen og chunk-billettene den hadde, og åpner kopien. Den eldre mappen endres aldri. Kan den ikke kopieres, blir svaret `io_error`, og det blir det også når det tar mer enn ti sekunder mens spillere er på. Det krever `whole_world`, og uten den er svaret `denied`. |
+| `name` | `str` | ID świata w dowolnej przestrzeni nazw. |
+| `settings` | `bytes` | Złożony tag NBT: ciąg znaków `dimension_type`, ciąg znaków `generator`, czyli ID ustawień szumu, `minecraft:flat` lub `minecraft:debug`, czyli świat z każdym stanem bloku, long `seed`, złożony tag `flat` z ustawieniami świata płaskiego, takimi jak `generator_settings` w `server.properties`, opcjonalny ciąg znaków `biome`, czyli jedyny biom świata z ustawieniami szumu, oraz opcjonalny bajt `structures`, 0 dla świata bez struktur. Ciąg znaków `like` może wskazać wczytany świat zamiast `dimension_type`, `generator`, `seed` i `flat`. Złożony tag `stem` może zastąpić `dimension_type`, `generator` i `flat`, ale nie obok `like`: to `type` i `generator` świata w postaci, jaką ma wymiar w paczce danych. Bajt `temporary` równy 1 oznacza świat usuwany przy zamknięciu lub, po awarii, przy następnym uruchomieniu: zapisany już świat o tej nazwie daje wtedy `io_error`, a `world_load` i `world_unload` o nim nie informują. Int `made` określa, co wtyczka tworzy sama, `1 << stage` dla etapów `biomes`, `terrain` i `surface_and_carvers` z `WorldgenStage`: o chunku, który na to czeka, informuje `terrain_wanted`. Int `without` określa, czego nie tworzy podstawowa wersja gry: 1 to szum, 2 powierzchnia, 4 jaskinie, 8 elementy terenu i to, z czego zbudowane są struktury, a 16 moby, z którymi pojawia się chunk. Żadna z tych wartości nie jest zapisywana ze światem, który otwarty bez nich w całości tworzy podstawowa wersja gry. `rules` to złożony tag z bajtem, 1 lub 0, dla `pvp`, `spawn_mobs` lub obu, które nowy świat ma wtedy własne. Świat już istniejący lub skopiowany ze starszego zachowuje swoje. Ciąg znaków `older` to nazwa świata utworzonego przez wtyczkę na serwerze Bukkit sprzed 26.1, którego folder leży obok świata serwera. Jeśli `name` nie ma jeszcze folderu, serwer kopiuje tamten w obecnym układzie, z ziarnem, punktem startowym, czasem, pogodą, poziomem trudności, granicą i biletami chunków, jakie miał, i otwiera kopię. Starszy folder nigdy się nie zmienia. Jeśli nie można go skopiować lub trwa to dłużej niż dziesięć sekund, gdy gracze są online, zwracane jest `io_error`. Wymaga to `whole_world`, a bez niego odpowiedzią jest `denied`. |
 
-Wynik: [`handle:world`](README.md#handles). Verdenen.
+Wynik: [`handle:world`](README.md#handles). Świat.
 
 ## world_close
 
-Lukker en verden som en plugin har åpnet, mens kallet venter. Med `whole_world` lukker det også serverens egen Nether eller End, som åpnes igjen slik de var, med `world_open` eller ved neste start. Etterpå er handlet borte. Det kallet gjorde før det, gjøres først: Spillere det sendte til en annen verden, er ute av den, og med `save` lagres også det som kallet endret i den. Plugins får høre om `player_change_world` for disse spillerne når kallet er over. Returnerer `conflict` når en spiller er i den, `denied` for Oververdenen, og for Nether eller End uten den tillatelsen, `io_error` når den ikke kan lagres, og ellers det samme som `world_open`.
+Zamyka świat otwarty przez wtyczkę, a wywołanie na to czeka. Z `whole_world` zamyka też Nether lub End serwera, które otworzą się ponownie takie, jakie były, przez `world_open` lub przy następnym uruchomieniu. Uchwyt przestaje potem istnieć. Najpierw wykonywane jest to, co wywołanie zrobiło wcześniej: gracze wysłani do innego świata są już poza nim, a przy `save` zapisywane jest też to, co w nim zmieniono. Wtyczki dowiadują się o `player_change_world` tych graczy po zakończeniu wywołania. Zwraca `conflict`, jeśli jest w nim gracz, `denied` dla Nadziemia, a bez tego uprawnienia także dla Netheru i Endu, `io_error`, jeśli nie można go zapisać, a poza tym to samo co `world_open`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -854,14 +854,14 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `save` | `bool` | Om det som er endret i den, skal lagres. Uten det er den slik den sist ble lagret når den åpnes igjen, og serveren lagrer verdener av seg selv med noen minutters mellomrom. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `save` | `bool` | Czy zapisać zmiany w świecie. Bez tego po ponownym otwarciu jest taki, jak przy ostatnim zapisie, a serwer sam zapisuje świat co kilka minut. |
 
 W razie powodzenia zwraca 0.
 
 ## terrain_next
 
-Den neste chunken som venter på denne pluginen, i en verden den åpnet med `made`. En chunk-arbeider venter med den til `terrain_make` gir svaret. Returnerer `not_found` når ingen venter. Hendelsen `terrain_wanted` sier når en gjør det. `chunk_load` kan ikke vente på en slik chunk og gir 0: Da lager pluginen det som venter, og laster den inn på nytt. Native plugins får `unsupported`: En `worldgen`-leverandør lager terreng for dem.
+Następny chunk czekający na tę wtyczkę w świecie, który otworzyła z `made`. Wątek roboczy chunków czeka z nim, aż `terrain_make` poda odpowiedź. Zwraca `not_found`, jeśli żaden nie czeka. O czekającym chunku informuje zdarzenie `terrain_wanted`. `chunk_load` nie może czekać na taki chunk i zwraca 0: wtyczka tworzy wtedy to, co czeka, i wczytuje go ponownie. Wtyczki natywne otrzymują `unsupported`: dla nich teren tworzy dostawca `worldgen`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -871,11 +871,11 @@ Den neste chunken som venter på denne pluginen, i en verden den åpnet med `mad
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Wynik: `bytes`. En NBT-compound: `id` som long, strengen `name` med ID-en til verdenen, intene `x` og `z`, inten `stage`, en `WorldgenStage`, intene `min_y` og `height`, bytearrayet `biomes` og, når vanilla har laget noe av den fra før, bytearrayet `blocks`, begge slik `terrain_make` tar dem.
+Wynik: `bytes`. Złożony tag NBT: long `id`, ciąg znaków `name`, czyli ID świata, wartości int `x` i `z`, int `stage`, czyli `WorldgenStage`, wartości int `min_y` i `height`, tablica bajtów `biomes`, a jeśli podstawowa wersja gry już coś utworzyła, także tablica bajtów `blocks`, obie w postaci przyjmowanej przez `terrain_make`.
 
 ## terrain_make
 
-Gir en chunk fra `terrain_next` blokkene og biomene sine, og lar genereringen av den gå videre. Returnerer `not_found` når chunken ikke venter lenger, og `bad_argument` for blokker eller biomer som ikke er en chunk i denne verdenen. Da venter den fortsatt.
+Nadaje chunkowi zwróconemu przez `terrain_next` bloki i biomy oraz pozwala kontynuować jego generowanie. Zwraca `not_found`, jeśli chunk już nie czeka, oraz `bad_argument` dla bloków lub biomów, które nie pasują do chunku tego świata. Chunk wtedy nadal czeka.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -887,16 +887,16 @@ int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `id` | `u64` | `id`-en til chunken. |
-| `blocks` | `bytes` | Blokkene i chunken, én seksjon etter den andre fra den laveste, eller ingenting for å la dem være. Hver begynner med en byte: 1 når det følger én tilstand for hele seksjonen, 0 når det følger én for hver blokk, på indeksen `(y * 16 + z) * 16 + x`. En tilstand er en `u32` i little-endian. |
-| `biomes` | `bytes` | Biomene i samme form, med 64 av dem per seksjon, ett for hver fjerde blokk i hver retning, på indeksen `(y * 4 + z) * 4 + x`, eller ingenting for å la dem være. |
-| `again` | `bool` | Om pluginen skal bli spurt om dette steget for de andre chunkene i verdenen. Ellers forblir de som de er herfra. |
+| `id` | `u64` | `id` chunku. |
+| `blocks` | `bytes` | Bloki chunku, sekcja po sekcji od najniższej, lub nic, aby je pozostawić. Każda zaczyna się od bajtu: 1, jeśli następuje jeden stan dla całej sekcji, 0, jeśli po jednym dla każdego bloku, pod indeksem `(y * 16 + z) * 16 + x`. Stan to `u32` w formacie little-endian. |
+| `biomes` | `bytes` | Jego biomy w tej samej postaci, po 64 na sekcję, jeden na każde 4 bloki w każdym kierunku, pod indeksem `(y * 4 + z) * 4 + x`, lub nic, aby je pozostawić. |
+| `again` | `bool` | Czy pytać wtyczkę o ten etap dla pozostałych chunków świata. Bez tego od tej chwili pozostają takie, jakie są. |
 
 W razie powodzenia zwraca 0.
 
 ## loot_look
 
-Hva en loot table gir, trukket fra pluginens egen tilfeldighet, uten å legge det noe sted. Returnerer `not_found` for en tabell som ikke finnes. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+Co daje tabela łupów, losowana z generatora wtyczki, bez umieszczania tego gdziekolwiek. Zwraca `not_found` dla nieistniejącej tabeli. Mogą o to pytać tylko wtyczki WebAssembly, a wtyczka natywna otrzymuje `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -908,14 +908,14 @@ int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_p
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen den trekkes i. |
-| `roll` | `bytes` | Et NBT-compound med ID-en til `table`, og med `pos`, tre doubles, der den trekkes. Uten `pos` kommer bare tabellens `type` tilbake. `random` er tilstanden til tilfeldigheten den trekker fra, en long, `luck` en float, `this` handlen til entiteten looten gjelder og `killer` den til spilleren som drepte den. `filled` sprer det over plassene i en beholder: en byte for hver, 1 der plassen har noe. |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym odbywa się losowanie. |
+| `roll` | `bytes` | Złożony tag NBT z ID tabeli w `table` i z `pos`, czyli trzema wartościami double określającymi miejsce losowania. Bez `pos` wraca tylko `type` tabeli. `random` to stan generatora jako long, `luck` to float, `this` to uchwyt bytu, którego dotyczą łupy, a `killer` gracza, który go zabił. `filled` rozkłada łupy po slotach pojemnika: po bajcie na slot, 1, jeśli coś w nim jest. |
 
-Wynik: `bytes`. Et NBT-compound: `type`, tabellens, `items`, stablene, `slots`, hvilken plass hver går til der `filled` ble gitt, og `over`, 1 der det var flere enn det er plass til, og `random`, tilstanden til tilfeldigheten etterpå.
+Wynik: `bytes`. Złożony tag NBT: `type` tabeli, `items`, czyli stosy, a jeśli podano `filled`, także `slots`, czyli slot dla każdego z nich, i `over`, równe 1, gdy było ich więcej, niż się mieści, oraz `random`, czyli stan generatora po losowaniu.
 
 ## template_read
 
-Leser en strukturmal slik filen har den: en fra datapakkene eller fra verdenens `generated`-mappe. Returnerer `not_found` for en som ikke finnes. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+Odczytuje szablon struktury w postaci z jego pliku: z paczek danych lub z folderu `generated` świata. Zwraca `not_found` dla nieistniejącego. Mogą o to pytać tylko wtyczki WebAssembly, a wtyczka natywna otrzymuje `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -927,13 +927,13 @@ int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `name` | `str` | Malens ID, som `minecraft:igloo/top`. |
+| `name` | `str` | ID szablonu, np. `minecraft:igloo/top`. |
 
-Wynik: `bytes`. Malen, som et NBT-compound.
+Wynik: `bytes`. Szablon jako złożony tag NBT.
 
 ## template_look
 
-Hva en strukturmal ville satt på et sted, uten å sette det. Chunker som ikke er lastet inn, regnes som luft. Returnerer `bad_argument` for en mal som ikke gir mening. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+Co szablon struktury ustawiłby w danym miejscu, bez ustawiania tego. Niewczytane chunki liczą się jako powietrze. Zwraca `bad_argument` dla niepoprawnego szablonu. Mogą o to pytać tylko wtyczki WebAssembly, a wtyczka natywna otrzymuje `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -945,14 +945,14 @@ int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* te
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `template` | `bytes` | Et NBT-compound med malen og hvordan den plasseres. `size` har hvor mange blokker den er langs X, Y og Z, høyst 96 hver, og `states` tilstandene deres langs X, så Z, så Y, -1 der den lar blokken være. `data` lister blokkentitetene, hver med `at`, plassen blant `states`, og `data`, og `entities` entitetene, hver med `pos`, tre doubles, `block`, tre heltall, og `data`. `pos` sier hvor det første hjørnet kommer, `rotation` er `none`, `clockwise_90`, `180` eller `counterclockwise_90`, `mirror` er `none`, `left_right` eller `front_back`, `integrity` er delen av blokkene som beholdes, 0 til 1, valgt med long-verdien `seed`, og `with_entities` er 0 for å utelate entitetene. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `template` | `bytes` | Złożony tag NBT z szablonem i sposobem jego umieszczenia. `size` podaje liczbę bloków wzdłuż X, Y i Z, najwyżej po 96, a `states` ich stany wzdłuż X, potem Z, potem Y, z wartością -1 tam, gdzie szablon pozostawia blok bez zmian. `data` wymienia byty blokowe, każdy z `at`, czyli miejscem w `states`, i `data`, a `entities` byty, każdy z `pos`, czyli trzema wartościami double, `block`, czyli trzema wartościami int, i `data`. `pos` określa położenie pierwszego narożnika, `rotation` to `none`, `clockwise_90`, `180` lub `counterclockwise_90`, `mirror` to `none`, `left_right` lub `front_back`, `integrity` to część zachowywanych bloków, od 0 do 1, wybieranych według wartości long `seed`, a `with_entities` równe 0 pomija byty. |
 
-Wynik: `bytes`. Et NBT-compound: `placed`, 1 hvis den ville blitt plassert, `from` og `size`, boksen den dekker, `states`, hva hver blokk i boksen ville blitt, i samme rekkefølge, -1 der ingenting endres, `beside`, X, Y, Z og tilstanden til hver blokk rundt som endres med den, `data`, en liste med blokkentiteter, hver med `pos` og `data`, `entities`, entitetenes data med `Pos`, og `random`, tilstanden til tilfeldigheten den ble valgt med, etterpå.
+Wynik: `bytes`. Złożony tag NBT: `placed`, równe 1, jeśli szablon zostałby umieszczony, `from` i `size`, czyli zajmowany prostopadłościan, `states`, czyli czym byłby każdy blok prostopadłościanu, w tej samej kolejności, z wartością -1 tam, gdzie nic się nie zmienia, `beside`, czyli X, Y, Z i stan każdego bloku dookoła, który zmienia się wraz z nim, `data`, czyli lista bytów blokowych, każdy z `pos` i `data`, `entities`, czyli dane bytów z ich `Pos`, oraz `random`, czyli stan użytego generatora po losowaniu.
 
 ## map_look
 
-Leser én del av et kart. `view` har midten, `x` og `z`, `scale`, 0 til 4, `dimension`, ID-en til verdenen det er av, `tracking` og `unlimited`, om det viser spillere og også dem langt unna, `locked`, og `drawn`, ID-en til pluginen som tegner det, der en gjør det. `picture` har `colors`, en byte for hver av de 128 ganger 128 pikslene, rad for rad, og `icons`, det som er på det, hver med sin `type`, en ID i `minecraft:map_decoration_type`, `x` og `y` fra -128 til 127, `rotation`, 0 til 15, og `name`, der den har et. Returnerer `not_found` for et kart som ikke finnes. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+Odczytuje jedną część mapy. `view` zawiera środek `x` i `z`, `scale` od 0 do 4, `dimension`, czyli ID świata mapy, `tracking` i `unlimited`, czyli czy pokazuje graczy, także odległych, `locked` oraz `drawn`, czyli ID rysującej ją wtyczki, jeśli taka jest. `picture` zawiera `colors`, czyli bajt na każdy ze 128 na 128 pikseli, wiersz po wierszu, i `icons`, czyli to, co się na niej znajduje, każde z `type`, czyli ID w `minecraft:map_decoration_type`, `x` i `y` od -128 do 127, `rotation` od 0 do 15 i `name`, jeśli ma nazwę. Zwraca `not_found` dla nieistniejącej mapy. Mogą o to pytać tylko wtyczki WebAssembly, a wtyczka natywna otrzymuje `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -964,14 +964,14 @@ int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, 
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `map` | `i32` | Kartets nummer, slik en gjenstand har det i `minecraft:map_id`. |
-| `part` | `str` | Hvilken del. |
+| `map` | `i32` | Numer mapy, który przedmiot ma w `minecraft:map_id`. |
+| `part` | `str` | Która część. |
 
-Wynik: `bytes`. Delen, som et NBT-compound.
+Wynik: `bytes`. Ta część jako złożony tag NBT.
 
 ## map_change
 
-Lager et kart eller endrer et, med en gang. Returnerer `not_found` for et kart som ikke finnes. Bare WebAssembly-plugins kan: en native plugin får `unsupported`.
+Natychmiast tworzy lub zmienia mapę. Zwraca `not_found` dla nieistniejącej mapy. Mogą to robić tylko wtyczki WebAssembly, a wtyczka natywna otrzymuje `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -983,13 +983,13 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `act` | `bytes` | Et NBT-compound der `act` sier hva. `make` lager et kart over `world`, en handle, rundt `x`, `z`, med sin `scale`, `tracking` og `unlimited`, slik `map_look` har dem. `explore` lager et som viser omrisset av landskapet, slik et utforskerkart gjør, av `world` rundt `x`, `z` med `scale`. `set` gir `map` de av `x`, `z`, `scale`, `world`, `tracking`, `unlimited` og `locked` som er med. `draw` sier om pluginen tegner `map` selv, `drawn`. Serveren sender ingen et slikt kart: `map_wanted` spør pluginen om det, og den viser det med `show_map` i `entity_act`. |
+| `act` | `bytes` | Złożony tag NBT, którego `act` określa czynność. `make` tworzy mapę świata `world`, czyli uchwytu, wokół `x`, `z`, z `scale`, `tracking` i `unlimited` takimi jak w `map_look`. `explore` tworzy mapę pokazującą zarys terenu, tak jak mapa odkrywcy, świata `world` wokół `x`, `z` w skali `scale`. `set` nadaje mapie `map` te z wartości `x`, `z`, `scale`, `world`, `tracking`, `unlimited` i `locked`, które podano. `draw` określa w `drawn`, czy wtyczka sama rysuje mapę `map`. Takiej mapy serwer nikomu nie wysyła: `map_wanted` prosi o nią wtyczkę, a ta pokazuje ją za pomocą `show_map` z `entity_act`. |
 
-Wynik: `bytes`. Et NBT-compound med nummeret til `map`.
+Wynik: `bytes`. Złożony tag NBT z numerem mapy w `map`.
 
 ## structure_look
 
-Hva en struktur laget på et sted ville satt i én chunk, uten å sette det. Det er den strukturen verdenens seed gir stedet, uansett biome. Spørres det om chunkene etter hverandre innenfor ett tikk, er det den samme hele tiden, og delene beholder høyden den første chunken ga dem. Chunker som ikke er lastet inn, regnes som luft. Returnerer `not_found` for en struktur som ikke finnes, `bad_argument` for et sted utenfor verdenen, og `budget_exceeded` for en chunk med flere blokker enn det er plass til. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+Co struktura utworzona w danym miejscu ustawiłaby w jednym chunku, bez ustawiania tego. Jest to struktura, którą temu miejscu przypisuje ziarno świata, w dowolnym biomie. Jeśli w ciągu jednego ticka pytasz kolejno o jej chunki, pozostaje ta sama, a jej części zachowują wysokość nadaną przez pierwszy chunk. Niewczytane chunki liczą się jako powietrze. Zwraca `not_found` dla nieistniejącej struktury, `bad_argument` dla miejsca poza światem i `budget_exceeded` dla chunku z większą liczbą bloków, niż się mieści. Mogą o to pytać tylko wtyczki WebAssembly, a wtyczka natywna otrzymuje `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1001,17 +1001,17 @@ int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* p
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen. Strukturen starter i chunken til posisjonen. |
-| `structure` | `str` | ID-en til strukturen. |
-| `chunk_x` | `i32` | X for chunken. Svaret har `box` for alle chunker, også dem strukturen ikke er i. |
-| `chunk_z` | `i32` | Z for chunken. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja. Struktura zaczyna się w chunku tej pozycji. |
+| `structure` | `str` | ID struktury. |
+| `chunk_x` | `i32` | Współrzędna X chunku. Odpowiedź dla każdego chunku zawiera `box`, także dla takiego, w którym struktury nie ma. |
+| `chunk_z` | `i32` | Współrzędna Z chunku. |
 
-Wynik: `bytes`. Et NBT-compound: `placed`, 1 hvis strukturen kan være der, `box`, det laveste og det høyeste hjørnet av hele strukturen, og det den ville satt i chunken: `blocks`, `data` og `entities` slik `feature_look` har dem.
+Wynik: `bytes`. Złożony tag NBT: `placed`, równe 1, jeśli struktura może się tam znaleźć, `box`, czyli najniższy i najwyższy narożnik całości, oraz to, co ustawiłaby w chunku: `blocks`, `data` i `entities` takie jak w `feature_look`.
 
 ## data_upgrade
 
-Et stykke av en verden som en eldre versjon av Minecraft lagret, slik denne lagrer det. `kind` er `block_state`, `block_entity`, `entity`, `chunk`, `player` eller `structure`, eller `item_name` eller `biome`, som har ID-en sin i `id`. En chunk kan ha dimensjonen sin som `dimension` i `__context`, der Minecraft legger den. Et stykke som er like nytt, kommer tilbake som det er. Gir `bad_argument` for et slag som ikke finnes, og for et stykke Minecraft ikke kan oppgradere. `item_upgrade` gjør det for en gjenstandsstabel.
+Część świata zapisana przez starszą wersję Minecrafta, w postaci używanej przez obecną. `kind` to `block_state`, `block_entity`, `entity`, `chunk`, `player` lub `structure` albo `item_name` lub `biome`, które mają swoje ID w `id`. Chunk może mieć `dimension` w `__context`, gdzie umieszcza je Minecraft. Część równie nowa wraca bez zmian. Zwraca `bad_argument` dla nieistniejącego rodzaju i dla części, której Minecraft nie potrafi zaktualizować. Dla stosu przedmiotów służy `item_upgrade`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1023,15 +1023,15 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `kind` | `str` | Hva det er. |
-| `data` | `bytes` | Stykket, et NBT-compound i den formen den versjonen hadde. |
-| `version` | `i32` | Dataversjonen til den versjonen, for eksempel 3700 for 1.20.4. |
+| `kind` | `str` | Rodzaj obiektu. |
+| `data` | `bytes` | Ta część, złożony tag NBT w postaci z tamtej wersji. |
+| `version` | `i32` | Wersja danych tamtej wersji, np. 3700 dla 1.20.4. |
 
-Wynik: `bytes`. Stykket, som et NBT-compound.
+Wynik: `bytes`. Zaktualizowana część jako złożony tag NBT.
 
 ## chunks_load
 
-Laster inn flere chunker før kallet returnerer, slik `chunk_load` laster inn én, og lager de nye side om side. Gir `budget_exceeded` for mer enn 4096.
+Wczytuje kilka chunków przed powrotem, tak jak `chunk_load` wczytuje jeden, a nowe tworzy równolegle. Zwraca `budget_exceeded` dla więcej niż 4096.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1043,14 +1043,14 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `chunks` | `bytes` | X og Z for hver chunk som little-endian `i32`-er. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `chunks` | `bytes` | X i Z każdego chunka jako `i32` w formacie little-endian. |
 
-Wynik: `u32`. Hvor mange av dem som er lastet inn nå. Færre enn det ble bedt om når serveren ikke kan vente, eller har ventet så lenge den kan i denne ticken.
+Wynik: `u32`. Ile z nich jest teraz wczytanych. Mniej, niż zażądano, jeśli serwer nie może czekać lub wykorzystał już dozwolony czas oczekiwania w tym ticku.
 
 ## world_move_out
 
-Flytter mappen til en verden som ikke er åpen, til pluginens datamappe, mens kallet venter. Det er for en plugin som tar vare på den gamle verdenen når den lager en ny med samme navn. Det skjer i ett steg, så en server som stopper imens, etterlater verdenen på det ene stedet eller det andre. Ligger datamappen på en annen disk, blir mappen først kopiert og så slettet, og en stopp mellom de to etterlater begge. For en mappe serveren ikke laget, trenger pluginen også `whole_world`. Returnerer `conflict` når det alt ligger noe på stien, `not_found` når verdenen ikke finnes eller mappen over stien mangler, og ellers det samme som `world_remove` og `data_folder_make`. `last_error` gir grunnen.
+Przenosi katalog świata, który nie jest otwarty, do katalogu danych wtyczki, a wywołanie na to czeka. Służy wtyczkom, które zachowują stary świat, gdy tworzą nowy o tej samej nazwie. Odbywa się to w jednym kroku, więc jeśli serwer w tym czasie się zatrzyma, świat będzie albo w starym, albo w nowym miejscu. Gdy katalog danych jest na innym dysku, świat jest najpierw kopiowany, a potem usuwany, więc zatrzymanie między tymi krokami pozostawia obie kopie. W przypadku katalogu, którego nie utworzył serwer, wtyczka potrzebuje też `whole_world`. Zwraca `conflict`, gdy pod tą ścieżką już coś jest, `not_found`, gdy takiego świata nie ma lub brakuje katalogu nad tą ścieżką, a poza tym to samo co `world_remove` i `data_folder_make`. Powód podaje `last_error`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1062,14 +1062,14 @@ int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t 
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `name` | `str` | ID-en til verdenen, i et hvilket som helst navnerom. |
-| `path` | `str` | Hvor i datamappen mappen skal, etter reglene for `data_folder_make`. |
+| `name` | `str` | ID świata, w dowolnej przestrzeni nazw. |
+| `path` | `str` | Miejsce katalogu w katalogu danych, według zasad `data_folder_make`. |
 
 W razie powodzenia zwraca 0.
 
 ## world_remove
 
-Sletter mappen til en verden som ikke er åpen, mens kallet venter. Navnet kan brukes igjen til en ny verden. Den flyttes først til side i ett steg, så en server som stopper imens, etterlater verdenen hel eller borte. For en mappe serveren ikke laget, som en som ble kopiert inn for hånd, trenger pluginen også `whole_world`. Returnerer `not_found` når mappen ikke finnes, `denied` uten den tillatelsen eller for Oververdenen, `conflict` når verdenen er åpen eller på vei, en lagringsleverandør har den, eller en annen verden eller en lenke ligger i mappen, `io_error` når disken svikter, og ellers det samme som `world_open`. `last_error` gir grunnen.
+Usuwa folder świata, który nie jest otwarty, a wywołanie na to czeka. Nazwy można potem użyć dla nowego świata. Folder jest najpierw odsuwany na bok w jednym kroku, więc jeśli serwer się w tym czasie zatrzyma, świat pozostanie w całości albo zniknie. W przypadku folderu, którego nie utworzył serwer, np. skopiowanego ręcznie, wtyczka potrzebuje też `whole_world`. Zwraca `not_found`, jeśli nie ma takiego folderu, `denied` bez tego uprawnienia lub dla Nadziemia, `conflict`, jeśli świat jest otwarty lub właśnie się otwiera, przechowuje go dostawca zapisu albo w jego folderze jest inny świat lub dowiązanie, `io_error`, jeśli zawodzi dysk, a poza tym to samo co `world_open`. Powód podaje `last_error`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1081,13 +1081,13 @@ int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `name` | `str` | ID-en til verdenen, i et hvilket som helst navnerom. |
+| `name` | `str` | ID świata w dowolnej przestrzeni nazw. |
 
 W razie powodzenia zwraca 0.
 
 ## world_clone
 
-Kopierer mappen til en verden til et nytt navn, mens kallet venter. Chunkene, skapningene, interessepunktene og dataene følger med, og innstillingene den ble laget med, og `world_open` åpner kopien. En åpen verden lagres først. Kopien lages ved siden av plassen sin og flyttes inn hel, så en server som stopper imens, etterlater ingen. For en mappe serveren ikke laget, trenger pluginen også `whole_world`. Returnerer `not_found` når verdenen ikke finnes, `conflict` når det nye navnet er opptatt eller en lagringsleverandør har verdenen, `io_error` når den ikke kan lagres eller disken svikter, og ellers det samme som `world_remove`. `last_error` gir grunnen.
+Kopiuje folder świata pod nową nazwę, a wywołanie na to czeka. Kopiowane są chunki, moby, punkty zainteresowania i dane oraz ustawienia, z którymi świat utworzono, a kopię otwiera `world_open`. Otwarty świat jest najpierw zapisywany. Kopia powstaje obok swojego miejsca i zostaje przeniesiona w całości, więc jeśli serwer się w tym czasie zatrzyma, nie pozostawi żadnej. W przypadku folderu, którego nie utworzył serwer, wtyczka potrzebuje też `whole_world`. Zwraca `not_found`, jeśli nie ma takiego świata, `conflict`, jeśli nowa nazwa jest zajęta lub świat przechowuje dostawca zapisu, `io_error`, jeśli nie można go zapisać lub zawodzi dysk, a poza tym to samo co `world_remove`. Powód podaje `last_error`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1099,7 +1099,7 @@ int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t fro
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `from` | `str` | ID-en til verdenen som kopieres, åpen eller ikke. |
-| `to` | `str` | ID-en til kopien, i et hvilket som helst navnerom. |
+| `from` | `str` | ID kopiowanego świata, otwartego lub nie. |
+| `to` | `str` | ID kopii w dowolnej przestrzeni nazw. |
 
 W razie powodzenia zwraca 0.

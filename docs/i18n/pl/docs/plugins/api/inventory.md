@@ -280,7 +280,7 @@ W razie powodzenia zwraca 0.
 
 ## item_parse
 
-Leser en gjenstand skrevet som i en kommando, for eksempel `minecraft:stick[max_stack_size=5]`. Det som kommer etter den, leses ikke.
+Odczytuje przedmiot zapisany tak jak w poleceniu, np. `minecraft:stick[max_stack_size=5]`. To, co następuje po nim, nie jest odczytywane.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -292,13 +292,13 @@ int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `text` | `str` | Teksten. |
+| `text` | `str` | Tekst. |
 
-Wynik: `bytes`. En NBT-samling: `item`, en stabel med én, og `read`, hvor mange UTF-16-enheter av teksten den tar, eller ellers `error`, hva som er galt med den på engelsk, slik en kommando sier det.
+Wynik: `bytes`. Złożony tag NBT: `item`, czyli stos z jedną sztuką, i `read`, czyli liczba zajętych jednostek UTF-16 tekstu, albo `error`, czyli opis błędu po angielsku, taki jak w poleceniu.
 
 ## menu_info
 
-Menyen en spiller har åpen, med det dette kallet har endret på den. Spillerens eget inventar er også en, med tallet 0.
+Menu otwarte przez gracza, ze zmianami z tego wywołania. Własny ekwipunek gracza też jest menu, o numerze 0.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -310,13 +310,13 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
 
-Wynik: `bytes`. En NBT-samling: `number`, et nytt for hver åpning, `id`, beholder-ID-en som pakkene har, 0 for spillerens eget, `last_id`, den siste en av menyene deres hadde, som den neste følger etter, fra 1 til 100, `menu`, ID-en til menytypen, `inventory` for spillerens eget eller `mount` for et dyrs, `size`, plassene over spillerens egne, `slots`, alle sammen, og `title`. De den har: `container`, pluginens egen, `world` og `pos` for blokken, `entity`, `of`, ID-en til blokken eller enhetstypen, `name`, det som er skrevet i en ambolt, og `offers`, det en handelsmann selger.
+Wynik: `bytes`. Złożony tag NBT: `number`, inny przy każdym otwarciu, `id`, czyli ID pojemnika w pakietach, 0 dla własnego, `last_id`, czyli ostatnie ID menu tego gracza, po którym następuje kolejne, od 1 do 100, `menu`, czyli ID typu menu, `inventory` dla własnego lub `mount` dla zwierzęcia, `size`, czyli liczba slotów powyżej własnych, `slots`, czyli liczba wszystkich, oraz `title`. Jeśli występują: `container`, czyli własny pojemnik wtyczki, `world` i `pos` bloku, `entity`, `of`, czyli ID typu bloku lub bytu, `name`, czyli tekst wpisany w kowadle, i `offers`, czyli oferty handlarza.
 
 ## inventory_find
 
-Inventaret til alt som har et. Det som legges i det, gjelder når kallet er ferdig. `not_found` hvis det ikke finnes.
+Ekwipunek wszystkiego, co go ma. To, co się w nim umieści, zaczyna obowiązywać po powrocie z wywołania. Zwraca `not_found`, jeśli go nie ma.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -328,13 +328,13 @@ int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `holder` | `bytes` | En NBT-samling med én av disse, en referanse: `player`, `ender_chest` for en spiller, `menu` for en spiller, som har alle plassene i det spilleren har åpent og pekeren sist, eller `quiet_menu`, de samme plassene, der et bord ikke lager noe av det som legges i, `entity`, `equipment` for en enhet, 8 plasser fra hovedhånden til salen, eller `quiet_equipment`, de samme plassene, der ingen hører det som tas på. Eller `container`, tallet til en av pluginens egne som noen har åpen, eller `block`, posisjonen, med `world`. |
+| `holder` | `bytes` | Złożony tag NBT z jednym z tych uchwytów: `player`, `ender_chest` gracza, `menu` gracza, które zawiera wszystkie sloty tego, co ma otwarte, a na końcu kursor, `quiet_menu`, czyli te same sloty, ale stół nic nie tworzy z tego, co się tam umieści, `entity`, `equipment` bytu, czyli 8 slotów od głównej ręki do siodła, lub `quiet_equipment`, czyli te same sloty, ale nikt nie słyszy zakładania. Albo `container`, czyli numer własnego pojemnika tej wtyczki, który ktoś ma otwarty, lub `block`, czyli jego pozycja, wraz z jego `world`. |
 
-Wynik: [`handle:inventory`](README.md#handles). Inventaret, for dette kallet.
+Wynik: [`handle:inventory`](README.md#handles). Ekwipunek na czas tego wywołania.
 
 ## inventory_read
 
-Alle plassene i et inventar på én gang.
+Wszystkie sloty ekwipunku naraz.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -346,13 +346,13 @@ int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | Inventaret. |
+| `inventory` | [`handle:inventory`](README.md#handles) | Ekwipunek. |
 
-Wynik: `bytes`. En NBT-liste med en gjenstandsstabel for hver plass, og en tom samling for en som er tom.
+Wynik: `bytes`. Lista NBT ze stosem przedmiotów dla każdego slotu i pustym złożonym tagiem dla pustego.
 
 ## menu_open
 
-Åpner en meny for en spiller når kallet er ferdig, hvis ikke en `container_open`-behandler avbryter det. Klikk flytter gjenstander i den som i alle andre. Spillere som åpner samme beholder, deler den, og den er borte når den siste lukker den.
+Po powrocie z wywołania otwiera graczowi menu, chyba że anuluje to funkcja obsługi `container_open`. Kliknięcia przenoszą w nim przedmioty tak jak w każdym innym. Gracze, którzy otworzą ten sam pojemnik, dzielą go, a znika on, gdy zamknie go ostatni z nich.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -364,17 +364,17 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `menu` | `str` | ID-en til menytypen, eller tom for å gå etter blokken eller enheten. |
-| `title` | `bytes` | Tittelen som en NBT-tekstkomponent, eller tom for menyens egen. |
-| `over` | `bytes` | Hva den viser, som for `inventory_find`: `player`, `ender_chest`, `entity`, `block` eller `container`, med et tall pluginen velger for en ny. Tom for en meny som virker av seg selv, slik som en ambolt. `station`, en posisjon i spillerens verden, er det samme ved den blokken, og den lukkes langt derfra hvis ikke `stay` er 1. Med `keep` lik 1 forblir det som ligger i menyens egne plasser pluginens, og spilleren får det ikke tilbake når den lukkes. `id`, fra 1 til 100, er beholder-ID-en den får i stedet for den neste. `offers`, en liste som `menu_set_offers` tar, er menyen til en handelsmann som selger dem. |
-| `items` | `bytes` | Det en ny beholder eller en meny som virker av seg selv, starter med, slik `inventory_read` gir det, eller tom for ingenting. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `menu` | `str` | ID typu menu lub pusta wartość, aby wynikało z bloku lub bytu. |
+| `title` | `bytes` | Tytuł jako komponent tekstowy NBT lub pusta wartość dla domyślnego. |
+| `over` | `bytes` | Co pokazuje, tak jak w `inventory_find`: `player`, `ender_chest`, `entity`, `block` lub `container`, dla nowego z dowolnym numerem wybranym przez wtyczkę. Pusta wartość oznacza samodzielne menu, np. kowadło. `station`, czyli pozycja w świecie gracza, to to samo przy tym bloku, a menu zamyka się po oddaleniu, chyba że `stay` ma wartość 1. Przy `keep` równym 1 zawartość jego własnych slotów pozostaje własnością wtyczki i gracz nie dostaje jej przy zamknięciu. `id` od 1 do 100 to ID pojemnika używane zamiast następnego. `offers`, czyli lista taka jak w `menu_set_offers`, tworzy menu handlarza z tymi ofertami. |
+| `items` | `bytes` | Początkowa zawartość nowego pojemnika lub samodzielnego menu, w postaci zwracanej przez `inventory_read`, lub pusta wartość. |
 
-Wynik: `i64`. Tallet til menyen, som `menu_info` har når den er åpen.
+Wynik: `i64`. Numer menu, który `menu_info` podaje po jego otwarciu.
 
 ## menu_close
 
-Lukker menyen en spiller har åpen når kallet er ferdig. Er ingen åpen, lukkes spillerens eget inventar hvis det er på skjermen.
+Po powrocie z wywołania zamyka menu otwarte przez gracza. Jeśli żadne nie jest otwarte, zamyka jego własny ekwipunek, o ile jest na ekranie.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -386,13 +386,13 @@ int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
 
 W razie powodzenia zwraca 0.
 
 ## menu_set_title
 
-Endrer tittelen på menyen en spiller har åpen, som sendes til spilleren på nytt.
+Zmienia tytuł menu otwartego przez gracza, które zostaje mu ponownie wysłane.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -404,14 +404,14 @@ int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* 
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `title` | `bytes` | Tittelen, som en NBT-tekstkomponent. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `title` | `bytes` | Tytuł w postaci komponentu tekstowego NBT. |
 
 W razie powodzenia zwraca 0.
 
 ## menu_refresh
 
-Sender en spiller alt i inventaret og menyen de har åpen på nytt.
+Ponownie wysyła graczowi całą zawartość ekwipunku i otwartego menu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,13 +423,13 @@ int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
 
 W razie powodzenia zwraca 0.
 
 ## menu_property
 
-Et av tallene en meny viser utenom gjenstandene, for eksempel hvor langt pilen i en smelteovn er kommet.
+Jedna z liczb, które menu pokazuje oprócz przedmiotów, np. postęp strzałki pieca.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -441,14 +441,14 @@ int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `property` | `i32` | Plassen, som i protokollen. En ambolt har tre til: 1 er hvor mange gjenstander reparasjonen tar, 2 den laveste kostnaden som er for høy, og 3 om fortryllelser kan gå over sitt høyeste nivå. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `property` | `i32` | Jej pozycja, taka jak w protokole. Kowadło ma trzy dodatkowe: 1 to liczba przedmiotów zużywanych do naprawy, 2 to najniższy koszt uznawany za zbyt wysoki, a 3 określa, czy zaklęcia mogą przekraczać najwyższy poziom. |
 
-Wynik: `i32`. Tallet, 0 hvis menyen ikke har noe der.
+Wynik: `i32`. Liczba, 0, jeśli menu nie ma jej w tym miejscu.
 
 ## menu_set_property
 
-Endrer et av disse tallene. I en meny som holder på det, slik som kostnaden på en ambolt, siden i en lesepult, effektene i et fyrlys eller plassene i en fabrikator, gjelder det. I andre er det bare spilleren som ser det, til serveren neste gang sender sitt eget.
+Zmienia jedną z tych liczb. W menu, które ją przechowuje, np. dla kosztu w kowadle, strony na pulpicie, efektów magicznej latarni lub slotów wytwarzacza, ma ona znaczenie. W innym widzi ją tylko gracz, dopóki serwer nie wyśle własnej.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -460,15 +460,15 @@ int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t prop
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `property` | `i32` | Plassen, slik `menu_property` har den. |
-| `value` | `i32` | Tallet. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `property` | `i32` | Jej pozycja, taka jak w `menu_property`. |
+| `value` | `i32` | Liczba. |
 
 W razie powodzenia zwraca 0.
 
 ## container_revision
 
-Forteller om en av pluginens beholdere er endret, uten å lese den. `not_found` hvis ingen har den åpen.
+Mówi, czy zmienił się jeden z pojemników tej wtyczki, bez odczytywania go. Zwraca `not_found`, jeśli nikt nie ma go otwartego.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -480,13 +480,13 @@ int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* 
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `container` | `i64` | Tallet til beholderen. |
+| `container` | `i64` | Jego numer. |
 
-Wynik: `i64`. Et tall som vokser for hver endring.
+Wynik: `i64`. Liczba rosnąca z każdą zmianą.
 
 ## item_upgrade
 
-En gjenstandsstabel som en eldre versjon av Minecraft lagret, slik denne lagrer den. `bad_argument` for en som ikke kan leses.
+Stos przedmiotów zapisany przez starszą wersję Minecrafta, w postaci używanej przez obecną. Zwraca `bad_argument` dla stosu, którego nie można odczytać.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -498,14 +498,14 @@ int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t it
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `item` | `bytes` | Gjenstandsstabelen som NBT, i den formen den versjonen hadde. |
-| `version` | `i32` | Dataversjonen til den versjonen, for eksempel 3700 for 1.20.4. |
+| `item` | `bytes` | Stos przedmiotów jako NBT w postaci z tamtej wersji. |
+| `version` | `i32` | Wersja danych tamtej wersji, np. 3700 dla 1.20.4. |
 
-Wynik: `bytes`. Gjenstandsstabelen som NBT.
+Wynik: `bytes`. Stos przedmiotów w formacie NBT.
 
 ## menu_set_offers
 
-Endrer hva menyen til en handelsmann selger, der pluginen åpnet den med `offers`. `unsupported` for alle andre.
+Zmienia oferty w menu handlarza otwartym przez wtyczkę z `offers`. Dla każdego innego zwraca `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -517,15 +517,15 @@ int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t*
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `offers` | `bytes` | En NBT-liste med tilbud, hvert slik en landsbyboers lagres. |
-| `show` | `bool` | Om spilleren ser dem nå. Betalingen sjekkes mot dem uansett. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `offers` | `bytes` | Lista NBT ofert, każda w takiej postaci, w jakiej zapisuje je osadnik. |
+| `show` | `bool` | Czy gracz widzi je teraz. Zapłata jest z nimi porównywana tak czy inaczej. |
 
 W razie powodzenia zwraca 0.
 
 ## item_to_packet
 
-En gjenstandsstabel slik en pakke til en klient har den, for en pakke som en plugin skriver: hvor mange, og hvis det ikke er 0 gjenstandens nummer og det den har utover det. `bad_argument` for en som ikke kan leses.
+Stos przedmiotów w takiej postaci jak w pakiecie do klienta, dla pakietu pisanego przez wtyczkę: liczba sztuk, a jeśli nie jest to 0, także numer przedmiotu i pozostałe dane. Zwraca `bad_argument` dla stosu, którego nie można odczytać.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -537,13 +537,13 @@ int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t 
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `item` | `bytes` | Gjenstandsstabelen som NBT, eller ingen byte for ingen. |
+| `item` | `bytes` | Stos przedmiotów jako NBT lub brak bajtów, jeśli go nie ma. |
 
-Wynik: `bytes`. Bytene dens i pakken.
+Wynik: `bytes`. Jego bajty w pakiecie.
 
 ## item_from_packet
 
-Gjenstandsstabelen som en pakke til en klient har på et sted. `bad_argument` der det ikke er noen.
+Stos przedmiotów z danego miejsca w pakiecie wysyłanym do klienta. Zwraca `bad_argument`, jeśli go tam nie ma.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -555,13 +555,13 @@ int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `data` | `bytes` | Bytene i pakken fra gjenstandsstabelen og utover. Det kan komme mer etter den. |
+| `data` | `bytes` | Bajty pakietu od stosu przedmiotów. Po nim może być coś jeszcze. |
 
-Wynik: `bytes`. En NBT-compound: `item`, gjenstandsstabelen som NBT, utelatt for ingen, og `size`, hvor mange av bytene den tok.
+Wynik: `bytes`. Złożony tag NBT: `item`, czyli stos przedmiotów jako NBT, pomijany, jeśli go nie ma, oraz `size`, czyli liczba zajętych bajtów.
 
 ## menu_leave
 
-Lukker menyen en spiller har åpen når kallet er ferdig, uten å si fra til klienten. Den fortsetter å vise menyen til en annen åpnes i stedet, så musepekeren blir der den er, eller til `menu_close`.
+Po powrocie z wywołania zamyka menu otwarte przez gracza, nie informując o tym klienta. Klient pokazuje je dalej, dopóki w jego miejscu nie otworzy się inne, dzięki czemu kursor myszy zostaje na miejscu, albo do `menu_close`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -573,6 +573,6 @@ int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
 
 W razie powodzenia zwraca 0.

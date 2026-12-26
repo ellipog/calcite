@@ -48,7 +48,7 @@ Ergebnis: `str`. Die ID.
 
 ## id_in_tag
 
-Prüft anhand der aktuellen Datenpakete, ob ein Registry-Eintrag zu einem Tag gehört. Derzeit nur für Blöcke in einem Aufruf des Providers `feature` verfügbar. In allen anderen Fällen lautet das Ergebnis `unsupported`. Bei Live-Aufrufen liefert `live_tag` den Inhalt eines Tags.
+Prüft anhand der aktuellen Datenpakete, ob ein Registry-Eintrag zu einem Tag gehört. In einem Tag, den es nicht gibt, ist kein Eintrag. Bei Live-Aufrufen liefert `live_tag` den Inhalt eines Tags.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -103,7 +103,7 @@ Ergebnis: `str`. Der Blockzustand, etwa `minecraft:chest[facing=north,type=singl
 
 ## registry_names
 
-ID-ene i et register, også dem fra datapakker og plugins, eller ID-ene til taggene slik datapakkene definerer dem nå. `not_found` hvis serveren ikke har registeret. Oppskrifter har `recipe_names`.
+Die IDs in einer Registry, auch die von Datenpaketen und Plugins, oder die ihrer Tags, wie die Datenpakete sie jetzt definieren. `not_found`, wenn der Server diese Registry nicht hat. Für Rezepte gibt es `recipe_names`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -115,14 +115,14 @@ int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, siz
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `registry` | `str` | Registeret, for eksempel `minecraft:enchantment` eller `minecraft:worldgen/biome`. |
-| `tags` | `bool` | Om den skal gi taggene i stedet, uten `#`. |
+| `registry` | `str` | Die Registry, etwa `minecraft:enchantment` oder `minecraft:worldgen/biome`. |
+| `tags` | `bool` | Ob stattdessen ihre Tags geliefert werden, ohne das `#`. |
 
-Ergebnis: `bytes`. En NBT-liste med strenger, i registerets rekkefølge.
+Ergebnis: `bytes`. Eine NBT-Liste von Strings in der Reihenfolge der Registry.
 
 ## tag_entries
 
-Oppføringene i en tagg, slik datapakkene definerer den nå. `not_found` hvis registeret eller taggen ikke finnes.
+Die Einträge eines Tags, wie die Datenpakete ihn jetzt definieren. `not_found`, wenn es die Registry oder den Tag nicht gibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -134,14 +134,14 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `registry` | `str` | Registeret den er en tagg i, for eksempel `minecraft:item`. |
-| `tag` | `str` | Taggen, for eksempel `minecraft:logs`, uten `#`. |
+| `registry` | `str` | Die Registry, zu der der Tag gehört, etwa `minecraft:item`. |
+| `tag` | `str` | Das Tag, wie `minecraft:logs`, ohne das `#`. |
 
-Ergebnis: `bytes`. En NBT-liste med ID-en til hver, i taggens rekkefølge.
+Ergebnis: `bytes`. Eine NBT-Liste mit der ID jedes Eintrags, in der Reihenfolge des Tags.
 
 ## registry_read
 
-En oppføring i et register som datapakker definerer, for eksempel en fortryllelse, en sang eller et maleri. Den er den samme til serveren starter på nytt. `not_found` hvis registeret eller oppføringen ikke finnes, og `unsupported` for en serveren bare har ID-en til: dem spillet definerer i kode, som gjenstander, og det meste verdensgenereringen bruker. Effekter er med: `category`, `color` og `instant`, og `attribute_modifiers` på første nivå, slik en gjenstand har dem.
+Ein Eintrag einer Registry, die Datenpakete definieren, etwa eine Verzauberung, ein Musikstück oder ein Gemälde. Er bleibt bis zum Neustart des Servers gleich. `not_found`, wenn es die Registry oder den Eintrag nicht gibt, und `unsupported` für einen, von dem der Server nur die ID hat: Das sind die, die das Spiel im Code definiert, etwa Gegenstände, und die wenigen, deren Datei kein Objekt ist, etwa eine Dichtefunktion, die eine Zahl ist. Einen Statuseffekt gibt es: seine `category`, `color` und `instant` sowie seine `attribute_modifiers` auf der ersten Stufe, wie ein Gegenstand sie hat.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -153,14 +153,14 @@ int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `registry` | `str` | Registeret, for eksempel `minecraft:enchantment`. |
-| `name` | `str` | ID-en til oppføringen, for eksempel `minecraft:sharpness`. |
+| `registry` | `str` | Die Registry, etwa `minecraft:enchantment`. |
+| `name` | `str` | Die ID des Eintrags, etwa `minecraft:sharpness`. |
 
-Ergebnis: `bytes`. En NBT-sammensetning med feltene filen i en datapakke har.
+Ergebnis: `bytes`. Ein NBT-Compound mit den Feldern, die seine Datei in einem Datenpaket hat.
 
 ## block_table
 
-Alle blokker med tilstandene og egenskapene deres, til å lese én gang: med dem kan en utvidelse regne med tilstandsnumre selv. Nummeret til en tilstand er blokkens første pluss, for hver egenskap, plassen til verdien ganget med hvor mange tilstander egenskapene etter den gir.
+Alle Blöcke mit ihren Zuständen und deren Eigenschaften, zum einmaligen Lesen. Damit kann ein Plugin selbst mit Zustandsnummern arbeiten. Die Nummer eines Zustands ist die erste seines Blocks plus für jede Eigenschaft der Platz ihres Werts mal die Anzahl der Zustände, die die nachfolgenden Eigenschaften ergeben.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -170,11 +170,11 @@ Alle blokker med tilstandene og egenskapene deres, til å lese én gang: med dem
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Ergebnis: `bytes`. En NBT-samling. Per blokk, i ID-rekkefølge: `blocks` har navnene, heltallslistene `first` og `default` den første tilstanden og standardtilstanden, `class` plassen i `classes` for Java-klassen vanilla har for dem, og `starts`, som har én mer, hvor egenskapene deres begynner i heltallslisten `of`. Den har plasser i `properties`, en liste med samlinger med `name` og `values`. `states` er hvor mange tilstander det finnes.
+Ergebnis: `bytes`. Ein NBT-Compound. Nach Block in der Reihenfolge der IDs: `blocks` enthält die Namen, die Int-Arrays `first` und `default` den ersten und den Standardzustand, `class` die Stelle der Java-Klasse aus Vanilla in `classes` und `starts`, das einen Eintrag mehr hat, wo die Eigenschaften im Int-Array `of` beginnen. Dieses enthält Stellen in `properties`, einer Liste von Compounds mit `name` und `values`. `states` ist die Anzahl der Zustände.
 
 ## block_facts
 
-Hvordan hver blokktilstand er, uansett hvor den står, til å lese én gang.
+Die Eigenschaften jedes Blockzustands, unabhängig vom Ort, zum einmaligen Lesen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -184,11 +184,11 @@ Hvordan hver blokktilstand er, uansett hvor den står, til å lese én gang.
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Ergebnis: `bytes`. En NBT-samling. Per tilstand: bytelistene `light`, `map_color` og `sound`, en plass i `sounds`, heltallslisten `shape`, en plass i `shapes`, og heltallslisten `flags`. Per blokk: `hardness`, `resistance`, `push_reaction` (0 vanlig, 1 ødelegges, 2 blokkerer, 3 overses, 4 kan bare dyttes), `redstone` (1 gir signal, 2 leses av komparatorer, 3 begge deler), `reacts` (1 gjør noe når en blokk ved siden av endres, 2 når den settes ut, 3 begge deler) og `item`. En form er en liste med det laveste og høyeste hjørnet til hver boks, seks tall per boks. Flaggene er 1 fast, 2 kan byttes ut, 4 ingenting å kollidere med, 8 en hel kube å kollidere med, 16 væske, 32 lava setter fyr på den, 64 leder redstone, 128 tilfeldige oppdateringer, 256 kan skjule sider ved siden av seg, 512 har en væske, 1024 har en blokkentitet, 2048 slipper ingenting uten riktig verktøy, 4096 sier selv om den kveler, og 8192 at den gjør det. Fra bit 14, seks biter hver: sidene, ned, opp, nord, sør, vest og øst, som holder oppe noe helt, noe på midten, og noe stivt.
+Ergebnis: `bytes`. Ein NBT-Compound. Nach Zustand: die Byte-Arrays `light`, `map_color` und `sound`, eine Stelle in `sounds`, das Int-Array `shape`, eine Stelle in `shapes`, und das Int-Array `flags`. Nach Block: `hardness`, `resistance`, `push_reaction` (0 normal, 1 zerstören, 2 blockieren, 3 ignorieren, 4 nur schieben), `redstone` (1 gibt ein Signal, 2 wird von Komparatoren gelesen, 3 beides), `reacts` (1 tut etwas, wenn sich ein Nachbarblock ändert, 2 beim Setzen, 3 beides) und `item`. Eine Form ist eine Liste der untersten und obersten Ecken von Quadern, je sechs Zahlen. Die Flags sind 1 fest, 2 ersetzbar, 4 keine Kollision, 8 Kollision als voller Würfel, 16 flüssig, 32 von Lava entzündbar, 64 leitet Redstone, 128 Zufallsticks, 256 kann benachbarte Flächen verdecken, 512 hat eine Flüssigkeit, 1024 hat eine Blockentität, 2048 lässt ohne passendes Werkzeug nichts fallen, 4096 bestimmt selbst, ob er erstickt, und 8192, dass er es tut. Ab Bit 14 folgen je sechs Bits für die Seiten unten, oben, Norden, Süden, Westen und Osten: Sie tragen etwas Ganzes, etwas in ihrer Mitte und etwas Starres.
 
 ## entity_type_flags
 
-Hva som gjelder for alle entiteter av en type, enten den er vanillas eller en plugins. `not_found` hvis typen ikke finnes.
+Was für alle Entitäten eines Typs gilt, egal ob er aus Vanilla oder von einem Plugin stammt. `not_found`, wenn es den Typ nicht gibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -200,6 +200,6 @@ int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `kind` | `str` | Typens ID, for eksempel `minecraft:pig`. |
+| `kind` | `str` | Die ID des Typs, etwa `minecraft:pig`. |
 
-Ergebnis: `u32`. Bitene i `EntityTypeFlag`. Det kan komme flere, så se bort fra dem du ikke kjenner.
+Ergebnis: `u32`. Die Bits von `EntityTypeFlag`. Es können weitere hinzukommen. Ignoriere daher unbekannte Bits.

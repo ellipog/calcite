@@ -374,7 +374,7 @@ Ergebnis: [`handle:entity`](README.md#handles). Die Entität.
 
 ## entity_body
 
-Det en entitet er akkurat nå og ikke lagrer, også en spiller, som et NBT-compound: `number`, ID-en i pakkene; `box`, kollisjonsboksen som seks desimaltall; `eyes`, hvor høyt øynene sitter; `pose`; `vehicle` og `passengers`, med UUID; `flags`, en liste over det som stemmer av `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` og `blocking`; `ticks`, hvor lenge den har levd; og, når den har dem, `target`, `killer`, `hand` og `using` for gjenstanden den bruker, og `last_damage`. Guiden om entiteter har alle nøklene.
+Der jetzige Stand einer Entität, auch eines Spielers, soweit er nicht in ihren gespeicherten Daten steht, als NBT-Compound: `number`, ihre ID in Paketen, `box`, ihr Kollisionsquader als sechs Doubles, `eyes`, ihre Augenhöhe, `pose`, `vehicle` und `passengers` als UUIDs, `flags`, eine Liste dessen, was davon zutrifft: `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` und `blocking`, `ticks`, wie lange sie lebt, und, falls vorhanden, `target`, `killer`, `hand` und `using` für den benutzten Gegenstand sowie `last_damage`. Die Anleitung zu Entitäten führt alle Schlüssel auf.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -386,13 +386,13 @@ int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i hvilken som helst verden. |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, in einer beliebigen Welt. |
 
-Ergebnis: `bytes`. NBT-compoundet.
+Ergebnis: `bytes`. Der NBT-Compound.
 
 ## entity_attribute
 
-Ett av attributtene til en entitet, også en spiller, som et NBT-compound: `base`, `value`, med alle endringer, og `modifiers`, hver med `id`, `amount` og `operation`. Gir `not_found` for et attributt entiteten ikke har.
+Ein Attribut einer Entität, auch eines Spielers, als NBT-Compound: `base`, `value` mit allen Modifikatoren und `modifiers`, jeweils mit `id`, `amount` und `operation`. Liefert `not_found` für eines, das die Entität nicht hat.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -404,14 +404,14 @@ int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i hvilken som helst verden. |
-| `attribute` | `str` | Attributtet, for eksempel `minecraft:max_health`. |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, in einer beliebigen Welt. |
+| `attribute` | `str` | Das Attribut, etwa `minecraft:max_health`. |
 
-Ergebnis: `bytes`. NBT-compoundet.
+Ergebnis: `bytes`. Der NBT-Compound.
 
 ## world_entities
 
-Øyeblikksbilder av alle entiteter som er lastet inn i en verden: spillerne i den rekkefølgen de kom, så de andre etter entitets-ID.
+Erfasst Momentaufnahmen aller geladenen Entitäten einer Welt: zuerst die Spieler in der Reihenfolge ihres Beitritts, dann die übrigen nach Entitäts-ID.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,13 +423,13 @@ int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
 
-Ergebnis: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Ett øyeblikksbilde per entitet.
+Ergebnis: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Eine Momentaufnahme je Entität.
 
 ## entity_act
 
-Gjør noe med en entitet, også en spiller, med en gang, slik at neste kall leser det som kom av det. Det kallet har satt i kø for entiteter før dette, blir gjort først. Det blir stående selv om kallet feiler etterpå, og utløser ingen hendelser hos plugins: den som kaller, vet hva den gjorde. Når en hendelse behandles, er serveren midt i et steg, så der blir det gjort når steget er ferdig, og svaret er `{later: 1b}`. Det en native plugin ber om, venter alltid slik. En handling med et navn som begynner på `get_`, ser bare etter, så den svarer i en håndterer også, men gir en native plugin `wrong_phase`. Guiden om entiteter lister opp hva som kan gjøres.
+Tut sofort etwas mit einer Entität, auch einem Spieler. Der nächste Aufruf liest also schon das Ergebnis. Was der Aufruf zuvor für Entitäten vorgemerkt hat, geschieht zuerst. Es bleibt bestehen, auch wenn der Aufruf danach fehlschlägt, und löst keine Ereignisse für Plugins aus, denn der Aufrufer weiß, was er getan hat. Im Handler eines Ereignisses ist der Server mitten in einem Schritt. Dort geschieht es an dessen Ende, und die Antwort ist `{later: 1b}`. Was ein natives Plugin verlangt, wartet immer so. Eine Aktion, deren Name mit `get_` beginnt, sieht nur nach. Sie antwortet auch in einem Handler, liefert einem nativen Plugin aber `wrong_phase`. Die Aktionen stehen in der Anleitung zu Entitäten.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -441,15 +441,15 @@ int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i hvilken som helst verden. |
-| `act` | `str` | Hva som skal gjøres, for eksempel `set`, `hurt` eller `ride`. |
-| `with` | `bytes` | Det handlingen trenger, et NBT-compound. |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, in einer beliebigen Welt. |
+| `act` | `str` | Was zu tun ist, etwa `set`, `hurt` oder `ride`. |
+| `with` | `bytes` | Was die Aktion benötigt, ein NBT-Compound. |
 
-Ergebnis: `bytes`. Det som kom av det, som et NBT-compound, eller ingenting.
+Ergebnis: `bytes`. Was dabei herauskam, als NBT-Compound, oder nichts.
 
 ## world_act
 
-Gjør noe i en verden med en gang, slik `entity_act` gjør med en entitet: `explode` og `save`, og `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` og `get_saved`, som bare ser. Guiden om entiteter sier hva hver av dem trenger.
+Tut sofort etwas in einer Welt, wie `entity_act` mit einer Entität: `explode` und `save` sowie `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` und `get_saved`, die nur nachsehen. Was jede braucht, steht in der Anleitung zu Entitäten.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -461,8 +461,8 @@ int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_pt
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `act` | `str` | Hva som skal gjøres. |
-| `with` | `bytes` | Det handlingen trenger, et NBT-compound. |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `act` | `str` | Die auszuführende Aktion. |
+| `with` | `bytes` | Was die Aktion benötigt, ein NBT-Compound. |
 
-Ergebnis: `bytes`. Det som kom av det, som et NBT-compound, eller ingenting.
+Ergebnis: `bytes`. Was dabei herauskam, als NBT-Compound, oder nichts.

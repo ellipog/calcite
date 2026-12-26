@@ -152,7 +152,7 @@ Ergebnis: [`enum:EventFlag`](types.md#eventflag). Die Bits von `EventFlag`.
 
 ## event_levels
 
-Sier på hvilke av de seks nivåene i `EventLevel` pluginen hører en innebygd hendelse den abonnerer på, i stedet for prioritetene i `event_subscribe`. Det gjelder fra kallet er over, også mens serveren kjører, og et tomt sett gjør at pluginen ikke kalles for hendelsen. På samme nivå går handlere i den rekkefølgen de kom. `early`, `normal` og `late` er de samme som i `Priority`, og `observe` kommer etter alle seks. Hvert kall sier hvilke nivåer det gjelder: Målet er hendelsens ID pluss settet ganger 2^40. Nivåer som følger etter hverandre uten at andre lytter imellom, kommer i ett kall. En `@on`-håndterer for hendelsen kalles for hvert av dem.
+Legt fest, auf welchen der sechs Stufen von `EventLevel` das Plugin ein abonniertes eingebautes Ereignis erhält, anstelle der Prioritäten von `event_subscribe`. Es gilt nach dem Aufruf, auch im laufenden Betrieb. Bei einer leeren Menge wird das Plugin für das Ereignis nicht aufgerufen. Innerhalb einer Stufe laufen die Handler in der Reihenfolge ihrer Anmeldung. `early`, `normal` und `late` sind die von `Priority`, und `observe` kommt nach allen sechs. Jeder Aufruf sagt, für welche Stufen er gilt: Sein Ziel ist die ID des Ereignisses plus die Menge mal 2^40. Aufeinanderfolgende Stufen, zwischen denen niemand sonst zuhört, kommen in einem Aufruf. Ein `@on`-Handler des Ereignisses wird für jeden davon aufgerufen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `event` | `event` | Hendelsens ID. En plugins egen hendelse gir `bad_argument`, og en pluginen ikke abonnerer på, gir `not_found`. |
-| `levels` | [`enum:EventLevel`](types.md#eventlevel) | Bitene i `EventLevel`, 0 for ingen. Andre biter gir `bad_argument`. |
+| `event` | `event` | Die ID des Ereignisses. Ein eigenes Ereignis eines Plugins liefert `bad_argument`, ein nicht abonniertes `not_found`. |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | `EventLevel`-Bits, 0 für keines. Andere Bits liefern `bad_argument`. |
 
 Gibt bei Erfolg 0 zurück.
