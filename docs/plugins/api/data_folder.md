@@ -162,7 +162,7 @@ Says how big the disk is that a file or folder is on, and how much of it is free
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.27 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+| 611 | 1.28 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Sets when a file or folder was last changed, without changing what it holds. The
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.27 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+| 612 | 1.28 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ Opens a file in the server's world folder to be read, and gives its number, more
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 658 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | version-resilient |
+| 658 | 1.28 | region, global, net, server, live | `world_files` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
@@ -217,7 +217,7 @@ Reads from an open file. Gives fewer bytes than asked for only at the file's end
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 659 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | version-resilient |
+| 659 | 1.28 | region, global, net, server, live | `world_files` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
@@ -238,7 +238,7 @@ Lets go of an open file. All of a plugin's go as it ends or a new version of it 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 662 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | version-resilient |
+| 662 | 1.28 | region, global, net, server, live | `world_files` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
@@ -256,7 +256,7 @@ Says whether a path in the server's world folder is a file or a folder, its size
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 680 | 1.27 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+| 680 | 1.28 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -274,7 +274,7 @@ Lists the names in a folder of the server's world folder, sorted by their bytes,
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 681 | 1.27 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+| 681 | 1.28 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
