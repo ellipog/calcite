@@ -1,10 +1,11 @@
 module test.directory_mcp
 
+import directory.admin_mcp
 import directory.agent.{run as run_agent}
 import directory.mcp.{BODY_MAX, BUNDLE_MAX, PARTS_MAX, REST_MAX, Request, bundle_max, bundle_of, read as read_request}
 import directory.media.{MediaLimits}
 import directory.media_process.{take_if_asked}
-import directory.routes.{SESSION_COOKIE}
+import directory.routes.{SESSION_COOKIE, route}
 import directory.settings.{MediaSettings}
 import plugin.directory_mcp.{Tool, valid_said, valid_tag}
 import std.bytes.{base64}
@@ -22,6 +23,7 @@ import test.support.directory_web.{ADMIN, DISK_BLOBS, answered, h, header, json_
 import test.support.fake_github.{FakeGitHub}
 
 const KEY_PATH: str = "/api/v1/creator-keys"
+const WEBHOOKS_CHILD: str = "CALCITE_DIRECTORY_MCP_WEBHOOKS"
 const CREATE: str = #"{"project":"sample","kind":"plugin","name":"Sample","summary":"Draft"}"#
 
 fn request(port: u16, token: String, body: String) -> Response {
@@ -332,8 +334,9 @@ fn quota() {
 // is listed, by account 200, and the fake GitHub calls everybody `someone`.
 fn featuring(port: u16, dir: String, admin: String, bob_token: String) {
     let service = Database.open("{dir}/store/service.sqlite")!
-    for (tool, args) in NEW_TOOLS {
-        assert(rejected(call(port, bob_token.copy(), tool, String(args))), "a creator key has no {tool}")
+    for (tool, args) in every_tool() {
+        let reply = json_of(request(port, bob_token.copy(), line(tool, args)))
+        assert(rejected(reply) or reply.pointer("/error") != none, "a creator key has no {tool}: {reply}")
     }
 
     let shared = call(port, admin.copy(), "verify_creator", #"{"login":"someone"}"#)
@@ -392,14 +395,253 @@ fn featuring(port: u16, dir: String, admin: String, bob_token: String) {
     catalog.close()!
 }
 
-// This card's tools, each with arguments that fit it.
-const NEW_TOOLS: [(str, str); 5] = [
+const DIGEST: str = "abababababababababababababababababababababababababababababababab"
+
+// Every admin tool, with arguments that fit it.
+const ADMIN_TOOLS: [(str, str); 30] = [
+    ("list_pending", #"{}"#),
+    ("list_decisions", #"{}"#),
+    ("get_upload", #"{"sha256":"@"}"#),
+    ("get_plugin", #"{"project":"other"}"#),
+    ("get_creator", #"{"account":"200"}"#),
+    ("get_creator", #"{"login":"bob-dev"}"#),
+    ("approve_release", #"{"sha256":"@","account":"200","staged_at":1}"#),
+    ("reject_release", #"{"sha256":"@","account":"200","staged_at":1}"#),
+    ("publish_release", #"{"sha256":"@"}"#),
+    ("revoke_release", #"{"sha256":"@"}"#),
+    ("take_down_release", #"{"sha256":"@","reason":"Malware"}"#),
+    ("force_handover", #"{"project":"other","from_account":"200","to_account":"100","reason":"account_lost"}"#),
+    ("list_pending_media", #"{}"#),
+    ("approve_media", #"{"project":"other","sha256":"@"}"#),
+    ("reject_media", #"{"project":"other","sha256":"@","reason":"Blurry"}"#),
+    ("take_down_media", #"{"sha256":"@","reason":"Stolen"}"#),
+    ("list_verified", #"{}"#),
+    ("verify_creator", #"{"account":"200"}"#),
+    ("verify_creator", #"{"login":"bob-dev"}"#),
+    ("unverify_creator", #"{"account":"200"}"#),
+    ("unverify_creator", #"{"login":"bob-dev"}"#),
     ("find_plugins", #"{"query":"other"}"#),
     ("get_featured", #"{}"#),
     ("set_featured", #"{"shelves":[],"set_at":null}"#),
-    ("verify_creator", #"{"login":"bob-dev"}"#),
-    ("unverify_creator", #"{"login":"bob-dev"}"#),
+    ("list_webhooks", #"{}"#),
+    ("add_webhook", #"{"name":"Reviews","url":"https://hooks.example.com/","events":["review.requested"]}"#),
+    ("delete_webhook", #"{"webhook":1}"#),
+    ("pause_webhook", #"{"webhook":1}"#),
+    ("resume_webhook", #"{"webhook":1}"#),
+    ("rotate_webhook_secret", #"{"webhook":1}"#),
 ]
+const RETRY: (str, str) = ("retry_webhook_delivery", #"{"webhook":1,"event":"evt_1"}"#)
+
+// The admin routes with no tool: nothing over MCP makes, lists or revokes the keys it's reached
+// with.
+const NO_TOOL: [str; 3] = ["AdminKeys", "IssueAdminKey", "RevokeAdminKey"]
+
+fn every_tool() -> List<(str, String)> {
+    var out: List<(str, String)> = []
+    for (tool, args) in ADMIN_TOOLS { out.push((tool, args.replace("@", DIGEST))) }
+    out.push((RETRY.0, String(RETRY.1)))
+    return out
+}
+
+// The name of the route in `text`, which starts with it.
+fn route_name(text: String) -> String {
+    var n: usize = 0
+    for b in text.to_bytes() {
+        if not ((b >= 0x41 and b <= 0x5a) or (b >= 0x61 and b <= 0x7a)) { break }
+        n += 1
+    }
+    return text[..n].copy()
+}
+
+// Each admin route has a tool that makes its call, or is one of `NO_TOOL`, so one added without a
+// tool fails here. The routes are read from the source of the function that takes an address.
+fn a_tool_for_every_route() {
+    let source = read_text(String("src/directory/routes.calx"))! ?? panic("no src/directory/routes.calx")
+    let from = source.find("    if p0 != \"admin\" \{") ?? panic("the admin routes have moved")
+    let rest = source[from..].copy()
+    let until = rest.find("\n\}\n") ?? panic("the admin routes have no end")
+    let taken = rest[..until].copy()
+    var routes = Set<String>()
+    for part in taken.split("Route.")[1..] { routes.insert(route_name(part.copy())) }
+    assert(routes.len() > 30, "only {routes.len()} admin routes found")
+
+    let listed = "{admin_mcp.tools()}"
+    var reached = Set<String>()
+    var tools = Set<String>()
+    let page = read_text(String("site/src/lib/store/admin.ts"))! ?? panic("no site/src/lib/store/admin.ts")
+    for (tool, args) in every_tool() {
+        let made = admin_mcp.call(String(tool), parse(args)!) ?? panic("{tool} takes no {args}")
+        let r = route(made.method.copy(), made.path.copy(), String("/auth/callback"))
+        assert(r.admins_only(), "{tool} makes an admin's call: {r}")
+        reached.insert(route_name("{r}"))
+        tools.insert(String(tool))
+        assert(page.contains("name: '{tool}'"), "{tool} is on the MCP page")
+        // A tool that says it only reads makes a call that only reads, and the other way round.
+        let reads = listed.contains(#""name":"#{tool}","#) and annotation(String(tool), "readOnlyHint")
+        assert(reads == (made.method == "GET") and reads != r.writes(), "what {tool} says it does")
+        assert(not (reads and annotation(String(tool), "destructiveHint")), "{tool} can't both only read and destroy")
+    }
+    assert(admin_mcp.tools().len() == tools.len(), "every tool is tried here")
+    for name in routes {
+        var excused = false
+        for n in NO_TOOL { excused = excused or name == n }
+        assert(excused != reached.contains(name), "the admin route {name} has no tool")
+    }
+    for tool in ["reject_release", "revoke_release", "take_down_release", "force_handover", "take_down_media", "set_featured", "delete_webhook", "rotate_webhook_secret"] {
+        assert(annotation(String(tool), "destructiveHint"), "{tool} says it can't be undone")
+    }
+    for (tool, bad) in [
+        ("get_upload", #"{"sha256":"../pending"}"#), ("get_plugin", #"{"project":"../pending"}"#), ("get_creator", #"{"account":"200","login":"bob-dev"}"#),
+        ("get_creator", #"{"login":"../x"}"#), ("force_handover", #"{"project":"other","to_account":"100","reason":"account_lost"}"#),
+        ("force_handover", #"{"project":"other","from_account":"bob-dev","to_account":"100","reason":"account_lost"}"#),
+        ("delete_webhook", #"{"webhook":"1/pause"}"#), ("delete_webhook", #"{"webhook":0}"#), ("pause_webhook", #"{"webhook":1,"event":"evt_1"}"#),
+        ("retry_webhook_delivery", #"{"webhook":1}"#), ("list_webhooks", #"{"limit":201}"#), ("list_mcp_keys", #"{}"#),
+    ] {
+        assert(admin_mcp.call(String(tool), parse(String(bad))!) == none, "{tool} with {bad}")
+    }
+    println("ok a tool for every admin route")
+}
+
+fn annotation(tool: String, hint: str) -> bool {
+    let Json.Array(all) = admin_mcp.tools() else panic("no tools")
+    for t in all {
+        if t.pointer("/name") == some(Json.Str(tool.copy())) {
+            let Json.Bool(on) = t.pointer("/annotations/{hint}") ?? Json.Null else panic("{tool} has no {hint}")
+            return on
+        }
+    }
+    panic("no tool {tool}")
+}
+
+// Reading an upload, a plugin and a creator over MCP, and moving a plugin to another account.
+// `other` is owned by account 200 (Bob-Dev), with two releases published and one rejected.
+fn reading_and_moving(port: u16, admin: String, admin_headers: List<Header>, alice_headers: List<Header>) {
+    let plugin = data(call(port, admin.copy(), "get_plugin", #"{"project":"other"}"#))
+    assert("{plugin.pointer("/owner")!}" == #"{"provider":"github","account_id":"200","login":"Bob-Dev","verified":false}"#, "who owns it: {plugin}")
+    let Json.Array(releases) = plugin.pointer("/releases")! else panic("no releases: {plugin}")
+    var states: List<String> = []
+    for r in releases { states.push("{r.pointer("/version")!.as_str()!} {r.pointer("/state")!.as_str()!} {r.pointer("/published_at") != some(Json.Null)}") }
+    states.sort()
+    assert(states.join(", ") == "1.0.0 approved true, 1.1.0 approved true, 1.2.0 rejected false", "each release's state: {states}")
+    assert(plugin.pointer("/more") == some(Json.Bool(false)) and releases[0].pointer("/publisher/login") == some(Json.Str(String("Bob-Dev"))), "and its publisher: {plugin}")
+
+    for r in releases {
+        let whole = data(call(port, admin.copy(), "get_upload", #"{"sha256":#{r.pointer("/sha256")!}}"#))
+        assert(whole.pointer("/upload/version") == r.pointer("/version") and whole.pointer("/upload/state") == r.pointer("/state"), "the same upload: {whole}")
+        assert(whole.pointer("/upload/entry/id") != none and whole.pointer("/upload/notes") != none and whole.pointer("/upload/decided_by/account_id") != none, "everything about it: {whole}")
+        if r.pointer("/state") == some(Json.Str(String("rejected"))) {
+            assert(whole.pointer("/upload/feedback") == some(Json.Str(String("Not this one"))), "and what its publisher was told: {whole}")
+        }
+    }
+    for (tool, args) in [("get_upload", #"{"sha256":"#{DIGEST}"}"#), ("get_plugin", String(#"{"project":"nothing-here"}"#)), ("get_creator", String(#"{"account":"999"}"#))] {
+        let missing = call(port, admin.copy(), tool, args)
+        assert(rejected(missing) and text_of(missing).starts_with("not_found"), "nothing for {tool}: {missing}")
+    }
+
+    let bob = #"{"account":{"provider":"github","account_id":"200"},"login":"Bob-Dev","verified":false,"plugins":[{"id":"other","owned":true,"published":2,"pending":0}],"more":false}"#
+    assert("{data(call(port, admin.copy(), "get_creator", #"{"account":"200"}"#))}" == bob and "{data(call(port, admin.copy(), "get_creator", #"{"login":"BOB-dev"}"#))}" == bob, "a creator by account or login")
+    let alice = data(call(port, admin.copy(), "get_creator", #"{"account":"100"}"#))
+    assert(alice.pointer("/plugins")!.len() == 0, "and one with no plugins: {alice}")
+    let unknown = call(port, admin.copy(), "get_creator", #"{"login":"nobody-here"}"#)
+    assert(rejected(unknown) and text_of(unknown).starts_with("unknown_login: "), "a login nobody has: {unknown}")
+
+    // Only an admin reads these, in a session too.
+    for path in ["uploads/{DIGEST}", "ids/other", "creators/github/200", "creators/github/@bob-dev"] {
+        assert(send("GET", port, "/api/v1/admin/{path}", alice_headers.copy(), []).status == 403, "a publisher can't read {path}")
+        assert(send("GET", port, "/api/v1/admin/{path}", [], []).status == 401, "nor can nobody")
+        assert(send("POST", port, "/api/v1/admin/{path}", admin_headers.copy(), []).status == 405, "{path} is only read")
+    }
+
+    // A move names the owner as they were shown, and is refused when it's another.
+    let stale = call(port, admin.copy(), "force_handover", #"{"project":"other","from_account":"300","to_account":"100","reason":"account_lost"}"#)
+    assert(rejected(stale) and text_of(stale).starts_with("changed: ") and text_of(stale).contains("`other`"), "from who doesn't own it: {stale}")
+    assert(rejected(call(port, admin.copy(), "force_handover", #"{"project":"other","from_account":"200","to_account":"100","reason":"boredom"}"#)), "for a reason there's none of")
+    assert(data(call(port, admin.copy(), "get_plugin", #"{"project":"other"}"#)).pointer("/owner/account_id") == some(Json.Str(String("200"))), "nothing moved")
+    let to_alice = #"{"project":"other","from_account":"200","to_account":"100","reason":"account_lost"}"#
+    let moved = data(call(port, admin.copy(), "force_handover", to_alice))
+    assert(moved.pointer("/changed") == some(Json.Bool(true)) and "{moved.pointer("/from")!}" == #"{"provider":"github","account_id":"200","login":"Bob-Dev","verified":false}"#, "whose it was: {moved}")
+    assert(moved.pointer("/to/account_id") == some(Json.Str(String("100"))) and moved.pointer("/to/login") == some(Json.Str(String("someone"))), "and whose it is: {moved}")
+    let twice = call(port, admin.copy(), "force_handover", to_alice)
+    assert(rejected(twice) and text_of(twice).starts_with("changed: "), "moved twice: {twice}")
+    assert(data(call(port, admin.copy(), "get_creator", #"{"account":"100"}"#)).pointer("/plugins/0/id") == some(Json.Str(String("other"))), "it's the new owner's")
+    let session = send("POST", port, String("/api/v1/admin/ids/other/force-handover"), admin_headers.copy(), String(#"{"to":{"provider":"github","account_id":"200"},"reason":"account_lost"}"#).to_bytes())
+    assert(session.status == 400, "a session names the owner too: HTTP {session.status}")
+    assert(data(call(port, admin, "force_handover", #"{"project":"other","from_account":"100","to_account":"200","reason":"bad_faith"}"#)).pointer("/changed") == some(Json.Bool(true)), "and back")
+}
+
+// Webhooks over MCP, in a process of its own whose log is read: the secrets are printed for the
+// process that started it, each given once.
+fn webhooks_over_mcp() {
+    let gh = FakeGitHub.start("test-key")
+    let dir = temp_dir()!
+    let server = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let port = server.port
+    let (admin, form) = signed_in(port, ADMIN)
+    let token = json_of(send("POST", port, String("/api/v1/admin/mcp-keys"), write_headers(admin, form), [])).pointer("/token")!.as_str()!
+    let none_yet = data(call(port, token.copy(), "list_webhooks", #"{}"#))
+    assert("{none_yet}" == #"{"hooks":[],"deliveries":[],"events":[]}"#, "no webhooks: {none_yet}")
+    for bad in [#"{"name":"x","url":"http://hooks.example.com/","events":["review.requested"]}"#, #"{"name":"x","url":"https://10.0.0.1/","events":["review.requested"]}"#, #"{"name":"x","url":"https://hooks.example.com/","events":[]}"#] {
+        let refused = call(port, token.copy(), "add_webhook", String(bad))
+        assert(rejected(refused) and text_of(refused).starts_with("bad_webhook: "), "why {bad} is refused: {refused}")
+    }
+    let added = data(call(port, token.copy(), "add_webhook", #"{"name":"Reviews","url":"https://hooks.example.com/calcite","events":["review.requested"]}"#))
+    let id = added.pointer("/hook/id")!.as_i64()!
+    let first = added.pointer("/secret")!.as_str()!
+    assert(data(call(port, token.copy(), "pause_webhook", #"{"webhook":#{id}}"#)).pointer("/changed") == some(Json.Bool(true)), "paused")
+    let again = call(port, token.copy(), "pause_webhook", #"{"webhook":#{id}}"#)
+    assert(rejected(again) and text_of(again).starts_with("unchanged"), "paused twice: {again}")
+    let second = data(call(port, token.copy(), "rotate_webhook_secret", #"{"webhook":#{id}}"#)).pointer("/secret")!.as_str()!
+    assert(first.len() == 64 and second.len() == 64 and first != second, "a new secret")
+
+    // Two failed deliveries. The webhook is paused, so a retry is queued and not sent.
+    let db = Database.open("{dir}/store/webhooks.sqlite")!
+    for (n, event) in [(1, "evt_1"), (2, "evt_2")] {
+        _ = db.execute("INSERT INTO events (id, kind, created, body) VALUES (?, 'review.requested', ?, '\{\}')", [Value.Text(String(event)), Value.Int(i64(n))])!
+        _ = db.execute("INSERT INTO deliveries (hook, event, attempts, status, last_at) VALUES (?, ?, 6, 500, 1)", [Value.Int(id), Value.Text(String(event))])!
+    }
+    db.close()!
+    let last = data(call(port, token.copy(), "list_webhooks", #"{"limit":1}"#))
+    assert(last.pointer("/deliveries")!.len() == 1 and last.pointer("/events")!.len() == 1 and last.pointer("/deliveries/0/event") == some(Json.Str(String("evt_2"))) and last.pointer("/deliveries/0/retry") == some(Json.Bool(true)), "the last delivery: {last}")
+    assert(data(call(port, token.copy(), "retry_webhook_delivery", #"{"webhook":#{id},"event":"evt_2"}"#)).pointer("/changed") == some(Json.Bool(true)), "tried once more")
+    assert(rejected(call(port, token.copy(), "retry_webhook_delivery", #"{"webhook":#{id},"event":"evt_none"}"#)), "a retry of no delivery")
+    let all = data(call(port, token.copy(), "list_webhooks", #"{}"#))
+    assert(all.pointer("/deliveries")!.len() == 2 and all.pointer("/deliveries/0/retry") == some(Json.Bool(false)) and all.pointer("/hooks/0/paused") == some(Json.Bool(true)), "both, one waiting: {all}")
+    assert(not "{all}".contains(first.copy()) and not "{all}".contains(second.copy()), "no secret is listed")
+    assert(data(call(port, token.copy(), "delete_webhook", #"{"webhook":#{id}}"#)).pointer("/changed") == some(Json.Bool(true)), "deleted")
+    for tool in ["delete_webhook", "resume_webhook", "rotate_webhook_secret"] {
+        let gone = call(port, token.copy(), tool, #"{"webhook":#{id}}"#)
+        assert(rejected(gone) and text_of(gone).starts_with("not_found"), "{tool} of no webhook: {gone}")
+    }
+    // One that isn't paused, resumed over MCP.
+    let other = data(call(port, token.copy(), "add_webhook", #"{"name":"Releases","url":"https://hooks.example.com/","events":["release.created"]}"#))
+    let next = other.pointer("/hook/id")!
+    assert(data(call(port, token.copy(), "pause_webhook", #"{"webhook":#{next}}"#)).pointer("/changed") == some(Json.Bool(true)))
+    assert(data(call(port, token, "resume_webhook", #"{"webhook":#{next}}"#)).pointer("/changed") == some(Json.Bool(true)), "resumed")
+    server.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+    println("secret {first}\nsecret {second}\nsecret {other.pointer("/secret")!.as_str()!}")
+}
+
+// The log has each call by its tool's name, and none of the secrets.
+fn webhook_secrets_stay_out_of_the_log() {
+    let out = Command.new(current_exe()).arg("directory_mcp").env(WEBHOOKS_CHILD, "1").timeout(300000).output()!
+    let log = String.from_utf8(out.stderr) ?? panic("a log that isn't UTF-8")
+    let said = String.from_utf8(out.stdout) ?? panic("output that isn't UTF-8")
+    assert(out.status.success(), "webhooks over MCP: {out.status}\n{log}")
+    var secrets = 0
+    for l in said.lines() {
+        if l.starts_with("secret ") {
+            secrets += 1
+            assert(l.len() == 71 and not log.contains(l[7..].copy()), "a webhook's secret is in the log")
+        }
+    }
+    assert(secrets == 3, "three secrets were given")
+    for tool in ["add_webhook", "rotate_webhook_secret", "retry_webhook_delivery", "delete_webhook"] {
+        assert(log.contains(tool), "{tool} is in the log: {log}")
+    }
+    println("ok webhooks over MCP")
+}
 
 fn admin_tools(port: u16, dir: String, admin_headers: List<Header>, alice_headers: List<Header>, bob_headers: List<Header>, bob_token: String, alice_token: String) {
     let admin_keys = "/api/v1/admin/mcp-keys"
@@ -515,7 +757,8 @@ fn admin_tools(port: u16, dir: String, admin_headers: List<Header>, alice_header
     assert(data(call(port, admin.copy(), "reject_release", #"{#{held_as},"feedback":"Not this one"}"#)).pointer("/changed") == some(Json.Bool(true)))
     assert(rejected(call(port, alice_token, "list_pending", #"{}"#)))
 
-    featuring(port, dir, admin, bob_token)
+    featuring(port, dir, admin.copy(), bob_token)
+    reading_and_moving(port, admin.copy(), admin_headers.copy(), alice_headers)
 
     // A revoked admin key is refused at once.
     assert(send("DELETE", port, "{admin_keys}/{key_id}", admin_headers.copy(), []).status == 204)
@@ -527,8 +770,8 @@ fn admin_tools(port: u16, dir: String, admin_headers: List<Header>, alice_header
     let service = Database.open("{dir}/store/service.sqlite")!
     _ = service.execute("UPDATE admin_keys SET expires = 1")!
     service.close()!
-    for (tool, args) in NEW_TOOLS {
-        assert(request(port, last.copy(), line(tool, String(args))).status == 401, "an expired admin key for {tool}")
+    for (tool, args) in every_tool() {
+        assert(request(port, last.copy(), line(tool, args)).status == 401, "an expired admin key for {tool}")
     }
     println("ok admin MCP and verified publishers")
 }
@@ -546,6 +789,12 @@ pub fn main() {
         run_agent([variable("CALCITE_DIRECTORY_AGENT_URL")!, "{dir}/agent.key", "{dir}/bundles"])
         return
     }
+    if variable(WEBHOOKS_CHILD) != none {
+        webhooks_over_mcp()
+        return
+    }
+    a_tool_for_every_route()
+    webhook_secrets_stay_out_of_the_log()
     limits()
     long_requests()
     largest()

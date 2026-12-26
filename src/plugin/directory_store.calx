@@ -293,6 +293,17 @@ pub struct TakenOut {
     pub needed_by: List<(String, String)> = List<(String, String)>()
 }
 
+/// A plugin ID of an account's, as an admin reads the account.
+pub struct HeldPlugin {
+    pub id: String
+    /// Whether the account owns it, rather than only having an upload of it in review.
+    pub owned: bool
+    /// How many of its releases are published now.
+    pub published: i64
+    /// How many of the account's uploads of it wait for review.
+    pub pending: i64
+}
+
 /// Everything the catalog keeps about one review that an admin reviews it by (CAL-1955).
 pub struct ReviewDetails {
     pub review: Review
@@ -1520,6 +1531,42 @@ impl DirectoryStore {
         if not digest_ok(digest.copy()) { return none }
         let row = try self.db.query_one("SELECT {DETAIL_COLUMNS},{WHOLE_TEXTS} FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return none
         return some(try details_at(row))
+    }
+
+    /// The last `limit`, at most `PAGE_MAX`, uploads of the plugin ID `id`, whatever became of them,
+    /// newest first, without their listings' descriptions and translations, and whether there are
+    /// more.
+    pub fn uploads_for(self, id: String, limit: usize) -> (List<ReviewDetails>, bool) ! StoreError {
+        let most = limit.min(PAGE_MAX)
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE id=? ORDER BY staged_at DESC, sha256 LIMIT ?",
+            [Value.Text(id.copy()), Value.Int(i64.wrap(u64(most + 1)))])
+        var out: List<ReviewDetails> = []
+        for row in rows {
+            if out.len() < most { out.push(try details_at(row)) }
+        }
+        return (out, rows.len() > most)
+    }
+
+    /// The first `limit`, at most `PAGE_MAX`, plugin IDs `who` owns or has an upload in review for,
+    /// by ID, and whether there are more.
+    pub fn plugins_of(self, who: Owner, limit: usize) -> (List<HeldPlugin>, bool) ! StoreError {
+        let most = limit.min(PAGE_MAX)
+        let rows = try self.db.query(#"
+            SELECT i.id, EXISTS(SELECT 1 FROM owners WHERE id=i.id AND provider=?1 AND account=?2),
+                (SELECT count(*) FROM reviews WHERE id=i.id AND published=1),
+                (SELECT count(*) FROM reviews WHERE id=i.id AND decision='pending' AND provider=?1 AND account=?2)
+            FROM (SELECT id FROM owners WHERE provider=?1 AND account=?2
+                UNION SELECT id FROM reviews WHERE decision='pending' AND provider=?1 AND account=?2) i
+            ORDER BY i.id LIMIT ?3
+            "#, [Value.Text(who.provider.copy()), Value.Text(who.account.copy()), Value.Int(i64.wrap(u64(most + 1)))])
+        var out: List<HeldPlugin> = []
+        for row in rows {
+            let id = row[0].as_text() else fail StoreError.InvalidRecord
+            if out.len() < most {
+                out.push(HeldPlugin { id: id, owned: row[1].as_int() == some(1), published: row[2].as_int() ?? 0, pending: row[3].as_int() ?? 0 })
+            }
+        }
+        return (out, rows.len() > most)
     }
 
     /// As `pending`, with each review's details: the admins' queue.
