@@ -373,6 +373,72 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Legg gjenstander tilbake i en beholder {#put-items-back-into-a-container}
+
+`Edit.set_slot`, fra API 1.28, setter én plass i en beholder, nær eller fjern, og lar resten være. Gi den det som skal være i plassen på det tidspunktet, som `expect`, eller `none` for hva som helst, så blir en plass noen har brukt siden, stående som den er og telles som en konflikt. `undo_slot` gjør dette for en endring `read_changes` ga: Den legger tilbake det som var i plassen, eller teksten på et skilt og platen i en platespiller, hvis det som erstattet det, fortsatt er der.
+
+- En stabel er NBT uten en plass, slik en loggført endring har den, og tom for ingenting.
+- Plassene er blokkentitetens egne, så hver halvdel av en dobbeltkiste har 0 til 26.
+- Serveren leser og skriver alt en beholder inneholder, selv for én plass. Derfor teller hver rad med i `rate` som en blokk for hver plass, og en til for hver 8. byte av dataene til beholderen. Det gjør også å ta bort eller sette en hel blokk med data, eller en entitet. En kiste full av fylte shulkerbokser kan telle som over 10 000 blokker.
+- Selve blokken blir stående som den er, bortsett fra en utskåret bokhylle, en platespiller og en lesepult, som viser i tilstanden om det er noe i dem.
+- En beholder der looten ikke er trukket ennå, avviser alt som konflikter. En gjenstand serveren ikke kan lese, en plass beholderen ikke har, eller en loot table telles i `failed`, og det som var der, blir. Så en kiste der looten er trukket, kan tømmes igjen, men ikke gå tilbake til før den ble trukket.
+- En åpen meny viser den nye stabelen i samme tick. En spiller som tok stabelen først, beholder den, og redigeringen finner da en konflikt, så ingenting dobles.
+- Angringen av en slik redigering leses og legges i kø som alle andre.
+
+`/guard_chests` begynner å loggføre, og `/give_back` angrer det som er flyttet siden. En plass som ble endret flere ganger, settes én gang, siden delene av en stor redigering går side om side:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Den ber om `action_audit`, `commands`, `permissions` og `world_write`.
+
 ### Behold angringen av en redigering gjennom et krasj {#keep-an-edits-undo-through-a-crash}
 
 Rader som leses når en redigering er ferdig, går tapt hvis serveren stopper eller krasjer før det, mens blokkene den hadde endret, blir stående. Legg redigeringen i kø med `stream: true`, fra API 1.27, så gir `read_edit` radene mens den kjører. Les dem hver tick og lagre hver side med `save_rows` i samme kall. Blokker endres før `@every` og `tick_start` kjører, og rescue-journalen lagrer blokkene og postene fra en tick sammen, så en server som ble drept, kommer tilbake med begge eller ingen av dem. En vanlig stopp lagrer også begge.

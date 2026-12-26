@@ -373,6 +373,72 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Devolver objetos a un contenedor {#put-items-back-into-a-container}
+
+`Edit.set_slot`, desde la API 1.28, pone una ranura de un contenedor, cerca o lejos, y deja el resto como está. Dale en `expect` lo que debería haber en la ranura para entonces, o `none` para cualquier cosa, y una ranura que alguien haya usado desde entonces se queda como está y cuenta como conflicto. `undo_slot` hace esto para un cambio que dio `read_changes`: repone lo que había en la ranura, o el texto de un cartel y el disco de un tocadiscos, si lo que lo reemplazó sigue ahí.
+
+- Una pila es NBT sin ranura, como la tiene un cambio registrado, y vacío para nada.
+- Las ranuras son las de la entidad de bloque, así que cada mitad de un cofre doble tiene de la 0 a la 26.
+- El servidor lee y escribe todo lo que tiene un contenedor, aunque sea para una sola ranura. Por eso cada fila cuenta para `rate` como un bloque por cada ranura, y uno más por cada 8 bytes de los datos del contenedor. Lo mismo ocurre al quitar o poner un bloque entero con datos, o una entidad. Un cofre lleno de cajas de shulker llenas puede contar como más de 10.000 bloques.
+- El bloque en sí se queda como está, salvo una estantería tallada, un tocadiscos y un atril, que muestran en su estado si tienen algo dentro.
+- Un contenedor cuyo botín aún no se ha generado lo rechaza todo como conflictos. Un objeto que el servidor no puede leer, una ranura que el contenedor no tiene o una tabla de botín cuentan en `failed`, y lo que había se queda. Así, un cofre cuyo botín ya se ha generado se puede volver a vaciar, pero no devolver a como estaba antes de generarlo.
+- Un menú abierto muestra la pila nueva en el mismo tick. Un jugador que tomó la pila antes se la queda, y la edición encuentra entonces un conflicto, así que nada se duplica.
+- Lo necesario para deshacer una edición así se lee y se pone en cola como cualquier otro.
+
+`/guard_chests` empieza a registrar, y `/give_back` deshace lo que se movió desde entonces. Una ranura que cambió varias veces se pone una sola vez, porque las partes de una edición grande se ejecutan a la vez:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Pide `action_audit`, `commands`, `permissions` y `world_write`.
+
 ### Conservar tras un fallo cómo deshacer una edición {#keep-an-edits-undo-through-a-crash}
 
 Las filas que se leen cuando una edición ha terminado se pierden si el servidor se detiene o falla antes, mientras que los bloques que ya había cambiado se quedan. Pon la edición en cola con `stream: true`, desde la API 1.27, y `read_edit` da las filas mientras se ejecuta. Léelas en cada tick y guarda cada página con `save_rows` en la misma llamada. Los bloques cambian antes de que se ejecuten `@every` y `tick_start`, y el diario de rescate guarda juntos los bloques y los registros de un tick, así que un servidor terminado a la fuerza vuelve con ambos o con ninguno. Una parada también guarda ambos.

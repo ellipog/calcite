@@ -373,6 +373,72 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### 将物品放回容器 {#put-items-back-into-a-container}
+
+从 API 1.28 起，`Edit.set_slot` 设置容器的一个槽位，无论远近，其余部分保持不变。用 `expect` 给出届时槽位中应有的内容，或用 `none` 表示任何内容均可；此后被人动过的槽位会保持原样，并计为冲突。`undo_slot` 对 `read_changes` 给出的更改执行此操作：如果替换它的内容仍在，就放回槽位中原有的东西，或告示牌的文字和唱片机中的唱片。
+
+- 物品堆是不带槽位的 NBT，与记录中的更改形式相同，为空表示没有东西。
+- 槽位是方块实体自己的，因此大箱子的每一半都有 0 到 26。
+- 即使只涉及一个槽位，服务器也会读写容器中的全部内容。因此每一行计入 `rate` 时，每个槽位算一个方块，容器数据每 8 字节再算一个。移除或设置整个带数据的方块或实体时也是如此。装满了满的潜影盒的箱子可能算作超过 10,000 个方块。
+- 方块本身保持不变，但雕纹书架、唱片机和讲台除外，它们的状态会显示其中是否有东西。
+- 战利品尚未生成的容器会将所有操作作为冲突拒绝。服务器无法读取的物品、容器没有的槽位或战利品表会计入 `failed`，原有的内容保持不变。因此，已生成战利品的箱子可以再次清空，但无法回到生成之前。
+- 打开的菜单会在同一刻显示新的物品堆。先取走物品堆的玩家会保留它，编辑随后会发现冲突，因此不会有东西被复制。
+- 这种编辑的撤销与其他编辑一样读取和加入队列。
+
+`/guard_chests` 开始记录，`/give_back` 撤销此后被移动的内容。大型编辑的各部分并行进行，因此多次变化的槽位只设置一次：
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+它请求 `action_audit`、`commands`、`permissions` 和 `world_write`。
+
 ### 崩溃后仍保留编辑的撤销 {#keep-an-edits-undo-through-a-crash}
 
 如果在编辑结束后才读取各行，服务器在此之前停止或崩溃就会丢失它们，而已更改的方块仍会保留。从 API 1.27 起，用 `stream: true` 将编辑加入队列，`read_edit` 就会在其运行时给出各行。请每刻读取它们，并在同一次调用中用 `save_rows` 保存每一页。方块在 `@every` 和 `tick_start` 运行之前更改，救援日志将一刻中的方块和记录一起保存，因此被强制终止的服务器恢复后要么两者都有，要么都没有。正常停止时也会同时保存两者。

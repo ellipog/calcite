@@ -7,17 +7,21 @@ module world.edits
 import world.change_log.{ChangeCause}
 
 /// A row is a block and its block entity's data, or, by its length below 0, one of these: a line of
-/// the same block going east, a column of biome cells going up, an entity to add, or one to take
-/// out by its UUID.
+/// the same block going east, a column of biome cells going up, an entity to add, one to take out
+/// by its UUID, or slots of a container to set.
 pub const ROW_BLOCK: i32 = 0
 pub const ROW_LINE: i32 = -1
 pub const ROW_BIOME: i32 = -2
 pub const ROW_ADD: i32 = -3
 pub const ROW_REMOVE: i32 = -4
+pub const ROW_SLOTS: i32 = -9
 
 /// The longest line, and the most cells in a column.
 pub const MAX_LINE: i32 = 1048576
 pub const MAX_CELLS: i32 = 1024
+
+/// The most slots of a container one row sets.
+pub const MAX_SLOTS: i32 = 256
 
 /// What a copy takes besides blocks and their data.
 pub const COPY_BIOMES: u32 = 1
@@ -69,7 +73,8 @@ pub struct EditRow {
     pub expect: u32 = EDIT_ANY
     pub state: u32
     /// Its block entity's data as binary NBT, empty for none.
-    /// An added entity's data, its place within its block kept, or a removed one's UUID.
+    /// An added entity's data, its place within its block kept, or a removed one's UUID. A
+    /// container's `SlotEdit`s one after another.
     pub data: List<u8> = []
     pub kind: i32 = ROW_BLOCK
     /// How many blocks or cells it's of.
@@ -105,14 +110,70 @@ fn shape_at(bytes: List<u8>, at: usize) -> (i32, i32, usize, usize)? {
         if left < 16 { return none }
         return some((size, 1, head, head + 16))
     }
-    if size < ROW_REMOVE or left < 4 { return none }
+    if (size < ROW_REMOVE and size != ROW_SLOTS) or left < 4 { return none }
     let n = i32_at(bytes, head)
-    if size == ROW_ADD {
+    if size == ROW_ADD or size == ROW_SLOTS {
         if n <= 0 or usize.wrap(n) > left - 4 { return none }
-        return some((size, 1, head + 4, head + 4 + usize.wrap(n)))
+        let end = head + 4 + usize.wrap(n)
+        if size == ROW_ADD { return some((size, 1, head + 4, end)) }
+        let slots = count_slots(bytes, head + 4, end) else return none
+        return some((size, slots, head + 4, end))
     }
     if n < 1 or n > (if size == ROW_LINE { MAX_LINE } else { MAX_CELLS }) { return none }
     return some((size, n, head + 4, head + 4))
+}
+
+/// What a row does to one slot of a container, a stack as NBT without its slot and empty for none.
+/// Slot -1 is what the block entity keeps besides its items.
+pub struct SlotEdit {
+    pub slot: i32
+    /// What's to be there now, none for anything.
+    pub expect: List<u8>? = none
+    pub stack: List<u8> = []
+}
+
+// The slot at `at`, its two lengths and where it ends; none where that's past `end`.
+fn slot_shape(bytes: List<u8>, at: usize, end: usize) -> (i32, i32, i32, usize)? {
+    if at + 12 > end { return none }
+    let (slot, expect, stack) = (i32_at(bytes, at), i32_at(bytes, at + 4), i32_at(bytes, at + 8))
+    if slot < -1 or slot > 255 or expect < -1 or stack < 0 { return none }
+    let next = i64.wrap(at) + 12 + i64(expect.max(0)) + i64(stack)
+    if next > i64.wrap(end) { return none }
+    return some((slot, expect, stack, usize.wrap(next)))
+}
+
+// How many slots `bytes` sets from `at` to `end`; none where one is cut short, comes twice or is
+// none a container has.
+fn count_slots(bytes: List<u8>, at: usize, end: usize) -> i32? {
+    var seen = Set<i32>()
+    var here = at
+    while here < end {
+        let (slot, _, _, next) = slot_shape(bytes, here, end) else return none
+        if seen.contains(slot) or i32.wrap(seen.len()) == MAX_SLOTS { return none }
+        seen.insert(slot)
+        here = next
+    }
+    return some(i32.wrap(seen.len()))
+}
+
+/// The slots a `ROW_SLOTS` row's data sets.
+pub fn slots_in(data: List<u8>) -> List<SlotEdit> {
+    var out = List<SlotEdit>()
+    var at: usize = 0
+    while let (slot, expect, stack, next) = slot_shape(data, at, data.len()) {
+        let start = next - usize.wrap(stack)
+        out.push(SlotEdit { slot: slot, expect: if expect < 0 { none } else { some(data[at + 12..start].copy()) }, stack: data[start..next].copy() })
+        at = next
+    }
+    return out
+}
+
+pub fn put_slot(out: mut List<u8>, s: SlotEdit) {
+    put_i32(mut out, s.slot)
+    put_i32(mut out, if let e = s.expect { i32.wrap(e.len()) } else { -1 })
+    put_i32(mut out, i32.wrap(s.stack.len()))
+    if let e = s.expect { out.extend(e) }
+    out.extend(s.stack)
 }
 
 /// The row at byte `at` of `bytes`, and where the next one starts; none where it's cut short.
@@ -135,8 +196,8 @@ pub fn put_row(out: mut List<u8>, r: EditRow) {
     match r.kind {
         ROW_BLOCK => put_i32(mut out, i32.wrap(r.data.len())),
         ROW_REMOVE => put_i32(mut out, ROW_REMOVE),
-        ROW_ADD => {
-            put_i32(mut out, ROW_ADD)
+        ROW_ADD | ROW_SLOTS => {
+            put_i32(mut out, r.kind)
             put_i32(mut out, i32.wrap(r.data.len()))
         },
         _ => {
@@ -147,7 +208,7 @@ pub fn put_row(out: mut List<u8>, r: EditRow) {
     out.extend(r.data)
 }
 
-/// How many blocks, biome cells and entities `bytes` changes; none where it's malformed or names a
+/// How many blocks, biome cells, entities and slots `bytes` changes; none where it's malformed or names a
 /// state from `states` on, a biome from `biomes` on, or a height outside `low` and `high`.
 pub fn count_rows(bytes: List<u8>, states: u32, biomes: u32, low: i32, high: i32) -> i64? {
     var at: usize = 0
@@ -157,6 +218,7 @@ pub fn count_rows(bytes: List<u8>, states: u32, biomes: u32, low: i32, high: i32
         let y = i32_at(bytes, at + 4)
         if kind != ROW_ADD and kind != ROW_REMOVE {
             let expect = u32.wrap(i32_at(bytes, at + 12))
+            if kind == ROW_SLOTS and i32_at(bytes, at + 16) != 0 { return none }
             let known = if kind == ROW_BIOME { biomes } else { states }
             if y < low or y >= high or u32.wrap(i32_at(bytes, at + 16)) >= known or (expect != EDIT_ANY and expect >= known) { return none }
             if kind == ROW_BIOME and ((y - low) >> 2) + n > (high - low) >> 2 { return none }
@@ -544,4 +606,40 @@ fn refusals_are_counted_apart_and_among_conflicts() {
 
 fn u64_at(bytes: List<u8>, at: usize) -> u64 {
     return u64(u32.wrap(i32_at(bytes, at))) | u64(u32.wrap(i32_at(bytes, at + 4))) << 32
+}
+
+// How many blocks and slots a row with `data` and a block after it change.
+fn counted(data: List<u8>) -> i64? {
+    var rows = List<u8>()
+    put_row(mut rows, EditRow { x: 1, y: 2, z: 3, state: 0, kind: ROW_SLOTS, data: data.copy() })
+    put_row(mut rows, EditRow { x: 1, y: 2, z: 3, state: 4 })
+    return count_rows(rows, 10, 1, 0, 16)
+}
+
+@test
+fn slots_are_read_back_and_none_comes_twice() {
+    var data = List<u8>()
+    put_slot(mut data, SlotEdit { slot: 3, expect: some([1, 2]), stack: [] })
+    put_slot(mut data, SlotEdit { slot: 0, stack: [7] })
+    put_slot(mut data, SlotEdit { slot: -1, expect: some([]), stack: [5, 6, 7] })
+    let back = slots_in(data)
+    assert(back.len() == 3 and back[0].expect == some([1u8, 2]) and back[0].stack.is_empty(), "the first")
+    assert(back[1].slot == 0 and back[1].expect == none and back[1].stack == [7u8], "any stack expected")
+    assert(back[2].slot == -1 and back[2].expect == some(List<u8>()) and back[2].stack == [5u8, 6, 7], "none expected")
+    assert(counted(data) == some(4i64), "three slots and a block")
+    var twice = data.copy()
+    put_slot(mut twice, SlotEdit { slot: 3 })
+    var past = List<u8>()
+    put_slot(mut past, SlotEdit { slot: 256 })
+    var under = List<u8>()
+    put_slot(mut under, SlotEdit { slot: -2 })
+    var cut = data.copy()
+    _ = cut.pop()
+    var long = List<u8>()
+    put_slot(mut long, SlotEdit { slot: 1, expect: some([1, 2]), stack: [3] })
+    long[7] = 127
+    for bad in [twice, past, under, cut, long, []] { assert(counted(bad) == none, "malformed slots counted: {bad}") }
+    var stated = List<u8>()
+    put_row(mut stated, EditRow { x: 1, y: 2, z: 3, state: 1, kind: ROW_SLOTS, data: data })
+    assert(count_rows(stated, 5, 1, 0, 16) == none, "a state to set as well")
 }

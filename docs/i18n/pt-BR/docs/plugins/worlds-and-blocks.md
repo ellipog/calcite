@@ -373,6 +373,72 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Pôr itens de volta em um recipiente {#put-items-back-into-a-container}
+
+`Edit.set_slot`, a partir da API 1.28, define um slot de um recipiente, perto ou longe, e deixa o resto como está. Dê em `expect` o que deveria estar no slot nesse momento, ou `none` para qualquer coisa, e um slot que alguém usou desde então fica como está e conta como conflito. `undo_slot` faz isso para uma mudança que `read_changes` deu: põe de volta o que estava no slot, ou o texto de uma placa e o disco de uma jukebox, se o que o substituiu ainda estiver lá.
+
+- Uma pilha é NBT sem slot, como uma mudança registrada a tem, e vazio para nada.
+- Os slots são os da própria entidade de bloco, então cada metade de um baú duplo tem de 0 a 26.
+- O servidor lê e escreve tudo o que um recipiente contém, mesmo para um só slot. Por isso cada linha conta para `rate` como um bloco para cada slot, e mais um para cada 8 bytes dos dados do recipiente. O mesmo vale para tirar ou definir um bloco inteiro com dados, ou uma entidade. Um baú cheio de caixas de shulker cheias pode contar como mais de 10.000 blocos.
+- O bloco em si fica como está, menos uma estante talhada, uma jukebox e um atril, que mostram no estado se há algo dentro.
+- Um recipiente cujo loot ainda não foi sorteado recusa tudo como conflito. Um item que o servidor não consegue ler, um slot que o recipiente não tem ou uma loot table contam em `failed`, e o que estava lá fica. Assim, um baú cujo loot já foi sorteado pode ser esvaziado de novo, mas não voltar a como era antes do sorteio.
+- Um menu aberto mostra a pilha nova no mesmo tick. Um jogador que pegou a pilha antes fica com ela, e a edição então encontra um conflito, então nada é duplicado.
+- O que desfaz uma edição dessas é lido e posto na fila como qualquer outro.
+
+`/guard_chests` começa a registrar, e `/give_back` desfaz o que foi movido desde então. Um slot que mudou várias vezes é definido uma só vez, pois as partes de uma edição grande andam lado a lado:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Ele pede `action_audit`, `commands`, `permissions` e `world_write`.
+
 ### Manter depois de um crash como desfazer uma edição {#keep-an-edits-undo-through-a-crash}
 
 As linhas lidas quando uma edição já terminou se perdem se o servidor parar ou sofrer um crash antes disso, enquanto os blocos que ela já tinha mudado ficam. Ponha a edição na fila com `stream: true`, a partir da API 1.27, e `read_edit` dá as linhas enquanto ela roda. Leia-as a cada tick e guarde cada página com `save_rows` na mesma chamada. Os blocos mudam antes que `@every` e `tick_start` rodem, e o diário de resgate salva juntos os blocos e os registros de um tick, então um servidor encerrado à força volta com os dois ou com nenhum. Uma parada também salva os dois.

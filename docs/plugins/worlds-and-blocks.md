@@ -373,6 +373,72 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Put items back into a container
+
+`Edit.set_slot`, from API 1.28, sets one slot of a container, near or far, and leaves the rest of it alone. Give it what should be in the slot by then as `expect`, or `none` for anything, and a slot someone has used since stays as it is and counts as a conflict. `undo_slot` does this for a change `read_changes` gave: it puts back what was in the slot, or the text of a sign and the record in a jukebox, if what replaced it is still there.
+
+- A stack is NBT without a slot, as a logged change has it, and empty for nothing.
+- Slots are the block entity's own, so each half of a double chest has 0 to 26.
+- The server reads and writes all a container holds, even for one slot. So each row counts towards `rate` as a block for each slot, and one more for each 8 bytes of the container's data. So does taking or setting a whole block that holds data, or an entity. A chest full of filled shulker boxes can count as over 10,000 blocks.
+- The block itself stays as it is, but for a chiseled bookshelf, a jukebox and a lectern, which show in their state whether something is in them.
+- A container whose loot isn't rolled yet refuses all of it as conflicts. An item the server can't read, a slot the container hasn't, or a loot table counts in `failed`, and what was there stays. So a chest whose loot has been rolled can be emptied again, but not unrolled.
+- An open menu shows the new stack in the same tick. A player who took the stack first keeps it, and the edit then finds a conflict, so nothing is doubled.
+- The undo of such an edit is read and queued like any other.
+
+`/guard_chests` starts to log, and `/give_back` undoes what was moved since. A slot that changed several times is set once, as parts of a large edit run side by side:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+It requests `action_audit`, `commands`, `permissions` and `world_write`.
+
 ### Keep an edit's undo through a crash
 
 Rows read once an edit has ended are lost if the server stops or crashes before that, while the blocks it had changed stay. Queue the edit with `stream: true`, from API 1.27, and `read_edit` gives the rows as it runs. Read them each tick and keep each page with `save_rows` in the same call. Blocks change before `@every` and `tick_start` run, and the rescue journal saves a tick's blocks and records together, so a killed server comes back with both or neither. A stop saves both too.

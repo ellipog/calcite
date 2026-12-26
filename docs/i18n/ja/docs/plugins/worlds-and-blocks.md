@@ -373,6 +373,72 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### コンテナにアイテムを戻す {#put-items-back-into-a-container}
+
+API 1.28 以降の `Edit.set_slot` は、近くても遠くても、コンテナのスロットを 1 つ設定し、残りには触れません。その時点でスロットにあるはずのものを `expect` に渡すと (何でもよければ `none`)、その後に誰かが使ったスロットはそのまま残り、競合として数えます。`undo_slot` は、`read_changes` が返した変更についてこれを行います。置き換えたものがまだあれば、スロットにあったもの、看板の文字、ジュークボックスのレコードを元に戻します。
+
+- スタックは、記録された変更と同じくスロットのない NBT で、何もなければ空です。
+- スロットはブロックエンティティ自身のものなので、ラージチェストは半分ごとに 0 から 26 です。
+- サーバーは、スロットが 1 つでも、コンテナの中身をすべて読み書きします。そのため各行は `rate` に、スロットごとに 1 ブロック、さらにコンテナのデータ 8 バイトごとに 1 ブロックとして数えます。データを持つブロック全体やエンティティを取り除く場合や設定する場合も同じです。中身の詰まったシュルカーボックスでいっぱいのチェストは、10,000 ブロックを超えることがあります。
+- ブロック自体は変わりません。ただし、模様入りの本棚、ジュークボックス、書見台は、何か入っているかどうかがステートに表れます。
+- 戦利品がまだ決まっていないコンテナは、すべてを競合として拒否します。サーバーが読み取れないアイテム、コンテナにないスロット、戦利品テーブルは `failed` に数え、元の中身はそのままです。そのため、戦利品が決まったチェストをもう一度空にはできますが、決まる前には戻せません。
+- 開いているメニューには、同じティックに新しいスタックが表示されます。先にスタックを取ったプレイヤーはそれを保持し、編集では競合になるので、何も増えません。
+- このような編集の取り消し用の行も、ほかと同じように読み取り、キューに入れます。
+
+`/guard_chests` は記録を始め、`/give_back` はその後に動かされたものを元に戻します。大きな編集の各部分は並行して進むので、何度も変わったスロットは 1 回だけ設定します：
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+`action_audit`、`commands`、`permissions`、`world_write` を要求します。
+
 ### クラッシュ後も編集の取り消しを残す {#keep-an-edits-undo-through-a-crash}
 
 編集が終わってから行を読む場合、その前にサーバーが停止またはクラッシュすると行は失われ、変更済みのブロックは残ります。API 1.27 以降、`stream: true` で編集をキューに入れると、`read_edit` は実行中に行を返します。毎ティック読み取り、同じ呼び出しの中で各ページを `save_rows` で保存してください。ブロックは `@every` と `tick_start` の実行より前に変わり、レスキュージャーナルは 1 ティックのブロックとレコードをまとめて保存するので、強制終了されたサーバーは、両方があるか、どちらもない状態で戻ります。通常の停止でも両方を保存します。
