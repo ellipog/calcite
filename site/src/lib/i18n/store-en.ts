@@ -162,6 +162,7 @@ export interface AdminDict {
 	published: string;
 	revoked: string;
 	takenDown: string;
+	takenOut: string;
 	withdrawnBy: string;
 	anAdmin: string;
 	reason: string;
@@ -270,7 +271,7 @@ export interface StudioDict {
 	profile: string;
 	publishing: string;
 	statuses: Record<ProjectStatus, string>;
-	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string; taken_down: string };
+	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string; taken_down: string; taken_out: string };
 	mediaStates: { pending: string; approved: string; rejected: string };
 	all: string;
 	filter: string;
@@ -291,6 +292,15 @@ export interface StudioDict {
 	removeProject: string;
 	removePrompt: string;
 	draftRemoved: string;
+	takeOut: string;
+	takeOutPrompt: string;
+	takeOutKept: string;
+	takeOutUploads: string;
+	takeOutOffered: string;
+	takeOutNothing: string;
+	takeOutNeeded: string;
+	tookOut: string;
+	tookOutLate: string;
 	typeFromBundle: string;
 	build: string;
 	minecraft: string;
@@ -298,6 +308,7 @@ export interface StudioDict {
 	storeCard: string;
 	viewInStore: string;
 	mediaAfterApproval: string;
+	anotherOwns: string;
 	icon: string;
 	gallery: string;
 	iconFile: string;
@@ -592,6 +603,7 @@ export const STORE_EN: StoreDict = {
 		published: 'Published',
 		revoked: 'Revoked',
 		takenDown: 'Taken down',
+		takenOut: 'Taken out',
 		withdrawnBy: 'Withdrawn by',
 		anAdmin: 'Admin',
 		reason: 'Reason',
@@ -714,8 +726,8 @@ export const STORE_EN: StoreDict = {
 		performance: 'Performance',
 		profile: 'Profile',
 		publishing: 'Publishing & MCP',
-		statuses: { live: 'Live', review: 'In review', approved: 'Approved', rejected: 'Rejected', revoked: 'Revoked', draft: 'Draft' },
-		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked', taken_down: 'Taken down' },
+		statuses: { live: 'Live', review: 'In review', approved: 'Approved', rejected: 'Rejected', revoked: 'Revoked', taken_out: 'Taken out', draft: 'Draft' },
+		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked', taken_down: 'Taken down', taken_out: 'Taken out' },
 		mediaStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected' },
 		all: 'All',
 		filter: 'Filter by state',
@@ -736,6 +748,15 @@ export const STORE_EN: StoreDict = {
 		removeProject: 'Remove project',
 		removePrompt: 'Remove {name}? Its draft and its releases in review go with it.',
 		draftRemoved: 'A release is approved, so only the draft was removed.',
+		takeOut: 'Take out of the store',
+		takeOutPrompt: 'Take {what} out of the store?',
+		takeOutKept: 'Servers that have it can keep using it. This can’t be undone, but you can publish a higher version later.',
+		takeOutUploads: 'In review, and withdrawn too: {versions}.',
+		takeOutOffered: 'The store then offers {version}.',
+		takeOutNothing: 'The store then has no version of it.',
+		takeOutNeeded: 'These plugins need it: {names}.',
+		tookOut: '{what} is out of the store',
+		tookOutLate: '{what} is taken out, but the store’s list isn’t updated yet',
 		typeFromBundle: 'After changing the type or category, upload a bundle with the new plugin.toml.',
 		build: 'Latest build',
 		minecraft: 'Minecraft',
@@ -743,6 +764,7 @@ export const STORE_EN: StoreDict = {
 		storeCard: 'Store card',
 		viewInStore: 'View in store',
 		mediaAfterApproval: 'Media opens once a release of this ID is approved.',
+		anotherOwns: 'Another creator owns this plugin.',
 		icon: 'Icon',
 		gallery: 'Gallery',
 		iconFile: 'Icon image',

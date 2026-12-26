@@ -31,6 +31,10 @@ export interface Upload {
 	revoked_reason: string | null;
 	/** Whether it was taken down rather than revoked. */
 	taken_down: boolean;
+	/** Whether its owner took it out of the store, rather than an admin. */
+	by_creator: boolean;
+	/** Whether another account owns its plugin now, as after a hand-over. */
+	another_owns: boolean;
 }
 
 /** What POST /api/v1/uploads answers: the upload staged for review. */
@@ -74,6 +78,27 @@ export const uploadBundle = (token: string, file: Blob, said: Said = {}) => api<
 
 /** Takes an upload back from review. What it said stays as a draft when there's no other. */
 export const withdrawUpload = (token: string, sha256: string) => api<{ withdrawn: true }>('DELETE', `/uploads/${enc(sha256)}`, token).then(() => undefined);
+
+/** What taking a release out of the store does, or the whole plugin. */
+export interface Removal {
+	versions: string[];
+	/** The versions in review that are withdrawn with the whole plugin. */
+	uploads: string[];
+	/** The plugins that need it and can use no version that's left. */
+	needed_by: { id: string; name: string }[];
+	/** The version the store offers then. */
+	offered: string | null;
+	/** False when it's done, and the store's index doesn't show it yet. */
+	served?: false;
+}
+
+const removalPath = (id: string, sha256?: string) => (sha256 ? `/ids/${enc(id)}/removal/${enc(sha256)}` : `/ids/${enc(id)}/removal`);
+
+/** What `takeOut` would do. */
+export const removalOf = (id: string, sha256?: string) => api<{ removal: Removal }>('GET', removalPath(id, sha256)).then((r) => r.removal);
+
+/** Takes a release out of the store for good, or without one the whole plugin. */
+export const takeOut = (token: string, id: string, sha256?: string) => api<{ removal: Removal }>('POST', removalPath(id, sha256), token).then((r) => r.removal);
 
 export type MediaKind = 'icon' | 'gallery' | 'trailer';
 export type MediaState = 'pending' | 'approved' | 'rejected';
@@ -203,7 +228,7 @@ export function dragged(start: number, delta: number, extra: number): number {
 
 // Projects: a publisher's uploads by ID, with their drafts.
 
-export const STATUSES = ['live', 'review', 'approved', 'rejected', 'revoked', 'draft'] as const;
+export const STATUSES = ['live', 'review', 'approved', 'rejected', 'revoked', 'taken_out', 'draft'] as const;
 export type ProjectStatus = (typeof STATUSES)[number];
 
 export interface StudioProject {
@@ -220,6 +245,12 @@ export interface StudioProject {
 	touched: number;
 }
 
+/** Whether another account owns `p` now: what they uploaded of it is history. */
+export const ownedByAnother = (p: StudioProject) => p.releases.some((u) => u.another_owns);
+
+/** Whether the signed-in account may read `p`'s media: only its owner may, from its first approval on. */
+export const readsMedia = (p: StudioProject) => p.releases.some((u) => u.state === 'approved') && !ownedByAnother(p);
+
 const isLive = (u: Upload) => u.state === 'approved' && u.published_at !== null && u.revoked_at === null;
 
 function statusOf(releases: Upload[], live: Upload | null): ProjectStatus {
@@ -227,7 +258,8 @@ function statusOf(releases: Upload[], live: Upload | null): ProjectStatus {
 	if (live) return 'live';
 	const latest = releases[0];
 	if (latest.state === 'rejected') return 'rejected';
-	return latest.revoked_at !== null ? 'revoked' : 'approved';
+	if (latest.revoked_at === null) return 'approved';
+	return latest.by_creator ? 'taken_out' : 'revoked';
 }
 
 const lastTime = (u: Upload) => Math.max(u.staged_at, u.decided_at ?? 0, u.published_at ?? 0, u.revoked_at ?? 0);

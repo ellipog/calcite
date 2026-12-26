@@ -75,7 +75,7 @@ import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, field_refusal, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, seen_in, too_busy, upload_json, view_source, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, field_refusal, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -207,6 +207,35 @@ fn withdrawn_answers(store: DirectoryStore, t: u64, owner: Owner, digest: String
     }
 }
 
+// What came of the plugin's owner taking its release `digest` out of the store, or all of the plugin
+// without one (CAL-3353), after a new index, an event for each release and the uploads that went
+// with it. Without `now`, only what it would do.
+fn taken_out_answers(store: DirectoryStore, signer: OnlineKey, lifetime: i64, t: u64, owner: Owner, id: String, digest: String?, now: i64?, resigned: mut bool) -> List<StoreAnswer> {
+    let missing = if digest == none { "project_not_found" } else { "release_not_found" }
+    let at = now else return match store.taking_out(owner, id, digest) {
+        ok(some(plan)) => [StoreAnswer.Mcp(t, McpResult.Data(taken_out_json(plan, true)))],
+        ok(none) => [StoreAnswer.Mcp(t, McpResult.Error(missing))],
+        err(e) => [failed(t, e)],
+    }
+    let out = match store.take_out(owner.copy(), id.copy(), digest, at) {
+        ok(some(done)) => done,
+        ok(none) => return [StoreAnswer.Mcp(t, McpResult.Error(missing))],
+        // It may have changed the store first.
+        err(e) => return [next_index(store, signer, at, lifetime, mut resigned), failed(t, e)],
+    }
+    let index = next_index(store, signer, at, lifetime, mut resigned)
+    let late = index.unsigned()
+    var said: List<StoreAnswer> = [index]
+    // It's done all the same, so its creator hears both, and the loop asks for the index again.
+    if late { said.push(StoreAnswer.Unserved(0, out.releases[0].sha256.copy())) }
+    for r in out.releases {
+        said.push(StoreAnswer.Event(EventKind.ProjectUpdated, revoked_data(id.copy(), owner.copy(), r.version.copy(), "taken_out")))
+    }
+    said.push(StoreAnswer.Freed(out.uploads.map(|u| u.sha256.copy())))
+    said.push(StoreAnswer.Mcp(t, McpResult.Data(taken_out_json(out, not late))))
+    return said
+}
+
 // What the creator pages ask of the store (CAL-2248): the publisher's draft listings without
 // their long texts, one whole, one saved, a new one at revision 0, or removed with its uploads in
 // review, an upload withdrawn, and their profile, or a new one at a time.
@@ -216,6 +245,9 @@ enum StudioAsk {
     Save(Owner, String, i64, Json)
     Remove(Owner, String)
     Withdraw(Owner, String)
+    // A release of the plugin taken out of the store, or all of them, at a time, or without one what
+    // that would do.
+    TakeOut(Owner, String, String?, i64?)
     Profile(Owner)
     SetProfile(Owner, Json, i64)
 }
@@ -255,7 +287,7 @@ fn studio_store(store: DirectoryStore, ask: own StudioAsk) -> McpResult ! StoreE
         StudioAsk.Projects(owner) => return McpResult.Data(Json.Array(try store.creator_project_list(owner))),
         StudioAsk.Project(owner, id) => return try whole_project(store, owner, id),
         StudioAsk.Save(owner, id, revision, fields) => return try save_project(store, owner, id, revision, fields),
-        StudioAsk.Remove(_, _) | StudioAsk.Withdraw(_, _) => return McpResult.Error("unknown_ask"),
+        StudioAsk.Remove(_, _) | StudioAsk.Withdraw(_, _) | StudioAsk.TakeOut(_, _, _, _) => return McpResult.Error("unknown_ask"),
         StudioAsk.Profile(owner) => return McpResult.Data(try store.creator_profile(owner) ?? empty_profile()),
         StudioAsk.SetProfile(owner, profile, now) => {
             try store.set_creator_profile(owner, profile.copy(), now)
@@ -732,12 +764,10 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok(value) => [StoreAnswer.Mcp(t, value)],
             err(e) => [failed(t, e)],
         },
+        StoreAsk.Studio(t, StudioAsk.TakeOut(owner, id, digest, now)) => taken_out_answers(store, signer, lifetime, t, owner, id, digest, now, mut resigned),
         StoreAsk.Studio(t, studio) => studio_answers(store, t, studio),
-        StoreAsk.UploadState(t, digest, asker) => match store.upload_state(digest.copy(), asker) {
-            ok(some(r)) => match store.details(digest) {
-                ok(d) => [StoreAnswer.Review(t, some(r), if let x = d { x.feedback.copy() } else { none })],
-                err(e) => [failed(t, e)],
-            },
+        StoreAsk.UploadState(t, digest, asker) => match store.creator_release(asker, digest) {
+            ok(some(d)) => [StoreAnswer.Review(t, some(d.review.copy()), d.feedback.copy())],
             ok(none) => [StoreAnswer.Review(t, none, none)],
             err(e) => [failed(t, e)],
         },
@@ -785,7 +815,8 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             }
         },
         // A publish changes what the index lists unless the release is listed already, as when
-        // the publish is a retry; a revoke only when it was listed. One that failed may have
+        // the publish is a retry; a revoke only when it was listed, or when the index says that its creator took it
+        // out. One that failed may have
         // changed the store first, so a new index follows it too.
         StoreAsk.Publish(t, digest, now) => {
             let event = match release_event(store, digest.copy()) {
@@ -806,24 +837,25 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
                 ok(e) => e,
                 err(e) => return [failed(t, e)],
             }
-            match store.published_blob(digest.copy()) {
+            match store.index_follows(digest.copy()) {
                 ok(was) => match store.revoke(digest.copy(), admin, reason, now) {
-                    ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
+                    ok(true) => changed(store, signer, lifetime, t, digest, now, was, event, mut resigned),
                     ok(false) => [StoreAnswer.Changed(t, some(false))],
                     err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
                 },
                 err(e) => [failed(t, e)],
             }
         },
-        // A takedown changes what the index lists as a revoke does: only when it was listed.
+        // A takedown changes the index as a revoke does: only when it was listed, or said to be its
+        // creator's withdrawal.
         StoreAsk.TakeDown(t, digest, reason, admin, now) => {
             let event = match revoke_event(store, digest.copy(), "taken_down") {
                 ok(e) => e,
                 err(e) => return [failed(t, e)],
             }
-            match store.published_blob(digest.copy()) {
+            match store.index_follows(digest.copy()) {
                 ok(was) => match store.take_down(digest.copy(), admin, reason, now) {
-                    ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
+                    ok(true) => changed(store, signer, lifetime, t, digest, now, was, event, mut resigned),
                     ok(false) => [StoreAnswer.Changed(t, some(false))],
                     err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
                 },
@@ -2334,6 +2366,7 @@ impl Loop {
             StudioAsk.Project(_, _) | StudioAsk.Save(_, _, _, _) => "project",
             StudioAsk.Remove(_, _) => "removed",
             StudioAsk.Withdraw(_, _) => "withdrawn",
+            StudioAsk.TakeOut(_, _, _, _) => "removal",
             _ => "profile",
         }
         let t = self.ticket()
@@ -2509,7 +2542,11 @@ impl Loop {
                     return
                 }
                 let ticket = self.ticket()
-                self.store_asks.send(StoreAsk.Mcp(ticket, tool, owner_of(account)))
+                let ask = match tool {
+                    Tool.TakeOut(project, digest, confirm) => StoreAsk.Studio(ticket, StudioAsk.TakeOut(owner_of(account), project, digest, if confirm { some(now) } else { none })),
+                    _ => StoreAsk.Mcp(ticket, tool, owner_of(account)),
+                }
+                self.store_asks.send(ask)
                 self.park(ticket, parked, Then.Mcp(id, resource))
             },
         }
@@ -2660,6 +2697,8 @@ impl Loop {
                 self.park(t, at, Then.Plain)
             },
             Route.WithdrawUpload(digest) => self.studio(at, StudioAsk.Withdraw(owner_of(session.account), digest.copy())),
+            Route.Removal(id, digest) => self.studio(at, StudioAsk.TakeOut(owner_of(session.account), id.copy(), digest.copy(), none)),
+            Route.TakeOut(id, digest) => self.studio(at, StudioAsk.TakeOut(owner_of(session.account), id.copy(), digest.copy(), some(now))),
             Route.Uploads => {
                 let page = page_of(at.req.query.copy(), true, PAGE_SIZE, PAGE_MAX) else {
                     self.bad_request(at)
@@ -3717,9 +3756,10 @@ impl Loop {
                     if let err(e) = self.db.drop_upload(digest.copy()) { self.note("{e}") }
                 }
             },
-            // A publish that came with an approval isn't in the served index yet.
+            // A publish that came with an approval, or a release its owner took out, isn't in the
+            // served index yet.
             StoreAnswer.Unserved(_, digest) => {
-                self.note("the publish of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
+                self.note("the publish or removal of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
                 self.timer.unserved(now)
             },
             _ => {},
