@@ -72,6 +72,9 @@ export function uploadPath({ notes, tag }: Said = {}): string {
 
 export const uploadBundle = (token: string, file: Blob, said: Said = {}) => api<{ upload: Staged }>('POST', uploadPath(said), token, file).then((r) => r.upload);
 
+/** Takes an upload back from review. What it said stays as a draft when there's no other. */
+export const withdrawUpload = (token: string, sha256: string) => api<{ withdrawn: true }>('DELETE', `/uploads/${enc(sha256)}`, token).then(() => undefined);
+
 export type MediaKind = 'icon' | 'gallery' | 'trailer';
 export type MediaState = 'pending' | 'approved' | 'rejected';
 
@@ -550,7 +553,8 @@ export function fieldsOf(d: Draft): Record<string, unknown> {
 	const or = (s: string) => s.trim() || null;
 	const translations = translationsOf(d.translations);
 	return {
-		...(d.revision > 0 ? { revision: d.revision } : { kind: d.port ? 'port' : 'plugin' }),
+		...(d.revision > 0 ? { revision: d.revision } : {}),
+		kind: d.port ? 'port' : 'plugin',
 		name: d.name.trim(),
 		summary: d.summary.trim(),
 		category: or(d.category),
@@ -615,7 +619,8 @@ export const draft = (id: string) => api<{ project?: unknown }>('GET', `/project
 /** Saves the draft, answering it as the directory keeps it. */
 export const saveDraft = (token: string, d: Draft) => api<{ project?: unknown }>('PUT', `/projects/${enc(d.id)}`, token, fieldsOf(d)).then(answered);
 
-export const removeDraft = (token: string, id: string) => api<{ removed: boolean }>('DELETE', `/projects/${enc(id)}`, token).then(() => undefined);
+/** Removes the project: its draft and, until a release is approved, its uploads. Answers `draft` when only the draft went. */
+export const removeProject = (token: string, id: string) => api<{ removed: true | 'draft' }>('DELETE', `/projects/${enc(id)}`, token).then((r) => r.removed);
 
 // The publisher profile. Nothing public shows it yet (CAL-1930).
 

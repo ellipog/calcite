@@ -37,7 +37,7 @@ import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
 import server.i18n.{Locale, log_files_waiting, log_files_written_again, log_plugin_data_failed, log_rescue_no_room, log_rescue_not_marked, log_rescue_prune_left, log_rescue_prune_unlisted}
 import server.log.{Entry}
-import std.fs.{make_dir_all, write}
+import std.fs.{exists, make_dir_all, write}
 import std.path.{parent_dir}
 import std.net.{Waker}
 import std.thread.{Task, set_name as thread_name}
@@ -57,6 +57,7 @@ import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, is_chunk_key, mark_all_past, mark_past, mark_stores_past, remove_journals, remove_plugin_file, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
 import storage.saved.{SavedFiles}
 import storage.store.{Checkpointed, Given, JournalRevision, JournalWrite, MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, NO_ROOM, Prepared, ProviderCheckpoint, RecordKind, checkpoint_contents, kinds}
+import storage.world_gen.{world_gen_id}
 import storage.world.{FirstLevel, gzipped, join, replace_file, save_level_bytes_checked}
 import world.advancements.{Advancements, PlayerAdvancements, TimeOffsets}
 import world.entities.{DeferredEntityItem, materialize_deferred_entity_tags}
@@ -252,7 +253,8 @@ pub struct StoreReaders {
 }
 
 // How long chunks that an IO thread handed over wait for a batch of something else to go with, and how
-// often, with nothing asked, what the stores keep in memory alone is looked at to put it in the journal.
+// often, with nothing asked, what the stores keep in memory alone is looked at to put it in the journal, and
+// a store whose thread is in a call that had its time, to give it the saves that wait for it.
 const HANDED_WAIT_NANOS: u64 = 1000000000
 const ASIDE_WAIT_NANOS: u64 = 1000000000
 
@@ -337,6 +339,8 @@ const PROPERTIES: str = "properties"
 
 // The world's `level.dat`: its key as a file, `file_key`, and as a record of the journal's.
 const LEVEL: str = "level"
+// The world gen settings'.
+const SETTINGS: str = "data minecraft:world_gen_settings"
 const LEVEL_RECORD: str = "level.dat"
 
 // A save whose file isn't written: `save`, with nothing in it but what names the file, the bytes that
@@ -680,7 +684,8 @@ impl Task for Saver {
 impl Saver {
     // The next ask, or none once nobody is left to ask. Till it comes, memory nothing uses is let go
     // of, what the disk refused is tried again once it's time to, and what IO threads handed over is
-    // saved once it has waited long enough, as is what the stores keep in memory alone.
+    // saved once it has waited long enough, as is what the stores keep in memory alone, and what waits for a
+    // store that couldn't be asked is once it can.
     fn next_ask(mut self, dirty_mem: mut bool) -> Ask? {
         // When it last did something, from which on the memory is unused.
         var worked = unsafe { Instant.now() }
@@ -690,7 +695,7 @@ impl Saver {
             // Whether the journal may have them changes by itself, as the provider takes others again, and
             // nobody tells of it.
             let (aside, _) = self.kept_aside()
-            if aside > 0 { due = some(ASIDE_WAIT_NANOS.min(due ?? ASIDE_WAIT_NANOS)) }
+            if aside > 0 or self.unasked_goes() != none { due = some(ASIDE_WAIT_NANOS.min(due ?? ASIDE_WAIT_NANOS)) }
             let trims = self.save_cache != none or dirty_mem
             if not trims and due == none { return self.asks.wait() }
             let began = unsafe { Instant.now() }
@@ -707,6 +712,13 @@ impl Saver {
             }
             if self.handed_due() == some(0) {
                 _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
+                dirty_mem = true
+                worked = unsafe { Instant.now() }
+                continue
+            }
+            if self.unasked_goes() == some(true) {
+                _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
+                self.tell_notes()
                 dirty_mem = true
                 worked = unsafe { Instant.now() }
                 continue
@@ -744,6 +756,23 @@ impl Saver {
             goes = goes or count.goes
         }
         return (aside, goes)
+    }
+
+    // Whether any of the saves that wait for a store that couldn't be asked can go now, as its thread is back
+    // from the call it was in, or none where none wait (CAL-3280). The store doesn't say when it's back: what
+    // it could say it with would keep the saver from ending while the call hangs. While the saver's journal
+    // can't be written, or is closed, those that go in it don't count.
+    fn unasked_goes(mut self) -> bool? {
+        if self.unasked.is_empty() { return none }
+        let journal = self.journal != none and not self.owed.journal
+        var goes: bool? = none
+        for (dimension, _) in self.unasked {
+            let provider = mut self.providers.find(dimension) else continue
+            if provider.shared_journal and not journal { continue }
+            if not provider.stuck() { return some(true) }
+            goes = some(false)
+        }
+        return goes
     }
 
     // What the disk refused, tried again with nothing handed over since.
@@ -1312,7 +1341,7 @@ impl Saver {
                             // Twice, so that `level.dat_old` is this one too.
                             saves.push_last((0usize, Save.Level(level.copy()), none, false))
                             saves.push_last((1usize, Save.Level(level), none, false))
-                            write_all(self.players, self.world, self.locale, saves, mut logged, mut refused)
+                            write_all(self.players, self.world, self.locale, saves, true, mut logged, mut refused)
                             for i in 0..logged.len() { lines.extend(logged[i].take() ?? List<Entry>()) }
                         }
                     }
@@ -1590,14 +1619,16 @@ impl Saver {
             if reached.ok and self.has_all() and not saves.is_empty() and self.begin_base(number) {
                 self.owed.after_batch(again, false)
                 self.taken.send(u64(names.len()))
-                let files = start_writers(self.players, self.world, self.locale, saves, names.len(), some(self.asks.sender()), self.pause.take())
+                let files = start_writers(self.players, self.world, self.locale, saves, true, names.len(), some(self.asks.sender()), self.pause.take())
                 self.aside = some(Aside { gen: number, files: files, names: names, lines: journal_lines, reached: [reached] })
                 self.tell_readers(entity_seq)
                 return true
             }
         }
         // Then the files that weren't written before, where none of these is newer.
-        let retried = if not self.owed.journal and (again or owed_before) { self.owed_files(names, journaled.len(), mut saves) } else { List<String>() }
+        // Before a `level.dat` too, where a new world's settings are among them (CAL-3289).
+        let level_waits = self.owed.files.contains(SETTINGS) and names.any(|name| if let (key, _) = name { key == LEVEL } else { false })
+        let retried = if not self.owed.journal and (again or owed_before or level_waits) { self.owed_files(names, journaled.len(), mut saves) } else { List<String>() }
         var logged = List<List<Entry>?>()
         var refused = List<List<u8>?>()
         for _ in 0..journaled.len() + retried.len() {
@@ -1605,7 +1636,7 @@ impl Saver {
             refused.push(none)
         }
         if not saves.is_empty() {
-            write_all(self.players, self.world, self.locale, saves, mut logged, mut refused)
+            write_all(self.players, self.world, self.locale, saves, self.journal != none and not self.owed.journal, mut logged, mut refused)
         }
         self.take_files(names, mut logged, mut refused)
         for i in 0..retried.len() {
@@ -1727,7 +1758,7 @@ impl Saver {
             refused.push(none)
         }
         if saves.is_empty() { return }
-        write_all(self.players, self.world, self.locale, saves, mut logged, mut refused)
+        write_all(self.players, self.world, self.locale, saves, false, mut logged, mut refused)
         for i in 0..keys.len() {
             if refused[i] == none { self.owed.let_go(keys[i]) }
             lines.extend(logged[i].take() ?? List<Entry>())
@@ -2538,7 +2569,8 @@ fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, 
         Save.StatsSnap(_, files, path, _) => files.save_bytes(path, bytes, mut lines, anew),
         Save.AdvancementsSnap(_, files, path, _, _) => files.save_bytes(path, bytes, mut lines, anew),
         Save.Progress(_, files, path, _) => files.save_bytes(path, bytes, mut lines, anew),
-        Save.Data(id, _) => write_saved(join(world, "data"), id, bytes, anew, mut lines),
+        // The start may have put a new world's settings there without having them on the disk.
+        Save.Data(id, _) => write_saved(join(world, "data"), id, bytes, anew or (id == world_gen_id() and no_level(world)), mut lines),
         Save.DimensionData(dim, id, _) => write_saved(dimension_data(world, dim), id, bytes, anew, mut lines),
         Save.Properties(p) => store_properties(p, mut lines),
         // It logs nothing where it can't be written, so it isn't tried again, as vanilla doesn't.
@@ -2604,8 +2636,8 @@ fn progress_key(path: String) -> String { return "progress {path.replace("\\", "
 // write failed, putting what each logged in `logged` at that place, and in `refused` what was to go in
 // a file that couldn't be written. Saves to one file are written in the order given, on one lane; the
 // lanes are written side by side, on up to `WRITERS` threads, as each file's write waits on the disk
-// by itself.
-fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save, List<u8>?, bool)>, logged: mut List<List<Entry>?>, refused: mut List<List<u8>?>) {
+// by itself. `level.dat` comes after the world gen settings, on their lane (CAL-3289).
+fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save, List<u8>?, bool)>, journaled: bool, logged: mut List<List<Entry>?>, refused: mut List<List<u8>?>) {
     var left = saves
     if left.len() == 1 {
         if let (at, save, pre, anew) = left.pop_first() {
@@ -2615,7 +2647,7 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
         }
         return
     }
-    var files = start_writers(players, world, loc, left, logged.len(), none, none)
+    var files = start_writers(players, world, loc, left, journaled, logged.len(), none, none)
     files.wait()
     logged = files.logged
     refused = files.refused
@@ -2623,12 +2655,19 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
 
 // Starts the threads that write `saves` as `write_all` says, of `slots` places. Each says so to `done`,
 // if it's given, as it ends. With `pause` one thread writes them all, once that says so.
-fn start_writers(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save, List<u8>?, bool)>, slots: usize, done: own Sender<Ask>?, pause: own Receiver<bool>?) -> Writing {
-    var left = saves
+fn start_writers(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save, List<u8>?, bool)>, journaled: bool, slots: usize, done: own Sender<Ask>?, pause: own Receiver<bool>?) -> Writing {
+    var given = saves
+    var left = Deque<(usize, Save, List<u8>?, bool)>()
+    var levels = Deque<(usize, Save, List<u8>?, bool)>()
+    while let (at, save, pre, anew) = given.pop_first() {
+        if file_key(save) == LEVEL { levels.push_last((at, save, pre, anew)) } else { left.push_last((at, save, pre, anew)) }
+    }
+    while let level = levels.pop_first() { left.push_last(level) }
     var key_to_lane = Map<String, usize>()
     var lanes = List<Deque<(usize, Save, List<u8>?, bool)>>()
     while let (at, save, pre, anew) = left.pop_first() {
-        let key = file_key(save)
+        var key = file_key(save)
+        if key == LEVEL and key_to_lane.contains(SETTINGS) { key = String(SETTINGS) }
         match key_to_lane.get(key) {
             some(i) => lanes[i].push_last((at, save, pre, anew)),
             none => {
@@ -2659,7 +2698,7 @@ fn start_writers(players: PlayerFiles, world: String, loc: Locale, saves: own De
     var waits = pause
     while let share = shares.pop() {
         out.left += share.len()
-        out.threads.push(unsafe { Thread.spawn(Writer { players: players.copy(), world: world.copy(), locale: loc, saves: share, back: out.back.sender(), done: done.copy(), pause: waits.take() }) })
+        out.threads.push(unsafe { Thread.spawn(Writer { players: players.copy(), world: world.copy(), locale: loc, saves: share, back: out.back.sender(), journaled: journaled, done: done.copy(), pause: waits.take() }) })
     }
     return out
 }
@@ -2706,6 +2745,8 @@ struct Writer {
     locale: Locale
     saves: Deque<(usize, Save, List<u8>?, bool)>
     back: Sender<(usize, List<Entry>, List<u8>?)>
+    // Whether the rescue journal has them.
+    journaled: bool
     done: Sender<Ask>?
     pause: Receiver<bool>?
 }
@@ -2716,9 +2757,23 @@ impl Task for Writer {
         var me = self
         if let p = mut me.pause { _ = p.wait() }
         var failed = false
+        // Why a new world's settings couldn't be written: it gets no `level.dat` without them, or the next
+        // start would take it for a world that has lost them. Where the journal has them that start gets them
+        // from there, but only for a world with a `level.dat` (CAL-3289).
+        var unsettled: String? = none
         while let (at, save, pre, anew) = me.saves.pop_first() {
+            let key = file_key(save)
+            if let why = unsettled {
+                if key == LEVEL {
+                    let bytes = pre ?? contents_of(save) ?? List<u8>()
+                    me.back.send((at, [Entry.error("Failed to save level {me.world}").with_thrown("java.io.IOException: {why}")], some(bytes)))
+                    continue
+                }
+            }
+            let settles = not me.journaled and key == SETTINGS and no_level(me.world)
             let (lines, kept) = write_one(me.players, me.world, me.locale, save, pre, anew or failed)
             failed = failed or kept != none
+            if settles { unsettled = if kept != none { some(reason_in(lines)) } else { none } }
             me.back.send((at, lines, kept))
         }
         if let tell = me.done.take() {
@@ -2726,6 +2781,11 @@ impl Task for Writer {
             done.send(Ask.Written)
         }
     }
+}
+
+// Whether the world in the folder `world` is a new one, with no `level.dat` yet.
+fn no_level(world: String) -> bool {
+    return not exists(join(world, "level.dat")) and not exists(join(world, "level.dat_old"))
 }
 
 // The folder of the dimension `dim`'s saved data in the world's folder `world`.

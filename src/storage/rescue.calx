@@ -93,7 +93,9 @@
 /// and what each write replaces is copied first to its `replaced/`. Once everything reads back the folder
 /// becomes `applied-<time>/`, without its marker, and the journal is moved into it. The last 3 are kept.
 /// A journal with a chunk too large to read, below, is moved in before that, so that a start cut off between
-/// the two doesn't lose it (CAL-3267).
+/// the two doesn't lose it (CAL-3267). For such a journal, or one with a name the disk can't take, the folder is
+/// made where nothing is to change, too, with an empty `matched` in it that says so. The next start then names
+/// what's left out where this one was cut off (CAL-3279).
 /// Where the system says no to something, as on a full disk or to a file another program has open, what was
 /// replaced is put back and the folder removed, by way of `undone-<id>/`. The journal stays, it's all tried
 /// again for five seconds, and then the server doesn't start: the next one that can puts the journal back
@@ -1949,6 +1951,10 @@ fn journal_write(id: StoreId, kind: RecordKind, pos: ChunkPos, mutation: Provide
     return JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt, sections: sections.copy(), revision: order, provider: some(ProviderRevision { base: mutation.base, next: mutation.next }) }
 }
 
+/// An empty file beside an attempt's marker that says that nothing in the world was to change, and the attempt is
+/// only there so that its journals are kept (CAL-3279).
+pub const MATCHED: str = "matched"
+
 /// How the folder a recovery keeps its marker in starts, `recovering-<id>` in the level's rescue
 /// folder: with what it replaced and the journals once they're let go, until it's finished and the
 /// folder becomes `applied-<time>`.
@@ -2229,7 +2235,7 @@ fn beyond_its_start(dir: String) -> String? ! String {
     }
     // By each one's path in it: `walk` joins as `std.path` does, with `/` on Windows where the
     // path has both separators, which `join` here never uses there.
-    let files = [String(ATTEMPT), "{ATTEMPT}{PART}", "{CHANGING}{PART}"]
+    let files = [String(ATTEMPT), "{ATTEMPT}{PART}", "{CHANGING}{PART}", String(MATCHED), "{MATCHED}{PART}"]
     let folders = [String("replaced"), "replaced{PART}"]
     for e in inside {
         let name_in = if e.path.len() > dir.len() + 1 and e.path.starts_with(dir) { e.path[dir.len() + 1..].copy() } else { e.path.copy() }
@@ -3482,7 +3488,10 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     let plan = plan_digest(latest, order)
     // A file whose name the disk can't take was never in the world, and no later start could write it either. So
     // it's left out, and the rest is put back (CAL-3150).
-    let nameless = never_named(world, latest, order, provider_journal)
+    var asked_for = order.copy()
+    for (key, _) in oversized { if not latest.contains(key) { asked_for.push(key.copy()) } }
+    asked_for.sort()
+    let nameless = never_named(world, latest, asked_for, provider_journal)
     if not nameless.is_empty() {
         // A preview is before a recovery that says so itself.
         if preview == none {
@@ -3492,7 +3501,9 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     }
     var older = Set<String>()
     var large = List<String>()
-    for (key, _) in oversized { large.push(key.copy()) }
+    // One in a folder whose name the disk can't take is told of with all else in it, and there's nothing to look
+    // at there (CAL-3279).
+    for (key, _) in oversized { if not nameless.contains(on_disk(key)) { large.push(key.copy()) } }
     large.sort()
     if let a = begun {
         for key in a.older { older.insert(key.copy()) }
@@ -3522,8 +3533,6 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             err(why) => return waits(rescue, why, half_applied, loc, mut stuck),
         }
         for key in large {
-            // Told of already, with all else in a folder whose name the disk can't take.
-            if nameless.contains(on_disk(key)) { continue }
             large_lines.push(Entry.error(if goes_back(latest, older, key) { log_rescue_too_large_older(loc, key.copy()) } else { log_rescue_too_large(loc, key.copy()) }))
         }
     }
@@ -4041,6 +4050,11 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             }
         }
     }
+    // What's left out is only in the journals, so they go with the attempt as it ends, also where the world has all
+    // the rest already. One that's cut off or fails before that is gone on with, which says so (CAL-3279).
+    if failed == none and left_some and not begun_now {
+        failed = begin_once(mut begun_now, recovering, attempt, mut stores, true)
+    }
     if let f = failed {
         // What was written put back as it was. Where something can't be, the world's part way to the journal's,
         // and the next try or start goes on with the attempt till it's applied (CAL-2940).
@@ -4075,10 +4089,10 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         return Recovery.Refused(f)
     }
     wait.anew(LAST_MOVES)
-    // What's too large to read is only in the journals. A start after this attempt has ended takes what was written
-    // for the world's own saves past the journal, by its time, and would let go of them without a word. So then they
-    // go with the attempt, as it ends, and one cut off before that goes on with it (CAL-3267).
-    let with_it = not large.is_empty() and exists(recovering)
+    // A start after this attempt has ended takes what was written for the world's own saves past the journal, by its
+    // time, and would let go of a journal with what's left out of it without a word. So then the journals go with
+    // the attempt, as it ends, and one cut off before that goes on with it (CAL-3267).
+    let with_it = left_some
     if with_it {
         for (_, file) in files {
             stores.before_change()
@@ -4094,9 +4108,8 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     if written.is_empty() and regions_written.is_empty() and done.plugins == 0 {
         // Removed as one too: a journal left behind as one after it couldn't be removed would put
         // its older records back over what the world holds (CAL-1938).
-        let keeps: String? = if left_some { some(to.copy()) } else { none }
         if not with_it {
-            if let why = retire(rescue.copy(), level.copy(), keeps, files, sums, mut stores, loc, mut lines, mut wait) {
+            if let why = retire(rescue.copy(), level.copy(), none, files, sums, mut stores, loc, mut lines, mut wait) {
                 return cant_let_go(rescue, why, loc, mut lines)
             }
         }
@@ -4228,7 +4241,10 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     for p in planned {
         changes = changes or p.differs
     }
-    if failed == none and not changes and not resumed {
+    // Whether no start changed anything, this one included. Then there's only an attempt for what's left out of the
+    // journals, which go with it (CAL-3279).
+    let only_kept = not changes and (not resumed or exists(join(recovering.copy(), String(MATCHED))))
+    if failed == none and only_kept and not resumed and not left_some {
         // Each closed, its last flush checked, as after changes: the journal is let go only once
         // what it holds is on the disk through each store.
         var closed: String? = none
@@ -4255,25 +4271,20 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         for (name, size, sum) in attempt.journals {
             sums.insert(name.copy(), (size, sum.copy()))
         }
-        let to = if left_some { some(applied_name(rescue, stamp, attempt.id, false)) } else { none }
         wait.anew(LAST_MOVES)
-        if let why = retire(rescue.copy(), attempt.level.copy(), to, files, sums, mut stores, loc, mut lines, mut wait) {
+        if let why = retire(rescue.copy(), attempt.level.copy(), none, files, sums, mut stores, loc, mut lines, mut wait) {
             return cant_let_go(rescue, why, loc, mut lines)
         }
-        if left_some { prune_applied(rescue) }
-        lines.extend(large)
-        if let report = after_crash {
-            // Which says that nothing was lost.
-            if large.is_empty() { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
-        }
+        if let report = after_crash { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
         return Recovery.Matched
     }
     // Before the first change, the attempt's folder and its marker, then `replaced/` and the flag
     // that says the world may be changing, each on the disk, so a start after a crash anywhere
     // from here on knows the world is part way to the journal's.
     if failed == none and not resumed {
-        failed = begin_attempt(recovering, attempt, mut stores)
+        failed = begin_attempt(recovering, attempt, mut stores, only_kept)
     }
+    if changes and resumed { forget(join(recovering.copy(), String(MATCHED))) }
     if failed == none {
         stores.before_change()
         failed = make_dirs_synced(recovering.copy(), String("replaced"), PART, mut stores, true)
@@ -4418,7 +4429,8 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             }
         }
     }
-    if failed == none {
+    // Those that nothing was written to are as they were found.
+    if failed == none and not only_kept {
         failed = read_back_files(world, planned_files)
     }
     if failed == none {
@@ -4498,11 +4510,12 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         if let err(e) = rename_waiting(recovering.copy(), kept.copy(), mut stores, mut wait) {
             failed = some("{recovering} can't be moved to {kept}: {e}")
             moved = is_dir(kept) and not exists(recovering)
+            if moved and left_some { moved = not moved_back(recovering, kept) }
         }
     }
     if let f = failed {
         // A provider's own store has its own tries, and may be closed for good by now. And where the folder was
-        // moved and only not synced, another try would find no journal, and the log say that there was none.
+        // moved, and can't be moved back, another try would find no journal, and the log say that there was none.
         let said = if let what = as_full(f) { rescue_why_full(loc, what, room_missing(rescue, world, latest, order, older, some(replaced))) } else { f.copy() }
         if not through_provider and not moved {
             stuck = some(Entry.error(log_rescue_unfinished(loc, rescue, said)))
@@ -4514,6 +4527,14 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     stores.before_change()
     prune_applied(rescue)
     lines.extend(large)
+    if only_kept {
+        forget(join(kept, String(MATCHED)))
+        if let report = after_crash {
+            // Which says that nothing was lost.
+            if large.is_empty() { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
+        }
+        return Recovery.Matched
+    }
     lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, kept)))
     return Recovery.Done(done)
 }
@@ -4535,7 +4556,7 @@ fn never_named(world: String, latest: Map<String, Latest>, order: List<String>, 
     var out = Map<String, String>()
     var (asked, fine) = (Set<String>(), Set<String>())
     for key in order {
-        if spatial(key) and (provided or latest[key].pinned_world != none or not latest[key].chain.is_empty()) { continue }
+        if spatial(key) and (provided or (latest.contains(key) and (latest[key].pinned_world != none or not latest[key].chain.is_empty()))) { continue }
         let name = on_disk(key)
         if asked.contains(name) { continue }
         asked.insert(name.copy())
@@ -5063,8 +5084,9 @@ fn applied_name(rescue: String, stamp: String, id: String, with_id: bool) -> Str
 }
 
 // The folder `recovering` of the attempt `a` made, with its marker in it: beside its place, then moved
-// into it, so it's never there without one. Why not, if it can't be.
-fn begin_attempt<S: RecoveryStores>(recovering: String, a: Attempt, stores: mut S) -> String? {
+// into it, so it's never there without one. With `matched` it says that nothing is to change. Why not, if it can't
+// be.
+fn begin_attempt<S: RecoveryStores>(recovering: String, a: Attempt, stores: mut S, matched: bool = false) -> String? {
     let part = "{recovering}{PART}"
     stores.before_change()
     if let err(e) = make_dir(part.copy()) {
@@ -5074,6 +5096,10 @@ fn begin_attempt<S: RecoveryStores>(recovering: String, a: Attempt, stores: mut 
     if let why = write_synced(join(part.copy(), String(ATTEMPT)), a.bytes(), PART, mut stores, true) {
         return some(why)
     }
+    if matched {
+        stores.before_change()
+        if let why = write_synced(join(part.copy(), String(MATCHED)), List<u8>(), PART, mut stores, true) { return some(why) }
+    }
     stores.before_change()
     if let err(e) = rename_recovering(part, recovering.copy(), mut stores, true) {
         return some("{recovering} can't be made: {e}")
@@ -5082,11 +5108,11 @@ fn begin_attempt<S: RecoveryStores>(recovering: String, a: Attempt, stores: mut 
 }
 
 // Begins the attempt `a` in its folder `recovering`, with an empty `replaced/`, unless it's `begun`, before
-// a change to the world. Why not, if it can't be.
-fn begin_once<S: RecoveryStores>(begun: mut bool, recovering: String, a: Attempt, stores: mut S) -> String? {
+// a change to the world, or with `matched` where there's none to make. Why not, if it can't be.
+fn begin_once<S: RecoveryStores>(begun: mut bool, recovering: String, a: Attempt, stores: mut S, matched: bool = false) -> String? {
     if begun { return none }
     begun = true
-    if let why = begin_attempt(recovering, a, mut stores) { return some(why) }
+    if let why = begin_attempt(recovering, a, mut stores, matched) { return some(why) }
     stores.before_change()
     return make_dirs_synced(recovering, String("replaced"), PART, mut stores, true)
 }
@@ -5113,12 +5139,27 @@ fn end_attempt<S: RecoveryStores>(recovering: String, kept: String, stores: mut 
     // Moved aside first where it goes, so a crash as it's removed leaves only what the next start clears.
     let keeps = copies or journals
     let to = if keeps { kept.copy() } else { part }
+    if keeps and not copies { forget_dir(replaced) }
     stores.before_change()
     if let err(e) = rename_waiting(recovering.copy(), to.copy(), mut stores, mut wait) {
+        if journals and is_dir(to) and not exists(recovering) { _ = moved_back(recovering, to) }
         return some("{recovering} can't be moved to {to}: {e}")
     }
-    if keeps { forget(join(to, String(ATTEMPT))) } else { forget_dir(to) }
+    if keeps {
+        forget(join(to.copy(), String(MATCHED)))
+        forget(join(to, String(ATTEMPT)))
+    } else {
+        forget_dir(to)
+    }
     return none
+}
+
+// Whether the attempt's folder is moved back from `kept` to `recovering`, where its last move was made and only the
+// sync failed. So the next try or start goes on with it and names what's left out (CAL-3279). With no such thing
+// there's nothing left to do or to say, and it stays.
+fn moved_back(recovering: String, kept: String) -> bool {
+    if let err(_) = rename(kept, recovering) { return false }
+    return true
 }
 
 // The attempt `id` in `rescue` given up, once the world is as it was: its folder is moved to `undone-<id>`
