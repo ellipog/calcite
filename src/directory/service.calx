@@ -75,7 +75,7 @@ import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, field_refusal, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, field_refusal, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, seen_in, too_busy, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -89,7 +89,7 @@ import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, take_me
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day, Withdrawn}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -297,8 +297,9 @@ enum StoreAsk {
     Pending(u64, String?, usize)
     Decisions(u64)
     // An admin's decision on the review of this digest, whether it confirms a port official, and
-    // its feedback.
-    Decide(u64, String, Decision, bool, String, Owner, i64)
+    // its feedback, and the upload's publisher and when it was staged as the admin saw them, when
+    // they said (CAL-3356).
+    Decide(u64, String, Decision, bool, String, (Owner, i64)?, Owner, i64)
     Publish(u64, String, i64)
     // A revoke of the release of this digest, with the admin's reason if they gave one, and a
     // takedown of it, with their reason (CAL-2284).
@@ -352,6 +353,8 @@ enum StoreAsk {
     Fetched(ImageFetch)
     // The plugin ID's pending trailer of this digest, for this account, an admin's or not.
     PendingTrailer(u64, String, String, Owner, bool)
+    // Which of these uploads, by SHA-256, nothing is kept of any more (CAL-3355).
+    Unkept(List<String>)
     // A new index, the one served being halfway to its end.
     Sign(i64)
     // Tests only: leaves the catalog as a rollback that failed does.
@@ -374,6 +377,8 @@ enum StoreAnswer {
     Details(u64, List<ReviewDetails>)
     // Whether the call changed anything, or none when nothing has the digest it named.
     Changed(u64, bool?)
+    // The upload an admin decided on isn't as they saw it, so nothing was decided.
+    Restaged(u64)
     // A publish or revoke of this digest changed the store, and the index that lists it couldn't
     // be signed.
     Unserved(u64, String)
@@ -396,7 +401,7 @@ enum StoreAnswer {
     // Something the webhooks are sent happened: sent before the answer to the ask that did it.
     Event(EventKind, Json)
     // These uploads were withdrawn, by SHA-256, and stop counting against their uploaders' storage:
-    // sent before the answer to the ask that did it.
+    // sent before the answer to the ask that did it. Also what `Unkept` finds.
     Freed(List<String>)
     // The store failed: why, in English, for the operator's log.
     Failed(u64, String)
@@ -422,6 +427,7 @@ impl StoreAnswer {
             StoreAnswer.Review(t, _, _) => t,
             StoreAnswer.Details(t, _) => t,
             StoreAnswer.Changed(t, _) => t,
+            StoreAnswer.Restaged(t) => t,
             StoreAnswer.Unserved(t, _) => t,
             StoreAnswer.Listed(t, _) => t,
             StoreAnswer.Counted(t, _) => t,
@@ -747,11 +753,17 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok(list) => [StoreAnswer.Details(t, list)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Decide(t, digest, decision, confirms, feedback, admin, now) => {
+        StoreAsk.Decide(t, digest, decision, confirms, feedback, seen, admin, now) => {
             let d = match store.details(digest) {
                 ok(some(d)) => d,
                 ok(none) => return [StoreAnswer.Changed(t, none)],
                 err(e) => return [failed(t, e)],
+            }
+            // The admin decides on what they saw, and an approval can make its publisher the ID's owner.
+            if let (publisher, at) = seen {
+                if d.review.decision == Decision.Pending and (d.publisher != publisher or d.staged_at != at) {
+                    return [StoreAnswer.Restaged(t)]
+                }
             }
             // An ID's first approval makes its owner.
             let owned = match store.owner(d.review.id.copy()) {
@@ -946,6 +958,10 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
         StoreAsk.PendingTrailer(t, id, digest, asker, admin) => match store.pending_trailer(id, digest, asker, admin) {
             ok(path) => [StoreAnswer.Trailer(t, path)],
             err(e) => [failed(t, e)],
+        },
+        StoreAsk.Unkept(digests) => match store.unkept(digests) {
+            ok(gone) => [StoreAnswer.Freed(gone)],
+            err(e) => [failed(0, e)],
         },
         StoreAsk.Sign(now) => [next_index(store, signer, now, lifetime, mut resigned)],
         StoreAsk.Prune(now) => match store.prune_activity(now) {
@@ -1780,6 +1796,13 @@ impl Loop {
             hooks: hooks,
         }
         l.signed(first, unix_now())
+        // A stop between the catalog's change and the upload log's leaves an upload counted that was
+        // rejected, withdrawn or removed. Asked before any request is taken, so an upload of the same
+        // bytes is logged after the answer.
+        match l.db.kept_uploads() {
+            ok(kept) => l.store_asks.send(StoreAsk.Unkept(kept)),
+            err(e) => l.note("{e}"),
+        }
         if not l.image_jail.trouble.is_empty() {
             l.note(l.image_jail.trouble)
         }
@@ -2720,11 +2743,19 @@ impl Loop {
                 self.park(t, at, Then.Pending(page.limit))
             },
             Route.Decide(digest) => {
-                let given = decision_in(long_body_json(at.req.body, LONG_BODY_MAX) ?? Json.Null) else {
+                let doc = long_body_json(at.req.body, LONG_BODY_MAX) ?? Json.Null
+                let given = decision_in(doc) else {
                     self.bad_request(at)
                     return
                 }
                 let (decision, confirms, feedback) = given
+                let seen = match seen_in(doc) {
+                    ok(s) => s,
+                    err(_) => {
+                        self.bad_request(at)
+                        return
+                    },
+                }
                 if feedback_problem(feedback.copy()) != none {
                     self.send(at, refusal(400, "bad_feedback", directory_feedback(loc, FEEDBACK_MAX)))
                     return
@@ -2734,7 +2765,7 @@ impl Loop {
                     _ => false,
                 }
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Decide(t, digest.copy(), decision, confirms, feedback, owner_of(session.account), now))
+                self.store_asks.send(StoreAsk.Decide(t, digest.copy(), decision, confirms, feedback, seen, owner_of(session.account), now))
                 self.park(t, at, Then.Decided(digest.copy(), rejects))
             },
             Route.Publish(digest) => {
@@ -3846,6 +3877,7 @@ impl Loop {
                 self.send(at, refusal(404, "not_found", gone))
             },
             StoreAnswer.Changed(_, some(false)) => self.send(at, refusal(409, "unchanged", directory_unchanged(loc))),
+            StoreAnswer.Restaged(_) => self.send(at, refusal(409, "changed", directory_release_restaged(loc))),
             StoreAnswer.Counted(_, true) => self.send(at, answer(200, wrapped("counted", Json.Bool(true)))),
             StoreAnswer.Counted(_, false) => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
             StoreAnswer.Activity(_, days) => self.send(at, answer(200, wrapped("activity", activity_json(days)))),

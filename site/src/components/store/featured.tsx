@@ -5,7 +5,7 @@
 
 import { useState } from 'react';
 import type { Project } from '@/lib/store/catalogue';
-import { projectPath, type Tab } from '@/lib/store/config';
+import { projectPath } from '@/lib/store/config';
 import type { Shelf } from '@/lib/store/listing';
 import { Emblem, Picture } from './art';
 import { useStore } from './context';
@@ -14,7 +14,7 @@ import { StatusText } from './parts';
 import { cameFrom } from '@/lib/store/visits';
 
 function Row({ shelf, entries }: { shelf: Shelf; entries: Project[] }) {
-	const { href } = useStore();
+	const { d, href } = useStore();
 	const [[active, last], setActive] = useState<[number, number]>([0, 0]);
 	const show = (n: number) => setActive(([now, before]) => (n === now ? [now, before] : [n, now]));
 	const visit = () => cameFrom('featured');
@@ -22,7 +22,7 @@ function Row({ shelf, entries }: { shelf: Shelf; entries: Project[] }) {
 		<div className="shelf-row">
 			<div className="stage" aria-hidden="true">
 				{entries.map((p, i) => (
-					<DetailLink key={p.id} href={href(projectPath(p.tab, p.id))} tabIndex={-1} data-state={i === active ? 'on' : i === last ? 'last' : undefined} onNavigate={visit}>
+					<DetailLink key={p.id} href={href(projectPath(p.id))} tabIndex={-1} data-state={i === active ? 'on' : i === last ? 'last' : undefined} onNavigate={visit}>
 						<Picture listing={p.listing} large priority={i === 0} />
 					</DetailLink>
 				))}
@@ -30,13 +30,16 @@ function Row({ shelf, entries }: { shelf: Shelf; entries: Project[] }) {
 			<ol data-ranked={shelf.ranked ? '' : undefined}>
 				{entries.map((p, i) => (
 					<li key={p.id} data-on={i === active ? '' : undefined} onPointerEnter={(e) => e.pointerType === 'mouse' && show(i)} onFocus={() => show(i)}>
-						<DetailLink href={href(projectPath(p.tab, p.id))} onNavigate={visit}>
+						<DetailLink href={href(projectPath(p.id))} onNavigate={visit}>
 							<Picture listing={p.listing} large />
 							{shelf.ranked && <span className="place">{i + 1}</span>}
 							<Emblem listing={p.listing} />
 							<span className="what">
-								<span>
-									<b>{p.name}</b>
+								<span className="named">
+									<span>
+										<b>{p.name}</b>
+										{p.releases[0].entry.port && <span className="port-tag">{d.port.tag}</span>}
+									</span>
 									{p.releases[0].entry.port && (
 										<span className="official">
 											<StatusText project={p} />
@@ -53,8 +56,8 @@ function Row({ shelf, entries }: { shelf: Shelf; entries: Project[] }) {
 	);
 }
 
-export function Featured({ tab, shelves, projects }: { tab: Tab; shelves: Shelf[]; projects: Project[] }) {
-	const { d, locale } = useStore();
+export function Featured({ label, shelves, projects }: { label: string; shelves: Shelf[]; projects: Project[] }) {
+	const { locale } = useStore();
 	const [chosen, setChosen] = useState(0);
 	const filled = shelves
 		.map((shelf) => ({ shelf, entries: shelf.items.flatMap((id) => projects.filter((p) => p.id === id)) }))
@@ -63,7 +66,7 @@ export function Featured({ tab, shelves, projects }: { tab: Tab; shelves: Shelf[
 	if (!current) return null;
 	const title = (s: Shelf) => s.title[locale] ?? s.title.en;
 	return (
-		<section id="featured" aria-label={tab === 'ports' ? d.featured.ports : d.featured.plugins}>
+		<section id="featured" aria-label={label}>
 			{filled.length > 1 ? (
 				<div className="shelves">
 					{filled.map(({ shelf }, i) => (
