@@ -368,10 +368,10 @@ export interface Uptime {
 		rolled: number;
 		offRolled: number;
 		offRuns: number;
-		/** Whether no crash with the parts on duplicated or lost an item, and how many of how many
-		 *  items the kills with them off duplicated, as "15 to 25 of 36". */
+		/** Whether no crash with the parts on duplicated or lost an item, and the fewest and most
+		 *  items the kills with them off duplicated, of `total`. */
 		noneLost: boolean;
-		offDuplicated: string;
+		offDuplicated: { low: number; high: number; total: number };
 	};
 }
 
@@ -403,6 +403,9 @@ export function uptime(): Uptime {
 	if (!runs || !offRuns) throw fail('the line under "What a crash costs a player"');
 	const lostRow = row('Items duplicated or lost');
 
+	const dup = /^(\d+) to (\d+) of (\d+) duplicated$/.exec(lostRow[off]);
+	if (!dup) throw fail('the crash table\'s "Items duplicated or lost" row');
+
 	return {
 		restart,
 		crash: {
@@ -412,7 +415,7 @@ export function uptime(): Uptime {
 			offRolled: Math.max(...rolledRows.map((r) => pair(r[off])[1])),
 			offRuns,
 			noneLost: on.every((i) => lostRow[i] === 'None'),
-			offDuplicated: /^(.+ of \d+) duplicated$/.exec(lostRow[off])?.[1] ?? (() => { throw fail('the crash table\'s "Items duplicated or lost" row'); })(),
+			offDuplicated: { low: Number(dup[1]), high: Number(dup[2]), total: Number(dup[3]) },
 		},
 	};
 }

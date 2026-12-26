@@ -68,7 +68,7 @@ test('a decision is found as a row and as a file of its own', () => {
 });
 
 test('plugin guide pages use the Plugins sidebar heading in every locale', () => {
-	const labels = { en: 'Plugins', es: 'Plugins', ja: 'プラグイン', pt: 'Plugins', nb: 'Plugins', sv: 'Pluginer', zh: '插件' };
+	const labels = { en: 'Plugins', es: 'Plugins', ja: 'プラグイン', pt: 'Plugins', nb: 'Plugins', sv: 'Pluginer', de: 'Plugins', zh: '插件' };
 	for (const locale of LOCALES) {
 		for (const slug of ['host-api', 'worlds-and-blocks']) {
 			assert.equal(docs(locale).find((page) => page.slug === slug)?.group, labels[locale], `${locale}: ${slug}`);

@@ -61,6 +61,7 @@ const TABLE: Record<Locale, { server: string; vanilla: string; threads: (n: numb
 	es: { server: 'Servidor', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 hilo' : `${n} hilos`) },
 	pt: { server: 'Servidor', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 thread' : `${n} threads`) },
 	nb: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 tråd' : `${n} tråder`) },
+	de: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 Thread' : `${n} Threads`) },
 	sv: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 tråd' : `${n} trådar`) },
 };
 
