@@ -110,4 +110,4 @@ En entitetstype som en plugin [registrerer](registries.md), kan spawnes med `ent
 
 En klient som kjenner den egendefinerte typen gjennom [ID-tilordningen](raw-packets.md#registry-remapping) sin, mottar denne typen. Andre klienter ser vanilla-typen angitt som `template` i `add_entity`, eller ingenting hvis den er utelatt. Uten `modded_clients` må `width`, `height` og `eye_height` være lik verdiene i malen, ellers gir registreringen `bad_argument`. Et egendefinert `data`-felt innenfor oppsettet til malen må bruke samme serialisering på den indeksen. Felt utenfor malen sendes ikke til vanilla-klienter. Ved lagring beholdes den egendefinerte type-ID-en.
 
-Se referansen for [entiteter](../../../../../docs/plugins/api/entity.md).
+Se referansen for [entiteter](api/entity.md).
