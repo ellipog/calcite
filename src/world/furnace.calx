@@ -12,6 +12,7 @@ module world.furnace
 import nbt.tag.{Tag}
 import random.source.{RandomSource}
 import registry.components.{CONTAINER_STACK_DEPTH}
+import registry.craft_answers.{RecipeAsk, RecipeSaid, answer_in}
 import world.be_components.{collect_components}
 import world.block_level.{BlockLevel, update_output_signal}
 import world.block_settings.{cook_speed, place_cooks}
@@ -53,7 +54,7 @@ pub fn cooking_for(loot: Loot, kind: String, stack: Tag?) -> usize? {
         return none
     }
     for i in 0..loot.cooking.len() {
-        if loot.cooking[i].kind == kind and loot.cooking[i].input.test(stack.copy()) {
+        if loot.cooking[i].kind == kind and not loot.cooking[i].by_claim and loot.cooking[i].input.test(stack.copy()) {
             return some(i)
         }
     }
@@ -71,7 +72,7 @@ pub fn cached_cooking(loot: Loot, kind: String, stack: Tag?, hint: String?) -> u
                 if loot.cooking[i].id != h {
                     continue
                 }
-                if loot.cooking[i].kind == kind and loot.cooking[i].input.test(stack.copy()) {
+                if loot.cooking[i].kind == kind and not loot.cooking[i].by_claim and loot.cooking[i].input.test(stack.copy()) {
                     return some(i)
                 }
                 break
@@ -79,6 +80,44 @@ pub fn cached_cooking(loot: Loot, kind: String, stack: Tag?, hint: String?) -> u
         }
     }
     return cooking_for(loot, kind, stack)
+}
+
+// How many looks of a furnace, one a tick, what the plugins said of its food is good for.
+const SAID_FOR: i32 = 20
+
+/// The recipe of the type `kind` that `stack` is cooked by at x, y, z, `cached_cooking`'s with `hint`, or
+/// what the plugins with a claim on that type say (D3003), which is good for a second. With a call
+/// that failed it's what it is without them, for as long as the food's the same.
+fn recipe_of<L: BlockLevel>(level: mut L, loot: Loot, kind: String, stack: Tag?, x: i32, y: i32, z: i32, hint: String?) -> Cooking? {
+    let food = stack else return none
+    if count_of(some(food.copy())) <= 0 { return none }
+    var found: Cooking? = none
+    if let r = cached_cooking(loot, kind, some(food.copy()), hint) { found = some(loot.cooking[r].copy()) }
+    if not level.asks_work(WorkAsk.RecipeMatch) { return found }
+    var known = level.cooking_said(x, y, z)
+    let same = if let had = known { had.value.ask.holds(kind, 1, 1, [some(food.copy())]) } else { false }
+    if not same { known = none }
+    if known == none {
+        var ask = RecipeAsk { kind: kind.copy(), width: 1, height: 1, inputs: [with_count(food, 1)] }
+        if let recipe = found {
+            var ignored = List<String>()
+            ask.found = some(RecipeSaid { recipe: recipe.id.copy(), made: template_created(loot.items, recipe.result.copy(), mut ignored) })
+        }
+        let said = answer_in(ask, level.ask_aside(WorkAsk.RecipeMatch, x, y, z, ask.fields(), false).fields) else return found
+        let kept = Shared(said)
+        level.keep_cooking_said(x, y, z, kept.copy(), if kept.value.failed { i32.MAX } else { SAID_FOR })
+        known = some(kept)
+    }
+    let answer = known else return found
+    if answer.value.as_found { return found }
+    let said = answer.value.said else return none
+    for one in loot.cooking {
+        if one.id != said.recipe or one.kind != kind { continue }
+        var recipe = one.copy()
+        recipe.result = said.made.copy() ?? Tag.End
+        return some(recipe)
+    }
+    return none
 }
 
 /// `BaseContainerBlockEntity.getLootContext` of the furnace or brewing stand `state` at x, y, z,
@@ -156,9 +195,9 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
             let block = f.block(state)
             let kind = cooking_type(f.block_entity_kind(block) ?? String())
             // `quickCheck`, the recipe it last cooked by tried first (CAL-711).
-            if let r = cached_cooking(shared.value, kind, slots[0].copy(), level.recipe_hint(x, y, z)) {
-                level.set_recipe_hint(x, y, z, shared.value.cooking[r].id.copy())
-                let recipe = shared.value.cooking[r].copy()
+            let hint = level.recipe_hint(x, y, z)
+            if let recipe = recipe_of(mut level, shared.value, kind, slots[0].copy(), x, y, z, hint) {
+                level.set_recipe_hint(x, y, z, recipe.id.copy())
                 // `assemble`, the result's template made a stack, its count 1 where it gives none,
                 // nothing where it isn't valid, `ItemStackTemplate.create` (CAL-1088), warned of
                 // each tick it's made, before `canBurn` (CAL-1201).
@@ -169,7 +208,7 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
                 }
                 let made = assembled.copy() ?? Tag.End
                 if assembled != none and can_burn(shared.value, slots, made) {
-                    if is_lit and warned.is_empty() {
+                    if is_lit and warned.is_empty() and not level.asks_work(WorkAsk.RecipeMatch) {
                         if let items = tags.find("Items") {
                             level.remember_cooking(state, recipe.id, items, shared.value.epoch)
                         }
@@ -307,9 +346,9 @@ pub fn campfire_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: 
             var cooked_by = String()
             if let shared = level.world_loot() {
                 // The ticker's `recipeCache`, the recipe it last cooked by tried first (CAL-711).
-                if let r = cached_cooking(shared.value, String("minecraft:campfire_cooking"), some(stack.copy()), level.recipe_hint(x, y, z)) {
-                    level.set_recipe_hint(x, y, z, shared.value.cooking[r].id.copy())
-                    let recipe = shared.value.cooking[r].copy()
+                let hint = level.recipe_hint(x, y, z)
+                if let recipe = recipe_of(mut level, shared.value, String("minecraft:campfire_cooking"), some(stack.copy()), x, y, z, hint) {
+                    level.set_recipe_hint(x, y, z, recipe.id.copy())
                     cooked_by = recipe.id.copy()
                     // `assemble`, the result's template made a stack, its count 1 where it gives none,
                     // nothing where it isn't valid, `ItemStackTemplate.create`, so the food's gone
@@ -371,7 +410,7 @@ pub fn campfire_place<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: 
     let saved = level.block_entity_tag(x, y, z) else return -1
     let Tag.Compound(tags) = saved else return -1
     let shared = level.world_loot() else return -1
-    let r = cooking_for(shared.value, String("minecraft:campfire_cooking"), held.copy()) else return -1
+    let recipe = recipe_of(mut level, shared.value, String("minecraft:campfire_cooking"), held.copy(), x, y, z, none) else return -1
     if let stack = held {
         if not shared.value.items.fits_in_save(stack, CONTAINER_STACK_DEPTH) {
             return -2
@@ -384,9 +423,9 @@ pub fn campfire_place<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: 
         if slots[i] != none {
             continue
         }
-        totals[i] = shared.value.cooking[r].time
+        totals[i] = recipe.time
         if level.asks_work(WorkAsk.BlockCook) {
-            let fields = cook_fields("campfire_start", with_count(held.copy() ?? Tag.End, 1) ?? Tag.End, none, shared.value.cooking[r].id.copy(), i, totals[i])
+            let fields = cook_fields("campfire_start", with_count(held.copy() ?? Tag.End, 1) ?? Tag.End, none, recipe.id.copy(), i, totals[i])
             totals[i] = level.ask_aside(WorkAsk.BlockCook, x, y, z, fields, true).int("ticks", totals[i])
         }
         times[i] = 0
@@ -472,9 +511,10 @@ pub fn time_for<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L,
     let speed = if tags.contains("speed_multiplier") { tags["speed_multiplier"].number_float() ?? 1.0f32 } else { 1.0f32 }
     let shared = level.world_loot() else return 200
     let kind = cooking_type(f.block_entity_kind(f.block(state)) ?? String())
-    let r = cached_cooking(shared.value, kind, stack, level.recipe_hint(x, y, z)) else return 200
-    level.set_recipe_hint(x, y, z, shared.value.cooking[r].id.copy())
-    return total_cook_time(shared.value.cooking[r], speed, cook_speed(tags))
+    let hint = level.recipe_hint(x, y, z)
+    let recipe = recipe_of(mut level, shared.value, kind, stack, x, y, z, hint) else return 200
+    level.set_recipe_hint(x, y, z, recipe.id.copy())
+    return total_cook_time(recipe, speed, cook_speed(tags))
 }
 
 // `canBurn`: whether `made` goes in the result slot, empty, or of the same item and components

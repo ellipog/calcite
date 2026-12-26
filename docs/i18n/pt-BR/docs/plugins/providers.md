@@ -56,11 +56,11 @@ Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fix
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | A reivindicação. `@override` a faz por você enquanto o plugin carrega. | `missing_capability` sem `providers`. `unsupported` para um provedor que o host não roteia, `"worldgen"` sem o recurso `worldgen`, `"feature"` sem o recurso `feature_types`, uma reivindicação de `"feature"` em um dos tipos do vanilla, uma reivindicação de `"mob_ai"` em `*` ou em um tipo sem seletor de metas nem Brain, uma reivindicação de `"pathfinding"` ou `"physics"` em `*` ou em um tipo que não é um mob, uma reivindicação de `"combat"` em um alvo que não seja `*`, `minecraft:player` nem um tipo de mob, uma reivindicação de `"block_rules"` em `*`, uma reivindicação de `"loot"` em `*` ou em uma tabela sobre a qual o servidor nunca pergunta, ou uma reivindicação de `"spawning"`, `"fluid_rules"` ou `"trades"` em um alvo que a seção dela não nomeia. `denied` para `"auth"` sem a capacidade `auth`, ou para `local:identity` de um plugin que o operador não configurou para isso. `bad_argument` para um encapsulamento de `"permissions"`, `"auth"`, `"worldgen"` ou `"feature"`, um alvo de `"feature"` que não é um ID com namespace, um alvo de `"permissions"` diferente de tudo, um alvo de `"auth"` diferente de tudo ou de `local:identity`, um alvo de `"worldgen"` ou `"combat"` que não é `*` nem um ID com namespace, ou um alvo de `"mob_ai"`, `"pathfinding"`, `"physics"`, `"block_rules"` ou `"loot"` que não é um ID com namespace. `conflict` para uma segunda reivindicação no mesmo alvo, ou para `"auth"` quando um plugin já a tem. `wrong_phase` depois do carregamento. |
+| `provider_claim(provider, target, mode, priority)` | A reivindicação. `@override` a faz por você enquanto o plugin carrega. | `missing_capability` sem `providers`. `unsupported` para um provedor que o host não roteia, `"worldgen"` sem o recurso `worldgen`, `"feature"` sem o recurso `feature_types`, uma reivindicação de `"feature"` em um dos tipos do vanilla, uma reivindicação de `"mob_ai"` em `*` ou em um tipo sem seletor de metas nem Brain, uma reivindicação de `"pathfinding"` ou `"physics"` em `*` ou em um tipo que não é um mob, uma reivindicação de `"combat"` em um alvo que não seja `*`, `minecraft:player` nem um tipo de mob, uma reivindicação de `"block_rules"` em `*`, uma reivindicação de `"loot"` em `*` ou em uma tabela sobre a qual o servidor nunca pergunta, ou uma reivindicação de `"spawning"`, `"fluid_rules"`, `"recipes"` ou `"trades"` em um alvo que a seção dela não nomeia. `denied` para `"auth"` sem a capacidade `auth`, ou para `local:identity` de um plugin que o operador não configurou para isso. `bad_argument` para um encapsulamento de `"permissions"`, `"auth"`, `"worldgen"` ou `"feature"`, um alvo de `"feature"` que não é um ID com namespace, um alvo de `"permissions"` diferente de tudo, um alvo de `"auth"` diferente de tudo ou de `local:identity`, um alvo de `"worldgen"` ou `"combat"` que não é `*` nem um ID com namespace, ou um alvo de `"mob_ai"`, `"pathfinding"`, `"physics"`, `"block_rules"`, `"loot"` ou `"recipes"` que não é um ID com namespace. `conflict` para uma segunda reivindicação no mesmo alvo, ou para `"auth"` quando um plugin já a tem. `wrong_phase` depois do carregamento. |
 | `worldgen_claim(target, mode, priority, stages)` | A reivindicação. Encapsula ou substitui os estágios de worldgen na máscara `stages`. `stages:` em `@override` a faz por você. | Veja [Geração de mundo](worldgen.md#when-it-runs). |
-| `provider_call_next(provider, input)` | A saída da próxima camada para a operação atual, rodada com `input`. `provider` é a reivindicação para a qual a chamada veio. Veja [Encapsulamentos](#wraps). | `wrong_phase` fora das chamadas da própria reivindicação, em uma chamada `goal` de `"mob_ai"`, ou para uma segunda chamada em uma op. Nas ops de `"mob_ai"` e `"block_rules"`, `provider_call_next` e `provider_call_vanilla` rodam uma vez cada. Nas ops dos outros provedores, só uma das duas roda, uma vez. `stale_handle` em uma chamada para qualquer reivindicação que não seja a dela, ou para uma próxima camada cujo plugin foi desativado. `unsupported` para uma reivindicação de `"permissions"`, `"auth"` ou armazenamento. `bad_layout` para uma entrada que não seja uma entrada inteira da op. `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` e `"worldgen"` só aceitam a entrada da própria op, sem mudanças. `denied` além do limite de profundidade. `budget_exceeded` ou `service_failed` como diz [Encapsulamentos](#wraps), e o próprio erro da próxima camada. |
+| `provider_call_next(provider, input)` | A saída da próxima camada para a operação atual, rodada com `input`. `provider` é a reivindicação para a qual a chamada veio. Veja [Encapsulamentos](#wraps). | `wrong_phase` fora das chamadas da própria reivindicação, em uma chamada `goal` de `"mob_ai"`, ou para uma segunda chamada em uma op. Nas ops de `"mob_ai"` e `"block_rules"`, `provider_call_next` e `provider_call_vanilla` rodam uma vez cada. Nas ops dos outros provedores, só uma das duas roda, uma vez. `stale_handle` em uma chamada para qualquer reivindicação que não seja a dela, ou para uma próxima camada cujo plugin foi desativado. `unsupported` para uma reivindicação de `"permissions"`, `"auth"` ou armazenamento. `bad_layout` para uma entrada que não seja uma entrada inteira da op. `"loot"`, `"pathfinding"`, `"recipes"`, `"spawning"`, `"trades"` e `"worldgen"` só aceitam a entrada da própria op, sem mudanças. `denied` além do limite de profundidade. `budget_exceeded` ou `service_failed` como diz [Encapsulamentos](#wraps), e o próprio erro da próxima camada. |
 | `provider_call_vanilla(provider, input)` | A saída do vanilla para a operação atual, pulando o resto da cadeia. | Como `provider_call_next`, sem os erros de uma próxima camada. |
-| `provider_claim_ops(provider, ops)` | Nada. Limita uma reivindicação de `"combat"`, `"block_rules"`, `"fluid_rules"`, `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` ou `"worldgen"` às ops que `ops` nomeia, `1 << op` para cada uma, como diz [Combate](#combat). `ops:` em `@override` faz a chamada por você, exceto para `"worldgen"`, em que você mesmo a faz. | `unsupported` para a reivindicação de outro provedor. `bad_handle` para um handle que não seja uma reivindicação. `bad_argument` para 0 ou para um bit de uma op que o provedor não tem. `stale_handle` para a reivindicação de outro plugin. `wrong_phase` depois do carregamento. |
+| `provider_claim_ops(provider, ops)` | Nada. Limita uma reivindicação de `"combat"`, `"block_rules"`, `"fluid_rules"`, `"loot"`, `"pathfinding"`, `"recipes"`, `"spawning"`, `"trades"` ou `"worldgen"` às ops que `ops` nomeia, `1 << op` para cada uma, como diz [Combate](#combat). `ops:` em `@override` faz a chamada por você, exceto para `"worldgen"`, em que você mesmo a faz. | `unsupported` para a reivindicação de outro provedor. `bad_handle` para um handle que não seja uma reivindicação. `bad_argument` para 0 ou para um bit de uma op que o provedor não tem. `stale_handle` para a reivindicação de outro plugin. `wrong_phase` depois do carregamento. |
 | `permission_invalidate()` | Nada. Todas as respostas de permissão em cache expiram e os jogadores online recebem árvores de comandos novas. Chame-a depois que os cargos de um jogador mudarem. | `denied` a menos que este plugin seja o provedor de permissões em uso, ou quando chamada durante uma verificação de permissão. |
 | `goal_remove(target, selector, goal, priority)` | Nada. Tira uma meta das metas de um tipo de mob, como diz [Metas de mobs](#mob-goals). | `missing_capability` sem `providers`. `not_found` para um nome que nenhuma meta do vanilla tem. `unsupported` para um tipo que não seja um mob guiado por metas, como um aldeão. `bad_argument` para um seletor diferente de 0 ou 1, `*` ou um alvo que não seja um ID com namespace, ou uma prioridade menor que -1. `conflict` para uma meta que uma mudança anterior cobre. `wrong_phase` depois da carga. |
 | `goal_move(target, selector, goal, priority, to)` | Nada. Dá à meta a prioridade `to`. | Como `goal_remove`, e `bad_argument` para um `to` menor que 0. |
@@ -428,7 +428,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. Veja [Regras de blocos](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Propagação agendada de água e lava. Veja [Regras de fluidos](#fluid-rules). |
 | `"loot"` | `providers` | 0 `roll` | Sorteios de tabelas de saque. Veja [Saque](#loot). |
-| `"recipes"` | `providers` | 0 `match` | Correspondência e resultados de receitas. |
+| `"recipes"` | `providers` | 0 `match` | Correspondência e resultados de receitas. Veja [Receitas](#recipes). |
 | `"trades"` | `providers` | 0 `offers` | Ofertas de aldeões e do vendedor ambulante. |
 | `"auth"` | `providers`, `auth` | 0 `login` | [Logins diretos no modo offline e identidades locais confiáveis](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Verificações de permissão. |
@@ -437,7 +437,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Todas as ops desses provedores são chamadas. Uma reivindicação de `"worldgen"` feita sem `stages:` cobre só o estágio `terrain`.
+Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"recipes"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Todas as ops desses provedores são chamadas. Uma reivindicação de `"worldgen"` feita sem `stages:` cobre só o estágio `terrain`.
 
 Reivindique uma categoria como `minecraft:monster` para `natural`, ou `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` para `special`. Ambas as operações retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para vanilla. Use `provider_claim_ops` para ativar `caps` e alterar os limites globais, regionais ou locais de uma categoria. Reivindique `minecraft:spawner` ou `minecraft:trial_spawner` para delegar, pular ou substituir SpawnData em um ciclo ou tentativa. Carrinhos e a geração inicial de criaturas de chunks ficam de fora.
 
@@ -483,6 +483,37 @@ Ele não pergunta sobre estes sorteios:
 - O que uma [instância live](live-instance.md) sorteia ou mata nas próprias chamadas.
 
 Reivindicar uma tabela da vanilla em `blocks/`, `chests/`, `barrels/`, `dispensers/` ou `pots/` falha com `unsupported`, exceto as recompensas de cofre `minecraft:chests/trial_chambers/reward` e `minecraft:chests/trial_chambers/reward_ominous`. O servidor não tem como saber onde um pacote de dados sorteia as próprias tabelas, então uma reivindicação sobre uma delas carrega mesmo que o servidor nunca pergunte sobre ela.
+
+## Receitas {#recipes}
+
+O provedor 9, operação 0 (`match`), roda quando o servidor procura a receita que corresponde a alguns itens. Reivindique um tipo de receita: `minecraft:crafting`, `minecraft:smithing`, `minecraft:smelting`, `minecraft:blasting`, `minecraft:smoking` ou `minecraft:campfire_cooking`. Qualquer outro tipo falha com `unsupported`. As camadas rodam em ordem decrescente de prioridade e, em caso de empate, na ordem de carregamento, antes da substituição escolhida.
+
+O servidor procura a receita da vanilla antes de perguntar. Delegue uma vez com a entrada original. `provider_call_next` passa para a próxima camada ou para a vanilla, e `provider_call_vanilla` retorna a receita já encontrada.
+
+A entrada é o ID `u32` em little-endian e, em seguida, um composto NBT sem nome.
+
+| Campo | Tipo | O que é |
+| --- | --- | --- |
+| `type` | texto | O tipo de receita. |
+| `inputs` | lista de compostos | Uma pilha de itens salva para cada espaço, sempre com quantidade 1, ou um composto vazio para um espaço vazio. Na ferraria são o molde, a base e a adição. No cozimento há um só item. |
+| `width`, `height` | int | Só na fabricação: o tamanho da grade, sem as linhas e colunas vazias das bordas. |
+| `crafter` | byte | Só na fabricação: 1 se um fabricador pergunta. |
+
+Não retorne nenhum byte se nenhuma receita corresponder. Caso contrário, retorne um composto NBT sem nome.
+
+| Campo | Tipo | O que é |
+| --- | --- | --- |
+| `recipe` | texto | O ID de uma receita que existe e é deste tipo. |
+| `result` | composto | A pilha de itens que ela faz, com qualquer componente. |
+| `remaining` | lista de compostos | Opcional, só na fabricação: o que sobra em cada espaço, na ordem de `inputs`, ou um composto vazio para nada. Sem ele, cada item deixa o que deixa na vanilla. |
+
+Responda só com base na entrada. O servidor guarda uma resposta até as receitas ou as reivindicações mudarem, e não diz quem fabrica nem onde. Uma fornalha ou uma fogueira pergunta de novo depois de 20 ticks.
+
+Uma receita adicionada com `recipe_add` que tem `calcite:by_claim` verdadeiro só corresponde onde uma reivindicação a nomeia.
+
+Se uma chamada trava, passa do tempo, retorna um erro ou dá uma resposta que não pode ser lida, o log avisa e vale a receita da vanilla. Uma receita com `calcite:by_claim` não corresponde nesse caso. A próxima mudança nos itens pergunta de novo.
+
+`recipe_match` e as tabelas de saque que fundem um item não perguntam.
 
 ## Comércio {#trades}
 

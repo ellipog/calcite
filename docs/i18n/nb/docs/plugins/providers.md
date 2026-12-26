@@ -56,11 +56,11 @@ Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en
 
 | Kall | Returnerer | Mulige feil |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | Registreringen. `@override` oppretter den for deg når pluginen lastes inn. | `missing_capability` uten `providers`. `unsupported` for en leverandør hosten ikke ruter, `"worldgen"` uten funksjonen `worldgen`, `"feature"` uten funksjonen `feature_types`, en `"feature"`-registrering for en av typene i vanilla, en `"mob_ai"`-registrering for `*` eller en type uten målvelger eller hjerne, en `"pathfinding"`- eller `"physics"`-registrering for `*` eller en type som ikke er en mob, en `"combat"`-registrering for noe annet enn `*`, `minecraft:player` eller en mobtype, en `"block_rules"`-registrering for `*`, en `"loot"`-registrering for `*` eller for en tabell serveren aldri spør om, eller en `"spawning"`-, `"fluid_rules"`- eller `"trades"`-registrering for et mål som ikke er nevnt i avsnittet om leverandøren. `denied` for `"auth"` uten rettigheten `auth`, eller for `local:identity` fra en plugin operatøren ikke har satt opp for det. `bad_argument` for et lag rundt `"permissions"`, `"auth"`, `"worldgen"` eller `"feature"`, et `"feature"`-mål uten ID med navnerom, et `"permissions"`-mål som ikke dekker alt, et `"auth"`-mål som verken dekker alt eller er `local:identity`, et `"worldgen"`- eller `"combat"`-mål som verken er `*` eller en ID med navnerom, eller et `"mob_ai"`-, `"pathfinding"`-, `"physics"`-, `"block_rules"`- eller `"loot"`-mål uten ID med navnerom. `conflict` ved ny registrering for samme mål, eller for `"auth"` når en plugin allerede har den. `wrong_phase` etter innlasting. |
+| `provider_claim(provider, target, mode, priority)` | Registreringen. `@override` oppretter den for deg når pluginen lastes inn. | `missing_capability` uten `providers`. `unsupported` for en leverandør hosten ikke ruter, `"worldgen"` uten funksjonen `worldgen`, `"feature"` uten funksjonen `feature_types`, en `"feature"`-registrering for en av typene i vanilla, en `"mob_ai"`-registrering for `*` eller en type uten målvelger eller hjerne, en `"pathfinding"`- eller `"physics"`-registrering for `*` eller en type som ikke er en mob, en `"combat"`-registrering for noe annet enn `*`, `minecraft:player` eller en mobtype, en `"block_rules"`-registrering for `*`, en `"loot"`-registrering for `*` eller for en tabell serveren aldri spør om, eller en `"spawning"`-, `"fluid_rules"`-, `"recipes"`- eller `"trades"`-registrering for et mål som ikke er nevnt i avsnittet om leverandøren. `denied` for `"auth"` uten rettigheten `auth`, eller for `local:identity` fra en plugin operatøren ikke har satt opp for det. `bad_argument` for et lag rundt `"permissions"`, `"auth"`, `"worldgen"` eller `"feature"`, et `"feature"`-mål uten ID med navnerom, et `"permissions"`-mål som ikke dekker alt, et `"auth"`-mål som verken dekker alt eller er `local:identity`, et `"worldgen"`- eller `"combat"`-mål som verken er `*` eller en ID med navnerom, eller et `"mob_ai"`-, `"pathfinding"`-, `"physics"`-, `"block_rules"`-, `"loot"`- eller `"recipes"`-mål uten ID med navnerom. `conflict` ved ny registrering for samme mål, eller for `"auth"` når en plugin allerede har den. `wrong_phase` etter innlasting. |
 | `worldgen_claim(target, mode, priority, stages)` | Registreringen. Legger et lag rundt eller erstatter trinnene i verdensgenereringen som er angitt i masken `stages`. `stages:` på `@override` oppretter den for deg. | Se [Verdensgenerering](worldgen.md#when-it-runs). |
-| `provider_call_next(provider, input)` | Resultatet fra neste lag for gjeldende operasjon, kjørt med `input`. `provider` er registreringen som mottok kallet. Se [Lag](#wraps). | `wrong_phase` utenfor registreringens egne kall, i et `goal`-kall for `"mob_ai"` eller ved et nytt kall i samme operasjon. I operasjonene for `"mob_ai"` og `"block_rules"` kan `provider_call_next` og `provider_call_vanilla` kjøre én gang hver. I operasjonene for de andre leverandørene kan bare én av de to kjøre, og bare én gang. `stale_handle` i et kall for en annen registrering enn lagets egen, eller hvis pluginen til neste lag ble deaktivert. `unsupported` for en `"permissions"`-, `"auth"`- eller lagringsregistrering. `bad_layout` hvis inndataene ikke er komplette for operasjonen. `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` og `"worldgen"` godtar bare operasjonens egne inndata, uendret. `denied` når dybdegrensen er overskredet. `budget_exceeded` eller `service_failed` som beskrevet i [Lag](#wraps), og eventuelle feil fra neste lag. |
+| `provider_call_next(provider, input)` | Resultatet fra neste lag for gjeldende operasjon, kjørt med `input`. `provider` er registreringen som mottok kallet. Se [Lag](#wraps). | `wrong_phase` utenfor registreringens egne kall, i et `goal`-kall for `"mob_ai"` eller ved et nytt kall i samme operasjon. I operasjonene for `"mob_ai"` og `"block_rules"` kan `provider_call_next` og `provider_call_vanilla` kjøre én gang hver. I operasjonene for de andre leverandørene kan bare én av de to kjøre, og bare én gang. `stale_handle` i et kall for en annen registrering enn lagets egen, eller hvis pluginen til neste lag ble deaktivert. `unsupported` for en `"permissions"`-, `"auth"`- eller lagringsregistrering. `bad_layout` hvis inndataene ikke er komplette for operasjonen. `"loot"`, `"pathfinding"`, `"recipes"`, `"spawning"`, `"trades"` og `"worldgen"` godtar bare operasjonens egne inndata, uendret. `denied` når dybdegrensen er overskredet. `budget_exceeded` eller `service_failed` som beskrevet i [Lag](#wraps), og eventuelle feil fra neste lag. |
 | `provider_call_vanilla(provider, input)` | Resultatet fra vanilla for gjeldende operasjon. Hopper over resten av kjeden. | Som `provider_call_next`, uten feil fra neste lag. |
-| `provider_claim_ops(provider, ops)` | Ingenting. Begrenser en `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"loot"`-, `"pathfinding"`-, `"spawning"`-, `"trades"`- eller `"worldgen"`-registrering til operasjonene angitt i `ops`, med `1 << op` for hver av dem. Se [Kamp](#combat). `ops:` på `@override` gjør kallet for deg, unntatt for `"worldgen"`, der du må gjøre det selv. | `unsupported` for registreringen til en annen leverandør. `bad_handle` for et handle som ikke viser til en registrering. `bad_argument` for 0 eller en bit som viser til en operasjon leverandøren ikke har. `stale_handle` for registreringen til en annen plugin. `wrong_phase` etter innlasting. |
+| `provider_claim_ops(provider, ops)` | Ingenting. Begrenser en `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"loot"`-, `"pathfinding"`-, `"recipes"`-, `"spawning"`-, `"trades"`- eller `"worldgen"`-registrering til operasjonene angitt i `ops`, med `1 << op` for hver av dem. Se [Kamp](#combat). `ops:` på `@override` gjør kallet for deg, unntatt for `"worldgen"`, der du må gjøre det selv. | `unsupported` for registreringen til en annen leverandør. `bad_handle` for et handle som ikke viser til en registrering. `bad_argument` for 0 eller en bit som viser til en operasjon leverandøren ikke har. `stale_handle` for registreringen til en annen plugin. `wrong_phase` etter innlasting. |
 | `permission_invalidate()` | Ingenting. Alle mellomlagrede svar på tilgangssjekker utløper. Påloggede spillere får nye kommandotrær. Kall funksjonen når en spiller bytter rang. | `denied` hvis denne pluginen ikke er den aktive tilgangsleverandøren, eller hvis du kaller funksjonen under en tilgangssjekk. |
 | `goal_remove(target, selector, goal, priority)` | Ingenting. Fjerner et mål fra målene til en mobtype. Se [Mål for mobs](#mob-goals). | `missing_capability` uten `providers`. `not_found` for et navn som ingen mål i vanilla har. `unsupported` for en type som ikke er en målstyrt mob, for eksempel en villager. `bad_argument` når velgeren er noe annet enn 0 eller 1, ved `*` eller et mål uten ID med navnerom, eller når prioriteten er lavere enn -1. `conflict` hvis en tidligere endring allerede dekker målet. `wrong_phase` etter innlasting. |
 | `goal_move(target, selector, goal, priority, to)` | Ingenting. Gir målet prioriteten `to`. | Som `goal_remove`, i tillegg til `bad_argument` for en `to` under 0. |
@@ -428,7 +428,7 @@ Hver leverandør oppgir hvilken funksjon den krever. En plugin kan sjekke om fun
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Oppførselen til både egendefinerte blokker og blokker i vanilla. Se [Blokkregler](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Planlagt spredning av vann og lava. Se [Væskeregler](#fluid-rules). |
 | `"loot"` | `providers` | 0 `roll` | Trekninger fra loot tables. Se [Loot](#loot). |
-| `"recipes"` | `providers` | 0 `match` | Søk etter passende oppskrifter og resultatene de gir. |
+| `"recipes"` | `providers` | 0 `match` | Søk etter passende oppskrifter og resultatene de gir. Se [Oppskrifter](#recipes). |
 | `"trades"` | `providers` | 0 `offers` | Handelstilbud fra villagers og vandrende handelsmenn. |
 | `"auth"` | `providers`, `auth` | 0 `login` | [Direkte innlogginger i offline-modus og klarerte lokale identiteter](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Tilgangssjekker. |
@@ -437,7 +437,7 @@ Hver leverandør oppgir hvilken funksjon den krever. En plugin kan sjekke om fun
 
 I [referansen for leverandører](api/providers.md) finner du bytene hver operasjon tar imot og returnerer.
 
-Rutes nå: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Registrering for andre leverandører gir feilen `unsupported`, så en plugin med `@override` for en av dem lastes ikke inn. Alle operasjonene til leverandørene som rutes, blir kalt. En `"worldgen"`-registrering uten `stages:` dekker bare trinnet `terrain`.
+Rutes nå: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"recipes"`, `"spawning"`, `"trades"`, `"worldgen"`. Registrering for andre leverandører gir feilen `unsupported`, så en plugin med `@override` for en av dem lastes ikke inn. Alle operasjonene til leverandørene som rutes, blir kalt. En `"worldgen"`-registrering uten `stages:` dekker bare trinnet `terrain`.
 
 Registrer `spawning` for en mobkategori med navnerom, som `minecraft:monster` for `natural`, eller for `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` for `special`. Begge operasjonene returnerer en binær NBT-liste (en tom liste hindrer spawning) eller byten `0` for vanilla. Bruk `provider_claim_ops` for å aktivere `caps` for en kategori og overstyre den globale, regionale eller lokale grensen. Registrer `minecraft:spawner` eller `minecraft:trial_spawner` for å delegere, hoppe over eller erstatte SpawnData for en syklus eller et forsøk som står for tur. Minecarts og spawning under generering av chunker rutes ikke.
 
@@ -483,6 +483,37 @@ Den spør ikke om disse trekningene:
 - Det en [live-instans](live-instance.md) trekker eller dreper i sine egne kall.
 
 Registrering av en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` gir feilen `unsupported`, bortsett fra vault-belønningene `minecraft:chests/trial_chambers/reward` og `minecraft:chests/trial_chambers/reward_ominous`. Serveren kan ikke vite hvor en datapack trekker fra sine egne tabeller, så en registrering for en av dem lastes inn selv om serveren aldri spør om den.
+
+## Oppskrifter {#recipes}
+
+Leverandør 9, operasjon 0 (`match`), kjører når serveren leter etter oppskriften som passer til noen items. Registrer én oppskriftstype: `minecraft:crafting`, `minecraft:smithing`, `minecraft:smelting`, `minecraft:blasting`, `minecraft:smoking` eller `minecraft:campfire_cooking`. Alle andre typer gir feilen `unsupported`. Lagene kjører i synkende prioritetsrekkefølge og deretter i innlastingsrekkefølge, fulgt av erstatningen som vinner.
+
+Serveren finner treffet i vanilla før den spør. Deleger én gang med de opprinnelige inndataene. `provider_call_next` går til neste lag eller til vanilla, og `provider_call_vanilla` returnerer treffet som allerede er funnet.
+
+Inndataene er operasjons-ID-en som en `u32` i little-endian-rekkefølge, fulgt av en navnløs NBT-compound.
+
+| Felt | Type | Hva det er |
+| --- | --- | --- |
+| `type` | streng | Oppskriftstypen. |
+| `inputs` | liste med compounds | En lagret itemstabel for hver plass, alltid med antall 1, eller en tom compound for en tom plass. Smiing har malen, grunnlaget og tillegget. Steking har ett item. |
+| `width`, `height` | int | Bare ved crafting: størrelsen på rutenettet, uten tomme rader og kolonner langs kantene. |
+| `crafter` | byte | Bare ved crafting: 1 hvis en crafter spør. |
+
+Returner ingen byte hvis ingen oppskrift passer. Ellers returnerer du en navnløs NBT-compound.
+
+| Felt | Type | Hva det er |
+| --- | --- | --- |
+| `recipe` | streng | ID-en til en oppskrift som finnes og har denne typen. |
+| `result` | compound | Itemstabelen den lager, med hvilke komponenter som helst. |
+| `remaining` | liste med compounds | Valgfritt, bare ved crafting: det som blir igjen på hver plass, i samme rekkefølge som `inputs`, eller en tom compound for ingenting. Uten feltet etterlater hvert item det samme som i vanilla. |
+
+Svar bare ut fra inndataene. Serveren beholder et svar til oppskriftene eller registreringene endres, og den sier ikke hvem som lager noe eller hvor. En ovn eller et leirbål spør på nytt etter 20 ticks.
+
+En oppskrift som er lagt til med `recipe_add` og har `calcite:by_claim` satt til sann, passer bare der en registrering navngir den.
+
+Hvis et kall krasjer, går tom for tid, returnerer en feil eller gir et svar som ikke kan leses, står det i loggen, og treffet i vanilla gjelder. En oppskrift med `calcite:by_claim` passer ikke da. Neste endring av itemene spør på nytt.
+
+`recipe_match` og loot tables som smelter et item, spør ikke.
 
 ## Handel {#trades}
 

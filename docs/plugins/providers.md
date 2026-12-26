@@ -56,11 +56,11 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | The claim. `@override` makes it for you, while the plugin loads. | `missing_capability` without `providers`. `unsupported` for a provider the host doesn't route, `"worldgen"` without the `worldgen` feature, `"feature"` without the `feature_types` feature, a `"feature"` claim on one of vanilla's types, a `"mob_ai"` claim on `*` or on a type without a goal selector or Brain, a `"pathfinding"` or `"physics"` claim on `*` or on a type that isn't a mob, a `"combat"` claim on a target other than `*`, `minecraft:player` or a mob type, a `"block_rules"` claim on `*`, a `"loot"` target that is `*` or a table the server never asks about, or a `"spawning"`, `"fluid_rules"` or `"trades"` claim on a target its section doesn't name. `denied` for `"auth"` without the `auth` capability, or for `local:identity` from a plugin the operator hasn't set up for it. `bad_argument` for a `"permissions"`, `"auth"`, `"worldgen"` or `"feature"` wrap, a `"feature"` target that isn't a namespaced ID, a `"permissions"` target other than everything, an `"auth"` target other than everything or `local:identity`, a `"worldgen"` or `"combat"` target that isn't `*` or a namespaced ID, or a `"mob_ai"`, `"pathfinding"`, `"physics"`, `"block_rules"` or `"loot"` target that isn't a namespaced ID. `conflict` for a second claim on the same target, or for `"auth"` when a plugin already has it. `wrong_phase` after load. |
+| `provider_claim(provider, target, mode, priority)` | The claim. `@override` makes it for you, while the plugin loads. | `missing_capability` without `providers`. `unsupported` for a provider the host doesn't route, `"worldgen"` without the `worldgen` feature, `"feature"` without the `feature_types` feature, a `"feature"` claim on one of vanilla's types, a `"mob_ai"` claim on `*` or on a type without a goal selector or Brain, a `"pathfinding"` or `"physics"` claim on `*` or on a type that isn't a mob, a `"combat"` claim on a target other than `*`, `minecraft:player` or a mob type, a `"block_rules"` claim on `*`, a `"loot"` target that is `*` or a table the server never asks about, or a `"spawning"`, `"fluid_rules"`, `"recipes"` or `"trades"` claim on a target its section doesn't name. `denied` for `"auth"` without the `auth` capability, or for `local:identity` from a plugin the operator hasn't set up for it. `bad_argument` for a `"permissions"`, `"auth"`, `"worldgen"` or `"feature"` wrap, a `"feature"` target that isn't a namespaced ID, a `"permissions"` target other than everything, an `"auth"` target other than everything or `local:identity`, a `"worldgen"` or `"combat"` target that isn't `*` or a namespaced ID, or a `"mob_ai"`, `"pathfinding"`, `"physics"`, `"block_rules"`, `"loot"` or `"recipes"` target that isn't a namespaced ID. `conflict` for a second claim on the same target, or for `"auth"` when a plugin already has it. `wrong_phase` after load. |
 | `worldgen_claim(target, mode, priority, stages)` | The claim. Wraps or replaces the worldgen stages in the mask `stages`. `stages:` on `@override` makes it for you. | See [World generation](worldgen.md#when-it-runs). |
-| `provider_call_next(provider, input)` | The next layer's output for the current operation, run with `input`. `provider` is the claim the call came for. See [Wraps](#wraps). | `wrong_phase` outside the claim's own calls, in a `"mob_ai"` `goal` call, or for a second call in one op. In `"mob_ai"` and `"block_rules"` ops, `provider_call_next` and `provider_call_vanilla` each run once. In the other providers' ops only one of the two runs, once. `stale_handle` in a call for any claim but its own, or for a next layer whose plugin was disabled. `unsupported` for a `"permissions"`, `"auth"` or storage claim. `bad_layout` for an input that isn't a whole input of the op. `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` and `"worldgen"` take only the op's own input, unchanged. `denied` past the depth limit. `budget_exceeded` or `service_failed` as [Wraps](#wraps) says, and the next layer's own error. |
+| `provider_call_next(provider, input)` | The next layer's output for the current operation, run with `input`. `provider` is the claim the call came for. See [Wraps](#wraps). | `wrong_phase` outside the claim's own calls, in a `"mob_ai"` `goal` call, or for a second call in one op. In `"mob_ai"` and `"block_rules"` ops, `provider_call_next` and `provider_call_vanilla` each run once. In the other providers' ops only one of the two runs, once. `stale_handle` in a call for any claim but its own, or for a next layer whose plugin was disabled. `unsupported` for a `"permissions"`, `"auth"` or storage claim. `bad_layout` for an input that isn't a whole input of the op. `"loot"`, `"pathfinding"`, `"recipes"`, `"spawning"`, `"trades"` and `"worldgen"` take only the op's own input, unchanged. `denied` past the depth limit. `budget_exceeded` or `service_failed` as [Wraps](#wraps) says, and the next layer's own error. |
 | `provider_call_vanilla(provider, input)` | Vanilla's output for the current operation, skipping the rest of the chain. | As `provider_call_next`, without the errors of a next layer. |
-| `provider_claim_ops(provider, ops)` | Nothing. Limits a `"combat"`, `"block_rules"`, `"fluid_rules"`, `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` or `"worldgen"` claim to the ops `ops` names, `1 << op` for each, as [Combat](#combat) says. `ops:` on `@override` makes the call for you, except for `"worldgen"`, where you call it yourself. | `unsupported` for another provider's claim. `bad_handle` for a handle that isn't a claim. `bad_argument` for 0 or a bit for an op the provider doesn't have. `stale_handle` for another plugin's claim. `wrong_phase` after load. |
+| `provider_claim_ops(provider, ops)` | Nothing. Limits a `"combat"`, `"block_rules"`, `"fluid_rules"`, `"loot"`, `"pathfinding"`, `"recipes"`, `"spawning"`, `"trades"` or `"worldgen"` claim to the ops `ops` names, `1 << op` for each, as [Combat](#combat) says. `ops:` on `@override` makes the call for you, except for `"worldgen"`, where you call it yourself. | `unsupported` for another provider's claim. `bad_handle` for a handle that isn't a claim. `bad_argument` for 0 or a bit for an op the provider doesn't have. `stale_handle` for another plugin's claim. `wrong_phase` after load. |
 | `permission_invalidate()` | Nothing. Every cached permission answer expires and online players get fresh command trees. Call it after a player's ranks change. | `denied` unless this plugin is the permissions provider in use, or when called during a permission check. |
 | `goal_remove(target, selector, goal, priority)` | Nothing. Takes a goal out of a mob type's goals, as [Mob goals](#mob-goals) says. | `missing_capability` without `providers`. `not_found` for a name no vanilla goal has. `unsupported` for a type that isn't a goal-driven mob, such as a villager. `bad_argument` for a selector other than 0 or 1, `*` or a target that isn't a namespaced ID, or a priority under -1. `conflict` for a goal an earlier edit covers. `wrong_phase` after load. |
 | `goal_move(target, selector, goal, priority, to)` | Nothing. Gives the goal the priority `to`. | As `goal_remove`, and `bad_argument` for a `to` under 0. |
@@ -428,7 +428,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. See [Block rules](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Scheduled water and lava spread. See [Fluid rules](#fluid-rules). |
 | `"loot"` | `providers` | 0 `roll` | Loot table rolls. See [Loot](#loot). |
-| `"recipes"` | `providers` | 0 `match` | Recipe matching and results. |
+| `"recipes"` | `providers` | 0 `match` | Recipe matching and results. See [Recipes](#recipes). |
 | `"trades"` | `providers` | 0 `offers` | Villager and wandering trader offers. |
 | `"auth"` | `providers`, `auth` | 0 `login` | [Direct offline logins and trusted local identities](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Permission checks. |
@@ -437,7 +437,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Every op of these providers is called. A `"worldgen"` claim made without `stages:` covers only the `terrain` stage.
+Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"recipes"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Every op of these providers is called. A `"worldgen"` claim made without `stages:` covers only the `terrain` stage.
 
 Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla. Use `provider_claim_ops` to enable `caps` on a category and override its global, region, or local limit. Claim `minecraft:spawner` or `minecraft:trial_spawner` to delegate, skip, or replace the SpawnData for a due cycle or attempt. Minecarts and chunk-generation spawning are not routed.
 
@@ -483,6 +483,37 @@ It doesn't ask about these rolls:
 - What a [live instance](live-instance.md) rolls or kills in its own calls.
 
 Claiming a vanilla table under `blocks/`, `chests/`, `barrels/`, `dispensers/` or `pots/` fails with `unsupported`, except the vault rewards `minecraft:chests/trial_chambers/reward` and `minecraft:chests/trial_chambers/reward_ominous`. The server can't tell where a data pack rolls its own tables, so a claim on one loads even if it's never asked about.
+
+## Recipes
+
+Provider 9, op 0 (`match`), runs when the server looks for the recipe that fits some items. Claim one recipe type: `minecraft:crafting`, `minecraft:smithing`, `minecraft:smelting`, `minecraft:blasting`, `minecraft:smoking` or `minecraft:campfire_cooking`. Any other type fails with `unsupported`. Wraps run by descending priority, then load order, followed by the winning replacement.
+
+The server looks for vanilla's match before it asks. Delegate once with the original input. `provider_call_next` goes to the next layer or to vanilla, and `provider_call_vanilla` returns the match already found.
+
+The input is the little-endian `u32` op ID, then a nameless NBT compound.
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `type` | string | The recipe type. |
+| `inputs` | list of compounds | A saved item stack for each place, always with a count of 1, or an empty compound for an empty place. Smithing has the template, the base and the addition. Cooking has one item. |
+| `width`, `height` | int | Crafting only: the size of the grid, without its empty rows and columns at the edges. |
+| `crafter` | byte | Crafting only: 1 if a crafter asks. |
+
+Return no bytes if no recipe fits. Otherwise return a nameless NBT compound.
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `recipe` | string | The ID of a recipe that exists and has this type. |
+| `result` | compound | The item stack it makes, with any components. |
+| `remaining` | list of compounds | Optional, crafting only: what's left in each place, in the order of `inputs`, or an empty compound for nothing. Without it, each item leaves what it does in vanilla. |
+
+Answer from the input alone. The server keeps an answer until the recipes or the claims change, and it doesn't say who crafts or where. A furnace or a campfire asks again after 20 ticks.
+
+A recipe added with `recipe_add` that has `calcite:by_claim` set to true matches only where a claim names it.
+
+If a call crashes, runs out of time, returns an error or gives an answer that can't be read, the log says so and vanilla's match counts. A recipe with `calcite:by_claim` doesn't match then. The next change to the items asks again.
+
+`recipe_match` and loot tables that smelt an item don't ask.
 
 ## Trades
 

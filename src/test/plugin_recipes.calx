@@ -1,0 +1,323 @@
+/// The `recipes` provider (D3003) on a live server, natively and on Wasmtime: a plugin that hands a
+/// match on, says there's none, names another recipe with its own stack and what's left, and one that
+/// only a claim matches, in a player's grid, a crafter, a smithing table, a furnace and a campfire.
+/// Where its call crashes, returns an error or answers with what's no recipe, vanilla's match counts.
+module test.plugin_recipes
+
+import pack.repository.{Setup}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, click_slot, load_vanilla_data_for, open_server, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.modes.{Difficulty, GameType}
+import world.pos.{BlockPos}
+
+const CHEF: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, ServerCtx}
+import calcite.attrs.{command, override, plugin}
+import calcite.kit.{Greedy, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "chef", api: "1.27")
+pub struct Chef {
+    addrecipe: Addrecipe
+    crafts: Crafts
+    forges: Forges
+    smelts: Smelts
+    grills: Grills
+}
+
+@command("addrecipe")
+pub fn addrecipe(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let (name, rest) = how.text.split_once(" ") else fail Text.plain("no recipe")
+    let ok(tag) = parse_snbt(rest) else fail Text.plain("that isn't SNBT")
+    return Text.plain(match ctx.recipe_add(name, to_bytes(tag)) { ok => "added {name}", err(e) => "refused {e.code}" })
+}
+
+// What's put in, by its places, and the rest of what it's told.
+fn told(ctx: RegionCtx, op: u32, input: List<u8>) -> String ! AbiError {
+    assert(op == 0)
+    let Tag.Compound(fields) = try from_bytes(input[4..].copy()) else fail AbiError { code: -90 }
+    let Tag.List(inputs) = fields["inputs"] else fail AbiError { code: -91 }
+    var shown = List<String>()
+    for one in inputs {
+        let Tag.Compound(stack) = one else fail AbiError { code: -92 }
+        if stack.is_empty() {
+            shown.push(String("-"))
+            continue
+        }
+        let Tag.String(id) = stack["id"] else fail AbiError { code: -93 }
+        assert(stack["count"].as_int() == some(1i64), "one of each")
+        shown.push(id[10..])
+    }
+    let grid = if fields.contains("width") { " {fields["width"].as_int()!}x{fields["height"].as_int()!} {fields["crafter"].as_int()!}" } else { String() }
+    let Tag.String(kind) = fields["type"] else fail AbiError { code: -94 }
+    try ctx.log(LOG_LEVEL_INFO, "{kind[10..]}{grid} {shown.join(" ")}")
+    return shown.join(" ")
+}
+
+fn says(snbt: str) -> List<u8> {
+    return to_bytes(parse_snbt(String(snbt))!)
+}
+
+@override("recipes", target: "minecraft:crafting", ops: 1)
+pub fn crafts(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let there = try told(ctx, op, input)
+    if there == "dirt" { return says("\{recipe:'chef:mud',result:\{id:'minecraft:diamond',count:2,components:\{'minecraft:custom_data':\{made:1b\}\}\},remaining:[\{id:'minecraft:stick',count:1\}]\}") }
+    if there == "oak_log" { return List<u8>() }
+    if there == "spruce_log" { panic("no spruce") }
+    if there == "jungle_log" { fail AbiError { code: -95 } }
+    if there == "acacia_log" { return says("\{recipe:'chef:bake',result:\{id:'minecraft:diamond',count:1\}\}") }
+    if there == "cherry_log" { return says("\{recipe:'chef:mud',result:\{id:'minecraft:diamond',count:65\}\}") }
+    return try Crafts.call_next(ctx, op, input)
+}
+
+@override("recipes", target: "minecraft:smithing")
+pub fn forges(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if (try told(ctx, op, input)) == "- iron_sword diamond" { return says("\{recipe:'chef:forge',result:\{id:'minecraft:golden_sword',count:1\}\}") }
+    return try Forges.call_vanilla(ctx, op, input)
+}
+
+@override("recipes", target: "minecraft:smelting", replace: true)
+pub fn smelts(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if (try told(ctx, op, input)) == "bone" { return says("\{recipe:'chef:bake',result:\{id:'minecraft:emerald',count:2\}\}") }
+    return try Smelts.call_vanilla(ctx, op, input)
+}
+
+@override("recipes", target: "minecraft:campfire_cooking", replace: true)
+pub fn grills(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    _ = try told(ctx, op, input)
+    return says("\{recipe:'minecraft:cooked_beef_from_campfire_cooking',result:\{id:'minecraft:cake',count:1\}\}")
+}
+"#
+
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("chef")] }
+    settings.budgets.tick_ms = 5000
+    settings.fault_limit = 6
+    settings.fault_window_seconds = 3600
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (loaded, ready) = load_vanilla_data_for(host)
+    var v = loaded
+    let config = DataPacks { enabled: ["vanilla"], disabled: [] }
+    v.world.packs_setup = some(Setup { datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy(), plugins: [] })
+    v.world.allow = some(AllowList.nothing())
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)), String("world"), String("calcite"))
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What the plugin was asked since the last time, and what went wrong with its answers.
+fn said(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => out.push("fault in {f.handler}"),
+            Notice.NotARecipe(_, kind) => out.push("not a recipe of {kind}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn asks(rig: mut Rig, what: str, want: List<str>) {
+    let got = said(mut rig)
+    check(got.join("; ") == want.join("; "), "{what}: said [{got.join("; ")}], not [{want.join("; ")}]")
+}
+
+fn replies(rig: mut Rig, line: String, want: str) {
+    let got = answer(mut rig, line)
+    check(got.contains(want), "{line}: {got}, not {want}")
+}
+
+fn passes(rig: mut Rig, test: String) {
+    replies(mut rig, "execute if {test}", "passed")
+}
+
+fn has_none(rig: mut Rig, test: String) {
+    replies(mut rig, "execute if {test}", "failed")
+}
+
+fn click(rig: mut Rig, steve: usize, menu: i32, slot: i16, button: i8, mode: i32) {
+    rig.send(steve, click_slot(menu, 0, slot, button, mode))
+    rig.tick_n(1)
+}
+
+// Puts `stack` in Steve's own grid and takes what it makes with the cursor.
+fn craft(rig: mut Rig, steve: usize, stack: String) {
+    rig.console(String("clear Steve"))
+    rig.console("item replace entity Steve player.crafting.0 with minecraft:{stack}")
+    rig.tick_n(1)
+    click(mut rig, steve, 0, 0i16, 0i8, 0)
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime == "wasm")
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0"] { rig.console(String(c)) }
+    let steve = rig.join(String("Steve"))
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("tp Steve 0.5 -60 0.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(20)
+    replies(mut rig, "addrecipe chef:mud \{type:'minecraft:crafting_shapeless',ingredients:['minecraft:dirt'],result:\{id:'minecraft:clay',count:1\},'calcite:by_claim':1b\}", "added")
+    replies(mut rig, "addrecipe chef:bone \{type:'minecraft:crafting_shapeless',ingredients:['minecraft:bone_block'],result:\{id:'minecraft:clay',count:1\},'calcite:by_claim':1b\}", "added")
+    replies(mut rig, "addrecipe chef:forge \{type:'minecraft:smithing_transform',base:'minecraft:iron_sword',addition:'minecraft:diamond',result:\{id:'minecraft:clay',count:1\},'calcite:by_claim':1b\}", "added")
+    replies(mut rig, "addrecipe chef:bake \{type:'minecraft:smelting',ingredient:'minecraft:bone',result:\{id:'minecraft:clay',count:1\},cookingtime:20,'calcite:by_claim':1b\}", "added")
+    replies(mut rig, "addrecipe chef:cut \{type:'minecraft:stonecutting',ingredient:'minecraft:bone',result:\{id:'minecraft:clay',count:1\},'calcite:by_claim':1b\}", "refused")
+    rig.tick_n(2)
+    asks(mut rig, "at the start", [])
+
+    // Handed on: vanilla's match, and a recipe that only a claim matches isn't one.
+    craft(mut rig, steve, "birch_log")
+    passes(mut rig, "items entity Steve player.cursor minecraft:birch_planks[minecraft:count=4]")
+    craft(mut rig, steve, "bone_block")
+    passes(mut rig, "items entity Steve player.cursor minecraft:bone_meal[minecraft:count=9]")
+    asks(mut rig, "handed on", ["crafting 1x1 0 birch_log", "crafting 1x1 0 bone_block"])
+    // It's kept.
+    craft(mut rig, steve, "birch_log 3")
+    passes(mut rig, "items entity Steve player.cursor minecraft:birch_planks[minecraft:count=4]")
+    asks(mut rig, "the same again", [])
+    // None, where vanilla has one.
+    craft(mut rig, steve, "oak_log")
+    has_none(mut rig, "items entity Steve player.cursor *")
+    asks(mut rig, "no match", ["crafting 1x1 0 oak_log"])
+    // A stack of its own, and what's left.
+    craft(mut rig, steve, "dirt")
+    passes(mut rig, "items entity Steve player.cursor minecraft:diamond[minecraft:count=2,minecraft:custom_data=\{made:1b\}]")
+    passes(mut rig, "items entity Steve player.crafting.0 minecraft:stick[minecraft:count=1]")
+    asks(mut rig, "one of its own", ["crafting 1x1 0 dirt", "crafting 1x1 0 stick"])
+    // All at once, by shift.
+    rig.console(String("clear Steve"))
+    rig.console(String("item replace entity Steve player.crafting.0 with minecraft:dirt 3"))
+    rig.tick_n(1)
+    click(mut rig, steve, 0, 0i16, 0i8, 1)
+    replies(mut rig, "clear Steve minecraft:diamond 0", "6")
+    replies(mut rig, "clear Steve minecraft:stick 0", "3")
+    has_none(mut rig, "items entity Steve player.crafting.* minecraft:dirt")
+
+    // Vanilla's match where it fails.
+    _ = said(mut rig)
+    for (log, problem) in [("spruce", "fault in recipes.match"), ("jungle", "fault in recipes.match"), ("acacia", "not a recipe of minecraft:crafting"), ("cherry", "not a recipe of minecraft:crafting")] {
+        craft(mut rig, steve, "{log}_log")
+        passes(mut rig, "items entity Steve player.cursor minecraft:{log}_planks[minecraft:count=4]")
+        let got = said(mut rig)
+        check(got.contains("crafting 1x1 0 {log}_log") and got.contains(problem), "{log}: {got.join("; ")}")
+    }
+
+    // A crafter.
+    rig.console(String("clear Steve"))
+    rig.console(String("setblock 5 -60 5 minecraft:crafter[orientation=west_up]\{Items:[\{Slot:4b,id:\"minecraft:dirt\",count:1\}]\}"))
+    rig.tick_n(2)
+    rig.console(String("setblock 5 -59 5 minecraft:redstone_block"))
+    rig.tick_n(8)
+    passes(mut rig, "items entity @e[type=minecraft:item,limit=1,nbt=\{Item:\{id:\"minecraft:diamond\"\}\}] contents minecraft:diamond[minecraft:count=2]")
+    let crafter = said(mut rig)
+    check(crafter.contains("crafting 1x1 1 dirt"), "a crafter: {crafter.join("; ")}")
+    rig.console(String("kill @e[type=minecraft:item]"))
+
+    // A smithing table.
+    rig.console(String("setblock 1 -60 1 minecraft:smithing_table"))
+    rig.console(String("item replace entity Steve hotbar.1 with minecraft:iron_sword"))
+    rig.console(String("item replace entity Steve hotbar.2 with minecraft:diamond 2"))
+    rig.tick_n(1)
+    rig.send(steve, use_on(BlockPos { x: 1, y: -60, z: 1 }, 1))
+    rig.tick_n(2)
+    click(mut rig, steve, 1, 32i16, 0i8, 0)
+    click(mut rig, steve, 1, 1i16, 0i8, 0)
+    click(mut rig, steve, 1, 33i16, 0i8, 0)
+    click(mut rig, steve, 1, 2i16, 0i8, 0)
+    let forged = said(mut rig)
+    check(forged.contains("smithing - iron_sword diamond"), "a smithing table: {forged.join("; ")}")
+    click(mut rig, steve, 1, 3i16, 0i8, 0)
+    passes(mut rig, "items entity Steve player.cursor minecraft:golden_sword")
+    rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    rig.console(String("clear Steve"))
+    rig.console(String("kill @e[type=minecraft:item]"))
+
+    // Furnaces, one of them with what it hands on, and a campfire.
+    _ = said(mut rig)
+    rig.console(String("setblock 3 -60 3 minecraft:furnace\{lit_time_remaining:2000s,lit_total_time:2000s,Items:[\{Slot:0b,id:\"minecraft:bone\",count:2\}]\}"))
+    rig.console(String("setblock 5 -60 3 minecraft:furnace\{lit_time_remaining:2000s,lit_total_time:2000s,Items:[\{Slot:0b,id:\"minecraft:raw_iron\",count:1\}]\}"))
+    rig.console(String("setblock 7 -60 3 minecraft:campfire[lit=true]\{Items:[\{Slot:0b,id:\"minecraft:beef\",count:1\}],CookingTimes:[I;0,0,0,0],CookingTotalTimes:[I;30,0,0,0]\}"))
+    rig.tick_n(45)
+    passes(mut rig, "items block 3 -60 3 container.2 minecraft:emerald[minecraft:count=4]")
+    passes(mut rig, "entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:cake\"\}\}]")
+    rig.tick_n(170)
+    passes(mut rig, "items block 5 -60 3 container.2 minecraft:iron_ingot[minecraft:count=1]")
+    let cooked = said(mut rig)
+    var irons = 0
+    for line in cooked { if line == "smelting raw_iron" { irons += 1 } }
+    check(cooked.contains("smelting bone") and cooked.contains("campfire_cooking beef") and irons > 5 and irons < 15, "cooking: {cooked.join("; ")}")
+
+    // Once it's disabled for its faults, vanilla's recipes are as they were.
+    var tries = 0
+    while tries < 10 and rig.server.driver.value!.host.recipe_claims != 0 {
+        craft(mut rig, steve, if tries % 2 == 0 { "spruce_log" } else { "jungle_log" })
+        rig.tick_n(2)
+        tries += 1
+    }
+    check(rig.server.driver.value!.host.recipe_claims == 0, "still claimed after {tries} faults")
+    craft(mut rig, steve, "oak_log")
+    passes(mut rig, "items entity Steve player.cursor minecraft:oak_planks[minecraft:count=4]")
+    craft(mut rig, steve, "dirt")
+    has_none(mut rig, "items entity Steve player.cursor *")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: crafting, a crafter, smithing, a furnace, a campfire and failed calls")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_RECIPES_DIR") {
+        exercise(dir, variable("CALCITE_RECIPES_RUNTIME") ?? panic("no runtime"))
+        return
+    }
+    let prebuilt = variable("CALCITE_RECIPES_FIXTURES")
+    let publish = "CALCITE_BUILD_RECIPES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["chef"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "chef", String(CHEF), "\"providers\", \"commands\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.27"), "building chef needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_recipes").env("CALCITE_RECIPES_DIR", dir.copy()).env("CALCITE_RECIPES_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

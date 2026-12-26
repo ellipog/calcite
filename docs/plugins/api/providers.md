@@ -140,7 +140,7 @@ Rolls of the loot table a claim names.
 
 ## recipes
 
-Recipe matching and results for crafting, smelting, smithing, stonecutting and custom recipe types.
+Recipe matching and results. Claim `minecraft:crafting`, `minecraft:smithing`, `minecraft:smelting`, `minecraft:blasting`, `minecraft:smoking` or `minecraft:campfire_cooking`.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -148,7 +148,7 @@ Recipe matching and results for crafting, smelting, smithing, stonecutting and c
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | Finds the recipe for some inputs. | The op ID, then an NBT compound: `type` and `inputs`. | An NBT compound: `recipe` and `result`, or nothing for no match. |
+| `match` | 0 | Called after vanilla looks for the recipe. The answer is kept until the recipes or the claims change, though a furnace or a campfire asks again after 20 ticks. On failure the host uses vanilla's match, and a recipe with `calcite:by_claim` doesn't match. | The little-endian op ID, then a nameless binary NBT compound: `type` (string) and `inputs`, a list with a saved item stack for each place, always with a count of 1, or an empty compound for an empty place. Crafting has the grid without its empty edges, and its `width` and `height` (ints) and `crafter` (byte, 1 if a crafter asks). Smithing has the template, the base and the addition. Cooking has one item. | Nothing for no match, or a nameless binary NBT compound: `recipe`, the ID of a recipe of this type (string), `result`, the item stack it makes, and for crafting an optional `remaining`, a list of what's left in each place, an empty compound for nothing. Without `remaining` each item leaves what it does in vanilla. |
 
 ## trades
 
