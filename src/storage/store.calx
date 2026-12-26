@@ -503,6 +503,11 @@ pub interface JournalReplay {
     // the journal is to keep with all they build on. `false` where it can't let go of the rest and
     // keeps everything (CAL-2829).
     fn flushed(mut self, held: List<(RecordKind, ChunkPos)>) -> bool { return true }
+
+    // The provider has made durable all the journal ever had for it, and is about to be given what that
+    // can't have, as it closes for good. So the store's own is removed: whether no start can read any of it
+    // (CAL-2948).
+    fn leave(mut self) -> bool { return false }
 }
 
 // How many calls are answered between two steps of a retry, each of which is one call to the
@@ -562,6 +567,10 @@ struct Repair {
     unheld: bool = false
     // Whether the log has said that the journal can't let go of what a flush covers.
     told_stays: bool = false
+    // Whether no start goes by what the journal has of the provider any more, so that may be given what the
+    // journal never had (CAL-2948), and the record of that whose turn it was as an instance faulted.
+    free: bool = false
+    trapped: RecordKey? = none
     // Whether the provider may have something to flush: it was given a write since the last flush it took,
     // whatever it said of that write.
     dirty_since_flush: bool = true
@@ -747,6 +756,7 @@ impl Repair {
         self.taken.clear()
         self.aside_taken.clear()
         self.dirty_since_flush = true
+        self.free = false
     }
 
     // The provider has `revision` of the record, none where it has no record.
@@ -976,9 +986,12 @@ impl Repair {
             err(why) => return some(why),
         }
         if let why = self.expired(began) { return some(why) }
-        let snapshot = match self.journal.snapshot(id) {
-            ok(writes) => writes,
-            err(why) => return some(why),
+        // The one before had made all of the journal durable, and may have newer saves than that by now.
+        let snapshot = if self.free { List<JournalWrite>() } else {
+            match self.journal.snapshot(id) {
+                ok(writes) => writes,
+                err(why) => return some(why),
+            }
         }
         if let why = self.expired(began) { return some(why) }
         instance.inner = self.factory.make()
@@ -1875,24 +1888,83 @@ impl Repair {
     }
 
     // The last flush before the instance is let go of, with one more try of what it refused, in a
-    // third of a call's time at most: why anything of it is in the journal alone, or lost.
-    fn last_flush(mut self, id: StoreId, instance: mut InstanceBox) -> String? {
+    // third of a call's time at most: why anything of it is in the journal alone, or lost. The call
+    // began at `began`.
+    fn last_flush(mut self, id: StoreId, began: Instant, instance: mut InstanceBox) -> String? {
         self.unseal(id, last: true)
         if not self.saves.waiting() { return self.flush(id, mut instance) }
-        let began = unsafe { Instant.now() }
-        self.saves.begin(last: true)
-        while self.saves.in_pass() and unsafe { Instant.now() }.nanos_since(began) < self.bound / 3 {
+        // With the journal gone, nothing is to go in a new one: a start would find the provider past that.
+        if not self.free { self.saves.begin(last: true) }
+        while not self.free and self.saves.in_pass() and unsafe { Instant.now() }.nanos_since(began) < self.bound / 3 {
             self.step(id, mut instance)
             if let why = instance.inner.instance_fault() { return some(why) }
         }
-        let refused = self.flush(id, mut instance)
+        var refused = self.flush(id, mut instance)
         // Another instance takes the place of one that faulted, and gets them.
         if let why = instance.inner.instance_fault() { return some(why) }
+        if refused == none and self.saves.count().aside > 0 {
+            refused = self.give_alone(id, began, mut instance)
+            if let why = instance.inner.instance_fault() { return some(why) }
+        }
         let count = self.saves.count()
         if count.aside > 0 { self.tell(id, RecordKind.Chunk, StoreEvent.SavesLost(count.aside)) }
         if refused != none { return refused }
         if not count.any() { return none }
         return some("the provider refused {count.held + count.aside} saves")
+    }
+
+    // Gives the provider what's in memory alone, as its journal can't be written to the last (CAL-2948), and
+    // has it flush that: why it wouldn't. Only where it has all that the journal has, and no start goes by
+    // that any more: one that did would take these for something else's changes, and not start. Each stays in
+    // memory till the flush, for the instance that takes the place of one that faults.
+    fn give_alone(mut self, id: StoreId, began: Instant, instance: mut InstanceBox) -> String? {
+        if self.unheld or not self.saves.kept().is_empty() { return none }
+        if not self.free { self.free = self.journal.leave() }
+        if not self.free { return none }
+        // One that an instance faulted at comes once the others are flushed, as it may be what it faults on.
+        let trapped = self.trapped
+        var rest = self.saves.alone()
+        if let key = trapped {
+            rest.retain(|other| other != key)
+            if let why = self.give_these(id, rest, began, mut instance) { return some(why) }
+            rest = [key]
+        }
+        return self.give_these(id, rest, began, mut instance)
+    }
+
+    fn give_these(mut self, id: StoreId, keys: List<RecordKey>, began: Instant, instance: mut InstanceBox) -> String? {
+        var given = List<RecordKey>()
+        for key in keys {
+            if unsafe { Instant.now() }.nanos_since(began) >= self.bound / 3 * 2 { break }
+            self.trapped = some(key)
+            let contents = self.saves.contents(key) else continue
+            let (kind, pos) = place_of(key)
+            let prepared = self.prepare(id, kind, pos, contents, Room.Any, mut instance)
+            if let why = instance.inner.instance_fault() { return some(why) }
+            let Prepared.Write(write) = prepared else continue
+            self.dirty_since_flush = true
+            var result = put_in(mut instance, write)
+            // One that takes no changes on what it has gets the whole chunk.
+            if result == RevisionWrite.Conflict {
+                if let entry = write.sections {
+                    if not entry.snapshot {
+                        if let ok(whole) = whole_of(write, entry, contents) { result = put_in(mut instance, whole) }
+                    }
+                }
+            }
+            if let why = instance.inner.instance_fault() { return some(why) }
+            if result != RevisionWrite.Accepted { continue }
+            self.note(key, some(write.provider!.next))
+            given.push(key)
+        }
+        self.trapped = none
+        if given.is_empty() { return none }
+        let refused = self.flush(id, mut instance)
+        if let why = instance.inner.instance_fault() { return some(why) }
+        if let why = refused { return some(why) }
+        for key in given { self.saves.drop_aside(key) }
+        self.tell_taken(id)
+        return none
     }
 }
 
@@ -2169,6 +2241,9 @@ enum Call {
     Retry(bool)
     // The records whose saves the journal is to keep.
     Kept
+    // No start goes by what the saver's journal has of the provider, so that gets what's in memory alone as
+    // it closes.
+    Free
     Revision(ChunkPos)
     Presence(ChunkPos)
     Regions
@@ -2195,7 +2270,7 @@ impl Call {
             Call.SaveAll(items, _) => if only_deletes(items) { "delete" } else { "save" },
             Call.Prepare(_, _, _) => "load",
             Call.Give(write, _, _) => if write.nbt == none and not write.by_section() { "delete" } else { "save" },
-            Call.PutAside(_, _, _) | Call.Aside(_) | Call.Retry(_) | Call.Kept => "save",
+            Call.PutAside(_, _, _) | Call.Aside(_) | Call.Retry(_) | Call.Kept | Call.Free => "save",
             Call.Presence(_) => "presence",
             Call.Regions => "regions",
             Call.Flush => "flush",
@@ -2243,6 +2318,8 @@ struct Request {
     // it gives up on the call: whichever takes it first decides (CAL-1886).
     gate: Receiver<bool>
     epoch: u64 = 0
+    // From the saver, which has no kind of its own: a kind that's drained stays so.
+    guest: bool = false
 }
 
 /// The thread a world and dimension's instance lives on.
@@ -2294,8 +2371,11 @@ impl Task for StoreService {
                 if open { opened = none }
                 // Answered with no call to the instance, which stays closed where it is.
                 if let Call.Aside(force) = req.call { live.unseal(self.id, last: force) }
+                if let Call.Free = req.call { live.free = true }
                 let asked: Answer? = match req.call {
-                    Call.Kept => some(Answer.Kept(live.saves.kept().map(|key| place_of(key)))),
+                    // It has more to keep than it holds where one couldn't be, and can't say what.
+                    Call.Kept => some(if live.unheld { Answer.Done(none) } else { Answer.Kept(live.saves.kept().map(|key| place_of(key))) }),
+                    Call.Free => some(Answer.Done(none)),
                     // A record that can't be read as the store ended isn't said to be damaged.
                     Call.Load(pos) => live.lacks(kind, pos),
                     Call.PutAside(pos, contents, room) => some(Answer.Done(if live.keep(self.id, kind, pos, contents.copy(), room) { none } else { some(String(NO_ROOM)) })),
@@ -2330,7 +2410,20 @@ impl Task for StoreService {
             if letting_go {
                 var why: String? = none
                 if open and (drained | (ALL_KINDS ^ held)) == ALL_KINDS {
-                    why = if let live = mut repair { live.last_flush(self.id, mut instance) } else { instance.inner.flush() }
+                    let began = unsafe { Instant.now() }
+                    why = if let live = mut repair { live.last_flush(self.id, began, mut instance) } else { instance.inner.flush() }
+                    if let live = mut repair {
+                        // What's in memory alone is nowhere else, so another instance gets it, once.
+                        if let fault = instance.inner.instance_fault() {
+                            if live.saves.count().aside > 0 {
+                                live.note_fault(fault)
+                                live.after_timeout(self.id, mut instance, mut open)
+                                why = live.last_flush(self.id, began, mut instance)
+                                let left = live.saves.count().aside
+                                if instance.inner.instance_fault() != none and left > 0 { live.tell(self.id, RecordKind.Chunk, StoreEvent.SavesLost(left)) }
+                            }
+                        }
+                    }
                     if let live = mut repair {
                         live.publish()
                         if health_now(mut live.health, live.bound).fault != none {
@@ -2373,7 +2466,8 @@ impl Task for StoreService {
                 }
                 continue
             }
-            drained &= ALL_KINDS ^ kind.bit()
+            // With the saver's calls after a stop drained the chunks, the instance would never be let go of.
+            if not open or not req.guest { drained &= ALL_KINDS ^ kind.bit() }
             if not open {
                 opened = instance.inner.open(self.id.copy())
                 open = opened == none
@@ -2485,6 +2579,7 @@ impl Task for StoreService {
                 Call.Regions => Answer.Regions(if let live = repair { live.regions(kind, mut instance) } else { instance.inner.regions(kind) }),
                 Call.Flush => Answer.Done(if let live = mut repair { live.flush(self.id, mut instance) } else { instance.inner.flush() }),
                 Call.Kept => Answer.Kept([]),
+                Call.Free => Answer.Done(some(String("the store requires a recoverable worker"))),
                 Call.Drain | Call.Release => Answer.Done(none),
             }
             if let why = instance.inner.instance_fault() {
@@ -2654,7 +2749,7 @@ impl InstanceLink {
     }
 }
 
-fn ask_live(health: mut Receiver<Health>, to: mut Sender<Request>, untold: mut StoreLine?, id: StoreId, kind: RecordKind, bound: u64, call: own Call) -> Answer? {
+fn ask_live(health: mut Receiver<Health>, to: mut Sender<Request>, untold: mut StoreLine?, id: StoreId, kind: RecordKind, bound: u64, call: own Call, guest: bool = false) -> Answer? {
     let current = health_now(mut health, bound)
     let stopping = match call {
         Call.Drain | Call.Release => true,
@@ -2675,7 +2770,7 @@ fn ask_live(health: mut Receiver<Health>, to: mut Sender<Request>, untold: mut S
     var give = gate.sender()
     give.send(true)
     let began = unsafe { Instant.now() }
-    to.send(Request { kind: kind, call: call, reply: back.sender(), gate: gate.share(), epoch: epoch })
+    to.send(Request { kind: kind, call: call, reply: back.sender(), gate: gate.share(), epoch: epoch, guest: guest })
     if let answer = unsafe { back.wait_for(wait_ns) } { return some(answer) }
     if unsafe { Instant.now() }.nanos_since(began) < wait_ns { return none }
     var (state, put) = take_health(mut health)
@@ -3683,7 +3778,7 @@ pub fn checkpoint_contents(pos: ChunkPos, bytes: List<u8>?, lines: mut List<Entr
 impl ProviderCheckpoint {
     fn ask(mut self, kind: RecordKind, call: own Call, lines: mut List<Entry>) -> Answer? {
         var untold: StoreLine? = none
-        let answer = ask_live(mut self.health, mut self.to, mut untold, self.id, kind, self.bound, call)
+        let answer = ask_live(mut self.health, mut self.to, mut untold, self.id, kind, self.bound, call, guest: true)
         if let line = untold { lines.push(store_error(line)) }
         take_lines(mut self.health, mut lines)
         return answer
@@ -3781,6 +3876,12 @@ impl ProviderCheckpoint {
             some(Answer.Kept(given)) => some(given.copy()),
             _ => none,
         }
+    }
+
+    /// No start goes by what the saver's journal has of the provider, `mark_dimension_past`. So as the store
+    /// closes, the provider gets what's in memory alone (CAL-2948).
+    pub fn free(mut self, lines: mut List<Entry>) {
+        _ = self.ask(RecordKind.Chunk, Call.Free, mut lines)
     }
 
     /// Has the provider make what it took durable: why it couldn't.
