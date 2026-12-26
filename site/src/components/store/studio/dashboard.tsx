@@ -65,7 +65,7 @@ export function Dashboard() {
 									<b>{labelOf(p.id, projects)}</b>
 									<small>
 										{version && `v${version} `}
-										{p.port && d.tabs.ports}
+										{p.port && d.port.tag}
 									</small>
 								</span>
 								<StatusMark status={p.status} />

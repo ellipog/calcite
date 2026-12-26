@@ -6,7 +6,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
-import { projectPath, tabPath } from '@/lib/store/config';
+import { projectPath, STORE_BASE } from '@/lib/store/config';
 import { tagLabel } from '@/lib/store/format';
 import { tagsOf } from '@/lib/store/search';
 import { useStore } from './context';
@@ -72,7 +72,7 @@ export function Tags({ project, limit, onTag }: { project: Project; limit: numbe
 				{tagLabel(d, t)}
 			</button>
 		) : (
-			<Link key={t} className="tag" href={`${href(tabPath(project.tab))}?tag=${encodeURIComponent(t)}`}>
+			<Link key={t} className="tag" href={`${href(STORE_BASE)}?tag=${encodeURIComponent(t)}`}>
 				{tagLabel(d, t)}
 			</Link>
 		);
@@ -81,7 +81,7 @@ export function Tags({ project, limit, onTag }: { project: Project; limit: numbe
 		<div className="keywords">
 			{all.slice(0, limit).map(tag)}
 			{more && (
-				<Link href={href(projectPath(project.tab, project.id))} title={all.slice(limit).map((t) => tagLabel(d, t)).join(', ')}>
+				<Link href={href(projectPath(project.id))} title={all.slice(limit).map((t) => tagLabel(d, t)).join(', ')}>
 					+{all.length - limit}
 				</Link>
 			)}
@@ -99,7 +99,7 @@ export function AllTags({ project }: { project: Project }) {
 	return (
 		<div className="keywords">
 			{shown.map((t) => (
-				<Link key={t} className="tag" href={`${href(tabPath(project.tab))}?tag=${encodeURIComponent(t)}`}>
+				<Link key={t} className="tag" href={`${href(STORE_BASE)}?tag=${encodeURIComponent(t)}`}>
 					{tagLabel(d, t)}
 				</Link>
 			))}

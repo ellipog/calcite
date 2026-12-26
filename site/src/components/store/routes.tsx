@@ -35,44 +35,40 @@ export function browsePage(tab: Tab) {
 		const { locale } = await params;
 		if (!isLocale(locale)) notFound();
 		await connection();
-		const [{ projects, asOf }, shelves, event] = await Promise.all([catalogue(undefined, locale), featured(tab), currentEvent(tab)]);
+		const [{ projects, asOf }, shelves, event] = await Promise.all([catalogue(undefined, locale), featured(), currentEvent()]);
 		return (
 			<StoreCatalogueData asOf={asOf}>
-				<Shop tab={tab} projects={projects[tab]} shelves={shelves} event={event} />
+				<Shop tab={tab} projects={projects} shelves={shelves} event={event} />
 			</StoreCatalogueData>
 		);
 	};
 }
 
-export function projectMetadata(tab: Tab) {
-	return async ({ params }: ProjectParams): Promise<Metadata> => {
-		const { locale, id } = await params;
-		if (!isLocale(locale)) return {};
-		const p = await findProject(tab, id, undefined, locale);
-		if (!p) return {};
-		return meta({ title: p.name, description: snippet(p.listing.directory.summary), path: projectPath(tab, id), locale });
-	};
+export async function projectMetadata({ params }: ProjectParams): Promise<Metadata> {
+	const { locale, id } = await params;
+	if (!isLocale(locale)) return {};
+	const p = await findProject(id, undefined, locale);
+	if (!p) return {};
+	return meta({ title: p.name, description: snippet(p.listing.directory.summary), path: projectPath(id), locale });
 }
 
-export function projectPage(tab: Tab) {
-	return async function Project({ params }: ProjectParams) {
-		const { locale, id } = await params;
-		if (!isLocale(locale)) notFound();
-		const p = await findProject(tab, id, undefined, locale);
-		if (!p) notFound();
-		const [publisher, { projects }] = await Promise.all([findPublisher(p.listing.publisher).catch(() => null), catalogue(undefined, locale)]);
-		const names = Object.fromEntries([...projects.plugins, ...projects.ports].map(({ id, name }) => [id, name]));
-		return (
-			<StoreCatalogueData names={names}>
-				<ProjectPage project={p} publisher={publisher} description={p.listing.description ? <Rich markdown={p.listing.description} /> : null} />
-			</StoreCatalogueData>
-		);
-	};
+export async function projectPage({ params }: ProjectParams) {
+	const { locale, id } = await params;
+	if (!isLocale(locale)) notFound();
+	const p = await findProject(id, undefined, locale);
+	if (!p) notFound();
+	const [publisher, { projects }] = await Promise.all([findPublisher(p.listing.publisher).catch(() => null), catalogue(undefined, locale)]);
+	const names = Object.fromEntries(projects.map(({ id, name }) => [id, name]));
+	return (
+		<StoreCatalogueData names={names}>
+			<ProjectPage project={p} publisher={publisher} description={p.listing.description ? <Rich markdown={p.listing.description} /> : null} />
+		</StoreCatalogueData>
+	);
 }
 
 const allCreators = async (locale: Locale) => {
 	const { projects, asOf } = await catalogue(undefined, locale);
-	return { asOf, creators: creatorsOf([...projects.plugins, ...projects.ports]) };
+	return { asOf, creators: creatorsOf(projects) };
 };
 
 export async function creatorsMetadata({ params }: LocaleParams): Promise<Metadata> {
