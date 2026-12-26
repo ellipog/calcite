@@ -371,3 +371,40 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en. |
 
 Resultat: [`handle:entity`](README.md#handles). Entiteten.
+
+## entity_filter
+
+Lager et filter for entiteter mens pluginen lastes inn, eller finner det den laget da med samme `spec`. En entitet slipper gjennom når den oppfyller alle nøklene som er gitt. `types` er en liste med ID-er for entitetstyper, der én holder. `type_tag` er en tagg for entitetstyper, uten `#`. `category` er en mob-kategori, for eksempel `monster`, `creature` eller `misc`. Uten nøkler slipper alle gjennom. ID-er uten navnerom er vanillas. En type eller tagg serveren ikke har, treffer ingenting og logges én gang. Tagger leses på nytt etter `/reload`. Returnerer `bad_argument` for en ukjent nøkkel eller kategori, `budget_exceeded` ved mer enn 64 filtre i én plugin, og etter innlasting `not_found` for et filter pluginen aldri laget. Filteret til en annen plugin gir `stale_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | region, global, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `spec` | `bytes` | En sammensatt NBT-tagg med det som skal finnes: `types`, `type_tag` og `category`, alle valgfrie. |
+
+Resultat: [`handle:filter`](README.md#handles). Filteret. Samme `spec` gir alltid det samme.
+
+## entity_matches
+
+Om en entitet, spiller eller ikke, slipper gjennom et filter.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.27 | region, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i denne regionen. |
+| `filter` | [`handle:filter`](README.md#handles) | Filteret, et av pluginens egne. |
+
+Resultat: `bool`. Om den slipper gjennom.

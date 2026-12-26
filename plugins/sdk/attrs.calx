@@ -8,7 +8,7 @@
 //   `calcite_v1_on_load` registers each part, and `calcite_v1_on_call` hands each call to the part
 //   it's for.
 // - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block`,
-//   `@permission` and `@service_fn` go on structs; `@command`, `@on`, `@override`, `@goal`,
+//   `@permission`, `@entity_filter` and `@service_fn` go on structs; `@command`, `@on`, `@override`, `@goal`,
 //   `@every`, `@task`, `@io`, `@export_fn`, `@rpc_method` and `@migrate` on functions; and
 //   `@export_service` on either. Each attributed declaration but a `@service_fn` is a part, and a
 //   function's part is a struct named after it in UpperCamelCase, `sethome` making `Sethome`. An
@@ -803,6 +803,76 @@ pub fn permission(decl: StructDecl, node: String, default: Access = Access.Every
     return out
 }
 
+// --- @entity_filter ------------------------------------------------------------------------------
+
+// The categories mobs spawn in, and `misc`, which is every other entity's.
+fn entity_categories() -> List<str> {
+    return ["monster", "creature", "ambient", "axolotls", "underground_water_creature", "water_creature", "water_ambient", "misc"]
+}
+
+/// Which entities the plugin wants: those of one of `types`, names between commas such as
+/// `"zombie, husk"`, in the entity type tag `type_tag`, such as `skeletons`, and in the mob
+/// `category`, such as `monster`. An entity has to meet each one given. Goes on an empty struct,
+/// which gets `has`, whether an entity passes, and `filter`, the filter itself. `@on` takes the
+/// struct's name as its `filter`. The plugin lists it among its parts.
+@attribute
+pub fn entity_filter(decl: StructDecl, types: String = "", type_tag: String = "", category: String = "") -> Generated ! String {
+    var ids = List<String>()
+    for part in types.split(",") {
+        let id = part.trim().copy()
+        if id.is_empty() {
+            if types.is_empty() { continue }
+            fail "`@entity_filter`'s types are IDs between commas, such as `zombie, husk`, not `{types}`"
+        }
+        if not valid_id(id.copy()) {
+            fail "`@entity_filter`'s types are IDs between commas, such as `zombie, husk`, and `{id}` isn't one"
+        }
+        ids.push(quote(id))
+    }
+    if type_tag.starts_with("#") {
+        fail "`@entity_filter`'s tag is written without its `#`: `{type_tag[1..]}`"
+    }
+    if not valid_id(type_tag.copy()) {
+        fail "`@entity_filter`'s tag is an entity type tag's ID, such as `skeletons`, not `{type_tag}`"
+    }
+    if not category.is_empty() and not entity_categories().any(|c| c == category) {
+        fail "`@entity_filter`'s category is one of {entity_categories().join(", ")}, not `{category}`"
+    }
+    if ids.is_empty() and type_tag.is_empty() and category.is_empty() {
+        fail "`@entity_filter` needs `types`, a `type_tag` or a `category`, as without one it takes every entity"
+    }
+    var g = Gen.new(decl.name)
+    g.use_kit("LiveCtx")
+    g.use_kit("Part")
+    g.use_kit("entity_filter as filter_of")
+    for s in ["AbiError", "Entity", "Filter", "GlobalCtx", "RegionCtx"] {
+        g.use_sdk(String(s))
+    }
+    let n = decl.name.copy()
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        impl #{n} {
+            /// The filter.
+            pub fn filter<C: LiveCtx>(c: C) -> Filter ! AbiError {
+                return try filter_of(c, [#{ids.map(|id| "String({id})").join(", ")}], String(#{quote(type_tag)}), String(#{quote(category)}))
+            }
+
+            /// Whether the entity `e` passes it.
+            pub fn has(c: RegionCtx, e: Entity) -> bool ! AbiError {
+                return try c.entity_matches(e, try #{n}.filter(c))
+            }
+        }
+
+        impl Part for #{n} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                _ = try #{n}.filter(ctx)
+            }
+        }
+        "#)
+    return out
+}
+
 // --- @command ------------------------------------------------------------------------------------
 
 /// A command, `name`, run by the function: its first parameter the context, `ctx: RegionCtx` for a
@@ -1038,7 +1108,7 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
 /// isn't loaded or defines no such event, the plugin doesn't load, or with `optional`, the handler
 /// isn't subscribed.
 @attribute
-pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, optional: bool = false) -> Generated ! String {
+pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, optional: bool = false, filter: String = "") -> Generated ! String {
     let scope = try scope_of(decl, "@on")
     if decl.params.len() != 2 or type_name(decl.params[1].ty) != "Event" {
         fail "`@on` goes on `fn {decl.name}(ctx: {scope}, e: Event)`"
@@ -1048,6 +1118,9 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
         Priority.Normal => "PRIORITY_NORMAL",
         Priority.Late => "PRIORITY_LATE",
         Priority.Observe => "PRIORITY_OBSERVE",
+    }
+    if not filter.is_empty() and not filtered_events().any(|e| e == name) {
+        fail "`filter` is for the events about entities, {filtered_events().join(", ")}, and `{name}` isn't one"
     }
     if name.contains(":") {
         return try on_plugin_event(decl, name, scope, String(prio), optional)
@@ -1075,6 +1148,33 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "an `@on` handler", "it never runs"))
     out.add(g.imports())
+    // One subscription takes one filter, so a second handler at its priority is refused, where
+    // handlers without filters share theirs.
+    if not filter.is_empty() {
+        out.add(#"
+        /// The part of the `#{name}` handler `#{decl.name}`, for the entities of `#{filter}`.
+        pub struct #{part} {}
+
+        impl Part for #{part} {
+            fn part_subscribe(ctx: GlobalCtx, events: mut Map<u32, u32>) ! AbiError {
+                _ = try ctx.event_subscribe_filtered(#{constant}, #{prio}, try #{filter}.filter(ctx))
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                let event = u64(#{constant})
+                if kind != CALL_KIND_EVENT or (target != event and target != (event | ((u64(#{prio}) + 1) << 32))) {
+                    return none
+                }
+                let ev = match Event.read(#{constant}, data) {
+                    ok(v) => v,
+                    err(_) => return some(-14),
+                }
+                #{status_call(decl, "{decl.name}({ctx_of(scope)}, ev)")}
+            }
+        }
+        "#)
+        return out
+    }
     out.add(#"
         /// The part of the `#{name}` handler `#{decl.name}`.
         pub struct #{part} {}
@@ -3627,4 +3727,8 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
         }
         "#)
     return out
+}
+
+fn filtered_events() -> List<str> {
+    return ["entity_death", "player_attack_entity", "player_interact_entity", "effect_apply", "projectile_hit", "portal_use"]
 }

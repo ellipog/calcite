@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 26u
-#define CALCITE_V1_ABI_VERSION 0x1001au
-#define CALCITE_V1_FN_COUNT 427u
+#define CALCITE_V1_ABI_MINOR 27u
+#define CALCITE_V1_ABI_VERSION 0x1001bu
+#define CALCITE_V1_FN_COUNT 430u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -176,6 +176,7 @@ extern "C" {
 #define CALCITE_V1_HANDLE_PROVIDER 15u
 #define CALCITE_V1_HANDLE_COMMAND 16u
 #define CALCITE_V1_HANDLE_RPC_METHOD 17u
+#define CALCITE_V1_HANDLE_FILTER 18u
 
 #define CALCITE_V1_LOG_LEVEL_TRACE 0u
 #define CALCITE_V1_LOG_LEVEL_DEBUG 1u
@@ -2292,6 +2293,9 @@ typedef struct CalciteHostV1 {
     int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
     int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
     int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*entity_filter)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+    int32_t (*event_subscribe_filtered)(void* host, uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+    int32_t (*entity_matches)(void* host, uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4252,6 +4256,26 @@ CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_invent
  * `stale_handle` for another connection. (ID 426)
  */
 CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+/* Makes a filter for entities while the plugin loads, or finds the one it made then from the same
+ * `spec`. An entity passes when it meets every key given. `types` is a list of entity type IDs,
+ * any of which will do. `type_tag` is an entity type tag, without its `#`. `category` is a mob
+ * category, such as `monster`, `creature` or `misc`. Without keys every entity passes. IDs without
+ * a namespace are vanilla's. A type or tag the server doesn't have matches nothing, and is logged
+ * once. Tags are read again after `/reload`. Returns `bad_argument` for a key or category it
+ * doesn't know, `budget_exceeded` past 64 filters in one plugin, and after load `not_found` for a
+ * filter the plugin never made. Another plugin's filter is `stale_handle`. (ID 427)
+ */
+CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+/* Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
+ * for the others. It works for `entity_death`, `player_attack_entity`, `player_interact_entity`,
+ * `effect_apply`, `projectile_hit` and `portal_use`, and returns `bad_argument` for other events.
+ * For `projectile_hit` the filter looks at the projectile, not at what it hits. A plugin can
+ * subscribe to an event once at each priority, with a filter or without: a second time returns
+ * `conflict`. (ID 428)
+ */
+CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+/* Whether an entity, a player or not, passes a filter. (ID 429) */
+CALCITE_V1_IMPORT("entity_matches") int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

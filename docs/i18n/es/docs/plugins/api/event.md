@@ -149,3 +149,23 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 Resultado: [`enum:EventFlag`](types.md#eventflag). Los bits de `EventFlag`.
+
+## event_subscribe_filtered
+
+Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo que su manejador no se llama para las demás. Funciona con `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` y `portal_use`, y devuelve `bad_argument` para otros eventos. Con `projectile_hit`, el filtro mira el proyectil, no aquello en lo que impacta. Un plugin puede suscribirse a un evento una vez por prioridad, con filtro o sin él: la segunda devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 428 | 1.27 | global, solo durante la carga | `events` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `event` | `event` | El ID del evento. |
+| `priority` | [`enum:Priority`](types.md#priority) | Cuándo se ejecuta el manejador. |
+| `filter` | [`handle:filter`](README.md#handles) | El filtro, uno de este plugin. |
+
+Resultado: [`handle:subscription`](README.md#handles). La suscripción.

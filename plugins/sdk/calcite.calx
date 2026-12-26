@@ -14,13 +14,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 26
+pub const ABI_MINOR: u32 = 27
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x1001a
+pub const ABI_VERSION: u32 = 0x1001b
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 427
+pub const FN_COUNT: u32 = 430
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 82
 /// How many providers the ABI defines.
@@ -306,6 +306,8 @@ pub const HANDLE_PROVIDER: u32 = 15
 pub const HANDLE_COMMAND: u32 = 16
 /// The `rpc_method` handle kind. A method registered on the management server's JSON-RPC API.
 pub const HANDLE_RPC_METHOD: u32 = 17
+/// The `filter` handle kind. Which entities a plugin wants, made as it loads.
+pub const HANDLE_FILTER: u32 = 18
 
 /// `LogLevel.trace`: Detail for tracing a problem.
 pub const LOG_LEVEL_TRACE: u32 = 0
@@ -2299,6 +2301,13 @@ pub struct Command {
 /// A method registered on the management server's JSON-RPC API. A `rpc_method` handle, which can be
 /// stored and sent.
 pub struct RpcMethod {
+    /// The handle's bits.
+    pub raw: u64
+}
+
+/// Which entities a plugin wants, made as it loads. A `filter` handle, valid only in the invocation
+/// that gave it.
+pub struct Filter {
     /// The handle's bits.
     pub raw: u64
 }
@@ -10122,6 +10131,33 @@ fn do_connection_resend_chunk(token: u64, connection: Connection, chunk_x: i32, 
     }
 }
 
+fn do_entity_filter(token: u64, spec: List<u8>) -> Filter ! AbiError {
+    var out: u64 = 0
+    let status = abi.entity_filter(token, spec, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return Filter { raw: out }
+}
+
+fn do_event_subscribe_filtered(token: u64, event: u32, priority: u32, filter: Filter) -> Subscription ! AbiError {
+    var out: u64 = 0
+    let status = abi.event_subscribe_filtered(token, event, priority, filter.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return Subscription { raw: out }
+}
+
+fn do_entity_matches(token: u64, entity: Entity, filter: Filter) -> bool ! AbiError {
+    var out = false
+    let status = abi.entity_matches(token, entity.raw, filter.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -11594,6 +11630,24 @@ impl RegionCtx {
     pub fn inventory_set_virtual_interactive(self, inventory: Inventory, put: u64, take: u64) ! AbiError {
         try do_inventory_set_virtual_interactive(self.token, inventory, put, take)
     }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Whether an entity, a player or not, passes a filter.
+    pub fn entity_matches(self, entity: Entity, filter: Filter) -> bool ! AbiError {
+        return try do_entity_matches(self.token, entity, filter)
+    }
 }
 
 impl GlobalCtx {
@@ -12807,6 +12861,29 @@ impl GlobalCtx {
     /// the plugin loads.
     pub fn world_game_rule(self, world: World, rule: String) -> String ! AbiError {
         return try do_world_game_rule(self.token, world, rule)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Subscribes the plugin to an event for the entities a filter takes, so its handler isn't
+    /// called for the others. It works for `entity_death`, `player_attack_entity`,
+    /// `player_interact_entity`, `effect_apply`, `projectile_hit` and `portal_use`, and returns
+    /// `bad_argument` for other events. For `projectile_hit` the filter looks at the projectile,
+    /// not at what it hits. A plugin can subscribe to an event once at each priority, with a filter
+    /// or without: a second time returns `conflict`.
+    pub fn event_subscribe_filtered(self, event: u32, priority: u32, filter: Filter) -> Subscription ! AbiError {
+        return try do_event_subscribe_filtered(self.token, event, priority, filter)
     }
 }
 
@@ -17941,5 +18018,23 @@ impl LiveCtx {
     /// that's already open.
     pub fn inventory_set_virtual_interactive(self, inventory: Inventory, put: u64, take: u64) ! AbiError {
         try do_inventory_set_virtual_interactive(self.token, inventory, put, take)
+    }
+
+    /// Makes a filter for entities while the plugin loads, or finds the one it made then from the
+    /// same `spec`. An entity passes when it meets every key given. `types` is a list of entity
+    /// type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`.
+    /// `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every
+    /// entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have
+    /// matches nothing, and is logged once. Tags are read again after `/reload`. Returns
+    /// `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in
+    /// one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's
+    /// filter is `stale_handle`.
+    pub fn entity_filter(self, spec: List<u8>) -> Filter ! AbiError {
+        return try do_entity_filter(self.token, spec)
+    }
+
+    /// Whether an entity, a player or not, passes a filter.
+    pub fn entity_matches(self, entity: Entity, filter: Filter) -> bool ! AbiError {
+        return try do_entity_matches(self.token, entity, filter)
     }
 }

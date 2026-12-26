@@ -1,0 +1,379 @@
+/// Entity filters select the handlers that hear about deaths, attacks and interactions.
+/// Record both guest runtimes and replay with one and four workers.
+module test.plugin_entity_filters
+
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE}
+import plugin.loader.{Notice}
+import plugin.notices.{why}
+import protocol.play.{ServerboundAttack, ServerboundInteract}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.time.{Instant}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+
+// Hears of what its filters take.
+const CENSUS: str = #"
+import calcite.{AbiError, EVENT_CHUNK_LOAD, EVENT_ENTITY_DEATH, EntitySnapshot, Filter, GlobalCtx, LOG_LEVEL_INFO, PRIORITY_NORMAL, RegionCtx, RegistryEntry}
+import calcite.attrs.{Priority, entity_filter, on, plugin}
+import calcite.kit.{Event, Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "census", api: "1.27")
+pub struct Census {
+    farm: Farm
+    undead: Undead
+    loose: Loose
+    sand: Sand
+    monsters: Monsters
+    people: People
+    crystals: Crystals
+    tries: Tries
+    died: Died
+    hit: Hit
+    hit_player: HitPlayer
+    used: Used
+}
+
+// `no_such_beast` is no type here, which is logged and takes nothing away from the others.
+@entity_filter(types: "pig, minecraft:cow, no_such_beast")
+pub struct Farm {}
+
+@entity_filter(types: "zombie, skeleton, cow", type_tag: "skeletons", category: "monster")
+pub struct Undead {}
+
+@entity_filter(types: "item, experience_orb, arrow, oak_boat, armor_stand")
+pub struct Loose {}
+
+@entity_filter(types: "falling_block")
+pub struct Sand {}
+
+@entity_filter(category: "monster")
+pub struct Monsters {}
+
+@entity_filter(types: "player")
+pub struct People {}
+
+@entity_filter(types: "end_crystal")
+pub struct Crystals {}
+
+fn status(e: AbiError?) -> String {
+    let problem = e else return String("ok")
+    return "{problem.code}"
+}
+
+fn filtered(ctx: GlobalCtx, snbt: String) -> String {
+    let tag = parse_snbt(snbt.copy())!
+    return match ctx.entity_filter(to_bytes(tag)) {
+        ok(_) => String("ok"),
+        err(e) => status(some(e)),
+    }
+}
+
+fn subscribed(ctx: GlobalCtx, event: u32, priority: u32, filter: Filter) -> String {
+    return match ctx.event_subscribe_filtered(event, priority, filter) {
+        ok(_) => String("ok"),
+        err(e) => status(some(e)),
+    }
+}
+
+pub struct Tries {}
+
+impl Part for Tries {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var out = List<String>()
+        // Asked for twice, in another order and with whole names, it's one filter.
+        let farm = try Farm.filter(ctx)
+        let again = try ctx.entity_filter(to_bytes(parse_snbt(String("\{types:['cow','minecraft:no_such_beast','minecraft:pig','pig']\}"))!))
+        out.push(if farm.raw == again.raw { String("same") } else { String("other") })
+        for snbt in ["\{types:'pig'\}", "\{types:[1]\}", "\{type:['pig']\}", "\{category:'monsters'\}", "\{type_tag:'#skeletons'\}", "\{type_tag:1\}", "[]"] {
+            out.push(filtered(ctx, String(snbt)))
+        }
+        out.push(match ctx.entity_filter([10u8, 1u8]) {
+            ok(_) => String("ok"),
+            err(e) => status(some(e)),
+        })
+        out.push(subscribed(ctx, EVENT_CHUNK_LOAD, PRIORITY_NORMAL, farm))
+        out.push(subscribed(ctx, EVENT_ENTITY_DEATH, 9, farm))
+        out.push(subscribed(ctx, EVENT_ENTITY_DEATH, PRIORITY_NORMAL, Filter { raw: 0 }))
+        out.push(subscribed(ctx, EVENT_ENTITY_DEATH, PRIORITY_NORMAL, Filter { raw: farm.raw + 1000 }))
+        try ctx.log(LOG_LEVEL_INFO, "load {out.join(" ")}")
+    }
+
+    // Runs after the parts listed before it, and before the handlers.
+    fn part_subscribe(ctx: GlobalCtx, events: mut Map<u32, u32>) ! AbiError {
+        let people = try People.filter(ctx)
+        let first = subscribed(ctx, EVENT_ENTITY_DEATH, 3, people)
+        let second = subscribed(ctx, EVENT_ENTITY_DEATH, 3, try Farm.filter(ctx))
+        let plain = match ctx.event_subscribe(EVENT_ENTITY_DEATH, 3) {
+            ok(_) => String("ok"),
+            err(e) => status(some(e)),
+        }
+        // As many as a plugin may make, and no more.
+        var made = 0
+        var last = String()
+        for at in 0..100 {
+            last = filtered(ctx, "\{types:['pig','spare:{at}']\}")
+            if last != "ok" { break }
+            made += 1
+        }
+        try ctx.log(LOG_LEVEL_INFO, "subscribe {first} {second} {plain} {made} {last}")
+    }
+}
+
+fn kind(ctx: RegionCtx, s: EntitySnapshot) -> String ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: s.kind })).replace("minecraft:", "")
+}
+
+@on("entity_death", filter: "Monsters")
+pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.entity("entity") else fail AbiError { code: -1 }
+    assert(try Monsters.has(ctx, entity))
+    assert(not (try Farm.has(ctx, entity)))
+    let name = try kind(ctx, try ctx.entity_snapshot(entity))
+    assert((try Undead.has(ctx, entity)) == (name == "skeleton"))
+    try ctx.log(LOG_LEVEL_INFO, "{name} died")
+}
+
+@on("player_attack_entity", filter: "Farm")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.entity("entity") else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "hit {try kind(ctx, try ctx.entity_snapshot(entity))}")
+}
+
+@on("player_attack_entity", priority: Priority.Observe, filter: "People")
+pub fn hit_player(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.entity("entity") else fail AbiError { code: -1 }
+    assert(try People.has(ctx, entity))
+    try ctx.log(LOG_LEVEL_INFO, "hit {try kind(ctx, try ctx.entity_snapshot(entity))}")
+}
+
+@on("player_interact_entity", filter: "Farm")
+pub fn used(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.entity("entity") else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "used {try kind(ctx, try ctx.entity_snapshot(entity))}")
+}
+"#
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            Notice.Reloaded(_, _, _, _, _) => out.push(String("reloaded")),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
+    let got = heard(mut rig)
+    assert(got.join(", ") == row, "expected [{row}], got {got}")
+    trace.extend(got)
+}
+
+fn settled(rig: mut Rig) {
+    for c in 0..rig.clients.len() {
+        if not rig.clients[c].closed { rig.accept_pending(c) }
+    }
+}
+
+fn summoned(rig: mut Rig, kind: str, x: f64, z: f64, nbt: str = "NoAI:1b") -> i32 {
+    let before = rig.clients[0].seen.len()
+    rig.console("summon minecraft:{kind} {x} -60 {z} \{{nbt}\}")
+    rig.tick()
+    assert(rig.clients[0].seen.len() > before, "no {kind} was seen")
+    return rig.clients[0].seen[before]
+}
+
+fn prepared(rig: mut Rig) {
+    _ = rig.join("Steve")
+    rig.console("op Steve")
+    for rule in ["spawn_mobs false", "random_tick_speed 0", "mob_drops false", "entity_drops false"] { rig.console("gamerule {rule}") }
+    rig.console("difficulty normal")
+    rig.console("time set 18000")
+    rig.console("gamemode creative Steve")
+    rig.console("fill -8 -61 -8 15 -61 15 minecraft:stone")
+    rig.console("fill -8 -60 -8 15 -55 15 minecraft:air")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.tick()
+    settled(mut rig)
+}
+
+fn loads(told: List<String>) {
+    let bad = STATUS_BAD_ARGUMENT
+    assert(told.contains("load same {bad} {bad} {bad} {bad} {bad} {bad} {bad} {STATUS_BAD_LAYOUT} {bad} {bad} {STATUS_BAD_HANDLE} {STATUS_STALE_HANDLE}"), "{told}")
+    // Seven filters are its own, and the rest of the 64 were made here.
+    assert(told.contains("subscribe ok {STATUS_CONFLICT} {STATUS_CONFLICT} 57 {STATUS_BUDGET_EXCEEDED}"), "{told}")
+}
+
+fn loaded(rig: mut Rig, trace: mut List<String>) {
+    let told = heard(mut rig)
+    trace.extend(told.copy())
+    let missing = told.filter(|l| l.contains("names what this server doesn't have") and l.contains("minecraft:no_such_beast"))
+    assert(missing.len() == 1, "{told}")
+}
+
+fn touches(rig: mut Rig, trace: mut List<String>) {
+    let pig = summoned(mut rig, "pig", 2.0, 1.5)
+    let sheep = summoned(mut rig, "sheep", 0.5, 2.5)
+    for id in [pig, sheep] {
+        rig.send(0, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        rig.tick()
+    }
+    expect(mut rig, mut trace, "used pig")
+    for id in [sheep, pig] {
+        rig.send(0, packet(ServerboundAttack { entity_id: id }, State.Play))
+        rig.tick()
+    }
+    expect(mut rig, mut trace, "hit pig")
+    rig.console("kill @e[type=sheep]")
+    rig.console("kill @e[type=pig]")
+    rig.tick_n(22)
+    expect(mut rig, mut trace, "")
+    _ = summoned(mut rig, "zombie", 2.0, 1.5)
+    rig.console("kill @e[type=zombie]")
+    rig.tick_n(22)
+    expect(mut rig, mut trace, "zombie died")
+    _ = summoned(mut rig, "skeleton", 2.0, 1.5)
+    rig.console("kill @e[type=skeleton]")
+    rig.tick_n(22)
+    expect(mut rig, mut trace, "skeleton died")
+    let alex = rig.join("Alex")
+    rig.console("tp Alex 1.5 -60 1.5")
+    settled(mut rig)
+    rig.tick_n(3)
+    let victim = rig.clients[alex].id
+    rig.send(0, packet(ServerboundAttack { entity_id: victim }, State.Play))
+    rig.tick()
+    expect(mut rig, mut trace, "hit player")
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    prepared(mut rig)
+    loaded(mut rig, mut trace)
+    touches(mut rig, mut trace)
+    return trace
+}
+
+fn wasm_built(dir: String) -> bool {
+    return exists("{dir}/plugins/census.wasm")
+}
+
+fn record(dir: String) {
+    let (started, told) = recorded_with_data(dir.copy(), ["census"], join(dir.copy(), "world"), wasm_built(dir))
+    var rig = started
+    loads(told)
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "told"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), ["census"], join(dir.copy(), "world-{workers}"), wasm_built(dir))
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "told"))!!, "{workers} workers told {got}")
+    d.host.shutdown()
+}
+
+fn live_rig(dir: String, ids: own List<String>) -> Rig {
+    set_workers(case_workers())
+    let net = Net.new()!
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), ids, wasm: wasm_built(dir)))
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn split(dir: String) {
+    var rig = live_rig(dir, ["census"])
+    prepared(mut rig)
+    let reply = answer(mut rig, "plugin reload census")
+    assert(reply.contains("ready to reload"), reply)
+    let began = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "reload timed out")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+    assert(heard(mut rig).contains("reloaded"), "the plugin did not reload")
+    rig.server.enable_live_actors()
+    let alex = rig.join("Alex")
+    rig.console("tp Alex 1024.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(5)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    _ = heard(mut rig)
+    for x in [2, 1028] {
+        for kind in ["pig", "zombie"] { rig.console("summon minecraft:{kind} {x}.5 -60 4.5 \{NoAI:1b\}") }
+    }
+    rig.tick()
+    rig.console("kill @e[type=!minecraft:player]")
+    rig.tick_n(24)
+    let told = heard(mut rig)
+    assert(told == [String("zombie died"), String("zombie died")], "{told}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_FILTERS_SPLIT") {
+        split(dir)
+        return
+    }
+    if let dir = variable("CALCITE_FILTERS_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_FILTERS_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_FILTERS_FIXTURES")
+    let publish = "CALCITE_BUILD_FILTERS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["census"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "census", String(CENSUS), "\"events\"", runtime == "wasm", "1.27"), "building census needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        let live = temp_dir()!
+        copy_dir_all(join(dir.copy(), "plugins"), join(live.copy(), "plugins"))!
+        run_child("plugin_entity_filters", "CALCITE_FILTERS_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_entity_filters", "CALCITE_FILTERS_REPLAY", dir.copy(), workers, true)
+        }
+        if exists(dir.copy()) { remove_dir_all(dir)! }
+        run_child_on("plugin_entity_filters", "CALCITE_FILTERS_SPLIT", live.copy(), 4, false)
+        if exists(live.copy()) { remove_dir_all(live)! }
+        println("{runtime} entity filters, 1 and 4 worker replay, reload and split world")
+    }
+    println("ok")
+}
