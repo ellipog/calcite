@@ -17,7 +17,7 @@ What each setting does:
 
 | Setting | What it does |
 | --- | --- |
-| `server-ip`, `server-port` | Where it listens. 25565 by default |
+| `server-ip`, `server-port` | Where it listens. Leave `server-ip` empty for every IPv4 and IPv6 address. The port is 25565 by default |
 | `online-mode` | Checks players' accounts with Mojang. On by default |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | What the server list shows |
 | `enable-legacy-status`, `status-contact-details` | Whether it answers the server list of clients from before 1.7, on by default, and contact details sent with the status |
@@ -95,7 +95,7 @@ An address can also have at most 32 connections open whose players haven't joine
 
 An x-ray client draws the world without its stone, so it shows every ore and buried chest the server sends it. Calcite's anti-xray stops sending what no player can see. It's off by default and comes in layers, each turned on in `calcite.properties`; the others need `hide-ores=true`.
 
-- `hide-ores=true` sends each block worth finding, an ore, a chest or other container, a spawner and the like, that's walled in on all six sides by full opaque blocks as the stone around it: an ore in granite as granite, one in deepslate as deepslate. What isn't walled in is sent as it is. When a block beside a hidden one is broken, burnt, blown up or pushed away, the hidden one is sent as it is in the same tick, so players never see anything wrong. A hidden chest's block entity isn't sent either, and a section's palette never names a hidden kind.
+- `hide-ores=true` sends each block worth finding, an ore, a chest or other container, a spawner and the like, that's walled in on all six sides by full opaque blocks as the dimension's own stone: an ore in granite as stone, one below y 0 in the Overworld as deepslate. What isn't walled in is sent as it is. When a block beside a hidden one is broken, burnt, blown up or pushed away, the hidden one is sent as it is in the same tick, so players never see anything wrong. A hidden chest's block entity isn't sent either, and a section's palette never names a hidden kind.
 - `hide-ores-decoys=veins` adds small veins of fake ore here and there deep in the rock, of the kinds that generate at that height; `full` sends every block of rock deep enough as an ore, the real ones among them, so an x-ray client sees a wall of ore. Nothing within 5 blocks of air, a fluid or a block a player can see through is ever a fake, and the fakes a dig comes near are sent as what they are before the player reaches them, so mining never shows one.
 - `hide-ores-raycast=true` hides the same kinds of block on cave walls too, where no daylight reaches them. Each player is sent those within 3 sections (48 blocks) of theirs only while a line from their eyes reaches them, and past that, out to their view distance, those in the caves joined to theirs. It runs for every player every tick, on two background threads, so it's the costly layer.
 - `hide-ores-extra-blocks` names more blocks to hide, by ID, separated by commas.
@@ -136,6 +136,14 @@ When thousands of TNT go off together, vanilla works out every explosion in the 
 
 It's off by default, and does nothing while the server records its inputs.
 
+## Multithreading
+
+Chunks are generated, lit, loaded and saved, and packets encoded and compressed, on threads of their own. With three processors or more, the server also spreads part of each tick over several threads in a dimension whose players are far apart, about 30 chunks or more: natural spawning, random ticks such as crops growing, rain and snow. Entities tick on one thread either way, so nothing changes while everyone is in one place.
+
+Mobs then spawn and crops grow by vanilla's rules and at vanilla's rates, but not on exactly the spots vanilla would pick.
+
+To turn it off, set `parallel-regions=false` in `calcite.properties` and restart the server. The default, `auto`, goes by how many processors the server may use, and `true` turns it on with one or two as well. The server logs `Parallel regions: on` or `Parallel regions: off` as it starts.
+
 ## Language
 
 Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), Brazilian Portuguese (`pt`), Norwegian Bokmål (`nb`), and Swedish (`sv`).
@@ -164,7 +172,8 @@ The heartbeat runs on a background thread with short timeouts, fails silently wh
 
 Calcite separates same-version updates from cross-version Minecraft upgrades:
 
-- `update` downloads the latest build for your current Minecraft version, verifies its SHA-256 checksum directly against `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, saves the current binary and the Wasmtime library beside it as `calcite.prev` and `libwasmtime.so.prev` (on Windows `wasmtime.dll.prev` and `calcite.pdb.prev`, on macOS `libwasmtime.dylib.prev`), swaps the new ones in together, and hot-restarts without kicking players (on Linux and macOS; Windows renames the running `.exe` and restarts cleanly). A build without a Wasmtime library, such as the 26.3 builds, leaves the library beside the server as it is. Use `update check` for a dry run, `update <tag>` for a specific build, and `update rollback` to put the previous binary and library back. After an update that was cut short and undone, the binary and library running are already the ones from before it, so `update rollback` says there is no update to roll back and leaves them. If the last change included plugins, `update rollback` also puts `plugins/` and `plugins-data/` back at the restart, and if it was only plugins, it leaves the binary as it is (see [Plugins across upgrades and rollbacks](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` updates the installed plugins too. It first checks the plugin directory `calcite.properties` picks (see [The plugin directory](#the-plugin-directory)) and stops the update if that check fails.
+- `update` downloads the newest nightly for your current Minecraft version, or the newest stable release if the server follows those, verifies its SHA-256 checksum directly against `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, saves the current binary and the Wasmtime library beside it as `calcite.prev` and `libwasmtime.so.prev` (on Windows `wasmtime.dll.prev` and `calcite.pdb.prev`, on macOS `libwasmtime.dylib.prev`), swaps the new ones in together, and hot-restarts without kicking players (on Linux and macOS; Windows renames the running `.exe` and restarts cleanly). A build without a Wasmtime library, such as the 26.3 builds, leaves the library beside the server as it is. Use `update check` for a dry run, `update <tag>` for a specific build, such as `update 1.0.0`, and `update rollback` to put the previous binary and library back. After an update that was cut short and undone, the binary and library running are already the ones from before it, so `update rollback` says there is no update to roll back and leaves them. If the last change included plugins, `update rollback` also puts `plugins/` and `plugins-data/` back at the restart, and if it was only plugins, it leaves the binary as it is (see [Plugins across upgrades and rollbacks](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` updates the installed plugins too. It first checks the plugin directory `calcite.properties` picks (see [The plugin directory](#the-plugin-directory)) and stops the update if that check fails.
+- `update channel` says whether the server follows nightlies or stable releases, and `update channel release` and `update channel nightly` switch it. They change `update-channel` in `calcite.properties`, which is `auto` by default: nightlies on a nightly, stable releases on a stable release. Switching installs nothing by itself. If the server runs a nightly with changes that the newest stable release doesn't have, `update` says so and installs nothing, unless you add `--force` ([Nightlies and stable releases](start.md#nightlies-and-stable-releases)).
 - `upgrade` (or `upgrade <version>`) upgrades to a newer Minecraft version (refusing downgrades). Before it backs up or downloads anything, it checks each plugin in `plugins/` against the target: the plugin API major version in `api_version`, a pinned `mc_version` and pinned `protocol` numbers. It lists each plugin that doesn't fit and why, and, on a line of its own, each plugin it can't check because the target's plugin API version or protocol isn't known, then stops. Releases from before `releases.json` gave the protocol have none, so against one of them a plugin that pins `protocol` always stops it. `upgrade <version> --force` goes ahead anyway; `--no-plugins` doesn't skip the check. Where plugins run as WASM, it then downloads the release and checks that each still compiles with the release's Wasmtime library. If one doesn't, the upgrade stops, and `--force` doesn't skip that. By default it then snapshots the world folder into `backups/pre-upgrade-<from>-<timestamp>/` and, where there are plugins, `plugins/` and `plugins-data/` into `backups/pre-upgrade-<from>-<timestamp>-plugins/` (`--no-backup` skips both), disconnects players with the new version notice, and launches the upgraded binary. Plugin updates aren't part of an upgrade yet. Use `upgrade check` to list newer Minecraft versions.
 
 A Legacy x86-64-v2 build (see [Download a nightly](start.md#download-a-nightly)) updates and upgrades only to Legacy builds. When the release it would install has no Legacy archive, `update` and `upgrade` stop with a message before they back up or download anything, and never install the Standard x86-64-v3 build, which needs AVX2.
@@ -176,7 +185,7 @@ Only `upgrade` moves to a newer Minecraft version. `update` can run by itself, w
 - `auto-update` is `check` by default, which says in the console when a newer build is out. `apply` installs it, and `off` does neither. It looks 15 seconds after the start and every 6 hours after that. Where the environment variable `CI` or `GITHUB_ACTIONS` is set, it's off.
 - `auto-update-when` is `anytime` by default. With `empty`, `apply` waits until nobody is online.
 
-From RCON, `update` and `upgrade` need `restart-into-from-rcon=true`; `update check` and `upgrade check` don't.
+From RCON, `update` and `upgrade` need `restart-into-from-rcon=true`; `update check`, `upgrade check` and `update channel` on its own don't.
 
 ## Plugins
 
@@ -264,6 +273,24 @@ Calcite keeps a copy of each pack that the game's port serves, in `cache/plugins
 - **Bandwidth:** Downloads share the server's connection with the game. All of them together get at most 80 MiB per second, and at most 256 run at once. This is the limit that protects the server. The one per address only keeps one client from taking every place.
 - **Restarts:** With `crash-keep-players` on, a download goes on through a hot restart. Without it the download is cut, and the player has to start it again.
 - **Access:** The game's port sends packs over plain HTTP, and anyone who has a pack's address can download it.
+
+### Plugin web pages
+
+Plugins with the `web` capability can have web pages, such as a map, at the address players join by: `http://play.example.com:25565`. The pages are on the game's own port, so there's no other port to open. For plugin authors, see [Web pages](../plugins/web-pages.md).
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `plugin-web` | `true` | Whether plugins can have web pages |
+| `plugin-web-url` | empty | Where browsers find the pages, for when they can't use the address players join by. The links plugins give start with it. If it has a path, whatever passes the requests on has to take the path off |
+| `plugin-web-bind` | empty | An address and port of its own for the pages, such as `0.0.0.0:8100`. While this is empty, they're on the game's port. If only this machine reaches the address, set `plugin-web-url` too |
+| `plugin-web-connections-per-address` | `32` | How many connections one public IP address can have to the pages at once. `0` means no limit |
+
+- **HTTPS:** The pages come over plain HTTP, so anyone on the way can read them, sign-ins included. For HTTPS, put a web server such as Caddy or nginx in front. Have it pass requests on to the game's port or to `plugin-web-bind`, with the `Host` header unchanged, and set `plugin-web-url` to its `https://` address. All visitors then seem to come from the web server.
+- **Velocity:** Browsers can't reach the pages through the proxy. Set `plugin-web-url` to an address that reaches this server directly, or a web server that passes requests on to it.
+- **Safety:** A plugin with `web` picks a program on this machine that visitors can then reach. With `require-trusted-plugins=true`, only plugins in `trusted-plugins` and those you grant it to get it.
+- **Load:** The pages have a thread of their own, so visitors don't slow the game down, but they share the server's bandwidth. All pages together have at most 1,000 connections and 64 MiB of memory for what waits to be sent. On Linux and macOS each connection takes two file descriptors. Calcite raises its own limit for them, but there's room for fewer connections where `ulimit -Hn` is below 2,512.
+- **Restarts:** With `crash-keep-players` on, the pages stay up through a crash and a hot restart, on Linux and macOS. Without it, open pages are cut, and browsers have to connect again.
+- **Windows:** Pages on the game's port can be held up by a tick that takes long. With `plugin-web-bind` they aren't.
 
 ### The plugin directory
 

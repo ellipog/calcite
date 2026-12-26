@@ -977,15 +977,10 @@ export async function parseUploadedFile(file: File, locale: Locale = 'en'): Prom
 	const ui = profileText(locale);
 	const buf = await file.arrayBuffer();
 	const bytes = new Uint8Array(buf);
-	// ZIP magic `PK\x03\x04`
-	if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
-		const extracted = await extractJsonFromPerfZip(bytes);
-		if (!extracted) {
-			throw new Error(ui.zipError);
-		}
-		return extracted;
-	}
-	const text = new TextDecoder().decode(bytes);
+	// Decode the same JSON for local files and /perf archives so errors use the selected language.
+	const zipped = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+	const text = zipped ? await extractJsonFromPerfZip(bytes).catch(() => null) : new TextDecoder().decode(bytes);
+	if (text === null) throw new Error(ui.zipError);
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text);
@@ -1010,7 +1005,7 @@ async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
 	return new Uint8Array(res);
 }
 
-async function extractJsonFromPerfZip(bytes: Uint8Array): Promise<CalciteProfile | null> {
+async function extractJsonFromPerfZip(bytes: Uint8Array): Promise<string | null> {
 	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	// Locate End of Central Directory (EOCD) signature 0x06054b50 from the tail.
 	let eocd = -1;
@@ -1026,7 +1021,6 @@ async function extractJsonFromPerfZip(bytes: Uint8Array): Promise<CalciteProfile
 	const cdOffset = dv.getUint32(eocd + 16, true);
 	const dec = new TextDecoder();
 	let pos = cdOffset;
-	let profileJson: string | null = null;
 
 	for (let e = 0; e < totalEntries && pos + 46 <= bytes.length; e++) {
 		if (dv.getUint32(pos, true) !== 0x02014b50) break;
@@ -1050,13 +1044,7 @@ async function extractJsonFromPerfZip(bytes: Uint8Array): Promise<CalciteProfile
 		else if (method === 8) rawBytes = await inflateRaw(slice);
 		else continue;
 
-		profileJson = dec.decode(rawBytes);
-		break;
-	}
-
-	if (profileJson) {
-		const valid = validateProfile(JSON.parse(profileJson));
-		if (valid) return valid;
+		return dec.decode(rawBytes);
 	}
 	return null;
 }

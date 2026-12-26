@@ -613,16 +613,16 @@ Por qué apareció una entidad.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `natural` | 0 | Aparición natural. |
+| `natural` | 0 | Aparición natural, incluidos patrullas, phantoms, asedios, gatos y vendedores ambulantes. |
 | `spawner` | 1 | Un generador o un generador de pruebas. |
 | `spawn_egg` | 2 | Un huevo generador. |
-| `breeding` | 3 | Reproducción. |
+| `breeding` | 3 | Reproducción, eclosión, o un shulker o un allay que crea otro. |
 | `command` | 4 | Un comando. |
 | `plugin` | 5 | Un plugin. |
-| `chunk_generation` | 6 | Generación de chunks. |
-| `structure` | 7 | Una estructura. |
+| `chunk_generation` | 6 | Generación de chunks, incluidas sus estructuras. |
+| `structure` | 7 | Una estructura colocada en el mundo, por ejemplo con `/place`. |
 | `conversion` | 8 | La conversión de otra entidad, como al curar a un aldeano zombi. |
-| `other` | 9 | Cualquier otro caso. |
+| `other` | 9 | Cualquier otro caso, como un objeto soltado, un proyectil, un bloque que cae, un gólem construido o una invasión. |
 
 ### WorldgenStage
 

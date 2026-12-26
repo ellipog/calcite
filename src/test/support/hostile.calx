@@ -19,7 +19,7 @@ import protocol.configuration.{ClientboundRegistryData, ServerboundFinishConfigu
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundLevelEvent, ClientboundRemoveEntities, ClientboundSound, PlayIn, ServerboundConfigurationAcknowledged}
+import protocol.play.{ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundGameEvent, ClientboundLevelEvent, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSound, PlayIn, ServerboundConfigurationAcknowledged}
 import protocol.state.{Bound, State}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import random.legacy.{LegacyRandom}
@@ -41,7 +41,7 @@ import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import std.net.{Conn, Net}
 import std.time.{Instant}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
-import storage.store.{DimensionStores}
+import storage.store.{DimensionStores, StoreId, StoreOwners}
 import storage.world_gen.{WorldGenSettings}
 import test.support.loopback
 import test.support.loopback.{Peer}
@@ -340,9 +340,10 @@ pub fn open_server_with_plugins(v: Vanilla, net: Net, host: own PluginHost, fold
     return open_server_in(v, Link.live(net), folder, true, true, none, none, -1, false, none, some(host))
 }
 
-/// `open_server_with`, with the chunks, entities and points of interest of the Overworld kept in
-/// `overworld`, where given, rather than in region files, and the plugins of `host`, where given.
-pub fn open_server_in(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool, sequences: RandomSequences?, velocity: String?, compression: i32, deterministic_saves: bool, overworld: own DimensionStores?, host: own PluginHost?) -> Network {
+/// `open_server_with`, with the chunks, entities and points of interest of the dimension `d`, the
+/// Overworld if it isn't given, kept in `kept`, where given, rather than in region files, and the
+/// plugins of `host`, where given.
+pub fn open_server_in(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool, sequences: RandomSequences?, velocity: String?, compression: i32, deterministic_saves: bool, kept: own DimensionStores?, host: own PluginHost?, d: usize = 0) -> Network {
     if wipe and is_dir(folder.copy()) {
         remove_dir_all(folder.copy())!
     }
@@ -360,14 +361,20 @@ pub fn open_server_in(v: Vanilla, link: own Link, folder: String, wipe: bool, st
     var regions = List<String>()
     var entities = List<String>()
     var pois = List<String>()
-    for d in 0..(if stores { 3 } else { 0 }) {
-        let dim = "{folder}/dim{d}"
+    for i in 0..(if stores { 3 } else { 0 }) {
+        let dim = "{folder}/dim{i}"
         make_dir_all(dim.copy())!
         regions.push("{dim}/region")
         entities.push("{dim}/entities")
         pois.push("{dim}/poi")
     }
-    if let given = overworld { network.use_stores([given]) }
+    if let given = kept {
+        var owners = StoreOwners.new()
+        var all = List<DimensionStores>()
+        for i in 0..d { all.push(owners.open_anvil(StoreId { world: folder.copy(), dimension: "{i}" }, "{folder}/dim{i}", false)!) }
+        all.push(given)
+        network.use_stores(all)
+    }
     network.open_world(regions, deterministic_saves)
     network.open_entities(entities)
     network.open_pois(pois)
@@ -412,6 +419,7 @@ pub struct Client {
     pub heard: List<String> = List<String>()
     pub sound_ids: List<i32> = List<i32>()
     pub level_event_ids: List<i32> = List<i32>()
+    pub game_events: List<ClientboundGameEvent> = []
     pub server_conn: Conn? = none
     pub sent_bytes: u64 = 0
     // Entity events and removals in wire order, keyed by network ID.
@@ -430,6 +438,9 @@ pub struct Client {
     // Opt in to keeping full raw level_chunk_with_light packet bytes for wire assertions.
     pub chunk_packets: List<List<u8>>? = none
     pub block_updates: List<i32> = List<i32>()
+    // Each block change it's been sent, by its place and state, also those that came several to a
+    // section.
+    pub changed_blocks: List<(i32, i32, i32, i32)> = []
     pub broken_states: List<i32> = List<i32>()
     // The sequences its block changes were acknowledged up to, in order.
     pub acks: List<i32> = List<i32>()
@@ -580,11 +591,24 @@ impl Peer for Client {
                     self.sound_ids.push(sound.sound.id - 1)
                     self.sounds.push(sound)
                 } else if name == "block_update" {
-                    self.block_updates.push(ClientboundBlockUpdate.read(mut r)!.state)
+                    let u = ClientboundBlockUpdate.read(mut r)!
+                    self.block_updates.push(u.state)
+                    self.changed_blocks.push((u.pos.x, u.pos.y, u.pos.z, u.state))
+                } else if name == "section_blocks_update" {
+                    let u = ClientboundSectionBlocksUpdate.read(mut r)!
+                    let x = i32.wrap(u.section >> 42) * 16
+                    let y = i32.wrap((u.section << 44) >> 44) * 16
+                    let z = i32.wrap((u.section << 22) >> 42) * 16
+                    for b in u.blocks {
+                        let place = i32.wrap(b & 4095)
+                        self.changed_blocks.push((x + (place >> 8), y + (place & 15), z + ((place >> 4) & 15), i32.wrap(b >> 12)))
+                    }
                 } else if name == "block_changed_ack" {
                     self.acks.push(varint_or(mut r, -1))
                 } else if name == "block_entity_data" {
                     self.block_entities.push(ClientboundBlockEntityData.read(mut r)!)
+                } else if name == "game_event" {
+                    self.game_events.push(ClientboundGameEvent.read(mut r)!)
                 } else if name == "level_event" {
                     let event = ClientboundLevelEvent.read(mut r)!
                     self.level_event_ids.push(event.kind)

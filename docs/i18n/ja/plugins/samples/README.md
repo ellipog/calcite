@@ -42,6 +42,12 @@ Pack links はリソースパックを公開し、プレイヤーにリンクを
 
 `packlink/` で [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) を `calx build --plugin packlink.calx` または `calx build --target wasm32 packlink.calx` でビルドし、バイナリを [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml) と同じ場所に置きます。完成済みの zip、または `pack.mcmeta` を含むフォルダーを `plugins/packlink/files/` に入れ、その名前を `plugins/packlink/config.toml` に書きます（例: `packs = ["blocks.zip", "sounds"]`）。プレイヤーはゲームのポートからダウンロードします。[リソースパック](../../docs/plugins/resource-packs.md)を参照してください。
 
+## Web link {#web-link}
+
+Web link は、このマシンのプログラムのページをプレイヤーが参加に使うアドレスで公開し、プレイヤーにリンクを渡します。`/web` でリンクが表示され、クリックするとブラウザーで開きます。コマンドには `weblink.use` を使います。
+
+`weblink/` で [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) を `calx build --plugin weblink.calx` または `calx build --target wasm32 weblink.calx` でビルドし、バイナリを [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml) と同じ場所に置きます。`plugins/weblink/config.toml` で `path`（例: `"/"`）とプログラムの `address`（例: `"127.0.0.1:8000"`）を設定します。`require-trusted-plugins=true` の場合は `web` の許可が必要です。[ウェブページ](../../docs/plugins/web-pages.md)を参照してください。
+
 ## MOD クライアントの実例 {#modded-client-showcase}
 
 `modded_showcase/` で `calx build --plugin modded_showcase.calx` または `calx build --target wasm32 modded_showcase.calx` を実行し、[`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) をビルドします。バイナリを [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml) と同じ場所に置きます。`plugins/capabilities.toml` の `[plugins.modded_showcase]` で、`registries` と `modded_clients` を付与する必要があります。

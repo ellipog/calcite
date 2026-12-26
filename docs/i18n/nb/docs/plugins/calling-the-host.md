@@ -115,7 +115,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Et kall ser sine egne endringer med en gang: spillere og entiteter der det flyttet dem, blokker det satte, entiteter det opprettet eller fjernet, og gjenstandene, spillmodusene, evnene, maten og erfaringen det satte. Skade, helbredelse, effekter, blokkentitetsdata og høydekart vises i senere kall. Hosten utfører endringene når kallet har returnert, hvis det lyktes, og flytter spillere på slutten av ticken etter å ha lastet inn chunkene de kommer til.
+Et kall ser sine egne endringer med en gang: spillere og entiteter der det flyttet dem, blokker det satte, entiteter det opprettet eller fjernet, og itemene, spillmodusene, evnene, maten og erfaringen det satte. Skade, helbredelse, effekter, blokkentitetsdata og høydekart vises i senere kall. Hosten utfører endringene når kallet har returnert, hvis det lyktes, og flytter spillere på slutten av ticken etter å ha lastet inn chunkene de kommer til.
 
 | Kall | Resultat | Mulige feil |
 | --- | --- | --- |
@@ -131,4 +131,4 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region- og global-konteksten. | `stale_handle` |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 
-Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](../../../../../docs/plugins/api/core.md), [serveren, tid og tilfeldige tall](../../../../../docs/plugins/api/server.md), [ID-er med navnerom](../../../../../docs/plugins/api/id.md) og [tekst](../../../../../docs/plugins/api/text.md).
+Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](api/core.md), [serveren, tid og tilfeldige tall](api/server.md), [ID-er med navnerom](api/id.md) og [tekst](api/text.md).

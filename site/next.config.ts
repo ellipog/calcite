@@ -2,10 +2,14 @@ import type { NextConfig } from 'next';
 import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 import { LOCALES, localePath } from './src/lib/i18n/config';
 
+/** A mod port's page was under /ports once. The share picture of /ports itself stays there. */
+const portRedirect = (fromBase: string, toBase: string) => ({ source: `${fromBase}/ports/:id((?!opengraph-image(?:/|$))[^/]+)/:path*`, destination: `${toBase}/:id/:path*`, permanent: true });
+
 const storeRedirects = (fromBase: string, toBase: string) => [
 	{ source: fromBase, destination: toBase, permanent: true },
 	{ source: `${fromBase}/plugins`, destination: toBase, permanent: true },
 	{ source: `${fromBase}/plugins/:path+`, destination: `${toBase}/:path+`, permanent: true },
+	portRedirect(fromBase, toBase),
 	{ source: `${fromBase}/:path+`, destination: `${toBase}/:path+`, permanent: true },
 ];
 
@@ -58,6 +62,8 @@ export default function config(phase: string): NextConfig {
 				{ source: '/roadmap', destination: '/', permanent: true },
 				...storeRedirects('/en/store', '/plugins'),
 				...LOCALES.flatMap((locale) => storeRedirects(localePath(locale, '/store'), localePath(locale, '/plugins'))),
+				portRedirect('/en/plugins', '/plugins'),
+				...LOCALES.map((locale) => portRedirect(localePath(locale, '/plugins'), localePath(locale, '/plugins'))),
 				{ source: '/en/plugins/plugins', destination: '/plugins', permanent: true },
 				{ source: '/en/plugins/plugins/:path+', destination: '/plugins/:path+', permanent: true },
 				...LOCALES.flatMap((locale) => [

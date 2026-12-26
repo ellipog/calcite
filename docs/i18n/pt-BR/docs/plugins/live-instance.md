@@ -239,7 +239,7 @@ Uma chamada que entra em pânico ou estoura o orçamento é parada, e a memória
 
 Uma chamada que retorna um status negativo também é uma falha, mas a memória não é liberada: a mesma instância recebe `start`, `chunk_load` e o resto de novo. Então limpe tudo em `start`, ou cada entidade de bloco estará lá duas vezes. Melhor ainda, nunca retorne um status negativo. Registre o erro no log e retorne 0, como o exemplo faz.
 
-Depois de 5 falhas em 60 segundos o plugin é [desativado](capabilities-and-budgets.md#faults) até o servidor reiniciar. A instância dele então não recebe `save` nem `stop`, porque as chamadas dela não rodam mais: o que ela não tinha gravado em entidades de bloco, entidades ou registros se perde. Os blocos dele ficam e não fazem nada.
+Depois de 5 falhas em 60 segundos o plugin é [desativado](capabilities-and-budgets.md#faults) até o servidor reiniciar. A instância dele então não recebe `save` nem `stop`, porque as chamadas dela não rodam mais: o que ela não tinha gravado em entidades de bloco, entidades ou registros se perde. Os blocos dele ficam e não fazem nada. As entidades dele também ficam, mas as de um tipo para o qual `live_entity_spawn_data` foi usado não são mais enviadas aos clientes que têm o mod dele, a menos que já as tenham ou que o conteúdo tenha sido dado sem `when_seen` desde que a entidade foi carregada.
 
 ## O que uma mudança desencadeia {#what-a-change-sets-off}
 
