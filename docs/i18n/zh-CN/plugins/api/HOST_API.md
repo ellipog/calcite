@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下，插件会获得它申请的所有能力，除非管理员在 `plugins/capabilities.toml` 的 `deny` 中列出了该能力。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，34 种能力中只有 9 种在申请后即授予，例如 `files`。另外 25 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，35 种能力中只有 9 种在申请后即授予，例如 `files`。另外 26 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
 
 ```toml
 [plugins.notes]
@@ -127,8 +127,9 @@ ABI 的当前版本为 1.30。为 `calcite_v1` 构建的插件可以在 ABI 主�
 17. [live 实例](../../docs/plugins/live-instance.md)
 18. [异步 I/O](../../docs/plugins/async-io.md)
 19. [资源包](../../docs/plugins/resource-packs.md)
-20. [打包原生插件](../../docs/plugins/packaging.md)
-21. [构建 WASM 插件](../../docs/plugins/wasm.md)
-22. [热重载](../../docs/plugins/reloading.md)
-23. [能力与预算](../../docs/plugins/capabilities-and-budgets.md)
-24. [测试插件](../../docs/plugins/testing.md)
+20. [网页](../../docs/plugins/web-pages.md)
+21. [打包原生插件](../../docs/plugins/packaging.md)
+22. [构建 WASM 插件](../../docs/plugins/wasm.md)
+23. [热重载](../../docs/plugins/reloading.md)
+24. [能力与预算](../../docs/plugins/capabilities-and-budgets.md)
+25. [测试插件](../../docs/plugins/testing.md)

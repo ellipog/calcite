@@ -3456,6 +3456,22 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
     return t->connection_resend_chunk(t->host, ctx, connection, chunk_x, chunk_z);
 }
 
+int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 427u || (size_t)t->struct_size < offsetof(CalciteHostV1, web_route) + sizeof(t->web_route) || t->web_route == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->web_route(t->host, ctx, path_ptr, path_len, address_ptr, address_len);
+}
+
+int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 428u || (size_t)t->struct_size < offsetof(CalciteHostV1, web_url) + sizeof(t->web_url) || t->web_url == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->web_url(t->host, ctx, connection, path_ptr, path_len, out_ptr, out_cap);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {

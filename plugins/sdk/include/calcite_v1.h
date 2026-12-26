@@ -125,6 +125,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_LIVE 14u
 #define CALCITE_V1_FEATURE_FEATURE_TYPES 15u
 #define CALCITE_V1_FEATURE_DATA_FOLDER 13u
+#define CALCITE_V1_FEATURE_WEB 16u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -160,6 +161,7 @@ extern "C" {
 #define CALCITE_V1_CAP_DATA_FOLDER 29u
 #define CALCITE_V1_CAP_WORLD_FILES 34u
 #define CALCITE_V1_CAP_TCP_LISTEN 33u
+#define CALCITE_V1_CAP_WEB 32u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -2556,7 +2558,9 @@ typedef struct CalciteHostV1 {
     int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
     int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
     int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
-    void* reserved_427[74];
+    int32_t (*web_route)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
+    int32_t (*web_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_429[72];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -4675,6 +4679,26 @@ CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_invent
  * `stale_handle` for another connection. (ID 426)
  */
 CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+/* From now on, web requests under `path` go to the program at `address`, off the tick. The longest
+ * path that fits a request wins. The route is this plugin's until it gives it up, is disabled or
+ * unloads. A live reload's new version sets its own, as does every start. Calcite takes out what a
+ * client says about where it comes from, and adds `X-Forwarded-For`, `X-Forwarded-Host`,
+ * `X-Forwarded-Proto`, `X-Real-IP` and `Forwarded` of its own, so the program can tell outside
+ * requests from the plugin's. Visitors get a 503 while nothing answers at `address`. Setting the
+ * same path again changes its address. Returns `conflict` if another plugin has the path,
+ * `bad_argument` for a path or address that can't be one, and `budget_exceeded` past 32 routes.
+ * (ID 427)
+ */
+CALCITE_V1_IMPORT("web_route") int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
+/* The address where a player's browser finds one of this plugin's pages. It is `plugin-web-url`
+ * followed by `path` when the operator has set that. Otherwise it is `http://<host>:<port><path>`,
+ * with the host that player's client connected to and the port the pages are on. Returns
+ * `not_found` for a path under none of this plugin's routes. Returns `denied` without the setting
+ * when the address can't be known: behind Velocity forwarding, when the client sent a host that
+ * isn't a plain name or IP address, or when `plugin-web-bind` is an address only this machine
+ * reaches. (ID 428)
+ */
+CALCITE_V1_IMPORT("web_url") int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)

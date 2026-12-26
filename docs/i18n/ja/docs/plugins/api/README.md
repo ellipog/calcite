@@ -60,6 +60,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [live インスタンス](live.md) | プラグインの live インスタンスが呼び出すもの。各関数は即座に作用し、前の関数がしたことが見えます。位置は、どのワールドのロード済みチャンクでもかまいません。スタックを受け取る、または返す場合、その形式は、アイテムの実行時 ID をリトルエンディアンの `u32` で、個数をリトルエンディアンの `i32` で、続いて、あればコンポーネントの変更を名前なしバイナリ NBT コンパウンドで表したものです。取り除いたものは `!` と ID で書きます。0 バイトは空のスタックです。エンコードできないコンポーネントは返すスタックから省かれ、登録されていないアイテムのスタックは空になります。x か z が 30,000,000 ブロック、y が 20,000,000 ブロックを超える位置と、496 段を超えて入れ子になった NBT は `bad_argument` です。別のプラグインが `world_guards_set` でプラグインから保護しているものは `conflict` を返し、何かが変わったかどうかを返す関数では false を返します。そこにあるこのプラグイン自身のエンティティとブロックは変更できますが、新しく置くことはできません。 |
 | [データフォルダー](data_folder.md) | その場で読み書きする `plugins/` 内の 1 つのフォルダー。パスはこのフォルダーからの相対パスで、名前を `/` で区切ります。`plugin.toml` の `data_folder` がリストの場合、パスはフォルダー名で始まります。失敗した呼び出しは、ファイルや途中のフォルダーがなければ `not_found`、フォルダーの外のパスやシステムに拒否されたパスなら `denied`、呼び出し回数かバイト数の上限を超えると `budget_exceeded`、それ以外は `io_error` を返します。その後 `last_error` で理由を文章で取得できます。これらの呼び出しにかかった時間は、プラグインの予算に含まれません。 |
 | [データフォルダー内のデータベース](database.md) | プラグインのデータフォルダーにある SQLite データベース。SQLite 自身のインターフェースと同じく、1 回の呼び出しで 1 つの操作をします。Java から変換したプラグインのように、独自のデータベースドライバーを持つコードのためのものです。`async_sql` のほうが簡単で、ティックを待たせません。SQL はフォルダーの外のファイルに届きません。`database_run` に単独で渡した `ATTACH` はフォルダー内のパスを受け付け、それ以外の `ATTACH` と `VACUUM INTO` が受け付けるのはメモリー内のデータベースだけです。どの呼び出しも応答を返し、応答はリトルエンディアンの 33 バイトで始まります。SQLite の結果コード (`i32`)、フラグ (`u8`。1 はトランザクションが開いていること、2 は、SQLite ならロックを待つところで呼び出しが失敗したこと。そのロックはプラグインの別の接続が持っている場合があります。4 は呼び出しがティックの外で続いていること)、`changes()`、`total_changes()`、最後に挿入した行の ID (各 `i64`)、エラーについての SQLite の文の長さ (`u32`) です。その文は応答の末尾にあります。SQLite のエラーもこの応答で返ります。失敗した呼び出しは、存在しないデータベースや文なら `bad_handle`、フォルダーの外のパスなら `denied`、データフォルダーの上限を超えると `budget_exceeded` を返します。これらの呼び出しにかかった時間は、プラグインの予算に含まれません。 |
+| [ウェブページ](web.md) | リクエストを同じマシンのプログラムに渡すサーバー自身のポート上のパスと、プレイヤーのブラウザーがそれを開くアドレス。 |
 | [イベント](events.md) | 全イベントとそのスコープ、フィールド。 |
 | [プロバイダー](providers.md) | 置き換え可能な全ゲームシステムとその操作。 |
 | [型](types.md) | 列挙型と一括レコードのレイアウト。 |
@@ -150,6 +151,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `live` | 14 | 1.22 | live インスタンス。ワールド生成と生パケットの呼び出しを除く、プラグインの呼び出しの間で残るメモリと、ワールドを即座に読み取り変更する関数です。ネイティブプラグインだけが使えます。 |
 | `feature_types` | 15 | 1.22 | データパックがワールド生成で使える、プラグインの地物タイプ。`trusted-plugins` のネイティブライブラリでも使えますが、`worldgen` は使えません。 |
 | `data_folder` | 13 | 1.20 | プラグインがその場で読み書きする `plugins/` 内の 1 つのフォルダー。Java プラグインだったときに使っていたフォルダーなど。 |
+| `web` | 16 | 1.28 | サーバー自身のポート、または運営者が設定したポートで公開し、同じマシンのプログラムが応答するウェブページ。`plugin-web=false` のサーバーにはありません。 |
 
 ## 権限 {#capabilities}
 
@@ -191,6 +193,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `data_folder` | 29 | いいえ | `plugin.toml` の `data_folder` で指定したフォルダー `plugins/<data_folder>/` を、その場で結果が返る呼び出しで読み書きします。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
 | `world_files` | 34 | いいえ | `world_file_open` で、サーバー上のすべてのワールドのファイルを読み取ります。全プレイヤーのインベントリ、エンダーチェスト、位置も含まれます。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
 | `tcp_listen` | 33 | いいえ | TCP ポートを開き、届いた接続を受け付けます。対象は `plugins/capabilities.toml` の `listen` が許可するものです。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
+| `web` | 32 | いいえ | 外部からのウェブリクエストを、それまで同じマシンからしか届かなかったプログラムに渡します。 |
 
 ### 権限別インポート {#imports-by-capability}
 
@@ -230,6 +233,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified`, `world_folder_stat`, `world_folder_list` |
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
+| `web` | `web_route`, `web_url` |
 
 ## エクスポート {#exports}
 

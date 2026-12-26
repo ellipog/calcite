@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Som standard får en plugin alle rettighetene den ber om, med mindre de står under `deny` for den i `plugins/capabilities.toml`.
 
-Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 34 rettighetene på forespørsel, blant annet `files`. De 25 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
+Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 35 rettighetene på forespørsel, blant annet `files`. De 26 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -127,8 +127,9 @@ Sidene beskriver ABI 1.30. Hosten har ennå ikke implementert alle funksjonene e
 17. [Live-instanser](../../docs/plugins/live-instance.md)
 18. [Asynkron I/O](../../docs/plugins/async-io.md)
 19. [Resource packs](../../docs/plugins/resource-packs.md)
-20. [Pakk en native plugin](../../docs/plugins/packaging.md)
-21. [Bygg en WASM-plugin](../../docs/plugins/wasm.md)
-22. [Last inn på nytt](../../docs/plugins/reloading.md)
-23. [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md)
-24. [Test en plugin](../../docs/plugins/testing.md)
+20. [Nettsider](../../docs/plugins/web-pages.md)
+21. [Pakk en native plugin](../../docs/plugins/packaging.md)
+22. [Bygg en WASM-plugin](../../docs/plugins/wasm.md)
+23. [Last inn på nytt](../../docs/plugins/reloading.md)
+24. [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md)
+25. [Test en plugin](../../docs/plugins/testing.md)

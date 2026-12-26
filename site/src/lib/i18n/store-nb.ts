@@ -130,6 +130,7 @@ export const STORE_NB: StoreDict = {
 		whole_world: 'Når alle spillere, blokker og entiteter fra alle kall',
 		data_folder: 'Leser og skriver én mappe i plugins, for eksempel den gamle Java-mappen',
 		hold_tick: 'Kan holde serveren igjen i opptil 5 sekunder om gangen',
+		web: 'Legger ut nettsider fra et program på denne maskinen på adressen til serveren',
 		live: 'Leser og endrer verdenen, entitetene og spillerne med en gang, med eget minne',
 		tcp_listen: 'Åpner egne nettverksporter, til en nettside eller for at andre programmer kan koble til',
 		world_files: 'Leser filene til alle verdener, og dermed inventaret, enderkisten og posisjonen til alle spillere',
