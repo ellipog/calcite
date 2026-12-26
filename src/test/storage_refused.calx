@@ -3059,6 +3059,9 @@ fn saver_goes_past_a_call_that_hangs(dir: String) {
         s.full_save()
         if not own_journal { check(s.playback.snapshot(s.id)!.any(|r| r.nbt == some(nbt_of(at(1), "two"))), "a prune let go of a save the provider may not have") }
         _ = s.provider.calls()
+        // The saver looks whether the call is back by itself (CAL-3280), and would log that it ended. Not while it
+        // waits for the next batch.
+        s.saving.hold()
         s.provider.let_go()
         var entities = s.stores.take(RecordKind.Entities)!
         var back = List<Entry>()
@@ -3088,6 +3091,66 @@ fn saver_goes_past_a_call_that_hangs(dir: String) {
     }
 }
 
+// On an idle server no save follows the one that waits for a call that hangs. It's saved once the call is
+// back all the same, in the journal, as the provider ended with it (CAL-3280). Then nothing wakes the saver
+// or the store's thread any more.
+fn saver_saves_what_waited_by_itself(dir: String) {
+    for own_journal in [false, true] {
+        var s = open_server(dir, "saver-hang-idle-{own_journal}", own_journal: own_journal, idle: 50000000, bound: SHORT_BOUND)
+        for x in 1i32..4 { _ = s.batch(x, "one") }
+        s.provider.hang("save 1")
+        for x in 1i32..4 { _ = s.batch(x, "two") }
+        let waits = s.playback.snapshot(s.id)!
+        for x in 2i32..4 { check(not waits.any(|r| r.nbt == some(nbt_of(at(x), "two"))), "the journal has {x} while the call hangs (own journal: {own_journal})") }
+        s.provider.let_go()
+        let began = unsafe { Instant.now() }
+        loop {
+            let has = s.playback.snapshot(s.id)!
+            if [1i32, 2, 3].all(|x| has.any(|r| r.nbt == some(nbt_of(at(x), "two")))) { break }
+            check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "with nothing saved after it, the journal never gets what waited (own journal: {own_journal})")
+            unsafe { thread.sleep(5000000) }
+        }
+        if not own_journal and exists("/proc/self/task") {
+            // Its last trim, and the one time Calx wakes a thread by itself.
+            unsafe { thread.sleep(5000000000) }
+            let before = (waits_of("Saver"), waits_of("World store"))
+            unsafe { thread.sleep(3000000000) }
+            let after = (waits_of("Saver"), waits_of("World store"))
+            check(after == before, "with nothing left to save they waited {before}, then {after}")
+        }
+        s.saving.clean()
+        _ = s.done()
+        _ = s.stores.drain_rest()
+    }
+}
+
+// A saver beside the one of `s`, let go of with saves that wait for a call that hangs: told once it ends.
+fn let_go_of_a_saver(s: Server) -> Receiver<bool> {
+    let exited = Receiver<bool>()
+    var other = Saving.start_with_idle_trim(PlayerFiles { folder: "{s.case}/other/players/data" }, "{s.case}/other", s.net.waker()!, true, 50000000, none, SAVER_FLUSH_TRIM_INTERVAL_NANOS, some(exited.sender()))
+    other.open_journal_with(setup_of(s.case, "other", false), none)
+    other.provider(String(DIMENSION), s.stores.shared_checkpoint()!)
+    let folder = "dimensions/{String(DIMENSION).replace(":", "/")}/entities"
+    for (tick, name) in [(1u64, "one"), (2, "two"), (3, "three")] {
+        if name == "two" { s.provider.hang("save 1") }
+        other.tick = tick
+        other.snapshot(tick, [Save.Entities(folder.copy(), at(1), some(named(at(1), name)))], batch_seq: tick, entity_tick: some(tick))
+        other.wait()
+    }
+    return exited
+}
+
+// Saves wait for a call that never comes back, and the server lets go of the saver with no stop: it ends.
+fn saver_ends_while_a_call_hangs(dir: String) {
+    var s = open_server(dir, "saver-hang-let-go", bound: SHORT_BOUND)
+    var ended = let_go_of_a_saver(s)
+    check(unsafe { ended.wait_for(20000000000) } == some(true), "the saver doesn't end while a call hangs")
+    s.provider.let_go()
+    s.saving.clean()
+    _ = s.done()
+    _ = s.stores.drain_rest()
+}
+
 // Saves that had no room to wait while a call hung are lost. Once the call is back the log says of how many
 // records, but of none that was saved again by then, and it says so once.
 fn saver_tells_what_had_no_room(dir: String) {
@@ -3099,11 +3162,15 @@ fn saver_tells_what_had_no_room(dir: String) {
         for x in 2i32..6 { lines.extend(s.batch(x, "gone")) }
         lines.extend(s.batch(5, "gone too"))
         check(events(lines) == [String("late")] and lines.len() == 1, "while it hangs the log says {lines}")
+        // The saver looks whether the call is back by itself (CAL-3280), but not while it waits for this.
+        s.saving.hold()
         s.provider.let_go()
         var entities = s.stores.take(RecordKind.Entities)!
         var back = List<Entry>()
         told(mut entities, ["ended"], "a call that's back after all", mut back)
-        let said = events(s.batch(4, "again"))
+        s.hand_over(4, "again")
+        s.saving.release()
+        let said = events(s.done())
         // With a journal of the store's own, the one whose call hung counts too: only the store knows that
         // its journal has it.
         check(said == ["lost {if own_journal { 4 } else { 3 }}"], "of three records whose saves had no room the log says {said} (own journal: {own_journal})")
@@ -3148,6 +3215,7 @@ fn the_save_taken_last_stays(dir: String, by_saver: bool) {
     s.provider.hang("save 1")
     if not by_saver { check(not io_save(mut entities, 1, "io last", unsafe { Instant.now() }), "a save whose call hangs counts as saved") }
     for x in (if by_saver { 1i32 } else { 2 })..4 { _ = s.batch(x, "saver") }
+    s.saving.hold()
     s.provider.let_go()
     var lines = List<Entry>()
     told(mut entities, ["ended"], "a call that's back after all", mut lines)
@@ -3611,6 +3679,8 @@ pub fn main() {
     saver_keeps_room_for_play(dir)
     saver_goes_past_the_end(dir)
     saver_goes_past_a_call_that_hangs(dir)
+    saver_saves_what_waited_by_itself(dir)
+    saver_ends_while_a_call_hangs(dir)
     saver_tells_what_had_no_room(dir)
     for by_saver in [false, true] { the_save_taken_last_stays(dir, by_saver) }
     for ended in [false, true] { the_chunk_taken_last_stays(dir, ended) }
