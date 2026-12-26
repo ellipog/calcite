@@ -105,6 +105,32 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 Um teleporte dispara `"player_teleport"` com sua `cause`: um comando, uma pérola do Ender, uma fruta do coro, um portal ou um plugin.
 
 
+## Jogadores sem cliente {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` cria um jogador com quem ninguém joga, para um plugin com `whole_world` e `world_write`. `with` é um compound NBT: `at`, o lugar dele como três doubles, e, se houver, `yaw`, `pitch`, `textures` e `signature` da skin, `options`, um compound com o que a ação desse nome recebe, e `address` e `port`, de onde `get_client` dirá depois que ele vem.
+
+É um jogador como qualquer outro: está na lista e no mundo, os mobs vão atrás dele, e ele conta para dormir e para `max-players`, embora um servidor cheio tenha lugar para ele. Os chunks ao redor continuam carregados. Não há login, então nenhum banimento nem a lista de permissões é consultada, e ele começa do zero a cada vez, sem nada salvo além das estatísticas e dos progressos. Um jogador real pode ter o mesmo nome. Nesse caso, `player_by_name` e os comandos encontram quem chegou primeiro.
+
+Todos o veem entrar. `"player_join"` vem quando a chamada termina. Para distinguir esses jogadores dos outros, procure `made` no que a [consulta](entities.md#looks) `get_client` responde.
+
+Seu plugin dá a eles os ticks, no máximo um por tick. Sem isso, eles ficam parados, também no ar:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+Nesse tick eles caem, nadam e são empurrados. Com `forward`, andam. `click` faz com que usem, batam e cavem, `options` define o que um cliente diria de si mesmo, como a distância de visão, e `leave` faz com que saiam. O [guia de entidades](entities.md#acts) lista o que cada uma recebe. Eles não sofrem dano de queda a menos que seu plugin o cause, e nunca disparam `"player_move"` nem `"player_slot_change"`, pois esses vêm de um cliente.
+
+Eles saem quando seu plugin é desativado ou recarregado, e antes de uma reinicialização a quente. Pode haver 1000 ao mesmo tempo.
+
+
 ## Banimentos de jogadores {#player-bans}
 
 Estas exigem `moderation` e só rodam nos comandos e callbacks agendados da instância global (`wrong_phase` em outro lugar). Elas leem e alteram os mesmos banimentos que `/ban` e `/pardon`, pelo UUID, então o jogador pode estar offline.

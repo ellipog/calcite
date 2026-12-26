@@ -2693,7 +2693,8 @@ typedef struct CalciteHostV1 {
     int32_t (*channel_open_quietly)(void* host, uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
     int32_t (*entity_type_flags)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
     int32_t (*world_move_out)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
-    void* reserved_666[4];
+    int32_t (*player_add)(void* host, uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+    void* reserved_667[3];
     int32_t (*server_time_zone)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     void* reserved_671[9];
     int32_t (*world_folder_stat)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -5382,6 +5383,17 @@ CALCITE_V1_IMPORT("entity_type_flags") int32_t calcite_v1_entity_type_flags(uint
  * has the reason. (ID 665)
  */
 CALCITE_V1_IMPORT("world_move_out") int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
+/* Makes a player without a client: in the player list and in the world as any other, and saved as
+ * they leave. They start anew each time, with nothing that was saved but their statistics and
+ * advancements. They count towards `max-players`, though a full server has room for them. The
+ * plugin gives them their ticks, steps and clicks with `entity_act` and has them leave with it, as
+ * the players guide says. They also leave with the plugin, and before a hot restart. Everyone sees
+ * them join, and `player_join` comes once the call is over. There's no login, so no ban or
+ * allowlist is asked. Returns `conflict` where a player with the UUID is online or an entity has
+ * it, `budget_exceeded` past 1,000 of them, and `wrong_phase` in most events' handlers and to a
+ * native plugin. `last_error` has the reason. (ID 666)
+ */
+CALCITE_V1_IMPORT("player_add") int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
 /* The name of the time zone the server's machine is in, as the tz database has it, such as
  * `Europe/Oslo`. It's for a plugin that shows a time of day or waits for one. How far the zone is
  * ahead of UTC changes over the year, so look that up for the moment it's about. The name is `UTC`

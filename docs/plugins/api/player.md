@@ -1384,3 +1384,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | Whether to put them in. |
 
 Result: `i32`. How many recipes that changed.
+
+## player_add
+
+Makes a player without a client: in the player list and in the world as any other, and saved as they leave. They start anew each time, with nothing that was saved but their statistics and advancements. They count towards `max-players`, though a full server has room for them. The plugin gives them their ticks, steps and clicks with `entity_act` and has them leave with it, as the players guide says. They also leave with the plugin, and before a hot restart. Everyone sees them join, and `player_join` comes once the call is over. There's no login, so no ban or allowlist is asked. Returns `conflict` where a player with the UUID is online or an entity has it, `budget_exceeded` past 1,000 of them, and `wrong_phase` in most events' handlers and to a native plugin. `last_error` has the reason.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.30 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world they come into. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Their UUID. |
+| `name` | `str` | Their name, of 1 to 16 characters. |
+| `with` | `bytes` | An NBT compound: `at`, their place as three doubles, and where they have them `yaw` and `pitch`, floats, the skin's `textures` and `signature`, as Mojang gives them, `options`, a compound of what the `options` act takes, and `address` and `port`, which `get_client` then says they come from. |
+
+Result: [`handle:player`](README.md#handles). The player.

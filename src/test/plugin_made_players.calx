@@ -1,0 +1,686 @@
+/// Players a plugin makes without a client (D3005, CAL-2835): they join, count and are found as any player,
+/// also beside a real one of the same name; their plugin ticks and clicks for them, and they walk,
+/// jump and fall by the numbers a client works out for itself; mobs go for them, they sleep, they keep their
+/// chunks; and they leave as asked, kicked, with their plugin and as the server stops, saved each time.
+module test.plugin_made_players
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.frame.{FrameReader, frame}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.state.{State}
+import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Event, Net}
+import std.path.{join}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_in, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
+
+const ID: str = "made"
+const CAPABILITIES: str = "\"events\", \"commands\", \"world_write\", \"whole_world\", \"player_admin\""
+
+const MADE: str = #"
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, Player, ServerCtx, Uuid}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "made", api: "1.30")
+pub struct Made {
+    put: Put
+    act: Act
+    find: Find
+    client: Client
+    option: Option
+    many: Many
+    on_join: OnJoin
+    on_quit: OnQuit
+    on_kick: OnKick
+    on_death: OnDeath
+    on_move: OnMove
+    on_slot: OnSlot
+    on_use: OnUse
+    on_hurt: OnHurt
+    on_target: OnTarget
+    on_loaded: OnLoaded
+}
+
+fn text(m: LinkedMap<String, Tag>, name: str) -> String {
+    if let Tag.String(said) = m.find(name) { return said.copy() }
+    return String()
+}
+
+fn whole(m: LinkedMap<String, Tag>, name: str) -> u64 {
+    if let Tag.Int(n) = m.find(name) { return u64.wrap(n) }
+    return 0
+}
+
+fn refused(ctx: ServerCtx, e: AbiError) -> Text {
+    return Text.plain("refused {e.code}. {if let ok(why) = ctx.last_error() { why } else { String() }}")
+}
+
+fn read(how: Greedy) -> LinkedMap<String, Tag> ! Text {
+    let ok(Tag.Compound(m)) = parse_snbt(how.text) else fail Text.plain("that isn't a compound.")
+    return m
+}
+
+fn is_made(ctx: ServerCtx, p: Player) -> bool ! AbiError {
+    let looks = try from_bytes(try ctx.entity_act(try ctx.player_entity(p), "get_client", to_bytes(Tag.Compound(LinkedMap()))))
+    let Tag.Compound(m) = looks else return false
+    return m.contains("made")
+}
+
+// The one of that name a plugin made.
+fn bot(ctx: ServerCtx, name: String) -> Entity ! AbiError {
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        if (try ctx.player_name(p)) == name and (try is_made(ctx, p)) { return try ctx.player_entity(p) }
+    }
+    fail AbiError { code: -77 }
+}
+
+@command("put")
+pub fn put(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let m = try read(how)
+    let world = try ctx.world_by_name(if m.contains("world") { text(m, "world") } else { String("minecraft:overworld") })
+    let n = whole(m, "id")
+    let ok(p) = ctx.player_add(world, Uuid { most: 0xfb07000000000000, least: n }, text(m, "name"), to_bytes(Tag.Compound(m))) else {
+        return Text.plain("refused: {if let ok(why) = ctx.last_error() { why } else { String() }}")
+    }
+    // In the list and the world before the call's over.
+    let at = try ctx.player_location(p)
+    return Text.plain("added {try ctx.player_name(p)} at {at.x} {at.y} {at.z} {at.yaw} {at.pitch}, {(try ctx.server_players()).len()} online, made {try is_made(ctx, p)}.")
+}
+
+@command("act")
+pub fn act(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let m = try read(how)
+    let e = try bot(ctx, text(m, "name"))
+    var with = m.copy()
+    if m.contains("on") {
+        let found = try ctx.player_by_name(text(m, "on"))
+        with.insert("entity", Tag.Long(i64.wrap((try ctx.player_entity(found)).raw)))
+    }
+    var times = whole(m, "times")
+    if times == 0 { times = 1 }
+    for _ in 0..times {
+        match ctx.entity_act(e, text(m, "act"), to_bytes(Tag.Compound(with.copy()))) {
+            ok(_) => {},
+            err(problem) => fail refused(ctx, problem),
+        }
+    }
+    return Text.plain("done.")
+}
+
+// Whom the server finds by a name, and everyone who's on.
+@command("find")
+pub fn find(ctx: ServerCtx, name: String) -> Text ! Text {
+    let p = try ctx.player_by_name(name)
+    var all = List<String>()
+    for info in try ctx.server_players() {
+        let one = Player { raw: info.player }
+        all.push("{try ctx.player_name(one)}{if try is_made(ctx, one) { "*" } else { "" }}")
+    }
+    return Text.plain("found {if try is_made(ctx, p) { "the made one" } else { "the real one" }} of {all.join(" ")}.")
+}
+
+@command("client")
+pub fn client(ctx: ServerCtx, name: String) -> Text ! Text {
+    let e = try bot(ctx, name)
+    let looks = try from_bytes(try ctx.entity_act(e, "get_client", to_bytes(Tag.Compound(LinkedMap()))))
+    return Text.plain("{looks.to_snbt()}.")
+}
+
+@command("option")
+pub fn option(ctx: ServerCtx, name: String) -> Text ! Text {
+    let e = try bot(ctx, name)
+    let seen = try ctx.entity_snapshot(e)
+    let p = try ctx.player_by_uuid(Uuid { most: seen.uuid_most, least: seen.uuid_least })
+    let ok(Tag.Compound(all)) = from_bytes(try ctx.connection_info(try ctx.player_connection(p))) else fail Text.plain("no connection.")
+    if let Tag.Compound(m) = all.find("options") { return Text.plain("{text(m, "locale")} {whole(m, "view_distance")}.") }
+    fail Text.plain("no options.")
+}
+
+@command("many")
+pub fn many(ctx: ServerCtx, count: i32) -> Text ! Text {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    var made = 0
+    for i in 0..count {
+        let at = Tag.List([Tag.Double(f64(i % 40) - 20.5), Tag.Double(-60.0), Tag.Double(f64(i / 40) + 8.5)])
+        var with = LinkedMap<String, Tag>()
+        with.insert(String("at"), at)
+        _ = try ctx.player_add(world, Uuid { most: 0xfb07000000000000, least: 5000 + u64.wrap(i) }, "crowd{i}", to_bytes(Tag.Compound(with)))
+        made += 1
+    }
+    return Text.plain("made {made}.")
+}
+
+fn told(ctx: ServerCtx, e: Event, what: str) ! AbiError {
+    let p = e.player("player") else return
+    try ctx.log(LOG_LEVEL_INFO, "{what} {try ctx.player_name(p)}{if try is_made(ctx, p) { "*" } else { "" }}")
+}
+
+@on("player_join")
+pub fn on_join(ctx: ServerCtx, e: Event) ! AbiError { try told(ctx, e, if e.fields.contains("message") { "join" } else { "quiet join" }) }
+
+@on("player_quit")
+pub fn on_quit(ctx: ServerCtx, e: Event) ! AbiError { try told(ctx, e, if e.fields.contains("message") { "quit" } else { "quiet quit" }) }
+
+@on("player_kick")
+pub fn on_kick(ctx: ServerCtx, e: Event) ! AbiError { try told(ctx, e, "kick") }
+
+@on("player_death")
+pub fn on_death(ctx: ServerCtx, e: Event) ! AbiError { try told(ctx, e, "death") }
+
+@on("player_move")
+pub fn on_move(ctx: ServerCtx, e: Event) ! AbiError { try told(ctx, e, "move") }
+
+@on("player_slot_change")
+pub fn on_slot(ctx: ServerCtx, e: Event) ! AbiError { try told(ctx, e, "slot") }
+
+@on("player_interact_block")
+pub fn on_use(ctx: ServerCtx, e: Event) ! AbiError { try told(ctx, e, "use") }
+
+@on("player_loaded")
+pub fn on_loaded(ctx: ServerCtx, e: Event) ! AbiError { try told(ctx, e, "loaded") }
+
+@on("entity_damage")
+pub fn on_hurt(ctx: ServerCtx, e: Event) ! AbiError {
+    let raw: u64? = e.get("entity")
+    let amount: f32? = e.get("amount")
+    let ok(seen) = ctx.entity_snapshot(Entity { raw: raw ?? 0 }) else return
+    let ok(p) = ctx.player_by_uuid(Uuid { most: seen.uuid_most, least: seen.uuid_least }) else return
+    try ctx.log(LOG_LEVEL_INFO, "hurt {try ctx.player_name(p)} by {amount ?? 0.0f32}")
+}
+
+@on("entity_target")
+pub fn on_target(ctx: ServerCtx, e: Event) ! AbiError {
+    let raw: u64? = e.get("target")
+    let ok(seen) = ctx.entity_snapshot(Entity { raw: raw ?? 0 }) else return
+    let ok(p) = ctx.player_by_uuid(Uuid { most: seen.uuid_most, least: seen.uuid_least }) else return
+    try ctx.log(LOG_LEVEL_INFO, "target {try ctx.player_name(p)}")
+}
+"#
+
+fn started(root: String, plugins: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: plugins.copy(), cache: join(root.copy(), "cache"), reports: join(root.copy(), "reports"), universe: join(root.copy(), "universe"), trusted: [String(ID)] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    let world = "{root}/world"
+    var server = open_server_in(v, Link.live(net), world.copy(), true, true, none, none, -1, false, none, none, laid_out: true)
+    make_dir_all("{world}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world.copy())
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    server.server_started()
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule advance_time false"))
+    rig.console(String("time set noon"))
+    rig.tick_n(5)
+    return rig
+}
+
+// What the plugin logged since the last time, oldest first.
+fn logged(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn says(rig: mut Rig, command: String, reply: String) {
+    let said = answer(mut rig, command.copy())
+    assert(said.contains(reply), "{command}: it said {said} and not {reply}")
+}
+
+fn add(rig: mut Rig, name: String, id: i32, at: String) {
+    says(mut rig, "made:put \{name:'{name}',id:{id},at:[{at}]\}", "added {name} at")
+}
+
+fn act(rig: mut Rig, name: String, how: String) {
+    says(mut rig, "made:act \{name:'{name}',{how}\}", "done.")
+}
+
+// A tick of the server in which the plugin gives `name` theirs, with `keys` held.
+fn ticked(rig: mut Rig, name: String, keys: String = "") {
+    act(mut rig, name, if keys.is_empty() { String("act:tick") } else { "act:tick,{keys}" })
+    rig.tick_step()
+}
+
+// The numbers in the console's answer to `data get entity NAME PATH`.
+fn numbers(rig: mut Rig, name: str, path: str) -> List<f64> {
+    let said = answer(mut rig, "data get entity {name} {path}")
+    let at = said.find(": ") ?? panic("no data: {said}")
+    var out = List<f64>()
+    for part in said[at + 2..said.len()].split(",") {
+        out.push(f64.parse(part.trim().replace("[", "").replace("]", "").replace("d", "").replace("f", "").replace("b", ""))!)
+    }
+    return out
+}
+
+fn close_to(got: f64, want: f64, what: String) {
+    assert((got - want).abs() < 0.00006, "{what}: {got} and not {want}")
+}
+
+fn framed<T: Wire + Packet>(p: T, state: State, out: mut List<u8>) {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    for b in frame(w.into_bytes())! { out.push(b) }
+}
+
+// The status the server answers a ping with.
+fn ping(rig: mut Rig) -> String {
+    var send = List<u8>()
+    framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake, mut send)
+    framed(ServerboundStatusRequest {}, State.Status, mut send)
+    framed(ServerboundPingRequest { time: 1 }, State.Status, mut send)
+    let mine = rig.net.connect("127.0.0.1", rig.port)!
+    var got = List<u8>()
+    var events = List<Event>()
+    var done = false
+    var polls = 0
+    while not done {
+        rig.net.poll(1000, mut events)
+        polls += 1
+        assert(polls < 30, "the server never closed the status connection")
+        for e in events {
+            if rig.server.handle(e, rig.now) { continue }
+            match e {
+                Event.Connected(c) => if c == mine { rig.net.write(c, send) },
+                Event.Received(c) => if c == mine { _ = rig.net.read(c, mut got) },
+                Event.Closed(c) => if c == mine { done = true },
+                _ => {},
+            }
+        }
+    }
+    var frames = FrameReader.new()
+    frames.push(got)
+    var r = Reader.new(frames.next()!!)
+    assert(r.varint()! == 0, "not a status response")
+    return r.string(262144)!
+}
+
+// Joining, the lists and the ping, and what's refused.
+fn joins(rig: mut Rig, ann: usize) {
+    _ = logged(mut rig)
+    rig.clients[ann].heard.clear()
+    rig.clients[ann].listening = true
+    says(mut rig, String("made:put \{name:'Bob',id:1,at:[0.5d,-60d,4.5d],yaw:90f,pitch:10f\}"), "added Bob at 0.5 -60.0 4.5 90.0 10.0, 2 online, made true.")
+    rig.tick_n(2)
+    let heard = rig.clients[ann].heard.copy()
+    assert(heard.contains("player_info_update") and heard.contains("add_entity") and heard.contains("system_chat"), "Ann was shown {heard}")
+    let told = logged(mut rig)
+    assert(told == ["join Bob*"], "on joining: {told}")
+    says(mut rig, String("list"), "2 of a max of 20 players online: Ann, Bob")
+    let status = ping(mut rig)
+    assert(status.contains("\"online\":2"), "the status is {status}")
+    says(mut rig, String("made:client Bob"), "made:1b")
+
+    says(mut rig, String("made:put \{name:'Rob',id:1,at:[0.5d,-60d,4.5d]\}"), "refused: a player with that UUID is online")
+    says(mut rig, String("made:put \{name:'Rob Roy',id:2,at:[0.5d,-60d,4.5d]\}"), "refused: a name is of 1 to 16 characters")
+    says(mut rig, String("made:put \{name:'Rob',id:2\}"), "refused: `at` has to be three numbers")
+
+    // Their client counts as loaded 60 ticks on, though nothing says so.
+    for _ in 0..70 { ticked(mut rig, "Bob") }
+    let later = logged(mut rig)
+    assert(later == ["loaded Bob*"], "in the ticks after they joined: {later}")
+    says(mut rig, String("made:client Bob"), "loaded:1b")
+}
+
+// Waits for a chunk that Far keeps loaded, which is made meanwhile.
+fn comes(rig: mut Rig, at: String) {
+    var waited = 0
+    while not answer(mut rig, "execute if loaded {at}").contains("passed") {
+        ticked(mut rig, "Far")
+        rig.wait_step()
+        waited += 1
+        assert(waited < 2000, "{at} never came")
+    }
+}
+
+// What their plugin says of them, and the chunks they keep.
+fn says_of_them(rig: mut Rig) {
+    says(mut rig, String("made:put \{name:'Far',id:3,at:[2000.5d,-60d,2000.5d],address:'10.0.0.9',port:4242,options:\{locale:'nb_no',view_distance:4\}\}"), "added Far at 2000.5")
+    let client = answer(mut rig, String("made:client Far"))
+    for part in ["raw_address:\"10.0.0.9\"", "port:4242", "loaded:0b", "made:1b"] { assert(client.contains(part), "{client} has no {part}") }
+    says(mut rig, String("made:put \{name:'Rob',id:4,at:[0.5d,-60d,4.5d],address:'my house'\}"), "refused: `address` has to be an IP address")
+    act(mut rig, "Far", "act:click,do:loaded")
+    rig.tick_n(1)
+    says(mut rig, String("made:client Far"), "loaded:1b")
+    let shows = answer(mut rig, String("made:option Far"))
+    assert(shows == "nb_no 4.", "their options are {shows}")
+    act(mut rig, "Far", "act:options,locale:'sv_se',view_distance:6")
+    rig.tick_n(1)
+    let changed = answer(mut rig, String("made:option Far"))
+    assert(changed == "sv_se 6.", "their options are now {changed}")
+
+    comes(mut rig, "2032 0 2000")
+    comes(mut rig, "1968 0 2000")
+    says(mut rig, String("execute if loaded 2400 0 2000"), "Test failed")
+    // Nothing but where they are changes, and the chunks come along.
+    act(mut rig, "Far", "act:place,at:[2400.5d,-58d,2000.5d]")
+    assert(numbers(mut rig, "Far", "Pos") == [2400.5, -58.0, 2000.5])
+    comes(mut rig, "2432 0 2000")
+    for _ in 0..20 { ticked(mut rig, "Far") }
+    assert(numbers(mut rig, "Far", "Pos") == [2400.5, -60.0, 2000.5], "they fell the rest of the way")
+    act(mut rig, "Far", "act:leave")
+    var waited = 0
+    while answer(mut rig, String("execute if loaded 2400 0 2000")).contains("passed") {
+        rig.tick_step()
+        waited += 1
+        assert(waited < 400, "their chunks stayed when they left")
+    }
+    _ = logged(mut rig)
+}
+
+fn moves(rig: mut Rig) {
+    // On the ground.
+    let still = numbers(mut rig, "Bob", "Motion")
+    assert(still == [0.0, -0.0784000015258789, 0.0], "standing: {still}")
+    assert(numbers(mut rig, "Bob", "Pos") == [0.5, -60.0, 4.5])
+
+    // From ten blocks up.
+    rig.console(String("tp Bob 0.5 -50 4.5 0 0"))
+    var fallen = List<f64>()
+    for _ in 0..24 {
+        ticked(mut rig, "Bob")
+        let y = numbers(mut rig, "Bob", "Pos")[1]
+        if y != -50.0 { fallen.push(y) }
+    }
+    let want = [-50.0784, -50.2336, -50.4642, -50.7685, -51.1451, -51.5926, -52.1096, -52.6946, -53.3463, -54.0633, -54.8445, -55.6884, -56.5938, -57.5595, -58.5844, -59.6671, -60.0]
+    for (i, y) in want.enumerate() { close_to(fallen[i], y, "tick {i} of the fall") }
+    assert(numbers(mut rig, "Bob", "Health") == [20.0], "the plugin does the damage of a fall")
+    rig.console(String("tp Bob 0.5 -60 4.5 0 0"))
+
+    // Walking, then at a sprint, then one jump.
+    for _ in 0..30 { ticked(mut rig, "Bob", "forward:1f") }
+    var before = numbers(mut rig, "Bob", "Pos")
+    ticked(mut rig, "Bob", "forward:1f")
+    var after = numbers(mut rig, "Bob", "Pos")
+    close_to(after[2] - before[2], 0.2159, String("a walked tick"))
+    close_to(after[0], 0.5, String("walking straight"))
+    act(mut rig, "Bob", "act:state,sprinting:1b")
+    for _ in 0..30 { ticked(mut rig, "Bob", "forward:1f") }
+    before = numbers(mut rig, "Bob", "Pos")
+    ticked(mut rig, "Bob", "forward:1f")
+    after = numbers(mut rig, "Bob", "Pos")
+    close_to(after[2] - before[2], 0.2806, String("a sprinted tick"))
+    act(mut rig, "Bob", "act:state,sprinting:0b")
+    for _ in 0..12 { ticked(mut rig, "Bob") }
+    ticked(mut rig, "Bob", "jump:1")
+    var ups = List<f64>()
+    for _ in 0..3 {
+        ups.push(numbers(mut rig, "Bob", "Pos")[1])
+        ticked(mut rig, "Bob")
+    }
+    close_to(ups[0], -59.58, String("the first tick of a jump"))
+    close_to(ups[1], -59.2468, String("the second tick of a jump"))
+    close_to(ups[2], -58.9987, String("the third tick of a jump"))
+    for _ in 0..12 { ticked(mut rig, "Bob") }
+
+    // Turned in the air they fall on.
+    rig.console(String("tp Bob 0.5 -50 4.5 0 0"))
+    for _ in 0..6 { ticked(mut rig, "Bob") }
+    let speed = numbers(mut rig, "Bob", "Motion")
+    act(mut rig, "Bob", "act:place,yaw:90f,pitch:20f")
+    assert(numbers(mut rig, "Bob", "Rotation") == [90.0, 20.0], "not turned")
+    assert(numbers(mut rig, "Bob", "Motion") == speed and speed[1] < -0.2, "their speed went as they were turned: {speed}")
+    rig.console(String("tp Bob 0.5 -60 4.5 0 0"))
+    for _ in 0..3 { ticked(mut rig, "Bob") }
+
+    // Without a tick of their plugin's they stand still.
+    rig.console(String("tp Bob 0.5 -50 4.5 0 0"))
+    rig.tick_n(10)
+    assert(numbers(mut rig, "Bob", "Pos")[1] == -50.0)
+    rig.console(String("tp Bob 0.5 -60 4.5 0 0"))
+
+    // Several ticks in one call come one after the other.
+    for _ in 0..5 { ticked(mut rig, "Bob") }
+    let from = numbers(mut rig, "Bob", "Pos")
+    act(mut rig, "Bob", "act:tick,times:5,forward:1f")
+    let to = numbers(mut rig, "Bob", "Pos")
+    assert(to[2] - from[2] > 0.7 and to[2] - from[2] < 1.1, "five ticks went {to[2] - from[2]}")
+    rig.console(String("tp Bob 0.5 -60 4.5 0 0"))
+    let told = logged(mut rig)
+    assert(told.is_empty(), "no move of theirs is told of: {told}")
+}
+
+fn clicks(rig: mut Rig) {
+    for _ in 0..5 { ticked(mut rig, "Bob") }
+    rig.console(String("item replace entity Bob hotbar.0 with minecraft:stone 3"))
+    rig.console(String("item replace entity Bob hotbar.1 with minecraft:diamond_sword"))
+    act(mut rig, "Bob", "act:click,do:use_block,pos:[I;1,-61,6],face:1,cursor:[0.5d,1d,0.5d]")
+    rig.tick_n(1)
+    says(mut rig, String("execute if block 1 -60 6 minecraft:stone"), "Test passed")
+    says(mut rig, String("data get entity Bob SelectedItem.count"), "2")
+    act(mut rig, "Bob", "act:click,do:drop_all")
+    rig.tick_n(1)
+    says(mut rig, String("execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:stone\",count:2\}\}]"), "Test passed")
+    rig.console(String("kill @e[type=item]"))
+    rig.console(String("item replace entity Bob weapon.mainhand with minecraft:diamond_sword"))
+    rig.console(String("summon pig 0.5 -60 6.5 \{NoAI:1b\}"))
+    for _ in 0..20 { ticked(mut rig, "Bob") }
+    // Clicks come once the call is over, so what's no click only does nothing.
+    act(mut rig, "Bob", "act:click,do:attack,on:Bob")
+    act(mut rig, "Bob", "act:click,do:wink")
+    says(mut rig, String("made:act \{name:Bob,act:click,do:attack,on:Ann\}"), "done.")
+    rig.tick_n(2)
+    let told = logged(mut rig)
+    assert(told.contains("use Bob*") and told.contains("hurt Ann by 7.0"), "of the clicks: {told}")
+    rig.console(String("kill @e[type=pig]"))
+}
+
+// A real Bob beside the one that's made, each coming first once.
+fn names(rig: mut Rig) {
+    says(mut rig, String("made:find Bob"), "found the made one of Ann Bob*.")
+    let real = rig.join(String("Bob"))
+    says(mut rig, String("list"), "3 of a max of 20 players online: Ann, Bob, Bob")
+    says(mut rig, String("made:find Bob"), "found the made one of Ann Bob* Bob.")
+    rig.console(String("tp Bob 8.5 -60 8.5"))
+    rig.tick_n(1)
+    says(mut rig, String("execute positioned 8.5 -60 8.5 if entity @a[name=Bob,distance=..1]"), "Test passed. Count: 1")
+    says(mut rig, String("made:find Bob"), "found the made one")
+    rig.clients[real].heard.clear()
+    rig.clients[real].listening = true
+    rig.console(String("msg Bob hello"))
+    rig.tick_n(1)
+    let quiet = not rig.clients[real].heard.contains("disguised_chat") and not rig.clients[real].heard.contains("player_chat") and not rig.clients[real].heard.contains("system_chat")
+    assert(quiet, "the message went to the first Bob: {rig.clients[real].heard}")
+
+    // The other way round.
+    act(mut rig, "Bob", "act:leave")
+    rig.tick_n(2)
+    says(mut rig, String("made:find Bob"), "found the real one of Ann Bob.")
+    add(mut rig, "Bob", 1, "0.5d,-60d,4.5d")
+    says(mut rig, String("made:find Bob"), "found the real one of Ann Bob Bob*.")
+    rig.clients[real].heard.clear()
+    rig.console(String("msg Bob hello"))
+    rig.tick_n(1)
+    let heard = rig.clients[real].heard.copy()
+    assert(heard.contains("disguised_chat") or heard.contains("system_chat"), "the message went to the first Bob: {heard}")
+    rig.net.close(rig.clients[real].conn)
+    rig.clients[real].closed = true
+    rig.tick_n(5)
+    says(mut rig, String("made:find Bob"), "found the made one of Ann Bob*.")
+    let told = logged(mut rig)
+    assert(told == ["join Bob", "loaded Bob", "quit Bob*", "join Bob*", "quit Bob"], "of the two of a name: {told}")
+}
+
+// Asleep, chased, killed, back, kicked: all as for any player.
+fn lives(rig: mut Rig, root: String) {
+    // Nobody clicks before their client's loaded, and this Bob only just came.
+    act(mut rig, "Bob", "act:click,do:loaded")
+    rig.console(String("setblock 4 -60 4 minecraft:red_bed[part=foot,facing=north]"))
+    rig.console(String("setblock 4 -60 3 minecraft:red_bed[part=head,facing=north]"))
+    rig.console(String("time set midnight"))
+    rig.console(String("gamemode spectator Ann"))
+    rig.console(String("tp Bob 4.5 -60 5.5"))
+    for _ in 0..5 { ticked(mut rig, "Bob") }
+    act(mut rig, "Bob", "act:click,do:use_block,pos:[I;4,-60,4],face:1,cursor:[0.5d,0.5d,0.5d]")
+    ticked(mut rig, "Bob")
+    says(mut rig, String("data get entity Bob sleeping_pos"), "4, -60, 3")
+    rig.console(String("gamerule advance_time true"))
+    var slept = 0
+    while answer(mut rig, String("data get entity Bob sleeping_pos")).contains("4, -60, 3") {
+        ticked(mut rig, "Bob")
+        slept += 1
+        assert(slept < 130, "they never woke")
+    }
+    assert(slept > 95, "they woke after {slept} ticks")
+    rig.console(String("time set midnight"))
+    _ = logged(mut rig)
+
+    rig.console(String("summon zombie 0.5 -60 12.5"))
+    rig.console(String("effect give Bob resistance 1000 4"))
+    for _ in 0..60 { ticked(mut rig, "Bob") }
+    let chased = logged(mut rig)
+    assert(chased.contains("target Bob"), "the zombie went for nobody: {chased}")
+    rig.console(String("kill @e[type=zombie]"))
+    rig.console(String("effect clear Bob"))
+
+    // In another world they can be hurt at once, with no client to say it's there.
+    rig.console(String("execute in minecraft:the_nether run tp Bob 0.5 200 0.5"))
+    for _ in 0..3 { ticked(mut rig, "Bob") }
+    says(mut rig, String("data get entity Bob Dimension"), "the_nether")
+    rig.console(String("effect give Bob instant_health"))
+    rig.console(String("damage Bob 2 minecraft:generic"))
+    assert(numbers(mut rig, "Bob", "Health") == [18.0], "in another world they weren't hurt")
+    rig.console(String("execute in minecraft:overworld run tp Bob 0.5 -60 4.5"))
+    for _ in 0..3 { ticked(mut rig, "Bob") }
+    _ = logged(mut rig)
+
+    rig.console(String("give Bob minecraft:apple"))
+    rig.console(String("kill Bob"))
+    for _ in 0..3 { ticked(mut rig, "Bob") }
+    says(mut rig, String("execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:apple\"\}\}]"), "Test passed")
+    let number = answer(mut rig, String("made:client Bob"))
+    act(mut rig, "Bob", "act:respawn")
+    for _ in 0..3 { ticked(mut rig, "Bob") }
+    assert(numbers(mut rig, "Bob", "Health") == [20.0])
+    assert(not number.is_empty())
+    let died = logged(mut rig)
+    assert(died.contains("death Bob*") and not died.contains("quit Bob*") and not died.contains("join Bob*"), "of their death: {died}")
+
+    rig.console(String("kick Bob"))
+    rig.tick_n(3)
+    let kicked = logged(mut rig)
+    assert(kicked == ["kick Bob*", "quit Bob*"], "of being kicked: {kicked}")
+    says(mut rig, String("list"), "1 of a max of 20 players online: Ann")
+    while rig.server.saves_away() > 0 { rig.wait_step() }
+    assert(exists("{root}/world/players/data/fb070000-0000-0000-0000-000000000001.dat"), "they weren't saved")
+}
+
+// Past the most a server lets in, gone with their plugin, and here again as it stops.
+fn crowds(rig: mut Rig) {
+    for i in 0..30 { add(mut rig, "bot{i}", 100 + i, "{i % 6}.5d,-60d,{i / 6}.5d") }
+    says(mut rig, String("list"), "31 of a max of 20 players online")
+    for i in 0..30 { act(mut rig, "bot{i}", "act:tick") }
+    rig.tick_n(2)
+    _ = logged(mut rig)
+    says(mut rig, String("plugin reload made"), "")
+    rig.tick_n(5)
+    says(mut rig, String("list"), "1 of a max of 20 players online: Ann")
+    add(mut rig, "Bob", 1, "0.5d,-60d,4.5d")
+    says(mut rig, String("execute if data entity Bob \{XpLevel:0\}"), "Test passed")
+    // Gone and here again before a tick has passed.
+    act(mut rig, "Bob", "act:leave")
+    says(mut rig, String("made:find Bob"), "")
+    add(mut rig, "Bob", 1, "0.5d,-60d,4.5d")
+    says(mut rig, String("made:find Bob"), "found the made one of Ann Bob*.")
+    rig.tick_n(3)
+    says(mut rig, String("made:find Bob"), "found the made one of Ann Bob*.")
+}
+
+// There are a thousand at most.
+fn most(rig: mut Rig) {
+    says(mut rig, String("made:many 999"), "made 999.")
+    says(mut rig, String("list"), "1001 of a max of 20 players online")
+    says(mut rig, String("made:put \{name:'Rob',id:4,at:[0.5d,-60d,4.5d]\}"), "refused: plugins have made 1000 players already")
+    rig.tick_n(2)
+}
+
+// They're gone before a hot restart hands the players over, and everyone else is in it.
+fn restarts(rig: mut Rig) {
+    rig.server.freeze_for_restart(rig.now)
+    for _ in 0..2000 {
+        if rig.server.restart_settled() { break }
+        rig.wait_step()
+    }
+    assert(rig.server.restart_settled())
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+    assert(handed.players.len() == 1, "{handed.players.len()} players are handed over")
+}
+
+fn exercise(root: String, wasm: bool) {
+    let plugins = join(root.copy(), "plugins")
+    var rig = started(root.copy(), plugins, wasm)
+    let ann = rig.join(String("Ann"))
+    rig.console(String("tp Ann 0.5 -60 0.5"))
+    rig.accept_pending(ann)
+    rig.tick_n(3)
+    joins(mut rig, ann)
+    if exists("{root}/restarts") {
+        restarts(mut rig)
+        println("made players left before a restart")
+        return
+    }
+    says_of_them(mut rig)
+    moves(mut rig)
+    clicks(mut rig)
+    names(mut rig)
+    lives(mut rig, root)
+    crowds(mut rig)
+    most(mut rig)
+    stopped(mut rig)
+    println("made players joined, walked, clicked, died and left")
+}
+
+pub fn main() {
+    // A native library stays loaded till its process exits, so each run is a child of its own.
+    if let dir = variable("CALCITE_MADE_PLAYERS_DIR") {
+        exercise(dir, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_MADE_PLAYERS_FIXTURES")
+    let publish = "CALCITE_BUILD_MADE_PLAYERS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        // The interface has them for WebAssembly plugins only.
+        if runtime != "wasm" { continue }
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), ID, String(MADE), CAPABILITIES, true, "1.30"), "building made needs calx")
+        }
+        if not published(dir.copy(), publish, runtime) {
+            let other = temp_dir()!
+            copy_dir_all(join(dir.copy(), "plugins"), join(other.copy(), "plugins"))!
+            write_text(join(other.copy(), "restarts"), "")!
+            run_child("plugin_made_players", "CALCITE_MADE_PLAYERS_DIR", dir.copy(), true)
+            run_child("plugin_made_players", "CALCITE_MADE_PLAYERS_DIR", other.copy(), true)
+            if exists(other.copy()) { remove_dir_all(other)! }
+        }
+        if exists(dir.copy()) { remove_dir_all(dir)! }
+    }
+    println("ok")
+}

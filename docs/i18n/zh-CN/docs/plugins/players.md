@@ -105,6 +105,32 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 传送会触发 `"player_teleport"`，并带有其 `cause`：命令、末影珍珠、紫颂果、传送门或插件。
 
 
+## 没有客户端的玩家 {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` 创建一个无人操作的玩家，插件需要 `whole_world` 和 `world_write`。`with` 是一个 NBT compound：`at` 是以三个 double 表示的位置，还可以有 `yaw`、`pitch`、皮肤的 `textures` 和 `signature`、`options`（一个 compound，内容与同名操作所接受的相同），以及 `address` 和 `port`，之后 `get_client` 会说玩家来自那里。
+
+这样的玩家与其他玩家一样：在列表和世界中，会成为生物的目标，计入睡眠人数和 `max-players`，但服务器满员时仍能加入。其周围的区块保持加载。由于没有登录，不会检查封禁或白名单。玩家每次都从头开始，除统计信息和进度外，不读取任何已保存的内容。真实玩家可以使用相同的名字，此时 `player_by_name` 和命令会找到先来的那一位。
+
+所有人都会看到玩家加入。`"player_join"` 在调用结束后到来。要将其与其他玩家区分开，请查看[查询](entities.md#looks) `get_client` 的结果中是否有 `made`。
+
+由你的插件给出其 tick，每个 tick 至多一次，否则玩家会静止不动，在空中也是如此：
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+玩家在该 tick 中下落、游泳和被推动。带有 `forward` 时会行走。`click` 让玩家使用、攻击和挖掘，`options` 设置客户端会自行说明的内容，例如视距，`leave` 让玩家离开。[实体指南](entities.md#acts)列出了每个操作接受的内容。除非你的插件造成摔落伤害，否则玩家不会受到这种伤害，也从不触发 `"player_move"` 或 `"player_slot_change"`，因为它们来自客户端。
+
+当你的插件被关闭或重新加载时，以及热重启之前，这些玩家会离开。同时最多可以有 1,000 个。
+
+
 ## 玩家封禁 {#player-bans}
 
 这些调用需要 `moderation`，并且只能在全局实例的命令和定时回调中运行（在其他地方返回 `wrong_phase`）。它们读取和更改的封禁与 `/ban` 和 `/pardon` 的相同，按 UUID 识别，因此玩家可以离线。

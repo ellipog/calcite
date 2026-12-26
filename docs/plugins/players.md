@@ -104,6 +104,31 @@ A handle for a player who is offline but has been seen before works only with `p
 
 A teleport fires `"player_teleport"` with its `cause`: a command, an ender pearl, a chorus fruit, a portal or a plugin.
 
+## Players without a client
+
+`player_add(world, uuid, name, with)` makes a player nobody plays, for a plugin with `whole_world` and `world_write`. `with` is an NBT compound: `at`, their place as three doubles, and where they have them `yaw`, `pitch`, the skin's `textures` and `signature`, `options`, a compound of what the act of that name takes, and `address` and `port`, which `get_client` then says they come from.
+
+They're a player like any other: in the list, in the world, a target for mobs, counted for sleeping and for `max-players`, though a full server has room for them. The chunks around them stay loaded. There's no login, so no ban or allowlist is asked, and they start anew each time, with nothing that was saved but their statistics and advancements. A real player can have the same name. `player_by_name` and commands then find the one who came first.
+
+Everyone sees them join. `"player_join"` comes once the call is over. To tell them from the others, look for `made` in what the `get_client` [look](entities.md#looks) answers.
+
+Your plugin gives them their ticks, at most once a tick, as otherwise they stand still, also in the air:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+They fall, swim and are pushed in that tick. With `forward` in it they walk. `click` has them use, hit and dig, `options` sets what a client would say of itself, such as its view distance, and `leave` has them go. The [entities guide](entities.md#acts) lists what each takes. They take no damage from a fall unless your plugin deals it, and they never fire `"player_move"` or `"player_slot_change"`, as those come from a client.
+
+They leave when your plugin is turned off or reloaded, and before a hot restart. There can be 1,000 at a time.
+
 
 ## Player bans
 

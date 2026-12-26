@@ -105,6 +105,32 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 Un teletransporte dispara `"player_teleport"` con su `cause`: un comando, una perla de ender, una fruta coral, un portal o un plugin.
 
 
+## Jugadores sin cliente {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` crea un jugador con el que nadie juega, para un plugin con `whole_world` y `world_write`. `with` es un compound NBT: `at`, su lugar como tres doubles, y si los tiene `yaw`, `pitch`, `textures` y `signature` de la skin, `options`, un compound con lo que recibe la acción de ese nombre, y `address` y `port`, de donde `get_client` dirá después que viene.
+
+Es un jugador como cualquier otro: está en la lista y en el mundo, los mobs van a por él, y cuenta para dormir y para `max-players`, aunque un servidor lleno tiene sitio para él. Los chunks a su alrededor siguen cargados. No hay inicio de sesión, así que no se consulta ningún bloqueo ni la lista blanca, y empieza de cero cada vez, sin nada guardado salvo sus estadísticas y sus progresos. Un jugador real puede tener el mismo nombre. Entonces `player_by_name` y los comandos encuentran al que llegó primero.
+
+Todos lo ven entrar. `"player_join"` llega cuando termina la llamada. Para distinguirlos de los demás, busca `made` en lo que responde la [consulta](entities.md#looks) `get_client`.
+
+Tu plugin les da sus ticks, como mucho uno por tick. Si no, se quedan quietos, también en el aire:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+En ese tick caen, nadan y reciben empujones. Con `forward` caminan. `click` les hace usar, golpear y cavar, `options` fija lo que un cliente diría de sí mismo, como su distancia de visión, y `leave` hace que se vayan. La [guía de entidades](entities.md#acts) dice lo que recibe cada una. No reciben daño por caída a menos que tu plugin se lo haga, y nunca disparan `"player_move"` ni `"player_slot_change"`, porque esos vienen de un cliente.
+
+Se van cuando tu plugin se desactiva o se recarga, y antes de un reinicio en caliente. Puede haber 1000 a la vez.
+
+
 ## Bloqueos de jugadores {#player-bans}
 
 Requieren `moderation` y solo se ejecutan en los comandos y los callbacks programados de la instancia global (`wrong_phase` en cualquier otro sitio). Leen y cambian los mismos bloqueos que `/ban` y `/pardon`, por UUID, así que el jugador puede estar desconectado.

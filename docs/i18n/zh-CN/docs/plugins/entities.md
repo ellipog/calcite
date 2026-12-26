@@ -249,6 +249,16 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `completions` | 更改聊天为玩家补全的内容。 | `action`，0 添加、1 移除、2 设置，以及 `words`。 |
 | `add_pack`、`remove_pack` | 提供一个资源包，或移除一个。 | `id`、`url`、`hash`、`required` 和 `prompt`。不带 `id` 时移除全部。 |
 
+以下操作适用于插件用 `player_add` 创建的、[没有客户端](players.md#players-without-a-client)的玩家。对其他玩家返回 `bad_argument`。除 `leave` 外，它们都在调用结束时执行，并与该调用对玩家的其他要求保持先后顺序，因此插件会收到由此产生的事件。
+
+| 操作 | 作用 | 接受 |
+| --- | --- | --- |
+| `tick` | 玩家的一个 tick，其他玩家的由客户端连接提供：移动、呼吸、进食和受伤。所在区块未加载时，玩家会等待。 | 按住的键：`forward` 和 `sideways`，-1 到 1 的 float，向左大于 0，以及 `jump`，0 或 1。 |
+| `place` | 玩家位于其世界中的另一处，或转向另一方向，并继续原来的运动。没有事件。 | `at`，三个 double，以及 `yaw` 和 `pitch`。省略的内容保持不变。 |
+| `options` | 客户端会自行说明的内容。玩家保持加载的区块取决于 `view_distance`（设置之前为 2）和服务器自身的视距。更改会触发 `"client_options"`。 | `locale`、`view_distance`、`chat_visibility`：`full`、`system` 或 `hidden`、`chat_colors`、`skin_parts`（每个部位一位）、`main_hand`：`left` 或 `right`、`text_filtering`、`server_listing` 和 `particles`：`all`、`decreased` 或 `minimal`。省略的内容保持不变。 |
+| `click` | 一次点击或按键，如同来自玩家的客户端：规则和事件都相同。客户端会对所指的目标依次尝试两只手，然后不带目标再试，直到其中一次起作用。请按此顺序全部请求，第一个起作用之后的会被略去。 | `do`：`use_block`、`use_item`、`use_entity`、`attack`、随之挥手的 `punch`、开始挖掘方块的 `dig`、`stop_digging`、挖掘完成时的 `dug`、松开正在使用的物品（例如弓）的 `release`、`stop_using`、`swap_hands`、`drop`、`drop_all`、`stab`，或 `loaded`，没有它时，最初三秒内其他操作都不起作用。方块用 `pos` 和 `face`，`cursor` 是点击的位置，从方块的角或实体的脚部算起，另有 `entity`，以及 `hand`，1 表示另一只手。 |
+| `leave` | 玩家离开并被保存。聊天中不会显示，但 `"player_quit"` 带有该消息。这次调用不再能找到该玩家，事件在下一个 tick 到来。 | |
+
 以下操作只更改玩家客户端显示的内容，直到服务器下次发送真实内容：
 
 | 操作 | 显示 | 接受 |
@@ -291,7 +301,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_viewers` | `viewers`，客户端中有它的玩家的 UUID，以及 `by_default`。 | |
 | `get_guards` | `guards`，各种防护会从某次伤害中减去多少。 | `type` 和 `amount`。 |
 | `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |
-| `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。 | |
+| `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。客户端已有周围的世界时，`loaded` 为 1。由插件创建、没有客户端的玩家带有值为 1 的 `made`。 | |
 | `get_respawn` | 玩家的床或重生锚会让其在哪里重生：`dimension`、`at`、`yaw` 和 `pitch`。 | |
 | `get_stat`、`get_cooldown` | `count` 或 `ticks`。 | `kind` 和 `value`，或 `group`。 |
 

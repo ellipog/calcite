@@ -105,6 +105,32 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 En teleport utlöser `"player_teleport"` med sin `cause`: ett kommando, en enderpärla, en chorusfrukt, en portal eller en plugin.
 
 
+## Spelare utan klient {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` skapar en spelare som ingen spelar, för en plugin med `whole_world` och `world_write`. `with` är en NBT-compound: `at`, platsen som tre doubles, och om de finns `yaw`, `pitch`, skinnets `textures` och `signature`, `options`, en compound med det som handlingen med det namnet tar, samt `address` och `port`, som `get_client` sedan säger att spelaren kommer från.
+
+Det är en spelare som alla andra: i listan, i världen, ett mål för mobbar, och räknas för sömn och för `max-players`, även om en full server har plats för hen. Chunkarna runt spelaren förblir laddade. Det sker ingen inloggning, så varken bannlysningar eller vitlistan kontrolleras, och spelaren börjar om från början varje gång, utan annat sparat än statistik och framsteg. En riktig spelare kan ha samma namn. `player_by_name` och kommandon hittar då den som kom först.
+
+Alla ser spelaren komma in. `"player_join"` kommer när anropet är över. För att skilja dem från de andra, leta efter `made` i svaret från [uppslaget](entities.md#looks) `get_client`.
+
+Din plugin ger dem deras tickar, högst en per tick. Annars står de stilla, även i luften:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+De faller, simmar och knuffas i den ticken. Med `forward` går de. `click` låter dem använda, slå och gräva, `options` sätter det en klient skulle säga om sig själv, till exempel sin render distance, och `leave` låter dem gå. [Guiden om entiteter](entities.md#acts) visar vad var och en tar. De tar ingen fallskada om inte din plugin ger den, och de utlöser aldrig `"player_move"` eller `"player_slot_change"`, eftersom de kommer från en klient.
+
+De lämnar när din plugin stängs av eller laddas om, och före en hot restart. Det kan finnas 1 000 samtidigt.
+
+
 ## Spelarbannlysningar {#player-bans}
 
 Dessa kräver `moderation`, och körs bara i den globala instansens kommandon och schemalagda återanrop (`wrong_phase` på andra ställen). De läser och ändrar samma bannlysningar som `/ban` och `/pardon`, via UUID, så spelaren kan vara offline.

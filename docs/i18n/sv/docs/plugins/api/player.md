@@ -1384,3 +1384,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | Om de ska läggas i boken. |
 
 Resultat: `i32`. Hur många recept det ändrade.
+
+## player_add
+
+Skapar en spelare utan klient: i spelarlistan och i världen som alla andra, och sparad när den lämnar. Spelaren börjar om varje gång, utan något av det som sparats förutom statistik och framsteg. Den räknas mot `max-players`, men en full server har plats för den. Pluginen ger spelaren dess tick, steg och klick med `entity_act` och låter den lämna med samma funktion, som guiden om spelare beskriver. Spelaren lämnar också med pluginen och före en snabb omstart. Alla ser spelaren ansluta, och `player_join` kommer när anropet är klart. Det finns ingen inloggning, så varken bannlysningar eller tillåtelselistan kontrolleras. Returnerar `conflict` om en spelare med samma UUID är inne eller en entitet har det, `budget_exceeded` efter 1 000 sådana spelare och `wrong_phase` i de flesta händelsers hanterare och till en inbyggd plugin. `last_error` har orsaken.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.30 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen spelaren kommer till. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Spelarens UUID. |
+| `name` | `str` | Spelarens namn, 1 till 16 tecken. |
+| `with` | `bytes` | En NBT-compound: `at`, platsen som tre double-värden, och vid behov `yaw` och `pitch`, float-värden, samt skinnets `textures` och `signature`, så som Mojang ger dem, och `options`, en compound med det som handlingen `options` tar, och `address` och `port`, som `get_client` sedan säger att den kommer från. |
+
+Resultat: [`handle:player`](README.md#handles). Spelaren.

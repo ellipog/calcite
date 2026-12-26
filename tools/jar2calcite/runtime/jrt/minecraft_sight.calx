@@ -1,0 +1,494 @@
+module jrt.minecraft_sight
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_keys.{names_in}
+
+import jrt.borders.{get_border, is_inside}
+import jrt.classes.{BLOCK_HIT_RESULT, CRAFT_PLAYER, ENTITY_HIT_RESULT, MINECRAFT_CAN_BE_PICKED, MINECRAFT_GAME_TYPE, MINECRAFT_WORLD_BORDER}
+import jrt.component_types.{held}
+import jrt.component_values.{fields_of}
+import jrt.digging.{break_speed}
+import jrt.entities.{info, kind_of}
+import jrt.entity_host.{attribute, entities_in, ray, saved}
+import jrt.entity_links.{get_passengers}
+import jrt.enums_bukkit.{constant_at, game_mode_number, key_text}
+import jrt.item_type_more.{max_use}
+import jrt.living.{uses_item}
+import jrt.locations.{new_location}
+import jrt.menus.{close_for}
+import jrt.minecraft_boxes.{Point, corners_of, less, nearest_side, number_of, side_with, square_length}
+import jrt.minecraft_fakes.{use_block}
+import jrt.minecraft_handles.{MODE_PART, craft_of, handle_of}
+import jrt.minecraft_hits.{miss, new_hit}
+import jrt.minecraft_items.{item_in}
+import jrt.minecraft_living.{eyes, look_angle, main_hand, root_vehicle, use_item}
+import jrt.minecraft_places.{long_of, new_block_pos, new_vec, pos_of, vec_of}
+import jrt.minecraft_results.{result}
+import jrt.player_client.{reset_idle}
+import jrt.player_state.{attack_period, attack_ready_in, reset_attack}
+import jrt.players.{get_game_mode, uuid_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import jrt.world_entities.{ref_seen}
+import jrt.worlds.{block_type, new_block}
+import std.nbt.{Tag}
+
+// What a player looks at and gets at, by Minecraft's names, for plugins that do on the server what a client would.
+
+// How far a player gets where they have no attribute for it.
+const BLOCKS_REACH: f64 = 4.5
+const ENTITIES_REACH: f64 = 3.0
+
+// The world an entity of Minecraft's is in.
+fn world_with(vm: mut Vm, craft: Ref) -> String ! Thrown {
+    let there = (try info(mut vm, craft)) else return String()
+    return there.place.world.copy()
+}
+
+fn reach(vm: mut Vm, this: Ref, key: str, usual: f64) -> f64 ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return if let a = attribute(vm.host, try uuid_of(vm, craft), key) { a.value } else { usual }
+}
+
+//@ net/minecraft/world/entity/player/Player.blockInteractionRange()D
+pub fn block_reach(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try reach(mut vm, this, "minecraft:block_interaction_range", BLOCKS_REACH)
+}
+
+//@ net/minecraft/world/entity/player/Player.entityInteractionRange()D
+pub fn entity_reach(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try reach(mut vm, this, "minecraft:entity_interaction_range", ENTITIES_REACH)
+}
+
+// Where a line meets a box first, or none where it doesn't: how far along it, of 1, by each of its sides.
+fn meets(from: Point, way: Point, least: Point, most: Point) -> f64? {
+    var (enters, leaves) = (-f64.INFINITY, f64.INFINITY)
+    for (at, along, a, b) in [(from.0, way.0, least.0, most.0), (from.1, way.1, least.1, most.1), (from.2, way.2, least.2, most.2)] {
+        if along == 0.0 {
+            if at < a or at > b { return none }
+            continue
+        }
+        let (one, other) = ((a - at) / along, (b - at) / along)
+        enters = enters.max(one.min(other))
+        leaves = leaves.min(one.max(other))
+    }
+    // One that begins inside doesn't come in anywhere.
+    return if enters < 0.0 or enters > 1.0 or enters > leaves { none } else { some(enters) }
+}
+
+fn holds(least: Point, most: Point, p: Point) -> bool {
+    return p.0 >= least.0 and p.0 < most.0 and p.1 >= least.1 and p.1 < most.1 and p.2 >= least.2 and p.2 < most.2
+}
+
+// The first block on the way from `from` along `toward`, one long, or a miss at its end.
+fn block_on(vm: mut Vm, world: String, from: Point, toward: Point, far: f64, fluids: bool) -> Ref ! Thrown {
+    let end = (from.0 + toward.0 * far, from.1 + toward.1 * far, from.2 + toward.2 * far)
+    let hit = ray(vm.host, world, from, toward, far, false, if fluids { 2 } else { 0 }) else {
+        let back = less(from, end)
+        let face = nearest_side(mut vm, back.0, back.1, back.2)
+        let block = new_block_pos(mut vm, i32.saturate(end.0.floor()), i32.saturate(end.1.floor()), i32.saturate(end.2.floor()))
+        let at = new_vec(mut vm, end.0, end.1, end.2)
+        return miss(mut vm, at, face, block)
+    }
+    let made = vm.new_object(BLOCK_HIT_RESULT)
+    let at = new_vec(mut vm, hit.at.0, hit.at.1, hit.at.2)
+    let face = side_with(mut vm, hit.face)
+    let block = new_block_pos(mut vm, hit.block.0, hit.block.1, hit.block.2)
+    new_hit(mut vm, made, at, face, block, false)
+    return made
+}
+
+/// The block they look at, as far as that, or a miss.
+//@ net/minecraft/world/entity/Entity.pick(DFZ)Lnet/minecraft/world/phys/HitResult;
+pub fn pick(vm: mut Vm, this: Ref, far: f64, _part: f32, fluids: bool) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let world = try world_with(mut vm, craft)
+    let from = try vec_of(vm, try eyes(mut vm, this))
+    let toward = try vec_of(vm, try look_angle(mut vm, this))
+    return try block_on(mut vm, world, from, toward, far, fluids)
+}
+
+// Hits on entities.
+
+//@ net/minecraft/world/phys/EntityHitResult.<init>(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/Vec3;)V
+pub fn new_entity_hit(vm: mut Vm, this: Ref, entity: Ref, at: Ref) {
+    vm.put_r(this, 0, at)
+    vm.put_r(this, 1, entity)
+}
+
+//@ net/minecraft/world/phys/EntityHitResult.getEntity()Lnet/minecraft/world/entity/Entity;
+pub fn entity_hit(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+/// The nearest entity on the way between two points that `keep` takes, whose box meets `box`, or null. `most` is how
+/// far it may be, times itself.
+//@ net/minecraft/world/entity/projectile/ProjectileUtil.getEntityHitResult(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/world/phys/AABB;Ljava/util/function/Predicate;D)Lnet/minecraft/world/phys/EntityHitResult;
+pub fn entity_on(vm: mut Vm, by: Ref, from: Ref, to: Ref, box: Ref, keep: Ref, most: f64) -> Ref ! Thrown {
+    let (a, b) = (try vec_of(vm, from), try vec_of(vm, to))
+    let (least, greatest) = try corners_of(vm, box)
+    let way = less(b, a)
+    let craft = try craft_of(mut vm, by)
+    let world = try world_with(mut vm, craft)
+    let itself = try uuid_of(vm, craft)
+    let under = try root_vehicle(mut vm, by)
+    var best = NULL
+    var place = a
+    var near = most
+    for one in entities_in(vm.host, world, some((least.0, least.1, least.2, greatest.0, greatest.1, greatest.2))) {
+        if one.id == itself { continue }
+        let seen = ref_seen(mut vm, one)
+        let theirs = try handle_of(mut vm, seen)
+        if keep != NULL and (try (vm.hooks.test_one)(mut vm, keep, theirs)) == 0 { continue }
+        let (low, high) = ((one.box.0, one.box.1, one.box.2), (one.box.3, one.box.4, one.box.5))
+        let meet = meets(a, way, low, high)
+        let at = if let part = meet { (a.0 + way.0 * part, a.1 + way.1 * part, a.2 + way.2 * part) } else { a }
+        if holds(low, high, a) {
+            if near >= 0.0 {
+                best = theirs
+                place = at
+                near = 0.0
+            }
+            continue
+        }
+        if meet == none { continue }
+        let far = square_length(less(at, a))
+        if far >= near and near != 0.0 { continue }
+        // What carries the one who looks, and who's carried with them, only counts where they're in it already.
+        if (try root_vehicle(mut vm, theirs)) == under {
+            if near == 0.0 {
+                best = theirs
+                place = at
+            }
+        } else {
+            best = theirs
+            place = at
+            near = far
+        }
+    }
+    if best == NULL { return NULL }
+    let made = vm.new_object(ENTITY_HIT_RESULT)
+    let where_at = new_vec(mut vm, place.0, place.1, place.2)
+    new_entity_hit(mut vm, made, best, where_at)
+    return made
+}
+
+/// Takes those a player can click, who aren't spectators.
+//@ net/minecraft/world/entity/EntitySelector.CAN_BE_PICKED:Ljava/util/function/Predicate;
+pub fn can_be_picked(vm: mut Vm) -> Ref {
+    return vm.single(MINECRAFT_CAN_BE_PICKED)
+}
+
+// The kinds that aren't alive and that can be clicked. The others are only walked through.
+const CLICKED: str = "minecraft:item_frame minecraft:glow_item_frame minecraft:painting minecraft:leash_knot minecraft:end_crystal minecraft:tnt minecraft:falling_block minecraft:interaction minecraft:shulker_bullet minecraft:fireball minecraft:wind_charge minecraft:breeze_wind_charge"
+
+//@ calcite/CanBePicked.test(Ljava/lang/Object;)Z
+pub fn is_picked(vm: mut Vm, _this: Ref, entity: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, entity)
+    if vm.is_a(craft, CRAFT_PLAYER) {
+        return (try mode_number(mut vm, craft)) != 3
+    }
+    return try is_pickable(mut vm, entity)
+}
+
+//@ net/minecraft/world/entity/Entity.isPickable()Z
+pub fn is_pickable(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let there = (try info(mut vm, craft)) else return false
+    let kind = try kind_of(mut vm, craft)
+    if kind == "minecraft:armor_stand" {
+        return not ((saved(vm.host, try uuid_of(vm, craft), "Marker") ?? Tag.End).as_bool() ?? false)
+    }
+    return there.living or kind.ends_with("_boat") or kind.ends_with("_raft") or kind.ends_with("minecart") or CLICKED.split(" ").contains(kind)
+}
+
+/// Whether hitting it can do something. An arrow, for one, can't be hit.
+//@ net/minecraft/world/entity/projectile/arrow/AbstractArrow.isAttackable()Z
+pub fn is_no_target(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+// How far off the nearest part of an entity is from their eyes, times itself.
+fn far_from(vm: mut Vm, this: Ref, other: Ref) -> f64? ! Thrown {
+    let from = try vec_of(vm, try eyes(mut vm, this))
+    let craft = try craft_of(mut vm, other)
+    let mine = try craft_of(mut vm, this)
+    let world = try world_with(mut vm, mine)
+    let who = try uuid_of(vm, craft)
+    let around = (from.0 - 64.0, from.1 - 64.0, from.2 - 64.0, from.0 + 64.0, from.1 + 64.0, from.2 + 64.0)
+    let one = entities_in(vm.host, world, some(around)).find(|s| s.id == who) else return none
+    let b = one.box
+    return some(square_length(((b.0 - from.0).max(from.0 - b.3).max(0.0), (b.1 - from.1).max(from.1 - b.4).max(0.0), (b.2 - from.2).max(from.2 - b.5).max(0.0))))
+}
+
+/// Whether they get at an entity, with `more` blocks to spare.
+//@ net/minecraft/world/entity/player/Player.isWithinEntityInteractionRange(Lnet/minecraft/world/entity/Entity;D)Z
+pub fn gets_at(vm: mut Vm, this: Ref, other: Ref, more: f64) -> bool ! Thrown {
+    let far = (try far_from(mut vm, this, other)) else return false
+    let most = (try entity_reach(mut vm, this)) + more
+    return far < most * most
+}
+
+//@ net/minecraft/world/entity/Entity.hasExactlyOnePlayerPassenger()Z
+pub fn has_one_player(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    var all = try vm.items(try get_passengers(mut vm, craft))
+    var players = 0
+    var at: usize = 0
+    while at < all.len() {
+        if vm.is_a(all[at], CRAFT_PLAYER) { players += 1 }
+        let riders = try get_passengers(mut vm, all[at])
+        let more = try vm.items(riders)
+        all.extend(more)
+        at += 1
+    }
+    return players == 1
+}
+
+// The weapons that reach by their own numbers.
+
+// A number of a weapon's reach, or what it is where nothing's said of it.
+fn reach_of(vm: Vm, this: Ref, name: str, usual: f64) -> f64 ! Thrown {
+    let fields = try fields_of(vm, this)
+    return if let value = fields.find(name) { value.as_float() ?? usual } else { usual }
+}
+
+// The least and the most it reaches for somebody, and how much wider it takes an entity to be.
+fn reach_for(vm: mut Vm, this: Ref, by: Ref) -> (f64, f64, f64) ! Thrown {
+    let craft = try craft_of(mut vm, by)
+    let margin = try reach_of(vm, this, "hitbox_margin", 0.3)
+    if not vm.is_a(craft, CRAFT_PLAYER) {
+        let part = try reach_of(vm, this, "mob_factor", 1.0)
+        return ((try reach_of(vm, this, "min_reach", 0.0)) * part, (try reach_of(vm, this, "max_reach", ENTITIES_REACH)) * part, margin)
+    }
+    if (try mode_number(mut vm, craft)) == 1 {
+        return (try reach_of(vm, this, "min_creative_reach", 0.0), try reach_of(vm, this, "max_creative_reach", 5.0), margin)
+    }
+    return (try reach_of(vm, this, "min_reach", 0.0), try reach_of(vm, this, "max_reach", ENTITIES_REACH), margin)
+}
+
+//@ net/minecraft/world/item/component/AttackRange.isInRange(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/phys/Vec3;)Z
+pub fn is_in_range(vm: mut Vm, this: Ref, by: Ref, at: Ref) -> bool ! Thrown {
+    let (least, most, margin) = try reach_for(mut vm, this, by)
+    let far = square_length(less(try vec_of(vm, at), try vec_of(vm, try eyes(mut vm, by)))).sqrt()
+    return far >= least - margin and far <= most + margin
+}
+
+/// The nearest entity the weapon gets at where they look, or the block that's in the way, or a miss.
+//@ net/minecraft/world/item/component/AttackRange.getClosesetHit(Lnet/minecraft/world/entity/Entity;FLjava/util/function/Predicate;)Lnet/minecraft/world/phys/HitResult;
+pub fn closest_hit(vm: mut Vm, this: Ref, by: Ref, _part: f32, keep: Ref) -> Ref ! Thrown {
+    let (least, most, margin) = try reach_for(mut vm, this, by)
+    let from = try vec_of(vm, try eyes(mut vm, by))
+    let toward = try vec_of(vm, try look_angle(mut vm, by))
+    let craft = try craft_of(mut vm, by)
+    let world = try world_with(mut vm, craft)
+    let block = try block_on(mut vm, world, from, toward, most, false)
+    let far = square_length(less(try vec_of(vm, vm.peek_r(block, 0)), from)).sqrt()
+    let itself = try uuid_of(vm, craft)
+    let way = (toward.0 * far, toward.1 * far, toward.2 * far)
+    let end = (from.0 + way.0, from.1 + way.1, from.2 + way.2)
+    let around = (from.0.min(end.0) - 1.0, from.1.min(end.1) - 1.0, from.2.min(end.2) - 1.0, from.0.max(end.0) + 1.0, from.1.max(end.1) + 1.0, from.2.max(end.2) + 1.0)
+    var best: (Ref, f64, Point)? = none
+    for one in entities_in(vm.host, world, some(around)) {
+        if one.id == itself { continue }
+        let (low, high) = ((one.box.0 - margin, one.box.1 - margin, one.box.2 - margin), (one.box.3 + margin, one.box.4 + margin, one.box.5 + margin))
+        let part = if holds(low, high, from) { 0.0 } else { meets(from, way, low, high) ?? 2.0 }
+        if part > 1.0 or part * far < least { continue }
+        if let had = best { if had.1 <= part { continue } }
+        let seen = ref_seen(mut vm, one)
+        let theirs = try handle_of(mut vm, seen)
+        if keep != NULL and (try (vm.hooks.test_one)(mut vm, keep, theirs)) == 0 { continue }
+        best = some((theirs, part, (from.0 + way.0 * part, from.1 + way.1 * part, from.2 + way.2 * part)))
+    }
+    let (entity, _, place) = best else return block
+    let made = vm.new_object(ENTITY_HIT_RESULT)
+    let where_at = new_vec(mut vm, place.0, place.1, place.2)
+    new_entity_hit(mut vm, made, entity, where_at)
+    return made
+}
+
+// What they do with what they hold.
+
+/// Whether what they hold isn't ready to hit with again, `more` ticks from now.
+//@ net/minecraft/world/entity/player/Player.cannotAttackWithItem(Lnet/minecraft/world/item/ItemStack;I)Z
+pub fn is_not_ready(vm: mut Vm, this: Ref, item: Ref, more: i32) -> bool ! Thrown {
+    let stack = try item_in(vm, item)
+    let least = least_charge(mut vm, stack) else return false
+    let craft = try craft_of(mut vm, this)
+    return (try attack_ready_in(mut vm, craft, f32.nearest(more))) < least
+}
+
+// How ready a weapon has to be, of 1, where it says.
+fn least_charge(vm: mut Vm, stack: Stack) -> f32? {
+    let said = held(mut vm, stack, "minecraft:minimum_attack_charge") else return none
+    return some(f32.nearest(said.as_float() ?? 0.0))
+}
+
+/// How much of its strength the next hit has.
+//@ net/minecraft/world/entity/player/Player.getAttackStrengthScale(F)F
+pub fn attack_scale(vm: mut Vm, this: Ref, more: f32) -> f32 ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try attack_ready_in(mut vm, craft, more)
+}
+
+//@ net/minecraft/world/entity/player/Player.getCurrentItemAttackStrengthDelay()F
+pub fn attack_delay(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try attack_period(mut vm, craft)
+}
+
+//@ net/minecraft/world/entity/player/Player.resetAttackStrengthTicker()V
+pub fn reset_ticker(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try reset_attack(mut vm, craft)
+}
+
+/// What they use now, or what's in their main hand.
+//@ net/minecraft/world/entity/LivingEntity.getActiveItem()Lnet/minecraft/world/item/ItemStack;
+pub fn item_at_work(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return if try uses_item(mut vm, craft) { try use_item(mut vm, this) } else { try main_hand(mut vm, this) }
+}
+
+/// For how many ticks it can be used at a time.
+//@ net/minecraft/world/item/ItemStack.getUseDuration(Lnet/minecraft/world/entity/LivingEntity;)I
+pub fn use_duration(vm: mut Vm, this: Ref, _by: Ref) -> i32 ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    return try max_use(mut vm, craft)
+}
+
+/// The server has every item of the game's on.
+//@ net/minecraft/world/item/ItemStack.isItemEnabled(Lnet/minecraft/world/flag/FeatureFlagSet;)Z
+pub fn is_enabled(vm: Vm, this: Ref, _features: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ net/minecraft/server/level/ServerPlayer.resetLastActionTime()V
+pub fn is_active(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try reset_idle(mut vm, craft)
+}
+
+//@ net/minecraft/world/entity/player/Player.closeContainer()V
+pub fn close_menu(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try close_for(mut vm, craft, "UNKNOWN")
+}
+
+/// Has what they wear count at once. The server does that itself as it changes.
+//@ net/minecraft/world/entity/LivingEntity.detectEquipmentUpdates()V
+pub fn mind_equipment(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+// How they play.
+
+// 0 for survival, 1 for creative, 2 for adventure, 3 for spectators.
+fn mode_number(vm: mut Vm, craft: Ref) -> i32 ! Thrown {
+    let mode = try get_game_mode(mut vm, craft)
+    return try game_mode_number(vm, mode)
+}
+
+/// refs: whose it is, a `ServerPlayer`.
+//@ net/minecraft/server/level/ServerPlayer.gameMode:Lnet/minecraft/server/level/ServerPlayerGameMode; = #net/minecraft/server/level/ServerPlayerGameMode
+pub fn mode_part(vm: mut Vm, class: i32, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, MODE_PART)
+    if had != NULL { return had }
+    let made = vm.new_object(class)
+    vm.put_r(made, 0, this)
+    vm.put_r(this, MODE_PART, made)
+    return made
+}
+
+//@ net/minecraft/server/level/ServerPlayerGameMode.getGameModeForPlayer()Lnet/minecraft/world/level/GameType;
+pub fn mode_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let player = try vm.get_r(this, 0)
+    let craft = try craft_of(mut vm, player)
+    let number = try mode_number(mut vm, craft)
+    return constant_at(mut vm, MINECRAFT_GAME_TYPE, number)
+}
+
+//@ net/minecraft/server/level/ServerPlayerGameMode.isCreative()Z
+pub fn is_creative(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let player = try vm.get_r(this, 0)
+    let craft = try craft_of(mut vm, player)
+    return (try mode_number(mut vm, craft)) == 1
+}
+
+/// Has a player that a plugin made use a block. The server does it as the plugin's call ends, so this can't say yet
+/// what comes of it, and says it worked.
+//@ net/minecraft/server/level/ServerPlayerGameMode.useItemOn(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;
+pub fn use_on(vm: mut Vm, this: Ref, player: Ref, _level: Ref, _item: Ref, hand: Ref, hit: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let (block, face, cursor, inside) = try parts_of(vm, hit)
+    let which = try vm.get_i(hand, 0)
+    try use_block(mut vm, player, block, face, cursor, which, inside)
+    return result(mut vm, "SUCCESS")
+}
+
+/// What a hit on a block says of it: where it is, which side, where on it, and whether the look began in it.
+pub fn parts_of(vm: Vm, hit: Ref) -> (i64, i32, Point, bool) ! Thrown {
+    let at = try vec_of(vm, try vm.get_r(hit, 0))
+    let (x, y, z) = pos_of(vm, vm.peek_r(hit, 2))
+    return (long_of(x, y, z), try number_of(vm, vm.peek_r(hit, 1)), (at.0 - f64(x), at.1 - f64(y), at.2 - f64(z)), vm.peek_i(hit, 1) != 0)
+}
+
+/// Whether a player of that mode may do nothing to a block: a spectator, and in adventure who holds nothing that's
+/// for breaking it.
+//@ net/minecraft/world/entity/player/Player.blockActionRestricted(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/GameType;)Z
+pub fn may_not_dig(vm: mut Vm, this: Ref, level: Ref, at: Ref, mode: Ref) -> bool ! Thrown {
+    let number = try vm.get_i(mode, 0)
+    if number != 2 { return number == 3 }
+    let craft = try craft_of(mut vm, this)
+    let Compound(able) = saved(vm.host, try uuid_of(vm, craft), "abilities") ?? Tag.End else return true
+    if let value = able.find("mayBuild") { if value.as_bool() ?? false { return false } }
+    let block = try block_in(mut vm, level, at)
+    let hand = try main_hand(mut vm, this)
+    let name = try key_text(vm, try block_type(mut vm, block))
+    for one in try names_in(vm, vm.peek_r(hand, 0), "can_break") {
+        if one == name { return false }
+        if not one.starts_with("#") { continue }
+        if let all = vm.host.bags.tagged("block", one[1..].copy()) { if all.contains(name) { return false } }
+    }
+    return true
+}
+
+fn block_in(vm: mut Vm, level: Ref, at: Ref) -> Ref ! Thrown {
+    let world = try craft_of(mut vm, level)
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    return new_block(mut vm, world, x, y, z)
+}
+
+/// How much of the block they break in a tick, all of it being 1.
+//@ net/minecraft/world/level/block/state/BlockState.getDestroyProgress(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)F
+pub fn dug_in_tick(vm: mut Vm, this: Ref, player: Ref, level: Ref, at: Ref) -> f32 ! Thrown {
+    try vm.not_null(this)
+    let block = try block_in(mut vm, level, at)
+    let craft = try craft_of(mut vm, player)
+    return try break_speed(mut vm, block, craft)
+}
+
+// The border.
+
+//@ net/minecraft/world/level/Level.getWorldBorder()Lnet/minecraft/world/level/border/WorldBorder;
+pub fn border_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try craft_of(mut vm, this)
+    let craft = try get_border(mut vm, world)
+    let made = vm.new_object(MINECRAFT_WORLD_BORDER)
+    vm.put_r(made, 0, craft)
+    vm.put_r(made, 1, world)
+    return made
+}
+
+//@ net/minecraft/world/level/border/WorldBorder.isWithinBounds(Lnet/minecraft/core/BlockPos;)Z
+pub fn is_within(vm: mut Vm, this: Ref, at: Ref) -> bool ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    let world = vm.peek_r(this, 1)
+    let spot = new_location(mut vm, world, (f64(x), f64(y), f64(z)), 0.0, 0.0)
+    return try is_inside(mut vm, craft, spot)
+}

@@ -105,6 +105,32 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 テレポートは `"player_teleport"` を発火し、`cause` にはその原因（コマンド、エンダーパール、コーラスフルーツ、ポータル、プラグイン）が入ります。
 
 
+## クライアントのないプレイヤー {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` は、誰も操作しないプレイヤーを作ります。プラグインには `whole_world` と `world_write` が必要です。`with` は NBT の compound で、位置を 3 つの double で表す `at` と、必要に応じて `yaw`、`pitch`、スキンの `textures` と `signature`、同じ名前のアクションが受け取るものを入れた compound の `options`、そして接続元として `get_client` が返す `address` と `port` が入ります。
+
+ほかのプレイヤーと同じように扱われます。リストとワールドに入り、モブに狙われ、睡眠と `max-players` に数えられます。ただし満員のサーバーにも入れます。周りのチャンクは読み込まれたままです。ログインはないので BAN もホワイトリストも確認されず、統計と進捗のほかは何も保存から戻さずに毎回新しく始まります。本物のプレイヤーが同じ名前を持つこともできます。その場合、`player_by_name` とコマンドは先に来たほうを見つけます。
+
+参加は全員に見えます。`"player_join"` は呼び出しが終わってから届きます。ほかのプレイヤーと見分けるには、[参照](entities.md#looks) `get_client` の答えに `made` があるかを確認します。
+
+ティックはプラグインが与えます。1 ティックに 1 回までで、与えないと空中でも止まったままです：
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+そのティックの中で落ち、泳ぎ、押されます。`forward` があると歩きます。`click` で使用、攻撃、採掘を行い、`options` で描画距離などクライアントが自分について伝える内容を設定し、`leave` で退出します。それぞれが受け取るものは[エンティティのガイド](entities.md#acts)にあります。落下ダメージはプラグインが与えない限り受けません。`"player_move"` と `"player_slot_change"` はクライアントから来るものなので、発火することはありません。
+
+プラグインが無効になるか再読み込みされたとき、そしてホットリスタートの前に退出します。同時に 1,000 人までです。
+
+
 ## プレイヤーの BAN {#player-bans}
 
 これらには `moderation` が必要で、グローバルインスタンスのコマンドとスケジュール済みコールバックでだけ実行できます（それ以外では `wrong_phase`）。`/ban` や `/pardon` と同じ BAN を UUID で読み取り、変更するので、プレイヤーがオフラインでも使えます。

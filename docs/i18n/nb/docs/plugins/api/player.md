@@ -1384,3 +1384,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | Om de skal legges i boka. |
 
 Resultat: `i32`. Hvor mange oppskrifter det endret.
+
+## player_add
+
+Lager en spiller uten klient: i spillerlisten og i verdenen som alle andre, og lagret når hen forlater serveren. Spilleren begynner på nytt hver gang, uten noe av det som er lagret, bortsett fra statistikk og fremskritt. Den teller mot `max-players`, men en full server har plass til den. Pluginen gir spilleren tick, steg og klikk med `entity_act` og får den til å forlate serveren med samme funksjon, slik veiledningen om spillere beskriver. Spilleren går også ut med pluginen og før en rask omstart. Alle ser spilleren bli med, og `player_join` kommer når kallet er over. Det er ingen innlogging, så verken utestengelser eller tillatelseslisten sjekkes. Returnerer `conflict` når en spiller med samme UUID er inne eller en entitet har den, `budget_exceeded` etter 1000 slike spillere, og `wrong_phase` i de fleste hendelsers behandlere og til en innebygd plugin. `last_error` har grunnen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.30 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen spilleren kommer til. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en til spilleren. |
+| `name` | `str` | Navnet til spilleren, på 1 til 16 tegn. |
+| `with` | `bytes` | En NBT-compound: `at`, plassen som tre double-verdier, og ved behov `yaw` og `pitch`, float-verdier, og skinnets `textures` og `signature`, slik Mojang gir dem, og `options`, en compound med det handlingen `options` tar, og `address` og `port`, som `get_client` så sier at spilleren kommer fra. |
+
+Resultat: [`handle:player`](README.md#handles). Spilleren.
