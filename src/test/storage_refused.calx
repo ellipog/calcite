@@ -29,7 +29,10 @@ import server.entity_io.{Ask as EntityAsk, EntityGate, EntityJobs}
 import server.i18n.{Locale, StoreEvent}
 import server.log.{Entry, Look}
 import server.saving.{SAVER_FLUSH_TRIM_INTERVAL_NANOS, SAVER_IDLE_NANOS, SETTLE_NANOS, Save, Saving, StoreReaders}
-import std.fs.{copy_dir_all, exists, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, walk, write}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write, write_parts}
+import std.hash.{sha256}
 import std.net.{Net}
 import std.thread
 import std.time.{Instant, Timestamp}
@@ -40,7 +43,7 @@ import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Contents, Known, PACKED_LIMIT, Room}
-import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, RecoveryStores, StoreFor, dimension_of, end_past, forget_ended, journal_files, mark_past, read_journal, recover_shared, recover_through}
+import storage.rescue.{Header, Journal, JournalSetup, LiveJournal, LiveProviderJournal, ProviderMutation, Record, Recovery, RecoveryStores, StoreFor, dimension_of, end_past, file_start, forget_ended, frame, journal_files, mark_past, read_journal, recover_shared, recover_through, shared_provider_record, spatial_key}
 import storage.section_delta.{SectionEntry, SectionResult, SectionState, wire_section_revision}
 import storage.store.{CALL_BOUND_NS, Checkpointed, DimensionStores, InstanceFactory, InstanceRead, JournalReplay, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.store.{Given, JournalRevision, JournalWrite, NO_ROOM, Prepared, ProviderCheckpoint, ProviderRevision, RevisionRead, RevisionWrite, revision_step}
@@ -849,7 +852,8 @@ fn refused_flushes(dir: String) {
 // A refused flush must not be skipped on a subsequent flush with no new writes in between, while a
 // clean back-to-back flush with no intervening writes is skipped.
 fn refused_flush_is_not_skipped(dir: String) {
-    var w = open_world(dir, "refused-flush-retry")
+    // The store's own next try is a minute off, so each flush here is one the test asked for.
+    var w = open_world(dir, "refused-flush-retry", retry: 60000000000)
     w.save(1, "taken")
     w.provider.refuse(["flush"])
     _ = w.provider.calls()
@@ -3666,6 +3670,428 @@ fn stop_without_a_mark(dir: String, ends: bool) {
     check(w.close() == none, "the store doesn't close")
 }
 
+// The same for a world whose records are in the saver's own journal: what its provider refused, or took and
+// hasn't flushed, was in that alone, so it goes in the next one ahead of all else, `soon` right as the stop
+// goes past the one before, or once it can be written. Where it can't be read, `damaged`, it's lost, and what
+// comes after stays out of the next one, which a start couldn't put on it (CAL-3287).
+fn stop_takes_along_what_is_refused(dir: String, soon: bool, damaged: bool) {
+    var s = open_server(dir, "saver-takes-along-{soon}-{damaged}")
+    let world = "{s.case}/world"
+    let rescue = "{s.case}/rescue"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["flush"])
+    _ = s.batch(3, "unflushed")
+    s.provider.refuse(["save", "flush"])
+    for name in ["two", "three"] { _ = s.batch(1, name) }
+    _ = s.batch(2, "new")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(4, "in memory")
+    if not soon { _ = s.batch(1, "four") }
+    let there = block_marks(world, 1)
+    if soon { s.saving.fail_journal_syncs(1) }
+    if damaged {
+        let file = journal_files(rescue, String("journal"))[0].1.copy()
+        write_parts(file.copy(), [(metadata(file)!.size / 2, [0xA5u8; 64])], false)!
+    }
+    s.saving.pass_journal()
+    let lines = s.done()
+    check(lines.any(|e| e.message.contains("Couldn't mark the rescue journal")), "the journal was marked: {lines}")
+    for name in there { remove_dir_all(name.copy())! }
+    if not soon {
+        s.saving.fail_journal_syncs(0)
+        s.saving.clean()
+        check(s.done().any(|e| e.message.contains("are lost")) == damaged, "the stop says otherwise of what's lost")
+    }
+    let files = journal_files(rescue, String("journal"))
+    // Where it was tried in vain in between, there's a marked one with nothing in it.
+    check(files.len() == (if soon or damaged { 1usize } else { 2 }), "the stop left {files}")
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let after = s.provider.after_a_crash()
+    check(after.has(RecordKind.Entities, 3) == none, "the provider flushed what it refused to")
+    start_shared(left, after, s.id.world, "05-00-00")
+    if damaged {
+        check(after.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "one")), "the provider has another save than its last")
+        check(after.has(RecordKind.Entities, 4) == some(nbt_of(at(4), "in memory")), "a save that builds on nothing lost is lost")
+        _ = s.stores.drain_rest()
+        return
+    }
+    for (x, name) in [(1i32, if soon { "three" } else { "four" }), (2, "new"), (3, "unflushed"), (4, "in memory")] {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    _ = s.stores.drain_rest()
+}
+
+// Has none of the first `count` IDs that a journal of this one's has be marked as older than the world in the
+// next minute: what's in the way, for the test to remove.
+fn block_marks(world: String, count: usize) -> List<String> {
+    var id = String("0011")
+    let second = unsafe { Timestamp.now() }.unix_ms / 1000
+    var there = List<String>()
+    for _ in 0..count {
+        for its in second..second + 60 {
+            let name = "{world}/rescue-past-{id}-{its}"
+            // The mark of one before may have it.
+            if not exists(name.copy()) { there.push(name) }
+        }
+        id = hex(sha256("{id} renewed".to_bytes()))
+    }
+    for name in there { make_dir_all("{name}/in the way")! }
+    return there
+}
+
+// The next journal takes those saves and no more, so it doesn't know the `level.dat` that the stop writes. It's
+// marked as older, or removed as well where it can't be, `blocked`: the next start runs either way (CAL-3287).
+fn stop_with_part_of_what_is_refused(dir: String, blocked: bool) {
+    var s = open_server(dir, "saver-takes-part-{blocked}")
+    let world = "{s.case}/world"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    let there = block_marks(world, if blocked { 6 } else { 1 })
+    s.saving.pass_journal()
+    _ = s.done()
+    s.saving.save(Save.Level(level_at(3)))
+    s.saving.fail_journal_syncs(ALWAYS, 1)
+    s.saving.clean()
+    let lines = s.done()
+    for name in there { remove_dir_all(name.copy())! }
+    check(lines.any(|e| e.message.contains("are lost")) == blocked, "the stop says {lines}")
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let level = read("{left}/world/level.dat")!
+    let after = s.provider.after_a_crash()
+    var stores = MemoryStores.new(after, false, s.id.world)
+    var said = List<Entry>()
+    let next = recover_shared("{left}/rescue", "{left}/world", String("world"), "2026-12-22_06-00-00", none, Locale.En, mut stores, mut said, Set<String>())
+    match next {
+        Recovery.Done(_) => check(not blocked, "the start after it found something"),
+        Recovery.Nothing => check(blocked, "the start after it found nothing"),
+        other => panic("storage_refused: the start after it came to {other}: {said}"),
+    }
+    check(read("{left}/world/level.dat")! == level, "the start after it put level.dat back")
+    check(after.has(RecordKind.Entities, 1) == some(nbt_of(at(1), String(if blocked { "one" } else { "two" }))), "the save that was refused is lost")
+    _ = s.stores.drain_rest()
+}
+
+// A stop marked the first journal and can't mark the next: a record's saves are in both, so they go along from
+// both (CAL-3287).
+fn stop_takes_along_from_marked_ones(dir: String) {
+    var s = open_server(dir, "saver-takes-from-marked")
+    let world = "{s.case}/world"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    _ = s.batch(3, "only in the first")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    s.saving.pass_journal()
+    _ = s.done()
+    s.saving.fail_journal_syncs(0)
+    _ = s.batch(1, "three")
+    s.saving.settle_providers(0)
+    _ = s.done()
+    check(journal_files("{s.case}/rescue", String("journal")).len() == 2, "the journal didn't go on in another file")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(4, "last")
+    let there = block_marks(world, 3)
+    s.saving.pass_journal()
+    _ = s.done()
+    for name in there { remove_dir_all(name.copy())! }
+    s.saving.fail_journal_syncs(0)
+    s.saving.clean()
+    let lines = s.done()
+    check(not lines.any(|e| e.message.contains("are lost")), "the stop says {lines}")
+    check(journal_files("{s.case}/rescue", String("journal")).len() == 1, "the journals before it are still there")
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let after = s.provider.after_a_crash()
+    start_shared(left, after, s.id.world, "07-00-00")
+    for (x, name) in [(1i32, "three"), (2, "in memory"), (3, "only in the first"), (4, "last")] {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    _ = s.stores.drain_rest()
+}
+
+// A batch that couldn't be synced may be on the disk all the same, at the end of the journal that a stop marked.
+// The next one has the same saves again, as others on the same ones, and a start takes only those (CAL-3287).
+// With `twice` the journal after it was marked too, with a batch that failed as all it has.
+fn stop_after_a_batch_that_is_there(dir: String, twice: bool) {
+    var s = open_server(dir, "saver-failed-there-{twice}")
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(1, "three")
+    _ = s.batch(2, "new")
+    s.saving.pass_journal()
+    _ = s.done()
+    if twice {
+        _ = s.batch(3, "newer")
+        s.saving.settle_providers(0)
+        _ = s.done()
+        check(journal_files("{s.case}/rescue", String("journal")).len() == 2, "no journal was started after the marked one")
+        s.saving.pass_journal()
+        _ = s.done()
+    }
+    s.saving.fail_journal_syncs(0)
+    s.saving.clean()
+    _ = s.done()
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let after = s.provider.after_a_crash()
+    start_shared(left, after, s.id.world, "08-00-00")
+    for (x, name) in [(1i32, "three"), (2, "new")] {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    if twice { check(after.has(RecordKind.Entities, 3) == some(nbt_of(at(3), "newer")), "the save newer is lost") }
+    _ = s.stores.drain_rest()
+}
+
+// No sync of the journal works from the last change on, till the stop is over, though each batch gets on the disk.
+// With `more` the stop has another save, so there are two such journals (CAL-3287).
+fn stop_with_no_sync(dir: String, more: bool) {
+    var s = open_server(dir, "saver-no-sync-{more}", retry: 60000000000)
+    _ = s.batch(1, "one")
+    _ = s.batch(2, "one")
+    s.provider.refuse(["save 1"])
+    _ = s.batch(1, "refused")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "last")
+    s.saving.pass_journal()
+    _ = s.done()
+    if more {
+        s.saving.settle_providers(1000000000)
+        _ = s.batch(3, "another")
+    }
+    _ = s.stores.drain_rest()
+    s.saving.clean()
+    _ = s.done()
+    check(journal_files("{s.case}/rescue", String("journal")).len() >= 2, "no journal was started after the marked one")
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    s.provider.refuse([])
+    start_shared(left, s.provider, s.id.world, "09-00-00")
+    check(s.has(1, "refused") and s.has(2, "last"), "a save of the last journal is lost")
+    if more { check(s.has(3, "another"), "a save after the mark is lost") }
+}
+
+// The saver's journals of `case`, each its ID and its batches of saves: which entity chunk, the number it builds
+// on, 0 for none, its own number, and the name in it.
+fn write_journals(case: String, world: String, journals: List<(String, List<List<(i32, u8, u8, str)>>)>) {
+    let level = hex(sha256(read("{case}/world/level.dat")!))
+    make_dir_all("{case}/rescue")!
+    var tick: u64 = 0
+    for n in 0..journals.len() {
+        let (id, batches) = journals[n].copy()
+        var bytes = file_start(Header { level: String("world"), data_version: DATA_VERSION, id: id, level_hash: level.copy(), started_ms: 5 })
+        for i in 0..batches.len() {
+            tick += 1
+            var records = List<Record>()
+            for (x, base, next, name) in batches[i] {
+                let from: [u8; 16]? = if base == 0 { none } else { some([base; 16]) }
+                records.push(shared_provider_record(spatial_key("dimensions/{DIMENSION.replace(":", "/")}/entities", at(x)), tick, world.copy(), ProviderMutation { base: from, next: [next; 16], payload: nbt_of(at(x), String(name)) })!)
+            }
+            bytes.extend(frame(u64(i) + 1, tick, records))
+        }
+        write("{case}/rescue/journal-{n + 1}.bin", bytes)!
+    }
+}
+
+// Two saves of a record on the same one. Where the later is in a journal that goes on from the one before, whose
+// last batch has the earlier, that batch had failed, and a start takes the later. Anywhere else it's no failed
+// batch, so nothing starts (CAL-3287).
+fn two_saves_on_one(dir: String) {
+    let a = String("0011")
+    let b = hex(sha256("{a} renewed".to_bytes()))
+    let c = hex(sha256("{b} renewed".to_bytes()))
+    let first: List<(i32, u8, u8, str)> = [(1, 0, 1, "one")]
+    let failed: List<(i32, u8, u8, str)> = [(1, 1, 2, "failed"), (1, 2, 3, "failed too")]
+    let taken: List<(i32, u8, u8, str)> = [(1, 1, 4, "taken")]
+    let another: List<(i32, u8, u8, str)> = [(2, 0, 9, "another")]
+    let cases: List<(str, bool, List<(String, List<List<(i32, u8, u8, str)>>)>)> = [
+        ("last", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [taken.copy()])]),
+        ("goes-on", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [taken.copy(), [(1, 4, 5, "taken")]])]),
+        ("same-number", true, [(a.copy(), [first.copy(), [(1, 1, 4, "failed")]]), (b.copy(), [taken.copy()])]),
+        ("first-save", true, [(a.copy(), [[(1, 0, 2, "failed")]]), (b.copy(), [[(1, 0, 4, "taken")]])]),
+        ("empty-between", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), []), (c.copy(), [taken.copy()])]),
+        ("another-between", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [another.copy()]), (c.copy(), [taken.copy()])]),
+        ("both-failed", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [[(1, 1, 6, "failed")]]), (c.copy(), [taken.copy()])]),
+        ("in-both", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [failed.copy()]), (c.copy(), [taken.copy()])]),
+        ("taken-in-one", false, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [failed.copy(), another.copy()]), (c.copy(), [taken.copy()])]),
+        ("same-journal", false, [(a.copy(), [first.copy(), failed.copy(), taken.copy()])]),
+        ("not-the-last", false, [(a.copy(), [first.copy(), failed.copy(), another.copy()]), (b.copy(), [taken.copy()])]),
+        ("not-all-in-it", false, [(a.copy(), [first.copy(), [(1, 1, 2, "good")], [(1, 2, 3, "failed")]]), (b.copy(), [taken.copy()])]),
+        ("other-journal", false, [(a.copy(), [first.copy(), failed.copy()]), (String("0022"), [taken.copy()])]),
+        ("other-between", false, [(a.copy(), [first.copy(), failed.copy()]), (String("0022"), [another.copy()]), (hex(sha256("0022 renewed".to_bytes())), [taken.copy()])]),
+    ]
+    for (name, starts, journals) in cases {
+        // Without the world's plugin too, which puts its saves off till a start that has it.
+        for put_off in [false, true] {
+            let case = "{dir}/two-saves-{name}-{put_off}"
+            new_world(case)
+            let world = pin_first("{case}/world", "test-store", 1)!.world.to_string()
+            write_journals(case, world, journals)
+            let provider = Provider.new()
+            if put_off {
+                var lines = List<Entry>()
+                var stores = MemoryStores.new(provider, false, world)
+                var without = Set<String>()
+                without.insert(String(DIMENSION))
+                _ = recover_shared("{case}/rescue", "{case}/world", String("world"), "2026-12-26_09-00-00", none, Locale.En, mut stores, mut lines, without)
+                check(provider.has(RecordKind.Entities, 1) == none, "{name}: a save was given to a provider that isn't there")
+            }
+            if starts {
+                start_shared(case, provider, world, "10-00-00")
+                check(provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "taken")), "{name}: the save that was taken is lost")
+                continue
+            }
+            var lines = List<Entry>()
+            var stores = MemoryStores.new(provider, false, world)
+            let next = recover_shared("{case}/rescue", "{case}/world", String("world"), "2026-12-26_10-00-00", none, Locale.En, mut stores, mut lines, Set<String>())
+            check(if let Recovery.Retry(_) = next { true } else { false }, "{name}: the start came to {next}")
+            check(provider.has(RecordKind.Entities, 1) == none, "{name}: the provider was given one of the two")
+        }
+    }
+}
+
+// A chunk saved by section, whose numbers are counted: the same save is in the failed batches of two marked
+// journals, then a newer one with its number is in the next. A start takes that, also after one without the
+// world's plugin, which puts them off (CAL-3287).
+fn stop_with_sections_in_two(dir: String) {
+    var s = open_server(dir, "saver-sections-in-two", by_section: true, retry: 60000000000)
+    let context = chunk_context()
+    let folder = String("dimensions/minecraft/overworld/region")
+    s.saving.context(folder.copy(), context.copy())
+    var whole = Whole { chunk: Shared(Chunk.new(context.table, -64, 24, context.format.plains)), rest: PackedRest.of(ChunkRest.empty(24)), light_on: false }
+    for time in 1i64..5 {
+        if time == 2 { s.provider.refuse(["save", "flush"]) }
+        if time == 3 { s.saving.fail_journal_syncs(ALWAYS) }
+        if time == 4 { s.saving.fail_journal_syncs(0) }
+        s.tick += 1
+        whole.last_update = 7
+        whole.inhabited = time
+        whole.taken = some(unsafe { Instant.now() })
+        s.saving.tick = s.tick
+        s.saving.snapshot(s.tick, [Save.Chunk(folder.copy(), at(3), some(whole.copy()))], batch_seq: s.tick)
+        _ = s.done()
+        if time == 3 {
+            s.saving.pass_journal()
+            _ = s.done()
+            // Another world is closed meanwhile.
+            s.saving.settle_providers(0)
+            s.saving.pass_journal()
+            _ = s.done()
+        }
+    }
+    s.saving.clean()
+    _ = s.done()
+    check(journal_files("{s.case}/rescue", String("journal")).len() == 3, "there aren't two marked journals and one after them")
+    for put_off in [false, true] {
+        let left = "{s.case}-left-{put_off}"
+        copy_dir_all(s.case.copy(), left.copy())!
+        let after = s.provider.after_a_crash()
+        if put_off {
+            var lines = List<Entry>()
+            var stores = MemoryStores.new(after, true, s.id.world)
+            var without = Set<String>()
+            without.insert(String(DIMENSION))
+            _ = recover_shared("{left}/rescue", "{left}/world", String("world"), "2026-12-26_11-00-00", none, Locale.En, mut stores, mut lines, without)
+        }
+        start_shared(left, after, s.id.world, "12-00-00", by_section: true)
+        check(inhabited(after, 3) == some(4), "the newest save of the chunk is lost, put off: {put_off}")
+    }
+    _ = s.stores.drain_rest()
+}
+
+// A journal that can neither be marked nor removed is still there as the next one is removed: what goes along from
+// that begins in the first (CAL-3287).
+fn stop_after_one_that_stayed(dir: String) {
+    // Windows has no folder whose files can't be removed that a test could make.
+    if os() == "windows" { return }
+    var s = open_server(dir, "saver-one-stayed", retry: 60000000000)
+    let rescue = "{s.case}/rescue"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    let there = block_marks("{s.case}/world", 4)
+    set_mode(rescue.copy(), 0o555u32)!
+    s.saving.pass_journal()
+    _ = s.done()
+    set_mode(rescue.copy(), 0o755u32)!
+    s.saving.fail_journal_syncs(0)
+    _ = s.batch(1, "three")
+    s.saving.settle_providers(0)
+    _ = s.done()
+    check(journal_files(rescue, String("journal")).len() == 2, "the first journal is gone, or there's none after it")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(3, "last")
+    s.saving.pass_journal()
+    _ = s.done()
+    for name in there { remove_dir_all(name.copy())! }
+    s.saving.fail_journal_syncs(0)
+    s.saving.clean()
+    let lines = s.done()
+    check(not lines.any(|e| e.message.contains("are lost")), "the stop says {lines}")
+    let after = s.provider.after_a_crash()
+    start_shared(s.case, after, s.id.world, "13-00-00")
+    for (x, name) in [(1i32, "three"), (2, "in memory"), (3, "last")] {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    _ = s.stores.drain_rest()
+}
+
+// What a provider's records in a journal are of is still known once it goes on under another ID, so a stop can say
+// what's lost of a provider that has ended (CAL-3287).
+fn knows_what_is_in_the_one_before(dir: String) {
+    let case = "{dir}/keys-before"
+    new_world(case)
+    let world = pin_first("{case}/world", "test-store", 1)!.world.to_string()
+    var lines = List<Entry>()
+    var orders = List<JournalRevision>()
+    var journal = Journal.open(setup_of(case, "journal", false), "{case}/world", mut lines)
+    let folder = "dimensions/{DIMENSION.replace(":", "/")}/entities"
+    let key = spatial_key(folder, at(1))
+    journal.add_shared(1, [], [shared_provider_record(key, 1, world, ProviderMutation { base: none, next: [1u8; 16], payload: nbt_of(at(1), "one") })!], mut lines, mut orders)
+    check(journal.took() and journal.keys_in([dimension_of(key)]) == [key.copy()], "the journal doesn't have the save: {lines}")
+    journal.renew()
+    journal.add(2, [("level.dat", 2u64, read("{case}/world/level.dat")!)], mut lines)
+    check(journal.took() and journal.keys_in([dimension_of(key)]) == [key.copy()], "the save in the journal before isn't known")
+    journal.clean()
+    check(journal.keys_in([dimension_of(key)]).is_empty(), "a save in a journal that's gone is still known")
+}
+
+// The refused save couldn't be read from the journal that's removed, and the provider takes it after all: the
+// next save of the record goes on from there, in the journal and to the provider (CAL-3287).
+fn goes_on_once_the_unread_is_taken(dir: String) {
+    var s = open_server(dir, "saver-unread-taken")
+    let world = "{s.case}/world"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    let file = journal_files("{s.case}/rescue", String("journal"))[0].1.copy()
+    write_parts(file.copy(), [(metadata(file)!.size / 2, [0xA5u8; 64])], false)!
+    let there = block_marks(world, 1)
+    s.saving.pass_journal()
+    _ = s.done()
+    for name in there { remove_dir_all(name.copy())! }
+    s.saving.fail_journal_syncs(0)
+    _ = s.batch(1, "three")
+    s.provider.refuse([])
+    s.saving.settle_providers(SETTLE_NANOS)
+    s.saving.clean()
+    let lines = s.done()
+    check(not lines.any(|e| e.message.contains("are lost")), "the stop says {lines}")
+    check(s.has(1, "three") and s.has(2, "in memory"), "a save after one that couldn't be read isn't the provider's")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
 // The saver's journal couldn't be written for long, so the world was saved past it and that's removed
 // (CAL-2984). The store's own goes on: it has the save the provider refused, before and after.
 fn keeps_its_journal_past_the_savers(dir: String) {
@@ -3710,6 +4136,16 @@ fn level_at(time: i64) -> Tag {
 pub fn main() {
     let dir = temp_dir()!
     for ends in [false, true] { stop_without_a_mark(dir, ends) }
+    for (soon, damaged) in [(false, false), (true, false), (false, true)] { stop_takes_along_what_is_refused(dir, soon, damaged) }
+    for blocked in [false, true] { stop_with_part_of_what_is_refused(dir, blocked) }
+    stop_takes_along_from_marked_ones(dir)
+    for twice in [false, true] { stop_after_a_batch_that_is_there(dir, twice) }
+    for more in [false, true] { stop_with_no_sync(dir, more) }
+    two_saves_on_one(dir)
+    stop_with_sections_in_two(dir)
+    stop_after_one_that_stayed(dir)
+    knows_what_is_in_the_one_before(dir)
+    goes_on_once_the_unread_is_taken(dir)
     keeps_its_journal_past_the_savers(dir)
     refused_then_taken(dir)
     refused_for_good(dir)
