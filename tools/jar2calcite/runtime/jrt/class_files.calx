@@ -1,0 +1,151 @@
+module jrt.class_files
+
+import jrt.meta.{Note, NoteValue, notes_in}
+import jrt.mirrors.{class_flags, interfaces_of, slashed}
+import jrt.vm.{Vm}
+
+// The class files in the plugin's own jar, for a library that reads them to find what a class extends and which
+// annotations it has, as Reflections does with Javassist. There's no code in a converted plugin's jar, so each is made
+// as it's read, from what the machine knows of the class: its flags, what it extends, its interfaces and annotations. It
+// has no fields and no methods.
+
+/// Java 25's class files.
+const MAJOR: i32 = 69
+
+const UTF8: i32 = 1
+const INTEGER: i32 = 3
+const FLOAT: i32 = 4
+const LONG: i32 = 5
+const DOUBLE: i32 = 6
+const CLASS: i32 = 7
+
+struct Pool {
+    bytes: List<u8> = []
+    // The next free place, which starts at 1.
+    count: i32 = 1
+    texts: Map<String, i32> = Map()
+}
+
+fn put(out: mut List<u8>, n: i64, size: i32) {
+    for i in 0..size {
+        out.push(u8.wrap(n >> (8 * (size - 1 - i))))
+    }
+}
+
+impl Pool {
+    fn text(mut self, s: String) -> i32 {
+        if let had = self.texts.get(s) { return had }
+        put(mut self.bytes, i64(UTF8), 1)
+        put(mut self.bytes, i64.wrap(s.len()), 2)
+        self.bytes.extend(s.to_bytes())
+        self.texts.insert(s.copy(), self.count)
+        self.count += 1
+        return self.count - 1
+    }
+
+    fn class(mut self, name: String) -> i32 {
+        let at = self.text(name)
+        put(mut self.bytes, i64(CLASS), 1)
+        put(mut self.bytes, i64(at), 2)
+        self.count += 1
+        return self.count - 1
+    }
+
+    // A number of the kind that an annotation's value with the letter `kind` has.
+    fn number(mut self, kind: u8, n: i64) -> i32 {
+        let is_wide = kind == b'J' or kind == b'D'
+        put(mut self.bytes, i64(match kind { b'J' => LONG, b'D' => DOUBLE, b'F' => FLOAT, _ => INTEGER }), 1)
+        put(mut self.bytes, n, if is_wide { 8 } else { 4 })
+        // Those of 8 bytes take two places.
+        self.count += if is_wide { 2 } else { 1 }
+        return self.count - (if is_wide { 2 } else { 1 })
+    }
+
+    fn note(mut self, n: Note, out: mut List<u8>) {
+        let of = self.text(n.desc)
+        put(mut out, i64(of), 2)
+        put(mut out, i64.wrap(n.values.len()), 2)
+        for (name, value) in n.values {
+            let called = self.text(name)
+            put(mut out, i64(called), 2)
+            self.value(value, mut out)
+        }
+    }
+
+    fn value(mut self, v: NoteValue, out: mut List<u8>) {
+        match v {
+            Number(kind, n) => {
+                out.push(kind)
+                let at = self.number(kind, n)
+                put(mut out, i64(at), 2)
+            },
+            Text(s) => {
+                out.push(b's')
+                let at = self.text(s)
+                put(mut out, i64(at), 2)
+            },
+            EnumOf(desc, name) => {
+                out.push(b'e')
+                let of = self.text(desc)
+                let called = self.text(name)
+                put(mut out, i64(of), 2)
+                put(mut out, i64(called), 2)
+            },
+            ClassOf(desc) => {
+                out.push(b'c')
+                let at = self.text(desc)
+                put(mut out, i64(at), 2)
+            },
+            Nested(n) => {
+                out.push(b'@')
+                self.note(n, mut out)
+            },
+            Many(all) => {
+                out.push(b'[')
+                put(mut out, i64.wrap(all.len()), 2)
+                for one in all { self.value(one, mut out) }
+            },
+        }
+    }
+}
+
+/// The class file called `name` in the plugin's jar, or none where the machine has no such class.
+pub fn class_file(vm: mut Vm, name: String) -> List<u8>? {
+    if not name.ends_with(".class") { return none }
+    let class = vm.find_class(name[..name.len() - 6].copy()) else return none
+    let info = vm.classes[usize.wrap(class)].copy()
+    if not info.is_known or info.is_elsewhere or info.is_dynamic { return none }
+    var pool = Pool {}
+    let this = pool.class(slashed(vm, class))
+    // An interface extends `Object` in its file.
+    let up = if info.parent < 0 { String("java/lang/Object") } else { slashed(vm, info.parent) }
+    let above = pool.class(up)
+    var interfaces: List<i32> = []
+    for i in interfaces_of(mut vm, class) { interfaces.push(pool.class(slashed(vm, i))) }
+    var notes: List<Note> = []
+    if vm.meta.has(class) { notes = notes_in(vm.meta.of(class).value.annotations) }
+    var said: List<u8> = []
+    if not notes.is_empty() {
+        put(mut said, i64.wrap(notes.len()), 2)
+        for n in notes { pool.note(n, mut said) }
+    }
+    let kind = if said.is_empty() { 0 } else { pool.text(String("RuntimeVisibleAnnotations")) }
+    // `static`, `private` and `protected` are of a class within another, whose file has none of them. `super` is in all.
+    let flags = (class_flags(mut vm, class) & 0xFFF1) | (if info.is_interface { 0 } else { 0x20 })
+    var out: List<u8> = []
+    put(mut out, 0xCAFEBABE, 4)
+    put(mut out, i64(MAJOR), 4)
+    put(mut out, i64(pool.count), 2)
+    out.extend(pool.bytes)
+    for n in [flags, this, above, i32.wrap(interfaces.len())] { put(mut out, i64(n), 2) }
+    for n in interfaces { put(mut out, i64(n), 2) }
+    // No fields and no methods.
+    put(mut out, 0, 4)
+    put(mut out, if said.is_empty() { 0 } else { 1 }, 2)
+    if not said.is_empty() {
+        put(mut out, i64(kind), 2)
+        put(mut out, i64.wrap(said.len()), 4)
+        out.extend(said)
+    }
+    return some(out)
+}
