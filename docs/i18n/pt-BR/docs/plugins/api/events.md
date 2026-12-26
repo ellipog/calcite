@@ -1248,3 +1248,20 @@ Uma regra do jogo tem um novo valor. Entregue na próxima barreira de plugins, e
 | `cause` | [`enum:StateCause`](types.md#statecause) | não | O que a mudou, o último caso tenham sido vários. |
 | `before` | `str` | não | O valor anterior: `true`, `false` ou um número inteiro. |
 | `after` | `str` | não | O valor atual. |
+
+## player_attack_block
+
+Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o quebra na hora no modo criativo ou quando ele quebra com um golpe. É consultado antes que algo aconteça com ele, ou seja, antes que um bloco musical toque, um minério de redstone acenda ou os efeitos de golpe de uma ferramenta rodem, e antes de `player_break_check`. Cancelar deixa o bloco como está e encerra a escavação, então manter o botão pressionado também não o quebra; o bloco e o que há nele, como o texto de uma placa, são enviados de novo ao jogador. Não é consultado para um bloco fora de alcance, na proteção do spawn ou além da borda do mundo, para um que uma caixa de proteção impede o jogador de quebrar ou que está oculto para ele, nem quando o modo aventura não o deixa quebrá-lo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que o jogador está. |
+| `pos` | `block_pos` | não | O bloco. |
+| `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
+| `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
+| `item` | `item` | não | O item na mão principal, omitido se vazia. Opcional. |

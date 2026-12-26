@@ -1248,3 +1248,20 @@ En spillregel har fått en ny verdi. Leveres ved neste plugin-barriere, i rekkef
 | `cause` | [`enum:StateCause`](types.md#statecause) | nei | Hva som endret den, det siste der det var flere. |
 | `before` | `str` | nei | Verdien før: `true`, `false` eller et heltall. |
 | `after` | `str` | nei | Verdien nå. |
+
+## player_attack_block
+
+En spiller venstreklikket på en blokk: spilleren begynner å grave i den, eller bryter den med en gang i kreativ modus eller når den ryker av ett slag. Det spørres før noe skjer med blokken, altså før en noteblokk spiller, redstone-malm lyser opp eller slageffektene til et verktøy kjører, og før `player_break_check`. Avbrytes den, blir blokken som den er, og gravingen avsluttes, så den brytes heller ikke av å holde knappen inne. Blokken og det som er i den, som teksten på et skilt, sendes til spilleren på nytt. Det spørres ikke for en blokk utenfor rekkevidde, i spawnbeskyttelsen eller utenfor verdensgrensen, for en som en beskyttelsesboks hindrer spilleren i å bryte, eller som er skjult for spilleren, eller når eventyrmodus ikke lar spilleren bryte den.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen spilleren er i. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
+| `state` | `u32` | nei | Blokktilstandens kjøretids-ID. |
+| `item` | `item` | nei | Itemet i hovedhånden, utelatt hvis den er tom. Valgfritt. |

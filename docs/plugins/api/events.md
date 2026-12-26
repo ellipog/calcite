@@ -1248,3 +1248,20 @@ A game rule has a new value. Delivered at the next plugin barrier, in order with
 | `cause` | [`enum:StateCause`](types.md#statecause) | no | What changed it, the last where several did. |
 | `before` | `str` | no | The value before: `true`, `false` or a whole number. |
 | `after` | `str` | no | The value now. |
+
+## player_attack_block
+
+A player left-clicked a block: they start to dig it, or break it at once in creative or where it breaks in one hit. Asked before anything happens to it, so before a note block plays, redstone ore lights up or a tool's hit effects run, and before `player_break_check`. Cancelling leaves the block as it is and ends the dig, so holding the button on doesn't break it either; the block and what's in it, such as a sign's text, are sent to the player again. Not asked for a block out of reach, in spawn protection or past the world border, for one a protection box keeps them from breaking or one hidden from them, or where adventure mode doesn't let them break it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world they're in. |
+| `pos` | `block_pos` | no | The block. |
+| `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
+| `state` | `u32` | no | Its runtime block-state ID. |
+| `item` | `item` | no | The item in the main hand, left out if empty. Optional. |

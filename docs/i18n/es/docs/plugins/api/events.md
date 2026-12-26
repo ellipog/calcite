@@ -1248,3 +1248,20 @@ Una regla de juego tiene un valor nuevo. Se entrega en la siguiente barrera de p
 | `cause` | [`enum:StateCause`](types.md#statecause) | no | Qué la cambió, lo último si fueron varias cosas. |
 | `before` | `str` | no | El valor anterior: `true`, `false` o un número entero. |
 | `after` | `str` | no | El valor actual. |
+
+## player_attack_block
+
+Un jugador hizo clic izquierdo en un bloque: empieza a picarlo, o lo rompe al instante en modo creativo o cuando se rompe de un golpe. Se pregunta antes de que le pase nada, es decir, antes de que suene un bloque musical, se encienda una mena de redstone o se ejecuten los efectos de golpe de una herramienta, y antes de `player_break_check`. Si se cancela, el bloque queda como está y se deja de picar, así que mantener pulsado el botón tampoco lo rompe; el bloque y lo que contiene, como el texto de un cartel, se vuelven a enviar al jugador. No se pregunta por un bloque fuera del alcance, en la protección del punto de aparición o más allá del borde del mundo, por uno que una caja protectora le impide romper o que está oculto para él, ni cuando el modo aventura no le deja romperlo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que está el jugador. |
+| `pos` | `block_pos` | no | El bloque. |
+| `face` | [`enum:Face`](types.md#face) | no | La cara del bloque en la que se hizo clic. |
+| `state` | `u32` | no | Su ID de estado de bloque en tiempo de ejecución. |
+| `item` | `item` | no | El objeto de la mano principal, omitido si está vacía. Opcional. |
