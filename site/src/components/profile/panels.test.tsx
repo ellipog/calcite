@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { LocaleProvider } from '@/components/locale-provider';
 import { getClientDict } from '@/lib/i18n/client';
-import type { Locale } from '@/lib/i18n/config';
+import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { profileText } from '@/lib/i18n/profile';
 import { profileCharts, profilePhases } from '@/lib/i18n/profile-charts';
 import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
@@ -43,8 +43,6 @@ test('the Bokmål landing page explains profile sharing and preserves copyable c
 		assert.ok(html.includes(text), text);
 	}
 });
-
-const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
 
 test('invalid profile files return a localized error', async () => {
 	const file = new File(['{'], 'invalid.json');
