@@ -16,6 +16,7 @@ pub enum Tool {
     Upload(UploadDraft, String)
     Releases(String)
     Release(String)
+    Withdraw(String)
     Events(String, i64)
 }
 
@@ -61,8 +62,8 @@ pub fn tools() -> Json {
         schema("list_projects", "List private project drafts, without their descriptions and translations, which get_project gives.", String()),
         schema("get_project", "Read a private project draft.", String(id), #"["project"]"#),
         schema("create_project", "Create a private draft. Ports require upstream, authors and license. maintainers names who maintains the port.", #"#{id},#{listing},#{translation},"kind":{"enum":["plugin","port"]}"#, #"["project","kind","name","summary"]"#),
-        schema("update_project", "Edit a private draft at its current revision.", "{id},{rev},{listing},{translation}", #"["project","revision"]"#),
-        schema("delete_project", "Delete your private draft.", String(id), #"["project"]"#),
+        schema("update_project", "Edit a private draft at its current revision. The kind can change until a release is approved.", #"#{id},#{rev},#{listing},#{translation},"kind":{"enum":["plugin","port"]}"#, #"["project","revision"]"#),
+        schema("delete_project", "Delete your private draft and withdraw the project's submissions in review. Once a release is approved, only the draft is deleted and the result is \\\"draft\\\".", String(id), #"["project"]"#),
         schema("list_media", "List your project's media and review states.", String(id), #"["project"]"#),
         schema("upload_media", "Submit an icon, gallery image or trailer for review. Give exactly one HTTPS URL or base64 value. A new icon or trailer replaces its predecessor after approval.", #"#{id},"kind":{"enum":["icon","gallery","trailer"]},"alt":{"type":"string","maxLength":200},"url":{"type":"string"},"base64":{"type":"string","contentEncoding":"base64"}"#, #"["project","kind"]"#),
         schema("delete_media", "Remove media from your project.", "{id},{digest}", #"["project","sha256"]"#),
@@ -71,6 +72,7 @@ pub fn tools() -> Json {
         schema("upload_release", "Submit a built archive for manual review.", #"#{id},#{rev},"bundle":{"type":"string","contentEncoding":"base64"},"notes":{"type":"string","maxLength":2000},"tag":{"type":"string","maxLength":100}"#, #"["project","revision","bundle"]"#),
         schema("list_releases", "List your submissions, optionally for one project, without their descriptions and translations, which get_release gives.", String(id)),
         schema("get_release", "Read your submission and feedback by digest.", #""sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}"#, #"["sha256"]"#),
+        schema("withdraw_release", "Withdraw your submission by digest while it's in review. The same archive can be submitted again.", #""sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}"#, #"["sha256"]"#),
         schema("list_events", "Read up to 100 of your events after an exclusive cursor.", #"#{id},"after":{"type":"integer","minimum":0,"maximum":9007199254740991}"#),
     ]
     return parse("[{definitions.join(",")}]")!
@@ -129,10 +131,10 @@ pub fn tool(name: String, args: own Json) -> Tool? {
             return some(Tool.Upload(UploadDraft { project: project, revision: revision, notes: notes, tag: tag }, bundle))
         },
         "list_releases" => if count == (if project.is_empty() { 0 } else { 1 }) { return some(Tool.Releases(project)) },
-        "get_release" => {
+        "get_release" | "withdraw_release" => {
             let digest = field(args, "sha256")
             if count != 1 or not digest_ok(digest.copy()) { return none }
-            return some(Tool.Release(digest))
+            return some(if name == "get_release" { Tool.Release(digest) } else { Tool.Withdraw(digest) })
         },
         "list_events" => {
             let cursor = args.get(String("after"))
@@ -200,7 +202,6 @@ fn project_listing(current: Json, changes: Json, create: bool) -> Json ! FieldPr
             "project" => { continue },
             "revision" => if not create { continue } else { fail field_problem(key, String("a new draft has none")) },
             "kind" => {
-                if not create { fail field_problem(key, String("it's set when the draft is made")) }
                 let kind = value.as_str() ?? String()
                 if kind != "plugin" and kind != "port" { fail field_problem(key, String("it isn't plugin or port")) }
             },
@@ -267,10 +268,18 @@ fn project_listing(current: Json, changes: Json, create: bool) -> Json ! FieldPr
     return result
 }
 
+// What's wrong with a draft of the type `kind`, saved over one of the type `before`: once a release
+// is approved, a draft can only change to that release's type.
+fn kind_refused(store: DirectoryStore, owner: Owner, id: String, kind: String, before: String?) -> FieldProblem? ! StoreError {
+    if some(kind.copy()) == before or not (try store.is_settled(owner, id.copy())) { return none }
+    let set = try store.approved_kind(id) ?? before.copy() ?? kind.copy()
+    return if kind == set { none } else { some(field_problem(String("kind"), String("it's set once a release is approved"))) }
+}
+
 pub fn projects(store: DirectoryStore, owner: Owner, call: Tool) -> Result ! StoreError {
     match call {
         Tool.Projects => return Result.Data(Json.Array(try store.creator_project_list(owner))),
-        Tool.Delete(id) => return if try store.remove_creator_project(owner, id) { Result.Data(Json.Bool(true)) } else { Result.Error("project_not_found") },
+
         Tool.Project(id) => {
             let rows = try store.creator_projects(owner, id)
             return if rows.is_empty() { Result.Error("project_not_found") } else { Result.Data(rows[0].copy()) }
@@ -281,6 +290,7 @@ pub fn projects(store: DirectoryStore, owner: Owner, call: Tool) -> Result ! Sto
                 ok(made) => made,
                 err(p) => return Result.Invalid(p),
             }
+            if let p = try kind_refused(store, owner.copy(), id.copy(), field(listing, "kind"), none) { return Result.Invalid(p) }
             if not (try store.create_creator_project(owner.copy(), id.copy(), listing)) { return Result.Error("project_exists_or_limit") }
             return try projects(store, owner, Tool.Project(id.copy()))
         },
@@ -291,6 +301,7 @@ pub fn projects(store: DirectoryStore, owner: Owner, call: Tool) -> Result ! Sto
                 ok(made) => made,
                 err(p) => return Result.Invalid(p),
             }
+            if let p = try kind_refused(store, owner.copy(), id.copy(), field(listing, "kind"), some(field(rows[0], "kind"))) { return Result.Invalid(p) }
             if not (try store.update_creator_project(owner.copy(), id.copy(), revision, listing)) { return Result.Error("revision_conflict") }
             return try projects(store, owner, Tool.Project(id.copy()))
         },

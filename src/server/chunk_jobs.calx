@@ -49,8 +49,9 @@ import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.cpu_room.{CpuRoom, Rush}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
-import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine}
+import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher}
 import server.log.{Entry, Look}
+import server.search_wait.{SearchLog}
 import server.threads.{here, readers_at_once, savers_at_once}
 import server.unstored.{GoneBack, Unstored}
 import std.c.{CLibrary}
@@ -993,6 +994,9 @@ pub struct Whole {
     pub chunk: Shared<Chunk>
     pub rest: PackedRest
     pub last_update: i64 = 0
+    /// When this was taken of the chunk, where that's known: a storage provider's store saves it over no
+    /// newer one (CAL-3281).
+    pub taken: Instant? = none
     pub inhabited: i64 = 0
     pub spawn_due: bool = false
     /// What its upgrade from before 1.13 has still to do, when it hasn't started to tick (CAL-74).
@@ -2791,6 +2795,10 @@ pub struct IoState {
     // succeeds), plus whether the last region sync failed (CAL-1761).
     write_seq: u64 = 0
     save_seq: Map<u64, (u64, u64)> = Map<u64, (u64, u64)>()
+    // When each save out to be encoded was taken, by its number, and each held to be written, for a store
+    // that is told (CAL-3281).
+    save_times: Map<u64, Instant> = Map<u64, Instant>()
+    write_times: Map<i64, Instant> = Map<i64, Instant>()
     latest_save: Map<i64, u64> = Map<i64, u64>()
     write_gens: Map<i64, u64> = Map<i64, u64>()
     failed_writes: Map<i64, u64> = Map<i64, u64>()
@@ -3191,6 +3199,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         }
                         // Written once the journal has a batch after its game time (CAL-1040).
                         let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
+                        s.note_save_time(save_n, whole.taken)
                         s.saves.send(Work.Save(pos, save_n, whole, shared_light, deflate_level))
                         return true
                     } else {
@@ -3199,6 +3208,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 }
                 // Written once the journal has a batch after its game time (CAL-1040).
                 let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
+                s.note_save_time(save_n, whole.taken)
                 let shared_light_out: Shared<LightData>? = match light {
                     some(l) => some(Shared(l)),
                     none => none,
@@ -3288,6 +3298,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         Ask.Saved(pos, n, gen, bytes) => {
             let key = chunk_key(pos.x, pos.z)
             let save = s.save_seq.remove(n)
+            let taken = s.save_times.remove(n)
             // A save its starts' pieces were put in isn't a save of its own, nor its failure a
             // save's: one they couldn't be put in is still as it was (CAL-2554).
             let patched = s.patch_seqs.remove(n)
@@ -3305,7 +3316,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         }
                         saved_gen
                     } else { s.next_gen() }
-                    s.write_gen_io(pos, some(b), gen, ig)
+                    s.write_gen_io(pos, some(b), gen, ig, taken)
                     s.written.insert(key, n)
                     s.written_gen.insert(key, gen)
                     if gen == 0 {
@@ -3890,6 +3901,12 @@ impl IoState {
         return self.asked_saves
     }
 
+    // The save numbered `n` was taken at `taken`. A region file's only saves are this thread's, in order.
+    fn note_save_time(mut self, n: u64, taken: Instant?) {
+        let when = taken else return
+        if not self.storage.is_anvil() { self.save_times.insert(n, when) }
+    }
+
     fn record_failed(mut self, key: i64, gen: u64) {
         let g = if gen == 0 { 1u64 } else { gen }
         if (self.failed_writes.get(key) ?? 0) < g {
@@ -3910,7 +3927,7 @@ impl IoState {
         self.write_gen_io(pos, bytes, gen, io_gen)
     }
 
-    fn write_gen_io(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, io_gen: u64) {
+    fn write_gen_io(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, io_gen: u64, taken: Instant? = none) {
         if self.closed {
             return
         }
@@ -3925,6 +3942,7 @@ impl IoState {
         }
         let prev_gen = self.writes.gen_of(key)
         _ = self.writes.put_gen(pos, bytes, gen, self.now_ns())
+        if let when = taken { self.write_times.insert(key, when) } else { _ = self.write_times.remove(key) }
         self.write_gens.insert(key, io_gen)
         if gen == 0 and prev_gen > 0 and prev_gen != PATCH_GEN {
             if let (_, pgen) = self.latest_park.get(key) {
@@ -4062,6 +4080,7 @@ impl IoState {
         if self.writes.has(key) {
             self.writes.remove(key, self.now_ns())
             _ = self.write_gens.remove(key)
+            _ = self.write_times.remove(key)
         }
         if let a = self.away.remove(key) {
             for gen in a.gens { self.gen.send(GenIn.Superseded(key, gen, false)) }
@@ -4242,6 +4261,7 @@ impl IoState {
         self.kept.insert(key)
         _ = self.failed_writes.remove(key)
         _ = self.write_gens.remove(key)
+        _ = self.write_times.remove(key)
         self.parking.remove(key)
         self.recent_full_keys.remove(key)
         _ = self.recent_proto.remove(key)
@@ -4543,16 +4563,18 @@ impl IoState {
             return
         }
         var batch_io_gens = List<u64>()
+        var times = List<(ChunkPos, Instant)>()
         for (pos, _) in outgoing {
             let key = chunk_key(pos.x, pos.z)
             batch_io_gens.push(self.write_gens.remove(key) ?? 0)
+            if let when = self.write_times.remove(key) { times.push((pos, when)) }
             // What's parked and not being saved again is on the disk after this (CAL-114).
             if not self.encoding.contains(key) {
                 self.parking.remove(key)
             }
         }
         var logged = List<Entry>()
-        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves)
+        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, times)
         self.tell(logged)
         self.note_written(ok_keys, failed_keys)
     }
@@ -4590,6 +4612,7 @@ impl IoState {
             let bytes = Shared(held ?? List<u8>())
             var answers_for = if let before = self.away.remove(key) { before.gens } else { List<u64>() }
             answers_for.push(gens[i])
+            _ = self.write_times.remove(key)
             i += 1
             self.handed += 1
             self.away.insert(key, AwaySave { pos: pos, bytes: bytes.copy(), number: self.handed, gens: answers_for, io_gen: self.write_gens.remove(key) ?? 0 })
@@ -4904,10 +4927,13 @@ impl IoState {
             let now = self.now_ns()
             self.writes.need_at_least(key, need)
             _ = self.writes.put_gen(pos, some(bytes), gen, now)
+            // It has more than the save it's made of, so it's saved whatever the store has.
+            _ = self.write_times.remove(key)
         } else {
             let now = self.now_ns()
             self.writes.need_at_least(key, need)
             _ = self.writes.put_gen(pos, some(bytes), PATCH_GEN, now)
+            _ = self.write_times.remove(key)
             self.write_gens.insert(key, io_gen)
         }
         self.written.insert(key, n)
@@ -5280,14 +5306,14 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // Each entry carries its save generation so the generator never lets an older flush acknowledge a
 // newer parked save (CAL-1879), and its monotonic IO write generation so an older held write never
 // clears a newer unresolved write failure (CAL-1761).
-fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false) -> (List<(i64, u64)>, List<i64>) {
+fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, times: List<(ChunkPos, Instant)> = []) -> (List<(i64, u64)>, List<i64>) {
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
     var places = List<ChunkPos>()
     places.reserve(writes.len())
     for i in 0..writes.len() {
         places.push(writes[i].0)
     }
-    let result = storage.write_owned(writes, now, mut logged)
+    let result = storage.write_owned(writes, now, mut logged, times)
     return tell_written(mut storage, places, gens, io_gens, result, mut gen, report, mut failed_writes, mut logged, false)
 }
 
@@ -11393,6 +11419,12 @@ pub struct GenSeqDiag {
     pub next_seq: u64 = 1
     pub pending_seq: usize = 0
     pub done_seq: usize = 0
+    /// Whether it has settled with nothing to do, how many workers it has, the tasks out with them,
+    /// and the searches for a structure that wait for one (CAL-2919).
+    pub settled: bool = false
+    pub workers: usize = 0
+    pub tasks_out: usize = 0
+    pub searches: usize = 0
 }
 
 pub struct IoDiag {
@@ -11409,7 +11441,10 @@ pub struct IoDiag {
 
 fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     let now = unsafe { Instant.now() }.nanos_since(s.began)
-    var out = GenSeqDiag { next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len() }
+    var out = GenSeqDiag {
+        next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len(),
+        settled: s.settled, workers: s.workers_spawned, tasks_out: s.tasks_out + s.auxiliary_out, searches: s.locates.len(),
+    }
     var found = false
     var best_ns: u64 = 0
     for (_, works) in s.asked {
@@ -11433,6 +11468,10 @@ fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     }
     return out
 }
+
+// How long the tick waits for the generator to say what it's doing as it logs a slow search
+// (CAL-2919).
+const SEARCH_STATE_NS: u64 = 250000000
 
 /// A way to ask a dimension's generator thread what it's working on (CAL-1958), which the
 /// watchdog and the hang guard's responder hold, off the server thread. Asking changes nothing of
@@ -11685,6 +11724,8 @@ impl TerrainTurn {
 @handle
 pub struct ChunkJobs {
     release_on_close: bool = false
+    // What a search the tick waits long for is logged with, none in a test (CAL-2919).
+    search_log: SearchLog? = none
     saver_tie: SaverTie? = none
     deterministic_saves: bool = false
     sealed_before_start: bool = false
@@ -12020,16 +12061,18 @@ impl ChunkJobs {
     /// The nearest of the structures `sought` is for about the block x, y, z, as far as `reach`
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// `locate_later`'s, waited for, as vanilla's tick waits. Nothing's found where nothing
-    /// generates.
-    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Nearest {
+    /// generates. `by` is who asked, for the log where it takes long (CAL-2919).
+    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts, by: Searcher = Searcher.Command) -> Nearest {
         let more = reads_after(sought, reach)
+        // Only the log needs it once it's sent.
+        let asked: Wanted? = if self.search_log != none { some(sought.copy()) } else { none }
         var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
         let _rush = self.rush()
-        var found = back.wait() ?? Nearest.nothing()
+        var found = self.await_search(mut back, by, asked, (x, y, z)) ?? Nearest.nothing()
         // With the chunks vanilla's `locate` reads, which come after the answer (CAL-831), and
         // what it read of their saved starts (CAL-1190).
         if more {
-            if let after = back.wait() {
+            if let after = self.await_search(mut back, by, asked, (x, y, z)) {
                 found.reads = after.reads
                 for s in after.scans {
                     found.scans.push(s.copy())
@@ -12037,6 +12080,52 @@ impl ChunkJobs {
             }
         }
         return found
+    }
+
+    // What comes to `back`, waited for without a limit, none once nothing can come. Once it's taken
+    // as long as the log says, and each time it's taken twice as long as then, the log tells who
+    // waits for what, and what the generator says it's doing (CAL-2919).
+    fn await_search(mut self, back: mut Receiver<Nearest>, by: Searcher, asked: Wanted?, from: (i32, i32, i32)) -> Nearest? {
+        let sought = asked else return back.wait()
+        var log = self.search_log.take() else return back.wait()
+        let began = unsafe { Instant.now() }
+        var due = log.after_ns
+        var found: Nearest? = none
+        loop {
+            let left = due.saturating_sub(unsafe { Instant.now() }.nanos_since(began))
+            found = unsafe { back.wait_for(left) }
+            let waited = unsafe { Instant.now() }.nanos_since(began)
+            if found != none {
+                break
+            }
+            // Nothing well before the time's up: whoever was to answer has gone, which `wait` says
+            // for sure.
+            if waited < due - due / 8 {
+                found = back.wait()
+                break
+            }
+            var state: SearchState? = none
+            if let probe = self.gen_diag() {
+                var reply = probe.ask()
+                if let d = unsafe { reply.wait_for(SEARCH_STATE_NS) } {
+                    state = some(SearchState { idle: d.settled, workers: d.workers, tasks: d.tasks_out, searches: d.searches })
+                }
+            }
+            log.say(waited, by, sought, from, state)
+            due = waited * 2
+        }
+        self.search_log = some(log)
+        return found
+    }
+
+    /// Has a search the tick waits long for logged with `log` (CAL-2919).
+    pub fn log_searches(mut self, log: own SearchLog) {
+        self.search_log = some(log)
+    }
+
+    /// Has those logged in the language `loc` from now on.
+    pub fn log_searches_in(mut self, loc: Locale) {
+        if let log = mut self.search_log { log.set_locale(loc) }
     }
 
     /// Asks for the nearest of the structures `sought` is for, as `locate`, without waiting
