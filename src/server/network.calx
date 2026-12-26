@@ -4297,11 +4297,16 @@ struct CallbackLayouts {
     tickets: List<TicketAnchor>
 }
 
+// What a level's chunk events lend their handlers, made once for all those told at once. The
+// players are in no region here, as what's read or changed of one takes more than being found
+// (CAL-3339).
 struct ChunkEventFrame {
     at: u64
     dim: usize
     worlds: Shared<List<(u64, String)>>
     owners: Shared<Owners>
+    online: Shared<List<OnlinePlayer>>
+    profiles: Shared<Profiles>
 }
 
 impl ChunkEventFrame {
@@ -4343,6 +4348,8 @@ fn dispatch_chunk_event(host: mut PluginHost, frame: ChunkEventFrame, here: u64,
     host.bindings.region_world = world
     host.bindings.worlds = some(frame.worlds.copy())
     host.bindings.owners = some(frame.owners.copy())
+    host.bindings.online = some(frame.online.copy())
+    host.bindings.profiles = some(frame.profiles.copy())
     host.bindings.levels = some(LentLevels { at: here, count: 1, first: frame.dim, unloading: if generated == none { some(pos) } else { none } })
     host.bindings.in_level = true
     if generated == none {
@@ -38864,11 +38871,14 @@ impl Network {
         let late = self.late_loads.copy()
         self.late_loads.clear()
         if not self.chunk_plugins_listen(EVENT_CHUNK_LOAD) { return }
+        var last: ChunkEventFrame? = none
         for (dim, pos, fresh) in late {
             if dim >= self.levels.len() or not self.levels[dim].full(pos) { continue }
-            let frame = self.chunk_event_frame(dim)
+            let kept = last.take()
+            let frame = if let f = kept { if f.dim == dim { f } else { self.chunk_event_frame(dim) } } else { self.chunk_event_frame(dim) }
             let here = unsafe { u64(addr_of(mut self.levels[dim]).addr()) }
             frame.dispatch(here, pos, some(fresh), mut self.link)
+            last = some(frame)
             self.queue_plugin_writes()
         }
     }
@@ -41565,7 +41575,10 @@ impl Network {
 
     fn chunk_event_frame(mut self, dim: usize) -> ChunkEventFrame {
         let at = self.driver_at()
-        return ChunkEventFrame { at: at, dim: dim, worlds: Shared(self.plugin_worlds()), owners: Shared(self.regions.entity_owners.copy()) }
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (online, _) = self.player_directory(slots, false, mut joined)
+        return ChunkEventFrame { at: at, dim: dim, worlds: Shared(self.plugin_worlds()), owners: Shared(self.regions.entity_owners.copy()), online: online, profiles: self.users.profiles_snapshot(self.clock.unix_ms) }
     }
 
     fn chunk_plugins_listen(self, event: u32) -> bool {
@@ -96003,7 +96016,7 @@ impl Network {
             let changes = self.levels[d].take_full_changes_with(true, |_here, pos, fresh| late.push((d, pos, fresh)))
             self.late_loads = late
             changes
-        } else if self.levels_ready and self.chunk_plugins_listen(EVENT_CHUNK_LOAD) {
+        } else if self.levels_ready and self.levels[d].may_tell_full() and self.chunk_plugins_listen(EVENT_CHUNK_LOAD) {
             let frame = self.chunk_event_frame(d)
             let changes = frame.take_full_changes(mut self.levels[d], mut self.link)
             self.queue_plugin_writes()
