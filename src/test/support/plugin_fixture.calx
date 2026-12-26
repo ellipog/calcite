@@ -2,11 +2,16 @@
 /// clients, for the tests of the events players set off.
 module test.support.plugin_fixture
 
+import chat.language.{Language}
 import plugin.bundle.{native_ext}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, why}
 import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry}
@@ -17,7 +22,7 @@ import std.fs.{copy_dir_all, current_dir, is_file, make_dir_all, metadata, read,
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, Vanilla, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, with_registries}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
 /// Builds the plugin `id` from `code` against the SDK into `dir`'s `plugins` folder, with
@@ -160,13 +165,13 @@ pub fn recorded_server(dir: String, trusted: own List<String>, v: Vanilla, world
 
 /// `recorded_server` on vanilla's data with the plugins' own entries, where they can name entries,
 /// and what they logged as they loaded.
-pub fn recorded_with_data(dir: String, trusted: own List<String>, world: String, wasm: bool = false) -> (Rig, List<String>) {
+pub fn recorded_with_data(dir: String, trusted: own List<String>, world: String, wasm: bool = false, items: bool = false) -> (Rig, List<String>) {
     let net = Net.new()!
     // What the plugins read of the disk as they load and run is in the recording too.
     var link = Link.record(net)
     let (started, told) = told_by(PluginHost.before_packs_with_inputs(settings_of(dir, trusted, 5, false, none, wasm), mut link))
     let (vanilla, host) = load_vanilla_data_for(started)
-    var server = open_server_on(vanilla, link, world, true)
+    var server = open_server_on(if items { with_own_items(vanilla, host) } else { vanilla }, link, world, true)
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     return (Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }, told)
@@ -174,11 +179,11 @@ pub fn recorded_with_data(dir: String, trusted: own List<String>, world: String,
 
 /// The server that replays `inputs` in `dir`, recorded by one of `recorded_with_data`, its world in
 /// `world`.
-pub fn replayed_with_data(dir: String, trusted: own List<String>, world: String, wasm: bool = false) -> Network {
+pub fn replayed_with_data(dir: String, trusted: own List<String>, world: String, wasm: bool = false, items: bool = false) -> Network {
     var link = Link.replay(read(join(dir.copy(), "inputs"))!)!
     let (started, _) = told_by(PluginHost.before_packs_with_inputs(settings_of(dir, trusted, 5, true, none, wasm), mut link))
     let (vanilla, host) = load_vanilla_data_for(started)
-    var server = open_server_on(vanilla, link, world, true, false)
+    var server = open_server_on(if items { with_own_items(vanilla, host) } else { vanilla }, link, world, true, false)
     server.install_plugins(host)
     return server
 }
@@ -192,6 +197,42 @@ pub fn all_logged(server: mut Network) -> List<String> {
         }
     }
     return out
+}
+
+/// The answer to `command`: the console's or, where a plugin runs it in a region, which the
+/// console can't ask for, the first player's, an operator so that many aren't spam.
+pub fn answer_either(rig: mut Rig, command: String) -> String {
+    let got = answer(mut rig, command.copy())
+    if not got.starts_with("Unknown or incomplete command") { return got }
+    return typed(mut rig, 0, command)
+}
+
+/// What the player `client` is told as they type `command`.
+pub fn typed(rig: mut Rig, client: usize, command: String) -> String {
+    rig.clients[client].command_packets = some([])
+    rig.send(client, packet(ServerboundChatCommand { command: command.copy() }, State.Play))
+    for _ in 0..20 {
+        var said = String()
+        if let packets = rig.clients[client].command_packets {
+            for (name, body) in packets {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body.copy())
+                said.push_str(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+            }
+        }
+        if not said.is_empty() {
+            rig.clients[client].command_packets = none
+            return said
+        }
+        rig.tick()
+    }
+    panic("{command}: no answer")
+}
+
+/// `v` with the items of `host`'s plugins among its own, as a server has them.
+pub fn with_own_items(v: Vanilla, host: PluginHost) -> Vanilla {
+    let all = host.bindings.custom.value.with_items(v.registries.copy())!
+    return with_registries(v, all.value.copy())
 }
 
 /// The plugins built in `dir`, `trusted` among them, started, for a replay where it `replays`, and

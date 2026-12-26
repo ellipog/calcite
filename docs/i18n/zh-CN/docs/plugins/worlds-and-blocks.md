@@ -295,13 +295,110 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## 保护、记录和编辑世界 {#protect-log-and-edit-a-world}
 
-API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调用。`calcite.world_tools` 为它们提供了类型封装。读取更改需申请 `action_audit`，其余需申请 `world_write`。原始调用为 `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy`。
+API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调用。`calcite.world_tools` 为它们提供了类型封装。读取更改需申请 `action_audit`，其余需申请 `world_write`。原始调用为 `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_guards_read`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy`。
 
 `set_guards` 替换本插件在某个世界中保护的区域框。服务器会自行将它们应用于爆炸、火、流体、活塞、生物、生长以及 [`world_guards_set`](api/world.md#world_guards_set) 中的其他原因，不调用插件。使用 `deny_from_outside` 可在边界处阻止水或活塞，而不影响框内的。区域框重叠时，以涉及该原因且优先级最高的为准。重新加载或插件因错误被停用后，区域框仍然保留，因此只需在变化时重新设置。它们随世界一起保存，因此重启后从第一刻起就生效；插件不在时，其区域框会等它回来。如果保存它们的文件（维度文件夹中的 `data/calcite/guards.dat`）损坏，在插件重新设置之前，它们不起保护作用。此时服务器日志会指出是哪个世界，该文件则保留为 `guards.dat_old`。
 
 同样的区域框也能阻止玩家破坏、建造、打开容器、使用门、伤害动物等行为，即 `ACT_BREAK` 到 `ACT_WARP`；`all_player_acts` 汇集了常用的几项。`members` 指定传给 `set_guards` 的哪个名单可以做这些事，`exempt` 列出任何区域框都不拒绝的玩家，`message`（最多 65,535 字节）会显示给被拒绝的玩家，`corners` 将区域框裁剪为多边形。
 
 区域框还可以拒绝进入（`ACT_ENTER`）和离开（`ACT_LEAVE`）、丢弃和拾取物品、末影珍珠和紫颂果；使用 `all_commanded` 还可拒绝命令和其他插件所做的更改。插件自己的区域框从不阻止它自己，为成员执行的命令或编辑也会放行。这包括它们添加、更改或移除的实体，例如 `/summon` 和 `/kill`。`ACT_ARRIVE` 拒绝通过命令传送、加入服务器或重生到达，本应在该处加入或重生的玩家会前往世界出生点。`ACT_HEAL` 和 `ACT_HUNGER` 会停止自然恢复和饥饿，对成员同样有效。设置 `mobs` 后，区域框关于生成的规则只针对这些实体类型。给区域框设置 `tag` 后，无论玩家以何种方式进出，`"player_boxes_changed"` 都会告知本插件。拒绝生长的框内，任何人都不能使用骨粉。要自行决定某个行为，请取消 `"block_break"`、`"block_place"`、`"player_interact_block"`、`"player_interact_entity"` 或 [`"player_attack_entity"`](events.md)。
+
+从 API 1.27 起，区域框可以只针对某些事物。`types` 列出方块、实体类型和物品，或在 `#` 之后列出它们的标签，包括插件自己的标签；此时区域框的所有规则只针对这些，使用 `all_but` 则针对除此之外的一切。优先级较低的区域框决定其余部分。因此，一块拒绝建造的地皮仍可让任何人放置火把，只需在其上再加一个由 `Guard.about` 根据第一个创建的区域框。生物或爆炸的行为按其背后的实体判断。世界的行为按生长、蔓延、腐烂或融化的方块，或其位置变成的东西判断。玩家用来建造、放下或更改的东西，按物品以及方块或实体判断，只要其中之一在 `types` 中即可。在物品不参与的情况下，例如调整中继器、转动展示框中的东西或坐上坐垫，只按方块或实体判断，破坏、攻击、打开和使用也是如此。空列表不针对任何东西。`all_typed` 包含这种区域框可以列出的原因，对于其他原因 `set_guards` 会以 `bad_argument` 失败。服务器没有的名称不针对任何东西，标签会随 `/reload` 更新。一次 `set_guards` 中的所有列表合计最多 65,536 个名称。
+
+区域插件通常具有的一些标志，以区域框表示：
+
+| 标志 | 原因 | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+区域框判断的是玩家破坏或放下的方块及其另一半，而不是随之变化的东西。保护告示牌、火把或铁轨的区域框，仍允许挖掉它们所附着的方块，从而使它们掉落；保护矮草丛、雪或水的区域框，仍允许在其中建造。请把它们所依附的方块也列出来，或取消 `"block_break"` 和 `"block_place"`。其他插件在 `"block_place"` 中把方块改成的东西不会再次判断。点燃苦力怕是针对苦力怕的 `ACT_USE_ENTITY`，因此 `lighter` 无法阻止。
+
+把物品放入展示框和在其中转动它是同一种行为，骑乘生物和喂食它也是如此。阻止 `#minecraft:logs` 生长的区域框会留下没有树干的树，因此请列出树苗以阻止整棵树。床和重生锚爆炸时背后没有实体，因此只有使用 `all_but` 或没有 `types` 的区域框才能阻止它们。
+
+`joined` 使编号相同的区域框在 `deny_from_outside` 方面成为同一个地方：水、熔岩和活塞可以在它们之间通行，但仍不能从其他地方进入。它用于由多个区域框组成的领地。其他插件中具有该编号的区域框与你的互不相干。
+
+`message` 是纯文本。如需颜色、翻译或悬停提示，请改为给 `text` 一个组件，例如 `try Text.parse("<red>This plot is taken").component(ctx)`。带有 `fallback` 的 `translate` 会在资源包提供译文时，向每个玩家显示其自己的语言。每次点击被拒绝时都会重新发送，因此请保持简短。`text` 超过 64 KiB 时，`set_guards` 以 `bad_argument` 失败。
+
+`read_guards` 按 `set_guards` 接受的形式返回此插件的区域框，优先级最高的在前。它用于检查重启后世界中还保留着什么，或用于自身不保存任何内容的插件。它返回的是当前生效的内容，因此不包括同一次调用刚刚设置的内容；它每次都会读取所有区域框，因此不要每刻都调用。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.27")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+区域框不区分伤害的种类。[`"entity_damage"`](events.md) 会区分，因此请改为取消该事件。这个例子用两个区域框和两个例外布置一块地：
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.27")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
 
 `watch_changes` 保存此后世界中的每个方块更改；除非 `data` 为 false，还会保存容器槽位和方块实体数据的更改。每个更改都注明原因，并在服务器知道时注明玩家或实体、插件以及来源方块。命令造成的更改会注明执行它的玩家。世界生成不会被记录。设置 `items` 后，还会保存每个掉落物的去向：掉落、被取走、并入另一个或丢失，其 UUID 可由 `ItemIds.of` 读取。玩家扔出的物品以该玩家为原因，玩家挖掉的方块和近战杀死的生物掉落的物品也一样。只有被扔出的物品，其 `ItemIds` 才有 `thrower`，即扔出它的玩家或生物。若原因是玩家，但不是 `thrower`，则是某个生物因该玩家而扔出的，例如悦灵或铜傀儡。穿过传送门的掉落物会记为在一个世界中丢失，在另一个世界中出现，原因都是 `CAUSE_PORTAL`，并保留其 `thrower`。由命令或插件带过去的掉落物，原因则是该命令或插件。设置 `entities` 后，还会保存物品展示框、画、盔甲架、船、矿车和末影水晶的放置与消失，并附上可将其放回的数据。
 

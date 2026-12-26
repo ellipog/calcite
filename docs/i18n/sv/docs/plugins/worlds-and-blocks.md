@@ -295,13 +295,110 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Skydda, logga och redigera en värld {#protect-log-and-edit-a-world}
 
-API 1.11 har egna anrop för att skydda områden, logga ändringar och göra stora redigeringar. `calcite.world_tools` ger dem typer. Begär `action_audit` för att läsa ändringar och `world_write` för resten. De råa anropen är `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+API 1.11 har egna anrop för att skydda områden, logga ändringar och göra stora redigeringar. `calcite.world_tools` ger dem typer. Begär `action_audit` för att läsa ändringar och `world_write` för resten. De råa anropen är `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 
 `set_guards` ersätter boxarna som pluginen skyddar i en värld. Servern tillämpar dem själv, utan att anropa pluginen, på explosioner, eld, vätskor, kolvar, mobbar, växt och de andra orsakerna i [`world_guards_set`](api/world.md#world_guards_set). Använd `deny_from_outside` för att stoppa vatten eller en kolv vid gränsen utan att röra dem på insidan. Där boxar överlappar gäller den med högst prioritet som nämner orsaken. Boxarna överlever en omladdning och ett fel som stänger av pluginen, så sätt dem igen bara när de ändras. De sparas med världen, så de gäller från första ticken efter en omstart, och boxarna för en plugin som inte är där väntar på den. Om filen de ligger i, `data/calcite/guards.dat` i dimensionens mapp, skadas skyddar de inget förrän pluginen sätter dem igen. Då anger serverns logg världen, och filen finns kvar som `guards.dat_old`.
 
 Samma boxar hindrar spelare från att förstöra, bygga, öppna behållare, använda dörrar, skada djur och resten av handlingarna, `ACT_BREAK` till `ACT_WARP`; `all_player_acts` samlar de vanliga. `members` väljer vilken av listorna som ges till `set_guards` som får göra dem, `exempt` listar spelare som ingen box nekar, `message`, högst 65 535 byte, visas för den som nekas och `corners` skär boxen till en polygon.
 
 Boxar kan också neka att gå in (`ACT_ENTER`) och ut (`ACT_LEAVE`), att släppa och plocka upp föremål, enderpärlor och körfrukt, och med `all_commanded` det kommandon och andra plugins ändrar. En plugins egna boxar stoppar den aldrig, och ett kommando eller en redigering som görs för en medlem släpps igenom. Det omfattar entiteterna de lägger till, ändrar eller tar bort, som `/summon` och `/kill` gör. `ACT_ARRIVE` nekar att komma dit med ett kommandos teleportering, genom att ansluta eller genom att återuppstå, och den som skulle ansluta eller återuppstå där hamnar vid världens startpunkt. `ACT_HEAL` och `ACT_HUNGER` stoppar naturlig läkning och hunger, även för medlemmar. Med `mobs` gäller det en box säger om att mobbar uppstår bara de entitetstyperna. Ge en box ett `tag`, så berättar `"player_boxes_changed"` för pluginen när en spelare går in eller ut, hur det än sker. För att själv avgöra en enskild handling avbryter du `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` eller [`"player_attack_entity"`](events.md).
+
+Från API 1.27 kan en box gälla bara vissa saker. `types` nämner block, entitetstyper och föremål, eller taggar med dem efter ett `#`, också pluginens egna, och allt som boxen säger gäller då dem, eller med `all_but` allt annat. Boxar med lägre prioritet avgör resten. Så en tomt som nekar byggande kan ändå låta vem som helst sätta upp facklor, med en andra box över den, som `Guard.about` gör av den första. Det som en mobb eller en explosion gör handlar om entiteten bakom det. Det som världen gör handlar om blocket som växer, sprider sig, förmultnar eller smälter, eller det som dess plats blir till. Det som en spelare bygger med, sätter ner eller ändrar handlar om föremålet och om blocket eller entiteten, och det räcker att ett av dem finns i `types`. Där föremålet inte har någon del i det, som när någon ställer en repeterare, vrider det som är i en ram eller sätter sig på en kudde, handlar det bara om blocket eller entiteten, och det gäller också att bryta, slå, öppna och använda. En tom lista gäller inget. `all_typed` har orsakerna som en sådan box får nämna, och `set_guards` misslyckas med `bad_argument` för andra. Ett namn som servern inte har gäller inget, och en tagg följer `/reload`. Alla listor i en `set_guards` har tillsammans högst 65 536 namn.
+
+Några av flaggorna som en regionplugin brukar ha, som boxar:
+
+| Flagga | Orsak | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+En box tillfrågas om blocket som en spelare bryter eller sätter ner, med dess andra halva, och inte om det som följer med det. En som bevarar skyltar, facklor eller räls låter någon gräva ut blocket de sitter på, så att de faller av, och en som bevarar kort gräs, snö eller vatten låter någon bygga in i dem. Nämn det som de står på också, eller avbryt `"block_break"` och `"block_place"`. Det frågas inte på nytt om det som en annan plugin gör ett block till i `"block_place"`. Att tända på en creeper är `ACT_USE_ENTITY`, om creepern, så `lighter` stoppar det inte.
+
+Att sätta ett föremål i en ram och att vrida det där är samma handling, och det är också att rida en mobb och att mata den. En box som hindrar `#minecraft:logs` från att växa lämnar ett träd utan stam, så nämn trädplantan för att stoppa hela trädet. Sängar och återuppståndelseankare exploderar utan någon entitet bakom sig, så bara en box med `all_but` eller utan `types` stoppar dem.
+
+`joined` gör boxar med samma nummer till en enda plats för `deny_from_outside`: vatten, lava och kolvar går från den ena till den andra, men fortfarande inte in från något annat håll. Det är för tomter som består av flera boxar. En annan plugins boxar med det numret är skilda från dina.
+
+`message` är ren text. För färger, översättningar eller text när muspekaren hålls över ger du `text` en komponent i stället, som `try Text.parse("<red>This plot is taken").component(ctx)`. En `translate` med en `fallback` visar varje spelare det egna språket när ett resurspaket har det. Den skickas igen för varje klick som nekas, så håll den kort. `set_guards` misslyckas med `bad_argument` för en `text` på över 64 KiB.
+
+`read_guards` ger tillbaka den här pluginens boxar så som `set_guards` tar dem, med högst prioritet först. Det är för att kontrollera vad en värld fortfarande har efter en omstart, eller för en plugin som inte sparar något själv. Den ger det som gäller nu, alltså inte det som samma anrop just har satt, och den läser alla boxar varje gång, så anropa den inte varje tick.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.27")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+Boxar skiljer inte mellan olika sorters skada. Det gör [`"entity_damage"`](events.md), så avbryt den händelsen i stället. Det här exemplet lägger ut en tomt med två boxar och två undantag:
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.27")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
 
 `watch_changes` sparar varje senare ändring av ett block i världen, och av platser i behållare och blockentitetsdata om inte `data` är false. Varje ändring anger sin orsak och, när servern vet dem, spelaren eller entiteten, pluginen och blocket den kom från. Ett kommandos ändring anger spelaren som körde det. Världsgenerering loggas inte. Med `items` sparas också vad som händer med varje föremål på marken: släppt, taget, sammanslaget med ett annat eller förlorat, med dess UUID från `ItemIds.of`. Det en spelare kastar har spelaren som orsak, och det har också det som faller från ett block de bryter eller en mobb de dödar i närstrid. Bara ett föremål som kastats har en `thrower` i sin `ItemIds`: spelaren eller mobben som kastade det. Är orsaken en annan spelare än `thrower` var det en mobb som kastade det på grund av spelaren, som en allay eller en koppargolem kan göra. Ett som går genom en portal är förlorat i den ena världen och skapat i den andra, båda med `CAUSE_PORTAL`, och behåller sin `thrower`. Tas det dit av ett kommando eller en plugin är det orsaken. Med `entities` sparas ramar, tavlor, rustningsställ, båtar, gruvvagnar och End-kristaller som sätts upp och går förlorade, med de data som sätter tillbaka dem.
 

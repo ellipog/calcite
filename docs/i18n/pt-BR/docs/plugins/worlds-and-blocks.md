@@ -295,13 +295,110 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Proteger, registrar e editar um mundo {#protect-log-and-edit-a-world}
 
-A API 1.11 tem chamadas próprias para proteção de regiões, registro de mudanças e edições grandes. `calcite.world_tools` as oferece com tipos. Peça `action_audit` para ler as mudanças e `world_write` para o resto. As chamadas diretas são `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+A API 1.11 tem chamadas próprias para proteção de regiões, registro de mudanças e edições grandes. `calcite.world_tools` as oferece com tipos. Peça `action_audit` para ler as mudanças e `world_write` para o resto. As chamadas diretas são `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 
 `set_guards` substitui as caixas que este plugin protege num mundo. O servidor as aplica sozinho, sem chamar o plugin, a explosões, fogo, fluidos, pistões, criaturas, crescimento e às outras causas de [`world_guards_set`](api/world.md#world_guards_set). Use `deny_from_outside` para parar a água ou um pistão na borda sem afetar os de dentro. Em caixas sobrepostas, vale a de maior prioridade que menciona a causa. As caixas sobrevivem a uma recarga e a uma falha que desative o plugin, então defina-as de novo só quando mudarem. Elas são salvas com o mundo, então valem desde o primeiro tick após um reinício, e as de um plugin ausente esperam por ele. Se o arquivo em que elas ficam, `data/calcite/guards.dat` na pasta da dimensão, estiver danificado, elas não protegem nada até o plugin defini-las de novo. O log do servidor então diz qual é o mundo, e o arquivo é mantido como `guards.dat_old`.
 
 As mesmas caixas impedem jogadores de quebrar, construir, abrir recipientes, usar portas, ferir animais e as demais ações, de `ACT_BREAK` a `ACT_WARP`; `all_player_acts` reúne as habituais. `members` escolhe qual das listas dadas a `set_guards` pode fazê-las, `exempt` lista jogadores que nenhuma caixa recusa, `message`, de no máximo 65.535 bytes, é mostrada a quem é recusado e `corners` recorta a caixa num polígono.
 
 As caixas também podem recusar entrar (`ACT_ENTER`) e sair (`ACT_LEAVE`), soltar e pegar itens, pérolas do Ender e fruta do coro e, com `all_commanded`, o que comandos e outros plugins mudam. As caixas de um plugin nunca o impedem, e um comando ou uma edição feitos para um membro passam. Isso inclui as entidades que eles adicionam, mudam ou removem, como fazem `/summon` e `/kill`. `ACT_ARRIVE` recusa chegar pelo teletransporte de um comando, ao entrar no servidor ou ao renascer, e quem fosse entrar ou renascer ali vai para o ponto de surgimento do mundo. `ACT_HEAL` e `ACT_HUNGER` param a cura natural e a fome, também para os membros. Com `mobs`, o que uma caixa diz do surgimento trata só desses tipos de entidade. Dê um `tag` a uma caixa e `"player_boxes_changed"` avisa este plugin quando um jogador entra ou sai, seja como for. Para decidir você mesmo uma ação, cancele `"block_break"`, `"block_place"`, `"player_interact_block"`, `"player_interact_entity"` ou [`"player_attack_entity"`](events.md).
+
+A partir da API 1.27, uma caixa pode tratar só de algumas coisas. `types` nomeia blocos, tipos de entidade e itens, ou tags deles depois de um `#`, inclusive as do próprio plugin, e tudo o que a caixa diz passa a valer para essas coisas ou, com `all_but`, para todo o resto. As caixas de prioridade menor decidem o restante. Assim, um lote que recusa construção ainda pode deixar qualquer um pôr tochas, com uma segunda caixa por cima, que `Guard.about` cria a partir da primeira. O que um mob ou uma explosão faz é julgado pela entidade por trás. O que o mundo faz, pelo bloco que cresce, se espalha, se decompõe ou derrete, ou pelo que o lugar dele vira. O que um jogador usa para construir, coloca ou muda é julgado pelo item e pelo bloco ou entidade, e basta que um deles esteja em `types`. Onde o item não participa, como ao ajustar um repetidor, girar o que está em uma moldura ou sentar em uma almofada, vale só o bloco ou a entidade, e o mesmo para quebrar, bater, abrir e usar. Uma lista vazia não trata de nada. `all_typed` tem as causas que uma caixa dessas pode nomear, e `set_guards` falha com `bad_argument` para outra. Um nome que o servidor não tem não trata de nada, e uma tag acompanha `/reload`. Todas as listas de um `set_guards` têm juntas no máximo 65.536 nomes.
+
+Algumas das flags que um plugin de regiões costuma ter, como caixas:
+
+| Flag | Causa | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+Uma caixa é consultada sobre o bloco que um jogador quebra ou coloca, com a outra metade dele, e não sobre o que vai junto. Uma que conserva placas, tochas ou trilhos deixa alguém cavar o bloco em que estão, o que os solta, e uma que conserva a grama baixa, a neve ou a água deixa construir dentro delas. Nomeie também aquilo sobre o que estão, ou cancele `"block_break"` e `"block_place"`. O que outro plugin faz de um bloco em `"block_place"` não é consultado de novo. Acender um creeper é `ACT_USE_ENTITY`, sobre o creeper, então `lighter` não impede isso.
+
+Pôr um item em uma moldura e girá-lo ali são a mesma ação, e montar um mob e alimentá-lo também. Uma caixa que impede `#minecraft:logs` de crescer deixa uma árvore sem tronco, então nomeie a muda para impedi-la inteira. Camas e âncoras de renascimento explodem sem uma entidade por trás, então só uma caixa com `all_but` ou sem `types` as impede.
+
+`joined` faz das caixas com o mesmo número um só lugar para `deny_from_outside`: água, lava e pistões passam de uma para a outra, mas continuam sem entrar de nenhum outro lugar. É para terrenos feitos de várias caixas. As caixas de outro plugin com esse número são separadas das suas.
+
+`message` é texto simples. Para cores, traduções ou texto ao passar o cursor, dê a `text` um componente, como `try Text.parse("<red>This plot is taken").component(ctx)`. Um `translate` com um `fallback` mostra a cada jogador o idioma dele quando um pacote de recursos o tem. Ele é enviado de novo a cada clique recusado, então mantenha-o curto. `set_guards` falha com `bad_argument` para um `text` de mais de 64 KiB.
+
+`read_guards` devolve as caixas deste plugin como `set_guards` as recebe, com a prioridade mais alta primeiro. Serve para verificar o que um mundo ainda tem depois de reiniciar, ou para um plugin que não guarda nada próprio. Dá o que vale agora, ou seja, não o que a mesma chamada acabou de definir, e lê todas as caixas a cada vez, então não o chame a cada tick.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.27")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+As caixas não distinguem os tipos de dano. [`"entity_damage"`](events.md) distingue, então cancele esse evento. Este exemplo cria um terreno com duas caixas e duas exceções:
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.27")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
 
 `watch_changes` guarda cada mudança posterior de um bloco do mundo, e dos slots de recipientes e dados de entidades de bloco, a menos que `data` seja false. Cada mudança indica a causa e, quando o servidor sabe, o jogador ou a entidade, o plugin e o bloco de origem. A de um comando indica o jogador que o executou. A geração do mundo não é registrada. Com `items`, guarda também o caminho de cada item solto: solto, pego, unido a outro ou perdido, com seu UUID em `ItemIds.of`. O que um jogador arremessa tem esse jogador como causa, assim como o que cai de um bloco que ele minera ou de uma criatura que ele mata corpo a corpo. Só um item arremessado tem `thrower` no seu `ItemIds`: o jogador ou a criatura que o arremessou. Se a causa for um jogador diferente do `thrower`, foi uma criatura que o arremessou por causa dele, como um allay ou um golem de cobre pode fazer. Um que passa por um portal é perdido num mundo e surge no outro, ambos com `CAUSE_PORTAL`, e mantém seu `thrower`. Se um comando ou um plugin o leva para lá, essa é a causa. Com `entities`, guarda molduras, quadros, suportes de armadura, barcos, carrinhos e cristais do End colocados e perdidos, com os dados para repô-los.
 

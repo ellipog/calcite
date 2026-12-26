@@ -295,13 +295,110 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## ワールドの保護・記録・編集 {#protect-log-and-edit-a-world}
 
-API 1.11 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
+API 1.11 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_guards_read`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
 
 `set_guards` は、このプラグインがワールドで保護する範囲を置き換えます。サーバーはプラグインを呼ばずに、爆発、火、液体、ピストン、モブ、成長など [`world_guards_set`](api/world.md#world_guards_set) の原因に自ら適用します。`deny_from_outside` を使うと、内側のものには影響せず、水やピストンを境界で止められます。範囲が重なる場合は、その原因に触れている最も優先度の高いものが有効です。範囲はリロードや、プラグインを無効にするエラーの後も残るので、変わったときだけ設定し直してください。ワールドとともに保存されるので、再起動後も最初のティックから有効です。いないプラグインの範囲は、戻るまで待ちます。保存先のファイル（ディメンションのフォルダーにある `data/calcite/guards.dat`）が壊れていると、プラグインが設定し直すまで何も保護されません。その場合はサーバーのログにワールド名が出て、ファイルは `guards.dat_old` として残ります。
 
 同じ範囲で、プレイヤーの破壊、建築、コンテナの使用、ドアの使用、動物への攻撃など、`ACT_BREAK` から `ACT_WARP` までの行動も防げます。よく使うものは `all_player_acts` にまとまっています。`members` は `set_guards` に渡したリストのうちどれに許可するかを選び、`exempt` はどの範囲にも拒否されないプレイヤー、`message` は拒否されたプレイヤーに見せる文（最大 65,535 バイト）、`corners` は範囲を多角形に切り抜く角です。
 
 範囲では、入ること（`ACT_ENTER`）と出ること（`ACT_LEAVE`）、アイテムを落とすことと拾うこと、エンダーパールとコーラスフルーツも拒否でき、`all_commanded` を使うとコマンドやほかのプラグインによる変更も拒否できます。プラグイン自身の範囲がそのプラグインを止めることはなく、メンバーのためのコマンドや編集は許可されます。これには `/summon` や `/kill` のように、エンティティを追加、変更、削除することも含まれます。`ACT_ARRIVE` は、コマンドによるテレポート、参加、リスポーンで来ることを拒否し、そこに参加またはリスポーンするはずだったプレイヤーはワールドのスポーン地点へ移ります。`ACT_HEAL` と `ACT_HUNGER` は、自然回復と空腹をメンバーも含めて止めます。`mobs` を指定すると、その範囲の出現に関する設定はそのエンティティタイプだけに適用されます。範囲に `tag` を付けると、どんな方法で出入りしても `"player_boxes_changed"` がこのプラグインに知らせます。成長を拒否する範囲の中では、誰も骨粉を使えません。個々の行動を自分で判断するには `"block_break"`、`"block_place"`、`"player_interact_block"`、`"player_interact_entity"`、[`"player_attack_entity"`](events.md) をキャンセルします。
+
+API 1.27 以降、範囲の対象を特定のものに絞れます。`types` には、ブロック、エンティティタイプ、アイテム、または `#` に続けてそれらのタグ (プラグイン自身のタグも可) を指定します。範囲の設定はすべてそれらだけに、`all_but` を付けるとそれら以外のすべてに適用されます。残りは優先度の低い範囲が決めます。たとえば建築を拒否する区画でも、`Guard.about` が最初の範囲から作る 2 つ目の範囲を重ねれば、誰でも松明を置けます。モブや爆発がすることは、その元になったエンティティで判断します。ワールドがすることは、成長、拡散、崩壊、融解するブロックか、その場所が変わった後のもので判断します。プレイヤーが建築に使うもの、置くもの、変更するものは、アイテムと、ブロックまたはエンティティで判断し、どれか 1 つが `types` にあれば十分です。リピーターの調節、額縁の中身の回転、クッションに座ることのようにアイテムが関わらない行動は、ブロックまたはエンティティだけで判断します。破壊、攻撃、開くこと、使用も同じです。空のリストは何も対象にしません。このような範囲に指定できる原因は `all_typed` にあり、それ以外を指定すると `set_guards` は `bad_argument` で失敗します。サーバーにない名前は何も対象にせず、タグは `/reload` に従います。1 回の `set_guards` のリストに入れられる名前は、合計で最大 65,536 個です。
+
+領域プラグインによくあるフラグの一部を、範囲で表したものです：
+
+| フラグ | 原因 | `types` |
+| --- | --- | --- |
+| `enderman-grief` | `CAUSE_MOB` | `minecraft:enderman` |
+| `snowman-trails` | `CAUSE_MOB` | `minecraft:snow_golem` |
+| `snow-fall` | `CAUSE_FREEZE` | `minecraft:snow`, `minecraft:powder_snow_cauldron` |
+| `ice-form` | `CAUSE_FREEZE` | `minecraft:ice` |
+| `leaf-decay` | `CAUSE_DECAY` | `#minecraft:leaves` |
+| `crop-growth` | `CAUSE_GROWTH` | `#minecraft:crops` |
+| `sleep` | `ACT_USE` | `#minecraft:beds` |
+| `lighter` | `ACT_BUILD` | `minecraft:flint_and_steel`, `minecraft:fire_charge` |
+| `item-frame-rotation` | `ACT_BUILD` | `minecraft:item_frame`, `minecraft:glow_item_frame` |
+| `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
+| `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
+
+範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。
+
+額縁にアイテムを入れることと、そこで回転させることは同じ行動で、モブに乗ることと餌をやることも同じ行動です。`#minecraft:logs` の成長を拒否する範囲では幹のない木ができるので、木全体を止めるには苗木を指定してください。ベッドとリスポーンアンカーは、元になるエンティティなしで爆発するので、`all_but` を付けた範囲か `types` のない範囲でしか止められません。
+
+`joined` は、`deny_from_outside` について、同じ番号の範囲を 1 つの場所として扱います。水、溶岩、ピストンはその間を行き来できますが、ほかの場所からは入れないままです。複数の範囲でできた土地のためのものです。別のプラグインの範囲は、同じ番号でも別のものとして扱われます。
+
+`message` はプレーンテキストです。色、翻訳、ホバー表示を使うには、代わりに `try Text.parse("<red>This plot is taken").component(ctx)` のようなコンポーネントを `text` に渡します。`fallback` 付きの `translate` は、リソースパックに訳があれば、各プレイヤーにその言語で表示します。拒否されたクリックのたびに送られるので、短くしてください。`text` が 64 KiB を超えると `set_guards` は `bad_argument` で失敗します。
+
+`read_guards` は、このプラグインの範囲を `set_guards` が受け取る形のまま、優先度の高い順に返します。再起動後にワールドに何が残っているかを確かめる場合や、自分では何も保存しないプラグインに使えます。返すのは今有効なもので、同じ呼び出しで設定したばかりのものは含みません。毎回すべての範囲を読み取るので、毎ティック呼び出さないでください。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{read_guards, set_guards}
+
+@plugin(id: "signs", name: "Signs", version: "0.1.0", api: "1.27")
+pub struct Signs {
+    sign: Sign
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx) -> Text ! Text {
+    let count = match repaint(ctx) { ok(n) => n, err(e) => fail Text.plain("failed {e.code}") }
+    return Text.plain("{count} boxes")
+}
+
+// Puts one message on every box this plugin has in the world.
+fn repaint(ctx: RegionCtx) -> usize ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var mine = try read_guards(ctx, world)
+    let text = try Text.parse("<red>This plot is taken").component(ctx)
+    for i in 0..mine.guards.len() { mine.guards[i].text = text.copy() }
+    try set_guards(ctx, world, mine.guards, mine.members, mine.exempt)
+    return mine.guards.len()
+}
+```
+
+範囲はダメージの種類を区別しません。[`"entity_damage"`](events.md) は区別するので、代わりにそのイベントを取り消してください。次の例は、2 つの範囲と 2 つの例外で区画を作ります。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_BUILD, ACT_USE, CAUSE_MOB, Guard, all_fluids, all_player_acts, mask_of, set_guards}
+
+@plugin(id: "plots", name: "Plots", version: "0.1.0", api: "1.27")
+pub struct Plots {
+    plot: Plot
+}
+
+@command("plot")
+pub fn plot(ctx: RegionCtx) ! Text {
+    match lay_out(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay_out(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let house = Guard {
+        min: BlockPos { x: 0, y: -64, z: 0 },
+        max: BlockPos { x: 31, y: 319, z: 31 },
+        deny: all_player_acts(),
+        deny_from_outside: all_fluids(),
+        message: "This plot is taken",
+        joined: 1,
+    }
+    // Water may run from the house into the garden, but not in from the street.
+    var garden = house.copy()
+    garden.min.x = 32
+    garden.max.x = 47
+    // Anyone may put down torches and beds in the house, and sleep there.
+    var guests = house.about(["minecraft:torch", "#minecraft:beds"], allow: mask_of([ACT_BUILD, ACT_USE]))
+    guests.priority = 1
+    // Endermen leave the garden alone. A snow golem still leaves its trail.
+    let endermen = garden.about(["minecraft:enderman"], deny: mask_of([CAUSE_MOB]))
+    try set_guards(ctx, world, [house, garden, guests, endermen])
+}
+```
 
 `watch_changes` は、それ以降のワールドのブロックの変更をすべて保存し、`data` が false でなければコンテナのスロットとブロックエンティティのデータの変更も保存します。各変更には原因と、サーバーが把握していればプレイヤーまたはエンティティ、プラグイン、発生元のブロックが付きます。コマンドによる変更には、実行したプレイヤーが付きます。ワールド生成は記録しません。`items` を指定すると、落ちているアイテムそれぞれの経過（落とされた、取られた、別のアイテムに合流した、失われた）も、`ItemIds.of` で読める UUID とともに保存します。プレイヤーが投げたアイテムも、掘ったブロックや近接攻撃で倒したモブから出たアイテムも、原因はそのプレイヤーになります。`ItemIds` の `thrower` が付くのは投げられたアイテムだけで、投げたプレイヤーまたはモブを示します。原因のプレイヤーが `thrower` と違う場合は、アレイやカッパーゴーレムのように、そのプレイヤーをきっかけにモブが投げたものです。ポータルを通ったアイテムは、片方のワールドで失われ、もう片方で現れた扱いになります。原因はどちらも `CAUSE_PORTAL` で、`thrower` はそのまま残ります。コマンドやプラグインが別のワールドへ移したアイテムは、そのコマンドやプラグインが原因になります。`entities` を指定すると、額縁、絵画、防具立て、ボート、トロッコ、エンドクリスタルの設置と消失も、元に戻すためのデータとともに保存します。
 

@@ -7,13 +7,14 @@
 ///
 /// In one plugin's guards the box of the highest priority that says anything about a cause decides,
 /// and among boxes of that priority a refusal wins. A box refuses its members none of what players
-/// do. A change goes ahead only where no plugin's guards refuse it.
+/// do. A box may speak of some blocks, entities and items only, or of all but some, and says nothing
+/// of the rest. A change goes ahead only where no plugin's guards refuse it.
 module world.guards
 
 import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
 
-import world.world_causes.{ACT_BREAK, ACT_ENTER, ACT_LEAVE, ACT_PVP, ANSWERED, CAUSE_COMMAND, CAUSE_PLUGIN, CROSSINGS, GUARDED_CAUSES, PLAYER_ACTS, SPAWNS, cause_bit}
+import world.world_causes.{ACT_BREAK, ACT_BUILD, ACT_ENTER, ACT_LEAVE, ACT_PVP, ANSWERED, CAUSE_COMMAND, CAUSE_GROWTH, CAUSE_PLUGIN, CROSSINGS, GUARDED_CAUSES, PLAYER_ACTS, SPAWNS, TYPED_CAUSES, What, cause_bit}
 
 /// The most boxes one plugin guards in one world.
 pub const MAX_GUARDS: usize = 65536
@@ -26,8 +27,23 @@ pub const GUARD_BYTES: usize = 80
 /// is held to this, and not what a world was saved with, which would be left open.
 pub const MAX_MESSAGE: usize = 65535
 
+/// The most bytes `world_guards_read` gives at once.
+pub const GUARD_PAGE: usize = 1048576
+
 /// The most corners one polygon has.
 pub const MAX_CORNERS: usize = 1024
+
+/// The last list a box may name as its types.
+pub const MAX_TYPE_LISTS: usize = 4096
+
+/// The most bytes of the NBT of a message that's a component, as it goes out whole each time a player
+/// is refused, and the most names in all of a plugin's lists. What a plugin sets is held to these, and
+/// not what a world was saved with, which would be left open.
+pub const MAX_COMPONENT: usize = 65536
+pub const MAX_NAMES: usize = 65536
+
+/// Beside the number of a box's list of types: it speaks of all but those.
+pub const ALL_BUT: u16 = 0x8000
 
 // The furthest a polygon's corner is, past any world.
 const MAX_PLACE: i32 = 536870911
@@ -52,8 +68,14 @@ pub struct GuardBox {
     pub message: u32 = 0
     /// The number its plugin is told as a player goes in or out; 0 to tell of neither.
     pub tag: u32 = 0
-    /// Which list of mobs what it says of spawning is of, counted from 1; 0 for every mob.
+    /// Which list what it says of spawning is of, counted from 1; 0 for every mob.
     pub mobs: u32 = 0
+    /// Which list all it says is of, counted from 1, with `ALL_BUT` for what isn't in it; 0 for
+    /// everything.
+    pub types: u16 = 0
+    /// The boxes of its plugin with the same number are one place with it, so what comes from
+    /// another of them isn't from outside; 0 for none.
+    pub joined: u16 = 0
     /// The causes refused, a bit each.
     pub deny: u64 = 0
     /// The causes let through, whatever a lower priority says.
@@ -91,13 +113,48 @@ fn in_polygon(corners: List<(i32, i32)>, first: usize, count: usize, x: i32, z: 
     return inside
 }
 
+/// The registries a list's names are looked up in, every name in each.
+pub const BLOCKS: i32 = 0
+pub const ENTITIES: i32 = 1
+pub const ITEMS: i32 = 2
+
+/// Some blocks, entity types and items by their numbers, a bit each.
+pub struct Kinds {
+    bits: List<u64> = []
+}
+
+impl Kinds {
+    pub fn add(mut self, registry: i32, id: i32) {
+        if id < 0 { return }
+        let at = usize.wrap(id) * 3 + usize.wrap(registry)
+        while self.bits.len() <= at / 64 { self.bits.push(0) }
+        self.bits[at / 64] |= 1u64 << u32.wrap(at % 64)
+    }
+
+    fn join(mut self, other: Kinds) {
+        while self.bits.len() < other.bits.len() { self.bits.push(0) }
+        for i in 0..other.bits.len() { self.bits[i] |= other.bits[i] }
+    }
+
+    fn has(self, registry: i32, id: i32) -> bool {
+        if id < 0 { return false }
+        let at = usize.wrap(id) * 3 + usize.wrap(registry)
+        return at / 64 < self.bits.len() and self.bits[at / 64] >> u32.wrap(at % 64) & 1 != 0
+    }
+
+    // Whether any of what `what` is about is among them.
+    fn any_of(self, what: What) -> bool {
+        return self.has(BLOCKS, what.block) or self.has(BLOCKS, what.after) or self.has(ENTITIES, what.entity) or self.has(ITEMS, what.item)
+    }
+}
+
 /// What one plugin guards in one world.
 pub struct GuardSet {
     pub boxes: List<GuardBox> = []
     pub groups: List<Set<(i64, i64)>> = []
     pub corners: List<(i32, i32)> = []
-    pub messages: List<String> = []
-    /// Lists of entity types, by ID.
+    pub messages: List<GuardMessage> = []
+    /// Lists of blocks, entity types and items, by ID, and of their tags, as `#minecraft:logs`.
     pub mobs: List<List<String>> = []
     /// Which group no box refuses any act of; 0 for none.
     pub exempt: u32 = 0
@@ -109,10 +166,28 @@ struct Guarded {
     // The indexes in its boxes of those in a chunk, ascending, by the chunk's packed place.
     near: Map<i64, List<u32>>
     wide: List<u32>
-    // Its lists of mobs as this server numbers them, once `number` has.
-    numbers: List<List<i32>>
+    // Which lists its boxes name.
+    lists: List<usize>
     refuses: u64
     tells: bool
+}
+
+/// What a refused player is shown: a line of text, or the NBT of a text component, as clients are
+/// sent one.
+pub enum GuardMessage {
+    Plain(String)
+    Component(List<u8>)
+}
+
+// Beside a message's length: it's a component.
+const COMPONENT: u32 = 0x80000000
+
+// A plugin's guards and its lists as this server numbers them, which copies of `Guards` share.
+struct Owner {
+    held: Shared<Guarded>
+    kinds: Shared<List<Kinds>>
+    // Whether its lists are yet to be numbered, or to be numbered again.
+    unnumbered: bool
 }
 
 fn chunk_key(cx: i32, cz: i32) -> i64 {
@@ -121,9 +196,13 @@ fn chunk_key(cx: i32, cz: i32) -> i64 {
 
 /// Every plugin's guards in one world.
 pub struct Guards {
-    owners: Map<String, Guarded> = Map<String, Guarded>()
+    owners: Map<String, Owner> = Map<String, Owner>()
     // What any of them could refuse, so a cause none does costs one test.
     refuses: u64 = 0
+    /// Whether any box names a list, so what a cause is about has to be told.
+    pub typed: bool = false
+    /// Whether there are lists to number, or to number again.
+    pub unnumbered: bool = false
     // Whether any of them has a tag.
     tells: bool = false
 }
@@ -148,12 +227,13 @@ fn u32_at(bytes: List<u8>, at: usize) -> u32 {
 /// corners and messages follow, then which group is exempt and how many lists of mobs. Each box is
 /// `GUARD_BYTES`: six `i32` corners, lowest first, the `i32` priority, the `u32` group of its
 /// members, the `u32` first corner of its polygon and how many it has, the `u32` message, the `u32`
-/// tag, then the `u64` masks `deny`, `allow` and `outside`, the `u32` list of mobs and four zero
-/// bytes. Then each group, a `u32` count, four
-/// zero bytes and its members' UUIDs, each as two `i64`; the corners, `i32` x and z; each message,
-/// a `u32` length and its UTF-8; and each list of mobs, a `u32` count and entity type IDs as
-/// messages are. None where it is malformed, names a cause no guard may
-/// refuse, or has a corner the wrong way round.
+/// tag, then the `u64` masks `deny`, `allow` and `outside`, the `u32` list of mobs, the `u16` list
+/// of types and the `u16` number it's joined by. Then each group, a `u32` count, four zero bytes and
+/// its members' UUIDs, each as two `i64`; the corners, `i32` x and z; each message, a `u32` length
+/// and its UTF-8, or with the length's highest bit a text component's NBT, which is yet to be
+/// checked; and each list, a `u32` count and its names as messages are. None where it is
+/// malformed, names a cause no guard may refuse, or one that isn't of any type in a box with types,
+/// or has a corner the wrong way round.
 pub fn read_guards(bytes: List<u8>) -> GuardSet? {
     var out = GuardSet()
     if bytes.is_empty() { return some(out) }
@@ -172,10 +252,15 @@ pub fn read_guards(bytes: List<u8>) -> GuardSet? {
             priority: i32_at(bytes, at + 24), members: u32_at(bytes, at + 28),
             corner: u32_at(bytes, at + 32), corners: u32_at(bytes, at + 36), message: u32_at(bytes, at + 40), tag: u32_at(bytes, at + 44),
             deny: u64_at(bytes, at + 48), allow: u64_at(bytes, at + 56), outside: u64_at(bytes, at + 64), mobs: u32_at(bytes, at + 72),
+            types: u16.wrap(u32_at(bytes, at + 76)), joined: u16.wrap(u32_at(bytes, at + 76) >> 16),
         }
         if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return none }
         if (box.deny | box.allow | box.outside) & ~GUARDED_CAUSES != 0 or box.outside & (PLAYER_ACTS | cause_bit(CAUSE_PLUGIN) | cause_bit(CAUSE_COMMAND)) != 0 { return none }
-        if usize(box.members) > groups or usize(box.message) > messages or usize(box.mobs) > lists or u32_at(bytes, at + 76) != 0 { return none }
+        if usize(box.members) > groups or usize(box.message) > messages or usize(box.mobs) > lists { return none }
+        if box.types != 0 {
+            let list = usize(box.types & ~ALL_BUT)
+            if list == 0 or list > lists.min(MAX_TYPE_LISTS) or (box.deny | box.allow | box.outside) & ~TYPED_CAUSES != 0 { return none }
+        }
         if box.corners != 0 and (box.corners < 3 or usize(box.corners) > MAX_CORNERS or usize(box.corner) + usize(box.corners) > corners) { return none }
         out.boxes.push(box)
     }
@@ -200,35 +285,68 @@ pub fn read_guards(bytes: List<u8>) -> GuardSet? {
         at += 8
     }
     for _ in 0..messages {
+        if bytes.len() - at >= 4 and u32_at(bytes, at) & COMPONENT != 0 {
+            let size = u32_at(bytes, at) & ~COMPONENT
+            let held = bytes_at(bytes, mut at, size) else return none
+            out.messages.push(GuardMessage.Component(held))
+            continue
+        }
         let said = text_at(bytes, mut at) else return none
-        out.messages.push(said)
+        out.messages.push(GuardMessage.Plain(said))
     }
+    var good = List<bool>()
     for _ in 0..lists {
         if bytes.len() - at < 4 { return none }
         let count = usize(u32_at(bytes, at))
         at += 4
         if count > (bytes.len() - at) / 4 { return none }
         var kinds = List<String>()
+        var named = true
         for _ in 0..count {
             let kind = text_at(bytes, mut at) else return none
-            kinds.push(if kind.contains(":") { kind } else { "minecraft:{kind}" })
+            named = named and is_name(kind)
+            kinds.push(whole_name(kind))
         }
         out.mobs.push(kinds)
+        good.push(named)
     }
     if at != bytes.len() { return none }
+    // A list of mobs may hold anything, as it always could.
+    for b in out.boxes { if b.types != 0 and not good[usize(b.types & ~ALL_BUT) - 1] { return none } }
     return some(out)
+}
+
+// The ID or tag `text` with its namespace, vanilla's where it has none, as in `stone` and `:stone`.
+fn whole_name(text: String) -> String {
+    let mark = if text.starts_with("#") { "#" } else { "" }
+    let id = text[mark.len()..]
+    if id.starts_with(":") { return "{mark}minecraft{id}" }
+    return if id.contains(":") { text.copy() } else { "{mark}minecraft:{id}" }
+}
+
+// Whether `text` is an ID, or a tag's after a `#`.
+fn is_name(text: String) -> bool {
+    let id = if text.starts_with("#") { "{text[1..]}" } else { text.copy() }
+    return match Identifier.parse(id.copy()) {
+        ok(_) => not id.is_empty(),
+        err(_) => false,
+    }
 }
 
 // A `u32` length and as many bytes of UTF-8 at `at`, which goes past them.
 fn text_at(bytes: List<u8>, at: mut usize) -> String? {
     if bytes.len() - at < 4 { return none }
-    let size = usize(u32_at(bytes, at))
-    at += 4
-    if size > bytes.len() - at { return none }
-    var held = List<u8>()
-    for i in at..at + size { held.push(bytes[i]) }
-    at += size
+    let size = u32_at(bytes, at)
+    let held = bytes_at(bytes, mut at, size) else return none
     return String.from_utf8(held)
+}
+
+// The `size` bytes after a length at `at`, which goes past both.
+fn bytes_at(bytes: List<u8>, at: mut usize, size: u32) -> List<u8>? {
+    if usize(size) > bytes.len() - at - 4 { return none }
+    let from = at + 4
+    at = from + usize(size)
+    return some(bytes[from..at].copy())
 }
 
 fn put_u32(out: mut List<u8>, v: u32) {
@@ -248,12 +366,16 @@ pub fn guard_bytes(set: GuardSet) -> List<u8> {
         for v in [b.members, b.corner, b.corners, b.message, b.tag] { put_u32(mut out, v) }
         for v in [b.deny, b.allow, b.outside] { put_u64(mut out, v) }
         put_u32(mut out, b.mobs)
-        put_u32(mut out, 0)
+        put_u32(mut out, u32(b.types) | u32(b.joined) << 16)
     }
     for group in set.groups {
         put_u32(mut out, u32.wrap(group.len()))
         put_u32(mut out, 0)
-        for (most, least) in group {
+        // A set has them in no order of its own, and what's saved or read twice is the same.
+        var who = List<(i64, i64)>()
+        for id in group { who.push(id) }
+        who.sort()
+        for (most, least) in who {
             put_u64(mut out, u64.wrap(most))
             put_u64(mut out, u64.wrap(least))
         }
@@ -263,8 +385,16 @@ pub fn guard_bytes(set: GuardSet) -> List<u8> {
         put_u32(mut out, u32.wrap(z))
     }
     for message in set.messages {
-        put_u32(mut out, u32.wrap(message.len()))
-        out.extend(message.to_bytes())
+        match message {
+            GuardMessage.Plain(said) => {
+                put_u32(mut out, u32.wrap(said.len()))
+                out.extend(said.to_bytes())
+            },
+            GuardMessage.Component(nbt) => {
+                put_u32(mut out, u32.wrap(nbt.len()) | COMPONENT)
+                out.extend(nbt)
+            },
+        }
     }
     for kinds in set.mobs {
         put_u32(mut out, u32.wrap(kinds.len()))
@@ -312,7 +442,7 @@ impl Guards {
         var plugins = JavaHashMap<String, Tag>()
         for (id, g) in self.owners {
             var kept = List<i8>()
-            for b in guard_bytes(g.set) { kept.push(i8.wrap(b)) }
+            for b in guard_bytes(g.held.value.set) { kept.push(i8.wrap(b)) }
             plugins.insert(id.copy(), Tag.ByteArray(kept))
         }
         var data = JavaHashMap<String, Tag>()
@@ -330,14 +460,14 @@ impl Guards {
     pub fn tags_at(self, x: i32, y: i32, z: i32) -> List<(String, List<u32>)> {
         var out = List<(String, List<u32>)>()
         let key = chunk_key(x >> 4, z >> 4)
-        for (id, g) in self.owners {
-            if not g.tells { continue }
+        for (id, owner) in self.owners {
+            if not owner.held.value.tells { continue }
             var tags = List<u32>()
             var seen = Set<u32>()
-            if let near = g.near.find(key) {
-                for i in near { g.tag_in(usize(i), x, y, z, mut tags, mut seen) }
+            if let near = owner.held.value.near.find(key) {
+                for i in near { owner.held.value.tag_in(usize(i), x, y, z, mut tags, mut seen) }
             }
-            for i in g.wide { g.tag_in(usize(i), x, y, z, mut tags, mut seen) }
+            for i in owner.held.value.wide { owner.held.value.tag_in(usize(i), x, y, z, mut tags, mut seen) }
             if not tags.is_empty() { out.push((id.copy(), tags)) }
         }
         return out
@@ -352,7 +482,7 @@ impl Guards {
     pub fn idle_but(self, cause: i32, plugin: String) -> bool {
         let bit = cause_bit(cause)
         if self.refuses & bit == 0 { return true }
-        for (id, g) in self.owners { if g.refuses & bit != 0 and id != plugin { return false } }
+        for (id, g) in self.owners { if g.held.value.refuses & bit != 0 and id != plugin { return false } }
         return true
     }
 
@@ -373,35 +503,57 @@ impl Guards {
 
     /// All `owner` guards here.
     pub fn set_of(self, owner: String) -> GuardSet {
-        if let held = self.owners.find(owner) { return held.set.copy() }
+        if let kept = self.owners.find(owner) { return kept.held.value.set.copy() }
         return GuardSet()
     }
 
-    /// The mobs any box names, each once.
-    pub fn mobs_named(self) -> List<String> {
+    /// The same as `read_guards` takes it, highest priority first.
+    pub fn bytes_of(self, owner: String) -> List<u8> {
+        if let kept = self.owners.find(owner) { return guard_bytes(kept.held.value.set) }
+        return guard_bytes(GuardSet())
+    }
+
+    /// The names and tags in the lists to number, each once.
+    pub fn named(self) -> List<String> {
+        var seen = Set<String>()
         var out = List<String>()
-        for (_, g) in self.owners {
-            for kinds in g.set.mobs {
-                for kind in kinds { if not out.contains(kind) { out.push(kind.copy()) } }
+        for (_, owner) in self.owners {
+            if not owner.unnumbered { continue }
+            for i in owner.held.value.lists {
+                for name in owner.held.value.set.mobs[i] {
+                    if seen.contains(name) { continue }
+                    seen.insert(name.copy())
+                    out.push(name.copy())
+                }
             }
         }
         return out
     }
 
-    /// Takes the numbers of the mobs `mobs_named` gave. One left out never spawns, so no box needs
-    /// it.
-    pub fn number(mut self, ids: Map<String, i32>) {
-        for g in mut self.owners.values() {
-            g.numbers = []
-            for kinds in g.set.mobs {
-                var known = List<i32>()
-                for kind in kinds { if let id = ids.get(kind) { known.push(id) } }
-                g.numbers.push(known)
+    /// Takes what each of the names `named` gave stands for on this server. One left out is
+    /// nothing here, so no box needs it.
+    pub fn number(mut self, known: Map<String, Kinds>) {
+        for owner in mut self.owners.values() {
+            if not owner.unnumbered { continue }
+            var kinds = List<Kinds>()
+            for i in owner.held.value.lists {
+                while kinds.len() <= i { kinds.push(Kinds()) }
+                for name in owner.held.value.set.mobs[i] { if let some_kinds = known.find(name) { kinds[i].join(some_kinds) } }
             }
+            owner.kinds = Shared(kinds)
+            owner.unnumbered = false
         }
+        self.unnumbered = false
     }
 
-    /// Puts `given` in place of all `owner` guarded here; no boxes for a plugin that goes.
+    /// Has every list numbered again, as the registries changed. Until then each holds what it did.
+    pub fn renumber(mut self) {
+        for owner in mut self.owners.values() { owner.unnumbered = not owner.held.value.lists.is_empty() }
+        self.unnumbered = self.typed
+    }
+
+    /// Puts `given` in place of all `owner` guarded here; no boxes for a plugin that goes. Its lists are
+    /// to be numbered, and those of the others stay as they are.
     pub fn set(mut self, owner: own String, given: own GuardSet) {
         if given.boxes.is_empty() {
             _ = self.owners.remove(owner)
@@ -413,10 +565,17 @@ impl Guards {
             var wide = List<u32>()
             var refuses = 0u64
             var tells = false
+            var lists = List<usize>()
+            var listed = Set<u32>()
             for i in 0..boxes.len() {
                 let b = boxes[i]
                 refuses |= b.deny | b.outside
                 tells = tells or b.tag != 0
+                for list in [b.mobs, u32(b.types & ~ALL_BUT)] {
+                    if list == 0 or listed.contains(list) { continue }
+                    listed.insert(list)
+                    lists.push(usize(list) - 1)
+                }
                 let (x0, x1, z0, z1) = (b.min_x >> 4, b.max_x >> 4, b.min_z >> 4, b.max_z >> 4)
                 let (across, along) = (i64(x1) - i64(x0) + 1, i64(z1) - i64(z0) + 1)
                 if across > WIDE_CHUNKS or along > WIDE_CHUNKS or across * along > WIDE_CHUNKS {
@@ -431,25 +590,30 @@ impl Guards {
                 }
             }
             kept.boxes = boxes
-            self.owners.insert(owner, Guarded { set: kept, near: near, wide: wide, numbers: [], refuses: refuses, tells: tells })
+            let typed = not lists.is_empty()
+            self.owners.insert(owner, Owner { held: Shared(Guarded { set: kept, near: near, wide: wide, lists: lists, refuses: refuses, tells: tells }), kinds: Shared([]), unnumbered: typed })
         }
         self.refuses = 0
         self.tells = false
-        for (_, g) in self.owners {
-            self.refuses |= g.refuses
-            self.tells = self.tells or g.tells
+        self.typed = false
+        self.unnumbered = false
+        for (_, kept) in self.owners {
+            self.refuses |= kept.held.value.refuses
+            self.tells = self.tells or kept.held.value.tells
+            self.typed = self.typed or not kept.held.value.lists.is_empty()
+            self.unnumbered = self.unnumbered or kept.unnumbered
         }
     }
 
     /// Whether a guard refuses `cause` changing the block at `x`, `y`, `z`. `from` is where the
-    /// change comes from; one that isn't known counts as outside every box. `mob` is the number of
-    /// the type that spawns, for `SPAWNS`.
-    pub fn refuse(self, cause: i32, x: i32, y: i32, z: i32, from: (i32, i32, i32)?, mob: i32 = -1) -> bool {
+    /// change comes from; one that isn't known counts as outside every box. `what` is what it's
+    /// about, for the boxes that name types.
+    pub fn refuse(self, cause: i32, x: i32, y: i32, z: i32, from: (i32, i32, i32)?, what: What) -> bool {
         let bit = cause_bit(cause)
         if self.refuses & bit == 0 { return false }
         let key = chunk_key(x >> 4, z >> 4)
-        for (_, g) in self.owners {
-            if g.refuses & bit != 0 and refusal(g, bit, key, x, y, z, from, none, mob) != none { return true }
+        for (_, owner) in self.owners {
+            if owner.held.value.refuses & bit != 0 and refusal(owner.held.value, owner.kinds.value, bit, key, x, y, z, from, none, what) != none { return true }
         }
         return false
     }
@@ -460,26 +624,26 @@ impl Guards {
         let bit = cause_bit(cause)
         if self.refuses & bit == 0 { return false }
         let key = chunk_key(x >> 4, z >> 4)
-        for (id, g) in self.owners {
-            if g.refuses & bit == 0 or among(g, g.set.exempt, by.who) or (cause == CAUSE_PLUGIN and id == by.plugin) { continue }
-            if refusal(g, bit, key, x, y, z, none, by.who) != none { return true }
+        for (id, owner) in self.owners {
+            if owner.held.value.refuses & bit == 0 or among(owner.held.value, owner.held.value.set.exempt, by.who) or (cause == CAUSE_PLUGIN and id == by.plugin) { continue }
+            if refusal(owner.held.value, owner.kinds.value, bit, key, x, y, z, none, by.who, What()) != none { return true }
         }
         return false
     }
 
     /// The message for the player `who`, where a guard refuses them the act `act` on the block at
     /// `x`, `y`, `z`, empty for none; none where they're let. Going in, `from` is where they come
-    /// from, and going out where they go, none for another world. The guards of `plugin` don't keep
-    /// it from moving them.
-    pub fn refuse_player(self, act: i32, x: i32, y: i32, z: i32, who: (i64, i64)?, from: (i32, i32, i32)? = none, plugin: String = "") -> String? {
+    /// from, and going out where they go, none for another world. `what` is what they do it to or
+    /// with. The guards of `plugin` don't keep it from moving them.
+    pub fn refuse_player(self, act: i32, x: i32, y: i32, z: i32, who: (i64, i64)?, what: What, from: (i32, i32, i32)? = none, plugin: String = "") -> GuardMessage? {
         let bit = cause_bit(act)
         if self.refuses & bit == 0 { return none }
         let key = chunk_key(x >> 4, z >> 4)
-        for (id, g) in self.owners {
-            if g.refuses & bit == 0 or among(g, g.set.exempt, who) or (not plugin.is_empty() and id == plugin) { continue }
-            if let at = refusal(g, bit, key, x, y, z, from, who) {
-                let said = g.set.boxes[at].message
-                return some(if said == 0 { "" } else { g.set.messages[usize(said) - 1].copy() })
+        for (id, owner) in self.owners {
+            if owner.held.value.refuses & bit == 0 or among(owner.held.value, owner.held.value.set.exempt, who) or (not plugin.is_empty() and id == plugin) { continue }
+            if let at = refusal(owner.held.value, owner.kinds.value, bit, key, x, y, z, from, who, what) {
+                let said = owner.held.value.set.boxes[at].message
+                return some(if said == 0 { GuardMessage.Plain("") } else { owner.held.value.set.messages[usize(said) - 1].copy() })
             }
         }
         return none
@@ -494,6 +658,33 @@ impl Guarded {
             out.push(b.tag)
         }
     }
+
+    // Whether any of the boxes joined by `number` holds the block.
+    fn joined_holds(self, number: u16, x: i32, y: i32, z: i32) -> bool {
+        if let near = self.near.find(chunk_key(x >> 4, z >> 4)) {
+            for i in near {
+                let b = self.set.boxes[usize(i)]
+                if b.joined == number and b.holds(self.set.corners, x, y, z) { return true }
+            }
+        }
+        for i in self.wide {
+            let b = self.set.boxes[usize(i)]
+            if b.joined == number and b.holds(self.set.corners, x, y, z) { return true }
+        }
+        return false
+    }
+
+    // The numbers of all the joined boxes that hold the block.
+    fn joined_at(self, x: i32, y: i32, z: i32) -> Set<u16> {
+        var out = Set<u16>()
+        var places = self.wide.copy()
+        if let near = self.near.find(chunk_key(x >> 4, z >> 4)) { places.extend(near) }
+        for i in places {
+            let b = self.set.boxes[usize(i)]
+            if b.joined != 0 and b.holds(self.set.corners, x, y, z) { out.insert(b.joined) }
+        }
+        return out
+    }
 }
 
 fn among(g: Guarded, group: u32, who: (i64, i64)?) -> bool {
@@ -501,16 +692,27 @@ fn among(g: Guarded, group: u32, who: (i64, i64)?) -> bool {
     return group != 0 and g.set.groups[usize(group) - 1].contains(uuid)
 }
 
-// Which box refuses it, none where none does. The chunk's boxes and the wide ones are gone over
-// together, highest priority first.
-fn refusal(g: Guarded, bit: u64, key: i64, x: i32, y: i32, z: i32, from: (i32, i32, i32)?, who: (i64, i64)?, mob: i32 = -1) -> usize? {
-    if let near = g.near.find(key) { return settle(g, near, bit, x, y, z, from, who, mob) }
-    return if g.wide.is_empty() { none } else { settle(g, [], bit, x, y, z, from, who, mob) }
+// Whether what the box says is of `what`. Of what isn't known, a plain list says nothing, and one of
+// all but some does.
+fn speaks_of(kinds: List<Kinds>, types: u16, what: What) -> bool {
+    let list = usize(types & ~ALL_BUT)
+    return (list <= kinds.len() and kinds[list - 1].any_of(what)) != (types & ALL_BUT != 0)
 }
 
-fn settle(g: Guarded, near: List<u32>, bit: u64, x: i32, y: i32, z: i32, from: (i32, i32, i32)?, who: (i64, i64)?, mob: i32 = -1) -> usize? {
+// Which box refuses it, none where none does. The chunk's boxes and the wide ones are gone over
+// together, highest priority first.
+fn refusal(g: Guarded, kinds: List<Kinds>, bit: u64, key: i64, x: i32, y: i32, z: i32, from: (i32, i32, i32)?, who: (i64, i64)?, what: What) -> usize? {
+    if let near = g.near.find(key) { return settle(g, kinds, near, bit, x, y, z, from, who, what) }
+    return if g.wide.is_empty() { none } else { settle(g, kinds, [], bit, x, y, z, from, who, what) }
+}
+
+fn settle(g: Guarded, kinds: List<Kinds>, near: List<u32>, bit: u64, x: i32, y: i32, z: i32, from: (i32, i32, i32)?, who: (i64, i64)?, what: What) -> usize? {
     var (i, j) = (0usize, 0usize)
     var settled: i32? = none
+    // The number found to hold where it comes from, and all of them once a second is asked for, so that
+    // many boxes over one place don't each go over the others.
+    var found = 0u16
+    var all: Set<u16>? = none
     while i < near.len() or j < g.wide.len() {
         var at = 0usize
         if j >= g.wide.len() or (i < near.len() and near[i] < g.wide[j]) {
@@ -525,7 +727,8 @@ fn settle(g: Guarded, near: List<u32>, bit: u64, x: i32, y: i32, z: i32, from: (
             if b.priority < priority { return none }
         }
         if (b.deny | b.allow | b.outside) & bit == 0 or not b.holds(g.set.corners, x, y, z) { continue }
-        if b.mobs != 0 and bit & SPAWNS != 0 and not (usize(b.mobs) <= g.numbers.len() and g.numbers[usize(b.mobs) - 1].contains(mob)) { continue }
+        if b.mobs != 0 and bit & SPAWNS != 0 and not (usize(b.mobs) <= kinds.len() and kinds[usize(b.mobs) - 1].any_of(what)) { continue }
+        if b.types != 0 and not speaks_of(kinds, b.types, what) { continue }
         // The box holds both ends, so its edge isn't crossed, and it has no say.
         if bit & CROSSINGS != 0 and b.deny & bit != 0 {
             if let (fx, fy, fz) = from {
@@ -534,8 +737,17 @@ fn settle(g: Guarded, near: List<u32>, bit: u64, x: i32, y: i32, z: i32, from: (
         }
         if b.deny & bit != 0 and (bit & ANSWERED == 0 or not among(g, b.members, who)) { return some(at) }
         if b.outside & bit != 0 {
-            let inside = if let (fx, fy, fz) = from { b.holds(g.set.corners, fx, fy, fz) } else { false }
-            if not inside { return some(at) }
+            let (fx, fy, fz) = from else return some(at)
+            if not b.holds(g.set.corners, fx, fy, fz) and (b.joined == 0 or b.joined != found) {
+                if b.joined == 0 { return some(at) }
+                if found == 0 {
+                    if not g.joined_holds(b.joined, fx, fy, fz) { return some(at) }
+                    found = b.joined
+                } else {
+                    if all == none { all = some(g.joined_at(fx, fy, fz)) }
+                    if not all!.contains(b.joined) { return some(at) }
+                }
+            }
         }
         settled = some(b.priority)
     }
@@ -551,17 +763,17 @@ fn the_highest_priority_decides_and_a_refusal_wins_a_tie() {
         GuardBox { min_x: 8, min_y: 0, min_z: 8, max_x: 15, max_y: 63, max_z: 15, priority: 5, allow: water },
         GuardBox { min_x: 10, min_y: 0, min_z: 10, max_x: 10, max_y: 63, max_z: 10, priority: 5, deny: water },
     ] })
-    assert(g.refuse(13, 1, 1, 1, none))
-    assert(not g.refuse(13, 9, 1, 9, none))
-    assert(g.refuse(13, 10, 1, 10, none))
-    assert(not g.refuse(13, 32, 1, 1, none) and not g.refuse(13, 1, 64, 1, none))
-    assert(not g.refuse(14, 1, 1, 1, none) and g.idle(14) and not g.idle(13))
+    assert(g.refuse(13, 1, 1, 1, none, What()))
+    assert(not g.refuse(13, 9, 1, 9, none, What()))
+    assert(g.refuse(13, 10, 1, 10, none, What()))
+    assert(not g.refuse(13, 32, 1, 1, none, What()) and not g.refuse(13, 1, 64, 1, none, What()))
+    assert(not g.refuse(14, 1, 1, 1, none, What()) and g.idle(14) and not g.idle(13))
     // Another plugin's leave doesn't lift this one's refusal.
     g.set("other", GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 31, max_y: 63, max_z: 31, priority: 99, allow: water }] })
-    assert(g.refuse(13, 1, 1, 1, none))
+    assert(g.refuse(13, 1, 1, 1, none, What()))
     g.set("ward", GuardSet())
     // What only lets through refuses nothing, and is kept.
-    assert(g.idle(13) and not g.refuse(13, 1, 1, 1, none) and not g.is_empty())
+    assert(g.idle(13) and not g.refuse(13, 1, 1, 1, none, What()) and not g.is_empty())
     g.set("other", GuardSet())
     assert(g.is_empty())
 }
@@ -570,9 +782,9 @@ fn the_highest_priority_decides_and_a_refusal_wins_a_tie() {
 fn a_guard_against_outside_lets_inside_flow() {
     var g = Guards()
     g.set("ward", GuardSet { boxes: [GuardBox { min_x: -8, min_y: 0, min_z: -8, max_x: 8, max_y: 63, max_z: 8, outside: cause_bit(13) }] })
-    assert(g.refuse(13, 8, 5, 0, some((9, 5, 0))))
-    assert(not g.refuse(13, 8, 5, 0, some((7, 5, 0))))
-    assert(g.refuse(13, 8, 5, 0, none))
+    assert(g.refuse(13, 8, 5, 0, some((9, 5, 0)), What()))
+    assert(not g.refuse(13, 8, 5, 0, some((7, 5, 0)), What()))
+    assert(g.refuse(13, 8, 5, 0, none, What()))
 }
 
 struct Draws { seed: u32 }
@@ -598,27 +810,37 @@ fn guards_answer_as_trying_every_box_does() {
             let first = u32.wrap(corners.len())
             let count = if d.next(3) == 0 { u32.wrap(d.next(5) + 3) } else { 0u32 }
             for _ in 0..count { corners.push((x + d.next(24), z + d.next(24))) }
-            boxes.push(GuardBox { corner: first, corners: count, min_x: x, min_y: y, min_z: z, max_x: x + side, max_y: y + d.next(10), max_z: z + d.next(24), priority: d.next(4) - 1, deny: u64.wrap(d.next(8)) << 4, allow: u64.wrap(d.next(8)) << 4, outside: u64.wrap(d.next(8)) << 4 })
+            let list = d.next(3)
+            let types = if list == 0 { 0u16 } else { u16.wrap(list) | (if d.next(2) == 0 { ALL_BUT } else { 0u16 }) }
+            boxes.push(GuardBox { types: types, joined: u16.wrap(d.next(3)), corner: first, corners: count, min_x: x, min_y: y, min_z: z, max_x: x + side, max_y: y + d.next(10), max_z: z + d.next(24), priority: d.next(4) - 1, deny: u64.wrap(d.next(8)) << 4, allow: u64.wrap(d.next(8)) << 4, outside: u64.wrap(d.next(8)) << 4 })
         }
         var g = Guards()
-        g.set("a", GuardSet { boxes: boxes.copy(), corners: corners.copy() })
+        g.set("a", GuardSet { boxes: boxes.copy(), corners: corners.copy(), mobs: [["one", "two"], ["two", "three"]] })
+        // Another plugin's are no place of its own, whatever their number.
+        g.set("b", GuardSet { boxes: [GuardBox { min_x: -60, min_y: -5, min_z: -60, max_x: 60, max_y: 40, max_z: 60, joined: 1 }] })
+        g.number(numbers([("one", ENTITIES, 1), ("two", ENTITIES, 2), ("three", ENTITIES, 3)]))
         for _ in 0..200 {
             let (x, y, z) = (d.next(100) - 50, d.next(24), d.next(100) - 50)
-            let from = (x + d.next(3) - 1, y, z)
+            // Now and then from far off, where a joined box may be.
+            let from = if d.next(3) == 0 { (d.next(100) - 50, d.next(24), d.next(100) - 50) } else { (x + d.next(3) - 1, y, z) }
             let cause = d.next(3) + 4
+            let kind = d.next(6) - 1
             var best: i32? = none
             var refuse = false
             for b in boxes {
                 let bit = cause_bit(cause)
                 if not b.holds(corners, x, y, z) or (b.deny | b.allow | b.outside) & bit == 0 { continue }
-                let says = b.deny & bit != 0 or (b.outside & bit != 0 and not b.holds(corners, from.0, from.1, from.2))
+                let listed = if b.types & 3 == 1 { kind == 1 or kind == 2 } else { kind == 2 or kind == 3 }
+                if b.types != 0 and listed == (b.types & ALL_BUT != 0) { continue }
+                let inside = b.holds(corners, from.0, from.1, from.2) or (b.joined != 0 and boxes.any(|o| o.joined == b.joined and o.holds(corners, from.0, from.1, from.2)))
+                let says = b.deny & bit != 0 or (b.outside & bit != 0 and not inside)
                 let top = best ?? -2147483648
                 if best == none or b.priority > top {
                     best = some(b.priority)
                     refuse = says
                 } else if b.priority == top { refuse = refuse or says }
             }
-            assert(g.refuse(cause, x, y, z, some(from)) == refuse)
+            assert(g.refuse(cause, x, y, z, some(from), What { entity: kind }) == refuse)
         }
     }
 }
@@ -637,16 +859,16 @@ fn members_do_as_they_like_and_others_are_told_why() {
             GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 31, max_y: 63, max_z: 31, members: 1, message: 1, deny: build | cause_bit(ACT_PVP) },
             GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 7, max_y: 63, max_z: 7, priority: 1, deny: build },
         ],
-        groups: [mine, staff], messages: ["Not yours"], exempt: 2,
+        groups: [mine, staff], messages: [GuardMessage.Plain("Not yours")], exempt: 2,
     })
-    assert(g.refuse_player(ACT_BREAK, 9, 1, 9, some(guest)) == some(String("Not yours")))
-    assert(g.refuse_player(ACT_BREAK, 9, 1, 9, some(owner)) == none)
+    assert(g.refuse_player(ACT_BREAK, 9, 1, 9, some(guest), What()) == some(GuardMessage.Plain("Not yours")))
+    assert(g.refuse_player(ACT_BREAK, 9, 1, 9, some(owner), What()) == none)
     // A box above it without members keeps the owner out too, but no one exempt.
-    assert(g.refuse_player(ACT_BREAK, 3, 1, 3, some(owner)) == some(String()))
-    assert(g.refuse_player(ACT_BREAK, 3, 1, 3, some(admin)) == none)
-    assert(g.refuse_player(ACT_BREAK, 40, 1, 3, some(guest)) == none)
+    assert(g.refuse_player(ACT_BREAK, 3, 1, 3, some(owner), What()) == some(GuardMessage.Plain("")))
+    assert(g.refuse_player(ACT_BREAK, 3, 1, 3, some(admin), What()) == none)
+    assert(g.refuse_player(ACT_BREAK, 40, 1, 3, some(guest), What()) == none)
     // Members are kept from fighting as anyone is.
-    assert(g.refuse(ACT_PVP, 9, 1, 9, none))
+    assert(g.refuse(ACT_PVP, 9, 1, 9, none, What()))
 }
 
 @test
@@ -659,21 +881,21 @@ fn an_edge_is_kept_only_as_it_is_crossed() {
         GuardBox { min_x: 4, min_y: 0, min_z: 4, max_x: 5, max_y: 9, max_z: 5, priority: 1, tag: 8 },
     ], groups: [mine] })
     let guest: (i64, i64)? = some((3i64, 4i64))
-    assert(g.refuse_player(ACT_ENTER, 0, 1, 0, guest, some((-1, 1, 0))) != none)
-    assert(g.refuse_player(ACT_ENTER, 0, 1, 0, guest) != none)
-    assert(g.refuse_player(ACT_ENTER, 1, 1, 0, guest, some((0, 1, 0))) == none)
-    assert(g.refuse_player(ACT_LEAVE, 0, 1, 0, guest, some((-1, 1, 0))) != none)
-    assert(g.refuse_player(ACT_LEAVE, 0, 1, 0, guest, some((1, 1, 0))) == none)
-    assert(g.refuse_player(ACT_ENTER, 0, 1, 0, some((1i64, 2i64)), some((-1, 1, 0))) == none)
-    assert(g.refuse_player(ACT_ENTER, 0, 1, 0, guest, some((-1, 1, 0)), "ward") == none)
+    assert(g.refuse_player(ACT_ENTER, 0, 1, 0, guest, What(), some((-1, 1, 0))) != none)
+    assert(g.refuse_player(ACT_ENTER, 0, 1, 0, guest, What()) != none)
+    assert(g.refuse_player(ACT_ENTER, 1, 1, 0, guest, What(), some((0, 1, 0))) == none)
+    assert(g.refuse_player(ACT_LEAVE, 0, 1, 0, guest, What(), some((-1, 1, 0))) != none)
+    assert(g.refuse_player(ACT_LEAVE, 0, 1, 0, guest, What(), some((1, 1, 0))) == none)
+    assert(g.refuse_player(ACT_ENTER, 0, 1, 0, some((1i64, 2i64)), What(), some((-1, 1, 0))) == none)
+    assert(g.refuse_player(ACT_ENTER, 0, 1, 0, guest, What(), some((-1, 1, 0)), "ward") == none)
     // Arriving is a rule of its own, a crossing too, and healing and hunger are members' as well.
-    assert(g.refuse_player(53, 0, 1, 0, guest) == none)
+    assert(g.refuse_player(53, 0, 1, 0, guest, What()) == none)
     var own_kind = Guards()
     own_kind.set("ward", GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, members: 1, deny: cause_bit(53) | cause_bit(54) | cause_bit(55) }], groups: [g.set_of("ward").groups[0].copy()] })
-    assert(own_kind.refuse_player(53, 0, 1, 0, guest, some((-1, 1, 0))) != none and own_kind.refuse_player(53, 0, 1, 0, guest) != none)
-    assert(own_kind.refuse_player(53, 1, 1, 0, guest, some((0, 1, 0))) == none and own_kind.refuse_player(53, 0, 1, 0, some((1i64, 2i64))) == none)
-    assert(own_kind.refuse_player(ACT_ENTER, 0, 1, 0, guest, some((-1, 1, 0))) == none)
-    for act in [54, 55] { assert(own_kind.refuse(act, 1, 1, 1, none) and not own_kind.refuse(act, 10, 1, 1, none)) }
+    assert(own_kind.refuse_player(53, 0, 1, 0, guest, What(), some((-1, 1, 0))) != none and own_kind.refuse_player(53, 0, 1, 0, guest, What()) != none)
+    assert(own_kind.refuse_player(53, 1, 1, 0, guest, What(), some((0, 1, 0))) == none and own_kind.refuse_player(53, 0, 1, 0, some((1i64, 2i64)), What()) == none)
+    assert(own_kind.refuse_player(ACT_ENTER, 0, 1, 0, guest, What(), some((-1, 1, 0))) == none)
+    for act in [54, 55] { assert(own_kind.refuse(act, 1, 1, 1, none, What()) and not own_kind.refuse(act, 10, 1, 1, none, What())) }
     assert(g.has_tags() and g.tags_at(4, 1, 4)[0].1.len() == 2 and g.tags_at(0, 1, 0)[0].1 == [7u32] and g.tags_at(10, 1, 0).is_empty())
 }
 
@@ -682,7 +904,7 @@ fn plugins_and_commands_answer_for_what_they_change() {
     var g = Guards()
     var mine = Set<(i64, i64)>()
     mine.insert((1i64, 2i64))
-    let set = GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, members: 1, message: 1, corners: 3, tag: 5, deny: cause_bit(2) | cause_bit(3) }], groups: [mine], corners: [(0, 0), (9, 0), (0, 9)], messages: ["Nø"], mobs: [["minecraft:bat"]] }
+    let set = GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, members: 1, message: 1, corners: 3, tag: 5, deny: cause_bit(2) | cause_bit(3) }], groups: [mine], corners: [(0, 0), (9, 0), (0, 9)], messages: [GuardMessage.Plain("Nø")], mobs: [["minecraft:bat"]] }
     g.set("ward", set)
     assert(g.refuse_change(2, 1, 1, 1, Doer { plugin: "edit" }) and not g.refuse_change(2, 1, 1, 1, Doer { plugin: "ward" }))
     assert(not g.idle_but(2, "edit") and g.idle_but(2, "ward") and g.idle_but(4, "edit"))
@@ -694,7 +916,7 @@ fn plugins_and_commands_answer_for_what_they_change() {
     var unread = List<String>()
     let back = load_guards(root, mut unread)!
     assert(back.len() == 1 and unread.is_empty() and back[0].0 == "ward" and guard_bytes(back[0].1) == guard_bytes(g.set_of("ward")))
-    assert(back[0].1.messages[0] == "Nø" and back[0].1.boxes[0].tag == 5)
+    assert(back[0].1.messages[0] == GuardMessage.Plain("Nø") and back[0].1.boxes[0].tag == 5)
     // A plugin's that can't be read are left out, and it's named; and all of a later server's.
     let Tag.Compound(packed) = g.pack() else panic("not a compound")
     for (version, broken, want) in [(1, true, 1usize), (2, false, 0usize)] {
@@ -721,14 +943,13 @@ fn a_box_may_speak_of_some_mobs_only() {
         GuardBox { min_x: 20, min_y: 0, min_z: 0, max_x: 29, max_y: 9, max_z: 9, priority: 1, allow: any | monster, mobs: 2 },
     ], mobs: [["minecraft:bat", "minecraft:gone"], ["minecraft:cow"]] })
     // Until they're numbered, a list holds none.
-    assert(not g.refuse(33, 1, 1, 1, none, 4) and g.refuse(33, 21, 1, 1, none, 5))
-    assert(g.mobs_named().len() == 3)
-    var ids = Map<String, i32>()
-    ids.insert("minecraft:bat", 4)
-    ids.insert("minecraft:cow", 5)
-    g.number(ids)
-    assert(g.refuse(33, 1, 1, 1, none, 4) and not g.refuse(33, 1, 1, 1, none, 5) and not g.refuse(33, 1, 1, 1, none))
-    assert(g.refuse(33, 21, 1, 1, none, 4) and not g.refuse(33, 21, 1, 1, none, 5))
+    assert(not g.refuse(33, 1, 1, 1, none, What { entity: 4 }) and g.refuse(33, 21, 1, 1, none, What { entity: 5 }))
+    assert(g.named().len() == 3)
+    assert(g.typed and g.unnumbered)
+    g.number(numbers([("minecraft:bat", ENTITIES, 4), ("minecraft:cow", ENTITIES, 5)]))
+    assert(not g.unnumbered)
+    assert(g.refuse(33, 1, 1, 1, none, What { entity: 4 }) and not g.refuse(33, 1, 1, 1, none, What { entity: 5 }) and not g.refuse(33, 1, 1, 1, none, What()))
+    assert(g.refuse(33, 21, 1, 1, none, What { entity: 4 }) and not g.refuse(33, 21, 1, 1, none, What { entity: 5 }))
 }
 
 @test
@@ -772,4 +993,238 @@ fn malformed_guards_are_turned_down() {
     var from = row.copy()
     from[GUARD_HEAD + 64 + 4] = 16
     assert(read_guards(from) == none)
+}
+
+// What `number` takes: each name's number in one registry.
+fn numbers(rows: List<(String, i32, i32)>) -> Map<String, Kinds> {
+    var out = Map<String, Kinds>()
+    for (name, registry, id) in rows {
+        var kinds = Kinds()
+        if let had = out.find(name) { kinds = had.copy() }
+        kinds.add(registry, id)
+        out.insert(name.copy(), kinds)
+    }
+    return out
+}
+
+@test
+fn a_box_may_speak_of_some_types_or_of_all_but_those() {
+    let room = GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9 }
+    for cause in 0..56 {
+        let bit = cause_bit(cause)
+        for all_but in [false, true] {
+            var box = room
+            box.deny = bit
+            box.types = 1 | (if all_but { ALL_BUT } else { 0u16 })
+            let set = GuardSet { boxes: [box], mobs: [["chest", "#logs", "nowhere:thing"]] }
+            let read = read_guards(guard_bytes(set))
+            assert((read != none) == (TYPED_CAUSES & bit != 0), "cause {cause}")
+            let kept = read else continue
+            assert(kept.mobs == [[String("minecraft:chest"), String("#minecraft:logs"), String("nowhere:thing")]])
+            var g = Guards()
+            g.set("ward", kept)
+            assert(g.named().len() == 3)
+            // Until it's numbered nothing is known to be in the list.
+            assert(g.refuse(cause, 1, 1, 1, none, What { block: 7 }) == all_but)
+            g.number(numbers([("minecraft:chest", BLOCKS, 7), ("minecraft:chest", ITEMS, 90), ("#minecraft:logs", BLOCKS, 200), ("#minecraft:logs", BLOCKS, 201), ("minecraft:chest", ENTITIES, 3)]))
+            // A number counts in its own registry only.
+            for (what, listed) in [
+                (What { block: 7 }, true), (What { after: 7 }, true), (What { item: 90 }, true), (What { entity: 3 }, true), (What { block: 1, after: 201 }, true), (What { block: 7, item: 1 }, true),
+                (What { block: 90 }, false), (What { item: 7 }, false), (What { entity: 7 }, false), (What { block: 3 }, false), (What { block: 202 }, false), (What { item: 100000 }, false), (What(), false),
+            ] {
+                let want = listed != all_but
+                assert(g.refuse(cause, 1, 1, 1, none, what) == want, "cause {cause}, all but {all_but}")
+                assert((g.refuse_player(cause, 1, 1, 1, some((1i64, 1i64)), what) != none) == want)
+                assert(not g.refuse(cause, 10, 1, 1, none, what))
+            }
+        }
+    }
+}
+
+@test
+fn what_one_plugin_sets_leaves_the_others_numbered() {
+    let room = GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, deny: cause_bit(CAUSE_GROWTH), types: 1 }
+    let wheat = What { block: 7 }
+    var g = Guards()
+    g.set("farm", GuardSet { boxes: [room], mobs: [["minecraft:wheat", "#minecraft:crops"]] })
+    g.number(numbers([("minecraft:wheat", BLOCKS, 7), ("#minecraft:crops", BLOCKS, 8)]))
+    // Another sets a box with a list, another list and no list, and then none.
+    for (name, count) in [("minecraft:kelp", 1), ("minecraft:bamboo", 1), ("", 1), ("", 0)] {
+        let listed = name != ""
+        var boxes = List<GuardBox>()
+        for _ in 0..count { boxes.push(GuardBox { min_x: 20, min_y: 0, min_z: 0, max_x: 29, max_y: 9, max_z: 9, deny: cause_bit(CAUSE_GROWTH), types: if listed { 1 } else { 0 } }) }
+        g.set("other", GuardSet { boxes: boxes, mobs: [[String(name)]] })
+        assert(g.refuse(CAUSE_GROWTH, 1, 1, 1, none, wheat) and g.refuse(CAUSE_GROWTH, 1, 1, 1, none, What { block: 8 }), name)
+        // Only the new list is looked up.
+        assert(g.unnumbered == listed and g.named() == (if listed { [String(name)] } else { [] }), name)
+        g.number(numbers([("minecraft:kelp", BLOCKS, 20), ("minecraft:bamboo", BLOCKS, 21)]))
+        assert(not g.unnumbered and g.named().is_empty() and g.refuse(CAUSE_GROWTH, 1, 1, 1, none, wheat), name)
+    }
+    // A reload has them all looked up again, and they hold what they did until then.
+    g.renumber()
+    assert(g.unnumbered and g.named().len() == 2 and g.refuse(CAUSE_GROWTH, 1, 1, 1, none, wheat))
+    g.number(numbers([("minecraft:wheat", BLOCKS, 7), ("#minecraft:crops", BLOCKS, 9)]))
+    assert(g.refuse(CAUSE_GROWTH, 1, 1, 1, none, What { block: 9 }) and not g.refuse(CAUSE_GROWTH, 1, 1, 1, none, What { block: 8 }))
+}
+
+@test
+fn what_is_saved_may_be_longer_than_a_plugin_may_set() {
+    var text = List<u8>()
+    for _ in 0..MAX_COMPONENT + 1 { text.push(0u8) }
+    var long = GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, deny: cause_bit(CAUSE_GROWTH), message: 1, types: 1 }], messages: [GuardMessage.Component(text)] }
+    var names = List<String>()
+    for i in 0..MAX_NAMES + 1 { names.push("test:{i}") }
+    long.mobs = [names]
+    var guards = Guards()
+    guards.set(String("one"), long)
+    let Tag.Compound(data) = guards.pack() else panic("no boxes packed")
+    var root = JavaHashMap<String, Tag>()
+    root.insert("data", Tag.Compound(data))
+    var unread = List<String>()
+    let found = load_guards(root, mut unread)!
+    assert(unread.is_empty() and found.len() == 1 and found[0].1.boxes.len() == 1 and found[0].1.mobs[0].len() == MAX_NAMES + 1)
+    assert(found[0].1.messages[0] != GuardMessage.Plain(""))
+}
+
+@test
+fn a_name_has_a_namespace_once_it_is_read() {
+    for (given, want) in [("stone", "minecraft:stone"), (":stone", "minecraft:stone"), ("#logs", "#minecraft:logs"), ("#:logs", "#minecraft:logs"), ("a:b", "a:b"), ("#a:b", "#a:b")] {
+        assert(whole_name(given) == want and whole_name(want) == want, given)
+    }
+}
+
+@test
+fn a_lower_box_decides_what_a_typed_one_leaves() {
+    let build = cause_bit(ACT_BUILD)
+    var g = Guards()
+    // Only torches are let through, but no redstone torch, by a tie.
+    g.set("ward", GuardSet { boxes: [
+        GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, deny: build },
+        GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, priority: 1, allow: build, types: 1 },
+        GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, priority: 1, deny: build, types: 2 },
+    ], mobs: [["a", "b"], ["b"]] })
+    g.number(numbers([("a", ITEMS, 1), ("b", ITEMS, 2)]))
+    let who: (i64, i64)? = some((1i64, 1i64))
+    assert(g.refuse_player(ACT_BUILD, 1, 1, 1, who, What { item: 1 }) == none)
+    assert(g.refuse_player(ACT_BUILD, 1, 1, 1, who, What { item: 2 }) != none and g.refuse_player(ACT_BUILD, 1, 1, 1, who, What { item: 3 }) != none and g.refuse_player(ACT_BUILD, 1, 1, 1, who, What()) != none)
+}
+
+fn plot(x: i32, joined: u16) -> GuardBox { return GuardBox { min_x: x, min_y: 0, min_z: 0, max_x: x + 7, max_y: 63, max_z: 7, outside: cause_bit(13), joined: joined } }
+
+@test
+fn joined_boxes_are_one_place() {
+    let flow = cause_bit(13)
+    var g = Guards()
+    // One far off, and one over so many chunks that it's kept apart.
+    g.set("ward", GuardSet { boxes: [plot(0, 1), plot(8, 1), plot(16, 2), plot(24, 0), plot(400, 1), GuardBox { min_x: 0, min_y: 0, min_z: 1000, max_x: 9000, max_y: 63, max_z: 1100, allow: flow, joined: 1 }] })
+    g.set("other", GuardSet { boxes: [GuardBox { min_x: -8, min_y: 0, min_z: 0, max_x: -1, max_y: 63, max_z: 7, joined: 1, allow: flow }] })
+    for (x, from, refused) in [(7, (8, 5, 0), false), (8, (7, 5, 0), false), (8, (400, 5, 0), false), (8, (5000, 5, 1050), false), (15, (16, 5, 0), true), (16, (15, 5, 0), true), (23, (24, 5, 0), true), (24, (23, 5, 0), true), (0, (-1, 5, 0), true), (7, (8, 64, 0), true)] {
+        assert(g.refuse(13, x, 5, 0, some(from), What()) == refused, "{x}")
+    }
+    assert(g.refuse(13, 7, 5, 0, none, What()))
+    // Going from one into the other is still going in.
+    var edges = plot(0, 1)
+    edges.deny = cause_bit(ACT_ENTER)
+    g.set("ward", GuardSet { boxes: [edges, plot(8, 1)] })
+    assert(g.refuse_player(ACT_ENTER, 7, 5, 0, some((1i64, 1i64)), What(), some((8, 5, 0))) != none)
+}
+
+@test
+fn joined_boxes_over_one_place_are_each_asked_by_their_own_number() {
+    var g = Guards()
+    let from = some((8, 5, 0))
+    g.set("ward", GuardSet { boxes: [plot(0, 1), plot(0, 2), plot(0, 1), plot(8, 1), plot(8, 2)] })
+    assert(not g.refuse(13, 7, 5, 0, from, What()))
+    g.set("ward", GuardSet { boxes: [plot(0, 1), plot(0, 2), plot(0, 3), plot(8, 1), plot(8, 2), plot(16, 3)] })
+    assert(g.refuse(13, 7, 5, 0, from, What()))
+    // One that's a polygon holds no more than its corners do.
+    var cut = plot(8, 1)
+    cut.corners = 3
+    g.set("ward", GuardSet { boxes: [plot(0, 1), cut], corners: [(8, 0), (15, 0), (8, 7)] })
+    assert(not g.refuse(13, 7, 5, 0, some((9, 5, 1)), What()) and g.refuse(13, 7, 5, 0, some((15, 5, 7)), What()))
+}
+
+@test
+fn types_and_joins_are_saved_and_old_boxes_stay_as_they_were() {
+    let set = GuardSet { boxes: [
+        GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, deny: cause_bit(ACT_BUILD), types: 2 | ALL_BUT, joined: 65535 },
+        GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, deny: cause_bit(33), mobs: 1 },
+    ], mobs: [["minecraft:bat"], ["#minecraft:logs"]] }
+    let bytes = guard_bytes(set)
+    assert(bytes[GUARD_HEAD + 76] == 2 and bytes[GUARD_HEAD + 77] == 128 and bytes[GUARD_HEAD + 78] == 255 and bytes[GUARD_HEAD + 79] == 255)
+    for i in 76..80usize { assert(bytes[GUARD_HEAD + GUARD_BYTES + i] == 0) }
+    var g = Guards()
+    g.set("ward", set.copy())
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), g.pack())
+    var unread = List<String>()
+    let back = load_guards(root, mut unread)!
+    assert(back.len() == 1 and unread.is_empty() and guard_bytes(back[0].1) == bytes and guard_bytes(g.set_of("ward")) == bytes)
+    // A list there isn't, all but no list, and one past the last a box may name.
+    for types in [3u16, ALL_BUT, 3u16 | ALL_BUT, 4097u16] {
+        var bad = set.copy()
+        bad.boxes[0].types = types
+        if types == 4097 { while bad.mobs.len() < 5000 { bad.mobs.push([]) } }
+        assert(read_guards(guard_bytes(bad)) == none, "{types}")
+        if types == 4097 {
+            bad.boxes[0].types = 4096
+            assert(read_guards(guard_bytes(bad)) != none)
+        }
+    }
+    // What is no ID in a list of types, which one of mobs may still hold.
+    for name in ["", "#", "##a", "a b", "a:b:c"] {
+        var bad = set.copy()
+        bad.mobs[0] = [String(name)]
+        assert(read_guards(guard_bytes(bad)) != none, name)
+        bad.boxes[0].types = 1
+        assert(read_guards(guard_bytes(bad)) == none, name)
+    }
+    // What a copy is given later isn't the first one's.
+    var second = g.copy()
+    second.set("other", GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, deny: cause_bit(13) }] })
+    second.number(numbers([("#minecraft:logs", BLOCKS, 4)]))
+    assert(g.idle(13) and not second.idle(13) and g.unnumbered and not second.unnumbered)
+}
+
+@test
+fn a_message_may_be_a_component() {
+    let room = GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, message: 2, deny: cause_bit(ACT_BUILD) }
+    let nbt: List<u8> = [8, 0, 2, 104, 105]
+    let bytes = guard_bytes(GuardSet { boxes: [room], messages: [GuardMessage.Plain("No"), GuardMessage.Component(nbt.copy())] })
+    let read = read_guards(bytes)!
+    assert(guard_bytes(read) == bytes and read.messages == [GuardMessage.Plain("No"), GuardMessage.Component(nbt.copy())])
+    var g = Guards()
+    g.set("ward", read)
+    assert(g.refuse_player(ACT_BUILD, 1, 1, 1, none, What()) == some(GuardMessage.Component(nbt.copy())))
+    // One longer than what's left, up to the longest there is.
+    let at = bytes.len() - nbt.len() - 4
+    for (i, value) in [(0usize, 6u8), (0, 255), (3, 255), (0, 4)] {
+        var bad = bytes.copy()
+        bad[at + i] = value
+        assert(read_guards(bad) == none, "{i} {value}")
+    }
+    var cut = bytes.copy()
+    for _ in 0..nbt.len() + 1 { _ = cut.pop() }
+    assert(read_guards(cut) == none)
+}
+
+@test
+fn a_plugin_reads_its_own_guards() {
+    let room = GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, members: 1, deny: cause_bit(ACT_BUILD) }
+    var high = room
+    high.priority = 4
+    // However a group was filled, it's read in one order.
+    var bytes = List<List<u8>>()
+    for turned in [false, true] {
+        var who = Set<(i64, i64)>()
+        for i in 0..40 { who.insert((i64((if turned { 39 - i } else { i }) * 7919 % 101) - 50, 1i64)) }
+        var g = Guards()
+        g.set("ward", GuardSet { boxes: [room, high], groups: [who] })
+        g.set("other", GuardSet { boxes: [room], groups: [Set<(i64, i64)>()], messages: [GuardMessage.Plain("theirs")] })
+        bytes.push(g.bytes_of("ward"))
+        assert(g.bytes_of("none") == guard_bytes(GuardSet()) and g.bytes_of("none").len() == GUARD_HEAD)
+    }
+    assert(bytes[0] == bytes[1])
+    let read = read_guards(bytes[0])!
+    assert(read.boxes.len() == 2 and read.boxes[0].priority == 4 and read.messages.is_empty() and read.groups[0].len() == 40)
 }

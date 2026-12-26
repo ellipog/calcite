@@ -76,7 +76,7 @@ import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEnt
 import plugin.restore.{RestoreRequest}
 import plugin.host.{Fare, MAX_CALL_EDITS}
 import world.edits.{EditJob, JOB_BYTES}
-import world.guards.{GuardSet, Guards}
+import world.guards.{GuardBox, GuardSet, Guards}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.brain.{BrainEdit, BrainTable}
@@ -3922,6 +3922,19 @@ fn mining_queue_evicts_player_lane_and_skips_same_tick_entries() {
 }
 
 @test
+fn a_host_that_takes_over_has_each_world_looked_at_again() {
+    let set = GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, deny: 16 }] }
+    var (old, next) = (PluginHost.empty(), PluginHost.empty())
+    // Both have changed what's in each world as often.
+    for world in 1u64..3u64 {
+        old.guard(String("one"), world, set)
+        next.guard(String("two"), world, set)
+    }
+    next.adopt_protection(old)
+    for world in 1u64..3u64 { assert(next.protected_as(world) > old.protected_as(2), "world {world}") }
+}
+
+@test
 fn mining_turns_cross_ticks_and_keep_the_next_player_on_reload() {
     var host = PluginHost.empty()
     var request = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: 0, batch: 1, count: 1 }
@@ -4155,10 +4168,12 @@ pub struct PluginHost {
     pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
     pub restores_in_hand: usize = 0
     // Each world's guards and who watches its changes, by plugin and world: what of it, and the
-    // first change not read yet. `protection` counts how often either changed.
+    // first change not read yet. `protection` counts how often any of it changed, and `protected` has
+    // that count as each world's last did.
     pub guards: Map<u64, Shared<Guards>> = Map<u64, Shared<Guards>>()
     pub watches: Map<(String, u64), (u32, i64)> = Map<(String, u64), (u32, i64)>()
-    pub protection: u64 = 0
+    protection: u64 = 0
+    protected: Map<u64, u64> = Map<u64, u64>()
     /// The worlds whose guards changed since they were saved, and which plugin has set its own.
     pub guards_changed: Set<u64> = Set<u64>()
     guards_given: Set<(String, u64)> = Set<(String, u64)>()
@@ -7355,7 +7370,7 @@ impl PluginHost {
                 let read = if let kept = self.watches.find((id.copy(), world)) { kept.1 } else { 0i64 }
                 self.watches.insert((id.copy(), world), (kinds, read))
             }
-            self.protection += 1
+            self.protection_changed(world)
         }
         for (world, from) in effects.changes_read {
             if let kept = mut self.watches.find((id.copy(), world)) {
@@ -7378,7 +7393,30 @@ impl PluginHost {
         var all = if let held = self.guards.find(world) { held.value.copy() } else { Guards() }
         all.set(id.copy(), boxes.copy())
         if all.is_empty() { _ = self.guards.remove(world) } else { self.guards.insert(world, Shared(all)) }
+        self.protection_changed(world)
+    }
+
+    fn protection_changed(mut self, world: u64) {
         self.protection += 1
+        self.protected.insert(world, self.protection)
+    }
+
+    /// Which of the guards and watches of `world` it has now: another number each time either changes,
+    /// and 0 before any has.
+    pub fn protected_as(self, world: u64) -> u64 {
+        return self.protected.get(world) ?? 0
+    }
+
+    /// Has every world's guards numbered again, as the tags they name may hold something else now.
+    pub fn renumber_guards(mut self) {
+        var worlds = List<u64>()
+        for (world, held) in self.guards { if held.value.typed { worlds.push(world) } }
+        for world in worlds {
+            var all = self.guards[world].value.copy()
+            all.renumber()
+            self.guards.insert(world, Shared(all))
+            self.protection_changed(world)
+        }
     }
 
     /// Puts back the guards `kept` was saved with in the world `world`, of each plugin here that
@@ -7404,13 +7442,16 @@ impl PluginHost {
     fn stop_watching(mut self, id: String) {
         var watched = List<u64>()
         for (key, _) in self.watches { if key.0 == id { watched.push(key.1) } }
-        for world in watched { _ = self.watches.remove((id.copy(), world)) }
-        if not watched.is_empty() { self.protection += 1 }
+        for world in watched {
+            _ = self.watches.remove((id.copy(), world))
+            self.protection_changed(world)
+        }
     }
 
     /// Forgets what plugins guard, watch and edit in `world`, which is unloaded for good.
     pub fn forget_world(mut self, world: u64) {
         _ = self.guards.remove(world)
+        _ = self.protected.remove(world)
         var watched = List<String>()
         for (key, _) in self.watches { if key.1 == world { watched.push(key.0.copy()) } }
         for id in watched { _ = self.watches.remove((id.copy(), world)) }
@@ -7421,6 +7462,8 @@ impl PluginHost {
     /// Takes over what `old`'s plugins that are loaded here too guard and watch.
     pub fn adopt_protection(mut self, old: PluginHost) {
         self.protection = old.protection + 1
+        // The levels have the old one's counts, so each it had changes in is looked at again.
+        for (world, _) in old.protected { self.protected.insert(world, self.protection) }
         self.edit_serial = old.edit_serial
         for world in old.guards_changed { self.guards_changed.insert(world) }
         for key in old.guards_given { self.guards_given.insert(key.copy()) }
