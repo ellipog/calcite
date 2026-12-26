@@ -495,6 +495,7 @@ Indatan är åtgärdens id som en little-endian `u32`, sedan ett namnlöst NBT-c
 | Fält | Typ | Vad det är |
 | --- | --- | --- |
 | `type` | sträng | Recepttypen. |
+| `world` | sträng | ID för världen det sker i, till exempel `minecraft:the_nether`. |
 | `inputs` | lista med compounds | En sparad föremålsstack för varje plats, alltid med antalet 1, eller ett tomt compound för en tom plats. Smide har mallen, basen och tillägget. Tillagning har ett föremål. |
 | `width`, `height` | int | Bara vid tillverkning: rutnätets storlek, utan tomma rader och kolumner längs kanterna. |
 | `crafter` | byte | Bara vid tillverkning: 1 om en crafter frågar. |
@@ -507,7 +508,7 @@ Returnera inga byte om inget recept passar. Returnera annars ett namnlöst NBT-c
 | `result` | compound | Valfritt. Föremålsstacken som det ger, med vilka komponenter som helst. Utan den gäller det som receptet självt gör av de här föremålen. |
 | `remaining` | lista med compounds | Valfritt, bara vid tillverkning: det som blir kvar på varje plats, i samma ordning som `inputs`, eller ett tomt compound för ingenting. Utan fältet lämnar varje föremål samma sak som i vanilla. |
 
-Svara bara utifrån indatan. Servern behåller ett svar tills recepten eller anspråken ändras, och den säger inte vem som tillverkar något eller var. En ugn eller en lägereld frågar igen efter 20 ticks.
+Svara bara utifrån indatan. Servern behåller ett svar för varje värld tills recepten eller anspråken ändras, och den säger inte vem som tillverkar något. En ugn eller en lägereld frågar igen efter 20 ticks.
 
 Ett recept som har lagts till med `recipe_add` och har `calcite:by_claim` satt till sant passar bara där ett anspråk namnger det.
 

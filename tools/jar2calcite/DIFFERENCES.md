@@ -316,11 +316,10 @@ What plugins call past Bukkit, in `net.minecraft` and `org.bukkit.craftbukkit`. 
 | `AttributeSupplier.getBaseValue` says what an entity's type has for an attribute. | It throws. | A table of each type's attributes from the server. |
 | `yRotO`, `xRotO`, `yBodyRotO` and `yHeadRotO` say how any entity was turned a tick ago, and `xo`, `yo` and `zo` where a player was. | They do for one of a class of the plugin's own. Of any other they say how it's turned now, and of a player where they are now. | The server keeping both for plugins. |
 | A display, an interaction or an armor stand that a plugin makes with `new` and has shown in packets keeps its number when it's put into a world. | The server gives it another number then. | Putting an entity into a world under a number a plugin took. |
-| `matches` of a recipe class of the plugin's own gets the world it's crafted in. | It gets the first world, so a recipe for one world only goes by whether that's the first. | The server telling a plugin with a claim on recipes where the crafting is. |
 | `matches` sees how many of each item were put in. | It sees one of each, as the server keeps the answer for any number of them. | Asking again whenever a number changes. |
 | A plugin's own recipe class can say what it matches for every type. | It can for crafting, smithing, furnaces and campfires. A brewing recipe goes by its ingredients, and `placementInfo` isn't asked. | Claims on the other types of recipes. |
 | `RecipeHolder.value()` of a recipe that isn't the plugin's own is Minecraft's object for it. | It has no object, and the call isn't there. | Making one from what the server says of the recipe. |
-| `Bukkit.getCraftingRecipe` finds a recipe that only its plugin's code matches. | It doesn't. The crafting itself does. | That function asking plugins too. |
+| `Bukkit.getCraftingRecipe` and `Bukkit.craftItem` go by the code of every plugin's recipe classes. | `getCraftingRecipe` goes by the calling plugin's own, and `craftItem` by none. The crafting itself goes by all of them. | Those functions asking the other plugins too, and working out what such a recipe makes. |
 
 ## Connections and their packets
 

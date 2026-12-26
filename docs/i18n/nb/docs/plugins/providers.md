@@ -495,6 +495,7 @@ Inndataene er operasjons-ID-en som en `u32` i little-endian-rekkefølge, fulgt a
 | Felt | Type | Hva det er |
 | --- | --- | --- |
 | `type` | streng | Oppskriftstypen. |
+| `world` | streng | ID-en til verdenen det skjer i, for eksempel `minecraft:the_nether`. |
 | `inputs` | liste med compounds | En lagret itemstabel for hver plass, alltid med antall 1, eller en tom compound for en tom plass. Smiing har malen, grunnlaget og tillegget. Steking har ett item. |
 | `width`, `height` | int | Bare ved crafting: størrelsen på rutenettet, uten tomme rader og kolonner langs kantene. |
 | `crafter` | byte | Bare ved crafting: 1 hvis en crafter spør. |
@@ -507,7 +508,7 @@ Returner ingen byte hvis ingen oppskrift passer. Ellers returnerer du en navnlø
 | `result` | compound | Valgfritt. Itemstabelen den lager, med hvilke komponenter som helst. Uten den gjelder det oppskriften selv lager av disse itemene. |
 | `remaining` | liste med compounds | Valgfritt, bare ved crafting: det som blir igjen på hver plass, i samme rekkefølge som `inputs`, eller en tom compound for ingenting. Uten feltet etterlater hvert item det samme som i vanilla. |
 
-Svar bare ut fra inndataene. Serveren beholder et svar til oppskriftene eller registreringene endres, og den sier ikke hvem som lager noe eller hvor. En ovn eller et leirbål spør på nytt etter 20 ticks.
+Svar bare ut fra inndataene. Serveren beholder et svar for hver verden til oppskriftene eller registreringene endres, og den sier ikke hvem som lager noe. En ovn eller et leirbål spør på nytt etter 20 ticks.
 
 En oppskrift som er lagt til med `recipe_add` og har `calcite:by_claim` satt til sann, passer bare der en registrering navngir den.
 

@@ -495,6 +495,7 @@ La entrada es el ID `u32` en little-endian y luego un compuesto NBT sin nombre.
 | Campo | Tipo | Qué es |
 | --- | --- | --- |
 | `type` | cadena | El tipo de receta. |
+| `world` | cadena | El ID del mundo en el que ocurre, como `minecraft:the_nether`. |
 | `inputs` | lista de compuestos | Una pila de objetos guardada por cada hueco, siempre con cantidad 1, o un compuesto vacío si el hueco está vacío. En la herrería son la plantilla, la base y el añadido. Al cocinar hay un solo objeto. |
 | `width`, `height` | int | Solo en la fabricación: el tamaño de la cuadrícula, sin las filas y columnas vacías de los bordes. |
 | `crafter` | byte | Solo en la fabricación: 1 si pregunta un fabricador. |
@@ -507,7 +508,7 @@ No devuelvas ningún byte si ninguna receta corresponde. Si no, devuelve un comp
 | `result` | compuesto | Opcional. La pila de objetos que hace, con cualquier componente. Sin él, lo que la propia receta hace con estos objetos. |
 | `remaining` | lista de compuestos | Opcional, solo en la fabricación: lo que queda en cada hueco, en el orden de `inputs`, o un compuesto vacío si no queda nada. Sin este campo, cada objeto deja lo mismo que en vanilla. |
 
-Responde solo según la entrada. El servidor guarda cada respuesta hasta que cambian las recetas o las reclamaciones, y no dice quién fabrica ni dónde. Un horno o una hoguera vuelve a preguntar después de 20 ticks.
+Responde solo según la entrada. El servidor guarda cada respuesta por mundo hasta que cambian las recetas o las reclamaciones, y no dice quién fabrica. Un horno o una hoguera vuelve a preguntar después de 20 ticks.
 
 Una receta añadida con `recipe_add` que tiene `calcite:by_claim` en verdadero solo corresponde donde la nombra una reclamación.
 

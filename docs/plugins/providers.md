@@ -495,6 +495,7 @@ The input is the little-endian `u32` op ID, then a nameless NBT compound.
 | Field | Type | What it is |
 | --- | --- | --- |
 | `type` | string | The recipe type. |
+| `world` | string | The ID of the world it's in, such as `minecraft:the_nether`. |
 | `inputs` | list of compounds | A saved item stack for each place, always with a count of 1, or an empty compound for an empty place. Smithing has the template, the base and the addition. Cooking has one item. |
 | `width`, `height` | int | Crafting only: the size of the grid, without its empty rows and columns at the edges. |
 | `crafter` | byte | Crafting only: 1 if a crafter asks. |
@@ -507,7 +508,7 @@ Return no bytes if no recipe fits. Otherwise return a nameless NBT compound.
 | `result` | compound | Optional. The item stack it makes, with any components. Without it, what the recipe itself makes of these items. |
 | `remaining` | list of compounds | Optional, crafting only: what's left in each place, in the order of `inputs`, or an empty compound for nothing. Without it, each item leaves what it does in vanilla. |
 
-Answer from the input alone. The server keeps an answer until the recipes or the claims change, and it doesn't say who crafts or where. A furnace or a campfire asks again after 20 ticks.
+Answer from the input alone. The server keeps an answer for each world until the recipes or the claims change, and it doesn't say who crafts. A furnace or a campfire asks again after 20 ticks.
 
 A recipe added with `recipe_add` that has `calcite:by_claim` set to true matches only where a claim names it.
 
