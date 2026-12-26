@@ -1,0 +1,101 @@
+/// A converted plugin that fills an open menu of its own many times over in one go, as AxVaults does for each vault it
+/// lists (CAL-2835). The library gives the server only the last thing for each slot, as the call ends or before
+/// anything else that has to do with a menu. So the plugin has to read back what it put, by the inventory and by the
+/// player's view, the player sees the end of it, a click of theirs counts in the next call, and what's put right before
+/// the menu closes is kept.
+module test.plugin_java_filled_menus
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_menus.{Hands, PICKUP}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field Inventory shelf
+enable
+  shelf = Bukkit.createInventory(null, 9, "Shelf")
+command showit
+  Bukkit.getPlayer("Ann").openInventory(shelf)
+command stock
+  shelf.setItem(0, new ItemStack(Material.STONE, 3))
+  shelf.setItem(0, new ItemStack(Material.DIRT, 5))
+  log "own", shelf.getItem(0).getType(), shelf.getItem(0).getAmount()
+  shelf.clear()
+  shelf.setItem(1, new ItemStack(Material.GOLD_INGOT, 2))
+  shelf.setItem(2, new ItemStack(Material.IRON_INGOT, 4))
+  log "view", Bukkit.getPlayer("Ann").getOpenInventory().getTopInventory().getItem(1).getType(), Bukkit.getPlayer("Ann").getOpenInventory().getItem(2).getAmount(), shelf.contains(Material.DIRT)
+  shelf.setItem(3, new ItemStack(Material.DIAMOND, 1))
+command lookin
+  log "has", shelf.contains(Material.GOLD_INGOT), shelf.contains(Material.IRON_INGOT), shelf.contains(Material.DIAMOND), shelf.contains(Material.EMERALD)
+command lastly
+  shelf.setItem(4, new ItemStack(Material.EMERALD, 1))
+  Bukkit.getPlayer("Ann").closeInventory()
+  log "closed", shelf.contains(Material.EMERALD)
+"#
+
+// The plugin said exactly this since the last time.
+fn logged(s: mut Server, want: List<str>, what: str) {
+    s.listen()
+    let got = s.log.map(|l| l.trim_prefix("[fills] ").copy())
+    s.log.clear()
+    s.want(got == want.map(|w| String(w)), "{what}: {got}")
+}
+
+// What the server said of slots in the menu, without how far its state went.
+fn slots(a: Hands) -> List<String> {
+    var out = a.told.filter(|t| t.starts_with("menu ")).map(|t| t.split(" +")[0].copy())
+    out.sort()
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Fills.jar")
+    write(jar, plugin_jar("Fills", PLUGIN))!
+    let converted = convert(calx, [jar], join(plugins, "fills.calcite"))
+    assert(not converted.contains("aren't there") and not converted.contains("never tells it"), converted)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.console("op Ann")
+    s.rig.tick_n(2)
+    var a = Hands { at: ann }
+    s.listen()
+    s.log.clear()
+
+    a.run(mut s, "showit")
+    s.want(a.window != 0, "the menu is open")
+    a.run(mut s, "stock")
+    logged(mut s, ["own DIRT 5", "view GOLD_INGOT 4 false"], "what it put is there at once")
+    let shown = slots(a)
+    s.want(shown == ["menu 1 2", "menu 2 4", "menu 3 1"], "the player sees the end of it: {shown}")
+
+    // The player takes the gold, which the next call has to see, whatever the last one counted.
+    a.click(mut s, 1, 0, PICKUP)
+    a.run(mut s, "lookin")
+    logged(mut s, ["has false true true false"], "after a click")
+    // And in a call that puts something first.
+    a.run(mut s, "stock")
+    logged(mut s, ["own DIRT 5", "view GOLD_INGOT 4 false"], "filled again")
+    a.click(mut s, 3, 0, PICKUP)
+
+    a.run(mut s, "lastly")
+    logged(mut s, ["closed true"], "put right before it closes")
+    s.want(a.window == 0, "the menu is closed")
+    a.run(mut s, "lookin")
+    a.run(mut s, "showit")
+    logged(mut s, ["has true true false true"], "kept while it's closed")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

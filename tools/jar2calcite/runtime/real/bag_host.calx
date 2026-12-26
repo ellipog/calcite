@@ -42,6 +42,10 @@ pub struct BagHost {
     // The containers whose number in `seen` counts what this plugin itself put in them, with the call that did. In
     // that call nobody else changes them. In a later one the server can have counted otherwise, so they're read again.
     counted: Map<i64, u64> = Map()
+    // What this call has put in slots of the plugin's own open menus so far, the last thing for each, by the menu's
+    // number and the slot. The server gets it as the call ends, or before anything else that has to do with a menu. A
+    // plugin that fills its menu anew for each thing it adds would send it thousands otherwise.
+    later: SortedMap<(i64, i32), Shared<Stack>> = SortedMap()
     /// The components items have of their own, by `minecraft:bread food`.
     defaults: Map<String, Tag?> = Map()
     /// What the server has refused, so it's only said once.
@@ -234,7 +238,19 @@ impl BagHost {
         return if let e = self.entity(who) { e.raw } else { 0 }
     }
 
+    /// Gives the server what the call has put in the plugin's own menus, if it hasn't yet.
+    pub fn send_later(mut self) {
+        if self.later.is_empty() { return }
+        let all = self.later.copy()
+        self.later.clear()
+        for ((number, at), stack) in all {
+            let bytes: List<u8> = if stack.value.is_empty() { [] } else if let tag = stack.value.to_nbt() { to_bytes(tag) } else { [] }
+            _ = self.set(Bag.Container(number), at, bytes)
+        }
+    }
+
     fn find(mut self, bag: Bag) -> Inventory? {
+        self.send_later()
         let key = key_of(bag)
         let of_block = if let Block(_, _, _, _) = bag { true } else { false }
         if of_block {
@@ -336,6 +352,10 @@ impl BagHost {
             self.shown[i].put(at, if stack.value.is_empty() { none } else { some(stack.value.copy()) })
             return
         }
+        if let Container(number) = bag {
+            self.later.insert((number, at), stack.copy())
+            return
+        }
         let bytes = if let tag = stack.value.to_nbt() { to_bytes(tag) } else { [] }
         if not self.set(bag, at, bytes) { return }
         if let Player(who) = bag { self.last = some((who, at, stack.copy())) }
@@ -371,6 +391,7 @@ impl BagHost {
     }
 
     fn open_over(mut self, who: Uuid, menu: String, title: List<u8>, over: List<u8>, slots: List<Stack?>) -> i64 {
+        self.send_later()
         let p = self.player(who) else return 0
         // Another menu's slots have another handle.
         _ = self.found.remove(key_of(Bag.Menu(who)))
@@ -408,6 +429,7 @@ impl BagHost {
     }
 
     pub fn close(mut self, who: Uuid) {
+        self.send_later()
         let p = self.player(who) else return
         _ = self.found.remove(key_of(Bag.Menu(who)))
         _ = self.found.remove(key_of(Bag.QuietMenu(who)))
@@ -416,6 +438,7 @@ impl BagHost {
     }
 
     pub fn leave(mut self, who: Uuid) {
+        self.send_later()
         let p = self.player(who) else return
         _ = self.found.remove(key_of(Bag.Menu(who)))
         _ = self.found.remove(key_of(Bag.QuietMenu(who)))
@@ -436,6 +459,7 @@ impl BagHost {
     }
 
     pub fn resend(mut self, who: Uuid) {
+        self.send_later()
         let p = self.player(who) else return
         let code = if let err(e) = self.ctx().menu_refresh(p) { e.code } else { 0 }
         self.did("menu_refresh", code)
@@ -491,9 +515,13 @@ impl BagHost {
         if self.seen.get(number) == some(now) and (by == none or by == some(self.token)) {
             return none
         }
-        self.seen.insert(number, now)
-        _ = self.counted.remove(number)
-        return some(self.slots(Bag.Container(number)))
+        // What this call put there is among what's read.
+        self.send_later()
+        let ok(then) = self.ctx().container_revision(number) else return none
+        let all = self.slots(Bag.Container(number))
+        self.seen.insert(number, then)
+        if then == now { _ = self.counted.remove(number) } else { self.counted.insert(number, self.token) }
+        return some(all)
     }
 
     pub fn viewers(self, bag: Bag) -> List<Uuid> {
