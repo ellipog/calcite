@@ -1,6 +1,6 @@
 ---
 title: Oppgaver
-description: Funksjonene i gruppen task i calcite_v1.
+description: Kjør kode senere eller med faste mellomrom, og avbryt den.
 ---
 
 # Oppgaver

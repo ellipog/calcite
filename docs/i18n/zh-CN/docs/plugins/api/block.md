@@ -1,6 +1,6 @@
 ---
 title: 方块和区块
-description: calcite_v1 方块组中的函数。
+description: 逐个或批量读取和设置方块，更改箱子等方块实体，并像玩家一样破坏方块。
 ---
 
 # 方块和区块

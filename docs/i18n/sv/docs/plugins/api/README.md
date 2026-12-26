@@ -1,6 +1,6 @@
 ---
 title: Referens för calcite_v1
-description: Plugin-ABI:t calcite_v1, genererat från sin enda definition, plugins/api/v1/calcite_v1.toml.
+description: Så fungerar plugin-API:et i Calcite, med anropskonvention, versioner, kapabiliteter och statusar, och en sida för varje funktionsgrupp.
 ---
 
 # Referens för calcite_v1
@@ -41,7 +41,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Världar](world.md) | Världar, höjdkartor, ljud och partiklar, och världar som skapas under körning. |
 | [Block och chunkar](block.md) | Blocktillstånd ett i taget och i stora lådor och chunksektioner, och blockentiteters NBT. |
 | [Inventarier och föremål](inventory.md) | Inventarier efter handtag, virtuella behållare, och föremålsstackar som NBT. |
-| [Händelser](event.md) | Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som pluginer definierar. |
+| [Händelsefunktioner](event.md) | Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som pluginer definierar. |
 | [Kommandon](command.md) | Brigadier-kommandoträd som registreras vid laddningen, svar till avsändare och konsolkommandon. |
 | [Behörigheter](permission.md) | Behörighetsnoder med standardvärden efter operatörsnivå, och kontroll av dem. |
 | [Varaktig data och sessionsdata](data.md) | NBT-poster som värden äger per spelare, entitet, chunk, värld eller den globala instansen, sparade bredvid världen och i rescue-journalen (D36). |
@@ -50,7 +50,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Meddelanden](message.md) | Meddelanden mellan en plugins instanser och till andra pluginer, levererade vid barriären i en fast ordning (D16, D50). |
 | [Tjänster](service.md) | Typade tjänster som en plugin exporterar och andra anropar, native eller WASM. |
 | [Egna register](registry.md) | Egna registerposter som bara kan läggas till, registrerade vid laddningen, innan världen läses in. |
-| [Leverantörer](provider.md) | Anspråk på spelsystem för att omsluta eller ersätta dem, och anrop av nästa leverantör eller vanillas. |
+| [Leverantörsfunktioner](provider.md) | Anspråk på spelsystem för att omsluta eller ersätta dem, och anrop av nästa leverantör eller vanillas. |
 | [Världsgenerering](worldgen.md) | Ett chunkstegs sektioner, höjdkartor, entiteter och blockentiteter, i en kontext för världsgenerering. |
 | [Virtuella objekt](virtual.md) | Objekt som bara finns i paket och visas för utvalda spelare. |
 | [Asynkron I/O](async.md) | I/O utanför ticken vars slutföranden kommer in i ticken som inspelade indata, så att `--replay` återskapar dem utan omvärlden (D21). |
@@ -166,7 +166,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `files` | 7 | ja | Läsa och skriva filer i pluginens egen mapp. |
 | `sqlite` | 8 | ja | Använda pluginens egen SQLite-databas. |
 | `registries` | 9 | nej | Registrera eget innehåll, vilket ändrar sparade världar och vad klienterna måste känna till. |
-| `providers` | 10 | nej | Omsluta eller ersätta ett spelsystem. |
+| `providers` | 10 | nej | Omsluta eller ersätta ett spelsystem. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas. |
 | `dynamic_worlds` | 11 | nej | Skapa och ladda ur världar. |
 | `console` | 12 | nej | Köra kommandon som konsolen. |
 | `net_http` | 13 | nej | Göra HTTP- och HTTPS-förfrågningar till andra värdar. |
@@ -174,7 +174,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `raw_packets` | 15 | nej | Läsa, ändra och avbryta de råa paket som klienter skickar och får, skicka råa paket och ändra handskakningar. |
 | `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör. |
 | `modded_clients` | 17 | nej | Registrera egna payload-kanaler och konfigurationsuppgifter, skicka egna payloads, mappa om register-id:n per anslutning, registrera föremål utan `base`, som bara en moddad klient visar, registrera block som en vanilla-klient skulle visas på ett annat sätt än servern har dem, och registrera entiteter vars mått skiljer sig från deras vanilla-`template`. |
-| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. Där behöver även en behörighetsleverantör den för att dess ja till ett av Minecrafts kommandon ska räknas. |
 | `management_rpc` | 19 | nej | Registrera metoder i hanteringsserverns JSON-RPC-API, som dess klienter anropar med hanteringshemligheten. |
 | `moderation` | 20 | nej | Läsa, skapa och villkorligt ta bort bannlysningar av spelare. |
 | `mine_as_player` | 21 | nej | Begära ytterligare brytningsåtgärder i överlevnad efter att en spelare brutit ett block. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |

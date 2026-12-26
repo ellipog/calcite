@@ -1,6 +1,6 @@
 ---
 title: Virtuella objekt
-description: Funktionerna i calcite_v1 i gruppen virtual.
+description: Visa hologram, falska block och andra objekt för utvalda spelare utan att ändra världen.
 ---
 
 # Virtuella objekt

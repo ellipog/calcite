@@ -2,7 +2,7 @@
 // takes, one fetch helper for every call, and the pure checks the pages run before a write.
 // Everything a publisher or the server wrote stays text: the pages never render it as HTML.
 
-import { LOCALE_LABELS, LOCALES } from '@/lib/i18n/config';
+import { INTL_LOCALE, LOCALE_LABELS, LOCALES } from '@/lib/i18n/config';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import type { Entry } from './directory';
 import { isDay, optionalTitle, type Shelf, type StoreEvent, type Translations } from './listing';
@@ -244,11 +244,16 @@ export function deliveryStatus(status: number | null, text: { failed: string; qu
 	return status === 0 ? text.failed : String(status);
 }
 
-/** A Unix time in UTC, as "14 Dec 2026, 09:05 UTC" in the reader's language. */
-export function utc(intl: string, seconds: number): string {
-	const f = new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' });
+/** Show store events in Oslo time for Norwegian Bokmål and UTC for other locales. */
+export function formatTimestamp(intl: string, seconds: number): string {
+	const oslo = intl === INTL_LOCALE.nb;
+	const stamp = new Intl.DateTimeFormat(intl, {
+		day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+		timeZone: oslo ? 'Europe/Oslo' : 'UTC',
+		timeZoneName: oslo ? 'short' : undefined,
+	}).format(seconds * 1000);
+	if (oslo) return stamp;
 	// ICU versions disagree on the en-US separator (" at " or ", "). Keep the compact timestamp stable.
-	const stamp = f.format(seconds * 1000);
 	return `${intl === 'en-US' ? stamp.replace(' at ', ', ') : stamp} UTC`;
 }
 

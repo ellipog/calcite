@@ -30,9 +30,12 @@ const MOST_RESTARTS: usize = 3
 // is copied in one go, and after the last the copy fails.
 const HELD_NS: u64 = 2000000000
 const MOST_HOLDS: u64 = 5
-// A try at a database that another program has locked can take long, 30 ms each on Windows. The next one
-// waits for this many times as long, so the plugins' statements have most of the time.
+// All the plugins' statements wait for a try at a database that another program has locked. One that copies
+// it in one go also waits for the lock, about half a second on Windows. The next try comes after this many
+// times as long, so the statements have most of the time, but after 8 seconds at most, as a large database
+// may fail late in a copy.
 const REST_TIMES: u64 = 4
+const MOST_REST_NS: u64 = 8000000000
 
 /// How a copy ended.
 pub enum CopyEnd {
@@ -84,6 +87,16 @@ struct Copying {
     // When the last try found it locked, and how long after that it isn't tried again.
     tried: Instant? = none
     rest: u64 = 0
+    tries: Tries = Tries {}
+}
+
+/// How often a copy found the database locked.
+pub struct Tries {
+    pub all: u64 = 0
+    /// Those that waited for the lock, which held up all the plugins' statements.
+    pub waited: u64 = 0
+    /// How long it isn't tried again after the last one, in nanoseconds.
+    pub rest: u64 = 0
 }
 
 impl Copying {
@@ -112,6 +125,11 @@ impl Copier {
 
     pub fn add(mut self, file: String, to: String, back: own Sender<CopyEnd>) {
         self.work.push(Copying { file: file.copy(), to: to.copy(), back: back })
+    }
+
+    /// The tries of the first copy.
+    pub fn tries_for_test(self) -> Tries {
+        return Tries { all: self.work[0].tries.all, waited: self.work[0].tries.waited, rest: self.work[0].rest }
     }
 
     /// Goes on with the first copy for a moment, `dbs` being the databases that are open. False
@@ -202,15 +220,21 @@ fn go_on(c: mut Copying, dbs: mut Map<String, Database>) -> Turn {
             err(e) => return Turn.End(CopyEnd.Failed(e.message.copy())),
         }
     }
-    if let turn = steps(mut c) { return turn }
+    // It's tried again anyway, and all the plugins' statements wait for a try.
+    dbs[c.file].waits_for_locks(false)
+    let waits = dbs[c.file].waits
+    let turned = steps(mut c, waits)
+    dbs[c.file].waits_for_locks(true)
+    if let turn = turned { return turn }
     drop_copy(mut c)
     if let db = dbs.remove(c.file) { db.close() }
     return as_files(c)
 }
 
 // Copies for a turn. None where it isn't a database, or one that can't be opened or read: as SQLite
-// can't change it either, its files stay as they are while they're read.
-fn steps(c: mut Copying) -> Turn? {
+// can't change it either, its files stay as they are while they're read. `waits` is whether SQLite waits
+// for a lock.
+fn steps(c: mut Copying, waits: bool) -> Turn? {
     let began = unsafe { Instant.now() }
     var last = began
     loop {
@@ -219,10 +243,13 @@ fn steps(c: mut Copying) -> Turn? {
             ok(false) => return some(Turn.End(CopyEnd.Made)),
             err(e) => match e.code & 0xff {
                 5 | 6 => {
+                    c.tries.all += 1
+                    if waits { c.tries.waited += 1 }
+                    let turn = held(mut c)
                     let now = unsafe { Instant.now() }
                     c.tried = some(now)
-                    c.rest = now.nanos_since(last) * REST_TIMES
-                    return some(held(mut c))
+                    c.rest = MOST_REST_NS.min(now.nanos_since(last) * REST_TIMES)
+                    return some(turn)
                 },
                 8 | 11 | 14 | 26 => return none,
                 _ => return some(Turn.End(CopyEnd.Failed(e.message.copy()))),
@@ -262,6 +289,7 @@ fn held(c: mut Copying) -> Turn {
     if let ok(none) = kind(c.file) { return gone(mut c) }
     // The part that's copied is kept until then, as the transaction may end first.
     let whole = "{c.to}.whole"
+    c.tries.waited += 1
     if let err(why) = at_once(c.file, whole) {
         if let err(_) = remove_file(whole) {}
         return if c.holds < MOST_HOLDS { Turn.Held } else { Turn.End(CopyEnd.Failed(why)) }

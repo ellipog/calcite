@@ -1,6 +1,6 @@
 ---
 title: Instancia live
-description: Las funciones de calcite_v1 del grupo live.
+description: Cambia bloques, entidades y mundos al instante desde un plugin nativo en el hilo del servidor.
 ---
 
 # Instancia live

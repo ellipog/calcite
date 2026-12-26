@@ -1,6 +1,6 @@
 ---
 title: 自定义注册表
-description: calcite_v1 注册表组中的函数。
+description: 在世界加载之前添加插件自己的方块、物品、配方和其他条目。
 ---
 
 # 自定义注册表

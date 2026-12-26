@@ -1,6 +1,6 @@
 ---
 title: E/S asíncrona
-description: Funciones de calcite_v1 del grupo asíncrono.
+description: Haz solicitudes HTTP, lee y escribe archivos, consulta SQLite y abre sockets sin retrasar el tick.
 ---
 
 # E/S asíncrona

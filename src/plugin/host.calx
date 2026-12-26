@@ -30,7 +30,7 @@ import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
@@ -1169,6 +1169,22 @@ pub enum Post {
     SetEncryption(u32, u64, List<u8>, List<u8>, List<u8>, List<u8>)
     SetCompression(u32, u64, i32)
     LoginComplete(u32, u64, List<u8>)
+}
+
+/// Whether `post` is for the connection `connection`, and what's sent there after it has to come
+/// after it. Where an interception is on says nothing of what plugins send.
+pub fn waits_for(post: Post, connection: u64) -> bool {
+    return match post {
+        Post.Payload(to, _, _) => to == connection,
+        Post.Packet(to, _) => to == connection,
+        Post.Intercept(_, _, _, _) => false,
+        Post.FrameEmit(_, to, _, _) => to == connection,
+        Post.ConnState(_, to, _) => to == connection,
+        Post.Disconnect(_, to, _) => to == connection,
+        Post.SetEncryption(_, to, _, _, _, _) => to == connection,
+        Post.SetCompression(_, to, _) => to == connection,
+        Post.LoginComplete(_, to, _) => to == connection,
+    }
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -8469,6 +8485,21 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(channel.len() + payload.len()) { return exhausted(s) }
         var e = s.value.changes()
         let status = if let b = s.value.bindings { b.send(mut e.value, ctx, connection, channel, payload) } else { STATUS_WRONG_PHASE }
+        // The server keeps a live call's, so it can go out before the call removes an entity
+        // (CAL-3314). One behind something else the call queued for that client stays behind it.
+        if status == STATUS_OK and ctx.scope() == SCOPE_LIVE {
+            if let post = e.value.posts.pop() {
+                var kept = false
+                if let Post.Payload(to, on, data) = post {
+                    if not e.value.posts.any(|p| waits_for(p, to)) {
+                        if let b = mut s.value.bindings {
+                            if let live = mut b.live { kept = live.custom_payload_send(ctx, AbiHandle { raw: to }, on, data) == STATUS_OK }
+                        }
+                    }
+                }
+                if not kept { e.value.posts.push(post) }
+            }
+        }
         return leave(s, e, status)
     }
 
@@ -10056,6 +10087,39 @@ impl NativeCtx {
             let now = self.host.invocation(ctx) else return STATUS_STALE_CONTEXT
             let checked = check_call(id, ctx, now)
             if checked == STATUS_OK { STATUS_BUDGET_EXCEEDED } else { checked }
+        } else if id == FN_INVOCATION_INPUT and args.len() == 2 {
+            // As `dispatch` runs it, writing the input straight to the plugin instead of a copy of it.
+            let now = self.host.invocation(ctx) else return STATUS_STALE_CONTEXT
+            let checked = check_call(id, ctx, now)
+            if checked != STATUS_OK {
+                if checked == STATUS_UNSUPPORTED { self.host.feature_refused(ctx, id) }
+                checked
+            } else if not self.mem.fits(args[0], args[1]) {
+                STATUS_BAD_ARGUMENT
+            } else {
+                let s = unsafe { state_at(self.state) }
+                let n = u64(s.value.input.len())
+                var need_keep: List<u8>? = none
+                let res = if n > 0x7FFFFFFF {
+                    STATUS_INTERNAL
+                } else if n == 0 {
+                    0
+                } else if n > args[1] {
+                    need_keep = some(s.value.input.copy())
+                    i32.wrap(n)
+                } else if self.mem.write(args[0], s.value.input) {
+                    i32.wrap(n)
+                } else {
+                    STATUS_BAD_ARGUMENT
+                }
+                unsafe {
+                    _ = s.into_ptr()
+                }
+                if let kept = need_keep {
+                    self.host.keep_result(ctx, kept)
+                }
+                res
+            }
         } else if id >= FN_LIVE_EVENT and fn_live(id) {
             self.call_live(id, ctx, args)
         } else {
