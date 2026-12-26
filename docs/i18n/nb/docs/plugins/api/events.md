@@ -388,7 +388,7 @@ En spiller tar resultatet av en craftingoppskrift.
 
 ## entity_spawn
 
-En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den ikke inn, og det samme skjer om du fjerner den. En håndterer kan lese og endre den gjennom håndtaket som enhver annen entitet, og ingen ser den før alle er ferdige. Utløses ikke for det som er lagret eller generert med en chunk eller en spiller, det som kommer fra en annen dimensjon, eller det en plugin spawner midt i sitt eget kall.
+En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke denne hendelsen ennå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -398,26 +398,10 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
-| `why` | `str` | nei | Hvorfor den spawner, mer nøyaktig enn `reason`: et ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for en plugins, eller `default` når ingen av dem passer. Det kan komme flere. Sendes av verter fra 1.30. Valgfritt. |
-| `kind` | `str` | nei | Typen, for eksempel `minecraft:zombie`. Sendes av verter fra 1.30. Valgfritt. |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. Sendes av verter fra 1.30. Valgfritt. |
-| `at` | `vec3` | nei | Hvor den kommer. Sendes av verter fra 1.30. Valgfritt. |
-| `placer` | [`handle:player`](README.md#handles) | nei | Spilleren som setter den ned, for det som settes ned fra en gjenstand: et maleri, en ramme, en båt, en gruvevogn, et rustningsstativ, en enderkrystall eller en pute. Sendes av verter fra 1.30. Valgfritt. |
-| `on` | `block_pos` | nei | Blokken `placer` setter den ned på. Sendes av verter fra 1.30. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Sendes av verter fra 1.30. Valgfritt. |
-| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden `placer` bruker. Sendes av verter fra 1.30. Valgfritt. |
-| `stack` | `item` | nei | Gjenstanden `placer` holder. Sendes av verter fra 1.30. Valgfritt. |
-| `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Sendes av verter fra 1.30. Valgfritt. |
-| `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Sendes av verter fra 1.30. Valgfritt. |
-| `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Sendes av verter fra 1.30. Valgfritt. |
-| `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Sendes av verter fra 1.30. Valgfritt. |
-| `thrower` | [`handle:player`](README.md#handles) | nei | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Sendes av verter fra 1.30. Valgfritt. |
-| `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Sendes av verter fra 1.30. Valgfritt. |
-| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.30. Valgfritt. |
 
 ## entity_remove
 
-En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på vei til en annen verden. Utløses når ticken slutter.
+En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren utløser ikke denne hendelsen ennå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -425,12 +409,8 @@ En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. Den er borte, så bare `body` sier hva den var. |
-| `reason` | `str` | nei | Vanillas grunn til fjerning: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
-| `why` | `str` | nei | Hvorfor den ble borte, mer nøyaktig enn `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Sendes av verter fra 1.30. Valgfritt. |
-| `body` | `nbt` | nei | Hva den var: de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.30. Valgfritt. |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. Sendes av verter fra 1.30. Valgfritt. |
-| `at` | `vec3` | nei | Hvor den var. Sendes av verter fra 1.30. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
+| `reason` | `str` | nei | Vanillas grunn til fjerning, for eksempel `killed` eller `discarded`. |
 
 ## entity_damage
 
@@ -1437,7 +1417,7 @@ En entitet som ikke er en spiller, skal til å endre en blokk: en enderman tar e
 
 ## entity_shoot
 
-En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før `entity_spawn` for det som skytes. Avbryter du, kommer prosjektilet ikke inn i verdenen. Det som ble spent på, brukes opp likevel. `entity_spawn` kommer ikke for et prosjektil som en plugin fjerner her.
+En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før `entity_coming` for det som skytes. Avbryter du, kommer prosjektilet ikke inn i verdenen. Det som ble spent på, brukes opp likevel. `entity_coming` kommer ikke for et prosjektil som en plugin fjerner her.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1907,7 +1887,7 @@ En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virk
 
 ## entity_breed
 
-To dyr eller landsbyboere skal til å få en unge. Avbryter du, blir den ikke født. `entity_spawn` kommer etterpå. Sendes ikke for dem som legger egg eller gyter: skilpadder, frosker og snusere.
+To dyr eller landsbyboere skal til å få en unge. Avbryter du, blir den ikke født. `entity_coming` kommer etterpå. Sendes ikke for dem som legger egg eller gyter: skilpadder, frosker og snusere.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3540,7 +3520,7 @@ Et rustningsstativ er i ferd med å gå i stykker eller bli drept. Det har forts
 
 ## block_fall
 
-En blokk skal til å falle: sand, grus, en ambolt, stillas, en stalaktitt og lignende. Den fallende blokken det blir, finnes ikke ennå, og `entity_spawn` forteller om den. Avbrytes den, blir blokken som den er, til noe ved siden av den endres. `entity_change_block` forteller når den lander.
+En blokk skal til å falle: sand, grus, en ambolt, stillas, en stalaktitt og lignende. Den fallende blokken det blir, finnes ikke ennå, og `entity_coming` forteller om den. Avbrytes den, blir blokken som den er, til noe ved siden av den endres. `entity_change_block` forteller når den lander.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -4432,3 +4412,49 @@ En dispenser skal til å klippe en mob foran seg. Avbryter du, blir moben og sak
 | `pos` | `block_pos` | nei | Dispenseren. |
 | `item` | `item` | nei | Saksen. |
 | `items` | `list:item` | ja | Det som klippes av. |
+
+## entity_coming
+
+En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den ikke inn, og det samme skjer om du fjerner den. En håndterer kan lese og endre den gjennom håndtaket som enhver annen entitet, og ingen ser den før alle er ferdige. Utløses ikke for det som er lagret eller generert med en chunk eller en spiller, det som kommer fra en annen dimensjon, eller det en plugin spawner midt i sitt eget kall.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 336 | 1.30 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
+| `why` | `str` | nei | Hvorfor den spawner, mer nøyaktig enn `reason`: et ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for en plugins, eller `default` når ingen av dem passer. Det kan komme flere. Valgfritt. |
+| `kind` | `str` | nei | Typen, for eksempel `minecraft:zombie`. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. Valgfritt. |
+| `at` | `vec3` | nei | Hvor den kommer. Valgfritt. |
+| `placer` | [`handle:player`](README.md#handles) | nei | Spilleren som setter den ned, for det som settes ned fra en gjenstand: et maleri, en ramme, en båt, en gruvevogn, et rustningsstativ, en enderkrystall eller en pute. Valgfritt. |
+| `on` | `block_pos` | nei | Blokken `placer` setter den ned på. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Valgfritt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden `placer` bruker. Valgfritt. |
+| `stack` | `item` | nei | Gjenstanden `placer` holder. Valgfritt. |
+| `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Valgfritt. |
+| `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Valgfritt. |
+| `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Valgfritt. |
+| `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Valgfritt. |
+| `thrower` | [`handle:player`](README.md#handles) | nei | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Valgfritt. |
+| `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
+
+## entity_left
+
+En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på vei til en annen verden. Utløses når ticken slutter.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 337 | 1.30 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. Den er borte, så bare `body` sier hva den var. |
+| `reason` | `str` | nei | Vanillas grunn til fjerning: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
+| `why` | `str` | nei | Hvorfor den ble borte, mer nøyaktig enn `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Valgfritt. |
+| `body` | `nbt` | nei | Hva den var: de lagrede dataene med `id` og `UUID`. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. Valgfritt. |
+| `at` | `vec3` | nei | Hvor den var. Valgfritt. |

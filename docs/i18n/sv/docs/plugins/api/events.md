@@ -388,7 +388,7 @@ En spelare tar ett tillverkningsresultat.
 
 ## entity_spawn
 
-En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och det gör det också att ta bort den. En hanterare kan läsa och ändra den genom handtaget som vilken annan entitet som helst, och ingen ser den förrän alla har kört. Utlöses inte för det som är sparat eller genererat med en chunk eller en spelare, för det som kommer från en annan dimension eller för det ett plugin spawnar mitt i sitt eget anrop.
+En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -398,26 +398,10 @@ En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nej | Varför den spawnar. |
-| `why` | `str` | nej | Varför den spawnar, noggrannare än `reason`: ett ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` för ett plugins, eller `default` när inget av dem passar. Fler kan tillkomma. Skickas av värdar från 1.30. Valfritt. |
-| `kind` | `str` | nej | Dess typ, till exempel `minecraft:zombie`. Skickas av värdar från 1.30. Valfritt. |
-| `world` | [`handle:world`](README.md#handles) | nej | Dess värld. Skickas av värdar från 1.30. Valfritt. |
-| `at` | `vec3` | nej | Var den kommer. Skickas av värdar från 1.30. Valfritt. |
-| `placer` | [`handle:player`](README.md#handles) | nej | Spelaren som ställer ner den, för det som ställs ner från ett föremål: en målning, en ram, en båt, en gruvvagn, ett rustningsställ, en enderkristall eller en kudde. Skickas av värdar från 1.30. Valfritt. |
-| `on` | `block_pos` | nej | Blocket som `placer` ställer ner den vid. Skickas av värdar från 1.30. Valfritt. |
-| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Skickas av värdar från 1.30. Valfritt. |
-| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som `placer` använder. Skickas av värdar från 1.30. Valfritt. |
-| `stack` | `item` | nej | Föremålet som `placer` håller. Skickas av värdar från 1.30. Valfritt. |
-| `made_of` | [`handle:entity`](README.md#handles) | nej | Entiteten som förvandlas till den här. `why` säger hur: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den finns kvar, och blir kvar om detta avbryts. Skickas av värdar från 1.30. Valfritt. |
-| `dropper` | [`handle:entity`](README.md#handles) | nej | Entiteten som släpper det, för ett föremål. Skickas av värdar från 1.30. Valfritt. |
-| `bolt` | [`handle:entity`](README.md#handles) | nej | Blixten som förvandlar `made_of` till den här. Skickas av värdar från 1.30. Valfritt. |
-| `spawner` | `block_pos` | nej | Spawnern eller prövningsspawnern den kommer från, när det är ett block. Skickas av värdar från 1.30. Valfritt. |
-| `thrower` | [`handle:player`](README.md#handles) | nej | Spelaren som kastar den, för det som kastas från ett föremål: en snöboll, ett ägg, en enderpärla, en brygd, en förtrollarflaska, en vindladdning, en treudd eller en fyrverkeriraket. `hand` och `stack` är då deras. Skickas av värdar från 1.30. Valfritt. |
-| `spends` | `bool` | ja | Om kastet förbrukar ett av `stack`. Skickas av värdar från 1.30. Valfritt. |
-| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Skickas av värdar från 1.30. Valfritt. |
 
 ## entity_remove
 
-En entitet försvann ur sin värld: dödad, kasserad, despawnad, utladdad eller på väg till en annan värld. Utlöses när ticken slutar.
+En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -425,12 +409,8 @@ En entitet försvann ur sin värld: dödad, kasserad, despawnad, utladdad eller 
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. Den är borta, så bara `body` säger vad den var. |
-| `reason` | `str` | nej | Vanillas borttagningsorsak: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
-| `why` | `str` | nej | Varför den försvann, noggrannare än `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Skickas av värdar från 1.30. Valfritt. |
-| `body` | `nbt` | nej | Vad den var: dess sparade data med `id` och `UUID`. Skickas av värdar från 1.30. Valfritt. |
-| `world` | [`handle:world`](README.md#handles) | nej | Världen den var i. Skickas av värdar från 1.30. Valfritt. |
-| `at` | `vec3` | nej | Var den var. Skickas av värdar från 1.30. Valfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
+| `reason` | `str` | nej | Vanillas orsak till borttagningen, som `killed` eller `discarded`. |
 
 ## entity_damage
 
@@ -1437,7 +1417,7 @@ En entitet som inte är en spelare ska just ändra ett block: en enderman tar el
 
 ## entity_shoot
 
-En spelare eller en mobb ska just skjuta med en pilbåge eller ett armborst. Utlöses före `entity_spawn` för det som skjuts. Att avbryta håller projektilen utanför världen. Ammunitionen går åt ändå. `entity_spawn` kommer inte för en projektil som en plugin tar bort här.
+En spelare eller en mobb ska just skjuta med en pilbåge eller ett armborst. Utlöses före `entity_coming` för det som skjuts. Att avbryta håller projektilen utanför världen. Ammunitionen går åt ändå. `entity_coming` kommer inte för en projektil som en plugin tar bort här.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1907,7 +1887,7 @@ En kastad brygd gick sönder, innan den gör något med någon. Att avbryta hind
 
 ## entity_breed
 
-Två djur eller bybor ska just få en unge. Att avbryta hindrar att den föds. `entity_spawn` kommer efteråt. Skickas inte för dem som lägger ägg eller rom: sköldpaddor, grodor och sniffare.
+Två djur eller bybor ska just få en unge. Att avbryta hindrar att den föds. `entity_coming` kommer efteråt. Skickas inte för dem som lägger ägg eller rom: sköldpaddor, grodor och sniffare.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3540,7 +3520,7 @@ Ett rustningsställ ska just gå sönder eller dödas. Det har fortfarande på s
 
 ## block_fall
 
-Ett block ska just falla: sand, grus, ett städ, en byggnadsställning, en stalaktit och liknande. Det fallande blocket som det blir finns inte än, och `entity_spawn` berättar om det. Avbryts det blir blocket som det är, tills något bredvid det ändras. `entity_change_block` berättar när det landar.
+Ett block ska just falla: sand, grus, ett städ, en byggnadsställning, en stalaktit och liknande. Det fallande blocket som det blir finns inte än, och `entity_coming` berättar om det. Avbryts det blir blocket som det är, tills något bredvid det ändras. `entity_change_block` berättar när det landar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -4432,3 +4412,49 @@ En dispenser ska just klippa en mobb framför sig. Att avbryta låter mobben och
 | `pos` | `block_pos` | nej | Dispensern. |
 | `item` | `item` | nej | Saxen. |
 | `items` | `list:item` | ja | Det som klipps av. |
+
+## entity_coming
+
+En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och det gör det också att ta bort den. En hanterare kan läsa och ändra den genom handtaget som vilken annan entitet som helst, och ingen ser den förrän alla har kört. Utlöses inte för det som är sparat eller genererat med en chunk eller en spelare, för det som kommer från en annan dimension eller för det ett plugin spawnar mitt i sitt eget anrop.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 336 | 1.30 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nej | Varför den spawnar. |
+| `why` | `str` | nej | Varför den spawnar, noggrannare än `reason`: ett ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` för ett plugins, eller `default` när inget av dem passar. Fler kan tillkomma. Valfritt. |
+| `kind` | `str` | nej | Dess typ, till exempel `minecraft:zombie`. Valfritt. |
+| `world` | [`handle:world`](README.md#handles) | nej | Dess värld. Valfritt. |
+| `at` | `vec3` | nej | Var den kommer. Valfritt. |
+| `placer` | [`handle:player`](README.md#handles) | nej | Spelaren som ställer ner den, för det som ställs ner från ett föremål: en målning, en ram, en båt, en gruvvagn, ett rustningsställ, en enderkristall eller en kudde. Valfritt. |
+| `on` | `block_pos` | nej | Blocket som `placer` ställer ner den vid. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Valfritt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som `placer` använder. Valfritt. |
+| `stack` | `item` | nej | Föremålet som `placer` håller. Valfritt. |
+| `made_of` | [`handle:entity`](README.md#handles) | nej | Entiteten som förvandlas till den här. `why` säger hur: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den finns kvar, och blir kvar om detta avbryts. Valfritt. |
+| `dropper` | [`handle:entity`](README.md#handles) | nej | Entiteten som släpper det, för ett föremål. Valfritt. |
+| `bolt` | [`handle:entity`](README.md#handles) | nej | Blixten som förvandlar `made_of` till den här. Valfritt. |
+| `spawner` | `block_pos` | nej | Spawnern eller prövningsspawnern den kommer från, när det är ett block. Valfritt. |
+| `thrower` | [`handle:player`](README.md#handles) | nej | Spelaren som kastar den, för det som kastas från ett föremål: en snöboll, ett ägg, en enderpärla, en brygd, en förtrollarflaska, en vindladdning, en treudd eller en fyrverkeriraket. `hand` och `stack` är då deras. Valfritt. |
+| `spends` | `bool` | ja | Om kastet förbrukar ett av `stack`. Valfritt. |
+| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
+
+## entity_left
+
+En entitet försvann ur sin värld: dödad, kasserad, despawnad, utladdad eller på väg till en annan värld. Utlöses när ticken slutar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 337 | 1.30 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. Den är borta, så bara `body` säger vad den var. |
+| `reason` | `str` | nej | Vanillas borttagningsorsak: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
+| `why` | `str` | nej | Varför den försvann, noggrannare än `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Valfritt. |
+| `body` | `nbt` | nej | Vad den var: dess sparade data med `id` och `UUID`. Valfritt. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen den var i. Valfritt. |
+| `at` | `vec3` | nej | Var den var. Valfritt. |

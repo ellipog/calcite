@@ -388,7 +388,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## entity_spawn
 
-实体即将进入它的世界。取消会将它挡在外面，移除它也一样。处理函数可以像对其他实体一样，通过句柄读取和更改它；在所有处理函数运行完之前，谁也看不到它。随区块或玩家保存或生成的实体、来自其他维度的实体，以及插件在自己的调用途中生成的实体，都不会触发此事件。
+实体即将生成。取消会阻止生成。服务器目前还不会触发此事件。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -398,26 +398,10 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
-| `why` | `str` | 否 | 生成的原因，比 `reason` 更详细：例如 `natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`，插件生成的为 `custom`，都不是时为 `default`。以后可能增加。1.30 起的宿主会发送。 可选。 |
-| `kind` | `str` | 否 | 它的类型，例如 `minecraft:zombie`。1.30 起的宿主会发送。 可选。 |
-| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。1.30 起的宿主会发送。 可选。 |
-| `at` | `vec3` | 否 | 它出现的位置。1.30 起的宿主会发送。 可选。 |
-| `placer` | [`handle:player`](README.md#handles) | 否 | 放置它的玩家，适用于由物品放置的实体：画、物品展示框、船、矿车、盔甲架、末地水晶或坐垫。1.30 起的宿主会发送。 可选。 |
-| `on` | `block_pos` | 否 | `placer` 放置时所对的方块。1.30 起的宿主会发送。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。1.30 起的宿主会发送。 可选。 |
-| `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。1.30 起的宿主会发送。 可选。 |
-| `stack` | `item` | 否 | `placer` 手持的物品。1.30 起的宿主会发送。 可选。 |
-| `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。1.30 起的宿主会发送。 可选。 |
-| `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。1.30 起的宿主会发送。 可选。 |
-| `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。1.30 起的宿主会发送。 可选。 |
-| `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。1.30 起的宿主会发送。 可选。 |
-| `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。1.30 起的宿主会发送。 可选。 |
-| `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。1.30 起的宿主会发送。 可选。 |
-| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.30 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
-实体离开了世界：被杀死、被丢弃、自然消失、被卸载或去了另一个世界。在刻结束时触发。
+实体已被移除，可能是被杀死、被丢弃或自然消失。服务器目前还不会触发此事件。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -425,12 +409,8 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。它已经不在了，只有 `body` 说明它原来是什么。 |
-| `reason` | `str` | 否 | 原版的移除原因：`killed`、`discarded`、`unloaded_to_chunk` 或 `changed_dimension`。 |
-| `why` | `str` | 否 | 离开的原因，比 `reason` 更详细：`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world` 或 `discard`。1.30 起的宿主会发送。 可选。 |
-| `body` | `nbt` | 否 | 它原来是什么：带有 `id` 和 `UUID` 的保存数据。1.30 起的宿主会发送。 可选。 |
-| `world` | [`handle:world`](README.md#handles) | 否 | 它原来所在的世界。1.30 起的宿主会发送。 可选。 |
-| `at` | `vec3` | 否 | 它原来的位置。1.30 起的宿主会发送。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `reason` | `str` | 否 | 原版移除原因，例如 `killed` 或 `discarded`。 |
 
 ## entity_damage
 
@@ -1437,7 +1417,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## entity_shoot
 
-玩家或生物即将用弓或弩射击。在所射之物的 `entity_spawn` 之前触发。取消后弹射物不会进入世界，但弹药仍会消耗。如果插件在此移除了弹射物，就不会再触发它的 `entity_spawn`。
+玩家或生物即将用弓或弩射击。在所射之物的 `entity_coming` 之前触发。取消后弹射物不会进入世界，但弹药仍会消耗。如果插件在此移除了弹射物，就不会再触发它的 `entity_coming`。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -1907,7 +1887,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## entity_breed
 
-两只动物或两个村民即将生下幼崽。取消会让它不出生。`entity_spawn` 随后触发。产卵的海龟、青蛙和嗅探兽不会触发。
+两只动物或两个村民即将生下幼崽。取消会让它不出生。`entity_coming` 随后触发。产卵的海龟、青蛙和嗅探兽不会触发。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3540,7 +3520,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## block_fall
 
-方块即将下落：沙子、沙砾、铁砧、脚手架、钟乳石等。由它产生的下落的方块尚不存在，`entity_spawn` 会告知它。取消会让方块保持原样，直到它旁边有东西改变。`entity_change_block` 会告知它落地。
+方块即将下落：沙子、沙砾、铁砧、脚手架、钟乳石等。由它产生的下落的方块尚不存在，`entity_coming` 会告知它。取消会让方块保持原样，直到它旁边有东西改变。`entity_change_block` 会告知它落地。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -4432,3 +4412,49 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `pos` | `block_pos` | 否 | 发射器。 |
 | `item` | `item` | 否 | 剪刀。 |
 | `items` | `list:item` | 是 | 剪下来的物品。 |
+
+## entity_coming
+
+实体即将进入它的世界。取消会将它挡在外面，移除它也一样。处理函数可以像对其他实体一样，通过句柄读取和更改它；在所有处理函数运行完之前，谁也看不到它。随区块或玩家保存或生成的实体、来自其他维度的实体，以及插件在自己的调用途中生成的实体，都不会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 336 | 1.30 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
+| `why` | `str` | 否 | 生成的原因，比 `reason` 更详细：例如 `natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`，插件生成的为 `custom`，都不是时为 `default`。以后可能增加。 可选。 |
+| `kind` | `str` | 否 | 它的类型，例如 `minecraft:zombie`。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 可选。 |
+| `at` | `vec3` | 否 | 它出现的位置。 可选。 |
+| `placer` | [`handle:player`](README.md#handles) | 否 | 放置它的玩家，适用于由物品放置的实体：画、物品展示框、船、矿车、盔甲架、末地水晶或坐垫。 可选。 |
+| `on` | `block_pos` | 否 | `placer` 放置时所对的方块。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。 可选。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。 可选。 |
+| `stack` | `item` | 否 | `placer` 手持的物品。 可选。 |
+| `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。 可选。 |
+| `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。 可选。 |
+| `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。 可选。 |
+| `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。 可选。 |
+| `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。 可选。 |
+| `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
+
+## entity_left
+
+实体离开了世界：被杀死、被丢弃、自然消失、被卸载或去了另一个世界。在刻结束时触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 337 | 1.30 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。它已经不在了，只有 `body` 说明它原来是什么。 |
+| `reason` | `str` | 否 | 原版的移除原因：`killed`、`discarded`、`unloaded_to_chunk` 或 `changed_dimension`。 |
+| `why` | `str` | 否 | 离开的原因，比 `reason` 更详细：`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world` 或 `discard`。 可选。 |
+| `body` | `nbt` | 否 | 它原来是什么：带有 `id` 和 `UUID` 的保存数据。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它原来所在的世界。 可选。 |
+| `at` | `vec3` | 否 | 它原来的位置。 可选。 |
