@@ -66,7 +66,7 @@ import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, L
 import storage.region.{Compression, External, ReadError, Stored, encode, encode_cached_level, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state}
-import storage.store.{MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, RecordKind, RecordStore, StoreId, WriteFailures, take_late}
+import storage.store.{MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, RecordKind, RecordSaver, RecordStore, StoreId, WriteFailures, take_late}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag, saved_block_entities, saved_block_entities_in}
 import world.vibrations.{Carried as VibCarried}
@@ -2625,12 +2625,16 @@ pub struct HandedChunk {
     pub pos: ChunkPos
     pub bytes: Shared<List<u8>>
     pub number: u64
+    /// When it was taken, where that's known: a storage provider's store saves it over no newer one.
+    pub taken: Instant? = none
 }
 
 /// The way to what takes a chunk thread's chunks.
 // The trait object erases Send, which `of` asks for.
 pub struct ToSaver {
     taker: dyn TakesChunks
+    // Whether it's the level's own `StoreSaver`, not the rescue journal's.
+    direct: bool = false
 }
 
 unsafe impl Send for ToSaver {}
@@ -2639,6 +2643,80 @@ impl ToSaver {
     /// The way to `taker`.
     pub fn of<T: TakesChunks + Send>(taker: own T) -> ToSaver {
         return ToSaver { taker: taker }
+    }
+}
+
+// The most chunks a `StoreSaver` gives its store in a call: a read waits for one such call at most, of
+// about 10 ms, and the rescue journal's sync is still shared by many.
+const STORE_SAVES_MOST: usize = 64
+
+struct ToStoreSaver {
+    to: Sender<List<HandedChunk>>
+}
+
+impl TakesChunks for ToStoreSaver {
+    // It never holds any back, so there's nothing to hurry.
+    fn take_chunks(mut self, chunks: own List<HandedChunk>, now: bool) {
+        if not chunks.is_empty() { self.to.send(chunks) }
+    }
+}
+
+// Saves a level's chunks to a storage provider, whose every call goes through the rescue journal, so the
+// IO thread goes on reading meanwhile.
+struct StoreSaver {
+    chunks: Receiver<List<HandedChunk>>
+    store: RecordSaver
+    answers: ChunkGate
+    done: Sender<Done>
+    waker: Waker
+}
+
+impl Task for StoreSaver {
+    fn run(own self) {
+        thread_name("Chunk store")
+        var me = self
+        var held = Deque<HandedChunk>()
+        loop {
+            if held.is_empty() {
+                let first = me.chunks.wait() else break
+                for c in first { held.push_last(c.copy()) }
+            }
+            // All that came meanwhile, as each call syncs the rescue journal once however many it has.
+            while let more = me.chunks.next() { for c in more { held.push_last(c.copy()) } }
+            // A chunk handed over again answers for its earlier save too, which needn't be made.
+            var chunks = Map<i64, HandedChunk>()
+            while chunks.len() < STORE_SAVES_MOST {
+                let c = held.pop_first() else break
+                chunks.insert(chunk_key(c.pos.x, c.pos.z), c)
+            }
+            me.save(chunks)
+        }
+    }
+}
+
+impl StoreSaver {
+    fn save(mut self, chunks: Map<i64, HandedChunk>) {
+        var records = List<(ChunkPos, List<u8>?)>()
+        records.reserve(chunks.len())
+        var times = List<(ChunkPos, Instant)>()
+        for (_, c) in chunks {
+            records.push((c.pos, some(c.bytes.value.copy())))
+            if let when = c.taken { times.push((c.pos, when)) }
+        }
+        var logged = List<Entry>()
+        let result = self.store.write(records, mut logged, times)
+        var whys = Map<i64, String>()
+        for (pos, why) in result.failed { whys.insert(chunk_key(pos.x, pos.z), why.copy()) }
+        var answers = List<(ChunkPos, u64, String?)>()
+        answers.reserve(chunks.len())
+        for (key, c) in chunks { answers.push((c.pos, c.number, if let why = whys.find(key) { some(why.copy()) } else { none })) }
+        if not logged.is_empty() {
+            var lines = List<Entry>()
+            on(logged, io_thread(), mut lines)
+            self.done.send(Done.Wrote(lines))
+            self.waker.wake()
+        }
+        self.answers.taken(answers)
     }
 }
 
@@ -2737,6 +2815,8 @@ pub struct IoState {
     // far; whether it was told that something waits for those; and who waits for the files to be
     // sealed once they're in (CAL-2890).
     to_saver: ToSaver? = none
+    // Whether what's being written may go to a `StoreSaver`, `hand_ready`.
+    handing: bool = false
     away: Map<i64, AwaySave> = Map<i64, AwaySave>()
     handed: u64 = 0
     hurried: bool = false
@@ -2837,6 +2917,18 @@ pub struct IoState {
     has_gen: bool = false
     last_depth_bucket: usize = 0
     began: Instant
+}
+
+// Which chunk's record an ask will have read, unless something newer of it is in memory.
+fn read_place(ask: Ask) -> ChunkPos? {
+    return match ask {
+        Ask.Chunk(pos, _) => some(pos),
+        Ask.Peek(pos) => some(pos),
+        Ask.Whole(pos) => some(pos),
+        Ask.Proto(pos, _) => some(pos),
+        Ask.ProtoNow(pos, _) => some(pos),
+        _ => none,
+    }
 }
 
 fn is_read_ask(ask: Ask) -> bool {
@@ -2949,7 +3041,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         }
         // Drain pending writes proactively once `writes_first_due` (CAL-1750, CAL-1796).
         if got == none and s.writes_first() {
-            s.write_ready()
+            s.hand_ready()
             return true
         }
         if syncing and s.saved_done.is_empty() and s.deferred.is_empty() and s.inbox.is_empty() {
@@ -2986,15 +3078,15 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         if not wait_for_ask { return false }
                         got = unsafe { asks.wait_for(left) }
                         if got == none {
-                            s.write_ready()
+                            s.hand_ready()
                             return true
                         }
                     } else {
-                        s.write_ready()
+                        s.hand_ready()
                         return true
                     }
                 } else {
-                    s.write_ready()
+                    s.hand_ready()
                     return true
                 }
             } else {
@@ -3390,6 +3482,8 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.fence_workers()
         },
         Ask.HandOver(way) => {
+            let direct = if let to = way { to.direct } else { false }
+            if not direct { s.storage.forget_absent() }
             s.to_saver = way
             if s.to_saver == none { s.away = Map<i64, AwaySave>() }
         },
@@ -3780,11 +3874,19 @@ impl IoState {
 
     pub fn drain_asks(mut self, asks: mut Receiver<Ask>) {
         var drained: usize = 0
+        // What a store of a plugin's is to have ready.
+        let ahead = self.storage.looks_ahead()
+        var soon = List<ChunkPos>()
         while drained < 16384 {
             let next = asks.next() else break
+            if ahead {
+                if let pos = read_place(next) { soon.push(pos) }
+            }
             self.queue_ask(next)
             drained += 1
         }
+        // One alone is read about as soon as it's told of.
+        if soon.len() > 1 { self.storage.ahead(soon) }
     }
 
     fn replace_urgent_reads(mut self, keys: List<i64>) {
@@ -4126,9 +4228,15 @@ impl IoState {
         return self.encoding.is_empty() and self.all_handed()
     }
 
+    // Whether its saver is a `StoreSaver`, not the rescue journal's.
+    fn saves_direct(self) -> bool {
+        return if let way = self.to_saver { way.direct } else { false }
+    }
+
     // The same but for those being encoded, which a seal doesn't wait for.
     fn all_handed(mut self) -> bool {
         if self.to_saver == none { return true }
+        if self.saves_direct() { return self.away.is_empty() }
         if not self.writes.is_empty() { self.write_out() }
         if self.away.is_empty() { return true }
         self.hurry()
@@ -4465,6 +4573,18 @@ impl IoState {
     // keeping two syncs per region file touched (CAL-1040, CAL-1750, CAL-1796). A flush, seal or
     // close writes everything pending via `write_out`.
     fn write_ready(mut self) {
+        self.write_some_ready()
+    }
+
+    // The same as the IO thread goes on with its other work, which needn't wait for them: a
+    // `StoreSaver` writes them where there's one.
+    fn hand_ready(mut self) {
+        self.handing = true
+        self.write_some_ready()
+        self.handing = false
+    }
+
+    fn write_some_ready(mut self) {
         if self.deterministic_saves {
             self.write_save_point()
             return
@@ -4558,7 +4678,9 @@ impl IoState {
             }
             outgoing = ordered
         }
-        if self.to_saver != none {
+        // What a flush, seal or close writes is in the store as it goes on, but never before an earlier save
+        // its `StoreSaver` still has.
+        if self.to_saver != none and (not self.saves_direct() or self.handing or not self.away.is_empty()) {
             self.hand_over(outgoing, ordered_gens)
             return
         }
@@ -4608,15 +4730,16 @@ impl IoState {
         left.reverse()
         while let (pos, held) = left.pop() {
             let key = chunk_key(pos.x, pos.z)
+            self.storage.saving(pos)
             // A chunk is never deleted, so there's always something to save of it.
             let bytes = Shared(held ?? List<u8>())
             var answers_for = if let before = self.away.remove(key) { before.gens } else { List<u64>() }
             answers_for.push(gens[i])
-            _ = self.write_times.remove(key)
+            let taken = self.write_times.remove(key)
             i += 1
             self.handed += 1
             self.away.insert(key, AwaySave { pos: pos, bytes: bytes.copy(), number: self.handed, gens: answers_for, io_gen: self.write_gens.remove(key) ?? 0 })
-            out.push(HandedChunk { pos: pos, bytes: bytes, number: self.handed })
+            out.push(HandedChunk { pos: pos, bytes: bytes, number: self.handed, taken: taken })
         }
         self.hurried = false
         if let way = mut self.to_saver { way.taker.take_chunks(out, false) }
@@ -4646,8 +4769,9 @@ impl IoState {
             }
         }
         if places.is_empty() { return }
+        let direct = self.saves_direct()
         var logged = List<Entry>()
-        let (ok_keys, failed) = tell_written(mut self.storage, places, gens, io_gens, result, mut self.gen, self.report, mut self.failed_writes, mut logged, true)
+        let (ok_keys, failed) = tell_written(mut self.storage, places, gens, io_gens, result, mut self.gen, self.report, mut self.failed_writes, mut logged, not direct)
         self.tell(logged)
         self.note_written(ok_keys, failed)
         self.update_save_pressure()
@@ -13228,13 +13352,23 @@ impl ChunkJobs {
     // generator or worker threads.
     fn start(mut self) {
         self.asked += 1
-        let storage = self.storage.take() else return
+        var storage = self.storage.take() else return
         for i in 0..self.gate_notify.len() {
             self.gate_notify[i].send(true)
         }
         self.gate_notify.clear()
         let cache_recent = not self.record_looks and self.context.contain_test.decode == none
         let empty_chunk = if cache_recent { empty_chunk_of(self.context) } else { none }
+        // A replay's saves come at set points, so the IO thread makes them itself.
+        if self.saver_tie == none and not self.deterministic_saves {
+            if let store = storage.saver(STORE_SAVES_MOST) {
+                let chunks = Receiver<List<HandedChunk>>()
+                self.to_asks.send(Ask.HandOver(some(ToSaver { taker: ToStoreSaver { to: chunks.sender() }, direct: true })))
+                self.saver_tie = some(SaverTie { to_asks: self.to_asks.copy() })
+                storage.remember_absent()
+                _ = unsafe { Thread.spawn(StoreSaver { chunks: chunks, store: store, answers: self.saver_answers(), done: self.to_done.share(), waker: self.waker }) }
+            }
+        }
         _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, release_on_close: self.release_on_close, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk, deterministic_saves: self.deterministic_saves, sealed: self.sealed_before_start, depth_tx: some(self.depth_tx.share()), bulk: self.bulk, has_gen: self.to_gen != none }) }
     }
 

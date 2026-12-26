@@ -5,7 +5,7 @@ description: Phase 7 requirements for plugin world storage providers (P7.13f): p
 
 # World Storage Provider Contract (`P7.13f`)
 
-Status: P0's pinned providers and P1's section deltas are implemented for dynamic worlds, and gate G7.9 is still open (`D2280`, `D2281`, CAL-1715, CAL-1723). There is no setting that puts an ordinary world on a provider yet. The rest of P1's storage I/O (CAL-2448) and P2 aren't built. This page splits world storage out of the worldgen and dynamic worlds provider (`P7.13c`, CAL-1567) in the [plugin host design](DESIGN.md) (`D2274`).
+Status: P0's pinned providers and P1's section deltas are implemented for dynamic worlds, and gate G7.9 is still open (`D2280`, `D2281`, CAL-1715, CAL-1723). P1's jobs and P2's conversion are built too, and an ordinary world is put on a provider with `world-storage` or `--convert-storage` (`D2707`). The rest of P1's storage I/O (CAL-2448) and of P2 aren't built. This page splits world storage out of the worldgen and dynamic worlds provider (`P7.13c`, CAL-1567) in the [plugin host design](DESIGN.md) (`D2274`).
 
 | Level | Task | Needed for |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ It may not hold files, sockets, processes or threads of its own, since the host 
 
 **Failed syncs (D2581).** The host keeps what was written to a file with `storage_file_write_at` until a sync of the file works, up to 64 MiB for each store. Past that it syncs files itself before the next write. What was written to a file the host closed to open another is written again before a sync of it. If a sync fails, or the host can't close a file cleanly, the disk may never get those writes, even if a later sync works. So the host writes them again before the provider's next call, and every call fails while it can't. Another sync or a read of the file in the same call fails too. A flush counts only once every such file has synced, and the host syncs those the provider didn't. An instance that replaces a faulted one gets the same writes. `storage_file_replace`, `storage_file_rename` and `storage_file_remove` first sync what's kept of their files, and fail if that does. If something else removes a file whose sync had failed, no flush counts until the server restarts. While the store's folder can't be reached, no file counts as removed, and calls that need one with writes kept fail. In a recovery the host also writes what the provider reads again and syncs it before the journal goes, so a file it can't write to stops the recovery, and the journal stays.
 
-**Selection.** Storage is chosen explicitly per world: by `world_create`'s `storage` setting for dynamic worlds, and in configuration for ordinary ones, which has no setting for it yet. `storage_claim` only offers a store under the claim's target name, which `world_create` then names for a world. A claim never moves a world onto a provider. An empty target or `*`, which other providers use for everything, is refused for storage, and so are the reserved names `anvil` and `memory`. If two plugins claim one target, a new world can't select it. Claim priority never changes the provider a world is pinned to. The world records the provider's ID and format version in its pin record, with its new world ID, the first time it selects one (Identity above). On a later start:
+**Selection.** Storage is chosen explicitly per world: by `world_create`'s `storage` setting for dynamic worlds, and for ordinary ones by `world-storage` in `calcite.properties`, which a world made now takes, or by `--convert-storage`, which moves one that's there (section 6). `storage_claim` only offers a store under the claim's target name, which `world_create` then names for a world. A claim never moves a world onto a provider. An empty target or `*`, which other providers use for everything, is refused for storage, and so are the reserved names `anvil` and `memory`. If two plugins claim one target, a new world can't select it. Claim priority never changes the provider a world is pinned to. The world records the provider's ID and format version in its pin record, with its new world ID, the first time it selects one (Identity above). On a later start:
 
 - a world pinned to a provider that is missing, disabled, faulted or reports another format does not open, with a translated error;
 - the host never falls back to Anvil, regenerates chunks, or fails over to another provider, and changing a world's provider is a conversion (P2), not a setting.
@@ -149,6 +149,21 @@ The wire-v1 open request is unchanged. A provider can append a little-endian `u3
 
 Section reads (operation 8) use the usual chunk key and return the usual revision and length-prefixed payload. The payload is a format-3 snapshot with a zero base. Section saves (operation 9) use the usual chunk key, sequence and revision fence, followed by a byte selecting delta (0) or snapshot (1), then a length-prefixed format-3 payload. Section revisions use the low eight bytes of the wire revision, little-endian, with the high eight bytes zero. The payload and wire revisions must agree. The provider replies with the accepted revision or a conflict, just as for whole-NBT saves.
 
+**Jobs.** A provider whose records take time to unpack, or that has upkeep to do, can hand that work to the host, which does it on other threads. It's the `storage_jobs` feature, from ABI 1.27: `has_feature` says whether the host has it, and bit 1 (value 2) of the open reply's mask turns it on for that store. All numbers are little-endian. After the usual header, each operation is:
+
+| Operation | Input | Reply | Called |
+| --- | --- | --- | --- |
+| 10, ahead | the kind's byte, a `u32` count, then `x` and `z` as `i32` for each chunk | status 0 | on the store, with records that will be read soon, the soonest first. At most 4,096 in a call |
+| 11, plan | a byte, 1 where upkeep may be given too | status 0, the job's number as `u64`, when to ask again for upkeep in ms as `u32`, then the job, length-prefixed. With nothing to do, number 0 and an empty job | on the store, after a read, an ahead or a finished job, and while nothing else is asked of the store |
+| 12, work | the job, length-prefixed | status 0 and what it came to, length-prefixed | on any thread, with no store: `storage_current_handle` fails |
+| 13, finish | the job's number, a byte that's 0 where the work failed, then what it came to, length-prefixed | status 0 | on the store |
+
+A read may answer with status 5 and the number of a job that's out. The host then waits for that job, gives it to the store with finish, and asks for the record again, so a provider never waits for a thread itself. A read that names a job it didn't give is a fault.
+
+A job holds all that its work needs: another instance does it, for a WASM provider one with a memory of its own, so globals aren't shared. Work takes no lock and finds no store. A job the host drops, as when the store closes or the instance faults, is never finished, so a provider keeps a record it's packing until finish has put the packed one in its place. The host uses half the machine's processors for a world's jobs, 12 at most. It gives upkeep no more than half of those, and only while no call waits.
+
+**Saves off the reading thread.** A level's saves to a provider run on a thread of their own, `Chunk store`, up to 64 records at a time. A flush or a close waits for it. Reads don't wait behind a batch for chunks that `presence` left out, so generation doesn't slow down while a provider writes. This is one more reason for `presence` to list every chunk that has a record.
+
 **Batches (not built yet).** A provider may also accept several saves or deletes in one call. Each keeps its own key, base, revision and result, a batch is not atomic across keys, and a provider that declines gets one call per record, with the same results. Byte offsets into whole-chunk NBT are not offered: they would tie the contract to one encoder's layout. A provider that wants sections negotiates the section path, which hands them over already split.
 
 **Lossless sections.** A section record keeps everything `storage.chunk`'s `SectionData` and `ChunkData` hold:
@@ -191,7 +206,16 @@ No speedup is promised by this gate.
 
 ## 6. After the gate
 
-**P2 (CAL-1718), before recommending a provider for production.** Bounded scans and inspection. Offline conversion between Anvil and a provider, in both directions, under the world lock, into a separate destination, with the source kept, every stream checked for equivalence, mismatches reported, interrupted runs resumed safely, and an explicit cutover that changes the world's pin. Compaction and space reuse run off the tick within a budget, never inside a flush. Counters for backed-up bytes, queue pressure, latency percentiles, write amplification, cache, retries and flush and maintenance time. Round-trip, interruption and recovery tests with native and WASM backends, documented limits and translated operator messages.
+**Conversion (P2, built).** `--convert-storage <plugin ID>` moves an ordinary world to a storage plugin as the server starts, and `--convert-storage anvil` moves it back. To go from one plugin to another, go through Anvil. It runs under the world lock, before the world is read, a thread for each dimension, and works in this order:
+
+1. The rescue journal is recovered, if there is one.
+2. Each chunk, entity and POI record is copied to the new store, which is then flushed.
+3. Both stores are opened again and every record is compared byte for byte. One that differs stops the conversion.
+4. The pin record is written, or renamed to `pin.txt.old` for Anvil. Only this moves the world.
+
+Until step 4 the world is what it was, and a run that's cut short starts over. For Anvil, step 4 first moves the new region files into place, which a world that's still pinned doesn't read. Records that can't be read where they are are named in the log, counted and left out. Nothing the world was kept in is deleted: Anvil's folders move to `storage/anvil/` in each dimension, a plugin's stay in `storage/<plugin>/`, and an older set in the way gets a name that ends in `.old`. If that name is taken too, the conversion stops and says so. A plugin that takes section deltas can't be converted to yet. Dynamic worlds, which have a pin record of their own, aren't touched. The rescue journal has to be on for a world that a plugin keeps.
+
+**P2 (CAL-1718), before recommending a provider for production.** Bounded scans and inspection. Compaction and space reuse run off the tick within a budget, never inside a flush. Counters for backed-up bytes, queue pressure, latency percentiles, write amplification, cache, retries and flush and maintenance time. Interruption and recovery tests with native and WASM backends, and documented limits.
 
 **P3 (CAL-1719), optional.** Negotiated snapshots, incremental backup, isolated template clones, read-only mounts and verified rollback, taken at consistent checkpoints: the point the durable journal prefix covers a full save. A chunk-store snapshot holds chunks, entities and POIs only. A full world backup also needs `level.dat`, players, saved data and `plugins-data/`. A backend may decline every P3 capability. For dynamic Anvil worlds the host has template clones, `world_snapshot`, `world_rollback` and `world_delete` already: see [Worlds and blocks](worlds-and-blocks.md).
 

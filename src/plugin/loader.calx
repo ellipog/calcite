@@ -93,7 +93,7 @@ import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.packs.{FOLDER as PACKS_FOLDER, Pack as PublishedPack, pack_address, read_base}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, prune_folders, run_name}
 import plugin.rpc_methods.{RpcMethod}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_STORAGE_JOBS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
 import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
 import worldgen.custom_features.{FeatureHook, FeatureProvider}
@@ -223,7 +223,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn configure_dynamic_worlds(mut self) {
-        self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+        self.features |= (1u64 << FEATURE_DYNAMIC_WORLDS) | (1u64 << FEATURE_STORAGE_JOBS)
     }
 }
 
@@ -597,7 +597,7 @@ impl Plugin {
         var scope: WorkerScope? = none
         if native {
             let slots = self.guard.registrations() else return false
-            scope = some(WorkerScope { slots: slots, setter: setter })
+            scope = some(WorkerScope { slots: slots, setter: setter, foreign: self.guard.foreign })
         }
         // A native lane's heap takes one of std.plugin's slots, which the chunk workers share, as
         // does a WASM lane's store where its module registers (CAL-2556), so the slots all its
@@ -1655,7 +1655,7 @@ impl Plugin {
                 let setter = lib.worker_setter()
                 if setter == 0 { return none }
                 let slots = self.guard.registrations() else return none
-                (StageRunner.Native(WorkerScope { slots: slots, setter: setter }, lib.call_entry()), lib.features, lib.load_targets())
+                (StageRunner.Native(WorkerScope { slots: slots, setter: setter, foreign: lib.foreign() }, lib.call_entry()), lib.features, lib.load_targets())
             },
             // Every plan shares one pool of stores, so the plugin's calls on every dimension
             // together make no more stores than its terrain pool has permits.
@@ -4738,6 +4738,7 @@ impl PluginHost {
         var backend = Backend.None
         var runtime = String("native")
         if let lib = native.take() {
+            guard.foreign = lib.foreign()
             backend = Backend.Native(lib)
         } else if c.foreign {
             var loaded = false
@@ -5513,6 +5514,22 @@ impl PluginHost {
         return (pin, factory)
     }
 
+    /// What makes the stores of the storage plugin `provider`, in the format it offers now: for a world it's
+    /// to keep from now on.
+    pub fn new_storage_factory(mut self, provider: String) -> StorageFactory ! String {
+        var format: u32? = none
+        for p in self.plugins {
+            if p.manifest.id != provider or not p.enabled { continue }
+            for (_, claim) in p.storage {
+                if format != none { fail "{provider} offers more than one kind of storage" }
+                format = some(claim.format)
+            }
+            if format == none { fail "{provider} offers no storage" }
+        }
+        let given = format else fail "the storage plugin {provider} is not enabled"
+        return try self.pinned_storage_factory(provider, given)
+    }
+
     pub fn pinned_storage_factory(mut self, provider: String, format: u32) -> StorageFactory ! String {
         for i in 0..self.plugins.len() {
             if self.plugins[i].manifest.id != provider or not self.plugins[i].enabled { continue }
@@ -5536,7 +5553,7 @@ impl PluginHost {
                 let setter = lib.worker_setter()
                 if setter == 0 { fail "the storage plugin has no worker table" }
                 let slots = self.plugins[index].guard.registrations() else fail "the storage plugin has no worker registrations"
-                (StorageRunner.Native(WorkerScope { slots: slots, setter: setter }, lib.call_entry()), lib.features)
+                (StorageRunner.Native(WorkerScope { slots: slots, setter: setter, foreign: lib.foreign() }, lib.call_entry()), lib.features)
             },
             Backend.Wasm(wasm, host) => (StorageRunner.Wasm(wasm.worker_stores(), wasm_worker_call), host.features()),
             _ => fail "the storage plugin cannot run on the storage worker",
@@ -10343,6 +10360,7 @@ impl PluginHost {
             self.retire(backend)
             return self.not_reloaded(id, from, Problem.HeapUnavailable)
         }
+        if let Backend.Native(lib) = backend { guard.foreign = lib.foreign() }
         guard.reports = self.settings.reports.copy()
         guard.reports_out = self.reports_out.copy()
         if native and not self.settings.replays { guard.deadline_watch = some(self.start_deadline_watch()) }

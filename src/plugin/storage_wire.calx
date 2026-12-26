@@ -6,7 +6,9 @@ import world.pos.{ChunkPos}
 
 pub type Revision = [u8; 16]
 
+// What a store may ask for as it opens, bits of the mask its answer ends with.
 const OPEN_SECTIONS: u32 = 1
+const OPEN_JOBS: u32 = 2
 
 pub enum StorageRequest {
     Open(Revision, String, u32, u64)
@@ -19,11 +21,20 @@ pub enum StorageRequest {
     Scan(RecordKind)
     ReadSections(ChunkPos)
     SaveSections(ChunkPos, u64, Revision?, Revision, bool, List<u8>)
+    /// The records that will be read soon, in that order.
+    Ahead(RecordKind, List<ChunkPos>)
+    /// Asks for a job: one it'll need soon alone, or with `true` upkeep too.
+    Plan(bool)
+    /// Does a job, on any thread, with no store.
+    Work(List<u8>)
+    /// What a job came to, or nothing where it failed.
+    Finish(u64, List<u8>?)
 }
 
 pub enum StorageReply {
     Ok
-    SectionDeltas
+    /// Opened, with whether it takes section deltas and whether it has jobs.
+    Offers(bool, bool)
     Found(Revision, List<u8>)
     Absent
     Corrupt(String)
@@ -33,6 +44,11 @@ pub enum StorageReply {
     Durable(u64)
     Present(List<u64>)
     Regions(List<ChunkPos>)
+    /// A job and its number, which is 0 where there's none, and in how many milliseconds to ask for upkeep again.
+    Planned(u64, u32, List<u8>)
+    Worked(List<u8>)
+    /// The record comes once this job is finished.
+    Later(u64)
 }
 
 fn kind_byte(kind: RecordKind) -> u8 {
@@ -45,9 +61,7 @@ fn kind_byte(kind: RecordKind) -> u8 {
 
 fn put_blob(out: mut List<u8>, bytes: List<u8>) {
     put_u32_le(mut out, u32.wrap(bytes.len()))
-    for byte in bytes {
-        out.push(byte)
-    }
+    out.extend(bytes)
 }
 
 fn put_revision(out: mut List<u8>, revision: Revision) {
@@ -123,6 +137,32 @@ pub fn encode_request(request: StorageRequest) -> List<u8> {
             out.push(if snapshot { 1 } else { 0 })
             put_blob(mut out, sections)
         },
+        StorageRequest.Ahead(kind, chunks) => {
+            put_u32_le(mut out, 10)
+            out.push(kind_byte(kind))
+            put_u32_le(mut out, u32.wrap(chunks.len()))
+            for pos in chunks {
+                put_u32_le(mut out, u32.wrap(pos.x))
+                put_u32_le(mut out, u32.wrap(pos.z))
+            }
+        },
+        StorageRequest.Plan(upkeep) => {
+            put_u32_le(mut out, 11)
+            out.push(if upkeep { 1 } else { 0 })
+        },
+        StorageRequest.Work(job) => {
+            out.reserve(12 + job.len())
+            put_u32_le(mut out, 12)
+            put_blob(mut out, job)
+        },
+        StorageRequest.Finish(id, made) => {
+            let bytes = made.copy() ?? List<u8>()
+            out.reserve(21 + bytes.len())
+            put_u32_le(mut out, 13)
+            put_u64_le(mut out, id)
+            out.push(if made == none { 0 } else { 1 })
+            put_blob(mut out, bytes)
+        },
     }
     return out
 }
@@ -154,11 +194,9 @@ fn decode_ok(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
         StorageRequest.Open(_, _, _, _) => {
             if bytes.len() == 1 { return some(StorageReply.Ok) }
             if bytes.len() != 5 { return none }
-            match u32_le(bytes, 1) {
-                0 => return some(StorageReply.Ok),
-                OPEN_SECTIONS => return some(StorageReply.SectionDeltas),
-                _ => {},
-            }
+            let mask = u32_le(bytes, 1)
+            if mask == 0 { return some(StorageReply.Ok) }
+            if mask & ~(OPEN_SECTIONS | OPEN_JOBS) == 0 { return some(StorageReply.Offers(mask & OPEN_SECTIONS != 0, mask & OPEN_JOBS != 0)) }
         },
         StorageRequest.Close => {
             if bytes.len() == 1 { return some(StorageReply.Ok) }
@@ -191,6 +229,20 @@ fn decode_ok(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
                 regions.push(ChunkPos { x: i32_le(bytes, at), z: i32_le(bytes, at + 4) })
             }
             return some(StorageReply.Regions(regions))
+        },
+        StorageRequest.Ahead(_, _) | StorageRequest.Finish(_, _) => {
+            if bytes.len() == 1 { return some(StorageReply.Ok) }
+        },
+        StorageRequest.Plan(_) => {
+            let job = last_blob(bytes, 13) else return none
+            let id = u64_le(bytes, 1)
+            // A job is something to work on.
+            if (id == 0) != job.is_empty() { return none }
+            return some(StorageReply.Planned(id, u32_le(bytes, 9), job))
+        },
+        StorageRequest.Work(_) => {
+            let made = last_blob(bytes, 1) else return none
+            return some(StorageReply.Worked(made))
         },
     }
     return none
@@ -226,6 +278,13 @@ pub fn decode_reply(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
                 _ => {},
             }
         },
+        5 => {
+            if bytes.len() != 9 or u64_le(bytes, 1) == 0 { return none }
+            match request {
+                StorageRequest.Read(_, _) | StorageRequest.ReadSections(_) => return some(StorageReply.Later(u64_le(bytes, 1))),
+                _ => {},
+            }
+        },
         _ => {},
     }
     return none
@@ -238,9 +297,11 @@ fn open_can_offer_section_deltas_without_changing_legacy_open() {
     assert(bytes.len() == 41 and u64_le(bytes, 33) == 42)
     assert(decode_reply(open, [0]) == some(StorageReply.Ok))
     assert(decode_reply(open, [0, 0, 0, 0, 0]) == some(StorageReply.Ok))
-    assert(decode_reply(open, [0, 1, 0, 0, 0]) == some(StorageReply.SectionDeltas))
+    assert(decode_reply(open, [0, 1, 0, 0, 0]) == some(StorageReply.Offers(true, false)))
+    assert(decode_reply(open, [0, 2, 0, 0, 0]) == some(StorageReply.Offers(false, true)))
+    assert(decode_reply(open, [0, 3, 0, 0, 0]) == some(StorageReply.Offers(true, true)))
     assert(decode_reply(open, [0, 1]) == none)
-    assert(decode_reply(open, [0, 3, 0, 0, 0]) == none)
+    assert(decode_reply(open, [0, 4, 0, 0, 0]) == none)
     assert(decode_reply(StorageRequest.Close, [0, 1, 0, 0, 0]) == none)
 }
 
@@ -313,4 +374,33 @@ fn mutation_replies_check_the_echoed_revision() {
     assert(accepted == revision)
     ack[1] = 8
     assert(decode_reply(delete, ack) == none)
+}
+
+@test
+fn jobs_go_out_and_come_back_by_their_number() {
+    let ahead = StorageRequest.Ahead(RecordKind.Chunk, [ChunkPos { x: -2, z: 513 }, ChunkPos { x: 0, z: 1 }])
+    assert(encode_request(ahead) == [1, 0, 0, 0, 10, 0, 0, 0, 0, 2, 0, 0, 0, 254, 255, 255, 255, 1, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])
+    assert(decode_reply(ahead, [0]) == some(StorageReply.Ok))
+    let plan = StorageRequest.Plan(true)
+    assert(encode_request(plan) == [1, 0, 0, 0, 11, 0, 0, 0, 1])
+    var planned: List<u8> = [0]
+    put_u64_le(mut planned, 9)
+    put_u32_le(mut planned, 250)
+    put_blob(mut planned, [42])
+    assert(decode_reply(plan, planned) == some(StorageReply.Planned(9, 250, [42])))
+    // A job with nothing in it, or work with no number, is no answer.
+    planned[1] = 0
+    assert(decode_reply(plan, planned) == none)
+    assert(decode_reply(plan, [0, 0, 0, 0, 0, 0, 0, 0, 0, 250, 0, 0, 0, 0, 0, 0, 0]) == some(StorageReply.Planned(0, 250, [])))
+    assert(decode_reply(plan, [0, 9, 0, 0, 0, 0, 0, 0, 0, 250, 0, 0, 0, 0, 0, 0, 0]) == none)
+    let work = StorageRequest.Work([42, 43])
+    assert(encode_request(work) == [1, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 42, 43])
+    assert(decode_reply(work, [0, 1, 0, 0, 0, 7]) == some(StorageReply.Worked([7])))
+    assert(decode_reply(work, [0, 2, 0, 0, 0, 7]) == none)
+    assert(encode_request(StorageRequest.Finish(3, none)) == [1, 0, 0, 0, 13, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert(encode_request(StorageRequest.Finish(3, some([7]))) == [1, 0, 0, 0, 13, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 7])
+    let read = StorageRequest.Read(RecordKind.Chunk, ChunkPos { x: 0, z: 0 })
+    assert(decode_reply(read, [5, 3, 0, 0, 0, 0, 0, 0, 0]) == some(StorageReply.Later(3)))
+    assert(decode_reply(read, [5, 0, 0, 0, 0, 0, 0, 0, 0]) == none)
+    assert(decode_reply(plan, [5, 3, 0, 0, 0, 0, 0, 0, 0]) == none)
 }

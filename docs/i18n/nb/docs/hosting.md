@@ -558,6 +558,21 @@ Behold `restart: unless-stopped` eller `Restart=on-failure`. Supervisoren håndt
 
 Som Java hever Calcite grensen for åpne filer så langt systemet tillater. Er den fortsatt under 4096, står det en advarsel i loggen når serveren starter. Øk den med `LimitNOFILE=` i systemd-enheten eller med `docker run --ulimit nofile=`.
 
+## La en lagringsplugin ha verdenen {#keeping-the-world-in-a-storage-plugin}
+
+Chunker, entiteter og interessepunkter ligger i regionfilene fra vanilla, med mindre en lagringsplugin har dem. Legg pluginen i `plugins/` og gi den `providers` og `dynamic_worlds` i `plugins/capabilities.toml`. Start så en ny verden med den, eller flytt den du har.
+
+| Innstilling (calcite.properties) | Standard | Hva den gjør |
+| --- | --- | --- |
+| `world-storage` | `anvil` | Hva som lagrer en verden som lages ved denne oppstarten: `anvil` for regionfilene fra vanilla, eller ID-en til en lagringsplugin. En verden som finnes fra før, blir der den er, og serveren advarer hvis det er et annet sted |
+
+For å flytte en verden stopper du serveren, tar en sikkerhetskopi og starter den én gang med `--convert-storage <plugin ID>`. `--convert-storage anvil` flytter den tilbake. Serveren kopierer alle postene, leser alle på nytt og sammenligner dem, og først da bruker den de nye. Stopper den før det, er verdenen som den var, og neste oppstart med flagget begynner på nytt. Loggen sier hvor langt den er kommet og hva resultatet ble.
+
+- Du trenger plass til verdenen to ganger. De gamle filene blir liggende i mappen `storage/` i hver dimensjon, de fra Anvil i `storage/anvil/`. Slett dem når du er fornøyd med verdenen.
+- Denne versjonen må ha åpnet verdenen før, og `rescue-journal` må fortsatt være på.
+- Chunker som ikke kan leses, nevnes i loggen og blir ikke med. Serveren genererer dem på nytt, slik den også gjør uten flytting.
+- Mens en plugin har verdenen, er en omstart alltid full: Spillerne kobles fra, og pluginen må være der for at serveren skal starte. Vanilla og verktøy som leser regionfiler, ser ikke chunkene før du flytter dem tilbake.
+
 ## Dvale {#deep-sleep}
 
 Med `deep-sleep=true` i `calcite.properties` slår serveren seg av når ingen er pålogget, og starter igjen når noen logger på. Det er av som standard. Det er laget for maskiner som kjører mange servere: I en ny verden brukte en server som bare sto på pause (`pause-when-empty-seconds`), 120 MB minne, mens en i dvale på Linux brukte under 0,1 MB. På Linux bruker en server i dvale ingen prosessortid før noen kobler til. På macOS, eller der systemet ikke tillater `execveat` eller `memfd_create`, blir hele supervisoren værende i minnet, og det tar omtrent 11 MB på Linux.
