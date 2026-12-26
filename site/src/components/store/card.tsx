@@ -16,10 +16,18 @@ export function Card({ project, saved, onSave, onTag, source }: { project: Proje
 	const latest = project.releases[0];
 	return (
 		<article className="product">
-			<DetailLink href={href(projectPath(project.tab, project.id))} className="item" onNavigate={source ? () => cameFrom(source) : undefined}>
+			<DetailLink href={href(projectPath(project.id))} className="item" onNavigate={source ? () => cameFrom(source) : undefined}>
 				<Picture listing={project.listing} />
 				<Emblem listing={project.listing} />
-				<h3>{project.name}</h3>
+				<h3>
+					{project.name}
+					{latest.entry.port && (
+						<>
+							<span className="port-gap"> </span>
+							<span className="port-tag">{d.port.tag}</span>
+						</>
+					)}
+				</h3>
 				<p>{project.listing.directory.summary}</p>
 			</DetailLink>
 			<div className="facts">

@@ -1,0 +1,68 @@
+---
+title: Eigene Registrys
+description: Eigene Blöcke, Gegenstände, Rezepte und andere Einträge hinzufügen, bevor die Welt geladen wird.
+---
+
+# Eigene Registrys
+
+Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
+
+Eigene Registry-Einträge werden beim Laden des Plugins vor dem Laden der Welt ausschließlich angehängt.
+
+## registry_register
+
+Fügt vor dem Laden der Welt einen Registry-Eintrag hinzu. Einträge werden nur angehängt und unter ihrer ID mit Namensraum gespeichert. So bleiben sie in der Welt auch bei Plugin-Updates erhalten.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 97 | 1.0 | global, nur in der Ladephase | `registries` | `custom_registries` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | Die Registry. |
+| `name` | `str` | Die ID des Eintrags im Namensraum des Plugins. |
+| `definition` | `bytes` | Der Eintrag als NBT-Compound gemäß dem Datenpaketformat der Registry oder der Referenzdokumentation. Bei Blöcken und Entitäten kann `display` auf die ID eines Gegenstandsmodells aus dem bereitgestellten Ressourcenpaket des Plugins verweisen. Entitäten benötigen zusätzlich `template`. |
+
+Ergebnis: [`handle:registry_entry`](README.md#handles). Der Eintrag.
+
+## block_states_register
+
+Legt die Eigenschaften eines benutzerdefinierten Blocks fest. Aus ihnen ergeben sich die fortlaufenden IDs der Blockzustände. Für jeden Zustand werden Formen, Licht und Geräusche festgelegt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 98 | 1.0 | global, nur in der Ladephase | `registries` | `custom_registries` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uint8_t* properties_ptr, size_t properties_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `block` | [`handle:registry_entry`](README.md#handles) | Der benutzerdefinierte Block. |
+| `properties` | `bytes` | Ein NBT-Compound mit Eigenschaften und Einstellungen je Zustand. |
+
+Ergebnis: `u32`. Die erste Zustands-ID des Blocks. Die weiteren IDs folgen der Reihenfolge eines Stellenwertsystems mit gemischten Basen.
+
+## recipe_register
+
+Registriert beim Laden ein Rezept. Verwende das Präfix `minecraft:` mit `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` oder `smithing_trim`. Datenpakete haben Vorrang. Änderungen erfordern einen Serverneustart. Zulässig sind 256 Rezepte pro Plugin und 1024 insgesamt. Setze bei formgebundenen, formlosen und Transmutationsrezepten `player_only` auf true, um automatisches Herstellen und das Mischen von Farbstoffen zu überspringen. Prüfe die Spielerberechtigungen in `craft_item`. Der Standardwert ist false. Gib für eine Rüstungsverzierung ein benanntes Muster unter `pattern` statt `result` an. Der Server überspringt Rezepte mit fehlenden Mustern.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 233 | 1.6 | global, nur in der Ladephase | `registries` | `custom_registries` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Rezept-ID im Namensraum dieses Plugins, höchstens 256 Bytes. |
+| `definition` | `str` | JSON im Datenpaketformat mit bis zu 8192 Bytes. Ergebnisse und Zutaten im Herstellungsraster können eingebaute Gegenstände oder bereits von diesem Plugin registrierte Gegenstände auf Vanilla-Basis sein. Im Raster prüft `{item, components}` jede aufgeführte Komponente vollständig, einschließlich der Standardwerte des Gegenstands. Diese Rezepte erscheinen nicht im Rezeptbuch. Ergebnisse und Rasterprüfungen unterstützen Namen, Beschreibungen, Gegenstandsmodelle, benutzerdefinierte Modelldaten, `minecraft:potion_contents` und `minecraft:potion_duration_scale` (Float, 0–64). Ein Trank kann eine eingebaute Basis mit bis zu 32 eigenen Effekten kombinieren (1–1000000 Ticks, Verstärker 0–255). Stationen akzeptieren als Eingaben Vanilla-IDs oder nicht leere ID-Listen. Koch- und Steinsägerezepte verwenden jeweils ein `ingredient`. Kochen erfordert `cookingtime` (1–32767 Ticks). Der optionale Wert `experience` liegt zwischen 0 und 32767 und muss für Lagerfeuer 0 sein. Braurezepte verwenden die Objekte `input` und `reagent` mit `item` und einem optionalen Filter `potion_contents.potions` für Basistränke. Jede passende Flasche ergibt einen Gegenstand gemäß `output`. Schmiederezepte erfordern `base`, akzeptieren optional `template` und `addition` und ergeben einen Gegenstand gemäß `result`. Transmutationen verwenden getrennte Vanilla-IDs oder Listen für `input` und `material`. Sie übertragen den Komponenten-Patch der Eingabe ohne Überschreibungen auf einen anderen Vanilla-Gegenstand unter `result`. `material_count` legt die Anzahl der Slots auf 1 bis 8 fest (Standard 1). Beim Brauen lässt sich auch `potion_contents.effects` mit `contains`, `count` und `size` filtern. Jede Prüfung ordnet Effekt-IDs optionale Bereiche für `duration` und `amplifier` sowie Wahrheitswerte für `ambient` und `visible` zu. Jede Liste und jede Prüfung akzeptiert 1 bis 32 Einträge. Sind `potions` und `effects` angegeben, müssen beide passen. |
+
+Gibt bei Erfolg 0 zurück.

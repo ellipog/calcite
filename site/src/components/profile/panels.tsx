@@ -8,7 +8,7 @@ import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/overlay';
 import { t as tpl } from '@/lib/i18n/client-en';
-import { profileNumbers, profileText, unitsOf } from '@/lib/i18n/profile';
+import { profileNoun, profileNumbers, profileText, unitsOf } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
 import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
@@ -238,16 +238,18 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 	const budget = 1000 / rate;
 	const [ramNum, ramUnit] = fmtRam(sv.rss_bytes, locale).split(' ');
 	const over = profile.ticks.filter((t) => t.ns / 1e6 > budget).length;
+	const chunks = sum(profile.dimensions.map((d) => d.loaded_chunks));
+	const entities = sum(profile.dimensions.map((d) => d.entities));
 	const kpis: { label: string; value: string; unit?: string; note: string }[] = [
 		{ label: 'TPS', value: fixed(s.tps_avg, 1), unit: `/ ${rateLabel}`, note: `5${second} ${fixed(s.tps_5s, 1)} · 1${minute} ${fixed(s.tps_1m, 1)} · 5${minute} ${fixed(s.tps_5m, 1)}` },
 		{ label: ui.avgMspt, value: fixed(s.mspt_mean, 2), unit: 'ms', note: `p50 ${fixed(s.mspt_p50, 2)} · p95 ${fixed(s.mspt_p95, 2)}` },
-		{ label: ui.slowTick, value: fixed(s.mspt_max, 1), unit: 'ms', note: `p99 ${fixed(s.mspt_p99, 2)} · ${fixed(s.spike_count)} ${s.spike_count === 1 ? ui.spike : ui.spikes}` },
-		{ label: ui.memory, value: ramNum, unit: ramUnit, note: `${fixed(sv.cpu_pct, 1)}${percent} CPU · ${sv.cpus} ${ui.cores}` },
+		{ label: ui.slowTick, value: fixed(s.mspt_max, 1), unit: 'ms', note: `p99 ${fixed(s.mspt_p99, 2)} · ${fixed(s.spike_count)} ${profileNoun(locale, s.spike_count, 'spike', s.spike_count === 1 ? ui.spike : ui.spikes)}` },
+		{ label: ui.memory, value: ramNum, unit: ramUnit, note: `${fixed(sv.cpu_pct, 1)}${percent} CPU · ${sv.cpus} ${profileNoun(locale, sv.cpus, 'core', ui.cores)}` },
 		{
 			label: ui.players,
 			value: `${sv.players}`,
 			unit: `/ ${sv.max_players}`,
-			note: `${fixed(sum(profile.dimensions.map((d) => d.loaded_chunks)))} ${ui.chunks} · ${fixed(sum(profile.dimensions.map((d) => d.entities)))} ${ui.entitiesLower}`,
+			note: `${fixed(chunks)} ${profileNoun(locale, chunks, 'chunk', ui.chunks)} · ${fixed(entities)} ${profileNoun(locale, entities, 'entity', ui.entitiesLower)}`,
 		},
 	];
 
@@ -840,7 +842,7 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 		[ui.server, `${sv.brand} ${sv.calcite_commit}${sv.calcite_tag ? ` (${sv.calcite_tag})` : ''}`],
 		['Minecraft', sv.mc_version],
 		[ui.platform, `${sv.os} / ${sv.arch}`],
-		['CPU', `${sv.cpus} ${ui.cores} · ${fixed(sv.cpu_pct, 1)}${percent} ${ui.used}`],
+		['CPU', `${sv.cpus} ${profileNoun(locale, sv.cpus, 'core', ui.cores)} · ${fixed(sv.cpu_pct, 1)}${percent} ${ui.used}`],
 		[ui.memory, sv.memory_limit_bytes > 0 ? `${fmtRam(sv.rss_bytes, locale)} ${ui.of} ${fmtRam(sv.memory_limit_bytes, locale)}` : fmtRam(sv.rss_bytes, locale)],
 		[ui.distances, `${ui.view} ${sv.view_distance} · ${ui.simulation} ${sv.sim_distance}`],
 		[ui.workers, sv.chunk_workers > 0 ? `${sv.chunk_workers}` : ui.auto],

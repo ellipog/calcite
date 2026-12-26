@@ -11,6 +11,7 @@ import directory.sessions.{ServiceDb}
 import directory.settings.{Account}
 import plugin.capabilities.{CAPABILITY_NAMES}
 import plugin.directory_canonical.{canonical, parse_strict}
+import plugin.directory_featured.{TITLE_LANGUAGES, event_of, shelves_of}
 import plugin.directory_handover.{Owner}
 import plugin.directory_index.{Directory, Seen, verify_text}
 import plugin.directory_review.{Decision, Review}
@@ -21,7 +22,7 @@ import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir}
 import std.json
 import std.json.{Json}
 import std.sqlite.{Database, Value}
-import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, described_upload, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, unlisted, upload}
+import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, described_upload, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, translated_upload, unlisted, upload}
 
 // How long the online keys in these tests sign for.
 const MONTH: i64 = 2592000
@@ -110,7 +111,7 @@ fn ci_uploads() {
         Staged.Accepted(r) => r,
         Staged.Refused(why) => panic("refused: {why}"),
     }
-    check(store.upload_state(theirs.sha256, alice())! != none and store.upload_state(theirs.sha256, bob())! == none, "staged for the owner")
+    check(store.creator_release(alice(), theirs.sha256.copy())! != none and store.creator_release(bob(), theirs.sha256.copy())! == none, "staged for the owner")
     says(refusal(store, upload("sample", "1.4.0", "bob by hand"), bob()), "belongs to another publisher", "a listed repository's account by hand")
 
     // A token's ID is kept until its replay time, then dropped.
@@ -133,8 +134,8 @@ fn queue() {
     check(page.len() == 2 and page[0].sha256 == digests[0] and page[1].sha256 == digests[1], "the first page")
     let rest = store.pending(some(page[1].sha256.copy()), 2)!
     check(rest.len() == 1 and rest[0].sha256 == digests[2], "the next page")
-    check(store.upload_state(digests[0], alice())!!.decision == Decision.Pending, "the publisher sees its upload")
-    check(store.upload_state(digests[0], bob())! == none, "another account doesn't")
+    check(store.creator_release(alice(), digests[0].copy())!!.review.decision == Decision.Pending, "the publisher sees its upload")
+    check(store.creator_release(bob(), digests[0].copy())! == none, "another account doesn't")
     // Only the bytes the inspection read are staged: other bytes of the same size, or one byte more.
     let swapped = store.stage(inspected(upload("sample", "1.0.3", "read")), upload("sample", "1.0.3", "sent"), alice(), none, NOW, Locale.En)!
     says(match swapped { Staged.Accepted(_) => String(), Staged.Refused(why) => why.join("; ") }, "isn't the bytes that were inspected", "other bytes than were inspected")
@@ -779,10 +780,50 @@ pub fn main() {
     failed_rollback()
     stronger_badges()
     pages_and_downloads()
+    languages_stay_out_of_the_index()
     visits()
     trends()
     takedowns()
     println("ok")
+}
+
+// What a creator writes in other languages is on a release's page and in the shelves' titles, which
+// the site reads. The signed index, which servers read, has none of it, so a server from before the
+// store took a language reads the index as before.
+fn languages_stay_out_of_the_index() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys.copy(), 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    var translations: List<String> = []
+    var titles: List<String> = []
+    for lang in TITLE_LANGUAGES {
+        translations.push("\"{lang}\":\{\"name\":\"Translated name {lang}\",\"summary\":\"Translated summary {lang}\",\"description\":\"Translated description {lang}\"\}")
+        titles.push("\"{lang}\":\"Translated title {lang}\"")
+    }
+    let title = "\{{titles.join(",")}\}"
+    let words = "\{{translations.join(",")}\}"
+    let first = staged(store, translated_upload("sample", "1.0.0", words), alice())
+    check(approve(store, first) and store.publish(first.sha256.copy(), signer, NOW)!, "publish")
+    let doc = parse_strict("\{\"shelves\":[\{\"id\":\"picks\",\"tab\":\"plugins\",\"title\":{title},\"items\":[\"sample\"],\"ranked\":false\}],\"event\":\{\"tab\":\"plugins\",\"title\":{title},\"starts\":\"2026-12-01\",\"ends\":\"2026-12-14\",\"art\":null,\"entries\":[\"sample\"],\"placement\":\"strip\"\}\}")!
+    let shelves = match shelves_of(doc.copy()) { ok(s) => s, err(p) => panic("the shelves: {p.describe(Locale.En)}") }
+    let event = match event_of(doc) { ok(e) => e, err(p) => panic("the event: {p.describe(Locale.En)}") }
+    check(store.set_featured(shelves, event, admin(), NOW)! == none, "set the shelves")
+
+    let page = store.listing("sample")![0].page.copy() ?? panic("no page")
+    let shown = store.featured()! ?? panic("no shelves")
+    for lang in TITLE_LANGUAGES {
+        check(page.pointer("/translations/{lang}/name") == some(Json.Str("Translated name {lang}")), "the name in {lang}: {page}")
+        check(shown.contains("Translated title {lang}"), "the titles in {lang}: {shown}")
+    }
+    let signed = store.sign_index(signer, NOW, 3600)!
+    check(not signed.contains("Translated") and not signed.contains("translations"), "the index has a creator's translations: {signed}")
+    let read = match verify_text(trusting(1), list, signed, NOW, Seen {}) { ok(i) => i, err(p) => panic("the index: {p.describe()}") }
+    check(read.releases().len() == 1 and read.newer.is_empty(), "the release is there")
+    store.close()!
+    remove_dir_all(dir)!
 }
 
 // A release's page is kept from its upload, and each blob served whole counts by the day.

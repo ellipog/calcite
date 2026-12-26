@@ -1,0 +1,165 @@
+/// Checks that items and blocks are safe where a live instance's call and its player get in each
+/// other's way (CAL-3166). A player who dies with its menu open loses nothing the cursor held, given
+/// back after they dropped what they had. One who dies of what `live_act` has them eat drops what was
+/// in their hand, and not what they were fed. And a use or a hit its plugin leaves to the server
+/// isn't done where the call has moved the player away or to another world.
+module test.plugin_live_safe
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundInteract, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, load_nether, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.pos.{BlockPos}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, Entity, EntityInteractCall, LIVE_ACT_KIND_EAT, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_USE_ENTITY, LIVE_ENTITIES_LIVING, LIVE_PLACE_TELEPORT, LiveAct, LiveMenuCall, Location, REGISTRY_ITEM, REGISTRY_MENU"
+
+const CODE: str = #"
+struct Probe {
+    // What the cursor holds in its menu.
+    carried: List<u8> = List<u8>()
+    // Whether it sends off who uses or hits something, and leaves the rest to the server.
+    sends: bool = false
+    // Whether that's to another world, to the same place.
+    away: bool = false
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn item(ctx: LiveCtx, name: str, count: i32, components: String) -> List<u8> ! AbiError {
+    return stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, name)).raw), count, components)
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_MENU_CLOSE {
+            _ = try ctx.live_player_give(Player { raw: LiveMenuCall.read(input, 0).player }, self.carried, false)
+            self.carried.clear()
+            say(ctx, "closed")
+        } else if self.sends and (what == LIVE_CALL_USE_BLOCK or what == LIVE_CALL_ATTACK_BLOCK or what == LIVE_CALL_USE_ENTITY) {
+            let player = if what == LIVE_CALL_USE_ENTITY { EntityInteractCall.read(input, 0).player } else { BlockUseCall.read(input, 0).player }
+            let me = Entity { raw: (try ctx.live_player(Player { raw: player })).entity }
+            if self.away {
+                _ = try ctx.live_entity_level(me, try ctx.world_by_name("minecraft:the_nether"), Location { x: 2.5, y: -60.0, z: 3.5, yaw: 0.0f32, pitch: 0.0f32 })
+                say(ctx, "sent to the Nether")
+                return false
+            }
+            try ctx.live_entity_place(me, Location { x: 40.5, y: -60.0, z: 3.5, yaw: 0.0f32, pitch: 0.0f32 }, LIVE_PLACE_TELEPORT)
+            say(ctx, "sent off")
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            _ = try ctx.live_menu_open(player, try ctx.id_resolve(REGISTRY_MENU, "generic_9x1"), [])
+            self.carried = try item(ctx, "stick", 3, "")
+            try ctx.live_menu_slot(player, -1, self.carried)
+        } else if n == 1 {
+            let me = (try ctx.live_player(player)).entity
+            let poison = try item(ctx, "stick", 3, "\{'minecraft:consumable':\{on_consume_effects:[\{type:'minecraft:apply_effects',effects:[\{id:'minecraft:instant_damage',amplifier:20,duration:1\}]\}]\}\}")
+            let fed = try ctx.live_act(world, LiveAct { kind: LIVE_ACT_KIND_EAT, entity: me, side: 1, block_x: 0, block_y: 0, block_z: 0, x: 0.0, y: 0.0, z: 0.0, hit_x: 0.0, hit_y: 0.0, hit_z: 0.0, yaw: 0.0f32, pitch: 0.0f32 }, poison)
+            say(ctx, "ate {u32_le(fed, 0)}, {u32_le(fed, 12)} left")
+        } else if n == 2 {
+            self.sends = true
+        } else if n == 4 {
+            self.away = true
+        } else if n == 3 {
+            let near = try ctx.live_entities(world, Aabb { min_x: 1.0, min_y: -61.0, min_z: 5.0, max_x: 2.0, max_y: -58.0, max_z: 6.0 }, LIVE_ENTITIES_LIVING)
+            say(ctx, "{(try ctx.live_entity(Entity { raw: near[0].entity })).id}")
+        }
+    }
+}
+"#
+
+// How many of the item `name` lie on the ground, and how many Steve has.
+fn where_are(rig: mut Rig, name: str) -> String {
+    let lying = answer(mut rig, "execute as @e[type=item,nbt=\{Item:\{id:\"minecraft:{name}\"\}\}] run data get entity @s Item.count")
+    let has = answer(mut rig, "clear Steve {name} 0")
+    return "{name}: {lying} / {has}"
+}
+
+fn respawned(rig: mut Rig, steve: usize) {
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    rig.tick_n(70)
+}
+
+// Back near the ground's first blocks, ready to use one.
+fn back(rig: mut Rig, steve: usize) {
+    rig.accept_pending(steve)
+    rig.console("tp Steve 2 -60 3")
+    rig.accept_pending(steve)
+    rig.tick_n(6)
+    _ = lines(mut rig)
+}
+
+pub fn main() {
+    let dir = variable("CALCITE_LIVE_SAFE") else {
+        let built = live_fixture("safe", ID, probe(IMPORTS, CODE), "\"live\", \"registries\"") else return
+        run_child("plugin_live_safe", "CALCITE_LIVE_SAFE", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(dir, ID)
+    var got = List<String>()
+    let steve = joined(mut rig, "Steve")
+    rig.console("gamerule fall_damage false")
+    rig.console("gamemode survival Steve")
+    rig.tick_n(70)
+
+    _ = step(mut rig, steve, 0)
+    rig.console("kill Steve")
+    rig.tick_n(3)
+    got.push("died {lines(mut rig)} {where_are(mut rig, "stick")}")
+    respawned(mut rig, steve)
+    got.push("respawned {lines(mut rig)} {where_are(mut rig, "stick")}")
+    rig.console("kill @e[type=item]")
+    back(mut rig, steve)
+
+    rig.console("item replace entity Steve weapon.mainhand with diamond 5")
+    rig.tick_n(2)
+    got.push("fed {step(mut rig, steve, 1)}")
+    rig.tick_n(2)
+    respawned(mut rig, steve)
+    got.push("then {where_are(mut rig, "diamond")}, {where_are(mut rig, "stick")}")
+    rig.console("kill @e[type=item]")
+    back(mut rig, steve)
+
+    rig.console("setblock 3 -60 5 stone")
+    rig.console("summon cow 1.5 -60 5.5 \{NoAI:1b,Silent:1b\}")
+    _ = step(mut rig, steve, 2)
+    rig.console("item replace entity Steve weapon.mainhand with dirt 5")
+    back(mut rig, steve)
+    rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 3, y: -60, z: 5 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 100 }, State.Play))
+    rig.tick_n(2)
+    got.push("used {lines(mut rig)} {answer(mut rig, "execute if block 3 -59 5 dirt")}")
+    rig.console("gamemode creative Steve")
+    back(mut rig, steve)
+    rig.send(steve, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 3, y: -60, z: 5 }, direction: 1, sequence: 101 }, State.Play))
+    rig.tick_n(2)
+    got.push("hit {lines(mut rig)} {answer(mut rig, "execute if block 3 -60 5 stone")}")
+    rig.console("gamemode survival Steve")
+    rig.console("item replace entity Steve weapon.mainhand with bucket 1")
+    back(mut rig, steve)
+    load_nether(mut rig)
+    _ = step(mut rig, steve, 4)
+    let cow = i32.parse(step(mut rig, steve, 3)[0])!
+    rig.send(steve, packet(ServerboundInteract { entity_id: cow, hand: 0, rest: [0, 0] }, State.Play))
+    rig.tick_n(2)
+    got.push("milked {lines(mut rig)} {answer(mut rig, "clear Steve milk_bucket 0")}")
+    stopped(mut rig)
+    went(got, [
+        "died [closed] stick: Stick has the following entity data: 3 / No items were found on player Steve",
+        "respawned [] stick: Stick has the following entity data: 3 / No items were found on player Steve",
+        "fed [ate 1, 2 left]",
+        "then diamond: Diamond has the following entity data: 5 / No items were found on player Steve, stick:  / No items were found on player Steve",
+        "used [sent off] Test failed",
+        "hit [sent off] Test passed",
+        "milked [sent to the Nether] No items were found on player Steve",
+    ])
+}

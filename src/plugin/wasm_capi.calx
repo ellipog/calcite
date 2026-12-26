@@ -9,6 +9,7 @@ module plugin.wasm_capi
 
 import plugin.capabilities.{WASM_STACK}
 import std.c.{CLibrary}
+import std.env.{os}
 import std.text.utf8
 
 extern "C" {
@@ -33,6 +34,40 @@ pub const UPDATE_DEADLINE_CONTINUE: u8 = 0
 pub const EXTERN_WORDS: usize = 4
 /// The words of a `wasmtime_instance_t`.
 pub const INSTANCE_WORDS: usize = 2
+/// How much address space has to be free for each memory to have 4 GiB of its own: 1 TiB, enough for 250. A plugin has
+/// one for each thread that calls it.
+/// Where there's that much there's far more, unless somebody set a limit in between.
+const PLENTY: u64 = 1099511627776
+/// How far a memory can grow in place where it hasn't got that: 16 MiB.
+const GROWTH: u64 = 16777216
+
+/// Whether this process can take `PLENTY` of address space. It can't under a limit on that (`ulimit -v`), nor on some
+/// small boards, whose kernel gives a process less.
+pub unsafe fn has_space() -> bool {
+    unsafe {
+        if os() == "windows" {
+            let ok(kernel) = CLibrary.open("kernel32.dll") else return false
+            let take = kernel.symbol("VirtualAlloc")
+            let give = kernel.symbol("VirtualFree")
+            if take.is_null() or give.is_null() { return false }
+            // MEM_RESERVE and PAGE_NOACCESS, then MEM_RELEASE.
+            let at = take.to_fn<extern "C" fn(*u8, usize, u32, u32) -> *u8>()(null().p, usize.wrap(PLENTY), 0x2000, 1)
+            if at.addr() == 0 { return false }
+            _ = give.to_fn<extern "C" fn(*u8, usize, u32) -> i32>()(at, 0, 0x8000)
+            return true
+        }
+        let ok(libc) = CLibrary.open(if os() == "macos" { "/usr/lib/libSystem.B.dylib" } else { "libc.so.6" }) else return false
+        let take = libc.symbol("mmap")
+        let give = libc.symbol("munmap")
+        if take.is_null() or give.is_null() { return false }
+        // No access, and MAP_PRIVATE, MAP_ANON and MAP_NORESERVE.
+        let flags = if os() == "macos" { 0x1042 } else { 0x4022 }
+        let at = take.to_fn<extern "C" fn(*u8, usize, i32, i32, i32, i64) -> *u8>()(null().p, usize.wrap(PLENTY), 0, flags, -1, 0)
+        if at.addr() == usize.wrap(-1) { return false }
+        _ = give.to_fn<extern "C" fn(*u8, usize) -> i32>()(at, usize.wrap(PLENTY))
+        return true
+    }
+}
 
 /// A pointer Wasmtime gave, or null: an engine, module, linker, store, context, trap or error.
 pub struct Raw {
@@ -70,6 +105,9 @@ pub struct Api {
     config_consume_fuel: extern "C" fn(*u8, bool)
     config_epoch_interruption: extern "C" fn(*u8, bool)
     config_signals_based_traps: extern "C" fn(*u8, bool)
+    config_memory_reservation: extern "C" fn(*u8, u64)
+    config_memory_guard_size: extern "C" fn(*u8, u64)
+    config_memory_reservation_for_growth: extern "C" fn(*u8, u64)
     config_wasm_simd: extern "C" fn(*u8, bool)
     config_wasm_relaxed_simd: extern "C" fn(*u8, bool)
     config_wasm_function_references: extern "C" fn(*u8, bool)
@@ -148,7 +186,7 @@ pub fn compile_probe(library: String, bytes: List<u8>) ! String {
     unsafe {
         let wasmtime = try Wasmtime.open(library)
         let api = wasmtime.api
-        let engine = api.engine_new()
+        let engine = api.engine_new(has_space())
         if engine.is_null() { fail String("Wasmtime could not create an engine") }
         match api.compile(engine, bytes) {
             ok(compiled) => {
@@ -187,6 +225,9 @@ impl Wasmtime {
                 config_consume_fuel: (try find(lib, "wasmtime_config_consume_fuel_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_epoch_interruption: (try find(lib, "wasmtime_config_epoch_interruption_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_signals_based_traps: (try find(lib, "wasmtime_config_signals_based_traps_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_memory_reservation: (try find(lib, "wasmtime_config_memory_reservation_set", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
+                config_memory_guard_size: (try find(lib, "wasmtime_config_memory_guard_size_set", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
+                config_memory_reservation_for_growth: (try find(lib, "wasmtime_config_memory_reservation_for_growth_set", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
                 config_wasm_simd: (try find(lib, "wasmtime_config_wasm_simd_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_wasm_relaxed_simd: (try find(lib, "wasmtime_config_wasm_relaxed_simd_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_wasm_function_references: (try find(lib, "wasmtime_config_wasm_function_references_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
@@ -372,15 +413,21 @@ impl Api {
         }
     }
 
-    /// A new engine with fuel and epoch interruption on, and signal-based traps off: WebAssembly
-    /// checks its own bounds and stack, so Wasmtime installs no `SIGSEGV` handler beside the crash
-    /// guard's.
-    pub unsafe fn engine_new(self) -> Raw {
+    /// A new engine with fuel and epoch interruption on, and signal-based traps too: WebAssembly's memory lies in
+    /// address space of its own, so an access past its end is a fault instead of a check in the code. Wasmtime's
+    /// handler takes those, and leaves every other fault to the crash guard's (D2717). Where it isn't `roomy`, as
+    /// `has_space` tells, a memory has what it uses and `GROWTH` more, and the code checks each access.
+    pub unsafe fn engine_new(self, roomy: bool) -> Raw {
         unsafe {
             let cfg = (self.config_new)()
             (self.config_consume_fuel)(cfg, true)
             (self.config_epoch_interruption)(cfg, true)
-            (self.config_signals_based_traps)(cfg, false)
+            (self.config_signals_based_traps)(cfg, true)
+            if not roomy {
+                (self.config_memory_reservation)(cfg, 0)
+                (self.config_memory_guard_size)(cfg, 0)
+                (self.config_memory_reservation_for_growth)(cfg, GROWTH)
+            }
             (self.config_wasm_simd)(cfg, false)
             (self.config_wasm_relaxed_simd)(cfg, false)
             (self.config_wasm_function_references)(cfg, false)

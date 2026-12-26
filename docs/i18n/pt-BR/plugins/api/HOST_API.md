@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Por padrão, um plugin recebe todas as capacidades que solicita, a menos que o operador as liste em `deny` em `plugins/capabilities.toml`.
 
-Com `require-trusted-plugins=true` em `calcite.properties`, só 9 das 32 capacidades são concedidas mediante solicitação, como `files`. As outras 23, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
+Com `require-trusted-plugins=true` em `calcite.properties`, só 9 das 33 capacidades são concedidas mediante solicitação, como `files`. As outras 24, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -98,11 +98,13 @@ Nesse modo, um ID em `trusted-plugins` as recebe sem uma concessão, exceto as q
 
 ## Versões {#versions}
 
-A ABI está na versão 1.27. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`. A loja de plugins recusa um plugin WASM que chame uma função mais nova que o seu `api_version`, então informe a versão em que entrou a mais nova que você usa. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
+A ABI está na versão 1.31. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`. A loja de plugins recusa um plugin WASM que chame uma função mais nova que o seu `api_version`, então informe a versão em que entrou a mais nova que você usa. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
+
+A partir do Calcite 1.0, a API de plugins só recebe adições, então um plugin feito para a 1.0 continua funcionando em todas as versões 1.x do Calcite. Um plugin que fixa uma versão do Minecraft em `mc_version`, ou números de protocolo em `protocol`, ainda precisa de um servidor compatível.
 
 ## Status {#status}
 
-As páginas descrevem a ABI 1.27. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
+As páginas descrevem a ABI 1.31. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
 
 ## Páginas {#pages}
 
@@ -125,8 +127,9 @@ As páginas descrevem a ABI 1.27. O host ainda não implementa todas as funçõe
 17. [Instâncias live](../../docs/plugins/live-instance.md)
 18. [E/S assíncrona](../../docs/plugins/async-io.md)
 19. [Pacotes de recursos](../../docs/plugins/resource-packs.md)
-20. [Como empacotar um plugin nativo](../../docs/plugins/packaging.md)
-21. [Como compilar um plugin WASM](../../docs/plugins/wasm.md)
-22. [Recarregar ao vivo](../../docs/plugins/reloading.md)
-23. [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md)
-24. [Testar um plugin](../../docs/plugins/testing.md)
+20. [Páginas web](../../docs/plugins/web-pages.md)
+21. [Como empacotar um plugin nativo](../../docs/plugins/packaging.md)
+22. [Como compilar um plugin WASM](../../docs/plugins/wasm.md)
+23. [Recarregar ao vivo](../../docs/plugins/reloading.md)
+24. [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md)
+25. [Testar um plugin](../../docs/plugins/testing.md)

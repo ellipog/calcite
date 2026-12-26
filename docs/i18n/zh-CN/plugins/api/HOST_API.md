@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下，插件会获得它申请的所有能力，除非管理员在 `plugins/capabilities.toml` 的 `deny` 中列出了该能力。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，32 种能力中只有 9 种在申请后即授予，例如 `files`。另外 23 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，33 种能力中只有 9 种在申请后即授予，例如 `files`。另外 24 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
 
 ```toml
 [plugins.notes]
@@ -98,11 +98,13 @@ grant = ["net_http"]
 
 ## 版本 {#versions}
 
-ABI 的当前版本为 1.27。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本。如果 WASM 插件调用的函数比其 `api_version` 更新，插件商店会拒绝该插件，因此请填写所用最新函数开始提供的版本。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
+ABI 的当前版本为 1.31。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本。如果 WASM 插件调用的函数比其 `api_version` 更新，插件商店会拒绝该插件，因此请填写所用最新函数开始提供的版本。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
+
+从 Calcite 1.0 起，插件 API 只会新增内容，因此为 1.0 编写的插件在所有 Calcite 1.x 中都能继续使用。如果插件用 `mc_version` 指定了 Minecraft 版本，或用 `protocol` 指定了协议号，则仍需要与之相符的服务器。
 
 ## 状态 {#status}
 
-这些页面描述的是 ABI 1.27。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
+这些页面描述的是 ABI 1.31。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
 
 ## 页面 {#pages}
 
@@ -125,8 +127,9 @@ ABI 的当前版本为 1.27。为 `calcite_v1` 构建的插件可以在 ABI 主�
 17. [live 实例](../../docs/plugins/live-instance.md)
 18. [异步 I/O](../../docs/plugins/async-io.md)
 19. [资源包](../../docs/plugins/resource-packs.md)
-20. [打包原生插件](../../docs/plugins/packaging.md)
-21. [构建 WASM 插件](../../docs/plugins/wasm.md)
-22. [热重载](../../docs/plugins/reloading.md)
-23. [能力与预算](../../docs/plugins/capabilities-and-budgets.md)
-24. [测试插件](../../docs/plugins/testing.md)
+20. [网页](../../docs/plugins/web-pages.md)
+21. [打包原生插件](../../docs/plugins/packaging.md)
+22. [构建 WASM 插件](../../docs/plugins/wasm.md)
+23. [热重载](../../docs/plugins/reloading.md)
+24. [能力与预算](../../docs/plugins/capabilities-and-budgets.md)
+25. [测试插件](../../docs/plugins/testing.md)

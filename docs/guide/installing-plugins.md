@@ -11,7 +11,7 @@ description: Find, install, update, remove and roll back plugins with /plugin.
 
 | Command | What it does |
 | --- | --- |
-| `/plugin list`, or `/plugin` | Lists the installed plugins: their versions, which have an update, which the store has withdrawn, and what waits for a restart |
+| `/plugin list`, or `/plugin` | Lists the installed plugins: their versions, which have an update, which are no longer in the store, and what waits for a restart |
 | `/plugin browse [<page>]` | Lists the plugins in the store |
 | `/plugin search <words>` | Searches the store. Put `--page 2` at the end for the next page |
 | `/plugin info <id>` | Shows a plugin's creator and versions, what it works with, what it needs and what it asks for |

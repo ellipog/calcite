@@ -1,0 +1,220 @@
+/// A command that completes an advancement fires one immutable notification.
+/// Duplicate grants are silent. Revoke and re-complete, then grant by name to a second player.
+module test.plugin_advancement_awarded
+
+import plugin.loader.{Notice}
+import std.env.{variable}
+import server.link.{Link}
+import std.fs.{copy_dir_all, exists, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+
+const HERALD: str = #"
+import calcite.{AbiError, EVENT_FLAG_CANCELLABLE, EVENT_FLAG_WRITABLE, LOG_LEVEL_INFO, RegionCtx, STATUS_CONFLICT, STATUS_DENIED}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "herald", api: "1.27")
+pub struct Herald {
+    awarded: Awarded
+    watch: Watch
+}
+
+@on("player_advancement_awarded", priority: Priority.Early)
+pub fn awarded(ctx: RegionCtx, e: Event) ! AbiError {
+    // Nothing here can be cancelled or changed, and trying is refused.
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let bag = try ctx.player_inventory(player)
+    let stack = try ctx.inventory_get(bag, 0)
+    let err(conflict) = ctx.inventory_set(bag, 0, stack) else fail AbiError { code: -1 }
+    assert(conflict.code == STATUS_CONFLICT)
+    let flags = try ctx.event_flags()
+    assert(flags & EVENT_FLAG_CANCELLABLE == 0, "awarded was cancellable")
+    assert(flags & EVENT_FLAG_WRITABLE == 0, "awarded was writable")
+    let err(cancel) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
+    assert(cancel.code == STATUS_DENIED)
+    for key in ["player", "advancement", "criterion"] {
+        let err(fixed) = ctx.event_set_field(key, to_bytes(e.fields[key])) else fail AbiError { code: -1 }
+        assert(fixed.code == STATUS_DENIED, "{key} was set: {fixed.code}")
+    }
+}
+
+@on("player_advancement_awarded", priority: Priority.Observe)
+pub fn watch(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let Tag.String(adv) = e.fields["advancement"] else fail AbiError { code: -1 }
+    let Tag.String(crit) = e.fields["criterion"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} {adv} {crit} {try ctx.event_cancelled()}")
+}
+"#
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
+    let got = heard(mut rig)
+    assert(got.join(", ") == row, "expected {row}, got {got}")
+    trace.extend(got)
+}
+
+// Exactly one line, for `name` finishing `adv`, its `crit` finishing it.
+fn awarded(rig: mut Rig, trace: mut List<String>, name: str, adv: str, crit: str) {
+    let got = heard(mut rig)
+    assert(got.len() == 1 and got[0] == "{name} {adv} {crit} false", "expected {name} {adv} {crit}, got {got}")
+    trace.extend(got)
+}
+
+fn done(rig: mut Rig, name: str, adv: str) {
+    let got = answer(mut rig, "execute if entity @a[name={name},advancements=\{{adv}=true\}]")
+    assert(got.contains("Test passed"), "{name} has no {adv}: {got}")
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    rig.console("gamerule spawn_mobs false")
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.tick()
+    for (at, x) in [(steve, 0), (alex, 8)] {
+        let name = rig.clients[at].name.copy()
+        rig.console("tp {name} {x} -60 0")
+        rig.accept_pending(at)
+    }
+    rig.tick_n(64)
+    // Ignore unrelated automatic progress from the initial ticks.
+    trace.extend(heard(mut rig))
+    // Leave auto-unlocked recipes alone. They would be earned again next tick.
+    for adv in ["story/mine_stone", "story/root", "husbandry/leash_all_frog_variants"] {
+        rig.console("advancement revoke @a only minecraft:{adv}")
+    }
+    rig.tick()
+    expect(mut rig, mut trace, "")
+
+    // Granting every criterion finishes it once, for Steve only. The last criterion granted
+    // is the one named, whatever order the command grants them in.
+    rig.console("advancement grant Steve only minecraft:story/mine_stone")
+    rig.tick()
+    let got = heard(mut rig)
+    assert(got.len() == 1 and got[0].starts_with("Steve minecraft:story/mine_stone ") and got[0].ends_with(" false"), "grant all: {got}")
+    trace.extend(got)
+    done(mut rig, "Steve", "minecraft:story/mine_stone")
+
+    // Granting what is already done grants nothing and tells nobody.
+    rig.console("advancement grant Steve only minecraft:story/mine_stone")
+    rig.tick()
+    expect(mut rig, mut trace, "")
+
+    // Revoking and finishing again tells again.
+    rig.console("advancement revoke Steve only minecraft:story/mine_stone")
+    rig.tick()
+    expect(mut rig, mut trace, "")
+    rig.console("advancement grant Steve only minecraft:story/mine_stone")
+    rig.tick()
+    let again = heard(mut rig)
+    assert(again.len() == 1 and again[0].starts_with("Steve minecraft:story/mine_stone ") and again[0].ends_with(" false"), "second finish: {again}")
+    trace.extend(again)
+
+    // The last criterion granted by name finishes it, for Alex.
+    rig.console("advancement grant Alex only minecraft:story/root crafting_table")
+    rig.tick()
+    awarded(mut rig, mut trace, "Alex", "minecraft:story/root", "crafting_table")
+    done(mut rig, "Alex", "minecraft:story/root")
+
+    // Progress alone must not report a completed advancement.
+    for variant in ["cold", "temperate"] {
+        rig.console("advancement grant Steve only minecraft:husbandry/leash_all_frog_variants minecraft:{variant}")
+        rig.tick()
+        expect(mut rig, mut trace, "")
+    }
+    rig.console("advancement grant Steve only minecraft:husbandry/leash_all_frog_variants minecraft:warm")
+    rig.tick()
+    awarded(mut rig, mut trace, "Steve", "minecraft:husbandry/leash_all_frog_variants", "minecraft:warm")
+    done(mut rig, "Steve", "minecraft:husbandry/leash_all_frog_variants")
+
+    // Inventory progress also reaches the hook without an advancement command.
+    rig.console("give Steve minecraft:crafting_table")
+    rig.tick_n(3)
+    let inventory = heard(mut rig)
+    var roots = 0
+    for line in inventory {
+        if line == "Steve minecraft:story/root crafting_table false" { roots += 1 }
+        else { assert(line.starts_with("Steve minecraft:recipes/"), "unexpected inventory change: {line}") }
+    }
+    assert(roots == 1, "inventory completion: {inventory}")
+    trace.extend(inventory)
+    return trace
+}
+
+fn wasm_built(dir: String) -> bool {
+    return exists("{dir}/plugins/herald.wasm")
+}
+
+fn record(dir: String) {
+    var rig = recorded_server(dir.copy(), ["herald"], load_vanilla_data(), join(dir.copy(), "world"), wasm_built(dir))
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "awards"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let host = plugin_host(dir.copy(), ["herald"], replays: true, wasm: wasm_built(dir))
+    var server = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "awards"))!!, "awards on {workers} workers: {got}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ADV_AWARDED_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ADV_AWARDED_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_ADV_AWARDED_FIXTURES")
+    let publish = "CALCITE_BUILD_ADV_AWARDED_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["herald"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "herald", String(HERALD), "\"events\", \"world_write\"", runtime == "wasm", "1.27"), "building herald needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_advancement_awarded", "CALCITE_ADV_AWARDED_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_advancement_awarded", "CALCITE_ADV_AWARDED_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} advancements awarded, 1 and 4 worker replay")
+    }
+    println("ok")
+}

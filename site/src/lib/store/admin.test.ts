@@ -11,7 +11,7 @@ import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { Release } from '@/components/store/admin/reviews';
 import { AdminContext } from '@/components/store/admin/shell';
 import { INDEX } from '@/lib/store/fixtures/index';
-import { api, ApiError, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, pendingMedia, problemLines, revoke, shelfProblems, signInTo, takeDown, formatTimestamp, type ReleaseDetails } from './admin';
+import { api, ApiError, decide, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, pendingMedia, problemLines, revoke, shelfProblems, signInTo, takeDown, formatTimestamp, type ReleaseDetails } from './admin';
 import type { Shelf, StoreEvent } from './listing';
 
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
@@ -49,6 +49,17 @@ test('pending media pages and review decisions use the admin API', async () => {
 	assert.equal(requests[2][0], `/api/v1/admin/media/${media.sha256}`);
 	assert.equal(new Headers(requests[2][1].headers).get('X-Form-Token'), 'token');
 	assert.deepEqual(JSON.parse(requests[2][1].body as string), { id: 'example', decision: 'reject', reason: 'Wrong clip' });
+});
+
+test('a decision says whose upload it was and when it was sent, as shown', async () => {
+	const sent: [string, RequestInit][] = [];
+	globalThis.fetch = (async (url: string, init: RequestInit) => {
+		sent.push([url, init]);
+		return Response.json({ changed: true });
+	}) as typeof fetch;
+	await decide('token', { sha256: 'abc', publisher: { provider: 'github', account_id: '1', login: 'someone' }, staged_at: 50 }, { decision: 'approve' });
+	assert.equal(sent[0][0], '/api/v1/admin/reviews/abc');
+	assert.deepEqual(JSON.parse(sent[0][1].body as string), { decision: 'approve', publisher: { provider: 'github', account_id: '1' }, staged_at: 50 });
 });
 
 const shelf = (over: Partial<Shelf> = {}): Shelf => ({ id: 'plugins-top', tab: 'plugins', title: title('Top'), items: ['a', 'b'], ranked: true, ...over });
@@ -196,6 +207,7 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 		revoked_by: null,
 		revoked_reason: null,
 		taken_down: false,
+		by_creator: false,
 	};
 	const html = renderToStaticMarkup(createElement(Release, { r, onDone: async () => {} }));
 	assert.ok(!html.includes('<img'), html);
@@ -231,6 +243,7 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 		revoked_by: { provider: 'github', account_id: '3', login: 'mod-ann' },
 		revoked_reason: '<b>Malware</b>',
 		taken_down: true,
+		by_creator: false,
 		release_notes: null,
 		tag: null,
 	};
@@ -255,6 +268,9 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 	assert.ok(revoked.includes('>Take down<') && !revoked.includes('>Revoke<'), revoked);
 	const live = render({ revoked_at: null, revoked_by: null, revoked_reason: null, taken_down: false });
 	assert.ok(live.includes('>Revoke<') && live.includes('>Take down<'), live);
+	const own = render({ taken_down: false, revoked_reason: null, by_creator: true, revoked_by: { provider: 'github', account_id: '1' } });
+	assert.ok(own.includes('>Taken out</small>') && own.includes('<dt>Taken out</dt>') && own.includes('<dt>Withdrawn by</dt><dd>Creator</dd>'), own);
+	assert.ok(own.includes('>Revoke<') && own.includes('>Take down<'), 'an admin can still withdraw it');
 });
 
 test('revoke sends its reason or none, and a takedown always sends one', async () => {

@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 デフォルトでは、サーバー管理者が `plugins/capabilities.toml` の `deny` に挙げたものを除き、プラグインが要求したすべての権限が付与されます。
 
-`calcite.properties` で `require-trusted-plugins=true` を設定すると、32 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 23 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+`calcite.properties` で `require-trusted-plugins=true` を設定すると、33 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 24 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 ```toml
 [plugins.notes]
@@ -98,11 +98,13 @@ grant = ["net_http"]
 
 ## バージョン {#versions}
 
-ABI の現在のバージョンは 1.27 です。`calcite_v1` 向けにビルドしたプラグインは、ABI メジャーバージョンが 1 のどの Calcite でも読み込めます。サーバーは `api_version` のメジャーバージョンしか確認しません。ただし、`api_version` より新しい関数を呼び出す WASM プラグインはプラグインストアで受け付けられないため、使用する最も新しい関数が追加されたバージョンを指定します。マイナーバージョンでは関数、イベント、プロバイダーが追加されるだけで、それぞれが追加されたバージョンはリファレンスに載っています。古いサーバーでは新しい関数が `unsupported` を返すため、プラグインは新しいものに依存する前に `has_feature` または `abi_version` で確認します。ID はコンパイル時に埋め込まれず、読み込み時に名前で解決されるため、Minecraft のアップデート後もプラグインは動作し続けます。
+ABI の現在のバージョンは 1.31 です。`calcite_v1` 向けにビルドしたプラグインは、ABI メジャーバージョンが 1 のどの Calcite でも読み込めます。サーバーは `api_version` のメジャーバージョンしか確認しません。ただし、`api_version` より新しい関数を呼び出す WASM プラグインはプラグインストアで受け付けられないため、使用する最も新しい関数が追加されたバージョンを指定します。マイナーバージョンでは関数、イベント、プロバイダーが追加されるだけで、それぞれが追加されたバージョンはリファレンスに載っています。古いサーバーでは新しい関数が `unsupported` を返すため、プラグインは新しいものに依存する前に `has_feature` または `abi_version` で確認します。ID はコンパイル時に埋め込まれず、読み込み時に名前で解決されるため、Minecraft のアップデート後もプラグインは動作し続けます。
+
+Calcite 1.0 以降、プラグイン API は追加されるだけなので、1.0 向けに作ったプラグインはどの Calcite 1.x でも引き続き動きます。ただし、`mc_version` で Minecraft のバージョンを、または `protocol` でプロトコル番号を固定しているプラグインには、それに合うサーバーが必要です。
 
 ## 実装状況 {#status}
 
-各ページは ABI 1.27 を説明しています。ホストはまだすべての関数を実装しておらず、すべてのイベントを発火してもいません。実装されていない関数は `unsupported` を返します。各ページでは、そのページの呼び出し、イベント、プロバイダーのうちまだ動作しないものを 1 行で示しています。
+各ページは ABI 1.31 を説明しています。ホストはまだすべての関数を実装しておらず、すべてのイベントを発火してもいません。実装されていない関数は `unsupported` を返します。各ページでは、そのページの呼び出し、イベント、プロバイダーのうちまだ動作しないものを 1 行で示しています。
 
 ## ページ {#pages}
 
@@ -125,8 +127,9 @@ ABI の現在のバージョンは 1.27 です。`calcite_v1` 向けにビルド
 17. [live インスタンス](../../docs/plugins/live-instance.md)
 18. [非同期 I/O](../../docs/plugins/async-io.md)
 19. [リソースパック](../../docs/plugins/resource-packs.md)
-20. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
-21. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
-22. [ライブリロード](../../docs/plugins/reloading.md)
-23. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
-24. [プラグインのテスト](../../docs/plugins/testing.md)
+20. [ウェブページ](../../docs/plugins/web-pages.md)
+21. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
+22. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
+23. [ライブリロード](../../docs/plugins/reloading.md)
+24. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
+25. [プラグインのテスト](../../docs/plugins/testing.md)

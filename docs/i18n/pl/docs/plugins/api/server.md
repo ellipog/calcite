@@ -1,0 +1,187 @@
+---
+title: Serwer, czas i losowość
+description: Odczytuj czas gry i listę graczy online, wysyłaj wiadomości do wszystkich i generuj liczby losowe, które będą takie same przy odtwarzaniu rozgrywki.
+---
+
+# Serwer, czas i losowość
+
+Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
+
+Czas gry, czas rzeczywisty w danym ticku, spis graczy, wiadomości do wszystkich i własne deterministyczne strumienie liczb losowych wtyczki (D44).
+
+## server_tick
+
+Liczba ticków od utworzenia świata, czyli czas gry w podstawowej wersji Minecrafta.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 10 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
+```
+
+Wynik: `i64`. Czas gry.
+
+## server_now_millis
+
+Czas zegara systemowego odczytany raz na początku tego ticka i zapisany w dzienniku danych wejściowych. Dzięki temu każde wywołanie w tym samym ticku zwraca ten sam czas, a `--replay` go odtwarza (D44).
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 11 | 1.0 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
+```
+
+Wynik: `i64`. Liczba milisekund od początku epoki Uniksa.
+
+## server_players
+
+Lista graczy z początku tego ticka w ustalonej kolejności.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 12 | 1.0 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: [`layouts:PlayerInfo`](types.md#playerinfo). Jeden rekord na każdego gracza online.
+
+## server_broadcast
+
+Wysyła wiadomość systemową do wszystkich graczy online lub tylko do tych, którzy mają wskazane uprawnienie. Wiadomość jest rozsyłana przy barierze synchronizacji w tym samym ticku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 13 | 1.0 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `text` | `bytes` | Wiadomość jako komponent tekstowy NBT. |
+| `permission` | `str` | Węzeł uprawnienia wymaganego od gracza lub pusty ciąg dla wszystkich graczy. |
+
+W razie powodzenia zwraca 0.
+
+## server_protocol
+
+Wersja protokołu używana przez ten serwer.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 14 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
+```
+
+Wynik: `u32`. Numer wersji protokołu.
+
+## server_game_version
+
+Wersja Minecrafta, na której działa ten serwer, np. `26.4`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 15 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `str`. Nazwa wersji.
+
+## random_u64
+
+Kolejna wartość z własnego strumienia liczb losowych wtyczki w tym regionie, w instancji globalnej lub na tym etapie generowania chunka. Ziarno strumienia jest wyznaczane deterministycznie (D44).
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 16 | 1.0 | region, global, worldgen, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
+```
+
+Wynik: `u64`. 64 losowe bity.
+
+## random_bytes
+
+Bajty z tego samego strumienia, z którego korzysta `random_u64`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 17 | 1.0 | region, global, worldgen, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `len` | `u32` | Liczba bajtów. |
+
+Wynik: `bytes`. Losowe bajty w liczbie `len`.
+
+## server_worlds
+
+Wszystkie wczytane światy wraz z ich zakresami wysokości budowania. Pierwszy na liście jest świat podstawowy (Overworld). Funkcja `world_name` zwraca nazwę świata.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 278 | 1.20 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: [`layouts:WorldInfo`](types.md#worldinfo). Jeden rekord na świat.
+
+## server_online_mode
+
+Czy serwer weryfikuje konta graczy w usłudze Mojang zgodnie z ustawieniem `online-mode`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 292 | 1.20 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_online_mode(uint64_t ctx);
+```
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## server_max_players
+
+Limit graczy na serwerze określony przez `max-players`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 293 | 1.20 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_max_players(uint64_t ctx);
+```
+
+Zwraca liczbę elementów. Maksymalna liczba graczy.
+
+## server_level_name
+
+Nazwa folderu świata określona przez `level-name`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 294 | 1.20 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `str`. Nazwa, np. `world`.

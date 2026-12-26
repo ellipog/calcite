@@ -130,7 +130,7 @@ export const SERVER_JA: ServerDict = {
 			statLostLabel: '最大ロールバック',
 			statLostNote: 'どのクラッシュでも；バニラ式保存では {offRolled}',
 			statDupLabel: 'アイテム消失・増殖',
-			statDupNote: 'バニラ式保存では {offDuplicated} が増殖',
+			statDupNote: 'バニラ式保存では {total} 個中 {low}〜{high} 個が増殖',
 		},
 		performance: {
 			title: 'ワールド生成',
