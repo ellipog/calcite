@@ -39,7 +39,7 @@ function Withdraw({ u }: { u: Upload }) {
 	const [asking, setAsking] = useState(false);
 	const release = `v${u.version}`;
 	return (
-		<>
+		<div className="row-actions">
 			<button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
 				{s.withdraw}
 			</button>
@@ -58,7 +58,7 @@ function Withdraw({ u }: { u: Upload }) {
 					}}
 				/>
 			)}
-		</>
+		</div>
 	);
 }
 
@@ -106,7 +106,6 @@ export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
 				<small className="state" data-state={state}>
 					{s.releaseStates[state]}
 				</small>
-				{state === 'pending' && <Withdraw u={u} />}
 				<small className="when">{formatTimestamp(intl, u.published_at ?? u.decided_at ?? u.staged_at)}</small>
 			</div>
 			{u.release_notes && <p className="release-notes">{u.release_notes}</p>}
@@ -139,6 +138,7 @@ export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
 				</summary>
 				<CopyField label="SHA-256" value={u.sha256} />
 			</details>
+			{state === 'pending' && <Withdraw u={u} />}
 		</li>
 	);
 }
