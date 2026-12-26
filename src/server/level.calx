@@ -3781,6 +3781,9 @@ pub struct Level {
     pregen_ticket_snapshot: OpenHashSet<i64> = OpenHashSet<i64>()
     bulk_non_pregen: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
     bulk_non_pregen_dirty: bool = true
+    // The chunks `load_ahead` gave a ticket, so few are asked for theirs in `only_ahead`. One whose
+    // ticket ran out goes within 32 ticks.
+    ahead: OpenHashSet<i64> = OpenHashSet<i64>()
     bulk_unsafe_all: bool = false
     pregen_held: OpenHashSet<i64> = OpenHashSet<i64>()
     pregen_ready: List<i64> = List<i64>()
@@ -10321,6 +10324,58 @@ impl Level {
             return false
         }
         return self.dm.chunk_level(pos.pack(), false) <= FULL
+    }
+
+    /// The chunks from `x0`, `z0` to `x1`, `z1` that `has_chunk`, but for those only `portal_ahead`
+    /// tickets hold, which vanilla's level wouldn't have there.
+    pub fn chunks_but_ahead(self, x0: i32, z0: i32, x1: i32, z1: i32) -> Set<i64> {
+        var kept = Set<i64>()
+        for cx in x0..x1 + 1 {
+            for cz in z0..z1 + 1 {
+                let c = ChunkPos { x: cx, z: cz }
+                if self.has_chunk(c) and not self.only_ahead(c) { kept.insert(c.pack()) }
+            }
+        }
+        return kept
+    }
+
+    /// Whether the chunk at `pos`, which `has_chunk`, is held by its `portal_ahead` ticket alone, so
+    /// that vanilla's level wouldn't have it. Such a ticket reaches no other chunk, so what else holds
+    /// it is a ticket of its own, or one that reaches it from a chunk next to it, which is then at a
+    /// level below `FULL`.
+    pub fn only_ahead(self, pos: ChunkPos) -> bool {
+        if self.ahead.is_empty() or not self.ahead.contains(pos.pack()) { return false }
+        var ahead = false
+        for t in self.dm.tickets.tickets_at(pos.pack()) {
+            if t.kind == TicketType.PortalAhead {
+                ahead = true
+            } else if t.kind.loads() and t.level <= FULL {
+                return false
+            }
+        }
+        if not ahead { return false }
+        for cx in pos.x - 1..pos.x + 2 {
+            for cz in pos.z - 1..pos.z + 2 {
+                if self.dm.chunk_level(ChunkPos { x: cx, z: cz }.pack(), false) < FULL { return false }
+            }
+        }
+        return true
+    }
+
+    /// Adds a `portal_ahead` ticket at `chunk` alone, at `level`, `FULL` or above, or has the one there
+    /// last as long as a new one. What it comes to loads at the next `pump`.
+    pub fn load_ahead(mut self, chunk: ChunkPos, level: i32) {
+        self.bulk_non_pregen_dirty = true
+        self.ahead.insert(chunk.pack())
+        _ = self.dm.add_ticket(chunk.pack(), Ticket.new(TicketType.PortalAhead, level))
+    }
+
+    fn forget_ahead(mut self) {
+        var gone = List<i64>()
+        for k in self.ahead {
+            if not self.dm.tickets.tickets_at(k).any(|t| t.kind == TicketType.PortalAhead) { gone.push(k) }
+        }
+        for k in gone { self.ahead.remove(k) }
     }
 
     /// Whether the dry run's view `view` asked for a chunk this live level has a holder for at a
@@ -21061,6 +21116,7 @@ impl Level {
                 }
             }
             self.dm.purge_stale(self.reading)
+            if not self.ahead.is_empty() and self.game_time % 32 == 0 { self.forget_ahead() }
         } else if purge {
             self.dm.mark_tickets_dirty()
         }

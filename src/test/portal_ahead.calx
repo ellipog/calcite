@@ -1,0 +1,270 @@
+/// What a nether portal leads to is loaded while a player waits in it, so the server's thread has
+/// nothing to wait for as they go. Where they come out, and where a portal's built for them, is
+/// the same as for one who goes at once, both ways, to a Nether that was never generated: the
+/// chunks loaded ahead don't count as loaded there, nor for the world's spawn or how many mobs may
+/// spawn. The tickets run out once nobody waits, however they stopped, and there are none while
+/// the wait's still long.
+module test.portal_ahead
+
+import server.level.{Level}
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer_fast, load_vanilla_data, named, one_player, open_server, stopped}
+import protocol.wire.{Writer}
+import world.entity_facts.{CREATURE}
+import world.pos.{ChunkPos}
+import world.tickets.{Ticket, TicketType}
+
+// Where the portals stand in the Overworld, each going to a part of the Nether of its own. The one
+// built there for the third is so far off that the way back finds none and builds another.
+const SPOTS: [(i32, i32); 4] = [(1600, 8), (-2408, 3203), (134, -5601), (-6090, -1700)]
+
+const OVERWORLD: usize = 0
+const NETHER: usize = 1
+const FULL: i32 = 33
+
+fn place(rig: mut Rig, steve: usize, dim: str, at: String, ticks: i32, who: str = "Steve") {
+    rig.console("execute in minecraft:{dim} run tp {who} {at}")
+    rig.accept_pending(steve)
+    rig.send(steve, named("player_loaded", Writer.new()))
+    rig.tick_n(ticks)
+}
+
+// Whether the Nether's chunk at `c` is loaded.
+fn nether_loaded(rig: Rig, c: ChunkPos) -> bool {
+    return rig.server.chunk_full_for_test(NETHER, c.x, c.z)
+}
+
+// Ticks till Steve's out of `from`: the chunks of the level `to` as far about `c` as a portal's
+// looked for that were full just before the tick they went in.
+fn goes(rig: mut Rig, steve: usize, from: str, to: usize, c: ChunkPos, most: i32) -> Set<i64> {
+    for _ in 0..most {
+        var full = Set<i64>()
+        for x in c.x - 9..c.x + 10 {
+            for z in c.z - 9..c.z + 10 {
+                if rig.server.chunk_full_for_test(to, x, z) { full.insert(ChunkPos { x: x, z: z }.pack()) }
+            }
+        }
+        rig.tick()
+        if not answer_fast(mut rig, "data get entity Steve Dimension").contains("minecraft:{from}") {
+            rig.accept_pending(steve)
+            rig.send(steve, named("player_loaded", Writer.new()))
+            return full
+        }
+    }
+    panic("Steve's still in the {from}, at {answer_fast(mut rig, "data get entity Steve Pos")}, portal {answer_fast(mut rig, "execute at Steve if block ~ ~ ~ minecraft:nether_portal")}")
+}
+
+// The numbers in what `data get entity` says of a list.
+fn numbers(reply: String) -> List<f64> {
+    var out = List<f64>()
+    let at = reply.find("[") ?? panic("no list: {reply}")
+    for part in reply[at + 1..].replace("]", "").replace("d", "").replace("f", "").split(",") {
+        out.push(f64.parse(part.trim())!)
+    }
+    return out
+}
+
+// Steve by the Overworld's portal at `x`, `z`, built there.
+fn build(rig: mut Rig, steve: usize, x: i32, z: i32) {
+    place(mut rig, steve, "overworld", "{x + 6} -60 {z + 6}", 15)
+    rig.console("fill {x - 1} -61 {z} {x + 2} -57 {z} minecraft:obsidian")
+    rig.console("fill {x} -60 {z} {x + 1} -58 {z} minecraft:nether_portal[axis=x]")
+}
+
+// Steve through a portal at each of `SPOTS` and back, waiting `delay` ticks in each: where they came
+// out each time.
+fn trips(v: Vanilla, rsa: RsaKey, delay: i32) -> List<String> {
+    let (made, steve) = one_player(v, rsa, "portal_ahead_{delay}", String("Steve"), disable_spawns: true)
+    var rig = made
+    rig.console("gamemode creative Steve")
+    rig.console("gamerule players_nether_portal_creative_delay {delay}")
+    var out = List<String>()
+    for (x, z) in SPOTS {
+        // Long enough for the cooldown of the portal they came back by.
+        build(mut rig, steve, x, z)
+        place(mut rig, steve, "overworld", "{x + 1} -60 {f64(z) + 0.5}", 0)
+        let c = ChunkPos { x: (x + 1).floor_div(8) >> 4, z: z.floor_div(8) >> 4 }
+        let ready = goes(mut rig, steve, "overworld", NETHER, c, delay + 20)
+        for cx in c.x - 1..c.x + 2 {
+            for cz in c.z - 1..c.z + 2 {
+                let had = ready.contains(ChunkPos { x: cx, z: cz }.pack())
+                assert(had == (delay > 0), "{x} {z}, waiting {delay}: the Nether's chunk {cx} {cz} was loaded before: {had}")
+            }
+        }
+        let there = answer_fast(mut rig, "data get entity Steve Pos")
+        out.push("{x} {z} to {there}, {answer_fast(mut rig, "data get entity Steve Rotation")}")
+        let p = numbers(there)
+
+        // Out of it till its cooldown's over and nothing's loaded about where they came from.
+        place(mut rig, steve, "the_nether", "{p[0]} 200 {p[2]}", 60)
+        place(mut rig, steve, "the_nether", "{p[0]} {p[1]} {p[2]}", 0)
+        let aim = ChunkPos.containing(p[0] * 8.0, p[2] * 8.0)
+        let known = goes(mut rig, steve, "the_nether", OVERWORLD, aim, delay + 20)
+        let back = answer_fast(mut rig, "data get entity Steve Pos")
+        out.push("back to {back}")
+        let q = numbers(back)
+        let had = known.contains(ChunkPos.containing(q[0], q[2]).pack())
+        assert(had == (delay > 0), "{x} {z}, waiting {delay}: the chunk of the portal back, {back}, was loaded before: {had}")
+    }
+    stopped(mut rig)
+    return out
+}
+
+// The chunks held ahead aren't among those a portal's search takes as loaded, but where another
+// ticket has them too; and they're let go of once nothing asks for them again.
+fn tickets() {
+    var level = Level.new(10, 10)
+    let pos = ChunkPos { x: 40, z: -3 }
+    level.load_ahead(pos, FULL)
+    level.pump()
+    assert(level.has_chunk(pos) and level.full(pos))
+    assert(not level.dm.tickets.keeps_dimension_active() and level.dm.entity_ticking_chunk_count() == 0, "a level with nothing else in it runs on")
+    assert(level.chunks_but_ahead(38, -5, 42, -1).is_empty())
+    // One 3 about a chunk 5 further has the 4 columns from 2 off on.
+    _ = level.dm.add_ticket(ChunkPos { x: 45, z: -3 }.pack(), Ticket.with_radius(TicketType.Portal, 3))
+    level.pump()
+    let kept = level.chunks_but_ahead(38, -5, 42, -1)
+    assert(kept.len() == 5 and kept.contains(ChunkPos { x: 42, z: -5 }.pack()) and not kept.contains(pos.pack()), "{kept.len()} kept")
+    // One of its own that loads it has it too, but not one that's only for its starts.
+    level.load_ahead(pos, 44)
+    _ = level.dm.add_ticket(pos.pack(), Ticket.new(TicketType.Pregen, 44))
+    level.pump()
+    assert(not level.chunks_but_ahead(40, -3, 40, -3).contains(pos.pack()))
+    _ = level.dm.add_ticket(pos.pack(), Ticket.new(TicketType.Pregen, FULL))
+    level.pump()
+    assert(level.chunks_but_ahead(40, -3, 40, -3).contains(pos.pack()))
+    _ = level.dm.remove_ticket(pos.pack(), Ticket.new(TicketType.Pregen, 44))
+    _ = level.dm.remove_ticket(pos.pack(), Ticket.new(TicketType.Pregen, FULL))
+    for _ in 0..30 { level.tick() }
+    level.load_ahead(pos, FULL)
+    for _ in 0..30 { level.tick() }
+    assert(level.has_chunk(pos), "asked for again, it's kept")
+    for _ in 0..20 { level.tick() }
+    assert(not level.has_chunk(pos), "nobody asked for it for 50 ticks")
+}
+
+// Nothing's loaded for a wait that has long to go, nor for the Nether where nobody may go there. What's
+// loaded is let go of once Steve steps out of the portal, goes to another dimension, dies, has only
+// hopped in and out, or leaves the server; but not while Alex still waits in the portal Zoe
+// has left. The
+// server stops during a wait as at any other time, and has nothing of it when it starts again.
+fn stops(v: Vanilla, rsa: RsaKey) {
+    let folder = "portal_ahead_stops"
+    let (made, steve) = one_player(v, rsa, String(folder), String("Steve"), disable_spawns: true)
+    var rig = made
+    rig.console("gamemode creative Steve")
+    rig.console("gamerule players_nether_portal_creative_delay 1000000")
+    let (x, z) = SPOTS[0]
+    build(mut rig, steve, x, z)
+    let c = ChunkPos { x: (x + 1).floor_div(8) >> 4, z: z.floor_div(8) >> 4 }
+    let inside = "{x + 1} -60 {f64(z) + 0.5}"
+    let beside = "{x + 6} -60 {z + 6}"
+    place(mut rig, steve, "overworld", inside, 60)
+    assert(not nether_loaded(rig, c), "loaded for a wait of a million ticks")
+    rig.console("gamerule players_nether_portal_creative_delay 200")
+    rig.console("gamerule allow_entering_nether_using_portals false")
+    place(mut rig, steve, "overworld", inside, 60)
+    assert(not nether_loaded(rig, c), "loaded though nobody may go to the Nether")
+    rig.console("gamerule allow_entering_nether_using_portals true")
+    for how in ["stepped out", "went to the End", "died", "hopped in and out", "left"] {
+        place(mut rig, steve, "overworld", beside, 60)
+        if how == "hopped in and out" {
+            for _ in 0..8 {
+                place(mut rig, steve, "overworld", beside, 6)
+                place(mut rig, steve, "overworld", inside, 6)
+            }
+        } else {
+            place(mut rig, steve, "overworld", inside, 60)
+        }
+        assert(nether_loaded(rig, c), "not loaded before Steve {how}")
+        if how == "went to the End" {
+            place(mut rig, steve, "the_end", "0 100 0", 60)
+        } else if how == "died" {
+            rig.console("kill Steve")
+            rig.tick_n(60)
+        } else if how == "left" {
+            rig.console("kick Steve")
+            rig.tick_n(60)
+        } else {
+            place(mut rig, steve, "overworld", beside, 60)
+        }
+        assert(not nether_loaded(rig, c), "still loaded 60 ticks after Steve {how}")
+        if how == "died" {
+            var w = Writer.new()
+            w.varint(0)
+            rig.send(steve, named("client_command", w))
+            rig.tick()
+            rig.accept_pending(steve)
+        }
+    }
+    let alex = rig.join(String("Alex"))
+    let zoe = rig.join(String("Zoe"))
+    rig.console("gamemode creative @a")
+    place(mut rig, alex, "overworld", inside, 0, who: "Alex")
+    place(mut rig, zoe, "overworld", inside, 60, who: "Zoe")
+    place(mut rig, zoe, "overworld", beside, 60, who: "Zoe")
+    assert(nether_loaded(rig, c), "let go of though Alex still waits there")
+    stopped(mut rig)
+
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, "{WORLDS}/{folder}", false)
+    var again = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    again.tick_n(10)
+    assert(not nether_loaded(again, c), "loaded as the server starts again")
+    stopped(mut again)
+}
+
+// What's loaded ahead changes nothing of the game: the world's spawn, which the border has put where
+// Steve's portal leads, isn't on the ground there, and a cow there doesn't count for how many may
+// spawn. Both do once the chunk's loaded otherwise.
+fn unseen(v: Vanilla, rsa: RsaKey) {
+    let (made, steve) = one_player(v, rsa, "portal_ahead_unseen", String("Steve"), disable_spawns: true)
+    var rig = made
+    rig.console("gamemode creative Steve")
+    rig.console("gamerule players_nether_portal_creative_delay 200")
+    place(mut rig, steve, "overworld", "5606 -60 325", 20)
+    rig.console("execute in minecraft:overworld run summon cow 5600 -60 320 \{NoAI:1b\}")
+    place(mut rig, steve, "the_nether", "706 153 46", 20)
+    let there = "execute in minecraft:the_nether run fill"
+    rig.console("{there} 699 149 40 702 153 40 minecraft:obsidian")
+    rig.console("{there} 700 150 40 701 152 40 minecraft:nether_portal[axis=x]")
+    rig.tick_n(60)
+    rig.console("execute in minecraft:overworld run worldborder center 5600 320")
+    rig.console("execute in minecraft:overworld run worldborder set 40")
+    rig.tick()
+    let (cx, cz) = (350, 20)
+    let cow = "execute if entity @e[type=cow]"
+    assert(not rig.server.chunk_full_for_test(OVERWORLD, cx, cz) and answer_fast(mut rig, cow).contains("failed"), "the cow's chunk is still loaded")
+    let before = rig.server.counted_mobs_for_test(OVERWORLD)[usize.wrap(CREATURE)]
+    let y = rig.server.effective_spawn_for_test().y
+    assert(rig.server.effective_spawn_for_test().x == 5600 and y == -64, "the spawn's at {rig.server.effective_spawn_for_test().x}, {y}")
+
+    place(mut rig, steve, "the_nether", "701 150 40.5", 80)
+    assert(rig.server.chunk_full_for_test(OVERWORLD, cx, cz) and answer_fast(mut rig, cow).contains("passed"), "the cow isn't loaded while Steve waits")
+    let counted = rig.server.counted_mobs_for_test(OVERWORLD)[usize.wrap(CREATURE)]
+    assert(counted == before, "{counted} counted while Steve waits, {before} before")
+    assert(rig.server.effective_spawn_for_test().y == y, "the spawn's at {rig.server.effective_spawn_for_test().y} while Steve waits, {y} before")
+
+    rig.console("execute in minecraft:overworld run forceload add 5600 320")
+    rig.tick_n(5)
+    let loaded = rig.server.counted_mobs_for_test(OVERWORLD)[usize.wrap(CREATURE)]
+    assert(loaded == before + 1, "{loaded} counted with the chunk loaded, {before} before")
+    assert(rig.server.effective_spawn_for_test().y == -60, "the spawn's at {rig.server.effective_spawn_for_test().y} with the chunk loaded")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    tickets()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    stops(v, rsa)
+    unseen(v, rsa)
+    let at_once = trips(v, rsa, 0)
+    let waited = trips(v, rsa, 80)
+    for i in 0..at_once.len() {
+        assert(at_once[i] == waited[i], "going at once: {at_once[i]}; after waiting: {waited[i]}")
+        println(waited[i])
+    }
+    println("ok")
+}

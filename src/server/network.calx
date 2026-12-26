@@ -8881,6 +8881,11 @@ const DISK_BUSY_S: i64 = 150
 const FULL_STATUS_LEVEL: i32 = 33
 const STARTS_STATUS_LEVEL: i32 = 44
 const EMPTY_STATUS_LEVEL: i32 = 44
+// The ticks between what loads ahead of a player who waits in a nether portal, `portal_ahead`.
+const PORTAL_AHEAD_EVERY: i32 = 5
+// How many ticks before they go that begins at the earliest. A world can keep its portals shut with a
+// wait of days, where one who stands in a portal shouldn't have the other side loaded.
+const PORTAL_AHEAD_FROM: i32 = 200
 // `ChunkLevel.byStatus(BIOMES)`, the level at or below which a holder's chunk is read for a biome,
 // `getNoiseBiome`'s `getChunk` (CAL-1263).
 const BIOMES_STATUS_LEVEL: i32 = 44
@@ -20665,7 +20670,7 @@ impl Network {
         var tally = RegionTally.new(self.regions.entity_owners.regions_in(d))
         for (category, _, x, _, z, _) in self.counted_mobs(es) {
             let pos = ChunkPos.containing(x, z)
-            if self.levels[d].full(pos) {
+            if self.levels[d].full(pos) and not self.levels[d].only_ahead(pos) {
                 tally.count(self.regions.entity_owners.of(d, pos.x, pos.z), category)
             }
         }
@@ -31427,6 +31432,16 @@ impl Network {
         }
     }
 
+    /// The world's spawn as it is with the border, `effective_respawn`.
+    pub fn effective_spawn_for_test(self) -> BlockPos {
+        return self.effective_respawn.pos
+    }
+
+    /// The mobs of each category that count for how many may spawn in the level `d`, `spawn_state_of`.
+    pub fn counted_mobs_for_test(mut self, d: usize) -> List<i32> {
+        return self.spawn_state_of(d, 0, List<SpawnerPlayer>()).counts
+    }
+
     pub fn last_spawn_state_for_test(self) -> SpawnState? {
         return self.saved_spawn_state_for_test.copy()
     }
@@ -31638,7 +31653,7 @@ impl Network {
         }
         for (category, type_id, x, y, z, id) in counted {
             let pos = ChunkPos { x: i32.saturate(x.floor()) >> 4, z: i32.saturate(z.floor()) >> 4 }
-            if not self.levels[d].full(pos) {
+            if not self.levels[d].full(pos) or self.levels[d].only_ahead(pos) {
                 continue
             }
             if has_regions {
@@ -34798,7 +34813,7 @@ impl Network {
                 }
                 for (category, type_id, x, y, z, id) in self.counted_mobs(es) {
                     let pos = ChunkPos.containing(x, z)
-                    if self.levels[d].full(pos) {
+                    if self.levels[d].full(pos) and not self.levels[d].only_ahead(pos) {
                         regions.value.count(id, self.regions.entity_owners.of(d, pos.x, pos.z), category)
                         if let snapshot = mut charges {
                             snapshot.count(mut self.levels[d], self.world.mobs[d], category, type_id, x, y, z)
@@ -73706,7 +73721,8 @@ impl Network {
         if raid.status == ONGOING {
             let was = raid.active
             let (cx, _, cz) = raid.center
-            raid.active = self.levels[d].full(ChunkPos { x: cx >> 4, z: cz >> 4 })
+            let center = ChunkPos { x: cx >> 4, z: cz >> 4 }
+            raid.active = self.levels[d].full(center) and not self.levels[d].only_ahead(center)
             if self.difficulty_in(d) == Difficulty.Peaceful {
                 raid.stop(mut sent)
                 return
@@ -104144,10 +104160,13 @@ impl Network {
             return
         }
         var goes = false
+        var waits = false
         if p.inside {
             p.inside = false
             if can_use_portal(con) {
-                goes = p.time >= self.portal_wait(con, p)
+                let wait = self.portal_wait(con, p)
+                goes = p.time >= wait
+                waits = not goes and wait - p.time <= PORTAL_AHEAD_FROM
                 p.time += 1
             }
         } else {
@@ -104158,6 +104177,9 @@ impl Network {
                 con.player.portal = some(p)
             }
             con.player.portal_known = none
+            if waits and p.time % PORTAL_AHEAD_EVERY == 1 {
+                self.portal_ahead(con)
+            }
             return
         }
         con.player.portal = some(p)
@@ -104184,6 +104206,72 @@ impl Network {
             self.portal_travel(mut con, exit)
         }
         con.player.portal_known = none
+    }
+
+    // What the way of the nether portal the player waits in reads, loaded while they wait, so the
+    // server's thread needn't wait for it as they go. Vanilla loads none of it before, one chunk
+    // after the other, and where the other side was never generated that takes seconds. Asked again
+    // every few ticks, as what's to load next depends on what's there, and as its tickets run out
+    // soon after nobody waits: first what the search for a portal reads; then the chunks with one,
+    // or those where one would be built, `portal_site`; then those the ticket of a player who
+    // comes out keeps loaded, `load_portal`. Nothing's built or chosen here, and the chunks held
+    // so don't count as loaded where that has a say in it, `chunks_but_ahead` (D2705).
+    fn portal_ahead(mut self, con: Connection) {
+        if self.dry != none or not self.chunk_priority_allowed() { return }
+        let t = self.traveller_of(con) else return
+        if t.end or t.gateway or t.spectator { return }
+        let to = self.portal_target(t.from) else return
+        if self.dim_is(to, "the_nether") and not self.world.nether_portals { return }
+        let aim = self.portal_aim(t, to)
+        let center = aim.chunk()
+        let radius = self.portal_radius(to)
+        let r = radius.floor_div(16) + 1
+        var exits = List<ChunkPos>()
+        var middle = center
+        if radius > 16 {
+            for cx in center.x - r..center.x + r + 1 {
+                for cz in center.z - r..center.z + r + 1 {
+                    self.levels[to].load_ahead(ChunkPos { x: cx, z: cz }, EMPTY_STATUS_LEVEL)
+                }
+            }
+            if not self.levels[to].pois_known(center, r) { return }
+            for cx in center.x - r + 1..center.x + r {
+                for cz in center.z - r + 1..center.z + r {
+                    let c = ChunkPos { x: cx, z: cz }
+                    if self.levels[to].poi_first_invalid(c) >= 0 and not self.levels[to].reached(c, EMPTY_STATUS_LEVEL, false) { return }
+                }
+            }
+            var nearest = i64.MAX
+            for pos in self.portal_points(to, aim, radius) {
+                let c = ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }
+                if not exits.contains(c) { exits.push(c) }
+                let (dx, dy, dz) = (i64(pos.x) - i64(aim.x), i64(pos.y) - i64(aim.y), i64(pos.z) - i64(aim.z))
+                let d = dx * dx + dy * dy + dz * dz
+                if d < nearest {
+                    nearest = d
+                    middle = c
+                }
+            }
+        }
+        if exits.is_empty() {
+            // The spiral's columns, and what a frame at its edge has past them.
+            for cx in (aim.x - 17) >> 4..((aim.x + 18) >> 4) + 1 {
+                for cz in (aim.z - 17) >> 4..((aim.z + 18) >> 4) + 1 {
+                    exits.push(ChunkPos { x: cx, z: cz })
+                }
+            }
+        }
+        var there = true
+        for c in exits {
+            self.levels[to].load_ahead(c, FULL_STATUS_LEVEL)
+            if not self.levels[to].full(c) { there = false }
+        }
+        if not there { return }
+        for cx in middle.x - PORTAL_RADIUS..middle.x + PORTAL_RADIUS + 1 {
+            for cz in middle.z - PORTAL_RADIUS..middle.z + PORTAL_RADIUS + 1 {
+                self.levels[to].load_ahead(ChunkPos { x: cx, z: cz }, FULL_STATUS_LEVEL)
+            }
+        }
     }
 
     // The plugins' `portal_use` for the player about to go through the portal `p`, its way read:
@@ -104604,16 +104692,7 @@ impl Network {
         let aim = self.portal_aim(t, to)
         let radius = self.portal_radius(to)
         if known == none {
-            var kept = Set<i64>()
-            for cx in (aim.x - 21) >> 4..((aim.x + 21) >> 4) + 1 {
-                for cz in (aim.z - 21) >> 4..((aim.z + 21) >> 4) + 1 {
-                    let c = ChunkPos { x: cx, z: cz }
-                    if self.levels[to].has_chunk(c) {
-                        kept.insert(c.pack())
-                    }
-                }
-            }
-            known = some((to, kept))
+            known = some((to, self.levels[to].chunks_but_ahead((aim.x - 21) >> 4, (aim.z - 21) >> 4, (aim.x + 21) >> 4, (aim.z + 21) >> 4)))
         }
         if not self.pois_join(to, aim.chunk(), radius.floor_div(16) + 1) {
             return false
@@ -105243,7 +105322,7 @@ impl Network {
                     y = self.world.dims[d].sea_level + 1
                 } else if d < self.levels.len() {
                     let chunk = ChunkPos { x: x >> 4, z: z >> 4 }
-                    if self.levels[d].has_chunk(chunk) {
+                    if self.levels[d].has_chunk(chunk) and not self.levels[d].only_ahead(chunk) {
                         _ = self.read_now(d, chunk)
                         y = self.levels[d].height_at(MOTION_BLOCKING, x, z) ?? y
                     }
