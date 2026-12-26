@@ -19,7 +19,9 @@ import protocol.play.{LightData, LightLayer}
 import nbt.tag.{Tag}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, Proto, SavedChunk, Whole, check_registry_dependency_drain, journal_bytes, saved_bytes, saved_of, whole_of}
 import server.chunks.{Next}
+import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, FullChange, Level, MOST_FAR_LOADS, SPAWN_RADIUS, light_value, promotion_order}
+import server.regions.{Owners}
 import server.contain.{ContainTest}
 import server.light_service.{LIGHT_STEP, LightAsk, LightBody, LightDone, LightProbe, LightRegistryFence, LightService, LightSetup, LightThread, LightTry, reset_done, try_step}
 import server.log.{Entry}
@@ -3279,6 +3281,66 @@ fn unknown_at(level: Level, x: i32, z: i32) -> String {
     return out
 }
 
+// Ask for the holder alone, then getChunkNow and getChunk(FULL, false). Each can see a
+// different answer at the edge of the spawn. Compare the slots and pending tickets too.
+fn loaded_reads(level: Level, by_state: bool) -> String {
+    level.clear_reads()
+    level.clear_pending_chunk_tickets()
+    var out = String()
+    for y in [-60, -65, 320] {
+        for cx in [-1, 2, SPAWN_RADIUS + 1, -1, 0, -3, 1] {
+            let x = cx * 16 + 9
+            let loaded = if by_state { level.state_here(x, y, 5) != none } else { level.loaded_at(x, y, 5) }
+            out.push_str("{loaded} {level.read_slots()}\n")
+            let now = if by_state { level.chunk_now(at(cx, 0)) and level.state_here(x, y, 5) != none } else { level.now_at(x, y, 5) }
+            out.push_str("{now} {level.read_slots()}\n")
+            // Ask for another chunk so the peek has to fill a slot of its own.
+            let other = -cx - 1
+            let peek = if by_state { level.peek_chunk(at(other, 0)) and level.state_here(other * 16, y, 0) != none } else { level.peek_loaded(other, 0, y) }
+            out.push_str("{peek} {level.read_slots()} {level.asked_chunks_snapshot()}\n")
+        }
+    }
+    return out
+}
+
+fn check_loaded_reads(level: Level) {
+    for aside in [false, true] {
+        level.set_reads_aside(aside)
+        let expected = loaded_reads(level, true)
+        check(loaded_reads(level, false) == expected, "chunk presence or the cache differs from reading states")
+    }
+    level.set_reads_aside(false)
+}
+
+fn loaded_chunks() {
+    var level = spawned(LightStates.new())
+    // The spawn ticket loads the chunks but doesn't put them in simulation range.
+    check(level.set_forced(at(-1, 0), true), "could not force the negative chunk")
+    level.pump()
+    check(level.entity_ticking(at(-1, 0)), "the forced chunk isn't in simulation range")
+    check(level.listed(-1, 0), "the forced chunk isn't listed for entity ticking")
+    check(level.set_block(-7, -60, 5, STONE, UPDATE_ALL), "could not make the negative chunk live")
+    check(level.prime_ticking_entity_chunk(-1, 0), "could not prime the ticking entity's chunk")
+    for cx in [2, 0, -1] {
+        level.cache_chunk_for_reads(at(cx, 0).pack())
+        check_loaded_reads(level)
+    }
+    level.begin_region(at(SPAWN_RADIUS, 0))
+    check_loaded_reads(level)
+    level.end_region()
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: -1, z: 0, simulation: 0, slot: 0 }, Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 1, slot: 1 }]
+    var layout = Layout()
+    _ = layout.update_normalized(placed.copy(), [])
+    let owners = Owners.of_layout(layout, placed)
+    let ids = owners.regions_in(0)
+    level.reconcile_read_owners(0, Shared(owners), ids)
+    check_loaded_reads(level)
+    var view = Box(Level.new(0, 0))
+    let snapshot = level.mob_terrain(none)
+    level.mob_view(mut view, snapshot)
+    check_loaded_reads(view.value)
+}
+
 fn swept_rows() {
     var level = spawned(LightStates.new())
     level.tick_tickets()
@@ -3789,6 +3851,7 @@ pub fn main() {
     back_as_reached()
     lit()
     kept()
+    loaded_chunks()
     swept_rows()
     unknown_reads()
     read_short_of_full()

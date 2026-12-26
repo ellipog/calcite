@@ -220,7 +220,7 @@ import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
 import worldgen.interval.{Thrown}
-import worldgen.locate.{KnownStart, LevelStarts, Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, after_load, scan_known}
+import worldgen.locate.{BiomeAsk, KnownStart, LevelStarts, Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, after_load, scan_known}
 import worldgen.references.{ChunkBitset, StartsCame}
 import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, even_layers, light_value as region_light_value}
 import worldgen.pieces.{LateStarts, StartPatch, with_late_pieces}
@@ -10214,8 +10214,12 @@ impl Level {
     // they are now. The search looks at the region files of the rest as it comes to them; and what
     // a look told of a chunk come to `STRUCTURE_STARTS` this run, its neighbour's generation
     // reading it for its starts, say, is what its load made of it, `after_load`.
-    fn starts_for_search(self) -> LevelStarts {
+    fn starts_for_search(self, wanted: Wanted) -> LevelStarts {
         var out = Map<i64, KnownStarts>()
+        // A biome search samples the biome source and never asks SavedLook for a start.
+        if let Wanted.Biomes(_) = wanted {
+            return LevelStarts { chunks: out, came: StartsCame(), structures: none }
+        }
         for k in self.no_starts_stored {
             out.insert(k, KnownStarts.Made)
         }
@@ -24808,7 +24812,7 @@ impl Level {
     /// takes what the recording's looked at.
     /// A search that takes long is logged as `by`'s (CAL-2919).
     pub fn locate(mut self, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach, by: Searcher, lines: mut List<Entry>) -> Nearest {
-        let known = self.starts_for_search()
+        let known = self.starts_for_search(wanted)
         if let held = self.jobs.take() {
             var jobs = held
             let began = self.tick_waits.start()
@@ -26019,7 +26023,7 @@ impl Level {
         if self.jobs == none {
             return none
         }
-        let known = self.starts_for_search()
+        let known = self.starts_for_search(wanted)
         let held = self.jobs.take() else return none
         var jobs = held
         let back = jobs.locate_later(wanted, x, y, z, reach, known)
@@ -31620,7 +31624,7 @@ fn starts_saved(starts: String) -> StartsScan {
 
 // What a search is told of the chunk at `pos`'s starts, `looked` what its region file saves.
 fn told_of_starts(level: Level, pos: ChunkPos, looked: StartsScan) -> String {
-    var look = SavedLook.of(level.starts_for_search(), GivenSaved { scans: [(pos, looked.copy())] })
+    var look = SavedLook.of(level.starts_for_search(Wanted.One(String("minecraft:mineshaft"))), GivenSaved { scans: [(pos, looked.copy())] })
     var logged = List<Entry>()
     let KnownStarts.Starts(list) = look.at(pos.x, pos.z, mut logged) else return String("made")
     var out = List<String>()
@@ -31661,6 +31665,12 @@ fn a_search_knows_the_starts_a_read_left() {
         assert(level.proto_read(left, [], Proto { started: true, starts: some(kept.copy()) }, []))
         assert(level.proto_read(again, [], Proto { started: true, fresh: true, starts: some(kept.copy()) }, []))
         assert(level.proto_read(bare, [], Proto { started: true, fresh: true }, []))
+        let biome = level.starts_for_search(Wanted.Biomes(BiomeAsk { biomes: [0], min_y: -64, height: 384 }))
+        assert(biome.chunks.is_empty() and not biome.came.contains(left.x, left.z))
+        for wanted in [Wanted.Tag(String("minecraft:eye_of_ender_located")), Wanted.Many([String("minecraft:mineshaft")])] {
+            let known = level.starts_for_search(wanted)
+            assert(known.chunks.contains(left.pack()) and known.came.contains(left.x, left.z))
+        }
         assert(told_of_starts(level, left, odd) == "[minecraft:mineshaft]")
         // Where no search had looked, the generator makes them for it as it made the chunk's.
         assert(told_of_starts(level, again, twice) == (if before { "[minecraft:mineshaft]" } else { "made" }))
@@ -40390,19 +40400,27 @@ impl CollisionBlocks for Level {
 
     // `hasChunkAt`, which asks the chunk's holder alone (CAL-525).
     fn loaded_at(self, x: i32, y: i32, z: i32) -> bool {
-        return self.state_here(x, y, z) != none
+        let (cx, cz) = (x >> 4, z >> 4)
+        let k = pack_chunk(cx, cz)
+        // The first two cases of state_here_k always give a state. We don't need its value.
+        if self.terrain == none and self.in_height(y) {
+            if (self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k) or (self.columns.read_ok and self.columns.read_key == k) {
+                return true
+            }
+        }
+        return self.state_here_k(cx, cz, k, x, y, z) != none
     }
 
     // `getChunkNow`, which remembers a full chunk (CAL-525), and hands back what the cache
     // remembered (CAL-873).
     fn now_at(self, x: i32, y: i32, z: i32) -> bool {
-        return self.chunk_now(ChunkPos { x: x >> 4, z: z >> 4 }) and self.state_here(x, y, z) != none
+        return self.chunk_now(ChunkPos { x: x >> 4, z: z >> 4 }) and self.loaded_at(x, y, z)
     }
 
     // `hasFluidAndLoaded`'s `getChunk(x, z, FULL, false)`, which remembers it without a ticket
     // (CAL-525), and hands back what the cache remembered (CAL-873).
     fn peek_loaded(self, cx: i32, cz: i32, y: i32) -> bool {
-        return self.peek_chunk(ChunkPos { x: cx, z: cz }) and self.state_here(cx * 16, y, cz * 16) != none
+        return self.peek_chunk(ChunkPos { x: cx, z: cz }) and self.loaded_at(cx * 16, y, cz * 16)
     }
 
     // `hasFluidAndLoaded`'s look at the chunk's sections from `y0`'s to `y1`'s, those in the
