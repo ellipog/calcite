@@ -288,5 +288,6 @@ These print their results, or write them where they're told. None is recorded in
 | [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |
 | [`item_level_bench.calx`](../src/rig/item_level_bench.calx), [`item_ticks_bench.calx`](../src/rig/item_ticks_bench.calx) | Item entities' collisions and ticks |
 | [`registry_load_bench.calx`](../src/rig/registry_load_bench.calx) | Loading the registries |
+| [`entity_tick_bench.calx`](../src/rig/entity_tick_bench.calx) | Server ticks with 1,000 entities of one kind, including orbs, displays and mobs with waypoints |
 
 `hoppers.calx`, `technical.calx` and `tnt.calx` take `--server` (a Calcite binary or a server jar), `--dir` (a new folder) and `--eula-file` (an `eula.txt` you've accepted).
