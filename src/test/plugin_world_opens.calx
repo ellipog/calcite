@@ -1,0 +1,473 @@
+/// Checks the worlds a plugin opens and closes while its call waits (CAL-2839) on a live server: a flat
+/// one and a generated one, opened as the server starts and by a command, whose blocks the same call
+/// reads and sets, which keep their settings and what was saved of them, and are told of once the call
+/// is over. A native plugin can't, and is told so.
+module test.plugin_world_opens
+
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir_all, temp_dir, write as write_bytes}
+import std.nbt.{NbtFile, Tag}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import storage.players.{PlayerFiles}
+import storage.world_templates.{clear_temporary}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+const FOUNDER: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, Location, Player, RegionCtx, ServerCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Text}
+import std.bytes.{put_u32_le}
+import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
+
+@plugin(id: "founder", api: "1.27")
+pub struct Founder {
+    begin: Begin
+    opened: Opened
+    closed: Closed
+    moved: Moved
+    act: Act
+}
+
+fn text(e: Event, name: str) -> String ! AbiError {
+    if let Tag.String(said) = e.fields.find(name) { return said.copy() }
+    fail AbiError { code: -1 }
+}
+
+fn bytes(tag: Tag) -> List<u8> {
+    var out: List<u8> = []
+    encode_any(tag, mut out)
+    return out
+}
+
+// A world's dimension type, and whether it has structures.
+fn kind(ctx: ServerCtx, world: World) -> String ! AbiError {
+    let given = try ctx.world_look(world, "settings")
+    var at = 0usize
+    let ok(Tag.Compound(m)) = decode_any(given, mut at) else fail AbiError { code: -1 }
+    let Tag.String(like) = m.find("dimension_type") else fail AbiError { code: -1 }
+    let Tag.Byte(structures) = m.find("structures") else fail AbiError { code: -1 }
+    return "{like} {structures}"
+}
+
+// Opens a world, and says what the same call finds in it: whether it's there by its name, what's at the
+// place the settings' `at` names and what's there once it's gold.
+fn open(ctx: ServerCtx, name: String, settings: Tag) -> String ! AbiError {
+    let world = try ctx.world_open(name.copy(), bytes(settings))
+    let same = (try ctx.world_by_name(name)).raw == world.raw
+    // The spawn's found by it, but nobody had it.
+    var at = 0usize
+    let ok(Tag.Compound(seen)) = decode_any(try ctx.chunk_look(world, 0, 0, "state"), mut at) else fail AbiError { code: -1 }
+    let is_new = if let Tag.Byte(made) = seen.find("generated") { made == 0 } else { false }
+    let came = try ctx.chunk_load(world, 0, 0)
+    let ground = if let ok(state) = ctx.block_get(world, BlockPos { x: 3, y: -61, z: 3 }) { try ctx.block_state_name(state) } else { String("nothing") }
+    let was = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: 3, y: 100, z: 3 }))
+    try ctx.block_set(world, BlockPos { x: 3, y: 100, z: 3 }, try ctx.block_state_resolve("minecraft:gold_block"), 3)
+    let now = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: 3, y: 100, z: 3 }))
+    return "opened same {same} new {is_new} came {came} on {ground} was {was} now {now}."
+}
+
+@on("server_started")
+pub fn begin(ctx: ServerCtx, _e: Event) ! AbiError {
+    let ok(flat) = parse_snbt("\{dimension_type:'minecraft:overworld',generator:'minecraft:flat',seed:7L,flat:\{layers:[\{block:'minecraft:stone',height:4\}],biome:'minecraft:desert'\}\}") else return
+    let said = match open(ctx, String("founder:first"), flat) { ok(found) => found, err(why) => "refused {why.code}." }
+    try ctx.log(LOG_LEVEL_INFO, "started {said}")
+}
+
+@on("world_load")
+pub fn opened(ctx: GlobalCtx, e: Event) ! AbiError {
+    let world = World { raw: e.get<u64>("world") ?? 0 }
+    try ctx.log(LOG_LEVEL_INFO, "load {try text(e, "name")} by {try text(e, "plugin")}, which is {try ctx.world_name(world)}")
+}
+
+@on("world_unload")
+pub fn closed(ctx: GlobalCtx, e: Event) ! AbiError {
+    let world = World { raw: e.get<u64>("world") ?? 0 }
+    try ctx.log(LOG_LEVEL_INFO, "unload {try text(e, "name")} by {try text(e, "plugin")}, which was {try ctx.world_name(world)}")
+}
+
+// The world in `field`, or why it has no name.
+fn named(ctx: RegionCtx, e: Event, field: str) -> String {
+    return match ctx.world_name(World { raw: e.get<u64>(field) ?? 0 }) { ok(said) => said, err(why) => "{why.code}" }
+}
+
+@on("player_change_world")
+pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = Player { raw: e.get<u64>("player") ?? 0 }
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} went from {named(ctx, e, "from")} to {named(ctx, e, "to")}")
+}
+
+fn done(ctx: ServerCtx, what: Tag) -> String ! AbiError {
+    let bad = AbiError { code: -100 }
+    let Tag.Compound(m) = what else fail bad
+    let Tag.String(deed) = m.find("act") else fail bad
+    let Tag.String(name) = m.find("name") else fail bad
+    if let settings = m.find("settings") { return try open(ctx, name.copy(), settings.copy()) }
+    let world = try ctx.world_by_name(name.copy())
+    if deed == "look" {
+        _ = try ctx.chunk_load(world, 0, 0)
+        return "{name} has {try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: 3, y: 100, z: 3 }))} and {try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: 5, y: 100, z: 5 }))}, {try kind(ctx, world)}."
+    }
+    if deed == "stem" {
+        var at = 0usize
+        let ok(seen) = decode_any(try ctx.world_look(world, "generator"), mut at) else fail bad
+        return "made as {seen.to_snbt()}."
+    }
+    if deed == "seek" {
+        let Tag.String(for_what) = m.find("what") else fail bad
+        let found = try ctx.world_act(world, for_what, bytes(Tag.Compound(m.copy())))
+        if found.is_empty() { return "sees nothing." }
+        var at = 0usize
+        let ok(seen) = decode_any(found, mut at) else fail bad
+        return "sees {seen.to_snbt()}."
+    }
+    if deed == "spawn" {
+        var at = 0usize
+        let ok(Tag.Compound(place)) = decode_any(try ctx.world_look(world, "spawn"), mut at) else fail bad
+        let Tag.IntArray(pos) = place.find("pos") else return "has no spawn."
+        _ = try ctx.chunk_load(world, pos[0] >> 4, pos[2] >> 4)
+        let below = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: pos[0], y: pos[1] - 1, z: pos[2] }))
+        return "spawns at {pos[0]} {pos[1]} {pos[2]} on {below}."
+    }
+    if deed == "load" {
+        let Tag.Int(far) = m.find("far") else fail bad
+        var area: List<u8> = []
+        for z in 0..far { for x in 0..far { put_u32_le(mut area, u32.wrap(x)); put_u32_le(mut area, u32.wrap(z)) } }
+        return "loaded {try ctx.chunks_load(world, area)}, then {try ctx.chunk_loaded(world, far - 1, far - 1)} and {try ctx.chunk_loaded(world, far, far)}."
+    }
+    if deed == "set" {
+        _ = try ctx.chunk_load(world, 0, 0)
+        try ctx.block_set(world, BlockPos { x: 5, y: 100, z: 5 }, try ctx.block_state_resolve("minecraft:diamond_block"), 3)
+        return "set."
+    }
+    // Changes it and sends a player home, all of which goes before the world.
+    if let Tag.String(who) = m.find("leaves") {
+        let home = try ctx.world_by_name("minecraft:overworld")
+        try ctx.block_set(world, BlockPos { x: 7, y: 100, z: 7 }, try ctx.block_state_resolve("minecraft:emerald_block"), 3)
+        try ctx.world_set_border_size(world, 77.0, 0)
+        try ctx.player_teleport(try ctx.player_by_name(who), Location { world: home.raw, x: 0.5, y: -60.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32 })
+    }
+    let Tag.Byte(save) = m.find("save") else fail bad
+    try ctx.world_close(world, save != 0)
+    let after = if let err(e) = ctx.world_by_name(name.copy()) { e.code } else { 0 }
+    return "closed, then {after}."
+}
+
+@command("act")
+pub fn act(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let ok(tag) = parse_snbt(how.text) else fail Text.plain("that isn't SNBT.")
+    match done(ctx, tag) {
+        ok(said) => { return Text.plain(said) },
+        err(e) => { fail Text.plain("refused {e.code}. {if let ok(why) = ctx.last_error() { why } else { String() }}") },
+    }
+}
+"#
+
+const FLAT: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:flat',seed:5L,structures:0b,flat:\{layers:[\{block:'minecraft:bedrock',height:1\},\{block:'minecraft:dirt',height:2\},\{block:'minecraft:grass_block',height:1\}],biome:'minecraft:plains'\}\}"
+const HILLS: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:42L,structures:0b\}"
+
+// A world as a data pack's dimension: the overworld's shapes with one biome all over.
+const ONE_BIOME: str = "\{type:'minecraft:overworld',generator:\{type:'minecraft:noise',settings:'minecraft:overworld',biome_source:\{type:'minecraft:fixed',biome:'minecraft:desert'\}\}\}"
+const DEPTHS: str = "\{dimension_type:'minecraft:the_nether',generator:'minecraft:nether',seed:3L,structures:0b\}"
+const SANDS: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:42L,biome:'minecraft:desert',structures:0b\}"
+const STATES: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:debug',seed:5L\}"
+
+// What the server's process says of each thing that's wrong, all of which it tells at once.
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("founder")] }
+    settings.budgets.tick_ms = 5000
+    settings.configure_dynamic_worlds()
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    let world = join(dir, "world")
+    var server = open_server(v, net, RsaKey.generate(1024), world.copy(), true)
+    // Worlds are made in the folder it's saved in.
+    make_dir_all("{world}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    server.server_started()
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What the plugin said since the last time.
+fn listen(rig: mut Rig) -> List<String> {
+    var lines: List<String> = []
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => lines.push(text.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return lines
+}
+
+fn told(rig: mut Rig, line: String) {
+    rig.tick_n(2)
+    let said = listen(mut rig)
+    check(said == [line.copy()], "it said {said} and not {line}")
+}
+
+fn answers(rig: mut Rig, question: String, reply: String) {
+    let said = answer(mut rig, question.copy())
+    check(said.contains(reply), "{question} says {said} and not {reply}")
+}
+
+fn act(rig: mut Rig, name: str, how: String, reply: String) {
+    answers(mut rig, "founder:act \{name:'{name}',{how}\}", reply)
+}
+
+// A new world's spawn is on something that a player can stand on.
+fn grounded(rig: mut Rig, name: str) {
+    let place = answer(mut rig, "founder:act \{name:'{name}',act:spawn\}")
+    check(place.contains(" on minecraft:") and not place.contains("air") and not place.contains("water") and not place.contains("lava"), "in {name} a player {place}")
+}
+
+fn refused(status: i32) -> String {
+    return "refused {status}."
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    var rig = started(dir, wasm)
+    let brief = join(dir.copy(), "world/dimensions/founder/brief")
+    if wasm {
+        worlds(mut rig)
+        stems(mut rig, join(dir.copy(), "world/dimensions/founder"))
+        passing(mut rig, brief)
+    } else {
+        rig.tick_n(2)
+        let said = listen(mut rig)
+        check(said == ["started {refused(STATUS_UNSUPPORTED)}"], "a native plugin was told {said}")
+        act(mut rig, "founder:flat", "act:open,settings:{FLAT}", "{refused(STATUS_UNSUPPORTED)} a native plugin opens worlds with world_create")
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    if wasm {
+        // What a crash leaves of one, which the next start deletes.
+        let world = join(dir, "world")
+        check(exists(join(brief.copy(), "calcite-world.dat")), String("a temporary world that stayed open has no folder"))
+        let wrong = clear_temporary(world.copy())
+        check(wrong.is_empty() and not exists(brief), "a start left a temporary world: {wrong}")
+        check(exists(join(world.copy(), "dimensions/founder/flat/calcite-world.dat")), String("a start deleted a world that stays"))
+        let notes = list(join(world, ".calcite-world-ops"))!.filter(|name| name.contains("temporary"))
+        check(notes.is_empty(), "a start left {notes}")
+    }
+    println("{runtime}: worlds opened, looked at, changed, closed and opened again")
+}
+
+fn worlds(rig: mut Rig) {
+    rig.tick_n(2)
+    let first = listen(mut rig)
+    check(first == [String("started opened same true new true came true on minecraft:stone was minecraft:air now minecraft:gold_block."), String("load founder:first by founder, which is founder:first")], "as the server started it said {first}")
+    act(mut rig, "founder:first", String("act:look"), String("has minecraft:gold_block and minecraft:air, minecraft:overworld "))
+    act(mut rig, "founder:first", String("act:seek,what:'get_biome',of:['minecraft:plains','minecraft:desert'],pos:[I;5,-60,7],radius:200"), String("found:\"minecraft:desert\""))
+    act(mut rig, "founder:first", String("act:seek,what:'get_biome',of:['minecraft:desert'],pos:[I;5,-60,7],radius:200"), String("at:[I;5,-60,7]"))
+    act(mut rig, "founder:first", String("act:seek,what:'get_biome',of:['minecraft:plains'],pos:[I;5,-60,7],radius:200"), String("sees nothing."))
+    act(mut rig, "founder:first", String("act:seek,what:'get_biome',natural:'biome',pos:[I;5000,-60,7]"), String("found:\"minecraft:desert\""))
+    act(mut rig, "founder:first", String("act:seek,what:'get_biome',natural:'all'"), String("found:[\"minecraft:desert\"]"))
+
+    act(mut rig, "founder:flat", "act:open,settings:{FLAT}", String("opened same true new true came true on minecraft:grass_block[snowy=false] was minecraft:air now minecraft:gold_block."))
+    told(mut rig, String("load founder:flat by founder, which is founder:flat"))
+    act(mut rig, "founder:flat", String("act:spawn"), String("spawns at 0 -60 0 on minecraft:grass_block[snowy=false]."))
+    act(mut rig, "founder:flat", "act:open,settings:{FLAT}", "{refused(STATUS_CONFLICT)} a world of that name is open or on its way")
+    act(mut rig, "founder:none", String("act:open,settings:\{dimension_type:'minecraft:overworld',generator:'minecraft:flat',seed:5L\}"), refused(STATUS_BAD_ARGUMENT))
+    act(mut rig, "founder:none", String("act:open,settings:\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld'\}"), refused(STATUS_BAD_ARGUMENT))
+    act(mut rig, "founder:none", String("act:open,settings:\{dimension_type:'minecraft:nowhere',generator:'minecraft:overworld',seed:5L\}"), refused(STATUS_IO_ERROR))
+    act(mut rig, "minecraft:overworld", String("act:close,save:1b"), refused(STATUS_DENIED))
+
+    // A player keeps it open.
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.console(String("execute in founder:flat run tp Steve 0.5 -60 0.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(10)
+    answers(mut rig, String("execute in founder:flat if block 3 -61 3 minecraft:grass_block"), String("Test passed"))
+    answers(mut rig, String("execute in founder:flat if block 3 100 3 minecraft:gold_block"), String("Test passed"))
+    act(mut rig, "founder:flat", String("act:close,save:1b"), refused(STATUS_CONFLICT))
+    rig.console(String("execute in minecraft:overworld run tp Steve 0.5 -60 0.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(10)
+    let trips = listen(mut rig)
+    check(trips == [String("Steve went from minecraft:overworld to founder:flat"), String("Steve went from founder:flat to minecraft:overworld")], "of a world that stayed it said {trips}")
+    act(mut rig, "founder:flat", String("act:close,save:1b"), String("closed, then -9."))
+    told(mut rig, String("unload founder:flat by founder, which was founder:flat"))
+
+    // It keeps its settings, and what was saved of it.
+    act(mut rig, "founder:flat", "act:open,settings:{HILLS}", String("opened same true new false came true on minecraft:grass_block[snowy=false] was minecraft:gold_block now minecraft:gold_block."))
+    // The server would save the chunk by itself, in time, or as it unloads.
+    answers(mut rig, String("execute in founder:flat run forceload add 0 0"), String("[0, 0]"))
+    rig.console(String("save-off"))
+    act(mut rig, "founder:flat", String("act:set"), String("set."))
+    rig.tick_n(2)
+    act(mut rig, "founder:flat", String("act:look"), String("has minecraft:gold_block and minecraft:diamond_block, minecraft:overworld 0."))
+    act(mut rig, "founder:flat", String("act:close,save:0b"), String("closed, then -9."))
+    rig.console(String("save-on"))
+    act(mut rig, "founder:flat", "act:open,settings:{FLAT}", String("was minecraft:gold_block now minecraft:gold_block."))
+    act(mut rig, "founder:flat", String("act:look"), String("has minecraft:gold_block and minecraft:air, minecraft:overworld 0."))
+    act(mut rig, "minecraft:the_nether", String("act:look"), String("minecraft:the_nether "))
+    rig.tick_n(2)
+    check(listen(mut rig).len() == 3, String("two loads and an unload weren't told of"))
+
+    // One that's generated, whose place 100 up is air.
+    act(mut rig, "founder:deep/hills", "act:open,settings:{HILLS}", String("came true on minecraft:"))
+    answers(mut rig, String("execute in founder:deep/hills run seed"), String("42"))
+    grounded(mut rig, "founder:deep/hills")
+    act(mut rig, "founder:deep/hills", String("act:seek,what:'get_biome',natural:'all'"), String("\"minecraft:cherry_grove\""))
+    act(mut rig, "founder:deep/hills", String("act:seek,what:'get_biome',natural:'biome',pos:[I;50000,64,-7]"), String("found:\"minecraft:"))
+    act(mut rig, "founder:deep/hills", String("act:seek,what:'get_biome',natural:'climate',pos:[I;50000,64,-7]"), String("climate:[I;"))
+    act(mut rig, "founder:deep/hills", String("act:close,save:1b"), String("closed, then -9."))
+    rig.tick_n(5)
+    let brief = listen(mut rig)
+    check(brief.is_empty(), "of a world that closed before anybody heard that it opened it said {brief}")
+
+    // Under a ceiling, with one biome, and the one with every block state.
+    act(mut rig, "founder:depths", "act:open,settings:{DEPTHS}", String("came true on minecraft:void_air was "))
+    grounded(mut rig, "founder:depths")
+    act(mut rig, "founder:depths", String("act:close,save:1b"), String("closed, then -9."))
+    rig.tick_n(5)
+    act(mut rig, "founder:sands", "act:open,settings:{SANDS}", String("came true on minecraft:"))
+    grounded(mut rig, "founder:sands")
+    act(mut rig, "founder:sands", String("act:seek,what:'get_biome',natural:'all'"), String("found:[\"minecraft:desert\"]"))
+    act(mut rig, "founder:sands", String("act:close,save:1b"), String("closed, then -9."))
+    rig.tick_n(5)
+    act(mut rig, "founder:states", "act:open,settings:{STATES}", String("came true on minecraft:air was "))
+    act(mut rig, "founder:states", String("act:spawn"), String("spawns at 0 80 0 on minecraft:air."))
+    act(mut rig, "founder:states", String("act:close,save:0b"), String("closed, then -9."))
+    act(mut rig, "founder:none", String("act:open,settings:\{dimension_type:'minecraft:overworld',generator:'minecraft:debug',seed:5L,biome:'minecraft:desert'\}"), refused(STATUS_BAD_ARGUMENT))
+    act(mut rig, "founder:none", String("act:open,settings:\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:5L,biome:'minecraft:nowhere'\}"), "{refused(STATUS_IO_ERROR)} there's no minecraft:nowhere in worldgen/biome")
+    rig.tick_n(5)
+
+    // One in it whom the call that closes it sends home first, and what that call set in there.
+    rig.console(String("execute in founder:flat run tp Steve 0.5 -60 0.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(10)
+    _ = listen(mut rig)
+    act(mut rig, "founder:flat", String("act:close,leaves:'Steve',save:1b"), String("closed, then -9."))
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    let parting = listen(mut rig)
+    check(parting == [String("Steve went from founder:flat to minecraft:overworld"), String("unload founder:flat by founder, which was founder:flat")], "as Steve left a world that closed it said {parting}")
+    answers(mut rig, String("execute as Steve at @s if dimension minecraft:overworld"), String("Test passed"))
+    act(mut rig, "founder:flat", "act:open,settings:{FLAT}", String("was minecraft:gold_block now minecraft:gold_block."))
+    answers(mut rig, String("execute in founder:flat if block 7 100 7 minecraft:emerald_block"), String("Test passed"))
+    answers(mut rig, String("execute in founder:flat run worldborder get"), String("77 block"))
+}
+
+// Worlds made as a data pack's dimension is, whose folders are in `folder`.
+fn stems(rig: mut Rig, folder: String) {
+    let one = "act:open,settings:\{stem:{ONE_BIOME},seed:9L,structures:0b\}"
+    act(mut rig, "founder:none", "act:open,settings:\{stem:{ONE_BIOME}\}", refused(STATUS_BAD_ARGUMENT))
+    act(mut rig, "founder:none", "act:open,settings:\{stem:{ONE_BIOME},seed:9L,like:'founder:first'\}", refused(STATUS_BAD_ARGUMENT))
+    act(mut rig, "founder:sand", one.copy(), String("opened same true new true came true on "))
+    act(mut rig, "founder:sand", String("act:seek,what:'get_biome',of:['minecraft:desert'],pos:[I;5,64,7],radius:200"), String("found:\"minecraft:desert\""))
+    act(mut rig, "founder:sand", String("act:seek,what:'get_biome',of:['minecraft:plains'],pos:[I;5,64,7],radius:200"), String("sees nothing."))
+    for part in ["biome:\"minecraft:desert\"", "settings:\"minecraft:overworld\"", "seed:9L", "structures:0b", "server:0b"] {
+        act(mut rig, "founder:sand", String("act:stem"), String(part))
+    }
+    act(mut rig, "minecraft:overworld", String("act:stem"), String("server:1b"))
+    // What it's made with is in its folder as vanilla has it, all of it there after a save.
+    let settings = join(folder.copy(), "sand/data/minecraft/world_gen_settings.dat")
+    act(mut rig, "founder:sand", String("act:seek,what:'save'"), String("sees 1b."))
+    check(exists(join(folder.copy(), "sand/region/r.0.0.mca")), String("a save left no chunks"))
+    act(mut rig, "founder:sand", String("act:close,save:1b"), String("closed, then -9."))
+    // What's changed there while it's closed counts, whatever else is asked.
+    if exists(settings.copy()) {
+        reseed(settings, 11)
+        act(mut rig, "founder:sand", one, String("came true on "))
+        act(mut rig, "founder:sand", String("act:stem"), String("seed:11L"))
+        answers(mut rig, String("execute in founder:sand run seed"), String("11"))
+        act(mut rig, "founder:sand", String("act:close,save:1b"), String("closed, then -9."))
+    } else {
+        check(false, String("a world has no world_gen_settings.dat"))
+    }
+    act(mut rig, "founder:debug", String("act:open,settings:\{stem:\{type:'minecraft:overworld',generator:\{type:'minecraft:debug'\}\},seed:0L\}"), String("opened same true new true came true on "))
+    answers(mut rig, String("execute in founder:debug run forceload add 0 0"), String("[0, 0]"))
+    rig.tick_n(3)
+    answers(mut rig, String("execute in founder:debug if block 0 60 0 minecraft:barrier"), String("Test passed"))
+    act(mut rig, "founder:debug", String("act:close,save:1b"), String("closed, then -9."))
+    rig.tick_n(3)
+    _ = listen(mut rig)
+}
+
+// Gives the world whose settings are at `path` another seed, as a plugin that makes it anew does.
+fn reseed(path: String, seed: i64) {
+    let file = NbtFile.decode(read(path.copy())!)!
+    let Compound(root) = file.root else panic("no compound")
+    let Compound(data) = root.find("data") else panic("no data")
+    var changed = data.copy()
+    changed.insert("seed", Tag.Long(seed))
+    var whole = root.copy()
+    whole.insert("data", Tag.Compound(changed))
+    write_bytes(path, NbtFile.new(Tag.Compound(whole)).encode())!
+}
+
+// A world that's gone when it closes, whose folder is at `folder`, and which is open as the server stops.
+fn passing(rig: mut Rig, folder: String) {
+    _ = listen(mut rig)
+    let settings = String("act:open,settings:\{like:'founder:first',without:16,temporary:1b\}")
+    act(mut rig, "founder:first", settings.copy(), refused(STATUS_CONFLICT))
+    act(mut rig, "founder:flat", String("act:close,save:1b"), String("closed, then -9."))
+    act(mut rig, "founder:flat", settings.copy(), refused(STATUS_IO_ERROR))
+    for save in ["0b", "1b"] {
+        act(mut rig, "founder:brief", settings.copy(), String("opened same true new true came true on minecraft:stone was minecraft:air now minecraft:gold_block."))
+        check(exists(folder.copy()), String("a temporary world has no folder"))
+        act(mut rig, "founder:brief", String("act:load,far:9"), String("loaded 81, then true and false."))
+        rig.tick_n(3)
+        act(mut rig, "founder:brief", "act:close,save:{save}", String("closed, then -9."))
+        check(not exists(folder.copy()), String("a temporary world left its folder"))
+    }
+    act(mut rig, "founder:brief", settings, String("was minecraft:air now minecraft:gold_block."))
+    rig.tick_n(3)
+    for line in listen(mut rig) { check(not line.contains("load founder:brief"), "a temporary world was told of: {line}") }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_WORLD_OPENS_DIR") {
+        exercise(dir, variable("CALCITE_WORLD_OPENS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_WORLD_OPENS_FIXTURES")
+    let publish = "CALCITE_BUILD_WORLD_OPENS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["founder"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "founder", String(FOUNDER), "\"events\", \"commands\", \"world_write\", \"whole_world\", \"dynamic_worlds\"", runtime == "wasm", "1.27"), "building founder needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_world_opens").env("CALCITE_WORLD_OPENS_DIR", dir.copy()).env("CALCITE_WORLD_OPENS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

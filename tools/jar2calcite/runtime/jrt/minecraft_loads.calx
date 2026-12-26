@@ -1,0 +1,297 @@
+module jrt.minecraft_loads
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_of}
+import jrt.classes.{BLOCK_FACE, MINECRAFT_CUSTOM_DATA, MINECRAFT_DIRECTION, MINECRAFT_RELATIVE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entities.{info, rename, uuid_of}
+import jrt.entity_host.{change_saved, replace_saved}
+import jrt.entity_links.{riders}
+import jrt.entity_parts
+import jrt.entries.{entry_key}
+import jrt.enums_bukkit.{constant_at, constant_name, entity_type_of, known}
+import jrt.hung.{set_facing_with, side_of}
+import jrt.minecraft_births.{add_entity_for, unborn}
+import jrt.minecraft_handles.{OWN_ID, craft_of, enter, handle_of, own_state}
+import jrt.component_values.{new_value}
+import jrt.minecraft_living.{custom_name, set_place, turn_to}
+import jrt.minecraft_nbt.{tag_in, values_in}
+import jrt.minecraft_registries.{entity_type_with}
+import jrt.outside.{Uuid}
+import jrt.snapshots.{whole}
+import jrt.trees.{new_enum_set}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Entities that a plugin loads from what one saved, turns and puts into the world with those that ride them.
+
+/// Why it's made and what its maker said beside, which changes nothing here.
+//@ net/minecraft/world/entity/EntitySpawnRequest.<init>(Lnet/minecraft/world/entity/EntitySpawnReason;Z)V
+pub fn new_request(vm: mut Vm, this: Ref, reason: Ref, other: bool) ! Thrown {
+    try vm.not_null(reason)
+    vm.put_r(this, 0, reason)
+    vm.put_i(this, 0, if other { 1 } else { 0 })
+}
+
+/// One of the kind its data names, with those that ride it, each after `change` had it. Null where the data
+/// names none, or where `change` gives null.
+//@ net/minecraft/world/entity/EntityType.loadEntityRecursive(Lnet/minecraft/nbt/CompoundTag;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/EntitySpawnRequest;Lnet/minecraft/world/entity/EntityProcessor;)Lnet/minecraft/world/entity/Entity;
+pub fn load_all(vm: mut Vm, tag: Ref, level: Ref, request: Ref, change: Ref) -> Ref ! Thrown {
+    try vm.not_null(request)
+    let has = try tag_in(vm, tag)
+    return try load_one(mut vm, has, level, change)
+}
+
+fn load_one(vm: mut Vm, tag: Tag, level: Ref, change: Ref) -> Ref ! Thrown {
+    let kind = (tag.get("id") ?? Tag.End).as_str() else return NULL
+    if entity_type_of(mut vm, kind.copy()) == NULL {
+        return NULL
+    }
+    var own_part = LinkedMap<String, Tag>()
+    if let Compound(all) = tag {
+        for (name, value) in all {
+            if name != "id" and name != "Passengers" {
+                own_part.insert(name.copy(), value.copy())
+            }
+        }
+    }
+    let of = entity_type_with(mut vm, kind)
+    let made = try unborn(mut vm, of, level, Tag.Compound(own_part))
+    if made == NULL {
+        return NULL
+    }
+    let changed = try (vm.hooks.process_entity)(mut vm, change, made)
+    if changed == NULL {
+        return NULL
+    }
+    if let List(all) = tag.get("Passengers") ?? Tag.End {
+        for one in all {
+            let rider = try load_one(mut vm, one, level, change)
+            if rider != NULL {
+                try seat(mut vm, rider, changed)
+            }
+        }
+    }
+    return changed
+}
+
+// Has one that's in no world yet ride another that isn't.
+fn seat(vm: mut Vm, rider: Ref, on: Ref) ! Thrown {
+    let its = try uuid_of(vm, try craft_of(mut vm, rider))
+    let under = try uuid_of(vm, try craft_of(mut vm, on))
+    let a = vm.host.unborn.position(|u| u.id == its) else return
+    let b = vm.host.unborn.position(|u| u.id == under) else return
+    vm.host.unborn[a].vehicle = some(under)
+    vm.host.unborn[b].riders.push(its)
+}
+
+/// Gives one that isn't in the world yet another ID. One that's there is known by its own.
+//@ net/minecraft/world/entity/Entity.setUUID(Ljava/util/UUID;)V
+pub fn set_uuid(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let mine = try own_state(vm, this)
+    if mine != NULL {
+        vm.put_r(mine, OWN_ID, to)
+        return
+    }
+    let craft = try craft_of(mut vm, this)
+    let was = try uuid_of(vm, craft)
+    let next = Uuid { most: vm.peek_l(to, 0), least: vm.peek_l(to, 1) }
+    if was == next {
+        return
+    }
+    let at = vm.host.unborn.position(|u| u.id == was) else fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't give an entity that's in the world another UUID")
+    if vm.host.entity(next) != none or vm.host.unborn.any(|u| u.id == next) {
+        // Whoever has that ID stays who it is, and this one can't come into the world.
+        vm.host.unborn[at].wanted = some(next)
+        return
+    }
+    vm.host.unborn[at].id = next
+    vm.host.unborn[at].wanted = none
+    for i in 0..vm.host.unborn.len() {
+        if vm.host.unborn[i].vehicle == some(was) {
+            vm.host.unborn[i].vehicle = some(next)
+        }
+        if let place = vm.host.unborn[i].riders.position(|r| r == was) {
+            vm.host.unborn[i].riders[place] = next
+        }
+    }
+    try rename(mut vm, craft, next)
+    try enter(mut vm, craft, this)
+}
+
+/// Puts it into the world with all that ride it, unless one of them has the ID of one that's there.
+//@ net/minecraft/server/level/ServerLevel.tryAddFreshEntityWithPassengers(Lnet/minecraft/world/entity/Entity;)Z
+pub fn try_add_all(vm: mut Vm, this: Ref, entity: Ref) -> bool ! Thrown {
+    for one in try with_riders(mut vm, entity) {
+        let who = try uuid_of(vm, try craft_of(mut vm, one))
+        let wanted = vm.host.unborn.find(|u| u.id == who)?.wanted ?? who
+        if vm.host.entity(wanted) != none and (wanted != who or not vm.host.unborn.any(|u| u.id == who)) {
+            return false
+        }
+    }
+    _ = try add_entity_for(mut vm, this, entity, NULL)
+    return true
+}
+
+// It, then each that rides it with those that ride that one.
+fn with_riders(vm: mut Vm, this: Ref) -> List<Ref> ! Thrown {
+    var all: List<Ref> = [this]
+    let craft = try craft_of(mut vm, this)
+    for rider in try riders(mut vm, craft) {
+        let one = try handle_of(mut vm, rider)
+        all.extend(try with_riders(mut vm, one))
+    }
+    return all
+}
+
+/// The kinds that no world saves.
+const UNSAVED: [str; 4] = ["minecraft:player", "minecraft:fishing_bobber", "minecraft:leash_knot", "minecraft:lightning_bolt"]
+
+//@ net/minecraft/world/entity/EntityType.canSerialize()Z
+pub fn is_saved(vm: Vm, this: Ref) -> bool ! Thrown {
+    let id = try entry_key(vm, this)
+    return not UNSAVED.any(|kind| kind == id)
+}
+
+/// Has it be all that `input` says, and no more what it was where that says nothing. Who it is and who rides
+/// it stay.
+//@ net/minecraft/world/entity/Entity.load(Lnet/minecraft/world/level/storage/ValueInput;)V
+pub fn load(vm: mut Vm, this: Ref, input: Ref) ! Thrown {
+    let new = try values_in(vm, try vm.get_r(input, 0))
+    let craft = try craft_of(mut vm, this)
+    if (try info(mut vm, craft)) == none {
+        return
+    }
+    let who = try uuid_of(vm, craft)
+    let had = try whole(mut vm, craft)
+    var patch = LinkedMap<String, Tag>()
+    var anew: List<(String, Tag)> = []
+    if let Compound(old) = had {
+        for (name, _) in old {
+            if not new.contains(name) and not stays(name) {
+                patch.insert(name.copy(), Tag.End)
+            }
+        }
+    }
+    for (name, value) in new {
+        if stays(name) or had.get(name) == some(value.copy()) {
+            continue
+        }
+        // Merging would leave what the old compound had and this one hasn't.
+        if let Compound(_) = value {
+            anew.push((name.copy(), value.copy()))
+        } else {
+            patch.insert(name.copy(), value.copy())
+        }
+    }
+    if not patch.is_empty() {
+        _ = change_saved(mut vm.host, who, Tag.Compound(patch))
+    }
+    for (name, value) in anew {
+        _ = replace_saved(mut vm.host, who, name.copy(), value.copy())
+    }
+    let given = Tag.Compound(new.copy())
+    if let List(at) = given.get("Pos") ?? Tag.End {
+        if at.len() == 3 and had.get("Pos") != given.get("Pos") {
+            try set_place(mut vm, this, number(at[0]), number(at[1]), number(at[2]))
+        }
+    }
+    if let List(turn) = given.get("Rotation") ?? Tag.End {
+        if turn.len() == 2 and had.get("Rotation") != given.get("Rotation") {
+            try turn_to(mut vm, this, f32.nearest(number(turn[0])), f32.nearest(number(turn[1])))
+        }
+    }
+}
+
+fn number(t: Tag) -> f64 {
+    return t.as_float() ?? 0.0
+}
+
+// What isn't changed as a value: who it is, who rides it, where it is, which has a way of its own, and what
+// Paper keeps beside what Minecraft does.
+fn stays(name: String) -> bool {
+    return ["id", "UUID", "Passengers", "Pos", "Rotation"].any(|n| n == name) or name.starts_with("Paper.") or name.starts_with("Bukkit.") or name.starts_with("Spigot.") or name.starts_with("WorldUUID")
+}
+
+// What a marker has.
+
+/// The two components an entity that's nothing but an entity can have: a plugin's data and its name.
+//@ net/minecraft/world/entity/Marker.get(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;
+pub fn marker_component(vm: mut Vm, this: Ref, kind: Ref) -> Ref ! Thrown {
+    let id = try entry_key(vm, kind)
+    let craft = try craft_of(mut vm, this)
+    if id == "minecraft:custom_data" {
+        let had = (try whole(mut vm, craft)).get("data")?.copy() ?? Tag.Compound(LinkedMap())
+        return new_value(mut vm, MINECRAFT_CUSTOM_DATA, had)
+    }
+    if id == "minecraft:custom_name" {
+        return try custom_name(mut vm, this)
+    }
+    return NULL
+}
+
+// Which way things hang.
+
+//@ net/minecraft/world/entity/decoration/HangingEntity.getDirection()Lnet/minecraft/core/Direction;
+pub fn hanging_direction(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let side = try side_of(mut vm, craft)
+    return known(mut vm, MINECRAFT_DIRECTION, side)
+}
+
+const AROUND: [str; 4] = ["SOUTH", "WEST", "NORTH", "EAST"]
+
+/// Turns it about the block's upright axis, unless it lies on the floor or hangs from the ceiling. What it
+/// gives is the yaw it has then, turned once more the other way.
+//@ net/minecraft/world/entity/decoration/HangingEntity.rotate(Lnet/minecraft/world/level/block/Rotation;)F
+pub fn rotate_hanging(vm: mut Vm, this: Ref, by: Ref) -> f32 ! Thrown {
+    try vm.not_null(by)
+    let quarters: usize = match try constant_name(vm, by) {
+        "CLOCKWISE_90" => 1,
+        "CLOCKWISE_180" => 2,
+        "COUNTERCLOCKWISE_90" => 3,
+        _ => 0,
+    }
+    let craft = try craft_of(mut vm, this)
+    let side = try side_of(mut vm, craft)
+    let from = AROUND.position(|n| side == n) else return f32.nearest(f64((4 - i32.wrap(quarters)) % 4 * 90))
+    let next = (from + quarters) % 4
+    let yaw = f32.nearest(i32.wrap(next) * 90)
+    if quarters != 0 {
+        let face = known(mut vm, BLOCK_FACE, AROUND[next])
+        _ = try set_facing_with(mut vm, craft, face, true)
+        // The server turns one that's there with it.
+        let who = try uuid_of(vm, craft)
+        if vm.host.unborn.any(|u| u.id == who) {
+            try turn_to(mut vm, this, yaw, 0.0f32)
+        }
+    }
+    let within = if yaw >= 180.0f32 { yaw - 360.0f32 } else { yaw }
+    return within + f32.nearest(f64((4 - i32.wrap(quarters)) % 4 * 90))
+}
+
+/// How often the item in it is turned by an eighth, from 0 to 7.
+//@ net/minecraft/world/entity/decoration/ItemFrame.getRotation()I
+pub fn item_turn(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return i32.wrap(try entity_parts.whole(mut vm, craft, "ItemRotation", 0))
+}
+
+//@ net/minecraft/world/entity/decoration/ItemFrame.setRotation(I)V
+pub fn set_item_turn(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let who = try uuid_of(vm, craft)
+    _ = change_saved(mut vm.host, who, tag_of("ItemRotation", Tag.Byte(i8.wrap(to % 8))))
+}
+
+/// What of a move is told as how much more, by its bits.
+//@ net/minecraft/world/entity/Relative.unpack(I)Ljava/util/Set;
+pub fn relatives_in(vm: mut Vm, bits: i32) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    for i in 0..9 {
+        if bits >> i & 1 != 0 {
+            all.push(constant_at(mut vm, MINECRAFT_RELATIVE, i))
+        }
+    }
+    return try new_enum_set(mut vm, MINECRAFT_RELATIVE, all)
+}

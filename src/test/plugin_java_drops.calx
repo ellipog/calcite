@@ -1,0 +1,186 @@
+/// Items a player throws and a hopper takes in, for a converted plugin on a live server (CAL-2835). The
+/// event for a throw has the item before it's in the world, as on Paper, and what the plugin changes of it
+/// is there when it lands. It can also take it away, or have the player keep it.
+module test.plugin_java_drops
+
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{DROP_ALL_ITEMS, DROP_ITEM}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+field Item last
+field Object number
+field Object before
+on PlayerDropItemEvent
+  Item item = e.getItemDrop()
+  ItemStack stack = item.getItemStack()
+  log "drop", e.getPlayer().getName(), stack.getType(), stack.getAmount(), item.getPickupDelay(), item.isValid()
+  last = item
+  number = Integer.valueOf(item.getEntityId())
+  before = String.valueOf(item.isInWorld()).concat(String.valueOf(item.isDead()))
+  if stack.getType().equals(Material.GOLD_INGOT)
+    item.setItemStack(new ItemStack(Material.DIAMOND, 3))
+    item.setPickupDelay(500)
+    item.setCustomName("Treasure")
+    log "now", item.getItemStack().getType(), item.getPickupDelay()
+  end
+  if stack.getType().equals(Material.DIRT)
+    item.remove()
+  end
+  if stack.getType().equals(Material.BEDROCK)
+    e.setCancelled(true)
+  end
+on InventoryPickupItemEvent
+  ItemStack stack = e.getItem().getItemStack()
+  log "hopper", e.getInventory().getType(), stack.getType(), HopperMinecart.class.isInstance(e.getInventory().getHolder())
+  if stack.getType().equals(Material.BEDROCK)
+    e.setCancelled(true)
+  end
+command last
+  log last.isValid(), last.getItemStack().getType(), last.getCustomName()
+command number
+  log before, Integer.valueOf(last.getEntityId()).equals(number), last.isInWorld(), last.isDead()
+command change
+  last.customName(Component.text("Big").decorate(TextDecoration.BOLD))
+  last.setItemStack(new ItemStack(Material.EMERALD, 7))
+  log last.isValid(), last.getItemStack().getType(), last.getItemStack().getAmount()
+  last.customName(Component.text("Small").color(NamedTextColor.GREEN))
+  log last.getCustomName()
+command cloud
+  Player p = sender as Player
+  AreaEffectCloud cloud = p.getWorld().spawnEntity(p.getLocation(), EntityType.AREA_EFFECT_CLOUD) as AreaEffectCloud
+  cloud.addCustomEffect(new PotionEffect(PotionEffectType.SPEED, 100, 1), true)
+  log cloud.hasCustomEffects()
+  cloud.clearCustomEffects()
+  log cloud.hasCustomEffects()
+"#
+
+/// The plugin logged exactly these lines since.
+fn logged(s: mut Server, want: List<str>, what: str) {
+    s.listen()
+    let fine_1 = s.faults.is_empty()
+    let said_1: String = "{what}: faults: {s.faults}"
+    s.want(fine_1, said_1)
+    let got = s.log.map(|l| l.trim_prefix("[drops] ").copy())
+    let fine_2 = got == want.map(|w| String(w))
+    let said_2: String = "{what}: {got}"
+    s.want(fine_2, said_2)
+    s.log.clear()
+}
+
+/// Whether there's an item like this in the world.
+fn lies(s: mut Server, what: String) -> bool {
+    return answer_fast(mut s.rig, "execute if entity @e[type=item,nbt=\{{what}\}]").contains("passed")
+}
+
+/// Ann throws from a hand with five of `item`, one or all of them.
+fn throws(s: mut Server, at: usize, item: str, all: bool) {
+    _ = answer_fast(mut s.rig, "kill @e[type=item]")
+    _ = answer_fast(mut s.rig, "clear Ann")
+    _ = answer_fast(mut s.rig, "item replace entity Ann weapon.mainhand with {item} 5")
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    s.rig.send(at, packet(ServerboundPlayerAction { action: if all { DROP_ALL_ITEMS } else { DROP_ITEM }, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    s.rig.tick_n(2)
+}
+
+/// How many of an item Ann has.
+fn holds(s: mut Server, item: str, count: i32) -> bool {
+    return answer_fast(mut s.rig, "clear Ann {item} 0").contains("Found {count} matching")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Drops.jar")
+    write(jar, plugin_jar("Drops", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "drops.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.console("gamemode survival Ann")
+    s.rig.tick_n(2)
+
+    throws(mut s, ann, "stone", false)
+    logged(mut s, ["drop Ann STONE 1 40 false"], "a stone")
+    let fine_3 = lies(mut s, "Item:\{id:\"minecraft:stone\",count:1\}") and holds(mut s, "stone", 4)
+    let said_3: String = "one stone is on the ground"
+    s.want(fine_3, said_3)
+    _ = s.run(ann, "last")
+    logged(mut s, ["true STONE null"], "the item it kept is the one in the world")
+    _ = s.run(ann, "number")
+    logged(mut s, ["falsefalse true true false"], "it had its number before it was there")
+
+    // An item that lies there already becomes another, and its second name has nothing of the first.
+    _ = s.run(ann, "change")
+    logged(mut s, ["true EMERALD 7", "§aSmall"], "a changed item")
+    s.rig.tick_n(2)
+    let has_changed = lies(mut s, "Item:\{id:\"minecraft:emerald\",count:7\}") and not lies(mut s, "Item:\{id:\"minecraft:stone\"\}")
+    s.want(has_changed, "seven emeralds lie there")
+    let is_named = lies(mut s, "CustomName:\{text:\"Small\",color:\"green\"\}") and not lies(mut s, "CustomName:\{bold:1b\}")
+    s.want(is_named, "its name is green and not bold")
+    _ = s.run(ann, "cloud")
+    logged(mut s, ["true", "false"], "a cloud whose effects are taken")
+
+    throws(mut s, ann, "gold_ingot", true)
+    logged(mut s, ["drop Ann GOLD_INGOT 5 40 false", "now DIAMOND 500"], "gold")
+    let fine_4 = lies(mut s, "Item:\{id:\"minecraft:diamond\",count:3\}") and not lies(mut s, "Item:\{id:\"minecraft:gold_ingot\"\}")
+    let said_4: String = "it's diamonds now"
+    s.want(fine_4, said_4)
+    _ = s.run(ann, "last")
+    logged(mut s, ["true DIAMOND Treasure"], "with its name")
+
+    throws(mut s, ann, "dirt", false)
+    logged(mut s, ["drop Ann DIRT 1 40 false"], "dirt")
+    let fine_5 = not lies(mut s, "Item:\{id:\"minecraft:dirt\"\}") and holds(mut s, "dirt", 4)
+    let said_5: String = "the plugin took it"
+    s.want(fine_5, said_5)
+    throws(mut s, ann, "bedrock", false)
+    logged(mut s, ["drop Ann BEDROCK 1 40 false"], "bedrock")
+    let fine_6 = not lies(mut s, "Item:\{id:\"minecraft:bedrock\"\}") and holds(mut s, "bedrock", 5)
+    let said_6: String = "she keeps it"
+    s.want(fine_6, said_6)
+
+    // A hopper asks for each item, and again and again for one it doesn't get. So does a minecart with one.
+    _ = answer_fast(mut s.rig, "execute at Ann run setblock ~3 ~ ~3 hopper")
+    for (item, stays, in_cart) in [("stone", false, false), ("bedrock", true, false), ("stone", false, true), ("bedrock", true, true)] {
+        if in_cart and not stays {
+            _ = answer_fast(mut s.rig, "execute at Ann run setblock ~3 ~ ~3 air")
+            _ = answer_fast(mut s.rig, "execute at Ann run summon hopper_minecart ~3 ~ ~3")
+        }
+        _ = answer_fast(mut s.rig, "kill @e[type=item]")
+        _ = answer_fast(mut s.rig, "execute at Ann run summon item ~3 ~1.1 ~3 \{Item:\{id:\"minecraft:{item}\",count:1\}\}")
+        s.rig.tick_n(30)
+        s.listen()
+        let fine_7 = s.faults.is_empty()
+        let said_7: String = "{item}: faults: {s.faults}"
+        s.want(fine_7, said_7)
+        let asked = s.log.filter(|l| l.contains("hopper HOPPER {item.to_upper_root()} {in_cart}")).len()
+        let there = lies(mut s, "Item:\{id:\"minecraft:{item}\"\}")
+        let fine_8 = asked == s.log.len() and (if stays { asked > 1 } else { asked == 1 })
+        let said_8: String = "{item}: {s.log}, and it {if there { "lies there" } else { "is gone" }}"
+        s.want(fine_8, said_8)
+        let fine_9 = there == stays
+        let said_9: String = "{item} {if stays { "stays" } else { "goes in" }}"
+        s.want(fine_9, said_9)
+        s.log.clear()
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,0 +1,351 @@
+module jrt.minecraft_items
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_looks.{tool_on}
+import jrt.classes.{MINECRAFT_CUSTOM_DATA, MINECRAFT_DYED_COLOR, MINECRAFT_DYE_COLOR, MINECRAFT_ENCHANTMENTS, MINECRAFT_LORE, MINECRAFT_POTION_CONTENTS, MINECRAFT_RARITY, MINECRAFT_TOOLTIP, MINECRAFT_UNIT, MINECRAFT_BUNDLE_CONTENTS, BYTE_BUF, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, MINECRAFT_COMPONENT, MINECRAFT_COMPONENT_TYPE, MINECRAFT_EQUIPMENT_SLOT, MINECRAFT_EQUIPPABLE, MINECRAFT_IDENTIFIER, MINECRAFT_ITEM_STACK, MINECRAFT_MODEL_DATA, NO_SUCH_FIELD_ERROR, STACK_CODEC, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.component.{each}
+import jrt.component_names.{BARE, component_id, component_ids}
+import jrt.component_types.{held, known, put_data, unset_data}
+import jrt.component_values.{new_value, to_java, to_tag, value_tag}
+import jrt.entries.{entry_key}
+import jrt.enums_bukkit.{constant_name, find_constant}
+import jrt.minecraft_blocks.{NUMBER}
+import jrt.minecraft_ids.{id_in, identifier}
+import jrt.minecraft_packets.{Body, Reader, fill}
+import jrt.minecraft_profiles.{profile_as_tag, profile_from_tag}
+import jrt.minecraft_registries.{COMPONENT_TYPES, thing_in}
+import jrt.minecraft_text.{adventure_text, minecraft_text}
+import jrt.netty.{add_bytes, reader, rest_of, set_reader, skip}
+import jrt.packet_ids as packets
+import jrt.slots.{new_server_item, stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Minecraft's item stacks. Each is around one of Bukkit's, which has the item, so what's done to the one is
+// done to the other.
+
+/// The place of Bukkit's stack.
+pub const OF: usize = 0
+
+/// The component of a head with whose it is.
+const PROFILE: str = "minecraft:profile"
+
+pub fn around(vm: mut Vm, stack: own Stack) -> Ref {
+    let craft = new_server_item(mut vm, stack)
+    return item_around(mut vm, craft)
+}
+
+/// The one for a stack of Bukkit's, which stays the one that's changed.
+//@ org/bukkit/craftbukkit/inventory/CraftItemStack.handle:Lnet/minecraft/world/item/ItemStack;
+pub fn item_around(vm: mut Vm, craft: Ref) -> Ref {
+    let made = vm.new_object(MINECRAFT_ITEM_STACK)
+    vm.put_r(made, OF, craft)
+    return made
+}
+
+/// The item in one of Minecraft's stacks.
+pub fn item_in(vm: Vm, this: Ref) -> Stack ! Thrown {
+    return try stack_of(vm, try vm.get_r(this, OF))
+}
+
+/// One with the same item, or with none for null.
+//@ org/bukkit/craftbukkit/inventory/CraftItemStack.asNMSCopy(Lorg/bukkit/inventory/ItemStack;)Lnet/minecraft/world/item/ItemStack;
+//@ net/minecraft/world/item/ItemStack.fromBukkitCopy(Lorg/bukkit/inventory/ItemStack;)Lnet/minecraft/world/item/ItemStack;
+pub fn from_bukkit(vm: mut Vm, item: Ref) -> Ref ! Thrown {
+    let stack = if item == NULL { Stack() } else { try stack_of(vm, item) }
+    return around(mut vm, stack)
+}
+
+//@ org/bukkit/craftbukkit/inventory/CraftItemStack.asBukkitCopy(Lnet/minecraft/world/item/ItemStack;)Lorg/bukkit/inventory/ItemStack;
+pub fn to_bukkit(vm: mut Vm, item: Ref) -> Ref ! Thrown {
+    let stack = try item_in(vm, item)
+    return new_server_item(mut vm, stack)
+}
+
+/// Bukkit's stack for the same item.
+//@ org/bukkit/craftbukkit/inventory/CraftItemStack.asCraftMirror(Lnet/minecraft/world/item/ItemStack;)Lorg/bukkit/craftbukkit/inventory/CraftItemStack;
+//@ org/bukkit/craftbukkit/inventory/CraftItemStack.asBukkitMirror(Lnet/minecraft/world/item/ItemStack;)Lorg/bukkit/inventory/ItemStack;
+pub fn mirror(vm: Vm, item: Ref) -> Ref ! Thrown {
+    return try vm.get_r(item, OF)
+}
+
+//@ net/minecraft/world/item/ItemStack.copy()Lnet/minecraft/world/item/ItemStack;
+//@ net/minecraft/world/item/ItemStack.cloneItemStack()Lnet/minecraft/world/item/ItemStack;
+pub fn copy_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let stack = try item_in(vm, this)
+    return around(mut vm, stack)
+}
+
+/// How fast it breaks a block, without its enchantments.
+//@ net/minecraft/world/item/ItemStack.getDestroySpeed(Lnet/minecraft/world/level/block/state/BlockState;)F
+pub fn destroy_speed(vm: mut Vm, this: Ref, state: Ref) -> f32 ! Thrown {
+    let stack = try item_in(vm, this)
+    let number = try vm.get_i(state, NUMBER)
+    return tool_on(mut vm, number, stack, false).0
+}
+
+// An item's components.
+
+//@ net/minecraft/core/component/DataComponents.*:Lnet/minecraft/core/component/DataComponentType;
+pub fn component_constant(vm: mut Vm, field: String) -> Ref ! Thrown {
+    let id = "minecraft:{component_id(field.to_lower_root())}"
+    if not component_ids().contains(id) {
+        fail vm.raise(NO_SUCH_FIELD_ERROR, field)
+    }
+    return thing_in(mut vm, COMPONENT_TYPES, id)
+}
+
+fn component_named(vm: Vm, which: Ref) -> String ! Thrown {
+    try vm.not_null(which)
+    return try entry_key(vm, try vm.cast(which, MINECRAFT_COMPONENT_TYPE))
+}
+
+// Minecraft's class of a component's value that's as the server has it, or 0.
+fn whole_class(id: String) -> i32 {
+    return match id {
+        "minecraft:bundle_contents" => MINECRAFT_BUNDLE_CONTENTS,
+        "minecraft:custom_model_data" => MINECRAFT_MODEL_DATA,
+        "minecraft:equippable" => MINECRAFT_EQUIPPABLE,
+        "minecraft:custom_data" | "minecraft:bucket_entity_data" => MINECRAFT_CUSTOM_DATA,
+        "minecraft:lore" => MINECRAFT_LORE,
+        "minecraft:dyed_color" => MINECRAFT_DYED_COLOR,
+        "minecraft:tooltip_display" => MINECRAFT_TOOLTIP,
+        "minecraft:enchantments" | "minecraft:stored_enchantments" => MINECRAFT_ENCHANTMENTS,
+        "minecraft:potion_contents" => MINECRAFT_POTION_CONTENTS,
+        _ => 0,
+    }
+}
+
+// The kind of a component's value where the library has it as Minecraft does: a text, a name, a number, a yes or
+// no, a colour, how rare it is, nothing but that it's there, or one of the classes above. Paper's classes for the
+// others aren't Minecraft's.
+fn kind_had(id: String) -> String? {
+    let name = id.trim_prefix("minecraft:")
+    if whole_class(id) != 0 or id == PROFILE {
+        return some(String("whole"))
+    }
+    if BARE.split(" ").contains(name) {
+        return some(String("bare"))
+    }
+    let (_, kind) = known(name.copy()) else return none
+    return if "int float bool component key rarity dye".split(" ").contains(kind) { some(kind) } else { none }
+}
+
+// The ID and the kind of a component whose value the library has.
+fn plain_kind(vm: mut Vm, which: Ref) -> (String, String) ! Thrown {
+    let id = try component_named(vm, which)
+    if let kind = kind_had(id) {
+        return (id, kind)
+    }
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite has no value for Minecraft's component {id} yet")
+}
+
+/// Minecraft's own value of the component `id` for what's saved of it, or none where the library hasn't its
+/// class.
+pub fn value_of(vm: mut Vm, id: String, tag: Tag) -> Ref? ! Thrown {
+    let kind = kind_had(id) else return none
+    return some(try value_from(mut vm, id, kind, tag))
+}
+
+// What the stack has of a component, or null.
+fn value_in(vm: mut Vm, stack: Stack, id: String, kind: String) -> Ref ! Thrown {
+    let tag = held(mut vm, stack, id) else return NULL
+    return try value_from(mut vm, id, kind, tag)
+}
+
+fn value_from(vm: mut Vm, id: String, kind: String, tag: Tag) -> Ref ! Thrown {
+    if id == PROFILE {
+        return profile_from_tag(mut vm, tag)
+    }
+    let class = whole_class(id)
+    if class != 0 {
+        return new_value(mut vm, class, tag)
+    }
+    match kind {
+        "bare" => return find_constant(mut vm, MINECRAFT_UNIT, "INSTANCE"),
+        "rarity" => return find_constant(mut vm, MINECRAFT_RARITY, (tag.as_str() ?? "common").to_upper_root()),
+        "dye" => return find_constant(mut vm, MINECRAFT_DYE_COLOR, (tag.as_str() ?? "white").to_upper_root()),
+        "key" => return identifier(mut vm, tag.as_str() ?? ""),
+        _ => {},
+    }
+    let had = try to_java(mut vm, kind, tag)
+    return if kind == "component" { minecraft_text(mut vm, had) } else { had }
+}
+
+//@ net/minecraft/world/item/ItemStack.has(Lnet/minecraft/core/component/DataComponentType;)Z
+pub fn has_component(vm: mut Vm, this: Ref, which: Ref) -> bool ! Thrown {
+    let id = try component_named(vm, which)
+    let stack = try item_in(vm, this)
+    return held(mut vm, stack, id) != none
+}
+
+/// A component's value, or null.
+//@ net/minecraft/world/item/ItemStack.get(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;
+pub fn get_component(vm: mut Vm, this: Ref, which: Ref) -> Ref ! Thrown {
+    let stack = try item_in(vm, this)
+    let id = try component_named(vm, which)
+    if held(mut vm, stack, id) == none {
+        return NULL
+    }
+    let (_, kind) = try plain_kind(mut vm, which)
+    return try value_in(mut vm, stack, id, kind)
+}
+
+//@ net/minecraft/world/item/ItemStack.getOrDefault(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn get_component_or(vm: mut Vm, this: Ref, which: Ref, otherwise: Ref) -> Ref ! Thrown {
+    let found = try get_component(mut vm, this, which)
+    return if found == NULL { otherwise } else { found }
+}
+
+/// A component's ID, and a value of Minecraft's for it as the server has it.
+pub fn part_from(vm: mut Vm, which: Ref, value: Ref) -> (String, Tag) ! Thrown {
+    let (id, kind) = try plain_kind(mut vm, which)
+    try vm.not_null(value)
+    let class = whole_class(id)
+    if class != 0 {
+        return (id, try value_tag(vm, try vm.cast(value, class)))
+    }
+    if id == PROFILE {
+        return (id, try profile_as_tag(vm, value))
+    }
+    match kind {
+        "bare" => {
+            _ = try vm.cast(value, MINECRAFT_UNIT)
+            return (id, Tag.Compound(LinkedMap()))
+        },
+        "rarity" | "dye" => {
+            let its = try vm.cast(value, if kind == "dye" { MINECRAFT_DYE_COLOR } else { MINECRAFT_RARITY })
+            return (id, Tag.String((try constant_name(vm, its)).to_lower_root()))
+        },
+        "key" => return (id, Tag.String(try id_in(vm, try vm.cast(value, MINECRAFT_IDENTIFIER)))),
+        _ => {},
+    }
+    let given = if kind == "component" { try adventure_text(vm, try vm.cast(value, MINECRAFT_COMPONENT)) } else { value }
+    return (id, try to_tag(mut vm, kind, given))
+}
+
+/// Takes a component off, its kind's too, and gives what it was.
+//@ net/minecraft/world/item/ItemStack.remove(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;
+pub fn remove_component(vm: mut Vm, this: Ref, which: Ref) -> Ref ! Thrown {
+    return try set_component(mut vm, this, which, NULL)
+}
+
+/// Sets a component, or takes it out for null, and gives what it was.
+//@ net/minecraft/world/item/ItemStack.set(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn set_component(vm: mut Vm, this: Ref, which: Ref, value: Ref) -> Ref ! Thrown {
+    let (id, kind) = try plain_kind(mut vm, which)
+    let stack = try item_in(vm, this)
+    let had = try value_in(mut vm, stack, id, kind)
+    let craft = try vm.get_r(this, OF)
+    if value == NULL {
+        try unset_data(mut vm, craft, which)
+        return had
+    }
+    let (_, tag) = try part_from(mut vm, which, value)
+    try put_data(mut vm, craft, which, tag)
+    return had
+}
+
+// Items in packets.
+
+/// What a packet has of one of Minecraft's stacks.
+pub fn item_bytes(vm: mut Vm, item: Ref) -> List<u8> ! Thrown {
+    try vm.not_null(item)
+    _ = try vm.cast(item, MINECRAFT_ITEM_STACK)
+    let stack = try item_in(vm, item)
+    if stack.is_empty() {
+        return [0]
+    }
+    if let bytes = vm.host.bags.packed(stack) {
+        return bytes
+    }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "the server can't write {stack.count} {stack.id} in a packet")
+}
+
+/// The stack that a packet has where `bytes` begin.
+pub fn item_from(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+    return (try item_of(mut vm, bytes)).0
+}
+
+/// That stack, and how many of the bytes it took.
+pub fn item_of(vm: mut Vm, bytes: List<u8>) -> (Ref, usize) ! Thrown {
+    let (stack, n) = vm.host.bags.unpacked(bytes) else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "the packet has no item there")
+    return (around(mut vm, stack ?? Stack()), n)
+}
+
+/// What reads and writes a slot of a packet, which an empty stack can be in too.
+//@ net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC:Lnet/minecraft/network/codec/StreamCodec;
+pub fn slot_codec(vm: mut Vm) -> Ref {
+    return vm.single(STACK_CODEC)
+}
+
+/// The next stack in the buffer, after which it's read.
+//@ calcite/StackCodec.decode(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn decode_stack(vm: mut Vm, _this: Ref, buffer: Ref) -> Ref ! Thrown {
+    let from = try vm.cast(buffer, BYTE_BUF)
+    let at = try reader(vm, from)
+    let bytes = try rest_of(mut vm, from)
+    _ = try set_reader(mut vm, from, at)
+    let (made, n) = try item_of(mut vm, bytes.map(|b| u8.wrap(b)))
+    _ = try skip(mut vm, from, i32.wrap(n))
+    return made
+}
+
+//@ calcite/StackCodec.encode(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn encode_stack(vm: mut Vm, _this: Ref, buffer: Ref, item: Ref) ! Thrown {
+    let bytes = try item_bytes(mut vm, item)
+    let into = try vm.cast(buffer, BYTE_BUF)
+    try add_bytes(mut vm, into, bytes.map(|b| i8.wrap(b)))
+}
+
+/// The slot of an armour piece or a hand with the name Minecraft has for it, such as `mainhand`.
+//@ net/minecraft/world/entity/EquipmentSlot.byName(Ljava/lang/String;)Lnet/minecraft/world/entity/EquipmentSlot;
+pub fn slot_by_name(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = if name == NULL { String("null") } else { try vm.text(name) }
+    let found = if text == text.to_lower_root() { find_constant(mut vm, MINECRAFT_EQUIPMENT_SLOT, text.to_upper_root()) } else { NULL }
+    if found == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid slot '{text}'")
+    }
+    return found
+}
+
+/// What an entity wears and holds, as pairs of a slot and a stack. Each slot but the last says that there's
+/// another after it.
+//@ net/minecraft/network/protocol/game/ClientboundSetEquipmentPacket.<init>(ILjava/util/List;)V
+pub fn new_equipment(vm: mut Vm, this: Ref, entity: i32, worn: Ref) ! Thrown {
+    var body = Body {}
+    body.varint(entity)
+    try put_worn(mut vm, mut body, worn)
+    fill(mut vm, this, packets.CLIENTBOUND_SET_EQUIPMENT, body)
+}
+
+/// Writes a stack as most packets have one.
+pub fn put_item(vm: mut Vm, out: mut Body, item: Ref) ! Thrown {
+    let stack = try vm.cast(item, MINECRAFT_ITEM_STACK)
+    out.plain(try item_bytes(mut vm, stack))
+}
+
+/// The next stack of a packet.
+pub fn next_item(vm: mut Vm, r: mut Reader) -> Ref ! Thrown {
+    // Most slots of a menu are empty.
+    if r.at < r.bytes.len() and r.bytes[r.at] == 0 {
+        _ = r.byte()
+        return around(mut vm, Stack())
+    }
+    let (item, took) = try item_of(mut vm, r.bytes[r.at..].copy())
+    r.skip(took)
+    return item
+}
+
+pub fn put_worn(vm: mut Vm, out: mut Body, worn: Ref) ! Thrown {
+    try vm.not_null(worn)
+    let all = try each(mut vm, worn)
+    for (n, pair) in all.enumerate() {
+        let slot = try (vm.hooks.pair_first)(mut vm, pair)
+        let at = try vm.get_i(try vm.cast(slot, MINECRAFT_EQUIPMENT_SLOT), 0)
+        out.byte(if n + 1 < all.len() { at | 128 } else { at })
+        let item = try (vm.hooks.pair_second)(mut vm, pair)
+        try put_item(mut vm, mut out, item)
+    }
+}

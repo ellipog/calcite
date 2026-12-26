@@ -1,0 +1,176 @@
+/// The levels plugins hear an event at, `event_levels` (CAL-2835), natively and on Wasmtime: they go by level over all
+/// plugins, within one in the order they came, and levels of one plugin with nobody in between are one call. They can
+/// change while the server runs, and an empty set has the plugin not called. A plugin that says none is called as ever.
+module test.plugin_event_levels
+
+import plugin.abi_v1.{CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, SCOPE_GLOBAL, SCOPE_REGION}
+import plugin.isolation.{Budget}
+import plugin.loader.{Notice, PluginHost}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, plugin_host}
+
+const FIRST: u32 = 1
+const NORMAL: u32 = 4
+const LATE: u32 = 8
+const MONITOR: u32 = 32
+
+/// Logs the levels of each call, and whether the event is cancelled by then. A task has it say others, and cancel or not.
+const LEVELED: str = ##"
+import calcite.abi
+import calcite.{CALL_KIND_EVENT, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_SWING, LOG_LEVEL_INFO, PRIORITY_NORMAL, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND}
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    var handle: u64 = 0
+    if abi.event_subscribe(ctx, EVENT_PLAYER_MOVE_BLOCK, PRIORITY_NORMAL, mut handle) != 0 { return -1 }
+    if abi.event_levels(ctx, EVENT_PLAYER_MOVE_BLOCK, 64) != STATUS_BAD_ARGUMENT { return -2 }
+    if abi.event_levels(ctx, 0x4000_0001, 1) != STATUS_BAD_ARGUMENT { return -3 }
+    if abi.event_levels(ctx, EVENT_PLAYER_SWING, 1) != STATUS_NOT_FOUND { return -4 }
+    return abi.event_levels(ctx, EVENT_PLAYER_MOVE_BLOCK, @SET@)
+}
+
+@export_c("calcite_v1_on_unload")
+fn on_unload(_ctx: u64) -> i32 { return 0 }
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, kind: u32, target: u64, _input_len: u32) -> i32 {
+    if kind == CALL_KIND_TASK { return abi.event_levels(ctx, EVENT_PLAYER_MOVE_BLOCK, u32.wrap(target)) }
+    if kind != CALL_KIND_EVENT or u32.wrap(target) != EVENT_PLAYER_MOVE_BLOCK { return -5 }
+    let levels = u32.wrap(target >> 40)
+    let status = abi.log(ctx, LOG_LEVEL_INFO, "{levels} {abi.event_cancelled(ctx)}")
+    if status < 0 { return status }
+    return if levels & 1 != 0 { abi.event_cancel(ctx, true) } else { 0 }
+}
+"##
+
+/// One with a handler as the SDK has them, at `normal`.
+const USUAL: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "middle", api: "1.27")
+pub struct Middle {
+    moved: Moved
+}
+
+@on("player_move_block")
+pub fn moved(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "usual {try ctx.event_cancelled()}")
+}
+"##
+
+/// The same, and it says levels.
+const HANDLER: str = ##"
+import calcite.{AbiError, EVENT_LEVEL_FIRST, EVENT_LEVEL_LAST, EVENT_PLAYER_MOVE_BLOCK, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "handler", api: "1.27")
+pub struct Handler {
+    moved: Moved
+    says: Says
+}
+
+pub struct Says {}
+
+impl Part for Says {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.event_levels(EVENT_PLAYER_MOVE_BLOCK, EVENT_LEVEL_FIRST | EVENT_LEVEL_LAST)
+    }
+}
+
+@on("player_move_block")
+pub fn moved(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "handled")
+}
+"##
+
+// What the plugins log as a player moves, in order.
+fn moves(host: mut PluginHost) -> String {
+    _ = host.take_notices()
+    _ = host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, [10, 0])
+    var out = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Log(id, _, text) => out.push("{id} {text}"),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out.join(", ")
+}
+
+fn says(host: mut PluginHost, id: str, set: u32) {
+    let at = host.find(id)!
+    assert(host.call(at, "says", SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, u64(set), []).status == some(0), "{id} says {set}")
+}
+
+fn is(got: String, want: str, about: str) {
+    assert(got == want, "{about}: {got}")
+}
+
+fn exercise(dir: String, wasm: bool) {
+    var host = plugin_host(dir.copy(), ["alpha", "handler", "middle", "zulu"], wasm: wasm)
+    // `alpha` begins with normal and monitor, `zulu` with none, and `handler` with the first and the last.
+    says(mut host, "zulu", 0)
+    is(moves(mut host), "handler handled, alpha 4 0, middle usual false, handler handled, alpha 32 0", "as they loaded")
+    // With nobody in between it's one call.
+    says(mut host, "alpha", LATE | MONITOR | 16)
+    is(moves(mut host), "handler handled, middle usual false, alpha 8 0, handler handled, alpha 48 0", "the last one came before")
+    says(mut host, "alpha", LATE | NORMAL)
+    is(moves(mut host), "handler handled, middle usual false, alpha 12 0, handler handled", "one call for two")
+    // Whoever comes later at a level goes after those who were there.
+    says(mut host, "zulu", NORMAL)
+    is(moves(mut host), "handler handled, middle usual false, alpha 4 0, zulu 4 0, alpha 8 0, handler handled", "another in between")
+    says(mut host, "alpha", 0)
+    says(mut host, "alpha", NORMAL)
+    is(moves(mut host), "handler handled, middle usual false, zulu 4 0, alpha 4 0, handler handled", "gone and back again")
+    // Saying the same again changes nothing.
+    says(mut host, "zulu", NORMAL)
+    is(moves(mut host), "handler handled, middle usual false, zulu 4 0, alpha 4 0, handler handled", "the same again")
+    // A refusal is heard by all that come later, whatever order they loaded in.
+    says(mut host, "zulu", FIRST)
+    says(mut host, "alpha", MONITOR)
+    is(moves(mut host), "handler handled, zulu 1 0, middle usual true, handler handled, alpha 32 1", "refused first")
+    says(mut host, "alpha", 0)
+    says(mut host, "zulu", 0)
+    is(moves(mut host), "handler handled, middle usual false, handler handled", "nobody else")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_EVENT_LEVELS_DIR") {
+        exercise(dir, variable("CALCITE_EVENT_LEVELS_WASM") != none)
+        println("ok")
+        return
+    }
+    let prebuilt = variable("CALCITE_EVENT_LEVELS_FIXTURES")
+    let publish = "CALCITE_BUILD_EVENT_LEVELS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["alpha", "handler", "middle", "zulu"]) {
+        let wasm = runtime == "wasm"
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            for (id, code) in [("alpha", LEVELED.replace("@SET@", "36")), ("handler", String(HANDLER)), ("middle", String(USUAL)), ("zulu", LEVELED.replace("@SET@", "2"))] {
+                assert(build_plugin(dir.copy(), id, code, "\"events\"", wasm, "1.27"), "building {id} needs calx")
+            }
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            var cmd = Command.new(current_exe()).arg("plugin_event_levels").env("CALCITE_EVENT_LEVELS_DIR", dir.copy())
+            if wasm { cmd = cmd.env("CALCITE_EVENT_LEVELS_WASM", "1") }
+            let child = cmd.output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

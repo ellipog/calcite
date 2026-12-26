@@ -1,0 +1,758 @@
+// `HttpServer` on the stand-in for a server: clients that this plays, handlers of a plugin's own, on the server's own thread
+// `HTTP-Dispatcher` and on an Executor's, and what goes over the wire.
+import code.{start}
+import jrt.addresses.{new_socket}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{charset_of, new_byte_array}
+import jrt.classes.{BASIC_AUTHENTICATOR, BEFORE_FILTER, BYTE_ARRAY_INPUT_STREAM, HTTP_DISPATCHER, HTTP_FILTER, HTTP_PRINCIPAL, HTTP_TASK, ILLEGAL_STATE_EXCEPTION, PACKAGE, STRING_ARRAY, THREAD, UTF_8}
+import jrt.connections.{header_date}
+import jrt.http_exchange as exchanges
+import jrt.http_filters as filters
+import jrt.http_head.{Reading, read_chunk_size, read_head}
+import jrt.http_headers as headers
+import jrt.http_server as web
+import jrt.https_server as secure
+import jrt.jobs.{current, run_due}
+import jrt.object.{text_of}
+import jrt.outside.{SocketNews}
+import jrt.pools
+import jrt.streams_io
+import jrt.threads.{thread_name, thread_run, thread_sleep}
+import jrt.vm.{MESSAGE, Vm}
+import std.memory.{Global}
+
+fn main() {
+    heads()
+    names_of_headers()
+    exchanges_and_connections()
+    bodies()
+    pieces()
+    word_for_word()
+    slow_ones()
+    guards_and_filters()
+    on_an_executor()
+    states()
+    println("http_server: all passed")
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn is(got: String, want: String, what: str) {
+    assert(got == want, "{what}\n got  {got}\n want {want}")
+}
+
+fn trouble(vm: mut Vm, e: Thrown) -> String {
+    let caught = vm.caught(e)
+    let message = vm.peek_r(caught, MESSAGE)
+    return "{vm.class_name(vm.class_at(caught))}: {if message == NULL { String("null") } else { vm.text(message)! }}"
+}
+
+// What a request says before its body, with no server.
+fn heads() {
+    let whole = "GET /a?b=c HTTP/1.1\r\nHost: x\r\nX-Two:  a b \t\r\nEmpty:\r\n\r\nrest"
+    for n in 0..whole.len() - 4 {
+        if let Reading.More = read_head(whole[..n].to_bytes()) {} else { panic("{n} bytes aren't all of it") }
+    }
+    let Reading.Whole(head) = read_head(whole.to_bytes()) else panic("no head")
+    assert(head.method == "GET" and head.target == "/a?b=c" and head.protocol == "HTTP/1.1" and head.size == whole.len() - 4)
+    is(head.lines.map(|l| "{l.name}={l.value};").join(""), "Host=x;X-Two=a b;Empty=;", "the headers")
+    for (said, why) in [
+        ("GET /\r\n\r\n", "no protocol"), ("GET / HTTP/1.1 x\r\n\r\n", "a fourth word"), ("G,T / HTTP/1.1\r\n\r\n", "a comma"), ("GET / FTP/1.1\r\n\r\n", "another protocol"),
+        ("GET / HTTP/1.1\r\nno colon\r\n\r\n", "no colon"), ("GET / HTTP/1.1\r\na b: c\r\n\r\n", "a space in a name"), ("GET / HTTP/1.1\r\n: c\r\n\r\n", "no name"), ("GET / HTTP/1.1\r\n a: c\r\n\r\n", "a space first"),
+    ] {
+        if let Reading.Wrong(_) = read_head(String(said).to_bytes()) {} else { panic("{why} reads") }
+    }
+    let Reading.Whole(loose) = read_head("\r\nGET / HTTP/1.0\nA: \u{e6}\n b\n\n".to_bytes()) else panic("lines without a carriage return")
+    // Each byte is a char, as it came.
+    is("{loose.lines[0].value}|{loose.protocol}", "\u{c3}\u{a6} b|HTTP/1.0", "a value over two lines")
+    var many = String("GET / HTTP/1.1\r\n")
+    for i in 0..201 {
+        many.push_str("h{i}: x\r\n")
+    }
+    if let Reading.TooMuch = read_head("{many}\r\n".to_bytes()) {} else { panic("201 headers") }
+    if let Reading.TooMuch = read_head("GET /{"x".repeat(400000)}".to_bytes()) {} else { panic("a very long line") }
+
+    for (said, wants) in [("5\r\n", "5 3"), ("1aF;x=y\r\n", "431 9"), ("0\r\n", "0 3"), ("5", "more"), ("\r\n", "wrong"), ("x\r\n", "wrong"), ("3 \r\n", "wrong"), ("3 ;x\r\n", "wrong"), ("0003;x\r\n", "3 8"), ("-1\r\n", "wrong"), ("fffffffffffffffff\r\n", "wrong")] {
+        let got = match read_chunk_size(String(said).to_bytes()) {
+            More => String("more"),
+            Wrong => String("wrong"),
+            Size(n, taken) => "{n} {taken}",
+        }
+        is(got, wants, said)
+    }
+}
+
+fn text(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { String("null") } else { text_of(mut vm, o)! }
+}
+
+fn names_of_headers() {
+    var vm = start()
+    let h = headers.new_headers(mut vm)
+    let a1 = t(mut vm, "x-FIRST")
+    let a2 = t(mut vm, "1")
+    headers.add(mut vm, h, a1, a2)!
+    let a3 = t(mut vm, "X-first")
+    let a4 = t(mut vm, "2")
+    headers.add(mut vm, h, a3, a4)!
+    let a5 = t(mut vm, "content-TYPE")
+    let a6 = t(mut vm, "a/b")
+    headers.set(mut vm, h, a5, a6)!
+    let a7 = t(mut vm, "X-FIRST")
+    let a8 = headers.get_first(mut vm, h, a7)!
+    is(text(mut vm, a8), "1", "getFirst")
+    let a9 = t(mut vm, "x-first")
+    let a10 = headers.get(mut vm, h, a9)!
+    is(text(mut vm, a10), "[1, 2]", "get")
+    let a11 = t(mut vm, "none")
+    let a12 = headers.get_first(mut vm, h, a11)!
+    is(text(mut vm, a12), "null", "one that isn't there")
+    var lines = headers.lines_of(mut vm, h)!.map(|l| "{l.0}: {l.1}")
+    lines.sort()
+    is(lines.join("|"), "Content-type: a/b|X-first: 1|X-first: 2", "the lines")
+    let a13 = t(mut vm, "X-first")
+    let a14 = t(mut vm, "3")
+    headers.set(mut vm, h, a13, a14)!
+    let a15 = t(mut vm, "x-first")
+    let a16 = headers.get(mut vm, h, a15)!
+    is(text(mut vm, a16), "[3]", "set")
+    let a17 = t(mut vm, "CONTENT-type")
+    assert(headers.contains(mut vm, h, a17)!)
+    let a18 = t(mut vm, "CONTENT-type")
+    let a19 = headers.remove(mut vm, h, a18)!
+    is(text(mut vm, a19), "[a/b]", "remove")
+    // Nobody gets to write headers of their own through a value.
+    let a20 = t(mut vm, "Location")
+    let a21 = t(mut vm, "/x\r\nSet-Cookie: a=b")
+    if let err(e) = headers.set(mut vm, h, a20, a21) { is(trouble(mut vm, e), "java.lang.IllegalArgumentException: No whitespace found after CRLF in header", "a header in a header") } else { panic("a header in a header") }
+    for (value, why) in [("a\rb", "Illegal CR found in header"), ("a\nb", "Illegal LF found in header"), ("a\r\n", "No whitespace found after CRLF in header"), ("a\r", "Illegal CR found in header")] {
+        let name = t(mut vm, "A")
+        let given = t(mut vm, value)
+        if let err(e) = headers.set(mut vm, h, name, given) { is(trouble(mut vm, e), "java.lang.IllegalArgumentException: {why}", why) } else { panic(why) }
+    }
+    let folded_name = t(mut vm, "folded")
+    let folded_value = t(mut vm, "b\r\n c")
+    headers.set(mut vm, h, folded_name, folded_value)!
+    let a22 = t(mut vm, "A\nB")
+    let a23 = t(mut vm, "x")
+    if let err(e) = headers.add(mut vm, h, a22, a23) { is(trouble(mut vm, e), "java.lang.IllegalArgumentException: Illegal LF found in header", "a line end in a name") } else { panic("a line end in a name") }
+    let a24 = t(mut vm, "A")
+    if let err(e) = headers.add(mut vm, h, a24, NULL) { is(trouble(mut vm, e), "java.lang.NullPointerException: null", "no value") } else { panic("null") }
+    let one = t(mut vm, "a")
+    let two = t(mut vm, "b")
+    let three = t(mut vm, "A")
+    let four = t(mut vm, "c")
+    let pairs = vm.new_array_of(STRING_ARRAY, [one, two, three, four])
+    let fixed = headers.of(mut vm, pairs)!
+    is(text(mut vm, fixed), "Headers \{ \{A=[b, c]\} \}", "of")
+    let odd = vm.new_array_of(STRING_ARRAY, [one, two, three])
+    if let err(e) = headers.of(mut vm, odd) { is(trouble(mut vm, e), "java.lang.IllegalArgumentException: wrong number, 3, of elements", "a name with no value") } else { panic("a name with no value") }
+    let a25 = t(mut vm, "x")
+    let a26 = t(mut vm, "y")
+    if let err(e) = headers.add(mut vm, fixed, a25, a26) { is(trouble(mut vm, e), "java.lang.UnsupportedOperationException: unsupported operation", "one that's fixed") } else { panic("it changed") }
+    let a27 = headers.names(mut vm, fixed)!
+    if let err(e) = (vm.hooks.clear)(mut vm, a27) { assert(trouble(mut vm, e).starts_with("java.lang.UnsupportedOperationException")) } else { panic("it changed") }
+}
+
+// A plugin's handlers. Each is an object with what it does.
+
+const DOES: usize = 0
+
+fn handler(vm: mut Vm, does: str) -> Ref {
+    let made = vm.new_object(PACKAGE)
+    let what = t(mut vm, does)
+    vm.put_r(made, DOES, what)
+    return made
+}
+
+fn tell(line: String) {
+    var so_far = unsafe { Global<List<String>>.take() }!
+    so_far.push(line.copy())
+    unsafe { Global.put(so_far) }
+}
+
+fn told() -> String {
+    let lines = unsafe { Global<List<String>>.take() }!
+    unsafe { Global.put(List<String>()) }
+    return lines.join("\n")
+}
+
+fn on_thread(vm: mut Vm) -> String {
+    let me = current(mut vm)
+    let a1 = thread_name(vm, me)!
+    return text(mut vm, a1)
+}
+
+fn say(vm: mut Vm, ex: Ref, code: i32, length: i64, body: str) ! Thrown {
+    try exchanges.send_headers(mut vm, ex, code, length)
+    let output = try exchanges.get_output(vm, ex)
+    if not body.is_empty() {
+        let bytes = new_byte_array(mut vm, String(body).to_bytes())
+        try exchanges.write_all(mut vm, output, bytes)
+    }
+    try exchanges.shut_output(mut vm, output)
+}
+
+fn answers(vm: mut Vm, this: Ref, ex: Ref) ! Thrown {
+    let does = try vm.text(vm.peek_r(this, DOES))
+    if not vm.goes_on() {
+        let a1 = try exchanges.get_method(vm, ex)
+        let method = text(mut vm, a1)
+        let a2 = try exchanges.get_address(vm, ex)
+        let address = text(mut vm, a2)
+        let a3 = try exchanges.get_remote(vm, ex)
+        let from = text(mut vm, a3)
+        tell("{does}: {method} {address} from {from} on {on_thread(mut vm)}")
+    }
+    match does {
+        "hello" => try say(mut vm, ex, 200, 5, "hello"),
+        "chunks" => {
+            let all = try exchanges.response_headers(vm, ex)
+            try headers.set_header(mut vm, all, "Content-type", "text/plain")
+            try say(mut vm, ex, 200, 0, "in chunks")
+        },
+        "nothing" => try exchanges.send_headers(mut vm, ex, 204, -1),
+        "zed" => {
+            let all = try exchanges.response_headers(vm, ex)
+            for (name, value) in [("content-type", "a/b"), ("Zed", "1"), ("Zed", "2"), ("Accept-Ranges", "none")] {
+                let key = t(mut vm, name)
+                let given = t(mut vm, value)
+                try headers.add(mut vm, all, key, given)
+            }
+            try say(mut vm, ex, 200, 2, "ok")
+        },
+        "not here" => try exchanges.send_headers(mut vm, ex, 404, -1),
+        "echo" => {
+            let input = try exchanges.get_input(vm, ex)
+            let got = try streams_io.read_all(mut vm, input)
+            let n = try vm.array_length(got)
+            try exchanges.send_headers(mut vm, ex, 200, i64(n))
+            let output = try exchanges.get_output(vm, ex)
+            try exchanges.write_part(mut vm, output, got, 0, n)
+            try exchanges.close(mut vm, ex)
+        },
+        // So many writes of so many bytes, with the length it says and whether it flushes each.
+        "writes" => {
+            let a1 = try exchanges.get_address(vm, ex)
+            let how = text(mut vm, a1)[2..].split(",")
+            let i = vm.host.sockets.len() - 1
+            var seen = vm.host.sockets[i].sent.len()
+            var parts: List<String> = []
+            try exchanges.send_headers(mut vm, ex, 200, i64.parse(how[2])!)
+            let output = try exchanges.get_output(vm, ex)
+            let some_bytes: List<u8> = [b'z'; usize.parse(how[1])!]
+            let from = new_byte_array(mut vm, some_bytes)
+            for n in 1..=i32.parse(how[0])! {
+                try exchanges.write_all(mut vm, output, from)
+                if how.len() > 3 { try exchanges.flush(mut vm, output) }
+                let now = vm.host.sockets[i].sent.len()
+                if now != seen { parts.push("{now - seen} ({n})") }
+                seen = now
+            }
+            if let err(e) = exchanges.shut_output(mut vm, output) { parts.push(trouble(mut vm, e)) }
+            let now = vm.host.sockets[i].sent.len()
+            if now != seen { parts.push("{now - seen} (closed)") }
+            tell(parts.join(", "))
+        },
+        "sleeps" => {
+            try thread_sleep(mut vm, 200)
+            try say(mut vm, ex, 200, 4, "done")
+        },
+        "throws" => fail vm.raise_plain(ILLEGAL_STATE_EXCEPTION),
+        "too much" => try say(mut vm, ex, 200, 3, "hello"),
+        "too little" => try say(mut vm, ex, 200, 9, "hello"),
+        "just closes" => try exchanges.close(mut vm, ex),
+        "ignores" => try say(mut vm, ex, 200, 2, "ok"),
+        "copies" => {
+            var from = NULL
+            if let f = vm.back_to(2) {
+                from = f.refs[0]
+            } else {
+                let bytes = new_byte_array(mut vm, "ab".repeat(20000).to_bytes())
+                from = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+                try streams_io.bytes_init(mut vm, from, bytes)
+                try exchanges.send_headers(mut vm, ex, 200, 0)
+            }
+            let output = try exchanges.get_output(vm, ex)
+            if let err(e) = streams_io.transfer(mut vm, from, output) {
+                fail vm.leave(e, 2, [from], [])
+            }
+            try exchanges.close(mut vm, ex)
+        },
+        "big" => {
+            var at_all = NULL
+            if let f = vm.back_to(2) {
+                at_all = f.refs[0]
+            } else {
+                let much: List<u8> = [7; 2500000]
+                at_all = new_byte_array(mut vm, much)
+                try exchanges.send_headers(mut vm, ex, 200, 2500000)
+            }
+            let output = try exchanges.get_output(vm, ex)
+            if let err(e) = exchanges.write_part(mut vm, output, at_all, 0, 2500000) {
+                fail vm.leave(e, 2, [at_all], [])
+            }
+            try exchanges.close(mut vm, ex)
+        },
+        "who" => {
+            let who = try exchanges.get_principal(vm, ex)
+            let name = text(mut vm, who)
+            let a4 = t(mut vm, "seen")
+            try exchanges.set_attribute(mut vm, ex, a4, who)
+            try exchanges.send_headers(mut vm, ex, 200, i64.wrap(name.len()))
+            let output = try exchanges.get_output(vm, ex)
+            let bytes = new_byte_array(mut vm, name.to_bytes())
+            try exchanges.write_all(mut vm, output, bytes)
+            try exchanges.close(mut vm, ex)
+        },
+        _ => panic(does),
+    }
+}
+
+fn runs(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try thread_run(mut vm, o)
+    } else if vm.is_a(o, HTTP_DISPATCHER) {
+        try web.dispatch(mut vm, o)
+    } else if vm.is_a(o, HTTP_TASK) {
+        try web.run_exchange(mut vm, o)
+    } else {
+        try pools.worker_run(mut vm, o)
+    }
+}
+
+fn filters_one(vm: mut Vm, this: Ref, ex: Ref, chain: Ref) ! Thrown {
+    if vm.is_a(this, BEFORE_FILTER) {
+        try filters.filter_before(mut vm, this, ex, chain)
+        return
+    }
+    if not vm.goes_on() {
+        tell("the filter comes first")
+    }
+    try filters.chain_next(mut vm, chain, ex)
+    tell("the filter has the code {try exchanges.get_code(vm, ex)}")
+}
+
+fn machine() -> Vm {
+    var vm = start()
+    vm.classes[usize.wrap(PACKAGE)].refs = 2
+    // Those that can wait are apart from those that can't, which the library's own streams tell from one another.
+    vm.hooks.run = runs
+    vm.pausable.run = runs
+    vm.pausable.handle_exchange = answers
+    vm.pausable.filter_exchange = filters_one
+    unsafe { Global.put(List<String>()) }
+    return vm
+}
+
+fn server(vm: mut Vm, paths: List<(str, str)>) -> Ref {
+    let at = new_socket(mut vm, "0.0.0.0", 8080)
+    let made = web.create_at(mut vm, at, 0)!
+    for (path, does) in paths {
+        let one = handler(mut vm, does)
+        let a1 = t(mut vm, path)
+        _ = web.create_context_with(mut vm, made, a1, one)!
+    }
+    web.begin(mut vm, made)!
+    ticks(mut vm, 2)
+    return made
+}
+
+fn ticks(vm: mut Vm, n: i32) {
+    for _ in 0..n {
+        vm.host.clock += 50
+        let now = vm.host.now_millis()
+        run_due(mut vm, now)
+    }
+}
+
+// What a client sends as it comes, and its number.
+fn asks(vm: mut Vm, said: String) -> i64 {
+    let n = vm.host.come_to(1, [SocketNews.Came(said.to_bytes())])
+    ticks(mut vm, 1)
+    return n
+}
+
+fn says_more(vm: mut Vm, n: i64, said: String) {
+    vm.host.sockets[usize.wrap(n) - 1].news.push(SocketNews.Came(said.to_bytes()))
+    ticks(mut vm, 1)
+}
+
+// What a client got since it was last asked, without the date, its lines sorted, and `|` for the end of each.
+fn hears(vm: mut Vm, n: i64) -> String {
+    let i = usize.wrap(n) - 1
+    let got = String.from_utf8(vm.host.sockets[i].sent.copy()) ?? "no text"
+    vm.host.sockets[i].sent.clear()
+    let end = if vm.host.sockets[i].closed { " (closed)" } else { "" }
+    let (head, body) = got.split_once("\r\n\r\n") else return "{got}{end}"
+    var lines = head.split("\r\n").filter(|l| not l.starts_with("Date: "))
+    let first = lines.remove(0)
+    lines.sort()
+    return "{first}|{lines.map(|l| "{l}|").join("")}{body.replace("\r\n", "/")}{end}"
+}
+
+fn exchanges_and_connections() {
+    var vm = machine()
+    let s = server(mut vm, [("/", "hello"), ("/no", "nothing"), ("/not", "not here"), ("/chunks", "chunks"), ("/bad", "throws"), ("/more", "too much"), ("/less", "too little"), ("/shut", "just closes")])
+    let a1 = web.get_address(mut vm, s)!
+    is(text(mut vm, a1), "/[0:0:0:0:0:0:0:0]:8080", "getAddress")
+    let a = asks(mut vm, "GET /x HTTP/1.1\r\nHost: y\r\n\r\n")
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 5|hello", "one answer")
+    is(told(), "hello: GET /x from /127.0.0.1:{50000 + a} on HTTP-Dispatcher", "the handler")
+    // The same connection again, twice in one go, and a request in two parts.
+    says_more(mut vm, a, "GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n")
+    let two = String.from_utf8(vm.host.sockets[0].sent.copy())!
+    assert(two.split("HTTP/1.1 200 OK").len() == 3 and two.ends_with("hello"), two)
+    vm.host.sockets[0].sent.clear()
+    _ = told()
+    says_more(mut vm, a, "GET /not/here HTT")
+    is(hears(mut vm, a), "", "half a request")
+    says_more(mut vm, a, "P/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a), "HTTP/1.1 404 Not Found|Content-length: 0|", "the longest path, and no body")
+    says_more(mut vm, a, "GET /no HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a), "HTTP/1.1 204 No Content|", "204 says nothing of a length")
+    says_more(mut vm, a, "GET /chunks HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-type: text/plain|Transfer-encoding: chunked|9/in chunks/0//", "chunks")
+    // The handler writes a body for a HEAD too, which goes nowhere.
+    says_more(mut vm, a, "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|", "HEAD, which says nothing of a length")
+    says_more(mut vm, a, "HEAD /chunks HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-type: text/plain|", "HEAD of chunks")
+
+    // The client or HTTP/1.0 wants it closed.
+    let a2 = asks(mut vm, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\n")
+    is(hears(mut vm, a2), "HTTP/1.1 200 OK|Content-length: 5|hello (closed)", "Connection: close")
+    let a3 = asks(mut vm, "GET / HTTP/1.0\r\n\r\n")
+    is(hears(mut vm, a3), "HTTP/1.1 200 OK|Connection: close|Content-length: 5|hello (closed)", "HTTP/1.0")
+    let a4 = asks(mut vm, "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    is(hears(mut vm, a4), "HTTP/1.1 200 OK|Connection: keep-alive|Content-length: 5|Keep-alive: timeout=30|hello", "HTTP/1.0 that goes on")
+    let a5 = asks(mut vm, "GET /chunks HTTP/1.0\r\n\r\n")
+    is(hears(mut vm, a5), "HTTP/1.1 200 OK|Connection: close|Content-type: text/plain|in chunks (closed)", "no chunks for HTTP/1.0")
+
+    // Handlers that do it wrong.
+    let a6 = asks(mut vm, "GET /bad HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a6), " (closed)", "an exception")
+    let a7 = asks(mut vm, "GET /more HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a7), " (closed)", "too many bytes, before anything was sent")
+    let a8 = asks(mut vm, "GET /less HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a8), " (closed)", "too few")
+    let a9 = asks(mut vm, "GET /shut HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a9), " (closed)", "no answer at all")
+
+    // What isn't a request.
+    let a10 = asks(mut vm, "hello?\r\n\r\n")
+    is(hears(mut vm, a10), "HTTP/1.1 400 Bad Request|Connection: close|Content-Length: 40|Content-Type: text/html|<h1>400 Bad Request</h1>Bad request line (closed)", "no request")
+    let nameless = asks(mut vm, "POST /%zz HTTP/1.1\r\nTransfer-Encoding: odd\r\n\r\n")
+    is(hears(mut vm, nameless), "HTTP/1.1 400 Bad Request|Connection: close|Content-Length: 43|Content-Type: text/html|<h1>400 Bad Request</h1>Missing Host header (closed)", "no Host, whatever else is wrong")
+    let a11 = asks(mut vm, "GET /%zz HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a11), "HTTP/1.1 400 Bad Request|Connection: close|Content-Length: 39|Content-Type: text/html|<h1>400 Bad Request</h1>Bad request URI (closed)", "no address")
+    let conflict = "Conflicting or malformed headers detected"
+    for (more, code, why) in [
+        ("Content-Length: x", "400 Bad Request", "NumberFormatException thrown"), ("Content-Length: -1", "400 Bad Request", "Illegal Content-Length value"),
+        ("Content-Length: 1\r\nContent-Length: 2", "400 Bad Request", conflict), ("Transfer-Encoding: chunked\r\nContent-Length: 3", "400 Bad Request", conflict),
+        ("Transfer-Encoding: gzip", "501 Not Implemented", "Unsupported Transfer-Encoding value"), ("no colon", "400 Bad Request", "Failed to parse headers: Missing field separator"),
+        ("a b: c", "400 Bad Request", "Header key contains illegal characters"),
+    ] {
+        let a12 = asks(mut vm, "POST / HTTP/1.1\r\nHost: x\r\n{more}\r\n\r\n")
+        // As it's sent, for it has no date and no map's order.
+        let got = String.from_utf8(vm.host.sockets[usize.wrap(a12) - 1].sent.copy())!
+        let page = "<h1>{code}</h1>{why}"
+        is(got, "HTTP/1.1 {code}\r\nContent-Length: {page.len()}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{page}", more)
+        assert(vm.host.sockets[usize.wrap(a12) - 1].closed, more)
+    }
+    let odd = asks(mut vm, "GET / HTTP/9.9\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, odd), "HTTP/1.1 200 OK|Content-length: 5|hello", "a version nobody knows is taken for 1.1")
+    _ = told()
+
+    // One that has nothing to say for half a minute is closed, and one that leaves is let go.
+    let quiet = vm.host.come_to(1, [])
+    ticks(mut vm, 590)
+    assert(not vm.host.sockets[usize.wrap(quiet) - 1].closed, "not yet")
+    ticks(mut vm, 20)
+    assert(vm.host.sockets[usize.wrap(quiet) - 1].closed, "idle for 30 seconds")
+    let left = asks(mut vm, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    vm.host.sockets[usize.wrap(left) - 1].news.push(SocketNews.Ended("closed"))
+    ticks(mut vm, 1)
+    assert(vm.host.sockets[usize.wrap(left) - 1].closed)
+
+    // With no context at all.
+    let a13 = t(mut vm, "/")
+    web.remove_path(mut vm, s, a13)!
+    let a14 = asks(mut vm, "GET /elsewhere HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a14), "HTTP/1.1 404 Not Found|Connection: close|Content-Length: 50|Content-Type: text/html|<h1>404 Not Found</h1>No context found for request (closed)", "nobody's path")
+    let a15 = t(mut vm, "/")
+    if let err(e) = web.remove_path(mut vm, s, a15) { assert(trouble(mut vm, e).starts_with("java.lang.IllegalArgumentException")) } else { panic("it was gone") }
+    web.stop(mut vm, s, 0)!
+    ticks(mut vm, 2)
+    assert(vm.host.ports[0].closed and vm.host.sockets.all(|c| c.closed))
+}
+
+fn bodies() {
+    var vm = machine()
+    let s = server(mut vm, [("/", "echo"), ("/ignores", "ignores")])
+    let a = asks(mut vm, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello")
+    is(hears(mut vm, a), "", "it isn't all there")
+    says_more(mut vm, a, " world")
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 11|hello world", "a body in two parts")
+    says_more(mut vm, a, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n4;x")
+    is(hears(mut vm, a), "", "chunks that aren't all there")
+    says_more(mut vm, a, "=1\r\ndefg\r\n0;y\r\n\r\nPOST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n!")
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 7|abcdefgHTTP/1.1 200 OK/{date_line(vm)}Content-length: 1//!", "chunks, and the next request after them")
+    says_more(mut vm, a, "POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+    is(hears(mut vm, a), "HTTP/1.1 100 Continue|Content-Length: 0|", "go on")
+    says_more(mut vm, a, "ok")
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 2|ok", "after that")
+
+    // A body nobody reads: a short one is thrown away, also what comes later, and a long one ends the connection.
+    says_more(mut vm, a, "POST /ignores HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\nabc")
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 2|ok", "an answer without reading")
+    says_more(mut vm, a, "defPOST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n?")
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 1|?", "the next request")
+    says_more(mut vm, a, "POST /ignores HTTP/1.1\r\nHost: x\r\nContent-Length: 90000\r\n\r\nabc")
+    ticks(mut vm, 1)
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 2|ok (closed)", "too much to throw away")
+
+    // The client leaves in the middle, or its chunks are wrong.
+    let b = asks(mut vm, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello")
+    vm.host.sockets[usize.wrap(b) - 1].news.push(SocketNews.Ended("closed"))
+    ticks(mut vm, 1)
+    is(hears(mut vm, b), " (closed)", "nobody to answer")
+    let a1 = asks(mut vm, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+    is(hears(mut vm, a1), " (closed)", "no chunk")
+
+    // As Java 25 does it: it takes no headers behind the last chunk and no space behind a size, and then nobody gets an
+    // answer, also not from a handler that never read the body.
+    for (said, is_right) in [
+        ("3;x=y\r\nabc\r\n0\r\n\r\n", true), ("3;x\r\nabc\r\n0;x=y\r\n\r\n", true), ("0003\r\nabc\r\n000\r\n\r\n", true),
+        ("3\r\nabc\r\n0\r\nTrailer: x\r\n\r\n", false), ("3;x=y\r\nabc\r\n0\r\nFoo: bar\r\n\r\n", false), ("3 \r\nabc\r\n0\r\n\r\n", false),
+        ("3 ;x=y\r\nabc\r\n0\r\n\r\n", false), ("3\r\nabcd\r\n0\r\n\r\n", false),
+    ] {
+        for (path, wants) in [("/", "HTTP/1.1 200 OK|Content-length: 3|abc"), ("/ignores", "HTTP/1.1 200 OK|Content-length: 2|ok")] {
+            let one = asks(mut vm, "POST {path} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{said}")
+            let got = hears(mut vm, one)
+            assert(got == (if is_right { String(wants) } else { String(" (closed)") }), "{said} to {path}: {got}")
+        }
+    }
+    web.stop(mut vm, s, 0)!
+}
+
+// When an answer's bytes go, by how many writes were done: a client of Java 25's saw the same.
+fn pieces() {
+    var vm = machine()
+    let s = server(mut vm, [("/", "writes")])
+    for (asked, wants) in [
+        ("64,1024,0", "4188 (8), 4104 (12), 4104 (16), 4104 (20), 4104 (24), 4104 (28), 4104 (32), 4104 (36), 4104 (40), 4104 (44), 4104 (48), 4104 (52), 4104 (56), 4104 (60), 4104 (64), 4109 (closed)"),
+        ("64,1024,65536", "7247 (8), 8192 (16), 8192 (24), 8192 (32), 8192 (40), 8192 (48), 8192 (56), 8192 (64), 1024 (closed)"),
+        ("8,1024,0,flush", "1115 (1), 1031 (2), 1031 (3), 1031 (4), 1031 (5), 1031 (6), 1031 (7), 1031 (8), 5 (closed)"),
+        ("3,1024,3072,flush", "1102 (1), 1024 (2), 1024 (3)"),
+        ("2,100,0", "295 (closed)"),
+        ("2,100,200", "277 (closed)"),
+        ("2,100,300", "java.io.IOException: insufficient bytes written"),
+        // The headers and the first write go at once.
+        ("3,20000,60000", "20079 (1), 20000 (2), 20000 (3)"),
+        ("3,4096,0", "4188 (2), 4104 (3), 4109 (closed)"),
+        ("3,4097,0", "4188 (2), 4104 (3), 4117 (closed)"),
+        ("3,20000,0", "12396 (1), 20520 (2), 20520 (3), 6772 (closed)"),
+    ] {
+        _ = asks(mut vm, "GET /?{asked} HTTP/1.1\r\nHost: x\r\n\r\n")
+        let lines = told()
+        let got = lines[(lines.find_last("\n") ?? 0)..].trim().copy()
+        assert(got == wants, "the pieces of {asked}: {got}")
+    }
+    web.stop(mut vm, s, 0)!
+}
+
+fn date_line(vm: Vm) -> String {
+    return "Date: {header_date(vm.host.now_millis())}/"
+}
+
+// Whole answers as they're sent, but for the date: a recording of Java 25's has the same bytes for these.
+fn word_for_word() {
+    var vm = machine()
+    let s = server(mut vm, [("/", "hello"), ("/no", "nothing"), ("/chunks", "chunks"), ("/twice", "zed")])
+    for (asked, want) in [
+        ("GET / HTTP/1.1\r\nHost: x\r\n\r\n", "HTTP/1.1 200 OK\r\nDate: DATE\r\nContent-length: 5\r\n\r\nhello"),
+        ("GET /no HTTP/1.1\r\nHost: x\r\n\r\n", "HTTP/1.1 204 No Content\r\nDate: DATE\r\n\r\n"),
+        ("GET /twice HTTP/1.1\r\nHost: x\r\n\r\n", "HTTP/1.1 200 OK\r\nDate: DATE\r\nContent-type: a/b\r\nZed: 1\r\nZed: 2\r\nContent-length: 2\r\nAccept-ranges: none\r\n\r\nok"),
+        ("GET / HTTP/1.0\r\n\r\n", "HTTP/1.1 200 OK\r\nConnection: close\r\nDate: DATE\r\nContent-length: 5\r\n\r\nhello"),
+        ("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-alive: timeout=30\r\nDate: DATE\r\nContent-length: 5\r\n\r\nhello"),
+    ] {
+        let n = asks(mut vm, String(asked))
+        let got = String.from_utf8(vm.host.sockets[usize.wrap(n) - 1].sent.copy())!
+        let (before, rest) = got.split_once("Date: ")!
+        let (_, after) = rest.split_once("\r\n")!
+        is("{before}Date: DATE\r\n{after}", want, asked)
+    }
+    _ = told()
+    web.stop(mut vm, s, 0)!
+}
+
+// One client who downloads slowly, and a handler that takes its time.
+fn slow_ones() {
+    var vm = machine()
+    let s = server(mut vm, [("/big", "big"), ("/sleeps", "sleeps"), ("/copies", "copies")])
+    vm.host.slow.insert(1)
+    let a = asks(mut vm, "GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+    ticks(mut vm, 5)
+    let first = vm.host.sockets[0].sent.len()
+    assert(first == 0, "nothing yet, not {first} bytes")
+    vm.host.slow.remove(1)
+    ticks(mut vm, 1)
+    assert(vm.host.sockets[0].sent.len() > 2500000, "all of it")
+    vm.host.sockets[0].sent.clear()
+    says_more(mut vm, a, "GET /sleeps HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a), "", "it sleeps")
+    ticks(mut vm, 5)
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 4|done", "it woke")
+
+    // A file or another stream is copied to one who downloads slowly in the same way.
+    vm.host.slow.insert(1)
+    says_more(mut vm, a, "GET /copies HTTP/1.1\r\nHost: x\r\n\r\n")
+    ticks(mut vm, 3)
+    is(hears(mut vm, a), "", "nothing of it yet")
+    vm.host.slow.clear()
+    ticks(mut vm, 1)
+    let copied = String.from_utf8(vm.host.sockets[0].sent.copy())!
+    let (head, chunks) = copied.split_once("\r\n\r\n")!
+    assert(head.contains("Transfer-encoding: chunked") and chunks.starts_with("1000\r\nabab") and chunks.ends_with("abab\r\n0\r\n\r\n") and chunks.len() == 40084, "{chunks.len()} bytes")
+    vm.host.sockets[0].sent.clear()
+
+    // `stop` waits for the answer that's under way, as long as it may.
+    says_more(mut vm, a, "GET /sleeps HTTP/1.1\r\nHost: x\r\n\r\n")
+    web.stop(mut vm, s, 5)!
+    is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 4|done (closed)", "the last answer")
+}
+
+fn checks_out(vm: mut Vm, _this: Ref, who: Ref, secret: Ref) -> i32 ! Thrown {
+    vm.touch()
+    return if (try vm.text(who)) == "ann" and (try vm.text(secret)) == "a:b" { 1 } else { 0 }
+}
+
+fn guards_and_filters() {
+    var vm = machine()
+    vm.hooks.check_credentials = checks_out
+    let s = server(mut vm, [("/", "who")])
+    let a1 = t(mut vm, "/in")
+    let context = web.create_context(mut vm, s, a1)!
+    let a2 = asks(mut vm, "GET /in HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a2).split("|")[0], "HTTP/1.1 500 Internal Server Error", "no handler")
+    let a3 = handler(mut vm, "who")
+    web.set_handler(mut vm, context, a3)!
+    let a4 = handler(mut vm, "who")
+    if let err(e) = web.set_handler(mut vm, context, a4) { assert(trouble(mut vm, e).starts_with("java.lang.IllegalArgumentException")) } else { panic("a second handler") }
+    let guard = vm.new_object(BASIC_AUTHENTICATOR)
+    let a5 = t(mut vm, "the inn")
+    let a6 = charset_of(mut vm, UTF_8)
+    filters.basic_with(mut vm, guard, a5, a6)!
+    assert(web.set_authenticator(mut vm, context, guard)! == NULL and web.context_authenticator(vm, context)! == guard)
+    let refused = "HTTP/1.1 401 Unauthorized|Content-length: 0|Www-authenticate: Basic realm=\"the inn\", charset=\"UTF-8\"|"
+    let a7 = asks(mut vm, "GET /in HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a7), refused, "nobody")
+    let a8 = asks(mut vm, "GET /in HTTP/1.1\r\nHost: x\r\nAuthorization: Basic Ym9iOmE=\r\n\r\n")
+    is(hears(mut vm, a8), refused, "bob")
+    let garbled = asks(mut vm, "GET /in HTTP/1.1\r\nHost: x\r\nAuthorization: Basic ***\r\n\r\n")
+    is(hears(mut vm, garbled), " (closed)", "a password that isn't Base64")
+    let a9 = asks(mut vm, "GET /in HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer x\r\n\r\n")
+    is(hears(mut vm, a9), "HTTP/1.1 401 Unauthorized|Content-length: 0|", "another way")
+    assert(told().is_empty(), "no handler ran")
+    let a10 = asks(mut vm, "GET /in HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YW5uOmE6Yg==\r\n\r\n")
+    is(hears(mut vm, a10), "HTTP/1.1 200 OK|Content-length: 11|the inn:ann", "ann")
+    let a11 = asks(mut vm, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a11), "HTTP/1.1 200 OK|Content-length: 4|null", "elsewhere")
+    let a12 = web.context_attributes(vm, context)!
+    is(text(mut vm, a12), "\{seen=the inn:ann\}", "an attribute")
+    _ = told()
+
+    // A filter around it.
+    let list = web.context_filters(vm, context)!
+    let filter = vm.new_object(HTTP_FILTER)
+    _ = (vm.hooks.add)(mut vm, list, filter)!
+    let a13 = asks(mut vm, "GET /in HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YW5uOmE6Yg==\r\n\r\n")
+    _ = hears(mut vm, a13)
+    let lines = told().split("\n")
+    assert(lines.len() == 3 and lines[0] == "the filter comes first" and lines[1].starts_with("who: GET /in") and lines[2] == "the filter has the code 200", lines.join("|"))
+    web.stop(mut vm, s, 0)!
+
+    let who = vm.new_object(HTTP_PRINCIPAL)
+    let a14 = t(mut vm, "ann")
+    let a15 = t(mut vm, "inn")
+    filters.principal_init(mut vm, who, a14, a15)!
+    let same = vm.new_object(HTTP_PRINCIPAL)
+    let a16 = t(mut vm, "ann")
+    let a17 = t(mut vm, "inn")
+    filters.principal_init(mut vm, same, a16, a17)!
+    let a18 = filters.principal_name(mut vm, who)!
+    assert(filters.principal_equals(vm, who, same)! and filters.principal_hash(vm, who)! == "anninn".java_hash() and text(mut vm, a18) == "inn:ann")
+    for (realm, why) in [("", "nothing"), ("a\"b", "a quote"), ("a\\", "a stray backslash")] {
+        let one = vm.new_object(BASIC_AUTHENTICATOR)
+        let a19 = t(mut vm, realm)
+        if let err(e) = filters.basic_init(mut vm, one, a19) { assert(trouble(mut vm, e).starts_with("java.lang.IllegalArgumentException"), why) } else { panic(why) }
+    }
+}
+
+// Two threads of a pool: a handler that sleeps holds up nobody else.
+fn on_an_executor() {
+    var vm = machine()
+    let at = new_socket(mut vm, "127.0.0.1", 0)
+    let s = web.create_at(mut vm, at, 0)!
+    is(vm.host.ports[0].address, "127.0.0.1:0", "only this machine")
+    let pool = pools.pool_fixed(mut vm, 2)!
+    web.set_executor(mut vm, s, pool)!
+    let a1 = t(mut vm, "/")
+    let a2 = handler(mut vm, "hello")
+    _ = web.create_context_with(mut vm, s, a1, a2)!
+    let a3 = t(mut vm, "/sleeps")
+    let a4 = handler(mut vm, "sleeps")
+    _ = web.create_context_with(mut vm, s, a3, a4)!
+    web.begin(mut vm, s)!
+    if let err(e) = web.set_executor(mut vm, s, NULL) { is(trouble(mut vm, e), "java.lang.IllegalStateException: server already started", "setExecutor") } else { panic("too late") }
+    ticks(mut vm, 2)
+    let slow = asks(mut vm, "GET /sleeps HTTP/1.1\r\nHost: x\r\n\r\n")
+    let quick = asks(mut vm, "GET /x HTTP/1.1\r\nHost: x\r\n\r\n")
+    ticks(mut vm, 1)
+    is(hears(mut vm, quick), "HTTP/1.1 200 OK|Content-length: 5|hello", "the quick one first")
+    is(hears(mut vm, slow), "", "the slow one still sleeps")
+    ticks(mut vm, 5)
+    is(hears(mut vm, slow), "HTTP/1.1 200 OK|Content-length: 4|done", "the slow one")
+    let lines = told()
+    assert(lines.contains("on pool-1-thread-1") and lines.contains("on pool-1-thread-2"), lines)
+    // A pool that takes no more.
+    pools.shutdown(mut vm, pool)!
+    let a5 = asks(mut vm, "GET /x HTTP/1.1\r\nHost: x\r\n\r\n")
+    is(hears(mut vm, a5), " (closed)", "nobody to answer")
+    web.stop(mut vm, s, 0)!
+}
+
+fn states() {
+    var vm = machine()
+    let s = web.create(mut vm)
+    if let err(e) = web.begin(mut vm, s) { is(trouble(mut vm, e), "java.lang.IllegalStateException: server in wrong state", "start before bind") } else { panic("it isn't bound") }
+    for path in ["x", ""] {
+        let a1 = t(mut vm, path)
+        if let err(e) = web.create_context(mut vm, s, a1) { assert(trouble(mut vm, e).starts_with("java.lang.IllegalArgumentException")) } else { panic("no path") }
+    }
+    let one = handler(mut vm, "hello")
+    let a2 = t(mut vm, "/a")
+    let context = web.create_context_with(mut vm, s, a2, one)!
+    let a3 = t(mut vm, "/a")
+    if let err(e) = web.create_context(mut vm, s, a3) { assert(trouble(mut vm, e).starts_with("java.lang.IllegalArgumentException")) } else { panic("twice") }
+    let a4 = web.context_path(vm, context)!
+    assert(web.context_handler(vm, context)! == one and web.context_server(vm, context)! == s and text(mut vm, a4) == "/a")
+    let at = new_socket(mut vm, "0.0.0.0", 8080)
+    web.bind(mut vm, s, at, 0)!
+    if let err(e) = web.bind(mut vm, s, at, 0) { assert(trouble(mut vm, e).starts_with("java.net.BindException")) } else { panic("twice") }
+    web.begin(mut vm, s)!
+    if let err(e) = web.begin(mut vm, s) { assert(trouble(mut vm, e).starts_with("java.lang.IllegalStateException")) } else { panic("twice") }
+    if let err(e) = web.stop(mut vm, s, -1) { assert(trouble(mut vm, e).starts_with("java.lang.IllegalArgumentException")) } else { panic("a time before now") }
+    vm.host.no_ports.insert("*:8081", "Address already in use")
+    let taken = new_socket(mut vm, "0.0.0.0", 8081)
+    if let err(e) = web.create_at(mut vm, taken, 0) { is(trouble(mut vm, e), "java.net.BindException: Address already in use", "a port that's taken") } else { panic("it's taken") }
+    if let err(e) = secure.create(mut vm) { assert(trouble(mut vm, e).starts_with("java.io.IOException: Calcite can't serve HTTPS")) } else { panic("no TLS") }
+    let a5 = headers.new_headers(mut vm)
+    let a6 = t(mut vm, "hi")
+    let ready = filters.ready(mut vm, 200, a5, a6)!
+    assert(ready != NULL)
+    web.stop(mut vm, s, 0)!
+}

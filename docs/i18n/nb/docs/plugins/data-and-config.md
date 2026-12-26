@@ -136,6 +136,8 @@ En plugin som er skrevet for Calcite, er bedre tjent med postene og konfigurasjo
 
 Navnet er 1 til 64 bokstaver, sifre, `_`, `-` og `.`, skrevet slik mappen heter. En plugin lastes ikke inn hvis mappen tilhører en annen plugin eller inneholder kildekoden til en plugin, uansett store og små bokstaver. Hvis to plugins navngir samme mappe, lastes ingen av dem inn. Fjern en av dem, eller sett `data_folder` under `deny` for en av dem i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` må operatøren gi rettigheten eller klarere pluginen.
 
+`data_folder` kan også være en liste, for eksempel `["Vault", "Shop"]`, for en plugin som var flere Java-pluginer. Hvert navn følger de samme reglene, og en sti begynner da med navnet på mappen: `Vault/config.yml`. `data_folder_rename` kan flytte en fil fra én mappe til en annen. En logglinje som begynner med `[Vault] `, vises med det navnet i stedet for pluginens ID, og en kommando kan ha navnet på en mappe foran seg: se [kommandoer](commands-and-permissions.md).
+
 | Kall | Hva det gjør |
 | --- | --- |
 | `data_folder_read(path)` | Leser en hel fil på opptil 16 MiB. |
@@ -146,21 +148,42 @@ Navnet er 1 til 64 bokstaver, sifre, `_`, `-` og `.`, skrevet slik mappen heter.
 | `data_folder_make(path)` | Lager en mappe og dem som mangler på veien. 1 hvis den ble laget, 0 hvis den var der. |
 | `data_folder_remove(path)` | Fjerner en fil eller en tom mappe. |
 | `data_folder_rename(from, to)` | Flytter en fil eller mappe. En fil erstatter en fil. |
+| `data_folder_space(path)` | En `DataFolderSpace`: hvor stor disken er, hvor mye av den som er ledig, og hvor mye serveren kan fylle. |
+| `data_folder_set_modified(path, modified)` | Setter når en fil eller mappe sist ble endret, i millisekunder siden 1970. |
 
-De virker i en region, i den globale instansen og i `NetCtx`. En sti er relativ til mappen, har `/` mellom navnene og er på høyst 512 byte. En tom sti er selve mappen, for `stat`, `list` og `make`. `write`, `append` og `rename` lager ikke mappen en fil skal ligge i. Når et kall mislykkes, sier `last_error` hvorfor, for eksempel `plugins/SetHome/homes.yml: not found`:
+De virker i en region, i den globale instansen og i `NetCtx`. En sti er relativ til mappen, har `/` mellom navnene og er på høyst 512 byte. En tom sti er selve mappen, for `stat`, `list`, `make` og `space`. `write`, `append` og `rename` lager ikke mappen en fil skal ligge i. Når et kall mislykkes, sier `last_error` hvorfor, for eksempel `plugins/SetHome/homes.yml: not found`:
 
 | Status | Når |
 | --- | --- |
 | `not_found` | Filen, eller en mappe på veien til den, finnes ikke. |
 | `denied` | Stien går ut av mappen eller gjennom en lenke, systemet nekter, filen er skrivebeskyttet, eller det er `plugin.toml` rett i mappen. |
 | `io_error` | Alt annet: full disk, en mappe der det skal være en fil, en mappe som ikke er tom, eller en fil over 16 MiB. |
-| `budget_exceeded` | Pluginen har gjort 4096 kall eller flyttet 64 MiB i denne ticken, eller ticken har ventet 15 sekunder på filene og [chunkene](calling-the-host.md) til pluginene, alle til sammen. Det er mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. I `on_load` og `on_unload` er grensen 65 536 kall og 1 GiB, uten tidsgrense mens serveren starter og stopper. |
+| `budget_exceeded` | Pluginen har gjort 4096 kall eller flyttet 64 MiB i denne ticken, eller ticken har ventet 15 sekunder på filene og [chunkene](calling-the-host.md) til pluginene, alle til sammen. Det er mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. I `on_load` og `on_unload`, og i hver tick for en plugin med [`hold_tick`](capabilities-and-budgets.md), er grensen 65 536 kall og 1 GiB. Innlasting og avslutning har ingen tidsgrense mens serveren starter og stopper. |
+
+Siden 1.27 sier `world_folder_stat(path)` og `world_folder_list(path)` det samme om serverens verdensmappe, for en plugin som leter etter verdener der: `dimensions/minecraft/the_nether` er mappen til Nether. En åpen verden har mappene `region`, `entities`, `poi` og `data` før noe er lagret i dem. De gir navn, størrelser og tidspunkter, aldri det som står i en fil, og utenfor `dimensions` bare det som ligger rett i verdensmappen.
+
+Med rettigheten `world_files` ser en plugin, for eksempel en som tar sikkerhetskopier, hele verdensmappen og kan lese den: `world_file_open(path)` gir et tall, `world_file_read(file, from, length, wait)` deler av filen, og `world_file_close(file)` slipper den. Det den leser, er en kopi serveren lager, så en regionfil er hel uansett hvor lang tid pluginen bruker og hva som lagres imens ([D3000](../../../../decisions/D3000.md)). Til kopien er der, gir en lesing `pending`, eller venter på den med `wait`, som holder ticken igjen. Hver fil er hel for seg. For en sikkerhetskopi der alle filene er fra samme øyeblikk, bruk `save-off` og `save-all flush` før og `save-on` etter. En plugin har høyst 16 filer åpne. Kopiene tar til sammen høyst 1 GiB, bortsett fra én som er åpen alene, og lar alltid 1 GiB av disken være ledig. Verdenens hemmelighet for `seed-protection`, `worldgen_secret.dat`, vises ikke: den som har den, kan regne ut hvor malmen er. Ta selv vare på en kopi av den sammen med sikkerhetskopiene. Et opptak har hvor mange byte som ble lest og sjekksummen deres, ikke innholdet, så en avspilling som kommer til en lesing, er ikke lenger lik derfra.
 
 Serveren venter på disken, slik Paper gjør, så en treg disk gir en treg tick. Pluginen belastes ikke for den tiden: Den teller ikke mot [budsjettene](capabilities-and-budgets.md#what-a-budget-measures) og kan ikke få et kall til å feile.
 
-Det et kall skriver, blir værende selv om kallet deretter mislykkes. Mens en [omlasting](reloading.md) laster inn en ny versjon, eller den nye prosessen i en hot restart er på prøve, holdes endringene i minnet, der pluginens egne kall ser dem. De skrives når versjonen har overtatt. Et opptak tar vare på resultatet av hvert kall, også filinnhold, og en avspilling verken leser eller skriver noe.
+Det et kall skriver, blir værende selv om kallet deretter mislykkes. Mens en [omlasting](reloading.md) laster inn en ny versjon, eller den nye prosessen i en hot restart er på prøve, holdes endringene i minnet, der pluginens egne kall ser dem. De skrives når versjonen har overtatt. Et opptak tar vare på resultatet av hvert kall, også filinnhold bortsett fra det i en verdens filer, og en avspilling verken leser eller skriver noe.
 
 Hvis mappen heter det samme som pluginens egen ID, uansett store og små bokstaver, leses det ingen datapack fra `plugins/<id>/data/`.
+
+Siden 1.21 gir den samme tillatelsen en plugin SQLite-databaser i datamappen, som `homes.db` den hadde på Paper, med [databasekallene](api/database.md). De er for kode som har med sin egen databasedriver. En plugin skrevet for Calcite er bedre tjent med [`async_sql`](async-io.md). De følger mappens regler for stier og grensene for byte og tid, men telles ikke blant kallene. En setning som fortsatt kjører når tiden i ticken er brukt opp, ender med `interrupted` fra SQLite, og en i `on_load` eller `on_unload` mens serveren starter eller stopper, har 10 minutter. Et kall med `later` holder ticken igjen i høyst 5 ms, som alle plugins deler, og fortsetter så utenfor den. SQLite skriver filen selv, så det en ny versjon endrer mens den lastes inn eller er på prøve, holdes ikke i minnet: Det står i filen med en gang, også hvis den versjonen ikke overtar. Databasene til den gamle versjonen lukkes når den nye overtar.
+
+| Kall | Hva det gjør |
+| --- | --- |
+| `database_open(path, flags)` | Åpner en fil, eller en database i minnet når stien er tom. |
+| `database_run(database, sql, later)` | Kjører alle setningene i teksten, uten å gi radene deres. |
+| `database_prepare(database, sql)` | Kompilerer en setning og sier hvilke parametere og kolonner den har. |
+| `database_step(statement, start, values, most, later)` | Kjører en setning videre og gir de neste radene. |
+| `database_result(call, wait)` | Gir svaret på et kall som fortsatte utenfor ticken. |
+| `database_columns(statement)` | Sier hvilken tabell og type hver kolonne har. |
+| `database_reset(statement, drop)` | Lar en setning begynne på nytt, eller fjerner den. |
+| `database_set(database, setting, value)` | Bestemmer hvor lenge den venter på en lås, eller en av grensene i SQLite, eller stopper det som pågår. |
+| `database_copy(database, name, path, restore)` | Kopierer en database til en fil, eller en fil over den. |
+| `database_close(database)` | Lukker en database. |
 
 Plugindata lagres separat fra chunkene i verdenen. En plugin kan også lagre chunkene i verdener som er laget med `world_create`. Se [å opprette verdener](worlds-and-blocks.md#storage) og [kontrakten for lagring av verdener](../../../../../docs/plugins/STORAGE.md).
 

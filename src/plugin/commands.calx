@@ -9,26 +9,35 @@
 /// numbers, `single` and `players` for `entity`, `registry` for `resource`), and
 /// `suggest: "ask_server"` for an argument the plugin completes; `optional_from`, the first argument
 /// that may be left out (-1 for none); `permission`, its node; `scope`, `region` for a command
-/// players run in their region, or `global` for one the console and RCON run too; and `replace`, to
-/// take a name vanilla has.
+/// players run in their region, or `global` for one the console and RCON run too; `replace`, to
+/// take a name vanilla has; and `namespace`, what goes before the name in place of the plugin's ID.
 ///
 /// Each command is reachable as `<plugin>:<name>`, and as `<name>` where none of vanilla, Calcite
 /// and the plugins before it in plugin ID order took that name. With `replace`, which takes
 /// `whole_world`, it gets vanilla's name too, as a Bukkit plugin's does, for players, the console and
-/// RCON; vanilla's is `minecraft:<name>` to them then, and functions keep it as it was (CAL-2839). A
-/// call's input is an NBT compound:
-/// `command` (the first word of the spec's `path`), the whole `path`, `sender` (`player`, `console`
-/// or `rcon`) with the `player`'s handle, `args` (each argument's value) and `raw` (each as
-/// written); a suggestion request adds `suggest`, the `arg` and its `partial` text, and the plugin
-/// answers with an NBT list of strings.
+/// RCON; vanilla's is `minecraft:<name>` to them then, and functions keep it as it was (CAL-2839).
+///
+/// A plugin with several data folders is several of Paper's in one, and each has commands of its own,
+/// as `/shop:balance`. So `namespace` may be one of its folders in small letters, and with `whole_world`
+/// any word that's neither the server's nor another plugin's. Two commands with one path and different
+/// namespaces are two commands, of which the first has the bare name (D2590).
+///
+/// A call's input is an NBT compound:
+/// `command` (the first word of the spec's `path`), `label` (that as it was typed, such as
+/// `shop:balance`), the whole `path`, `sender` (`player`, `console` or `rcon`) with the `player`'s
+/// handle, `args` (each argument's value) and `raw` (each as written); a suggestion request adds
+/// `suggest`, the `arg` and its `partial` text, and the plugin answers with an NBT list of strings.
 module plugin.commands
 
+import chat.component.{Component}
 import command.coordinates.{Origin}
 import command.dispatcher.{ArgType, Context, Kind, Node, PluginRun, ResourceNames, Tree, Value}
 import math.mth.{floor, wrap_degrees}
 import nbt.snbt.{from_units, units_of}
-import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_MISSING_CAPABILITY, STATUS_OK}
+import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK}
+import plugin.escape.{clipped}
 import plugin.registries.{Def, PluginRegistries}
+import plugin.text.{read_component}
 import protocol.play.{ClientboundCommands, CustomSuggestion}
 import protocol.wire.{MAX_STRING, Writer}
 import registry.registries.{Registries}
@@ -70,7 +79,16 @@ pub struct CommandSpec {
     pub live: bool = false
     /// Whether it takes its name from a command of vanilla's.
     pub replace: bool = false
+    /// Whether it takes its name from a command of Calcite's own.
+    pub replace_calcite: bool = false
+    /// Whether command blocks and minecarts with one run it too (D2902).
+    pub blocks: bool = false
+    /// What goes before its name, `shop` in `/shop:balance`, or empty for the plugin's ID.
+    pub namespace: String = String()
 }
+
+// What the server's own commands go by.
+const SERVERS: [str; 2] = ["minecraft", "calcite"]
 
 fn word_ok(w: String) -> bool {
     if w.is_empty() or w.len() > 64 {
@@ -79,6 +97,21 @@ fn word_ok(w: String) -> bool {
     for b in w.to_bytes() {
         let fine = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46
         if not fine {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether `w` can be a word of a command. The game takes any text without a space. A `:` ends the name that's
+// before a command's own, and Bukkit makes the names of its commands small, so what's typed never finds a big one.
+fn literal_ok(w: String) -> bool {
+    if w.is_empty() or w.len() > 64 {
+        return false
+    }
+    for r in w.runes() {
+        let c = u32(r)
+        if c <= 32 or (c >= 127 and c <= 160) or c == 58 or (c >= 65 and c <= 90) {
             return false
         }
     }
@@ -159,7 +192,7 @@ fn put_be(out: mut List<u8>, v: u64, bytes: usize) {
 }
 
 fn put_whole(out: mut List<u8>, key: str, v: i64, parser: String) ! String {
-    if parser == "integer" {
+    if parser != "long" {
         if v < i64(i32.MIN) or v > i64(i32.MAX) {
             fail "`{key}` {v} doesn't fit an integer"
         }
@@ -185,7 +218,7 @@ fn put_real(out: mut List<u8>, key: str, v: f64, parser: String) ! String {
 // don't fit its parser.
 fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! String {
     var out = List<u8>()
-    if parser == "integer" or parser == "long" {
+    if parser == "integer" or parser == "long" or parser == "time" {
         var min: i64? = none
         var max: i64? = none
         if let tag = tag_at(props, "min") {
@@ -267,10 +300,11 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
         }
         out.push(flags)
     } else if parser == "vec2" or parser == "vec3" {
-        // Whole coordinates centred on their blocks, as vanilla's `vec3()` reads them.
-        out.push(1)
-    } else if parser == "resource" {
-        let registry = str_of(props, "registry") else fail String("a `resource` needs its `registry`")
+        // Whole coordinates centred on their blocks, as vanilla's `vec3()` reads them, unless it says not.
+        let center = if let tag = tag_at(props, "center") { try flag_of(tag, "center") } else { true }
+        out.push(if center { 1 } else { 0 })
+    } else if parser == "resource" or parser == "resource_or_tag" or parser == "resource_selector" {
+        let registry = str_of(props, "registry") else fail "a `{parser}` needs its `registry`"
         _ = try Identifier.parse(registry)
         var writer = Writer.new()
         writer.string(registry, MAX_STRING)
@@ -278,6 +312,17 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
         return writer.into_bytes()
     }
     return out
+}
+
+/// The ID and the properties the commands packet has for an argument a client is only shown, of any
+/// type whose properties a plugin can give, or why it can't be shown (CAL-2839).
+pub fn shown_parser(name: String, props: LinkedMap<String, Tag>) -> (i32, List<u8>) ! String {
+    if ["pattern", "score_holder", "context_float_provider", "context_int_provider", "loot_modifier", "loot_predicate", "loot_table", "slot_source"].any(|n| name == n) {
+        fail "`{name}` can't be shown for a plugin"
+    }
+    let bytes = try properties(name, props)
+    let node = Node.argument_named(String("shown"), name, bytes.copy(), false) else fail "there's no parser `{name}`"
+    return (node.parser, bytes)
 }
 
 pub interface ArgumentParsers {
@@ -326,8 +371,8 @@ impl CommandSpec {
                 for w in words {
                     match w {
                         Tag.String(s) => {
-                            if not word_ok(if path.is_empty() { s.trim_prefix("/") } else { s.copy() }) {
-                                fail "`{s}` can't be a command's word: lowercase letters, digits, `_`, `-` and `.`, and one `/` before the first word"
+                            if not literal_ok(s) {
+                                fail "`{clipped(s)}` can't be a command's word: 1 to 64 bytes without spaces, capital letters and `:`"
                             }
                             path.push(s.copy())
                         },
@@ -414,7 +459,17 @@ impl CommandSpec {
             _ => fail String("its permission isn't a string"),
         }
         let replace = if let given = tag_at(m, "replace") { try flag_of(given, "replace") } else { false }
-        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope != "region", live: scope == "live", replace: replace }
+        let replace_calcite = if let given = tag_at(m, "replace_calcite") { try flag_of(given, "replace_calcite") } else { false }
+        let blocks = if let given = tag_at(m, "blocks") { try flag_of(given, "blocks") } else { false }
+        if blocks and scope != "global" {
+            fail String("command blocks can only run one whose scope is `global`")
+        }
+        let namespace = match tag_at(m, "namespace") {
+            some(Tag.String(s)) => s,
+            none => String(),
+            _ => fail String("its namespace isn't a string"),
+        }
+        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope != "region", live: scope == "live", replace: replace, replace_calcite: replace_calcite, blocks: blocks, namespace: namespace }
     }
 
     // Brigadier keys children by name, regardless of kind. Only the first argument can
@@ -431,8 +486,8 @@ impl CommandSpec {
     }
 }
 
-// A command a plugin registered: the plugin, its handle and its spec.
-struct Registered {
+/// A command a plugin registered: the plugin, its handle and its spec.
+pub struct Registered {
     plugin: String
     handle: u64
     spec: CommandSpec
@@ -455,6 +510,11 @@ impl CommandRegistry {
         return self.changes
     }
 
+    // Whether a plugin besides `plugin` with commands is called `name` or has some that go by it.
+    fn is_anothers(self, name: String, plugin: String) -> bool {
+        return self.commands.any(|c| c.plugin != plugin and (c.plugin == name or c.spec.namespace == name))
+    }
+
     /// `command_register` for `plugin`: the spec read, checked and kept under `handle`, which the
     /// host made: `STATUS_OK`, `bad_layout` for a spec that doesn't read, with why, or `conflict` for
     /// a duplicate path or a literal and argument sharing a child name.
@@ -462,16 +522,28 @@ impl CommandRegistry {
         return self.register_with(plugin, handle, spec, VanillaParsers {})
     }
 
-    pub fn register_with<T: ArgumentParsers>(mut self, plugin: String, handle: u64, spec: List<u8>, definitions: T, may_replace: bool = false) -> (i32, String?) {
-        let s = match CommandSpec.read_with(spec, definitions) {
+    /// `namespaces` are those the plugin may name besides its ID. One that `may_replace` the server's commands
+    /// may name any other that isn't in `taken`, the folders of the other plugins.
+    pub fn register_with<T: ArgumentParsers>(mut self, plugin: String, handle: u64, spec: List<u8>, definitions: T, may_replace: bool = false, namespaces: List<String> = [], taken: List<String> = []) -> (i32, String?) {
+        var s = match CommandSpec.read_with(spec, definitions) {
             ok(v) => v,
             err(e) => return (STATUS_BAD_LAYOUT, some(e)),
         }
-        if s.replace and not may_replace {
-            return (STATUS_MISSING_CAPABILITY, some("/{s.path.join(" ")} takes whole_world to replace vanilla's"))
+        if (s.replace or s.replace_calcite) and not may_replace {
+            return (STATUS_MISSING_CAPABILITY, some("/{s.path.join(" ")} takes whole_world to replace {if s.replace { "vanilla's" } else { "Calcite's" }}"))
+        }
+        if s.namespace.is_empty() {
+            s.namespace = plugin.copy()
+        } else if may_replace and s.namespace != plugin and not namespaces.contains(s.namespace) {
+            if not word_ok(s.namespace) or SERVERS.any(|n| s.namespace == n) or taken.contains(s.namespace) or self.is_anothers(s.namespace, plugin) {
+                return (STATUS_DENIED, some("/{s.path.join(" ")} can't go by `{clipped(s.namespace)}:`, which is the server's or another plugin's, or isn't a word in small letters"))
+            }
+        } else if s.namespace != plugin and not (namespaces.contains(s.namespace) and word_ok(s.namespace)) {
+            return (STATUS_DENIED, some("/{s.path.join(" ")} can't go by `{clipped(s.namespace)}:`, which isn't a data folder {plugin} has, in small letters"))
         }
         for c in self.commands {
-            if c.plugin != plugin { continue }
+            // Those of two namespaces share no name.
+            if c.plugin != plugin or c.spec.namespace != s.namespace { continue }
             if c.spec.path == s.path {
                 return (STATUS_CONFLICT, some("{plugin} has /{s.path.join(" ")} already"))
             }
@@ -514,9 +586,47 @@ impl CommandRegistry {
         self.changes += 1
     }
 
+    /// How many commands `plugin` has.
+    pub fn count(self, plugin: String) -> usize {
+        return self.commands.filter(|c| c.plugin == plugin).len()
+    }
+
+    /// Takes out `plugin`'s command with this handle: it and its place, for `put_back`, or none for one
+    /// it hasn't got.
+    pub fn take(mut self, plugin: String, handle: u64) -> (usize, Registered)? {
+        let at = self.commands.position(|c| c.handle == handle and c.plugin == plugin) else return none
+        self.changes += 1
+        return some((at, self.commands.remove(at)))
+    }
+
+    /// Puts back what `take` took out, as the call that did is undone.
+    pub fn put_back(mut self, at: usize, command: own Registered) {
+        self.commands.insert(at.min(self.commands.len()), command)
+        self.changes += 1
+    }
+
     /// How many commands there are.
     pub fn len(self) -> usize {
         return self.commands.len()
+    }
+
+    /// The permission nodes the commands need, each once.
+    pub fn needs(self) -> List<String> {
+        var out = List<String>()
+        for c in self.commands {
+            if not c.spec.permission.is_empty() and not out.contains(c.spec.permission) { out.push(c.spec.permission.copy()) }
+        }
+        return out
+    }
+
+    /// What the plugins' commands are called, each alone and after its namespace.
+    pub fn names(self) -> List<String> {
+        var out = List<String>()
+        for c in self.commands {
+            out.push(c.spec.path[0].copy())
+            out.push("{c.spec.namespace}:{c.spec.path[0]}")
+        }
+        return out
     }
 
     /// `tree` with every plugin's commands added under its root, in plugin ID order and then the
@@ -541,35 +651,41 @@ impl CommandRegistry {
         }
         var runs = Map<usize, usize>()
         let first_plugin = t.nodes.len()
-        var bare_owners = Map<String, String>()
+        var labels = Map<usize, String>()
+        // Whose each bare name is: the plugin and the namespace.
+        var bare_owners = Map<String, (String, String)>()
         var replaced = Map<usize, usize>()
+        var calcites = List<(String, String)>()
         var requirements = Map<String, List<String>>()
         let ask = ask_server()
         for at in order {
             let c = self.commands[at].copy()
             var names = List<String>()
             let bare = c.spec.path[0].copy()
+            let owned = (c.plugin.copy(), c.spec.namespace.copy())
             let taken = literal_child(t, 0, bare)
             if let owner = bare_owners.find(bare) {
-                if owner == c.plugin {
+                if owner == owned {
                     names.push(bare.copy())
                 }
             } else if let theirs = taken {
-                // Vanilla's alone, never one of Calcite's own.
-                if c.spec.replace and theirs < NODES {
+                // Calcite's own come after vanilla's.
+                let is_calcites = theirs >= NODES
+                if if is_calcites { c.spec.replace_calcite } else { c.spec.replace } {
                     var moved = t.nodes[theirs].copy()
-                    moved.name = "minecraft:{bare}"
+                    moved.name = "{if is_calcites { "calcite" } else { "minecraft" }}:{bare}"
+                    if is_calcites { calcites.push((bare.copy(), c.spec.namespace.copy())) }
                     // Only a projected tree has it, in the other's place.
                     replaced.insert(theirs, t.add(0, moved))
                     _ = t.nodes[0].children.pop()
-                    bare_owners.insert(bare.copy(), c.plugin.copy())
+                    bare_owners.insert(bare.copy(), owned.copy())
                     names.push(bare.copy())
                 }
             } else {
-                bare_owners.insert(bare.copy(), c.plugin.copy())
+                bare_owners.insert(bare.copy(), owned.copy())
                 names.push(bare.copy())
             }
-            names.push("{c.plugin}:{bare}")
+            names.push("{c.spec.namespace}:{bare}")
             for name in names {
                 if not c.spec.permission.is_empty() {
                     if let nodes = mut requirements.find(name) {
@@ -593,6 +709,7 @@ impl CommandRegistry {
                 if c.spec.optional_from == 0 {
                     t.nodes[node].executable = true
                     runs.insert(node, at)
+                    labels.insert(node, name.copy())
                 }
                 for k in 0..c.spec.args.len() {
                     let a = c.spec.args[k].copy()
@@ -604,6 +721,7 @@ impl CommandRegistry {
                     node = t.add(node, made)
                     if executable {
                         runs.insert(node, at)
+                        labels.insert(node, name.copy())
                     }
                 }
             }
@@ -619,7 +737,7 @@ impl CommandRegistry {
                 }
             }
         }
-        return Merged { tree: t, runs: runs, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements, replaced: replaced, shortcuts: shortcuts }
+        return Merged { tree: t, runs: runs, labels: labels, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements, replaced: replaced, shortcuts: shortcuts, calcites: calcites }
     }
 }
 
@@ -628,8 +746,8 @@ fn crate_ok(id: String) -> bool {
     return word_ok(id) and not id.contains(".")
 }
 
-// The ID of `minecraft:ask_server` in `command_suggestion_type`.
-fn ask_server() -> i32 {
+/// The ID of `minecraft:ask_server` in `command_suggestion_type`.
+pub fn ask_server() -> i32 {
     let names = suggestion_names()
     for i in 0..names.len() {
         if names[i] == "minecraft:ask_server" {
@@ -651,11 +769,16 @@ pub enum Source {
     Console
     /// An RCON client.
     Rcon
+    /// A command block, by its world's handle, its place and the name it goes by.
+    Block(u64, (i32, i32, i32), String)
+    /// A minecart with a command block, by its world's handle and its own.
+    Cart(u64, u64)
 }
 
 fn permitted(sender: Source, spec: CommandSpec, suggestion: bool) -> bool {
     return match sender {
         Source.Player(_, allowed) => spec.permission.is_empty() or allowed.contains(spec.permission),
+        Source.Block(_, _, _) | Source.Cart(_, _) => spec.global and spec.blocks,
         _ => suggestion or spec.global,
     }
 }
@@ -671,6 +794,17 @@ pub struct Call {
     /// The session encoded in the input, absent for console and RCON.
     pub sender_player: u64?
     pub input: List<u8>
+}
+
+/// The call of the plugin `plugin` for its own turn `number` in the queue of a command (`command_turn`),
+/// `outer` the outermost one.
+pub fn turn_call(plugin: String, number: i64, outer: String) -> Call {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("command"), Tag.String(String()))
+    m.insert(String("sender"), Tag.String(String("console")))
+    m.insert(String("turn"), Tag.Long(number))
+    if not outer.is_empty() { m.insert(String("outer"), Tag.String(outer.copy())) }
+    return Call { plugin: plugin.copy(), handle: 0, global: true, sender_player: none, input: bytes_of(Tag.Compound(m)) }
 }
 
 /// Resolves player arguments and the execution origin for this command.
@@ -689,16 +823,38 @@ pub struct Merged {
     pub tree: Tree
     // Each node a plugin's command runs at, to the command's place in `commands`.
     runs: Map<usize, usize>
+    // The name each of those nodes is under, as it's typed.
+    labels: Map<usize, String>
     first_plugin: usize
     commands: List<Registered>
-    // Vanilla's commands whose names plugins' took, and what takes the place of each for a sender who
-    // has plugins' commands: its copy as `minecraft:<name>`.
+    // Vanilla's and Calcite's commands whose names plugins' took, and what takes the place of each for a
+    // sender who has plugins' commands: its copy as `minecraft:<name>` or `calcite:<name>`.
     replaced: Map<usize, usize>
+    /// Those of Calcite's by name, each with what goes before the name of the one that took it.
+    pub calcites: List<(String, String)>
     // Vanilla's shortcuts to those, such as `/w` to `/msg`, and the copy each leads to then.
     shortcuts: List<(usize, usize)>
 }
 
+// What goes before the name of one of Calcite's own commands.
+const OWN: str = "calcite:"
+
+/// `line` as it's read against `tree`, whose plugins' commands start at the node `first_plugin`, if it has any: `/calcite:health` is
+/// Calcite's own `/health` whether or not a plugin took that name.
+pub fn own_line(tree: Tree, line: String, first_plugin: usize?) -> String {
+    if not line.starts_with(OWN) { return line.copy() }
+    let word = line[..line.find(" ") ?? line.len()].copy()
+    if literal_child(tree, 0, word) != none { return line.copy() }
+    let named = literal_child(tree, 0, word[OWN.len()..].copy()) else return line.copy()
+    return if named >= NODES and named < (first_plugin ?? tree.nodes.len()) { line[OWN.len()..].copy() } else { line.copy() }
+}
+
 impl Merged {
+    /// The first node that's a plugin's.
+    pub fn first(self) -> usize {
+        return self.first_plugin
+    }
+
     // Only the execution tree needs these names. Keep vanilla's filtered lists
     // (notably recipes), and share one binding across aliases and commands.
     pub fn bind_resources(self, r: Registries, t: mut Tree) {
@@ -745,8 +901,22 @@ impl Merged {
     }
 
     /// Prune the same branches for parsing, help and suggestions as for the client.
-    pub fn project(self, t: mut Tree, allowed: Set<String>, console: bool = false) {
-        if not self.replaced.is_empty() {
+    /// A command block, `blocks`, has those that say so, and the game's own keep their names for it, as in
+    /// a function (D2902).
+    pub fn project(self, t: mut Tree, allowed: Set<String>, console: bool = false, blocks: bool = false) {
+        if blocks {
+            // A name a plugin took is the plugin's for a command block too, where it lets those run it, and
+            // the game's otherwise (D2906).
+            var kept = List<String>()
+            for (at, moved) in self.replaced {
+                let name = self.tree.nodes[at].name.copy()
+                if t.nodes[0].children.any(|child| child >= self.first_plugin and self.tree.nodes[child].name == name and self.lets_blocks(child)) {
+                    for i in 0..t.nodes[0].children.len() { if t.nodes[0].children[i] == at { t.nodes[0].children[i] = moved } }
+                    for (i, to) in self.shortcuts { if to == moved { t.nodes[i].redirect = some(to) } }
+                } else { kept.push(name) }
+            }
+            t.nodes[0].children.retain(|child| child < self.first_plugin or not kept.contains(self.tree.nodes[child].name))
+        } else if not self.replaced.is_empty() {
             for i in 0..t.nodes[0].children.len() {
                 if let moved = self.replaced.get(t.nodes[0].children[i]) { t.nodes[0].children[i] = moved }
             }
@@ -769,12 +939,18 @@ impl Merged {
             t.nodes[i].children = kept
             if let at = self.runs.find(i) {
                 let perm = self.commands[at].spec.permission.copy()
-                t.nodes[i].executable = if console { self.commands[at].spec.global } else { perm.is_empty() or allowed.contains(perm) }
+                t.nodes[i].executable = if blocks { self.commands[at].spec.blocks } else if console { self.commands[at].spec.global } else { perm.is_empty() or allowed.contains(perm) }
             }
             if not t.nodes[i].executable and t.nodes[i].children.is_empty() {
                 denied.insert(i)
             }
         }
+    }
+
+    // Whether command blocks may run something at the node `at` or below it.
+    fn lets_blocks(self, at: usize) -> bool {
+        if let run = self.runs.find(at) { if self.commands[run].spec.blocks { return true } }
+        return self.tree.nodes[at].children.any(|child| child > at and self.lets_blocks(child))
     }
 
     /// The permission nodes plugins' commands need, so the host can find which a player has.
@@ -786,6 +962,18 @@ impl Merged {
             }
         }
         out.sort()
+        return out
+    }
+
+    /// The words before the arguments of the command with this handle, for each name it goes by.
+    pub fn words_before(self, handle: u64) -> List<List<String>> {
+        var out = List<List<String>>()
+        for (node, at) in self.runs {
+            if self.commands[at].handle != handle { continue }
+            var words = self.commands[at].spec.path.copy()
+            words[0] = self.labels[node].copy()
+            if not out.contains(words) { out.push(words) }
+        }
         return out
     }
 
@@ -807,7 +995,8 @@ impl Merged {
     /// The call `ctx`, a command `input` parsed to the end, makes to a plugin, or `none` where it's
     /// vanilla's: its arguments as values and as written, an `entity` argument as the player
     /// `finder` finds. A command for the console that only runs in a region is `none` too.
-    pub fn call(self, ctx: Context, input: String, sender: Source, finder: dyn PlayerFinder) -> Call? {
+    /// `outer` is the outermost command that runs, where that's another.
+    pub fn call(self, ctx: Context, input: String, sender: Source, finder: dyn PlayerFinder, outer: String = String()) -> Call? {
         let node = ctx.command else return none
         let at = self.runs.find(node) else return none
         let c = self.commands[at].copy()
@@ -865,9 +1054,11 @@ impl Merged {
         }
         var m = LinkedMap<String, Tag>()
         put_path(mut m, c.spec)
+        m.insert(String("label"), Tag.String(self.labels[node].copy()))
         let player = put_sender(mut m, sender)
         m.insert(String("args"), Tag.Compound(args))
         m.insert(String("raw"), Tag.Compound(raw))
+        if not outer.is_empty() { m.insert(String("outer"), Tag.String(outer.copy())) }
         return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, live: c.spec.live, sender_player: player, input: bytes_of(Tag.Compound(m)) })
     }
 
@@ -908,6 +1099,7 @@ impl Merged {
         s.insert(String("partial"), Tag.String(partial.copy()))
         var m = LinkedMap<String, Tag>()
         put_path(mut m, c.spec)
+        m.insert(String("label"), Tag.String(self.labels[walk].copy()))
         let player = put_sender(mut m, sender)
         m.insert(String("args"), Tag.Compound(LinkedMap<String, Tag>()))
         m.insert(String("suggest"), Tag.Compound(s))
@@ -940,6 +1132,17 @@ fn put_sender(m: mut LinkedMap<String, Tag>, sender: Source) -> u64? {
         },
         Source.Console => m.insert(String("sender"), Tag.String(String("console"))),
         Source.Rcon => m.insert(String("sender"), Tag.String(String("rcon"))),
+        Source.Block(world, (x, y, z), name) => {
+            m.insert(String("name"), Tag.String(name.copy()))
+            m.insert(String("sender"), Tag.String(String("block")))
+            m.insert(String("world"), Tag.Long(i64.wrap(world)))
+            m.insert(String("pos"), Tag.IntArray([x, y, z]))
+        },
+        Source.Cart(world, entity) => {
+            m.insert(String("sender"), Tag.String(String("minecart")))
+            m.insert(String("world"), Tag.Long(i64.wrap(world)))
+            m.insert(String("entity"), Tag.Long(i64.wrap(entity)))
+        },
     }
     return none
 }
@@ -950,13 +1153,25 @@ fn bytes_of(t: Tag) -> List<u8> {
     return out
 }
 
+/// The most suggestions taken of a plugin for one request, as many as a client is sent of all.
+const MOST_SUGGESTED: usize = 1000
+
+/// A suggestion of a plugin's, with its tooltip, and the number it is, which sorts it among others.
+pub struct Suggested {
+    pub text: String
+    pub tooltip: Component? = none
+    pub number: i32? = none
+}
+
 /// The suggestions a plugin answered a request with, and how many UTF-16 units of what was typed
 /// they come after: an NBT list of strings, which replace the whole argument, or a compound of that
 /// list, `options`, and `from`, as a plugin gives that completes one word of a line of them
-/// (CAL-2839). The first 256 are taken, less any longer than the suggestions packet's text may be,
-/// 32767 UTF-16 units, which vanilla's `Utf8String.write` would refuse.
-pub fn read_suggestions(output: List<u8>) -> (usize, List<String>) {
-    var out = List<String>()
+/// (CAL-2839). One may be a compound of its `text`, its `tooltip`, a text component, and its
+/// `number`, as `argument_look` gives them. The first 1000 are taken, less any longer than the
+/// suggestions packet's text may be, 32767 UTF-16 units, which vanilla's `Utf8String.write` would
+/// refuse.
+pub fn read_suggestions(output: List<u8>) -> (usize, List<Suggested>) {
+    var out = List<Suggested>()
     var at: usize = 0
     let answer = match decode_any(output, mut at) {
         ok(t) => t,
@@ -971,13 +1186,20 @@ pub fn read_suggestions(output: List<u8>) -> (usize, List<String>) {
     var taken: usize = 0
     if let Tag.List(items) = tag {
         for i in items {
+            var one = Suggested { text: String() }
             if let Tag.String(s) = i {
-                if taken < 256 {
-                    taken += 1
-                    if s.utf16_len() <= usize.wrap(MAX_STRING) {
-                        out.push(s.copy())
-                    }
+                one.text = s.copy()
+            } else if let Tag.Compound(m) = i {
+                let text = str_of(m, "text") else continue
+                one.text = text
+                if let said = tag_at(m, "tooltip") {
+                    if let ok(c) = read_component(bytes_of(said)) { one.tooltip = some(c) }
                 }
+                if let Tag.Int(n) = tag_at(m, "number") ?? Tag.End { one.number = some(n) }
+            } else { continue }
+            if taken < MOST_SUGGESTED {
+                taken += 1
+                if one.text.utf16_len() <= usize.wrap(MAX_STRING) { out.push(one) }
             }
         }
     }

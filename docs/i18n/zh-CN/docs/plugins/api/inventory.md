@@ -277,3 +277,302 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 | `take` | `u64` | 玩家可以取出物品的槽位。 |
 
 成功时返回 0。
+
+## item_parse
+
+读取以命令写法表示的物品，例如 `minecraft:stick[max_stack_size=5]`。其后的内容不会读取。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.27 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `text` | `str` | 文本。 |
+
+结果： `bytes`. NBT compound：`item`，数量为一的物品堆；`read`，它占用文本的多少个 UTF-16 单元；无法读取时则为 `error`，以英文说明问题，措辞与命令相同。
+
+## menu_info
+
+玩家打开的菜单，包含本次调用对它的更改。玩家自己的物品栏也算一个，编号为 0。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`number`，每次打开都不同；`id`，数据包使用的容器 ID，玩家自己的为 0；`last_id`，该玩家的菜单上一次使用的 ID，下一个紧随其后，从 1 到 100；`menu`，菜单类型的 ID，玩家自己的为 `inventory`，动物的为 `mount`；`size`，玩家自己栏位上方的栏位数；`slots`，全部栏位数；以及 `title`。有则包含：`container`，插件自己的容器；方块的 `world` 和 `pos`；`entity`；`of`，方块或实体类型的 ID；`name`，铁砧中输入的文字；以及 `offers`，商人出售的内容。
+
+## inventory_find
+
+任何拥有物品栏的对象的物品栏。放入的内容在调用返回时生效。没有则返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `holder` | `bytes` | 一个 NBT 复合标签，包含以下之一的句柄：`player`；玩家的 `ender_chest`；玩家的 `menu`，包含其打开的菜单的所有栏位，光标在最后；`quiet_menu`，栏位相同，但工作台不会用放入的物品做出任何东西；`entity`；实体的 `equipment`，从主手到鞍共 8 个栏位；或 `quiet_equipment`，栏位相同，但装备时没有声音。或者 `container`，本插件自己的、有人打开着的容器的编号；或者 `block`，它的位置，并附上它的 `world`。 |
+
+结果： [`handle:inventory`](README.md#handles). 物品栏，仅限本次调用。
+
+## inventory_read
+
+一次读取物品栏的所有栏位。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | 物品栏。 |
+
+结果： `bytes`. 一个 NBT 列表，每个栏位一个物品堆，空栏位为空的复合标签。
+
+## menu_open
+
+在调用返回时为玩家打开菜单，除非 `container_open` 处理程序取消它。点击会像其他菜单一样移动其中的物品。打开同一容器的玩家共享它，最后一人关闭后它就消失。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `menu` | `str` | 菜单类型的 ID，留空则由方块或实体决定。 |
+| `title` | `bytes` | 标题，NBT 文本组件，留空则用它自己的。 |
+| `over` | `bytes` | 它显示的内容，与 `inventory_find` 相同：`player`、`ender_chest`、`entity`、`block` 或 `container`，新容器可用插件自选的任意编号。对铁砧这类自行工作的菜单则留空。`station`，玩家所在世界中的一个位置，表示在该方块处打开同样的菜单，除非 `stay` 为 1，否则离开那里就会关闭。`keep` 为 1 时，菜单自身栏位里的东西仍归插件所有，关闭时不会还给玩家。`id` 为 1 到 100 之间的数，表示它使用的容器 ID，而不是下一个。`offers`，与 `menu_set_offers` 所用相同的列表，表示出售这些交易的商人菜单。 |
+| `items` | `bytes` | 新容器或自行工作的菜单一开始包含的物品，格式与 `inventory_read` 给出的相同，留空则什么都没有。 |
+
+结果： `i64`. 菜单的编号，打开后 `menu_info` 会给出它。
+
+## menu_close
+
+在调用返回时关闭玩家打开的菜单。如果没有打开的菜单，则关闭屏幕上玩家自己的物品栏。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+成功时返回 0。
+
+## menu_set_title
+
+更改玩家打开的菜单的标题，并重新发送给玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `title` | `bytes` | 标题，NBT 文本组件。 |
+
+成功时返回 0。
+
+## menu_refresh
+
+把玩家物品栏和所打开菜单中的全部内容重新发送给玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+成功时返回 0。
+
+## menu_property
+
+菜单除物品外显示的数值之一，例如熔炉箭头的进度。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `property` | `i32` | 它的位置，与协议中相同。铁砧另有三个：1 是修复消耗的物品数量，2 是被视为过于昂贵的最低花费，3 是附魔能否超过其最高等级。 |
+
+结果： `i32`. 数值，如果菜单在那里没有则为 0。
+
+## menu_set_property
+
+更改其中一个数值。在会保存它的菜单中，例如铁砧的花费、讲台的页码、信标的效果或合成器的栏位，它会真正生效。在其他菜单中只有玩家能看到，直到服务器下次发送自己的数值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `property` | `i32` | 它的位置，与 `menu_property` 中相同。 |
+| `value` | `i32` | 数值。 |
+
+成功时返回 0。
+
+## container_revision
+
+说明本插件的某个容器是否有变化，而无需读取它。没有人打开它时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `container` | `i64` | 它的编号。 |
+
+结果： `i64`. 每次变化都会增大的数字。
+
+## item_upgrade
+
+把旧版 Minecraft 保存的物品堆转换为当前版本保存的形式。无法读取时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.27 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `bytes` | NBT 形式的物品堆，采用该版本的结构。 |
+| `version` | `i32` | 该版本的数据版本，例如 1.20.4 为 3700。 |
+
+结果： `bytes`. NBT 形式的物品堆。
+
+## menu_set_offers
+
+更改商人菜单出售的内容，仅限插件用 `offers` 打开的菜单。其他菜单返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `offers` | `bytes` | 一个 NBT 交易列表，每项与村民保存的格式相同。 |
+| `show` | `bool` | 玩家是否立即看到。无论如何，付款都会按它们检查。 |
+
+成功时返回 0。
+
+## item_to_packet
+
+物品堆在发给客户端的数据包中的形式，供插件自己编写数据包时使用：先是数量，若不为 0，则接着是物品的编号和它另外带有的内容。无法读取时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.27 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `bytes` | NBT 形式的物品堆，没有物品则为零字节。 |
+
+结果： `bytes`. 它在数据包中的字节。
+
+## item_from_packet
+
+发给客户端的数据包中某个位置的物品堆。那里没有物品堆时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.27 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `data` | `bytes` | 数据包从该物品堆开始的字节，其后可以还有别的内容。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`item` 是 NBT 形式的物品堆，没有物品时省略；`size` 是它占用的字节数。
+
+## menu_leave
+
+在调用返回时关闭玩家打开的菜单，但不通知其客户端。客户端会继续显示该菜单，直到另一个菜单取而代之，因此鼠标指针保持原位，或者直到 `menu_close`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+成功时返回 0。

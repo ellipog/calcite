@@ -104,6 +104,278 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
 
+## For the whole server
+
+A plugin granted [`whole_world`](calling-the-host.md#the-whole-world) can ask for more in its server calls: more of what an entity is, and most of what the game does to one. These calls take an entity in any world, a player too, and read the server as it is right now. Anywhere else they return `wrong_phase`.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `entity_body(entity)` | What the entity is that its saved data doesn't say, as an NBT compound, below. | `stale_handle`. |
+| `entity_attribute(entity, attribute)` | An attribute as an NBT compound: `base`, `value`, with every modifier, and `modifiers`, each with its `id`, `amount` and `operation`. | `not_found` for one it doesn't have. |
+| `world_entities(world)` | An `EntitySnapshot` of every entity loaded in the world: players in join order, then the others in entity ID order. | `stale_handle` for a world that isn't loaded. |
+| `entity_act(entity, act, with)` | Does one of the [acts](#acts) below to the entity. | `bad_argument` for an act there isn't. `denied` for an entity that `set_guards` protects. |
+| `world_act(world, act, with)` | Does one that's about a world. | `bad_argument`. |
+
+`entity_act` and `world_act` need `world_write`. This command takes two hearts from a player whatever they wear, and the one who runs it is the attacker:
+
+```calx
+import calcite.{Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.27")
+pub struct StrikePlugin {
+    strike: Strike
+}
+
+@command("strike")
+pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can strike.")
+    var with = LinkedMap<String, Tag>()
+    with.insert(String("type"), Tag.String(String("minecraft:player_attack")))
+    with.insert(String("amount"), Tag.Float(4.0f32))
+    with.insert(String("final"), Tag.Float(4.0f32))
+    with.insert(String("by"), Tag.Long(i64.wrap((try ctx.player_entity(me)).raw)))
+    let answer = try ctx.entity_act(try ctx.player_entity(target), String("hurt"), to_bytes(Tag.Compound(with)))
+    let name = try ctx.player_name(target)
+    if let Tag.Compound(said) = try from_bytes(answer) {
+        if let Tag.Byte(1) = said["dead"] { return Text.plain("{name} is dead.") }
+    }
+    return Text.plain("{name} was struck.")
+}
+```
+
+### What an entity is
+
+`entity_body` has these keys, and leaves out those that aren't about the entity:
+
+| Key | Holds |
+| --- | --- |
+| `number` | The ID it has in packets. |
+| `box` | Its bounding box: the lowest corner's `x`, `y` and `z`, then the highest one's. |
+| `eyes` | How high its eyes are above its feet. |
+| `pose` | Its pose, such as `standing`. |
+| `ticks` | How long it has lived, in ticks. |
+| `vehicle`, `passengers` | What it rides and what rides it, by UUID. |
+| `target` | Whom a mob is after, by UUID. |
+| `killer` | The player who hurt it last and would be credited with its death, by UUID. |
+| `camera` | What a spectator looks out of, by UUID. |
+| `item`, `hand`, `using`, `used` | The item it's using, the hand, 0 main and 1 off, and the ticks left and, for a player, gone by. |
+| `last_damage`, `no_damage_ticks` | How hard it was last hurt, and for how many ticks a blow that's no harder does nothing. |
+| `attack_ticks` | The ticks since a player last hit. Their next hit is weaker if they're few. |
+| `arrows`, `stingers` | How many stick in it. |
+| `flags` | A list of those that are so: `water`, `lava`, `rain`, `snow`, `bubbles`, `climbing`, `gliding`, `swimming`, `sneaking`, `sprinting`, `jumping`, `blocking`, `glowing` and `invisible`. |
+
+### Acts
+
+An act is a word and an NBT compound of what it needs, whose keys can be left out where nothing else is said. An entity in it is its handle as a long, `at` and `to` are lists of three doubles, `pos` is an int array of three, and a text is a component's NBT.
+
+An act is done at once, so what the call reads next has it, after what the call staged for entities before it. It stays done if the call fails later, and plugins don't get events of it, except that what it spawned fires `"entity_spawn"` once the call has ended. Where another plugin handles `"entity_damage"`, `hurt` waits for that too, so they can stop it. With `after` in the compound it's done when the call has ended, and plugins do.
+
+In an event's handler the server is in the middle of a step, so there an act is done as the step ends, and the answer is `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` and `"player_join"` are different: acts are done at once there. A native plugin's acts always wait for its call to end.
+
+These are for any entity:
+
+| Act | Does | Takes |
+| --- | --- | --- |
+| `set` | Changes its saved data. | `patch`, a compound that's merged into it, and `remove`, a list of keys that go first, so a key in both is replaced. For a player only what the game keeps apart from items, places and abilities, such as `Health`, `Fire`, `Air`, `Tags` and `data`. With `lasts` 1, what `set` changed of a player stays when they respawn, and so do their walking and flying speed and their portal cooldown. |
+| `attribute` | Changes an attribute. | `attribute`, and one of `base`, a double, `reset`, `add`, a modifier's ID with its `amount` and `operation`, or `remove`, a modifier's ID. A modifier added with `keep` 0 isn't saved. `register` gives the entity one its type hasn't, with the attribute's own default. One it has starts anew. |
+| `hurt` | Deals damage. Answers `hurt` and `dead`. | `amount`, `type`, a damage type, `by`, the attacker, `direct`, what hit it, such as an arrow, and `at`, where it came from. `final` is what's taken in the end, whatever protects it. With `told`, the plugin's own `"entity_damage"` handlers don't run for it. |
+| `kill` | Kills it. | `type`. |
+| `effect`, `remove_effect` | Gives a mob effect, or takes one. Answers `changed`. | `id`, `duration` in ticks, `amplifier` and `flags`, as `entity_add_effect` has them. `remove_effect` without an `id` takes all. |
+| `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. |
+| `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, `no_physics` to go through blocks, a player until their next tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`, `velocity`, its motion as a list of three numbers, which a hit adds its push to where it's set in the hit's event, and the words under [States](#states). |
+| `swing` | Swings a hand. | `hand`. |
+| `sight_range` | Has it seen from that far off, as far as a player's view goes, till its chunk unloads. Without `blocks` it's as far as its type says again. | `blocks`. |
+| `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
+| `by_default` | Whether players see it whom no plugin showed or hid it from, which is saved with it. Gives `changed`, the UUIDs of the players whose sight of it that changed, in the order they joined. | `on`, 0 or 1. |
+| `target`, `attack` | Has a mob go after something, or hit it once. | `to`. Without it, `target` has the mob let go. |
+| `shoot` | Has a mob that shoots or throws do so at somebody, on its next turn. | `entity`, and `power`, how far a bow is drawn, 1 if left out. |
+| `blink` | Has an enderman teleport. Answers `moved`. | `entity`, to get near somebody, or nothing for anywhere within 32 blocks. |
+| `burst` | Has a thrown potion splash or a wind charge burst where it is, after which it's gone. | |
+| `sleep`, `wake` | Has a villager lie down in a bed, or get up. Answers `slept` or `woken`. | `pos`, the bed's block. |
+| `drink` | Has a witch drink a potion. | `item`. |
+| `swallow`, `ignite_cube` | Has a sulfur cube swallow an item, or lights the block it holds. Answers `did`. | `item`, or `soon`, 1 for a short fuse. |
+| `disturb` | Has a warden that's angry at nobody go and look at a block. | `pos`. |
+| `rouse` | Has a creaking come alive against a player, or stand still again. | `entity`, or nothing. |
+| `school` | Has a cod, salmon or tropical fish swim after another, or no longer. | `entity`, or nothing. |
+| `walk` | Has a mob walk somewhere. | `to` and `speed`. Without `to` it stops. Answers `goes`, whether there's a way. |
+| `look` | Has a mob look somewhere. | `at`, and `turn` and `tilt`, how many degrees a tick it turns and how far it tilts its head at most. |
+| `use` | Has it use what it holds. | `do`, which is `start`, `stop` or `finish`, `hand`, and `ticks`, how long is left. |
+| `wear` | Wears down what it holds or wears, as using it does. | `amount` and `slot`: 0 main hand, 1 off hand, 2 to 5 feet to head, 6 body, 7 saddle. |
+| `pickup` | Shows it picking up an item, which stays where it is. | `entity`, the item, and `amount`. |
+| `shear` | Shears a mob, which drops what it would. | |
+| `zombify` | Turns a villager into a zombie villager. Answers its `uuid`. | |
+| `trades` | Changes what a villager sells. Answers `added`, how many trades it got. | `do`, which is `restock`, `demand` to only work out its prices anew, `add` or `levels`, and `amount`, how many trades of its level or how many levels up. `make` has a villager or a wandering trader that nobody has asked yet make what it sells now, and `added` is how many trades that is. |
+| `memory` | Has the brain of a mob that has one remember something, or forget it. | `name`, such as `minecraft:home`, `value` as saves have it, or none to forget, and `ticks`, how long it remembers, for good if left out. |
+| `combat` | Changes the hurts a player or a mob keeps of the fight it's in, which its death message is made of. | `reset`, 1 to forget them all, `entries`, those to keep instead, and `add`, one more, each as `get_combat` has them. |
+| `goals_out` | Takes goals out of a mob for as long as it's loaded: those of a `name`, those that take one of the `controls`, or all. | `name`, as `get_goals` has it, and `controls`: 1 moving, 2 looking, 4 jumping and 8 its target, added up. With `priority` only those of that priority. |
+| `goal` | Keeps a place among a mob's goals for one the plugin runs itself. While it `wants` to run and has its controls, no goal of a greater `priority` number gets them. | `id`, a number the plugin picks, `priority`, `controls` and `wants`. `gone` gives the place up. `firm` keeps others from taking its controls while it runs. With a `name` it's one of Minecraft's own, such as `PanicGoal`, which the server runs, made from `speed`, `interval`, `chance`, `distance`, `up`, `within`, `of` and yes or no in `level`, `checks_idle`, `follows_unseen`, `alerts` and `must_see`. `of` lists the kinds it looks for, `mobs` for every one. |
+| `move` | Moves a mob at once, as far as the blocks in its way let it. | `by`, three doubles. |
+| `travel` | Moves a mob the way it moves in its tick, through water and air and onto steps, with its `speed`. | `by`, three doubles: sideways, up and forwards. |
+| `jump` | Has a mob jump off the ground as its kind does it, wherever it is. | |
+| `run` | Runs one part of a mob's turn now, for a plugin that keeps its AI off with `NoAI` and moves it itself, with `travel` after it. | `part`: `navigation`, `moves`, `look`, `jump` or `body`. With `as`, `moves` runs as `walking`, `flying` (`tilt` and `hovers`) or `swimming` (`tilt`, `turn`, `in_water`, `out_of_water` and `held_up`), and `look` as `walking` or `swimming` (`turn`), in place of the way its kind does it. |
+| `gets_about` | Has a mob find its way in another way than its kind does, until it's loaded again. It drops the path it's on. | `way`: `ground`, `flying`, `swimming`, `amphibious` or `climbing`. `costs`, what path types cost while it looks for a path, such as `{walkable: 0.0f}`. `way` can also be `own`, its kind's again. |
+| `path_costs` | Changes what path types cost a mob, until it's loaded again. | `costs`, a compound of path types, such as `water_border`, and floats. Below 0 it keeps out of them. |
+
+These are for players:
+
+| Act | Does | Takes |
+| --- | --- | --- |
+| `kick` | Disconnects them. | `reason`. |
+| `say` | Says something in chat as if they typed it, so plugins hear of it. | `text`, up to 256 characters. |
+| `respawn` | Has them respawn if they're dead, once the call is done. To have it during the call, `ask` first: that finds where and answers `world`, `at`, `yaw`, `pitch`, `kind` and `missing` as `player_respawn` has them, or `later` if it has to wait until the call is done. Then `go` has them there. Your own `player_respawn` handler isn't asked that way, only other plugins'. | `ask` or `go`. With `go` also `world`, `at`, `yaw` and `pitch`, to have them somewhere else. |
+| `respawn_point` | Sets where they respawn, or forgets it. | `pos`, `dimension`, `yaw`, `pitch` and `forced`. |
+| `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
+| `sleep_ignored` | Lets the night pass without them. | `on`. |
+| `open_sign` | Opens the editor of a sign in their world, once the call is done. | `pos`, and `front`, 0 for the back. |
+| `camera` | Has a spectator look out of something. | `to`, or nothing for their own eyes. |
+| `stat` | Sets a statistic. | `kind`, `value` and `count`. |
+| `cooldown` | Sets how long an item can't be used. | `group` and `ticks`. |
+| `mend` | Mends what they have on with experience. Answers how much is `left`. | `amount`. |
+| `active` | Counts as something they did, against `player-idle-timeout`. | |
+| `break_block` | Breaks a block with what they hold, as if they had mined it. Answers `broke`. | `pos`. |
+| `view_distance` | Sets how many chunks away they're sent, up to what the server sends. | `chunks`, or 0 for as many as the server has it. |
+| `simulation_distance` | Sets how many chunks away from them the world ticks, whatever the server's own distance is. | `chunks`, from 2 to 32, or 0 for as many as the server has it. |
+| `save` | Saves them now. | |
+| `commands` | Sends them their commands again. | |
+| `hide` | Hides a player or an entity from them, or shows it. That lasts until the plugin goes, or until who's hidden leaves or is unloaded. With a name under `by` it counts for a plugin of that name, and stays when your plugin goes. Gives `changed`, whether that changed what they see. | `uuid`, `on` and maybe `by`. |
+| `list` | Keeps a player off their tab list, or puts them on it. | `uuid` and `on`. |
+| `tab_name`, `tab_order` | Sets their name in the tab list, or their place. | `name` or `order`. |
+| `tab_text` | Sets the text above and below their tab list. | `header` and `footer`. |
+| `transfer` | Sends them to another server. | `host` and `port`. |
+| `store_cookie` | Leaves bytes with their client. | `key` and `value`, up to 5120 bytes. |
+| `completions` | Changes what chat completes for them. | `action`, 0 add, 1 remove and 2 set, and `words`. |
+| `add_pack`, `remove_pack` | Offers a resource pack, or takes one away. | `id`, `url`, `hash`, `required` and `prompt`. Without an `id` all go. |
+
+And these only change what a player's client shows, until the server next sends the real thing:
+
+| Act | Shows | Takes |
+| --- | --- | --- |
+| `show_block`, `show_blocks` | Other blocks. | `pos` and `state`, or `blocks`, an int array of `x`, `y`, `z` and state for each. |
+| `show_tile` | Other data in a block entity. | `pos`, `type` and `data`. |
+| `show_sign` | The editor of a sign that doesn't have to be there. What they write comes back as `"sign_written"`. | `pos`, and `front`, 0 for the back. |
+| `show_crack` | A block being broken. | `pos`, `id`, a number for each block shown, and `stage`, 0 to 9. |
+| `show_level_event` | A level event. | `pos`, `event` and `data`, or `record`, the item of the disc whose song an event takes. |
+| `show_map` | What's on a map. | `map`, `scale`, `locked`, `icons`, each with `type`, `x`, `y`, `rotation` and maybe `name`, and `x`, `y`, `width`, `height` and `colors`, the part of the picture that changes. |
+| `show_experience` | Another experience bar. | `progress`, `level` and `total`. |
+| `show_health` | Other hearts and food, or their own again. | `health`, `food` and `saturation`. |
+| `health_scale` | Full health as this many points, two for a heart, until they leave. | `scale` and `on`. |
+| `compass` | Another place for compasses to point to. | `pos`, `dimension` and `yaw`. |
+| `show_effect` | An effect, or with `gone` none. | `entity`, `id`, `amplifier`, `duration` and `flags`. |
+| `show_event`, `show_hurt` | An entity event, or the tilt of being hurt. | `entity`, and `event` or `yaw`. |
+| `show_equipment` | What an entity holds and wears. | `entity` and `slots`, a compound of items. |
+| `stop_sound` | Stops sounds. | `sound` and `category`. |
+| `game_event` | A game event, such as rain. | `event` and `param`. |
+
+`world_act` has two that do something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`. Without a `source` every block it breaks drops. With one, the game rules for TNT or for mobs decide. The other, `save`, saves every world as `save-all flush` does, with the files complete when the call returns.
+
+### Looks
+
+An act whose name starts with `get_` only looks and answers with what it found, in an event's handler too. To a native plugin they return `wrong_phase`.
+
+| Look | Answers | Takes |
+| --- | --- | --- |
+| `get_data` | The entity's saved data. | `keys`, a list, for only those. |
+| `get_state` | Those of the words under [States](#states) that it has. | `of`, a list of words. |
+| `get_synced` | `values`, a byte array for each value clients have of it: its ID, 1 if it isn't the default or 0, then its serializer's ID and the value as `set_entity_data` has them. | |
+| `get_sight_range` | How far off it's seen, in blocks: `blocks` by itself, and `reach` with what rides it. Empty where it isn't tracked yet. | |
+| `get_path` | The path a mob is on, or the one it would find: `nodes`, an int array of `x`, `y` and `z` for each, `next`, the one it walks to, and `reached`, whether it ends there. Empty for none. | `to` and `reach`, how many blocks off is near enough. |
+| `get_goals` | `goals`, a compound for each of a mob's goals: `name`, or `id` for a plugin's own, `priority`, `controls` and `running`. `targets` says whether it chooses whom the mob is after. Beside them `chooses`, whether goals start and stop in its next tick, which they do in every other one. | |
+| `get_dig` | For a sniffer: `can`, whether it may dig where it is, or `at`, a block it could dig at, another each time and left out where it finds none. | `finds`, 1 for `at`. |
+| `get_memory` | `value`, what a mob's brain remembers under a name, left out where that's nothing. | `name`. |
+| `get_combat` | The fight a player or a mob is in. `entries` are its hurts, oldest first: `type`, a damage type, `cause` and `direct`, the UUIDs of who did it and of what hit it, `amount`, `distance`, how far it had fallen, and `fall`, what it fell off: `generic`, `ladder`, `vines`, `weeping_vines`, `twisting_vines`, `scaffolding`, `other_climbable` or `water`. `significant` is the place of the worst fall among them, `hurting` and `fighting` whether the fight is still on, and whether with somebody, `duration`, how many ticks it has lasted, `last`, how old it was at the last hurt, and `falling`, what it would fall off now. | `message`, to get the `message` its death would have now as well. |
+| `get_reward` | `experience`, what a mob would drop now. Some of it is drawn each time. | |
+| `get_hangs` | 1, or 0 if a painting or an item frame would fall with this changed. | `Facing` for a frame, `facing` or `variant` for a painting, as each saves them. |
+| `get_viewers` | `viewers`, the UUIDs of the players whose clients have it, and `by_default`. | |
+| `get_guards` | `guards`, what each kind of protection would take off some damage. | `type` and `amount`. |
+| `get_sees` | 1, or 0 where a plugin hides something from the player. | `uuid`. |
+| `get_client` | What the server knows of the player's client, such as `brand`, `address`, `input` and `idle_ms`. | |
+| `get_respawn` | Where the player's bed or anchor would have them respawn: `dimension`, `at`, `yaw` and `pitch`. | |
+| `get_stat`, `get_cooldown` | `count` or `ticks`. | `kind` and `value`, or `group`. |
+
+And of a world, with `world_act`:
+
+| Look | Answers | Takes |
+| --- | --- | --- |
+| `get_ray` | The block a line meets first: `at`, `block` and `face`. | `from`, `to`, `solid`, 1 for only what's in the way of moving, and `fluids`, 1 for sources and 2 for any. |
+| `get_near` | `entities`, the handles of what's in a box, and `boxes`, six doubles for each. | `box`, six doubles. |
+| `get_structure` | The nearest structure's ID, `found`, and where it is, `at`, or nothing. | `pos`, `of`, a list of structure IDs, `radius`, how many of the squares it's placed in to look out to, 100 if left out, and `unexplored`, 1 for one no explorer map has led to yet. |
+| `get_biome` | The nearest biome's ID, `found`, and where it is, `at`, or nothing. | `pos`, `of`, a list of biome IDs, `radius` in blocks, and the steps it looks in, `across` and `up`, 32 and 64 if left out. |
+| `get_biome` with `natural` | What the world's own generator says, whatever its chunks have: `found`, the ID of the biome at a place for `biome` or a list of all it can make for `all`, or `climate`, the temperature, humidity, continentalness, erosion, depth and weirdness at a place in ten-thousandths. | `natural`, one of `biome`, `all` and `climate`, and `pos` for a place. |
+| `get_poi` | The types of the points of interest around, `found`, and where each is, `at`. | `pos`, `of`, a list of type IDs, `radius` in blocks, at most 4096, and `taken`, 0 for those with room left and 1 for those somebody holds. |
+| `get_attributes` | `attributes`, the attributes that entities of a type start with, each with its base. | `of`, the type's ID. |
+| `get_burn` | How many `ticks` an item burns as a fuel, 0 for one that doesn't. A blast furnace or a smoker uses it up faster. | `item`, the item stack. |
+| `get_synced_type` | `values`, what clients have of a mob of a type as it's made, as `get_synced` has them. | `of`, the type's ID. |
+| `get_path_type` | What a place is to a mob that walks, `type`: Minecraft's name for it in small letters, such as `walkable`. | `pos`. |
+| `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, left the time before, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
+| `get_player_entity` | A player's `entity`. Unlike `player_entity`, it answers for one who died and hasn't respawned yet, whose attributes and data can still be read. | `player`. |
+
+### States
+
+The act `state` changes these words and the look `get_state` reads them. They aren't saved, but for `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: once one of them was changed, the entity is saved with it, under the name Paper has for it, such as `Bukkit.Aware`. A word the entity doesn't have is ignored, and the look leaves it out. A player who respawns keeps `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`.
+
+Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and its UUID in the look, which leaves the word out where there's none.
+
+| For | Words |
+| --- | --- |
+| Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. `full_regen_every`, how many ticks pass between what heals somebody full of food, usually 10, `regen_every`, the same for one who isn't quite full, usually 80, and `starve_every`, how many until hunger hurts them again, usually 80. `hurt_yaw`, which way their last hit came from, in degrees off where they faced. Only to look at: `view_chunks`, what `view_distance` set, and `simulation_chunks`, what `simulation_distance` set. |
+| Players, mobs, armor stands | `most_air`, how many ticks it can hold its breath. `collides`, 0 so that others don't push it and projectiles fly through it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. `exempt`, a list of UUIDs for whom `collides` is the other way around. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
+| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `blast_power`, how strong the explosion of a fireball or a wither skull is, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. `size`, how wide and how high it is, two floats, which holds until something of it that decides its size changes; an empty list goes back to its usual size. Only to look at: `controller`, who steers it, `can_be_shot`, whether a projectile can hit it, and `lets_through`, whether a fireball goes through it all the same. `ticks_itself`, 0 so that the server doesn't tick it: it stays as it is until a plugin changes it. `step_height`, how high it steps up, which what lives has from its attribute instead. `friction`, 0 so that neither the air nor the ground slows it, 1 so that they always do, -1 as its kind has it. An item keeps how fast it goes across only, and a minecart doesn't go by it. `needs_sync`, 1 to have clients told in this tick how it moves. Only to look at: `was_at`, where it was as its last tick began, three doubles, and `collided`, what it ran into then, added up: 1 for a wall, 2 for something above or below it, 4 for the ground. |
+| Mobs | Only to look at: `seats`, where those riding it are held before it turns, a list of three doubles for each. `moves_to`, where it goes in a straight line and how fast, four doubles, or an empty list to stop. `operation`, 0 while it waits, 1 on its way there, 2 while it strafes and 3 while it jumps up a block. `behaviors`, whether its brain has anything to do, 0 to take all of it out. Only to change: `behaving`, 0 to end what its brain is at, to begin again when it next thinks, `path_next`, which node of the path it's on it goes to next, `strafes`, how far forwards and sideways it steps, two floats, and `jumps`, 1 to have it jump. Only to look at: `moves` and `looks`, whether it's on its way in a straight line and looking somewhere, and `looks_to`, where. |
+| Mobs, armor stands | `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw` and `head_yaw`, where its body and its head face. `uses_portals`, 0 to keep it out of portals. `riptiding`, whether it spins as riptide has somebody do, a player's too. `forwards`, `sideways` and `upwards`, how it steers, and `speed`, how fast it goes that way. `travels`, 0 so that it steers but doesn't move by itself, for a plugin that moves it with `travel`. `hurt_ticks`, how long it still looks hurt. `steps_heard`, 0 to silence its steps. Only to change: `step_sound`, a sound for its steps. Only to look at: `steps`, how many silent ones it has taken. `fire_immune` and `fall_immune`, whether fire and falls do nothing to it. `jumps_itself`, 0 so that it doesn't leave the ground when it would jump, for a plugin that has it `jump`, with `jumps_tried`, only to look at, for how often it would have. `eyes_in_water` and `dismounts_underwater`, whether its eyes count as under water and whether its riders have to get off there: 1, 0, or -1 for what's usual. Only to change: `shown_as`, the type players who come to see it from then on take it for, or empty text for its own. One that's spawned with `CalciteShownAs` in its data has it from the start. |
+| Mobs | `aware`, 0 so that it does nothing by itself, though it still falls and is pushed. `turns_body`, `moves_itself` and `looks_itself`, 0 to leave how its body turns, how it moves and where it looks to the plugin, which does it with `run`. `aggressive`, whether it looks ready to attack. `idle_ticks`, how long it has had no player near, after which it can despawn. `burns_in_day`, whether daylight burns it. `raid_ticks_outside`, how long it has been away from its raid. Only to look at: `stays_in_peaceful`, and `sunlight`, how likely the sun is to burn it in a tick, were it one that burns. `floats`, `opens_doors` and `passes_doors`, whether its paths go through water, shut doors and open ones. `goes_in_peaceful`, whether it leaves the world in peaceful, -1 for as its type does. Only to change: `ambient_sound`, `hurt_sound` and `death_sound`, the IDs of sounds in place of its own, or an empty text for none. `synced`, a list of values as `get_synced` has them, for those of its kind's own from 8 up but its health, though not one that names something else, such as a variant or an item. |
+| Horses and the like | `rearing`. `most_temper`, how high its temper goes, 100 or 30 for a llama. |
+| Llamas | `caravan_head` and `caravan_tail`, whom it follows and who follows it. |
+| Pigs, striders | `boost_ticks`, how long its burst of speed lasts, and `boosted_ticks`, how much of it is over. A strider has `shivering` too. |
+| Wolves | `interested`, whether it tilts its head. Only to look at: `wet`. |
+| Foxes | `interested`, `pouncing`, `faceplanted` and `defending`. |
+| Cats | `lying` and `head_up`. |
+| Pandas | `sitting`, `on_back`, `rolling` and `sneezing`. `unhappy`, `sneeze` and `eating`, in ticks. Only to look at: `thunder`, whether it's afraid of a storm. |
+| Villagers, wandering traders | `unhappy`, how many ticks it shakes its head. |
+| Allays | `dancing` and `can_duplicate`. `keeps_dancing`, 1 to dance on without a jukebox. `jukebox`, where the one it dances to is, an int array of three. |
+| Mobs that can be shorn | Only to look at: `shearable`, whether there's something to shear off right now. |
+| Slimes, magma cubes, sulfur cubes | `wanders`, 0 to keep it where it is while it's after nobody. |
+| Wandering traders | `drinks_potions` and `drinks_milk`, 0 to keep it from drinking them. |
+| Armadillos | `pose`: 0 idle, 1 rolling up, 2 scared, 3 unrolling. |
+| Sniffers | `pose`: 0 idle, 1 happy, 2 scenting, 3 sniffing, 4 searching, 5 digging, 6 rising. |
+| Copper golems | `pose`: 0 idle, 1 taking an item, 2 finding none, 3 leaving an item, 4 leaving none. |
+| Axolotls | `playing_dead`. |
+| Bats | `flies_to`, an int array of three. |
+| Bees | `rolling`, and `sting_ticks`, how long ago it stung. `keeps_rolling`, 1 or 0 to have it roll or not, -1 to leave it to the bee. |
+| Sulfur cubes | Only to look at: `can_explode`, whether it holds something that explodes and isn't lit yet. |
+| Phantoms | Only to look at: `came_for`, the UUID of the player it came for by itself. |
+| Cod, salmon, tropical fish | Only to look at: `school_size` and `school_most`, how many are in its school and can be, and `school_leader`, whom it swims after. |
+| Camels | `dashing`. |
+| Dolphins | `treasure`, an int array of three. |
+| Frogs | `tongue_target`, whom its tongue is after. |
+| Parrots | Only to look at: `ride_ticks`, how long it has been off a shoulder. |
+| Polar bears | `standing`. |
+| Turtles | `laying`. Only to look at: `going_home`. |
+| Creakings | `active`. |
+| Creepers | `swell`, how far it is from exploding: 0 not at all, 30 there. `igniter`, the UUID of who lit it, as it's saved. |
+| Endermen | `screaming` and `stared_at`. |
+| Ghasts, vexes | `charging`. |
+| Guardians | `moving`, and `beam_target`, whom its beam is on. `beam_ticks`, how far its beam is from hurting, from -10 to 80, or 60 for an elder guardian. |
+| Piglins | `charging_crossbow` and `dancing`. `barter_items` and `loved_items`, lists of item IDs it barters for and is after besides the game's own, which are saved with it. Only to change: `dance_ticks`, how long it dances from now on. |
+| Zombies | `drowning`, whether it shakes as it turns into a drowned. |
+| Raiders | `celebrating`. |
+| Evokers, illusioners | `spell`: 0 none, 1 vexes, 2 fangs, 3 wololo, 4 vanishing, 5 blindness. An evoker has `wololo` too, the sheep it means to turn red. |
+| Witches | `drinking`, and `using_ticks`, how long until its potion is empty. |
+| Withers | `head_0`, `head_1` and `head_2`, whom each head is after, the middle one first. `boss_bar`, a compound with its boss bar, as a world's `raids` have one, `add` and `remove` too. Only to look at: `head_turns`, which way the two side heads face and then how far down, four floats. |
+| Ender dragons | `podium`, the block it circles and lands on, an int array of three, 0, 0, 0 unless a plugin changed it. Only to look at: `parts`, a list with the `id`, `uuid`, `pos`, `width` and `height` of each part of its body, and `gone`. |
+| Armor stands | `moves`, 0 to keep it where it is. `ticks_itself`, 0 so that nothing happens to it. |
+| Items | `mob_pickup`, 0 to keep mobs from picking it up. |
+| Falling blocks | `expires`, 0 to let it fall for as long as it takes. |
+| Minecarts | `damage`, how far it is from breaking. `max_speed`, in blocks a tick. `slows_empty`, whether it slows down with nobody in it. `in_air` and `derailed`, three doubles its speed is multiplied by each tick in the air and off its rails. |
+| Boats | Only to look at: `status`: 0 on water, 1 under it, 2 under flowing water, 3 on land, 4 in the air. |
+| Fishing hooks | `hooked`, whom it has caught. `wait_ticks`, how long until a fish comes, and `bite_ticks`, until it bites. `least_wait`, `most_wait`, `least_bite` and `most_bite`, what those are drawn from. `least_angle` and `most_angle`, where the fish comes from. `lures`, `sky` and `rain`, 0 to leave out what Lure, a covered sky and rain do to the wait. Only to look at: `hook_state`, 0 flying, 1 hooked, 2 bobbing, and `bites` and `open_water`, and `angler`, the UUID of who cast it. |
+| Firework rockets | `attached`, whom it pulls along. |
+| Lightning | `visual_only`, `flashes`, how many are left, `bolt_ticks`, how long this one lasts, and `cause`, the player who called it down. |
+| Eyes of ender | `eye_ticks`, how long it has flown. `drops_item`, whether it falls as an item. `target_at`, three doubles, where it flies. |
+| Tridents | `loyalty` and `glint`. |
+
 ## Custom entity types
 
 An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own. A saved one whose plugin isn't loaded is dropped as its chunk loads, as vanilla drops an entity of a type it doesn't know.

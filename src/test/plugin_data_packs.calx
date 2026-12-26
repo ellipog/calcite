@@ -1,0 +1,204 @@
+/// Checks `server_data_packs` (CAL-2839) on a live server, natively and on Wasmtime: a plugin asks which
+/// packs there are and which are on, in the server's scope and in a region's, before and after one is
+/// turned on and another is put in the folder. Only the server's scope can look for them again.
+module test.plugin_data_packs
+
+import pack.repository.{Setup as PackSetup}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.modes.{Difficulty, GameType}
+
+// What a pack is, in a line: its ID, source, whether it fits and what it needs, then those that are on.
+const SHARED: str = #"
+fn shown(bytes: List<u8>) -> String {
+    var at: usize = 0
+    let all = decode_any(bytes, mut at)!
+    var out = String()
+    if let Tag.List(each) = all.get("packs") {
+        for p in each {
+            for name in ["id", "source", "compatibility", "features", "description"] { out.push_str("{(p.get(name) ?? Tag.End).to_snbt()} ") }
+            out.push_str("| ")
+        }
+    }
+    return "{out}on: {(all.get("enabled") ?? Tag.End).to_snbt()}."
+}
+"#
+
+const WHOLE: str = #"
+import calcite.{ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import std.nbt.{Tag, decode_any}
+
+@plugin(id: "whole", api: "1.27")
+pub struct Whole {
+    packs: Packs
+}
+
+@command("packs")
+pub fn packs(ctx: ServerCtx, again: bool) -> Text {
+    return match ctx.server_data_packs(again) {
+        ok(b) => Text.plain(shown(b)),
+        err(e) => Text.plain("refused {e.name()}."),
+    }
+}
+"#
+
+const REGIONAL: str = #"
+import calcite.{RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import std.nbt.{Tag, decode_any}
+
+@plugin(id: "regional", api: "1.27")
+pub struct Regional {
+    packs: Packs
+}
+
+@command("packs")
+pub fn packs(ctx: RegionCtx, again: bool) -> Text {
+    return match ctx.server_data_packs(again) {
+        ok(b) => Text.plain(shown(b)),
+        err(e) => Text.plain("refused {e.name()}."),
+    }
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn pack(dir: String, name: str) {
+    let at = join(dir, "datapacks/{name}")
+    make_dir_all(at.copy())!
+    write_text(join(at, "pack.mcmeta"), "\{\"pack\":\{\"description\":\"All of {name}\",\"min_format\":129,\"max_format\":129\}\}")!
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("whole"), String("regional")], fault_limit: 5 }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (given, ready) = load_vanilla_data_for(host)
+    var v = given
+    let config = DataPacks { enabled: [String("vanilla")], disabled: [] }
+    v.world.packs_setup = some(PackSetup { datapacks: join(dir.copy(), "datapacks"), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy() })
+    v.world.allow = some(AllowList.nothing())
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)), String("world"), String("calcite"))
+    server.find_packs_at_start()
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What the player at `at` is told after running `line`.
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    var reply: String? = none
+    for _ in 0..400 {
+        rig.tick()
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
+                }
+            }
+        }
+        if reply != none { break }
+    }
+    let got = reply else panic("no answer to {line}")
+    rig.tick_n(20)
+    rig.settle()
+    return got.replace("\\\"", "\"")
+}
+
+fn exercise(dir: String, runtime: String) {
+    pack(dir.copy(), "shop")
+    var rig = started(dir.copy(), runtime == "wasm")
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+
+    let shop = "\"file/shop\" \"world\" \"compatible\" [] \"All of shop\" | "
+    let games = "\"minecart_improvements\" \"feature\" \"compatible\" [\"minecraft:minecart_improvements\"] "
+    let vanilla = "\"vanilla\" \"built_in\" \"compatible\" [\"minecraft:vanilla\"] "
+    for who in ["whole", "regional"] {
+        let first = said(mut rig, steve, "{who}:packs false")
+        check(first.contains(shop) and first.contains(games) and first.contains(vanilla), "{runtime} {who} at first: {first}")
+        check(first.contains("on: [\"vanilla\"]."), "{runtime} {who}, those that are on: {first}")
+    }
+
+    // One that's turned on is there from the next call on, for both.
+    rig.console(String("datapack enable \"file/shop\""))
+    rig.tick_n(5)
+    for who in ["whole", "regional"] {
+        let then = said(mut rig, steve, "{who}:packs false")
+        check(then.contains("on: [\"vanilla\",\"file/shop\"]."), "{runtime} {who} with the shop's: {then}")
+    }
+
+    // A new folder isn't known until the server looks again.
+    pack(dir, "late")
+    check(not said(mut rig, steve, String("whole:packs false")).contains("file/late"), "{runtime}: the server knew the new pack")
+    let refused = said(mut rig, steve, String("regional:packs true"))
+    check(refused.contains("refused wrong_scope."), "{runtime}: a region looked again: {refused}")
+    check(not said(mut rig, steve, String("regional:packs false")).contains("file/late"), "{runtime}: a region's call had it look again")
+    let again = said(mut rig, steve, String("whole:packs true"))
+    check(again.contains("\"file/late\" \"world\" \"compatible\" [] \"All of late\" | ") and again.contains("on: [\"vanilla\",\"file/shop\"]."), "{runtime}: looking again: {again}")
+    check(said(mut rig, steve, String("regional:packs false")).contains("file/late"), "{runtime}: a region wasn't told of the new pack")
+    stopped(mut rig)
+    println(runtime)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_DATA_PACKS_DIR") {
+        exercise(dir, variable("CALCITE_DATA_PACKS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_DATA_PACKS_FIXTURES")
+    let publish = "CALCITE_BUILD_DATA_PACKS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["whole", "regional"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), "whole", "{WHOLE}{SHARED}", "\"commands\", \"whole_world\"", runtime == "wasm", "1.27"), String("building whole needs calx"))
+            check(build_plugin(dir.copy(), "regional", "{REGIONAL}{SHARED}", "\"commands\"", runtime == "wasm", "1.27"), String("building regional needs calx"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_data_packs").env("CALCITE_DATA_PACKS_DIR", dir.copy()).env("CALCITE_DATA_PACKS_RUNTIME", String(runtime)).output()!
+            check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

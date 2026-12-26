@@ -1,0 +1,1159 @@
+module tools.jar2calcite.library
+
+import std.fs.{is_file, list, read_text}
+import std.path
+import tools.jar2calcite.classfile.{signature}
+import tools.jar2calcite.reach.{Reach, read_reach}
+import tools.jar2calcite.waiting.{HANDLERS, MEMBERS, WORLDS, Waits, find_waits}
+import tools.repo.{root}
+
+// Finds what the runtime in `tools/jar2calcite/runtime` has for Java and Bukkit.
+//
+// The files in `classes/` list the classes it knows and what each extends. A function in `jrt/`
+// stands for the Java methods named in the `//@` lines right above it:
+//
+//     //@ java/lang/String.length()I
+//     pub fn length(vm: Vm, this: Ref) -> i32 ! Thrown {
+//
+// A static field is a function too, `//@ OWNER.NAME:TYPE`, `//@ OWNER.LEGACY_*:TYPE` answers for every one
+// whose name starts so, up to its first `_`, and `//@ OWNER.*:TYPE` answers for every
+// static field of a class, given its name. One that takes an object gives a field of its own, which a
+// plugin's class that extends the library's can reach, and `//@ OWNER.NAME=:TYPE` sets one. A `//@` line
+// in `struct Hooks` names a method of the plugin's that the runtime calls.
+//
+// A plugin that goes over the fields of a class sees those the library has one by one. For the ones a
+// function answers by name, `//@ OWNER.*:TYPE in WORDS` says what they are: `WORDS` is a `const` text
+// with each one's name up to a `:`, and the function's module has it or another one's `pub const` is it.
+// With `in WORDS <a/b/>` what comes after the `:` is the rest of the name of a class from there on, and
+// the field's type has that class between its brackets, as in `PacketType<ClientboundAddEntityPacket>`.
+// A field with a line of its own has the whole there, `//@ OWNER.NAME:LList<LThing;>;`, as a class file has it.
+//
+// A hook is only there in a plugin that gets to a function of the library's that calls it. So the library
+// can use Java code that's in a library's jar, as `jrt.brigadier` does, and only a plugin that needs it
+// has it. A hook can also make an object, with `OWNER.<init>(...)V`, or call a static method, with
+// `static` before its name. One with `own` before it calls nothing: it says whether the object's class has a
+// method of the plugin's in place of the library's. A static one with `named` before all else is only there in a
+// plugin where something else names its class.
+// One with `abstract` before it is a method that Java leaves to the classes below and that only its own class can
+// call, so it's never asked of the library's objects.
+//
+// One function can answer for many methods that only differ in a word. It takes that word as a `str`
+// before the object, and each line says its own after ` = `:
+//
+//     //@ org/bukkit/entity/Pig.hasSaddle()Z = saddle
+//     pub fn is_there(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+//
+// The word can be a class, `#org/bukkit/entity/Pose`, or `#` for the one the line is about. Then the
+// function takes the class's number, an `i32`. With words after the class it takes those too, as a
+// `str` after the number.
+//
+// An event's class has `list` in its line in `classes/` if Bukkit gives it a `HandlerList` of its own.
+// That's its `getHandlerList()`, and all a listener needs. What brings it is a
+// function with the server's event and Bukkit's classes for it in a line above it, in any module:
+//
+//     //@on player_kick org/bukkit/event/player/PlayerKickEvent
+//     pub fn kicked(vm: mut Vm, e: Happening, reply: mut Reply) {
+//
+// `jrt.happenings` has both types, and one that has nothing to say back leaves out the reply. The
+// converted plugin then hears that server event if it listens to one of the classes, or to one above
+// them, so the line names each that the function makes. `.` in the server's place is for the classes the
+// library tells of itself. A word with a `+` before it is a method of Bukkit's or Paper's by its name: a plugin
+// that calls it hears the event too, for what the library has to know of it, whoever listens. With a
+// class after the `+`, a plugin that has a class of its own below that one does. And one with a `=` before it is a
+// function of the library's, `=module.name`: a plugin that has it hears the event too. So does one whose `plugin.yml` has
+// a command with several permissions, for `;`.
+//
+// A method that only gets, sets or fills in what an event or the like holds is a line under its class's,
+// with two spaces before it, the function in `jrt.event_parts` that does it, and that function's word:
+//
+//     class org/bukkit/event/player/PlayerLocaleChangeEvent : org/bukkit/event/player/PlayerEvent list refs 1
+//       getLocale()Ljava/lang/String; get 2
+//
+// `Bukkit` has every method of `Server` as a static one, so only the server's needs a function.
+//
+// An enum with nothing but its constants is one line there, `class NAME : java/lang/Enum words ONE TWO`,
+// which gives it those, `values()` and `valueOf()`.
+//
+// The runtime can import Calcite's own `java.*` modules, from `src/java`, and those it uses are
+// written beside it. They import each other and `std`, nothing else.
+//
+// A plugin gets only what it can reach of all this, which `reach.calx` finds from the functions' text. A
+// class of the library's counts once a function that's reached names its constant, so a function that
+// makes an object has to name the class it's of, and not work it out from a number or a text.
+
+/// Where Calcite's `java.*` modules are, from the repository's root.
+const JAVA: str = "src/java"
+const OLD_CONSUMER: str = "Lorg/bukkit/util/Consumer;"
+
+/// Where the files are that make the runtime the server's, over the stand-in's or beside them.
+pub const REAL: str = "tools/jar2calcite/runtime/real"
+
+/// What a function there does with `vm`.
+pub enum VmUse { Unused, Reads, Changes }
+
+pub struct LibFn {
+    pub module_name: String
+    pub name: String
+    pub vm: VmUse
+    pub fails: bool
+    /// What it can wait for, by its place in `Lib.waits`, or -1 if it can't.
+    pub waits: i32 = -1
+    /// The word its `//@` line gives it, if it takes one.
+    pub word: String?
+    /// How many values it takes besides `vm`, its object included.
+    pub takes: usize
+}
+
+pub struct LibClass {
+    pub name: String
+    /// Its name in the runtime's Calx, such as `ARRAY_LIST`.
+    pub constant: String
+    pub super_name: String
+    pub interfaces: List<String>
+    /// The interfaces it has that are in a jar and not in the library: see `Program.join`.
+    pub from_jars: List<String> = []
+    /// The class it extends if that's in a jar and not in the library: see `Program.extend`.
+    pub jar_super: String = ""
+    /// The place of the object it's around, which gets the calls of those interfaces that the class has
+    /// no function for, or -1.
+    pub around: i32 = -1
+    /// Whether code that goes over its methods or its fields finds all that the library has of it.
+    pub is_open: bool = false
+    /// Those of its methods that are private, for code that looks for one so.
+    pub hidden: List<String> = []
+    pub is_interface: bool
+    /// Whether Java can't make an object of exactly this class.
+    pub is_abstract: bool = false
+    /// Whether the library makes objects of exactly this class though it's abstract in Java.
+    pub is_made: bool = false
+    /// How many references and numbers the runtime keeps in each of its objects.
+    pub refs: i32
+    pub prims: i32
+    /// Whether it's an event with a `HandlerList` of its own.
+    pub has_list: bool = false
+    /// An enum's constants, in order.
+    pub words: List<String> = []
+    /// If it isn't empty, a plugin only gets such an object from the library's methods that have a
+    /// class starting with one of these in their own name or type.
+    pub comes_with: List<String>
+}
+
+/// What brings the plugin an event.
+pub struct Bringer {
+    /// The server's event, or empty where the library itself brings it.
+    pub event: String
+    /// Bukkit's classes for it.
+    pub classes: List<String>
+    /// The names of Bukkit's methods that need it, and Bukkit's classes that need it where the plugin has
+    /// one of its own below them, whatever it listens to.
+    pub calls: List<String> = []
+    pub kinds: List<String> = []
+    /// The methods that need it where a class of the plugin's has one of its own, each with its class first and then
+    /// its name and type.
+    pub overrides: List<(String, String)> = []
+    /// The library's own functions that need it, as `module.name`.
+    pub functions: List<String> = []
+    pub module_name: String
+    pub name: String
+    /// Whether a command with several permissions needs it.
+    pub for_choices: bool = false
+    /// Whether the server's told something back.
+    pub replies: bool = false
+}
+
+/// A method of the plugin's that the runtime calls, and the field of `Hooks` that holds it.
+pub struct Hook {
+    pub field: String
+    pub owner: String
+    pub name: String
+    pub desc: String
+    /// Whether it's a constructor, which makes the object too, or a static method. Or one of these two.
+    pub is_exact: bool = false
+    /// `super`: exactly this class's method or constructor, on an object there already is.
+    pub is_super: bool = false
+    /// `field`: what a field of an object holds, or what it's to hold.
+    pub is_field: bool = false
+    /// Whether it only asks if an object has such a method of the plugin's own.
+    pub asks: bool = false
+    /// `abstract`: no object of the library's is ever asked, since only the plugin's classes have it.
+    pub is_abstract: bool = false
+    /// Whether an exact one waits until something else names its class.
+    pub is_named: bool = false
+}
+
+pub struct Lib {
+    pub classes: List<LibClass>
+    pub by_name: Map<String, usize>
+    pub functions: Map<String, LibFn>
+    pub hooks: List<Hook>
+    pub bringers: List<Bringer> = []
+    /// The methods the game asks its entities, each by its class and then its name and type, that nobody asks one of a
+    /// plugin's own class here.
+    pub unasked: List<(String, String)> = []
+    // The methods in `classes/` that `jrt.event_parts` does: where, the method, the function and its word.
+    parts: List<(String, String, String, String)> = []
+    // The line of each function that a `//@` line names, by its module and name.
+    fn_lines: Map<String, String> = Map()
+    // What `CLASS.name(parameters)` gives, for each function that gives an object, without its `L` and `;`.
+    results: Map<String, List<String>> = Map()
+    /// The runtime's own files, by their path in it, with their text.
+    pub files: List<(String, String)>
+    /// What functions that can wait wait for, and the place of each by `module.function`, also of those
+    /// that are no method of Java's.
+    pub waits: List<Waits> = []
+    pub waits_by_name: Map<String, i32> = Map()
+    /// What each function leads to.
+    pub reach: Reach = Reach()
+    /// The names of the constants a function answers for, with their type, by their class.
+    pub constants: Map<String, (String, List<String>)> = Map()
+    /// The generic types of those that say theirs, by `OWNER.NAME`.
+    pub signatures: Map<String, String> = Map()
+    // The same before the texts are looked up: the class, the type, the module and the text's name.
+    constants_in: List<(String, String, String, String)> = []
+    /// The names, types and values of Java's own constants, from `runtime/constants.txt`, by their class.
+    values: Map<String, List<(String, String, String)>> = Map()
+    /// What `runtime/fields.txt` says of the public fields of each class.
+    fields: Map<String, String> = Map()
+    // Which of `Throwable`'s constructors each exception has, from `runtime/exceptions.txt`, as bits.
+    shared_makers: Map<String, i32> = Map()
+    /// The annotations of the library's own classes, from `runtime/notes.txt`.
+    pub notes: Map<String, List<ClassNote>> = Map()
+}
+
+/// What each of those takes, from the lowest bit on.
+const MAKERS: [str; 4] = ["()V", "(Ljava/lang/String;)V", "(Ljava/lang/String;Ljava/lang/Throwable;)V", "(Ljava/lang/Throwable;)V"]
+
+/// A public field of one of the library's classes, as Java or Paper has it.
+pub struct LibField {
+    pub name: String
+    pub desc: String
+    pub flags: i32
+    pub signature: String = ""
+    /// `@Deprecated`, with what it says of the version and of whether the field will go.
+    pub deprecated: (String, bool)? = none
+}
+
+/// An annotation of one of the library's own classes.
+pub enum ClassNote {
+    /// `@Deprecated`, with its `since` and whether the class will go.
+    Deprecated(String, bool)
+    /// `@Warning`, with its `value` and its `reason`.
+    Warning(bool, String)
+    NullMarked
+}
+
+/// The runtime in the folder `dir`.
+pub fn read_library(dir: String) -> Lib ! Error {
+    var lib = Lib { classes: [], by_name: Map(), functions: Map(), hooks: [], files: [] }
+    for name in try files_in(path.join(dir, "classes"), ".txt") {
+        try lib.read_classes(name, try text_of(path.join(path.join(dir, "classes"), name)))
+    }
+    try lib.check_classes()
+    try lib.check_places()
+    lib.add_lists()
+    lib.add_enums()
+    for name in try files_in(path.join(dir, "jrt"), ".calx") {
+        let text = try text_of(path.join(path.join(dir, "jrt"), name))
+        try lib.read_module(name.trim_suffix(".calx").copy(), text).context("jrt/{name}")
+        lib.files.push(("jrt/{name}", text))
+    }
+    try lib.add_parts()
+    try lib.add_constants()
+    try lib.read_values(try text_of(path.join(dir, "constants.txt")))
+    for line in (try text_of(path.join(dir, "fields.txt"))).lines() {
+        if not line.starts_with("#") {
+            let (class, all) = line.split_once(" ") else fail "fields.txt: no field in {line}"
+            lib.fields.insert(class, all)
+        }
+    }
+    for line in (try text_of(path.join(dir, "exceptions.txt"))).lines() {
+        if line.starts_with("#") { continue }
+        let words = line.split(" ")
+        for word in words[1..] {
+            let (name, bits) = word.split_once(":") else fail "exceptions.txt: no number in {word}"
+            lib.shared_makers.insert("{words[0]}/{name}", i32.parse(bits) ?? 0)
+        }
+    }
+    for line in (try text_of(path.join(dir, "notes.txt"))).lines() {
+        if not line.starts_with("#") {
+            let parts = line.split(" | ")
+            if not lib.by_name.contains(parts[0]) { fail "notes.txt has {parts[0]}, which isn't in the library" }
+            var all: List<ClassNote> = []
+            for part in parts[1..] {
+                let (kind, said) = part.split_once(" ") ?? (part.copy(), String())
+                all.push(match kind {
+                    "old" => ClassNote.Deprecated(said, false),
+                    "goes" => ClassNote.Deprecated(said, true),
+                    "quiet" => ClassNote.Warning(false, said),
+                    "warns" => ClassNote.Warning(true, said),
+                    "null-marked" => ClassNote.NullMarked,
+                    _ => fail "notes.txt: there's no {kind}",
+                })
+            }
+            lib.notes.insert(parts[0].copy(), all)
+        }
+    }
+    lib.add_statics()
+    lib.add_results()
+    try lib.read_waits()
+    try lib.read_uses()
+    // The list grows as each file adds what it imports.
+    var at: usize = 0
+    while at < lib.files.len() {
+        for name in java_imports(lib.files[at].1) {
+            if not lib.files.any(|f| f.0 == name) {
+                let file = path.join(path.join(root(), JAVA), name[5..].copy())
+                if not is_file(file) {
+                    fail "{lib.files[at].0} imports {name}, which isn't in {JAVA}"
+                }
+                lib.files.push((name.copy(), try text_of(file)))
+            }
+        }
+        at += 1
+    }
+    return lib
+}
+
+/// The `java.*` modules `text` imports, as `java/NAME.calx`.
+fn java_imports(text: String) -> List<String> {
+    var names: List<String> = []
+    for line in text.lines() {
+        if line.starts_with("import java.") {
+            let rest = line[12..]
+            let end = rest.find(".") ?? rest.len()
+            names.push("java/{rest[..end]}.calx")
+        }
+    }
+    return names
+}
+
+fn files_in(dir: String, ending: str) -> List<String> ! Error {
+    var names: List<String> = []
+    for e in try list(dir) {
+        if e.ends_with(ending) {
+            names.push(e.copy())
+        }
+    }
+    names.sort()
+    return names
+}
+
+fn text_of(file: String) -> String ! Error {
+    let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
+    return text
+}
+
+/// `ArrayList` as `ARRAY_LIST`.
+fn constant_name(class: String) -> String {
+    let simple = class[(class.find_last("/") ?? 0)..].trim_prefix("/")
+    var out = String()
+    var lower = false
+    for r in simple.runes() {
+        if r == '$' or r == '_' {
+            out.push('_')
+            lower = false
+            continue
+        }
+        let upper = r >= 'A' and r <= 'Z'
+        if upper and lower {
+            out.push('_')
+        }
+        lower = not upper
+        out.push(r)
+    }
+    return out.to_upper_root()
+}
+
+impl Lib {
+    fn read_waits(mut self) ! Error {
+        let texts = self.files.map(|f| (f.0[4..].trim_suffix(".calx").copy(), f.1.copy()))
+        var places: Map<String, i32> = Map()
+        for (name, waits) in try find_waits(texts) {
+            for h in waits.hooks {
+                if h != MEMBERS and h != HANDLERS and h != WORLDS and not self.hooks.any(|k| k.field == h) {
+                    fail "{name} calls `vm.pausable.{h}`, which isn't in `Hooks`"
+                }
+            }
+            places.insert(name.copy(), i32.wrap(self.waits.len()))
+            self.waits.push(waits.copy())
+        }
+        for f in mut self.functions.values() {
+            f.waits = places.get("{f.module_name}.{f.name}") ?? -1
+        }
+        self.waits_by_name = places
+    }
+
+    // The server's own modules lead to the library too, and they aren't among the files yet.
+    fn read_uses(mut self) ! Error {
+        var texts = self.files.map(|f| (f.0[4..].trim_suffix(".calx").copy(), f.1.copy()))
+        let folder = path.join(root(), REAL)
+        for name in try files_in(folder, ".calx") {
+            // The host is there twice, for the server and in its stand-in, and each counts.
+            texts.push((name.trim_suffix(".calx").copy(), try text_of(path.join(folder.copy(), name))))
+        }
+        var constants: Map<String, String> = Map()
+        var names = Set<String>()
+        for c in self.classes {
+            constants.insert(c.constant.copy(), c.name.copy())
+            names.insert(c.name.copy())
+        }
+        self.reach = read_reach(texts, constants, names)
+    }
+
+    // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [open] [list] [refs N] [prims N] [words ...]`,
+    // or `interface` or `array`. `:: SUPER` and `<< INTERFACES` are for those in a jar. All of a jar's are named,
+    // those above others too: a plugin that only names one of them has nothing that leads to the one below it.
+    fn read_classes(mut self, file: String, text: String) ! Error {
+        var last = String()
+        var comes_with: List<String> = []
+        for (i, line) in text.lines().enumerate() {
+            let words = line.split_whitespace()
+            if words.is_empty() or words[0].starts_with("#") {
+                continue
+            }
+            if line.starts_with("  ") {
+                if words.len() < 3 or not words[0].contains("(") {
+                    fail "{file}:{i + 1}: expected `  METHOD FUNCTION WORD` under its class"
+                }
+                self.parts.push(("{file}:{i + 1}", "{last}.{words[0]}", words[1].copy(), words[2..].join(" ")))
+                continue
+            }
+            // `with java/beans/` is for the classes after it, up to the next `with`.
+            if words[0] == "with" {
+                comes_with = words[1..].copy()
+                continue
+            }
+            if words.len() < 2 or not ["class", "interface", "array"].any(|w| words[0] == w) {
+                fail "{file}:{i + 1}: expected `class NAME`, `interface NAME` or `array NAME`"
+            }
+            var c = LibClass { name: words[1].copy(), constant: constant_name(words[1]), super_name: "java/lang/Object", interfaces: [], is_interface: words[0] == "interface", refs: 0, prims: 0, comes_with: comes_with.copy() }
+            if c.name == "java/lang/Object" {
+                c.super_name = ""
+            }
+            var at: usize = 2
+            while at < words.len() {
+                let word = words[at].copy()
+                let next = if at + 1 < words.len() { words[at + 1].copy() } else { String() }
+                if word == "as" {
+                    c.constant = next
+                } else if word == ":" {
+                    c.super_name = next
+                } else if word == "::" {
+                    c.jar_super = next
+                } else if word == "refs" {
+                    c.refs = i32.parse(next) ?? 0
+                } else if word == "prims" {
+                    c.prims = i32.parse(next) ?? 0
+                } else if word == "around" {
+                    c.around = i32.parse(next) ?? 0
+                } else if word == "list" {
+                    c.has_list = true
+                    at -= 1
+                } else if word == "open" {
+                    c.is_open = true
+                    at -= 1
+                } else if word == "private" {
+                    c.hidden.push(next)
+                } else if word == "abstract" {
+                    c.is_abstract = true
+                    at -= 1
+                } else if word == "made" {
+                    c.is_made = true
+                    at -= 1
+                } else if word == "words" {
+                    c.words = words[at + 1..].copy()
+                    break
+                } else if word == "<" or word == "<<" {
+                    while at + 1 < words.len() and words[at + 1].contains("/") {
+                        if word == "<" {
+                            c.interfaces.push(words[at + 1].copy())
+                        } else {
+                            c.from_jars.push(words[at + 1].copy())
+                        }
+                        at += 1
+                    }
+                    at -= 1
+                } else {
+                    fail "{file}:{i + 1}: unknown word `{word}`"
+                }
+                at += 2
+            }
+            if self.by_name.contains(c.name) {
+                fail "{file}:{i + 1}: {c.name} is there twice"
+            }
+            if self.classes.any(|k| k.constant == c.constant) {
+                fail "{file}:{i + 1}: another class is called {c.constant}, so name this one with `as`"
+            }
+            self.by_name.insert(c.name.copy(), self.classes.len())
+            last = c.name.copy()
+            self.classes.push(c)
+        }
+    }
+
+    // Once every file is read, since a class can extend one from another.
+    fn check_classes(self) ! Error {
+        for c in self.classes {
+            for up in c.interfaces {
+                if not self.by_name.contains(up) {
+                    fail "{c.name} has the unknown interface {up}"
+                }
+            }
+            for up in c.from_jars {
+                if self.by_name.contains(up) {
+                    fail "{c.name} has {up} from a jar, but the library has that itself, so it goes after `<`"
+                }
+            }
+            if c.around >= 0 and (c.from_jars.is_empty() or c.around >= c.refs) {
+                fail "{c.name} is around the object in place {c.around}, so it needs that place in `refs` and an interface after `<<`"
+            }
+            if not c.super_name.is_empty() and not self.by_name.contains(c.super_name) {
+                fail "{c.name} extends the unknown {c.super_name}"
+            }
+            if not c.jar_super.is_empty() {
+                if self.by_name.contains(c.jar_super) {
+                    fail "{c.name} extends {c.jar_super} from a jar, but the library has that itself, so it goes after `:`"
+                }
+                // The jar's class has the first places in its objects, as many as it likes.
+                if c.refs != 0 or c.prims != 0 {
+                    fail "{c.name} extends {c.jar_super} from a jar, so it can't keep anything of its own"
+                }
+            }
+        }
+    }
+
+    // The places in the lines under a class have to be its own or its parents', the name of an event's the first of
+    // them: one past the end is another object's.
+    fn check_places(self) ! Error {
+        for (where_at, key, function, word) in self.parts {
+            let owner = key[..key.find(".") ?? key.len()].copy()
+            var refs: i32 = 0
+            var prims: i32 = 0
+            var up = owner.copy()
+            while let k = self.by_name.get(up) {
+                refs += self.classes[k].refs
+                prims += self.classes[k].prims
+                up = self.classes[k].super_name.copy()
+            }
+            // What each digit is about: a reference or a number.
+            var kinds = String()
+            if ["get", "set", "set_needed", "has", "get_location"].any(|f| function == f) {
+                kinds = "r"
+            } else if ["get_flag", "set_flag", "get_int", "set_int", "get_long", "set_long", "get_float", "set_float", "get_double", "set_double", "get_byte", "set_byte"].any(|f| function == f) {
+                kinds = "i"
+            } else if function.starts_with("new_") {
+                let after = function[4..].copy()
+                kinds = if let n = i32.parse(after) { "r".repeat(usize.wrap(n)) } else { after }
+            }
+            for i in 0..kinds.len().min(word.len()) {
+                let digit = word.byte_at(i)
+                let is_ref = kinds.byte_at(i) == b'r'
+                if digit < b'0' or digit > b'9' or not (is_ref or "izfdjbc".contains(kinds[i..i + 1])) {
+                    break
+                }
+                let at = i32(digit) - 48
+                let has = if is_ref { refs } else { prims }
+                if at >= has {
+                    fail "{where_at}: place {at} isn't one of {owner}'s, which has {has} {if is_ref { "references" } else { "numbers" }} with those above it"
+                }
+            }
+        }
+    }
+
+    // The methods that have a line under their class's, from the functions of `jrt.event_parts`.
+    fn add_parts(mut self) ! Error {
+        if self.parts.is_empty() {
+            return
+        }
+        let i = self.files.position(|f| f.0 == "jrt/event_parts.calx") else fail "there's no jrt/event_parts.calx"
+        let lines = self.files[i].1.lines()
+        for (where_at, key, function, word) in self.parts {
+            let line = lines.position(|l| l.starts_with("pub fn {function}(")) else fail "{where_at}: jrt.event_parts has no {function}"
+            try check_types(key, lines[line], some(word.copy())).context("{where_at}")
+            if self.functions.contains(key) {
+                fail "{where_at}: {key} is there twice"
+            }
+            let one = try read_function("event_parts", lines[line]).context("{where_at}")
+            self.functions.insert(key.copy(), with_word(one, word))
+        }
+    }
+
+    fn read_values(mut self, text: String) ! Error {
+        for line in text.lines() {
+            if line.is_empty() or line.starts_with("#") { continue }
+            let (whole, rest) = line.split_once(" ") else fail "constants.txt: no type in {line}"
+            let (kind, value) = rest.split_once(" ") else fail "constants.txt: no value in {line}"
+            let (class, name) = whole.split_once(".") else fail "constants.txt: no class in {line}"
+            if not self.values.contains(class) { self.values.insert(class.copy(), []) }
+            self.values[class].push((name, if kind == "T" { String("Ljava/lang/String;") } else { kind }, value))
+        }
+    }
+
+    /// The value of Java's constant `class`.`name`, as `constants.txt` has it.
+    pub fn value_of(self, class: String, name: String, desc: String) -> String? {
+        if let all = self.values.find(class) {
+            for (called, its_desc, value) in all {
+                if called == name and its_desc == desc { return some(value.copy()) }
+            }
+        }
+        return none
+    }
+
+    /// The names and types of the constants of `class` that `constants.txt` has and no function answers for, in order.
+    pub fn values_of(self, class: String) -> List<(String, String)> {
+        var out: List<(String, String)> = []
+        if let all = self.values.find(class) {
+            for (name, desc, _) in all {
+                if not self.functions.contains("{class}.{name}:{desc}") { out.push((name.copy(), desc.copy())) }
+            }
+        }
+        return out
+    }
+
+    /// Whether `fields.txt` has the class.
+    pub fn has_fields(self, class: String) -> bool {
+        return self.fields.contains(class)
+    }
+
+    /// The public fields that `class` itself has, in Java's order. See the top of `fields.txt`.
+    pub fn fields_of(self, class: String) -> List<LibField> {
+        var out: List<LibField> = []
+        let all = self.fields.find(class) else return out
+        var flags = 25
+        var desc = "L{class};"
+        var whole_type = String()
+        for word in all.split(" ") {
+            if word.starts_with("=") {
+                // `=FLAGS|TYPE|GENERIC TYPE` is for the fields after it.
+                let parts = word[1..].split("|")
+                flags = i32.parse(parts[0]) ?? 25
+                desc = if parts[1].is_empty() { "L{class};" } else { parts[1].copy() }
+                whole_type = parts[2].copy()
+                continue
+            }
+            var one = LibField { name: word.copy(), desc: desc.copy(), flags: flags, signature: whole_type.copy() }
+            // `NAME!SINCE`, or `NAME!!SINCE` for one that will go.
+            if let (name, since) = word.split_once("!") {
+                one.name = name
+                one.deprecated = some((since.trim_prefix("!").copy(), since.starts_with("!")))
+            }
+            out.push(one)
+        }
+        return out
+    }
+
+    /// What `find_static` finds the field's function by: its own name, or what stands for the names of several, which
+    /// ends in a `*`.
+    pub fn found_by(self, owner: String, name: String, desc: String) -> String? {
+        var tries = [name.copy()].to_list()
+        if let (first, _) = name.split_once("_") {
+            tries.push("{first}_*")
+        }
+        tries.push("*")
+        for t in tries {
+            if self.functions.contains("{owner}.{t}:{desc}") {
+                return some(t.copy())
+            }
+        }
+        return none
+    }
+
+    // The names of the constants that a function answers for by them, from the text that has them.
+    fn add_constants(mut self) ! Error {
+        for c in self.classes {
+            if not c.words.is_empty() {
+                self.constants.insert(c.name.copy(), ("L{c.name};", c.words.copy()))
+            }
+        }
+        for (owner, desc, module_name, said) in self.constants_in.copy() {
+            let (words, package) = said.split_once(" ") ?? (said.copy(), String())
+            let its_file = "jrt/{module_name}.calx"
+            var found: String? = none
+            for (name, text) in self.files {
+                if found == none or name == its_file {
+                    if let these = words_in(text, if name == its_file { "const {words}: str = " } else { "pub const {words}: str = " }) {
+                        found = some(these)
+                    }
+                }
+            }
+            let of_words = found else {
+                fail "{its_file}: there's no text {words} with the constants of {owner}"
+            }
+            let names = of_words.split_whitespace().map(|w| w[..w.find(":") ?? w.len()].to_upper_root())
+            if not package.is_empty() {
+                for word in of_words.split_whitespace() {
+                    let (name, class) = word.split_once(":") ?? (word.copy(), String())
+                    let whole = "{desc.trim_suffix(";")}<L{package.trim_prefix("<").trim_suffix(">")}{class};>;"
+                    self.signatures.insert("{owner}.{name}", whole)
+                }
+            }
+            self.constants.insert(owner.copy(), (desc.copy(), names))
+        }
+    }
+
+    // `Bukkit`'s methods that only `Server` has a function for: one each, which finds the server.
+    fn add_statics(mut self) {
+        var out = String()
+        var modules: List<String> = []
+        var made: List<(String, LibFn)> = []
+        var keys: List<String> = []
+        for (key, _) in self.functions {
+            if key.starts_with("org/bukkit/Server.") and not self.functions.contains("org/bukkit/Bukkit.{key[18..]}") {
+                keys.push(key.copy())
+            }
+        }
+        keys.sort()
+        for key in keys {
+            let f = self.functions[key].copy()
+            let line = self.fn_lines.find("{f.module_name}.{f.name}") else continue
+            let (class, text) = word_parts(f.word)
+            var given: List<String> = []
+            var types: List<String> = ["vm: mut Vm"]
+            var args: List<String> = []
+            if f.vm == VmUse.Changes { args.push("mut vm") }
+            if f.vm == VmUse.Reads { args.push("vm") }
+            if let name = class { args.push(self.classes[self.by_name[name]].constant.copy()) }
+            if let words = text { args.push("\"{words}\"") }
+            let ok(all) = parameters(line) else continue
+            for p in all {
+                let kind = p[(p.find(": ") ?? 0) + 2..]
+                if kind != "Vm" and kind != "mut Vm" { given.push(kind.copy()) }
+            }
+            // What the line gives it, and the server, come before what the caller does.
+            let first = (if class != none { 1usize } else { 0 }) + (if text != none { 1usize } else { 0 })
+            if given.len() <= first or given[first] != "Ref" { continue }
+            args.push("server")
+            for (i, kind) in given[first + 1..].enumerate() {
+                types.push("a{i}: {kind}")
+                args.push("a{i}")
+            }
+            let result = if let at = line.find(") -> ") { line[at + 5..].trim_suffix("\{").trim().trim_suffix(" ! Thrown").copy() } else { String() }
+            let name = "static_{made.len()}"
+            out.push_str("\n// {key[18..]}\npub fn {name}({types.join(", ")}){if result.is_empty() { String() } else { " -> {result}" }}{if f.fails { " ! Thrown" } else { "" }} \{\n    let server = vm.single(CRAFT_SERVER)\n    {if result.is_empty() { "" } else { "return " }}{if f.fails { "try " } else { "" }}{f.module_name}.{f.name}({args.join(", ")})\n\}\n")
+            if not modules.contains(f.module_name) { modules.push(f.module_name.copy()) }
+            made.push(("org/bukkit/Bukkit.{key[18..]}", LibFn { module_name: "statics", name: name, vm: VmUse.Changes, fails: f.fails, word: none, takes: given.len() - first - 1 }))
+        }
+        if made.is_empty() { return }
+        modules.sort()
+        let fails = made.any(|m| m.1.fails)
+        self.files.push(("jrt/statics.calx", "module jrt.statics\n\nimport jrt.base.\{Ref{if fails { ", Thrown" } else { "" }}\}\nimport jrt.classes.\{CRAFT_SERVER\}\n{modules.map(|m| "import jrt.{m}\n").join("")}import jrt.vm.\{Vm\}\n\n// `Bukkit`'s static methods, each the server's.\n{out}"))
+        for (key, f) in made { self.functions.insert(key.copy(), f.copy()) }
+    }
+
+    // The constants, `values()` and `valueOf()` of the enums that have their `words` in their line, and
+    // the module that has them.
+    fn add_enums(mut self) {
+        var names: List<String> = []
+        var arms = String()
+        for c in self.classes.copy() {
+            if c.words.is_empty() {
+                continue
+            }
+            names.push(c.constant.copy())
+            arms.push_str("        {c.constant} => \"{c.words.join(" ")}\",\n")
+            for (key, function, fails, takes) in [(".*:L{c.name};", "constant", true, 1usize), (".values()[L{c.name};", "each_of", false, 0usize), (".valueOf(Ljava/lang/String;)L{c.name};", "value_of", true, 1usize)] {
+                self.functions.insert("{c.name}{key}", LibFn { module_name: "enums_bukkit", name: String(function), vm: VmUse.Changes, fails: fails, word: some("#{c.name}"), takes: takes })
+            }
+        }
+        self.files.push(("jrt/enum_lines.calx", "module jrt.enum_lines\n\nimport jrt.classes.\{{names.join(", ")}\}\n\n/// The constants of an enum whose line in `classes/` has them.\npub fn line_words(class: i32) -> str \{\n    return match class \{\n{arms}        _ => \"\",\n    \}\n\}\n"))
+    }
+
+    // `getHandlerList()` of the events that have a list, and the module that tells the runtime which
+    // they are, those furthest down first.
+    fn add_lists(mut self) {
+        var all: List<(i32, usize)> = []
+        for (i, c) in self.classes.enumerate() {
+            if c.has_list {
+                var depth = 0
+                var up = c.super_name.copy()
+                while let k = self.by_name.get(up) {
+                    depth += 1
+                    up = self.classes[k].super_name.copy()
+                }
+                all.push((-depth, i))
+            }
+        }
+        all.sort()
+        var names: List<String> = []
+        for (_, i) in all {
+            let c = self.classes[i].copy()
+            names.push(c.constant.copy())
+            self.functions.insert("{c.name}.getHandlerList()Lorg/bukkit/event/HandlerList;", LibFn { module_name: "events", name: "list_of", vm: VmUse.Changes, fails: false, word: some("#{c.name}"), takes: 0 })
+        }
+        // A Calx array holds at least one.
+        self.files.push(("jrt/event_lists.calx", "module jrt.event_lists\n\nimport jrt.classes.\{{names.join(", ")}\}\n\n/// The events with a `HandlerList` of their own, those furthest down first.\npub const WITH_LISTS: [i32; {names.len()}] = [\n{names.map(|n| "    {n},\n").join("")}]\n"))
+    }
+
+    fn read_module(mut self, module_name: String, text: String) ! Error {
+        var waiting: List<String> = []
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.trim()
+            if line.starts_with("//@unasked ") {
+                let (class, method) = line[11..].split_once(".") ?? (String(), String())
+                if not self.by_name.contains(class) or not method.contains("(") { fail "line {i + 1}: expected `//@unasked CLASS.method(TYPES)TYPE`" }
+                self.unasked.push((class.copy(), method.copy()))
+                continue
+            }
+            if line.starts_with("//@on ") {
+                let words = line[6..].split_whitespace()
+                if words.len() < 2 {
+                    fail "line {i + 1}: expected `//@on EVENT CLASS...`"
+                }
+                var classes: List<String> = []
+                var calls: List<String> = []
+                var kinds: List<String> = []
+                var overrides: List<(String, String)> = []
+                var functions: List<String> = []
+                var for_choices = false
+                for word in words[1..] {
+                    if word == ";" {
+                        for_choices = true
+                    } else if word.starts_with("=") {
+                        functions.push(word[1..].copy())
+                    } else if word.starts_with("+") and word.contains("(") {
+                        let (class, method) = word[1..word.find("(") ?? 1].split_once(".") ?? (String(), String())
+                        if not self.by_name.contains(class) { fail "line {i + 1}: there's no class {class}" }
+                        overrides.push((class, "{method}{word[word.find("(") ?? 0..]}"))
+                    } else if word.starts_with("+") and word.contains("/") {
+                        if not self.by_name.contains(word[1..]) { fail "line {i + 1}: there's no class {word[1..]}" }
+                        kinds.push(word[1..].copy())
+                    } else if word.starts_with("+") {
+                        calls.push(word[1..].copy())
+                    } else if self.by_name.contains(word) {
+                        classes.push(word.copy())
+                    } else {
+                        fail "line {i + 1}: there's no class {word}"
+                    }
+                }
+                // The function is the next one, and its own `//@` lines can come between.
+                self.bringers.push(Bringer { event: if words[0] == "." { "" } else { words[0].copy() }, classes: classes, calls: calls, kinds: kinds, overrides: overrides, functions: functions, for_choices: for_choices, module_name: module_name.copy(), name: "" })
+                continue
+            }
+            if line.starts_with("pub fn ") {
+                for b in 0..self.bringers.len() {
+                    if self.bringers[b].module_name == module_name and self.bringers[b].name.is_empty() {
+                        self.bringers[b].name = line[7..line.find("(") ?? 7].copy()
+                        self.bringers[b].replies = line.contains("(vm: mut Vm, e: Happening, reply: mut Reply)")
+                        if not self.bringers[b].event.is_empty() and not self.bringers[b].replies and not line.contains("(vm: mut Vm, e: Happening)") and not line.contains("(vm: mut Vm, _e: Happening)") {
+                            fail "line {i + 1}: what brings an event takes (vm: mut Vm, e: Happening, reply: mut Reply), or that without the reply"
+                        }
+                    }
+                }
+            }
+            if line.starts_with("//@ ") {
+                waiting.push(line[4..].trim().copy())
+                continue
+            }
+            if line.contains("//@ ") and not line.starts_with("//") {
+                fail "line {i + 1}: a `//@` line has nothing before it, or its method is never found"
+            }
+            if waiting.is_empty() {
+                continue
+            }
+            if line.starts_with("pub fn ") {
+                let f = try read_function(module_name, line).context("line {i + 1}")
+                self.fn_lines.insert("{module_name}.{f.name}", line.copy())
+                for with_names in waiting {
+                    var given = with_names.copy()
+                    if let (all, words) = with_names.split_once(" in ") {
+                        let (owner, desc) = all.split_once(".*:") else {
+                            fail "line {i + 1}: only `OWNER.*:TYPE` can have the names it answers"
+                        }
+                        self.constants_in.push((owner.copy(), desc.trim().copy(), module_name.copy(), words.trim().copy()))
+                        given = all.trim().copy()
+                    }
+                    var key = given.copy()
+                    var one = f.copy()
+                    if let (name, word) = given.split_once(" = ") {
+                        key = name.trim().copy()
+                        one = with_word(f, if word.trim() == "#" { "#{key[..key.find(".") ?? 0]}" } else { word.trim().copy() })
+                    }
+                    if let (field, whole) = key.copy().split_once(":") {
+                        if not field.contains("(") and whole.contains("<") {
+                            self.signatures.insert(field.copy(), whole.copy())
+                            key = "{field}:{whole[..whole.find("<") ?? 0]};"
+                        }
+                    }
+                    try check_types(key, line, one.word).context("line {i + 1}")
+                    if let (some(class), _) = word_parts(one.word) {
+                        if not self.by_name.contains(class) {
+                            fail "line {i + 1}: there's no class {class}"
+                        }
+                    }
+                    if self.functions.contains(key) {
+                        fail "line {i + 1}: {key} is there twice"
+                    }
+                    self.functions.insert(key, one)
+                }
+            } else if line.starts_with("pub ") and line.contains(": fn(") {
+                let is_named = waiting[0].starts_with("named ")
+                let said = waiting[0].trim_prefix("named ").copy()
+                let is_super = said.starts_with("super ")
+                let is_field = said.starts_with("field ")
+                var key = said.trim_prefix("static ").trim_prefix("super ").trim_prefix("field ").trim_prefix("own ").trim_prefix("abstract ").copy()
+                if is_field {
+                    // As if it were a method that gives it, or that takes it.
+                    key = if let (name, kind) = key.split_once("=:") { "{name}({kind})V" } else { key.replace(":", "()") }
+                }
+                let (owner, name, desc) = try split_key(key).context("line {i + 1}")
+                let is_exact = is_super or is_field or said.starts_with("static ") or name == "<init>"
+                self.hooks.push(Hook { field: line[4..line.find(":") ?? 4].copy(), owner: owner, name: name, desc: desc, is_exact: is_exact, is_super: is_super, is_field: is_field, asks: said.starts_with("own "), is_abstract: said.starts_with("abstract "), is_named: is_named })
+            } else if not line.starts_with("//") and not line.starts_with("@") {
+                fail "line {i + 1}: a `//@` line must be right above a `pub fn` or a hook"
+            } else {
+                continue
+            }
+            waiting.clear()
+        }
+    }
+
+    fn add_results(mut self) {
+        for (key, _) in self.functions {
+            let (method, result) = key.split_once(")L") else continue
+            let place = "{method})"
+            if not self.results.contains(place) {
+                self.results.insert(place.copy(), [])
+            }
+            self.results[place].push(result.trim_suffix(";").copy())
+        }
+        for all in mut self.results.values() {
+            all.sort()
+        }
+    }
+
+    /// The function `class` itself has for `name` and `desc`. One that gives something nearer will do:
+    /// `TreeSet.reversed()` gives a `NavigableSet`, and who has the set as a `SequencedSet` calls it by that
+    /// type. For each of those types javac writes a method into the class, which the library doesn't have.
+    pub fn of_class(self, class: String, name: String, desc: String) -> LibFn? {
+        if let f = self.functions.find("{class}.{name}{desc}") {
+            return some(f.copy())
+        }
+        // Bukkit had a `Consumer` of its own before Java's. Paper has a plugin's calls take Java's in its place.
+        if desc.contains(OLD_CONSUMER) {
+            return self.of_class(class, name, desc.replace(OLD_CONSUMER, "Ljava/util/function/Consumer;"))
+        }
+        let (takes, wanted) = desc.split_once(")L") else return none
+        let method = "{class}.{name}{takes})"
+        let results = self.results.find(method) else return none
+        let nearer = results.find(|r| self.is_below(r, wanted.trim_suffix(";"))) else return none
+        return some(self.functions["{method}L{nearer};"].copy())
+    }
+
+    // Whether `class` is the class or interface `up`, or has it anywhere above.
+    fn is_below(self, class: String, up: String) -> bool {
+        if class == up {
+            return true
+        }
+        let i = self.by_name.get(class) else return false
+        let c = self.classes[i].copy()
+        return (not c.super_name.is_empty() and self.is_below(c.super_name, up)) or c.interfaces.any(|x| self.is_below(x, up))
+    }
+
+    /// The function for `name` and `desc` in `owner` or what it extends, in Java's order.
+    pub fn find(self, owner: String, name: String, desc: String) -> LibFn? {
+        var queue: List<String> = [owner.copy()]
+        var at: usize = 0
+        while at < queue.len() {
+            let class = queue[at].copy()
+            at += 1
+            if let f = self.of_class(class, name, desc) {
+                return some(f)
+            }
+            if let i = self.by_name.get(class) {
+                let c = self.classes[i].copy()
+                // A constructor isn't inherited in Java, but the runtime's exceptions all share Throwable's.
+                if name == "<init>" and not self.is_throwable(class) {
+                    return none
+                }
+                if not c.super_name.is_empty() {
+                    queue.insert(at, c.super_name)
+                }
+                for up in c.interfaces {
+                    if not queue.contains(up) {
+                        queue.push(up.copy())
+                    }
+                }
+            }
+        }
+        // An interface has `Object`'s methods too.
+        if let f = self.functions.find("java/lang/Object.{name}{desc}") {
+            if name != "<init>" {
+                return some(f.copy())
+            }
+        }
+        return none
+    }
+
+    /// The constructors an exception has in Java that `Throwable`'s do the work of, by what they take. The other ones, with
+    /// functions of their own, are in `functions` like any class's.
+    pub fn makers_of(self, class: String) -> List<String> {
+        let bits = self.shared_makers.get(class) ?? 0
+        var out: List<String> = []
+        for (i, desc) in MAKERS.enumerate() {
+            if bits & 1 << i32.wrap(i) != 0 and not self.functions.contains("{class}.<init>{desc}") { out.push(String(desc)) }
+        }
+        return out
+    }
+
+    /// Whether a class is `Throwable` or below it.
+    pub fn is_throwable(self, class: String) -> bool {
+        var name = class.copy()
+        loop {
+            if name == "java/lang/Throwable" {
+                return true
+            }
+            let i = self.by_name.get(name) else return false
+            name = self.classes[i].super_name.copy()
+        }
+    }
+
+    /// The function that gives a static field, or every static field of its class, or every one that
+    /// starts as this one does up to its first `_`.
+    pub fn find_static(self, owner: String, name: String, desc: String) -> (LibFn, bool)? {
+        if let f = self.functions.find("{owner}.{name}:{desc}") {
+            return some((f.copy(), false))
+        }
+        if let (first, _) = name.split_once("_") {
+            if let f = self.functions.find("{owner}.{first}_*:{desc}") {
+                return some((f.copy(), true))
+            }
+        }
+        if let f = self.functions.find("{owner}.*:{desc}") {
+            return some((f.copy(), true))
+        }
+        return none
+    }
+}
+
+// The words of a text a module has, by what's before it there.
+fn words_in(module_text: String, before: String) -> String? {
+    let at = module_text.find(before) else return none
+    let rest = module_text[at + before.len()..]
+    let from = rest.find("\"") else return none
+    let inside = rest[from + 1..]
+    let end = inside.find("\"") else return none
+    return some(inside[..end].copy())
+}
+
+/// The class and the text in what a `//@` line has after ` = `.
+pub fn word_parts(word: String?) -> (String?, String?) {
+    let all = word else return (none, none)
+    if not all.starts_with("#") {
+        return (none, some(all.copy()))
+    }
+    if let (class, rest) = all.split_once(" ") {
+        return (some(class[1..].copy()), some(rest.trim().copy()))
+    }
+    return (some(all[1..].copy()), none)
+}
+
+fn split_key(key: String) -> (String, String, String) ! String {
+    let open = key.find("(") else fail "{key} isn't a method"
+    let dot = key[..open].find_last(".") else fail "{key} has no class"
+    return (key[..dot].copy(), key[dot + 1..open].copy(), key[open..].copy())
+}
+
+fn parameters(line: String) -> List<String> ! String {
+    let open = line.find("(") else fail "no parameters"
+    let close = line.find(")") else fail "the parameters must be on one line"
+    let inside = line[open + 1..close].copy()
+    if inside.is_empty() {
+        return []
+    }
+    return inside.split(", ")
+}
+
+fn read_function(module_name: String, line: String) -> LibFn ! String {
+    let open = line.find("(") else fail "no parameters"
+    let params = try parameters(line)
+    var vm = VmUse.Unused
+    if not params.is_empty() {
+        if params[0].ends_with(": mut Vm") {
+            vm = VmUse.Changes
+        } else if params[0].ends_with(": Vm") {
+            vm = VmUse.Reads
+        }
+    }
+    let takes = if vm == VmUse.Unused { params.len() } else { params.len() - 1 }
+    return LibFn { module_name: module_name.copy(), name: line[7..open].copy(), vm: vm, fails: line.contains(" ! Thrown"), word: none, takes: takes }
+}
+
+// The function with the word its line gives it, which isn't among the values Java passes.
+fn with_word(f: LibFn, word: String) -> LibFn {
+    let (class, text) = word_parts(some(word.copy()))
+    var one = f.copy()
+    one.word = some(word.copy())
+    one.takes -= (if class == none { 0usize } else { 1usize }) + (if text == none { 0usize } else { 1usize })
+    return one
+}
+
+/// The Calx type the runtime uses for a Java one.
+pub fn library_type(desc: String) -> str {
+    return match desc.byte_at(0) {
+        b'Z' => "bool",
+        b'B' => "i8",
+        b'S' => "i16",
+        b'C' => "u16",
+        b'I' => "i32",
+        b'J' => "i64",
+        b'F' => "f32",
+        b'D' => "f64",
+        b'V' => "",
+        _ => "Ref",
+    }
+}
+
+// Checks that a function's types are the ones its Java name has, and that it gets a word if it takes
+// one.
+fn check_types(key: String, line: String, word: String?) ! String {
+    var given: List<String> = []
+    for p in try parameters(line) {
+        let kind = p[(p.find(": ") ?? 0) + 2..]
+        if kind != "Vm" and kind != "mut Vm" {
+            given.push(kind.copy())
+        }
+    }
+    let (class, text) = word_parts(word)
+    for (is_there, kind) in [(class != none, "i32"), (text != none, "str")] {
+        if is_there {
+            if given.is_empty() or given[0] != kind {
+                fail "{key} has ` = {word.copy() ?? ""}`, and the function doesn't take a `{kind}` for it"
+            }
+            _ = given.remove(0)
+        }
+    }
+    let arrow = line.find(") -> ")
+    var result = String()
+    if let at = arrow {
+        result = line[at + 5..].trim_suffix("\{").trim().trim_suffix(" ! Thrown").copy()
+    }
+    var want: List<String> = []
+    var gives = String()
+    if key.contains("(") {
+        let (_, name, desc) = try split_key(key)
+        let sig = try signature(desc)
+        // One that takes one more than its Java type says takes the object first.
+        if given.len() == sig.params.len() + 1 or name == "<init>" {
+            want.push("Ref")
+        } else if (try parameters(line)).any(|p| p.starts_with("this: ") or p.starts_with("_this: ")) {
+            // Without this, one of an object with a value left out would pass for a static one.
+            fail "{key} takes {sig.params.len()} beside its object, and the function has a `this` and {given.len()} in all"
+        }
+        for p in sig.params {
+            want.push(String(library_type(p)))
+        }
+        gives = String(library_type(sig.result))
+    } else {
+        let colon = key.find(":") else fail "{key} isn't a field"
+        if key.contains("*:") {
+            want.push("String")
+        } else if key.contains("=:") {
+            want = [String("Ref"), String(library_type(key[colon + 1..].copy()))]
+        } else if given.len() == 1 {
+            want.push("Ref")
+        }
+        gives = if key.contains("=:") { String() } else { String(library_type(key[colon + 1..].copy())) }
+    }
+    if given != want or result != gives {
+        fail "{key} takes ({want.join(", ")}) and gives `{gives}`, and the function takes ({given.join(", ")}) and gives `{result}`"
+    }
+}

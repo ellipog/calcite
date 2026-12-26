@@ -1,0 +1,142 @@
+module jrt.custom_clicks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{PAPER_DIALOG_RESPONSE_VIEW, PLAYER_CUSTOM_CLICK_EVENT}
+import jrt.click_callbacks.{run_clicked, take}
+import jrt.component.{new_key}
+import jrt.configuring.{act, connection_in}
+import jrt.dialog_parts.{DIALOG_CLICKED}
+import jrt.events.{new_event}
+import jrt.game.{log_thrown}
+import jrt.game_connections.{connection_of}
+import jrt.happenings.{Happening}
+import jrt.object.{box_bool, box_float}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+
+import std.nbt.{Tag, parse_snbt}
+
+// A click whose text or dialog button says an ID, `PlayerCustomClickEvent`. The client sends the ID and what
+// comes with it, so it may be anything. Before a client has joined there's no player, and its connection is the
+// audience too.
+
+const TAG: usize = 2
+const CONNECTION: usize = 3
+const VIEW: usize = 4
+
+//@on custom_click io/papermc/paper/event/player/PlayerCustomClickEvent +callback +customClick
+pub fn clicked(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let id = e.text("id") else return
+    let player = player_ref(mut vm, who)
+    let payload = e.tag("payload")
+    if let err(why) = heard(mut vm, player, NULL, id, payload) {
+        failed(mut vm, id, why)
+        vm.host.kick(who, String(PACKET_ERROR))
+    }
+}
+
+// Recorded on Paper 26.4.1 (round 40): a callback that throws costs whoever clicked their connection. One that throws
+// an `Error` stops the server there, and here it's like any other.
+const PACKET_ERROR: str = ##"{"translate":"disconnect.packetError"}"##
+
+fn failed(vm: mut Vm, id: String, why: Thrown) {
+    log_thrown(mut vm, "ERROR", "Failed to handle a click on {id}, suppressing error", why)
+}
+
+//@on configuration_click io/papermc/paper/event/player/PlayerCustomClickEvent +callback +customClick
+pub fn clicked_early(vm: mut Vm, e: Happening) {
+    let id = e.text("id") else return
+    let connection = connection_in(mut vm, e) else return
+    if let err(why) = heard(mut vm, connection, connection, id, e.tag("payload")) {
+        failed(mut vm, id, why)
+        if let err(_) = act(mut vm, connection, "disconnect", [("reason", json_tag(PACKET_ERROR))]) {}
+    }
+}
+
+// `player` is whoever clicked, an audience, and `early` their connection where they have no player yet.
+fn heard(vm: mut Vm, player: Ref, early: Ref, id: String, payload: Tag?) ! Thrown {
+    let key = try new_key(mut vm, id)
+    let event = new_event(mut vm, PLAYER_CUSTOM_CLICK_EVENT, key)
+    if let given = payload {
+        let text = vm.new_text("{given}")
+        vm.put_r(event, TAG, text)
+    }
+    let connection = if early == NULL { try connection_of(mut vm, player) } else { early }
+    vm.put_r(event, CONNECTION, connection)
+    _ = tell(mut vm, event)
+    if let given = payload {
+        try run_clicked(mut vm, player, id, given)
+        if id == DIALOG_CLICKED {
+            let function = try take(mut vm, given, true)
+            if function != NULL {
+                let text = vm.new_text("{given}")
+                let view = try response_view(mut vm, text)
+                try (vm.hooks.dialog_back)(mut vm, function, view, player)
+            }
+        }
+    }
+}
+
+//@ io/papermc/paper/event/player/PlayerCustomClickEvent.getTag()Lnet/kyori/adventure/nbt/api/BinaryTagHolder;
+pub fn event_tag(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try vm.get_r(this, TAG)
+    return if text == NULL { NULL } else { try (vm.hooks.tag_of_text)(mut vm, text) }
+}
+
+/// What a client sent, to look into. Null for what isn't a compound, as a dialog always sends one.
+pub fn response_view(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    if text == NULL {
+        return NULL
+    }
+    let ok(Tag.Compound(_)) = parse_snbt(try vm.text(text)) else return NULL
+    let o = vm.new_object(PAPER_DIALOG_RESPONSE_VIEW)
+    vm.put_r(o, 0, text)
+    return o
+}
+
+//@ io/papermc/paper/event/player/PlayerCustomClickEvent.getDialogResponseView()Lio/papermc/paper/dialog/DialogResponseView;
+pub fn event_view(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, VIEW)
+    if had != NULL { return had }
+    let text = vm.peek_r(this, TAG)
+    let made = try response_view(mut vm, text)
+    vm.put_r(this, VIEW, made)
+    return made
+}
+
+//@ io/papermc/paper/dialog/DialogResponseView.payload()Lnet/kyori/adventure/nbt/api/BinaryTagHolder;
+pub fn view_payload(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try vm.get_r(this, 0)
+    return try (vm.hooks.tag_of_text)(mut vm, text)
+}
+
+// One of the things in it, or none.
+fn field(vm: Vm, view: Ref, key: Ref) -> Tag? ! Thrown {
+    if key == NULL { return none }
+    let ok(tag) = parse_snbt(try vm.text(try vm.get_r(view, 0))) else return none
+    return if let one = tag.get(try vm.text(key)) { some(one.copy()) } else { none }
+}
+
+//@ io/papermc/paper/dialog/DialogResponseView.getText(Ljava/lang/String;)Ljava/lang/String;
+pub fn view_text(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let one = (try field(vm, this, key)) else return NULL
+    let text = one.as_str() else return NULL
+    return vm.new_text(text)
+}
+
+//@ io/papermc/paper/dialog/DialogResponseView.getBoolean(Ljava/lang/String;)Ljava/lang/Boolean;
+pub fn view_boolean(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let one = (try field(vm, this, key)) else return NULL
+    let n = one.as_float() else return NULL
+    return box_bool(mut vm, n != 0.0)
+}
+
+//@ io/papermc/paper/dialog/DialogResponseView.getFloat(Ljava/lang/String;)Ljava/lang/Float;
+pub fn view_float(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let one = (try field(vm, this, key)) else return NULL
+    let n = one.as_float() else return NULL
+    return box_float(mut vm, f32.nearest(n))
+}

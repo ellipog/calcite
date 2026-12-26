@@ -203,3 +203,58 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultat: [`layout:PluginLimits`](types.md#pluginlimits). Gränserna.
+
+## console_send
+
+Skickar konsolen ett meddelande: en rad i serverloggen utan pluginens namn framför, så som servern skriver sina egna. En konsol som visar färger har meddelandets, och loggfilen bara texten, med översättbara delar på serverns språk. Ett anrop ger en rad, med de radbrytningar meddelandet har. Den räknas mot det ett anrop får logga, precis som `log`. Det som svarar på ett kommando går med `command_reply`, som RCON också får.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.27 | region, global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `message` | `bytes` | Meddelandet, som en NBT-textkomponent. |
+
+Returnerar 0 vid framgång.
+
+## part_running
+
+Säger vilken del av pluginen som körs härifrån i det här anropet, för en plugin som består av flera, så som ett paket med konverterade plugins gör. Om anropet misslyckas eller stoppas för sin tid, sitt bränsle eller sitt minne står namnet på delen som kördes i loggen och rapporten, och den som tog mest av anropets tid om det är en annan. Ett tomt namn avslutar det, och varje anrop börjar utan något.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.27 | region, global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Delens namn, högst 256 byte. Ett anrop kan namnge 256 delar. |
+
+Returnerar 0 vid framgång.
+
+## guards_logins
+
+Säger att pluginen kontrollerar vilka som får spela, som en som ber spelarna om ett lösenord gör, eller att den inte gör det längre. När en plugin som har sagt det går av, på grund av sina fel eller för att den säger det själv, får loggen och operatörerna veta att inloggningar inte kontrolleras, eller vilken annan plugin som fortfarande gör det. En ny version säger det igen när den läses in.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.27 | global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Vad raderna kallar den, för en plugin som består av flera, högst 256 byte. Tomt för pluginens ID. |
+| `on` | `bool` | Om den kontrollerar dem. |
+
+Returnerar 0 vid framgång.

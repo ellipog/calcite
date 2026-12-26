@@ -89,14 +89,14 @@ Um tipo do próprio plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` 
 
 | Função auxiliar | Faz |
 | --- | --- |
-| `CommandInput.read(data)` | Lê a entrada de uma chamada de comando: `command` (o nome com que foi registrado), `path` (todas as palavras do caminho dele), `sender` (um `Source`), `args` por nome, e `suggest`, o argumento e o texto parcial de um pedido de sugestões. |
+| `CommandInput.read(data)` | Lê a entrada de uma chamada de comando: `command` (o nome com que foi registrado), `label` (o nome como foi digitado, como `shop:balance`), `path` (todas as palavras do caminho dele), `sender` (um `Source`), `args` por nome, e `suggest`, o argumento e o texto parcial de um pedido de sugestões. |
 | `arg_text(cmd, name)` | Um argumento `String`, ou o texto bruto de um argumento do plugin. |
 | `arg_value<T>(cmd, name)` | Um argumento lido como `T`, como `i32`, `BlockPos` ou `Greedy`. |
 | `arg_player(cmd, name)` | Um argumento `Player`. |
 | `arg_parsed<T>(cmd, name)` | Um argumento do plugin, lido por `T.parse_arg`. |
 | `need(value, name)` | O valor, ou a falha "missing argument" para um argumento obrigatório que falta. |
 | `reply(ctx, text, failure)` | Envia `text` a quem enviou o comando, em vermelho quando `failure` é true. |
-| `suggest(ctx, options)` | Responde a um pedido de sugestões. As primeiras 256 opções são enviadas e substituem o argumento inteiro. Para completar uma palavra posterior de um `greedy`, defina a saída como um compound com `options` e `from`, as unidades UTF-16 antes dessa palavra. |
+| `suggest(ctx, options)` | Responde a um pedido de sugestões. As primeiras 1000 opções são enviadas e substituem o argumento inteiro. Para completar uma palavra posterior de um `greedy`, defina a saída como um compound com `options` e `from`, as unidades UTF-16 antes dessa palavra. Ali, uma opção pode ser ela mesma um compound com seu `text`, um `tooltip`, que é um componente de texto, e um `number` pelo qual ela é ordenada. |
 | `command_spec(path, args, optional_from, permission, scope)` | Monta a especificação que `command_register` recebe. `arg_spec` monta cada argumento. |
 
 As funções `arg_` retornam `none` para um argumento que não foi dado e falham com um `Text` para um que não pode ser lido como o tipo.
@@ -112,7 +112,10 @@ Uma especificação dá aos comandos mais do que `@command` consegue, como um ca
 | `optional_from` | O índice do primeiro argumento que pode ser omitido, ou o número de argumentos se nenhum puder. |
 | `permission` | O nó de que ele precisa, ou uma string vazia. |
 | `scope` | `"region"` só para jogadores, na região deles, `"global"` para a instância global, também com o console e o RCON, ou `"live"` para o mesmo na [instância live](live-instance.md#the-calls-it-gets) do plugin. |
-| `replace` | Um bool para um plugin com `whole_world`: toma `/<name>` mesmo que o vanilla o tenha, como faz o comando de um plugin Bukkit. O do vanilla passa a ser `/minecraft:<name>`, e as funções o mantêm como era. Os nomes do próprio Calcite não podem ser tomados. |
+| `replace` | Um bool para um plugin com `whole_world`: toma `/<name>` mesmo que o vanilla o tenha, como faz o comando de um plugin Bukkit. O do vanilla passa a ser `/minecraft:<name>`, e as funções o mantêm como era. |
+| `replace_calcite` | O mesmo para um nome do próprio Calcite, como `/health`. O do Calcite passa a ser `/calcite:<name>`, e o log avisa uma vez. |
+| `blocks` | Um bool: blocos de comando e carrinhos com um também executam o comando, com o escopo `"global"`. `CommandInput.block` diz qual foi, e `sender` é `Source.Console`. Se o comando toma o nome de um do jogo, os blocos de comando também executam o do plugin com esse nome, e o do jogo após `minecraft:`. Sem `blocks`, o nome continua sendo o do jogo ali. `block.name` é o nome pelo qual ele atende: o que recebeu, `@` se não tiver nenhum, ou o da entidade como a qual `execute as` executa o comando. |
+| `namespace` | Uma das [pastas de dados](data-and-config.md) do plugin em minúsculas, como `shop`: o comando é então `/shop:<name>` no lugar de `/<plugin>:<name>`. Comandos com o mesmo `path` e `namespace` diferentes são comandos diferentes, e o primeiro fica com o nome curto. Exige a capacidade `data_folder`. Com `whole_world` também pode ser qualquer outra palavra, mas não `minecraft`, `calcite` nem o ID ou a pasta de outro plugin. |
 
 Uma chamada de comando que retorna `COMMAND_ANSWER_UNKNOWN` diz que esse comando não existe para quem o enviou, que recebe a resposta do próprio servidor a um comando desconhecido.
 
@@ -151,6 +154,86 @@ Depois, o `part_call` dela trata a chamada, como no exemplo Homes. `CommandInput
 
 Um comando registrado com o caminho `["/set"]`, ou com `@command("/set")`, é `//set` no chat e `/<plugin>:/set` com o ID do plugin. O console e o RCON tiram uma `/` do início da linha, então lá também é `//set`. Uma linha de um arquivo de função não pode começar com `/`, então escreva `<plugin>:/set` ali. `command_run_console` usa a linha como está, então nela é `/set`. Um servidor mais antigo recusa um nome assim com `bad_layout`.
 
+### Um argumento isolado {#one-argument-by-itself}
+
+Um plugin com `whole_world` que lê seus comandos com código próprio pode pedir ao servidor que olhe um só argumento. Ele registra o comando com um `greedy_string` e pergunta a `argument_look` sobre cada parte da linha. O servidor responde com os leitores e as sugestões dos próprios comandos, então um seletor, um bloco ou um item é lido como no vanilla, com os mesmos erros. Isto encontra os jogadores que um seletor indica:
+
+```calx
+import calcite.{AbiError, Entity, ServerCtx}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag, decode_any}
+
+pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<Entity> ! AbiError {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("players"), Tag.Byte(1))
+    var by = LinkedMap<String, Tag>()
+    by.insert(String("entity"), Tag.Long(i64.wrap(who.raw)))
+    by.insert(String("selectors"), Tag.Byte(1))
+    var ask = LinkedMap<String, Tag>()
+    ask.insert(String("do"), Tag.String(String("find")))
+    ask.insert(String("type"), Tag.String(String("entity")))
+    ask.insert(String("props"), Tag.Compound(props))
+    ask.insert(String("text"), Tag.String(line.copy()))
+    ask.insert(String("at"), Tag.Int(at))
+    ask.insert(String("by"), Tag.Compound(by))
+    let bytes = try ctx.argument_look(to_bytes(Tag.Compound(ask)))
+    var start: usize = 0
+    let ok(said) = decode_any(bytes, mut start) else return []
+    let Tag.LongArray(found) = said.get("found") ?? Tag.End else return []
+    return found.map(|raw| Entity { raw: u64.wrap(raw) })
+}
+```
+
+A pergunta é um composto NBT:
+
+| Chave | Contém |
+| --- | --- |
+| `do` | `read`, `suggest`, `find` ou `test`. |
+| `type` | O tipo do argumento: qualquer um do vanilla, exceto `score_holder`, como `entity` ou `block_predicate`. Os textos do Brigadier são `word`, `quoted_string` e `greedy_string`. |
+| `props` | O que o tipo aceita, como em uma especificação. `vec3` e `vec2` também aceitam o byte `center`, 0 para deixar os números inteiros como estão e não movê-los para o meio do bloco. `time` aceita `min`. |
+| `text` | A linha, até 32.767 unidades UTF-16. |
+| `at` | Onde o argumento começa em `text`, 0 se omitido. |
+| `by` | Um composto com quem pergunta: `entity`, o handle de uma entidade; `world`, `pos` e `turn` (yaw e pitch), se não for onde essa entidade está; e o byte `selectors`, 1 se puder usar seletores como `@a`. O servidor não verifica nenhuma permissão para isso, então verifique antes. Sem `by` é o console, sem seletores. |
+| `world`, `pos` | O bloco em que um `block_predicate` é testado. |
+| `item` | A pilha em que um `item_predicate` é testado. |
+| `about` | O handle da entidade a que `*` se refere nas pontuações de um `component`. |
+
+A resposta também é um composto:
+
+| `do` | Resposta |
+| --- | --- |
+| `read` | `end`, onde o argumento termina em `text`, e `value`, o que ele diz. Um argumento que indica algo a ser encontrado não tem `value`. |
+| `suggest` | `options`, cada uma com seu `text`, um `tooltip` se tiver e um `number` se for um número, e `start` e `end`, a parte de `text` que elas substituem. As primeiras 16.384 são dadas. Se houver mais, `total` diz quantas. |
+| `find` | `found`: os handles das entidades que um seletor escolhe, o `uuid` e o `name` de cada jogador de um `game_profile`, o lugar que as coordenadas indicam, o yaw e o pitch de uma `rotation`, o número de um `angle`, o texto de um `message` com os nomes que os seletores dele escolhem, ou um `component` com os seletores, as pontuações e o NBT trocados pelo que dizem. |
+| `test` | `passed`: 1, 0, ou -1 para um bloco em um chunk que não está carregado. |
+
+Se o argumento não puder ser lido, ou se a única entidade que ele deve indicar não estiver lá, a resposta só tem `error`, a mensagem do vanilla como componente de texto, e `cursor`, o lugar dela em `text`, ou -1 se não houver. Os lugares são contados em unidades UTF-16, como no Brigadier.
+
+### O que um jogador vê {#what-a-player-is-shown}
+
+Um cliente completa e confere um comando pela árvore de comandos que o servidor envia a ele. Um plugin que recebe um `greedy_string` e lê a linha por conta própria ainda pode mostrar ao cliente os argumentos reais do seu comando. Toda vez que o cliente de um jogador está para receber os comandos, `"commands_sent"` é disparado com `trees`, uma lista que começa vazia. Acrescente um compound para cada comando a mostrar de outra forma e mantenha o que outros plugins acrescentaram:
+
+| Chave | Contém |
+| --- | --- |
+| `commands` | Uma lista dos handles que `command_register` retornou para os comandos. Uma árvore cujos nós têm `names` não precisa dela. |
+| `nodes` | Uma lista dos nós da árvore, o próprio comando primeiro. Se estiver vazia, o comando não é mostrado ao jogador. |
+
+Um nó é um compound:
+
+| Chave | Contém |
+| --- | --- |
+| `name` | A palavra, ou o nome do argumento. |
+| `parser`, `props` | O tipo de um argumento e o que ele aceita, como em `argument_look`. `pattern`, `score_holder` e os tipos de loot, fontes de slots e provedores de números não podem ser mostrados. Um nó sem `parser` é uma palavra. |
+| `suggest` | `ask_server` para o plugin completar o argumento, como em uma especificação. |
+| `runs` | O byte 1 se o comando pode terminar aqui. |
+| `restricted` | O byte 1 se alguns jogadores não podem usá-lo. O cliente então pergunta antes que um clique no chat o execute. |
+| `children` | Os índices em `nodes` dos nós que podem vir depois. |
+| `redirect` | O índice do nó cujos filhos vêm depois deste, ou -1 para todos os comandos que existem, como depois de `execute run`. |
+| `names` | Os nomes dos comandos como os quais uma palavra é mostrada, como estão no `commands` do evento. Podem ser de qualquer um. Um nome que ninguém tem também é mostrado, mas não pode ser executado. |
+| `adds` | O byte 1 para pôr os `children` do nó ao lado do que esses comandos já têm, e não no lugar. |
+
+O servidor continua lendo o comando como ele foi registrado, então isto não decide quem pode executá-lo. Uma árvore que nenhum cliente poderia usar, como uma que anda em círculo ou tem um parser que não existe, fica de fora com um aviso no log. O jogador vê então os argumentos com que o comando foi registrado. Todas as árvores de um jogador podem ter 8.192 nós juntas.
+
 ## Nós de permissão {#permission-nodes}
 
 `@permission("node")` vai em uma struct vazia e registra o nó no carregamento. A struct ganha `node()` e `check(ctx, player)`, que chama `permission_check`. Um nó tem de 1 a 128 bytes de letras minúsculas, dígitos, `_` e `-`, em partes separadas por pontos, como `homes.use` ou `homes.admin.reload`.
@@ -169,17 +252,41 @@ Um comando com `requires` fica de fora da árvore enviada a cada jogador que nã
 
 As respostas ficam em cache em cada região até o fim do tick, então verificar o mesmo nó para o mesmo jogador de novo custa pouco.
 
+### Os comandos do Minecraft {#minecrafts-commands}
+
+Com `player_set_permissions`, um plugin que tem `player_admin` também pode dar aos jogadores os comandos do próprio Minecraft e tirar os que todo mundo tem. Os nós têm os nomes que o Paper usa: `minecraft.command.` e o comando, como `minecraft.command.time`. Isso inclui `minecraft.command.op`: quem o recebe pode executar `/op` e se tornar operador. Só dê `player_admin` a plugins em que você confie a esse ponto. Por padrão, `player_admin` basta para todos os comandos, como no Paper. Com `require-trusted-plugins=true`, um nó de um comando do Minecraft, ou `minecraft.commandblock`, definido como true só conta se vier de um plugin que também tenha `session_op`. Para tirar um comando, `player_admin` basta também nesse caso, e o log diz uma vez qual plugin precisa da concessão.
+
+- Um comando que exige um nível de operador é para quem tem o nível ou o nó. Tirar o nó não tira nada de um operador.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` e `/list` não exigem nível. Assim que um plugin diz algo sobre o nó deles, só o nó decide, também para operadores. `/tell` e `/w` seguem `minecraft.command.msg`, e `/help` segue `bukkit.command.help`.
+- Depois de `execute run`, um comando precisa do próprio nó. Seletores como `@a` precisam de `minecraft.command.selector`.
+- Alguns outros nós também contam, para jogadores sem o nível: `minecraft.commandblock` para mudar e quebrar blocos de comando no modo criativo, `minecraft.debugstick` para o graveto de depuração nesse modo, `minecraft.debugstick.always` para usá-lo em qualquer modo e `minecraft.nbt.place` para colocar um gerador de monstros com os dados dele. `minecraft.nbt.copy` serve para copiar um bloco com os dados dele, o que todos podem fazer até que isso seja tirado. `minecraft.admin.command_feedback` decide sozinho quem é avisado dos comandos que os outros executam.
+
+Um jogador de quem nenhum plugin diz nada tem os comandos que o nível de operador dele dá. O que um plugin diz vale a partir do próximo comando que ele digitar. O cliente dele não recebe os comandos de novo por isso: a [ação](entities.md#acts) `commands` faz isso.
+
 ## Chamadas {#calls}
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `command_register(spec)` | Registra um comando a partir de uma especificação em NBT: seu caminho literal, seus argumentos com os parsers, o primeiro argumento opcional, seu nó de permissão e seu escopo. Retorna o handle do comando. `@command` a chama. Instância global, só na fase de carregamento. Exige `commands`. | `bad_layout` para uma especificação que não pode ser lida, com o motivo no log do servidor: um caminho com mais de 8 palavras, uma palavra que não tem de 1 a 64 letras minúsculas, dígitos, `_`, `-` ou `.` (a primeira pode ter uma `/` na frente), mais de 16 argumentos, dois argumentos com o mesmo nome, um argumento `message` cujo nome passa de 16 caracteres, limites que não servem para o parser, ou um parser que o comando de um plugin não pode usar. `conflict` para um caminho que o plugin já registrou, ou um literal e um argumento com o mesmo nome no mesmo lugar. `bad_argument` para um ID de plugin com `.`, que não pode prefixar um comando. `wrong_phase` depois do carregamento. |
+| `command_register(spec)` | Registra um comando a partir de uma especificação em NBT: seu caminho literal, seus argumentos com os parsers, o primeiro argumento opcional, seu nó de permissão e seu escopo. Retorna o handle do comando. `@command` a chama. Instância global, só na fase de carregamento. Exige `commands`. | `bad_layout` para uma especificação que não pode ser lida, com o motivo no log do servidor: um caminho com mais de 8 palavras, uma palavra que não tem de 1 a 64 bytes ou que contém um espaço, um caractere de controle, um `:` ou uma letra de `A` a `Z`, mais de 16 argumentos, dois argumentos com o mesmo nome, um argumento `message` cujo nome passa de 16 caracteres, limites que não servem para o parser, ou um parser que o comando de um plugin não pode usar. `conflict` para um caminho que o plugin já registrou, ou um literal e um argumento com o mesmo nome no mesmo lugar. `bad_argument` para um ID de plugin com `.`, que não pode prefixar um comando. `wrong_phase` depois do carregamento. |
 | `command_reply(text, failure)` | Responde a quem executou o comando atual, em vermelho quando `failure` é true. `text` é um componente de texto em NBT. As respostas são enviadas em ordem quando a chamada retorna, e descartadas se ela falhar. Região ou instância global. | `bad_argument` se `text` não for um componente de texto ou passar de 1 MiB. `budget_exceeded` quando as alterações na fila da chamada passam de 8 MiB. |
-| `command_run_console(line)` | Enfileira um comando, sem a `/`, para execução como o console na barreira. Os comandos de uma chamada que falha são descartados. Instância global. Exige `console`, que executa qualquer comando que exista, então com `require-trusted-plugins=true` um operador precisa [concedê-la](capabilities-and-budgets.md#capabilities) ou confiar no plugin. | `bad_argument` para uma linha vazia ou com quebra de linha; `budget_exceeded` se a chamada esgotar o orçamento de efeitos. |
+| `command_run_console(line)` | Enfileira um comando, sem a `/`, para execução como o console na barreira. Os comandos de uma chamada que falha são descartados. Pedido em `"player_quit"`, ele é executado enquanto o jogador ainda está lá, e o que faz com o jogador é salvo. Instância global. Exige `console`, que executa qualquer comando que exista, então com `require-trusted-plugins=true` um operador precisa [concedê-la](capabilities-and-budgets.md#capabilities) ou confiar no plugin. | `bad_argument` para uma linha vazia ou com quebra de linha; `budget_exceeded` se a chamada esgotar o orçamento de efeitos. |
+| `command_add(spec)` | Registra um comando depois que o plugin foi carregado, com a especificação que `command_register` recebe. Os jogadores o têm no máximo no próximo tick. Uma chamada que falha não registra nenhum. Instância global. | Como `command_register`, e `budget_exceeded` acima de 4096 comandos. |
+| `command_remove(command)` | Retira um comando que o plugin registrou. Instância global. | `stale_handle` se ele não o tiver. |
+| `argument_look(ask)` | Lê, completa, encontra ou testa [um argumento isolado](#one-argument-by-itself), como fazem os comandos do próprio servidor. Não muda nada. Só no escopo do servidor. | `bad_argument` para uma pergunta ou um tipo que não existe, ou um `at` que não está no texto. `stale_handle` para uma entidade ou um mundo que não existe mais. `budget_exceeded` para um texto de mais de 32.767 unidades UTF-16, ou um seletor que escolhe mais de 65.536 entidades. `wrong_phase` quando o servidor está no meio de algo e não pode olhar em volta. `unsupported` para um plugin nativo que pede `find` de um `game_profile`, já que pode ser preciso perguntar à Mojang. |
+| `command_names()` | Os nomes de todos os comandos, os do servidor e os dos plugins, como uma lista NBT de strings. Os de um plugin aparecem também depois do seu namespace, `<namespace>:<nome>`. Região, instância global e net. | `wrong_phase` durante o carregamento. |
+| `player_run_command(player, line)` | Enfileira um comando, sem a `/`, para execução como o jogador na barreira, como se ele o tivesse digitado, mas sem `"command_preprocess"`. Ele tem as permissões que tinha quando foi pedido, mesmo que a mesma chamada as retire. Região ou instância global. Exige `player_admin`. | `bad_argument` para uma linha vazia ou com quebra de linha. `stale_handle` para um jogador que já saiu. |
+| `command_run_now(from, line)` | Executa um comando antes de retornar, como o console, uma entidade ou um bloco de comando, e devolve o que resultou. Enquanto um comando roda, como em um handler de `@command` ou de um evento que o comando provocou, ele entra na fila desse comando, como no jogo, e é executado quando a chamada termina: a resposta traz então `later` com `command`. Onde não dá, como quando um plugin escuta algo que o comando provoca, ele fica na fila como acima e a resposta traz `later` com o motivo. Uma linha que não pode ser lida não é executada, e a resposta traz `fault` com o que há de errado com ela. Só no escopo do servidor. | Como `command_run_console`, e `stale_handle` se quem o executa não está mais lá. |
+| `player_run_command_now(player, line)` | O mesmo como um jogador. | Como `player_run_command`. |
+| `command_turn(number)` | Enquanto um comando roda, faz a fila dele chamar o plugin de volta quando chegar a vez: uma chamada de comando cujo `CommandInput.turn` é o número. Falso se nenhum comando roda. Só no escopo do servidor. | |
+| `command_check(from, line)` | Se quem `from` indica tem o comando com que a linha começa, em `known`, e o que há de errado com a linha, em `fault`, se ela não puder ser lida. `from` é como em `command_run_now`, ou traz `player`. Só no escopo do servidor. | `stale_handle` se ele não está mais lá. |
 | `permission_register(node, granted_to)` | Registra um nó com seu `PermissionDefault`. Registrá-lo de novo muda o padrão dele. `@permission` a chama. Instância global, só na fase de carregamento. | `bad_argument` para um nó inválido ou um padrão acima de 5. `conflict` para um nó que outro plugin registrou. `wrong_phase` depois do carregamento. |
+| `permission_set_default(node, granted_to)` | O mesmo depois que o plugin carregou. Vale na hora, também para os comandos que os jogadores veem, e é desfeito se a chamada falhar. Região, instância global e rede. | Como `permission_register`, mas nunca `wrong_phase`. `budget_exceeded` quando o servidor tem 65536 nós. |
 | `permission_register_namespace(prefix, granted_to)` | Define o padrão de todo nó abaixo de `prefix`, incluindo os usados pela primeira vez depois, como `homes.warp.spawn` abaixo de `homes.warp`. O prefixo em si não é coberto. Vale até o plugin ser descarregado. Instância global, só na fase de carregamento. | `bad_argument` para um prefixo que não é o ID do plugin nem fica abaixo dele, um com mais de 126 bytes ou um padrão acima de 5. `wrong_phase` depois do carregamento. |
 | `permission_check(player, node)` | Se o jogador tem o nó: 1 para sim, 0 para não. Pergunta ao provedor de permissões, se algum foi reivindicado, e senão segue o padrão e o nível de operador do jogador. Região, instância global e net. | `bad_handle` para um handle que não é de jogador. `stale_handle` para um jogador que o servidor não conhece. `denied` dentro da própria verificação de um provedor de permissões. |
+| `player_set_permissions(player, nodes)` | Dá nós a um jogador ou os tira dele, não importa o que mais diga algo sobre eles. `nodes` é um composto NBT com um byte para cada um, 1 ou 0. Ele substitui tudo o que o plugin disse do jogador antes, então um composto vazio retira isso. Quando os plugins discordam, vale o último a chamar. Dura até o jogador sair ou o plugin ser recarregado. Região ou instância global. Precisa de `player_admin`. | `bad_argument` para um nó inválido. `budget_exceeded` acima de 4096 nós. `stale_handle` para um jogador que saiu. |
+| `permission_answers(on)` | Faz o servidor perguntar ao plugin sobre os nós de que ele não disse nada com `player_set_permissions`, ou parar de perguntar. O `permission_check` de outro plugin no escopo global ou server passa a esperar a resposta, que o plugin dá em uma chamada do tipo `provider` com alvo 0, do mesmo jeito que um provedor de permissões. Uma verificação em uma região nunca espera. A resposta é guardada até o plugin dizer algo desse jogador de novo. Se vários plugins chamam isto, o último é consultado. Região ou instância global. Precisa de `player_admin`. | |
+| `permission_nodes(seen)` | Os nós que os plugins registraram e os que os comandos deles exigem, cada um com seu `PermissionDefault`, e uma `version`. Passada como `seen` na próxima vez, ela deixa os nós de fora se nada mudou. Região, instância global e net. | |
 
-Quando vários se aplicam, vale primeiro a resposta do provedor de permissões, depois o registro do próprio nó e por fim o prefixo mais longo.
+Quando vários se aplicam, vale primeiro o que `player_set_permissions` diz do jogador, depois a resposta do plugin que chamou `permission_answers`, depois a do provedor de permissões, depois o registro do próprio nó e por fim o prefixo mais longo.
 
 Referência (em inglês): [command](../../../../../docs/plugins/api/command.md), [permission](../../../../../docs/plugins/api/permission.md).

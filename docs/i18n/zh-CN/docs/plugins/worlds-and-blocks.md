@@ -54,6 +54,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_snapshot(world)` | 保存并卸载世界，然后保留它的一份副本，取代上一份。 | 与 `world_unload` 相同，另见下文。 |
 | `world_rollback(world)` | 卸载世界并恢复快照。 | 同上。 |
 | `world_delete(world)` | 卸载世界，并删除它及其快照。模板会保留。 | 同上。 |
+| `world_open(name, settings)` | 在调用等待期间打开任意命名空间中的世界，不存在时会创建它。句柄立即可用。 | 世界已经打开或正在打开时为 `conflict`。`bad_argument` 与 `world_create` 相同。无法创建或读取时为 `io_error`。在加载期间、服务调用中，以及正在对世界做其他工作时（例如方块自行变化的事件中）为 `wrong_phase`。在原生插件中，以及录制或回放输入时为 `unsupported`。 |
+| `world_close(world, save)` | 在调用等待期间关闭一个由插件打开的世界。没有 `save` 时，上次保存之后的更改会被丢弃。同一调用送往其他世界的玩家会先离开它。 | 世界里有玩家时为 `conflict`。主世界，以及插件没有 `whole_world` 时服务器自己的下界和末地，为 `denied`。无法保存时为 `io_error`。其他情况与 `world_open` 相同。 |
+| `world_remove(name)` | 在调用等待期间删除一个未打开的世界的文件夹。 | 世界已打开或正在打开，或其文件夹中有另一个世界或链接时为 `conflict`。主世界，以及插件没有 `whole_world` 时不是由服务器创建的文件夹，为 `denied`。不存在时为 `not_found`。磁盘出错时为 `io_error`。其他情况与 `world_open` 相同。 |
+| `world_clone(from, to)` | 在调用等待期间把一个世界连同区块、生物、数据和设置复制为新的名称。用 `world_open` 打开副本。已打开的世界会先保存。 | 新名称已被使用时为 `conflict`。其他情况与 `world_remove` 相同。 |
 
 `settings` 是一个 NBT 复合标签：
 
@@ -65,6 +69,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `like` | 自 API 1.11 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
+
+`world_open` 适合需要在同一次调用中使用世界的代码，例如由 Java 转换来的插件，期间会占住当前刻。它不接受 `storage` 和 `source`；已保存的世界保留原来的设置，不受给出的设置影响。这些设置保存在该世界的 `data/minecraft/world_gen_settings.dat` 中，因此插件在世界关闭期间对它的修改会生效。它还支持另外八个键。当 `generator` 为 `minecraft:flat` 时，复合标签 `flat` 的内容与 `server.properties` 中的 `generator_settings` 相同；`minecraft:debug` 会生成包含所有方块状态的世界。`biome` 是使用噪声设置的世界中唯一生物群系的 ID。复合标签 `stem` 包含世界的 `type` 和 `generator`，格式与数据包中的维度相同，用来代替 `dimension_type`、`generator` 和 `flat`。`structures` 是一个字节，为 0 时世界中没有结构。`temporary` 是一个字节，为 1 时世界会在关闭时删除，若服务器崩溃则在下次启动时删除，并且 `world_load` 和 `world_unload` 都不会通知它。`made` 和 `without` 用于由插件[自己生成地形](worldgen.md#in-the-running-plugin)的世界。复合标签 `rules` 用值为 1 或 0 的字节给出 `pvp`、`spawn_mobs` 或两者，新世界会单独拥有这些值。已存在的世界或从旧世界复制来的世界保留原有的值。`older` 是插件在 26.1 之前的 Bukkit 服务器上创建的世界的名称，其文件夹位于服务器世界旁边。如果 `name` 还没有文件夹，服务器会先复制该文件夹，并且绝不修改它。这需要 `whole_world`。新世界的出生点与原版为新世界选择的位置相同，除非插件自己生成其中的部分地形；`world_look` 用 `spawn` 给出它。
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 
@@ -167,7 +173,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `world_state(world)` | 一个 `WorldState`：时钟的 `time`、所处的天数 `day`、一天的长度 `day_length`、月相 `moon_phase`、难度 `difficulty`，以及表示下雨、打雷、PvP、生物生成等的 `WORLD_FLAG_` 位。 | 世界未加载时返回 `stale_handle`，仍在打开时返回 `pending`，未能打开时返回 `io_error`。句柄不是世界的句柄时返回 `bad_handle`。插件加载期间返回 `wrong_phase`。 |
-| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。插件为该世界设置过 `pvp` 和 `spawn_mobs` 时，返回该世界自己的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
+| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。插件为该世界设置过 `pvp` 和 `spawn_mobs`，或在插件创建的世界中用 `/gamerule` 设置过时，返回该世界自己的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
 
 两者都已反映同一次调用中通过下面的调用所做的更改，但月相要在新时间应用之后才会变化。`WORLD_FLAG_TIME_RUNNING` 在 `/tick freeze` 期间保持不变。`calcite.worlds` 用它们回答常见的问题：
 
@@ -212,7 +218,7 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `block_get(world, pos)` | 某个位置的方块状态，取自调用运行时的世界。在 `mob_ai` 的 `sense` 中是本游戏刻任何实体移动之前的状态，在 `act` 中是该生物回合开始时的状态，包含之前的回合所做的更改；在 `combat` 调用中是攻击时的状态。世界上方和下方是 `minecraft:void_air`。 | 其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
-| `block_set(world, pos, state, flags)` | 在调用成功之后设置某个位置的方块状态，与原版的 `setBlock` 使用 `flags` 时相同。参见[方块何时被设置](#when-blocks-are-set)。 | 位置在世界上方或下方、状态不存在或标志未知时返回 `bad_argument`。其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。一次调用（包括其服务）超过 32,768 个方块时返回 `budget_exceeded`。未加载的世界返回 `stale_handle`。在 `mob_ai`、`combat` 或 `block_rules` 调用或权限提供者的调用中返回 `wrong_phase`。 |
+| `block_set(world, pos, state, flags)` | 在调用成功之后设置某个位置的方块状态，与原版的 `setBlock` 使用 `flags` 时相同。参见[方块何时被设置](#when-blocks-are-set)。 | 位置在世界上方或下方、状态不存在或标志未知时返回 `bad_argument`。其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。一次调用（包括其服务）超过 32,768 个方块时（在 `server` 作用域中为 262,144 个）返回 `budget_exceeded`。未加载的世界返回 `stale_handle`。在 `mob_ai`、`combat` 或 `block_rules` 调用或权限提供者的调用中返回 `wrong_phase`。 |
 | `block_decay_leaves(world, pos, state)` | 为距离为 7 的非持久树叶安排一次自然刻。检查、预算和顺序与 `block_set` 相同。成功仅表示请求入队。执行时跳过状态已变的位置、其他方块、有支撑或持久的树叶以及受保护的位置。遵循正常的刻和掉落规则。如果在区块进行随机刻期间请求，则在其结束后执行。 | 与 `block_set` 相同。 |
 | `blocks_read(world, box)` | 某个 `BlockBox` 内的所有方块状态（包括两个角），以小端序 `u32` 按先 Y、再 Z、再 X 的顺序排列，X 变化最快。最多 4,096 个方块，例如 16×16×16 的立方体。每个方块与 `block_get` 读取的相同。 | 超过 4,096 个方块或某条边方向颠倒时返回 `bad_argument`。其他世界或框延伸到调用区域之外的区块时返回 `out_of_region`。框内某个区块未完全加载时返回 `not_found`，不读取任何内容。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
 | `blocks_write(world, box, states, flags)` | 按相同顺序设置框内的所有方块状态，每个方块的设置方式与 `block_set` 相同。最多 4,096 个方块。 | 超过 4,096 个方块、某条边方向颠倒或状态不是每个方块 4 字节时返回 `bad_argument`。`block_set` 对其中任一方块会给出的拒绝都会拒绝整个框，什么都不会设置。 |
@@ -227,6 +233,8 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 方块在发起调用的步骤结束时设置。一个步骤是一条命令、一个数据包及其引发的事件、一次补全建议的回复、一名玩家离开，或一个方块或实体的一次刻。玩家进入游戏时，其加入单独是一个步骤。一刻分三个步骤为玩家运行回调，顺序如下：已完成的 I/O、刻开始时送达的消息、尚未回调的加入以及 `tick_start`；全局刻及其全局消息和任务；然后是该刻到期的其他消息和任务。后面的步骤能看到前面步骤设置的方块，但一个任务看不到同一步骤中到期的另一个任务设置的方块。方块按调用发出写入的顺序设置，排在该步骤此前已排队的内容之后。设置方块所引发的内容随后逐轮进行：邻居更新、方块回调，以及它们发出的写入。超过 512 轮的链在那里停止，服务器会记录跳过了多少个方块。设置方块和它引发的回调各占一轮，所以如果回调设置的方块会再次引发该回调，它大约重复 256 次。
 
 世界和连接处理完毕后，`tick_end` 的处理函数构成单独的步骤。全局处理函数结束后，排队的写入会一起生效。
+
+对于与方块有关的事件，处理函数对方块所做的更改会在服务器继续处理该事件之前生效。这些事件是 `block_break`、`explosion_blocks`、`sign_change`、`player_interact_block`、`player_hit_block`、`bucket_use` 和 `block_harvest`。如果 `block_break` 的处理函数在被破坏的方块处放置了另一个方块，被破坏并掉落物品的就是这个新方块。如果放置的是空气，则不会掉落任何物品。
 
 因此，调用本身和同一步骤中在它之后运行的处理函数都读不到它的写入：紧接在 `block_set` 之后的 `block_get` 返回旧状态。宿主无法在写入设置之前展示它，因为 `setBlock` 留下的结果可能与请求的状态不同。在空中设置的沙子会落下，下方没有东西的火把会掉落，方块的 `onPlace` 也可能改变它。只在调用成功之后才设置方块，也意味着中途失败的调用会让世界保持原样。
 
@@ -383,6 +391,32 @@ fn list(ctx: RegionCtx) ! AbiError {
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
+
+## 更多方块、区块和世界调用 {#more-about-blocks-chunks-and-worlds}
+
+自 API 1.21 起可用。每个调用的参考页列出它的参数、返回内容和失败情况。
+
+| 调用 | 作用 |
+| --- | --- |
+| [`block_table()`](api/id.md#block_table) | 所有方块及其状态和属性，只需读取一次：有了它，插件就能自己处理状态编号。 |
+| [`block_facts()`](api/id.md#block_facts) | 每个方块状态的特性，与所在位置无关，只需读取一次。 |
+| [`block_look(world, pos, state)`](api/block.md#block_look) | 方块的生物群系、光照、红石信号和气候，以及某个状态能否留在那里。 |
+| [`block_outline(state, x, z)`](api/block.md#block_outline) | 方块状态的轮廓，即注视它的玩家所看到的样子。 |
+| [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | 方块被破坏时会掉落什么，但不破坏它。 |
+| [`block_act(world, pos, act)`](api/block.md#block_act) | 像游戏那样对方块做某件事，在发起调用的步骤结束时执行，与该调用设置的方块按顺序进行。 |
+| [`block_update(world, pos, flags)`](api/block.md#block_update) | 执行设置原处方块所引起的一切，但不设置它：告知相邻方块、客户端或两者。 |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | 某个 feature（例如一棵树）在某处会放置什么，但不实际放置。 |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | 在某处生成的结构会在一个区块中放置什么，但不实际放置。 |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | 用插件自己的随机数从某个战利品表抽取出的内容，但不放到任何地方。 |
+| [`template_read(name)`](api/world.md#template_read) | 按文件中的样子读取一个结构模板：来自数据包，或来自世界的 `generated` 文件夹。 |
+| [`template_look(world, template)`](api/world.md#template_look) | 某个结构模板在某处会放置什么，但不实际放置。 |
+| [`data_upgrade(kind, data, version)`](api/world.md#data_upgrade) | 把旧世界中的一部分（如方块状态或实体）转换为当前版本保存的形式。 |
+| [`map_look(map, part)`](api/world.md#map_look) | 读取一张地图的一部分。 |
+| [`map_change(act)`](api/world.md#map_change) | 立即创建或更改一张地图。 |
+| [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | 在不加载区块的情况下读取它当前状况的一部分。 |
+| [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | 一次调用返回整个已加载区块的方块、生物群系或光照。 |
+| [`world_look(world, part)`](api/world.md#world_look) | 读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。 |
+| [`world_change(world, act)`](api/world.md#world_change) | 在调用成功后的刻屏障更改已加载世界的某个方面。 |
 
 ## 镜像和旋转选区 {#mirror-and-rotate-a-selection}
 

@@ -30,7 +30,7 @@ int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 ## block_set
 
-像原版的 `setBlock` 一样，用 `flags` 设置指定位置的方块状态。写入在发起调用的步骤结束时生效，且调用必须成功；若返回错误、异常终止或超时，不会设置任何方块。同一步骤按调用顺序写入，因此调用本身及该步骤中后续处理程序都读不到改动。其他世界或调用区域外的位置返回 `out_of_region`；超出世界高度、无效状态或未知标志返回 `bad_argument`；区块未完全加载返回 `not_found`；一次调用（含其服务）超过 32,768 个方块返回 `budget_exceeded`；在 `mob_ai`、`combat`、`block_rules` 或权限提供程序调用中返回 `wrong_phase`。如果其他插件的区域框（`world_guards_set`）拒绝该更改，方块保持原样。
+像原版的 `setBlock` 一样，用 `flags` 设置指定位置的方块状态。写入在发起调用的步骤结束时生效，且调用必须成功；若返回错误、异常终止或超时，不会设置任何方块。同一步骤按调用顺序写入，因此调用本身及该步骤中后续处理程序都读不到改动。其他世界或调用区域外的位置返回 `out_of_region`；超出世界高度、无效状态或未知标志返回 `bad_argument`；区块未完全加载返回 `not_found`；一次调用（含其服务）超过 32,768 个方块（在 `server` 作用域中为 262,144 个）返回 `budget_exceeded`；在 `mob_ai`、`combat`、`block_rules` 或权限提供程序调用中返回 `wrong_phase`。如果其他插件的区域框（`world_guards_set`）拒绝该更改，方块保持原样。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -351,5 +351,106 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
 | `state` | `u32` | 运行时方块状态 ID。 |
+
+成功时返回 0。
+
+## block_look
+
+方块的生物群系、光照、红石信号和气候，以及某个状态能否留在那里。读取的是调用执行时的世界，因此不含该调用自己对方块所做的改动。无法读取方块时返回与 `block_get` 相同的值，世界上方和下方也是如此。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.27 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+| `state` | `u32` | `stands` 所指的状态。 |
+
+结果： [`layout:BlockLook`](types.md#blocklook). 方块的情况。
+
+## block_act
+
+像游戏那样对方块做某件事，在发起调用的步骤结束时执行，与该调用设置的方块按顺序进行。返回值与 `block_set` 相同，对此处没有的内容返回 `bad_argument`。没有 `console` 时，`data` 对与 `block_entity_nbt_merge` 相同的方块返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.27 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`break` 用物品 `tool`（可省略）破坏方块，并留下它所含的流体：`drop` 为 1 时按该工具掉落物品，`effect` 为 1 时有粒子和声音，`experience` 为 1 时掉落经验。`meal` 对 `face` 面使用骨粉：0 下、1 上、2 北、3 南、4 西、5 东。`tick`、`random_tick` 和 `fluid_tick` 使其进行一次刻。`data` 用 `data` 中的全部数据替换方块实体现有的数据。`event` 在该处显示世界事件 `event`，并以 `data` 或音乐唱片 `record` 的曲目作为其数据。`biome` 把它设为注册表条目为 `biome` 的生物群系。`work` 按 `what` 让方块做它本来的事：`ring` 从 `face` 面敲响钟，`play` 和 `stop` 开始和停止唱片机里的唱片，`eject` 把它弹出，`bloom` 让幽匿催发体从位置 `at`（x、y、z 的 int 数组）蔓延 `charge` 份幽匿，最多 32000，`shriek` 让幽匿尖啸体警告玩家 `by`，`wobble` 让饰纹陶罐像放入物品时那样晃动，`face` 为 1 时则像没放入物品时那样。`by` 是实体的句柄，敲钟时可以省略。`lid` 在 `open` 为 1 时使箱子、木桶或潜影盒的盖子保持打开，如同又有一名玩家打开了它，为 0 时则放开。`neighbor` 告知该方块：它旁边原先处于状态 `state` 的方块已改变。`place` 让它执行取代状态 `state` 放置时的行为。`placed` 让它执行用物品 `item`（可省略）放置之后的行为：放上床或门的另一半，或让中继器检查其输入。 |
+
+成功时返回 0。
+
+## block_drops
+
+方块被破坏时会掉落什么，但不破坏它。随机的部分每次重新抽取。无法读取方块时返回与 `block_get` 相同的值，放不下时返回 `budget_exceeded`，状态不存在时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.27 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+| `state` | `u32` | 方块的状态。 |
+| `how` | `bytes` | 一个 NBT compound：`tool` 是用来破坏的物品，`entity` 是破坏者的句柄，`data` 是方块实体的数据。均可省略；若该方块就在那里，数据即为那里现有的数据。 |
+
+结果： `bytes`. 一个 NBT compound，其 `items` 为物品。
+
+## block_outline
+
+方块状态的轮廓，即注视它的玩家所看到的样子。会碰撞的部分在 `block_facts` 中。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 状态。 |
+| `x` | `i32` | 方块的 X，它会使某些植物偏移。 |
+| `z` | `i32` | 方块的 Z。 |
+
+结果： `bytes`. 方块内每个箱体的最低角和最高角，每个箱体六个小端 `f64`。
+
+## block_update
+
+在发起调用的步骤结束时，执行以 `flags` 设置原处方块所引起的一切，但不设置它：相邻方块得知变化，拥有该区块的玩家收到该方块；没有 `known_shape` 时，周围的方块重新调整形状。如果紧接在 `block_set` 设置该方块之后调用，则由那次设置接收这些标志，因此只以全部标志设置一次，但被替换的方块不会执行它消失时的行为。返回值与 `block_set` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.27 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 要做什么。 |
 
 成功时返回 0。

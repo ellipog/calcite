@@ -9,6 +9,7 @@ import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_CONTAINER, BLOCK_HOLDS, HolderAsk, HolderUse}
 import world.environment.{Reading}
 import world.hopper_reach.{HopperWorld, Shearable, Wearer}
+import world.plugin_asks.{WorkAsk, WorkSaid, ItemMove, MoveSaid}
 import world.lent_world.{LentWorld}
 import nbt.tag.{Tag}
 import random.source.{RandomSource}
@@ -88,6 +89,15 @@ pub struct Openers {
     pub progress: f32 = 0.0f32
     pub progress_old: f32 = 0.0f32
     pub id: u64 = 0
+    /// Whether a plugin holds its lid open, seen as one more who has it open (CAL-2839).
+    pub held: bool = false
+}
+
+impl Openers {
+    /// How many its lid shows have it open.
+    pub fn seen(self) -> i32 {
+        return self.count + (if self.held { 1 } else { 0 })
+    }
 }
 
 /// What a beacon's block entity keeps unsaved, `BeaconBlockEntity`'s fields (D520): whether the
@@ -164,6 +174,8 @@ pub struct BeaconPulse {
     pub primary: String
     pub secondary: String
     pub lit: bool = false
+    /// How many blocks it reaches, where a plugin set that, or -1 (D2970).
+    pub reach: f64 = -1.0
     /// A conduit's pulse rather than a beacon's, its frame's count of places, or -1 (CAL-465).
     pub conduit: i32 = -1
     /// Potent sulfur's pulse rather than a beacon's, `world.potent_sulfur`'s kind of it, or -1;
@@ -279,6 +291,69 @@ pub interface BlockLevel {
     /// them (CAL-764); as it is where the level keeps no tests.
     fn adventure_marked(mut self, stack: own Tag?) -> Tag? {
         return stack
+    }
+    /// Whether plugins are asked of what hoppers, droppers and crafters move, `item_moving`, and of
+    /// what hoppers pick up, `item_sucked` (CAL-2835).
+    fn asks_item_moves(self) -> bool {
+        return false
+    }
+    fn asks_item_pickups(self) -> bool {
+        return false
+    }
+    fn item_moving(mut self, move: ItemMove) -> MoveSaid {
+        return MoveSaid.Go
+    }
+    /// Whether the hopper at `x`, `y`, `z` may take `stack` from the item entity `id`.
+    fn item_sucked(mut self, x: i32, y: i32, z: i32, id: i32, stack: Tag) -> bool {
+        return true
+    }
+    /// Whether plugins are asked of `what`, and what they say of it at `x`, `y`, `z`.
+    fn asks_work(self, what: WorkAsk) -> bool {
+        return false
+    }
+    fn ask_work(mut self, what: WorkAsk, x: i32, y: i32, z: i32, fields: own JavaHashMap<String, Tag>) -> WorkSaid {
+        return WorkSaid { fields: fields }
+    }
+    /// `ask_work`, unless plugins are being asked of something already, with what they change
+    /// meanwhile theirs, and with `caused` who and what is behind what the level does now.
+    fn ask_aside(mut self, what: WorkAsk, x: i32, y: i32, z: i32, fields: own JavaHashMap<String, Tag>, caused: bool) -> WorkSaid {
+        return WorkSaid { fields: fields }
+    }
+    /// The ID of the recipe at `recipe` among all of them, as `crafter_recipe` gives its place.
+    fn recipe_name(self, recipe: usize) -> String {
+        return String()
+    }
+    /// Whether plugins let `what` have the block at `x`, `y`, `z` become `state` (CAL-2839).
+    /// `set_block_limited` asks for itself, and what drops something before it sets a block asks
+    /// first.
+    fn let_change(mut self, what: WorkAsk, x: i32, y: i32, z: i32, state: u32) -> bool {
+        return true
+    }
+    /// Holds back what's written from now on, where a plugin listens for `what`, till `end_held`
+    /// asks it of all of that at once. Whether it does (CAL-2839).
+    fn begin_held(mut self, what: WorkAsk) -> bool {
+        return false
+    }
+    /// Asks of what was held, about the block at `x`, `y`, `z`, with what else is to be said of it,
+    /// and does what plugins leave of it. Whether they let it.
+    fn end_held(mut self, what: WorkAsk, x: i32, y: i32, z: i32, fields: own JavaHashMap<String, Tag>) -> bool {
+        return true
+    }
+    /// Asks plugins of TNT about to be primed, why, by whom and by the block at `from`, where that's
+    /// known. Whether they let it.
+    fn let_prime(mut self, x: i32, y: i32, z: i32, reason: str, who: (i64, i64)?, from: (i32, i32, i32)?) -> bool {
+        return true
+    }
+    /// What plugins leave of a cauldron about to become `state`, and why it is to; none where they
+    /// keep it as it is.
+    fn let_fill(mut self, x: i32, y: i32, z: i32, state: u32, reason: str) -> u32? {
+        return some(state)
+    }
+    /// How far plugins let the game event `event`, made by `source` at `x`, `y`, `z`, be heard, where
+    /// it's `radius` blocks by itself; none where nobody is to hear it. Only for a level that asks of
+    /// `WorkAsk.GameEvent`.
+    fn let_event(mut self, event: String, x: f64, y: f64, z: f64, radius: i32, source: EventSource) -> i32? {
+        return some(radius)
     }
     /// `levelEvent(kind, pos, data)`: an event the players within 64 blocks of `x`, `y`, `z` are
     /// sent.
@@ -433,6 +508,9 @@ pub interface BlockLevel {
     fn refuses_drops(self) -> bool
     /// Such a roll refused, as `refuses_drops` has it.
     fn refuse_drops(mut self)
+    /// The block at `by`, a liquid or a piston, breaks the next one that `drop_resources` is told of, till
+    /// it's said to be none: plugins hear of it with what it drops (CAL-2839).
+    fn break_from(mut self, by: BlockPos?) {}
     /// `Block.dropResources(state, level, pos, blockEntity, breaker, tool)`: what the block
     /// `state` at `x`, `y`, `z` drops, as `world.drops` has it, `block_entity` its block entity's
     /// saved data, `breaker` the entity that broke it, and `tool` what with, none for
@@ -1055,20 +1133,51 @@ pub fn destroy_block_with_notice<L: BlockAccess + BlockLevel + RandomSource, F: 
     return destroyed
 }
 
+/// Whether plugins let the block at `x`, `y`, `z` fall as `falls`, which leaves `left` there (CAL-2835).
+pub fn may_fall<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, falls: u32, left: u32) -> bool {
+    if not level.asks_work(WorkAsk.BlockFall) { return true }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("state"), Tag.Int(i32.wrap(falls)))
+    fields.insert(String("left"), Tag.Int(i32.wrap(left)))
+    return not level.ask_aside(WorkAsk.BlockFall, x, y, z, fields, false).cancelled
+}
+
+/// Tells plugins what the block at `x`, `y`, `z` has just done, `what` of `block_act`.
+pub fn tell_act<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, what: str) {
+    if not level.asks_work(WorkAsk.BlockAct) { return }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("what"), Tag.Str(String(what)))
+    _ = level.ask_aside(WorkAsk.BlockAct, x, y, z, fields, false)
+}
+
 pub fn prepare_block_destruction<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, drop: bool, breaker: EventSource?) -> u32? ! Thrown {
     let Env { facts: f, .. } = e
     let state = try level.state(f, x, y, z)
     if f.is_air(state) or level.change_refused(x, y, z) {
         return none
     }
-    // `spawnDestroyParticles`, which a straw bed and fire have their own of.
-    let block = f.block(state)
-    if f.is_a(block, "StrawBedBlock") {
-        level.level_event(STRAW_BED_BROKEN, x, y, z, i32.wrap(state))
-    } else {
-        level.level_event(BLOCK_BROKEN, x, y, z, i32.wrap(state))
+    var drops = drop
+    var shown = state
+    if level.asks_work(WorkAsk.BlockDestroy) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("was"), Tag.Int(i32.wrap(state)))
+        fields.insert(String("state"), Tag.Int(i32.wrap(legacy_block(f, state))))
+        fields.insert(String("effect"), Tag.Int(i32.wrap(state)))
+        fields.insert(String("drops"), Tag.Byte(if drop { 1i8 } else { 0i8 }))
+        let said = level.ask_aside(WorkAsk.BlockDestroy, x, y, z, fields, true)
+        if said.cancelled { return none }
+        drops = said.flag("drops", drop)
+        let effect = said.int("effect", i32.wrap(state))
+        if effect >= 0 and u32.wrap(effect) < f.codec.total() { shown = u32.wrap(effect) }
     }
-    if drop {
+    // `spawnDestroyParticles`, which a straw bed and fire have their own of. A plugin has none
+    // shown with air's.
+    if f.is_a(f.block(shown), "StrawBedBlock") {
+        level.level_event(STRAW_BED_BROKEN, x, y, z, i32.wrap(shown))
+    } else if not f.is_air(shown) {
+        level.level_event(BLOCK_BROKEN, x, y, z, i32.wrap(shown))
+    }
+    if drops {
         let be = if f.has_block_entity(state) { level.block_entity_tag(x, y, z) } else { none }
         // What broke it its drops' `THIS_ENTITY`, where it's an entity: a source of no entity,
         // `EventSource {}`, as a trident's breaking a speleothem gives, `destroyBlock(pos, true)`,

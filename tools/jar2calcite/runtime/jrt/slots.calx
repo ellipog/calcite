@@ -1,0 +1,602 @@
+module jrt.slots
+
+import jrt.bags.{Bag}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_INVENTORY, CRAFT_INVENTORY_LECTERN, CRAFT_ITEM_STACK, ITEM_STACK}
+import jrt.data.{Data}
+import jrt.lecterns.{show_laid}
+import jrt.outside.{Uuid}
+import jrt.stack.{Stack, child, compound}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The slots of an inventory, and the items in them.
+//
+// An inventory a plugin makes has its items in the machine. While someone has it open the server has a
+// copy, which clicks change, so a look at it asks the server first and a change goes there too. Any
+// other inventory is the server's, and an item from it is one whose changes go back to its slot, as
+// Paper's do, for as long as that slot still has it.
+
+/// The places of an inventory's references: who it belongs to, its type, and the block, player or
+/// entity whose it is.
+pub const HOLDER: usize = 0
+pub const KIND_REF: usize = 1
+pub const OWNER: usize = 2
+/// Its title, a component, for a plugin's own. And the other half, what a half is of, or the block or the
+/// entity a menu is of.
+pub const TITLE: usize = 3
+pub const OTHER: usize = 4
+
+/// The places of its numbers.
+pub const KIND: usize = 0
+pub const SIZE: usize = 1
+pub const MOST: usize = 2
+/// The container's number, or the menu's.
+pub const NUMBER: usize = 3
+/// Which slot of what it's part of it starts at.
+pub const START: usize = 4
+
+/// How many items a plugin was given out of the server's slots are known at most, of each slot's number.
+const MOST_KNOWN: usize = 32
+
+/// What `KIND` can be.
+pub const CUSTOM: i32 = 0
+pub const PLAYER: i32 = 1
+pub const ENDER: i32 = 2
+pub const BLOCK: i32 = 3
+pub const ENTITY: i32 = 4
+/// The upper part of the menu a player has open.
+pub const MENU: i32 = 5
+/// What an entity that isn't a player wears and holds.
+pub const GEAR: i32 = 6
+/// What a player carries on their cursor, which is no inventory to Bukkit.
+const CURSOR: i32 = 7
+
+/// Where an item has what it's in, and its slot there.
+pub const IN: usize = 0
+pub const SLOT: usize = 0
+/// Which item it is of those from the server's slots, or 0. Those with the same number are one to the plugin,
+/// as Paper's are that lie over the same one of Minecraft's. Its last bits are the slot's place.
+const SAME: usize = 1
+const PLACES: i64 = 1024
+/// In which call of the plugin's it was last as its slot was.
+const LOOKED: usize = 2
+/// The `MaterialData` a plugin gave it, which only `getData` tells.
+pub const GIVEN: usize = 1
+
+/// The item a reference has.
+pub fn stack_of(vm: Vm, o: Ref) -> Stack ! Thrown {
+    try vm.not_null(o)
+    if let Item(s) = vm.objects[o.page()].value[o.slot()].data {
+        return s.value.copy()
+    }
+    return Stack()
+}
+
+/// What `look` says of the item a reference has, which it sees where that lies. One with much on it costs
+/// a lot to copy.
+pub fn seen<T, F: Fn(Stack) -> T>(vm: Vm, o: Ref, look: F) -> T ! Thrown {
+    try vm.not_null(o)
+    if let Item(s) = vm.objects[o.page()].value[o.slot()].data {
+        return look(s.value)
+    }
+    return look(Stack())
+}
+
+/// The same without a copy, for another object that's to have it as it is now.
+pub fn shared_of(vm: Vm, o: Ref) -> Shared<Stack> ! Thrown {
+    try vm.not_null(o)
+    if let Item(s) = vm.objects[o.page()].value[o.slot()].data {
+        return s.copy()
+    }
+    return Shared(Stack())
+}
+
+/// An `ItemStack` of its own.
+pub fn new_item(vm: mut Vm, stack: own Stack) -> Ref {
+    return vm.new_with(ITEM_STACK, Data.Item(Shared(stack)))
+}
+
+/// One of the server's own, as Bukkit gives where it makes the item itself, and in no inventory.
+pub fn new_server_item(vm: mut Vm, stack: own Stack) -> Ref {
+    return vm.new_with(CRAFT_ITEM_STACK, Data.Item(Shared(stack)))
+}
+
+/// An `ItemStack` that's in a slot of `inventory`.
+pub fn new_item_in(vm: mut Vm, stack: own Stack, inventory: Ref, slot: i32) -> Ref {
+    let o = vm.new_with(CRAFT_ITEM_STACK, Data.Item(Shared(stack)))
+    vm.put_r(o, IN, inventory)
+    vm.put_i(o, SLOT, slot)
+    if vm.peek_i(inventory, KIND) != CUSTOM { note_same(mut vm, o, inventory, slot) }
+    return o
+}
+
+/// Has an item that a plugin kept from an earlier call be as its slot has it now, if it's that one still, which the
+/// game has worn or used some of since. In the game it's the same object all the time. With another there, or none,
+/// it's in no slot from then on, so it can't become one that comes there later.
+pub fn catch_up(vm: mut Vm, o: Ref) {
+    let turn = vm.host.bags.turn
+    if o == NULL or vm.class_at(o) != CRAFT_ITEM_STACK or vm.peek_l(o, SAME) == 0 or vm.peek_l(o, LOOKED) == turn { return }
+    let inventory = vm.peek_r(o, IN)
+    if inventory == NULL or vm.peek_i(inventory, KIND) == CUSTOM or not is_open(vm, inventory) { return }
+    vm.put_l(o, LOOKED, turn)
+    let slot = vm.peek_i(o, SLOT)
+    let there = outside_in(mut vm, inventory, slot) ?? Stack()
+    if is_as(vm, o, there) { return }
+    if is_worn_as(vm, o, there) {
+        let now = Shared(there)
+        vm.set_data(o, Data.Item(now.copy()))
+        tell_others(mut vm, o, now)
+    } else {
+        let_go_of(mut vm, o)
+    }
+}
+
+// What the server has in a slot.
+fn outside_in(vm: mut Vm, inventory: Ref, slot: i32) -> Stack? {
+    if vm.peek_i(inventory, KIND) == CURSOR {
+        let who = uuid_in(vm, vm.peek_r(inventory, OWNER))
+        return vm.host.bags.cursor(who)
+    }
+    let bag = bag_of(vm, inventory) else return none
+    let at = place_in(vm, inventory, slot)
+    return vm.host.bags.slot(bag, at)
+}
+
+// Whether an item is `there` as it was before some of it was used or it was worn. Another of the same kind that
+// somebody put there in the meantime can't be told from it.
+fn is_worn_as(vm: Vm, o: Ref, there: Stack) -> bool {
+    let Item(s) = vm.objects[o.page()].value[o.slot()].data else return false
+    if s.value.is_empty() or there.is_empty() or s.value.id != there.id { return false }
+    var a = s.value.copy()
+    var b = there.copy()
+    a.reset("damage")
+    b.reset("damage")
+    return a.is_like(b)
+}
+
+// Numbers an item that's given out of a slot of the server's: as the one the plugin was given from there
+// before, where that's still there.
+fn note_same(vm: mut Vm, o: Ref, inventory: Ref, slot: i32) {
+    let place = place_in(vm, inventory, slot)
+    if place < 0 or i64(place) >= PLACES { return }
+    var known: List<Ref> = (vm.in_slots.find(place)?.copy()) ?? []
+    let turn = vm.host.bags.turn
+    let there = shared_in(vm, o)
+    var number: i64 = 0
+    var looked: List<i64> = []
+    for one in known {
+        let its = vm.peek_l(one, SAME)
+        if looked.contains(its) or not is_from(vm, one, inventory, slot) { continue }
+        looked.push(its)
+        var is_same = is_as(vm, one, there.value)
+        if not is_same and vm.peek_l(one, LOOKED) != turn and is_worn_as(vm, one, there.value) {
+            vm.set_data(one, Data.Item(there.copy()))
+            tell_others(mut vm, one, there)
+            is_same = true
+        }
+        if is_same {
+            number = its
+            vm.put_l(one, LOOKED, turn)
+        } else {
+            let_go_of(mut vm, one)
+        }
+    }
+    vm.put_l(o, LOOKED, turn)
+    if number == 0 {
+        vm.items_known += 1
+        number = vm.items_known * PLACES + i64(place)
+    }
+    vm.put_l(o, SAME, number)
+    if known.len() >= MOST_KNOWN { known = known[MOST_KNOWN / 2..].copy() }
+    known.push(o)
+    vm.in_slots.insert(place, known)
+}
+
+fn shared_in(vm: Vm, o: Ref) -> Shared<Stack> {
+    if let Item(s) = vm.objects[o.page()].value[o.slot()].data { return s.copy() }
+    return Shared(Stack())
+}
+
+// Whether an item a plugin was given is from this slot, whichever object of the inventory it asked.
+fn is_from(vm: Vm, o: Ref, inventory: Ref, slot: i32) -> bool {
+    let other = vm.peek_r(o, IN)
+    if other == NULL or place_in(vm, other, vm.peek_i(o, SLOT)) != place_in(vm, inventory, slot) { return false }
+    if other == inventory { return true }
+    let kind = vm.peek_i(inventory, KIND)
+    if vm.peek_i(other, KIND) != kind { return false }
+    if kind == MENU and vm.peek_l(other, NUMBER) != vm.peek_l(inventory, NUMBER) { return false }
+    if kind == CURSOR { return uuid_in(vm, vm.peek_r(other, OWNER)) == uuid_in(vm, vm.peek_r(inventory, OWNER)) }
+    let there = bag_of(vm, inventory) else return false
+    return bag_of(vm, other) == some(there)
+}
+
+// Has the others that are the same item as this one be as it is now.
+fn tell_others(vm: mut Vm, from: Ref, now: Shared<Stack>) {
+    let number = vm.peek_l(from, SAME)
+    if number == 0 { return }
+    let turn = vm.peek_l(from, LOOKED)
+    let known = vm.in_slots.find(i32.wrap(number % PLACES))?.copy() ?? List<Ref>()
+    for o in known {
+        if o != from and vm.peek_l(o, SAME) == number {
+            vm.set_data(o, Data.Item(now.copy()))
+            vm.put_l(o, LOOKED, turn)
+        }
+    }
+}
+
+// Has the items a plugin was given from the slot be in none, as another is put there now. They stay the
+// same item to each other.
+fn let_go(vm: mut Vm, inventory: Ref, slot: i32) {
+    let known = vm.in_slots.find(place_in(vm, inventory, slot))?.copy() ?? List<Ref>()
+    for o in known {
+        if is_from(vm, o, inventory, slot) { vm.put_r(o, IN, NULL) }
+    }
+}
+
+// Has an item, and those that are the same, be in no slot, as another is there now.
+fn let_go_of(vm: mut Vm, from: Ref) {
+    let number = vm.peek_l(from, SAME)
+    let known = vm.in_slots.find(i32.wrap(number % PLACES))?.copy() ?? List<Ref>()
+    for o in known {
+        if vm.peek_l(o, SAME) == number { vm.put_r(o, IN, NULL) }
+    }
+    vm.put_r(from, IN, NULL)
+}
+
+/// Changes the item in a slot where it lies, `was` as it is there: whoever has it from there sees that.
+pub fn change_in(vm: mut Vm, inventory: Ref, slot: i32, was: Stack, to: own Stack) {
+    let now = Shared(to)
+    if vm.peek_i(inventory, KIND) == CUSTOM {
+        refresh(mut vm, inventory)
+        let there = held(vm, inventory, slot)
+        if there != NULL { vm.set_data(there, Data.Item(now.copy())) }
+    } else {
+        let known = vm.in_slots.find(place_in(vm, inventory, slot))?.copy() ?? List<Ref>()
+        for o in known {
+            if is_from(vm, o, inventory, slot) and is_as(vm, o, was) {
+                vm.set_data(o, Data.Item(now.copy()))
+                tell_others(mut vm, o, now)
+            }
+        }
+    }
+    put_outside(mut vm, inventory, slot, now)
+}
+
+/// Has an item be out of the slot it's from, which keeps what it has, and be no other's any more.
+pub fn step_out(vm: mut Vm, o: Ref) {
+    let inventory = vm.peek_r(o, IN)
+    if inventory != NULL and vm.peek_i(inventory, KIND) == CUSTOM {
+        let slot = vm.peek_i(o, SLOT)
+        refresh(mut vm, inventory)
+        if held(vm, inventory, slot) == o {
+            if let ok(s) = stack_of(vm, o) { put_inside(mut vm, inventory, slot, s) }
+        }
+    }
+    vm.put_r(o, IN, NULL)
+    vm.put_l(o, SAME, 0)
+}
+
+/// The item a player carries on their cursor, where a change to it goes as well.
+pub fn new_carried_item(vm: mut Vm, stack: own Stack, player: Ref) -> Ref {
+    if stack.is_empty() {
+        return new_server_item(mut vm, stack)
+    }
+    let place = vm.new_object(CRAFT_INVENTORY)
+    vm.put_i(place, KIND, CURSOR)
+    vm.put_r(place, OWNER, player)
+    return new_item_in(mut vm, stack, place, 0)
+}
+
+/// Changes an item, in its slot too if it's still there.
+pub fn set_stack(vm: mut Vm, o: Ref, to: own Stack) ! Thrown {
+    let inventory = try vm.get_r(o, IN)
+    if inventory == NULL {
+        let alone = Shared(to)
+        vm.set_data(o, Data.Item(alone.copy()))
+        tell_others(mut vm, o, alone)
+        return
+    }
+    let slot = vm.peek_i(o, SLOT)
+    let is_there = still_has(mut vm, inventory, slot, o)
+    let now = Shared(to)
+    vm.set_data(o, Data.Item(now.copy()))
+    tell_others(mut vm, o, now)
+    if is_there {
+        put_outside(mut vm, inventory, slot, now, quiet: true)
+    }
+}
+
+// Whether the slot still has the item `o`. With much on it that's looked at where it lies: a copy costs a lot.
+fn still_has(vm: mut Vm, inventory: Ref, slot: i32, o: Ref) -> bool {
+    if vm.peek_i(inventory, KIND) == CUSTOM {
+        refresh(mut vm, inventory)
+        return held(vm, inventory, slot) == o
+    }
+    if vm.peek_i(inventory, KIND) == CURSOR {
+        let who = uuid_in(vm, vm.peek_r(inventory, OWNER))
+        let carried = vm.host.bags.cursor(who) else return false
+        return is_as(vm, o, carried)
+    }
+    let bag = bag_of(vm, inventory) else return false
+    let at = place_in(vm, inventory, slot)
+    if let last = vm.host.bags.last_put(bag, at) { return is_as(vm, o, last.value) }
+    let there = vm.host.bags.slot(bag, at) else return is_empty(vm, o)
+    return is_as(vm, o, there)
+}
+
+// Whether an item is as `there`, its amount too.
+fn is_as(vm: Vm, o: Ref, there: Stack) -> bool {
+    if let Item(s) = vm.objects[o.page()].value[o.slot()].data {
+        return s.value.count == there.count and s.value.is_like(there)
+    }
+    return there.is_empty()
+}
+
+// What the machine has in a slot of a plugin's own inventory.
+fn held(vm: Vm, inventory: Ref, slot: i32) -> Ref {
+    if let Refs(all) = vm.objects[inventory.page()].value[inventory.slot()].data {
+        if usize.wrap(slot) < all.len() {
+            return all[usize.wrap(slot)]
+        }
+    }
+    return NULL
+}
+
+/// The slot of the server's that `slot` of this inventory is. A player's has the body and the saddle
+/// after the off hand, which the server's doesn't.
+fn place_in(vm: Vm, inventory: Ref, slot: i32) -> i32 {
+    return slot + vm.peek_i(inventory, START)
+}
+
+fn uuid_in(vm: Vm, o: Ref) -> Uuid {
+    return Uuid { most: vm.peek_l(o, 0), least: vm.peek_l(o, 1) }
+}
+
+/// Where an inventory's slots are outside, or `none` for a plugin's own that nobody has open.
+pub fn bag_of(vm: Vm, inventory: Ref) -> Bag? {
+    let owner = vm.peek_r(inventory, OWNER)
+    return match vm.peek_i(inventory, KIND) {
+        CUSTOM => if vm.peek_l(inventory, NUMBER) == 0 { none } else { some(Bag.Container(vm.peek_l(inventory, NUMBER))) },
+        PLAYER => some(Bag.Player(uuid_in(vm, owner))),
+        ENDER => some(Bag.Ender(uuid_in(vm, owner))),
+        ENTITY => some(Bag.Entity(uuid_in(vm, owner))),
+        MENU => some(Bag.Menu(uuid_in(vm, owner))),
+        GEAR => some(Bag.Gear(uuid_in(vm, owner))),
+        CURSOR => none,
+        _ => {
+            // A block has its world's object, whose first text is the dimension's ID.
+            let world = vm.peek_r(owner, 0)
+            let id = match vm.text(if world == NULL { NULL } else { vm.peek_r(world, 0) }) {
+                ok(t) => t,
+                err(_) => return none,
+            }
+            some(Bag.Block(id, vm.peek_i(owner, 0), vm.peek_i(owner, 1), vm.peek_i(owner, 2)))
+        },
+    }
+}
+
+/// Whether the server still has the menu this inventory is the upper part of. One that's closed is
+/// empty, as Paper's is once its items went back.
+fn is_open(vm: Vm, inventory: Ref) -> bool {
+    if vm.peek_i(inventory, KIND) != MENU {
+        return true
+    }
+    let info = vm.host.bags.menu(uuid_in(vm, vm.peek_r(inventory, OWNER))) else return false
+    return info.number == vm.peek_l(inventory, NUMBER)
+}
+
+/// Takes what the server has of a plugin's own inventory, if it changed.
+pub fn refresh(vm: mut Vm, inventory: Ref) {
+    let number = vm.peek_l(inventory, NUMBER)
+    if vm.peek_i(inventory, KIND) != CUSTOM or number == 0 {
+        return
+    }
+    if let now = vm.host.bags.changes(number) {
+        take_in(mut vm, inventory, now)
+    }
+}
+
+/// Gives a plugin's own inventory the items `now`, each a new object where it isn't as it was.
+pub fn take_in(vm: mut Vm, inventory: Ref, now: List<Stack?>) {
+    for i in 0..now.len() {
+        let slot = i32.wrap(i)
+        let had = held(vm, inventory, slot)
+        let there = now[i].copy() ?? Stack()
+        var is_same = there.is_empty() and had == NULL
+        if had != NULL {
+            if let ok(was) = stack_of(vm, had) {
+                is_same = was.count == there.count and was.is_like(there)
+            }
+        }
+        if not is_same {
+            put_inside(mut vm, inventory, slot, there)
+        }
+    }
+}
+
+/// Has the upper part of a menu that's closed keep what it had, as a plugin's own does.
+pub fn hold(vm: mut Vm, inventory: Ref, now: List<Stack?>) {
+    var slots: List<Ref> = []
+    for i in 0..vm.peek_i(inventory, SIZE) {
+        let there = if usize.wrap(i) < now.len() { now[usize.wrap(i)].copy() ?? Stack() } else { Stack() }
+        slots.push(if there.is_empty() { NULL } else { new_item_in(mut vm, there, inventory, i) })
+    }
+    vm.set_data(inventory, Data.Refs(slots))
+    vm.put_i(inventory, KIND, CUSTOM)
+    vm.put_l(inventory, NUMBER, 0)
+}
+
+// Puts an item in the machine's own slot, where one that's empty is null.
+fn put_inside(vm: mut Vm, inventory: Ref, slot: i32, stack: own Stack) {
+    let made = if stack.is_empty() { NULL } else { new_item_in(mut vm, stack, inventory, slot) }
+    if let Refs(all) = mut vm.objects[inventory.page()].value[inventory.slot()].data {
+        if usize.wrap(slot) < all.len() {
+            all[usize.wrap(slot)] = made
+        }
+    }
+}
+
+// Puts an item in a slot that's outside. With `quiet` it's the one there that changed where it lies: a
+// table's menu then makes nothing new, until something's put in it.
+fn put_outside(vm: mut Vm, inventory: Ref, slot: i32, stack: Shared<Stack>, quiet: bool = false) {
+    if vm.peek_i(inventory, KIND) == CURSOR {
+        let who = uuid_in(vm, vm.peek_r(inventory, OWNER))
+        vm.host.bags.set_cursor(who, if stack.value.is_empty() { none } else { some(stack.value.copy()) })
+        return
+    }
+    var bag = bag_of(vm, inventory) else return
+    if not is_open(vm, inventory) {
+        return
+    }
+    if quiet {
+        if let Menu(who) = bag { bag = Bag.QuietMenu(who) }
+    }
+    let at = place_in(vm, inventory, slot)
+    if unborn_with(vm, bag) == none {
+        vm.host.bags.put_shared(bag, at, stack)
+    } else {
+        put_at(mut vm, bag, at, if stack.value.is_empty() { none } else { some(stack.value.copy()) })
+    }
+    if vm.class_at(inventory) == CRAFT_INVENTORY_LECTERN {
+        if let Block(id, x, y, z) = bag { show_laid(mut vm, id, x, y, z, stack.value) }
+    }
+}
+
+/// The slots of a `Gear` bag as an entity saves them.
+pub const GEAR_NAMES: [str; 8] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
+
+// The place of a gear's entity among those the server doesn't have, not yet or no more. What it wears is in
+// what it saves then.
+fn unborn_with(vm: Vm, bag: Bag) -> usize? {
+    return match bag {
+        Gear(who) => vm.host.unborn.position(|u| u.id == who),
+        QuietGear(who) => vm.host.unborn.position(|u| u.id == who),
+        _ => none,
+    }
+}
+
+/// Everything in a bag.
+pub fn slots_at(vm: mut Vm, bag: Bag) -> List<Stack?> {
+    let at = unborn_with(vm, bag) else return vm.host.bags.slots(bag)
+    let worn = child(compound(some(vm.host.unborn[at].tag.copy())), "equipment")
+    var out: List<Stack?> = []
+    for name in GEAR_NAMES {
+        out.push(if let one = worn.find(name) { some(Stack.from_nbt(one)) } else { none })
+    }
+    return out
+}
+
+/// Puts an item in a place of a bag, or empties it.
+pub fn put_at(vm: mut Vm, bag: Bag, place: i32, stack: Stack?) {
+    let at = unborn_with(vm, bag) else {
+        vm.host.bags.put(bag, place, stack)
+        return
+    }
+    if place < 0 or usize.wrap(place) >= GEAR_NAMES.len() {
+        return
+    }
+    var all = compound(some(vm.host.unborn[at].tag.copy()))
+    var worn = child(all, "equipment")
+    let name = String(GEAR_NAMES[usize.wrap(place)])
+    if let given = stack?.to_nbt() {
+        worn.insert(name, given)
+    } else {
+        _ = worn.remove(name)
+    }
+    all.insert("equipment", Tag.Compound(worn))
+    vm.host.unborn[at].tag = Tag.Compound(all)
+}
+
+/// The item in a slot, or null for none. `slot` is one the inventory has.
+pub fn item_in(vm: mut Vm, inventory: Ref, slot: i32) -> Ref {
+    if vm.peek_i(inventory, KIND) == CUSTOM {
+        refresh(mut vm, inventory)
+        let there = held(vm, inventory, slot)
+        // An item whose amount a plugin set to 0 is no item.
+        return if there == NULL or is_empty(vm, there) { NULL } else { there }
+    }
+    let bag = bag_of(vm, inventory) else return NULL
+    if not is_open(vm, inventory) {
+        return NULL
+    }
+    let at = place_in(vm, inventory, slot)
+    let there: Stack? = if unborn_with(vm, bag) == none { vm.host.bags.slot(bag, at) } else { slots_at(mut vm, bag)[usize.wrap(at)].copy() }
+    let stack = there else return NULL
+    return new_item_in(mut vm, stack, inventory, slot)
+}
+
+/// Whether an item is none at all: null, air or an amount of 0.
+pub fn is_empty(vm: Vm, o: Ref) -> bool {
+    if o == NULL {
+        return true
+    }
+    if let Item(s) = vm.objects[o.page()].value[o.slot()].data {
+        return s.value.is_empty()
+    }
+    return true
+}
+
+/// Every slot's item, or null, in order.
+pub fn items_in(vm: mut Vm, inventory: Ref) -> List<Ref> {
+    let size = vm.peek_i(inventory, SIZE)
+    var out: List<Ref> = []
+    let bag = bag_of(vm, inventory)
+    if vm.peek_i(inventory, KIND) == CUSTOM or bag == none {
+        for slot in 0..size {
+            out.push(item_in(mut vm, inventory, slot))
+        }
+        return out
+    }
+    let all = if is_open(vm, inventory) { slots_at(mut vm, bag!) } else { [] }
+    let start = vm.peek_i(inventory, START)
+    for slot in 0..size {
+        let at = usize.wrap(slot + start)
+        let stack: Stack? = if at < all.len() { all[at].copy() } else { none }
+        out.push(if let s = stack { new_item_in(mut vm, s, inventory, slot) } else { NULL })
+    }
+    return out
+}
+
+/// Every slot's item as it is, without an object for each.
+pub fn stacks_in(vm: mut Vm, inventory: Ref) -> List<Stack?> {
+    var out: List<Stack?> = []
+    let size = usize.wrap(vm.peek_i(inventory, SIZE))
+    if vm.peek_i(inventory, KIND) == CUSTOM {
+        refresh(mut vm, inventory)
+        for i in 0..size {
+            let o = held(vm, inventory, i32.wrap(i))
+            var there: Stack? = none
+            if o != NULL {
+                if let ok(s) = stack_of(vm, o) {
+                    there = if s.is_empty() { none } else { some(s) }
+                }
+            }
+            out.push(there)
+        }
+        return out
+    }
+    let start = usize.wrap(vm.peek_i(inventory, START))
+    var all: List<Stack?> = []
+    if let bag = bag_of(vm, inventory) {
+        if is_open(vm, inventory) {
+            all = slots_at(mut vm, bag)
+        }
+    }
+    for i in 0..size {
+        out.push(if i + start < all.len() { all[i + start].copy() } else { none })
+    }
+    return out
+}
+
+/// Puts a copy of an item in a slot the inventory has, or empties it.
+pub fn put_in(vm: mut Vm, inventory: Ref, slot: i32, stack: Stack?) {
+    let there = stack.copy() ?? Stack()
+    if vm.peek_i(inventory, KIND) == CUSTOM {
+        refresh(mut vm, inventory)
+        put_inside(mut vm, inventory, slot, there.copy())
+    } else {
+        let_go(mut vm, inventory, slot)
+    }
+    put_outside(mut vm, inventory, slot, Shared(there))
+}

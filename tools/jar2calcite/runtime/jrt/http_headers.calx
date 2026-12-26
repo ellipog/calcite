@@ -1,0 +1,275 @@
+module jrt.http_headers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{HEADERS, ILLEGAL_ARGUMENT_EXCEPTION, STRING, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.iterators.{array_items, elements}
+import jrt.lists.{unmodifiable_collection, unmodifiable_list}
+import jrt.maps.{entry_set, key_set, pairs_of, put as map_put, table_clear, table_take, values}
+import jrt.maps
+import jrt.sets.{unmodifiable_set}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+
+// `com.sun.net.httpserver.Headers`: a HashMap from names, `Content-type`, to lists of values.
+
+const IS_FIXED: usize = 0
+
+fn change(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, IS_FIXED)) != 0 {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "unsupported operation")
+    }
+}
+
+// A name with a capital at its start and nowhere else, as they're all kept.
+fn normal(name: String) -> String {
+    let low = name.to_lower_root()
+    return if low.is_empty() { low } else { "{low[..1].to_upper_root()}{low[1..]}" }
+}
+
+fn key_of(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    let first = text.to_bytes()
+    if first.is_empty() {
+        return name
+    }
+    // A name can't end the line it's in, or whoever chooses it could write headers and an answer of their own.
+    if let end = first.find(|b| b == 13 or b == 10) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal {if end == 13 { "CR" } else { "LF" }} found in header")
+    }
+    if first[0] >= 128 {
+        return name
+    }
+    let same = normal(text)
+    return if same == text { name } else { vm.new_text(same) }
+}
+
+// A value can go on in the next line, which then begins with a space. No other line can end in it.
+fn check_value(vm: mut Vm, value: Ref) ! Thrown {
+    let b = (try vm.text(value)).to_bytes()
+    var i = 0usize
+    while i < b.len() {
+        if b[i] == 13 {
+            if i + 1 == b.len() or b[i + 1] != 10 {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal CR found in header")
+            }
+            if i + 2 == b.len() or (b[i + 2] != 32 and b[i + 2] != 9) {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No whitespace found after CRLF in header")
+            }
+            i += 2
+        } else if b[i] == 10 {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal LF found in header")
+        }
+        i += 1
+    }
+}
+
+fn check_values(vm: mut Vm, all: Ref) ! Thrown {
+    for value in try elements(mut vm, all) {
+        try check_value(mut vm, value)
+    }
+}
+
+// How many buckets Java's begins with, which decides the order its headers are sent in.
+const BUCKETS: i32 = 32
+
+//@ com/sun/net/httpserver/Headers.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    maps.put_table(mut vm, this, Table.with_load(false, BUCKETS, 0.75, false))
+}
+
+//@ com/sun/net/httpserver/Headers.<init>(Ljava/util/Map;)V
+pub fn init_from(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    try vm.not_null(from)
+    init(mut vm, this)
+    for (name, all) in try pairs_of(mut vm, from) {
+        for value in try elements(mut vm, all) {
+            try add(mut vm, this, name, value)
+        }
+    }
+}
+
+/// An empty one.
+pub fn new_headers(vm: mut Vm) -> Ref {
+    let made = vm.new_object(HEADERS)
+    init(mut vm, made)
+    return made
+}
+
+/// Makes one that can't be changed out of one that can.
+pub fn fix(vm: mut Vm, this: Ref) ! Thrown {
+    for (name, all) in try pairs_of(mut vm, this) {
+        let fixed = try unmodifiable_list(mut vm, all)
+        _ = try map_put(mut vm, this, name, fixed)
+    }
+    vm.put_i(this, IS_FIXED, 1)
+}
+
+//@ com/sun/net/httpserver/Headers.of([Ljava/lang/String;)Lcom/sun/net/httpserver/Headers;
+pub fn of(vm: mut Vm, all: Ref) -> Ref ! Thrown {
+    let texts = try array_items(vm, all)
+    if texts.len() % 2 != 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "wrong number, {texts.len()}, of elements")
+    }
+    let made = new_headers(mut vm)
+    for i in 0..texts.len() / 2 {
+        try add(mut vm, made, texts[2 * i], texts[2 * i + 1])
+    }
+    try fix(mut vm, made)
+    return made
+}
+
+//@ com/sun/net/httpserver/Headers.of(Ljava/util/Map;)Lcom/sun/net/httpserver/Headers;
+pub fn of_map(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    let made = vm.new_object(HEADERS)
+    try init_from(mut vm, made, from)
+    try fix(mut vm, made)
+    return made
+}
+
+//@ com/sun/net/httpserver/Headers.add(Ljava/lang/String;Ljava/lang/String;)V
+pub fn add(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    try change(mut vm, this)
+    let key = try key_of(mut vm, name)
+    try check_value(mut vm, value)
+    let had = try maps.get(mut vm, this, key)
+    if had == NULL {
+        let one = vm.new_list([value])
+        _ = try map_put(mut vm, this, key, one)
+    } else {
+        _ = try (vm.hooks.add)(mut vm, had, value)
+    }
+}
+
+//@ com/sun/net/httpserver/Headers.set(Ljava/lang/String;Ljava/lang/String;)V
+pub fn set(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    try change(mut vm, this)
+    let key = try key_of(mut vm, name)
+    try check_value(mut vm, value)
+    let one = vm.new_list([value])
+    _ = try map_put(mut vm, this, key, one)
+}
+
+//@ com/sun/net/httpserver/Headers.getFirst(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_first(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let all = try get(mut vm, this, name)
+    if all == NULL {
+        return NULL
+    }
+    let values_there = try elements(mut vm, all)
+    return if values_there.is_empty() { NULL } else { values_there[0] }
+}
+
+//@ com/sun/net/httpserver/Headers.get(Ljava/lang/Object;)Ljava/util/List;
+//@ com/sun/net/httpserver/Headers.get(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let key = try key_of(mut vm, name)
+    return try maps.get(mut vm, this, key)
+}
+
+//@ com/sun/net/httpserver/Headers.containsKey(Ljava/lang/Object;)Z
+pub fn contains(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    if name != NULL and vm.class_at(name) != STRING {
+        return false
+    }
+    return (try get(mut vm, this, name)) != NULL
+}
+
+//@ com/sun/net/httpserver/Headers.put(Ljava/lang/String;Ljava/util/List;)Ljava/util/List;
+//@ com/sun/net/httpserver/Headers.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn put(vm: mut Vm, this: Ref, name: Ref, all: Ref) -> Ref ! Thrown {
+    try change(mut vm, this)
+    let key = try key_of(mut vm, name)
+    try check_values(mut vm, all)
+    return try map_put(mut vm, this, key, all)
+}
+
+//@ com/sun/net/httpserver/Headers.putAll(Ljava/util/Map;)V
+pub fn put_all(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    try change(mut vm, this)
+    for (name, all) in try pairs_of(mut vm, from) {
+        _ = try put(mut vm, this, name, all)
+    }
+}
+
+//@ com/sun/net/httpserver/Headers.remove(Ljava/lang/Object;)Ljava/util/List;
+//@ com/sun/net/httpserver/Headers.remove(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn remove(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try change(mut vm, this)
+    let key = try key_of(mut vm, name)
+    return try table_take(mut vm, this, key)
+}
+
+//@ com/sun/net/httpserver/Headers.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try change(mut vm, this)
+    try table_clear(mut vm, this)
+}
+
+//@ com/sun/net/httpserver/Headers.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try vm.text(try maps.to_text(mut vm, this))
+    return vm.new_text("Headers \{ {all} \}")
+}
+
+// What shows one that can't be changed can't either.
+
+//@ com/sun/net/httpserver/Headers.keySet()Ljava/util/Set;
+pub fn names(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try key_set(mut vm, this)
+    return if vm.peek_i(this, IS_FIXED) != 0 { try unmodifiable_set(mut vm, all) } else { all }
+}
+
+//@ com/sun/net/httpserver/Headers.values()Ljava/util/Collection;
+pub fn lists(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try values(mut vm, this)
+    return if vm.peek_i(this, IS_FIXED) != 0 { try unmodifiable_collection(mut vm, all) } else { all }
+}
+
+//@ com/sun/net/httpserver/Headers.entrySet()Ljava/util/Set;
+pub fn entries(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try entry_set(mut vm, this)
+    return if vm.peek_i(this, IS_FIXED) != 0 { try unmodifiable_set(mut vm, all) } else { all }
+}
+
+// For the server.
+
+/// The first value of the header `name`, which is written as they're kept.
+pub fn header(vm: mut Vm, this: Ref, name: str) -> String? ! Thrown {
+    let key = vm.new_text(String(name))
+    let found = try get_first(mut vm, this, key)
+    return if found == NULL { none } else { some(try vm.text(found)) }
+}
+
+/// Whether one of the values of the header `name`, which can have several between commas, is `word`.
+pub fn says(vm: mut Vm, this: Ref, name: str, word: str) -> bool ! Thrown {
+    let key = vm.new_text(String(name))
+    let all = try get(mut vm, this, key)
+    if all == NULL {
+        return false
+    }
+    for value in try elements(mut vm, all) {
+        if (try vm.text(value)).split(",").any(|w| w.trim().to_lower_root() == word) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn set_header(vm: mut Vm, this: Ref, name: str, value: String) ! Thrown {
+    let key = vm.new_text(String(name))
+    let text = vm.new_text(value.copy())
+    try set(mut vm, this, key, text)
+}
+
+/// Each line to send, in the map's order.
+pub fn lines_of(vm: mut Vm, this: Ref) -> List<(String, String)> ! Thrown {
+    var out = List<(String, String)>()
+    for (name, all) in try pairs_of(mut vm, this) {
+        let key = try vm.text(name)
+        for value in try elements(mut vm, all) {
+            out.push((key.copy(), try vm.text(value)))
+        }
+    }
+    return out
+}

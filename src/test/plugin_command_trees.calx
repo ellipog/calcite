@@ -1,0 +1,214 @@
+/// Checks what a plugin shows a client of its commands' arguments (CAL-2839), on a live server,
+/// natively and on Wasmtime: the `trees` a `commands_sent` handler gives, in the commands packet the
+/// player's client gets, nodes that are shown as commands by their names, one of vanilla's too (D2926), a tree
+/// that isn't one, which is logged and leaves the command as it was, and completions with tooltips and numbers.
+module test.plugin_command_trees
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundCommands, ClientboundSystemChat, CommandNode, NodeKind, ServerboundCommandSuggestion}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, load_vanilla_data, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_server}
+
+const SHOWS: str = ##"
+import calcite.{AbiError, CALL_KIND_COMMAND, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{CommandInput, Event, Part, Text, arg_spec, arg_text, command_spec, output, recall, remember, reply, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "shows", api: "1.27")
+pub struct Shows {
+    lines: Lines
+    shown: Shown
+}
+
+/// Three commands that read the rest of the line themselves.
+pub struct Lines {}
+
+impl Part for Lines {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        for name in ["shop", "hidden", "broken"] {
+            let line = arg_spec("line", String("greedy_string"), LinkedMap<String, Tag>(), true)
+            try remember(ctx.token, String(name), (try ctx.command_register(command_spec([String(name)], [line], 0, String(), "global"))).raw)
+        }
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if kind != CALL_KIND_COMMAND { return none }
+        let cmd = CommandInput.read(data)!
+        let ctx = GlobalCtx { token: token }
+        if cmd.suggest != none {
+            let ok(said) = parse_snbt(#"{options:[{text:"buy",tooltip:{text:"for money",color:"gold"}},{text:"12",number:12},{text:"7",number:7,tooltip:"seven"}]}"#) else return some(-1)
+            output(ctx, to_bytes(said))!
+        } else {
+            reply(ctx, Text.plain("{cmd.command} ran with {arg_text(cmd, "line")!!}."), false)!
+        }
+        return some(0)
+    }
+}
+
+// `text` with each name in `commands` as the handle that the command was registered under.
+fn tree(token: u64, name: str, nodes: str) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert("commands", Tag.List([Tag.Long(i64.wrap(recall(token, String(name)) ?? 0))]))
+    if let ok(all) = parse_snbt(String(nodes)) { m.insert("nodes", all) }
+    return Tag.Compound(m)
+}
+
+@on("commands_sent")
+pub fn shown(ctx: RegionCtx, event: Event) ! AbiError {
+    var all = List<Tag>()
+    if let there = event.fields.find("trees") {
+        // Another plugin's are there already.
+        if let Tag.List(before) = there { all = before.copy() }
+    }
+    all.push(tree(ctx.token, "shop", #"[{name:"shop",children:[1,2]},{name:"buy",children:[3]},{name:"then",redirect:-1,restricted:1b},{name:"who",parser:"entity",props:{single:1b,players:1b},runs:1b,suggest:"ask_server"}]"#))
+    all.push(tree(ctx.token, "hidden", "[]"))
+    // Only an operator is shown this one.
+    if let names = event.fields.find("commands") {
+        if let Tag.List(each) = names {
+            if each.any(|n| n == Tag.String(String("op"))) { all.push(tree(ctx.token, "broken", #"[{name:"broken",children:[1]},{name:"what",parser:"thing"}]"#)) }
+        }
+    }
+    if let ok(named) = parse_snbt(#"{nodes:[{name:"list",names:["list"],adds:1b,children:[I;2]},{name:"ls",names:["ls"],redirect:0},{name:"loud",runs:1b}]}"#) { all.push(named) }
+    try ctx.event_set_field("trees", to_bytes(Tag.List(all)))
+}
+"##
+
+/// The packets named `name` the player at `at` gets till there's one, the last of them.
+fn receive(rig: mut Rig, at: usize, name: str) -> Reader {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for _ in 0..200 {
+        let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+        rig.clients[at].play_bytes = some([])
+        var last: List<u8>? = none
+        for (id, body) in sent {
+            if names[usize.wrap(id)] == name { last = some(body.copy()) }
+        }
+        if let body = last { return Reader.new(body) }
+        rig.tick()
+    }
+    panic("the client got no {name}")
+}
+
+fn name_of(node: CommandNode) -> String {
+    return match node.kind {
+        NodeKind.Literal(name) => name.copy(),
+        NodeKind.Argument { name, .. } => "<{name}>",
+        NodeKind.Root => String("root"),
+    }
+}
+
+/// The node after `at` that's called `name`.
+fn under(tree: ClientboundCommands, at: usize, name: str) -> usize? {
+    for c in tree.nodes[at].children {
+        if name_of(tree.nodes[usize.wrap(c)]) == name { return some(usize.wrap(c)) }
+    }
+    return none
+}
+
+fn names_under(tree: ClientboundCommands, at: usize) -> String {
+    return tree.nodes[at].children.map(|c| name_of(tree.nodes[usize.wrap(c)])).join(" ")
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = recorded_server(dir.copy(), [String("shows")], load_vanilla_data(), join(dir, "world"), runtime == "wasm")
+    let steve = rig.join(String("Steve"))
+    rig.tick_n(5)
+    // What's wrong with what operators are shown is said the first time one's sent the commands.
+    var logged = rig.server.take_logs()
+
+    // They're sent again when somebody's an operator.
+    rig.clients[steve].play_bytes = some([])
+    rig.console("op Steve")
+    var r = receive(mut rig, steve, "commands")
+    let tree = ClientboundCommands.read(mut r)!
+    let root = usize.wrap(tree.root)
+    logged.extend(rig.server.take_logs())
+    for name in ["shop", "shows:shop"] {
+        let shop = under(tree, root, name) ?? panic("no /{name}: {names_under(tree, root)}")
+        assert(names_under(tree, shop) == "buy then", "/{name} has {names_under(tree, shop)}, and the server says: {logged.map(|e| e.message.copy()).join("; ")}")
+        assert(not tree.nodes[shop].executable, "/{name} by itself")
+        let buy = under(tree, shop, "buy")!
+        assert(names_under(tree, buy) == "<who>", "buy has {names_under(tree, buy)}")
+        let who = tree.nodes[under(tree, buy, "<who>")!].copy()
+        let NodeKind.Argument { properties, suggestions, .. } = who.kind else panic("who is a word")
+        assert(who.executable and properties == [3] and suggestions != none, "who: {properties}")
+        let then = tree.nodes[under(tree, shop, "then")!].copy()
+        assert(then.redirect == some(tree.root) and then.restricted, "then goes to {then.redirect ?? -9}")
+    }
+    assert(under(tree, root, "hidden") == none and under(tree, root, "shows:hidden") == none, "a command without nodes is hidden")
+    let broken = under(tree, root, "broken") ?? panic("no /broken")
+    assert(names_under(tree, broken) == "<line>" and tree.nodes[broken].executable, "one whose tree isn't one stays: {names_under(tree, broken)}")
+    // Vanilla's keeps what it has beside what's new, and a name nobody has leads to it.
+    let list = under(tree, root, "list") ?? panic("no /list")
+    assert(names_under(tree, list) == "loud uuids" and tree.nodes[list].executable, "/list has {names_under(tree, list)}")
+    let ls = under(tree, root, "ls") ?? panic("no /ls")
+    let to = tree.nodes[ls].redirect ?? panic("/ls leads nowhere")
+    assert(name_of(tree.nodes[usize.wrap(to)]) == "list", "/ls leads to {name_of(tree.nodes[usize.wrap(to)])}")
+
+    // What's wrong is said once, not each time an operator is shown it after somebody who isn't.
+    for typed in ["deop Steve", "op Steve", "deop Steve"] {
+        rig.console(String(typed))
+        _ = receive(mut rig, steve, "commands")
+        rig.tick_n(5)
+    }
+    logged.extend(rig.server.take_logs())
+    let warned = logged.filter(|e| e.message.contains("there's no parser `thing`")).len()
+    assert(warned == 1, "a bad tree is logged {warned} times")
+
+    // The server reads the line as it was registered, a hidden one's too.
+    for (line, wants) in [("shop anything at all", "shop ran with anything at all."), ("hidden for all", "hidden ran with for all.")] {
+        rig.send(steve, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+        r = receive(mut rig, steve, "system_chat")
+        let said = ClientboundSystemChat.read(mut r)!.content.to_json()
+        assert(said.contains(wants), "/{line}: {said}")
+        rig.tick_n(20)
+    }
+
+    // Numbers by what they are, then words, each with its tooltip.
+    rig.send(steve, packet(ServerboundCommandSuggestion { request: 17, command: "/shop b" }, State.Play))
+    r = receive(mut rig, steve, "command_suggestions")
+    let given = ClientboundCommandSuggestions.read(mut r)!
+    let texts = given.suggestions.map(|s| "{s.text} {if let c = s.tooltip { c.to_json() } else { "none" }}").join("\n")
+    assert(texts == "7 \"seven\"\n12 none\nbuy \{\"text\":\"for money\",\"color\":\"gold\"\}", "the completions:\n{texts}")
+    assert(given.request == 17 and given.start == 6 and given.length == 1, "they take the place of {given.length} from {given.start}")
+    stopped(mut rig)
+    println(runtime)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_COMMAND_TREES_DIR") {
+        exercise(dir, variable("CALCITE_COMMAND_TREES_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_COMMAND_TREES_FIXTURES")
+    let publish = "CALCITE_BUILD_COMMAND_TREES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["shows"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "shows", String(SHOWS), "\"commands\", \"events\", \"persistence\"", runtime == "wasm", "1.27"), "building shows needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_command_trees").env("CALCITE_COMMAND_TREES_DIR", dir.copy()).env("CALCITE_COMMAND_TREES_RUNTIME", String(runtime)).output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

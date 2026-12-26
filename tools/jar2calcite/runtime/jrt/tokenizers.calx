@@ -1,0 +1,415 @@
+module jrt.tokenizers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{standard, text_of_units}
+import jrt.classes.{CHAR_ARRAY, INPUT_STREAM_READER}
+import jrt.data.{Data}
+import jrt.streams_io.{stream_reader_init_in}
+import jrt.vm.{Vm}
+
+// `java.io.StreamTokenizer`, by what its documentation says.
+
+// refs: the reader, and `sval`. prims: `ttype`, `nval` as its bits, the char it has read ahead, the line it's on, and its
+// settings. Its payload has the kinds of the chars up to 255, as bits.
+const READER: usize = 0
+const TEXT: usize = 1
+const TYPE: usize = 0
+const NUMBER: usize = 1
+const AHEAD: usize = 2
+const LINE: usize = 3
+const SETTINGS: usize = 4
+
+const NOTHING_YET: i32 = -4
+const NOT_READ: i32 = -2
+const END_OF_FILE: i32 = -1
+const NUMBER_TOKEN: i32 = -2
+const WORD_TOKEN: i32 = -3
+const NEW_LINE: i32 = 10
+
+// A char's kinds.
+const IS_SPACE: i8 = 1
+const IS_DIGIT: i8 = 2
+const IS_WORD: i8 = 4
+const IS_QUOTE: i8 = 8
+const IS_COMMENT: i8 = 16
+
+// The settings' bits.
+const TELLS_LINES: i32 = 1
+const SMALL_LETTERS: i32 = 2
+const SLASH_SLASH: i32 = 4
+const SLASH_STAR: i32 = 8
+const PUSHED_BACK: i32 = 16
+
+fn set(vm: mut Vm, this: Ref, bit: i32, on: bool) ! Thrown {
+    let was = try vm.get_i(this, SETTINGS)
+    vm.put_i(this, SETTINGS, if on { was | bit } else { was & ~bit })
+}
+
+fn has(vm: Vm, this: Ref, bit: i32) -> bool {
+    return vm.peek_i(this, SETTINGS) & bit != 0
+}
+
+fn kind_of(vm: Vm, this: Ref, c: i32) -> i8 {
+    if c < 0 {
+        return IS_SPACE
+    }
+    if c > 255 {
+        return IS_WORD
+    }
+    if let Bytes(xs) = vm.objects[this.page()].value[this.slot()].data {
+        return xs[usize.wrap(c)]
+    }
+    return 0
+}
+
+fn mark(vm: mut Vm, this: Ref, low: i32, high: i32, kind: i8, adds: bool) ! Thrown {
+    try vm.not_null(this)
+    if let Bytes(xs) = mut vm.objects[this.page()].value[this.slot()].data {
+        for c in low.max(0)..=high.min(255) {
+            let k = usize.wrap(c)
+            xs[k] = if adds { xs[k] | kind } else { kind }
+        }
+    }
+}
+
+//@ java/io/StreamTokenizer.<init>(Ljava/io/Reader;)V
+pub fn init(vm: mut Vm, this: Ref, reader: Ref) ! Thrown {
+    try vm.not_null(reader)
+    vm.put_r(this, READER, reader)
+    vm.put_i(this, TYPE, NOTHING_YET)
+    vm.put_i(this, AHEAD, NOT_READ)
+    vm.put_i(this, LINE, 1)
+    var kinds: List<i8> = []
+    for _ in 0..256 {
+        kinds.push(0)
+    }
+    vm.set_data(this, Data.Bytes(kinds))
+    try word_chars(mut vm, this, 97, 122)
+    try word_chars(mut vm, this, 65, 90)
+    try word_chars(mut vm, this, 160, 255)
+    try space_chars(mut vm, this, 0, 32)
+    try comment_char(mut vm, this, 47)
+    try quote_char(mut vm, this, 34)
+    try quote_char(mut vm, this, 39)
+    try parse_numbers(mut vm, this)
+}
+
+//@ java/io/StreamTokenizer.<init>(Ljava/io/InputStream;)V
+pub fn init_stream(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    try vm.not_null(stream)
+    // Java takes each byte for a char here.
+    let reader = vm.new_object(INPUT_STREAM_READER)
+    let latin = standard(mut vm, "ISO_8859_1")
+    try stream_reader_init_in(mut vm, reader, stream, latin)
+    try init(mut vm, this, reader)
+}
+
+//@ java/io/StreamTokenizer.resetSyntax()V
+pub fn reset_syntax(vm: mut Vm, this: Ref) ! Thrown {
+    try mark(mut vm, this, 0, 255, 0, false)
+}
+
+//@ java/io/StreamTokenizer.wordChars(II)V
+pub fn word_chars(vm: mut Vm, this: Ref, low: i32, high: i32) ! Thrown {
+    try mark(mut vm, this, low, high, IS_WORD, true)
+}
+
+//@ java/io/StreamTokenizer.whitespaceChars(II)V
+pub fn space_chars(vm: mut Vm, this: Ref, low: i32, high: i32) ! Thrown {
+    try mark(mut vm, this, low, high, IS_SPACE, false)
+}
+
+//@ java/io/StreamTokenizer.ordinaryChars(II)V
+pub fn plain_chars(vm: mut Vm, this: Ref, low: i32, high: i32) ! Thrown {
+    try mark(mut vm, this, low, high, 0, false)
+}
+
+//@ java/io/StreamTokenizer.ordinaryChar(I)V
+pub fn plain_char(vm: mut Vm, this: Ref, c: i32) ! Thrown {
+    try mark(mut vm, this, c, c, 0, false)
+}
+
+//@ java/io/StreamTokenizer.commentChar(I)V
+pub fn comment_char(vm: mut Vm, this: Ref, c: i32) ! Thrown {
+    try mark(mut vm, this, c, c, IS_COMMENT, false)
+}
+
+//@ java/io/StreamTokenizer.quoteChar(I)V
+pub fn quote_char(vm: mut Vm, this: Ref, c: i32) ! Thrown {
+    try mark(mut vm, this, c, c, IS_QUOTE, false)
+}
+
+//@ java/io/StreamTokenizer.parseNumbers()V
+pub fn parse_numbers(vm: mut Vm, this: Ref) ! Thrown {
+    try mark(mut vm, this, 48, 57, IS_DIGIT, true)
+    try mark(mut vm, this, 45, 46, IS_DIGIT, true)
+}
+
+//@ java/io/StreamTokenizer.eolIsSignificant(Z)V
+pub fn tell_lines(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try set(mut vm, this, TELLS_LINES, on)
+}
+
+//@ java/io/StreamTokenizer.lowerCaseMode(Z)V
+pub fn small_letters(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try set(mut vm, this, SMALL_LETTERS, on)
+}
+
+//@ java/io/StreamTokenizer.slashSlashComments(Z)V
+pub fn slash_slash(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try set(mut vm, this, SLASH_SLASH, on)
+}
+
+//@ java/io/StreamTokenizer.slashStarComments(Z)V
+pub fn slash_star(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try set(mut vm, this, SLASH_STAR, on)
+}
+
+//@ java/io/StreamTokenizer.pushBack()V
+pub fn push_back(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, TYPE)) != NOTHING_YET {
+        try set(mut vm, this, PUSHED_BACK, true)
+    }
+}
+
+//@ java/io/StreamTokenizer.lineno()I
+pub fn line(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LINE)
+}
+
+//@ java/io/StreamTokenizer.ttype:I
+pub fn token_type(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, TYPE)
+}
+
+//@ java/io/StreamTokenizer.sval:Ljava/lang/String;
+pub fn text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TEXT)
+}
+
+//@ java/io/StreamTokenizer.nval:D
+pub fn number(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return f64.from_bits(u64.wrap(try vm.get_l(this, NUMBER)))
+}
+
+// The next char, or -1.
+fn next_char(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let had = vm.peek_i(this, AHEAD)
+    if had != NOT_READ {
+        vm.put_i(this, AHEAD, NOT_READ)
+        return had
+    }
+    let reader = vm.peek_r(this, READER)
+    let one = try vm.new_chars(CHAR_ARRAY, 1)
+    let n = try (vm.hooks.read_chars)(mut vm, reader, one, 0, 1)
+    return if n < 0 { -1 } else { try vm.load_c(one, 0) }
+}
+
+// Puts one back, to be the next.
+fn put_char(vm: mut Vm, this: Ref, c: i32) {
+    vm.put_i(this, AHEAD, c)
+}
+
+fn next_line(vm: mut Vm, this: Ref) {
+    let n = vm.peek_i(this, LINE)
+    vm.put_i(this, LINE, n + 1)
+}
+
+fn ends(vm: mut Vm, this: Ref, kind: i32) -> i32 {
+    vm.put_i(this, TYPE, kind)
+    return kind
+}
+
+fn keep_text(vm: mut Vm, this: Ref, units: List<u16>, small: bool) {
+    let all = text_of_units(units)
+    let made = vm.new_text(if small { all.to_lower_root() } else { all })
+    vm.put_r(this, TEXT, made)
+}
+
+//@ java/io/StreamTokenizer.nextToken()I
+pub fn next_token(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if has(vm, this, PUSHED_BACK) {
+        try set(mut vm, this, PUSHED_BACK, false)
+        return vm.peek_i(this, TYPE)
+    }
+    vm.put_r(this, TEXT, NULL)
+    loop {
+        let c = try next_char(mut vm, this)
+        if c < 0 {
+            return ends(mut vm, this, END_OF_FILE)
+        }
+        let kind = kind_of(vm, this, c)
+        if kind & IS_SPACE != 0 {
+            if c == 13 {
+                let after = try next_char(mut vm, this)
+                if after != 10 {
+                    put_char(mut vm, this, after)
+                }
+            }
+            if c == 13 or c == 10 {
+                next_line(mut vm, this)
+                if has(vm, this, TELLS_LINES) {
+                    return ends(mut vm, this, NEW_LINE)
+                }
+            }
+            continue
+        }
+        if kind & IS_DIGIT != 0 {
+            if let found = try read_number(mut vm, this, c) {
+                return ends(mut vm, this, found)
+            }
+        }
+        if kind & IS_WORD != 0 {
+            var units: List<u16> = []
+            var at = c
+            while at >= 0 and kind_of(vm, this, at) & (IS_WORD | IS_DIGIT) != 0 {
+                units.push(u16.wrap(at))
+                at = try next_char(mut vm, this)
+            }
+            put_char(mut vm, this, at)
+            let small = has(vm, this, SMALL_LETTERS)
+            keep_text(mut vm, this, units, small)
+            return ends(mut vm, this, WORD_TOKEN)
+        }
+        if kind & IS_QUOTE != 0 {
+            try read_quote(mut vm, this, c)
+            return ends(mut vm, this, c)
+        }
+        if c == 47 and (has(vm, this, SLASH_SLASH) or has(vm, this, SLASH_STAR)) {
+            let after = try next_char(mut vm, this)
+            if after == 42 and has(vm, this, SLASH_STAR) {
+                try skip_block(mut vm, this)
+                continue
+            }
+            if after == 47 and has(vm, this, SLASH_SLASH) {
+                try skip_line(mut vm, this)
+                continue
+            }
+            put_char(mut vm, this, after)
+        }
+        if kind & IS_COMMENT != 0 {
+            try skip_line(mut vm, this)
+            continue
+        }
+        return ends(mut vm, this, c)
+    }
+}
+
+// Up to the line's end, which stays.
+fn skip_line(vm: mut Vm, this: Ref) ! Thrown {
+    var c = try next_char(mut vm, this)
+    while c >= 0 and c != 10 and c != 13 {
+        c = try next_char(mut vm, this)
+    }
+    put_char(mut vm, this, c)
+}
+
+fn skip_block(vm: mut Vm, this: Ref) ! Thrown {
+    var before = 0
+    loop {
+        let c = try next_char(mut vm, this)
+        if c < 0 {
+            put_char(mut vm, this, c)
+            return
+        }
+        if (c == 10 and before != 13) or c == 13 {
+            next_line(mut vm, this)
+        }
+        if c == 47 and before == 42 {
+            return
+        }
+        before = c
+    }
+}
+
+// A number, or a `-` that begins none.
+fn read_number(vm: mut Vm, this: Ref, first: i32) -> i32? ! Thrown {
+    var c = first
+    var is_negative = false
+    if c == 45 {
+        c = try next_char(mut vm, this)
+        if c != 46 and (c < 48 or c > 57) {
+            put_char(mut vm, this, c)
+            return some(45)
+        }
+        is_negative = true
+    }
+    var whole: f64 = 0.0
+    var below: f64 = 1.0
+    var seen_dot = false
+    loop {
+        if c == 46 and not seen_dot {
+            seen_dot = true
+        } else if c >= 48 and c <= 57 {
+            whole = whole * 10.0 + f64(c - 48)
+            if seen_dot {
+                below *= 10.0
+            }
+        } else {
+            break
+        }
+        c = try next_char(mut vm, this)
+    }
+    put_char(mut vm, this, c)
+    let v = whole / below
+    vm.put_l(this, NUMBER, i64.wrap((if is_negative { -v } else { v }).to_bits()))
+    return some(NUMBER_TOKEN)
+}
+
+// The text up to the same quote or the line's end, with Java's escapes.
+fn read_quote(vm: mut Vm, this: Ref, quote: i32) ! Thrown {
+    var units: List<u16> = []
+    var c = try next_char(mut vm, this)
+    while c >= 0 and c != quote and c != 10 and c != 13 {
+        if c == 92 {
+            let e = try next_char(mut vm, this)
+            c = try next_char(mut vm, this)
+            if e >= 48 and e <= 55 {
+                var v = e - 48
+                // At most three digits, and no more than 0377.
+                var most = if e <= 51 { 2 } else { 1 }
+                while most > 0 and c >= 48 and c <= 55 {
+                    v = v * 8 + (c - 48)
+                    c = try next_char(mut vm, this)
+                    most -= 1
+                }
+                units.push(u16.wrap(v))
+            } else {
+                units.push(match e {
+                    97 => 7,
+                    98 => 8,
+                    102 => 12,
+                    110 => 10,
+                    114 => 13,
+                    116 => 9,
+                    118 => 11,
+                    _ => u16.wrap(e),
+                })
+            }
+        } else {
+            units.push(u16.wrap(c))
+            c = try next_char(mut vm, this)
+        }
+    }
+    if c != quote {
+        put_char(mut vm, this, c)
+    }
+    keep_text(mut vm, this, units, false)
+}
+
+//@ java/io/StreamTokenizer.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, TYPE)
+    let held = vm.peek_r(this, TEXT)
+    let shown = match kind {
+        END_OF_FILE => String("EOF"),
+        NEW_LINE => String("EOL"),
+        WORD_TOKEN => if held == NULL { String("null") } else { try vm.text(held) },
+        NUMBER_TOKEN => "n={try number(vm, this)}",
+        NOTHING_YET => String("NOTHING"),
+        _ => if kind_of(vm, this, kind) & IS_QUOTE != 0 and held != NULL { try vm.text(held) } else { "'{text_of_units([u16.wrap(kind)])}'" },
+    }
+    let n = vm.peek_i(this, LINE)
+    return vm.new_text("Token[{shown}], line {n}")
+}

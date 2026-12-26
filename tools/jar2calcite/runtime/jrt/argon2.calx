@@ -1,0 +1,417 @@
+module jrt.argon2
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{ILLEGAL_STATE_EXCEPTION, OUT_OF_MEMORY_ERROR}
+import jrt.jobs.{hashed_outside}
+import jrt.vm.{Vm}
+import jrt.waits.{HashWork}
+import std.bytes.{base64, from_base64}
+import std.hash.{Blake2b, blake2b}
+
+// Argon2, which stores passwords, by RFC 9106: `std.crypto` has it too, but not for WebAssembly. A plugin gets to it
+// by argon2-jvm, which calls the C library through JNA, or by Bouncy Castle, whose own would take seconds. `rewrites.calx`
+// has both ask for a `calcite.Argon2` here instead. What the C library refuses is refused here, with its words.
+
+// The kinds by the C library's numbers, which the hash has in it.
+const D: u32 = 0
+const I: u32 = 1
+const ID: u32 = 2
+
+/// The first version is what a saved hash without one is. It writes over the blocks of the pass before, where the
+/// next one mixes them in.
+const FIRST: u32 = 0x10
+// How much of a hash is worked out here, in KiB over all its passes: about 10 ms. The server works a longer one out.
+const SHORT: u64 = 2048
+const NOW: u32 = 0x13
+
+/// 64-bit words in a block, which is a KiB.
+const WORDS: usize = 128
+const SLICES: usize = 4
+
+/// The most memory one hash gets, in KiB. A plugin has 512 MiB for everything.
+const MOST: u32 = 262144
+
+/// How a password is hashed.
+struct Cost {
+    kind: u32
+    version: u32 = NOW
+    memory: u32
+    passes: u32
+    lanes: u32
+}
+
+impl Cost {
+    // The blocks it's worked out in: a lane has eight or more. The C library refuses to take less for them, and Bouncy
+    // Castle takes what's missing.
+    fn blocks(self) -> u32 {
+        return self.memory.max(8 * self.lanes)
+    }
+}
+
+type Block = [u64; 128]
+
+fn little(n: u32) -> List<u8> {
+    return [u8.wrap(n), u8.wrap(n >> 8), u8.wrap(n >> 16), u8.wrap(n >> 24)]
+}
+
+// The RFC's H', BLAKE2b of any length.
+fn stretched(bytes: List<u8>, len: usize) -> List<u8> {
+    var first = Blake2b.new(len: len.min(64))
+    first.add(little(u32.wrap(len)))
+    first.add(bytes)
+    var v = first.finish()
+    if len <= 64 {
+        return v
+    }
+    var out: List<u8> = []
+    while len - out.len() > 64 {
+        out.extend(v[..32])
+        let left = len - out.len()
+        v = blake2b(v, len: left.min(64))
+    }
+    out.extend(v)
+    return out
+}
+
+// BLAKE2b's addition, with a multiplication in it.
+fn mixed(x: u64, y: u64) -> u64 {
+    return x + y + 2 * (x & 0xFFFFFFFF) * (y & 0xFFFFFFFF)
+}
+
+fn quarter(v: mut Block, a: usize, b: usize, c: usize, d: usize) {
+    v[a] = mixed(v[a], v[b])
+    v[d] = (v[d] ^ v[a]).rotate_right(32)
+    v[c] = mixed(v[c], v[d])
+    v[b] = (v[b] ^ v[c]).rotate_right(24)
+    v[a] = mixed(v[a], v[b])
+    v[d] = (v[d] ^ v[a]).rotate_right(16)
+    v[c] = mixed(v[c], v[d])
+    v[b] = (v[b] ^ v[c]).rotate_right(63)
+}
+
+// The RFC's P on 16 words: pairs that start at `at` and are `step` apart.
+fn round(v: mut Block, at: usize, step: usize) {
+    let (a, b, c, d) = (at, at + 2 * step, at + 4 * step, at + 6 * step)
+    quarter(mut v, a, b, c, d)
+    quarter(mut v, a + 1, b + 1, c + 1, d + 1)
+    quarter(mut v, a + step, b + step, c + step, d + step)
+    quarter(mut v, a + step + 1, b + step + 1, c + step + 1, d + step + 1)
+    quarter(mut v, a, b + 1, c + step, d + step + 1)
+    quarter(mut v, a + 1, b + step, c + step + 1, d)
+    quarter(mut v, a + step, b + step + 1, c, d + 1)
+    quarter(mut v, a + step + 1, b, c + 1, d + step)
+}
+
+// The RFC's G of two blocks.
+fn pressed(x: Block, y: Block) -> Block {
+    var r = x
+    for i in 0..WORDS {
+        r[i] ^= y[i]
+    }
+    var z = r
+    for i in 0..8usize {
+        round(mut z, i * 16, 2)
+    }
+    for i in 0..8usize {
+        round(mut z, i * 2, 16)
+    }
+    for i in 0..WORDS {
+        z[i] ^= r[i]
+    }
+    return z
+}
+
+fn block_at(memory: List<u64>, n: usize) -> Block {
+    var out: Block = [0; 128]
+    let from = n * WORDS
+    for i in 0..WORDS {
+        out[i] = memory[from + i]
+    }
+    return out
+}
+
+fn put_block(memory: mut List<u64>, n: usize, b: Block) {
+    let from = n * WORDS
+    for i in 0..WORDS {
+        memory[from + i] = b[i]
+    }
+}
+
+fn words_of(bytes: List<u8>) -> Block {
+    var out: Block = [0; 128]
+    for i in 0..bytes.len() {
+        out[i / 8] |= u64(bytes[i]) << u32.wrap(i % 8 * 8)
+    }
+    return out
+}
+
+fn bytes_of(b: Block) -> List<u8> {
+    var out: List<u8> = []
+    for w in b {
+        for i in 0..8u32 {
+            out.push(u8.wrap(w >> (i * 8)))
+        }
+    }
+    return out
+}
+
+/// What a password comes to, `len` bytes, with a key that isn't stored and more that's tied to it, which the RFC's
+/// examples have. All of the cost has to be in range.
+pub fn tag_of(kind: u32, version: u32, memory: u32, passes: u32, lanes: u32, password: List<u8>, salt: List<u8>, secret: List<u8>, more: List<u8>, len: usize) -> List<u8> {
+    return tagged(Cost { kind: kind, version: version, memory: memory, passes: passes, lanes: lanes }, password, salt, secret, more, len)
+}
+
+fn tagged(cost: Cost, password: List<u8>, salt: List<u8>, secret: List<u8>, more: List<u8>, len: usize) -> List<u8> {
+    let lanes = usize(cost.lanes)
+    let segment = usize(cost.blocks()) / (SLICES * lanes)
+    let length = segment * SLICES
+    var start = Blake2b.new()
+    for n in [cost.lanes, u32.wrap(len), cost.memory, cost.passes, cost.version, cost.kind] {
+        start.add(little(n))
+    }
+    for part in [password.copy(), salt.copy(), secret.copy(), more.copy()] {
+        start.add(little(u32.wrap(part.len())))
+        start.add(part)
+    }
+    let seed = start.finish()
+    var memory: List<u64> = [0; length * lanes * WORDS]
+    for lane in 0..lanes {
+        for i in 0..2usize {
+            var of = seed.copy()
+            of.extend(little(u32.wrap(i)))
+            of.extend(little(u32.wrap(lane)))
+            put_block(mut memory, lane * length + i, words_of(stretched(of, 1024)))
+        }
+    }
+    for pass in 0..cost.passes {
+        for slice in 0..SLICES {
+            for lane in 0..lanes {
+                fill(mut memory, cost, pass, slice, lane, segment)
+            }
+        }
+    }
+    var last = block_at(memory, length - 1)
+    for lane in 1..lanes {
+        let b = block_at(memory, lane * length + length - 1)
+        for i in 0..WORDS {
+            last[i] ^= b[i]
+        }
+    }
+    return stretched(bytes_of(last), len)
+}
+
+// Fills one slice of one lane. A lane never looks at what the others have made of the same slice, so it doesn't
+// matter that they come one after another here.
+fn fill(memory: mut List<u64>, cost: Cost, pass: u32, slice: usize, lane: usize, segment: usize) {
+    let lanes = usize(cost.lanes)
+    let length = segment * SLICES
+    // Which blocks are mixed in goes by a counter, or by what's in the block before.
+    let counts = cost.kind == I or (cost.kind == ID and pass == 0 and slice < SLICES / 2)
+    let nothing: Block = [0; 128]
+    var counter: Block = [0; 128]
+    var chosen: Block = [0; 128]
+    if counts {
+        counter[0] = u64(pass)
+        counter[1] = u64(lane)
+        counter[2] = u64(slice)
+        counter[3] = u64(length * lanes)
+        counter[4] = u64(cost.passes)
+        counter[5] = u64(cost.kind)
+    }
+    let first: usize = if pass == 0 and slice == 0 { 2 } else { 0 }
+    for i in first..segment {
+        let at = slice * segment + i
+        let before = lane * length + (if at == 0 { length - 1 } else { at - 1 })
+        if counts and (i % WORDS == 0 or i == first) {
+            counter[6] = u64(i / WORDS + 1)
+            chosen = pressed(nothing, pressed(nothing, counter))
+        }
+        let pick = if counts { chosen[i % WORDS] } else { memory[before * WORDS] }
+        let other = if pass == 0 and slice == 0 { lane } else { usize.wrap(pick >> 32) % lanes }
+        // How many blocks there are to choose from: those of the last three slices, or of this pass before this
+        // slice in the first, and in its own lane those of this slice too, but never the one just before.
+        let whole = if pass == 0 { slice * segment } else { length - segment }
+        let area = if other == lane { whole + i - 1 } else if i == 0 { whole - 1 } else { whole }
+        let x = pick & 0xFFFFFFFF
+        let y = (x * x) >> 32
+        let back = (u64(area) * y) >> 32
+        let from = if pass == 0 or slice == SLICES - 1 { 0usize } else { (slice + 1) * segment }
+        let there = (from + area - 1 - usize.wrap(back)) % length
+        var fresh = pressed(block_at(memory, before), block_at(memory, other * length + there))
+        let to = lane * length + at
+        if pass > 0 and cost.version != FIRST {
+            for k in 0..WORDS {
+                fresh[k] ^= memory[to * WORDS + k]
+            }
+        }
+        put_block(mut memory, to, fresh)
+    }
+}
+
+// The same, by the server beside the tick where it can. The first version is only in old hashes, and the server doesn't
+// have it.
+//~ pausable
+fn worked_out(vm: mut Vm, cost: Cost, password: List<u8>, salt: List<u8>, secret: List<u8>, more: List<u8>, len: usize) -> List<u8> ! Thrown {
+    if cost.version == NOW and u64(cost.memory) * u64(cost.passes) > SHORT {
+        let ask = HashWork { algorithm: name_of(cost.kind), password: password.copy(), salt: salt.copy(), rounds: cost.passes, len: len, memory: cost.memory, lanes: cost.lanes, secret: secret.copy(), more: more.copy() }
+        if let out = try hashed_outside(mut vm, ask) {
+            return out
+        }
+    }
+    return tagged(cost, password, salt, secret, more, len)
+}
+
+// What the C library says of what it can't do, with its number, or `none`.
+fn refused(cost: Cost, salt: usize, len: i32) -> (str, i32)? {
+    if len < 4 {
+        return some(("Output is too short", -2))
+    }
+    if salt < 8 {
+        return some(("Salt is too short", -6))
+    }
+    if cost.memory < 8 or u64(cost.memory) < 8 * u64(cost.lanes) {
+        return some(("Memory cost is too small", -14))
+    }
+    if cost.passes < 1 {
+        return some(("Time cost is too small", -12))
+    }
+    if cost.lanes < 1 {
+        return some(("Too few lanes", -16))
+    }
+    if cost.lanes > 0xFFFFFF {
+        return some(("Too many lanes", -17))
+    }
+    return none
+}
+
+fn is_too_much(vm: mut Vm, cost: Cost) -> bool {
+    if cost.blocks() <= MOST {
+        return false
+    }
+    vm.host.log("WARN", "A plugin hashes a password with {cost.blocks() / 1024} MiB of memory, and a converted plugin can have {MOST / 1024} for that.")
+    return true
+}
+
+// argon2-jvm's kinds in the order it has them in.
+fn kind_of(place: i32) -> u32 {
+    return match place {
+        0 => I,
+        1 => D,
+        _ => ID,
+    }
+}
+
+fn name_of(kind: u32) -> str {
+    return match kind {
+        D => "argon2d",
+        I => "argon2i",
+        _ => "argon2id",
+    }
+}
+
+//~ pausable
+fn made(vm: mut Vm, cost: Cost, password: Ref, salt: Ref, len: i32) -> List<u8> ! Thrown {
+    let secret = try byte_array(vm, password)
+    let with = try byte_array(vm, salt)
+    if let (why, code) = refused(cost, with.len(), len) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "{why} ({code})")
+    }
+    if is_too_much(mut vm, cost) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Memory allocation error (-22)")
+    }
+    return try worked_out(mut vm, cost, secret, with, [], [], usize.wrap(len))
+}
+
+//@ calcite/Argon2.hash(IIII[B[BI)[B
+//~ pausable
+pub fn hash(vm: mut Vm, kind: i32, passes: i32, memory: i32, lanes: i32, password: Ref, salt: Ref, len: i32) -> Ref ! Thrown {
+    let cost = Cost { kind: kind_of(kind), memory: u32.wrap(memory), passes: u32.wrap(passes), lanes: u32.wrap(lanes) }
+    let tag = try made(mut vm, cost, password, salt, len)
+    return new_byte_array(mut vm, tag)
+}
+
+/// What Bouncy Castle's generator puts out, which has checked the rest as it was made ready. Its kinds have the C
+/// library's numbers, and it takes a salt of any length and nothing for any of the texts.
+//@ calcite/Argon2.tag(IIIII[B[B[B[BI)[B
+//~ pausable
+pub fn generated(vm: mut Vm, kind: i32, version: i32, memory: i32, passes: i32, lanes: i32, password: Ref, salt: Ref, secret: Ref, more: Ref, len: i32) -> Ref ! Thrown {
+    if len < 4 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "output length less than 4")
+    }
+    let cost = Cost { kind: u32.wrap(kind), version: u32.wrap(version), memory: u32.wrap(memory), passes: u32.wrap(passes), lanes: u32.wrap(lanes) }
+    if is_too_much(mut vm, cost) {
+        fail vm.raise(OUT_OF_MEMORY_ERROR, "Java heap space")
+    }
+    let made_of = [try given(vm, password), try given(vm, salt), try given(vm, secret), try given(vm, more)]
+    let out = try worked_out(mut vm, cost, made_of[0], made_of[1], made_of[2], made_of[3], usize.wrap(len))
+    return new_byte_array(mut vm, out)
+}
+
+fn given(vm: Vm, bytes: Ref) -> List<u8> ! Thrown {
+    return if bytes == NULL { [] } else { try byte_array(vm, bytes) }
+}
+
+/// The hash as it's saved, with all it takes to check a password by it.
+//@ calcite/Argon2.text(IIII[B[BI)Ljava/lang/String;
+//~ pausable
+pub fn text(vm: mut Vm, kind: i32, passes: i32, memory: i32, lanes: i32, password: Ref, salt: Ref, len: i32) -> Ref ! Thrown {
+    let cost = Cost { kind: kind_of(kind), memory: u32.wrap(memory), passes: u32.wrap(passes), lanes: u32.wrap(lanes) }
+    let tag = try made(mut vm, cost, password, salt, len)
+    let with = try byte_array(vm, salt)
+    return vm.new_text("${name_of(cost.kind)}$v={cost.version}$m={cost.memory},t={cost.passes},p={cost.lanes}${plain64(with)}${plain64(tag)}")
+}
+
+fn plain64(bytes: List<u8>) -> String {
+    return base64(bytes).replace("=", "")
+}
+
+// A saved hash: what it was made with, the salt and the tag, or `none` if it's none of this kind. The kind has to be
+// the one that's asked for, as in the C library, and the rest is the hash's own.
+fn read_saved(saved: String, kind: u32) -> (Cost, List<u8>, List<u8>)? {
+    var parts = saved.split("$").map(|p| p.copy())
+    if parts.len() == 5 {
+        parts.insert(2, "v={FIRST}")
+    }
+    if parts.len() != 6 or not parts[0].is_empty() or parts[1] != name_of(kind) {
+        return none
+    }
+    let version = number(parts[2], "v=") else return none
+    let costs = parts[3].split(",")
+    if costs.len() != 3 or (version != FIRST and version != NOW) {
+        return none
+    }
+    let memory = number(costs[0], "m=") else return none
+    let passes = number(costs[1], "t=") else return none
+    let lanes = number(costs[2], "p=") else return none
+    if parts[4].contains("=") or parts[5].contains("=") {
+        return none
+    }
+    let salt = from_base64(parts[4]) else return none
+    let tag = from_base64(parts[5]) else return none
+    return some((Cost { kind: kind, version: version, memory: memory, passes: passes, lanes: lanes }, salt, tag))
+}
+
+fn number(part: String, word: str) -> u32? {
+    if not part.starts_with(word) or part.starts_with("{word}+") {
+        return none
+    }
+    return u32.parse(part[word.len()..])
+}
+
+/// Whether a password is the one that was hashed.
+//@ calcite/Argon2.check(ILjava/lang/String;[B)Z
+//~ pausable
+pub fn check(vm: mut Vm, kind: i32, saved: Ref, password: Ref) -> bool ! Thrown {
+    let secret = try byte_array(vm, password)
+    let (cost, salt, tag) = read_saved(try vm.text(saved), kind_of(kind)) else return false
+    if refused(cost, salt.len(), i32.wrap(tag.len())) != none or is_too_much(mut vm, cost) {
+        return false
+    }
+    let now = try worked_out(mut vm, cost, secret, salt, [], [], tag.len())
+    var other: u8 = 0
+    for i in 0..tag.len() {
+        other |= tag[i] ^ now[i]
+    }
+    return other == 0
+}

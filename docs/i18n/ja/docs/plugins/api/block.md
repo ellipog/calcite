@@ -30,7 +30,7 @@ int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 ## block_set
 
-バニラの `setBlock` と同様に `flags` を使って位置のブロック状態を設定します。呼び出したステップの終わりに、呼び出しが成功した場合だけ反映されます。エラー、障害、時間切れでは何も設定しません。同じステップでは呼び出し順に書き込むため、呼び出し元も後続のハンドラーも変更を読み出せません。他ワールドやリージョン外は `out_of_region`、ワールドの上下範囲外や不正な状態、未知のフラグは `bad_argument`、完全にロードされていないチャンクは `not_found`。サービスを含む一度の呼び出しで 32,768 ブロックを超えると `budget_exceeded`、`mob_ai`、`combat`、`block_rules`、権限プロバイダーの呼び出し中は `wrong_phase` です。ほかのプラグインの範囲（`world_guards_set`）が変更を拒否する場所では、ブロックはそのままです。
+バニラの `setBlock` と同様に `flags` を使って位置のブロック状態を設定します。呼び出したステップの終わりに、呼び出しが成功した場合だけ反映されます。エラー、障害、時間切れでは何も設定しません。同じステップでは呼び出し順に書き込むため、呼び出し元も後続のハンドラーも変更を読み出せません。他ワールドやリージョン外は `out_of_region`、ワールドの上下範囲外や不正な状態、未知のフラグは `bad_argument`、完全にロードされていないチャンクは `not_found`。サービスを含む一度の呼び出しで 32,768 ブロックを超えると `budget_exceeded`（`server` スコープでは 262,144 ブロック）、`mob_ai`、`combat`、`block_rules`、権限プロバイダーの呼び出し中は `wrong_phase` です。ほかのプラグインの範囲（`world_guards_set`）が変更を拒否する場所では、ブロックはそのままです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -351,5 +351,106 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
 | `state` | `u32` | 実行時のブロック状態 ID。 |
+
+成功時は 0 を返します。
+
+## block_look
+
+ブロックのバイオーム、明るさ、レッドストーン信号、気候と、ある状態がそこに置けるかどうか。呼び出し中のワールドの様子なので、その呼び出し自身がブロックに加えた変更は含みません。ブロックを読めないときは `block_get` と同じ値を返し、ワールドの上下の範囲外でも同様です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.27 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `state` | `u32` | `stands` の対象となる状態。 |
+
+結果: [`layout:BlockLook`](types.md#blocklook). ブロックの様子。
+
+## block_act
+
+ゲームと同じやり方でブロックに何かをします。呼び出したステップが終わるときに、その呼び出しが置くブロックと順番どおりに行われます。`block_set` と同じ値を返し、ここにないものには `bad_argument` を返します。`console` がない場合、`data` は `block_entity_nbt_merge` と同じブロックに対して `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.27 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`biome` はそのブロックを、レジストリのエントリが `biome` のバイオームにします。`work` は `what` に応じて、そのブロックの本来の動作をさせます。`ring` は鐘を側面 `face` から鳴らし、`play` と `stop` はジュークボックスのレコードを再生、停止し、`eject` はそれを取り出します。`bloom` はスカルクカタリストに、x、y、z の int 配列 `at` の場所から `charge`（最大 32000）のスカルクを広げさせます。`shriek` はスカルクシュリーカーにプレイヤー `by` へ警告させ、`wobble` は飾り壺を物が入ったときのように、`face` が 1 なら入らなかったときのように揺らします。`by` はエンティティのハンドルで、鐘では省略できます。`lid` は `open` が 1 なら、もう 1 人のプレイヤーが開いているかのようにチェスト、樽、シュルカーボックスのふたを開けたままにし、0 なら離します。`neighbor` は、状態 `state` だった隣のブロックが変わったことをそのブロックに知らせます。`place` は、状態 `state` の代わりに置かれたときの動作をさせます。`placed` は、アイテム `item` (省略可) から設置された後の動作をさせます。ベッドやドアのもう半分を置いたり、リピーターに入力を調べさせたりします。 |
+
+成功時は 0 を返します。
+
+## block_drops
+
+ブロックを壊さずに、壊したら何を落とすかを調べます。偶然で決まるものは毎回引き直します。ブロックを読めないときは `block_get` と同じ値、入りきらないときは `budget_exceeded`、存在しない状態には `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.27 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `state` | `u32` | ブロックの状態。 |
+| `how` | `bytes` | NBT compound。`tool` は壊すアイテム、`entity` は壊す者のハンドル、`data` はブロックエンティティのデータです。どれも省略でき、そのブロックがそこにあれば、データはそこにあるものになります。 |
+
+結果: `bytes`. `items` にアイテムが入った NBT compound。
+
+## block_outline
+
+見ているプレイヤーに見える、ブロック状態の輪郭。ぶつかる部分は `block_facts` にあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.27 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 状態。 |
+| `x` | `i32` | ブロックの X。植物によっては位置がずれます。 |
+| `z` | `i32` | ブロックの Z。 |
+
+結果: `bytes`. ブロック内のそれぞれの箱の、最も低い角と最も高い角。箱ごとにリトルエンディアンの `f64` が 6 つです。
+
+## block_update
+
+そこにあるブロックを `flags` で設定したときに起こることを、設定せずに行います。呼び出したステップが終わるときに行われ、隣のブロックは変更を知らされ、チャンクを持つプレイヤーにはブロックが送られ、`known_shape` がなければ周りのブロックは形を合わせ直します。`block_set` がそのブロックを設定した直後なら、代わりにその設定がフラグを引き継ぎ、すべてのフラグで一度だけ設定されます。ただし、置き換えられたブロックがなくなるときの動作は行われません。`block_set` と同じ値を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.27 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 何を行うか。 |
 
 成功時は 0 を返します。

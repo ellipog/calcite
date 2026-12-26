@@ -1,0 +1,796 @@
+module jrt.machines
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, CALIBRATED_SCULK_SENSOR, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, NULL_POINTER_EXCEPTION, SIDE_OF_POT}
+import jrt.enums_bukkit.{constant_at, key_text, whole_key}
+import jrt.game.{need}
+import jrt.input_recipes.{time_to_cook}
+import jrt.items.{component_tag, new_tag_text, tag_component, text_tag}
+import jrt.lecterns.{pages_in}
+import jrt.locations.{block_spot, new_location, spot, world_of}
+import jrt.materials.{material_ref}
+import jrt.object.{box_int, new_table, table_entries, table_put}
+import jrt.potions.{effect_ref, effect_type_key}
+import jrt.recipe_book.{recipe_named}
+import jrt.recipes.{get_key}
+import jrt.slots.{item_in, new_server_item, stack_of}
+import jrt.stack.{Effect, Stack, compound, flag, int_in, is_set, listed_tags, text_in, whole}
+import jrt.tile_data.{KEPT, WORLD, field, fields, int_field, put_field, put_fields, text_field}
+import jrt.tile_items.{items_of}
+import jrt.tiles.{property, set_property}
+import jrt.vm.{Vm}
+import jrt.worlds.{position, state_in}
+import std.nbt.{Tag}
+
+// What the states of the other blocks with a block entity have besides what every tile has: furnaces,
+// brewing stands, spawners, jukeboxes, command blocks and so on. Most are numbers the game saves, which
+// the lines here name, each with what it is where it isn't saved.
+
+/// What Paper saves with a block that Minecraft has no field for, by the names Paper gives it.
+const COOK_SPEED: str = "Paper.CookSpeedMultiplier"
+const COOK_TOTAL: str = "cooking_total_time"
+const BEACON_RANGE: str = "Paper.Range"
+const LISTENER_RANGE: str = "Paper.ListenerRange"
+const COOKING_OFF: str = "Paper.StopCooking"
+const MOST_BEES: str = "Bukkit.MaxEntities"
+
+fn named(word: str) -> (str, i32) {
+    let (name, otherwise) = word.split_once(":") ?? (String(word), String("0"))
+    return (word[..name.len()], i32.parse(otherwise) ?? 0)
+}
+
+//@ org/bukkit/block/BrewingStand.getBrewingTime()I = BrewTime
+//@ org/bukkit/block/BrewingStand.getFuelLevel()I = Fuel
+//@ org/bukkit/block/Hopper.getTransferCooldown()I = TransferCooldown:-1
+//@ org/bukkit/block/Crafter.getCraftingTicks()I = crafting_ticks_remaining
+//@ org/bukkit/block/ChiseledBookshelf.getLastInteractedSlot()I = last_interacted_slot:-1
+//@ org/bukkit/block/Lectern.getPage()I = Page
+//@ org/bukkit/block/Beacon.getTier()I = Levels
+//@ org/bukkit/block/SculkSensor.getLastVibrationFrequency()I = last_vibration_frequency
+//@ org/bukkit/block/SculkShrieker.getWarningLevel()I = warning_level
+//@ io/papermc/paper/command/CommandBlockHolder.getSuccessCount()I = SuccessCount
+pub fn get_number(vm: Vm, word: str, this: Ref) -> i32 ! Thrown {
+    let (name, otherwise) = named(word)
+    return try int_field(vm, this, name, otherwise)
+}
+
+//@ org/bukkit/block/Furnace.setCookTimeTotal(I)V = cooking_total_time
+//@ org/bukkit/block/BrewingStand.setBrewingTime(I)V = BrewTime
+//@ org/bukkit/block/BrewingStand.setFuelLevel(I)V = Fuel
+//@ org/bukkit/block/Crafter.setCraftingTicks(I)V = crafting_ticks_remaining
+//@ org/bukkit/block/ChiseledBookshelf.setLastInteractedSlot(I)V = last_interacted_slot
+//@ org/bukkit/block/SculkShrieker.setWarningLevel(I)V = warning_level
+//@ io/papermc/paper/command/CommandBlockHolder.setSuccessCount(I)V = SuccessCount
+pub fn set_number(vm: mut Vm, name: str, this: Ref, to: i32) ! Thrown {
+    try put_field(mut vm, this, name, some(Tag.Int(to)))
+}
+
+//@ org/bukkit/block/Hopper.setTransferCooldown(I)V
+pub fn set_cooldown(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Hooper transfer cooldown cannot be negative ({to})")
+    }
+    try put_field(mut vm, this, "TransferCooldown", some(Tag.Int(to)))
+}
+
+//@ org/bukkit/block/SculkSensor.setLastVibrationFrequency(I)V
+pub fn set_frequency(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to < 0 or to > 15 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Vibration frequency must be between 0-15")
+    }
+    try put_field(mut vm, this, "last_vibration_frequency", some(Tag.Int(to)))
+}
+
+/// How far a sensor hears, as a plugin set it or as its kind does.
+//@ org/bukkit/block/SculkSensor.getListenerRange()I
+pub fn listener_range(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try int_field(vm, this, LISTENER_RANGE, if vm.is_a(this, CALIBRATED_SCULK_SENSOR) { 16 } else { 8 })
+}
+
+//@ org/bukkit/block/SculkSensor.setListenerRange(I)V
+pub fn set_listener_range(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Vibration listener range must be greater than 0")
+    }
+    try put_field(mut vm, this, LISTENER_RANGE, some(Tag.Int(to)))
+}
+
+// Furnaces.
+
+//@ org/bukkit/block/Furnace.getBurnTime()S = lit_time_remaining
+//@ org/bukkit/block/Furnace.getCookTime()S = cooking_time_spent
+pub fn get_short(vm: Vm, name: str, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try int_field(vm, this, name, 0))
+}
+
+//@ org/bukkit/block/Furnace.setCookTime(S)V = cooking_time_spent
+pub fn set_short(vm: mut Vm, name: str, this: Ref, to: i16) ! Thrown {
+    try put_field(mut vm, this, name, some(Tag.Int(i32(to))))
+}
+
+/// The furnace burns with it, and looks it.
+//@ org/bukkit/block/Furnace.setBurnTime(S)V
+pub fn set_burn_time(vm: mut Vm, this: Ref, to: i16) ! Thrown {
+    try put_field(mut vm, this, "lit_time_remaining", some(Tag.Int(i32(to))))
+    try set_property(mut vm, this, "lit", if to > 0 { "true" } else { "false" })
+}
+
+//@ org/bukkit/block/Furnace.getCookSpeedMultiplier()D
+pub fn cook_speed(vm: Vm, this: Ref) -> f64 ! Thrown {
+    let t = (try field(vm, this, COOK_SPEED)) else return 1.0
+    return t.as_float() ?? 1.0
+}
+
+/// How long what's in it takes. The server works that out where a plugin says how fast it cooks, and until
+/// then it's worked out here.
+//@ org/bukkit/block/Furnace.getCookTimeTotal()I
+pub fn cook_total(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let all = try fields(vm, this)
+    if all.contains(COOK_TOTAL) or not all.contains(COOK_SPEED) {
+        return int_in(all, COOK_TOTAL, 0)
+    }
+    let kind = text_in(all, "id") ?? ""
+    let time = (try time_to_cook(mut vm, kind, items_of(all, kind, 3)[0].copy())) else return 200
+    let speed = try cook_speed(vm, this)
+    return if speed > 0.0 { i32.saturate((f64(time) / speed).ceil()).max(1) } else { i32.MAX }
+}
+
+/// Changes how long what's in it takes too.
+//@ org/bukkit/block/Furnace.setCookSpeedMultiplier(D)V
+pub fn set_cook_speed(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    if not (to >= 0.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Furnace speed multiplier cannot be negative")
+    }
+    if to > 200.0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Furnace speed multiplier cannot more than 200")
+    }
+    var all = try fields(vm, this)
+    all.insert(COOK_SPEED, Tag.Double(to))
+    _ = all.remove(COOK_TOTAL)
+    try put_fields(mut vm, this, all)
+}
+
+//@ org/bukkit/block/Furnace.getRecipesUsed()Ljava/util/Map;
+pub fn recipes_used(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let used = compound(try field(vm, this, "RecipesUsed"))
+    let out = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (name, count) in used {
+        let recipe = try recipe_named(mut vm, name)
+        if recipe != NULL {
+            let n = box_int(mut vm, i32.wrap(count.as_int() ?? 0))
+            _ = try table_put(mut vm, out, recipe, n)
+        }
+    }
+    return out
+}
+
+fn recipe_key(vm: mut Vm, key: Ref) -> String ! Thrown {
+    if key == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.NamespacedKey.getNamespace()\" because \"key\" is null")
+    }
+    return try whole_key(vm, key)
+}
+
+//@ org/bukkit/block/Furnace.getRecipeUsedCount(Lorg/bukkit/NamespacedKey;)I
+pub fn recipe_count(vm: mut Vm, this: Ref, key: Ref) -> i32 ! Thrown {
+    let name = try recipe_key(mut vm, key)
+    let used = compound(try field(vm, this, "RecipesUsed"))
+    return if let n = used.find(name) { i32.wrap(n.as_int() ?? 0) } else { 0 }
+}
+
+//@ org/bukkit/block/Furnace.hasRecipeUsedCount(Lorg/bukkit/NamespacedKey;)Z
+pub fn has_recipe_count(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    let name = try recipe_key(mut vm, key)
+    return compound(try field(vm, this, "RecipesUsed")).contains(name)
+}
+
+/// None at all of it takes the recipe away.
+//@ org/bukkit/block/Furnace.setRecipeUsedCount(Lorg/bukkit/inventory/CookingRecipe;I)V
+pub fn set_recipe_count(vm: mut Vm, this: Ref, recipe: Ref, count: i32) ! Thrown {
+    if recipe == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.inventory.CookingRecipe.getKey()\" because \"furnaceRecipe\" is null")
+    }
+    var used = compound(try field(vm, this, "RecipesUsed"))
+    try put_used(vm, mut used, recipe, count)
+    try put_field(mut vm, this, "RecipesUsed", some(Tag.Compound(used)))
+}
+
+fn put_used(vm: Vm, used: mut LinkedMap<String, Tag>, recipe: Ref, count: i32) ! Thrown {
+    let name = try whole_key(vm, try get_key(vm, recipe))
+    if count > 0 {
+        used.insert(name, Tag.Int(count))
+    } else {
+        _ = used.remove(name)
+    }
+}
+
+//@ org/bukkit/block/Furnace.setRecipesUsed(Ljava/util/Map;)V
+pub fn set_recipes_used(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    if all == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.Map.forEach(java.util.function.BiConsumer)\" because \"recipesUsed\" is null")
+    }
+    var used: LinkedMap<String, Tag> = LinkedMap()
+    for (recipe, count) in try table_entries(vm, all) {
+        let n = try vm.get_i(count, 0)
+        try put_used(vm, mut used, recipe, n)
+    }
+    try put_field(mut vm, this, "RecipesUsed", some(Tag.Compound(used)))
+}
+
+// Brewing stands. How long a brew takes in all is 0 until the first one.
+
+//@ org/bukkit/block/BrewingStand.getRecipeBrewTime()I
+pub fn get_brew_time(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try int_field(vm, this, "total_brew_time", 0)
+}
+
+//@ org/bukkit/block/BrewingStand.setRecipeBrewTime(I)V
+pub fn set_brew_time(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "recipeBrewTime must be positive")
+    }
+    try put_field(mut vm, this, "total_brew_time", some(Tag.Int(to)))
+}
+
+// Crafters.
+
+//@ org/bukkit/block/Crafter.isTriggered()Z
+pub fn is_triggered(vm: Vm, this: Ref) -> bool ! Thrown {
+    return is_set(try fields(vm, this), "triggered", false)
+}
+
+//@ org/bukkit/block/Crafter.setTriggered(Z)V
+pub fn set_triggered(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try put_field(mut vm, this, "triggered", some(Tag.Int(if on { 1 } else { 0 })))
+}
+
+fn slots_off(vm: Vm, this: Ref) -> List<i32> ! Thrown {
+    let t = (try field(vm, this, "disabled_slots")) else return []
+    return if let IntArray(all) = t { all.copy() } else { listed_tags(some(t)).map(|n| i32.wrap(n.as_int() ?? 0)) }
+}
+
+fn check_slot(vm: mut Vm, slot: i32) ! Thrown {
+    if slot < 0 or slot > 8 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid slot index {slot} for Crafter")
+    }
+}
+
+//@ org/bukkit/block/Crafter.isSlotDisabled(I)Z
+pub fn is_slot_off(vm: mut Vm, this: Ref, slot: i32) -> bool ! Thrown {
+    try check_slot(mut vm, slot)
+    return (try slots_off(vm, this)).contains(slot)
+}
+
+/// A slot with something in it stays on.
+//@ org/bukkit/block/Crafter.setSlotDisabled(IZ)V
+pub fn set_slot_off(vm: mut Vm, this: Ref, slot: i32, off: bool) ! Thrown {
+    try check_slot(mut vm, slot)
+    let kept = vm.peek_r(this, KEPT)
+    if off and kept != NULL {
+        if item_in(mut vm, kept, slot) != NULL {
+            return
+        }
+    } else if off {
+        for t in listed_tags(try field(vm, this, "Items")) {
+            if int_in(compound(some(t.copy())), "Slot", -1) == slot {
+                return
+            }
+        }
+    }
+    var all = (try slots_off(vm, this)).filter(|n| n != slot)
+    if off {
+        all.push(slot)
+    }
+    try put_field(mut vm, this, "disabled_slots", some(Tag.IntArray(all)))
+}
+
+// One item each: jukeboxes, and sand and gravel with something in them.
+
+fn item_there(vm: Vm, this: Ref, name: str) -> Stack ! Thrown {
+    let t = (try field(vm, this, name)) else return Stack()
+    return Stack.from_nbt(t)
+}
+
+//@ org/bukkit/block/Jukebox.getRecord()Lorg/bukkit/inventory/ItemStack; = RecordItem
+//@ org/bukkit/block/BrushableBlock.getItem()Lorg/bukkit/inventory/ItemStack; = item
+pub fn get_held(vm: mut Vm, name: str, this: Ref) -> Ref ! Thrown {
+    let s = try item_there(vm, this, name)
+    return new_server_item(mut vm, s)
+}
+
+fn put_held(vm: mut Vm, this: Ref, name: str, item: Ref) -> bool ! Thrown {
+    let t: Tag? = if item == NULL { none } else { (try stack_of(vm, item)).to_nbt() }
+    let is_there = t != none
+    // The inventory somebody has of it says the same from here on.
+    vm.put_r(this, KEPT, NULL)
+    try put_field(mut vm, this, name, t)
+    return is_there
+}
+
+//@ org/bukkit/block/BrushableBlock.setItem(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_brushed(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    _ = try put_held(mut vm, this, "item", item)
+}
+
+//@ org/bukkit/block/Jukebox.hasRecord()Z
+pub fn has_record(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let is_on = (try property(mut vm, this, "has_record")) == some(String("true"))
+    return is_on and not (try item_there(vm, this, "RecordItem")).is_empty()
+}
+
+//@ org/bukkit/block/Jukebox.setRecord(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_record(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    let is_there = try put_held(mut vm, this, "RecordItem", item)
+    try set_property(mut vm, this, "has_record", if is_there { "true" } else { "false" })
+    // A disc's song is at its start from then on.
+    let disc = try item_there(vm, this, "RecordItem")
+    let plays = disc.id.contains("music_disc_") or disc.has("jukebox_playable")
+    try put_field(mut vm, this, "ticks_since_song_started", if plays { some(Tag.Long(0)) } else { none })
+}
+
+//@ org/bukkit/block/Jukebox.getPlaying()Lorg/bukkit/Material;
+pub fn get_playing(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try item_there(vm, this, "RecordItem")
+    return material_ref(mut vm, s.id)
+}
+
+//@ org/bukkit/block/Jukebox.setPlaying(Lorg/bukkit/Material;)V
+pub fn set_playing(vm: mut Vm, this: Ref, kind: Ref) ! Thrown {
+    var item = NULL
+    if kind != NULL {
+        let id = try key_text(vm, kind)
+        item = new_server_item(mut vm, Stack.new(id, 1))
+    }
+    try set_record(mut vm, this, item)
+}
+
+//@ org/bukkit/block/Lectern.setPage(I)V
+pub fn set_page(vm: mut Vm, this: Ref, page: i32) ! Thrown {
+    let count = pages_in(try field(vm, this, "Book"))
+    try put_field(mut vm, this, "Page", some(Tag.Int(page.min(count - 1).max(0))))
+}
+
+// Command blocks.
+
+//@ org/bukkit/block/CommandBlock.getCommand()Ljava/lang/String;
+//@ io/papermc/paper/command/CommandBlockHolder.getCommand()Ljava/lang/String;
+pub fn get_command(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = (try text_field(vm, this, "Command")) ?? ""
+    return vm.new_text(text)
+}
+
+//@ org/bukkit/block/CommandBlock.setCommand(Ljava/lang/String;)V
+//@ io/papermc/paper/command/CommandBlockHolder.setCommand(Ljava/lang/String;)V
+pub fn set_command(vm: mut Vm, this: Ref, command: Ref) ! Thrown {
+    let text = if command == NULL { String() } else { try vm.text(command) }
+    try put_field(mut vm, this, "Command", some(Tag.String(text)))
+}
+
+fn command_name(vm: Vm, this: Ref) -> Tag ! Thrown {
+    return (try field(vm, this, "CustomName")) ?? Tag.String("@")
+}
+
+//@ org/bukkit/block/CommandBlock.getName()Ljava/lang/String;
+pub fn get_command_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try command_name(vm, this)
+    return new_tag_text(mut vm, t)
+}
+
+//@ org/bukkit/block/CommandBlock.setName(Ljava/lang/String;)V
+pub fn set_command_name(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let t = try text_tag(mut vm, name)
+    try put_field(mut vm, this, "CustomName", t)
+}
+
+//@ org/bukkit/block/CommandBlock.name()Lnet/kyori/adventure/text/Component;
+pub fn command_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try command_name(vm, this)
+    return tag_component(mut vm, some(t))
+}
+
+//@ org/bukkit/block/CommandBlock.name(Lnet/kyori/adventure/text/Component;)V
+pub fn set_command_component(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let t = try component_tag(vm, name)
+    try put_field(mut vm, this, "CustomName", t)
+}
+
+//@ io/papermc/paper/command/CommandBlockHolder.lastOutput()Lnet/kyori/adventure/text/Component;
+pub fn last_output(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try field(vm, this, "LastOutput")) ?? Tag.String(String())
+    return tag_component(mut vm, some(t))
+}
+
+//@ io/papermc/paper/command/CommandBlockHolder.lastOutput(Lnet/kyori/adventure/text/Component;)V
+pub fn set_last_output(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let t = try component_tag(vm, text)
+    try put_field(mut vm, this, "LastOutput", t)
+}
+
+// Gateways, hives and beacons, which know places and effects.
+
+fn place_in(vm: mut Vm, this: Ref, name: str) -> Ref ! Thrown {
+    let t = (try field(vm, this, name)) else return NULL
+    let IntArray(at) = t else return NULL
+    if at.len() != 3 {
+        return NULL
+    }
+    let world = vm.peek_r(this, WORLD)
+    return new_location(mut vm, world, (f64(at[0]), f64(at[1]), f64(at[2])), 0.0, 0.0)
+}
+
+fn put_place(vm: mut Vm, this: Ref, name: str, place: Ref, message: str) ! Thrown {
+    if place == NULL {
+        try put_field(mut vm, this, name, none)
+        return
+    }
+    let world = try world_of(mut vm, place)
+    if world != vm.peek_r(this, WORLD) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    let (x, y, z) = try block_spot(vm, place)
+    try put_field(mut vm, this, name, some(Tag.IntArray([x, y, z])))
+}
+
+//@ org/bukkit/block/EndGateway.getExitLocation()Lorg/bukkit/Location;
+pub fn get_exit(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try place_in(mut vm, this, "exit_portal")
+}
+
+//@ org/bukkit/block/EndGateway.setExitLocation(Lorg/bukkit/Location;)V
+pub fn set_exit(vm: mut Vm, this: Ref, place: Ref) ! Thrown {
+    try put_place(mut vm, this, "exit_portal", place, "Cannot set exit location to different world")
+}
+
+//@ org/bukkit/block/EndGateway.isExactTeleport()Z
+pub fn is_exact(vm: Vm, this: Ref) -> bool ! Thrown {
+    return is_set(try fields(vm, this), "ExactTeleport", false)
+}
+
+//@ org/bukkit/block/EndGateway.setExactTeleport(Z)V
+pub fn set_exact(vm: mut Vm, this: Ref, exact: bool) ! Thrown {
+    try put_field(mut vm, this, "ExactTeleport", some(flag(exact)))
+}
+
+//@ org/bukkit/block/EndGateway.getAge()J
+pub fn get_age(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let t = (try field(vm, this, "Age")) else return 0
+    return t.as_int() ?? 0
+}
+
+//@ org/bukkit/block/EndGateway.setAge(J)V
+pub fn set_age(vm: mut Vm, this: Ref, age: i64) ! Thrown {
+    try put_field(mut vm, this, "Age", some(Tag.Long(age)))
+}
+
+//@ org/bukkit/block/Beehive.getFlower()Lorg/bukkit/Location;
+pub fn get_flower(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try place_in(mut vm, this, "flower_pos")
+}
+
+//@ org/bukkit/block/Beehive.setFlower(Lorg/bukkit/Location;)V
+pub fn set_flower(vm: mut Vm, this: Ref, place: Ref) ! Thrown {
+    try put_place(mut vm, this, "flower_pos", place, "Flower must be in same world")
+}
+
+//@ org/bukkit/block/EntityBlockStorage.getEntityCount()I
+pub fn count_bees(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(listed_tags(try field(vm, this, "bees")).len())
+}
+
+//@ org/bukkit/block/EntityBlockStorage.isFull()Z
+pub fn is_full(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try count_bees(vm, this)) >= try most_bees(vm, this)
+}
+
+//@ org/bukkit/block/EntityBlockStorage.getMaxEntities()I
+pub fn most_bees(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try int_field(vm, this, MOST_BEES, 3)
+}
+
+//@ org/bukkit/block/EntityBlockStorage.setMaxEntities(I)V
+pub fn set_most_bees(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Max bees must be more than 0")
+    }
+    try put_field(mut vm, this, MOST_BEES, some(Tag.Int(to)))
+}
+
+//@ org/bukkit/block/EntityBlockStorage.clearEntities()V
+pub fn clear_bees(vm: mut Vm, this: Ref) ! Thrown {
+    try put_field(mut vm, this, "bees", none)
+}
+
+/// Whether a lit campfire under it calms the bees, up to five blocks down with nothing between.
+//@ org/bukkit/block/Beehive.isSedated()Z
+pub fn is_sedated(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let world = try vm.get_r(this, WORLD)
+    if world == NULL {
+        return false
+    }
+    let (x, y, z) = try position(vm, this)
+    for down in 1..6 {
+        let state = try state_in(mut vm, world, (x, y - down, z))
+        let table = block_table(mut vm)
+        let block = table.value.block_of(state)
+        if table.value.class_of(block) == "CampfireBlock" {
+            let lit = table.value.spot(block, "lit") else return false
+            return table.value.value(state, lit) == "true"
+        }
+        if not table.value.name_of(state).ends_with("air") {
+            return false
+        }
+    }
+    return false
+}
+
+/// What a beacon gives: longer and further the higher it stands, and stronger where both are the same.
+fn beacon_effect(vm: mut Vm, this: Ref, name: str) -> Ref ! Thrown {
+    let key = (try text_field(vm, this, name)) else return NULL
+    let tier = try int_field(vm, this, "Levels", 0)
+    if name == "secondary_effect" and tier < 4 {
+        return NULL
+    }
+    let first = try text_field(vm, this, "primary_effect")
+    let second = try text_field(vm, this, "secondary_effect")
+    if name == "secondary_effect" and first == second {
+        return NULL
+    }
+    let is_stronger = tier >= 4 and first == second
+    return effect_ref(mut vm, Effect { key: whole(key), duration: (9 + tier * 2) * 20, amplifier: if is_stronger { 1 } else { 0 }, ambient: true })
+}
+
+//@ org/bukkit/block/Beacon.getPrimaryEffect()Lorg/bukkit/potion/PotionEffect; = primary_effect
+//@ org/bukkit/block/Beacon.getSecondaryEffect()Lorg/bukkit/potion/PotionEffect; = secondary_effect
+pub fn get_beacon_effect(vm: mut Vm, name: str, this: Ref) -> Ref ! Thrown {
+    return try beacon_effect(mut vm, this, name)
+}
+
+/// Something no beacon gives is the same as nothing.
+//@ org/bukkit/block/Beacon.setPrimaryEffect(Lorg/bukkit/potion/PotionEffectType;)V = primary_effect
+//@ org/bukkit/block/Beacon.setSecondaryEffect(Lorg/bukkit/potion/PotionEffectType;)V = secondary_effect
+pub fn set_beacon_effect(vm: mut Vm, name: str, this: Ref, kind: Ref) ! Thrown {
+    var t: Tag? = none
+    if kind != NULL {
+        let key = whole(try effect_type_key(vm, kind))
+        if ["speed", "haste", "resistance", "jump_boost", "strength", "regeneration"].any(|k| "minecraft:{k}" == key) {
+            t = some(Tag.String(key))
+        }
+    }
+    try put_field(mut vm, this, name, t)
+}
+
+/// How far it reaches, as a plugin set it or by how high it stands.
+//@ org/bukkit/block/Beacon.getEffectRange()D
+pub fn beacon_range(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return range_in(try fields(vm, this))
+}
+
+/// How far the beacon with this data reaches.
+pub fn range_in(data: LinkedMap<String, Tag>) -> f64 {
+    if let t = data.find(BEACON_RANGE) {
+        let set = t.as_float() ?? -1.0
+        if set >= 0.0 {
+            return set
+        }
+    }
+    return f64(int_in(data, "Levels", 0) * 10 + 10)
+}
+
+//@ org/bukkit/block/Beacon.setEffectRange(D)V
+pub fn set_beacon_range(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    try put_field(mut vm, this, BEACON_RANGE, some(Tag.Double(to)))
+}
+
+//@ org/bukkit/block/Beacon.resetEffectRange()V
+pub fn reset_beacon_range(vm: mut Vm, this: Ref) ! Thrown {
+    try put_field(mut vm, this, BEACON_RANGE, none)
+}
+
+/// Which of its six places a point on the front of a shelf is, from the top left, seen from the front.
+//@ org/bukkit/block/ChiseledBookshelf.getSlot(Lorg/bukkit/util/Vector;)I
+pub fn shelf_slot(vm: mut Vm, this: Ref, at: Ref) -> i32 ! Thrown {
+    let facing = try property(mut vm, this, "facing")
+    let (x, y, z) = try spot(vm, at)
+    let across = match facing {
+        some("north") => 1.0 - x,
+        some("south") => x,
+        some("west") => z,
+        _ => 1.0 - z,
+    }
+    let column = i32.saturate((across * 3.0).floor()).max(0).min(2)
+    return if y > 0.5 { column } else { column + 3 }
+}
+
+// Campfires, with four places to cook on.
+
+//@ org/bukkit/block/Campfire.getSize()I
+pub fn campfire_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 4
+}
+
+fn check_place(vm: mut Vm, slot: i32) ! Thrown {
+    if slot < 0 or slot > 3 {
+        fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {slot} out of bounds for length 4")
+    }
+}
+
+//@ org/bukkit/block/Campfire.getItem(I)Lorg/bukkit/inventory/ItemStack;
+pub fn cooking_item(vm: mut Vm, this: Ref, slot: i32) -> Ref ! Thrown {
+    try check_place(mut vm, slot)
+    for t in listed_tags(try field(vm, this, "Items")) {
+        if int_in(compound(some(t.copy())), "Slot", 0) == slot {
+            return new_server_item(mut vm, Stack.from_nbt(t))
+        }
+    }
+    return NULL
+}
+
+//@ org/bukkit/block/Campfire.setItem(ILorg/bukkit/inventory/ItemStack;)V
+pub fn set_cooking_item(vm: mut Vm, this: Ref, slot: i32, item: Ref) ! Thrown {
+    try check_place(mut vm, slot)
+    var all: List<Tag> = []
+    for t in listed_tags(try field(vm, this, "Items")) {
+        if int_in(compound(some(t.copy())), "Slot", 0) != slot {
+            all.push(t.copy())
+        }
+    }
+    if item != NULL {
+        if let t = (try stack_of(vm, item)).to_nbt() {
+            var one = compound(some(t))
+            one.insert("Slot", Tag.Byte(i8.wrap(slot)))
+            all.push(Tag.Compound(one))
+        }
+    }
+    try put_field(mut vm, this, "Items", some(Tag.List(all)))
+}
+
+fn times(vm: Vm, this: Ref, name: str) -> List<i32> ! Thrown {
+    var out: List<i32> = [0, 0, 0, 0]
+    if let t = try field(vm, this, name) {
+        if let IntArray(all) = t {
+            for i in 0..all.len().min(4) {
+                out[i] = all[i]
+            }
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/block/Campfire.getCookTime(I)I = CookingTimes
+//@ org/bukkit/block/Campfire.getCookTimeTotal(I)I = CookingTotalTimes
+pub fn cooking_time(vm: mut Vm, name: str, this: Ref, slot: i32) -> i32 ! Thrown {
+    try check_place(mut vm, slot)
+    return (try times(vm, this, name))[usize.wrap(slot)]
+}
+
+//@ org/bukkit/block/Campfire.setCookTime(II)V = CookingTimes
+//@ org/bukkit/block/Campfire.setCookTimeTotal(II)V = CookingTotalTimes
+pub fn set_cooking_time(vm: mut Vm, name: str, this: Ref, slot: i32, to: i32) ! Thrown {
+    try check_place(mut vm, slot)
+    var all = try times(vm, this, name)
+    all[usize.wrap(slot)] = to
+    try put_field(mut vm, this, name, some(Tag.IntArray(all)))
+}
+
+fn cooking_off(vm: Vm, this: Ref) -> List<bool> ! Thrown {
+    var out = [false, false, false, false].to_list()
+    if let ByteArray(all) = (try field(vm, this, COOKING_OFF)) ?? Tag.End {
+        for i in 0..all.len().min(4) {
+            out[i] = all[i] != 0
+        }
+    }
+    return out
+}
+
+fn put_cooking_off(vm: mut Vm, this: Ref, off: List<bool>) ! Thrown {
+    let t: Tag? = if off.contains(true) { some(Tag.ByteArray(off.map(|is| if is { 1i8 } else { 0i8 }))) } else { none }
+    try put_field(mut vm, this, COOKING_OFF, t)
+}
+
+//@ org/bukkit/block/Campfire.isCookingDisabled(I)Z
+pub fn is_cooking_off(vm: mut Vm, this: Ref, slot: i32) -> bool ! Thrown {
+    try check_index(mut vm, slot)
+    return (try cooking_off(vm, this))[usize.wrap(slot)]
+}
+
+fn check_index(vm: mut Vm, slot: i32) ! Thrown {
+    if slot < 0 or slot > 3 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "argument index must be in [0, 3]: {slot}")
+    }
+}
+
+/// What the slot did before.
+fn set_cooking(vm: mut Vm, this: Ref, slot: i32, off: bool) -> bool ! Thrown {
+    try check_index(mut vm, slot)
+    var all = try cooking_off(vm, this)
+    let before = all[usize.wrap(slot)]
+    all[usize.wrap(slot)] = off
+    try put_cooking_off(mut vm, this, all)
+    return before
+}
+
+//@ org/bukkit/block/Campfire.stopCooking(I)Z
+pub fn stop_cooking(vm: mut Vm, this: Ref, slot: i32) -> bool ! Thrown {
+    return try set_cooking(mut vm, this, slot, true)
+}
+
+//@ org/bukkit/block/Campfire.startCooking(I)Z
+pub fn start_cooking(vm: mut Vm, this: Ref, slot: i32) -> bool ! Thrown {
+    return try set_cooking(mut vm, this, slot, false)
+}
+
+//@ org/bukkit/block/Campfire.stopCooking()V
+pub fn stop_all_cooking(vm: mut Vm, this: Ref) ! Thrown {
+    try put_cooking_off(mut vm, this, [true, true, true, true])
+}
+
+//@ org/bukkit/block/Campfire.startCooking()V
+pub fn start_all_cooking(vm: mut Vm, this: Ref) ! Thrown {
+    try put_cooking_off(mut vm, this, [false, false, false, false])
+}
+
+// Pots, with a sherd or a brick on each side.
+
+// The sides in the order of `DecoratedPot.Side`, each with an item.
+const POT_SIDES: [str; 4] = ["back", "left", "right", "front"]
+
+fn sherds(vm: Vm, this: Ref) -> List<String> ! Thrown {
+    let all = compound(try field(vm, this, "sherds"))
+    var out: List<String> = []
+    for side in POT_SIDES {
+        out.push(whole(text_in(compound(all.find(side)?.copy()), "id") ?? "brick"))
+    }
+    return out
+}
+
+fn side_at(vm: mut Vm, side: Ref) -> usize ! Thrown {
+    try need(mut vm, side, "side must not be null")
+    return usize.wrap(try vm.get_i(side, 0))
+}
+
+//@ org/bukkit/block/DecoratedPot.getSherd(Lorg/bukkit/block/DecoratedPot$Side;)Lorg/bukkit/Material;
+pub fn get_sherd(vm: mut Vm, this: Ref, side: Ref) -> Ref ! Thrown {
+    let at = try side_at(mut vm, side)
+    let id = (try sherds(vm, this))[at].copy()
+    return material_ref(mut vm, id)
+}
+
+//@ org/bukkit/block/DecoratedPot.setSherd(Lorg/bukkit/block/DecoratedPot$Side;Lorg/bukkit/Material;)V
+pub fn set_sherd(vm: mut Vm, this: Ref, side: Ref, to: Ref) ! Thrown {
+    let at = try side_at(mut vm, side)
+    let id = if to == NULL { String("minecraft:brick") } else { try key_text(vm, to) }
+    if id != "minecraft:brick" and not id.ends_with("_pottery_sherd") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "sherd is not a valid sherd material: {id.trim_prefix("minecraft:").to_upper_root()}")
+    }
+    var all = try sherds(vm, this)
+    all[at] = id
+    var sides: LinkedMap<String, Tag> = LinkedMap()
+    for (i, name) in POT_SIDES.enumerate() {
+        var item: LinkedMap<String, Tag> = LinkedMap()
+        item.insert("id", Tag.String(all[i].copy()))
+        sides.insert(String(name), Tag.Compound(item))
+    }
+    try put_field(mut vm, this, "sherds", some(Tag.Compound(sides)))
+}
+
+//@ org/bukkit/block/DecoratedPot.getSherds()Ljava/util/Map;
+pub fn get_sherds(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (i, id) in (try sherds(vm, this)).enumerate() {
+        let side = constant_at(mut vm, SIDE_OF_POT, i32.wrap(i))
+        let kind = material_ref(mut vm, id)
+        _ = try table_put(mut vm, out, side, kind)
+    }
+    return out
+}
+
+//@ org/bukkit/block/DecoratedPot.getShards()Ljava/util/List;
+pub fn get_shards(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for id in try sherds(vm, this) {
+        out.push(material_ref(mut vm, id))
+    }
+    return vm.new_list(out)
+}

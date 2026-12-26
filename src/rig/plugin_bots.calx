@@ -1,0 +1,1045 @@
+module rig.plugin_bots
+
+// Two bots, Ann and Bob, who try the SetHome and JustTPA plugins on a running server and write
+// down what it sends them, so what Paper does with a plugin can be compared with what Calcite does
+// with the same plugin converted (CAL-2839). It knows nothing of the server but its address:
+//
+//     calx src/rig/plugin_bots.calx HOST PORT SCENARIO --out FILE
+//
+// Its scenarios are in `play`, below. OUT gets one JSON object a line, in the order things
+// happened, each with the `step` it belongs to. A line with `do` is what a bot or the console did,
+// and the rest are packets, with the `bot` who was sent it and the `ms` since the step began.
+//
+// Some steps need the server's console, or a file changed on its disk. The bots can't do that, so
+// they print what's needed, wait for a line on standard input that says it's done, and go on:
+//
+//     console: op Ann
+//     put: justtpa/reloaded.yml
+//
+// `rig/plugin_record/record.calx` starts the servers and answers these. By hand, do what it says
+// and press Enter.
+//
+// A step ends once nothing that's written down has come for `quiet` of the server's own ticks, as
+// its time packets count them, so a slow server can't have a packet put under the next step.
+
+import chat.component.{Component}
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import pack.resources.{KnownPack}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive, ServerboundPong}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, game_version, packet_names}
+import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundCommands, ClientboundPlayerPosition, ClientboundPlayerRotation, ClientboundSetTitlesAnimation, ClientboundSound, ClientboundSoundEntity, NodeKind, ON_GROUND, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundPlayerLoaded, SoundHolder}
+import protocol.state.{Bound, State}
+import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
+import registry.builtin.{builtin_entries, builtin_names}
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.fs.{write_text}
+import std.io.{Lines, flush}
+import std.json.{Json, parse}
+import std.net.{Conn, Event, Net}
+import std.process.{exit}
+import std.time.{Instant}
+
+const TICK_NS: u64 = 50000000
+const MS: u64 = 1000000
+
+// How long a step may take before the bots give up on it.
+const STEP_LIMIT: u64 = 90000000000
+
+// How long they wait within a step for a packet.
+const HOLD_LIMIT: u64 = 10000000000
+
+// How long a step lasts with nobody on to be sent the time.
+const ALONE: u64 = 1500000000
+
+// A player tells the server where it is this often while it stands still, as the game does.
+const REMINDER: i32 = 20
+
+// The server's ticks of quiet that end a step. The time comes every 20 ticks, so it's known only
+// that closely: 40 is 21 to 40 ticks since the last packet, and 60 is 41 to 60.
+const QUICK: i64 = 40
+const SLOW: i64 = 60
+
+const ANN: usize = 0
+const BOB: usize = 1
+
+const CATEGORIES: [str; 11] = ["master", "music", "record", "weather", "block", "hostile", "neutral", "player", "ambient", "voice", "ui"]
+
+// The two plugins' commands and aliases, and the probe plugin's.
+const COMMANDS: [str; 17] = ["sethome", "home", "delhome", "admindelhome", "adminlisthomes", "listhomes", "tpa", "tpaccept", "tpadeny", "tpacancel", "tpahere", "tpareload", "tpareturn", "return", "probefalse", "probebare", "probeperm"]
+
+// Packets a plugin may cause that neither of these is known to, written down by name alone.
+const NAMED: [str; 12] = ["respawn", "start_configuration", "transfer", "show_dialog", "open_screen", "boss_event", "set_objective", "update_mob_effect", "tab_list", "player_look_at", "player_chat", "disguised_chat"]
+
+fn die(why: String) -> never {
+    eprintln("plugin_bots: {why}")
+    exit(1)
+}
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn registry_entry(registry: str, id: i32) -> String {
+    for (r, name) in builtin_names().enumerate() {
+        if name == registry {
+            let entries = builtin_entries(r)
+            let at = usize.wrap(id)
+            if id >= 0 and at < entries.len() {
+                return "minecraft:{entries[at]}"
+            }
+        }
+    }
+    return "unknown {id}"
+}
+
+fn new_line(kind: String) -> LinkedMap<String, Json> {
+    var m = LinkedMap<String, Json>()
+    m.insert("packet", Json.Str(kind.copy()))
+    return m
+}
+
+// JSON text as a value, or as a string if it isn't JSON.
+fn json_of(text: String) -> Json {
+    return match parse(text) {
+        ok(v) => v,
+        err(_) => Json.Str(text.copy()),
+    }
+}
+
+// A text component, as the JSON the game writes it as, and as the NBT the server sent, whose types
+// and order the JSON doesn't show.
+fn add_text(m: mut LinkedMap<String, Json>, tag: Tag) {
+    match Component.from_nbt(tag) {
+        ok(c) => m.insert("component", json_of(c.to_json())),
+        err(why) => m.insert("unreadable", Json.Str(why)),
+    }
+    m.insert("nbt", Json.Str(tag.to_snbt()))
+}
+
+fn add_sound(m: mut LinkedMap<String, Json>, sound: SoundHolder, source: i32) {
+    if sound.id == 0 {
+        m.insert("sound", Json.Str(sound.name.copy()))
+        m.insert("written_out", Json.Bool(true))
+    } else {
+        m.insert("sound", Json.Str(registry_entry("sound_event", sound.id - 1)))
+    }
+    let at = usize.wrap(source)
+    m.insert("category", Json.Str(if at < CATEGORIES.len() { String(CATEGORIES[at]) } else { "unknown {source}" }))
+}
+
+// A node of the command tree and those after it. `deep` stops a tree that leads back to itself.
+fn node_json(tree: ClientboundCommands, at: i32, deep: i32) -> Json {
+    let i = usize.wrap(at)
+    if deep == 0 or i >= tree.nodes.len() {
+        return Json.Null
+    }
+    var m = LinkedMap<String, Json>()
+    let node = tree.nodes[i].copy()
+    match node.kind {
+        NodeKind.Root => {},
+        NodeKind.Literal(word) => m.insert("literal", Json.Str(word.copy())),
+        NodeKind.Argument { name, parser, properties, suggestions } => {
+            m.insert("argument", Json.Str(name.copy()))
+            m.insert("parser", Json.Str(registry_entry("command_argument_type", parser)))
+            m.insert("properties", Json.Str(hex(properties)))
+            m.insert("suggestions", if let s = suggestions { Json.Str(registry_entry("command_suggestion_type", s.kind)) } else { Json.Null })
+        },
+    }
+    m.insert("executable", Json.Bool(node.executable))
+    m.insert("restricted", Json.Bool(node.restricted))
+    if let to = node.redirect {
+        // By name alone, as `run` leads back to every command there is.
+        let next = usize.wrap(to)
+        m.insert("redirect", Json.Str(if next >= tree.nodes.len() {
+            "unknown {to}"
+        } else {
+            match tree.nodes[next].kind {
+                NodeKind.Root => String("the root"),
+                NodeKind.Literal(word) => word.copy(),
+                NodeKind.Argument { name, .. } => name.copy(),
+            }
+        }))
+    }
+    var after = List<Json>()
+    for c in node.children {
+        after.push(node_json(tree, c, deep - 1))
+    }
+    m.insert("children", Json.Array(after))
+    return Json.Object(m)
+}
+
+// The plugins' commands in the tree, with and without their plugin's name before them, in the
+// tree's order.
+fn commands_json(tree: ClientboundCommands) -> List<Json> {
+    var found = List<Json>()
+    let root = usize.wrap(tree.root)
+    if root >= tree.nodes.len() {
+        return found
+    }
+    for c in tree.nodes[root].children {
+        let i = usize.wrap(c)
+        if i < tree.nodes.len() {
+            if let NodeKind.Literal(word) = tree.nodes[i].kind {
+                let bare = if let (_, after) = word.split_once(":") { after } else { word.copy() }
+                var ours = false
+                for name in COMMANDS {
+                    ours = ours or bare == name
+                }
+                if ours {
+                    found.push(node_json(tree, c, 8))
+                }
+            }
+        }
+    }
+    return found
+}
+
+struct Bot {
+    name: String
+    conn: Conn
+    codec: Codec
+    state: State = State.Login
+    online: bool = true
+    compression: i32 = -1
+    // Whether it's in the world, and before that, the answers to teleports that wait for the first
+    // chunk and the ticks they've waited.
+    ready: bool = false
+    waiting: List<List<u8>> = []
+    waited: i32 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    yaw: f32 = 0.0
+    pitch: f32 = 0.0
+    grounded: bool = true
+    // The walk it's on: how far a tick, and the ticks left.
+    dx: f64 = 0.0
+    dz: f64 = 0.0
+    walk: i32 = 0
+    still: i32 = 0
+}
+
+impl Bot {
+    fn send(mut self, net: Net, p: own List<u8>) {
+        if self.online {
+            net.write(self.conn, self.codec.encode(p)!)
+        }
+    }
+
+    fn flags(self) -> u8 {
+        return if self.grounded { ON_GROUND } else { 0 }
+    }
+
+    // Answers what came, adds what's to be written down to `notes`, and the server's time to
+    // `clock`.
+    fn handle(mut self, net: Net, notes: mut List<LinkedMap<String, Json>>, clock: mut i64) {
+        loop {
+            let body = match self.codec.next() {
+                ok(some(b)) => b,
+                ok(none) => return,
+                err(e) => die("{self.name} was sent what isn't a packet: {e}"),
+            }
+            var r = Reader.new(body)
+            let id = usize.wrap(r.varint()!)
+            let names = packet_names(self.state, Bound.Clientbound)
+            if id >= names.len() {
+                die("{self.name} was sent a packet with the unknown ID {id}")
+            }
+            let name = names[id].copy()
+            match self.state {
+                State.Login => self.login(net, name, mut r, mut notes),
+                State.Configuration => self.configure(net, name, mut r, mut notes),
+                State.Play => {
+                    match self.play(net, name, mut r, mut notes, mut clock) {
+                        ok => {},
+                        err(e) => die("{self.name} couldn't read `{name}`: {e.message}"),
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn login(mut self, net: Net, name: String, r: mut Reader, notes: mut List<LinkedMap<String, Json>>) {
+        if name == "setup_compression" {
+            self.compression = r.varint()!
+        } else if name == "login_finished" {
+            let done = ClientboundLoginFinished.read(mut r)!
+            self.send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+            if (done.options & FLAG_COMPRESSION) != 0 and self.compression >= 0 {
+                self.codec.start_compression(self.compression)
+            }
+            self.state = State.Configuration
+            let info = ClientInformation { language: "en_us", view_distance: 4, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+            self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
+        } else if name == "login_disconnect" {
+            var m = new_line("login_disconnect")
+            let text = r.string(262144)!
+            m.insert("component", json_of(text))
+            notes.push(m)
+        } else if name == "key" {
+            die("the server asks for a real account. Set online-mode=false")
+        }
+    }
+
+    fn configure(mut self, net: Net, name: String, r: mut Reader, notes: mut List<LinkedMap<String, Json>>) {
+        if name == "select_known_packs" {
+            self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: game_version() }] }, State.Configuration))
+        } else if name == "finish_configuration" {
+            self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+            self.state = State.Play
+        } else if name == "keep_alive" {
+            self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Configuration))
+        } else if name == "ping" {
+            self.send(net, packet(ServerboundPong { token: r.i32()! }, State.Configuration))
+        } else if name == "disconnect" {
+            var m = new_line("disconnect")
+            add_text(mut m, r.nbt(Accounter.unlimited())!)
+            notes.push(m)
+        }
+    }
+
+    fn play(mut self, net: Net, name: String, r: mut Reader, notes: mut List<LinkedMap<String, Json>>, clock: mut i64) ! DecodeError {
+        var m = new_line(name)
+        if name == "keep_alive" {
+            self.send(net, packet(ServerboundKeepAlive { challenge: try r.i64() }, State.Play))
+            return
+        } else if name == "ping" {
+            self.send(net, packet(ServerboundPong { token: try r.i32() }, State.Play))
+            return
+        } else if name == "set_time" {
+            clock = clock.max(try r.i64())
+            return
+        } else if name == "chunk_batch_finished" {
+            self.send(net, packet(ServerboundChunkBatchReceived { desired_chunks_per_tick: 25.0 }, State.Play))
+            self.arrive(net)
+            return
+        } else if name == "level_chunk_with_light" {
+            self.arrive(net)
+            return
+        } else if name == "system_chat" {
+            add_text(mut m, try r.nbt(Accounter.unlimited()))
+            m.insert("overlay", Json.Bool(try r.bool()))
+        } else if name == "set_action_bar_text" or name == "set_title_text" or name == "set_subtitle_text" or name == "disconnect" {
+            add_text(mut m, try r.nbt(Accounter.unlimited()))
+        } else if name == "clear_titles" {
+            m.insert("reset", Json.Bool(try r.bool()))
+        } else if name == "set_titles_animation" {
+            let t = try ClientboundSetTitlesAnimation.read(mut r)
+            m.insert("fade_in", Json.Int(i64(t.fade_in)))
+            m.insert("stay", Json.Int(i64(t.stay)))
+            m.insert("fade_out", Json.Int(i64(t.fade_out)))
+        } else if name == "sound" {
+            let s = try ClientboundSound.read(mut r)
+            add_sound(mut m, s.sound, s.source)
+            m.insert("x", Json.Float(f64(s.x) / 8.0))
+            m.insert("y", Json.Float(f64(s.y) / 8.0))
+            m.insert("z", Json.Float(f64(s.z) / 8.0))
+            m.insert("volume", Json.Float(f64(s.volume)))
+            m.insert("pitch", Json.Float(f64(s.pitch)))
+            m.insert("seed", Json.Int(s.seed))
+        } else if name == "sound_entity" {
+            let s = try ClientboundSoundEntity.read(mut r)
+            add_sound(mut m, s.sound, s.source)
+            m.insert("entity", Json.Int(i64(s.entity)))
+            m.insert("volume", Json.Float(f64(s.volume)))
+            m.insert("pitch", Json.Float(f64(s.pitch)))
+            m.insert("seed", Json.Int(s.seed))
+        } else if name == "stop_sound" {
+            m.insert("bytes", Json.Str(hex(r.rest())))
+        } else if name == "player_position" {
+            let p = try ClientboundPlayerPosition.read(mut r)
+            m.insert("teleport_id", Json.Int(i64(p.teleport_id)))
+            m.insert("x", Json.Float(p.x))
+            m.insert("y", Json.Float(p.y))
+            m.insert("z", Json.Float(p.z))
+            m.insert("delta", Json.Array([Json.Float(p.delta_x), Json.Float(p.delta_y), Json.Float(p.delta_z)]))
+            m.insert("yaw", Json.Float(f64(p.y_rot)))
+            m.insert("pitch", Json.Float(f64(p.x_rot)))
+            m.insert("relatives", Json.Int(i64(p.relatives)))
+            self.moved_to(net, p)
+        } else if name == "player_rotation" {
+            let p = try ClientboundPlayerRotation.read(mut r)
+            m.insert("yaw", Json.Float(f64(p.y_rot)))
+            m.insert("relative_yaw", Json.Bool(p.relative_y))
+            m.insert("pitch", Json.Float(f64(p.x_rot)))
+            m.insert("relative_pitch", Json.Bool(p.relative_x))
+            self.yaw = if p.relative_y { self.yaw + p.y_rot } else { p.y_rot }
+            self.pitch = if p.relative_x { self.pitch + p.x_rot } else { p.x_rot }
+            self.look(net)
+        } else if name == "command_suggestions" {
+            let s = try ClientboundCommandSuggestions.read(mut r)
+            m.insert("start", Json.Int(i64(s.start)))
+            m.insert("length", Json.Int(i64(s.length)))
+            var entries = List<Json>()
+            for e in s.suggestions {
+                var entry = LinkedMap<String, Json>()
+                entry.insert("text", Json.Str(e.text.copy()))
+                if let tip = e.tooltip {
+                    entry.insert("tooltip", json_of(tip.to_json()))
+                }
+                entries.push(Json.Object(entry))
+            }
+            m.insert("suggestions", Json.Array(entries))
+        } else if name == "commands" {
+            let tree = try ClientboundCommands.read(mut r)
+            m.insert("plugin_commands", Json.Array(commands_json(tree)))
+        } else {
+            var named = false
+            for n in NAMED {
+                named = named or name == n
+            }
+            if not named {
+                return
+            }
+        }
+        notes.push(m)
+    }
+
+    // Answers the teleport that puts it in the world, and says it's there. That waits for the first
+    // chunk, as a server may move a player who's just joined once more before it, or for ten ticks,
+    // for a server that sends no chunk before the answer.
+    fn arrive(mut self, net: Net) {
+        if self.ready or self.waiting.is_empty() {
+            return
+        }
+        self.ready = true
+        for answer in self.waiting.copy() {
+            self.send(net, answer.copy())
+        }
+        self.waiting.clear()
+        self.look(net)
+        self.send(net, packet(ServerboundPlayerLoaded {}, State.Play))
+    }
+
+    // Goes where the server put it, and says so.
+    fn moved_to(mut self, net: Net, p: ClientboundPlayerPosition) {
+        self.x = if p.relatives & 1 != 0 { self.x + p.x } else { p.x }
+        self.y = if p.relatives & 2 != 0 { self.y + p.y } else { p.y }
+        self.z = if p.relatives & 4 != 0 { self.z + p.z } else { p.z }
+        self.yaw = if p.relatives & 8 != 0 { self.yaw + p.y_rot } else { p.y_rot }
+        self.pitch = if p.relatives & 16 != 0 { self.pitch + p.x_rot } else { p.x_rot }
+        self.still = 0
+        self.walk = 0
+        let accept = packet(ServerboundAcceptTeleportation { teleport_id: p.teleport_id, x: self.x, y: self.y, z: self.z, y_rot: self.yaw, x_rot: self.pitch }, State.Play)
+        if self.ready {
+            self.send(net, accept)
+            self.look(net)
+        } else {
+            self.waiting.push(accept)
+        }
+    }
+
+    // Says where it is and which way it looks.
+    fn look(mut self, net: Net) {
+        let flags = self.flags()
+        let p = packet(ServerboundMovePlayerPosRot { x: self.x, y: self.y, z: self.z, y_rot: self.yaw, x_rot: self.pitch, flags: flags }, State.Play)
+        self.send(net, p)
+    }
+
+    // A tick of the client's.
+    fn tick(mut self, net: Net) {
+        if not self.online {
+            return
+        }
+        if not self.ready {
+            if not self.waiting.is_empty() {
+                self.waited += 1
+                if self.waited >= 10 {
+                    self.arrive(net)
+                }
+            }
+            return
+        }
+        self.still += 1
+        if self.walk > 0 {
+            self.walk -= 1
+            self.x += self.dx
+            self.z += self.dz
+            self.still = REMINDER
+        }
+        if self.still >= REMINDER {
+            self.still = 0
+            let flags = self.flags()
+            let p = packet(ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: flags }, State.Play)
+            self.send(net, p)
+        }
+        self.send(net, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+}
+
+fn name_of(who: usize) -> String {
+    return if who == ANN { "Ann" } else { "Bob" }
+}
+
+struct Stage {
+    net: Net
+    host: String
+    port: u16
+    // Ann, then Bob: `none` until each has joined.
+    bots: List<Bot?>
+    input: Lines
+    out: String = String()
+    now_in: String = String()
+    start: Instant
+    // When the step began, in nanoseconds, in ticks, and in what was written down.
+    began: u64 = 0
+    began_tick: i64 = 0
+    began_at: usize = 0
+    // The server's time, and what it was at the last thing written down.
+    clock: i64 = 0
+    noted: i64 = 0
+    next_tick: u64 = 0
+    steps: i32 = 0
+    requests: i32 = 0
+}
+
+impl Stage {
+    // The nanoseconds since the bots started.
+    fn now(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.start)
+    }
+
+    fn note(mut self, bot: String?, line: own LinkedMap<String, Json>) {
+        var m = LinkedMap<String, Json>()
+        m.insert("step", Json.Str(self.now_in.copy()))
+        if let name = bot {
+            m.insert("ms", Json.Int(i64.wrap((self.now() - self.began) / MS)))
+            m.insert("bot", Json.Str(name.copy()))
+        }
+        for (key, value) in line {
+            m.insert(key.copy(), value.copy())
+        }
+        self.out.push_str("{Json.Object(m)}\n")
+        self.noted = self.clock
+    }
+
+    // What a bot or the console does next.
+    fn did(mut self, what: String) {
+        var m = LinkedMap<String, Json>()
+        m.insert("do", Json.Str(what.copy()))
+        self.note(none, m)
+    }
+
+    fn step(mut self, name: String) {
+        self.steps += 1
+        self.now_in = "{self.steps} {name}"
+        self.began = self.now()
+        self.began_tick = self.clock
+        self.began_at = self.out.len()
+        println("step: {self.now_in}")
+        flush()
+    }
+
+    // Reads what's come and lets each bot tick, for up to a tick.
+    fn pump(mut self) {
+        let now = self.now()
+        let left = if self.next_tick > now { self.next_tick - now } else { 0 }
+        var events = List<Event>()
+        self.net.poll(i64.wrap((left + MS - 1) / MS), mut events)
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    for i in 0..self.bots.len() {
+                        if let bot = mut self.bots[i] {
+                            if bot.conn == c {
+                                _ = bot.codec.read_from(self.net, c)
+                            }
+                        }
+                    }
+                },
+                Event.Closed(c) => {
+                    for i in 0..self.bots.len() {
+                        if let bot = mut self.bots[i] {
+                            if bot.conn == c {
+                                bot.online = false
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        for i in 0..self.bots.len() {
+            var notes = List<LinkedMap<String, Json>>()
+            var clock = self.clock
+            var name = String()
+            if let bot = mut self.bots[i] {
+                bot.handle(self.net, mut notes, mut clock)
+                name = bot.name.copy()
+            }
+            self.clock = clock
+            for m in notes {
+                self.note(some(name.copy()), m.copy())
+            }
+        }
+        let after = self.now()
+        if after >= self.next_tick {
+            self.next_tick = after + TICK_NS
+            for i in 0..self.bots.len() {
+                if let bot = mut self.bots[i] {
+                    bot.tick(self.net)
+                }
+            }
+        }
+    }
+
+    // Whether anyone's on to be sent the time.
+    fn anyone(self) -> bool {
+        for b in self.bots {
+            if let bot = b {
+                if bot.online and bot.ready {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Ends the step once it's been quiet, and has lasted at least `least` ticks.
+    fn settle(mut self, quiet: i64, least: i64 = 0) {
+        loop {
+            self.pump()
+            let spent = self.now() - self.began
+            if spent > STEP_LIMIT {
+                self.did("nothing: the step took too long, so the bots went on")
+                return
+            }
+            if self.anyone() {
+                if self.clock - self.noted >= quiet and self.clock - self.began_tick >= least {
+                    return
+                }
+            } else if spent > ALONE {
+                return
+            }
+        }
+    }
+
+    // Goes on for `ticks` of the server's, in the same step.
+    fn hold(mut self, ticks: i64) {
+        let from = self.clock
+        let start = self.now()
+        while self.clock - from < ticks and self.now() - start < STEP_LIMIT {
+            self.pump()
+        }
+    }
+
+    // Goes on till `count` packets of a kind have come in this step, or for ten seconds.
+    fn hold_for(mut self, kind: str, count: usize) {
+        while self.out[self.began_at..].split("\"packet\":\"{kind}\"").len() <= count and self.now() - self.began < HOLD_LIMIT {
+            self.pump()
+        }
+    }
+
+    fn send(mut self, who: usize, p: own List<u8>) {
+        if let bot = mut self.bots[who] {
+            bot.send(self.net, p)
+        }
+    }
+
+    fn join(mut self, who: usize) {
+        let name = name_of(who)
+        self.step("{name} joins")
+        self.did("{name} joins")
+        let conn = match self.net.connect(self.host, self.port) {
+            ok(c) => c,
+            err(e) => die("connecting to {self.host}:{self.port}: {e}"),
+        }
+        var bot = Bot { name: name.copy(), conn: conn, codec: Codec.new() }
+        bot.send(self.net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: self.host.copy(), port: self.port, intention: ClientIntent.Login }, State.Handshake))
+        bot.send(self.net, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        self.bots[who] = some(bot)
+        let start = self.now()
+        loop {
+            self.pump()
+            if let b = self.bots[who] {
+                if b.ready {
+                    break
+                }
+                if not b.online {
+                    die("{name} was turned away:\n{self.out}")
+                }
+            }
+            if self.now() - start > STEP_LIMIT {
+                die("{name} was never sent the world")
+            }
+        }
+        self.noted = self.clock
+        self.settle(SLOW)
+    }
+
+    fn leave(mut self, who: usize) {
+        let name = name_of(who)
+        self.step("{name} leaves")
+        self.leaves(who)
+        self.settle(QUICK)
+    }
+
+    fn leaves(mut self, who: usize) {
+        self.did("{name_of(who)} leaves")
+        if let bot = mut self.bots[who] {
+            self.net.close(bot.conn)
+            bot.online = false
+        }
+        self.bots[who] = none
+    }
+
+    fn command(mut self, who: usize, text: String) {
+        self.did("{name_of(who)}: /{text}")
+        self.send(who, packet(ServerboundChatCommand { command: text.copy() }, State.Play))
+    }
+
+    // What can be typed after `text`, as the game asks while the player types.
+    fn complete(mut self, who: usize, text: String) {
+        self.step("suggest \"{text}\" to {name_of(who)}")
+        self.did("{name_of(who)} types \"{text}\"")
+        self.requests += 1
+        let request = self.requests
+        self.send(who, packet(ServerboundCommandSuggestion { request: request, command: text.copy() }, State.Play))
+        self.settle(QUICK)
+    }
+
+    // Asks for something the bots can't do, and waits until it's done.
+    fn ask(mut self, what: String) {
+        println(what)
+        flush()
+        if self.input.next() == none {
+            die("nobody answered `{what}`")
+        }
+        self.noted = self.clock
+    }
+
+    fn console(mut self, text: String) {
+        self.did("console: {text}")
+        self.ask("console: {text}")
+    }
+
+    // A step in which one player types one command.
+    fn types(mut self, who: usize, text: String, quiet: i64 = QUICK) {
+        self.step("{name_of(who)} types /{text}")
+        self.command(who, text)
+        self.settle(quiet)
+    }
+
+    fn enters(mut self, text: String) {
+        self.step("the console types {text}")
+        self.console(text)
+        self.settle(QUICK)
+    }
+
+    // Puts a player somewhere and turns them, by vanilla's own `tp`.
+    fn place(mut self, who: usize, x: f64, y: f64, z: f64, yaw: f64, pitch: f64, grounded: bool = true) {
+        self.step("{name_of(who)} is put at {x} {y} {z}")
+        if let bot = mut self.bots[who] {
+            bot.grounded = grounded
+        }
+        self.console("tp {name_of(who)} {x} {y} {z} {yaw} {pitch}")
+        self.settle(QUICK)
+    }
+
+    // Walks a little, a block in five ticks.
+    fn walks(mut self, who: usize, ticks: i32) {
+        self.did("{name_of(who)} walks for {ticks} ticks")
+        if let bot = mut self.bots[who] {
+            bot.dx = 0.2
+            bot.dz = 0.0
+            bot.walk = ticks
+        }
+    }
+
+    fn home_base(mut self) {
+        self.place(ANN, 10.25, -60.0, 12.75, 45.0, 10.0)
+    }
+
+    fn home_far(mut self) {
+        self.place(ANN, 310.25, -60.0, 12.75, -90.0, 0.0)
+    }
+
+    // SetHome, from an empty folder.
+    fn sethome(mut self) {
+        // So the server knows Bob, who has no homes.
+        self.join(BOB)
+        self.leave(BOB)
+        self.join(ANN)
+        self.home_base()
+        self.types(ANN, "sethome base")
+        self.types(ANN, "sethome base")
+        self.types(ANN, "sethome")
+        self.types(ANN, "sethome a.b")
+        self.types(ANN, "listhomes")
+        self.home_far()
+        self.types(ANN, "sethome far")
+        self.types(ANN, "home base")
+        self.types(ANN, "home far")
+        self.types(ANN, "home nothing")
+        self.types(ANN, "home")
+        self.complete(ANN, "/home ")
+        self.complete(ANN, "/home b")
+        self.complete(ANN, "/delhome ")
+        self.complete(ANN, "/sethome ")
+        self.types(ANN, "delhome far")
+        self.types(ANN, "delhome far")
+        self.types(ANN, "listhomes")
+        self.types(ANN, "nosuchcommand")
+        self.types(ANN, "adminlisthomes Ann")
+        self.types(ANN, "admindelhome Ann base")
+        self.enters("op Ann")
+        self.types(ANN, "adminlisthomes Ann")
+        self.types(ANN, "adminlisthomes Bob")
+        self.types(ANN, "adminlisthomes Nobody")
+        self.types(ANN, "adminlisthomes")
+        self.types(ANN, "admindelhome Bob base")
+        self.types(ANN, "admindelhome Nobody base")
+        self.types(ANN, "admindelhome Ann")
+        self.types(ANN, "admindelhome")
+        self.types(ANN, "admindelhome Ann nothing")
+        self.complete(ANN, "/adminlisthomes ")
+        self.complete(ANN, "/admindelhome Ann ")
+        self.types(ANN, "admindelhome Ann base")
+        self.types(ANN, "adminlisthomes Ann")
+        self.types(ANN, "listhomes")
+        self.enters("deop Ann")
+        self.home_base()
+        self.types(ANN, "sethome base")
+        self.home_far()
+        self.enters("sethome x")
+        self.enters("listhomes")
+        self.enters("adminlisthomes Ann")
+        self.leave(ANN)
+    }
+
+    // SetHome again, once the server has been stopped and started.
+    fn sethome_restart(mut self) {
+        self.join(ANN)
+        self.types(ANN, "home base")
+        self.types(ANN, "listhomes")
+        self.leave(ANN)
+    }
+
+    // SetHome with a wait of 3 seconds, which moving ends, and homes saved before.
+    fn sethome_wait(mut self) {
+        self.join(ANN)
+        self.home_far()
+        self.step("Ann types /home base and stands still")
+        self.command(ANN, "home base")
+        self.settle(SLOW, 100)
+        self.home_far()
+        self.step("Ann types /home base and moves")
+        self.command(ANN, "home base")
+        // Three seconds left, then two.
+        self.hold_for("set_subtitle_text", 2)
+        self.walks(ANN, 5)
+        self.settle(SLOW, 100)
+        self.leave(ANN)
+    }
+
+    fn apart(mut self) {
+        self.place(ANN, 10.25, -60.0, 12.75, 45.0, 10.0)
+        self.place(BOB, 510.5, -60.0, 12.5, 180.0, -5.0)
+    }
+
+    // JustTPA with cooldowns of a second.
+    fn justtpa(mut self) {
+        self.join(ANN)
+        self.join(BOB)
+        self.types(BOB, "tpaccept")
+        self.types(BOB, "tpadeny")
+        self.types(ANN, "tpacancel")
+        self.types(ANN, "tpareturn")
+        self.apart()
+        self.types(ANN, "tpa Bob", SLOW)
+        self.types(BOB, "tpaccept", SLOW)
+        self.types(ANN, "tpareturn", SLOW)
+        self.types(ANN, "tpa Bob", SLOW)
+        self.types(BOB, "tpadeny", SLOW)
+        self.types(ANN, "tpahere Bob", SLOW)
+        self.types(BOB, "tpaccept", SLOW)
+        self.apart()
+        self.types(ANN, "tpa Bob", SLOW)
+        self.types(ANN, "tpacancel", SLOW)
+        self.types(ANN, "tpa Bob", SLOW)
+        self.types(ANN, "tpa Bob", SLOW)
+        self.types(BOB, "tpaccept Nobody", SLOW)
+        self.types(BOB, "tpaccept Ann", SLOW)
+        self.types(ANN, "return", SLOW)
+        self.types(ANN, "tpa Ann")
+        self.types(ANN, "tpa Nobody")
+        self.types(ANN, "tpa")
+        self.types(ANN, "tpahere")
+        self.types(ANN, "tpahere Ann")
+        self.types(ANN, "nosuchcommand")
+        self.complete(ANN, "/tpa ")
+        self.complete(ANN, "/tpa B")
+        self.complete(ANN, "/tpahere ")
+        self.complete(BOB, "/tpaccept ")
+        self.types(ANN, "tpa Bob", SLOW)
+        self.step("Bob leaves with Ann's request open")
+        self.leaves(BOB)
+        self.settle(SLOW)
+        self.join(BOB)
+        self.types(ANN, "tpareload")
+        self.enters("op Ann")
+        self.types(ANN, "tpareload")
+        self.types(ANN, "tpa")
+        self.enters("tpa Bob")
+        self.enters("tpaccept")
+        self.enters("tpareload")
+        // Last, as JustTPA doesn't put back what this file leaves out until it's started again.
+        self.step("Ann reloads a config.yml with one message in it")
+        self.did("put: justtpa/reloaded.yml")
+        self.ask("put: justtpa/reloaded.yml")
+        self.command(ANN, "tpareload")
+        self.settle(QUICK)
+        self.types(ANN, "tpa")
+        self.enters("deop Ann")
+        self.leave(BOB)
+        self.leave(ANN)
+    }
+
+    // JustTPA with requests that end after 5 seconds, and its own cooldowns of a minute.
+    fn justtpa_timeout(mut self) {
+        self.join(ANN)
+        self.join(BOB)
+        self.apart()
+        self.step("Ann types /tpa Bob, which nobody answers")
+        self.command(ANN, "tpa Bob")
+        self.settle(SLOW, 160)
+        self.types(ANN, "tpa Bob", SLOW)
+        self.step("Ann types /tpahere Bob, which nobody answers")
+        self.command(ANN, "tpahere Bob")
+        self.settle(SLOW, 160)
+        self.types(ANN, "tpahere Bob", SLOW)
+        self.types(BOB, "tpaccept", SLOW)
+        self.leave(BOB)
+        self.leave(ANN)
+    }
+
+    // JustTPA with a wait of 3 seconds, which moving ends.
+    fn justtpa_wait(mut self) {
+        self.join(ANN)
+        self.join(BOB)
+        self.apart()
+        self.types(ANN, "tpa Bob", SLOW)
+        self.step("Bob accepts and Ann stands still")
+        self.command(BOB, "tpaccept")
+        self.settle(SLOW, 120)
+        self.step("Ann types /tpareturn and stands still")
+        self.command(ANN, "tpareturn")
+        self.settle(SLOW, 120)
+        self.types(ANN, "tpa Bob", SLOW)
+        self.step("Bob accepts and Ann moves")
+        self.command(BOB, "tpaccept")
+        self.hold(40)
+        self.walks(ANN, 10)
+        self.settle(SLOW, 120)
+        self.place(BOB, 510.5, -50.0, 12.5, 180.0, -5.0, false)
+        self.types(ANN, "tpa Bob", SLOW)
+        self.step("Bob accepts while standing in the air")
+        self.command(BOB, "tpaccept")
+        self.settle(SLOW, 480)
+        self.types(ANN, "tpa Bob", SLOW)
+        self.step("Bob accepts in the air, and lands")
+        self.command(BOB, "tpaccept")
+        self.hold(120)
+        if let bot = mut self.bots[BOB] {
+            bot.grounded = true
+        }
+        self.console("tp Bob 510.5 -60.0 12.5 180.0 -5.0")
+        self.settle(SLOW, 200)
+        self.apart()
+        self.enters("op Ann")
+        self.types(ANN, "tpa Bob", SLOW)
+        self.step("Bob accepts, and Ann is an operator")
+        self.command(BOB, "tpaccept")
+        self.settle(SLOW)
+        self.enters("deop Ann")
+        self.leave(BOB)
+        self.leave(ANN)
+    }
+
+    // The texts JustTPA's config.yml gives it to send as they are, one for each command.
+    fn texts(mut self) {
+        self.types(ANN, "tpareload")
+        self.types(ANN, "tpa")
+        self.types(ANN, "tpahere")
+        self.types(ANN, "tpa Ann")
+        self.types(ANN, "tpa Nobody")
+        self.types(ANN, "tpaccept")
+        self.types(ANN, "tpareturn")
+    }
+
+    // What the server itself does with a command nothing handles, one nobody may use and one it
+    // doesn't have, and how it sends a text with colour codes, new lines and links.
+    fn probe(mut self) {
+        self.join(ANN)
+        self.types(ANN, "probefalse")
+        self.types(ANN, "probefalse with words")
+        self.types(ANN, "probebare")
+        self.types(ANN, "probeperm")
+        self.types(ANN, "nosuchcommand")
+        self.types(ANN, "nosuchcommand with words")
+        self.types(ANN, "msg")
+        self.enters("probefalse")
+        self.enters("probebare")
+        self.enters("probeperm")
+        self.enters("nosuchcommand")
+        self.enters("op Ann")
+        self.types(ANN, "probeperm")
+        self.texts()
+        self.step("JustTPA is given text-2.yml")
+        self.did("put: justtpa/text-2.yml")
+        self.ask("put: justtpa/text-2.yml")
+        self.settle(QUICK)
+        self.texts()
+        self.leave(ANN)
+    }
+
+    fn play(mut self, scenario: String) {
+        match scenario {
+            "sethome" => self.sethome(),
+            "sethome-restart" => self.sethome_restart(),
+            "sethome-wait" => self.sethome_wait(),
+            "justtpa" => self.justtpa(),
+            "justtpa-timeout" => self.justtpa_timeout(),
+            "justtpa-wait" => self.justtpa_wait(),
+            "probe" => self.probe(),
+            _ => die("there's no scenario `{scenario}`"),
+        }
+    }
+}
+
+/// Plays Ann and Bob, who try a plugin's commands on a running server, and writes down what the
+/// server sends them.
+@cli(name: "bots")
+struct Args {
+    /// The server's address.
+    @positional
+    host: String
+    /// Its port.
+    @positional
+    port: u16
+    /// sethome, sethome-restart, sethome-wait, justtpa, justtpa-timeout, justtpa-wait or probe.
+    @positional
+    scenario: String
+    /// Where to write the packets, one JSON object a line.
+    out: String
+}
+
+pub fn main() {
+    let args = Args.parse()
+    var stage = Stage { net: Net.new()!, host: args.host.copy(), port: args.port, bots: [none, none], input: Lines(), start: unsafe { Instant.now() } }
+    stage.play(args.scenario)
+    if let err(e) = write_text(args.out, stage.out) {
+        die("writing {args.out}: {e}")
+    }
+    println("done")
+}

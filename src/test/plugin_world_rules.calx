@@ -1,0 +1,237 @@
+/// `pvp` and `spawn_mobs` in two worlds that a plugin made (CAL-3260), on Wasmtime: set in one by a
+/// command, a plugin or a client's screen they leave the other and the server's worlds as they are, and
+/// they're there again after a restart. `game_rule_change` says which world. Any other rule set there is the
+/// server's, and whoever sets it is told.
+module test.plugin_world_rules
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{RuleEntry, ServerboundSetGameRule}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, load_vanilla_data, packet, stopped}
+import test.support.live_probe.{lines, plugin_server}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
+
+const ID: str = "rules"
+const CAPABILITIES: str = "\"events\", \"commands\", \"world_write\", \"whole_world\", \"dynamic_worlds\""
+
+const RULES: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, ServerCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "rules", api: "1.27")
+pub struct Rules {
+    open: Open
+    put: Put
+    own_rules: OwnRules
+    changed: Changed
+}
+
+fn opened(ctx: ServerCtx, name: String) ! AbiError {
+    let ok(settings) = parse_snbt("\{dimension_type:'minecraft:overworld',generator:'minecraft:flat',seed:5L,structures:0b,flat:\{layers:[\{block:'minecraft:bedrock',height:1\},\{block:'minecraft:grass_block',height:1\}],biome:'minecraft:plains'\}\}") else fail AbiError { code: -101 }
+    _ = try ctx.world_open(name, to_bytes(settings))
+}
+
+/// Opens both worlds.
+@command("open")
+pub fn open(ctx: ServerCtx) -> Text ! Text {
+    try opened(ctx, String("rules:one"))
+    try opened(ctx, String("rules:two"))
+    return Text.plain("opened")
+}
+
+/// Opens a third, which starts with rules of its own if it's new.
+@command("own")
+pub fn own_rules(ctx: ServerCtx) -> Text ! Text {
+    let ok(settings) = parse_snbt("\{dimension_type:'minecraft:overworld',generator:'minecraft:flat',seed:5L,structures:0b,flat:\{layers:[\{block:'minecraft:bedrock',height:1\}],biome:'minecraft:plains'\},rules:\{pvp:1b,spawn_mobs:1b\}\}") else fail Text.plain("no settings")
+    _ = try ctx.world_open("rules:three", to_bytes(settings))
+    let ok(wrong) = parse_snbt("\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:5L,rules:\{keep_inventory:1b\}\}") else fail Text.plain("no settings")
+    if let ok(_) = ctx.world_open("rules:wrong", to_bytes(wrong)) { fail Text.plain("a shared rule was taken") }
+    return Text.plain("opened")
+}
+
+fn told(ctx: ServerCtx, world: World, part: String, field: String) -> String ! AbiError {
+    let ok(Tag.Compound(fields)) = from_bytes(try ctx.world_look(world, part)) else return String("nothing")
+    return if let Tag.Byte(b) = fields.find(field) { "{b}" } else { String("none") }
+}
+
+/// Sets PvP in the second to `value`, 1 or 0, and says what the call reads of it and of the first after.
+@command("put")
+pub fn put(ctx: ServerCtx, value: i32) -> Text ! Text {
+    let one = try ctx.world_by_name("rules:one")
+    let two = try ctx.world_by_name("rules:two")
+    let ok(act) = parse_snbt("\{act:'rule',rule:'pvp',value:{value}\}") else fail Text.plain("no act")
+    try ctx.world_change(two, to_bytes(act))
+    let there = "{try told(ctx, two, String("rules"), String("pvp"))} {try told(ctx, two, String("settings"), String("pvp"))} {try ctx.world_game_rule(two, String("pvp"))}"
+    return Text.plain("{there}, {try told(ctx, one, String("rules"), String("pvp"))} {try ctx.world_game_rule(one, String("pvp"))}")
+}
+
+@on("game_rule_change")
+pub fn changed(ctx: ServerCtx, e: Event) ! AbiError {
+    let (Tag.String(rule), Tag.String(before), Tag.String(after)) = (e.fields[String("rule")].copy(), e.fields[String("before")].copy(), e.fields[String("after")].copy()) else return
+    let place = if let Tag.Long(raw) = e.fields.find(String("world")) { try ctx.world_name(World { raw: u64.wrap(raw) }) } else { String("the server") }
+    try ctx.log(LOG_LEVEL_INFO, "{rule} of {place}: {before} to {after}")
+}
+"#
+
+const SHARED: str = "applies to every world"
+
+fn started(dir: String, fresh: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String(ID)] }
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.budgets.tick_ms = 5000
+    settings.configure_dynamic_worlds()
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    var rig = plugin_server(host, dir, fresh, saving: true)
+    rig.server.fill_rules_for_test()
+    rig.server.server_started()
+    rig.tick_n(3)
+    let said = answer(mut rig, "rules:open")
+    assert(said == "opened", said)
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    return rig
+}
+
+// What `/gamerule` says `rule` is in the first world, the second and the Overworld.
+fn everywhere(rig: mut Rig, rule: str) -> String {
+    var out = String()
+    for world in ["rules:one", "rules:two", "minecraft:overworld"] {
+        let said = answer(mut rig, "execute in {world} run gamerule {rule}")
+        out.push_str(if said.contains("true") { String("true ") } else if said.contains("false") { String("false ") } else { "{said} " })
+    }
+    return out
+}
+
+fn set(rig: mut Rig, world: str, rule: str, value: str) -> String {
+    let said = answer(mut rig, "execute in {world} run gamerule {rule} {value}")
+    assert(said.contains(value), "{rule} in {world}: {said}")
+    return said
+}
+
+fn is(rig: mut Rig, rule: str, want: str, when: str) {
+    let got = everywhere(mut rig, rule)
+    assert(got == "{want} ", "{rule}, {when}: {got}and not {want}")
+}
+
+fn in_third(rig: mut Rig, rule: str, want: str) {
+    let said = answer(mut rig, "execute in rules:three run gamerule {rule}")
+    assert(said.contains(want), "{rule} in the third, not {want}: {said}")
+}
+
+fn hears(rig: mut Rig, want: List<str>, when: str) {
+    rig.tick()
+    let got = lines(mut rig)
+    assert(got.len() == want.len(), "{when}: {got}")
+    for i in 0..got.len() { assert(got[i] == want[i], "{when}: {got}") }
+}
+
+fn scene(dir: String) {
+    var rig = started(dir.copy(), true)
+    is(mut rig, "spawn_mobs", "true true true", "as they're made")
+
+    // By a command, in the one it's run in, and nobody's told that it's for every world.
+    let set_there = set(mut rig, "rules:one", "spawn_mobs", "false")
+    assert(not set_there.contains(SHARED), set_there)
+    is(mut rig, "spawn_mobs", "false true true", "set in the first")
+    hears(mut rig, ["minecraft:spawn_mobs of rules:one: true to false"], "set in the first")
+
+    // The server's reaches the worlds that have none of their own.
+    let set_here = set(mut rig, "minecraft:overworld", "spawn_mobs", "false")
+    assert(not set_here.contains(SHARED), set_here)
+    is(mut rig, "spawn_mobs", "false false false", "the server's off")
+    _ = set(mut rig, "rules:one", "spawn_mobs", "true")
+    is(mut rig, "spawn_mobs", "true false false", "the first's on")
+    _ = set(mut rig, "minecraft:overworld", "spawn_mobs", "true")
+    _ = set(mut rig, "rules:one", "spawn_mobs", "false")
+    is(mut rig, "spawn_mobs", "false true true", "the server's on again")
+    // Each is told once, and neither where it's back as it was.
+    hears(mut rig, [], "there and back")
+
+    // By a plugin, which reads it back in the same call.
+    let put = answer(mut rig, "rules:put 0")
+    assert(put == "0 0 false, 1 true", "read back: {put}")
+    hears(mut rig, ["minecraft:pvp of rules:two: true to false"], "set by a plugin")
+    is(mut rig, "pvp", "true false true", "set by a plugin")
+
+    // By an operator's screen, in the world that player is in.
+    let ann = rig.join(String("Ann"))
+    rig.console("op Ann")
+    rig.console("execute in rules:one run tp Ann 3 5 3")
+    rig.accept_pending(ann)
+    rig.tick_n(3)
+    rig.send(ann, packet(ServerboundSetGameRule { entries: [RuleEntry { rule: Identifier { namespace: "minecraft", path: "pvp" }, value: String("false") }] }, State.Play))
+    rig.tick()
+    is(mut rig, "pvp", "false false true", "set on a screen")
+    rig.tick()
+    let screen = lines(mut rig)
+    assert(screen == ["minecraft:pvp of rules:one: true to false"], "set on a screen: {screen}")
+
+    // Any other is every world's, and the one who sets it in such a world is told.
+    let shared = set(mut rig, "rules:one", "keep_inventory", "true")
+    assert(shared.contains(SHARED), "nobody's told: {shared}")
+    is(mut rig, "keep_inventory", "true true true", "shared")
+    hears(mut rig, ["minecraft:keep_inventory of the server: false to true"], "shared")
+    let plain = set(mut rig, "minecraft:the_nether", "keep_inventory", "false")
+    assert(not plain.contains(SHARED), plain)
+    is(mut rig, "keep_inventory", "false false false", "shared again")
+    // A new world that's asked for with rules of its own has them, whatever the server's are, and then its
+    // own is set as any other's.
+    rig.tick()
+    _ = lines(mut rig)
+    _ = set(mut rig, "minecraft:overworld", "pvp", "false")
+    _ = set(mut rig, "minecraft:overworld", "spawn_mobs", "false")
+    let third = answer(mut rig, "rules:own")
+    assert(third == "opened", third)
+    in_third(mut rig, "pvp", "true")
+    in_third(mut rig, "spawn_mobs", "true")
+    _ = set(mut rig, "rules:three", "spawn_mobs", "false")
+    in_third(mut rig, "spawn_mobs", "false")
+    stopped(mut rig)
+
+    // What was the server's isn't kept by this rig, only what the two worlds have of their own.
+    var again = started(dir, false)
+    is(mut again, "spawn_mobs", "false true true", "after a restart")
+    is(mut again, "pvp", "false false true", "after a restart")
+    // It's there already, so it keeps what it had.
+    let kept = answer(mut again, "rules:own")
+    assert(kept == "opened", kept)
+    in_third(mut again, "pvp", "true")
+    in_third(mut again, "spawn_mobs", "false")
+    stopped(mut again)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_WORLD_RULES_DIR") {
+        scene(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_WORLD_RULES_FIXTURES")
+    let publish = "CALCITE_BUILD_WORLD_RULES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), ID, String(RULES), CAPABILITIES, runtime == "wasm", "1.27"), "building rules needs calx")
+        }
+        // Only a plugin whose calls wait can open a world at once, and a native one's can't.
+        if not published(dir.copy(), publish, runtime) and runtime == "wasm" {
+            run_child("plugin_world_rules", "CALCITE_WORLD_RULES_DIR", dir.copy(), true)
+        }
+        if exists(dir.copy()) { remove_dir_all(dir)! }
+    }
+    println("ok")
+}

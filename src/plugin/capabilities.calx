@@ -14,21 +14,32 @@
 /// deny = ["files"]
 /// tick-budget-ms = 20
 /// worldgen-budget-ms = 1000
+/// load-budget-ms = 20000
 /// heap-mb = 512
 /// fault-limit = 0
 /// mining-origin-radius = 32
+/// listen = ["127.0.0.1:8080"]
+/// certificates = ["db.example.net:3306 5f0c…"]
 /// ```
+///
+/// `listen` is what a plugin with `tcp_listen` may listen on, and an empty one is nothing at all.
+/// Without it that's any port from 1024 (D2950).
+///
+/// `certificates` has a plugin's connections under TLS take one certificate from a server, by its
+/// SHA-256, whoever signed it, and no other one from there (`plugin.known_certificates`, D2995).
 ///
 /// A plugin with `hold_tick` has twice the default memory where the operator left that as it is.
 ///
 /// `deny` takes away a capability. A plugin listed in `trusted-plugins` in calcite.properties may
 /// load a prebuilt native library in strict mode and is compiled from source with `--allow-unsafe`;
 /// in strict mode it's also granted every capability it asks for except `session_op`,
-/// `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, `protect_mining`,
+/// `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mine_as_player`, `protect_mining`,
 /// `mining_observer` and `visibility_control`.
 module plugin.capabilities
 
 import plugin.abi_v1.{CAPS_GRANTED, CAP_HOLD_TICK, PluginLimits}
+import plugin.known_certificates.{KnownCertificate}
+import plugin.tcp_listen.{ListenOn}
 import std.fs.{kind, read_text}
 import std.toml
 import std.toml.{Toml}
@@ -37,12 +48,12 @@ import std.toml.{Toml}
 pub const CAPABILITIES_FILE: str = "capabilities.toml"
 
 /// Each capability's name, at its bit.
-pub const CAPABILITY_NAMES: [str; 32] = [
+pub const CAPABILITY_NAMES: [str; 34] = [
     "events", "commands", "world_write", "player_admin", "persistence", "messaging", "virtual", "files", "sqlite",
     "registries", "providers", "dynamic_worlds", "console", "net_http", "sockets", "raw_packets", "auth",
     "modded_clients", "session_op", "management_rpc", "moderation", "mine_as_player", "protect_mining", "action_audit",
     "udp_listen", "mine_from_origin", "mining_observer", "visibility_control", "whole_world", "data_folder",
-    "hold_tick", "live",
+    "hold_tick", "live", "tcp_listen", "world_files",
 ]
 
 /// The default tick handler budget, in milliseconds a plugin may run each tick.
@@ -51,6 +62,15 @@ pub const DEFAULT_TICK_BUDGET_MS: i32 = 10
 pub const DEFAULT_FRAME_BUDGET_MS: i32 = 20
 /// The most `tick-budget-ms` grants, so the most a call on the tick is ever given.
 pub const MOST_TICK_BUDGET_MS: i64 = 60000
+/// A load's or an unload's budget, in milliseconds.
+pub const LOAD_BUDGET_MS: i32 = 5000
+/// The same for a plugin that may hold the tick, for each plugin converted from Java there is in it, and the most all
+/// of one bundle has (D2993). Nobody plays as the server starts or stops, and all the limit has to do is end a call that
+/// never would.
+pub const HOLD_LOAD_MS: i32 = 60000
+pub const HOLD_LOADS_MS: i32 = 300000
+/// The most `load-budget-ms` grants.
+pub const MOST_LOAD_BUDGET_MS: i64 = 600000
 /// The default worldgen budget, in milliseconds a plugin may run each chunk stage.
 pub const DEFAULT_WORLDGEN_BUDGET_MS: i32 = 500
 /// The most faults `plugin-fault-limit`, or `fault-limit` for one plugin, can be set to.
@@ -100,6 +120,8 @@ pub struct Budgets {
     pub frame_ms: i32? = none
     /// Milliseconds a worldgen chunk stage's call may take.
     pub worldgen_ms: i32 = DEFAULT_WORLDGEN_BUDGET_MS
+    /// Milliseconds it may take to load, and to put itself away, as the server starts and stops (D2993).
+    pub load_ms: i32 = LOAD_BUDGET_MS
     /// MiB its heap may hold.
     pub heap_mb: i32 = DEFAULT_HEAP_MB
     /// Whether it may hold the tick up, with `hold_tick` (CAL-2839): `tick_ms` is then how long,
@@ -135,12 +157,17 @@ pub struct Grant {
     pub tick_ms: i32? = none
     pub frame_ms: i32? = none
     pub worldgen_ms: i32? = none
+    pub load_ms: i32? = none
     pub heap_mb: i32? = none
     /// How many faults disable it, 0 for never.
     pub faults: i32? = none
     pub mining_radius: i32 = DEFAULT_MINING_RADIUS
     /// Whether `mining-origin-radius` isn't a whole number in its range, so the default is used.
     pub bad_mining_radius: bool = false
+    /// What it may listen on, or none where the file doesn't say.
+    pub listen: List<ListenOn>? = none
+    /// The servers whose certificate the operator has seen to.
+    pub certificates: List<KnownCertificate> = List<KnownCertificate>()
 }
 
 /// What a plugin asked for and what it got.
@@ -229,6 +256,29 @@ impl Policy {
                             g.deny.push(name)
                         }
                     }
+                } else if key == "listen" {
+                    let items = match v {
+                        Toml.Array(items) => items.copy(),
+                        _ => fail "[plugins.{id}] listen is a list of addresses, such as \"127.0.0.1:8080\", or [] for none",
+                    }
+                    var allowed = List<ListenOn>()
+                    for item in items {
+                        let named = item.as_str() else fail "[plugins.{id}] listen is a list of addresses, such as \"127.0.0.1:8080\""
+                        let on = ListenOn.parse(named) else fail "[plugins.{id}] listen: `{named}` isn't an address and port, such as `127.0.0.1:8080`, or `*:8080` for every address"
+                        allowed.push(on)
+                    }
+                    g.listen = some(allowed)
+                } else if key == "certificates" {
+                    let items = match v {
+                        Toml.Array(items) => items.copy(),
+                        _ => fail "[plugins.{id}] certificates is a list, each a server's host and port and the SHA-256 of its certificate, such as \"db.example.net:3306 5f0c…\""
+                    }
+                    for item in items {
+                        let named = item.as_str() ?? String()
+                        let one = KnownCertificate.parse(named) else fail "[plugins.{id}] certificates: `{named}` isn't a host and port with the SHA-256 of a certificate, 64 hex digits, after a space"
+                        if g.certificates.any(|c| c.host == one.host and c.port == one.port) { fail "[plugins.{id}] certificates has {one.host}:{one.port} twice" }
+                        g.certificates.push(one)
+                    }
                 } else if key == "mining-origin-radius" {
                     match positive(v, id.copy(), key.copy(), i64(MOST_MINING_RADIUS)) {
                         ok(n) => g.mining_radius = n,
@@ -240,12 +290,14 @@ impl Policy {
                     g.frame_ms = some(try positive(v, id.copy(), key.copy(), MOST_TICK_BUDGET_MS))
                 } else if key == "worldgen-budget-ms" {
                     g.worldgen_ms = some(try positive(v, id.copy(), key.copy(), 600000))
+                } else if key == "load-budget-ms" {
+                    g.load_ms = some(try positive(v, id.copy(), key.copy(), MOST_LOAD_BUDGET_MS))
                 } else if key == "heap-mb" {
                     g.heap_mb = some(try positive(v, id.copy(), key.copy(), 1024))
                 } else if key == "fault-limit" {
                     g.faults = some(try whole(v, id.copy(), key.copy(), 0, i64(MOST_FAULT_LIMIT)))
                 } else {
-                    fail "[plugins.{id}]: there's no `{key}`; there's grant, deny, mining-origin-radius, tick-budget-ms, frame-budget-ms, worldgen-budget-ms, heap-mb and fault-limit"
+                    fail "[plugins.{id}]: there's no `{key}`; there's grant, deny, listen, certificates, mining-origin-radius, tick-budget-ms, frame-budget-ms, worldgen-budget-ms, load-budget-ms, heap-mb and fault-limit"
                 }
             }
             p.grants.push((id.copy(), g))
@@ -265,6 +317,16 @@ impl Policy {
             }
         }
         return none
+    }
+
+    /// What `id` may listen on with `tcp_listen`, or none where the operator doesn't say.
+    pub fn listen(self, id: String) -> List<ListenOn>? {
+        return (self.grant_of(id) ?? Grant {}).listen.copy()
+    }
+
+    /// The servers whose certificate the operator has seen to for `id`.
+    pub fn certificates(self, id: String) -> List<KnownCertificate> {
+        return (self.grant_of(id) ?? Grant {}).certificates.copy()
     }
 
     /// How many blocks from the block a player mined `id` may go on mining for them. It still needs
@@ -289,7 +351,7 @@ impl Policy {
                 continue
             }
             let mask = 1u64 << u64(bit)
-            let explicit_only = name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" or name == "udp_listen" or name == "mine_from_origin" or name == "mining_observer" or name == "visibility_control"
+            let explicit_only = name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" or name == "udp_listen" or name == "tcp_listen" or name == "mine_from_origin" or name == "mining_observer" or name == "visibility_control"
             let strict_allowed = if explicit_only {
                 g.grant.contains(name.copy()) and not g.deny.contains(name.copy())
             } else {
@@ -328,6 +390,7 @@ impl Policy {
             }
             if let ms = g.frame_ms { b.frame_ms = some(ms) }
             b.worldgen_ms = g.worldgen_ms ?? b.worldgen_ms
+            b.load_ms = g.load_ms ?? b.load_ms
             b.heap_mb = g.heap_mb ?? b.heap_mb
         }
         return b
@@ -335,13 +398,15 @@ impl Policy {
 
     /// `id`'s budgets with the capabilities `granted` (CAL-2839): with `hold_tick` it has `hold_ms`
     /// in a tick, or what the operator gave it by name. A live instance's calls have `hold_ms` each,
-    /// and its `start` twice that, or what the operator gave it where that's more.
-    pub fn budgets_with(self, id: String, granted: u64, hold_ms: i32) -> Budgets {
+    /// and its `start` twice that, or what the operator gave it where that's more. With `hold_tick` it also has
+    /// longer to load, for each of the `plugins` converted from Java in it (D2993).
+    pub fn budgets_with(self, id: String, granted: u64, hold_ms: i32, plugins: usize = 1) -> Budgets {
         var b = self.budgets(id.copy())
-        var (named, sized) = (false, b.heap_mb != DEFAULT_HEAP_MB)
+        var (named, sized, timed) = (false, b.heap_mb != DEFAULT_HEAP_MB, false)
         if let g = self.grant_of(id) {
             named = g.tick_ms != none
             sized = sized or g.heap_mb != none
+            timed = g.load_ms != none
         }
         b.live_ms = if named { hold_ms.max(b.tick_ms) } else { hold_ms }
         b.live_start_ms = b.live_ms.max(hold_ms * 2)
@@ -351,6 +416,7 @@ impl Policy {
         b.frame_ms = some(b.frame_limit_ms())
         if not named { b.tick_ms = hold_ms.max(b.tick_ms) }
         if not sized { b.heap_mb = HOLD_HEAP_MB }
+        if not timed { b.load_ms = HOLD_LOAD_MS * i32.wrap(plugins.max(1).min(usize.wrap(HOLD_LOADS_MS / HOLD_LOAD_MS))) }
         return b
     }
 }

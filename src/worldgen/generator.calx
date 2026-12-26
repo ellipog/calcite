@@ -220,6 +220,8 @@ pub struct GenSetup {
     pub min_y: i32 = MIN_Y
     pub height: i32 = HEIGHT
     pub sky_light: bool = true
+    /// Whether the dimension's type has a ceiling, under which a new world's spawn is looked for.
+    pub ceiling: bool = false
     /// The world's data, from its packs, where it has packs of its own, or `none` for vanilla's
     /// alone (CAL-92).
     pub data: Shared<Data>? = none
@@ -431,7 +433,16 @@ pub struct StartOutput {
     pub rejected: String? = none
 }
 
+/// Which of vanilla's steps a provider leaves out, as `TerrainProvider.leaves_out` says it.
+pub const LEAVES_SURFACE: u32 = 1
+pub const LEAVES_CAVES: u32 = 2
+pub const LEAVES_FEATURES: u32 = 4
+
 pub interface TerrainProvider {
+    /// The steps vanilla makes no chunk with, `LEAVES_*` (CAL-2839).
+    fn leaves_out(self) -> u32 { return 0 }
+    /// Has the workers wait for nobody, as the server's thread waits for them, until it's over.
+    fn hold(self, still: bool) { _ = still }
     fn worker_cache(self) -> bool { return false }
     fn batch(self, opening: bool)
     fn queue(self, joining: bool)
@@ -503,6 +514,10 @@ pub struct TerrainHook {
 unsafe impl Send for TerrainHook {}
 
 impl TerrainHook {
+    pub fn leaves_out(self) -> u32 { return self.provider.leaves_out() }
+
+    pub fn hold(self, still: bool) { self.provider.hold(still) }
+
     pub fn worker_cache(self) -> bool { return self.provider.worker_cache() }
     pub fn claims_starts(self) -> bool { return self.provider.claims_starts() }
 
@@ -685,6 +700,26 @@ pub struct GenTime {
     pub game_time: i64 = 0
 }
 
+/// What to ask of a world's biome source, whatever its chunks have.
+pub enum Sampling {
+    /// The ID of the biome at each quart.
+    Biomes
+    /// The climate at each quart: its temperature, humidity, continentalness, erosion, depth and
+    /// weirdness in ten-thousandths (CAL-2839).
+    Climates
+    /// Every biome that it can give (CAL-2839).
+    Possible
+}
+
+/// What `Worker.sampled` answers for `n` quarts where nothing generates.
+pub fn unsampled(what: Sampling, n: usize) -> List<i32> {
+    return match what {
+        Sampling.Biomes => [-1; n],
+        Sampling.Climates => [0; n * 6],
+        Sampling.Possible => [],
+    }
+}
+
 /// What's to be placed into the running level (CAL-362): a feature, as `place feature` places
 /// one, by its ID or written out as its codec reads it; a template, as `place template` places
 /// one; or nothing, only the box a template would cover, for the level to know what to give.
@@ -750,6 +785,9 @@ pub struct TemplatePlacement {
     /// so it's found only where worldgen's `getOrCreate` has since put an empty one in its
     /// place, `made` (CAL-1000).
     pub only_made: bool = false
+    /// Whether everything about it is drawn from one random of its seed, also where all of it is
+    /// kept, as a plugin's placing takes the random it's given (CAL-2839).
+    pub one_random: bool = false
 }
 
 /// What to place into the running level and where (CAL-362): the region of chunks it's placed in,
@@ -815,6 +853,8 @@ pub struct PlaceBack {
     /// `LiveMobs.ids` and `seeds`, as they left them, which the level's next placing goes on
     /// from (CAL-1303).
     pub numbered: (IdBlock, Seeds)? = none
+    /// The random a template was placed from, as placing it left it, `raw_seed` (CAL-2839).
+    pub random_after: i64 = 0
 }
 
 /// A chunk decorated around, to make the server's chunk of, with its biomes, its references to
@@ -1267,8 +1307,11 @@ impl Terrain {
         } else { none }
         let before = if surface != none { some(stage_chunk(self.table, f, upscaled, job.biomes[4].value)) } else { none }
         let (_, noise_height) = clamped(self.shape, self.min_y, self.height)
-        if noise_height > 0 {
-            let cd_opt: CarvingData? = some(try generate_carving_mask_program(self.functions.value.program, self.mat.value, self.ctx, mut self.biomes, mut self.corners, self.carvers.value, self.seed, x, z, self.min_y, self.height, false))
+        let left_out = if let hook = job.hook { hook.value.leaves_out() } else { 0u32 }
+        // Vanilla's surface and its caves are made in one go, so where the caves alone are wanted, the
+        // surface comes with them.
+        if noise_height > 0 and left_out & (LEAVES_SURFACE | LEAVES_CAVES) != LEAVES_SURFACE | LEAVES_CAVES {
+            let cd_opt: CarvingData? = if left_out & LEAVES_CAVES != 0 { none } else { some(try generate_carving_mask_program(self.functions.value.program, self.mat.value, self.ctx, mut self.biomes, mut self.corners, self.carvers.value, self.seed, x, z, self.min_y, self.height, false)) }
             var err_out: Thrown? = none
             match build_surface_fused_program(mut f, self.functions.value.program, self.shape, self.mat.value, self.rules.value, self.table, mut self.ctx, mut chunk_biomes, mut aquifer, cd_opt, x, z) {
                 ok => {},
@@ -1726,6 +1769,30 @@ impl Worker {
         return made
     }
 
+    // Has a job's hook go over a flat chunk's layers, for the terrain and then for the surface, as over vanilla's
+    // noise (CAL-2839). It's whether it changed anything, or none while the chunk has to wait.
+    fn stages_over_layers(self, j: TerrainJob, f: mut Filled, upscaled: mut List<BiomeContainer>) -> bool? {
+        let hook = j.hook else return some(false)
+        let table = self.g.env.facts.table.copy()
+        let quarts = j.biomes[4].value.copy()
+        var changed = false
+        for stage in [WORLDGEN_STAGE_TERRAIN, WORLDGEN_STAGE_SURFACE_AND_CARVERS] {
+            if not hook.value.claims_chunk_stage(stage) { continue }
+            let source = if stage == WORLDGEN_STAGE_TERRAIN { stage_chunk(table, air_filled(self.w.level_min, self.w.level_height), upscaled, quarts) } else { stage_chunk(table, f, upscaled, quarts) }
+            var result = stage_chunk(table, f, upscaled, quarts)
+            var vanilla = true
+            match hook.value.replace_chunk_stage(stage, j.x, j.z, table, source, mut result, mut vanilla, self.stage_registries(), some(self.density_source())) {
+                TerrainResult.Vanilla => {},
+                TerrainResult.Unavailable => return none,
+                TerrainResult.Replaced(_) => {
+                    changed = true
+                    apply_stage_chunk(mut f, table, result, quarts, mut upscaled)
+                },
+            }
+        }
+        return some(changed)
+    }
+
     // Has a flat level's structures read its layers as they were before `adjustGenerationSettings`
     // first ran, or after, `adjusted` (CAL-500).
     fn flat_as(mut self, adjusted: bool) {
@@ -2045,12 +2112,22 @@ impl Worker {
         }
     }
 
-    /// The biome source's biome at each quart of `quarts`, `getNoiseBiome` with the random
-    /// state's sampler, as `ServerLevel.getUncachedNoiseBiome` asks it for a chunk that isn't
-    /// loaded, as an exploration map's preview reads them (CAL-167); -1 where it threw.
-    pub fn noise_biomes(mut self, quarts: List<(i32, i32, i32)>) -> List<i32> {
+    /// What `what` says of the biome source, at each quart of `quarts` where it's of places. A biome
+    /// is `getNoiseBiome` with the random state's sampler, as `ServerLevel.getUncachedNoiseBiome`
+    /// asks it for a chunk that isn't loaded, as an exploration map's preview reads them (CAL-167),
+    /// and -1 where it threw.
+    pub fn sampled(mut self, what: Sampling, quarts: List<(i32, i32, i32)>) -> List<i32> {
         var out = List<i32>()
+        if what == Sampling.Possible { return self.w.biomes.source.possible() }
         for (qx, qy, qz) in quarts {
+            if what == Sampling.Climates {
+                let there: [i64; 7] = match self.w.biomes.climate_at(self.w.functions.value.program, qx, qy, qz) {
+                    ok(t) => t.values,
+                    err(_) => [0; 7],
+                }
+                for i in 0usize..6 { out.push(i32.wrap(there[i])) }
+                continue
+            }
             let b = match self.w.biomes.at(self.w.functions.value.program, qx, qy, qz) {
                 ok(n) => n,
                 err(_) => -1,
@@ -2352,13 +2429,23 @@ impl Worker {
         // A flat level's is its layers, as they are when the job went out (CAL-500).
         if let full = self.flat_layers {
             let layers = if j.adjusted { self.flat_adjusted.copy() ?? full.copy() } else { full.copy() }
-            var rc = RegionChunk.of(self.g.env.facts, flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height))
+            var filled = flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height)
+            var upscaled: List<BiomeContainer>? = none
+            var custom_biomes = false
             if j.biomes.len() == 9 {
                 match CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
-                    ok(u) => rc.upscaled_biomes = u,
+                    ok(u) => {
+                        var biomes = u
+                        let changed = self.stages_over_layers(j, mut filled, mut biomes) else return Made.Unavailable(x, z)
+                        custom_biomes = changed
+                        upscaled = some(biomes)
+                    },
                     err(_) => {},
                 }
             }
+            var rc = RegionChunk.of(self.g.env.facts, filled)
+            if let biomes = upscaled { rc.upscaled_biomes = biomes }
+            rc.custom_upscaled_biomes = custom_biomes
             return Made.Terrain(x, z, rc, List<Entry>())
         }
         if let b = j.beard.take() {
@@ -2410,6 +2497,12 @@ impl Worker {
 
     // Decorates the job's chunk, in the region of the nine around it, its starts first pointed at
     // this worker's pools and templates.
+    // Whether the level's chunks stay without features and the pieces of their structures (CAL-2839).
+    fn undecorated(self) -> bool {
+        let hook = self.setup.value.terrain_hook else return false
+        return hook.value.leaves_out() & LEAVES_FEATURES != 0
+    }
+
     fn decorate(mut self, job: own DecorateJob) -> Made {
         let DecorateJob { x: x, z: z, chunks: chunks, biomes: biomes, refs: refs, starts: given, time: time, border: border, below_zero: below_zero, .. } = job
         var starts = given
@@ -2456,7 +2549,7 @@ impl Worker {
                 ok => {},
                 err(t) => problems.push(Entry.warn("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}")),
             }
-        } else if problems.is_empty() {
+        } else if problems.is_empty() and not self.undecorated() {
             match decorate_structured(self.g, self.w, self.placer, mut starts, refs, mut r, self.seed) {
                 ok => {},
                 err(t) => problems.push(Entry.warn("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}")),
@@ -2644,6 +2737,7 @@ impl Worker {
             r.mobs = some(m)
         }
         var placed = false
+        var random_after: i64 = 0
         var start_back: Start? = none
         match what {
             Placement.Feature(_) => {
@@ -2681,6 +2775,7 @@ impl Worker {
                     ok(p) => placed = p,
                     err(t) => caught(t, "Couldn't place a template at {x}, {y}, {z}", mut problems, mut thrown),
                 }
+                random_after = placing.raw_seed()
             },
             Placement.Jigsaw(jp) => {
                 // Each pool element's piece, in a box without end, from the block given,
@@ -2744,7 +2839,7 @@ impl Worker {
         if let mobs = r.mobs.take() {
             numbered = mobs.live_numbered()
         }
-        return PlaceBack { placed: placed, done: done, random: random, problems: problems, start: start_back, wg_read: wg_read, logged: r.logged.copy(), thrown: thrown, numbered: numbered }
+        return PlaceBack { placed: placed, done: done, random: random, problems: problems, start: start_back, wg_read: wg_read, logged: r.logged.copy(), thrown: thrown, numbered: numbered, random_after: random_after }
     }
 
     // `JigsawPlacement.generateJigsaw`'s pieces, before they're placed (CAL-362): `addPieces` from
@@ -3884,7 +3979,10 @@ fn pack_section_wide(table: BlockStates, states_flat: List<u16>, base: usize, v0
 // it's placed with (CAL-370).
 fn template_settings(tp: TemplatePlacement) -> Settings {
     var s = Settings { mirror: tp.mirror, rotation: tp.rotation, known_shape: tp.strict, ignore_entities: tp.ignore_entities }
-    if tp.integrity < 1.0f32 {
+    if tp.one_random {
+        s.processors = [Processor.Rot { blocks: none, integrity: tp.integrity }]
+        s.has_random = true
+    } else if tp.integrity < 1.0f32 {
         s.processors = [Processor.Rot { blocks: none, integrity: tp.integrity }]
         s.has_random = true
         s.own_seed = some(if tp.seed == 0 { tp.millis } else { tp.seed })
@@ -3903,8 +4001,8 @@ fn started(pieces: own List<Piece>, cx: i32, cz: i32, random: own TapedRandom) -
     return PlaceBack { placed: true, done: List<Placing>(), random: random, start: some(start), bounds: some(b) }
 }
 
-// `StructureStart.getBoundingBox`: the box about all its pieces', `encapsulatingBoxes` (CAL-362).
-fn start_bounds(start: Start) -> Bounds {
+/// `StructureStart.getBoundingBox`: the box about all its pieces', `encapsulatingBoxes` (CAL-362).
+pub fn start_bounds(start: Start) -> Bounds {
     var b = start.pieces[0].bb
     for p in start.pieces {
         b = Bounds { min_x: b.min_x.min(p.bb.min_x), min_y: b.min_y.min(p.bb.min_y), min_z: b.min_z.min(p.bb.min_z), max_x: b.max_x.max(p.bb.max_x), max_y: b.max_y.max(p.bb.max_y), max_z: b.max_z.max(p.bb.max_z) }

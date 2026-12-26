@@ -78,7 +78,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## packet_send
 
-Envía a una conexión un paquete construido por el plugin.
+Envía a una conexión un paquete construido por el plugin. En el ámbito del servidor sale en orden con los mensajes, títulos y menús de la misma llamada; desde una región o la instancia global, al empezar el siguiente tick.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## packet_intercept_for
 
-Activa o desactiva una interceptación del plugin de paquetes hacia el cliente para una conexión o para todas. Para todas incluye las futuras y borra los ajustes individuales. Al principio está activa para todas. Durante la carga solo se puede configurar para todas, fijando el estado inicial. En una llamada de red afecta a los paquetes enviados tras retornar; en los demás casos, a partir del siguiente tick. Devuelve `bad_handle` si la suscripción no es una interceptación saliente del plugin o la clave no es un identificador de conexión, y `stale_handle` si la conexión ya no existe.
+Activa o desactiva una interceptación del plugin de paquetes hacia el cliente para una conexión o para todas. Para todas incluye las futuras y borra los ajustes individuales. Al principio está activa para todas. Durante la carga solo se puede configurar para todas, fijando el estado inicial. En una llamada de red afecta a los paquetes enviados tras retornar; en el ámbito del servidor, a lo que se envía después en el orden de la llamada; en los demás casos, a partir del siguiente tick. Devuelve `bad_handle` si la suscripción no es una interceptación saliente del plugin o la clave no es un identificador de conexión, y `stale_handle` si la conexión ya no existe.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_info
 
-Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String) y `peer_port` (Int).
+Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) y, desde 1.27, `transferred` (Byte), si otro servidor envió aquí al cliente, `brand` (String), cómo se llama a sí mismo el cliente, ausente hasta que lo diga, `channels` (List de String), los canales de datos personalizados que anunció el cliente, y `options` (Compound), las opciones del propio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -623,5 +623,136 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
 | `chunk_x` | `i32` | La coordenada X del chunk, la X del bloque dividida entre 16 y redondeada hacia abajo. |
 | `chunk_z` | `i32` | La coordenada Z del chunk. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## channel_open
+
+Abre un canal de datos personalizados en juego, en cualquier momento, al terminar la llamada. A diferencia de uno de `channel_register`, puede tenerlo abierto cualquier número de plugins. Los clientes se enteran por `minecraft:register`, tanto los que están en el juego como los que entren, y lo que envían por él dispara `client_payload`. Un plugin que se desactiva o se recarga suelta sus canales. `conflict` para un canal que un plugin registró al cargar, `minecraft:register`, `minecraft:unregister` y el de Velocity.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.27 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `channel` | `str` | El ID del canal. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## channel_close
+
+Suelta un canal que el plugin abrió con `channel_open`. Los clientes se enteran cuando ningún plugin lo tiene abierto, salvo que alguno lo tenga abierto con `channel_open_quietly` y `at_join`. También suelta un canal de `channel_open_quietly`, y entonces ningún cliente se entera. Uno que no tenga abierto no cambia nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.27 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `channel` | `str` | El ID del canal. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_send_payload
+
+Envía a un jugador datos personalizados por un canal que el plugin abrió con `channel_open`, al terminar la llamada. Se descartan si el cliente no ha anunciado el canal, como indica `connection_info`, o si el plugin no lo tiene abierto en ese momento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.27 | region, global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `channel` | `str` | El ID del canal. |
+| `payload` | `bytes` | Los datos, hasta 1 MiB. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_go_on
+
+Suelta una conexión que este plugin retiene desde `connection_configured` o `login_profile`, al empezar el siguiente tick. El cliente sigue cuando ningún otro plugin lo retiene, y después de `login_profile` el controlador que lo retuvo recibe el evento otra vez. No hace nada con una conexión que este plugin no retiene.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.27 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_act
+
+Hace algo con una conexión en configuración o en juego al empezar el siguiente tick, en el orden de las llamadas. `show_dialog` recibe `dialog`, el ID de uno que tiene el servidor o uno entero, y sin él cierra el que esté abierto. `store_cookie` recibe `key` y `value`, una matriz de hasta 5120 bytes. `ask_cookie` recibe `key`, y la respuesta llega como `cookie_answer`. `show_links` recibe `links`, cada uno con un `type` de 0 a 9 o un `name`, y una `url`. `report_details` recibe `details`, hasta 32 textos por sus títulos, para los informes de fallos del cliente. `transfer` recibe `host` y `port`, y no dispara `player_transfer`. `disconnect` recibe `reason`, un componente de texto, y no dispara `player_kick`. `payload` recibe `channel`, que el plugin ha abierto con `channel_open`, y `payload`, una matriz de bytes, y se descarta si el cliente no ha anunciado el canal. `reset_chat` hace que un cliente en configuración olvide su chat firmado. `add_pack` recibe el `id` de un paquete de recursos, un UUID como cuatro enteros, su `url` y, si se quiere, `hash`, `required` y `prompt`, y lo que el cliente haga con él llega como `resource_pack_status`. `remove_pack` recibe un `id`, y sin él quita todos los paquetes. `transfer` y `disconnect` necesitan además `player_admin`, y `payload` necesita `modded_clients`. Lo que al final no se pueda hacer, como un diálogo que el servidor no tiene, queda en el registro.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.27 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión. |
+| `act` | `str` | Qué hacer. Otra palabra es `bad_argument`. |
+| `with` | `bytes` | Lo que recibe la acción, un compound NBT. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_mods
+
+Devuelve los mods que el cliente de `connection` dice tener, como una lista NBT binaria sin nombre de compounds con `id` (String) y `properties` (Compound), cada una un String por su ID. Los clientes desde 26.4 los envían al empezar la configuración. La lista está vacía para un cliente que no envió ninguno, lo que no significa que no los tenga.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.27 | net, region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión. |
+
+Resultado: `bytes`. Una lista NBT binaria sin nombre de compounds.
+
+## channel_open_quietly
+
+Abre un canal como `channel_open`, pero los clientes solo se enteran como en Paper. Nadie se entera cuando se abre o se cierra. Con `at_join`, cada cliente se entera al entrar: en un `minecraft:register` justo después de la marca en la configuración y en otro justo después del inicio de sesión en juego. Paper lo hace con los canales que escuchan sus plugins. Sin él no se entera ningún cliente, como con un canal por el que un plugin solo envía. Una llamada para un canal que el plugin ya tiene abierto, con cualquiera de las dos funciones, cambia cómo se enteran los clientes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `channel` | `str` | El ID del canal. |
+| `at_join` | `bool` | Si los clientes se enteran de él al entrar. |
 
 Devuelve 0 si la operación se completa correctamente.

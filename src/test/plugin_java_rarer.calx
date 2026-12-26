@@ -1,0 +1,1169 @@
+/// What few plugins ask of plain Java and WorldEdit does (CAL-2839): values bound for a thread, a cleaner, a
+/// handle that hands some of its arguments to another, iterators and spliterators of a plugin's own that give
+/// numbers, what a report says of the machine, XML, and `System.exit`. It runs as WebAssembly too.
+module test.plugin_java_rarer
+
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.java_probes.{build_converter, read_plugins, run_plugins, with_threads}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// A `ScopedValue` in two threads that stop in the middle, and one in another.
+const SCOPES: str = #"
+plugin bound_values
+ticks 6
+wasm
+main
+field USER Ljava/lang/ScopedValue; static
+method who ()V public static
+getstatic probe/Main.USER Ljava/lang/ScopedValue;
+invokevirtual java/lang/ScopedValue.get ()Ljava/lang/Object;
+show Ljava/lang/Object;
+return
+end
+method twice ()V public static
+invokestatic probe/Main.who ()V
+sleep 100
+invokestatic probe/Main.who ()V
+return
+end
+method bound (Ljava/lang/String;)Ljava/lang/ScopedValue$Carrier; public static
+getstatic probe/Main.USER Ljava/lang/ScopedValue;
+aload_0
+invokestatic java/lang/ScopedValue.where (Ljava/lang/ScopedValue;Ljava/lang/Object;)Ljava/lang/ScopedValue$Carrier;
+areturn
+end
+method ann ()V public static
+ldc text "Ann
+invokestatic probe/Main.bound (Ljava/lang/String;)Ljava/lang/ScopedValue$Carrier;
+lambda java/lang/Runnable.run () ()V static probe/Main.twice ()V ()V
+invokevirtual java/lang/ScopedValue$Carrier.run (Ljava/lang/Runnable;)V
+tell free
+return
+end
+method bob ()V public static
+ldc text "Bob
+invokestatic probe/Main.bound (Ljava/lang/String;)Ljava/lang/ScopedValue$Carrier;
+lambda java/lang/Runnable.run () ()V static probe/Main.twice ()V ()V
+invokevirtual java/lang/ScopedValue$Carrier.run (Ljava/lang/Runnable;)V
+return
+end
+method length ()Ljava/lang/Object; public static
+getstatic probe/Main.USER Ljava/lang/ScopedValue;
+invokevirtual java/lang/ScopedValue.get ()Ljava/lang/Object;
+checkcast java/lang/String
+invokevirtual java/lang/String.length ()I
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+areturn
+end
+endmain
+probe calling
+invokestatic java/lang/ScopedValue.newInstance ()Ljava/lang/ScopedValue;
+putstatic probe/Main.USER Ljava/lang/ScopedValue;
+ldc text "Carol
+invokestatic probe/Main.bound (Ljava/lang/String;)Ljava/lang/ScopedValue$Carrier;
+lambda java/lang/ScopedValue$CallableOp.call () ()Ljava/lang/Object; static probe/Main.length ()Ljava/lang/Object; ()Ljava/lang/Object;
+invokevirtual java/lang/ScopedValue$Carrier.call (Ljava/lang/ScopedValue$CallableOp;)Ljava/lang/Object;
+show Ljava/lang/Object;
+getstatic probe/Main.USER Ljava/lang/ScopedValue;
+invokevirtual java/lang/ScopedValue.isBound ()Z
+show Z
+getstatic probe/Main.USER Ljava/lang/ScopedValue;
+ldc text "nobody
+invokevirtual java/lang/ScopedValue.orElse (Ljava/lang/Object;)Ljava/lang/Object;
+show Ljava/lang/Object;
+want 5
+want false
+want nobody
+probe begins
+begin ann
+begin bob
+tell enabled
+want enabled
+want -- 1
+want Ann
+want Bob
+want -- 2
+want Ann
+want free
+want Bob
+"#
+
+/// What's cleaned by hand, and what's cleaned as nothing has it any more.
+const CLEANING: str = #"
+plugin cleaning
+ticks 4
+wasm
+main
+field CLEANER Ljava/lang/ref/Cleaner; static
+field one Ljava/lang/ref/Cleaner$Cleanable; static
+method done (Ljava/lang/String;)V public static
+aload_0
+say
+return
+end
+endmain
+probe by_hand
+invokestatic java/lang/ref/Cleaner.create ()Ljava/lang/ref/Cleaner;
+dup
+putstatic probe/Main.CLEANER Ljava/lang/ref/Cleaner;
+new java/lang/Object
+dup
+invokespecial java/lang/Object.<init> ()V
+ldc text "closed
+lambda java/lang/Runnable.run (Ljava/lang/String;) ()V static probe/Main.done (Ljava/lang/String;)V ()V
+invokevirtual java/lang/ref/Cleaner.register (Ljava/lang/Object;Ljava/lang/Runnable;)Ljava/lang/ref/Cleaner$Cleanable;
+dup
+invokeinterface java/lang/ref/Cleaner$Cleanable.clean ()V
+invokeinterface java/lang/ref/Cleaner$Cleanable.clean ()V
+want closed
+probe forgotten
+getstatic probe/Main.CLEANER Ljava/lang/ref/Cleaner;
+new java/lang/Object
+dup
+invokespecial java/lang/Object.<init> ()V
+ldc text "forgotten
+lambda java/lang/Runnable.run (Ljava/lang/String;) ()V static probe/Main.done (Ljava/lang/String;)V ()V
+invokevirtual java/lang/ref/Cleaner.register (Ljava/lang/Object;Ljava/lang/Runnable;)Ljava/lang/ref/Cleaner$Cleanable;
+putstatic probe/Main.one Ljava/lang/ref/Cleaner$Cleanable;
+tell enabled
+want enabled
+want -- 2
+want forgotten
+"#
+
+/// Interfaces of Java's that a plugin has classes for, and what they have by default.
+const NUMBERS: str = #"
+plugin numbers_of_its_own
+wasm
+class probe/Down implements java/util/PrimitiveIterator$OfInt
+field left I public
+method <init> (I)V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+aload_0
+iload_1
+putfield probe/Down.left I
+return
+end
+method hasNext ()Z public
+aload_0
+getfield probe/Down.left I
+ifeq none
+iconst_1
+ireturn
+label none
+iconst_0
+ireturn
+end
+method nextInt ()I public
+aload_0
+getfield probe/Down.left I
+aload_0
+dup
+getfield probe/Down.left I
+iconst_1
+isub
+putfield probe/Down.left I
+ireturn
+end
+endclass
+class probe/Evens extends java/util/Spliterators$AbstractIntSpliterator
+field at I public
+method <init> ()V public
+aload_0
+ldc2_w long 3
+bipush 16
+invokespecial java/util/Spliterators$AbstractIntSpliterator.<init> (JI)V
+return
+end
+method tryAdvance (Ljava/util/function/IntConsumer;)Z public
+aload_0
+getfield probe/Evens.at I
+bipush 6
+if_icmpge over
+aload_0
+dup
+getfield probe/Evens.at I
+iconst_2
+iadd
+putfield probe/Evens.at I
+aload_1
+aload_0
+getfield probe/Evens.at I
+invokeinterface java/util/function/IntConsumer.accept (I)V
+iconst_1
+ireturn
+label over
+iconst_0
+ireturn
+end
+endclass
+main
+method each (I)V public static
+iload_0
+show I
+return
+end
+method any (Ljava/lang/Object;)V public static
+aload_0
+show Ljava/lang/Object;
+return
+end
+endmain
+probe iterator_defaults
+new probe/Down
+dup
+iconst_4
+invokespecial probe/Down.<init> (I)V
+astore_0
+aload_0
+invokeinterface java/util/PrimitiveIterator$OfInt.next ()Ljava/lang/Integer;
+show Ljava/lang/Object;
+aload_0
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+show Ljava/lang/Object;
+aload_0
+lambda java/util/function/IntConsumer.accept () (I)V static probe/Main.each (I)V (I)V
+invokeinterface java/util/PrimitiveIterator$OfInt.forEachRemaining (Ljava/util/function/IntConsumer;)V
+want 4
+want 3
+want 2
+want 1
+probe spliterator_of_its_own
+new probe/Evens
+dup
+invokespecial probe/Evens.<init> ()V
+iconst_0
+invokestatic java/util/stream/StreamSupport.intStream (Ljava/util/Spliterator$OfInt;Z)Ljava/util/stream/IntStream;
+invokeinterface java/util/stream/IntStream.sum ()I
+show I
+new probe/Evens
+dup
+invokespecial probe/Evens.<init> ()V
+lambda java/util/function/Consumer.accept () (Ljava/lang/Object;)V static probe/Main.any (Ljava/lang/Object;)V (Ljava/lang/Object;)V
+invokeinterface java/util/Spliterator.forEachRemaining (Ljava/util/function/Consumer;)V
+want 12
+want 2
+want 4
+want 6
+probe streams_split
+iconst_1
+iconst_4
+invokestatic java/util/stream/IntStream.range (II)Ljava/util/stream/IntStream;
+invokeinterface java/util/stream/IntStream.spliterator ()Ljava/util/Spliterator$OfInt;
+astore_0
+aload_0
+invokeinterface java/util/Spliterator.getExactSizeIfKnown ()J
+show J
+aload_0
+lambda java/util/function/IntConsumer.accept () (I)V static probe/Main.each (I)V (I)V
+invokeinterface java/util/Spliterator$OfInt.forEachRemaining (Ljava/util/function/IntConsumer;)V
+want 3
+want 1
+want 2
+want 3
+"#
+
+/// Handles, a file's permissions, and the machine.
+const REST: str = #"
+plugin handles_and_beans
+wasm
+main
+method add (II)I public static
+iload_0
+iload_1
+iadd
+ireturn
+end
+method less (DD)D public static
+dload_0
+dload_2
+dsub
+dreturn
+end
+method length (Ljava/lang/String;)I public static
+aload_0
+invokevirtual java/lang/String.length ()I
+ireturn
+end
+method two (Ljava/lang/Class;)Ljava/lang/invoke/MethodType; public static
+aload_0
+aload_0
+iconst_1
+anewarray java/lang/Class
+dup
+iconst_0
+aload_0
+aastore
+invokestatic java/lang/invoke/MethodType.methodType (Ljava/lang/Class;Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;
+areturn
+end
+method handle (Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle; public static
+invokestatic java/lang/invoke/MethodHandles.lookup ()Ljava/lang/invoke/MethodHandles$Lookup;
+ldc class probe/Main
+aload_0
+aload_1
+invokevirtual java/lang/invoke/MethodHandles$Lookup.findStatic (Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;
+areturn
+end
+endmain
+probe collecting
+ldc text "add
+getstatic java/lang/Integer.TYPE Ljava/lang/Class;
+invokestatic probe/Main.two (Ljava/lang/Class;)Ljava/lang/invoke/MethodType;
+invokestatic probe/Main.handle (Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;
+iconst_1
+ldc text "length
+getstatic java/lang/Integer.TYPE Ljava/lang/Class;
+ldc class java/lang/String
+invokestatic java/lang/invoke/MethodType.methodType (Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;
+invokestatic probe/Main.handle (Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;
+invokestatic java/lang/invoke/MethodHandles.collectArguments (Ljava/lang/invoke/MethodHandle;ILjava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;
+dup
+show Ljava/lang/Object;
+bipush 10
+ldc text "four
+invokevirtual java/lang/invoke/MethodHandle.invokeExact (ILjava/lang/String;)I
+show I
+want MethodHandle(int,String)int
+want 14
+probe only_the_plugin_has_it
+invokestatic java/lang/invoke/MethodHandles.lookup ()Ljava/lang/invoke/MethodHandles$Lookup;
+ldc class java/util/function/DoubleBinaryOperator
+ldc text "applyAsDouble
+getstatic java/lang/Double.TYPE Ljava/lang/Class;
+invokestatic probe/Main.two (Ljava/lang/Class;)Ljava/lang/invoke/MethodType;
+invokevirtual java/lang/invoke/MethodHandles$Lookup.findVirtual (Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;
+lambda java/util/function/DoubleBinaryOperator.applyAsDouble () (DD)D static probe/Main.less (DD)D (DD)D
+ldc2_w double 5.5
+ldc2_w double 2.0
+invokevirtual java/lang/invoke/MethodHandle.invokeExact (Ljava/util/function/DoubleBinaryOperator;DD)D
+show D
+want 3.5
+probe only_static_methods
+ldc2_w double -1.5
+invokestatic org/bukkit/util/NumberConversions.floor (D)I
+show I
+ldc text "7
+invokestatic org/bukkit/util/NumberConversions.toDouble (Ljava/lang/Object;)D
+show D
+ldc text "a
+ldc text "b
+invokestatic net/kyori/adventure/key/Key.key (Ljava/lang/String;Ljava/lang/String;)Lnet/kyori/adventure/key/Key; interface
+invokestatic io/papermc/paper/registry/keys/EnchantmentKeys.create (Lnet/kyori/adventure/key/Key;)Lio/papermc/paper/registry/TypedKey;
+show Ljava/lang/Object;
+want -2
+want 7.0
+want TypedKeyImpl[key=a:b, registryKey=RegistryKeyImpl[key=minecraft:enchantment]]
+probe permissions
+ldc text "rw-------
+invokestatic java/nio/file/attribute/PosixFilePermissions.fromString (Ljava/lang/String;)Ljava/util/Set;
+invokestatic java/nio/file/attribute/PosixFilePermissions.asFileAttribute (Ljava/util/Set;)Ljava/nio/file/attribute/FileAttribute;
+dup
+invokeinterface java/nio/file/attribute/FileAttribute.name ()Ljava/lang/String;
+say
+invokeinterface java/nio/file/attribute/FileAttribute.value ()Ljava/lang/Object;
+checkcast java/util/Set
+invokeinterface java/util/Set.size ()I
+show I
+want posix:permissions
+want 2
+probe picture
+new java/awt/image/BufferedImage
+dup
+iconst_2
+iconst_2
+iconst_2
+invokespecial java/awt/image/BufferedImage.<init> (III)V
+astore_0
+aload_0
+iconst_1
+iconst_1
+ldc int -16776961
+invokevirtual java/awt/image/BufferedImage.setRGB (III)V
+new java/awt/image/BufferedImage
+dup
+iconst_4
+iconst_4
+iconst_1
+invokespecial java/awt/image/BufferedImage.<init> (III)V
+astore_1
+aload_1
+invokevirtual java/awt/image/BufferedImage.createGraphics ()Ljava/awt/Graphics2D;
+astore_2
+aload_2
+aload_0
+iconst_0
+iconst_0
+iconst_4
+iconst_4
+aconst_null
+invokevirtual java/awt/Graphics2D.drawImage (Ljava/awt/Image;IIIILjava/awt/image/ImageObserver;)Z
+show Z
+aload_2
+invokevirtual java/awt/Graphics2D.dispose ()V
+aload_1
+iconst_3
+iconst_2
+invokevirtual java/awt/image/BufferedImage.getRGB (II)I
+show I
+aload_1
+iconst_1
+iconst_1
+invokevirtual java/awt/image/BufferedImage.getRGB (II)I
+show I
+aload_1
+invokevirtual java/awt/image/BufferedImage.getHeight ()I
+show I
+want true
+want -16776961
+want -16777216
+want 4
+probe script
+new javax/script/ScriptException
+dup
+ldc text "it's wrong
+ldc text "craft.js
+bipush 7
+invokespecial javax/script/ScriptException.<init> (Ljava/lang/String;Ljava/lang/String;I)V
+athrow
+want javax.script.ScriptException: it's wrong in craft.js at line number 7
+probe machine
+invokestatic java/lang/management/ManagementFactory.getRuntimeMXBean ()Ljava/lang/management/RuntimeMXBean;
+invokeinterface java/lang/management/RuntimeMXBean.getSpecName ()Ljava/lang/String;
+say
+invokestatic java/lang/management/ManagementFactory.getOperatingSystemMXBean ()Ljava/lang/management/OperatingSystemMXBean;
+dup
+invokeinterface java/lang/management/OperatingSystemMXBean.getSystemLoadAverage ()D
+show D
+checkcast com/sun/management/OperatingSystemMXBean
+invokeinterface com/sun/management/OperatingSystemMXBean.getProcessCpuLoad ()D
+show D
+invokestatic java/lang/management/ManagementFactory.getGarbageCollectorMXBeans ()Ljava/util/List;
+iconst_0
+invokeinterface java/util/List.get (I)Ljava/lang/Object;
+checkcast java/lang/management/GarbageCollectorMXBean
+invokeinterface java/lang/management/GarbageCollectorMXBean.getName ()Ljava/lang/String;
+say
+invokestatic java/lang/management/ManagementFactory.getThreadMXBean ()Ljava/lang/management/ThreadMXBean;
+iconst_0
+iconst_0
+invokeinterface java/lang/management/ThreadMXBean.dumpAllThreads (ZZ)[Ljava/lang/management/ThreadInfo;
+iconst_0
+aaload
+dup
+invokevirtual java/lang/management/ThreadInfo.getThreadName ()Ljava/lang/String;
+say
+invokevirtual java/lang/management/ThreadInfo.getThreadState ()Ljava/lang/Thread$State;
+show Ljava/lang/Object;
+want Java Virtual Machine Specification
+want -1.0
+want -1.0
+want Calcite
+want Server thread
+want RUNNABLE
+"#
+
+/// A repository's metadata, as an update checker reads it, a node of the plugin's own in it, and all of it written.
+const XML: str = #"
+plugin reads_xml
+wasm
+main
+method read (Ljava/lang/String;)Lorg/w3c/dom/Document; public static
+invokestatic javax/xml/parsers/DocumentBuilderFactory.newInstance ()Ljavax/xml/parsers/DocumentBuilderFactory;
+invokevirtual javax/xml/parsers/DocumentBuilderFactory.newDocumentBuilder ()Ljavax/xml/parsers/DocumentBuilder;
+new java/io/ByteArrayInputStream
+dup
+aload_0
+invokevirtual java/lang/String.getBytes ()[B
+invokespecial java/io/ByteArrayInputStream.<init> ([B)V
+invokevirtual javax/xml/parsers/DocumentBuilder.parse (Ljava/io/InputStream;)Lorg/w3c/dom/Document;
+areturn
+end
+method shows ()V public static
+ldc text "<metadata><latest of='a'>2.1</latest></metadata>
+invokestatic probe/Main.read (Ljava/lang/String;)Lorg/w3c/dom/Document;
+astore_0
+aload_0
+ldc text "latest
+invokeinterface org/w3c/dom/Document.getElementsByTagName (Ljava/lang/String;)Lorg/w3c/dom/NodeList;
+astore_1
+aload_1
+invokeinterface org/w3c/dom/NodeList.getLength ()I
+show I
+aload_1
+iconst_0
+invokeinterface org/w3c/dom/NodeList.item (I)Lorg/w3c/dom/Node;
+checkcast org/w3c/dom/Element
+astore_2
+aload_2
+invokeinterface org/w3c/dom/Element.getTextContent ()Ljava/lang/String;
+say
+aload_2
+ldc text "of
+invokeinterface org/w3c/dom/Element.getAttribute (Ljava/lang/String;)Ljava/lang/String;
+say
+aload_2
+invokeinterface org/w3c/dom/Node.getParentNode ()Lorg/w3c/dom/Node;
+aload_0
+ldc text "own
+invokeinterface org/w3c/dom/Document.createElement (Ljava/lang/String;)Lorg/w3c/dom/Element;
+invokeinterface org/w3c/dom/Node.appendChild (Lorg/w3c/dom/Node;)Lorg/w3c/dom/Node;
+show Ljava/lang/Object;
+new java/io/StringWriter
+dup
+invokespecial java/io/StringWriter.<init> ()V
+astore_3
+invokestatic javax/xml/transform/TransformerFactory.newInstance ()Ljavax/xml/transform/TransformerFactory;
+invokevirtual javax/xml/transform/TransformerFactory.newTransformer ()Ljavax/xml/transform/Transformer;
+new javax/xml/transform/dom/DOMSource
+dup
+aload_0
+invokespecial javax/xml/transform/dom/DOMSource.<init> (Lorg/w3c/dom/Node;)V
+new javax/xml/transform/stream/StreamResult
+dup
+aload_3
+invokespecial javax/xml/transform/stream/StreamResult.<init> (Ljava/io/Writer;)V
+invokevirtual javax/xml/transform/Transformer.transform (Ljavax/xml/transform/Source;Ljavax/xml/transform/Result;)V
+aload_3
+invokevirtual java/io/StringWriter.toString ()Ljava/lang/String;
+say
+label from
+ldc text "<a>
+invokestatic probe/Main.read (Ljava/lang/String;)Lorg/w3c/dom/Document;
+pop
+label to
+return
+label wrong
+show Ljava/lang/Object;
+return
+catch from to wrong org/xml/sax/SAXException
+end
+endmain
+probe xml
+invokestatic probe/Main.shows ()V
+want 1
+want 2.1
+want a
+want [own: null]
+want <?xml version="1.0" encoding="UTF-8" standalone="no"?><metadata><latest of="a">2.1</latest><own/></metadata>
+want org.xml.sax.SAXParseException; lineNumber: 1; columnNumber: 4; XML document structures must start and end within the same entity.
+"#
+
+/// `System.exit` in a thread, with a `finally`, a `catch` and a monitor around it, of which nothing runs any more. The
+/// plugin's other thread goes on, gets the monitor, and tells the server so once more, which only ends it as well.
+const EXITS: str = #"
+plugin leaves
+ticks 6
+wasm
+log
+main
+field LOCK Ljava/lang/Object; static
+method inner ()V public static
+getstatic probe/Main.LOCK Ljava/lang/Object;
+astore_0
+aload_0
+monitorenter
+label from
+tell leaving
+iconst_3
+invokestatic java/lang/System.exit (I)V
+tell came back
+aload_0
+monitorexit
+label to
+return
+label finally
+astore_1
+tell finally
+aload_0
+monitorexit
+aload_1
+athrow
+catch from to finally any
+end
+method goes ()V public static
+label from
+invokestatic probe/Main.inner ()V
+tell went on
+label to
+return
+label caught
+show Ljava/lang/Object;
+return
+catch from to caught java/lang/Throwable
+end
+method stays ()V public static
+sleep 100
+getstatic probe/Main.LOCK Ljava/lang/Object;
+astore_0
+aload_0
+monitorenter
+tell still here
+aload_0
+monitorexit
+invokestatic java/lang/Runtime.getRuntime ()Ljava/lang/Runtime;
+iconst_0
+invokevirtual java/lang/Runtime.halt (I)V
+tell came back
+return
+end
+endmain
+probe begins
+new java/lang/Object
+dup
+invokespecial java/lang/Object.<init> ()V
+putstatic probe/Main.LOCK Ljava/lang/Object;
+begin goes
+begin stays
+want -- 1
+want leaving
+want log WARN [Probe] System.exit stops the server, with the exit code 3
+want run stop
+want -- 2
+want still here
+"#
+
+/// Generators of a plugin's own: a `Random` whose bits are its own, and a `RandomGenerator` that only has `nextLong`.
+const RANDOMS: str = #"
+plugin own_randoms
+wasm
+class probe/Counting extends java/util/Random
+field n I
+method <init> (J)V public
+aload_0
+lload_1
+invokespecial java/util/Random.<init> (J)V
+return
+end
+method setSeed (J)V public
+aload_0
+lload_1
+l2i
+putfield probe/Counting.n I
+return
+end
+method next (I)I protected
+aload_0
+aload_0
+getfield probe/Counting.n I
+iconst_1
+iadd
+putfield probe/Counting.n I
+aload_0
+getfield probe/Counting.n I
+ireturn
+end
+endclass
+class probe/Quarter implements java/util/random/RandomGenerator
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method nextLong ()J public
+ldc2_w long 4611686018427387904
+lreturn
+end
+endclass
+main
+method list ()Ljava/util/List; static
+new java/util/ArrayList
+dup
+iconst_1
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+iconst_2
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+iconst_3
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+iconst_4
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+invokestatic java/util/List.of (Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+invokespecial java/util/ArrayList.<init> (Ljava/util/Collection;)V
+areturn
+end
+endmain
+probe bits
+new probe/Counting
+dup
+ldc2_w long 40
+invokespecial probe/Counting.<init> (J)V
+astore_0
+aload_0
+invokevirtual java/util/Random.nextInt ()I
+show I
+aload_0
+bipush 10
+invokevirtual java/util/Random.nextInt (I)I
+show I
+aload_0
+invokevirtual java/util/Random.nextLong ()J
+show J
+aload_0
+bipush 100
+sipush 200
+invokevirtual java/util/Random.nextInt (II)I
+show I
+aload_0
+invokevirtual java/util/Random.nextBoolean ()Z
+show Z
+aload_0
+lconst_1
+invokevirtual java/util/Random.setSeed (J)V
+aload_0
+invokeinterface java/util/random/RandomGenerator.nextInt ()I
+show I
+want 41
+want 2
+want 184683593772
+want 122
+want true
+want 2
+probe generator
+new probe/Quarter
+dup
+invokespecial probe/Quarter.<init> ()V
+astore_0
+aload_0
+invokeinterface java/util/random/RandomGenerator.nextInt ()I
+show I
+aload_0
+invokeinterface java/util/random/RandomGenerator.nextDouble ()D
+show D
+aload_0
+bipush 10
+invokeinterface java/util/random/RandomGenerator.nextInt (I)I
+show I
+aload_0
+invokestatic java/util/Random.from (Ljava/util/random/RandomGenerator;)Ljava/util/Random;
+invokevirtual java/util/Random.nextDouble ()D
+show D
+invokestatic probe/Main.list ()Ljava/util/List;
+astore_1
+aload_1
+aload_0
+invokestatic java/util/Collections.shuffle (Ljava/util/List;Ljava/util/random/RandomGenerator;)V
+aload_1
+show Ljava/lang/Object;
+want 1073741824
+want 0.25
+want 2
+want 0.25
+want [2, 4, 3, 1]
+probe named
+ldc text "L64X128MixRandom
+invokestatic java/util/random/RandomGenerator.of (Ljava/lang/String;)Ljava/util/random/RandomGenerator;
+iconst_1
+invokeinterface java/util/random/RandomGenerator.nextInt (I)I
+show I
+invokestatic java/util/random/RandomGenerator.getDefault ()Ljava/util/random/RandomGenerator;
+ldc2_w long 7
+ldc2_w long 8
+invokeinterface java/util/random/RandomGenerator.nextLong (JJ)J
+show J
+new java/util/Random
+dup
+ldc2_w long 42
+invokespecial java/util/Random.<init> (J)V
+astore_0
+aload_0
+bipush 100
+invokeinterface java/util/random/RandomGenerator.nextInt (I)I
+show I
+aload_0
+bipush 100
+invokeinterface java/util/random/RandomGenerator.nextInt (I)I
+show I
+want 0
+want 7
+want 30
+want 63
+"#
+
+/// An executor of a plugin's own that makes futures of its own, as Guava's do.
+const FUTURES: str = #"
+plugin own_futures
+class probe/Four implements java/util/concurrent/Callable java/lang/Runnable
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method call ()Ljava/lang/Object; public
+iconst_4
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+areturn
+end
+method run ()V public
+return
+end
+endclass
+class probe/Told extends java/util/concurrent/FutureTask
+method <init> (Ljava/util/concurrent/Callable;)V public
+aload_0
+aload_1
+invokespecial java/util/concurrent/FutureTask.<init> (Ljava/util/concurrent/Callable;)V
+return
+end
+endclass
+class probe/Now extends java/util/concurrent/AbstractExecutorService
+method <init> ()V public
+aload_0
+invokespecial java/util/concurrent/AbstractExecutorService.<init> ()V
+return
+end
+method execute (Ljava/lang/Runnable;)V public
+aload_1
+invokeinterface java/lang/Runnable.run ()V
+return
+end
+method newTaskFor (Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture; protected
+new probe/Told
+dup
+aload_1
+invokespecial probe/Told.<init> (Ljava/util/concurrent/Callable;)V
+areturn
+end
+endclass
+main
+method now ()Lprobe/Now; static
+new probe/Now
+dup
+invokespecial probe/Now.<init> ()V
+areturn
+end
+method four ()Lprobe/Four; static
+new probe/Four
+dup
+invokespecial probe/Four.<init> ()V
+areturn
+end
+method kind (Ljava/lang/Object;)Ljava/lang/String; static
+aload_0
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+invokevirtual java/lang/Class.getName ()Ljava/lang/String;
+areturn
+end
+endmain
+probe a_call_makes_its_own
+invokestatic probe/Main.now ()Lprobe/Now;
+invokestatic probe/Main.four ()Lprobe/Four;
+invokevirtual probe/Now.submit (Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;
+astore_0
+aload_0
+invokestatic probe/Main.kind (Ljava/lang/Object;)Ljava/lang/String;
+say
+aload_0
+invokeinterface java/util/concurrent/Future.get ()Ljava/lang/Object;
+show Ljava/lang/Object;
+want probe.Told
+want 4
+probe a_runnable_makes_javas
+invokestatic probe/Main.now ()Lprobe/Now;
+invokestatic probe/Main.four ()Lprobe/Four;
+invokevirtual probe/Now.submit (Ljava/lang/Runnable;)Ljava/util/concurrent/Future;
+invokestatic probe/Main.kind (Ljava/lang/Object;)Ljava/lang/String;
+say
+want java.util.concurrent.FutureTask
+probe all_of_them_are_its_own
+invokestatic probe/Main.now ()Lprobe/Now;
+invokestatic probe/Main.four ()Lprobe/Four;
+invokestatic probe/Main.four ()Lprobe/Four;
+invokestatic java/util/List.of (Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List; interface
+invokevirtual probe/Now.invokeAll (Ljava/util/Collection;)Ljava/util/List;
+iconst_1
+invokeinterface java/util/List.get (I)Ljava/lang/Object;
+astore_0
+aload_0
+invokestatic probe/Main.kind (Ljava/lang/Object;)Ljava/lang/String;
+say
+aload_0
+checkcast java/util/concurrent/Future
+invokeinterface java/util/concurrent/Future.get ()Ljava/lang/Object;
+show Ljava/lang/Object;
+want probe.Told
+want 4
+"#
+
+// One that asks where worlds are, whose owner has to hear that it can read what every player has.
+const ASKS_FOR_WORLDS: str = #"
+plugin asks_for_worlds
+reports it asks for world_files, since it asks where the files of worlds are
+probe where_worlds_are
+invokestatic org/bukkit/Bukkit.getWorldContainer ()Ljava/io/File;
+invokevirtual java/io/File.getPath ()Ljava/lang/String;
+say
+want .
+"#
+
+// `AbstractList.modCount`, which Kotlin's own lists count in: read as a field of `AbstractList` and of the class itself.
+const COUNTED: str = #"
+plugin counted_lists
+class probe/Row extends java/util/AbstractList
+field own I
+field size I
+field all [Ljava/lang/Object;
+method <init> ()V public
+aload_0
+invokespecial java/util/AbstractList.<init> ()V
+aload_0
+bipush 77
+putfield probe/Row.own I
+aload_0
+bipush 8
+anewarray java/lang/Object
+putfield probe/Row.all [Ljava/lang/Object;
+return
+end
+method size ()I public
+aload_0
+getfield probe/Row.size I
+ireturn
+end
+method get (I)Ljava/lang/Object; public
+aload_0
+getfield probe/Row.all [Ljava/lang/Object;
+iload_1
+aaload
+areturn
+end
+method grown (I)V
+aload_0
+dup
+getfield probe/Row.modCount I
+iconst_1
+iadd
+putfield probe/Row.modCount I
+aload_0
+dup
+getfield probe/Row.size I
+iload_1
+iadd
+putfield probe/Row.size I
+return
+end
+method add (ILjava/lang/Object;)V public
+aload_0
+getfield probe/Row.all [Ljava/lang/Object;
+iload_1
+aload_0
+getfield probe/Row.all [Ljava/lang/Object;
+iload_1
+iconst_1
+iadd
+aload_0
+getfield probe/Row.size I
+iload_1
+isub
+invokestatic java/lang/System.arraycopy (Ljava/lang/Object;ILjava/lang/Object;II)V
+aload_0
+getfield probe/Row.all [Ljava/lang/Object;
+iload_1
+aload_2
+aastore
+aload_0
+iconst_1
+invokevirtual probe/Row.grown (I)V
+return
+end
+method remove (I)Ljava/lang/Object; public
+aload_0
+getfield probe/Row.all [Ljava/lang/Object;
+iload_1
+aaload
+astore_2
+aload_0
+getfield probe/Row.all [Ljava/lang/Object;
+iload_1
+iconst_1
+iadd
+aload_0
+getfield probe/Row.all [Ljava/lang/Object;
+iload_1
+aload_0
+getfield probe/Row.size I
+iload_1
+isub
+iconst_1
+isub
+invokestatic java/lang/System.arraycopy (Ljava/lang/Object;ILjava/lang/Object;II)V
+aload_0
+iconst_m1
+invokevirtual probe/Row.grown (I)V
+aload_2
+areturn
+end
+endclass
+class probe/Longer extends probe/Row
+field more I
+method <init> ()V public
+aload_0
+invokespecial probe/Row.<init> ()V
+aload_0
+iconst_5
+putfield probe/Longer.more I
+return
+end
+method count ()I public
+aload_0
+getfield probe/Longer.modCount I
+ireturn
+end
+endclass
+class probe/Held extends java/util/ArrayList
+method <init> ()V public
+aload_0
+invokespecial java/util/ArrayList.<init> ()V
+return
+end
+method count ()I public
+aload_0
+getfield probe/Held.modCount I
+ireturn
+end
+endclass
+main
+method count (Ljava/util/AbstractList;)I static
+aload_0
+getfield java/util/AbstractList.modCount I
+ireturn
+end
+method three (Ljava/util/List;)Ljava/util/List; static
+aload_0
+ldc text "a
+invokeinterface java/util/List.add (Ljava/lang/Object;)Z
+pop
+aload_0
+ldc text "b
+invokeinterface java/util/List.add (Ljava/lang/Object;)Z
+pop
+aload_0
+ldc text "c
+invokeinterface java/util/List.add (Ljava/lang/Object;)Z
+pop
+aload_0
+areturn
+end
+endmain
+probe goes_over
+new probe/Longer
+dup
+invokespecial probe/Longer.<init> ()V
+astore_0
+aload_0
+invokestatic probe/Main.three (Ljava/util/List;)Ljava/util/List;
+show Ljava/lang/Object;
+aload_0
+invokestatic probe/Main.count (Ljava/util/AbstractList;)I
+show I
+aload_0
+invokevirtual probe/Longer.iterator ()Ljava/util/Iterator;
+astore_1
+aload_1
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+show Ljava/lang/Object;
+aload_1
+invokeinterface java/util/Iterator.remove ()V
+aload_1
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+show Ljava/lang/Object;
+aload_0
+invokevirtual probe/Longer.count ()I
+show I
+aload_0
+getfield probe/Row.own I
+show I
+aload_0
+getfield probe/Longer.more I
+show I
+aload_0
+ldc text "z
+invokevirtual probe/Longer.add (Ljava/lang/Object;)Z
+pop
+aload_1
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+show Ljava/lang/Object;
+want [a, b, c]
+want 3
+want a
+want b
+want 4
+want 77
+want 5
+want java.util.ConcurrentModificationException
+probe a_part
+new probe/Row
+dup
+invokespecial probe/Row.<init> ()V
+astore_0
+aload_0
+invokestatic probe/Main.three (Ljava/util/List;)Ljava/util/List;
+iconst_1
+iconst_3
+invokeinterface java/util/List.subList (II)Ljava/util/List;
+astore_1
+aload_1
+ldc text "x
+invokeinterface java/util/List.add (Ljava/lang/Object;)Z
+pop
+aload_1
+show Ljava/lang/Object;
+aload_0
+show Ljava/lang/Object;
+aload_0
+invokestatic probe/Main.count (Ljava/util/AbstractList;)I
+show I
+aload_0
+iconst_0
+invokevirtual probe/Row.remove (I)Ljava/lang/Object;
+pop
+aload_1
+invokeinterface java/util/List.size ()I
+show I
+want [b, c, x]
+want [a, b, c, x]
+want 4
+want java.util.ConcurrentModificationException
+probe an_array_list
+new probe/Held
+dup
+invokespecial probe/Held.<init> ()V
+astore_0
+aload_0
+invokestatic probe/Main.three (Ljava/util/List;)Ljava/util/List;
+pop
+aload_0
+invokevirtual probe/Held.count ()I
+show I
+aload_0
+iconst_0
+ldc text "z
+invokevirtual probe/Held.set (ILjava/lang/Object;)Ljava/lang/Object;
+pop
+aload_0
+iconst_0
+invokevirtual probe/Held.remove (I)Ljava/lang/Object;
+pop
+aload_0
+invokevirtual probe/Held.count ()I
+show I
+want 3
+want 4
+"#
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let plugins = read_plugins(with_threads("{SCOPES}\n{CLEANING}\n{NUMBERS}\n{REST}\n{XML}\n{RANDOMS}\n{FUTURES}\n{EXITS}\n{ASKS_FOR_WORLDS}\n{COUNTED}"))
+    let report = run_plugins(calx, converter, dir, plugins, has_wasm_ld())
+    for w in report.waiting {
+        println(w)
+    }
+    assert(report.wrong.is_empty(), "{report.wrong.len()} wrong:\n{report.wrong.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

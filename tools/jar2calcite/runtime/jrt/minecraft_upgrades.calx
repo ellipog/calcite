@@ -1,0 +1,123 @@
+module jrt.minecraft_upgrades
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{DATA_FIX_TYPE, ILLEGAL_STATE_EXCEPTION, INT_ARRAY, JSON_PARSE_EXCEPTION, NO_SUCH_METHOD_ERROR, WORLD_FIXER}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{constant, constant_name}
+import jrt.minecraft_codecs.{is_for_nbt}
+import jrt.minecraft_nbt.{new_tag, tag_in}
+import jrt.minecraft_nbt_ops.{instance}
+import jrt.vm.{Vm, absent}
+import std.nbt.{Tag, encode_any}
+
+// What brings the data of an older version of Minecraft up to this one, as a schematic from then has it.
+// The server does it, as it does for its own older worlds.
+
+/// The type a piece of data is of.
+//@ net/minecraft/util/datafix/fixes/References.*:Lcom/mojang/datafixers/DSL$TypeReference;
+pub fn type_named(vm: mut Vm, field: String) -> Ref ! Thrown {
+    return try constant(mut vm, DATA_FIX_TYPE, field)
+}
+
+//@ calcite/DataFixType.typeName()Ljava/lang/String;
+//@ calcite/DataFixType.toString()Ljava/lang/String;
+pub fn type_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = (try constant_name(vm, this)).to_lower_root()
+    return vm.new_text(name)
+}
+
+//@ net/minecraft/util/datafix/DataFixers.getDataFixer()Lcom/mojang/datafixers/DataFixer;
+pub fn data_fixer(vm: mut Vm) -> Ref {
+    return vm.single(WORLD_FIXER)
+}
+
+/// What's as new as it's wanted comes back as it is.
+//@ calcite/WorldFixer.update(Lcom/mojang/datafixers/DSL$TypeReference;Lcom/mojang/serialization/Dynamic;II)Lcom/mojang/serialization/Dynamic;
+pub fn update(vm: mut Vm, _this: Ref, type_of: Ref, data: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    try vm.not_null(type_of)
+    try vm.not_null(data)
+    if from >= to {
+        return data
+    }
+    let now = vm.host.data_version()
+    if to != now {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "com.mojang.datafixers.DataFixer.update: Calcite brings data up to version {now}, and not only to {to}")
+    }
+    let said = try (vm.hooks.type_name)(mut vm, type_of)
+    let kind = try vm.text(said)
+    let ops = try (vm.hooks.dynamic_ops)(mut vm, data)
+    let nbt = instance(mut vm)
+    let is_nbt = try is_for_nbt(mut vm, ops)
+    let given = if is_nbt { data } else { try (vm.hooks.convert_dynamic)(mut vm, data, nbt) }
+    let value = try (vm.hooks.dynamic_value)(mut vm, given)
+    let old = try tag_in(vm, value)
+    let upgraded = try brought_up(mut vm, kind, old, from)
+    let made = try new_tag(mut vm, upgraded)
+    if is_nbt {
+        return try (vm.hooks.new_dynamic)(mut vm, ops, made)
+    }
+    let whole = try (vm.hooks.new_dynamic)(mut vm, nbt, made)
+    return try (vm.hooks.convert_dynamic)(mut vm, whole, ops)
+}
+
+// How much the server takes at once.
+const MOST_BYTES: usize = 1048576
+
+// The piece as this version has it, or as it was where it isn't one of its kind. An ID by itself goes to the
+// server in a compound.
+fn brought_up(vm: mut Vm, kind: String, piece: Tag, from: i32) -> Tag ! Thrown {
+    let done = match kind {
+        "block_state" | "block_entity" | "entity" | "chunk" | "player" | "structure" => vm.host.bags.upgrade_piece(kind, piece, from),
+        "entity_tree" => vm.host.bags.upgrade_piece("entity", piece, from),
+        "item_stack" => vm.host.bags.upgrade(piece, from),
+        "item_name" | "biome" => {
+            var held = LinkedMap<String, Tag>()
+            held.insert("id", piece.copy())
+            let whole = vm.host.bags.upgrade_piece(kind, Tag.Compound(held), from) ?? Tag.End
+            if let Compound(m) = whole {
+                if let id = m.find("id") { some(id.copy()) } else { none }
+            } else {
+                none
+            }
+        },
+        _ => fail vm.raise(NO_SUCH_METHOD_ERROR, "com.mojang.datafixers.DataFixer.update: Calcite can't bring a {kind} of an older version up to date for a plugin"),
+    }
+    if let tag = done {
+        return tag.copy()
+    }
+    // What a piece grows by on the way isn't known here, so a large one may be too large either way.
+    var bytes: List<u8> = []
+    encode_any(piece, mut bytes)
+    if bytes.len() > MOST_BYTES / 2 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "this {kind} of data version {from} can't be brought up to date: there's too much in it")
+    }
+    return piece.copy()
+}
+
+//@ calcite/WorldFixer.getSchema(I)Lcom/mojang/datafixers/schemas/Schema;
+pub fn schema(vm: mut Vm, _this: Ref, _version: i32) -> Ref ! Thrown {
+    return try absent(mut vm, "com.mojang.datafixers.DataFixer.getSchema: Calcite doesn't tell plugins what data of older versions was like")
+}
+
+/// A UUID as Minecraft saves one since 1.16: four numbers, the highest first.
+//@ net/minecraft/core/UUIDUtil.uuidToIntArray(Ljava/util/UUID;)[I
+pub fn uuid_numbers(vm: mut Vm, id: Ref) -> Ref ! Thrown {
+    let (high, low) = (try vm.get_l(id, 0), vm.peek_l(id, 1))
+    let all: List<i32> = [i32.wrap(high >> 32), i32.wrap(high), i32.wrap(low >> 32), i32.wrap(low)]
+    return vm.new_with(INT_ARRAY, Data.Ints(all))
+}
+
+//@ net/minecraft/world/item/DyeColor.getId()I
+pub fn dye_number(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+/// What JSON says, as an object of a class.
+//@ net/minecraft/util/GsonHelper.fromJson(Lcom/google/gson/Gson;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;
+pub fn from_json(vm: mut Vm, gson: Ref, json: Ref, class: Ref) -> Ref ! Thrown {
+    let made = try (vm.hooks.gson_from_json)(mut vm, gson, json, class)
+    if made == NULL {
+        fail vm.raise(JSON_PARSE_EXCEPTION, "JSON data was null or empty")
+    }
+    return made
+}

@@ -78,6 +78,26 @@ pub struct Opening {
     /// The block entity at `at` a lectern's menu opened on, by its openers' ID, which must still
     /// be the one there for it to stay open, `stillValidBlockEntity` (CAL-1168).
     pub at_id: u64 = 0
+    /// What else has its slots, for one a plugin opened over them, and how many it shows (CAL-2835).
+    pub bag: OpenBag? = none
+    pub bag_slots: usize = 0
+    /// What plugins tell this opening from another by, 0 until it has one.
+    pub number: i64 = 0
+    /// Whether it stays open wherever the player goes and whatever becomes of its block.
+    pub free: bool = false
+    /// Whether what's in its own slots is the plugin's that opened it, and gone as it closes (D2932).
+    pub keeps: bool = false
+    /// What a plugin has it open with in its own slots.
+    pub fills: List<Tag?> = List<Tag?>()
+}
+
+/// Slots a plugin can open a menu over that no block or entity has (CAL-2835): a container of its
+/// own, by its slot in the load order, its reload epoch and the number it gave it; or a player's
+/// inventory or ender chest, by their UUID's halves.
+pub enum OpenBag {
+    Container(u32, u64, i64)
+    Player(i64, i64)
+    Ender(i64, i64)
 }
 
 impl Opening {
@@ -88,6 +108,7 @@ impl Opening {
     /// result, 3, or an enchanting table's item and lapis, 2, or a smithing table's or a loom's
     /// inputs and result, 4 (CAL-338); a hopper minecart's 5 (CAL-388).
     pub fn slots(self) -> usize {
+        if self.bag != none { return self.bag_slots }
         if self.ender or self.vehicle != none {
             return if self.kind == HOPPER_MENU { 5usize } else { 27usize }
         }
@@ -447,7 +468,7 @@ fn lid_room(facing: i32, x: i32, y: i32, z: i32) -> Aabb {
 /// being the network's; for a lectern, its `Book` (CAL-229).
 pub fn items_of<R: BlockAccess>(r: R, o: Opening) -> List<Tag?> {
     var out = List<Tag?>()
-    if o.ender or o.vehicle != none {
+    if o.ender or o.vehicle != none or o.bag != none {
         return out
     }
     if o.kind == LECTERN_MENU {
@@ -666,11 +687,11 @@ fn increment<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L,
     }
     level.set_openers(x, y, z, o)
     if previous == 0 {
-        try opened(f, mut level, state, x, y, z, true)
+        if not o.held { try opened(f, mut level, state, x, y, z, true) }
         try post(f, mut level, String("minecraft:container_open"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, who, none)
         level.schedule_block(f.block(state), x, y, z, 5, 0)
     }
-    try count_changed(f, mut level, state, x, y, z, previous, o.count)
+    try count_changed(f, mut level, state, x, y, z, o.seen() - 1, o.seen())
 }
 
 // `decrementOpeners`: one fewer has it open; the last plays its closing, `onClose`, and the most
@@ -689,10 +710,30 @@ fn decrement<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L,
     }
     level.set_openers(x, y, z, o)
     if o.count == 0 {
-        try opened(f, mut level, state, x, y, z, false)
+        if not o.held { try opened(f, mut level, state, x, y, z, false) }
         try post(f, mut level, String("minecraft:container_close"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, who, none)
     }
-    try count_changed(f, mut level, state, x, y, z, previous, o.count)
+    try count_changed(f, mut level, state, x, y, z, o.seen() + 1, o.seen())
+}
+
+/// Holds the lid of the container `state` at x, y, z open for a plugin, or lets it go, with its sound
+/// where nobody has it open and what its lid shows (CAL-2839). Nothing for a block without a lid.
+pub fn hold_open<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, open: bool) ! Thrown {
+    let kind = f.block_entity_kind(f.block(state)) ?? String()
+    let is_shulker = kind == "minecraft:shulker_box"
+    if not is_shulker and not counted(kind) { return }
+    var o = level.openers(x, y, z)
+    if o.held == open { return }
+    let before = o.seen()
+    o.held = open
+    level.set_openers(x, y, z, o)
+    if is_shulker {
+        level.block_event(x, y, z, f.block(state), 1, o.seen())
+        if o.count <= 0 { shulker_sound(mut level, x, y, z, open) }
+        return
+    }
+    if o.count == 0 { try opened(f, mut level, state, x, y, z, open) }
+    try count_changed(f, mut level, state, x, y, z, before, o.seen())
 }
 
 /// `ChestBlockEntity.recheckOpen`, `BarrelBlockEntity`'s and `EnderChestBlockEntity`'s, as the
@@ -714,14 +755,14 @@ pub fn recheck<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut 
     level.set_openers(x, y, z, o)
     if previous != found {
         if found != 0 and previous == 0 {
-            try opened(f, mut level, state, x, y, z, true)
+            if not o.held { try opened(f, mut level, state, x, y, z, true) }
             try post(f, mut level, String("minecraft:container_open"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, none)
         } else if found == 0 {
-            try opened(f, mut level, state, x, y, z, false)
+            if not o.held { try opened(f, mut level, state, x, y, z, false) }
             try post(f, mut level, String("minecraft:container_close"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, none)
         }
     }
-    try count_changed(f, mut level, state, x, y, z, previous, found)
+    try count_changed(f, mut level, state, x, y, z, previous + o.seen() - found, o.seen())
     if found > 0 {
         level.schedule_block(f.block(state), x, y, z, 5, 0)
     }
@@ -818,14 +859,18 @@ fn shulker_opened<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: m
         o.count -= 1
     }
     level.set_openers(x, y, z, o)
-    level.block_event(x, y, z, f.block(state), 1, o.count)
+    level.block_event(x, y, z, f.block(state), 1, o.seen())
     if (open and o.count == 1) or (not open and o.count <= 0) {
         // `CONTAINER_OPEN` or `CONTAINER_CLOSE` made by `who`, then its sound (CAL-275).
         try post(f, mut level, String(if open { "minecraft:container_open" } else { "minecraft:container_close" }), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, who, none)
-        let sound = if open { "block.shulker_box.open" } else { "block.shulker_box.close" }
-        let pitch = level.next_float() * 0.1f32 + 0.9f32
-        level.play_sound_at(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, String(sound), 0.5f32, pitch)
+        if not o.held { shulker_sound(mut level, x, y, z, open) }
     }
+}
+
+fn shulker_sound<L: BlockLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, open: bool) {
+    let sound = if open { "block.shulker_box.open" } else { "block.shulker_box.close" }
+    let pitch = level.next_float() * 0.1f32 + 0.9f32
+    level.play_sound_at(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, String(sound), 0.5f32, pitch)
 }
 
 /// `ShulkerBoxBlockEntity.triggerEvent` of the block event `b0`, `b1` on the shulker box at x, y,
@@ -836,7 +881,7 @@ pub fn shulker_event<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, b0: i3
         return false
     }
     var o = level.openers(x, y, z)
-    o.count = b1
+    o.count = b1 - (if o.held { 1 } else { 0 })
     if b1 == 0 {
         o.status = SHULKER_CLOSING
     }

@@ -203,7 +203,7 @@ Com `require-trusted-plugins=true` entra o modo estrito: bibliotecas nativas pr�
 
 Para usar o `plugin.wasm` de um plugin no lugar, adicione o ID dele a `wasm-plugins` (separados por vírgula). Ele passa a rodar em WASM mesmo que tenha um build nativo ou não esteja em `trusted-plugins`, e um plugin listado sem `plugin.wasm` não é carregado. `wasm-plugins=*` faz o mesmo com todos os plugins que têm `plugin.wasm`. Um que não tenha é carregado como seria sem a opção, e o console o cita uma vez ("roda de forma nativa: ele não tem build WASM para wasm-plugins=*"). É possível combinar `*` e IDs: um ID listado sem `plugin.wasm` continua sendo recusado.
 
-Um plugin forçado a WASM mantém suas capacidades: com `require-trusted-plugins=true`, um confiável continua recebendo todas as que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`, como no nativo, e todas funcionam em WASM. O pacote `data/` dele não é carregado, porque só plugins nativos carregam pacotes `data/` embutidos. Ele também roda de outro jeito:
+Um plugin forçado a WASM mantém suas capacidades: com `require-trusted-plugins=true`, um confiável continua recebendo todas as que pede, exceto `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`, como no nativo, e todas funcionam em WASM. O pacote `data/` dele não é carregado, porque só plugins nativos carregam pacotes `data/` embutidos. Ele também roda de outro jeito:
 
 - `usize` e `isize` têm 32 bits, não 64.
 - `plugin-heap-mb` limita a memória de cada uma das instâncias dele, e não o que uma única chamada ocupa, e essa memória dura entre chamadas e nunca diminui. As chamadas dele compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo.
@@ -234,11 +234,13 @@ heap-mb = 512
 
 Um plugin que exporta serviços roda nas chamadas de outros plugins, e qualquer plugin pode chamá-lo. Cada chamada a um serviço para no teto, o menor entre o orçamento por tick do serviço e o que sobra para quem chama menos 1 ms, e quem chama é cobrado no máximo por isso. Um serviço cujo tempo de CPU termina mais de 2 ms depois do teto tem culpa, não quem o chama (18 ms para um serviço WebAssembly no Windows), assim como um que leva em tempo real mais que o quádruplo do teto, e pelo menos 50 ms. Esse limite em tempo real conta também o tempo real dos serviços que o próprio serviço chama, e nunca é maior que o que sobra para quem chama do seu próprio quádruplo do orçamento, para o qual conta o tempo real dos serviços que ele chamou antes, nem menor que 2 ms depois do teto, e quem chama sem nada disso sobrando tem as chamadas a serviços recusadas. Ainda assim, o tick espera o serviço parar: um WebAssembly para no máximo cerca de 1 ms depois do teto, ou 16 ms no Windows, onde o temporizador do sistema anda em passos de 15,6 ms, e um nativo quando o combustível acaba, mais tarde quanto mais devagar o código dele roda para o combustível. Um serviço que tem uma falha grave por passar ainda mais do teto, como um nativo que dorme, segura o tick por mais tempo a cada vez, até que as falhas graves o desativem: com os padrões, depois de 5 em um minuto.
 
-Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Um plugin nativo fora da lista também roda sem isolamento. O Calcite avisa ao carregar uma biblioteca nativa fora da lista e registra capacidades elevadas concedidas automaticamente quando `require-trusted-plugins=false`. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. No modo estrito (`require-trusted-plugins=true`), plugins fora da lista recebem apenas as 9 capacidades básicas ou concessões explícitas em `plugins/capabilities.toml`, enquanto plugins de confiança recebem todas as que solicitam, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`, que precisam de concessões explícitas em `plugins/capabilities.toml`.
+Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Um plugin nativo fora da lista também roda sem isolamento. O Calcite avisa ao carregar uma biblioteca nativa fora da lista e registra capacidades elevadas concedidas automaticamente quando `require-trusted-plugins=false`. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. No modo estrito (`require-trusted-plugins=true`), plugins fora da lista recebem apenas as 9 capacidades básicas ou concessões explícitas em `plugins/capabilities.toml`, enquanto plugins de confiança recebem todas as que solicitam, exceto `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`, que precisam de concessões explícitas em `plugins/capabilities.toml`.
 
 Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.
 
 Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
+
+Na primeira vez que o Calcite roda um plugin em WebAssembly, ele o compila, e isso pode levar vários segundos para um plugin grande. O resultado fica em `cache/plugins/modules/`, então as próximas inicializações e os reinícios sem queda não esperam por isso de novo. Esses arquivos são código de máquina que o servidor executa, por isso só o usuário do próprio servidor pode abri-los. Se um deles estiver danificado, puder ter sido alterado por outro usuário ou tiver sido feito por outra versão do Wasmtime, o Calcite o descarta e compila o plugin de novo. Um arquivo que nenhuma inicialização usou por uma semana some. Juntos eles ocupam no máximo 4 GiB, e o Calcite não guarda nenhum que deixaria menos de 1 GiB livre no disco: os que estão há mais tempo sem uso saem primeiro, e um plugin sem arquivo é compilado a cada inicialização. Vários servidores podem compartilhar uma pasta de cache. Você pode apagar a pasta quando quiser.
 
 As [câmeras e bordas](../plugins/virtual-objects.md#camera-and-border) são por jogador. Os [sons e partículas](../plugins/worlds-and-blocks.md) podem ser enviados a um jogador ou a quem estiver por perto.
 
@@ -264,6 +266,28 @@ O Calcite guarda em `cache/plugins/packs/` uma cópia de cada pacote servido pel
 - **Largura de banda:** Os downloads dividem a conexão do servidor com o jogo. Somados, recebem no máximo 80 MiB por segundo, e até 256 podem ocorrer ao mesmo tempo. É esse o limite que protege o servidor. O limite por endereço só impede que um cliente ocupe todas as vagas.
 - **Reinícios:** Com `crash-keep-players` ativado, um download continua durante um reinício sem queda. Sem ele, o download é cortado e o jogador precisa começar de novo.
 - **Acesso:** A porta do jogo envia os pacotes por HTTP sem criptografia, e quem tiver o endereço de um pacote pode baixá-lo.
+
+### Plugins convertidos de Java {#plugins-converted-from-java}
+
+Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no seu `plugin.toml`, escrito pelo conversor. Enquanto um deles está rodando, o servidor faz estas coisas como o Paper:
+
+| O quê | No jogo | Como no Paper |
+| --- | --- | --- |
+| O que é dito aos outros quando um jogador é expulso | Dá para clicar no nome | O nome é texto simples |
+| Quando um jogador entrou pela primeira vez e quando fez login pela última vez | Não é salvo | É salvo no arquivo do jogador, em `bukkit` e `Paper` |
+| O espaço da barra de atalhos selecionado depois que um jogador morre e renasce | O primeiro | O que estava selecionado |
+| A distância percorrida desde o último som de passo de um jogador, depois que ele morre e renasce | Contada do zero | Continua sendo contada |
+| O que o cliente de um jogador recebe com o inventário ao renascer ou mudar de mundo | Sem atributos | Também os atributos do jogador |
+| Seletores, pontuações e dados de um livro ao abri-lo ou colocá-lo em um atril | São substituídos pelos seus valores e o livro é marcado como resolvido | O livro fica como está |
+| O que `/time` e dormir mudam em um mundo ao qual um plugin deu um horário próprio | O horário desse mundo e o que todos os outros compartilham | Só o horário desse mundo |
+
+Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
+
+Converta vários plugins com `--each`, por exemplo `calx tools/jar2calcite.calx PASTA --each plugins`. Os plugins que precisam uns dos outros ficam então em um mesmo pacote, e cada um dos demais recebe o seu. Em um só pacote, plugins que não precisam uns dos outros usam mais memória e demoram mais para carregar.
+
+A primeira inicialização com um plugin novo ou atualizado compila o plugin, e isso demora mais e precisa de mais memória do que as seguintes. Seis plugins levaram cerca de um minuto em um i9-13900K com 8 threads, e usaram no máximo 2,2 GiB com um pacote para cada um. Em um só pacote precisaram de 5,5 GiB, então um servidor com 4 GB não conseguiu iniciar com ele. As inicializações seguintes levaram cerca de um segundo e usaram no máximo 0,6 GiB. O log avisa antes de o servidor compilar um plugin que precisa de mais memória do que há livre.
+
+Se o log disser que um plugin foi convertido com um conversor antigo, converta o jar dele de novo.
 
 ### O diretório de plugins {#the-plugin-directory}
 

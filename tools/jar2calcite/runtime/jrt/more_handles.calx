@@ -1,0 +1,825 @@
+module jrt.more_handles
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ACCESS_MODE, ACCESS_MODE_ARRAY, CLASS, CLASS_NOT_FOUND_EXCEPTION, HANDLE_INFO, ILLEGAL_ACCESS_ERROR, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, NO_SUCH_FIELD_ERROR, NO_SUCH_FIELD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, TYPE_NOT_PRESENT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
+import jrt.dynamic.{ABOUT, A_FUNCTION, HANDLER, VALUES, dynamic_kind, new_dynamic}
+import jrt.handles.{ACCESS_MODES, ASKS_POINT, CALLS, CALLS_OWN, CLEANS_UP, COLLECTS_ANY, COUNTS, DOES, GIVES, HANDLE_TYPE, IS_LITTLE, MAKES, MAKES_ARRAY, PICKS, READS, TARGET, TESTS, USES_VAR, VIEWS, WRITES, array_var_handle, as_collector, as_fixed, as_spreader, as_type, as_varargs, class_type, collect_arguments, drop_arguments, empty_value, find_var_handle, gives_nothing, identity, invoke_with_arguments, invoker, line_of, lookup_modes, new_handle, new_type, site_set, takes_of, type_array, type_change_result, type_count, type_equals, type_insert, type_of_desc, type_of_objects, type_text}
+import jrt.iterators.{gathered}
+import jrt.lang.{enum_value_of, library_enum}
+import jrt.lists.{fixed_list}
+import jrt.members.{field_info, method_info, own_methods}
+import jrt.mirrors.{STATIC, class_object_of, elements, is_primitive_name, member_class, member_name, member_type, number_of, slashed, type_name}
+import jrt.object.{text_of}
+import jrt.reflection.{class_called}
+import jrt.sources.{loader_number, number_of_loader}
+import jrt.vm.{Vm}
+
+// The rest of `java.lang.invoke`, that few plugins come by: what a handle goes to, constants' own bootstrap methods,
+// bytes read as numbers, switch points, and an interface made of a handle.
+
+// `MethodHandles.Lookup`.
+
+//@ java/lang/invoke/MethodHandles$Lookup.findClass(Ljava/lang/String;)Ljava/lang/Class;
+pub fn find_class(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let from = try vm.get_r(this, 0)
+    let text = try vm.text(name)
+    // By the class's own number: a loader that a plugin made has none.
+    let number = loader_number(vm, try number_of(vm, from))
+    let class = class_called(mut vm, number, text) else fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, text)
+    return vm.class_object(class)
+}
+
+fn no_access(vm: mut Vm, this: Ref, class: Ref) ! Thrown {
+    if (try lookup_modes(vm, this)) == 0 {
+        let name = type_name(slashed(vm, try number_of(vm, class)))
+        let shown = try text_of(mut vm, this)
+        fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, "access violation: {name}, from {shown}")
+    }
+}
+
+//@ java/lang/invoke/MethodHandles$Lookup.accessClass(Ljava/lang/Class;)Ljava/lang/Class;
+pub fn access_class(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    try vm.not_null(class)
+    try no_access(mut vm, this, class)
+    return class
+}
+
+//@ java/lang/invoke/MethodHandles$Lookup.ensureInitialized(Ljava/lang/Class;)Ljava/lang/Class;
+pub fn ensure_initialized(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    let number = try number_of(vm, class)
+    let name = slashed(vm, number)
+    if is_primitive_name(name) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{name} is a primitive class")
+    }
+    if name.starts_with("[") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{type_name(name)} is an array class")
+    }
+    try no_access(mut vm, this, class)
+    _ = try (vm.set_up)(mut vm, number)
+    return class
+}
+
+// `MethodHandleInfo`.
+
+const KINDS: [str; 9] = ["getField", "getStatic", "putField", "putStatic", "invokeVirtual", "invokeStatic", "invokeSpecial", "newInvokeSpecial", "invokeInterface"]
+const MEMBER: usize = 0
+const NOMINAL: usize = 1
+
+//@ java/lang/invoke/MethodHandles$Lookup.revealDirect(Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandleInfo;
+pub fn reveal(vm: mut Vm, this: Ref, handle: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try info_of(mut vm, handle)
+}
+
+fn info_of(vm: mut Vm, handle: Ref) -> Ref ! Thrown {
+    // One with `...` has the handle itself behind it.
+    let direct = try as_fixed(vm, handle)
+    let does = vm.peek_i(direct, DOES)
+    if not [CALLS, CALLS_OWN, MAKES, READS, WRITES].contains(does) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not a direct method handle")
+    }
+    let member = vm.peek_r(direct, TARGET)
+    let is_field = does == READS or does == WRITES
+    let flags = if is_field { (try field_info(mut vm, member)).flags } else { (try method_info(mut vm, member)).flags }
+    let is_static = flags & STATIC != 0
+    let owner = try member_class(vm, member)
+    let kind = match does {
+        READS => if is_static { 2 } else { 1 },
+        WRITES => if is_static { 4 } else { 3 },
+        MAKES => 8,
+        CALLS_OWN => 7,
+        _ => if is_static { 6 } else if vm.classes[usize.wrap(owner)].is_interface { 9 } else { 5 },
+    }
+    let desc = try member_type(vm, member)
+    let nominal = if does == READS { "(){desc}" } else if does == WRITES { "({desc})V" } else { desc }
+    let made = vm.new_object(HANDLE_INFO)
+    let of = try type_of_desc(mut vm, nominal)
+    vm.put_r(made, MEMBER, member)
+    vm.put_r(made, NOMINAL, of)
+    vm.put_i(made, 0, kind)
+    return made
+}
+
+//@ java/lang/invoke/InfoFromMemberName.getReferenceKind()I
+pub fn info_kind(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/lang/invoke/InfoFromMemberName.getDeclaringClass()Ljava/lang/Class;
+pub fn info_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let owner = try member_class(vm, try vm.get_r(this, MEMBER))
+    return vm.class_object(owner)
+}
+
+fn name_in(vm: Vm, this: Ref) -> String ! Thrown {
+    return if (try vm.get_i(this, 0)) == 8 { "<init>" } else { try member_name(vm, vm.peek_r(this, MEMBER)) }
+}
+
+//@ java/lang/invoke/InfoFromMemberName.getName()Ljava/lang/String;
+pub fn info_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try name_in(vm, this)
+    return vm.new_text(text)
+}
+
+//@ java/lang/invoke/InfoFromMemberName.getMethodType()Ljava/lang/invoke/MethodType;
+pub fn info_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NOMINAL)
+}
+
+//@ java/lang/invoke/InfoFromMemberName.getModifiers()I
+pub fn info_modifiers(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let member = vm.peek_r(this, MEMBER)
+    return (if kind < 5 { (try field_info(mut vm, member)).flags } else { (try method_info(mut vm, member)).flags }) & 0xFFF
+}
+
+//@ java/lang/invoke/InfoFromMemberName.isVarArgs()Z
+pub fn info_is_varargs(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try info_kind(vm, this)) >= 5 and (try info_modifiers(mut vm, this)) & 0x80 != 0
+}
+
+//@ java/lang/invoke/InfoFromMemberName.reflectAs(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/reflect/Member;
+pub fn info_member(vm: Vm, this: Ref, expected: Ref, lookup: Ref) -> Ref ! Thrown {
+    try vm.not_null(lookup)
+    let class = try number_of(vm, expected)
+    return try vm.cast(try vm.get_r(this, MEMBER), class)
+}
+
+//@ java/lang/invoke/MethodHandles.reflectAs(Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;)Ljava/lang/reflect/Member;
+pub fn reflect_as(vm: mut Vm, expected: Ref, handle: Ref) -> Ref ! Thrown {
+    let class = try number_of(vm, expected)
+    let info = try info_of(mut vm, handle)
+    return try vm.cast(vm.peek_r(info, MEMBER), class)
+}
+
+fn kind_text(vm: mut Vm, kind: i32) -> str ! Thrown {
+    if kind < 1 or kind > 9 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "invalid reference kind: {kind}")
+    }
+    return KINDS[usize.wrap(kind - 1)]
+}
+
+//@ java/lang/invoke/MethodHandleInfo.referenceKindToString(I)Ljava/lang/String;
+pub fn kind_name(vm: mut Vm, kind: i32) -> Ref ! Thrown {
+    let text = String(try kind_text(mut vm, kind))
+    return vm.new_text(text)
+}
+
+//@ java/lang/invoke/MethodHandleInfo.toString(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/String;
+pub fn describe_reference(vm: mut Vm, kind: i32, class: Ref, name: Ref, of: Ref) -> Ref ! Thrown {
+    let how = try kind_text(mut vm, kind)
+    let owner = vm.class_name(try number_of(vm, class))
+    let text = "{how} {owner}.{try vm.text(name)}:{try type_text(vm, of)}"
+    return vm.new_text(text)
+}
+
+//@ java/lang/invoke/InfoFromMemberName.toString()Ljava/lang/String;
+pub fn describe_info(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try info_class(mut vm, this)
+    let name = try info_name(mut vm, this)
+    let a1 = vm.peek_i(this, 0)
+    let a2 = vm.peek_r(this, NOMINAL)
+    return try describe_reference(mut vm, a1, class, name, a2)
+}
+
+// `MethodHandleProxies`.
+
+// The one name of the methods an interface leaves to whoever implements it, with the type of each.
+fn one_method(vm: mut Vm, class: i32) -> (String, List<String>) ! Thrown {
+    var name = String()
+    var types: List<String> = []
+    if vm.classes[usize.wrap(class)].is_interface {
+        for c in line_of(mut vm, class) {
+            if c == OBJECT {
+                continue
+            }
+            for m in try own_methods(mut vm, c) {
+                let its_name = try member_name(vm, m)
+                let desc = try member_type(vm, m)
+                if (try method_info(mut vm, m)).flags & 0x400 == 0 or (its_name == "equals" and desc == "(Ljava/lang/Object;)Z") or (its_name == "hashCode" and desc == "()I") or (its_name == "toString" and desc == "()Ljava/lang/String;") {
+                    continue
+                }
+                if not name.is_empty() and name != its_name {
+                    let message = "not a single-method interface: {vm.class_name(class)}"
+                    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+                }
+                name = its_name
+                types.push(desc)
+            }
+        }
+    }
+    if name.is_empty() {
+        let message = "not a single-method interface: {vm.class_name(class)}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    return (name, types)
+}
+
+//@ java/lang/invoke/MethodHandleProxies.asInterfaceInstance(Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;
+pub fn as_interface(vm: mut Vm, class: Ref, handle: Ref) -> Ref ! Thrown {
+    let number = try number_of(vm, class)
+    try vm.not_null(handle)
+    let (name, types) = try one_method(mut vm, number)
+    for desc in types {
+        let wanted = try type_of_desc(mut vm, desc)
+        _ = try as_type(mut vm, handle, wanted)
+    }
+    let made = new_dynamic(mut vm, [number], A_FUNCTION)
+    let text = vm.new_text(name)
+    vm.put_r(made, HANDLER, handle)
+    vm.put_r(made, ABOUT, text)
+    vm.put_r(made, VALUES, class)
+    return made
+}
+
+//@ java/lang/invoke/MethodHandleProxies.isWrapperInstance(Ljava/lang/Object;)Z
+pub fn is_wrapper(vm: Vm, o: Ref) -> bool {
+    return o != NULL and dynamic_kind(vm, o) == A_FUNCTION and vm.peek_r(o, VALUES) != NULL
+}
+
+fn wrapped(vm: mut Vm, o: Ref, at: usize) -> Ref ! Thrown {
+    if not is_wrapper(vm, o) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not a wrapper instance")
+    }
+    return vm.peek_r(o, at)
+}
+
+//@ java/lang/invoke/MethodHandleProxies.wrapperInstanceTarget(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;
+pub fn wrapper_target(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try wrapped(mut vm, o, HANDLER)
+}
+
+//@ java/lang/invoke/MethodHandleProxies.wrapperInstanceType(Ljava/lang/Object;)Ljava/lang/Class;
+pub fn wrapper_type(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try wrapped(mut vm, o, VALUES)
+}
+
+// `ConstantBootstraps`. What a `Lookup` throws is an error here, as it is where a class is linked.
+
+fn check_kind(vm: mut Vm, of: Ref, wanted: i32) ! Thrown {
+    if (try number_of(vm, of)) != wanted {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+}
+
+fn linked(vm: mut Vm, lookup: Ref, name: Ref, class: Ref, of: Ref) -> Ref ! Thrown {
+    match find_var_handle(mut vm, lookup, class, name, of) {
+        ok(made) => return made,
+        err(e) => {
+            let thrown = try vm.landed(e)
+            let error = if vm.is_a(thrown, NO_SUCH_FIELD_EXCEPTION) { NO_SUCH_FIELD_ERROR } else if vm.is_a(thrown, ILLEGAL_ACCESS_EXCEPTION) { ILLEGAL_ACCESS_ERROR } else { fail Thrown.Ex(thrown) }
+            let message = try vm.text(vm.peek_r(thrown, 0))
+            fail vm.raise(error, message)
+        },
+    }
+}
+
+//@ java/lang/invoke/ConstantBootstraps.fieldVarHandle(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;
+//@ java/lang/invoke/ConstantBootstraps.staticFieldVarHandle(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;
+pub fn field_constant(vm: mut Vm, lookup: Ref, name: Ref, kind: Ref, class: Ref, of: Ref) -> Ref ! Thrown {
+    try vm.not_null(lookup)
+    try check_kind(mut vm, kind, VAR_HANDLE)
+    return try linked(mut vm, lookup, name, class, of)
+}
+
+//@ java/lang/invoke/ConstantBootstraps.arrayVarHandle(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;
+pub fn array_constant(vm: mut Vm, _lookup: Ref, _name: Ref, kind: Ref, class: Ref) -> Ref ! Thrown {
+    try check_kind(mut vm, kind, VAR_HANDLE)
+    return try array_var_handle(mut vm, class)
+}
+
+//@ java/lang/invoke/ConstantBootstraps.nullConstant(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;
+pub fn null_constant(vm: mut Vm, _lookup: Ref, _name: Ref, kind: Ref) -> Ref ! Thrown {
+    if is_primitive_name(slashed(vm, try number_of(vm, kind))) {
+        let message = "not reference: {slashed(vm, try number_of(vm, kind))}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    return NULL
+}
+
+//@ java/lang/invoke/ConstantBootstraps.primitiveClass(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Class;
+pub fn primitive_constant(vm: mut Vm, _lookup: Ref, name: Ref, kind: Ref) -> Ref ! Thrown {
+    try check_kind(mut vm, kind, CLASS)
+    let desc = try vm.text(name)
+    if desc.len() != 1 or not "ZBSCIJFDV".contains(desc) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not primitive: {desc}")
+    }
+    return class_object_of(mut vm, desc)
+}
+
+//@ java/lang/invoke/ConstantBootstraps.enumConstant(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Enum;
+pub fn enum_constant(vm: mut Vm, lookup: Ref, name: Ref, kind: Ref) -> Ref ! Thrown {
+    try vm.not_null(lookup)
+    return try enum_value_of(mut vm, kind, name)
+}
+
+//@ java/lang/invoke/ConstantBootstraps.invoke(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;[Ljava/lang/Object;)Ljava/lang/Object;
+//~ pausable
+pub fn invoked_constant(vm: mut Vm, _lookup: Ref, _name: Ref, _kind: Ref, handle: Ref, args: Ref) -> Ref ! Thrown {
+    return try invoke_with_arguments(mut vm, handle, args)
+}
+
+// `MethodHandles`.
+
+// The type of an array's elements, as bytecode writes it.
+fn items_of(vm: mut Vm, class: Ref) -> String ! Thrown {
+    let name = slashed(vm, try number_of(vm, class))
+    if not name.starts_with("[") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not an array type: {type_name(name)}")
+    }
+    return name[1..].copy()
+}
+
+//@ java/lang/invoke/MethodHandles.arrayLength(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;
+pub fn array_length(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    _ = try items_of(mut vm, class)
+    let int = class_object_of(mut vm, "I")
+    let of = try new_type(mut vm, int, [class])
+    return new_handle(mut vm, COUNTS, NULL, of, [])
+}
+
+//@ java/lang/invoke/MethodHandles.arrayConstructor(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;
+pub fn array_constructor(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    _ = try items_of(mut vm, class)
+    let int = class_object_of(mut vm, "I")
+    let of = try new_type(mut vm, class, [int])
+    return new_handle(mut vm, MAKES_ARRAY, NULL, of, [class])
+}
+
+//@ java/lang/invoke/MethodHandles.zero(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;
+pub fn zero(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    let given = try empty_value(mut vm, class)
+    let of = try new_type(mut vm, class, [])
+    return new_handle(mut vm, GIVES, NULL, of, [given])
+}
+
+//@ java/lang/invoke/MethodHandles.empty(Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;
+pub fn empty(vm: mut Vm, of: Ref) -> Ref ! Thrown {
+    let gives = try vm.get_r(of, 0)
+    let nothing = try zero(mut vm, gives)
+    let types = try type_array(mut vm, of)
+    return try drop_arguments(mut vm, nothing, 0, types)
+}
+
+//@ java/lang/invoke/MethodHandles.dropReturn(Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;
+pub fn drop_return(vm: mut Vm, handle: Ref) -> Ref ! Thrown {
+    if try gives_nothing(vm, handle) {
+        return handle
+    }
+    let nothing = class_object_of(mut vm, "V")
+    let a1 = vm.peek_r(handle, HANDLE_TYPE)
+    let of = try type_change_result(mut vm, a1, nothing)
+    return try as_type(mut vm, handle, of)
+}
+
+//@ java/lang/invoke/MethodHandles.dropArgumentsToMatch(Ljava/lang/invoke/MethodHandle;ILjava/util/List;I)Ljava/lang/invoke/MethodHandle;
+pub fn drop_to_match(vm: mut Vm, handle: Ref, skip: i32, types: Ref, at: i32) -> Ref ! Thrown {
+    let takes = try takes_of(vm, try vm.get_r(handle, HANDLE_TYPE))
+    let wanted = try gathered(mut vm, types)
+    if skip < 0 or usize.wrap(skip) > takes.len() {
+        let message = "illegal skip: {skip}, {try type_text(vm, vm.peek_r(handle, HANDLE_TYPE))}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    let kept = takes[usize.wrap(skip)..].copy()
+    if at < 0 or usize.wrap(at) > wanted.len() or kept.len() > wanted.len() - usize.wrap(at) or wanted[usize.wrap(at)..usize.wrap(at) + kept.len()].copy() != kept {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "argument lists do not match")
+    }
+    let classes = vm.class_named("[Ljava/lang/Class;")
+    let after = vm.new_array_of(classes, wanted[usize.wrap(at) + kept.len()..].copy())
+    let before = vm.new_array_of(classes, wanted[..usize.wrap(at)].copy())
+    let made = try drop_arguments(mut vm, handle, i32.wrap(takes.len()), after)
+    return try drop_arguments(mut vm, made, skip, before)
+}
+
+//@ java/lang/invoke/MethodHandles.spreadInvoker(Ljava/lang/invoke/MethodType;I)Ljava/lang/invoke/MethodHandle;
+pub fn spread_invoker(vm: mut Vm, of: Ref, leading: i32) -> Ref ! Thrown {
+    let count = try type_count(vm, of)
+    if leading < 0 or leading > count {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bad argument count: {leading}")
+    }
+    let made = try invoker(mut vm, of)
+    let array = vm.class_object(OBJECT_ARRAY)
+    return try as_spreader(mut vm, made, array, count - leading)
+}
+
+//@ java/lang/invoke/MethodHandles.tryFinally(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;
+pub fn try_finally(vm: mut Vm, target: Ref, cleanup: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(target, HANDLE_TYPE)
+    let after = try vm.get_r(cleanup, HANDLE_TYPE)
+    let first: usize = if try gives_nothing(vm, target) { 1 } else { 2 }
+    let takes = try takes_of(vm, after)
+    let given = try takes_of(vm, of)
+    if vm.peek_r(after, 0) != vm.peek_r(of, 0) or takes.len() < first or takes.len() - first > given.len() or takes[first..].copy() != given[..takes.len() - first].copy() {
+        let message = "target and return types must match: {try type_text(vm, after)} != {try type_text(vm, of)}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    return new_handle(mut vm, CLEANS_UP, target, of, [cleanup])
+}
+
+//@ java/lang/invoke/MethodHandles.tableSwitch(Ljava/lang/invoke/MethodHandle;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;
+pub fn table_switch(vm: mut Vm, fallback: Ref, targets: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(fallback, HANDLE_TYPE)
+    let all = try elements(vm, targets)
+    if all.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not enough cases")
+    }
+    let takes = try takes_of(vm, of)
+    if takes.is_empty() or takes[0] != class_object_of(mut vm, "I") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Case actions must have int as leading parameter")
+    }
+    for h in all {
+        if not try type_equals(vm, try vm.get_r(h, HANDLE_TYPE), of) {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Case actions must have the same type")
+        }
+    }
+    return new_handle(mut vm, PICKS, fallback, of, all)
+}
+
+// `MethodHandle`.
+
+//@ java/lang/invoke/MethodHandle.withVarargs(Z)Ljava/lang/invoke/MethodHandle;
+pub fn with_varargs(vm: mut Vm, this: Ref, makes: bool) -> Ref ! Thrown {
+    let is_one = (try vm.get_i(this, DOES)) == COLLECTS_ANY
+    if is_one == makes {
+        return this
+    }
+    if not makes {
+        return try as_fixed(vm, this)
+    }
+    let takes = try takes_of(vm, vm.peek_r(this, HANDLE_TYPE))
+    if takes.is_empty() or not (try class_type(vm, takes[takes.len() - 1])).starts_with("[") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not an array type")
+    }
+    return try as_varargs(mut vm, this, takes[takes.len() - 1])
+}
+
+//@ java/lang/invoke/MethodHandle.asCollector(ILjava/lang/Class;I)Ljava/lang/invoke/MethodHandle;
+pub fn as_collector_at(vm: mut Vm, this: Ref, at: i32, array: Ref, count: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    _ = try items_of(mut vm, array)
+    let whole = try identity(mut vm, array)
+    let maker = try as_collector(mut vm, whole, array, count)
+    return try collect_arguments(mut vm, this, at, maker)
+}
+
+// `MethodType`.
+
+fn class_array(vm: mut Vm, list: Ref) -> Ref ! Thrown {
+    let all = try gathered(mut vm, list)
+    let class = vm.class_named("[Ljava/lang/Class;")
+    return vm.new_array_of(class, all)
+}
+
+//@ java/lang/invoke/MethodType.appendParameterTypes(Ljava/util/List;)Ljava/lang/invoke/MethodType;
+pub fn type_append_list(vm: mut Vm, this: Ref, more: Ref) -> Ref ! Thrown {
+    let count = try type_count(vm, this)
+    let array = try class_array(mut vm, more)
+    return try type_insert(mut vm, this, count, array)
+}
+
+//@ java/lang/invoke/MethodType.insertParameterTypes(ILjava/util/List;)Ljava/lang/invoke/MethodType;
+pub fn type_insert_list(vm: mut Vm, this: Ref, at: i32, more: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let array = try class_array(mut vm, more)
+    return try type_insert(mut vm, this, at, array)
+}
+
+//@ java/lang/invoke/MethodType.genericMethodType(IZ)Ljava/lang/invoke/MethodType;
+pub fn type_of_objects_and_array(vm: mut Vm, count: i32, has_array: bool) -> Ref ! Thrown {
+    if count < 0 or count > 255 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bad parameter count {count}")
+    }
+    let made = try type_of_objects(mut vm, count)
+    if not has_array {
+        return made
+    }
+    let class = vm.class_named("[Ljava/lang/Class;")
+    let last = vm.class_object(OBJECT_ARRAY)
+    let array = vm.new_array_of(class, [last])
+    return try type_insert(mut vm, made, count, array)
+}
+
+// Whether any of a type's classes, what it gives too, is one `fits` says yes to.
+fn any_class<F: Fn(String) -> bool>(vm: Vm, this: Ref, fits: F) -> bool ! Thrown {
+    var all = try takes_of(vm, this)
+    all.push(vm.peek_r(this, 0))
+    for t in all {
+        if fits(slashed(vm, try number_of(vm, t))) {
+            return true
+        }
+    }
+    return false
+}
+
+//@ java/lang/invoke/MethodType.hasPrimitives()Z
+pub fn type_has_primitives(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try any_class(vm, this, |name| is_primitive_name(name))
+}
+
+//@ java/lang/invoke/MethodType.hasWrappers()Z
+pub fn type_has_boxes(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try any_class(vm, this, |name| ["Boolean", "Byte", "Short", "Character", "Integer", "Long", "Float", "Double", "Void"].any(|b| name == "java/lang/{b}"))
+}
+
+//@ java/lang/invoke/MethodType.lastParameterType()Ljava/lang/Class;
+pub fn type_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try takes_of(vm, this)
+    return if all.is_empty() { class_object_of(mut vm, "V") } else { all[all.len() - 1] }
+}
+
+//@ java/lang/invoke/MethodType.fromMethodDescriptorString(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;
+pub fn type_from_text(vm: mut Vm, text: Ref, loader: Ref) -> Ref ! Thrown {
+    let desc = try vm.text(text)
+    if not is_desc(desc) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not a method descriptor: {desc}")
+    }
+    let number = number_of_loader(vm, loader)
+    for part in desc.replace("(", "").replace(")", "").replace("[", "").split(";") {
+        // The numbers in front of a class are single letters, so its name begins at the first `L`.
+        let at = part.find("L") else continue
+        let name = part[at + 1..].replace("/", ".")
+        if class_called(mut vm, number, name) == none {
+            fail vm.raise(TYPE_NOT_PRESENT_EXCEPTION, "Type {name} not present")
+        }
+    }
+    return try type_of_desc(mut vm, desc)
+}
+
+// Whether text is a method's type as bytecode writes it.
+fn is_desc(text: String) -> bool {
+    let (takes, gives) = (text.trim_prefix("(")).split_once(")") ?? (String("?"), String("?"))
+    return text.starts_with("(") and are_types(takes, true) and (gives == "V" or are_types(gives, false))
+}
+
+fn are_types(text: String, any_number: bool) -> bool {
+    var left = text.copy()
+    var count = 0
+    while not left.is_empty() {
+        while left.starts_with("[") {
+            left = left[1..].copy()
+        }
+        if left.starts_with("L") {
+            let end = left.find(";") else return false
+            if end == 1 {
+                return false
+            }
+            left = left[end + 1..].copy()
+        } else if not left.is_empty() and "ZBSCIJFD".contains(left[..1]) {
+            left = left[1..].copy()
+        } else {
+            return false
+        }
+        count += 1
+    }
+    return any_number or count == 1
+}
+
+// `CallSite`.
+
+//@ java/lang/invoke/CallSite.type()Ljava/lang/invoke/MethodType;
+pub fn site_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(try vm.get_r(this, 0), HANDLE_TYPE)
+}
+
+/// One that never changes says so, and the others take a target of the type they have.
+//@ java/lang/invoke/ConstantCallSite.setTarget(Ljava/lang/invoke/MethodHandle;)V
+pub fn constant_site(vm: mut Vm, this: Ref, _target: Ref) ! Thrown {
+    try vm.not_null(this)
+    fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+}
+
+//@ java/lang/invoke/MutableCallSite.setTarget(Ljava/lang/invoke/MethodHandle;)V
+//@ java/lang/invoke/VolatileCallSite.setTarget(Ljava/lang/invoke/MethodHandle;)V
+pub fn change_site(vm: mut Vm, this: Ref, target: Ref) ! Thrown {
+    let had = try site_type(vm, this)
+    let new = try vm.get_r(target, HANDLE_TYPE)
+    if not try type_equals(vm, had, new) {
+        let message = "MethodHandle{try type_text(vm, new)} should be of type {try type_text(vm, had)}"
+        fail vm.raise(WRONG_METHOD_TYPE_EXCEPTION, message)
+    }
+    try site_set(mut vm, this, target)
+}
+
+/// Every thread sees the last target anyway.
+//@ java/lang/invoke/MutableCallSite.syncAll([Ljava/lang/invoke/MutableCallSite;)V
+pub fn sync_sites(vm: Vm, all: Ref) ! Thrown {
+    for site in try elements(vm, all) {
+        try vm.not_null(site)
+    }
+}
+
+// `SwitchPoint`. prims: whether it's over.
+
+//@ java/lang/invoke/SwitchPoint.<init>()V
+pub fn point_init(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/lang/invoke/SwitchPoint.hasBeenInvalidated()Z
+pub fn point_is_over(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) != 0
+}
+
+//@ java/lang/invoke/SwitchPoint.guardWithTest(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;
+pub fn point_guard(vm: mut Vm, this: Ref, target: Ref, fallback: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let of = try vm.get_r(target, HANDLE_TYPE)
+    let other = try vm.get_r(fallback, HANDLE_TYPE)
+    if not try type_equals(vm, of, other) {
+        let message = "target and fallback types must match: {try type_text(vm, of)} != {try type_text(vm, other)}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    let bool_class = class_object_of(mut vm, "Z")
+    let asks = try new_type(mut vm, bool_class, [])
+    let test = new_handle(mut vm, ASKS_POINT, NULL, asks, [this])
+    return new_handle(mut vm, TESTS, target, of, [test, fallback])
+}
+
+//@ java/lang/invoke/SwitchPoint.invalidateAll([Ljava/lang/invoke/SwitchPoint;)V
+pub fn end_points(vm: mut Vm, all: Ref) ! Thrown {
+    for point in try elements(vm, all) {
+        try vm.not_null(point)
+        vm.put_i(point, 0, 1)
+    }
+}
+
+// `VarHandle`.
+
+fn view(vm: mut Vm, class: Ref, order: Ref, on: i32) -> Ref ! Thrown {
+    let item = try items_of(mut vm, class)
+    try vm.not_null(order)
+    if not ["S", "C", "I", "J", "F", "D"].any(|k| item == k) {
+        fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+    }
+    let made = vm.new_object(VAR_HANDLE)
+    vm.put_r(made, 1, class)
+    vm.put_i(made, VIEWS, on)
+    let little = vm.peek_i(order, 0)
+    vm.put_i(made, IS_LITTLE, little)
+    return made
+}
+
+//@ java/lang/invoke/MethodHandles.byteArrayViewVarHandle(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;
+pub fn view_of_array(vm: mut Vm, class: Ref, order: Ref) -> Ref ! Thrown {
+    return try view(mut vm, class, order, 1)
+}
+
+//@ java/lang/invoke/MethodHandles.byteBufferViewVarHandle(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;
+pub fn view_of_buffer(vm: mut Vm, class: Ref, order: Ref) -> Ref ! Thrown {
+    return try view(mut vm, class, order, 2)
+}
+
+// What it reads and writes, as bytecode writes the type, and what it needs to find it.
+fn uses(vm: mut Vm, this: Ref) -> (String, List<Ref>) ! Thrown {
+    let field = try vm.get_r(this, 0)
+    if field != NULL {
+        let info = try field_info(mut vm, field)
+        let owner = try member_class(vm, field)
+        let class = vm.class_object(owner)
+        return (info.desc, if info.flags & STATIC != 0 { [] } else { [class] })
+    }
+    let array = vm.peek_r(this, 1)
+    let item = try items_of(mut vm, array)
+    let int = class_object_of(mut vm, "I")
+    let on = match vm.peek_i(this, VIEWS) {
+        1 => class_object_of(mut vm, "[B"),
+        2 => class_object_of(mut vm, "Ljava/nio/ByteBuffer;"),
+        _ => array,
+    }
+    return (item, [on, int])
+}
+
+//@ java/lang/invoke/VarHandle.varType()Ljava/lang/Class;
+pub fn var_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (of, _) = try uses(mut vm, this)
+    return class_object_of(mut vm, of)
+}
+
+//@ java/lang/invoke/VarHandle.coordinateTypes()Ljava/util/List;
+pub fn var_coordinates(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (_, on) = try uses(mut vm, this)
+    return try fixed_list(mut vm, on)
+}
+
+fn mode_name(vm: Vm, mode: Ref) -> String ! Thrown {
+    return String(ACCESS_MODES[usize.wrap(try vm.get_i(mode, 0))].1)
+}
+
+//@ java/lang/invoke/VarHandle.accessModeType(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodType;
+pub fn var_mode_type(vm: mut Vm, this: Ref, mode: Ref) -> Ref ! Thrown {
+    let name = try mode_name(vm, mode)
+    let (of, on) = try uses(mut vm, this)
+    let class = class_object_of(mut vm, of)
+    var takes = on.copy()
+    if name.starts_with("get") and not name.starts_with("getAnd") {
+        return try new_type(mut vm, class, takes)
+    }
+    takes.push(class)
+    if name.starts_with("getAnd") {
+        return try new_type(mut vm, class, takes)
+    }
+    if name.starts_with("set") {
+        let nothing = class_object_of(mut vm, "V")
+        return try new_type(mut vm, nothing, takes)
+    }
+    takes.push(class)
+    if name.starts_with("compareAndExchange") {
+        return try new_type(mut vm, class, takes)
+    }
+    let bool_class = class_object_of(mut vm, "Z")
+    return try new_type(mut vm, bool_class, takes)
+}
+
+/// Numbers are added to and references aren't, bits belong to whole numbers, and a final field is only read.
+//@ java/lang/invoke/VarHandle.isAccessModeSupported(Ljava/lang/invoke/VarHandle$AccessMode;)Z
+pub fn var_supports(vm: mut Vm, this: Ref, mode: Ref) -> bool ! Thrown {
+    let name = try mode_name(vm, mode)
+    let (of, _) = try uses(mut vm, this)
+    if name == "get" or (name.starts_with("get") and not name.starts_with("getAnd")) {
+        return vm.peek_i(this, VIEWS) == 0 or name == "get"
+    }
+    let field = vm.peek_r(this, 0)
+    if field != NULL and (try field_info(mut vm, field)).flags & 0x10 != 0 {
+        return false
+    }
+    if vm.peek_i(this, VIEWS) != 0 {
+        return name == "set"
+    }
+    if name.starts_with("getAndAdd") {
+        return "BSCIJFD".contains(of)
+    }
+    return not name.starts_with("getAndBitwise") or "ZBSCIJ".contains(of)
+}
+
+//@ java/lang/invoke/VarHandle.toMethodHandle(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;
+pub fn var_to_handle(vm: mut Vm, this: Ref, mode: Ref) -> Ref ! Thrown {
+    let of = try var_mode_type(mut vm, this, mode)
+    let name = vm.peek_r(mode, 0)
+    return new_handle(mut vm, USES_VAR, this, of, [name])
+}
+
+//@ java/lang/invoke/MethodHandles.varHandleInvoker(Ljava/lang/invoke/VarHandle$AccessMode;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;
+//@ java/lang/invoke/MethodHandles.varHandleExactInvoker(Ljava/lang/invoke/VarHandle$AccessMode;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;
+pub fn var_invoker(vm: mut Vm, mode: Ref, of: Ref) -> Ref ! Thrown {
+    try vm.not_null(mode)
+    var takes: List<Ref> = [vm.class_object(VAR_HANDLE)]
+    takes.extend(try takes_of(vm, of))
+    let a1 = vm.peek_r(of, 0)
+    let made = try new_type(mut vm, a1, takes)
+    let name = vm.peek_r(mode, 0)
+    return new_handle(mut vm, USES_VAR, NULL, made, [name])
+}
+
+//@ java/lang/invoke/VarHandle.hasInvokeExactBehavior()Z
+pub fn var_is_exact(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ java/lang/invoke/VarHandle.withInvokeBehavior()Ljava/lang/invoke/VarHandle;
+pub fn var_loose(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+// `VarHandle.AccessMode`.
+
+fn mode_at(vm: mut Vm, at: usize) -> Ref {
+    return library_enum(mut vm, ACCESS_MODE, i32.wrap(at), String(ACCESS_MODES[at].0))
+}
+
+//@ java/lang/invoke/VarHandle$AccessMode.*:Ljava/lang/invoke/VarHandle$AccessMode;
+pub fn access_mode(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let at = ACCESS_MODES.position(|m| name == m.0) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No enum constant java.lang.invoke.VarHandle.AccessMode.{name}")
+    return mode_at(mut vm, at)
+}
+
+//@ java/lang/invoke/VarHandle$AccessMode.valueOf(Ljava/lang/String;)Ljava/lang/invoke/VarHandle$AccessMode;
+pub fn access_mode_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Name is null")
+    }
+    let text = try vm.text(name)
+    return try access_mode(mut vm, text)
+}
+
+//@ java/lang/invoke/VarHandle$AccessMode.values()[Ljava/lang/invoke/VarHandle$AccessMode;
+pub fn access_modes(vm: mut Vm) -> Ref {
+    var all: List<Ref> = []
+    for at in 0..ACCESS_MODES.len() {
+        all.push(mode_at(mut vm, at))
+    }
+    return vm.new_array_of(ACCESS_MODE_ARRAY, all)
+}
+
+//@ java/lang/invoke/VarHandle$AccessMode.methodName()Ljava/lang/String;
+pub fn access_mode_method(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try mode_name(vm, this)
+    return vm.new_text(text)
+}
+//@ java/lang/invoke/VarHandle$AccessMode.valueFromMethodName(Ljava/lang/String;)Ljava/lang/invoke/VarHandle$AccessMode;
+pub fn access_mode_by_method(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    let at = ACCESS_MODES.position(|m| text == m.1) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No AccessMode value for method name {text}")
+    return mode_at(mut vm, at)
+}

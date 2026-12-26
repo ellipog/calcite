@@ -277,3 +277,302 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 | `take` | `u64` | The slots players may take items out of. |
 
 Returns 0 on success.
+
+## item_parse
+
+Reads an item written as in a command, such as `minecraft:stick[max_stack_size=5]`. What comes after it isn't read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.27 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `text` | `str` | The text. |
+
+Result: `bytes`. An NBT compound: `item`, a stack of one, and `read`, how many UTF-16 units of the text it takes up, or else `error`, what's wrong with it in English, as a command says it.
+
+## menu_info
+
+The menu a player has open, with what this call changed of it. Their own inventory is one too, with the number 0.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Result: `bytes`. An NBT compound: `number`, another for each opening, `id`, the container ID that packets have, 0 for their own, `last_id`, the last one a menu of theirs had, which the next follows, from 1 to 100, `menu`, the menu type's ID, `inventory` for their own or `mount` for an animal's, `size`, the slots above their own, `slots`, all of them, and `title`. Those it has: `container`, the plugin's own, `world` and `pos` of its block, `entity`, `of`, the block's or entity type's ID, `name`, what's typed in an anvil, and `offers`, what a merchant sells.
+
+## inventory_find
+
+The inventory of anything that has one. What's put in it applies when the call returns. `not_found` if there's none.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `holder` | `bytes` | An NBT compound with one of these, a handle: `player`, `ender_chest` of a player, `menu` of a player, which has every slot of what they have open and their cursor last, or `quiet_menu`, the same slots, where a table makes nothing of what's put there, `entity`, or `equipment` of an entity, 8 slots from the main hand to the saddle, or `quiet_equipment`, the same slots, where nobody hears what's put on. Or `container`, the number of this plugin's own that somebody has open, or `block`, its position, with its `world`. |
+
+Result: [`handle:inventory`](README.md#handles). The inventory, for this call.
+
+## inventory_read
+
+Every slot of an inventory at once.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
+
+Result: `bytes`. An NBT list with an item stack for each slot, and an empty compound for one that's empty.
+
+## menu_open
+
+Opens a menu for a player when the call returns, unless a `container_open` handler cancels it. Clicks move items in it as in any other. Players who open the same container share it, and it's gone once the last one closes it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `menu` | `str` | The menu type's ID, or empty to go by the block or entity. |
+| `title` | `bytes` | The title as an NBT text component, or empty for its own. |
+| `over` | `bytes` | What it shows, as for `inventory_find`: `player`, `ender_chest`, `entity`, `block` or `container`, with any number of the plugin's choice for a new one. Empty for a menu that works by itself, such as an anvil. `station`, a position in the player's world, is the same at that block, and it closes away from there unless `stay` is 1. With `keep` 1 what's in its own slots stays the plugin's, and the player doesn't get it back as it closes. `id`, from 1 to 100, is the container ID it gets instead of the next. `offers`, a list as `menu_set_offers` takes, is a merchant's menu that sells them. |
+| `items` | `bytes` | What a new container or a menu that works by itself starts with, as `inventory_read` gives it, or empty for nothing. |
+
+Result: `i64`. The menu's number, which `menu_info` has once it's open.
+
+## menu_close
+
+Closes the menu a player has open when the call returns. With none open it closes their own inventory, if that's on their screen.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Returns 0 on success.
+
+## menu_set_title
+
+Changes the title of the menu a player has open, which is sent to them again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `title` | `bytes` | The title, as an NBT text component. |
+
+Returns 0 on success.
+
+## menu_refresh
+
+Sends a player everything in their inventory and the menu they have open again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Returns 0 on success.
+
+## menu_property
+
+One of the numbers a menu shows besides its items, such as how far a furnace's arrow is.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `property` | `i32` | Its place, as in the protocol. An anvil has three more: 1 is how many items the repair takes, 2 the least cost that's too much, and 3 whether enchantments may go past their highest level. |
+
+Result: `i32`. The number, 0 if the menu has none there.
+
+## menu_set_property
+
+Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, a lectern's page, a beacon's effects or a crafter's slots, it counts. In another only the player sees it, until the server next sends its own.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `property` | `i32` | Its place, as `menu_property` has it. |
+| `value` | `i32` | The number. |
+
+Returns 0 on success.
+
+## container_revision
+
+Tells whether one of this plugin's containers changed, without reading it. `not_found` if nobody has it open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `container` | `i64` | Its number. |
+
+Result: `i64`. A number that grows with each change.
+
+## item_upgrade
+
+An item stack an older version of Minecraft saved, as this one saves it. `bad_argument` for one that can't be read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `bytes` | The item stack as NBT, in the shape that version had. |
+| `version` | `i32` | That version's data version, such as 3700 for 1.20.4. |
+
+Result: `bytes`. The item stack as NBT.
+
+## menu_set_offers
+
+Changes what a merchant's menu sells, where the plugin opened it with `offers`. `unsupported` for any other.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `offers` | `bytes` | An NBT list of offers, each as a villager's are saved. |
+| `show` | `bool` | Whether the player sees them now. What they pay is checked against them either way. |
+
+Returns 0 on success.
+
+## item_to_packet
+
+An item stack as a packet to a client has it, for one that a plugin writes: how many, and unless that's 0 the item's number and what it has besides. `bad_argument` for one that can't be read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `bytes` | The item stack as NBT, or no bytes for none. |
+
+Result: `bytes`. Its bytes in the packet.
+
+## item_from_packet
+
+The item stack that a packet to a client has at a place. `bad_argument` where there's none.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `data` | `bytes` | The packet's bytes from the item stack on. There can be more after it. |
+
+Result: `bytes`. An NBT compound: `item`, the item stack as NBT, left out for none, and `size`, how many of the bytes it took.
+
+## menu_leave
+
+Closes the menu a player has open when the call returns, without telling their client. It goes on showing the menu until another one opens in its place, so the mouse pointer stays where it is, or until `menu_close`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Returns 0 on success.

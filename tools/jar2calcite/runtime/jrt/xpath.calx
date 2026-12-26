@@ -1,0 +1,727 @@
+module jrt.xpath
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{text_of_units, units_of}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, INNER_XPATH_EXCEPTION, NULL_POINTER_EXCEPTION, QNAME, SAXPARSE_EXCEPTION, TRANSFORMER_EXCEPTION, XPATH_CONFIGURATION_EXCEPTION, XPATH_EXPRESSION_EXCEPTION, XPATH_EXPRESSION_IMPL, XPATH_FACTORY_IMPL, XPATH_IMPL, XPATH_LIST}
+import jrt.data.{Data}
+import jrt.object.{box_bool, box_double}
+import jrt.streams_io.{drain, read_text}
+import jrt.throwable.{init_cause}
+import jrt.vm.{Vm}
+import jrt.xml_dom.{AFTER, ATTRIBUTE, BEFORE, CDATA, COMMENT, DOCTYPE, DOCUMENT, ELEMENT, FIRST, INSTRUCTION, NAME, PARENT, SPACE, TEXT, VALUE, attributes_of, kind, new_document, next_below, text_below, words_of}
+import jrt.xml_names.{init_in}
+import jrt.xml_read.{READER, STREAM, read as read_document, parse_exception_init, text_in}
+import jrt.xpath_text.{Axis, Step, Test, Tree, number_in, number_text, read}
+
+// `javax.xml.xpath` over the library's documents, by the W3C's XPath 1.0. An expression is read anew each time it's asked,
+// which is quick, so what Java calls compiled is its text, checked once.
+
+enum Value {
+    Nodes(List<Ref>)
+    Number(f64)
+    Text(String)
+    Truth(bool)
+}
+
+// Where an expression is asked: a node, its place among those it's one of, and how many they are.
+struct Here {
+    node: Ref
+    place: i32 = 1
+    of: i32 = 1
+}
+
+struct Run {
+    tree: Tree
+    // What says which namespace a prefix is, or null.
+    spaces: Ref
+    // The nodes of a document by their place in it, once anybody needs that.
+    order: Map<u32, i32> = Map()
+}
+
+// What's wrong, as Java wraps it: the message has the class of what's inside, which is its cause.
+fn wrong(vm: mut Vm, words: String) -> Thrown {
+    return wrapped(mut vm, TRANSFORMER_EXCEPTION, "javax.xml.transform.TransformerException", words)
+}
+
+fn wrapped(vm: mut Vm, class: i32, name: str, words: String) -> Thrown {
+    let cause = vm.new_throwable(class, words.copy())
+    let e = vm.new_throwable(XPATH_EXPRESSION_EXCEPTION, "{name}: {words}")
+    return match init_cause(mut vm, e, cause) {
+        ok(all) => Thrown.Ex(all),
+        err(other) => other,
+    }
+}
+
+fn is_words(vm: Vm, node: Ref) -> bool {
+    let k = kind(vm, node)
+    return k == TEXT or k == CDATA
+}
+
+// What a node says: an attribute's value, or all the text in it. Texts beside each other are one to XPath, whatever they
+// were written as.
+fn said(vm: Vm, node: Ref) -> String ! Thrown {
+    let k = kind(vm, node)
+    if k == TEXT or k == CDATA {
+        var out = try words_of(vm, vm.peek_r(node, VALUE))
+        var next = vm.peek_r(node, AFTER)
+        while next != NULL and is_words(vm, next) {
+            out.push_str(try words_of(vm, vm.peek_r(next, VALUE)))
+            next = vm.peek_r(next, AFTER)
+        }
+        return out
+    }
+    if k == ATTRIBUTE or k == COMMENT or k == INSTRUCTION { return try words_of(vm, vm.peek_r(node, VALUE)) }
+    return try text_below(vm, node)
+}
+
+fn as_text(vm: Vm, v: Value) -> String ! Thrown {
+    return match v {
+        Nodes(all) => if all.is_empty() { String() } else { try said(vm, all[0]) },
+        Number(n) => number_text(n),
+        Text(s) => s.copy(),
+        Truth(b) => if b { "true" } else { "false" },
+    }
+}
+
+fn as_number(vm: Vm, v: Value) -> f64 ! Thrown {
+    return match v {
+        Number(n) => n,
+        Truth(b) => if b { 1.0 } else { 0.0 },
+        _ => number_in(try as_text(vm, v)),
+    }
+}
+
+fn as_truth(v: Value) -> bool {
+    return match v {
+        Nodes(all) => not all.is_empty(),
+        Number(n) => n == n and n != 0.0,
+        Text(s) => not s.is_empty(),
+        Truth(b) => b,
+    }
+}
+
+// The nodes along an axis, the nearest first.
+fn along(vm: Vm, node: Ref, axis: Axis) -> List<Ref> {
+    var out: List<Ref> = []
+    let is_attribute = kind(vm, node) == ATTRIBUTE
+    // What an attribute is on is its parent, and it isn't among that one's children.
+    let parent = vm.peek_r(node, PARENT)
+    match axis {
+        Itself => out.push(node),
+        Parent => if parent != NULL { out.push(parent) },
+        Ancestor | AncestorOrSelf => {
+            var at = if axis == Axis.AncestorOrSelf { node } else { parent }
+            while at != NULL {
+                out.push(at)
+                at = vm.peek_r(at, PARENT)
+            }
+        },
+        Attribute => if kind(vm, node) == ELEMENT { out = attributes_of(vm, node) },
+        Child => if not is_attribute {
+            var at = first_of(vm, node)
+            while at != NULL {
+                out.push(at)
+                at = vm.peek_r(at, AFTER)
+            }
+        },
+        Descendant | DescendantOrSelf => {
+            if axis == Axis.DescendantOrSelf { out.push(node) }
+            if not is_attribute {
+                var at = first_of(vm, node)
+                while at != NULL {
+                    out.push(at)
+                    at = next_below(vm, node, at)
+                }
+            }
+        },
+        FollowingSibling | PrecedingSibling => if not is_attribute {
+            let to = if axis == Axis.FollowingSibling { AFTER } else { BEFORE }
+            var at = vm.peek_r(node, to)
+            while at != NULL {
+                out.push(at)
+                at = vm.peek_r(at, to)
+            }
+        },
+        Following => {
+            // Behind it and all that's in it. Behind an attribute comes what's in its element.
+            var from = node
+            if is_attribute and parent != NULL {
+                out = along(vm, parent, Axis.Descendant)
+                from = parent
+            }
+            while from != NULL {
+                for next in along(vm, from, Axis.FollowingSibling) { out.extend(along(vm, next, Axis.DescendantOrSelf)) }
+                from = vm.peek_r(from, PARENT)
+            }
+        },
+        Preceding => {
+            var from = if is_attribute { parent } else { node }
+            while from != NULL {
+                for before in along(vm, from, Axis.PrecedingSibling) {
+                    var all = along(vm, before, Axis.DescendantOrSelf)
+                    all.reverse()
+                    out.extend(all)
+                }
+                from = vm.peek_r(from, PARENT)
+            }
+        },
+    }
+    // A text goes on in the one behind it.
+    return out.filter(|n| not (is_words(vm, n) and is_words(vm, vm.peek_r(n, BEFORE))))
+}
+
+// A document's own type is no node to XPath.
+fn first_of(vm: Vm, node: Ref) -> Ref {
+    let k = kind(vm, node)
+    if k == TEXT or k == CDATA or k == COMMENT or k == INSTRUCTION or k == DOCTYPE { return NULL }
+    return vm.peek_r(node, FIRST)
+}
+
+fn local(name: String) -> String {
+    return if let (_, part) = name.split_once(":") { part.copy() } else { name.copy() }
+}
+
+fn passes(vm: Vm, node: Ref, axis: Axis, test: Test, space: String?) -> bool ! Thrown {
+    let k = kind(vm, node)
+    return match test {
+        Any => k == ELEMENT or k == ATTRIBUTE or k == TEXT or k == CDATA or k == COMMENT or k == INSTRUCTION or k == DOCUMENT,
+        Words => k == TEXT or k == CDATA,
+        Comment => k == COMMENT,
+        Instruction(name) => k == INSTRUCTION and (name.is_empty() or (try words_of(vm, vm.peek_r(node, NAME))) == name),
+        Name(prefix, name) => {
+            if k != (if axis == Axis.Attribute { ATTRIBUTE } else { ELEMENT }) { return false }
+            let whole = try words_of(vm, vm.peek_r(node, NAME))
+            // What says which namespace is meant is no attribute to XPath.
+            if k == ATTRIBUTE and (whole == "xmlns" or whole.starts_with("xmlns:")) { return false }
+            if name == "*" and prefix.is_empty() { return true }
+            (name == "*" or local(whole) == name) and (try words_of(vm, vm.peek_r(node, SPACE))) == (space.copy() ?? String())
+        },
+    }
+}
+
+// What no document has as a namespace.
+const NOWHERE: str = "\0"
+
+// Which namespace a prefix in an expression is. Where nothing was set to say it, Java finds nothing by such a name.
+fn space_named(vm: mut Vm, run: Run, prefix: String) -> String ! Thrown {
+    if prefix == "xml" { return "http://www.w3.org/XML/1998/namespace" }
+    if run.spaces == NULL { return String(NOWHERE) }
+    let text = vm.new_text(prefix.copy())
+    let named = try (vm.hooks.namespace_uri)(mut vm, run.spaces, text)
+    if named == NULL { fail wrong(mut vm, "Prefix must resolve to a namespace: {prefix}") }
+    return try vm.text(named)
+}
+
+fn root_above(vm: Vm, node: Ref) -> Ref {
+    var at = node
+    loop {
+        let up = vm.peek_r(at, PARENT)
+        if up == NULL { return at }
+        at = up
+    }
+}
+
+// Puts nodes in the order they have in the document, each once.
+fn in_order(vm: Vm, run: mut Run, all: own List<Ref>) -> List<Ref> {
+    if all.len() < 2 { return all }
+    if not all.all(|n| run.order.contains(n.id)) {
+        let root = root_above(vm, all[0])
+        var at = 0
+        for n in along_whole(vm, root) {
+            run.order.insert(n.id, at)
+            at += 1
+            if kind(vm, n) == ELEMENT {
+                for a in attributes_of(vm, n) {
+                    run.order.insert(a.id, at)
+                    at += 1
+                }
+            }
+        }
+    }
+    var out = all
+    out.sort_by(|a, b| (run.order.get(a.id) ?? 0).cmp(run.order.get(b.id) ?? 0))
+    var once: List<Ref> = []
+    for n in out { if once.is_empty() or once[once.len() - 1] != n { once.push(n) } }
+    return once
+}
+
+fn along_whole(vm: Vm, root: Ref) -> List<Ref> {
+    return along(vm, root, Axis.DescendantOrSelf)
+}
+
+fn walk(vm: mut Vm, run: mut Run, from: own List<Ref>, steps: List<Step>) -> List<Ref> ! Thrown {
+    var now = from
+    for s in steps {
+        var space: String? = none
+        if let Name(prefix, _) = s.test { if not prefix.is_empty() { space = some(try space_named(mut vm, run, prefix)) } }
+        var next: List<Ref> = []
+        for node in now {
+            var found: List<Ref> = []
+            for n in along(vm, node, s.axis) { if try passes(vm, n, s.axis, s.test, space) { found.push(n) } }
+            for c in s.conditions { found = try those(mut vm, mut run, found, c) }
+            next.extend(found)
+        }
+        now = in_order(vm, mut run, next)
+    }
+    return now
+}
+
+// The nodes a condition holds for. A number is the place of one.
+fn those(vm: mut Vm, run: mut Run, all: List<Ref>, condition: usize) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    let of = i32.wrap(all.len())
+    for (i, node) in all.enumerate() {
+        let place = i32.wrap(i) + 1
+        let v = try value(mut vm, mut run, condition, Here { node, place, of })
+        let is_one = if let Number(n) = v { n == f64(place) } else { as_truth(v) }
+        if is_one { out.push(node) }
+    }
+    return out
+}
+
+fn nodes_in(vm: mut Vm, v: own Value) -> List<Ref> ! Thrown {
+    let what = match v {
+        Nodes(all) => { return all },
+        Number(_) => "#NUMBER",
+        Text(_) => "#STRING",
+        Truth(_) => "#BOOLEAN",
+    }
+    fail wrapped(mut vm, INNER_XPATH_EXCEPTION, "com.sun.org.apache.xpath.internal.XPathException", "Can not convert {what} to a NodeList!")
+}
+
+fn value(vm: mut Vm, run: mut Run, at: usize, here: Here) -> Value ! Thrown {
+    let e = run.tree.nodes[at].copy()
+    match e {
+        Number(n) => { return Value.Number(n) },
+        Text(s) => { return Value.Text(s) },
+        Variable(name) => fail wrong(mut vm, "Attempting to resolve variable {name}, but a variable resolver is not set."),
+        Minus(of) => {
+            let v = try value(mut vm, mut run, of, here)
+            return Value.Number(-(try as_number(vm, v)))
+        },
+        Path(is_root, steps) => {
+            let from = if is_root { root_above(vm, here.node) } else { here.node }
+            return Value.Nodes(try walk(mut vm, mut run, [from], steps))
+        },
+        From(of, conditions, steps) => {
+            let v = try value(mut vm, mut run, of, here)
+            var all = in_order(vm, mut run, try nodes_in(mut vm, v))
+            for c in conditions { all = try those(mut vm, mut run, all, c) }
+            return Value.Nodes(try walk(mut vm, mut run, all, steps))
+        },
+        Both(sign, a, b) => { return try both(mut vm, mut run, sign, a, b, here) },
+        Call(name, given) => { return try call(mut vm, mut run, name, given, here) },
+    }
+}
+
+fn both(vm: mut Vm, run: mut Run, sign: String, a: usize, b: usize, here: Here) -> Value ! Thrown {
+    let left = try value(mut vm, mut run, a, here)
+    if sign == "or" or sign == "and" {
+        // The other side isn't asked where this one decides it.
+        if as_truth(left) == (sign == "or") { return Value.Truth(sign == "or") }
+        return Value.Truth(as_truth(try value(mut vm, mut run, b, here)))
+    }
+    let right = try value(mut vm, mut run, b, here)
+    if sign == "|" {
+        var all = try nodes_in(mut vm, left)
+        all.extend(try nodes_in(mut vm, right))
+        return Value.Nodes(in_order(vm, mut run, all))
+    }
+    if ["=", "!=", "<", "<=", ">", ">="].any(|s| sign == s) { return Value.Truth(try compare(vm, sign, left, right)) }
+    let (x, y) = (try as_number(vm, left), try as_number(vm, right))
+    return Value.Number(match sign {
+        "+" => x + y,
+        "-" => x - y,
+        "*" => x * y,
+        "div" => x / y,
+        _ => x % y,
+    })
+}
+
+fn is_truth(v: Value) -> bool {
+    return if let Truth(_) = v { true } else { false }
+}
+
+fn is_text(v: Value) -> bool {
+    return if let Text(_) = v { true } else { false }
+}
+
+fn holds(sign: String, a: f64, b: f64) -> bool {
+    return match sign {
+        "=" => a == b,
+        "!=" => a != b,
+        "<" => a < b,
+        "<=" => a <= b,
+        ">" => a > b,
+        _ => a >= b,
+    }
+}
+
+// Nodes are like something if one of them is. Two values that aren't are compared as what they both can be.
+fn compare(vm: Vm, sign: String, a: Value, b: Value) -> bool ! Thrown {
+    let is_order = sign != "=" and sign != "!="
+    if let Nodes(all) = a {
+        if let Truth(t) = b { return holds(sign, if all.is_empty() { 0.0 } else { 1.0 }, if t { 1.0 } else { 0.0 }) }
+        for n in all { if try compare(vm, sign, Value.Text(try said(vm, n)), b) { return true } }
+        return false
+    }
+    if let Nodes(all) = b {
+        if let Truth(t) = a { return holds(sign, if t { 1.0 } else { 0.0 }, if all.is_empty() { 0.0 } else { 1.0 }) }
+        for n in all { if try compare(vm, sign, a, Value.Text(try said(vm, n))) { return true } }
+        return false
+    }
+    if not is_order and (is_truth(a) or is_truth(b)) { return (as_truth(a) == as_truth(b)) == (sign == "=") }
+    if not is_order and is_text(a) and is_text(b) { return ((try as_text(vm, a)) == try as_text(vm, b)) == (sign == "=") }
+    return holds(sign, try as_number(vm, a), try as_number(vm, b))
+}
+
+const MANY: usize = 1000000000
+
+// How many each function takes, at least and at most.
+fn takes(name: String) -> (usize, usize)? {
+    return some(match name {
+        "last" | "position" | "true" | "false" => (0, 0),
+        "count" | "id" | "boolean" | "not" | "lang" | "sum" | "floor" | "ceiling" | "round" => (1, 1),
+        "local-name" | "namespace-uri" | "name" | "string" | "string-length" | "normalize-space" | "number" => (0, 1),
+        "starts-with" | "contains" | "substring-before" | "substring-after" => (2, 2),
+        "substring" => (2, 3),
+        "translate" => (3, 3),
+        "concat" => (2, MANY),
+        _ => return none,
+    })
+}
+
+fn call(vm: mut Vm, run: mut Run, name: String, given: List<usize>, here: Here) -> Value ! Thrown {
+    let (least, most) = takes(name) else fail wrong(mut vm, "Could not find function: {name}")
+    if given.len() < least or given.len() > most {
+        fail wrong(mut vm, "The {name}() function takes {if least == most { "{least}" } else if most == MANY { "at least {least}" } else { "{least} to {most}" }} arguments, and not {given.len()}")
+    }
+    var all: List<Value> = []
+    for at in given { all.push(try value(mut vm, mut run, at, here)) }
+    // Without anything it's for the node it's asked at.
+    if all.is_empty() and most == 1 { all.push(Value.Nodes([here.node])) }
+    match name {
+        "last" => { return Value.Number(f64(here.of)) },
+        "position" => { return Value.Number(f64(here.place)) },
+        "true" => { return Value.Truth(true) },
+        "false" => { return Value.Truth(false) },
+        // Only a document's type says which attributes are IDs, and the library reads none.
+        "id" => { return Value.Nodes([]) },
+        "boolean" => { return Value.Truth(as_truth(all[0])) },
+        "not" => { return Value.Truth(not as_truth(all[0])) },
+        "string" => { return Value.Text(try as_text(vm, all[0])) },
+        "number" => { return Value.Number(try as_number(vm, all[0])) },
+        "lang" => { return Value.Truth(try speaks(vm, here.node, try as_text(vm, all[0]))) },
+        _ => {},
+    }
+    if ["count", "sum", "local-name", "namespace-uri", "name"].any(|n| name == n) {
+        let nodes = try nodes_in(mut vm, all[0].copy())
+        if name == "count" { return Value.Number(f64.nearest(i64.wrap(nodes.len()))) }
+        if name == "sum" {
+            var sum = 0.0
+            for n in nodes { sum += number_in(try said(vm, n)) }
+            return Value.Number(sum)
+        }
+        if nodes.is_empty() { return Value.Text(String()) }
+        let k = kind(vm, nodes[0])
+        if name == "namespace-uri" { return Value.Text(if k == ELEMENT or k == ATTRIBUTE { try words_of(vm, vm.peek_r(nodes[0], SPACE)) } else { String() }) }
+        let whole = if k == ELEMENT or k == ATTRIBUTE or k == INSTRUCTION { try words_of(vm, vm.peek_r(nodes[0], NAME)) } else { String() }
+        return Value.Text(if name == "name" { whole } else { local(whole) })
+    }
+    if ["floor", "ceiling", "round"].any(|n| name == n) {
+        let n = try as_number(vm, all[0])
+        return Value.Number(if name == "floor" { n.floor() } else if name == "ceiling" { n.ceil() } else { (n + 0.5).floor() })
+    }
+    var texts: List<String> = []
+    for v in all { texts.push(try as_text(vm, v)) }
+    let s = texts[0].copy()
+    match name {
+        "concat" => { return Value.Text(texts.join("")) },
+        // Java counts what it calls characters, two for one past the first 65536, here and below.
+        "string-length" => { return Value.Number(f64.nearest(i64.wrap(units_of(s).len()))) },
+        "normalize-space" => { return Value.Text(s.split(" ").join(" ").replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ").filter(|w| not w.is_empty()).join(" ")) },
+        "starts-with" => { return Value.Truth(s.starts_with(texts[1])) },
+        "contains" => { return Value.Truth(s.contains(texts[1])) },
+        "substring-before" => { return Value.Text(if let (a, _) = s.split_once(texts[1]) { a.copy() } else { String() }) },
+        "substring-after" => { return Value.Text(if let (_, b) = s.split_once(texts[1]) { b.copy() } else { String() }) },
+        "translate" => {
+            let (from, to) = (units_of(texts[1]), units_of(texts[2]))
+            var out: List<u16> = []
+            for c in units_of(s) {
+                if let i = from.position(|x| x == c) { if i < to.len() { out.push(to[i]) } } else { out.push(c) }
+            }
+            return Value.Text(text_of_units(out))
+        },
+        _ => {},
+    }
+    // `substring`, whose places are counted from 1 and rounded, and may be before the text or no number.
+    let from = (try as_number(vm, all[1]) + 0.5).floor()
+    let end = if all.len() > 2 { from + (try as_number(vm, all[2]) + 0.5).floor() } else { f64.INFINITY }
+    var out: List<u16> = []
+    for (i, c) in units_of(s).enumerate() {
+        let place = f64.nearest(i64.wrap(i)) + 1.0
+        if place >= from and place < end { out.push(c) }
+    }
+    return Value.Text(text_of_units(out))
+}
+
+// Whether what a node is in says it's in this language, or one that begins with it.
+fn speaks(vm: Vm, node: Ref, language: String) -> bool ! Thrown {
+    for n in along(vm, node, Axis.AncestorOrSelf) {
+        if kind(vm, n) != ELEMENT { continue }
+        for a in attributes_of(vm, n) {
+            if (try words_of(vm, vm.peek_r(a, NAME))) != "xml:lang" { continue }
+            let said_of_it = (try words_of(vm, vm.peek_r(a, VALUE))).to_lower_root()
+            let wanted = language.to_lower_root()
+            return said_of_it == wanted or said_of_it.starts_with("{wanted}-")
+        }
+    }
+    return false
+}
+
+// What Java has around that.
+
+// refs of an XPath: what knows its namespaces, or null. Of an expression: its text and that.
+const SPACES: usize = 0
+const WORDS: usize = 0
+const ITS_SPACES: usize = 1
+
+const DOM: str = "http://java.sun.com/jaxp/xpath/dom"
+const KINDS: str = "http://www.w3.org/1999/XSL/Transform"
+
+//@ javax/xml/xpath/XPathConstants.*:Ljavax/xml/namespace/QName;
+pub fn kind_named(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let made = vm.new_object(QNAME)
+    let space = vm.new_text(KINDS)
+    let words = vm.new_text(name.copy())
+    try init_in(mut vm, made, space, words)
+    return made
+}
+
+//@ javax/xml/xpath/XPathFactory.newInstance()Ljavax/xml/xpath/XPathFactory;
+//@ javax/xml/xpath/XPathFactory.newDefaultInstance()Ljavax/xml/xpath/XPathFactory;
+pub fn new_factory(vm: mut Vm) -> Ref {
+    return vm.new_object(XPATH_FACTORY_IMPL)
+}
+
+//@ javax/xml/xpath/XPathFactory.newInstance(Ljava/lang/String;)Ljavax/xml/xpath/XPathFactory;
+pub fn new_factory_for(vm: mut Vm, model: Ref) -> Ref ! Thrown {
+    if not try knows_model(mut vm, NULL, model) {
+        let text = try vm.text(model)
+        fail vm.raise(XPATH_CONFIGURATION_EXCEPTION, "No XPathFactory implementation found for the object model: {text}")
+    }
+    return new_factory(mut vm)
+}
+
+//@ javax/xml/xpath/XPathFactory.isObjectModelSupported(Ljava/lang/String;)Z
+pub fn knows_model(vm: mut Vm, _this: Ref, model: Ref) -> bool ! Thrown {
+    try vm.not_null(model)
+    let text = try vm.text(model)
+    if text.is_empty() { fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION) }
+    return text == DOM
+}
+
+/// Nothing is ever read from outside of a document, so it's as safe as it can be asked to be.
+//@ javax/xml/xpath/XPathFactory.setFeature(Ljava/lang/String;Z)V
+pub fn set_feature(vm: mut Vm, this: Ref, name: Ref, _on: bool) ! Thrown {
+    _ = try get_feature(mut vm, this, name)
+}
+
+//@ javax/xml/xpath/XPathFactory.getFeature(Ljava/lang/String;)Z
+pub fn get_feature(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(name)
+    let text = try vm.text(name)
+    if text != "http://javax.xml.XMLConstants/feature/secure-processing" {
+        fail vm.raise(XPATH_CONFIGURATION_EXCEPTION, "Calcite's XPathFactory has no feature {text}")
+    }
+    return true
+}
+
+//@ javax/xml/xpath/XPathFactory.newXPath()Ljavax/xml/xpath/XPath;
+pub fn new_xpath(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_object(XPATH_IMPL)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathImpl.setNamespaceContext(Ljavax/xml/namespace/NamespaceContext;)V
+pub fn set_spaces(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    try vm.set_r(this, SPACES, to)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathImpl.getNamespaceContext()Ljavax/xml/namespace/NamespaceContext;
+pub fn get_spaces(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SPACES)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathImpl.reset()V
+pub fn reset(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_r(this, SPACES, NULL)
+}
+
+fn tree_of(vm: mut Vm, words: Ref) -> Tree ! Thrown {
+    if words == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "XPath expression argument can not be null")
+    }
+    let text = try vm.text(words)
+    match read(text) {
+        ok(tree) => {
+            for e in tree.nodes {
+                if let Call(name, _) = e {
+                    if takes(name) == none { fail wrong(mut vm, "Could not find function: {name}") }
+                }
+            }
+            return tree
+        },
+        err(why) => fail wrong(mut vm, why),
+    }
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathImpl.compile(Ljava/lang/String;)Ljavax/xml/xpath/XPathExpression;
+pub fn compile(vm: mut Vm, this: Ref, words: Ref) -> Ref ! Thrown {
+    let spaces = try vm.get_r(this, SPACES)
+    _ = try tree_of(mut vm, words)
+    let made = vm.new_object(XPATH_EXPRESSION_IMPL)
+    vm.put_r(made, WORDS, words)
+    vm.put_r(made, ITS_SPACES, spaces)
+    return made
+}
+
+// Asks an expression at a node. Without one it's only for those that ask nothing of it.
+fn ask(vm: mut Vm, spaces: Ref, words: Ref, item: Ref) -> Value ! Thrown {
+    let tree = try tree_of(mut vm, words)
+    if item == NULL and tree.nodes.any(|e| if let Path(_, _) = e { true } else { false }) {
+        fail wrong(mut vm, "The context can not be null when the operation is context-dependent.")
+    }
+    let node = if item == NULL { new_document(mut vm) } else { item }
+    if kind(vm, node) == 0 {
+        let what = vm.class_name(vm.class_at(node))
+        fail wrong(mut vm, "Calcite asks XPath only of the documents it reads and makes, not of a {what}")
+    }
+    var run = Run { tree, spaces }
+    let root = run.tree.root
+    return try value(mut vm, mut run, root, Here { node })
+}
+
+// A value as the type that's asked for.
+fn given_as(vm: mut Vm, v: own Value, kind_wanted: Ref) -> Ref ! Thrown {
+    try vm.not_null(kind_wanted)
+    let name = if vm.is_a(kind_wanted, QNAME) and (try words_of(vm, vm.peek_r(kind_wanted, 0))) == KINDS { try words_of(vm, vm.peek_r(kind_wanted, 1)) } else { String() }
+    match name {
+        "STRING" => {
+            let text = try as_text(vm, v)
+            return vm.new_text(text)
+        },
+        "NUMBER" => {
+            let n = try as_number(vm, v)
+            return box_double(mut vm, n)
+        },
+        "BOOLEAN" => { return box_bool(mut vm, as_truth(v)) },
+        "NODE" => {
+            let all = try nodes_in(mut vm, v)
+            return if all.is_empty() { NULL } else { all[0] }
+        },
+        "NODESET" => {
+            let all = try nodes_in(mut vm, v)
+            return vm.new_with(XPATH_LIST, Data.Refs(all))
+        },
+        _ => {},
+    }
+    let shown = try (vm.hooks.to_string)(mut vm, kind_wanted)
+    let text = try vm.text(shown)
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "UnSupported Return Type : {text}")
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathImpl.evaluate(Ljava/lang/String;Ljava/lang/Object;Ljavax/xml/namespace/QName;)Ljava/lang/Object;
+pub fn evaluate(vm: mut Vm, this: Ref, words: Ref, item: Ref, kind_wanted: Ref) -> Ref ! Thrown {
+    let spaces = try vm.get_r(this, SPACES)
+    let v = try ask(mut vm, spaces, words, item)
+    return try given_as(mut vm, v, kind_wanted)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathImpl.evaluate(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String;
+pub fn evaluate_text(vm: mut Vm, this: Ref, words: Ref, item: Ref) -> Ref ! Thrown {
+    let wanted = try kind_named(mut vm, "STRING")
+    return try evaluate(mut vm, this, words, item, wanted)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathImpl.evaluate(Ljava/lang/String;Lorg/xml/sax/InputSource;Ljavax/xml/namespace/QName;)Ljava/lang/Object;
+pub fn evaluate_source(vm: mut Vm, this: Ref, words: Ref, source: Ref, kind_wanted: Ref) -> Ref ! Thrown {
+    try vm.not_null(source)
+    let document = try document_in(mut vm, source)
+    return try evaluate(mut vm, this, words, document, kind_wanted)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathImpl.evaluate(Ljava/lang/String;Lorg/xml/sax/InputSource;)Ljava/lang/String;
+pub fn evaluate_source_text(vm: mut Vm, this: Ref, words: Ref, source: Ref) -> Ref ! Thrown {
+    let wanted = try kind_named(mut vm, "STRING")
+    return try evaluate_source(mut vm, this, words, source, wanted)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathExpressionImpl.evaluate(Ljava/lang/Object;Ljavax/xml/namespace/QName;)Ljava/lang/Object;
+pub fn expression_evaluate(vm: mut Vm, this: Ref, item: Ref, kind_wanted: Ref) -> Ref ! Thrown {
+    let words = try vm.get_r(this, WORDS)
+    let spaces = vm.peek_r(this, ITS_SPACES)
+    let v = try ask(mut vm, spaces, words, item)
+    return try given_as(mut vm, v, kind_wanted)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathExpressionImpl.evaluate(Ljava/lang/Object;)Ljava/lang/String;
+pub fn expression_text(vm: mut Vm, this: Ref, item: Ref) -> Ref ! Thrown {
+    let wanted = try kind_named(mut vm, "STRING")
+    return try expression_evaluate(mut vm, this, item, wanted)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathExpressionImpl.evaluate(Lorg/xml/sax/InputSource;Ljavax/xml/namespace/QName;)Ljava/lang/Object;
+pub fn expression_source(vm: mut Vm, this: Ref, source: Ref, kind_wanted: Ref) -> Ref ! Thrown {
+    try vm.not_null(source)
+    let document = try document_in(mut vm, source)
+    return try expression_evaluate(mut vm, this, document, kind_wanted)
+}
+
+//@ com/sun/org/apache/xpath/internal/jaxp/XPathExpressionImpl.evaluate(Lorg/xml/sax/InputSource;)Ljava/lang/String;
+pub fn expression_source_text(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    let wanted = try kind_named(mut vm, "STRING")
+    return try expression_source(mut vm, this, source, wanted)
+}
+
+// The document in an `InputSource`, whose namespaces count here.
+fn document_in(vm: mut Vm, source: Ref) -> Ref ! Thrown {
+    let reader = vm.peek_r(source, READER)
+    let stream = vm.peek_r(source, STREAM)
+    var text = String()
+    if reader != NULL {
+        text = try read_text(mut vm, reader)
+    } else {
+        try vm.not_null(stream)
+        let bytes = try drain(mut vm, stream)
+        text = try text_in(mut vm, bytes.map(|b| u8.wrap(b)), NULL)
+    }
+    let (document, trouble) = try read_document(mut vm, text)
+    let p = trouble else return document
+    let words = vm.new_text(p.words.copy())
+    let cause = vm.new_object(SAXPARSE_EXCEPTION)
+    parse_exception_init(mut vm, cause, words, NULL, NULL, p.line, p.column)
+    let e = vm.new_throwable(XPATH_EXPRESSION_EXCEPTION, "org.xml.sax.SAXParseException; lineNumber: {p.line}; columnNumber: {p.column}; {p.words}")
+    fail Thrown.Ex(try init_cause(mut vm, e, cause))
+}
+
+// A list of the nodes that were found, which doesn't change with the document.
+
+fn found_in(vm: Vm, list: Ref) -> List<Ref> ! Thrown {
+    try vm.not_null(list)
+    return if let Refs(all) = vm.objects[list.page()].value[list.slot()].data { all.copy() } else { [] }
+}
+
+//@ com/sun/org/apache/xml/internal/dtm/ref/DTMNodeList.getLength()I
+pub fn list_length(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try found_in(vm, this)).len())
+}
+
+/// Null past either end.
+//@ com/sun/org/apache/xml/internal/dtm/ref/DTMNodeList.item(I)Lorg/w3c/dom/Node;
+pub fn list_item(vm: Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let all = try found_in(vm, this)
+    return if i >= 0 and usize.wrap(i) < all.len() { all[usize.wrap(i)] } else { NULL }
+}

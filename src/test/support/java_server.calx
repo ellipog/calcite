@@ -1,0 +1,354 @@
+/// A server for tests of plugins that `tools/jar2calcite.calx` converted, with players who send what a
+/// client sends and are told what a client is told (CAL-2839).
+module test.support.java_server
+
+import pack.repository.{Setup, discover}
+import pack.vanilla.{vanilla_jar}
+import plugin.carry.{Carried}
+import plugin.datapacks.{find_packs, read_by_plugins}
+import plugin.load_packs.{PackSource}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.frame.{FrameReader, frame}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
+import protocol.wire.{Packet, Reader, Wire}
+import registry.load.{load_with_plugins}
+import server.configuration.{Configuration}
+import server.handoff.{HandedServer}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry}
+import server.restart.{plugins_carried}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.process.{Command}
+import std.zip.{Zip}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES, feature_ids}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Client, Rig, Vanilla, load_vanilla_data, open_server_in, open_server_on, packet, stopped, with_registries}
+import test.support.kept_players.{keep}
+import world.modes.{Difficulty, GameType}
+
+/// Converts `jars` into `bundle` as anybody would, and gives what the converter says. The libraries
+/// come from the folder `repository` if it's given.
+pub fn convert(calx: String, jars: List<String>, bundle: String, repository: String = "") -> String {
+    var args: List<String> = ["tools/jar2calcite.calx"]
+    args.extend(jars)
+    args.push(bundle.copy())
+    var command = Command.new(calx.copy()).args(args)
+    if not repository.is_empty() {
+        command = command.env("JAR2CALCITE_CACHE", join(repository.copy(), "cache")).env("JAR2CALCITE_REPOSITORY", repository.copy())
+    }
+    let out = command.output()!
+    let text = "{out.text()}{out.error_text()}"
+    assert(out.status.success(), text)
+    return text
+}
+
+pub struct Server {
+    pub rig: Rig
+    /// What the plugins logged, each line after the name the log shows, as `[Shop] Enabling Shop`.
+    pub log: List<String> = []
+    /// All of that, also what a test took out of `log`, for one that fails.
+    pub whole: List<String> = []
+    pub faults: List<String> = []
+    /// What didn't go as a test wants it, for one that goes on and tells of all of it as it ends.
+    pub wrong: List<String> = []
+    // The servers it was before each hot restart.
+    before: List<Rig> = []
+    // Whether it has its worlds where a real one does, `saves`.
+    is_laid_out: bool = false
+}
+
+impl Server {
+    /// Starts one in `dir`, whose `plugins/` has `plugins` of them. With `packs`, its world has the data
+    /// packs in `datapacks/` there as well as Minecraft's own, and reads them again for `/reload`. The plugins load
+    /// before it reads them, as on a server that's started, and those they make as they load are among them. Its
+    /// machine is in the time zone `zone`. With `worlds`, its plugins can open and close worlds. With `hardcore`, its
+    /// world is that. With `saves`, it has its world's folder and saves to it from before it starts, as a real one does.
+    pub fn start(dir: String, plugins: usize = 1, packs: bool = false, zone: String = "UTC", worlds: bool = false, hardcore: bool = false, follow_paper: bool = true, saves: bool = false) -> Server {
+        var rig = opened(dir, none, packs, zone, worlds, hardcore, follow_paper, saves)
+        // Before the plugins hear of the start, as they're told then where the world's folder is.
+        if saves { keep(mut rig.server, dir) }
+        rig.server.server_started()
+        var s = Server { rig: rig, is_laid_out: saves }
+        s.listen()
+        assert(s.rig.server.driver.value!.host.plugins.len() == plugins, "the plugins loaded: {s.log}")
+        return s
+    }
+
+    /// Has it read and save its players' files in the world of `dir`, before anybody joins.
+    pub fn keep_players(mut self, dir: String) {
+        keep(mut self.rig.server, dir)
+    }
+
+    /// Freezes it for a hot restart and lets go of the world, as the server does before a new process
+    /// starts, and gives what it hands over.
+    pub fn hand_over(mut self) -> HandedServer {
+        self.rig.server.freeze_for_restart(self.rig.now)
+        for _ in 0..5000 {
+            if self.rig.server.restart_settled() { break }
+            self.rig.wait_step()
+        }
+        assert(self.rig.server.restart_settled(), "the freeze didn't settle")
+        let held_on = self.rig.server.seal_world()
+        assert(held_on.is_empty(), "the world was held on to: {held_on}")
+        let handed = self.rig.server.handed(self.rig.net, -1, self.rig.port, none, 0, self.rig.now)
+        self.listen()
+        return handed
+    }
+
+    /// It after a hot restart on the world of `dir`, whose players it keeps: a new server takes over what
+    /// this one hands on. They stay who they were in `rig.clients`, none of whom may have left before.
+    pub fn restarted(own self, dir: String) -> Server {
+        var was = self
+        var handed = was.hand_over()
+        var rig = opened(dir, plugins_carried(handed)!, false, "UTC", false, false, true, was.is_laid_out)
+        keep(mut rig.server, dir)
+        for p in mut handed.players {
+            // It stands in for the socket a new process gets from the old one.
+            let (conn, socket) = rig.net.pair()!
+            p.socket = socket
+            rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy(), play_bytes: some([]) })
+        }
+        let count = handed.players.len()
+        assert(count == was.rig.clients.len(), "{count} of {was.rig.clients.len()} players were handed over")
+        rig.server.continue_counts(handed)
+        rig.server.stage_handed(handed.players, rig.now)
+        for _ in 0..200 {
+            if rig.server.staged_ready() { break }
+            rig.tick()
+        }
+        assert(rig.server.staged_ready(), "the players aren't ready to be taken over")
+        let came = rig.server.adopt_handed(rig.net, handed.players, [], rig.now)
+        assert(came == count, "{came} of {count} players were taken over")
+        rig.server.settle_carried_plugins()
+        rig.server.server_started()
+        rig.settle()
+        var before = was.before
+        before.push(was.rig)
+        var s = Server { rig: rig, log: was.log, whole: was.whole, faults: was.faults, wrong: was.wrong, before: before, is_laid_out: was.is_laid_out }
+        s.listen()
+        return s
+    }
+
+    /// Takes in what the plugins logged since.
+    pub fn listen(mut self) {
+        if let d = mut self.rig.server.driver.value {
+            for n in d.host.take_notices() {
+                match n {
+                    Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+                    Notice.Log(id, _, text) => {
+                        self.log.push("[{id}] {text}")
+                        self.whole.push("[{id}] {text}")
+                    },
+                    Notice.Said(_, runs) => {
+                        let text = runs.map(|r| r.text.copy()).join("")
+                        self.log.push(text.copy())
+                        self.whole.push(text)
+                    },
+                    Notice.Faulted(f) => self.faults.push("{f.handler}: {f.message}"),
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    /// The log has `wanted`, and no plugin was stopped.
+    pub fn logged(mut self, wanted: String) {
+        self.listen()
+        assert(self.log.any(|l| l.contains(wanted)), "the log has {wanted}: {self.log}")
+        assert(self.faults.is_empty(), "faults: {self.faults}")
+    }
+
+    /// Lets `name` join, and gives who they are here.
+    pub fn join(mut self, name: String) -> usize {
+        let at = self.rig.join(name)
+        self.rig.clients[at].play_bytes = some(List<(i32, List<u8>)>())
+        return at
+    }
+
+    /// Every packet the player `at` was sent since this or `told` last asked, by name.
+    pub fn sent(mut self, at: usize) -> List<(String, List<u8>)> {
+        let all = self.rig.clients[at].play_bytes.take() ?? List<(i32, List<u8>)>()
+        self.rig.clients[at].play_bytes = some(List<(i32, List<u8>)>())
+        let names = packet_names(State.Play, Bound.Clientbound)
+        return all.map(|p| (names[usize.wrap(p.0)].copy(), p.1.copy()))
+    }
+
+    /// What the player `at` was told in chat since, as JSON.
+    pub fn told(mut self, at: usize) -> List<String> {
+        var out = List<String>()
+        for (name, body) in self.sent(at) {
+            if name != "system_chat" { continue }
+            var r = Reader.new(body.copy())
+            out.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+        }
+        return out
+    }
+
+    /// What the server offered the player `at` to complete a line with, since it was last asked.
+    pub fn completions(mut self, at: usize) -> List<String> {
+        var out = List<String>()
+        for (name, body) in self.sent(at) {
+            if name != "command_suggestions" { continue }
+            var r = Reader.new(body.copy())
+            for s in ClientboundCommandSuggestions.read(mut r)!.suggestions { out.push(s.text.copy()) }
+        }
+        return out
+    }
+
+    /// The status the server gives a client that asks from its server list, or nothing if it closes
+    /// the connection without one.
+    pub fn ping(mut self) -> String {
+        var send = List<u8>()
+        framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake, mut send)
+        framed(ServerboundStatusRequest {}, State.Status, mut send)
+        framed(ServerboundPingRequest { time: 1 }, State.Status, mut send)
+        _ = self.rig.net.connect("127.0.0.1", self.rig.port)!
+        var got = List<u8>()
+        var events = List<Event>()
+        var done = false
+        for _ in 0..30 {
+            if done { break }
+            self.rig.net.poll(1000, mut events)
+            for e in events {
+                if self.rig.server.handle(e, self.rig.now) { continue }
+                match e {
+                    Event.Connected(c) => self.rig.net.write(c, send),
+                    Event.Received(c) => { _ = self.rig.net.read(c, mut got) },
+                    Event.Closed(_) => { done = true },
+                    _ => {},
+                }
+            }
+        }
+        assert(done, "the server never closed the status connection")
+        if got.is_empty() { return String() }
+        var frames = FrameReader.new()
+        frames.push(got)
+        var r = Reader.new(frames.next()!!)
+        assert(r.varint()! == 0, "not a status response")
+        return r.string(262144)!
+    }
+
+    /// Has the player `at` run a command, without its `/`, and gives every packet they're sent by the end
+    /// of a few ticks.
+    pub fn packets_of(mut self, at: usize, line: String) -> List<(String, List<u8>)> {
+        _ = self.sent(at)
+        self.rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+        self.rig.tick_n(5)
+        return self.sent(at)
+    }
+
+    /// Has the player `at` run a command, without its `/`, and gives what they're told.
+    pub fn run(mut self, at: usize, line: String) -> List<String> {
+        _ = self.told(at)
+        self.rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+        self.rig.tick_n(3)
+        return self.told(at)
+    }
+
+    /// Notes `problem` unless it's `fine`.
+    pub fn want(mut self, fine: bool, problem: String) {
+        if not fine { self.wrong.push(problem.copy()) }
+    }
+
+    /// Everything went as the test wants it, and no plugin was stopped.
+    pub fn all_well(self) {
+        assert(self.wrong.is_empty() and self.faults.is_empty(), "{self.wrong.join("\n")}\nfaults: {self.faults}\nthe log:\n{self.whole.join("\n")}")
+    }
+
+    pub fn stop(mut self) {
+        // Those that handed over would end with their process.
+        for rig in mut self.before {
+            rig.server.unseal_world()
+            stopped(mut rig)
+            if let d = mut rig.server.driver.value { d.host.shutdown() }
+        }
+        self.rig.server.halt()
+        stopped(mut self.rig)
+        if let d = mut self.rig.server.driver.value { d.host.shutdown() }
+        self.listen()
+    }
+}
+
+// A server on the world of `dir` with the plugins there, which hasn't told them yet that it's started.
+fn opened(dir: String, carried: own Carried?, packs: bool, zone: String, worlds: bool, hardcore: bool, follow_paper: bool, saves: bool = false) -> Rig {
+    var vanilla = load_vanilla_data()
+    var config = DataPacks { enabled: ["vanilla"], disabled: [] }
+    var setup = Setup { datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy() }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.carried = carried
+    settings.time_zone = zone.copy()
+    settings.follow_paper = follow_paper
+    if worlds { settings.configure_dynamic_worlds() }
+    let net = Net.new()!
+    // The server's own link, on which they may listen on ports.
+    var link = Link.live(net)
+    if packs { settings.load_packs = some(read_by_plugins(PackSource { setup: setup.copy(), allow: AllowList.nothing(), vanilla: jars_data })) }
+    var host = if packs { PluginHost.before_packs_with_inputs(settings, mut link) } else { PluginHost.start_with_inputs(settings, mut link) }
+    if packs {
+        setup.plugins = find_packs(host).packs
+        let (made, on) = with_packs(vanilla, setup, host)
+        vanilla = made
+        // Those of the world's own are off, for a test to put them on.
+        config.enabled.extend(on.filter(|id| id.starts_with("plugin/")))
+    }
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    // A flat world has slimes. A test that waits for a plugin to compile ticks for minutes of the
+    // game on a busy machine, which is long enough for one to come and kill a player.
+    vanilla.world.game_rules.set(String("spawn_mobs"), 0)
+    vanilla.world.spawn_rules.mobs = false
+    vanilla.world.settings.hardcore = hardcore
+    host.bind_registries(vanilla.registries.copy())
+    let folder = join(dir, "world")
+    var srv = if saves { open_server_in(vanilla, link, folder, false, true, none, none, -1, false, none, none, laid_out: true) } else { open_server_on(vanilla, link, folder, false) }
+    if packs {
+        let level = LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)
+        srv.set_level(some(level), String("world"), String("calcite"))
+    }
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+// Vanilla's data as the tests have it, in the server's jar.
+fn jars_data(logs: mut List<Entry>) -> Zip ! String {
+    logs.push(Entry.info("Reading the vanilla data from the server's jar"))
+    return try vanilla_jar("oracle/jars/server-26.4.1.jar")
+}
+
+// `v` with the data packs of `setup`, read as a server that starts reads them, with what the plugins of `host` registered,
+// and which of the packs are on.
+fn with_packs(v: own Vanilla, setup: Setup, host: PluginHost) -> (Vanilla, List<String>) {
+    var logs = List<Entry>()
+    var allow = AllowList.nothing()
+    let data = jars_data(mut logs)!
+    let repository = discover(data, setup, mut allow, mut logs)
+    let selection = repository.select(setup, mut logs)
+    let on = selection.packs.enabled.copy()
+    var resources = repository.open(selection, mut logs)
+    let registries = load_with_plugins(mut resources, some(v.lang.value.copy()), mut logs, some(host.bindings.custom.copy())) ?? panic("the packs didn't load: {logs.map(|l| l.message.copy())}")
+    var out = with_registries(v, registries)
+    out.configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), out.registries.value, resources.pack_info())
+    out.world.packs_setup = some(setup.copy())
+    out.world.allow = some(allow)
+    return (out, on)
+}
+
+fn framed<T: Wire + Packet>(p: T, state: State, out: mut List<u8>) {
+    out.extend(frame(packet(p, state))!)
+}
+
+/// One of `lines` has `wanted` in it.
+pub fn must(lines: List<String>, wanted: String) {
+    assert(lines.any(|l| l.contains(wanted)), "expected {wanted}, got {lines}")
+}

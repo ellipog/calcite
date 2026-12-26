@@ -1,0 +1,107 @@
+/// What `save-off` and `save-all flush` give whoever copies a world's files (D3000): after the flush the files are the world,
+/// and no region file or point of interest changes until `save-on`, though blocks do, chunks go out of sight and an autosave
+/// comes past. As in the game, the entities of a chunk that goes out of sight are saved all the same.
+module test.save_off_files
+
+import std.fs.{Kind, read, remove_dir_all, temp_dir, walk}
+import std.path.{join}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.java_server.{Server}
+
+// The files of each world's `region`, `entities` and `poi`, by their path from the server's folder.
+fn files_of(dir: String) -> SortedMap<String, List<u8>> {
+    var out = SortedMap<String, List<u8>>()
+    for e in walk(join(dir.copy(), "world/dimensions"))! {
+        if e.kind == Kind.File and ["/region/", "/entities/", "/poi/"].any(|f| e.path.contains(f)) { out.insert(e.path[dir.len() + 1..].copy(), read(e.path)!) }
+    }
+    return out
+}
+
+fn changed(was: SortedMap<String, List<u8>>, now: SortedMap<String, List<u8>>) -> List<String> {
+    var out: List<String> = []
+    for (path, bytes) in now {
+        if let old = was.find(path) { if old != bytes { out.push(path.copy()) } } else { out.push("{path}, a new one") }
+    }
+    return out
+}
+
+fn answered(s: mut Server, command: String) -> String {
+    s.rig.server.rcon(command)
+    return s.rig.server.rcon_reply()
+}
+
+// Ann goes there, and the chunk is made: other threads do that, in their own time. A block of it changes then.
+fn go(s: mut Server, ann: usize, x: i32) {
+    s.rig.console("tp Ann {x} 100 {x}")
+    s.rig.accept_pending(ann)
+    let start = unsafe { Instant.now() }
+    while not answered(mut s, "execute if loaded {x} 90 {x}").contains("passed") {
+        assert(unsafe { Instant.now() }.secs_since(start) < 120.0, "the chunk at {x} never loads")
+        s.rig.tick()
+        unsafe { sleep(5000000) }
+    }
+    let set = answered(mut s, "setblock {x} 90 {x} gold_block")
+    assert(set.contains("Changed"), "at {x}: {set}")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    var s = Server.start(dir.copy(), plugins: 0, saves: true)
+    let ann = s.join("Ann")
+    s.rig.console("gamemode spectator Ann")
+    s.rig.console("fill 0 80 0 8 84 8 stone")
+    s.rig.tick_n(20)
+    s.rig.console("save-off")
+    s.rig.console("save-all flush")
+    let was = files_of(dir.copy())
+    assert(not was.is_empty(), "the flush wrote nothing")
+
+    s.rig.console("fill 0 80 0 8 84 8 gold_block")
+    s.rig.console("summon pig 3 85 3 \{CustomName:\"Late\",NoAI:1b,PersistenceRequired:1b\}")
+    // Far enough that the chunks from before would go, and new ones come.
+    go(mut s, ann, 900)
+    s.rig.console("save-all")
+    s.rig.console("tp Ann 0 100 0")
+    s.rig.accept_pending(ann)
+    // Past an autosave, which comes every 6,000 ticks.
+    s.rig.tick_n(6100)
+    let forced = changed(was, files_of(dir.copy()))
+    println("after a save-all that somebody asked for: {forced}")
+
+    // The same without anybody asking.
+    s.rig.console("save-all flush")
+    let again = files_of(dir.copy())
+    s.rig.console("fill 0 80 0 8 84 8 diamond_block")
+    go(mut s, ann, -900)
+    s.rig.tick_n(400)
+    s.rig.console("tp Ann 0 100 0")
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(6100)
+    let quiet = changed(again, files_of(dir.copy()))
+    println("without one: {quiet}")
+    assert(not quiet.any(|p| not p.contains("/entities/")), "with save-off these changed: {quiet}")
+
+    // What changed isn't lost.
+    s.rig.console("save-on")
+    s.rig.tick_n(20)
+    s.rig.console("save-all flush")
+    assert(not changed(again, files_of(dir.copy())).is_empty(), "nothing is saved after save-on")
+    s.stop()
+    var next = Server.start(dir.copy(), plugins: 0, saves: true)
+    _ = next.join("Ann")
+    next.rig.tick_n(20)
+    assert(answered(mut next, String("execute if block 4 82 4 diamond_block")).contains("passed"), "the blocks aren't saved")
+    assert(answered(mut next, String("data get entity @e[type=pig,name=Late,limit=1] CustomName")).contains("Late"), "the pig isn't saved")
+    // What was changed far away too, though its chunk had to wait for the end of `save-off` to go.
+    next.rig.console("forceload add -900 -900")
+    let start = unsafe { Instant.now() }
+    while not answered(mut next, String("execute if block -900 90 -900 gold_block")).contains("passed") {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the block far away isn't saved")
+        next.rig.tick()
+        unsafe { sleep(5000000) }
+    }
+    next.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

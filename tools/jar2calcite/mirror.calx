@@ -1,0 +1,490 @@
+module tools.jar2calcite.mirror
+
+import std.hash.{sha1}
+import tools.jar2calcite.classfile.{Annotation, ClassFile, Const, Element, Field, Method}
+import tools.jar2calcite.library.{LibField}
+import tools.jar2calcite.program.{Program, is_library}
+import tools.jar2calcite.reflect.{BUDDY_NOTES, GSON_NOTES, SAVES}
+
+// Writes down what reflection can ask of a class, as text that `jrt/meta.calx` reads and describes.
+// Only what the plugin can ask for is in it: `Reflected` has that.
+
+/// For a constant of the library's that may not be there. `jrt/members.calx` has it too.
+const PERHAPS: i32 = 0x100000
+/// For one that's read by a function which reads others too and is given its name. `jrt/members.calx` has it too.
+const BY_NAME: i32 = 0x200000
+/// `ACC_SUPER`, which Java leaves out of a class's flags.
+const ACC_SUPER: u16 = 0x20
+/// How deep a generic type may be, and how long. Reading one goes as deep as it does.
+const MOST_DEEP: i32 = 40
+const MOST_LONG: usize = 8000
+
+/// The classes that have a text, in order.
+pub fn mirrored(p: Program) -> List<i32> {
+    var all = SortedMap<i32, bool>()
+    for (c, _) in p.reflected.kept {
+        all.insert(c, true)
+    }
+    for (c, _) in p.reflected.heads {
+        all.insert(c, true)
+    }
+    var out: List<i32> = []
+    for (c, _) in all {
+        out.push(c)
+    }
+    return out
+}
+
+/// The names something asks a class for a member by, a line for each: `f` or `m`, the name, and the classes
+/// that have one like that which isn't in their own text. Any other class has none.
+pub fn sought(p: Program) -> String {
+    var classes = Map<String, List<i32>>()
+    for (name, _) in p.reflected.sought {
+        classes.insert(name.copy(), [])
+    }
+    if classes.is_empty() {
+        return String()
+    }
+    for (i, c) in p.classes.enumerate() {
+        let Plugin(k) = c.origin else continue
+        let bits = p.reflected.kept.get(i32.wrap(i)) ?? 0
+        var names = Set<String>()
+        if bits & 1 == 0 {
+            for x in p.files[k].fields {
+                names.insert("f {x.name}")
+            }
+        }
+        if bits & 2 == 0 {
+            for m in p.files[k].methods {
+                names.insert("m {m.name}")
+            }
+        }
+        for name in names {
+            if classes.contains(name) {
+                classes[name].push(i32.wrap(i))
+            }
+        }
+    }
+    var lines: List<String> = []
+    for (name, _) in p.reflected.sought {
+        lines.push(line([name[..1].copy(), name[2..].copy(), classes[name].map(|c| "{c}").join(",")]))
+    }
+    return lines.join("\n")
+}
+
+/// What the plugin's lambdas keep, if it asks any class for its fields: a line for each list of types, with the
+/// classes of those that keep such after a tab.
+pub fn captured(p: Program) -> String {
+    var asks = false
+    for (_, bits) in p.reflected.kept {
+        asks = asks or bits & 1 != 0
+    }
+    if not asks {
+        return String()
+    }
+    var classes = SortedMap<String, List<String>>()
+    for l in p.lambdas {
+        if not l.used or l.lambda.captures.is_empty() {
+            continue
+        }
+        let types = l.lambda.captures.join(" ")
+        if not classes.contains(types) {
+            classes.insert(types.copy(), [])
+        }
+        classes[types].push("{l.class}")
+    }
+    var lines: List<String> = []
+    for (types, all) in classes {
+        lines.push("{types}\t{all.join(",")}")
+    }
+    return lines.join("\n")
+}
+
+/// A class's text.
+pub fn mirror_of(p: Program, class: i32) -> String {
+    if let Plugin(k) = p.classes[usize.wrap(class)].origin {
+        return plugins(p, class, k)
+    }
+    return librarys(p, class)
+}
+
+// One of the library's, which has what's asked for by name. `java/lang/Object` is a class of its own.
+fn librarys(p: Program, class: i32) -> String {
+    let c = p.classes[usize.wrap(class)].copy()
+    let name = c.name.copy()
+    var flags = 1
+    if c.is_interface {
+        flags |= 0x600
+    }
+    let up = if c.parent >= 0 { p.classes[usize.wrap(c.parent)].name.copy() } else { String() }
+    if up == "java/lang/Enum" {
+        flags |= 0x4010
+    }
+    // What's a member of another is by its name.
+    var outer = -1
+    if let at = name.find_last("$") {
+        outer = p.class_ids.get(name[..at].copy()) ?? -1
+    }
+    var lines = [line(["c", "{flags}", "{p.reflected.kept.get(class) ?? 0}", if outer >= 0 { "m" } else { "t" }, "{outer}", "", c.interfaces.map(|i| "{i}").join(","), "", class_notes(p, name)])].to_list()
+    for inner in p.member_classes(class) {
+        lines.push("i\t{inner}")
+    }
+    var told = Set<String>()
+    if p.reflected.whole.contains(class) {
+        add_public(p, class, name, mut lines, mut told)
+    }
+    var known: Map<String, LibField> = Map()
+    for f in p.lib.fields_of(name) {
+        known.insert("{f.name}:{f.desc}", f.copy())
+    }
+    for (n, x) in p.reflected.callables.enumerate() {
+        // What sets a field is told with the field.
+        if x.class != class or x.name.ends_with("=") or x.name.ends_with("*") or told.contains("{x.name}:{x.desc}") {
+            continue
+        }
+        if x.desc.starts_with("(") {
+            let is_abstract = c.is_interface and not x.is_static
+            let is_hidden = p.lib.classes.any(|l| l.name == name and l.hidden.contains(x.name))
+            let of = (if is_hidden { 2 } else { 1 }) | (if x.is_static { 8 } else { 0 }) | (if is_abstract { 0x400 } else { 0 })
+            lines.push(line(["m", "{of}", "{n}", x.name.copy(), x.desc.copy()]))
+        } else {
+            // A field that's read by a function has its number below zero. An object's own is private, but
+            // for Minecraft's, which plugins read and set themselves.
+            let setter = p.reflected.callable_ids.get("{class}.{x.name}={x.desc}")
+            var of = if x.is_static { 25 } else { (if name.starts_with("net/minecraft/") { 1 } else { 2 }) | (if setter == none { 16 } else { 0 }) }
+            let field = "{x.name}:{x.desc}"
+            let paper = if known.contains(field) { some(known[field].copy()) } else { none }
+            if let f = paper {
+                of = f.flags
+            } else if up == "java/lang/Enum" and x.is_static and x.desc == "L{name};" {
+                of |= 0x4000
+            }
+            let is_known = if let (_, all) = p.lib.constants.find(name) { all.contains(x.name) } else { false }
+            if not is_known and not p.lib.functions.contains("{name}.{x.name}:{x.desc}") {
+                of |= PERHAPS
+            }
+            let whole = if let said = p.lib.signatures.find("{name}.{x.name}") { signature_of(p, said) } else if let f = paper { signature_of(p, f.signature) } else { String() }
+            let notes = if let f = paper { notes_of(p, f) } else { String() }
+            lines.push(line(["f", "{of}", "{-1 - i32.wrap(n)}", x.name.copy(), x.desc.copy(), whole, notes, if let sets = setter { "{sets}" } else { "" }]))
+        }
+    }
+    return lines.join("\n")
+}
+
+// All the public fields of one of the library's classes that the library can give, in Java's order. Those that only
+// their names tell apart are in one line.
+fn add_public(p: Program, class: i32, name: String, lines: mut List<String>, told: mut Set<String>) {
+    var names: List<String> = []
+    var start = String()
+    for f in p.lib.fields_of(name) {
+        let by = p.lib.found_by(name, f.name, f.desc) ?? f.name.copy()
+        let n = p.reflected.callable_ids.get("{class}.{by}{f.desc}") else continue
+        told.insert("{f.name}:{f.desc}")
+        let flags = f.flags | (if by.ends_with("*") { BY_NAME } else { 0 })
+        let said = notes_of(p, f)
+        if let setter = p.reflected.callable_ids.get("{class}.{f.name}={f.desc}") {
+            add_names(mut lines, start, names)
+            names = []
+            lines.push(line(["f", "{flags}", "{-1 - i32.wrap(n)}", f.name.copy(), f.desc.copy(), signature_of(p, f.signature), said, "{setter}"]))
+            continue
+        }
+        let head = line(["g", "{flags}", "{-1 - i32.wrap(n)}", f.desc.copy(), signature_of(p, f.signature), said])
+        if head != start {
+            add_names(mut lines, start, names)
+            names = []
+            start = head
+        }
+        names.push(f.name.copy())
+    }
+    add_names(mut lines, start, names)
+}
+
+// `@Deprecated`, the one annotation of a field that's there as the server runs.
+fn notes_of(p: Program, f: LibField) -> String {
+    let (since, goes) = f.deprecated else return String()
+    return annotations_of(p, [deprecated(since, goes)])
+}
+
+fn deprecated(since: String, goes: bool) -> Annotation {
+    return Annotation { desc: "Ljava/lang/Deprecated;", values: [("since", Element.Text(since.copy())), ("forRemoval", truth(goes))] }
+}
+
+fn truth(b: bool) -> Element {
+    return Element.Number(b'Z', Const.Int(if b { 1 } else { 0 }))
+}
+
+// The annotations of one of the library's own classes.
+fn class_notes(p: Program, name: String) -> String {
+    let has = p.lib.notes.find(name) else return String()
+    return annotations_of(p, has.map(|one| match one {
+        Deprecated(since, goes) => deprecated(since, goes),
+        Warning(value, reason) => Annotation { desc: "Lorg/bukkit/Warning;", values: [("value", truth(value)), ("reason", Element.Text(reason.copy())), ("propagate", truth(false))] },
+        NullMarked => Annotation { desc: "Lorg/jspecify/annotations/NullMarked;", values: [] },
+    }))
+}
+
+fn add_names(lines: mut List<String>, start: String, names: List<String>) {
+    if names.is_empty() {
+        return
+    }
+    // `line` leaves out what's empty at the end, and the names are the seventh part.
+    let tabs = start.split("\t").len() - 1
+    lines.push("{start}{"\t".repeat(6 - tabs)}{names.join(" ")}")
+}
+
+fn plugins(p: Program, class: i32, k: usize) -> String {
+    let bits = p.reflected.kept.get(class) ?? 0
+    var flags = p.files[k].flags & ~ACC_SUPER
+    var kind = "t"
+    var simple = p.files[k].name[(p.files[k].name.find_last("/") ?? 0)..].trim_prefix("/").copy()
+    if let own_line = p.files[k].inner.find(|x| x.name == p.files[k].name) {
+        flags = own_line.flags & ~ACC_SUPER
+        simple = own_line.simple.copy()
+        kind = if not own_line.outer.is_empty() { "m" } else if simple.is_empty() { "a" } else { "l" }
+    }
+    let method = if let (_, name, desc) = p.files[k].enclosing { "{name}{desc}" } else { String() }
+    var lines = [line([
+        "c", "{flags}", "{bits}", String(kind), "{p.outer_class(class) ?? -1}",
+        if simple == simple_name(p.files[k].name) { String() } else { simple },
+        p.classes[usize.wrap(class)].interfaces.map(|i| "{i}").join(","),
+        signature_of(p, p.files[k].signature), annotations_of(p, p.files[k].annotations), method,
+    ])].to_list()
+    for inner in p.member_classes(class) {
+        lines.push("i\t{inner}")
+    }
+    if p.files[k].permitted != none {
+        lines.push(line(["p", p.permitted_classes(class).map(|c| "{c}").join(",")]))
+    }
+    if p.reflected.saved.contains(class) {
+        lines.push(saved_line(p, class, k, flags))
+    }
+    if bits & 1 != 0 {
+        for f in p.files[k].fields {
+            lines.push(field_line(p, p.files[k], f))
+        }
+    }
+    if bits & 6 != 0 {
+        for m in p.files[k].methods {
+            if m.name != "<clinit>" and bits & (if m.name == "<init>" { 4 } else { 2 }) != 0 {
+                lines.push(method_line(p, class, m))
+            }
+        }
+    }
+    if let components = p.files[k].components {
+        for c in components {
+            lines.push(line(["r", c.name.copy(), c.desc.copy(), signature_of(p, c.signature), annotations_of(p, c.annotations)]))
+        }
+    }
+    return lines.join("\n")
+}
+
+// What an object stream has to know of a class: its number, and what of its own it calls.
+fn saved_line(p: Program, class: i32, k: usize, flags: u16) -> String {
+    var parts = [String("s"), "{suid_of(p.files[k], flags)}"].to_list()
+    for (name, desc) in SAVES {
+        parts.push(number_or_none(p, "{class}.{name}{desc}"))
+    }
+    let takes = if let all = p.files[k].components { all.map(|c| c.desc.copy()).join("") } else { String() }
+    // A record's constructor, or the one of the nearest class above that isn't saved.
+    var maker = class
+    if p.files[k].components == none and not p.is_a(class, p.class_ids.get("java/io/Externalizable") ?? -1) {
+        let serializable = p.class_ids.get("java/io/Serializable") ?? -1
+        while maker >= 0 and p.is_a(maker, serializable) {
+            maker = p.classes[usize.wrap(maker)].parent
+        }
+    }
+    parts.push(number_or_none(p, "{maker}.<init>({takes})V"))
+    return line(parts)
+}
+
+fn number_or_none(p: Program, key: String) -> String {
+    return if let n = p.reflected.callable_ids.get(key) { "{n}" } else { "-1" }
+}
+
+// A class's `serialVersionUID`: the one it says, or what Java works out from the class, by its serialization
+// specification: the start of a SHA-1 hash of its name, its flags, and what of it others can see.
+fn suid_of(f: ClassFile, flags: u16) -> i64 {
+    for x in f.fields {
+        if x.name == "serialVersionUID" and x.flags & 0x18 == 0x18 and x.constant != 0 {
+            match f.constant(x.constant) {
+                ok(Long(v)) => return v,
+                ok(Int(v)) => return i64(v),
+                _ => {},
+            }
+        }
+    }
+    if f.components != none {
+        return 0
+    }
+    var out: List<u8> = []
+    put_text(mut out, f.name.replace("/", "."))
+    put_number(mut out, i32(flags & 0x611))
+    var ups = f.interfaces.map(|i| i.replace("/", "."))
+    ups.sort()
+    for i in ups {
+        put_text(mut out, i)
+    }
+    // Everything private that another class can't come to know of is left out.
+    var fields = f.fields.filter(|x| x.flags & 2 == 0 or x.flags & 0x88 == 0).map(|x| (x.name.copy(), x.desc.copy(), i32(x.flags & 0xDF)))
+    fields.sort()
+    for (name, desc, bits) in fields {
+        put_text(mut out, name)
+        put_number(mut out, bits)
+        put_text(mut out, desc)
+    }
+    if f.find_method("<clinit>", "()V") != none {
+        put_text(mut out, "<clinit>")
+        put_number(mut out, 8)
+        put_text(mut out, "()V")
+    }
+    for is_maker in [true, false] {
+        var methods = f.methods.filter(|m| m.flags & 2 == 0 and m.name != "<clinit>" and (m.name == "<init>") == is_maker).map(|m| (m.name.copy(), m.desc.copy(), i32(m.flags & 0xD3F)))
+        methods.sort()
+        for (name, desc, bits) in methods {
+            put_text(mut out, name)
+            put_number(mut out, bits)
+            put_text(mut out, desc.replace("/", "."))
+        }
+    }
+    let hash = sha1(out)
+    var v = 0i64
+    for i in (0usize..8usize).rev() {
+        v = v << 8 | i64(hash[i])
+    }
+    return v
+}
+
+fn put_number(out: mut List<u8>, v: i32) {
+    for shift in [24, 16, 8, 0] {
+        out.push(u8.wrap(v >> shift))
+    }
+}
+
+fn put_text(out: mut List<u8>, text: String) {
+    let bytes = text.to_bytes()
+    out.push(u8.wrap(bytes.len() >> 8))
+    out.push(u8.wrap(bytes.len()))
+    out.extend(bytes)
+}
+
+fn field_line(p: Program, of: ClassFile, f: Field) -> String {
+    let key = "{of.name}.{f.name}:{f.desc}"
+    let place = if f.flags & 8 != 0 { p.statics.get(key) } else { p.fields.get(key) }
+    let at = if let there = place { there.at } else { 0 }
+    return line(["f", "{f.flags}", "{at}", f.name.copy(), f.desc.copy(), signature_of(p, f.signature), annotations_of(p, f.annotations)])
+}
+
+fn method_line(p: Program, class: i32, m: Method) -> String {
+    let code = if let n = p.reflected.callable_ids.get("{class}.{m.name}{m.desc}") { i32.wrap(n) } else { -1 }
+    let throws = m.throws.map(|t| sized(t)).join("")
+    let wants = p.reflected.wants_annotations or not p.reflected.extended.is_empty()
+    let on_parameters = if wants and m.param_annotations.any(|a| not a.is_empty()) { m.param_annotations.map(|a| sized(annotations_of(p, a))).join("") } else { String() }
+    let given = if let v = m.default_value { if p.reflected.wants_annotations { element(v) } else { String() } } else { String() }
+    let names = if p.reflected.wants_names { m.param_names.map(|n| sized("{n.1} {n.0}")).join("") } else { String() }
+    return line(["m", "{m.flags}", "{code}", m.name.copy(), m.desc.copy(), signature_of(p, m.signature), annotations_of(p, m.annotations), throws, on_parameters, given, names])
+}
+
+// The parts of a line with a tab between, without the empty ones at the end.
+fn line(parts: List<String>) -> String {
+    var last = parts.len()
+    while last > 1 and parts[last - 1].is_empty() {
+        last -= 1
+    }
+    return parts[..last].map(|x| safe(x)).join("\t")
+}
+
+fn safe(text: String) -> String {
+    if not text.contains("\\") and not text.contains("\t") and not text.contains("\n") {
+        return text.copy()
+    }
+    return text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+}
+
+fn sized(text: String) -> String {
+    return "{text.len()}:{text}"
+}
+
+// A signature that isn't deeper or longer than any compiler writes.
+fn signature_of(p: Program, text: String) -> String {
+    if not p.reflected.wants_signatures or text.len() > MOST_LONG {
+        return ""
+    }
+    var depth = 0
+    var arrays = 0
+    for b in text.to_bytes() {
+        if b == b'<' {
+            depth += 1
+        } else if b == b'>' {
+            depth -= 1
+        }
+        arrays = if b == b'[' { arrays + 1 } else { 0 }
+        if depth > MOST_DEEP or arrays > 255 {
+            return ""
+        }
+    }
+    return text.copy()
+}
+
+// The annotations the plugin can ask for, whose interfaces are there, and those that Gson and
+// `java.beans` look for.
+fn annotations_of(p: Program, all: List<Annotation>) -> String {
+    var out = String()
+    for a in all {
+        if a.desc.starts_with(GSON_NOTES) or a.desc == "Ljava/beans/Transient;" or (a.desc.starts_with(BUDDY_NOTES) and not p.reflected.extended.is_empty()) {
+            out.push_str(annotation(a))
+            continue
+        }
+        if not p.reflected.wants_annotations {
+            continue
+        }
+        let id = p.class_ids.get(a.desc.trim_prefix("L").trim_suffix(";").copy()) else continue
+        let is_there = is_library(p.classes[usize.wrap(id)].origin) or p.is_annotation(id)
+        if is_there and (p.reflected.wants_all_annotations or p.reflected.proxied.contains(id) or a.desc == "Ljava/lang/annotation/Inherited;") {
+            out.push_str(annotation(a))
+        }
+    }
+    return out
+}
+
+fn annotation(a: Annotation) -> String {
+    var out = "@{sized(a.desc)}{a.values.len()};"
+    for (name, v) in a.values {
+        out.push_str("{sized(name)}{element(v)}")
+    }
+    return out
+}
+
+fn element(v: Element) -> String {
+    return match v {
+        Number(tag, c) => {
+            let n = match c {
+                Int(x) => i64(x),
+                Long(x) => x,
+                Float(x) => i64(x.to_bits()),
+                Double(x) => i64.wrap(x.to_bits()),
+                _ => 0i64,
+            }
+            "{char(tag)}{n};"
+        },
+        Text(s) => "s{sized(s)}",
+        EnumOf(desc, name) => "e{sized(desc)}{sized(name)}",
+        ClassOf(desc) => "c{sized(desc)}",
+        Nested(a) => annotation(a),
+        Many(all) => "[{all.len()};{all.map(|x| element(x)).join("")}",
+    }
+}
+
+/// A class's simple name by its name alone, as `jrt/reflection.calx` works it out where nothing else
+/// is written down.
+fn simple_name(name: String) -> String {
+    let shown = name[(name.find_last("/") ?? 0)..].trim_prefix("/").copy()
+    let dollar = shown.find_last("$") else return shown
+    if dollar == 0 or dollar + 1 >= shown.len() {
+        return shown
+    }
+    var from = dollar + 1
+    while from < shown.len() and shown.byte_at(from) >= b'0' and shown.byte_at(from) <= b'9' {
+        from += 1
+    }
+    return shown[from..].copy()
+}

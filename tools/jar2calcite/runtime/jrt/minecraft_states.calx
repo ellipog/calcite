@@ -1,0 +1,392 @@
+module jrt.minecraft_states
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_facts}
+import jrt.block_table.{GIVES_SIGNALS, LAVA_IGNITES, LIQUID, NEEDS_TOOL, OCCLUDES, RANDOM_TICKS, READ_BY_COMPARATORS, REPLACEABLE, SOLID, Spot}
+import jrt.boxes.{bool_value, int_value}
+import jrt.chunk_host.{state_outline}
+import jrt.classes.{BOOLEAN, BOOLEAN_PROPERTY, EMPTY_BLOCK_GETTER, ENUM_PROPERTY, ILLEGAL_ARGUMENT_EXCEPTION, INTEGER, INTEGER_PROPERTY, MINECRAFT_AXIS, MINECRAFT_DIRECTION, MINECRAFT_PUSH_REACTION, MINECRAFT_VOXEL_SHAPE, NO_SUCH_FIELD_ERROR, PROPERTY_VALUE}
+import jrt.data.{Data}
+import jrt.entries.{shared_fact}
+import jrt.enums_bukkit.{constant_at}
+import jrt.item_facts.{FRICTION}
+import jrt.lists.{unmodifiable_list}
+import jrt.minecraft_blocks.{NUMBER, block_ref, keep, known, state_ref, table_of}
+import jrt.minecraft_places.{pos_of}
+import jrt.object.{box_bool, box_int}
+import jrt.optionals.{empty, of}
+import jrt.vm.{Vm}
+
+// What Minecraft's blocks and their states are like: their properties and those properties' values, what
+// a kind of block does, and its shape. It's the server's own table of blocks, so a state's number, a
+// property's values and what a block is like are what the server has.
+
+/// The place of a property's list of values, of the one it gives out, which can't be changed, and of its
+/// number in the table of blocks.
+const VALUES: usize = 0
+const SHOWN: usize = 1
+const PLACE: usize = 0
+/// The place of a definition's block.
+const BLOCK: usize = 0
+
+const SIDES: str = "down up north south west east"
+const AXES: str = "x y z"
+
+// Properties, of which there's one object for each that is another by its name or its values.
+
+// The class of a property with these values, and the one its values have.
+fn kinds_for(values: List<String>) -> (i32, i32) {
+    if values.all(|v| v == "true" or v == "false") {
+        return (BOOLEAN_PROPERTY, BOOLEAN)
+    }
+    if values.all(|v| i32.parse(v) != none) {
+        return (INTEGER_PROPERTY, INTEGER)
+    }
+    if values.all(|v| SIDES.split(" ").contains(v)) {
+        return (ENUM_PROPERTY, MINECRAFT_DIRECTION)
+    }
+    if values.all(|v| AXES.split(" ").contains(v)) {
+        return (ENUM_PROPERTY, MINECRAFT_AXIS)
+    }
+    return (ENUM_PROPERTY, PROPERTY_VALUE)
+}
+
+fn place_among(words: str, value: String) -> i32 {
+    return i32.wrap(words.split(" ").position(|w| w == value) ?? 0)
+}
+
+fn new_value(vm: mut Vm, class: i32, value: String, at: i32) -> Ref {
+    if class == BOOLEAN {
+        return box_bool(mut vm, value == "true")
+    }
+    if class == INTEGER {
+        return box_int(mut vm, i32.parse(value) ?? 0)
+    }
+    if class == MINECRAFT_DIRECTION {
+        return constant_at(mut vm, class, place_among(SIDES, value))
+    }
+    if class == MINECRAFT_AXIS {
+        return constant_at(mut vm, class, place_among(AXES, value))
+    }
+    let made = vm.new_object(PROPERTY_VALUE)
+    let name = vm.new_text(value.to_upper_root())
+    vm.put_r(made, 0, name)
+    vm.put_i(made, 0, at)
+    return made
+}
+
+/// The property with a number in the table of blocks.
+fn property_ref(vm: mut Vm, number: i32) -> Ref ! Thrown {
+    let table = block_table(mut vm)
+    let all = table_of(mut vm, 2, table.value.properties.len())
+    let had = known(vm, all, number)
+    if had != NULL {
+        return had
+    }
+    let values = table.value.properties[usize.wrap(number)].values.copy()
+    let (class, of_values) = kinds_for(values)
+    var each: List<Ref> = []
+    for (at, value) in values.enumerate() {
+        each.push(new_value(mut vm, of_values, value, i32.wrap(at)))
+    }
+    let list = vm.new_list(each)
+    let shown = try unmodifiable_list(mut vm, list)
+    let made = vm.new_object(class)
+    vm.put_r(made, VALUES, list)
+    vm.put_r(made, SHOWN, shown)
+    vm.put_i(made, PLACE, number)
+    keep(mut vm, all, number, made)
+    return made
+}
+
+// A property's name in the server's words, and its values.
+fn words_of(vm: mut Vm, property: Ref) -> (String, List<String>) ! Thrown {
+    let number = usize.wrap(try vm.get_i(property, PLACE))
+    let table = block_table(mut vm)
+    return (table.value.properties[number].name.copy(), table.value.properties[number].values.copy())
+}
+
+//@ net/minecraft/world/level/block/state/properties/Property.getName()Ljava/lang/String;
+pub fn property_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (name, _) = try words_of(mut vm, this)
+    return vm.new_text(name)
+}
+
+//@ net/minecraft/world/level/block/state/properties/Property.getPossibleValues()Ljava/util/List;
+pub fn possible_values(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SHOWN)
+}
+
+//@ net/minecraft/world/level/block/state/properties/Property.getValueClass()Ljava/lang/Class;
+pub fn value_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (_, values) = try words_of(mut vm, this)
+    return vm.class_object(kinds_for(values).1)
+}
+
+/// The value with a name, or nothing.
+//@ net/minecraft/world/level/block/state/properties/Property.getValue(Ljava/lang/String;)Ljava/util/Optional;
+pub fn value_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let wanted = try vm.text(name)
+    let (_, values) = try words_of(mut vm, this)
+    let at = values.position(|v| v == wanted) else return empty(mut vm)
+    let found = (try vm.items(vm.peek_r(this, VALUES)))[at]
+    return try of(mut vm, found)
+}
+
+//@ net/minecraft/world/level/block/state/properties/Property.toString()Ljava/lang/String;
+pub fn property_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (name, values) = try words_of(mut vm, this)
+    let class = vm.class_name(vm.class_at(this))
+    let simple = class[(class.find_last(".") ?? 0) + 1..].copy()
+    let of_class = vm.class_name(kinds_for(values).1)
+    return vm.new_text("{simple}\{name={name}, clazz=class {of_class}, values=[{values.join(", ")}]\}")
+}
+
+/// Some blocks' own names for a property.
+//@ net/minecraft/world/level/block/DoorBlock.OPEN:Lnet/minecraft/world/level/block/state/properties/BooleanProperty; = open
+//@ net/minecraft/world/level/block/FenceGateBlock.OPEN:Lnet/minecraft/world/level/block/state/properties/BooleanProperty; = open
+pub fn known_property(vm: mut Vm, name: str) -> Ref ! Thrown {
+    let table = block_table(mut vm)
+    let at = table.value.properties.position(|p| p.name == name and kinds_for(p.values).0 == BOOLEAN_PROPERTY) else {
+        fail vm.raise(NO_SUCH_FIELD_ERROR, name)
+    }
+    return try property_ref(mut vm, i32.wrap(at))
+}
+
+/// What the game writes a value as, in lower case.
+//@ calcite/PropertyValue.getSerializedName()Ljava/lang/String;
+//@ calcite/PropertyValue.toString()Ljava/lang/String;
+pub fn value_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = (try vm.text(try vm.get_r(this, 0))).to_lower_root()
+    return vm.new_text(name)
+}
+
+// The word for a value of a property of any class.
+fn word_for(vm: Vm, value: Ref) -> String ! Thrown {
+    try vm.not_null(value)
+    return match vm.class_at(value) {
+        BOOLEAN => "{try bool_value(vm, value)}",
+        INTEGER => "{try int_value(vm, value)}",
+        MINECRAFT_DIRECTION => SIDES.split(" ")[usize.wrap(vm.peek_i(value, 0))].copy(),
+        MINECRAFT_AXIS => AXES.split(" ")[usize.wrap(vm.peek_i(value, 0))].copy(),
+        PROPERTY_VALUE => (try vm.text(vm.peek_r(value, 0))).to_lower_root(),
+        _ => String(),
+    }
+}
+
+// Which properties a block has.
+
+fn block_in(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return vm.peek_i(try vm.get_r(this, BLOCK), NUMBER)
+}
+
+//@ net/minecraft/world/level/block/state/StateDefinition.getProperties()Ljava/util/Collection;
+pub fn properties(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let block = try block_in(vm, this)
+    var all: List<Ref> = []
+    for spot in block_table(mut vm).value.spots(block) {
+        all.push(try property_ref(mut vm, i32.wrap(spot.property)))
+    }
+    let list = vm.new_list(all)
+    return try unmodifiable_list(mut vm, list)
+}
+
+/// The block's property with a name, or null.
+//@ net/minecraft/world/level/block/state/StateDefinition.getProperty(Ljava/lang/String;)Lnet/minecraft/world/level/block/state/properties/Property;
+pub fn property_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let block = try block_in(vm, this)
+    let wanted = try vm.text(name)
+    let spot = block_table(mut vm).value.spot(block, wanted) else return NULL
+    return try property_ref(mut vm, i32.wrap(spot.property))
+}
+
+// The property's place in the block a state is of, if it has it.
+fn spot_of(vm: mut Vm, state: i32, property: Ref) -> Spot? ! Thrown {
+    let number = usize.wrap(try vm.get_i(property, PLACE))
+    let table = block_table(mut vm)
+    for spot in table.value.spots(table.value.block_of(state)) {
+        if spot.property == number {
+            return some(spot)
+        }
+    }
+    return none
+}
+
+//@ net/minecraft/world/level/block/state/BlockState.getValue(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/lang/Comparable;
+pub fn get_value(vm: mut Vm, this: Ref, property: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    let spot = (try spot_of(mut vm, state, property)) else {
+        let said = try vm.text(try property_text(mut vm, property))
+        let name = block_table(mut vm).value.name_of(state)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot get property {said} as it does not exist in Block\{{name}\}")
+    }
+    let at = block_table(mut vm).value.place_in(state, spot)
+    return (try vm.items(vm.peek_r(property, VALUES)))[usize.wrap(at)]
+}
+
+/// The state that's the same but for a property.
+//@ net/minecraft/world/level/block/state/BlockState.setValue(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;
+pub fn set_value(vm: mut Vm, this: Ref, property: Ref, value: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    let word = try word_for(vm, value)
+    let spot = (try spot_of(mut vm, state, property)) else {
+        let said = try vm.text(try property_text(mut vm, property))
+        let name = block_table(mut vm).value.name_of(state)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot set property {said} to {word} on Block\{{name}\}")
+    }
+    let table = block_table(mut vm)
+    let at = table.value.find_value(spot, word) else {
+        let said = try vm.text(try property_text(mut vm, property))
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot set property {said} to {word} on Block\{{table.value.name_of(state)}\}, it is not an allowed value")
+    }
+    return state_ref(mut vm, table.value.with(state, spot, at))
+}
+
+// Blocks and states by number.
+
+//@ net/minecraft/world/level/block/Block.getId(Lnet/minecraft/world/level/block/state/BlockState;)I
+pub fn state_number(vm: Vm, state: Ref) -> i32 {
+    // Null is air's, as Minecraft has it.
+    return if state == NULL { 0 } else { vm.peek_i(state, NUMBER) }
+}
+
+//@ net/minecraft/world/level/block/Block.stateById(I)Lnet/minecraft/world/level/block/state/BlockState;
+pub fn state_with(vm: mut Vm, number: i32) -> Ref {
+    return state_ref(mut vm, number)
+}
+
+//@ net/minecraft/world/level/block/Blocks.*:Lnet/minecraft/world/level/block/Block;
+pub fn block_constant(vm: mut Vm, field: String) -> Ref ! Thrown {
+    let found = block_table(mut vm).value.find("minecraft:{field.to_lower_root()}") else {
+        fail vm.raise(NO_SUCH_FIELD_ERROR, field)
+    }
+    return block_ref(mut vm, found)
+}
+
+/// What clients have the block's name by.
+//@ net/minecraft/world/level/block/Block.getDescriptionId()Ljava/lang/String;
+pub fn description_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let block = usize.wrap(try vm.get_i(this, NUMBER))
+    let name = block_table(mut vm).value.names[block].replace(":", ".").replace("/", ".")
+    return vm.new_text("block.{name}")
+}
+
+// What a kind of block is like.
+
+//@ net/minecraft/world/level/block/Block.getExplosionResistance()F
+pub fn explosion_resistance(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let block = usize.wrap(try vm.get_i(this, NUMBER))
+    return state_facts(mut vm).value.resistance[block]
+}
+
+//@ net/minecraft/world/level/block/Block.getFriction()F
+pub fn friction(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let block = usize.wrap(try vm.get_i(this, NUMBER))
+    let name = block_table(mut vm).value.names[block].trim_prefix("minecraft:").copy()
+    let said = shared_fact(FRICTION, name) else return 0.6f32
+    return f32.parse(said) ?? 0.6f32
+}
+
+//@ net/minecraft/world/level/block/state/BlockState.canBeReplaced()Z = replaceable
+//@ net/minecraft/world/level/block/state/BlockState.canOcclude()Z = occludes
+//@ net/minecraft/world/level/block/state/BlockState.ignitedByLava()Z = ignites
+//@ net/minecraft/world/level/block/state/BlockState.isRandomlyTicking()Z = ticks
+//@ net/minecraft/world/level/block/state/BlockState.isSolid()Z = solid
+//@ net/minecraft/world/level/block/state/BlockState.liquid()Z = liquid
+//@ net/minecraft/world/level/block/state/BlockState.requiresCorrectToolForDrops()Z = tool
+pub fn is_so(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    let flag = match what {
+        "replaceable" => REPLACEABLE,
+        "occludes" => OCCLUDES,
+        "ignites" => LAVA_IGNITES,
+        "ticks" => RANDOM_TICKS,
+        "solid" => SOLID,
+        "liquid" => LIQUID,
+        _ => NEEDS_TOOL,
+    }
+    return state_facts(mut vm).value.is(state, flag)
+}
+
+//@ net/minecraft/world/level/block/state/BlockState.isSignalSource()Z = signals
+//@ net/minecraft/world/level/block/state/BlockState.hasAnalogOutputSignal()Z = analog
+pub fn has_redstone(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    let block = block_table(mut vm).value.block_of(state)
+    let bit = if what == "signals" { GIVES_SIGNALS } else { READ_BY_COMPARATORS }
+    return state_facts(mut vm).value.redstone[usize.wrap(block)] & bit != 0
+}
+
+//@ net/minecraft/world/level/block/state/BlockState.getLightEmission()I
+pub fn light_emission(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    return state_facts(mut vm).value.light_of(state)
+}
+
+/// What a piston does with it.
+//@ net/minecraft/world/level/block/state/BlockState.getPistonPushReaction()Lnet/minecraft/world/level/material/PushReaction;
+pub fn push_reaction(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    let block = block_table(mut vm).value.block_of(state)
+    let place = match state_facts(mut vm).value.push[usize.wrap(block)] {
+        1 => 2,
+        2 => 3,
+        3 => 4,
+        4 => 1,
+        _ => 0,
+    }
+    return constant_at(mut vm, MINECRAFT_PUSH_REACTION, place)
+}
+
+// Shapes. Its payload: the numbers of its boxes, six for each.
+
+/// Where there are no blocks, for asking what a state is like wherever it is.
+//@ net/minecraft/world/level/EmptyBlockGetter.INSTANCE:Lnet/minecraft/world/level/EmptyBlockGetter;
+pub fn empty_blocks(vm: mut Vm) -> Ref {
+    return vm.single(EMPTY_BLOCK_GETTER)
+}
+
+/// What a player sees around the block they look at.
+//@ net/minecraft/world/level/block/state/BlockState.getShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;
+pub fn shape_of(vm: mut Vm, this: Ref, _world: Ref, at: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    try vm.not_null(at)
+    let (x, _, z) = pos_of(vm, at)
+    let facts = state_facts(mut vm)
+    let boxes = state_outline(vm.host, facts.value, state, x, z)
+    return vm.new_with(MINECRAFT_VOXEL_SHAPE, Data.Doubles(boxes))
+}
+
+/// What one bumps into.
+//@ net/minecraft/world/level/block/state/BlockState.getCollisionShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;
+pub fn collision_shape(vm: mut Vm, this: Ref, _world: Ref, _at: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    let boxes = state_facts(mut vm).value.boxes(state)
+    return vm.new_with(MINECRAFT_VOXEL_SHAPE, Data.Doubles(boxes))
+}
+
+fn boxes_in(vm: Vm, shape: Ref) -> List<f64> ! Thrown {
+    try vm.not_null(shape)
+    return if let Doubles(all) = vm.objects[shape.page()].value[shape.slot()].data { all.copy() } else { [] }
+}
+
+//@ net/minecraft/world/phys/shapes/VoxelShape.isEmpty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try boxes_in(vm, this)).is_empty()
+}
+
+/// Whether a shape is all of a block. Its boxes don't overlap, so they are if they fill as much.
+//@ net/minecraft/world/level/block/Block.isShapeFullBlock(Lnet/minecraft/world/phys/shapes/VoxelShape;)Z
+pub fn is_full(vm: Vm, shape: Ref) -> bool ! Thrown {
+    let all = try boxes_in(vm, shape)
+    var filled = 0.0
+    var i: usize = 0
+    while i + 6 <= all.len() {
+        if all[i] < 0.0 or all[i + 1] < 0.0 or all[i + 2] < 0.0 or all[i + 3] > 1.0 or all[i + 4] > 1.0 or all[i + 5] > 1.0 {
+            return false
+        }
+        filled += (all[i + 3] - all[i]) * (all[i + 4] - all[i + 1]) * (all[i + 5] - all[i + 2])
+        i += 6
+    }
+    return filled > 0.9999999
+}

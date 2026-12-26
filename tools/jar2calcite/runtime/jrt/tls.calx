@@ -1,0 +1,185 @@
+module jrt.tls
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_STATE_EXCEPTION, KEY_MANAGEMENT_EXCEPTION, KEY_MANAGER_ARRAY, KEY_MANAGER_FACTORY, NO_SUCH_ALGORITHM_EXCEPTION, NULL_POINTER_EXCEPTION, TLS_CONTEXT, TLS_FACTORY_IMPL, TRUST_MANAGER_ARRAY, TRUST_MANAGER_FACTORY, TRUST_MANAGER_IMPL, X509_CERTIFICATE_ARRAY}
+import jrt.certificates.{trusted}
+import jrt.iterators.{array_items}
+import jrt.tls_trust.{the_list}
+import jrt.vm.{Vm}
+
+// What a plugin sets up of `javax.net.ssl` before it connects: `SSLContext` and the factories of its managers. The
+// connection itself is `jrt.tls_sockets`', and whom it trusts is decided in `jrt.tls_trust`.
+
+fn known(vm: mut Vm, protocol: Ref) -> bool ! Thrown {
+    if protocol == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null protocol name")
+    }
+    let name = (try vm.text(protocol)).to_lower_root()
+    return ["tls", "ssl", "default", "tlsv1", "tlsv1.1", "tlsv1.2", "tlsv1.3", "sslv3"].any(|p| name == p)
+}
+
+// `SSLContext`. refs: its protocol's name, and its managers, a TrustManager[], or null for the system's list. prims: whether
+// it's set up.
+const MANAGERS: usize = 1
+
+//@ javax/net/ssl/SSLContext.getInstance(Ljava/lang/String;)Ljavax/net/ssl/SSLContext;
+pub fn context(vm: mut Vm, protocol: Ref) -> Ref ! Thrown {
+    if not try known(mut vm, protocol) {
+        let name = try vm.text(protocol)
+        fail vm.raise(NO_SUCH_ALGORITHM_EXCEPTION, "{name} SSLContext not available")
+    }
+    let made = vm.new_object(TLS_CONTEXT)
+    vm.put_r(made, 0, protocol)
+    return made
+}
+
+//@ javax/net/ssl/SSLContext.getDefault()Ljavax/net/ssl/SSLContext;
+pub fn default_context(vm: mut Vm) -> Ref {
+    let made = vm.single(TLS_CONTEXT)
+    if vm.peek_i(made, 0) == 0 {
+        let name = vm.new_text("Default")
+        vm.put_r(made, 0, name)
+        vm.put_i(made, 0, 1)
+    }
+    return made
+}
+
+//@ javax/net/ssl/SSLContext.getProtocol()Ljava/lang/String;
+pub fn context_protocol(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ javax/net/ssl/SSLContext.init([Ljavax/net/ssl/KeyManager;[Ljavax/net/ssl/TrustManager;Ljava/security/SecureRandom;)V
+pub fn context_init(vm: mut Vm, this: Ref, _keys: Ref, trust: Ref, _random: Ref) ! Thrown {
+    if (try vm.text(try vm.get_r(this, 0))).to_lower_root() == "default" {
+        fail vm.raise(KEY_MANAGEMENT_EXCEPTION, "Default SSLContext is initialized automatically")
+    }
+    vm.put_i(this, 0, 1)
+    vm.put_r(this, MANAGERS, trust)
+}
+
+/// The managers a context was given, a TrustManager[], or null for the system's list.
+pub fn context_managers(vm: Vm, of: Ref) -> Ref ! Thrown {
+    return try vm.get_r(of, MANAGERS)
+}
+
+//@ javax/net/ssl/SSLContext.getSocketFactory()Ljavax/net/ssl/SSLSocketFactory;
+pub fn context_factory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 0)) == 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "SSLContext is not initialized")
+    }
+    let made = vm.new_object(TLS_FACTORY_IMPL)
+    let managers = vm.peek_r(this, MANAGERS)
+    vm.put_r(made, 0, managers)
+    return made
+}
+
+// `SSLSocketFactory`.
+
+//@ javax/net/ssl/SSLSocketFactory.<init>()V
+pub fn factory_init(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ javax/net/ssl/SSLSocketFactory.getDefault()Ljavax/net/SocketFactory;
+pub fn default_factory(vm: mut Vm) -> Ref {
+    return vm.single(TLS_FACTORY_IMPL)
+}
+
+// Who's trusted, and with what keys. No certificate of the client's is ever sent, so nothing asks for the keys.
+
+/// Where a factory has the certificates it trusts in place of the system's roots, or null.
+const ROOTS: usize = 1
+
+//@ javax/net/ssl/TrustManagerFactory.getDefaultAlgorithm()Ljava/lang/String;
+pub fn trust_algorithm(vm: mut Vm) -> Ref {
+    return vm.new_text("PKIX")
+}
+
+//@ javax/net/ssl/KeyManagerFactory.getDefaultAlgorithm()Ljava/lang/String;
+pub fn key_algorithm(vm: mut Vm) -> Ref {
+    return vm.new_text("SunX509")
+}
+
+fn factory_for(vm: mut Vm, class: i32, name: Ref, known_names: List<str>, what: str) -> Ref ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null algorithm name")
+    }
+    let text = try vm.text(name)
+    if not known_names.any(|k| text.to_lower_root() == k) {
+        fail vm.raise(NO_SUCH_ALGORITHM_EXCEPTION, "{text} {what} not available")
+    }
+    let made = vm.new_object(class)
+    vm.put_r(made, 0, name)
+    return made
+}
+
+//@ javax/net/ssl/TrustManagerFactory.getInstance(Ljava/lang/String;)Ljavax/net/ssl/TrustManagerFactory;
+pub fn trust_factory(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try factory_for(mut vm, TRUST_MANAGER_FACTORY, name, ["pkix", "sunpkix", "sunx509", "x509", "x.509"], "TrustManagerFactory")
+}
+
+//@ javax/net/ssl/KeyManagerFactory.getInstance(Ljava/lang/String;)Ljavax/net/ssl/KeyManagerFactory;
+pub fn key_factory(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try factory_for(mut vm, KEY_MANAGER_FACTORY, name, ["sunx509", "newsunx509", "pkix"], "KeyManagerFactory")
+}
+
+//@ javax/net/ssl/TrustManagerFactory.getAlgorithm()Ljava/lang/String;
+//@ javax/net/ssl/KeyManagerFactory.getAlgorithm()Ljava/lang/String;
+pub fn factory_algorithm(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// Null is for the roots the system trusts.
+//@ javax/net/ssl/TrustManagerFactory.init(Ljava/security/KeyStore;)V
+pub fn trust_init(vm: mut Vm, this: Ref, store: Ref) ! Thrown {
+    if store == NULL {
+        try vm.set_i(this, 0, 1)
+        vm.put_r(this, ROOTS, NULL)
+        return
+    }
+    let roots = try trusted(mut vm, store)
+    try trust_these(mut vm, this, roots)
+}
+
+/// Has a factory trust these certificates and no others.
+pub fn trust_these(vm: mut Vm, this: Ref, roots: List<Ref>) ! Thrown {
+    try vm.set_i(this, 0, 1)
+    let array = vm.new_array_of(X509_CERTIFICATE_ARRAY, roots.copy())
+    vm.put_r(this, ROOTS, array)
+}
+
+//@ javax/net/ssl/KeyManagerFactory.init(Ljava/security/KeyStore;[C)V
+pub fn key_init(vm: mut Vm, this: Ref, _store: Ref, _password: Ref) ! Thrown {
+    try vm.set_i(this, 0, 1)
+}
+
+fn check_ready(vm: mut Vm, this: Ref, what: str) ! Thrown {
+    if (try vm.get_i(this, 0)) == 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "{what} is not initialized")
+    }
+}
+
+//@ javax/net/ssl/TrustManagerFactory.getTrustManagers()[Ljavax/net/ssl/TrustManager;
+pub fn trust_managers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_ready(mut vm, this, "TrustManagerFactory")
+    let one = vm.new_object(TRUST_MANAGER_IMPL)
+    let roots = vm.peek_r(this, ROOTS)
+    vm.put_r(one, 0, roots)
+    return vm.new_array_of(TRUST_MANAGER_ARRAY, [one])
+}
+
+//@ javax/net/ssl/KeyManagerFactory.getKeyManagers()[Ljavax/net/ssl/KeyManager;
+pub fn key_managers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_ready(mut vm, this, "KeyManagerFactory")
+    return vm.new_array_of(KEY_MANAGER_ARRAY, [])
+}
+
+/// Those of the plugin's own key store. Which ones the system's list has isn't told: one certificate stands for all of them,
+/// so that who only wants to know that there are some, as `PKIXParameters` does, goes on.
+//@ sun/security/ssl/X509TrustManagerImpl.getAcceptedIssuers()[Ljava/security/cert/X509Certificate;
+pub fn issuers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let roots = try vm.get_r(this, 0)
+    let all = if roots == NULL { [try the_list(mut vm)].to_list() } else { try array_items(vm, roots) }
+    return vm.new_array_of(X509_CERTIFICATE_ARRAY, all)
+}

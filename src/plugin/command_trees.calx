@@ -1,0 +1,494 @@
+/// What a client is shown of commands' arguments, as a plugin has it that reads them with code of its
+/// own (CAL-2839): the `trees` a `commands_sent` handler gives, put into the commands packet in place
+/// of the arguments the commands were registered with. The server goes on reading a command as it was
+/// registered. This only lets the client check and complete it by itself.
+module plugin.command_trees
+
+import nbt.snbt.{parse as parse_snbt}
+import nbt.tag.{Tag}
+import plugin.commands.{Merged, ask_server, shown_parser}
+import plugin.escape.{clipped}
+import protocol.play.{ClientboundCommands, CommandNode, CustomSuggestion, NodeKind}
+import protocol.wire.{MAX_STRING}
+import std.nbt.{Tag as Given}
+
+/// The most nodes that one packet's trees may have together.
+pub const MOST_NODES: usize = 8192
+
+// A redirect to the root of all commands, as `execute run` has.
+const TO_ROOT: i32 = -1
+
+// A tree as it's read: the handles of the commands it's for, and its nodes, whose children and
+// redirects are places in `nodes`. None hides the commands.
+struct Shown {
+    commands: List<u64>
+    nodes: List<CommandNode>
+    named: List<Named> = []
+}
+
+// A node that's shown as the commands of some names, whoever's they are (D2926).
+struct Named {
+    node: usize
+    names: List<String>
+    // Whether what follows it is there beside what the command has.
+    adds: bool
+}
+
+/// Where a packet has the commands plugins registered.
+pub interface CommandPaths {
+    /// The words before the arguments of the command with this handle, for each name it goes by.
+    fn paths_of(self, handle: u64) -> List<List<String>>
+}
+
+impl CommandPaths for Merged {
+    fn paths_of(self, handle: u64) -> List<List<String>> {
+        return self.words_before(handle)
+    }
+}
+
+/// Where no plugin has a command. A tree can still be shown by names.
+pub struct NoCommands {}
+
+impl CommandPaths for NoCommands {
+    fn paths_of(self, handle: u64) -> List<List<String>> {
+        _ = handle
+        return []
+    }
+}
+
+fn text(m: JavaHashMap<String, Tag>, key: str) -> String? {
+    if not m.contains(key) { return none }
+    let Tag.Str(s) = m[key] else return none
+    return some(s.copy())
+}
+
+fn is_on(m: JavaHashMap<String, Tag>, key: str) -> bool {
+    return m.contains(key) and (m[key].number_int() ?? 0) != 0
+}
+
+// A parser's properties as a command's spec has them, which are only ever numbers and names.
+fn given_props(m: JavaHashMap<String, Tag>) -> LinkedMap<String, Given> ! String {
+    var out = LinkedMap<String, Given>()
+    if not m.contains("props") { return out }
+    let Tag.Compound(props) = m["props"] else fail "its props isn't a compound"
+    for (key, value) in props {
+        let same = match value {
+            Tag.Byte(n) => Given.Byte(n),
+            Tag.Short(n) => Given.Short(n),
+            Tag.Int(n) => Given.Int(n),
+            Tag.Long(n) => Given.Long(n),
+            Tag.Float(n) => Given.Float(n),
+            Tag.Double(n) => Given.Double(n),
+            Tag.Str(s) => Given.String(s.copy()),
+            _ => fail "`{clipped(key)}` is neither a number nor a string",
+        }
+        out.insert(key.copy(), same)
+    }
+    return out
+}
+
+// The node `given` is, one of `count`.
+fn read_node(given: Tag, count: usize) -> CommandNode ! String {
+    let Tag.Compound(m) = given else fail "a node isn't a compound"
+    let name = text(m, "name") ?? String()
+    if name.is_empty() or name.utf16_len() > usize.wrap(MAX_STRING) { fail "a node has no name, or one that's too long" }
+    var kind = NodeKind.Literal(name.copy())
+    if let named = text(m, "parser") {
+        // Shown as one, the client would sign it for a command that has none.
+        let parser = if named == "message" { String("greedy_string") } else { named }
+        let props = match given_props(m) {
+            ok(p) => p,
+            err(e) => fail "argument `{clipped(name)}`: {e}",
+        }
+        let (id, properties) = match shown_parser(parser, props) {
+            ok(p) => p,
+            err(e) => fail "argument `{clipped(name)}`: {e}",
+        }
+        let asks = text(m, "suggest") == some("ask_server")
+        kind = NodeKind.Argument { name: name.copy(), parser: id, properties: properties, suggestions: if asks { some(CustomSuggestion { kind: ask_server() }) } else { none } }
+    }
+    var children = List<i32>()
+    if m.contains("children") {
+        let places = m["children"].int_stream() else fail "`{clipped(name)}`'s children isn't a list of ints"
+        for c in places {
+            if c < 0 or usize.wrap(c) >= count { fail "`{clipped(name)}` has a child {c} of {count} nodes" }
+        }
+        children = places
+    }
+    var redirect: i32? = none
+    if m.contains("redirect") {
+        let to = m["redirect"].number_int() else fail "`{clipped(name)}`'s redirect isn't an int"
+        if to < TO_ROOT or to >= i32.wrap(count) { fail "`{clipped(name)}` redirects to {to} of {count} nodes" }
+        redirect = some(to)
+    }
+    return CommandNode { kind: kind, executable: is_on(m, "runs"), restricted: is_on(m, "restricted"), children: children, redirect: redirect }
+}
+
+// The commands the node at `at` is by their names, if any.
+fn read_names(given: Tag, at: usize) -> Named? ! String {
+    let Tag.Compound(m) = given else return none
+    if not m.contains("names") { return none }
+    let said = text(m, "name") ?? String()
+    let Tag.List(all) = m["names"] else fail "`{clipped(said)}`'s names isn't a list"
+    if m.contains("parser") { fail "argument `{clipped(said)}` can't be a command" }
+    var names = List<String>()
+    for one in all {
+        let Tag.Str(name) = one else fail "`{clipped(said)}`'s names isn't a list of strings"
+        if name.is_empty() or name.utf16_len() > usize.wrap(MAX_STRING) { fail "`{clipped(said)}` has a command with no name, or one that's too long" }
+        names.push(name.copy())
+    }
+    return some(Named { node: at, names: names, adds: is_on(m, "adds") })
+}
+
+fn name_of(node: CommandNode) -> String {
+    return match node.kind {
+        NodeKind.Literal(name) => name.copy(),
+        NodeKind.Argument { name, .. } => name.copy(),
+        NodeKind.Root => String(),
+    }
+}
+
+// Whether every node can be made before the ones that need it, as the client makes them: `needs` gives
+// the places a node waits for.
+fn in_order(nodes: List<CommandNode>, needs: fn(CommandNode) -> List<i32>) -> bool {
+    // How many each still waits for, and who waits for it.
+    var left = List<usize>()
+    var waiting = List<List<usize>>()
+    for _ in nodes { waiting.push([]) }
+    for (i, n) in nodes.enumerate() {
+        let all = needs(n)
+        left.push(all.len())
+        for c in all { waiting[usize.wrap(c)].push(i) }
+    }
+    var ready = List<usize>()
+    for (i, n) in left.enumerate() { if n == 0 { ready.push(i) } }
+    var made: usize = 0
+    while let i = ready.pop() {
+        made += 1
+        for w in waiting[i] {
+            left[w] -= 1
+            if left[w] == 0 { ready.push(w) }
+        }
+    }
+    return made == nodes.len()
+}
+
+fn children_of(node: CommandNode) -> List<i32> {
+    return node.children.copy()
+}
+
+fn redirects_of(node: CommandNode) -> List<i32> {
+    let to = node.redirect else return []
+    return if to == TO_ROOT { [] } else { [to] }
+}
+
+// A tree of at most `most` nodes, or why it isn't one a client can make.
+fn read_tree(given: Tag, most: usize) -> Shown ! String {
+    let Tag.Compound(m) = given else fail "a tree isn't a compound"
+    var commands = List<u64>()
+    // One whose nodes have names needs none.
+    var is_for_any = false
+    match if m.contains("commands") { m["commands"].copy() } else { Tag.End } {
+        Tag.LongArray(all) => { for n in all { commands.push(u64.wrap(n)) } },
+        // Without the handle that isn't one, its command would keep what it has and nobody would hear why.
+        Tag.List(all) => {
+            for n in all {
+                let h = n.number_long() else fail "its commands isn't a list of handles"
+                commands.push(u64.wrap(h))
+            }
+        },
+        Tag.End => { is_for_any = true },
+        _ => fail "its commands isn't a list of handles",
+    }
+    if not m.contains("nodes") { fail "it has no nodes" }
+    let Tag.List(all) = m["nodes"] else fail "its nodes isn't a list"
+    if all.is_empty() { return Shown { commands: commands, nodes: [] } }
+    var nodes = List<CommandNode>()
+    var named = List<Named>()
+    // A name that isn't there is a node more.
+    var count = all.len()
+    if count > most { fail "one packet's trees may have {MOST_NODES} nodes together" }
+    for (i, one) in all.enumerate() {
+        nodes.push(try read_node(one, all.len()))
+        if let n = try read_names(one, i) {
+            count += n.names.len()
+            named.push(n)
+        }
+    }
+    if count > most { fail "one packet's trees may have {MOST_NODES} nodes together" }
+    if is_for_any and named.is_empty() { fail "it has neither commands, a list of handles, nor a node with names" }
+    if let NodeKind.Argument { name, .. } = nodes[0].kind { fail "its first node `{clipped(name)}` is an argument, not the command" }
+    for n in nodes {
+        var names = Set<String>()
+        for c in n.children {
+            let name = name_of(nodes[usize.wrap(c)])
+            if names.contains(name) { fail "`{clipped(name_of(n))}` has two children named `{clipped(name)}`" }
+            names.insert(name)
+        }
+    }
+    if not in_order(nodes, children_of) { fail "a node comes after itself" }
+    if not in_order(nodes, redirects_of) { fail "its redirects go in a circle" }
+    return Shown { commands: commands, nodes: nodes, named: named }
+}
+
+// The words `path` leads through in `packet` from its root, each a node's place, or none where the
+// player isn't shown it.
+fn places_of(packet: ClientboundCommands, path: List<String>) -> List<usize>? {
+    var out: List<usize> = [usize.wrap(packet.root)]
+    for word in path {
+        var next: usize? = none
+        for c in packet.nodes[out[out.len() - 1]].children {
+            if let NodeKind.Literal(name) = packet.nodes[usize.wrap(c)].kind { if name == word { next = some(usize.wrap(c)) } }
+        }
+        let there = next else return none
+        out.push(there)
+    }
+    return some(out)
+}
+
+// Takes the arguments of the command at the end of `places` away, and the words that lead to nothing
+// then.
+fn hide(packet: mut ClientboundCommands, places: List<usize>, there: usize) {
+    let last = places[places.len() - 1]
+    packet.nodes[last].executable = false
+    packet.nodes[last].children = words_under(packet, last, there)
+    for k in 1..places.len() {
+        let i = places.len() - k
+        let node = places[i]
+        if packet.nodes[node].executable or not packet.nodes[node].children.is_empty() { return }
+        packet.nodes[places[i - 1]].children.retain(|c| usize.wrap(c) != node)
+    }
+}
+
+// The words after the node at `at` that are other commands', of the `there` nodes the packet had.
+fn words_under(packet: ClientboundCommands, at: usize, there: usize) -> List<i32> {
+    var out = List<i32>()
+    for c in packet.nodes[at].children {
+        if usize.wrap(c) >= there { continue }
+        if let NodeKind.Literal(_) = packet.nodes[usize.wrap(c)].kind { out.push(c) }
+    }
+    return out
+}
+
+// Shows the command at `at` as the node at `from` is, by its own name still, as `shop:balance` has the
+// arguments of `balance`. `kept` are the nodes that stay under it but for those `from` has too.
+fn put(packet: mut ClientboundCommands, at: usize, from: usize, kept: List<i32>) {
+    var node = packet.nodes[from].copy()
+    for c in kept {
+        let word = name_of(packet.nodes[usize.wrap(c)])
+        if not node.children.any(|own_one| name_of(packet.nodes[usize.wrap(own_one)]) == word) { node.children.push(c) }
+    }
+    node.kind = packet.nodes[at].kind.copy()
+    packet.nodes[at] = node
+}
+
+// Shows a tree's node as the commands `one` names. A name that isn't there is there from now on.
+fn put_named(packet: mut ClientboundCommands, one: Named, first: usize) {
+    for name in one.names {
+        let there = places_of(packet, [name.copy()])
+        let at = if let places = there { places[1] } else { packet.nodes.len() }
+        if there == none {
+            packet.nodes.push(CommandNode { kind: NodeKind.Literal(name.copy()), children: [] })
+            packet.nodes[usize.wrap(packet.root)].children.push(i32.wrap(at))
+        }
+        let had = packet.nodes[at].copy()
+        put(mut packet, at, first + one.node, if one.adds { had.children.copy() } else { [] })
+        if one.adds {
+            packet.nodes[at].executable = had.executable or packet.nodes[at].executable
+            packet.nodes[at].restricted = had.restricted or packet.nodes[at].restricted
+            if packet.nodes[at].redirect == none { packet.nodes[at].redirect = had.redirect }
+        }
+    }
+}
+
+/// `packet` with the arguments of `trees` in place of its own, and what's wrong with those that can't
+/// be shown, whose commands keep the ones they had. Of two trees for a command the later one is shown.
+pub fn with_trees<T: CommandPaths>(packet: own ClientboundCommands, trees: Tag, paths: T) -> (ClientboundCommands, List<String>) {
+    var out = packet
+    var wrong = List<String>()
+    let Tag.List(all) = trees else return (out, ["`trees` isn't a list"])
+    let there = out.nodes.len()
+    var left = MOST_NODES
+    for given in all {
+        let tree = match read_tree(given, left) {
+            ok(t) => t,
+            err(e) => {
+                wrong.push(e)
+                continue
+            },
+        }
+        var found = List<List<usize>>()
+        for handle in tree.commands {
+            for path in paths.paths_of(handle) {
+                if let places = places_of(out, path) { found.push(places) }
+            }
+        }
+        if tree.nodes.is_empty() {
+            for places in found { hide(mut out, places, there) }
+            continue
+        }
+        if found.is_empty() and tree.named.is_empty() { continue }
+        left -= tree.nodes.len()
+        let first = i32.wrap(out.nodes.len())
+        let root = out.root
+        for n in tree.nodes {
+            var node = n.copy()
+            node.children = n.children.map(|c| c + first)
+            if let to = n.redirect { node.redirect = some(if to == TO_ROOT { root } else { to + first }) }
+            out.nodes.push(node)
+        }
+        for places in found {
+            // Other commands' words after it stay.
+            let at = places[places.len() - 1]
+            let words = words_under(out, at, there)
+            put(mut out, at, usize.wrap(first), words)
+        }
+        for one in tree.named {
+            left -= one.names.len()
+            put_named(mut out, one, usize.wrap(first))
+        }
+    }
+    return (out, wrong)
+}
+
+/// `packet` with only the nodes its root leads to, numbered as the server numbers them: a level at a time, each node's
+/// children and then what it redirects to. The others do nothing on a client, but it could read their names.
+pub fn led_to(packet: own ClientboundCommands) -> ClientboundCommands {
+    var numbered: List<i32> = [-1; packet.nodes.len()]
+    var order = List<usize>()
+    var queue: List<i32> = [packet.root]
+    var at: usize = 0
+    while at < queue.len() {
+        let n = usize.wrap(queue[at])
+        at += 1
+        if numbered[n] >= 0 { continue }
+        numbered[n] = i32.wrap(order.len())
+        order.push(n)
+        queue.extend(packet.nodes[n].children.copy())
+        if let to = packet.nodes[n].redirect { queue.push(to) }
+    }
+    if order.len() == packet.nodes.len() { return packet }
+    var nodes = List<CommandNode>()
+    for n in order {
+        var node = packet.nodes[n].copy()
+        node.children = node.children.map(|c| numbered[usize.wrap(c)])
+        if let to = node.redirect { node.redirect = some(numbered[usize.wrap(to)]) }
+        nodes.push(node)
+    }
+    return ClientboundCommands { nodes: nodes, root: 0 }
+}
+
+fn a_word(name: str, children: own List<i32>, redirect: i32? = none) -> CommandNode {
+    return CommandNode { kind: NodeKind.Literal(String(name)), children: children, redirect: redirect }
+}
+
+@test
+fn only_what_the_root_leads_to_is_sent() {
+    let root = CommandNode { kind: NodeKind.Root, children: [2, 3] }
+    // The first command and what's under it are led to by nothing, and the last only by a redirect.
+    let cut = led_to(ClientboundCommands { nodes: [root.copy(), a_word("hidden", [4]), a_word("home", [5]), a_word("h", [], some(6)), a_word("secret", []), a_word("set", [], some(0)), a_word("houses", [5])], root: 0 })
+    let shown = cut.nodes.map(|n| "{if let NodeKind.Literal(name) = n.kind { name.copy() } else { "root" }}{n.children}{n.redirect ?? -1}").join(" ")
+    assert(shown == "root[1, 2]-1 home[3]-1 h[]4 set[]0 houses[3]-1", shown)
+    // Where everything's led to, it stays as it was.
+    let whole = ClientboundCommands { nodes: [CommandNode { kind: NodeKind.Root, children: [2, 1] }, a_word("b", []), a_word("a", [])], root: 0 }
+    assert(led_to(whole.copy()) == whole, "one that's whole")
+}
+
+struct Names {}
+
+impl CommandPaths for Names {
+    fn paths_of(self, handle: u64) -> List<List<String>> {
+        return match handle {
+            1 => [["home"], ["sethome:home"], ["gone"]],
+            2 => [["say"]],
+            3 => [["both"]],
+            4 => [["alone", "under"]],
+            _ => [],
+        }
+    }
+}
+
+@test
+fn trees_go_into_the_packet() {
+    let ok(trees) = parse_snbt(#"
+[{commands:[1L,9L],nodes:[
+    {name:"home",runs:1b,children:[1,2]},
+    {name:"set",children:[I;3]},
+    {name:"of",parser:"entity",props:{single:1b,players:1b},runs:1b,suggest:"ask_server"},
+    {name:"count",parser:"integer",props:{min:1},runs:1b,restricted:1b,redirect:0},
+]},
+{commands:[1L],nodes:[{name:"a",children:[1]},{name:"b",children:[0]}]},
+{commands:[1L],nodes:[{name:"a",parser:"word"}]},
+{commands:[1L],nodes:[{name:"a",children:[1]},{name:"b",parser:"pattern"}]},
+{commands:[1L],nodes:[{name:"a",children:[1,2]},{name:"b"},{name:"b",parser:"word"}]},
+{commands:[1L],nodes:[{name:"a",redirect:1},{name:"b",redirect:0}]},
+{commands:[1L],nodes:[{name:"a",children:[4]}]},
+{commands:["home"],nodes:[{name:"a"}]},
+{commands:[L;2L],nodes:[{name:"say",children:[1]},{name:"what",parser:"message",redirect:-1}]},
+{commands:[3L,4L],nodes:[]}]
+"#.trim()) else panic("the trees don't read")
+    let plain = |name: str, children: List<i32>| CommandNode { kind: NodeKind.Literal(String(name)), children: children.copy() }
+    let args = CommandNode { kind: NodeKind.Argument { name: String("args"), parser: 0, properties: [], suggestions: none }, children: [], executable: true }
+    let packet = ClientboundCommands {
+        nodes: [
+            CommandNode { kind: NodeKind.Root, children: [1, 2, 3, 5, 7] }, plain("home", [4]), plain("sethome:home", [4]), plain("say", [4, 8]), args,
+            plain("both", [4, 6]), plain("sub", [4]), plain("alone", [9]), plain("more", [4]), plain("under", [4]),
+        ],
+        root: 0,
+    }
+    let (shown, wrong) = with_trees(packet, trees, Names {})
+    assert(wrong == ["a node comes after itself", "its first node `a` is an argument, not the command", "argument `b`: `pattern` can't be shown for a plugin", "`a` has two children named `b`", "its redirects go in a circle", "`a` has a child 4 of 1 nodes", "its commands isn't a list of handles"], "{wrong}")
+    let first = 10
+    for at in [1usize, 2] {
+        assert(shown.nodes[at].children == [first + 1, first + 2] and shown.nodes[at].executable, "the arguments of {name_of(shown.nodes[at])}")
+    }
+    assert(name_of(shown.nodes[2]) == "sethome:home", "its own name")
+    assert(shown.nodes[11].children == [first + 3], "a word's child")
+    let NodeKind.Argument { parser, properties, suggestions, .. } = shown.nodes[12].kind else panic("no argument")
+    assert(parser == 12 and properties == [3] and suggestions != none, "the entity: {parser} {properties}")
+    assert(shown.nodes[13].restricted and shown.nodes[13].redirect == some(first), "the number after it")
+    let NodeKind.Argument { parser: said, .. } = shown.nodes[15].kind else panic("no message")
+    let ok((greedy, _)) = shown_parser(String("greedy_string"), LinkedMap<String, Given>()) else panic("no greedy string")
+    assert(said == greedy, "the message: {said}")
+    assert(shown.nodes[15].redirect == some(0), "back to all commands")
+    assert(shown.nodes[3].children == [first + 5, 8], "another command's word stays: {shown.nodes[3].children}")
+    // `both` keeps the command under `sub`, and `alone under` was all there was of its own.
+    assert(shown.nodes[0].children == [1, 2, 3, 5], "hidden: {shown.nodes[0].children}")
+    assert(shown.nodes[5].children == [6], "what's left: {shown.nodes[5].children}")
+}
+
+@test
+fn nodes_are_commands_by_their_names() {
+    let ok(trees) = parse_snbt(#"
+[{nodes:[
+    {name:"home",names:["home","kits:home"],runs:1b,children:[I;1]},
+    {name:"where",parser:"word",runs:1b},
+    {name:"h",names:["h"],redirect:0},
+    {name:"say",names:["say"],adds:1b,children:[I;4,5]},
+    {name:"loud"},
+    {name:"what",parser:"word"},
+]},
+{nodes:[{name:"a",children:[I;1]},{name:"b",parser:"word",names:["b"]}]},
+{nodes:[{name:"a",names:"a"}]},
+{nodes:[{name:"a",names:[""]}]}]
+"#.trim()) else panic("the trees don't read")
+    let plain = |name: str, children: List<i32>| CommandNode { kind: NodeKind.Literal(String(name)), children: children.copy() }
+    let what = CommandNode { kind: NodeKind.Argument { name: String("what"), parser: 0, properties: [], suggestions: none }, children: [], executable: true }
+    let packet = ClientboundCommands {
+        nodes: [CommandNode { kind: NodeKind.Root, children: [1, 2, 3] }, plain("home", [4, 5]), plain("kits:home", [4]), CommandNode { kind: NodeKind.Literal(String("say")), children: [4, 5], restricted: true }, what, plain("quietly", [4])],
+        root: 0,
+    }
+    let (shown, wrong) = with_trees(packet, trees, NoCommands {})
+    assert(wrong == ["argument `b` can't be a command", "`a`'s names isn't a list", "`a` has a command with no name, or one that's too long"], "{wrong}")
+    let first = 6
+    for at in [1usize, 2] {
+        assert(shown.nodes[at].children == [first + 1] and shown.nodes[at].executable, "nothing it had stays under {name_of(shown.nodes[at])}: {shown.nodes[at].children}")
+    }
+    assert(name_of(shown.nodes[2]) == "kits:home", "its own name")
+    // One nobody had is there now, and leads to the other.
+    let new = usize.wrap(first) + 6
+    assert(shown.nodes[0].children == [1, 2, 3, i32.wrap(new)] and name_of(shown.nodes[new]) == "h", "the commands: {shown.nodes[0].children}")
+    assert(shown.nodes[new].redirect == some(first), "where it leads: {shown.nodes[new].redirect ?? -9}")
+    // What it adds is beside what was there, but for the argument it has of the same name.
+    assert(shown.nodes[3].children == [first + 4, first + 5, 5] and shown.nodes[3].restricted and not shown.nodes[3].executable, "what's added: {shown.nodes[3].children}")
+}

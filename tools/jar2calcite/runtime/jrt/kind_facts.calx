@@ -1,0 +1,309 @@
+module jrt.kind_facts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_PLAYER, CRAFT_SOUND, LIVING_ENTITY, MATERIAL, PISTON_MOVE_REACTION, SOUND_CATEGORY, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entities.{is_so, kind_of, uuid_of, value}
+import jrt.entity_host.{attribute}
+import jrt.entity_parts.{is_baby}
+import jrt.enums_bukkit.{find_constant, known}
+import jrt.players.{get_name}
+import jrt.slots.{new_server_item}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What every entity of a kind is like, which it has nothing saved of: how it sounds, how it falls and what
+// it's picked as. Paper 26.4.1 said all of it of one of each kind.
+
+const FIENDS: str = #"
+    blaze bogged breeze cave_spider creaking creeper drowned elder_guardian enderman endermite evoker frostbite giant guardian husk illusioner parched piglin
+    piglin_brute pillager ravager silverfish skeleton spider stray vex vindicator warden witch wither wither_skeleton zoglin zombie zombie_villager
+    zombified_piglin
+"#
+const SILENT: str = "bat bee copper_golem creeper giant iron_golem magma_cube pufferfish slime sulfur_cube tadpole turtle"
+const LAND_SOUNDS: str = "elder_guardian guardian nautilus zombie_nautilus"
+
+fn is_in(name: String, words: str) -> bool {
+    return words.split_whitespace().any(|w| name == w)
+}
+
+fn bare_kind(vm: mut Vm, this: Ref) -> String ! Thrown {
+    return (try kind_of(mut vm, this)).trim_prefix("minecraft:").copy()
+}
+
+// A saved number, 0 where there's none.
+fn figure(vm: mut Vm, this: Ref, path: str) -> f64 ! Thrown {
+    let there = (try value(mut vm, this, path)) ?? Tag.End
+    return there.as_float() ?? 0.0
+}
+
+fn sound(vm: mut Vm, key: String) -> Ref {
+    return find_constant(mut vm, CRAFT_SOUND, key.replace(".", "_").to_upper_root())
+}
+
+// The kind whose sounds one has, and the slimes' small ones have their own.
+fn voice(kind: String) -> String {
+    return match kind {
+        "mooshroom" => "cow",
+        "trader_llama" => "llama",
+        "cave_spider" => "spider",
+        "pufferfish" => "puffer_fish",
+        "giant" => "hostile",
+        "mannequin" => "generic",
+        _ => kind.copy(),
+    }
+}
+
+// The sound of being hurt or dying, `what`.
+fn cry(vm: mut Vm, this: Ref, what: str) -> Ref ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    let is_hurt = what == "hurt"
+    let of = voice(kind)
+    if kind == "armor_stand" {
+        return sound(mut vm, if is_hurt { "entity.armor_stand.hit" } else { "entity.armor_stand.break" })
+    }
+    if kind == "slime" or kind == "magma_cube" or kind == "sulfur_cube" {
+        let is_small = (try figure(mut vm, this, "Size")) < 1.0
+        if kind == "sulfur_cube" {
+            return sound(mut vm, if is_small { "entity.small_sulfur_cube.{what}" } else { "entity.sulfur_cube.{what}" })
+        }
+        return sound(mut vm, if is_small { "entity.{kind}.{what}_small" } else { "entity.{kind}.{what}" })
+    }
+    if is_in(kind, LAND_SOUNDS) and not try is_so(mut vm, "water", this) {
+        return sound(mut vm, "entity.{kind}.{what}_land")
+    }
+    let key: String = match kind {
+        "creaking" if is_hurt => "entity.hostile.hurt",
+        "ender_dragon" if not is_hurt => "entity.generic.death",
+        "shulker" if is_hurt => if (try figure(mut vm, this, "Peek")) == 0.0 { "entity.shulker.hurt_closed" } else { "entity.shulker.hurt" },
+        _ => "entity.{of}.{what}",
+    }
+    return sound(mut vm, key)
+}
+
+//@ org/bukkit/entity/LivingEntity.getHurtSound()Lorg/bukkit/Sound;
+pub fn hurt_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try cry(mut vm, this, "hurt")
+}
+
+//@ org/bukkit/entity/LivingEntity.getDeathSound()Lorg/bukkit/Sound;
+pub fn death_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try cry(mut vm, this, "death")
+}
+
+/// What a mob says by itself, or null for one that says nothing.
+//@ org/bukkit/entity/Mob.getAmbientSound()Lorg/bukkit/Sound;
+pub fn ambient_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    if is_in(kind, SILENT) {
+        return NULL
+    }
+    if is_in(kind, LAND_SOUNDS) and not try is_so(mut vm, "water", this) {
+        return sound(mut vm, "entity.{kind}.ambient_land")
+    }
+    let key: String = match kind {
+        "allay" => "entity.allay.ambient_without_item",
+        "sniffer" => "entity.sniffer.idle",
+        "axolotl" | "breeze" => if try is_so(mut vm, "water", this) { "entity.{kind}.idle_water" } else { "entity.{kind}.idle_air" },
+        "hoglin" | "piglin" => "entity.{kind}.retreat",
+        "cat" => if (try value(mut vm, this, "Owner")) == none { "entity.cat.stray_ambient" } else { "entity.cat.ambient" },
+        _ => "entity.{voice(kind)}.ambient",
+    }
+    return sound(mut vm, key)
+}
+
+fn falls(vm: mut Vm, this: Ref, is_big: bool) -> Ref ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    let how = if is_big { "big_fall" } else { "small_fall" }
+    return sound(mut vm, if kind == "armor_stand" { "entity.armor_stand.fall" } else if kind == "player" { "entity.player.{how}" } else if is_in(kind, FIENDS) { "entity.hostile.{how}" } else { "entity.generic.{how}" })
+}
+
+//@ org/bukkit/entity/LivingEntity.getFallDamageSoundSmall()Lorg/bukkit/Sound;
+pub fn small_fall_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try falls(mut vm, this, false)
+}
+
+//@ org/bukkit/entity/LivingEntity.getFallDamageSoundBig()Lorg/bukkit/Sound;
+pub fn big_fall_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try falls(mut vm, this, true)
+}
+
+//@ org/bukkit/entity/LivingEntity.getFallDamageSound(I)Lorg/bukkit/Sound;
+pub fn fall_sound(vm: mut Vm, this: Ref, blocks: i32) -> Ref ! Thrown {
+    return try falls(mut vm, this, blocks > 4)
+}
+
+//@ org/bukkit/entity/Entity.getSwimSound()Lorg/bukkit/Sound;
+pub fn swim_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    if is_in(kind, "axolotl dolphin drowned nautilus player skeleton_horse turtle zombie_nautilus") {
+        return sound(mut vm, "entity.{kind}.swim")
+    }
+    if is_in(kind, "cod pufferfish salmon tadpole tropical_fish") {
+        return sound(mut vm, "entity.fish.swim")
+    }
+    return sound(mut vm, if kind == "hoglin" or is_in(kind, FIENDS) { "entity.hostile.swim" } else { "entity.generic.swim" })
+}
+
+//@ org/bukkit/entity/Entity.getSwimSplashSound()Lorg/bukkit/Sound;
+pub fn splash_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    if is_in(kind, "axolotl dolphin player") {
+        return sound(mut vm, "entity.{kind}.splash")
+    }
+    return sound(mut vm, if kind == "hoglin" or is_in(kind, FIENDS) { "entity.hostile.splash" } else { "entity.generic.splash" })
+}
+
+//@ org/bukkit/entity/Entity.getSwimHighSpeedSplashSound()Lorg/bukkit/Sound;
+pub fn fast_splash_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    return sound(mut vm, if kind == "player" { "entity.player.splash.high_speed" } else { "entity.generic.splash" })
+}
+
+//@ org/bukkit/entity/Entity.getSoundCategory()Lorg/bukkit/SoundCategory;
+pub fn sound_category(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    let word = match kind {
+        "player" => "PLAYERS",
+        "item" | "experience_orb" => "AMBIENT",
+        "lightning_bolt" => "WEATHER",
+        "ender_dragon" | "ghast" | "hoglin" | "magma_cube" | "phantom" | "shulker" | "shulker_bullet" | "slime" => "HOSTILE",
+        _ => if is_in(kind, FIENDS) { "HOSTILE" } else { "NEUTRAL" },
+    }
+    return known(mut vm, SOUND_CATEGORY, word)
+}
+
+//@ org/bukkit/entity/LivingEntity.getSoundVolume()F
+pub fn sound_volume(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return match try bare_kind(mut vm, this) {
+        "bat" => 0.1f32,
+        "allay" | "bee" | "cow" | "glow_squid" | "magma_cube" | "mooshroom" | "slime" | "squid" | "sulfur_cube" | "wolf" => 0.4f32,
+        "camel" | "camel_husk" | "donkey" | "horse" | "llama" | "mule" | "skeleton_horse" | "trader_llama" | "zombie_horse" => 0.8f32,
+        "happy_ghast" | "warden" => 4.0f32,
+        "ender_dragon" | "ghast" => 5.0f32,
+        _ => 1.0f32,
+    }
+}
+
+/// Another one each time, and higher for a young one.
+//@ org/bukkit/entity/LivingEntity.getSoundPitch()F
+pub fn sound_pitch(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let is_small = not vm.is_a(this, CRAFT_PLAYER) and try is_baby(mut vm, this)
+    let first = f32.nearest(f64.nearest(vm.host.random_bits() >> 40) / 16777216.0)
+    let second = f32.nearest(f64.nearest(vm.host.random_bits() >> 40) / 16777216.0)
+    return (first - second) * 0.2f32 + if is_small { 1.5f32 } else { 1.0f32 }
+}
+
+/// By the tag that says so, which a data pack can change.
+//@ org/bukkit/entity/LivingEntity.canBreatheUnderwater()Z
+pub fn breathes_water(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let kind = try kind_of(mut vm, this)
+    return vm.host.bags.is_tagged("entity_type", "minecraft:can_breathe_under_water", kind)
+}
+
+//@ org/bukkit/entity/LivingEntity.getCategory()Lorg/bukkit/entity/EntityCategory;
+pub fn no_category(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Method no longer applicable. Use Tags instead.")
+}
+
+//@ org/bukkit/entity/Mob.getMaxHeadPitch()I
+pub fn head_pitch(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return match try bare_kind(mut vm, this) {
+        "magma_cube" | "slime" | "sulfur_cube" => 0,
+        "axolotl" | "dolphin" => 1,
+        "elder_guardian" | "guardian" | "shulker" => 180,
+        _ => 40,
+    }
+}
+
+//@ org/bukkit/entity/Mob.getHeadRotationSpeed()I
+pub fn head_speed(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return match try bare_kind(mut vm, this) {
+        "breeze" => 25,
+        "frog" => 35,
+        _ => 10,
+    }
+}
+
+fn is_boat(kind: String) -> bool {
+    return kind.ends_with("_boat") or kind.ends_with("_raft")
+}
+
+//@ org/bukkit/entity/Entity.getAirDrag()F
+pub fn air_drag(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    if is_boat(kind) {
+        return 1.0f32
+    }
+    if kind.ends_with("minecart") {
+        return 0.95f32
+    }
+    return match kind {
+        "bee" | "parrot" => 0.91f32,
+        "arrow" | "egg" | "ender_pearl" | "experience_bottle" | "ice_ball" | "lingering_potion" | "llama_spit" | "snowball" | "spectral_arrow" | "splash_potion" | "trident" => 0.99f32,
+        _ => 0.98f32,
+    }
+}
+
+/// How fast it falls faster in a tick, whether or not it falls at all.
+//@ org/bukkit/entity/Entity.getDefaultGravity()D
+pub fn default_gravity(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    if vm.is_a(this, LIVING_ENTITY) {
+        let who = try uuid_of(vm, this)
+        return if let held = attribute(vm.host, who, "minecraft:gravity") { held.value } else { 0.08 }
+    }
+    let kind = try bare_kind(mut vm, this)
+    if is_boat(kind) or kind.ends_with("minecart") {
+        return 0.04
+    }
+    return match kind {
+        "falling_block" | "item" | "shulker_bullet" | "tnt" => 0.04,
+        "egg" | "ender_pearl" | "experience_orb" | "ice_ball" | "snowball" => 0.03,
+        "arrow" | "lingering_potion" | "spectral_arrow" | "splash_potion" | "trident" => 0.05,
+        "llama_spit" => 0.06,
+        "experience_bottle" => 0.07,
+        _ => 0.0,
+    }
+}
+
+//@ org/bukkit/entity/Entity.getGravity()D
+pub fn gravity(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    if (try figure(mut vm, this, "NoGravity")) != 0.0 {
+        return 0.0
+    }
+    return try default_gravity(mut vm, this)
+}
+
+//@ org/bukkit/entity/Entity.getPistonMoveReaction()Lorg/bukkit/block/PistonMoveReaction;
+pub fn piston_reaction(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    let stays = is_in(kind, "area_effect_cloud block_display interaction item_display marker ominous_item_spawner text_display")
+    return known(mut vm, PISTON_MOVE_REACTION, if stays { "IGNORE" } else { "MOVE" })
+}
+
+/// What somebody in creative mode gets who picks it: the item that brings one, or air.
+//@ org/bukkit/entity/Entity.getPickItemStack()Lorg/bukkit/inventory/ItemStack;
+pub fn picked_as(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try bare_kind(mut vm, this)
+    let name: String = match kind {
+        "leash_knot" => String("lead"),
+        "spawner_minecart" => String("minecart"),
+        "armor_stand" | "end_crystal" | "glow_item_frame" | "item_frame" | "painting" => kind.copy(),
+        "cushion" => "{((try value(mut vm, this, "color")) ?? Tag.End).as_str() ?? "white"}_cushion",
+        _ => if is_boat(kind) or kind.ends_with("minecart") { kind.copy() } else { "{kind}_spawn_egg" },
+    }
+    if find_constant(mut vm, MATERIAL, name.to_upper_root()) == NULL {
+        return new_server_item(mut vm, Stack { id: "minecraft:air", count: 0 })
+    }
+    return new_server_item(mut vm, Stack { id: "minecraft:{name}", count: 1 })
+}
+
+/// What the scoreboard calls it: a player's name, and anything else's UUID.
+//@ org/bukkit/entity/Entity.getScoreboardEntryName()Ljava/lang/String;
+pub fn score_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if vm.is_a(this, CRAFT_PLAYER) {
+        return try get_name(mut vm, this)
+    }
+    let who = try uuid_of(vm, this)
+    return vm.new_text(who.text())
+}

@@ -189,6 +189,7 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `item_make(item, count, components)` | Bygger en stack med `count` av `item`, ett föremåls registerpost, med `components`: ett compound med patchar för datakomponenter, som en stacks `components` håller dem, där `!` före ett id tar bort den komponenten, eller tomma bytes för inga. Returnerar stacken som NBT, som `inventory_set` tar den. Stacken kontrolleras som vanilla kontrollerar en som skapats från ett kommandos föremålsargument: varje komponent mot sin codec, och antalet från 1 till föremålets stackstorlek. | `bad_handle` för en post som inte är ett föremål. `bad_argument` för luft, ett antal utanför 1 till stackstorleken, en komponenttyp som inte finns, ett värde som dess codec inte tar, en pluginkomponent som skickas men aldrig sparas, en `custom_data` som sätter `"calcite:item"`, en stack som blir mer än 2 MiB NBT, eller `components` som inte är ett compound. `bad_layout` om `components` inte är NBT. `wrong_phase` innan världen har sina register, som i `on_load`. |
 | `item_component(stack, component)` | En datakomponent för en stack som NBT, givet komponenttypens registerpost: stackens eget värde, eller annars föremålets standard. Tomma bytes där ingen av dem har den, eller för en tom stack. | `bad_handle` för en post som inte är en komponenttyp. `bad_argument` för en stack som inte går att läsa som en. `bad_layout` om `stack` inte är NBT. `wrong_phase` innan världen har sina register. |
+| `item_parse(text)` | Ett föremål skrivet som i ett kommando, till exempel `minecraft:stick[max_stack_size=5]`, som en NBT-compound: `item`, en stack med ett föremål, och `read`, hur många UTF-16-enheter av texten det tar upp. Det som kommer efter föremålet läses inte. För en text som inte är ett föremål finns bara `error`, som säger på engelska vad som är fel. | `bad_argument` för en text som är för lång. `wrong_phase` innan världen har sina register. |
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -205,7 +206,7 @@ En plugin kan öppna en behållarskärm som inte har något block bakom sig, fö
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Öppnar skärmen när anropet har lyckats och returnerar dess inventarium, som du fyller med `inventory_set` i samma anrop. `menu` är `minecraft:generic_9x1` till `minecraft:generic_9x6` (9 till 54 platser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` är en textkomponent. | `unsupported` för en annan meny. `bad_handle` för något som inte är en meny. `denied` i en `"container_open"`- eller `"container_close"`-hanterare. `bad_layout` eller `bad_argument` för titeln. |
+| `inventory_open_virtual(player, menu, title)` | Öppnar skärmen när anropet har lyckats och returnerar dess inventarium, som du fyller med `inventory_set` i samma anrop. `menu` är `minecraft:generic_9x1` till `minecraft:generic_9x6` (9 till 54 platser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` är en textkomponent. | `unsupported` för en annan meny. `bad_handle` för något som inte är en meny. `denied` i en `"container_open"`-, `"container_closing"`- eller `"container_close"`-hanterare. `bad_layout` eller `bad_argument` för titeln. |
 | `inventory_track_virtual(inventory, key)` | Ber i samma anrop om `"virtual_menu"`-händelser om den här skärmen, och returnerar dess vynummer. `key` är ett tal som pluginen väljer för att skilja sina menyer åt. | `bad_argument` för en negativ nyckel. `conflict` när den redan spåras. `denied` för en annan plugins skärm. |
 | `inventory_set_virtual_interactive(inventory, put, take)` | Låter i samma anrop, när skärmen följs, spelare lägga föremål i vissa platser och ta ut dem ur vissa. `put` och `take` har en bit för varje plats, den lägsta för plats 0. | `conflict` när den inte spåras. `unsupported` för ett städ. `bad_argument` för en bit efter den sista platsen. `denied` för en annan plugins skärm, eller en som redan är öppen. |
 | `inventory_edit_virtual(player, view)` | En kopia av den öppna skärmens platser att ändra med `inventory_set`. Alla ändras tillsammans när anropet har lyckats. | `stale_handle` när den skärmen inte är öppen längre. `denied` för en annan plugins. `conflict` när en ändring eller stängning väntar. |
@@ -266,6 +267,82 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället.
 
 För att spelare ska kunna lägga föremål i en sådan skärm anropar du `inventory_set_virtual_interactive` efter `inventory_track_virtual`. För de två första raderna i en kista är både `put` och `take` `(1u64 << 18) - 1`, och alla andra platser förblir knappar. Föremål flyttas där som i en kista, och `"virtual_menu"` kommer efter varje klick med platserna som klicket lämnade dem. Föremålen i de platserna är pluginens, så spara dem vid varje klick. När skärmen stängs får spelarna bara tillbaka det markören håller, och `closed` har platserna en gång till.
+
+## Menyer över vad som helst {#menus-over-anything}
+
+Ett anrop i [serveromfånget](calling-the-host.md) kan öppna en meny över allt som har platser: en spelares inventarium eller enderkista, en kista i världen, eller platser som pluginen hittar på. Det är en vanlig meny, så klick flyttar föremål, spelare som öppnar samma delar den, och en `"container_open"`-hanterare kan stoppa den. `/bin` öppnar en kista som alla lägger saker i:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+Den begär `commands`, `world_write` och `whole_world`. Det som ligger i den är borta när den sista spelaren stänger den. `"container_close"` har platserna, för en plugin som sparar dem.
+
+| Anrop | Vad det gör |
+| --- | --- |
+| `menu_open`, `menu_close` | Öppnar en meny när anropet är klart, och stänger den som spelaren har. Ett städ, en arbetsbänk och andra menyer som fungerar av sig själva behöver inte vara över något, och en köpmans meny tar `offers`. |
+| `menu_leave` | Stänger en meny utan att säga till klienten, som visar den tills nästa öppnas. Muspekaren stannar där den är. |
+| `menu_info` | Menyn som en spelare har öppen. |
+| `menu_set_title`, `menu_refresh` | Ändrar titeln, och skickar allt i menyn till spelaren igen. |
+| `menu_property`, `menu_set_property` | Ett tal den visar, till exempel vad ett städ kostar. |
+| `menu_set_offers` | Vad menyn hos en köpman som pluginen öppnade säljer. |
+| `inventory_find`, `inventory_read` | Inventariet för allt som har ett, och alla dess platser i ett anrop. En behållare som samma anrop placerade går att fylla. |
+| `container_revision` | Om en av pluginens behållare har ändrats sedan den tittade sist. |
+| `player_select_slot` | Får en spelare att hålla en annan plats i snabbfältet. |
+| `player_cooldown`, `player_set_cooldown` | Hur länge en spelare måste vänta innan ett föremål kan användas igen. |
+| `item_upgrade` | Ett föremål sparat av en äldre version av spelet, så som den här sparar det. |
+| `item_to_packet`, `item_from_packet` | Ett föremål så som ett paket till en klient har det, för plugins som själva skriver eller läser paket. |
+| `tag_entries` | Vad som finns i en tagg, till exempel alla stockar. |
+
+De här händelserna kommer innan något händer i en meny eller med ett föremål, och en hanterare kan stoppa det eller ändra det:
+
+| Händelse | När |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | En spelare drar över platser, lägger ett föremål på en plats i kreativt läge, eller väljer en köpmans erbjudande. |
+| `"menu_result"` | Ett rutnät, ett städ, en slipsten eller ett smidesbord har gjort något. |
+| `"container_closing"` | En meny är på väg att stängas med allt kvar i den. En hanterare som tar ut något behåller det. |
+| `"inventory_close"`, `"swap_hands"` | En spelare stänger sitt eget inventarium, eller byter vad de har i händerna. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | Ett föremål slits, går sönder eller lagas av erfarenhet. |
+| `"item_move"`, `"hopper_pickup"` | En tratt, en utmatare eller en tillverkare flyttar ett föremål, eller en tratt tar upp ett från marken. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | En ugn tänder sitt bränsle, börjar på ett föremål eller blir klar med det, eller en spelare tar det den gjorde. |
+| `"brew_fuel"` | Ett brygdställ tar flampulver. |
+| `"enchant_offers"`, `"enchant_item"` | Ett förtrollningsbord visar sina erbjudanden, eller en spelare tar ett av dem. |
+
+## Recept medan servern körs {#recipes-while-the-server-runs}
+
+[Register](registries.md) lägger till recept när en plugin laddas. Ett anrop i serveromfånget kan också ändra dem senare, och varje spelares receptbok följer med. De gäller tills servern stoppas eller datapaketen laddas om.
+
+| Anrop | Vad det gör |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Lägger till ett recept, skrivet som i ett datapaket, eller tar bort vilket som helst. |
+| `recipe_reset` | Tillbaka till datapaketens egna. |
+| `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` | Lägger till en blandning för bryggställ, tar bort en, eller tar bort alla. En blandning kan fråga pluginet om varje stapel, med händelsen `brew_mix`. |
+| `recipe_names`, `recipe_read` | Alla recepts ID:n, och ett av dem. |
+| `recipe_match` | Vad ett rutnät med föremål ger. |
+| `recipe_book_read`, `recipe_book_change` | Recepten som en spelare kan. |
 
 ## Ge ett helt paket {#giving-a-whole-kit}
 

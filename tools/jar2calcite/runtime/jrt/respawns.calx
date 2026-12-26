@@ -1,0 +1,252 @@
+module jrt.respawns
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{respawn_in, tag_at, tag_of}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION}
+import jrt.comings.{crosses}
+import jrt.entities.{here, number_in, set_value, value}
+import jrt.entity_host.{act, change_client, client, come_back, find_comeback, respawn_place, saved_player, set_respawn}
+import jrt.game.{need}
+import jrt.locations.{block_spot, floor, new_location, world_of}
+import jrt.outside.{Comeback, Place}
+import jrt.player_events.{changes_world}
+import jrt.players.{get_world, is_here, uuid_of}
+import jrt.plugins.{player_respawn, tell_back}
+import jrt.spawn_points.{Spawn, spawn_told}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of, location_at, place_at, world_ref}
+import std.nbt.{Tag}
+
+// Where a player comes back, sleeps and died. What's asked of a player who isn't on the server is what
+// they saved as they left.
+
+// What a player has saved at a path, wherever they are.
+fn kept(vm: mut Vm, this: Ref, path: str) -> Tag? ! Thrown {
+    let who = try uuid_of(vm, this)
+    if vm.host.is_online(who) {
+        return try value(mut vm, this, path)
+    }
+    let all = saved_player(vm.host, who) else return none
+    return tag_at(all, path)
+}
+
+// A block's place in what a player has saved, `{dimension, pos}`, with where they'd look.
+fn block_in(vm: mut Vm, at: Tag?) -> Ref {
+    let tag = at else return NULL
+    let place = respawn_in(tag) else return NULL
+    let world = world_ref(mut vm, place.world)
+    return new_location(mut vm, world, (place.x.floor(), place.y.floor(), place.z.floor()), place.yaw, place.pitch)
+}
+
+// Respawning.
+
+//@ org/bukkit/OfflinePlayer.getRespawnLocation()Lorg/bukkit/Location;
+//@ org/bukkit/OfflinePlayer.getBedSpawnLocation()Lorg/bukkit/Location;
+//@ org/bukkit/entity/Player.getRespawnLocation()Lorg/bukkit/Location;
+pub fn respawn_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    if vm.host.is_online(who) {
+        let at = respawn_place(vm.host, who) else return NULL
+        return location_at(mut vm, at)
+    }
+    // Whether the block's still good isn't known without loading it.
+    let at = respawn_in((try kept(mut vm, this, "respawn")) ?? Tag.End) else return NULL
+    return location_at(mut vm, at)
+}
+
+//@ org/bukkit/OfflinePlayer.getRespawnLocation(Z)Lorg/bukkit/Location;
+pub fn respawn_location_as(vm: mut Vm, this: Ref, checked: bool) -> Ref ! Thrown {
+    return if checked { try respawn_location(mut vm, this) } else { try set_location(mut vm, this) }
+}
+
+/// The block that's set, whether it's still good or not.
+//@ org/bukkit/entity/HumanEntity.getPotentialRespawnLocation()Lorg/bukkit/Location;
+//@ org/bukkit/entity/HumanEntity.getPotentialBedLocation()Lorg/bukkit/Location;
+pub fn set_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let set = try kept(mut vm, this, "respawn")
+    return block_in(mut vm, set)
+}
+
+//@ org/bukkit/entity/Player.setRespawnLocation(Lorg/bukkit/Location;)V
+//@ org/bukkit/entity/Player.setBedSpawnLocation(Lorg/bukkit/Location;)V
+pub fn put_respawn(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    try put_respawn_forced(mut vm, this, at, false)
+}
+
+//@ org/bukkit/entity/Player.setRespawnLocation(Lorg/bukkit/Location;Z)V
+//@ org/bukkit/entity/Player.setBedSpawnLocation(Lorg/bukkit/Location;Z)V
+pub fn put_respawn_forced(vm: mut Vm, this: Ref, at: Ref, forced: bool) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    var to: Place? = none
+    if at != NULL { to = some(try place_at(mut vm, at)) }
+    let left = spawn_told(mut vm, this, Spawn { place: to, forced: forced }, "PLUGIN") else return
+    let place = left.place?.copy() else {
+        _ = set_respawn(mut vm.host, who, none)
+        return
+    }
+    var set = LinkedMap<String, Tag>()
+    set.insert("dimension", Tag.String(place.world.copy()))
+    set.insert("pos", Tag.IntArray([floor(place.x), floor(place.y), floor(place.z)]))
+    set.insert("yaw", Tag.Float(place.yaw))
+    set.insert("pitch", Tag.Float(place.pitch))
+    set.insert("forced", Tag.Byte(if left.forced { 1 } else { 0 }))
+    _ = set_respawn(mut vm.host, who, some(Tag.Compound(set)))
+}
+
+fn is_set(said: Tag, key: str) -> bool {
+    return (said.get(key) ?? Tag.End).as_int() == some(1)
+}
+
+/// Has them come back as if they'd clicked the button for it, in this call. In an event, or where the
+/// server has to wait for where they go, it's after it.
+//@ org/bukkit/entity/Player$Spigot.respawn()V
+pub fn respawn(vm: mut Vm, this: Ref) ! Thrown {
+    let player = try vm.get_r(this, 0)
+    let who = (try here(mut vm, player)) else return
+    if not vm.asked_back.contains(who) {
+        vm.asked_back.push(who)
+    }
+    let died = vm.host.place_of(who) else return
+    let found = find_comeback(mut vm.host, who)
+    let at = found.at?.copy() else {
+        if not found.is_later {
+            // They're alive.
+            vm.asked_back.retain(|w| w != who)
+        }
+        return
+    }
+    // The server can't ask this plugin in the middle of its call, so its own listeners are told here.
+    let kind = (found.said.get("kind") ?? Tag.End).as_str() ?? ""
+    let how = Comeback { is_bed: kind == "bed", is_anchor: kind == "anchor", is_missing: is_set(found.said, "missing"), ends: is_set(found.said, "ends") }
+    let to = player_respawn(mut vm, who, at, how)
+    if not come_back(mut vm.host, who, to) {
+        return
+    }
+    let now = vm.host.place_of(who) else return
+    if now.world != died.world {
+        crosses(mut vm, who, died.world)
+        changes_world(mut vm, who, died.world)
+    }
+    tell_back(mut vm, some(who))
+}
+
+// Where they died and where they are.
+
+//@ org/bukkit/OfflinePlayer.getLastDeathLocation()Lorg/bukkit/Location;
+//@ org/bukkit/entity/HumanEntity.getLastDeathLocation()Lorg/bukkit/Location;
+pub fn last_death(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try kept(mut vm, this, "LastDeathLocation")
+    return block_in(mut vm, at)
+}
+
+//@ org/bukkit/entity/HumanEntity.setLastDeathLocation(Lorg/bukkit/Location;)V
+pub fn set_last_death(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    if at == NULL {
+        _ = try set_value(mut vm, this, "LastDeathLocation", Tag.End)
+        return
+    }
+    let world = try world_of(mut vm, at)
+    try need(mut vm, world, "World of location cannot be null")
+    let (x, y, z) = try block_spot(vm, at)
+    var m = LinkedMap<String, Tag>()
+    m.insert("dimension", Tag.String(try id_of(vm, world)))
+    m.insert("pos", Tag.IntArray([x, y, z]))
+    _ = try set_value(mut vm, this, "LastDeathLocation", Tag.Compound(m))
+}
+
+/// Where a player is, or was as they left.
+//@ org/bukkit/OfflinePlayer.getLocation()Lorg/bukkit/Location;
+pub fn whereabouts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    if let at = vm.host.place_of(who) {
+        return location_at(mut vm, at)
+    }
+    let all = saved_player(vm.host, who) else return NULL
+    let id = (all.get("Dimension") ?? Tag.End).as_str() else return NULL
+    let at = (number_in(all, "Pos.0"), number_in(all, "Pos.1"), number_in(all, "Pos.2"))
+    let (yaw, pitch) = (f32.nearest(number_in(all, "Rotation.0")), f32.nearest(number_in(all, "Rotation.1")))
+    let world = world_ref(mut vm, id)
+    return new_location(mut vm, world, at, yaw, pitch)
+}
+
+// Sleeping.
+
+fn bed_of(vm: mut Vm, this: Ref) -> (i32, i32, i32)? ! Thrown {
+    if let IntArray(at) = (try value(mut vm, this, "sleeping_pos")) ?? Tag.End {
+        if at.len() == 3 {
+            return some((at[0], at[1], at[2]))
+        }
+    }
+    return none
+}
+
+//@ org/bukkit/entity/HumanEntity.getBedLocation()Lorg/bukkit/Location;
+pub fn bed_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (x, y, z) = (try bed_of(mut vm, this)) else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Not sleeping")
+    let world = try get_world(mut vm, this)
+    return new_location(mut vm, world, (f64(x), f64(y), f64(z)), 0.0, 0.0)
+}
+
+//@ org/bukkit/entity/HumanEntity.getSleepTicks()I
+pub fn sleep_ticks(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(((try value(mut vm, this, "SleepTimer")) ?? Tag.End).as_int() ?? 0)
+}
+
+/// Whether they count toward the night's being skipped.
+//@ org/bukkit/entity/HumanEntity.isDeeplySleeping()Z
+pub fn sleeps_deeply(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try bed_of(mut vm, this)) != none and (try sleep_ticks(mut vm, this)) >= 100
+}
+
+//@ org/bukkit/entity/Villager.sleep(Lorg/bukkit/Location;)Z
+pub fn villager_sleeps(vm: mut Vm, this: Ref, at: Ref) -> bool ! Thrown {
+    return try sleep(mut vm, this, at, false)
+}
+
+//@ org/bukkit/entity/Villager.wakeup()V
+pub fn villager_wakes(vm: mut Vm, this: Ref) ! Thrown {
+    try wake_up(mut vm, this, false)
+}
+
+//@ org/bukkit/entity/HumanEntity.sleep(Lorg/bukkit/Location;Z)Z
+pub fn sleep(vm: mut Vm, this: Ref, at: Ref, force: bool) -> bool ! Thrown {
+    try need(mut vm, at, "Location cannot be null")
+    let world = try world_of(mut vm, at)
+    try need(mut vm, world, "Location needs to be in a world")
+    if world != try get_world(mut vm, this) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot sleep across worlds")
+    }
+    let who = (try here(mut vm, this)) else return false
+    let (x, y, z) = try block_spot(vm, at)
+    let said = act(mut vm.host, who, "sleep", [("pos", Tag.IntArray([x, y, z])), ("forced", Tag.Byte(if force { 1 } else { 0 }))]) else return false
+    return (said.get("slept") ?? Tag.End).as_int() == some(1)
+}
+
+//@ org/bukkit/entity/HumanEntity.wakeup(Z)V
+pub fn wake_up(vm: mut Vm, this: Ref, sets_spawn: bool) ! Thrown {
+    let (x, y, z) = (try bed_of(mut vm, this)) else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Cannot wakeup if not sleeping")
+    let who = (try here(mut vm, this)) else return
+    if sets_spawn {
+        let world = try get_world(mut vm, this)
+        let bed = new_location(mut vm, world, (f64(x), f64(y), f64(z)), 0.0, 0.0)
+        try put_respawn(mut vm, this, bed)
+    }
+    _ = act(mut vm.host, who, "wake", [])
+}
+
+/// Whether the night passes without them.
+//@ org/bukkit/entity/Player.isSleepingIgnored()Z
+pub fn is_sleep_ignored(vm: Vm, this: Ref) -> bool ! Thrown {
+    if not (try is_here(vm, this)) {
+        return false
+    }
+    let said = client(vm.host, try uuid_of(vm, this)) else return false
+    return (said.get("sleep_ignored") ?? Tag.End).as_int() == some(1)
+}
+
+//@ org/bukkit/entity/Player.setSleepingIgnored(Z)V
+pub fn set_sleep_ignored(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    let on = Tag.Byte(if to { 1 } else { 0 })
+    _ = change_client(mut vm.host, who, "sleep_ignored", [("on", on.copy())], tag_of("sleep_ignored", on))
+}

@@ -1,0 +1,95 @@
+module jrt.projectiles
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{uuid_tag}
+import jrt.classes.{CRAFT_PLAYER, ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.entities.{uuid_of}
+import jrt.entity_kinds.{kind_of_class}
+import jrt.locations.{get_direction, radians, spot, world_of}
+import jrt.outside.{Place}
+import jrt.players.{get_eye_location}
+import jrt.vm.{Vm}
+import jrt.world_entities.{aimed, spawn_one, turn_of}
+import jrt.worlds.{id_of}
+import std.java.math.{cos, sin}
+import std.nbt.{Tag}
+
+// What a living entity launches. How fast each goes, how far off, and from where are what Paper 26.4.1
+// did with a zombie.
+
+// How something leaves the one who launches it: how far below their eyes, how much higher than they look
+// in degrees, and how fast and how straight. One with a speed of 0 goes by itself, as a fireball does.
+struct Launch {
+    below: f64
+    lift: f64 = 0.0
+    speed: f64
+    spread: f64 = 1.0
+    /// Whether it looks where it goes rather than where they look.
+    turns: bool = true
+}
+
+fn launch_of(kind: String) -> Launch? {
+    let hand = 0.10000000149011612
+    let how = match kind[10..] {
+        "arrow" | "spectral_arrow" => Launch { below: hand, speed: 3.0 },
+        "trident" => Launch { below: hand, speed: 2.5 },
+        "snowball" | "egg" | "ender_pearl" => Launch { below: hand, speed: 1.5 },
+        "experience_bottle" => Launch { below: hand, lift: 20.0, speed: 0.7 },
+        "splash_potion" | "lingering_potion" => Launch { below: hand, lift: 20.0, speed: 0.5 },
+        "firework_rocket" => Launch { below: 0.15000000596046448, speed: 1.6 },
+        "wind_charge" | "breeze_wind_charge" => Launch { below: 0.0, speed: 1.5, turns: false },
+        "llama_spit" => Launch { below: 0.0, speed: 1.5, spread: 10.0, turns: false },
+        "fireball" | "small_fireball" | "dragon_fireball" | "wither_skull" | "shulker_bullet" => Launch { below: 0.0, speed: 0.0, turns: false },
+        _ => return none,
+    }
+    return some(how)
+}
+
+//@ org/bukkit/projectiles/ProjectileSource.launchProjectile(Ljava/lang/Class;)Lorg/bukkit/entity/Projectile;
+pub fn launch(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    return try launch_set(mut vm, this, class, NULL, NULL)
+}
+
+//@ org/bukkit/projectiles/ProjectileSource.launchProjectile(Ljava/lang/Class;Lorg/bukkit/util/Vector;)Lorg/bukkit/entity/Projectile;
+pub fn launch_at(vm: mut Vm, this: Ref, class: Ref, velocity: Ref) -> Ref ! Thrown {
+    return try launch_set(mut vm, this, class, velocity, NULL)
+}
+
+//@ org/bukkit/projectiles/ProjectileSource.launchProjectile(Ljava/lang/Class;Lorg/bukkit/util/Vector;Ljava/util/function/Consumer;)Lorg/bukkit/entity/Projectile;
+pub fn launch_set(vm: mut Vm, this: Ref, class: Ref, velocity: Ref, setup: Ref) -> Ref ! Thrown {
+    try vm.not_null(class)
+    let number = vm.peek_i(class, 0)
+    let kind = kind_of_class(number) ?? "minecraft:"
+    let how = launch_of(kind) else {
+        let name = vm.class_name(number)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Projectile ({name}) not supported")
+    }
+    let eyes = try get_eye_location(mut vm, this)
+    let world = try world_of(mut vm, eyes)
+    let (x, y, z) = try spot(vm, eyes)
+    let (yaw, pitch) = (vm.peek_f(eyes, 3), vm.peek_f(eyes, 4))
+    var way = (0.0, 0.0, 0.0)
+    if how.speed != 0.0 {
+        let (side, up) = (radians(f64(yaw)), radians(f64(pitch)))
+        let ahead = ((0.0 - sin(side)) * cos(up), 0.0 - sin(radians(f64(pitch) - how.lift)), cos(side) * cos(up))
+        way = aimed(mut vm, ahead, how.speed, how.spread)
+    } else if kind != "minecraft:shulker_bullet" {
+        let ahead = try get_direction(mut vm, eyes)
+        let (dx, dy, dz) = try spot(vm, ahead)
+        way = (dx * 0.1, dy * 0.1, dz * 0.1)
+    }
+    let turn = if how.turns { turn_of(way) } else { (yaw, pitch) }
+    if velocity != NULL {
+        way = try spot(vm, velocity)
+    }
+    var m = LinkedMap<String, Tag>()
+    m.insert("Owner", uuid_tag(try uuid_of(vm, this)))
+    m.insert("Motion", Tag.List([Tag.Double(way.0), Tag.Double(way.1), Tag.Double(way.2)]))
+    m.insert("Rotation", Tag.List([Tag.Float(turn.0), Tag.Float(turn.1)]))
+    // Whoever plays gets their arrow back.
+    if vm.is_a(this, CRAFT_PLAYER) and (kind.ends_with("arrow") or kind == "minecraft:trident") {
+        m.insert("pickup", Tag.Byte(1))
+    }
+    let place = Place { world: try id_of(vm, world), x: x, y: y - how.below, z: z, yaw: turn.0, pitch: turn.1 }
+    return try spawn_one(mut vm, kind, place, Tag.Compound(m), NULL, setup)
+}

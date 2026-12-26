@@ -1,0 +1,468 @@
+module jrt.zones
+
+import jrt.zone_data.{ZONES}
+
+// The rules of the world's time zones, from `jrt.zone_data`. Moments are seconds since 1970 and offsets
+// seconds ahead of UTC.
+
+const ALPHABET: str = "!$%&'()*+-./0123456789:<>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz~"
+const FIRST_WEEK: i64 = 12
+const WEEK: i64 = 604800
+const DAY: i64 = 86400
+
+/// What a zone's clock goes by for a while.
+pub struct Kind {
+    pub offset: i32
+    pub is_summer: bool
+    /// `CET`, or an offset such as `+03` for a zone without letters.
+    pub name: String
+}
+
+/// A change of a zone's clock, and what it goes by before and after it.
+pub struct Change {
+    pub at: i64
+    pub before: Kind
+    pub after: Kind
+}
+
+// A day in a rule, such as `M3.5.0/2`: the last Sunday of March at 02:00.
+struct RuleDay {
+    month: i32
+    week: i32
+    weekday: i32
+    /// A day of the year instead, from 0, when `month` is 0, and whether it leaves out 29 February.
+    day: i32
+    skips_leap: bool
+    time: i32
+}
+
+struct Rule {
+    winter: Kind
+    summer: Kind?
+    start: RuleDay
+    end: RuleDay
+}
+
+pub struct Zone {
+    kinds: List<Kind>
+    times: List<i64>
+    which: List<u8>
+    rule: Rule?
+}
+
+// The line of the zone called `name`, without the name. They're in order.
+fn line_of(name: String) -> String? {
+    var low: usize = 0
+    var high = ZONES.len()
+    while low < high {
+        var start = (low + high) / 2
+        while start > low and ZONES.byte_at(start - 1) != b'\n' {
+            start -= 1
+        }
+        var end = start
+        while ZONES.byte_at(end) != b'\n' {
+            end += 1
+        }
+        var bar = start
+        while ZONES.byte_at(bar) != b'|' {
+            bar += 1
+        }
+        let there = ZONES[start..bar]
+        if name == there {
+            return some(String(ZONES[bar + 1..end]))
+        }
+        if name < there {
+            high = start
+        } else {
+            low = end + 1
+        }
+    }
+    return none
+}
+
+pub fn is_zone(name: String) -> bool {
+    return line_of(name) != none
+}
+
+/// Every name there is.
+pub fn names() -> List<String> {
+    var out: List<String> = []
+    for line in ZONES.lines() {
+        out.push(line[..line.find("|") ?? 0].copy())
+    }
+    return out
+}
+
+fn digit(text: String, at: usize) -> i64 {
+    let b = text.byte_at(at)
+    for i in 0..ALPHABET.len() {
+        if ALPHABET.byte_at(i) == b {
+            return i64.wrap(i)
+        }
+    }
+    return 0
+}
+
+fn number(text: String, at: usize, len: usize) -> i64 {
+    var v: i64 = 0
+    for i in 0..len {
+        v = v * 84 + digit(text, at + len - 1 - i)
+    }
+    return v
+}
+
+/// The zone called `name`, or none if the database has none.
+pub fn load(name: String) -> Zone? {
+    var line = line_of(name) else return none
+    if not line.contains("|") {
+        let other = line_of(line) else return none
+        line = other
+    }
+    let parts = line.split("|")
+    var kinds: List<Kind> = []
+    for text in parts[0].split(",") {
+        let end = text.find("*") ?? (text.find(" ") ?? 0)
+        let v = text[end + 1..]
+        let offset = if v.starts_with("s") { i32.parse(v[1..]) ?? 0 } else { (i32.parse(v) ?? 0) * 900 }
+        kinds.push(Kind { offset: offset, is_summer: text.byte_at(end) == b'*', name: text[..end].copy() })
+    }
+    var z = Zone { kinds: kinds, times: [], which: [], rule: read_rule(parts[2]) }
+    let text = parts[1].copy()
+    var at: usize = 0
+    var before: i64 = 0
+    var now = 0u8
+    var last = 0u8
+    while at < text.len() {
+        var to = last
+        if text.byte_at(at) == b'=' {
+            to = u8.wrap(number(text, at + 1, 1))
+            at += 2
+        }
+        match text.byte_at(at) {
+            b',' => {
+                before += number(text, at + 1, 3) * 900
+                at += 4
+            },
+            b';' => {
+                before = number(text, at + 1, 6) - 5000000000
+                at += 7
+            },
+            _ => {
+                let v = number(text, at, 1)
+                before += (v / 3 + FIRST_WEEK) * WEEK + (v % 3 - 1) * 3600
+                at += 1
+            },
+        }
+        z.times.push(before)
+        z.which.push(to)
+        last = now
+        now = to
+    }
+    return some(z)
+}
+
+// The rule at the end of a line, a POSIX TZ string such as `CET-1CEST,M3.5.0,M10.5.0/3`.
+
+struct Reader {
+    text: String
+    at: usize
+}
+
+impl Reader {
+    fn peek(self) -> u8 {
+        return if self.at < self.text.len() { self.text.byte_at(self.at) } else { 0 }
+    }
+
+    fn name(mut self) -> String {
+        let start = self.at
+        if self.peek() == b'<' {
+            while self.peek() != b'>' {
+                self.at += 1
+            }
+            self.at += 1
+            return self.text[start + 1..self.at - 1].copy()
+        }
+        while (self.peek() | 0x20) >= b'a' and (self.peek() | 0x20) <= b'z' {
+            self.at += 1
+        }
+        return self.text[start..self.at].copy()
+    }
+
+    fn whole(mut self) -> i32 {
+        var v = 0
+        while self.peek() >= b'0' and self.peek() <= b'9' {
+            v = v * 10 + i32(self.peek() - b'0')
+            self.at += 1
+        }
+        return v
+    }
+
+    // `[-]h[:mm[:ss]]` in seconds.
+    fn time(mut self) -> i32 {
+        let is_negative = self.peek() == b'-'
+        if is_negative or self.peek() == b'+' {
+            self.at += 1
+        }
+        var v = self.whole() * 3600
+        for each in [60, 1] {
+            if self.peek() == b':' {
+                self.at += 1
+                v += self.whole() * each
+            }
+        }
+        return if is_negative { -v } else { v }
+    }
+
+    fn day(mut self) -> RuleDay {
+        var d = RuleDay { month: 0, week: 0, weekday: 0, day: 0, skips_leap: false, time: 7200 }
+        self.at += 1
+        if self.peek() == b'M' {
+            self.at += 1
+            d.month = self.whole()
+            self.at += 1
+            d.week = self.whole()
+            self.at += 1
+            d.weekday = self.whole()
+        } else {
+            if self.peek() == b'J' {
+                self.at += 1
+                d.skips_leap = true
+            }
+            d.day = self.whole() - (if d.skips_leap { 1 } else { 0 })
+        }
+        if self.peek() == b'/' {
+            self.at += 1
+            d.time = self.time()
+        }
+        return d
+    }
+}
+
+fn read_rule(text: String) -> Rule? {
+    if text.is_empty() {
+        return none
+    }
+    var r = Reader { text: text.copy(), at: 0 }
+    let name = r.name()
+    let offset = -r.time()
+    let winter = Kind { offset: offset, is_summer: false, name: name }
+    let never = RuleDay { month: 0, week: 0, weekday: 0, day: 0, skips_leap: false, time: 0 }
+    if r.at >= text.len() {
+        return some(Rule { winter: winter, summer: none, start: never, end: never })
+    }
+    let other = r.name()
+    let ahead = if r.peek() == b',' { offset + 3600 } else { -r.time() }
+    let start = r.day()
+    let end = r.day()
+    return some(Rule { winter: winter, summer: some(Kind { offset: ahead, is_summer: true, name: other }), start: start, end: end })
+}
+
+// Days since 1970 of the first day of a year.
+fn year_start(year: i64) -> i64 {
+    let y = year - 1
+    return y * 365 + y.floor_div(4) - y.floor_div(100) + y.floor_div(400) - 719162
+}
+
+fn is_leap(year: i64) -> bool {
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+}
+
+impl RuleDay {
+    // When it is in a year, by the clock, in seconds since 1970.
+    fn in_year(self, year: i64) -> i64 {
+        let start = year_start(year)
+        if self.month == 0 {
+            let leap_day: i64 = if self.skips_leap and is_leap(year) and self.day >= 59 { 1 } else { 0 }
+            return (start + i64(self.day) + leap_day) * DAY + i64(self.time)
+        }
+        let lengths: [i64; 12] = [31, if is_leap(year) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        var first = start
+        for m in 0..self.month - 1 {
+            first += lengths[usize.wrap(m)]
+        }
+        // 1 January 1970 was a Thursday, and 0 is Sunday here.
+        let weekday = (first + 4).floor_mod(7)
+        var day = (i64(self.weekday) - weekday).floor_mod(7) + i64(self.week - 1) * 7
+        while day >= lengths[usize.wrap(self.month - 1)] {
+            day -= 7
+        }
+        return (first + day) * DAY + i64(self.time)
+    }
+}
+
+fn year_of(seconds: i64) -> i64 {
+    var year = seconds.floor_div(31556952) + 1970
+    while year_start(year) * DAY > seconds {
+        year -= 1
+    }
+    while year_start(year + 1) * DAY <= seconds {
+        year += 1
+    }
+    return year
+}
+
+impl Zone {
+    /// What the clock goes by at a moment.
+    pub fn at(self, moment: i64) -> Kind {
+        let n = self.times.len()
+        if n == 0 or moment >= self.times[n - 1] {
+            if let rule = self.rule {
+                return rule.at(moment)
+            }
+            return self.kinds[if n == 0 { 0 } else { usize(self.which[n - 1]) }].copy()
+        }
+        var low: usize = 0
+        var high = n
+        while low < high {
+            let mid = (low + high) / 2
+            if self.times[mid] <= moment {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return self.kinds[if low == 0 { 0 } else { usize(self.which[low - 1]) }].copy()
+    }
+
+    /// The first change after a moment, or none.
+    pub fn next_change(self, moment: i64) -> Change? {
+        for i in 0..self.times.len() {
+            if self.times[i] > moment {
+                let before = self.at(self.times[i] - 1)
+                let after = self.at(self.times[i])
+                if before.offset != after.offset or before.is_summer != after.is_summer {
+                    return some(Change { at: self.times[i], before: before, after: after })
+                }
+            }
+        }
+        let rule = self.rule else return none
+        if rule.summer == none {
+            return none
+        }
+        var from = moment
+        if not self.times.is_empty() {
+            from = moment.max(self.times[self.times.len() - 1])
+        }
+        let year = year_of(from)
+        for y in year - 1..year + 2 {
+            for c in rule.changes(y) {
+                if c.at > from {
+                    return some(c.copy())
+                }
+            }
+        }
+        return none
+    }
+
+    /// The last change before a moment, or none.
+    pub fn last_change(self, moment: i64) -> Change? {
+        if let rule = self.rule {
+            let from = if self.times.is_empty() { i64.MIN } else { self.times[self.times.len() - 1] }
+            if rule.summer != none and moment > from {
+                let year = year_of(moment)
+                for back in 0..3i64 {
+                    let both = rule.changes(year + 1 - back)
+                    for c in [both[1].copy(), both[0].copy()] {
+                        if c.at < moment and c.at > from {
+                            return some(c.copy())
+                        }
+                    }
+                }
+            }
+        }
+        for k in 0..self.times.len() {
+            let i = self.times.len() - 1 - k
+            if self.times[i] < moment {
+                let before = self.at(self.times[i] - 1)
+                let after = self.at(self.times[i])
+                if before.offset != after.offset or before.is_summer != after.is_summer {
+                    return some(Change { at: self.times[i], before: before, after: after })
+                }
+            }
+        }
+        return none
+    }
+
+    /// The change that a time on the clock is in: one that never shows, or one that shows twice.
+    pub fn change_at(self, clock: i64) -> Change? {
+        var from = clock - 2 * DAY
+        while let c = self.next_change(from) {
+            if c.at > clock + 2 * DAY {
+                return none
+            }
+            let a = c.at + i64(c.before.offset)
+            let b = c.at + i64(c.after.offset)
+            if clock >= a.min(b) and clock < a.max(b) {
+                return some(c)
+            }
+            from = c.at
+        }
+        return none
+    }
+
+    /// How far ahead of UTC a clock that shows this is. Where it shows twice that's before the change,
+    /// and where it never does it's by the clock before it too.
+    pub fn offset_at_clock(self, clock: i64) -> i32 {
+        if let c = self.change_at(clock) {
+            return c.before.offset
+        }
+        // Any guess is right within a day of it, since no change is that near.
+        let guess = self.at(clock).offset
+        let better = self.at(clock - i64(guess)).offset
+        return self.at(clock - i64(better)).offset
+    }
+
+    /// The offset without summer time.
+    pub fn standard_at(self, moment: i64) -> i32 {
+        let k = self.at(moment)
+        if not k.is_summer {
+            return k.offset
+        }
+        // The winter nearest before it, or else after it.
+        var t = moment
+        for _ in 0..4 {
+            let c = self.last_change(t) else break
+            if not c.before.is_summer {
+                return c.before.offset
+            }
+            t = c.at
+        }
+        t = moment
+        for _ in 0..4 {
+            let c = self.next_change(t) else break
+            if not c.after.is_summer {
+                return c.after.offset
+            }
+            t = c.at
+        }
+        return k.offset - 3600
+    }
+
+    pub fn is_fixed(self) -> bool {
+        let has_summer = if let rule = self.rule { rule.summer != none } else { false }
+        return self.times.is_empty() and not has_summer
+    }
+
+    /// Whether it changes to summer time from now on.
+    pub fn uses_summer(self) -> bool {
+        return if let rule = self.rule { rule.summer != none } else { false }
+    }
+}
+
+impl Rule {
+    // The two changes of a year, in order.
+    fn changes(self, year: i64) -> List<Change> {
+        let summer = self.summer.copy() ?? self.winter.copy()
+        let to_summer = Change { at: self.start.in_year(year) - i64(self.winter.offset), before: self.winter.copy(), after: summer.copy() }
+        let to_winter = Change { at: self.end.in_year(year) - i64(summer.offset), before: summer, after: self.winter.copy() }
+        return if to_summer.at < to_winter.at { [to_summer, to_winter] } else { [to_winter, to_summer] }
+    }
+
+    fn at(self, moment: i64) -> Kind {
+        if self.summer == none {
+            return self.winter.copy()
+        }
+        let both = self.changes(year_of(moment + i64(self.winter.offset)))
+        return if moment < both[0].at { both[0].before.copy() } else if moment < both[1].at { both[1].before.copy() } else { both[1].after.copy() }
+    }
+}

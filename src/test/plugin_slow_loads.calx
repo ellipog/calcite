@@ -1,0 +1,249 @@
+/// How long a plugin may take to load and to put itself away (D2993): 5 seconds, or for one that may hold the tick a
+/// minute for each plugin converted from Java in it, 5 minutes at most, or what `load-budget-ms` says. While the server
+/// runs, a reload's calls share a shorter time, so that players aren't lost and the server isn't taken for hung. The log
+/// says who the server waits for. The plugins here never end, so each is stopped, and the server goes on.
+module test.plugin_slow_loads
+
+import plugin.capabilities.{Budgets, HOLD_LOAD_MS, HOLD_LOADS_MS, LOAD_BUDGET_MS, Policy, capability_bit}
+import plugin.isolation.{HOLD_RELOAD_MS, hold_reload_ms, quiet_reload_ms}
+import plugin.load_watch.{LoadWatch, free_memory}
+import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
+import plugin.wasm.{WasmConfig}
+import server.dashboard.{ToConsole}
+import server.i18n.{Locale}
+import server.log.{Log}
+import std.env.{os}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.process.{machine_memory}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+fn joined(parts: List<List<u8>>) -> List<u8> {
+    var out = List<u8>()
+    for part in parts { out.extend(part.copy()) }
+    return out
+}
+
+// `bytes`, fewer than 128, after their number.
+fn counted(bytes: List<u8>) -> List<u8> {
+    assert(bytes.len() < 128)
+    return joined([[u8.wrap(bytes.len())], bytes.copy()])
+}
+
+fn section(id: u8, parts: List<List<u8>>) -> List<u8> {
+    return joined([[id], counted(joined(parts))])
+}
+
+// A module whose `on_load` and `on_unload` never end where they're `loads` and `unloads`: a loop with nothing in it.
+fn guest(loads: bool, unloads: bool) -> List<u8> {
+    let version: List<u8> = [0, 0x41, 0x80, 0x80, 0x04, 0x0B]
+    let ends: List<u8> = [0, 0x41, 0, 0x0B]
+    let never: List<u8> = [0, 0x03, 0x40, 0x0C, 0, 0x0B, 0x41, 0, 0x0B]
+    var out: List<u8> = [0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+    out.extend(section(1, [[3], [0x60, 0, 1, 0x7F], [0x60, 1, 0x7E, 1, 0x7F], [0x60, 4, 0x7E, 0x7F, 0x7E, 0x7F, 1, 0x7F]]))
+    out.extend(section(3, [[4, 0, 1, 1, 2]]))
+    out.extend(section(5, [[1, 0, 1]]))
+    var exports: List<List<u8>> = [[5], counted("memory".to_bytes()), [2, 0]]
+    for (i, name) in ["plugin_abi", "on_load", "on_unload", "on_call"].enumerate() {
+        exports.push(counted("calcite_v1_{name}".to_bytes()))
+        exports.push([0, u8.wrap(i)])
+    }
+    out.extend(section(7, exports))
+    out.extend(section(10, [[4], counted(version), counted(if loads { never.copy() } else { ends.copy() }), counted(if unloads { never } else { ends.copy() }), counted(ends)]))
+    return out
+}
+
+// The plugin `slow` in `dir`'s folder, with `operator`'s lines on it.
+fn put(dir: String, loads: bool, unloads: bool, holds: bool, operator: str) {
+    make_dir_all("{dir}/plugins")!
+    write("{dir}/plugins/slow.wasm", guest(loads, unloads))!
+    write_text("{dir}/plugins/slow.toml", "id = \"slow\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{if holds { "\"hold_tick\"" } else { "" }}]\n")!
+    write_text("{dir}/plugins/capabilities.toml", "[plugins.slow]\n{operator}\n")!
+}
+
+fn settings_in(dir: String) -> Settings {
+    return Settings { dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: dir.copy(), wasm: some(WasmConfig { allow_download: true }) }
+}
+
+// What the plugins' calls that were stopped are said to have done, and what else came of them.
+fn told(host: mut PluginHost) -> List<String> {
+    var rows = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Faulted(f) => rows.push("{f.handler} {f.message}"),
+            Notice.Loaded(_, _, _, _) => rows.push("loaded"),
+            Notice.Reloaded(_, _, _, _, _) => rows.push("reloaded"),
+            Notice.NotReloaded(_, _, _) => rows.push("not reloaded"),
+            Notice.Refused(_, _) => rows.push("refused"),
+            _ => {},
+        }
+    }
+    return rows
+}
+
+// Whether `row` is a call of `handler` that was stopped after `ms`, on the processor, or on a busy machine's wall clock:
+// half as long again for one that `holds`, four times as long for another, whose fuel can run out first.
+fn stopped(row: String, handler: str, ms: i32, holds: bool = true) -> bool {
+    let wall = if holds { ms / 2 * 3 } else { ms * 4 }
+    let burned = not holds and row.contains("ran out of fuel, the instructions its {ms} ms budget allows")
+    return row.starts_with("{handler} ") and (burned or row.contains("ran past its {ms} ms budget") or row.contains(" ms on the wall clock / {wall} ms, "))
+}
+
+// What the operator's file and a bundle come to.
+fn limits() {
+    let bit = 1u64 << u64(capability_bit("hold_tick")!)
+    let usual = Policy.parse("", [], Budgets {})!
+    assert(usual.budgets_with("shop", 0, 5000).load_ms == LOAD_BUDGET_MS and LOAD_BUDGET_MS == 5000)
+    for (plugins, ms) in [(0usize, HOLD_LOAD_MS), (1, HOLD_LOAD_MS), (3, 3 * HOLD_LOAD_MS), (5, HOLD_LOADS_MS), (80, HOLD_LOADS_MS)] {
+        assert(usual.budgets_with("shop", bit, 5000, plugins).load_ms == ms, "{plugins} plugins in one")
+    }
+    let named = Policy.parse("[plugins.shop]\nload-budget-ms = 20000", [], Budgets {})!
+    assert(named.budgets_with("shop", 0, 5000).load_ms == 20000 and named.budgets_with("shop", bit, 5000, 7).load_ms == 20000, "the owner's own counts, with `hold_tick` or without it")
+    assert(named.budgets_with("other", bit, 5000).load_ms == HOLD_LOAD_MS)
+    for wrong in ["0", "600001", "\"long\""] {
+        match Policy.parse("[plugins.shop]\nload-budget-ms = {wrong}", [], Budgets {}) {
+            ok(_) => panic("{wrong} was taken"),
+            err(e) => assert(e.contains("load-budget-ms"), e),
+        }
+    }
+
+    // Under the hang restart, whatever that's set to, and with nobody on under `max-tick-time`.
+    assert(hold_reload_ms(25) == HOLD_RELOAD_MS and hold_reload_ms(0) == HOLD_RELOAD_MS and hold_reload_ms(600) == HOLD_RELOAD_MS)
+    for seconds in 1..=120 {
+        // One call takes all there is, on a busy machine half as long again.
+        assert(i64(hold_reload_ms(seconds)) * 3 / 2 < i64(seconds) * 1000, "crash-hang-seconds = {seconds}")
+    }
+    for (max, ms) in [(60000i64, 36000), (0, HOLD_LOAD_MS), (-1, HOLD_LOAD_MS), (5000, 3000), (9000000000000, HOLD_LOAD_MS), (1, 1)] {
+        assert(quiet_reload_ms(max) == ms, "max-tick-time = {max}: {quiet_reload_ms(max)} ms")
+    }
+}
+
+// One that never ends its `on_load` is refused after the time its owner gave it, and the log said who it was meanwhile.
+fn starts(dir: String) {
+    for holds in [true, false] {
+        put(dir, true, false, holds, "load-budget-ms = 600")
+        var log = Log.console()
+        var lines = Receiver<ToConsole>()
+        log.console_to(lines.sender())
+        var settings = settings_in(dir)
+        settings.load_watch = some(Shared(LoadWatch.start(log.share(), Locale.En, first_ms: 200, again_ms: 100)))
+        var host = PluginHost.start(settings, [])
+        let rows = told(mut host)
+        assert(rows.len() == 2 and stopped(rows[0], "on_load", 600, holds) and rows[1] == "refused", "holds {holds}: {rows}")
+        host.shutdown()
+        unsafe { sleep(300000000) }
+        var said = 0
+        while let line = lines.next() {
+            if let ToConsole.Line(text) = line {
+                assert(text.contains("Plugin slow is still loading after ") and text.contains("up to 1 seconds"), text)
+                said += 1
+            }
+        }
+        // After 200 ms and each 100 after that, and never once it's over.
+        assert(said >= (if holds { 3 } else { 1 }) and said <= 40, "holds {holds}: the log said it {said} times")
+    }
+}
+
+// Puts the version there now in place of the one running, in one tick.
+fn reload(host: mut PluginHost) -> List<String> {
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("slow")]), false) else panic("it isn't being made ready")
+    let start = unsafe { Instant.now() }
+    while host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "it never finished reloading")
+        host.new_tick()
+        _ = host.finish_reloads()
+        if host.reloading() { unsafe { sleep(5000000) } }
+    }
+    return told(mut host)
+}
+
+// While the server runs, a reload's calls share a time that's shorter with players on: the old version's `on_unload`
+// takes all of it, and the new one's `on_load` still has a fifth.
+fn reloads(dir: String) {
+    for (crowded, all) in [(true, 500), (false, 900)] {
+        put(dir, false, true, true, "")
+        var settings = settings_in(dir)
+        settings.reload_ms = 500
+        settings.quiet_reload_ms = 900
+        var host = PluginHost.start(settings, [])
+        assert(told(mut host) == ["loaded"])
+        host.running = true
+        host.crowded = crowded
+        put(dir, true, false, true, "")
+        let rows = reload(mut host)
+        assert(rows.len() == 3 and stopped(rows[0], "on_unload", all) and stopped(rows[1], "on_load", all / 5) and rows[2] == "not reloaded", "players on {crowded}: {rows}")
+        // The next tick has its own, and one that ends is put in place.
+        put(dir, false, false, true, "")
+        let next = reload(mut host)
+        assert(next.contains("reloaded"), "players on {crowded}: {next}")
+        host.shutdown()
+        assert(told(mut host).is_empty())
+    }
+}
+
+// As the server stops, it has the time of a start again, and the log says so in other words.
+fn stops(dir: String) {
+    put(dir, false, true, true, "load-budget-ms = 600")
+    var log = Log.console()
+    var lines = Receiver<ToConsole>()
+    log.console_to(lines.sender())
+    var settings = settings_in(dir)
+    settings.reload_ms = 100
+    settings.load_watch = some(Shared(LoadWatch.start(log.share(), Locale.En, first_ms: 200, again_ms: 5000)))
+    var host = PluginHost.start(settings, [])
+    assert(told(mut host) == ["loaded"])
+    host.running = true
+    host.crowded = true
+    host.shutdown()
+    let rows = told(mut host)
+    assert(rows.len() == 1 and stopped(rows[0], "on_unload", 600), "{rows}")
+    unsafe { sleep(100000000) }
+    var said = List<String>()
+    while let line = lines.next() {
+        if let ToConsole.Line(text) = line { said.push(text.copy()) }
+    }
+    assert(said.len() == 1 and said[0].contains("Plugin slow is still stopping after "), "{said}")
+}
+
+// A module that takes more memory to compile than there is: the log says so before, also while the server waits for
+// another plugin, and that it takes a while where there's enough or the system can't say. Nothing of a small one.
+fn heavy() {
+    var log = Log.console()
+    var lines = Receiver<ToConsole>()
+    log.console_to(lines.sender())
+    let watch = LoadWatch.start(log.share(), Locale.En, first_ms: 200, again_ms: 60000)
+    let mib: u64 = 1048576
+    let size = 112269346usize
+    watch.compiles("tiny", false, 1000000, some(6000 * mib))
+    watch.compiles("large", false, size, some(6000 * mib))
+    watch.compiles("unknown", false, size, none)
+    watch.compiles("six", true, size, some(4000 * mib))
+    watch.begins("slow", false, 60000)
+    watch.compiles("one", false, size, some(100 * mib))
+    unsafe { sleep(600000000) }
+    watch.ends()
+    unsafe { sleep(100000000) }
+    var said = List<String>()
+    while let line = lines.next() {
+        if let ToConsole.Line(text) = line { said.push(text.copy()) }
+    }
+    assert(said.len() == 5, "{said}")
+    assert(said[0].contains("Compiling plugin large for its first start.") and said[1].contains("Compiling plugin unknown for its first start."), "{said}")
+    assert(said[2].contains("Plugin six is large: compiling it takes about 5353 MiB of memory, and 4000 MiB are free.") and said[2].contains("one by one with --each"), "{said}")
+    assert(said[3].contains("Plugin one is large: ") and said[3].contains(" 100 MiB are free.") and not said[3].contains("--each"), "{said}")
+    assert(said[4].contains("Plugin slow is still loading after "), "it still waits for that one: {said}")
+    let free = free_memory() ?? 0
+    assert(free > 0 and free <= unsafe { machine_memory() }.total, "{free} bytes free")
+}
+
+pub fn main() {
+    limits()
+    heavy()
+    let dir = temp_dir()!
+    starts("{dir}/starts")
+    reloads("{dir}/reloads")
+    stops("{dir}/stops")
+    // Windows keeps what a plugin that was given up on still has open.
+    if let err(e) = remove_dir_all(dir.copy()) { if os() != "windows" { panic("{dir}: {e}") } }
+    println("ok")
+}

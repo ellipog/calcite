@@ -1,0 +1,212 @@
+module jrt.date_words
+
+import jrt.base.{Ref, Thrown}
+import jrt.calendar.{old_civil}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.old_dates.{date_utc, default_zone, moment_of_clock}
+import jrt.old_formats.{both_instance, format as format_date}
+import jrt.vm.{Vm}
+
+// `Date.parse`, by the rules its documentation has: it goes over a text from left to right and takes each number and
+// each word for what it can still be.
+
+const DAY: i64 = 86400000
+
+struct Clock {
+    year: i64? = none
+    month: i32? = none
+    day: i32? = none
+    hour: i32? = none
+    minute: i32? = none
+    second: i32? = none
+    /// How far east of Greenwich, in minutes.
+    offset: i32? = none
+    /// Whether the last word was a name for Greenwich's time, which an offset can come after.
+    after_utc: bool = false
+}
+
+const WEEKDAYS: [str; 7] = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"]
+const MONTHS: [str; 12] = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"]
+const ZONES: [(str, i32); 11] = [
+    ("GMT", 0), ("UT", 0), ("UTC", 0), ("EST", -300), ("EDT", -240), ("CST", -360), ("CDT", -300), ("MST", -420), ("MDT", -360), ("PST", -480), ("PDT", -420),
+]
+
+impl Clock {
+    // Whether the word means something here.
+    fn word(mut self, given: String) -> bool {
+        let w = given.to_upper_root()
+        self.after_utc = false
+        if w == "AM" or w == "PM" {
+            let hour = self.hour ?? 0
+            if hour < 1 or hour > 12 {
+                return false
+            }
+            // Noon is 12 PM, and midnight 12 AM.
+            self.hour = some(hour % 12 + (if w == "PM" { 12 } else { 0 }))
+            return true
+        }
+        if WEEKDAYS.any(|d| d.starts_with(w)) {
+            return true
+        }
+        for (k, name) in MONTHS.enumerate() {
+            if name.starts_with(w) {
+                let is_first = self.month == none
+                self.month = some(i32.wrap(k))
+                return is_first
+            }
+        }
+        for (name, minutes) in ZONES {
+            if w == name {
+                self.offset = some(minutes)
+                self.after_utc = minutes == 0
+                return true
+            }
+        }
+        return false
+    }
+
+    // Whether the number can be something here. `sign` is what's right before it, and `then` right after, or 0.
+    fn number(mut self, n: i64, sign: u8, then: u8) -> bool {
+        let ends = then == 0 or then <= 32 or then == b','
+        if (sign == b'+' or sign == b'-') and (self.year != none or self.after_utc) {
+            let minutes = i32.wrap(if n < 24 { n * 60 } else { n / 100 * 60 + n % 100 })
+            self.offset = some(if sign == b'+' { minutes } else { -minutes })
+            return n < 10000
+        }
+        if n >= 70 {
+            let is_first = self.year == none
+            self.year = some(n)
+            return is_first and (ends or then == b'/')
+        }
+        let small = i32.wrap(n)
+        if then == b':' {
+            if self.hour == none {
+                self.hour = some(small)
+                return true
+            }
+            let is_first = self.minute == none
+            self.minute = some(small)
+            return is_first
+        }
+        if then == b'/' {
+            if self.month == none {
+                self.month = some(small - 1)
+                return true
+            }
+            let is_first = self.day == none
+            self.day = some(small)
+            return is_first
+        }
+        if not ends and then != b'-' {
+            return false
+        }
+        if self.hour != none and self.minute == none {
+            self.minute = some(small)
+        } else if self.minute != none and self.second == none {
+            self.second = some(small)
+        } else if self.day == none {
+            self.day = some(small)
+        } else if self.year == none and self.month != none {
+            self.year = some(n)
+        } else {
+            return false
+        }
+        return true
+    }
+}
+
+fn is_letter(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= b'0' and c <= b'9'
+}
+
+fn read(text: String) -> Clock? {
+    let b = text.to_bytes()
+    var clock = Clock {}
+    var sign: u8 = 0
+    var deep = 0
+    var i: usize = 0
+    while i < b.len() {
+        let c = b[i]
+        let from = i
+        i += 1
+        if c == b'(' {
+            deep += 1
+        } else if deep > 0 {
+            deep -= if c == b')' { 1 } else { 0 }
+        } else if is_digit(c) {
+            while i < b.len() and is_digit(b[i]) {
+                i += 1
+            }
+            let n = i64.parse(text[from..i]) else return none
+            if not clock.number(n, sign, if i < b.len() { b[i] } else { 0 }) {
+                return none
+            }
+            // What the number says of it has been read with it.
+            if i < b.len() and (b[i] == b':' or b[i] == b'/') {
+                i += 1
+            }
+            sign = 0
+        } else if is_letter(c) {
+            while i < b.len() and is_letter(b[i]) {
+                i += 1
+            }
+            if not clock.word(text[from..i].copy()) {
+                return none
+            }
+            sign = 0
+        } else if c == b'+' or c == b'-' {
+            sign = c
+        } else if c <= 32 or c == b',' {
+            sign = 0
+        } else {
+            return none
+        }
+    }
+    return some(clock)
+}
+
+fn moment(vm: mut Vm, text: Ref) -> i64 ! Thrown {
+    let words = try vm.text(text)
+    let c = read(words) else fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    let (given, month, day) = (c.year ?? -1, c.month ?? -1, c.day ?? -1)
+    if given < 0 or month < 0 or day < 0 {
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    var year = given
+    if year < 100 {
+        // The one of the 80 years before this one and the 19 after it.
+        let (now, _, _) = old_civil(vm.now_millis().floor_div(DAY))
+        let first = now - 80
+        year += first / 100 * 100
+        if year < first {
+            year += 100
+        }
+    }
+    let at = date_utc(i32.wrap((year - 1900).min(1000000)), month, day, c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+    if let offset = c.offset {
+        return at - i64(offset) * 60000
+    }
+    let zone = default_zone(mut vm)
+    return try moment_of_clock(vm, zone, at)
+}
+
+//@ java/util/Date.parse(Ljava/lang/String;)J
+pub fn date_parse(vm: mut Vm, text: Ref) -> i64 ! Thrown {
+    return try moment(mut vm, text)
+}
+
+//@ java/util/Date.<init>(Ljava/lang/String;)V
+pub fn date_init_text(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let at = try moment(mut vm, text)
+    vm.put_l(this, 0, at)
+}
+
+//@ java/util/Date.toLocaleString()Ljava/lang/String;
+pub fn date_locale_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let by = try both_instance(mut vm)
+    return try format_date(mut vm, by, this)
+}

@@ -1,0 +1,162 @@
+module jrt.server_more
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{CRAFT_PLAYER, OFFLINE_PLAYER_ARRAY, TICK_TIMES}
+import jrt.data.{Data}
+import jrt.entity_host.{times}
+import jrt.outside.{Uuid}
+import jrt.players.{console, everyone, is_here, offline_ref, send_action_bar, send_component, show_title, uuid_of}
+import jrt.vm.{Vm}
+
+// What a server does and knows beyond its settings.
+
+/// Adventure has a server be everyone on it, the console too.
+//@ org/bukkit/Server.sendMessage(Lnet/kyori/adventure/text/Component;)V
+//@ org/bukkit/Server.sendMessage(Lnet/kyori/adventure/text/ComponentLike;)V
+pub fn tell_everyone(vm: mut Vm, _this: Ref, message: Ref) ! Thrown {
+    for p in everyone(mut vm) {
+        try send_component(mut vm, p, message)
+    }
+    let terminal = console(mut vm)
+    try send_component(mut vm, terminal, message)
+}
+
+//@ org/bukkit/Server.sendActionBar(Lnet/kyori/adventure/text/Component;)V
+//@ org/bukkit/Server.sendActionBar(Lnet/kyori/adventure/text/ComponentLike;)V
+pub fn bar_for_everyone(vm: mut Vm, _this: Ref, message: Ref) ! Thrown {
+    for p in everyone(mut vm) {
+        try send_action_bar(mut vm, p, message)
+    }
+}
+
+//@ org/bukkit/Server.showTitle(Lnet/kyori/adventure/title/Title;)V
+pub fn title_for_everyone(vm: mut Vm, _this: Ref, title: Ref) ! Thrown {
+    for p in everyone(mut vm) {
+        try show_title(mut vm, p, title)
+    }
+}
+
+//@ org/bukkit/Server.isStopping()Z
+pub fn is_stopping(vm: Vm, _this: Ref) -> bool {
+    return vm.host.stopping
+}
+
+// Everybody who has been here.
+
+//@ org/bukkit/Server.getOfflinePlayers()[Lorg/bukkit/OfflinePlayer;
+pub fn offline_players(vm: mut Vm, _this: Ref) -> Ref {
+    var out = everyone(mut vm)
+    for (who, _) in vm.host.known_players() {
+        if not vm.host.is_online(who) {
+            out.push(offline_ref(mut vm, who))
+        }
+    }
+    return vm.new_array_of(OFFLINE_PLAYER_ARRAY, out)
+}
+
+// When they came and left. A player's file says it, and who's logging in has none yet, so they look new. For one who
+// isn't here and whose file doesn't say, as vanilla's doesn't, it's when that was last written: Paper has 0 there,
+// but its own files always say, and a plugin that removes what's old would remove all of theirs.
+
+fn is_logging_in(vm: Vm, this: Ref, who: Uuid) -> bool {
+    return vm.is_a(this, CRAFT_PLAYER) and vm.host.is_arriving(who)
+}
+
+/// When the file of who isn't here was last written, 0 where there's none.
+fn last_written(vm: Vm, who: Uuid) -> i64 {
+    for (id, at) in vm.host.known_players() {
+        if id == who {
+            return at
+        }
+    }
+    return 0
+}
+
+/// When they left the time before, also for one who's here: 0 on their first visit.
+//@ org/bukkit/OfflinePlayer.getLastPlayed()J
+pub fn last_played(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let who = try uuid_of(vm, this)
+    if is_logging_in(vm, this, who) {
+        return 0
+    }
+    return times(vm.host, who).played ?? last_written(vm, who)
+}
+
+/// One who's here is seen now.
+//@ org/bukkit/OfflinePlayer.getLastSeen()J
+pub fn last_seen(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let who = try uuid_of(vm, this)
+    if is_logging_in(vm, this, who) {
+        return 0
+    }
+    if try is_here(vm, this) {
+        return vm.host.now_millis()
+    }
+    return times(vm.host, who).seen ?? last_written(vm, who)
+}
+
+/// When they first came, 0 for somebody who never did.
+//@ org/bukkit/OfflinePlayer.getFirstPlayed()J
+pub fn first_played(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let who = try uuid_of(vm, this)
+    if is_logging_in(vm, this, who) {
+        return vm.host.now_millis()
+    }
+    return times(vm.host, who).first ?? last_written(vm, who)
+}
+
+/// When they last logged in, 0 for somebody who never did.
+//@ org/bukkit/OfflinePlayer.getLastLogin()J
+pub fn last_login(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let who = try uuid_of(vm, this)
+    if is_logging_in(vm, this, who) {
+        return 0
+    }
+    return times(vm.host, who).login ?? last_written(vm, who)
+}
+
+// Ticks a second. The library counts them itself from when a plugin first asks, and until it has a whole
+// stretch to go by it says what a server that keeps up has.
+
+/// How many ticks there are between two times it notes.
+const STEP: i32 = 20
+/// How many of those are in 15 minutes.
+const MOST: usize = 901
+
+fn count(vm: mut Vm) {
+    let o = vm.single(TICK_TIMES)
+    let n = vm.peek_i(o, 0) + 1
+    if n < STEP {
+        vm.put_i(o, 0, n)
+        return
+    }
+    vm.put_i(o, 0, 0)
+    note(mut vm, o)
+}
+
+fn note(vm: mut Vm, o: Ref) {
+    let now = vm.host.now_millis()
+    vm.ticks_at.push(now)
+    if vm.ticks_at.len() > MOST {
+        _ = vm.ticks_at.remove(0)
+    }
+    vm.put_i(o, 1, 1)
+}
+
+//@ org/bukkit/Server.getTPS()[D
+pub fn ticks_a_second(vm: mut Vm, _this: Ref) -> Ref {
+    let o = vm.single(TICK_TIMES)
+    if vm.peek_i(o, 1) == 0 {
+        note(mut vm, o)
+        vm.tickers.push(count)
+    }
+    var out: List<f64> = []
+    for minutes in [1usize, 5, 15] {
+        let last = vm.ticks_at.len() - 1
+        let steps = last.min(minutes * 60)
+        let took = vm.ticks_at[last] - vm.ticks_at[last - steps]
+        out.push(if steps == 0 or took <= 0 { 20.0 } else { f64.nearest(steps) * f64(STEP) * 1000.0 / f64.nearest(took) })
+    }
+    let class = vm.class_named("[D")
+    return vm.new_with(class, Data.Doubles(out))
+}

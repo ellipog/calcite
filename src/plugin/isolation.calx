@@ -33,8 +33,8 @@ module plugin.isolation
 
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLIENTBOUND, FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.data_folder.{TICK_WAIT_NS}
-import plugin.capabilities.{Budgets}
-import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline, reserved_only}
+import plugin.capabilities.{Budgets, HOLD_LOAD_MS, LOAD_BUDGET_MS}
+import plugin.host.{Effects, LogLine, NativeDeadline, Parts, arm_native_deadline, collect_effects, disarm_native_deadline, reserved_only, take_parts}
 import plugin.thread_clock.{call_begins_ns, call_clock_ns, call_time_since, leave_out_waits, leave_out_waits_at, thread_can_run, thread_waited_ns}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
@@ -60,8 +60,7 @@ pub const REFUSAL_WINDOW: u64 = 1200
 /// How many ticks of fuel a millisecond of budget is: about what `--plugin` code counts in a
 /// millisecond of loop turns and calls. Clock checks also account for time spent in the host.
 pub const FUEL_PER_MS: i64 = 1000000
-/// A load's or an unload's budget, in milliseconds.
-pub const LOAD_BUDGET_MS: i32 = 5000
+
 /// The `FrameCall.connection` of a plugin's live instance, no connection's handle.
 pub const LIVE_ROOT: u64 = u64.MAX
 /// `plugin-fault-limit`'s default: faults within the window that disable a plugin.
@@ -133,6 +132,9 @@ fn backstop_of(budget: Budget, limit_ns: u64) -> u64 {
 /// How long a plugin with `hold_tick` may take over a tick, in milliseconds, where the hang restart
 /// leaves room for it: as long as a load (CAL-2839).
 pub const HOLD_TICK_MS: i32 = LOAD_BUDGET_MS
+/// How long the loading calls of such plugins may take in a tick, all together, where the server runs with players on
+/// and the hang restart leaves room for it: a reload's `on_unload`, `on_load` and `on_reload` are all in one (D2993).
+pub const HOLD_RELOAD_MS: i32 = 15000
 /// How long such plugins may have held a tick up, all together, before none of them starts another
 /// call in it. A call that has started isn't cut short for what others took.
 pub const HOLD_START_NS: u64 = 1000000000
@@ -158,6 +160,17 @@ pub fn hang_limit(crash_hang_seconds: i32, max_tick_ms: i64) -> i32 {
 /// for never.
 pub fn hold_tick_ms(hang_seconds: i32) -> i32 {
     return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_TICK_MS } else { hang_seconds * (HOLD_TICK_MS / HANG_ROOM) }
+}
+
+/// `HOLD_RELOAD_MS` on such a server: three fifths of `hang_seconds`.
+pub fn hold_reload_ms(hang_seconds: i32) -> i32 {
+    return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_RELOAD_MS } else { hang_seconds * (HOLD_RELOAD_MS / HANG_ROOM) }
+}
+
+/// The same with nobody on, whom the hang restart doesn't watch: a minute, as at a start, or three fifths of
+/// `max-tick-time`, whose watchdog does.
+pub fn quiet_reload_ms(max_tick_ms: i64) -> i32 {
+    return if max_tick_ms <= 0 { HOLD_LOAD_MS } else { i32.wrap((max_tick_ms.min(1000000) * 3 / 5).max(1).min(i64(HOLD_LOAD_MS))) }
 }
 
 /// `HOLD_START_NS` on such a server.
@@ -852,6 +865,8 @@ pub struct Guard {
     pub query: bool = false
     pub id: String
     pub budgets: Budgets
+    /// How many milliseconds its next loading call may take, which the host says before each.
+    pub load_ms: i32 = LOAD_BUDGET_MS
     /// Whether too many faults disabled it.
     pub disabled: bool = false
     /// Whether time or fuel, instead of a panic or failed status, tripped the window.
@@ -960,6 +975,8 @@ pub struct Guard {
     call_clock: CallClock = CallClock()
     /// What the call under way is for, where it's a translator's.
     pub about: FrameAbout? = none
+    /// The parts of the plugin the last call named, for what's said if that fails (D2991).
+    pub parts: Parts? = none
 }
 
 /// The clock decided nothing of a call: it ran within its budget, or wasn't run.
@@ -1901,9 +1918,11 @@ impl Guard {
 
     // The wall time a call given `limit_ns` on `budget` may take: `backstop_of`, or for the calls of a
     // plugin that may hold the tick up, half as long again, as the hang restart comes on the same clock
-    // where the machine holds nothing back (CAL-2839). It's never less than `least_wall_ns`.
+    // where the machine holds nothing back (CAL-2839). Its loads have a minute or more, so they do too. It's never
+    // less than `least_wall_ns`.
     fn wall_ns(self, budget: Budget, limit_ns: u64) -> u64 {
-        return (if self.may_hold(budget) { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }).max(self.least_wall_ns)
+        let holds = self.may_hold(budget) or (budget == Budget.Load and self.budgets.holds)
+        return (if holds { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }).max(self.least_wall_ns)
     }
 
     // Whether a call on `budget` may hold the tick up. A plugin's frames, loads and world generation
@@ -1948,7 +1967,7 @@ impl Guard {
                 if left <= 0 { 0 } else { (left + 999999) / 1000000 }
             },
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
-            Budget.Load => i64(LOAD_BUDGET_MS),
+            Budget.Load => i64(self.load_ms),
             Budget.Live => if self.live_spent { 0 } else { i64(self.live_ms()) },
             Budget.Service => i64(self.budgets.tick_ms),
             Budget.Client => {
@@ -2312,6 +2331,7 @@ impl Guard {
         }
         self.call_clock.end()
         let kept = stop == none and (returned ?? -1) >= 0
+        self.parts = take_parts(state)
         let reserved = reserved_only(state)
         var effects: Effects? = if reserved == none { some(collect_effects(state, kept)) } else { none }
         let wall = self.took(start)
@@ -2615,7 +2635,8 @@ impl Guard {
     // Counts a fault in `handler`, disables the plugin past its limit, and queues its report.
     fn fault(mut self, handler: String, kind: FaultKind, why: own String, micros: u64, p: Panic?) -> Fault {
         self.faults += 1
-        let message = if let about = self.about { "{why}, {about.text()}" } else { why }
+        var message = if let about = self.about { "{why}, {about.text()}" } else { why }
+        if let parts = self.parts.take() { message = "{message}, {parts.text()}" }
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }

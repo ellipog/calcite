@@ -1,0 +1,1150 @@
+module jrt.mysql_talk
+
+import jrt.hashes.{HashKind}
+import jrt.rsa.{encrypt_oaep, read_public}
+import java.reach.{Reach}
+import std.bytes.{from_base64, put_u32_le, u16_le, u32_le}
+import std.text.utf8.{decode_lossy}
+
+// What a client and a MySQL or MariaDB server say to each other, written from the protocol's public
+// description ("Client/Server Protocol" in MySQL's source documentation, and MariaDB's own). It knows
+// nothing of sockets, threads or Java: `Talk` takes the bytes that came, and says what to send and when
+// it's done. `jrt.mysql` has the driver on top of it.
+//
+// It speaks the text protocol, as the driver Paper has does with its own settings: a prepared statement's
+// parameters are written into the statement. Those that the settings have the server prepare go by number, with
+// their values and rows as `jrt.mysql_binary` has them. TLS isn't here.
+
+// What the two sides can do. The client asks for those it uses, and only gets what the server has too.
+const FOUND_ROWS: u32 = 0x2
+const LONG_FLAGS: u32 = 0x4
+const WITH_DATABASE: u32 = 0x8
+const VERSION_41: u32 = 0x200
+const HAS_TLS: u32 = 0x800
+const TRANSACTIONS: u32 = 0x2000
+const SAFE_PASSWORD: u32 = 0x8000
+const MANY_STATEMENTS: u32 = 0x10000
+const MANY_RESULTS: u32 = 0x20000
+const PASSWORD_PLUGINS: u32 = 0x80000
+
+// The server's state, which comes with each answer.
+pub const IN_TRANSACTION: u16 = 0x1
+pub const AUTO_COMMIT: u16 = 0x2
+const MORE_FOLLOWS: u16 = 0x8
+/// A backslash in a text is only a backslash.
+pub const PLAIN_BACKSLASHES: u16 = 0x200
+
+// Commands.
+const QUIT: u8 = 1
+const CHANGE_DATABASE: u8 = 2
+const QUERY: u8 = 3
+const PING: u8 = 14
+const PREPARE: u8 = 0x16
+const CLOSE_PREPARED: u8 = 0x19
+
+const OK_START: u8 = 0x00
+const MORE_START: u8 = 0x01
+const FILE_START: u8 = 0xFB
+const END_START: u8 = 0xFE
+const ERROR_START: u8 = 0xFF
+
+/// The longest a packet's body is before it goes on in another.
+const MOST: usize = 0xFFFFFF
+/// The largest packet the client says it takes.
+const LARGEST: u32 = 0x1000000
+
+const NATIVE: str = "mysql_native_password"
+/// What the driver says that would have to ask for the server's key, and may not.
+pub const NO_KEY_ASKED: str = "Public Key Retrieval is not allowed"
+
+const CACHING: str = "caching_sha2_password"
+const SHA256: str = "sha256_password"
+
+/// UTF-8 of up to four bytes, by the number of its order: the one MySQL 8 has, and the one all have.
+const NEW_UTF8: u8 = 255
+const OLD_UTF8: u8 = 45
+
+/// What the settings make of three of its types: a `TINYINT(1)` is a bit, and that bit a boolean, a year is a
+/// date, and a `DATETIME` a moment as a `TIMESTAMP` is.
+pub struct Kinds {
+    pub tiny_is_bit: bool = true
+    pub bit_is_boolean: bool = false
+    pub year_is_date: bool = true
+    pub is_stamp: bool = false
+    /// Whether it's MariaDB's driver, which has names of its own for some types.
+    pub is_maria: bool = false
+}
+
+pub const ZEROS_FAIL: u8 = 0
+pub const ZEROS_ARE_NULL: u8 = 1
+pub const ZEROS_ROUND: u8 = 2
+
+/// How a connection's settings want values read and written.
+pub struct Ways {
+    /// The zone of the server's clock, by `TimeZone`'s name for it, or "" for the default one. With
+    /// `keeps_moments` a moment is written and read in that.
+    pub zone: String = ""
+    pub keeps_moments: bool = true
+    /// What a date of only zeros is read as.
+    pub zeros: u8 = ZEROS_FAIL
+    /// Whether the parts of a second go to the server, and those of a `java.sql.Time`.
+    pub sends_fractions: bool = true
+    pub sends_time_fractions: bool = true
+    /// Whether a batch of new rows goes to the server as one statement with all of them.
+    pub joins_rows: bool = false
+    /// Whether the server prepares statements, how many of those that are closed stay ready for the same text, and
+    /// how long one of those can be.
+    pub prepares: bool = false
+    pub keeps: usize = 0
+    pub keeps_below: usize = 256
+    pub kinds: Kinds = Kinds {}
+}
+
+pub struct Column {
+    pub database: String
+    /// The table's name in the statement, and its own.
+    pub table: String
+    pub real_table: String
+    pub name: String
+    pub real_name: String
+    pub charset: u16
+    pub length: u32
+    pub kind: u8
+    pub flags: u16
+    pub decimals: u8
+    pub kinds: Kinds = Kinds {}
+    /// Whether its values came as they are, and not as text.
+    pub is_binary: bool = false
+}
+
+// Column types, by the protocol's numbers.
+pub const OLD_DECIMAL: u8 = 0
+pub const TINY: u8 = 1
+pub const SHORT: u8 = 2
+pub const LONG: u8 = 3
+pub const FLOAT: u8 = 4
+pub const DOUBLE: u8 = 5
+pub const NULL_KIND: u8 = 6
+pub const TIMESTAMP: u8 = 7
+pub const LONG_LONG: u8 = 8
+pub const MEDIUM: u8 = 9
+pub const DATE: u8 = 10
+pub const TIME: u8 = 11
+pub const DATE_TIME: u8 = 12
+pub const YEAR: u8 = 13
+pub const BIT: u8 = 16
+pub const JSON: u8 = 245
+pub const DECIMAL: u8 = 246
+pub const ENUM: u8 = 247
+pub const SET: u8 = 248
+pub const TINY_BLOB: u8 = 249
+pub const MEDIUM_BLOB: u8 = 250
+pub const LONG_BLOB: u8 = 251
+pub const BLOB: u8 = 252
+pub const VAR_STRING: u8 = 253
+pub const STRING: u8 = 254
+pub const GEOMETRY: u8 = 255
+
+pub const NOT_NULL: u16 = 1
+pub const PRIMARY: u16 = 2
+pub const UNSIGNED: u16 = 32
+pub const COUNTS_UP: u16 = 512
+/// The character set of what isn't text.
+pub const NO_TEXT: u16 = 63
+
+impl Column {
+    pub fn is_unsigned(self) -> bool {
+        return self.flags & UNSIGNED != 0
+    }
+
+    pub fn is_bytes(self) -> bool {
+        return self.charset == NO_TEXT
+    }
+
+    /// Whether the driver takes it for a boolean: a `TINYINT(1)`, or a single bit.
+    pub fn is_bool(self) -> bool {
+        return self.length == 1 and (self.is_tiny_bit() or self.kind == BIT)
+    }
+
+    fn is_tiny_bit(self) -> bool {
+        return self.kind == TINY and not self.is_unsigned() and self.kinds.tiny_is_bit
+    }
+
+    // What MariaDB's driver says otherwise: its type in `java.sql.Types`, its name and the class of its values.
+    // Most of it is what the driver answered on Paper, and the unsigned small ones, `MEDIUMINT` and `LONGBLOB` are
+    // GUESSED.
+    fn of_maria(self) -> (i32, str, str)? {
+        if self.is_bool() {
+            return some(if not self.kinds.bit_is_boolean { (-7, "BIT", "java.lang.Boolean") } else if self.kind == TINY { (16, "BOOLEAN", "java.lang.Boolean") } else { (16, "BIT", "java.lang.Boolean") })
+        }
+        return match self.kind {
+            LONG => some((4, "INTEGER", if self.is_unsigned() { "java.lang.Long" } else { "java.lang.Integer" })),
+            SHORT => some((5, "SMALLINT", if self.is_unsigned() { "java.lang.Integer" } else { "java.lang.Short" })),
+            MEDIUM => some((4, "MEDIUMINT", "java.lang.Integer")),
+            BIT => some((-7, "BIT", "byte[]")),
+            TINY_BLOB | BLOB | MEDIUM_BLOB | LONG_BLOB => {
+                let (text, bytes) = match self.length {
+                    0..256 => ("TINYTEXT", "TINYBLOB"),
+                    256..262141 => ("TEXT", "BLOB"),
+                    262141..67108861 => ("MEDIUMTEXT", "MEDIUMBLOB"),
+                    _ => ("LONGTEXT", "LONGBLOB"),
+                }
+                let is_long = text == "LONGTEXT"
+                if self.is_bytes() { some((if is_long { -4 } else { -3 }, bytes, "java.sql.Blob")) } else { some((if is_long { -1 } else { 12 }, text, "java.lang.String")) }
+            },
+            _ => none,
+        }
+    }
+
+    /// Its type in `java.sql.Types`, as MySQL's manual has them side by side.
+    pub fn sql_type(self) -> i32 {
+        if self.kinds.is_maria {
+            if let its = self.of_maria() { return its.0 }
+        }
+        if self.is_bool() {
+            return if self.kind == TINY and self.kinds.bit_is_boolean { 16 } else { -7 }
+        }
+        if self.kind == YEAR and not self.kinds.year_is_date {
+            return 5
+        }
+        return match self.kind {
+            OLD_DECIMAL | DECIMAL => 3,
+            TINY => -6,
+            SHORT => 5,
+            LONG | MEDIUM => 4,
+            LONG_LONG => -5,
+            FLOAT => 7,
+            DOUBLE => 8,
+            NULL_KIND => 0,
+            TIMESTAMP | DATE_TIME => 93,
+            DATE | YEAR => 91,
+            TIME => 92,
+            BIT => -7,
+            JSON => -1,
+            GEOMETRY => -2,
+            ENUM | SET => 1,
+            TINY_BLOB => if self.is_bytes() { -3 } else { 12 },
+            BLOB | MEDIUM_BLOB | LONG_BLOB => if self.is_bytes() { -4 } else { -1 },
+            STRING => if self.is_bytes() { -2 } else { 1 },
+            _ => if self.is_bytes() { -3 } else { 12 },
+        }
+    }
+
+    /// What MySQL calls its type.
+    pub fn type_name(self) -> String {
+        if self.kinds.is_maria {
+            if let its = self.of_maria() {
+                return if self.is_unsigned() and [LONG, SHORT, MEDIUM].contains(self.kind) { "{its.1} UNSIGNED" } else { String(its.1) }
+            }
+        }
+        let name = match self.kind {
+            OLD_DECIMAL | DECIMAL => "DECIMAL",
+            TINY => if self.is_bool() { return if self.kinds.bit_is_boolean { "BOOLEAN" } else { "BIT" } } else { "TINYINT" },
+            SHORT => "SMALLINT",
+            LONG => "INT",
+            MEDIUM => "MEDIUMINT",
+            LONG_LONG => "BIGINT",
+            FLOAT => "FLOAT",
+            DOUBLE => "DOUBLE",
+            NULL_KIND => return "NULL",
+            TIMESTAMP => return "TIMESTAMP",
+            DATE_TIME => return "DATETIME",
+            DATE => return "DATE",
+            YEAR => return "YEAR",
+            TIME => return "TIME",
+            BIT => return "BIT",
+            JSON => return "JSON",
+            GEOMETRY => return "GEOMETRY",
+            ENUM | SET => return "CHAR",
+            TINY_BLOB => return if self.is_bytes() { "TINYBLOB" } else { "TINYTEXT" },
+            // The server calls them all by one name, and how long one can be tells them apart.
+            BLOB | MEDIUM_BLOB | LONG_BLOB => {
+                let size = match self.length {
+                    0..256 => "TINY",
+                    256..262141 => "",
+                    262141..67108861 => "MEDIUM",
+                    _ => "LONG",
+                }
+                return "{size}{if self.is_bytes() { "BLOB" } else { "TEXT" }}"
+            },
+            STRING => return if self.is_bytes() { "BINARY" } else { "CHAR" },
+            _ => return if self.is_bytes() { "VARBINARY" } else { "VARCHAR" },
+        }
+        return if self.is_unsigned() { "{name} UNSIGNED" } else { String(name) }
+    }
+
+    /// The class `getObject` gives a value as, by its Java name.
+    pub fn class_name(self) -> str {
+        if self.kinds.is_maria {
+            if let its = self.of_maria() { return its.2 }
+        }
+        if self.is_bool() {
+            return "java.lang.Boolean"
+        }
+        return match self.kind {
+            OLD_DECIMAL | DECIMAL => "java.math.BigDecimal",
+            TINY | SHORT | MEDIUM => "java.lang.Integer",
+            LONG => if self.is_unsigned() { "java.lang.Long" } else { "java.lang.Integer" },
+            LONG_LONG => if self.is_unsigned() { "java.math.BigInteger" } else { "java.lang.Long" },
+            FLOAT => "java.lang.Float",
+            DOUBLE => "java.lang.Double",
+            NULL_KIND => "java.lang.Object",
+            TIMESTAMP => "java.sql.Timestamp",
+            DATE_TIME => if self.kinds.is_stamp { "java.sql.Timestamp" } else { "java.time.LocalDateTime" },
+            DATE => "java.sql.Date",
+            YEAR => if self.kinds.year_is_date { "java.sql.Date" } else { "java.lang.Short" },
+            TIME => "java.sql.Time",
+            JSON | ENUM | SET => "java.lang.String",
+            BIT | GEOMETRY => "[B",
+            _ => if self.is_bytes() { "[B" } else { "java.lang.String" },
+        }
+    }
+}
+
+/// A query's result. Each row is as it came: `cells` finds the values in one, unless they're of the binary protocol.
+pub struct Rows {
+    pub columns: List<Column>
+    pub rows: List<List<u8>> = []
+    pub ways: Ways = Ways {}
+    pub is_binary: bool = false
+    pub warnings: u16 = 0
+}
+
+pub struct Outcome {
+    /// How many rows it found or changed, and the first ID it gave out.
+    pub count: i64
+    pub id: i64
+    pub warnings: u16 = 0
+    pub info: String = ""
+}
+
+pub struct Failure {
+    pub code: i32
+    pub state: String
+    pub words: String
+}
+
+/// A statement the server has prepared: its number there, and the columns it will give.
+pub struct Ready {
+    pub id: u32
+    pub columns: List<Column> = []
+}
+
+/// What a server that has prepared a statement calls it, on which of its connections, and the columns it will give.
+pub struct Served {
+    pub id: u32
+    pub line: u32
+    pub columns: List<Column>
+}
+
+pub enum Answer {
+    Done(Outcome)
+    Failed(Failure)
+    Rows(Rows)
+    Ready(Ready)
+}
+
+/// What to do next.
+pub enum Move {
+    /// It has all its answers, and waits for the next question.
+    Done
+    /// The server has to say more first.
+    More
+    Send(List<u8>)
+    /// The connection goes on under TLS from here, and `secured` is told once it's there.
+    Encrypt
+}
+
+enum Stage {
+    Idle
+    /// It hasn't said who it is, it has asked to go on under TLS and waits for that, it has said who it is and waits
+    /// for a yes, and it has asked for the server's key.
+    Greeting
+    Switching
+    Login
+    Key
+    /// A question was sent, its columns come, and then its rows.
+    Asked
+    Columns
+    Rows
+    /// A statement was sent to be prepared, its parameters come, and then the columns it will give.
+    Preparing
+    Parameters
+    Heads
+}
+
+/// What the settings say of encryption.
+pub enum Secrecy {
+    /// Nothing, so it's encrypted where the server can.
+    Unsaid
+    /// Not to.
+    Off
+    /// To do it where the server can, by this setting.
+    Wanted(String)
+    /// To do it or have no connection at all, by this one.
+    Needed(String)
+}
+
+/// Who connects, and to what.
+pub struct Login {
+    pub user: String
+    pub password: String
+    pub database: String
+    /// Whether an UPDATE counts only the rows it changed, and not all it found.
+    pub counts_changed: bool = false
+    pub many_statements: bool = false
+    /// Whether the password may go under a key that the server sends in the clear, which somebody
+    /// between the two could swap for their own.
+    pub takes_key: bool = false
+    pub secrecy: Secrecy
+    /// Whether the settings ask for a check of the server's certificate. Without, it's checked all the same but on this
+    /// machine and in a private network (D2995).
+    pub checks: bool = false
+    /// 20 random bytes, for a password that goes under the server's key.
+    pub seed: List<u8>
+}
+
+pub struct Talk {
+    stage: Stage = Stage.Idle
+    got: List<u8> = []
+    at: usize = 0
+    /// The parts of a packet that goes on in the next one.
+    part: List<u8> = []
+    out: List<u8> = []
+    count: u8 = 0
+    login: Login
+    /// What the settings call the server's machine, its address once the plugin's own server says it, and how
+    /// far away that is.
+    pub host: String = ""
+    pub place: String = ""
+    pub reach: Reach = Reach.Far
+    /// Whether it's under TLS, and whether nobody checked whose certificate that is.
+    is_secured: bool = false
+    pub is_unchecked: bool = false
+    /// Whether TLS never came about.
+    pub is_untrusted: bool = false
+    has_switched: bool = false
+    pub ways: Ways = Ways {}
+    challenge: List<u8> = []
+    plugin: String = ""
+    can: u32 = 0
+    /// How many questions were sent after the one it answers now.
+    waiting: usize = 0
+    /// What the server calls its version, and this connection's number.
+    pub version: String = ""
+    pub id: u32 = 0
+    pub status: u16 = AUTO_COMMIT
+    /// What the last question came to, an answer for each statement in it, and where each of several
+    /// questions' answers end.
+    pub answers: List<Answer> = []
+    ends: List<usize> = []
+    /// What goes to the server ahead of the next question, and how many answers to that are still to come.
+    /// Nobody waits for those or hears of them.
+    pub ahead: List<String> = []
+    unheard: usize = 0
+    /// The prepared statements that aren't needed any more. The server hears of them ahead of the next question,
+    /// and says nothing to that.
+    pub unneeded: List<u32> = []
+    /// Those that are closed and stay ready, the oldest first, by their text.
+    pub kept: List<(String, Served)> = []
+    /// Whether what's asked now is prepared, so its rows come as they are and not as text.
+    is_binary: bool = false
+    /// Whether it's to be prepared, and whether the columns it will give are still to come.
+    is_preparing: bool = false
+    has_heads: bool = false
+    /// Why there's no going on, if the server said something nobody understands.
+    pub broken: String = ""
+}
+
+/// Reads a packet. Past its end there are only zeros, so a wrong one can't do harm.
+struct Scan {
+    bytes: List<u8>
+    at: usize = 0
+}
+
+impl Scan {
+    fn byte(mut self) -> u8 {
+        self.at += 1
+        return if self.at <= self.bytes.len() { self.bytes[self.at - 1] } else { 0 }
+    }
+
+    fn short(mut self) -> u16 {
+        let low = self.byte()
+        return u16.wrap(u32(low) | (u32(self.byte()) << 8))
+    }
+
+    fn word(mut self) -> u32 {
+        let low = self.short()
+        return u32(low) | (u32(self.short()) << 16)
+    }
+
+    // A number with its length before it, or none for NULL.
+    fn number(mut self) -> u64? {
+        let first = self.byte()
+        var count = 0
+        match first {
+            0xFB => return none,
+            0xFC => count = 2,
+            0xFD => count = 3,
+            0xFE => count = 8,
+            _ => return some(u64(first)),
+        }
+        var n: u64 = 0
+        for i in 0..count {
+            n |= u64(self.byte()) << (8 * u32.wrap(i))
+        }
+        return some(n)
+    }
+
+    fn take(mut self, count: usize) -> List<u8> {
+        let from = self.at.min(self.bytes.len())
+        let end = from + count.min(self.bytes.len() - from)
+        self.at = end
+        return self.bytes[from..end].copy()
+    }
+
+    fn text(mut self) -> String {
+        let len = self.number() ?? 0
+        let bytes = self.take(usize.wrap(len.min(u64(LARGEST))))
+        return decode_lossy(bytes, 0, bytes.len())
+    }
+
+    // Up to a zero, which it goes past.
+    fn line(mut self) -> List<u8> {
+        var out: List<u8> = []
+        while self.at < self.bytes.len() {
+            let b = self.byte()
+            if b == 0 {
+                break
+            }
+            out.push(b)
+        }
+        return out
+    }
+
+    fn rest(mut self) -> List<u8> {
+        let all = self.bytes.len()
+        return self.take(all)
+    }
+}
+
+fn text_of(bytes: List<u8>) -> String {
+    return decode_lossy(bytes, 0, bytes.len())
+}
+
+/// Where each value of a row is in it, and how long it is, or none for a NULL.
+pub fn cells(row: List<u8>, count: usize) -> List<(usize, usize)?> {
+    var s = Scan { bytes: row.copy() }
+    var out: List<(usize, usize)?> = []
+    for _ in 0..count {
+        let len = s.number()
+        if let n = len {
+            let from = s.at.min(row.len())
+            let most = usize.wrap(n.min(u64(LARGEST) * 64)).min(row.len() - from)
+            out.push(some((from, most)))
+            s.at = from + most
+        } else {
+            out.push(none)
+        }
+    }
+    return out
+}
+
+// Passwords.
+
+fn mixed(a: List<u8>, b: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    for (i, x) in a.enumerate() {
+        out.push(x ^ b[i % b.len()])
+    }
+    return out
+}
+
+fn joined(a: List<u8>, b: List<u8>) -> List<u8> {
+    var out = a.copy()
+    out.extend(b)
+    return out
+}
+
+/// What proves the password to the server without saying it, by the plugin's way.
+pub fn proof(plugin: String, password: String, challenge: List<u8>) -> List<u8> {
+    if password.is_empty() {
+        return []
+    }
+    let word = password.to_bytes()
+    if plugin == CACHING {
+        let once = HashKind.Sha256.digest(word)
+        return mixed(once, HashKind.Sha256.digest(joined(HashKind.Sha256.digest(once), challenge)))
+    }
+    let once = HashKind.Sha1.digest(word)
+    return mixed(once, HashKind.Sha1.digest(joined(challenge, HashKind.Sha1.digest(once))))
+}
+
+impl Talk {
+    pub fn new(login: own Login) -> Talk {
+        return Talk { login: login, stage: Stage.Greeting }
+    }
+
+    /// One with another server or the same again, as the same user with the same settings.
+    pub fn again(self, host: String, database: String, seed: List<u8>) -> Talk {
+        var login = self.login.copy()
+        login.database = database.copy()
+        login.seed = seed.copy()
+        return Talk { login: login, stage: Stage.Greeting, host: host.copy(), ways: self.ways.copy() }
+    }
+
+    /// Takes what came from the server.
+    pub fn take(mut self, bytes: List<u8>) {
+        if self.at == self.got.len() {
+            self.got.clear()
+            self.at = 0
+        }
+        self.got.extend(bytes)
+    }
+
+    /// The error it was sent that nothing has read yet, if that's what came.
+    pub fn last_words(mut self) -> Failure? {
+        let packet = self.next_packet() else return none
+        return if not packet.is_empty() and packet[0] == ERROR_START { some(failure_in(packet)) } else { none }
+    }
+
+    /// Whether it's in the middle of something.
+    pub fn is_busy(self) -> bool {
+        return self.stage != Stage.Idle
+    }
+
+    pub fn go_on(mut self) -> Move {
+        loop {
+            if not self.out.is_empty() {
+                let bytes = self.out.copy()
+                self.out.clear()
+                return Move.Send(bytes)
+            }
+            if self.stage == Stage.Idle or not self.broken.is_empty() {
+                self.stage = Stage.Idle
+                return Move.Done
+            }
+            if self.stage == Stage.Switching {
+                // The server says nothing until TLS has begun, so whatever is there isn't the server's.
+                if self.got.len() > self.at {
+                    self.broken = "The database at {self.host} sent more than was asked before the encryption began, which anybody on the way could have done"
+                    continue
+                }
+                if not self.has_switched {
+                    self.has_switched = true
+                    return Move.Encrypt
+                }
+                return Move.More
+            }
+            let packet = self.next_packet() else return Move.More
+            self.hear(packet)
+        }
+    }
+
+    /// Asks something. `bytes` are the statement, in UTF-8.
+    pub fn ask(mut self, bytes: List<u8>) {
+        self.command(QUERY, bytes)
+    }
+
+    /// Asks several things at once, so they take one way there and back. Each is answered, also after one
+    /// that failed.
+    pub fn ask_all(mut self, all: List<String>) {
+        if all.is_empty() {
+            self.answers.clear()
+            self.ends.clear()
+            return
+        }
+        self.send_ahead()
+        for sql in all {
+            self.count = 0
+            self.put(joined([QUERY], sql.to_bytes()))
+        }
+        self.answers.clear()
+        self.ends.clear()
+        self.stage = Stage.Asked
+        self.waiting = all.len() - 1
+    }
+
+    /// Runs prepared statements, one after another, by the packets of `run_packet`.
+    pub fn run_all(mut self, all: List<List<u8>>) {
+        self.send_ahead()
+        for packet in all {
+            self.count = 0
+            self.put(packet)
+        }
+        self.is_binary = true
+        self.answers.clear()
+        self.ends.clear()
+        self.stage = Stage.Asked
+        self.waiting = all.len().saturating_sub(1)
+    }
+
+    /// Has the server prepare a statement, with its `?`s.
+    pub fn prepare(mut self, sql: String) {
+        self.command(PREPARE, sql.to_bytes())
+        self.stage = if self.unheard > 0 { Stage.Asked } else { Stage.Preparing }
+        self.is_preparing = true
+    }
+
+    fn send_ahead(mut self) {
+        self.is_binary = false
+        self.is_preparing = false
+        for id in self.unneeded.copy() {
+            self.count = 0
+            var body: List<u8> = [CLOSE_PREPARED]
+            put_u32_le(mut body, id)
+            self.put(body)
+        }
+        self.unneeded.clear()
+        for sql in self.ahead.copy() {
+            self.count = 0
+            self.put(joined([QUERY], sql.to_bytes()))
+        }
+        self.unheard = self.ahead.len()
+        self.ahead.clear()
+    }
+
+    /// How many rows each question changed, or none for one that failed, and why the first of those did.
+    pub fn counts(self) -> (List<i64?>, Failure?) {
+        var out: List<i64?> = []
+        var why: Failure? = none
+        var from: usize = 0
+        for end in self.ends {
+            var count: i64? = none
+            for a in self.answers[from..end] {
+                match a {
+                    Done(o) => count = count ?? some(o.count),
+                    Failed(f) => if why == none { why = some(f.copy()) },
+                    Rows(_) => count = count ?? some(-1),
+                    Ready(_) => {},
+                }
+            }
+            if let Failed(_) = self.answers[end - 1] {
+                count = none
+            }
+            out.push(count)
+            from = end
+        }
+        return (out, why)
+    }
+
+    pub fn ping(mut self) {
+        self.command(PING, [])
+    }
+
+    pub fn use_database(mut self, name: String) {
+        self.command(CHANGE_DATABASE, name.to_bytes())
+    }
+
+    /// What says goodbye. Nothing comes back.
+    pub fn quit(mut self) -> List<u8> {
+        self.count = 0
+        self.out.clear()
+        self.put([QUIT])
+        self.stage = Stage.Idle
+        let bytes = self.out.copy()
+        self.out.clear()
+        return bytes
+    }
+
+    fn command(mut self, what: u8, bytes: List<u8>) {
+        self.answers.clear()
+        self.ends.clear()
+        self.send_ahead()
+        self.count = 0
+        self.stage = Stage.Asked
+        self.put(joined([what], bytes))
+    }
+
+    fn put(mut self, body: List<u8>) {
+        var from: usize = 0
+        loop {
+            let len = (body.len() - from).min(MOST)
+            self.out.push(u8.wrap(len))
+            self.out.push(u8.wrap(len >> 8))
+            self.out.push(u8.wrap(len >> 16))
+            self.out.push(self.count)
+            self.count = self.count.wrapping_add(1)
+            self.out.extend(body[from..from + len])
+            from += len
+            if len < MOST {
+                return
+            }
+        }
+    }
+
+    fn next_packet(mut self) -> List<u8>? {
+        loop {
+            if self.got.len() - self.at < 4 {
+                return none
+            }
+            let head = u32_le(self.got, self.at)
+            let len = usize(head & 0xFFFFFF)
+            if self.got.len() - self.at - 4 < len {
+                return none
+            }
+            let from = self.at + 4
+            self.at = from + len
+            self.count = u8.wrap(head >> 24).wrapping_add(1)
+            let more = self.got[from..from + len].copy()
+            self.part.extend(more)
+            if len < MOST {
+                let whole = self.part.copy()
+                self.part.clear()
+                return some(whole)
+            }
+        }
+    }
+
+    fn hear(mut self, packet: own List<u8>) {
+        let first: u8 = if packet.is_empty() { 0 } else { packet[0] }
+        if first == ERROR_START {
+            self.answers.push(Answer.Failed(failure_in(packet)))
+            self.over()
+            return
+        }
+        match self.stage {
+            // `go_on` says what's wrong with a packet that comes before TLS does.
+            Switching => {},
+            Greeting => self.greeted(packet),
+            Login => self.logging_in(first, packet),
+            Key => self.got_key(packet),
+            Asked => self.answered(first, packet),
+            Columns => {
+                if first == END_START and packet.len() < 9 {
+                    self.stage = Stage.Rows
+                } else if let Rows(r) = mut self.answers[self.answers.len() - 1] {
+                    var column = column_in(packet, r.ways.kinds)
+                    column.is_binary = self.is_binary
+                    r.columns.push(column)
+                }
+            },
+            Preparing => {
+                var s = Scan { bytes: packet, at: 1 }
+                let id = s.word()
+                let columns = s.short()
+                let parameters = s.short()
+                self.answers.push(Answer.Ready(Ready { id: id }))
+                self.has_heads = columns > 0
+                self.stage = Stage.Parameters
+                if parameters == 0 {
+                    self.after_parameters()
+                }
+            },
+            Parameters => if first == END_START and packet.len() < 9 {
+                self.after_parameters()
+            },
+            Heads => {
+                if first == END_START and packet.len() < 9 {
+                    self.over()
+                } else if let Ready(r) = mut self.answers[self.answers.len() - 1] {
+                    r.columns.push(column_in(packet, self.ways.kinds))
+                }
+            },
+            Rows => {
+                if first == END_START and packet.len() < 9 {
+                    self.status = if packet.len() >= 5 { u16_le(packet, 3) } else { 0 }
+                    if let Rows(r) = mut self.answers[self.answers.len() - 1] {
+                        r.warnings = if packet.len() >= 5 { u16_le(packet, 1) } else { 0 }
+                    }
+                    self.ended()
+                } else if let Rows(r) = mut self.answers[self.answers.len() - 1] {
+                    r.rows.push(packet)
+                }
+            },
+            Idle => {},
+        }
+    }
+
+    // One statement's answer is there. More may follow.
+    fn ended(mut self) {
+        if self.status & MORE_FOLLOWS != 0 {
+            self.stage = Stage.Asked
+        } else {
+            self.over()
+        }
+    }
+
+    // The parameters of what's prepared have been said, and nothing is known of them.
+    fn after_parameters(mut self) {
+        if self.has_heads {
+            self.stage = Stage.Heads
+        } else {
+            self.over()
+        }
+    }
+
+    // One question is answered.
+    fn over(mut self) {
+        if self.unheard > 0 {
+            self.unheard -= 1
+            self.answers.clear()
+            self.stage = if self.unheard == 0 and self.is_preparing { Stage.Preparing } else { Stage.Asked }
+            return
+        }
+        self.ends.push(self.answers.len())
+        self.stage = if self.waiting > 0 { Stage.Asked } else { Stage.Idle }
+        self.waiting = self.waiting.saturating_sub(1)
+    }
+
+    fn done(mut self, packet: List<u8>) {
+        var s = Scan { bytes: packet.copy(), at: 1 }
+        let count = s.number() ?? 0
+        let id = s.number() ?? 0
+        self.status = s.short()
+        let warnings = s.short()
+        self.answers.push(Answer.Done(Outcome { count: i64.wrap(count), id: i64.wrap(id), warnings: warnings, info: text_of(s.rest()) }))
+        self.ended()
+    }
+
+    fn answered(mut self, first: u8, packet: List<u8>) {
+        match first {
+            OK_START => self.done(packet),
+            // The server asks for a file of the client's, for LOAD DATA LOCAL. It gets an empty one, and
+            // says how that went.
+            FILE_START => self.put([]),
+            _ => {
+                self.answers.push(Answer.Rows(Rows { columns: [], ways: self.ways.copy(), is_binary: self.is_binary }))
+                self.stage = Stage.Columns
+            },
+        }
+    }
+
+    // Logging in.
+
+    fn greeted(mut self, packet: List<u8>) {
+        var s = Scan { bytes: packet.copy() }
+        let protocol = s.byte()
+        if protocol != 10 {
+            self.broken = "the server speaks version {protocol} of the protocol, and this is version 10"
+            return
+        }
+        self.version = text_of(s.line())
+        self.id = s.word()
+        self.challenge = s.take(8)
+        _ = s.byte()
+        var can = u32(s.short())
+        _ = s.byte()
+        self.status = s.short()
+        can |= u32(s.short()) << 16
+        let len = usize(s.byte())
+        _ = s.take(10)
+        // The second part ends with a zero that isn't of the challenge.
+        let more = s.take(if len > 21 { len - 8 } else { 13 })
+        self.challenge.extend(more[..more.len().min(12)])
+        self.plugin = if can & PASSWORD_PLUGINS != 0 { text_of(s.line()) } else { String(NATIVE) }
+        if can & VERSION_41 == 0 {
+            self.broken = "the server is older than MySQL 4.1"
+            return
+        }
+        let is_offered = can & HAS_TLS != 0
+        var unmet = String()
+        if let Needed(setting) = self.login.secrecy {
+            if not is_offered { unmet = setting.copy() }
+        }
+        if not unmet.is_empty() {
+            self.broken = "The database at {self.host} can't encrypt the connection, and the settings ask for it with {unmet}"
+            return
+        }
+
+        var wants = LONG_FLAGS | VERSION_41 | TRANSACTIONS | SAFE_PASSWORD | MANY_RESULTS | PASSWORD_PLUGINS
+        if not self.login.counts_changed {
+            wants |= FOUND_ROWS
+        }
+        if self.login.many_statements {
+            wants |= MANY_STATEMENTS
+        }
+        if not self.login.database.is_empty() {
+            wants |= WITH_DATABASE
+        }
+        self.can = wants & can
+        if is_offered and self.login.secrecy != Secrecy.Off {
+            // The start of what it says of itself asks for TLS, and the whole goes once that's there.
+            self.can |= HAS_TLS
+            let start = self.opening()
+            self.put(start)
+            self.stage = Stage.Switching
+            return
+        }
+        self.log_in()
+    }
+
+    fn opening(self) -> List<u8> {
+        var out: List<u8> = []
+        put_u32_le(mut out, self.can)
+        put_u32_le(mut out, LARGEST)
+        out.push(if self.has_new_utf8() { NEW_UTF8 } else { OLD_UTF8 })
+        for _ in 0..23 {
+            out.push(0)
+        }
+        return out
+    }
+
+    /// The connection is under TLS now, and whether anybody checked whose certificate that is.
+    pub fn secured(mut self, is_checked: bool) {
+        self.is_secured = true
+        self.is_unchecked = not is_checked
+        self.log_in()
+    }
+
+    /// Whether the settings ask for a check of the server's certificate.
+    pub fn checks(self) -> bool {
+        return self.login.checks
+    }
+
+    /// It didn't get there, and never goes on in the clear.
+    pub fn unsecured(mut self) {
+        self.is_untrusted = true
+        self.broken = "No secure connection to the database at {self.host}: its certificate isn't signed by anybody who's trusted, is for another name or is out of date"
+    }
+
+    fn log_in(mut self) {
+        var out = self.opening()
+        out.extend(self.login.user.to_bytes())
+        out.push(0)
+        if not knows(self.plugin) {
+            // The server says which one it wants then.
+            self.plugin = String(NATIVE)
+        }
+
+        let first = self.first_proof()
+        out.push(u8.wrap(first.len()))
+        out.extend(first)
+        if self.can & WITH_DATABASE != 0 {
+            out.extend(self.login.database.to_bytes())
+            out.push(0)
+        }
+        if self.can & PASSWORD_PLUGINS != 0 {
+            out.extend(self.plugin.to_bytes())
+            out.push(0)
+        }
+        self.put(out)
+        self.stage = Stage.Login
+    }
+
+    /// What to say of a connection in a private network whose certificate nobody checked.
+    pub fn unchecked_words(self) -> String {
+        return "The connection to the database at {self.place} is encrypted, but nobody checks whose certificate it has, as the settings don't ask for that. Anyone in that private network could stand in for the database"
+    }
+
+    // MariaDB's versions begin with 5.5.5- or a number over 9, and it has no such order.
+    fn has_new_utf8(self) -> bool {
+        return self.version.starts_with("8.") or self.version.starts_with("9.")
+    }
+
+    // What goes with the way it says it. A password under SHA-256 alone has no proof: it goes under the
+    // server's key, or under TLS as it is.
+    fn first_proof(self) -> List<u8> {
+        if self.plugin == SHA256 {
+            return if self.is_secured and not self.login.password.is_empty() { self.whole_password() } else { [0] }
+        }
+        return proof(self.plugin, self.login.password, self.challenge)
+    }
+
+    fn whole_password(self) -> List<u8> {
+        var word = self.login.password.to_bytes()
+        word.push(0)
+        return word
+    }
+
+    fn logging_in(mut self, first: u8, packet: List<u8>) {
+        match first {
+            OK_START => self.done(packet),
+            // The server wants it another way, or with another challenge.
+            END_START => {
+                var s = Scan { bytes: packet.copy(), at: 1 }
+                let plugin = text_of(s.line())
+                if packet.len() == 1 or not knows(plugin) {
+                    let name = if packet.len() == 1 { String("mysql_old_password") } else { plugin }
+                    self.broken = "Unable to load authentication plugin '{name}'."
+                    return
+                }
+                self.plugin = plugin
+                var challenge = s.rest()
+                challenge.truncate(challenge.len().min(20))
+                self.challenge = challenge
+                if self.plugin == SHA256 and not self.login.password.is_empty() and not self.is_secured {
+                    self.ask_key(1)
+                } else {
+                    let word = self.first_proof()
+                    self.put(word)
+                }
+            },
+            MORE_START => {
+                // 3: the server knew the password, and says so. 4: it has to have all of it.
+                if packet.len() > 1 and packet[1] == 4 {
+                    if self.is_secured {
+                        let word = self.whole_password()
+                        self.put(word)
+                    } else {
+                        self.ask_key(2)
+                    }
+                }
+            },
+            _ => self.broken = "the server's answer to the password isn't one of the protocol's",
+        }
+    }
+
+    fn ask_key(mut self, how: u8) {
+        if self.login.takes_key {
+            self.put([how])
+            self.stage = Stage.Key
+        } else {
+            self.broken = String(NO_KEY_ASKED)
+        }
+    }
+
+    // The server's key, as a PEM file, which the password goes back under.
+    fn got_key(mut self, packet: own List<u8>) {
+        var inner = String()
+        var file = Scan { bytes: packet, at: 1 }
+        for line in text_of(file.rest()).lines() {
+            if not line.starts_with("-----") {
+                inner.push_str(line.trim())
+            }
+        }
+        let word = self.whole_password()
+        self.broken = "the server's public key can't be read"
+        let der = from_base64(inner) else return
+        let key = read_public(der) else return
+        if self.challenge.is_empty() {
+            return
+        }
+        let closed = encrypt_oaep(key, mixed(word, self.challenge), self.login.seed) else return
+        self.broken = ""
+        self.put(closed)
+        self.stage = Stage.Login
+    }
+}
+
+fn knows(plugin: String) -> bool {
+    return plugin == NATIVE or plugin == CACHING or plugin == SHA256
+}
+
+fn failure_in(packet: List<u8>) -> Failure {
+    var s = Scan { bytes: packet.copy(), at: 1 }
+    let code = i32(s.short())
+    var state = String()
+    // One that comes before the greeting has no state.
+    if s.at < packet.len() and packet[s.at] == 0x23 {
+        _ = s.byte()
+        state = text_of(s.take(5))
+    }
+    return Failure { code: code, state: state, words: text_of(s.rest()) }
+}
+
+fn column_in(packet: List<u8>, kinds: Kinds) -> Column {
+    var s = Scan { bytes: packet.copy() }
+    _ = s.text()
+    let database = s.text()
+    let table = s.text()
+    let real_table = s.text()
+    let name = s.text()
+    let real_name = s.text()
+    _ = s.number()
+    let charset = s.short()
+    let length = s.word()
+    let kind = s.byte()
+    let flags = s.short()
+    return Column { database: database, table: table, real_table: real_table, name: name, real_name: real_name, charset: charset, length: length, kind: kind, flags: flags, decimals: s.byte(), kinds: kinds }
+}

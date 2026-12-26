@@ -1,0 +1,513 @@
+module jrt.minecraft_openings
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.blocks.{break_with}
+import jrt.chunks.{save_flushing}
+import jrt.classes.{CRAFT_WORLD, DATA_LOAD_CONTEXT, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, LEVEL_RESOURCE, LEVEL_STORAGE_ACCESS, LOADED_WORLD_DATA, MINECRAFT_LEVELS, PAPER_LEVEL_OVERRIDES, PAPER_WORLD_CONFIGURATION, PAPER_WORLD_CONFIGURATION_MISC, PAPER_WORLD_PDC, SAVED_DATA_STORAGE, SAVED_DATA_TYPE, UNSUPPORTED_OPERATION_EXCEPTION, WORLD_GEN_SETTINGS}
+import jrt.entries.{entry_key}
+import jrt.feature_flags.{flags_named, flags_on}
+import jrt.files.{disk_file_info, disk_read_file, new_path, path_text, resolved}
+import jrt.futures.{completed_future}
+import jrt.game.{add_to}
+import jrt.minecraft_codecs.{fault, registry_access}
+import jrt.minecraft_handles.{craft_of}
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_levels.{OF}
+import jrt.minecraft_places.{pos_of}
+import jrt.minecraft_regen.{dimension_path}
+import jrt.minecraft_stems.{CHEST, SEED, STRUCTURES, dimensions_of, dimensions_with, have_stems, new_options, stem_tag}
+import jrt.persistence.{copy_to, get_container}
+import jrt.player_client.{show_win}
+import jrt.player_state.{has_seen_win, set_seen_win}
+import jrt.vm.{Vm}
+import jrt.world_making.{begin_world, creator_for, open_as, set_biomes, set_generator, set_kind, set_seed, set_structures, world_loaded}
+import jrt.world_state.{generates_structures, put_spawn, seed as seed_of}
+import jrt.world_terms.{is_saved, set_monsters, set_saved}
+import jrt.worlds.{STOPS, block_at, id_of, new_uuid, top_block}
+import std.nbt.{NbtFile, Tag}
+
+// A world that a plugin puts together out of Minecraft's own classes and gives the server, as those that manage
+// worlds do. The server makes it of its stem, its seed and its key as the level is made, and tells of it as
+// Paper's own calls after that would.
+
+/// The places of what a level's settings hold.
+const LEVEL: usize = 0
+const OPTIONS: usize = 1
+const DIMENSIONS: usize = 2
+// Of what's loaded for a world, which has its UUID and its values between them: its name, and what it has for
+// itself.
+const NAME: usize = 0
+const OVERRIDES: usize = 3
+// A storage's level, after its folder.
+const STORES: usize = 1
+/// The names of the types of saved data here.
+const SETTINGS_TYPE: str = "world_gen_settings"
+const VALUES_TYPE: str = "persistent_data"
+
+// Where things are.
+
+/// The server's own folder of worlds.
+//@ net/minecraft/server/dedicated/DedicatedServer.storageSource:Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;
+//@ net/minecraft/server/MinecraftServer.storageSource:Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;
+pub fn server_storage(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    have_stems(mut vm)
+    let made = vm.new_object(LEVEL_STORAGE_ACCESS)
+    let at = "./{vm.host.level_name()}"
+    let path = new_path(mut vm, at)
+    vm.put_r(made, 0, path)
+    return made
+}
+
+//@ net/minecraft/world/level/storage/LevelResource.DATA:Lnet/minecraft/world/level/storage/LevelResource; = data
+pub fn resource(vm: mut Vm, name: str) -> Ref {
+    let made = vm.new_object(LEVEL_RESOURCE)
+    let text = vm.new_text(String(name))
+    vm.put_r(made, 0, text)
+    return made
+}
+
+//@ net/minecraft/world/level/storage/LevelResource.id()Ljava/lang/String;
+pub fn resource_id(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// What the server read its data packs with.
+//@ net/minecraft/server/dedicated/DedicatedServer.worldLoaderContext:Lnet/minecraft/server/WorldLoader$DataLoadContext;
+//@ net/minecraft/server/MinecraftServer.worldLoaderContext:Lnet/minecraft/server/WorldLoader$DataLoadContext;
+pub fn loader_context(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    have_stems(mut vm)
+    return vm.single(DATA_LOAD_CONTEXT)
+}
+
+//@ net/minecraft/server/WorldLoader$DataLoadContext.datapackDimensions()Lnet/minecraft/core/RegistryAccess$Frozen;
+//@ net/minecraft/server/WorldLoader$DataLoadContext.datapackWorldRegistries()Lnet/minecraft/core/HolderLookup$Provider;
+//@ net/minecraft/server/WorldLoader$DataLoadContext.datapackWorldgen()Lnet/minecraft/core/HolderLookup$Provider;
+pub fn registries_loaded(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return registry_access(mut vm)
+}
+
+// How a world is made.
+
+//@ net/minecraft/world/level/levelgen/WorldGenSettings.<init>(Lnet/minecraft/world/level/levelgen/WorldOptions;Lnet/minecraft/world/level/levelgen/WorldDimensions;)V
+pub fn init_settings(vm: mut Vm, this: Ref, options: Ref, dimensions: Ref) {
+    vm.put_r(this, OPTIONS, options)
+    vm.put_r(this, DIMENSIONS, dimensions)
+}
+
+//@ net/minecraft/world/level/levelgen/WorldGenSettings.options()Lnet/minecraft/world/level/levelgen/WorldOptions;
+pub fn options_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let level = try vm.get_r(this, LEVEL)
+    if vm.peek_r(this, OPTIONS) == NULL and level != NULL {
+        let world = vm.peek_r(level, OF)
+        let seed = try seed_of(mut vm, world)
+        let structures = try generates_structures(mut vm, world)
+        let made = new_options(mut vm, seed, structures, false)
+        vm.put_r(this, OPTIONS, made)
+    }
+    return vm.peek_r(this, OPTIONS)
+}
+
+//@ net/minecraft/world/level/levelgen/WorldGenSettings.dimensions()Lnet/minecraft/world/level/levelgen/WorldDimensions;
+pub fn dimensions_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let level = try vm.get_r(this, LEVEL)
+    if vm.peek_r(this, DIMENSIONS) == NULL and level != NULL {
+        let id = try id_of(vm, vm.peek_r(level, OF))
+        let made = try dimensions_of(mut vm, id)
+        vm.put_r(this, DIMENSIONS, made)
+    }
+    return vm.peek_r(this, DIMENSIONS)
+}
+
+//@ net/minecraft/world/level/levelgen/WorldGenSettings.TYPE:Lnet/minecraft/world/level/saveddata/SavedDataType; = world_gen_settings
+//@ io/papermc/paper/world/saveddata/PaperWorldPDC.TYPE:Lnet/minecraft/world/level/saveddata/SavedDataType; = persistent_data
+pub fn saved_type(vm: mut Vm, name: str) -> Ref {
+    let made = vm.new_object(SAVED_DATA_TYPE)
+    let text = vm.new_text(String(name))
+    vm.put_r(made, 0, text)
+    return made
+}
+
+fn is_type(vm: Vm, which: Ref, name: str) -> bool ! Thrown {
+    return (try vm.text(try vm.get_r(which, 0))) == name
+}
+
+/// What a world that isn't open was made with, out of its folder.
+//@ net/minecraft/world/level/storage/LevelStorageSource.readExistingSavedData(Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/HolderGetter$Provider;Lnet/minecraft/world/level/saveddata/SavedDataType;)Lcom/mojang/serialization/DataResult;
+//@ net/minecraft/world/level/storage/LevelStorageSource.readExistingSavedData(Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/world/level/saveddata/SavedDataType;)Lcom/mojang/serialization/DataResult;
+pub fn read_saved(vm: mut Vm, access: Ref, key: Ref, _registries: Ref, which: Ref) -> Ref ! Thrown {
+    if not try is_type(vm, which, SETTINGS_TYPE) {
+        let name = try vm.text(vm.peek_r(which, 0))
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite reads a world's {SETTINGS_TYPE} for plugins, not its {name}")
+    }
+    let folder = try dimension_path(mut vm, access, key)
+    let at = resolved(try path_text(vm, folder), "data/minecraft/{SETTINGS_TYPE}.dat")
+    if disk_file_info(vm, at) == none { return try fault(mut vm, at) }
+    let ok(bytes) = disk_read_file(vm, at) else return try fault(mut vm, "{at} can't be read")
+    let root = match NbtFile.decode(bytes) {
+        ok(file) => file.root,
+        err(e) => return try fault(mut vm, "{e}"),
+    }
+    let data = root.get("data") ?? Tag.End
+    let Long(seed) = data.get("seed") ?? Tag.End else return try fault(mut vm, "No key seed in MapLike[{data.to_snbt()}]")
+    let Compound(all) = data.get("dimensions") ?? Tag.End else return try fault(mut vm, "No key dimensions in MapLike[{data.to_snbt()}]")
+    let structures = ((data.get("generate_structures") ?? Tag.Byte(1)).as_int() ?? 1) != 0
+    let chest = ((data.get("bonus_chest") ?? Tag.Byte(0)).as_int() ?? 0) != 0
+    let options = new_options(mut vm, seed, structures, chest)
+    let dimensions = try dimensions_with(mut vm, all)
+    let made = vm.new_object(WORLD_GEN_SETTINGS)
+    init_settings(mut vm, made, options, dimensions)
+    return try (vm.hooks.data_success)(mut vm, made)
+}
+
+// What Paper keeps of a world for itself.
+
+/// The world's name and UUID. What a plugin left in its values comes with the world as it's opened.
+//@ io/papermc/paper/world/PaperWorldLoader.loadWorldData(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/resources/ResourceKey;Ljava/lang/String;)Lio/papermc/paper/world/PaperWorldLoader$LoadedWorldData;
+pub fn load_world_data(vm: mut Vm, _server: Ref, key: Ref, name: Ref) -> Ref ! Thrown {
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    let made = vm.new_object(LOADED_WORLD_DATA)
+    let known = vm.host.world_uuid(id)
+    let uuid = new_uuid(mut vm, known)
+    let overrides = vm.new_object(PAPER_LEVEL_OVERRIDES)
+    for (i, one) in [name, uuid, NULL, overrides].enumerate() { vm.put_r(made, i, one) }
+    return made
+}
+
+//@ io/papermc/paper/world/PaperWorldLoader$LoadedWorldData.bukkitName()Ljava/lang/String; = 0
+//@ io/papermc/paper/world/PaperWorldLoader$LoadedWorldData.uuid()Ljava/util/UUID; = 1
+//@ io/papermc/paper/world/PaperWorldLoader$LoadedWorldData.pdc()Lio/papermc/paper/world/saveddata/PaperWorldPDC; = 2
+//@ io/papermc/paper/world/PaperWorldLoader$LoadedWorldData.levelOverrides()Lio/papermc/paper/world/saveddata/PaperLevelOverrides; = 3
+pub fn loaded_part(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize.parse(which) ?? 0)
+}
+
+//@ io/papermc/paper/world/saveddata/PaperLevelOverrides.setHardcore(Z)V
+pub fn set_hardcore(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.set_i(this, 0, if on { 1 } else { 0 })
+}
+
+/// Whether where players spawn has been found. Without that it's found anew.
+//@ io/papermc/paper/world/saveddata/PaperLevelOverrides.setInitialized(Z)V
+pub fn set_initialized(vm: mut Vm, this: Ref, done: bool) ! Thrown {
+    let level = try vm.get_r(this, 0)
+    if done or level == NULL { return }
+    let world = vm.peek_r(level, OF)
+    let id = try id_of(vm, world)
+    // A new one has none yet, which the server finds by itself.
+    if vm.host.world_says(id, "spawn", String("pos")) == Tag.End { return }
+    let top = try top_block(mut vm, world, 0, 0, STOPS)
+    _ = try put_spawn(mut vm, world, (0, top + 1, 0), 0.0, 0.0)
+}
+
+/// What a world that isn't open yet will be like, for what its generator is asked before.
+//@ org/bukkit/craftbukkit/generator/CraftWorldInfo.<init>(Ljava/lang/String;Lorg/bukkit/NamespacedKey;JLnet/minecraft/world/flag/FeatureFlagSet;Lorg/bukkit/World$Environment;Lnet/minecraft/world/level/dimension/DimensionType;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/core/RegistryAccess;Ljava/util/UUID;)V
+pub fn init_info(vm: mut Vm, this: Ref, name: Ref, _key: Ref, seed: i64, _flags: Ref, environment: Ref, kind: Ref, _generator: Ref, _registries: Ref, uuid: Ref) ! Thrown {
+    let type_id = try entry_key(vm, kind)
+    let low = i32.wrap((vm.host.bags.entry_field("dimension_type", type_id, "min_y") ?? Tag.End).as_int() ?? -64)
+    let height = i32.wrap((vm.host.bags.entry_field("dimension_type", type_id, "height") ?? Tag.End).as_int() ?? 384)
+    for (i, one) in [name, environment].enumerate() { vm.put_r(this, i, one) }
+    for (i, half) in [try vm.get_l(uuid, 0), try vm.get_l(uuid, 1), seed].enumerate() { vm.put_l(this, i, half) }
+    vm.put_i(this, 3, low)
+    vm.put_i(this, 4, low + height)
+}
+
+// Opening it.
+
+/// Has the server open the world with this key, and make it where there's none, of the stem, seed and structures
+/// it's given.
+//@ net/minecraft/server/level/ServerLevel.<init>(Lnet/minecraft/server/MinecraftServer;Ljava/util/concurrent/Executor;Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lnet/minecraft/world/level/levelgen/WorldGenSettings;Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/world/level/dimension/LevelStem;Ljava/util/List;ZLnet/minecraft/resources/ResourceKey;Lorg/bukkit/World$Environment;Lorg/bukkit/generator/ChunkGenerator;Lorg/bukkit/generator/BiomeProvider;Lnet/minecraft/world/level/storage/SavedDataStorage;Lio/papermc/paper/world/PaperWorldLoader$LoadedWorldData;)V
+pub fn init_opened(vm: mut Vm, this: Ref, _server: Ref, _executor: Ref, _access: Ref, settings: Ref, key: Ref, stem: Ref, _spawners: Ref, _ticks: bool, _stem_key: Ref, kind: Ref, generator: Ref, biomes: Ref, _saved: Ref, data: Ref) ! Thrown {
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    let name = try vm.text(try vm.get_r(data, NAME))
+    if vm.host.loaded_worlds().any(|w| w.id == id) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The world {id} is open already")
+    }
+    let options = try options_of(mut vm, settings)
+    let seed = try vm.get_l(options, SEED)
+    let structures = vm.peek_i(options, STRUCTURES) != 0
+    let creator = creator_for(mut vm, id, name)
+    _ = try set_seed(mut vm, creator, seed)
+    _ = try set_kind(mut vm, creator, kind)
+    _ = try set_structures(mut vm, creator, structures)
+    if generator != NULL { _ = try set_generator(mut vm, creator, generator) }
+    if biomes != NULL { _ = try set_biomes(mut vm, creator, biomes) }
+    let overrides = vm.peek_r(data, OVERRIDES)
+    for (is, what) in [(overrides != NULL and vm.peek_i(overrides, 0) != 0, "hardcore"), (vm.peek_i(options, CHEST) != 0, "a bonus chest")] {
+        if is { vm.host.log("WARN", "The world {name} is made without {what}, which Calcite has for the whole server only") }
+    }
+    var asked: LinkedMap<String, Tag> = LinkedMap()
+    asked.insert("stem", Tag.Compound(try stem_tag(mut vm, stem)))
+    asked.insert("seed", Tag.Long(seed))
+    asked.insert("structures", Tag.Byte(if structures { 1 } else { 0 }))
+    let world = try open_as(mut vm, creator, id, name, asked)
+    if world == NULL { fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The server couldn't open the world {id}, and its log says why") }
+    vm.put_r(this, OF, world)
+    let all = vm.single(MINECRAFT_LEVELS)
+    if vm.peek_r(all, 0) == NULL {
+        let list = vm.new_list([])
+        vm.put_r(all, 0, list)
+    }
+    let list = vm.peek_r(all, 0)
+    add_to(mut vm, list, this)
+}
+
+/// Puts it among the server's, where it is since it was made.
+//@ net/minecraft/server/dedicated/DedicatedServer.addLevel(Lnet/minecraft/server/level/ServerLevel;)V
+//@ net/minecraft/server/MinecraftServer.addLevel(Lnet/minecraft/server/level/ServerLevel;)V
+pub fn add_level(vm: Vm, _this: Ref, level: Ref) ! Thrown {
+    try vm.not_null(level)
+}
+
+//@ net/minecraft/server/dedicated/DedicatedServer.initWorld(Lnet/minecraft/server/level/ServerLevel;Lorg/bukkit/WorldCreator;)V
+//@ net/minecraft/server/MinecraftServer.initWorld(Lnet/minecraft/server/level/ServerLevel;Lorg/bukkit/WorldCreator;)V
+pub fn init_world(vm: mut Vm, _this: Ref, level: Ref, creator: Ref) ! Thrown {
+    let world = try vm.get_r(level, OF)
+    try begin_world(mut vm, world, creator)
+}
+
+/// The end of opening it, after which plugins are told that it's there.
+//@ net/minecraft/server/dedicated/DedicatedServer.prepareLevel(Lnet/minecraft/server/level/ServerLevel;)V
+//@ net/minecraft/server/MinecraftServer.prepareLevel(Lnet/minecraft/server/level/ServerLevel;)V
+pub fn prepare_level(vm: mut Vm, _this: Ref, level: Ref) ! Thrown {
+    let world = try vm.get_r(level, OF)
+    world_loaded(mut vm, world)
+}
+
+/// The server's entities tick by themselves.
+//@ io/papermc/paper/FeatureHooks.tickEntityManager(Lnet/minecraft/server/level/ServerLevel;)V
+pub fn tick_entities(vm: Vm, level: Ref) ! Thrown {
+    try vm.not_null(level)
+}
+
+//@ net/minecraft/server/level/ServerLevel.setSpawnSettings(Z)V
+pub fn set_spawns(vm: mut Vm, this: Ref, monsters: bool) ! Thrown {
+    let world = try vm.get_r(this, OF)
+    try set_monsters(mut vm, world, monsters)
+}
+
+/// What spawns in a world beside its mobs, which a plugin gives a level, and the server's worlds have.
+//@ net/minecraft/world/level/levelgen/PhantomSpawner.<init>()V
+//@ net/minecraft/world/level/levelgen/PatrolSpawner.<init>()V
+//@ net/minecraft/world/entity/npc/CatSpawner.<init>()V
+//@ net/minecraft/world/entity/ai/village/VillageSiege.<init>()V
+pub fn init_spawner(_vm: Vm, _this: Ref) {
+}
+
+//@ net/minecraft/world/entity/npc/wanderingtrader/WanderingTraderSpawner.<init>(Lnet/minecraft/world/level/storage/SavedDataStorage;)V
+pub fn init_trader_spawner(_vm: Vm, _this: Ref, _saved: Ref) {
+}
+
+// Saving it.
+
+/// Whether it isn't saved by itself.
+//@ net/minecraft/server/level/ServerLevel.noSave:Z
+pub fn is_unsaved(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let world = try vm.get_r(this, OF)
+    return not try is_saved(mut vm, world)
+}
+
+//@ net/minecraft/server/level/ServerLevel.noSave=:Z
+pub fn set_unsaved(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    let world = try vm.get_r(this, OF)
+    if on == (try is_saved(mut vm, world)) { try set_saved(mut vm, world, not on) }
+}
+
+//@ net/minecraft/server/level/ServerLevel.save(Lnet/minecraft/util/ProgressListener;ZZ)V
+pub fn save_level(vm: mut Vm, this: Ref, _progress: Ref, flush: bool, leave_out: bool) ! Thrown {
+    let world = try vm.get_r(this, OF)
+    if not leave_out { try save_flushing(mut vm, world, flush) }
+}
+
+//@ net/minecraft/server/level/ServerChunkCache.save(Z)V
+pub fn save_chunks(vm: mut Vm, this: Ref, flush: bool) ! Thrown {
+    let world = try vm.get_r(try vm.get_r(this, 0), OF)
+    try save_flushing(mut vm, world, flush)
+}
+
+/// Its saved data beside its chunks.
+//@ net/minecraft/server/level/ServerChunkCache.getDataStorage()Lnet/minecraft/world/level/storage/SavedDataStorage;
+pub fn data_storage(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let level = try vm.get_r(this, 0)
+    let made = vm.new_object(SAVED_DATA_STORAGE)
+    vm.put_r(made, STORES, level)
+    return made
+}
+
+//@ net/minecraft/world/level/storage/SavedDataStorage.<init>(Ljava/nio/file/Path;Lcom/mojang/datafixers/DataFixer;Lnet/minecraft/core/HolderGetter$Provider;)V
+pub fn init_storage(vm: mut Vm, this: Ref, folder: Ref, _fixer: Ref, _registries: Ref) {
+    vm.put_r(this, 0, folder)
+}
+
+/// Keeps nothing by itself: the server writes how a world is made as it makes it.
+//@ net/minecraft/world/level/storage/SavedDataStorage.set(Lnet/minecraft/world/level/saveddata/SavedDataType;Lnet/minecraft/world/level/saveddata/SavedData;)V
+pub fn put_saved(vm: mut Vm, this: Ref, which: Ref, data: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(data)
+    if not try is_type(vm, which, SETTINGS_TYPE) {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite's worlds have no place for a plugin's own saved data. World.getPersistentDataContainer keeps some")
+    }
+}
+
+//@ net/minecraft/world/level/storage/SavedDataStorage.computeIfAbsent(Lnet/minecraft/world/level/saveddata/SavedDataType;)Lnet/minecraft/world/level/saveddata/SavedData;
+pub fn saved_in(vm: mut Vm, this: Ref, which: Ref) -> Ref ! Thrown {
+    let level = try vm.get_r(this, STORES)
+    let is_values = try is_type(vm, which, VALUES_TYPE)
+    if level == NULL or not is_values {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite's worlds have no place for a plugin's own saved data. World.getPersistentDataContainer keeps some")
+    }
+    let world = vm.peek_r(level, OF)
+    let values = try get_container(mut vm, world)
+    let made = vm.new_object(PAPER_WORLD_PDC)
+    vm.put_r(made, 0, values)
+    return made
+}
+
+//@ io/papermc/paper/world/saveddata/PaperWorldPDC.persistentData()Lorg/bukkit/craftbukkit/persistence/CraftPersistentDataContainer;
+pub fn values_in(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// Nothing to do: the values are the world's own, which are saved as they change.
+//@ io/papermc/paper/world/saveddata/PaperWorldPDC.setDirty()V
+pub fn values_changed(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ io/papermc/paper/world/saveddata/PaperWorldPDC.setFrom(Lorg/bukkit/craftbukkit/persistence/CraftPersistentDataContainer;)V
+pub fn set_values_from(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let to = try vm.get_r(this, 0)
+    if to == from { return }
+    try vm.not_null(from)
+    try copy_to(mut vm, from, to, true)
+}
+
+/// Saves it now, so the future is done.
+//@ net/minecraft/world/level/storage/SavedDataStorage.scheduleSave()Ljava/util/concurrent/CompletableFuture;
+pub fn schedule_save(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let level = try vm.get_r(this, STORES)
+    if level != NULL {
+        let world = vm.peek_r(level, OF)
+        try save_flushing(mut vm, world, true)
+    }
+    return completed_future(mut vm, NULL)
+}
+
+// What only Paper has.
+
+/// No: Calcite has no setting for it.
+//@ net/minecraft/server/level/ServerLevel.paperConfig()Lio/papermc/paper/configuration/WorldConfiguration;
+pub fn paper_config(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(PAPER_WORLD_CONFIGURATION)
+}
+
+//@ io/papermc/paper/configuration/WorldConfiguration.misc:Lio/papermc/paper/configuration/WorldConfiguration$Misc;
+pub fn config_misc(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(PAPER_WORLD_CONFIGURATION_MISC)
+}
+
+//@ io/papermc/paper/configuration/WorldConfiguration$Misc.disableEndCredits:Z
+pub fn is_without_credits(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+/// The worlds of a server from before 26.1, whose folders Paper moves.
+//@ io/papermc/paper/world/migration/WorldFolderMigration.migrateApiWorld(Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lnet/minecraft/core/HolderLookup$Provider;Ljava/lang/String;Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceKey;)V
+pub fn migrate_world(vm: mut Vm, _access: Ref, _registries: Ref, name: Ref, _stem: Ref, _key: Ref) ! Thrown {
+    let called = try vm.text(name)
+    fail vm.raise(IOEXCEPTION, "Calcite doesn't move the older world {called} for plugins")
+}
+
+//@ io/papermc/paper/world/migration/WorldFolderMigration.warnAndDelayStartupMigration()V
+pub fn warn_of_migration(vm: mut Vm) {
+    vm.host.log("WARN", "There are worlds of an older server, which Calcite doesn't move for plugins")
+}
+
+//@ net/minecraft/server/Main.forceUpgrade(Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lcom/mojang/datafixers/DataFixer;ZLjava/util/function/BooleanSupplier;Lnet/minecraft/core/HolderLookup$Provider;Z)V
+pub fn force_upgrade(vm: mut Vm, _access: Ref, _fixer: Ref, _erase: bool, _goes_on: Ref, _registries: Ref, _anew: bool) ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite brings a world's chunks up to date as they're loaded")
+}
+
+//@ io/papermc/paper/world/flag/PaperFeatureFlagProviderImpl.fromNms(Lnet/minecraft/world/flag/FeatureFlagSet;)Ljava/util/Set;
+pub fn flags_from(vm: mut Vm, flags: Ref) -> Ref ! Thrown {
+    try vm.not_null(flags)
+    let on = flags_on(vm.host)
+    return try flags_named(mut vm, on)
+}
+
+/// None: Calcite has no list of generators by a world's name, as `bukkit.yml` has.
+//@ org/bukkit/craftbukkit/CraftServer.getGenerator(Ljava/lang/String;)Lorg/bukkit/generator/ChunkGenerator;
+//@ org/bukkit/craftbukkit/CraftServer.getBiomeProvider(Ljava/lang/String;)Lorg/bukkit/generator/BiomeProvider;
+pub fn configured(vm: Vm, this: Ref, _world: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+/// The first name in a folder that's free: `name`, `name (1)` and so on, each with `end` after it.
+//@ net/minecraft/util/FileUtil.findAvailableName(Ljava/nio/file/Path;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn available_name(vm: mut Vm, folder: Ref, name: Ref, end: Ref) -> Ref ! Thrown {
+    let place = try path_text(vm, folder)
+    let last = try vm.text(end)
+    var first = String()
+    for c in (try vm.text(name)).runes() {
+        first.push(if u32(c) < 32 or "/\\?*:<>|\"`.".contains("{c}") { '_' } else { c })
+    }
+    var n = 0
+    loop {
+        let called = if n == 0 { "{first}{last}" } else { "{first} ({n}){last}" }
+        if disk_file_info(vm, resolved(place, called)) == none { return vm.new_text(called) }
+        n += 1
+    }
+}
+
+// The End.
+
+//@ net/minecraft/server/level/ServerPlayer.seenCredits:Z
+pub fn seen_credits(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try has_seen_win(mut vm, craft)
+}
+
+//@ net/minecraft/server/level/ServerPlayer.seenCredits=:Z
+pub fn set_seen_credits(vm: mut Vm, this: Ref, seen: bool) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try set_seen_win(mut vm, craft, seen)
+}
+
+//@ net/minecraft/server/level/ServerPlayer.showEndCredits()V
+pub fn show_credits(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try show_win(mut vm, craft)
+    try set_seen_win(mut vm, craft, true)
+}
+
+/// Five blocks by five of obsidian under a place, with room for three over it.
+//@ net/minecraft/world/level/levelgen/feature/EndPlatformFeature.createEndPlatform(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;ZLnet/minecraft/world/entity/Entity;)V
+pub fn create_end_platform(vm: mut Vm, level: Ref, at: Ref, drops: bool, _by: Ref) ! Thrown {
+    let world = try vm.cast(try vm.get_r(level, OF), CRAFT_WORLD)
+    let id = try id_of(vm, world)
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    let table = block_table(mut vm)
+    let blocks = [table.value.parse("minecraft:obsidian") ?? 0, table.value.parse("minecraft:air") ?? 0]
+    for dz in -2..3 {
+        for dx in -2..3 {
+            for dy in -1..3 {
+                let wanted = blocks[if dy == -1 { 0 } else { 1 }]
+                let place = (x + dx, y + dy, z + dz)
+                if (vm.host.state_at(id, place.0, place.1, place.2) ?? -1) == wanted { continue }
+                if drops {
+                    let block = try block_at(mut vm, world, place.0, place.1, place.2)
+                    _ = try break_with(mut vm, block, NULL, false, false, false)
+                }
+                _ = vm.host.lay(id, place.0, place.1, place.2, wanted, 3)
+            }
+        }
+    }
+}

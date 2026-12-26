@@ -1,0 +1,465 @@
+module jrt.minecraft_anvils
+
+import jrt.bags.{menu_from}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLIENTBOUND_OPEN_SCREEN_PACKET, DATA_SLOT, LEVEL_ACCESS, MENU_CONTAINER, MENU_SLOT, MINECRAFT_ITEM_STACK, PREPARE_ANVIL_EVENT}
+import jrt.events.{new_event}
+import jrt.game.{json_of, log_thrown}
+import jrt.happenings.{Happening}
+import jrt.inventories.{add_one, own_inventory, player_inventory, stack_or_none}
+import jrt.menus.{MADE, OWN_RESULT, PLACE, STRICT, TITLED, TOP, VIEW_NUMBER, get_item, is_open, known_view, leave, name_view, new_view, number_in, open_as, set_item, set_number_in, station_of, title_now, view_now}
+import jrt.minecraft_handles.{MADE_MENU, OF, handle_of}
+import jrt.minecraft_items.{from_bukkit, mirror}
+import jrt.minecraft_menus.{CLIENT_ID, NEVER_OPEN, SERVER_NUMBER, SILENT, VIEW}
+import jrt.minecraft_packets.{Reader, body_in}
+import jrt.minecraft_places.{pos_of}
+import jrt.minecraft_text.{adventure_text}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref, uuid_of}
+import jrt.slots.{OTHER, SIZE, item_in, new_server_item, put_in, stack_of, stacks_in}
+import jrt.stack.{Stack}
+import jrt.text_tags.{tag_json}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{new_block}
+import std.nbt.{Tag, decode_any}
+
+// Anvils that plugins make themselves, to have a player type a text: `AnvilMenu` with some of its methods
+// the plugin's own, which the library AnvilGUI has in hundreds of plugins. On Paper such a menu is the
+// plugin's object and the game runs it. Here the server runs an anvil that stays open anywhere, and the
+// object stands for it.
+//
+// A plugin shows it in steps: an `open_screen` packet with a number it asked for, then the field that says
+// which menu a player has. Either opens the server's. What's in its slots is the plugin's, so nobody gets
+// it back as it closes if the class has a `removed` or `clearContainer` of its own, and its inventory goes
+// on having it. Where the class works out what the anvil makes, it's asked as something is put in either of
+// the first two slots, before it opens as well, and that stays in the third until it or the plugin says
+// otherwise, whatever the server makes of the other two.
+
+/// The places of an `AnvilMenu`'s references: what's typed in it, its cost, and what it makes where the
+/// plugin says that.
+const TYPED: usize = 3
+const COST: usize = 4
+const RESULT: usize = 5
+/// And of its numbers: the cost a plugin gave it, whether what's in it is the plugin's as it closes, and
+/// whether it hasn't changed since it opened.
+const SET_COST: usize = 3
+const KEPT: usize = 4
+const FRESH: usize = 5
+
+/// The slot with what an anvil makes.
+const MAKES: i32 = 2
+/// Which of a menu's numbers its cost is.
+const COST_NUMBER: i32 = 0
+
+/// The slots with what an anvil works on, which its closing gives back.
+const INPUTS: i32 = 2
+
+//@ net/minecraft/world/inventory/AnvilMenu.<init>(ILnet/minecraft/world/entity/player/Inventory;Lnet/minecraft/world/inventory/ContainerLevelAccess;)V
+pub fn new_anvil(vm: mut Vm, this: Ref, id: i32, items: Ref, access: Ref) ! Thrown {
+    let player = try vm.get_r(items, OF)
+    let top = try own_inventory(mut vm, "ANVIL", "minecraft:anvil")
+    let view = new_view(mut vm, top, player, NULL, "minecraft:anvil", true)
+    if access != NULL {
+        let level = vm.peek_r(access, 0)
+        let (x, y, z) = pos_of(vm, vm.peek_r(access, 1))
+        let world = try vm.get_r(level, OF)
+        let block = new_block(mut vm, world, x, y, z)
+        vm.put_r(view, PLACE, block)
+    }
+    vm.put_i(view, STRICT, 1)
+    vm.put_r(view, MADE, this)
+    vm.put_r(this, OF, player)
+    vm.put_r(this, VIEW, view)
+    vm.put_r(top, OTHER, this)
+    vm.put_i(this, CLIENT_ID, id)
+    vm.put_l(this, SERVER_NUMBER, NEVER_OPEN)
+    let handle = try handle_of(mut vm, player)
+    vm.put_r(handle, MADE_MENU, this)
+    vm.menu_filled = some(filled)
+    vm.menu_gone = some(gone)
+    vm.shows_menu = some(shown_by)
+    vm.sets_menu = some(set_as_open)
+}
+
+/// Where a menu's block is.
+//@ net/minecraft/world/inventory/ContainerLevelAccess.create(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/inventory/ContainerLevelAccess;
+pub fn new_access(vm: mut Vm, level: Ref, pos: Ref) -> Ref ! Thrown {
+    try vm.not_null(level)
+    try vm.not_null(pos)
+    let made = vm.new_object(LEVEL_ACCESS)
+    vm.put_r(made, 0, level)
+    vm.put_r(made, 1, pos)
+    return made
+}
+
+/// Whether it closes once its block isn't an anvil in reach.
+//@ net/minecraft/world/inventory/AbstractContainerMenu.checkReachable:Z
+pub fn check_reachable(vm: Vm, this: Ref) -> bool ! Thrown {
+    let view = try vm.get_r(this, VIEW)
+    return view == NULL or vm.peek_i(view, STRICT) != 0
+}
+
+//@ net/minecraft/world/inventory/AbstractContainerMenu.checkReachable=:Z
+pub fn set_check_reachable(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    let view = try vm.get_r(this, VIEW)
+    if view != NULL {
+        vm.put_i(view, STRICT, int(on))
+    }
+}
+
+/// The title it opens with. One that's open keeps its own.
+//@ net/minecraft/world/inventory/AbstractContainerMenu.setTitle(Lnet/minecraft/network/chat/Component;)V
+pub fn set_title(vm: mut Vm, this: Ref, title: Ref) ! Thrown {
+    let view = try vm.get_r(this, VIEW)
+    let text = try adventure_text(vm, title)
+    if view != NULL and vm.peek_i(view, TITLED) == 0 {
+        name_view(mut vm, view, text)
+    }
+}
+
+/// What a player typed in it, or null before they have.
+//@ net/minecraft/world/inventory/AnvilMenu.itemName:Ljava/lang/String;
+pub fn typed_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TYPED)
+}
+
+// Its slots. Minecraft has an object for each, which goes by the menu and its number here.
+
+//@ net/minecraft/world/inventory/AbstractContainerMenu.getSlot(I)Lnet/minecraft/world/inventory/Slot;
+pub fn slot_at(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    _ = try view_in(mut vm, this)
+    let made = vm.new_object(MENU_SLOT)
+    vm.put_r(made, 0, this)
+    vm.put_i(made, 0, at)
+    return made
+}
+
+// The view of a menu that's open, or that a plugin made.
+fn view_in(vm: mut Vm, menu: Ref) -> Ref ! Thrown {
+    let view = try vm.get_r(menu, VIEW)
+    if view != NULL {
+        return view
+    }
+    return try bukkit_view(mut vm, menu)
+}
+
+fn view_of_slot(vm: mut Vm, slot: Ref) -> Ref ! Thrown {
+    let menu = try vm.get_r(slot, 0)
+    return try view_in(mut vm, menu)
+}
+
+/// Bukkit's view of it. The server's own is the one its player has now.
+//@ net/minecraft/world/inventory/AbstractContainerMenu.getBukkitView()Lorg/bukkit/inventory/InventoryView;
+//@ net/minecraft/world/inventory/AnvilMenu.getBukkitView()Lorg/bukkit/craftbukkit/inventory/view/CraftAnvilView;
+pub fn bukkit_view(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let made = try vm.get_r(this, VIEW)
+    if made != NULL {
+        return made
+    }
+    let player = vm.peek_r(this, OF)
+    let who = try uuid_of(vm, player)
+    let info = vm.host.bags.menu(who) else return NULL
+    let view = view_now(mut vm, player, info)
+    if info.number == vm.peek_l(this, SERVER_NUMBER) {
+        vm.put_r(this, VIEW, view)
+    }
+    return view
+}
+
+/// The item in it, whose changes go to the slot, or an empty stack.
+//@ net/minecraft/world/inventory/Slot.getItem()Lnet/minecraft/world/item/ItemStack;
+pub fn slot_item(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let view = try view_of_slot(mut vm, this)
+    let at = vm.peek_i(this, 0)
+    let craft = try get_item(mut vm, view, at)
+    if craft == NULL {
+        return try from_bukkit(mut vm, NULL)
+    }
+    let made = vm.new_object(MINECRAFT_ITEM_STACK)
+    vm.put_r(made, 0, craft)
+    return made
+}
+
+//@ net/minecraft/world/inventory/Slot.hasItem()Z
+pub fn slot_has_item(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let view = try view_of_slot(mut vm, this)
+    let at = vm.peek_i(this, 0)
+    let craft = try get_item(mut vm, view, at)
+    return craft != NULL and not (try stack_of(vm, craft)).is_empty()
+}
+
+//@ net/minecraft/world/inventory/Slot.set(Lnet/minecraft/world/item/ItemStack;)V
+pub fn set_slot(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    let craft = try mirror(vm, item)
+    let view = try view_of_slot(mut vm, this)
+    let at = vm.peek_i(this, 0)
+    try set_item(mut vm, view, at, craft)
+}
+
+/// What an anvil's work costs.
+//@ net/minecraft/world/inventory/AnvilMenu.cost:Lnet/minecraft/world/inventory/DataSlot;
+pub fn cost(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, COST)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(DATA_SLOT)
+    vm.put_r(made, 0, this)
+    vm.put_r(this, COST, made)
+    return made
+}
+
+//@ net/minecraft/world/inventory/DataSlot.set(I)V
+pub fn set_cost(vm: mut Vm, this: Ref, value: i32) ! Thrown {
+    let menu = try vm.get_r(this, 0)
+    vm.put_i(menu, SET_COST, value)
+    let view = try view_in(mut vm, menu)
+    // One that opens costs nothing until something else is said.
+    if value != 0 or is_open(mut vm, view) {
+        try set_number_in(mut vm, view, COST_NUMBER, value)
+    }
+}
+
+/// The client is sent whatever changed as the tick ends.
+//@ net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges()V
+pub fn broadcast(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+// What a plugin's class can have its own of. These are the game's.
+
+/// The server works out what an anvil makes. A plugin that asks for that in a method of its own gets what
+/// the server has for what's in it now.
+//@ net/minecraft/world/inventory/AnvilMenu.createResult()V
+pub fn create_result(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ net/minecraft/world/inventory/AnvilMenu.removed(Lnet/minecraft/world/entity/player/Player;)V
+pub fn removed(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(MENU_CONTAINER)
+    vm.put_r(made, 0, this)
+    try (vm.hooks.clear_container)(mut vm, this, player, made)
+}
+
+/// Gives a player what an anvil worked on, and drops what doesn't fit.
+//@ net/minecraft/world/inventory/AbstractContainerMenu.clearContainer(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/Container;)V
+pub fn clear_container(vm: mut Vm, this: Ref, player: Ref, _container: Ref) ! Thrown {
+    let view = try view_in(mut vm, this)
+    let top = vm.peek_r(view, TOP)
+    let craft = try vm.get_r(player, OF)
+    let who = try uuid_of(vm, craft)
+    let carried = player_inventory(mut vm, craft)
+    for at in 0..INPUTS {
+        let item = item_in(mut vm, top, at)
+        if item == NULL {
+            continue
+        }
+        var stack = try stack_of(vm, item)
+        put_in(mut vm, top, at, none)
+        stack.count = try add_one(mut vm, carried, stack)
+        if stack.count > 0 {
+            _ = vm.host.bags.toss(who, stack, false)
+        }
+    }
+}
+
+// Opening and closing.
+
+// The menu a plugin made for a player shows by a packet with its number.
+fn shown_by(vm: mut Vm, player: Ref, packet: Ref) -> bool ! Thrown {
+    if not vm.is_a(packet, CLIENTBOUND_OPEN_SCREEN_PACKET) {
+        return false
+    }
+    let handle = try handle_of(mut vm, player)
+    let menu = vm.peek_r(handle, MADE_MENU)
+    if menu == NULL {
+        return false
+    }
+    let body = try body_in(vm, packet)
+    var r = Reader { bytes: body.copy() }
+    if r.varint() != vm.peek_i(menu, CLIENT_ID) {
+        return false
+    }
+    _ = r.varint()
+    var at = r.at
+    let ok(title) = decode_any(body, mut at) else return false
+    return try open_made(mut vm, menu, tag_json(title))
+}
+
+// It's what a player has open now, for the field that says so.
+fn set_as_open(vm: mut Vm, menu: Ref) -> bool ! Thrown {
+    if vm.peek_r(vm.peek_r(menu, VIEW), MADE) != menu {
+        return false
+    }
+    _ = try open_made(mut vm, menu, none)
+    return true
+}
+
+// Opens a menu that isn't open yet. Whether it did.
+fn open_made(vm: mut Vm, menu: Ref, shown: String?) -> bool ! Thrown {
+    let view = vm.peek_r(menu, VIEW)
+    let player = vm.peek_r(menu, OF)
+    let who = try uuid_of(vm, player)
+    if vm.peek_l(menu, SERVER_NUMBER) != NEVER_OPEN or not vm.host.is_online(who) {
+        return false
+    }
+    if let info = vm.host.bags.menu(who) {
+        if info.number != 0 {
+            let was = view_now(mut vm, player, info)
+            leave(mut vm, was, who, info.number, false)
+        }
+    }
+    let top = vm.peek_r(view, TOP)
+    let makes = (try (vm.hooks.has_own_result)(mut vm, menu)) != 0
+    vm.put_i(view, OWN_RESULT, int(makes))
+    let is_fresh = stacks_in(mut vm, top).any(|s| s != none)
+    vm.put_r(top, OTHER, NULL)
+    if makes {
+        keep_result(mut vm, menu)
+    }
+    var station = try station_of(mut vm, view)
+    station.keep = (try (vm.hooks.has_own_removed)(mut vm, menu)) != 0 or (try (vm.hooks.has_own_clear)(mut vm, menu)) != 0
+    vm.put_i(menu, KEPT, int(station.keep))
+    let id = vm.peek_i(menu, CLIENT_ID)
+    station.id = if id >= 1 and id <= 100 { id } else { 0 }
+    let title = try title_now(mut vm, view)
+    let given = (try json_of(vm, title)) ?? "\"\""
+    if shown != none or vm.peek_i(view, TITLED) != 0 {
+        station.title = some(shown.copy() ?? given.copy())
+    }
+    vm.put_i(menu, FRESH, int(is_fresh))
+    if not try open_as(mut vm, view, who, station, shown.copy() ?? given) {
+        return false
+    }
+    let number = vm.peek_l(view, VIEW_NUMBER)
+    vm.put_l(menu, SERVER_NUMBER, number)
+    return true
+}
+
+// A plugin put something in the first or the second slot of a menu that isn't open yet, or took it out.
+fn filled(vm: mut Vm, menu: Ref) ! Thrown {
+    if (try (vm.hooks.has_own_result)(mut vm, menu)) != 0 {
+        work_out(mut vm, menu)
+    }
+}
+
+// Has a plugin's class say what the anvil makes and its listeners what they'd have it be, and keeps that.
+fn work_out(vm: mut Vm, menu: Ref) {
+    if let err(why) = (vm.hooks.create_result)(mut vm, menu) {
+        log_thrown(mut vm, "ERROR", "Could not work out what a plugin's anvil makes", why)
+    }
+    let view = vm.peek_r(menu, VIEW)
+    let top = vm.peek_r(view, TOP)
+    let all = stacks_in(mut vm, top)
+    let before = all[usize.wrap(MAKES)].copy()
+    let event = new_event(mut vm, PREPARE_ANVIL_EVENT, view)
+    let item = if let s = before.copy() { new_server_item(mut vm, s) } else { NULL }
+    vm.put_r(event, 2, item)
+    _ = tell(mut vm, event)
+    match stack_or_none(vm, vm.peek_r(event, 2)) {
+        ok(after) => if after != before {
+            put_in(mut vm, top, MAKES, after)
+        },
+        err(why) => log_thrown(mut vm, "ERROR", "Could not use a plugin's result", why),
+    }
+    keep_result(mut vm, menu)
+}
+
+// What's in its third slot now is what stays there.
+fn keep_result(vm: mut Vm, menu: Ref) {
+    let top = vm.peek_r(vm.peek_r(menu, VIEW), TOP)
+    let now = item_in(mut vm, top, MAKES)
+    let kept = if now == NULL { NULL } else if let ok(s) = stack_of(vm, now) { new_server_item(mut vm, s) } else { NULL }
+    vm.put_r(menu, RESULT, kept)
+}
+
+/// What's in an anvil changed, or what's typed there, and the server has worked out what it makes.
+//@on menu_result +AnvilMenu.<init>
+pub fn worked(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let said = e.tag("info") else return
+    let info = menu_from(said, |raw: u64| vm.host.world_of(raw), |raw: u64| vm.host.uuid_of_entity(raw))
+    let player = player_ref(mut vm, who)
+    let view = known_view(mut vm, player, info.number)
+    let menu = if view == NULL { NULL } else { vm.peek_r(view, MADE) }
+    if menu == NULL {
+        return
+    }
+    let before = vm.peek_r(menu, TYPED)
+    var is_typed = info.typed != none
+    if let now = info.typed {
+        if before != NULL {
+            if let ok(was) = vm.text(before) {
+                is_typed = was != now
+            }
+        }
+        if is_typed {
+            let text = vm.new_text(now.copy())
+            vm.put_r(menu, TYPED, text)
+        }
+    }
+    if vm.peek_i(view, OWN_RESULT) == 0 {
+        return
+    }
+    let kept = vm.peek_r(menu, RESULT)
+    var made = Stack()
+    if kept != NULL {
+        if let ok(s) = stack_of(vm, kept) {
+            made = s
+        }
+    }
+    let top = vm.peek_r(view, TOP)
+    if is_typed and not made.is_empty() {
+        let name = info.typed.copy() ?? ""
+        if name.trim().is_empty() {
+            made.reset("custom_name")
+        } else {
+            made.put("custom_name", Tag.String(name))
+        }
+    }
+    // Whoever takes what it makes pays with what's in it.
+    if vm.peek_i(menu, SET_COST) > 0 and item_in(mut vm, top, 0) == NULL {
+        made = Stack()
+    }
+    put_in(mut vm, top, MAKES, if made.is_empty() { none } else { some(made.copy()) })
+    let was_fresh = vm.peek_i(menu, FRESH) != 0
+    vm.put_i(menu, FRESH, 0)
+    if is_typed or not was_fresh {
+        work_out(mut vm, menu)
+    }
+    // What the server's own way to make it would take isn't its cost.
+    let costs = vm.peek_i(menu, SET_COST)
+    match number_in(mut vm, view, COST_NUMBER) {
+        ok(now) => if now != costs {
+            if let err(why) = set_number_in(mut vm, view, COST_NUMBER, costs) {
+                log_thrown(mut vm, "ERROR", "Could not set the cost of a plugin's anvil", why)
+            }
+        },
+        err(why) => log_thrown(mut vm, "ERROR", "Could not read the cost of a plugin's anvil", why),
+    }
+}
+
+// It's closed. What was in it is in its inventory still, for a class that says what becomes of that.
+fn gone(vm: mut Vm, menu: Ref) {
+    if vm.peek_i(menu, KEPT) == 0 {
+        let top = vm.peek_r(vm.peek_r(menu, VIEW), TOP)
+        for at in 0..vm.peek_i(top, SIZE) {
+            put_in(mut vm, top, at, none)
+        }
+        return
+    }
+    if vm.peek_i(menu, SILENT) != 0 {
+        return
+    }
+    let player = vm.peek_r(menu, OF)
+    match handle_of(mut vm, player) {
+        ok(handle) => {
+            if let err(why) = (vm.hooks.menu_removed)(mut vm, menu, handle) {
+                log_thrown(mut vm, "ERROR", "Could not close a plugin's anvil", why)
+            }
+        },
+        err(why) => log_thrown(mut vm, "ERROR", "Could not close a plugin's anvil", why),
+    }
+}

@@ -1,0 +1,268 @@
+module jrt.damage
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_DAMAGE_EFFECT, CRAFT_DAMAGE_SOURCE, CRAFT_DAMAGE_SOURCE_BUILDER, CRAFT_DAMAGE_TYPE, CRAFT_PLAYER, CRAFT_SOUND, DAMAGE_SCALING, DEATH_MESSAGE_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, LIVING_ENTITY}
+import jrt.entity_enums.{item_key}
+import jrt.enums_bukkit.{constant_or_new, known}
+import jrt.game.{need}
+import jrt.locations.{clone_location}
+import jrt.object.{hash_of, same, text_of}
+import jrt.players.{location}
+import jrt.registry_data.{entry_field}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What hurts: Minecraft's damage types, Bukkit's causes for them, and a `DamageSource`, which is a type
+// with who's behind it.
+
+/// The places in a `DamageSource` and its builder.
+pub const TYPE: usize = 0
+pub const CAUSING: usize = 1
+pub const DIRECT: usize = 2
+const PLACE: usize = 3
+
+/// Bukkit's cause for a damage type. `by` is whether an entity is behind it.
+pub fn cause_of(kind: String, by: bool) -> str {
+    return match kind.trim_prefix("minecraft:") {
+        "in_fire" => "FIRE",
+        "on_fire" => "FIRE_TICK",
+        "lava" => "LAVA",
+        "hot_floor" | "sulfur_cube_hot" => "HOT_FLOOR",
+        "in_wall" => "SUFFOCATION",
+        "cramming" => "CRAMMING",
+        "drown" => "DROWNING",
+        "starve" => "STARVATION",
+        "campfire" | "cactus" | "sweet_berry_bush" | "stalagmite" => "CONTACT",
+        "fall" | "ender_pearl" => "FALL",
+        "fly_into_wall" => "FLY_INTO_WALL",
+        "out_of_world" => "VOID",
+        "outside_border" => "WORLD_BORDER",
+        "generic_kill" => "KILL",
+        "magic" | "indirect_magic" => "MAGIC",
+        "wither" => "WITHER",
+        "dragon_breath" => "DRAGON_BREATH",
+        "dry_out" => "DRYOUT",
+        "freeze" => "FREEZE",
+        "falling_block" | "falling_anvil" | "falling_stalactite" => "FALLING_BLOCK",
+        "lightning_bolt" => "LIGHTNING",
+        "thorns" => "THORNS",
+        "sonic_boom" => "SONIC_BOOM",
+        "bad_respawn_point" => if by { "ENTITY_EXPLOSION" } else { "BLOCK_EXPLOSION" },
+        // One that nothing's behind has no word of its own, as with `/damage`.
+        "arrow" | "trident" | "mob_projectile" | "spit" | "wind_charge" | "fireball" | "unattributed_fireball" | "wither_skull" | "thrown" => if by { "PROJECTILE" } else { "CUSTOM" },
+        "explosion" | "player_explosion" | "fireworks" => if by { "ENTITY_EXPLOSION" } else { "CUSTOM" },
+        "generic" => "CUSTOM",
+        _ => if by { "ENTITY_ATTACK" } else { "CUSTOM" },
+    }
+}
+
+/// The `DamageType` with a key, one from a data pack too.
+pub fn type_ref(vm: mut Vm, key: String) -> Ref {
+    return constant_or_new(mut vm, CRAFT_DAMAGE_TYPE, key)
+}
+
+// A field of a damage type's file, which its data pack has, Minecraft's own too.
+fn fact(vm: mut Vm, this: Ref, field: str) -> Tag ! Thrown {
+    let key = try item_key(vm, this)
+    return entry_field(mut vm, "damage_type", key, field)
+}
+
+//@ org/bukkit/damage/DamageType.getTranslationKey()Ljava/lang/String;
+pub fn type_message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let word = (try fact(mut vm, this, "message_id")).as_str() ?? ""
+    return vm.new_text(word)
+}
+
+//@ org/bukkit/damage/DamageType.getExhaustion()F
+pub fn type_exhaustion(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return f32.nearest((try fact(mut vm, this, "exhaustion")).as_float() ?? 0.0)
+}
+
+fn scaling(vm: mut Vm, this: Ref) -> str ! Thrown {
+    return match (try fact(mut vm, this, "scaling")).as_str() ?? "" {
+        "always" => "ALWAYS",
+        "never" => "NEVER",
+        _ => "WHEN_CAUSED_BY_LIVING_NON_PLAYER",
+    }
+}
+
+//@ org/bukkit/damage/DamageType.getDamageScaling()Lorg/bukkit/damage/DamageScaling;
+pub fn type_scaling(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try scaling(mut vm, this)
+    return known(mut vm, DAMAGE_SCALING, name)
+}
+
+//@ org/bukkit/damage/DamageType.getDeathMessageType()Lorg/bukkit/damage/DeathMessageType;
+pub fn type_message_kind(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = match (try fact(mut vm, this, "death_message_type")).as_str() ?? "" {
+        "fall_variants" => "FALL_VARIANTS",
+        "intentional_game_design" => "INTENTIONAL_GAME_DESIGN",
+        _ => "DEFAULT",
+    }
+    return known(mut vm, DEATH_MESSAGE_TYPE, name)
+}
+
+// Sources.
+
+/// A `DamageSource`. Any of its parts but the type can be null.
+pub fn new_source(vm: mut Vm, kind: Ref, causing: Ref, direct: Ref, at: Ref) -> Ref {
+    let o = vm.new_object(CRAFT_DAMAGE_SOURCE)
+    vm.put_r(o, TYPE, kind)
+    vm.put_r(o, CAUSING, causing)
+    vm.put_r(o, DIRECT, direct)
+    vm.put_r(o, PLACE, at)
+    return o
+}
+
+/// The type damage from an entity has when a plugin says no more than that.
+pub fn type_by(vm: Vm, by: Ref) -> str {
+    return if by == NULL {
+        "minecraft:generic"
+    } else if vm.is_a(by, CRAFT_PLAYER) {
+        "minecraft:player_attack"
+    } else if vm.is_a(by, LIVING_ENTITY) {
+        "minecraft:mob_attack"
+    } else {
+        "minecraft:generic"
+    }
+}
+
+//@ org/bukkit/damage/DamageSource.getDamageType()Lorg/bukkit/damage/DamageType; = 0
+//@ org/bukkit/damage/DamageSource.getCausingEntity()Lorg/bukkit/entity/Entity; = 1
+//@ org/bukkit/damage/DamageSource.getDirectEntity()Lorg/bukkit/entity/Entity; = 2
+pub fn source_part(vm: Vm, what: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize.parse(what) ?? 0)
+}
+
+//@ org/bukkit/damage/DamageSource.getDamageLocation()Lorg/bukkit/Location;
+pub fn source_place(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_r(this, PLACE)
+    return if at == NULL { NULL } else { try clone_location(mut vm, at) }
+}
+
+//@ org/bukkit/damage/DamageSource.getSourceLocation()Lorg/bukkit/Location;
+pub fn source_from(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try source_place(mut vm, this)
+    if at != NULL {
+        return at
+    }
+    let direct = vm.peek_r(this, DIRECT)
+    return if direct == NULL { NULL } else { try location(mut vm, direct) }
+}
+
+//@ org/bukkit/damage/DamageSource.isIndirect()Z
+pub fn is_indirect(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let a = try vm.get_r(this, CAUSING)
+    let b = vm.peek_r(this, DIRECT)
+    return not (try same(mut vm, a, b))
+}
+
+//@ org/bukkit/damage/DamageSource.getFoodExhaustion()F
+pub fn source_exhaustion(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let kind = try vm.get_r(this, TYPE)
+    return try type_exhaustion(mut vm, kind)
+}
+
+//@ org/bukkit/damage/DamageSource.scalesWithDifficulty()Z
+pub fn source_scales(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let kind = try vm.get_r(this, TYPE)
+    let by = vm.peek_r(this, CAUSING)
+    return match try scaling(mut vm, kind) {
+        "ALWAYS" => true,
+        "NEVER" => false,
+        _ => vm.is_a(by, LIVING_ENTITY) and not vm.is_a(by, CRAFT_PLAYER),
+    }
+}
+
+//@ org/bukkit/damage/DamageSource.builder(Lorg/bukkit/damage/DamageType;)Lorg/bukkit/damage/DamageSource$Builder;
+pub fn builder(vm: mut Vm, kind: Ref) -> Ref ! Thrown {
+    try need(mut vm, kind, "DamageType cannot be null")
+    let o = vm.new_object(CRAFT_DAMAGE_SOURCE_BUILDER)
+    vm.put_r(o, TYPE, kind)
+    return o
+}
+
+//@ org/bukkit/damage/DamageSource$Builder.withCausingEntity(Lorg/bukkit/entity/Entity;)Lorg/bukkit/damage/DamageSource$Builder; = 1 Entity cannot be null
+//@ org/bukkit/damage/DamageSource$Builder.withDirectEntity(Lorg/bukkit/entity/Entity;)Lorg/bukkit/damage/DamageSource$Builder; = 2 Entity cannot be null
+//@ org/bukkit/damage/DamageSource$Builder.withDamageLocation(Lorg/bukkit/Location;)Lorg/bukkit/damage/DamageSource$Builder; = 3 Location cannot be null
+pub fn build_with(vm: mut Vm, what: str, this: Ref, to: Ref) -> Ref ! Thrown {
+    try need(mut vm, to, what[2..])
+    try vm.set_r(this, usize.parse(what[..1]) ?? 0, to)
+    return this
+}
+
+//@ org/bukkit/damage/DamageSource$Builder.build()Lorg/bukkit/damage/DamageSource;
+pub fn build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let causing = try vm.get_r(this, CAUSING)
+    let direct = vm.peek_r(this, DIRECT)
+    if causing != NULL and direct == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Direct entity must be set if causing entity is set")
+    }
+    let kind = vm.peek_r(this, TYPE)
+    let at = vm.peek_r(this, PLACE)
+    return new_source(mut vm, kind, causing, direct, at)
+}
+
+//@ org/bukkit/craftbukkit/damage/CraftDamageSource.equals(Ljava/lang/Object;)Z
+pub fn source_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, CRAFT_DAMAGE_SOURCE) {
+        return false
+    }
+    for at in 0usize..4 {
+        let a = vm.peek_r(this, at)
+        let b = vm.peek_r(other, at)
+        if not (try same(mut vm, a, b)) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ org/bukkit/craftbukkit/damage/CraftDamageSource.hashCode()I
+pub fn source_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var h = 1
+    for at in 0usize..4 {
+        let o = try vm.get_r(this, at)
+        h = 31 * h + (try hash_of(mut vm, o))
+    }
+    return h
+}
+
+//@ org/bukkit/craftbukkit/damage/CraftDamageSource.toString()Ljava/lang/String;
+pub fn source_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var shown: List<String> = []
+    for at in 0usize..4 {
+        let o = try vm.get_r(this, at)
+        shown.push(try text_of(mut vm, o))
+    }
+    return vm.new_text("DamageSource\{damageType={shown[0]}, causingEntity={shown[1]}, directEntity={shown[2]}, damageLocation={shown[3]}\}")
+}
+
+// How a player looks and sounds as it hurts them.
+
+//@ org/bukkit/damage/DamageType.getDamageEffect()Lorg/bukkit/damage/DamageEffect;
+pub fn type_effect(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = match (try fact(mut vm, this, "effects")).as_str() ?? "" {
+        "burning" => "BURNING",
+        "drowning" => "DROWNING",
+        "freezing" => "FREEZING",
+        "poking" => "POKING",
+        "thorns" => "THORNS",
+        _ => "HURT",
+    }
+    return known(mut vm, CRAFT_DAMAGE_EFFECT, name)
+}
+
+//@ org/bukkit/damage/DamageEffect.getSound()Lorg/bukkit/Sound;
+pub fn effect_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = match (try item_key(vm, this)).trim_prefix("minecraft:") {
+        "thorns" => "ENCHANT_THORNS_HIT",
+        "drowning" => "ENTITY_PLAYER_HURT_DROWN",
+        "burning" => "ENTITY_PLAYER_HURT_ON_FIRE",
+        "poking" => "ENTITY_PLAYER_HURT_SWEET_BERRY_BUSH",
+        "freezing" => "ENTITY_PLAYER_HURT_FREEZE",
+        _ => "ENTITY_PLAYER_HURT",
+    }
+    return known(mut vm, CRAFT_SOUND, name)
+}

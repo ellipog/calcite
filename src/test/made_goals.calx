@@ -1,0 +1,172 @@
+/// Minecraft's own goals as a plugin makes them (CAL-2839), `world.made_goals`, among a mob's own, and the
+/// words of its state that say where it goes, with no server.
+module test.made_goals
+
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import world.chunk.{BlockStates}
+import world.goals.{Goal, HeldGoal, LOOK_KINDS, LOOK_MOBS, LOOK_PLAYERS, SEEK_KINDS, SEEK_PLAYER}
+import world.living.{LivingFacts}
+import world.made_goals.{made_goal}
+import world.mob.{COW, Mob, VILLAGER, ZOMBIE}
+import world.traits.{mob_trait, set_mob_trait}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(Identifier { namespace: "minecraft", path: String(name) }, false)
+    for e in builtin_entries(index) {
+        r.add(Identifier { namespace: "minecraft", path: e.trim_prefix("minecraft:") }, none)
+    }
+    return r
+}
+
+fn made(species: i32) -> Mob {
+    let f = Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1))!
+    return Mob.made(LivingFacts.new(f), MobFacts.vanilla(1, [0], [0]), species, 0u32, 10, 1234i64, 0.0, 64.0, 0.0)
+}
+
+fn with(all: List<(String, Tag)>) -> JavaHashMap<String, Tag> {
+    var out = JavaHashMap<String, Tag>()
+    for (name, value) in all { out.insert(name.copy(), value.copy()) }
+    return out
+}
+
+fn kinds(all: List<str>) -> Tag {
+    return Tag.List(all.map(|k| Tag.Str(String(k))))
+}
+
+const NAMES: [str; 17] = ["FleeSunGoal", "FloatGoal", "HurtByTargetGoal", "InteractGoal", "LeapAtTargetGoal", "LookAtPlayerGoal", "MeleeAttackGoal", "MoveTowardsRestrictionGoal", "MoveTowardsTargetGoal", "NearestAttackableTargetGoal", "PanicGoal", "RandomLookAroundGoal", "RandomStrollGoal", "RandomSwimmingGoal", "RestrictSunGoal", "WaterAvoidingRandomStrollGoal", "ZombieAttackGoal"]
+
+fn named(_species: i32, goal: Goal) -> str {
+    return match goal {
+        Goal.Panic(_) => "PanicGoal",
+        Goal.Float(_) => "FloatGoal",
+        Goal.Nearest(_) => "NearestAttackableTargetGoal",
+        _ => "other",
+    }
+}
+
+fn which_can_be_made() {
+    let players = with([("of", kinds(["minecraft:player"]))])
+    for name in NAMES {
+        assert(made_goal(String(name), players) != none, "{name} can be made")
+    }
+    assert(made_goal("BreedGoal", players) == none, "one it doesn't know")
+    assert(made_goal("LookAtPlayerGoal", with([])) == none, "one that looks at nobody")
+    assert(made_goal("LookAtPlayerGoal", with([("of", kinds(["minecraft:stone"]))])) == none, "nor at a stone")
+    assert(made_goal("LookAtPlayerGoal", with([("of", kinds(["minecraft:player", "minecraft:cow"]))])) == none, "nor at both")
+}
+
+fn what_they_look_for() {
+    for (who, wanted) in [("minecraft:player", LOOK_PLAYERS), ("mobs", LOOK_MOBS), ("minecraft:cow", LOOK_KINDS)] {
+        let g = made_goal("LookAtPlayerGoal", with([("of", kinds([who])), ("distance", Tag.Float(5.0))]))!
+        let Goal.LookAtPlayer(look) = g.goal else panic("{who}: it doesn't look")
+        assert(look.of == wanted and look.distance == 5.0f32, "{who}: it looks at {look.of}")
+    }
+    let g = made_goal("NearestAttackableTargetGoal", with([("of", kinds(["minecraft:player"]))]))!
+    let Goal.Nearest(one) = g.goal else panic("it's after nobody")
+    assert(one.seek == SEEK_PLAYER, "players as a zombie's own")
+    let both = made_goal("NearestAttackableTargetGoal", with([("of", kinds(["minecraft:player", "minecraft:cow", "minecraft:zombie"]))]))!
+    let Goal.Nearest(two) = both.goal else panic("it's after nobody")
+    let wanted = two.kinds else panic("it's after no kind")
+    assert(two.seek == SEEK_KINDS and two.players_too and wanted.value == [COW, ZOMBIE], "it's after {wanted.value}")
+    let any = made_goal("NearestAttackableTargetGoal", with([("of", kinds(["mobs"]))]))!
+    let Goal.Nearest(all) = any.goal else panic("it's after nobody")
+    assert(all.seek == SEEK_KINDS and not all.players_too and all.kinds == none, "it's after every mob")
+}
+
+fn among_its_own() {
+    var m = made(COW)
+    let had = m.goals_seen(named)
+    assert(had.filter(|g| g.name == "PanicGoal").len() == 1, "a cow panics by itself")
+    m.add_made_goal(77, String("ours"), 1, made_goal("PanicGoal", with([("speed", Tag.Double(3.0))]))!)
+    let now = m.goals_seen(named)
+    assert(now.len() == had.len() + 1, "one more: {now.len()} after {had.len()}")
+    let mine = now.filter(|g| g.held == some(77))
+    assert(mine.len() == 1 and mine[0].name == "PanicGoal" and mine[0].priority == 1, "it's there by its number and its name")
+    m.hold_goal(HeldGoal { id: 77, by: String("ours") }, 1, 0u32, true)
+    assert(m.goals_seen(named).len() == had.len(), "and gone")
+    m.put_goals_aside(named, some(String("PanicGoal")), 0u32, some(9))
+    assert(m.goals_seen(named).len() == had.len(), "none of that priority")
+    m.put_goals_aside(named, some(String("PanicGoal")), 0u32, some(had.filter(|g| g.name == "PanicGoal")[0].priority))
+    assert(m.goals_seen(named).len() == had.len() - 1, "its own can go by priority")
+}
+
+// A zombie is after villagers and after golems by two goals of one name and one priority.
+fn one_of_two() {
+    var m = made(ZOMBIE)
+    let twins = m.goals_seen(named).filter(|g| g.targets and g.name == "NearestAttackableTargetGoal" and g.priority == 3)
+    assert(twins.len() == 2, "{twins.len()} alike")
+    m.add_made_goal(78, String("ours"), 1, made_goal("NearestAttackableTargetGoal", with([("of", kinds(["minecraft:cow"]))]))!)
+    assert(m.put_goal_aside(named, String("NearestAttackableTargetGoal"), 3, twins[1].place, true), "it's there")
+    let left = m.goals_seen(named).filter(|g| g.targets and g.held == none and g.name == "NearestAttackableTargetGoal" and g.priority == 3)
+    assert(left.len() == 1 and left[0].place == twins[0].place, "the other stays")
+    assert(m.put_goal_aside(named, String("NearestAttackableTargetGoal"), 3, twins[1].place, true), "it's out already")
+    assert(not m.put_goal_aside(named, String("PanicGoal"), 3, twins[0].place, true), "that's another")
+    assert(not m.put_goal_aside(named, String("NearestAttackableTargetGoal"), 3, 99, true), "there's none")
+}
+
+fn where_it_goes() {
+    var m = made(COW)
+    assert(mob_trait(m, "moves") == some(Tag.Byte(0)), "it goes nowhere")
+    let to = Tag.List([Tag.Double(3.0), Tag.Double(64.0), Tag.Double(-2.0), Tag.Double(1.5)])
+    assert(set_mob_trait(mut m, "moves_to", to.copy()), "it can be told")
+    assert(mob_trait(m, "moves") == some(Tag.Byte(1)) and mob_trait(m, "moves_to") == some(to), "and says so")
+    assert(set_mob_trait(mut m, "moves_to", Tag.List([])) and mob_trait(m, "moves") == some(Tag.Byte(0)), "and to stop")
+    for wrong in [Tag.List([Tag.Double(1.0)]), Tag.Int(3)] {
+        assert(not set_mob_trait(mut m, "moves_to", wrong), "{wrong} is no place")
+    }
+    assert(mob_trait(m, "behaviors") == some(Tag.Byte(0)), "a cow has a goal for everything")
+    var v = made(VILLAGER)
+    assert(mob_trait(v, "behaviors") == some(Tag.Byte(1)), "a villager a brain")
+    assert(set_mob_trait(mut v, "behaviors", Tag.Byte(0)) and mob_trait(v, "behaviors") == some(Tag.Byte(0)), "which can be emptied")
+}
+
+// What a plugin's own class of a mob has the server leave to it.
+fn what_a_plugin_does_for_it() {
+    var cow = made(COW)
+    let (hurt, death) = cow.hurt_and_death()
+    assert(hurt == "entity.cow.hurt", "a cow's: {hurt}")
+    assert(set_mob_trait(mut cow, "hurt_sound", Tag.Str(String("entity.pig.hurt"))), "another sound")
+    assert(cow.hurt_and_death() == (String("entity.pig.hurt"), death.copy()), "only that one")
+    assert(set_mob_trait(mut cow, "death_sound", Tag.Str(String())) and cow.hurt_and_death().1.is_empty(), "none")
+    assert(not set_mob_trait(mut cow, "ambient_sound", Tag.Int(1)), "a number is no sound")
+
+    assert(mob_trait(cow, "travels") == some(Tag.Byte(1)), "it goes by itself")
+    assert(set_mob_trait(mut cow, "travels", Tag.Byte(0)) and cow.living.no_travel, "and not any more")
+    assert(set_mob_trait(mut cow, "steps_heard", Tag.Byte(0)) and cow.living.steps_unheard, "its steps are silent")
+    assert(set_mob_trait(mut cow, "step_sound", Tag.Str(String("entity.pig.step"))) and not cow.living.steps_unheard, "until they've a sound")
+    assert(cow.living.own_step == some(String("entity.pig.step")), "that one")
+    for word in ["forwards", "sideways", "upwards", "speed"] {
+        assert(set_mob_trait(mut cow, String(word), Tag.Float(0.25f32)), word)
+        assert(mob_trait(cow, String(word)) == some(Tag.Float(0.25f32)), word)
+        assert(not set_mob_trait(mut cow, String(word), Tag.Float(f32.nearest(0.0 / 0.0))), "{word} is a number")
+    }
+    assert(set_mob_trait(mut cow, "hurt_ticks", Tag.Int(10)) and cow.living.hurt_time == 10, "it looks hurt")
+
+    assert(mob_trait(cow, "jumps_itself") == some(Tag.Byte(1)) and not cow.living.tells_of_jump(), "it jumps by itself")
+    assert(mob_trait(cow, "jumps_tried") == some(Tag.Int(0)), "and nobody counts that")
+    assert(set_mob_trait(mut cow, "jumps_itself", Tag.Byte(0)) and cow.living.tells_of_jump() and cow.living.tells_of_jump(), "it leaves that to a plugin")
+    assert(mob_trait(cow, "jumps_tried") == some(Tag.Int(2)), "which can see how often it would have")
+    assert(set_mob_trait(mut cow, "jumps_itself", Tag.Byte(1)) and not cow.living.tells_of_jump(), "until it jumps again")
+    for word in ["eyes_in_water", "dismounts_underwater"] {
+        assert(mob_trait(cow, String(word)) == some(Tag.Int(-1)), "{word} is up to its kind")
+        for n in [1, 0, -1] {
+            assert(set_mob_trait(mut cow, String(word), Tag.Int(n)) and mob_trait(cow, String(word)) == some(Tag.Int(n)), "{word} {n}")
+        }
+    }
+    assert(cow.living.shown_as == -1 and set_mob_trait(mut cow, "shown_as", Tag.Int(3)) and cow.living.shown_as == 3, "clients take it for another")
+}
+
+pub fn main() {
+    which_can_be_made()
+    what_they_look_for()
+    among_its_own()
+    one_of_two()
+    where_it_goes()
+    what_a_plugin_does_for_it()
+    println("ok")
+}

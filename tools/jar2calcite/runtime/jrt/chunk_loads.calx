@@ -1,0 +1,314 @@
+module jrt.chunk_loads
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chunk_host.{chunk_field}
+import jrt.chunks.{generation_state}
+import jrt.classes.{CHUNK_WAIT, CHUNK_WAITS, ILLEGAL_STATE_EXCEPTION}
+import jrt.futures.{complete, complete_with_error, completed_future, new_future}
+import jrt.game.{add_to, listed, log_thrown, need, set_listed}
+import jrt.locations.{block_spot}
+import jrt.vm.{Vm}
+import jrt.world_state.{change}
+import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, bring_chunk, id_of, new_chunk, position}
+import std.nbt.{Tag}
+
+// Chunks that come later. The server loads or makes one while it goes on, and what waits for it runs at the
+// end of the tick it's there in, on the server's own thread.
+
+// What a wait has besides the world, X and Z a chunk has: the future it completes, and what it calls, which
+// for one of several chunks is the wait for all of them.
+const FUTURE: usize = 1
+const CALLS: usize = 2
+const TICKS: usize = 2
+const LEFT: usize = 3
+
+/// After how many ticks the server is asked again, which gives up on a chunk by then.
+const AGAIN: i32 = 6000
+
+fn waits(vm: mut Vm) -> Ref {
+    let o = vm.single(CHUNK_WAITS)
+    if vm.peek_r(o, 0) == NULL {
+        let all = vm.new_list([])
+        vm.put_r(o, 0, all)
+        vm.tickers.push(look)
+        vm.hurries.push(bring)
+    }
+    return vm.peek_r(o, 0)
+}
+
+fn is_there(vm: Vm, world: Ref, x: i32, z: i32) -> bool ! Thrown {
+    return vm.host.chunk_loaded(try id_of(vm, world), x, z)
+}
+
+// Whether a chunk can never come, since nothing has made it and the plugin doesn't want it made.
+fn is_lost(vm: Vm, world: Ref, x: i32, z: i32, makes: bool) -> bool ! Thrown {
+    return not makes and (chunk_field(vm.host, try id_of(vm, world), x, z, "state", "generated").as_int() ?? 0) == 0
+}
+
+fn ask(vm: mut Vm, world: Ref, x: i32, z: i32) ! Thrown {
+    _ = try change(mut vm, world, "load", [("x", Tag.Int(x)), ("z", Tag.Int(z))])
+}
+
+fn wait(vm: mut Vm, world: Ref, x: i32, z: i32, future: Ref, calls: Ref) ! Thrown {
+    try ask(mut vm, world, x, z)
+    let w = vm.new_object(CHUNK_WAIT)
+    vm.put_r(w, AT, world)
+    vm.put_i(w, CHUNK_X, x)
+    vm.put_i(w, CHUNK_Z, z)
+    vm.put_r(w, FUTURE, future)
+    vm.put_r(w, CALLS, calls)
+    let list = waits(mut vm)
+    add_to(mut vm, list, w)
+}
+
+// What waited for a chunk that's there now, or for one that never comes, goes on.
+//~ boundary
+fn give(vm: mut Vm, w: Ref, chunk: Ref) {
+    let future = vm.peek_r(w, FUTURE)
+    let hidden = vm.pin()
+    if future != NULL {
+        if let err(e) = complete(mut vm, future, chunk) {
+            log_thrown(mut vm, "ERROR", "Exception in what waited for a chunk", e)
+        }
+    }
+    vm.unpin(hidden)
+    let calls = vm.peek_r(w, CALLS)
+    if calls != NULL {
+        call(mut vm, calls, chunk)
+    }
+}
+
+fn call(vm: mut Vm, calls: Ref, chunk: Ref) {
+    if vm.class_at(calls) != CHUNK_WAIT {
+        if let err(e) = (vm.hooks.accept)(mut vm, calls, chunk) {
+            log_thrown(mut vm, "ERROR", "Exception in what waited for a chunk", e)
+        }
+        return
+    }
+    let left = vm.peek_i(calls, LEFT) - 1
+    vm.put_i(calls, LEFT, left)
+    if left == 0 {
+        let then = vm.peek_r(calls, CALLS)
+        if let err(e) = (vm.hooks.run)(mut vm, then) {
+            log_thrown(mut vm, "ERROR", "Exception in what waited for chunks", e)
+        }
+    }
+}
+
+// Whether what a wait is for is over, one way or the other, and then what waited for it has gone on.
+fn is_over(vm: mut Vm, w: Ref) -> bool {
+    let (world, x, z) = (vm.peek_r(w, AT), vm.peek_i(w, CHUNK_X), vm.peek_i(w, CHUNK_Z))
+    let ok(id) = id_of(vm, world) else return true
+    if vm.host.chunk_loaded(id, x, z) {
+        let chunk = new_chunk(mut vm, world, x, z)
+        give(mut vm, w, chunk)
+        return true
+    }
+    if not vm.host.loaded_worlds().any(|one| one.id == id) {
+        no_world(mut vm, w, id)
+        return true
+    }
+    let ticks = vm.peek_i(w, TICKS) + 1
+    vm.put_i(w, TICKS, ticks)
+    if ticks % AGAIN == 0 {
+        // The world is there, so the server doesn't refuse.
+        if let err(e) = ask(mut vm, world, x, z) {
+            log_thrown(mut vm, "ERROR", "Could not ask for a chunk again", e)
+        }
+    }
+    return false
+}
+
+//~ boundary
+fn no_world(vm: mut Vm, w: Ref, id: String) {
+    let future = vm.peek_r(w, FUTURE)
+    if future == NULL {
+        return
+    }
+    let e = vm.raise(ILLEGAL_STATE_EXCEPTION, "The world {id} isn't loaded any more")
+    let why = vm.caught(e)
+    let hidden = vm.pin()
+    if let err(e2) = complete_with_error(mut vm, future, why) {
+        log_thrown(mut vm, "ERROR", "Exception in what waited for a chunk", e2)
+    }
+    vm.unpin(hidden)
+}
+
+fn look(vm: mut Vm) {
+    let list = waits(mut vm)
+    let all = listed(vm, list)
+    if all.is_empty() {
+        return
+    }
+    // What goes on can ask for more, which are looked at in the next tick.
+    set_listed(mut vm, list, [])
+    var still: List<Ref> = []
+    for w in all {
+        if not is_over(mut vm, w) {
+            still.push(w)
+        }
+    }
+    still.extend(listed(vm, list))
+    set_listed(mut vm, list, still)
+}
+
+// Loads the chunk that was asked for last while the server waits, for code that can't stop until a later
+// tick: that's the one it's most likely to want.
+fn bring(vm: mut Vm) -> bool {
+    let list = waits(mut vm)
+    var all = listed(vm, list)
+    let w = all.pop() else return false
+    let ok(id) = id_of(vm, vm.peek_r(w, AT)) else return false
+    let (x, z) = (vm.peek_i(w, CHUNK_X), vm.peek_i(w, CHUNK_Z))
+    if not bring_chunk(mut vm, id, x, z) { return false }
+    set_listed(mut vm, list, all)
+    return is_over(mut vm, w)
+}
+
+fn later(vm: mut Vm, world: Ref, x: i32, z: i32, makes: bool) -> Ref ! Thrown {
+    if try is_there(vm, world, x, z) {
+        let chunk = new_chunk(mut vm, world, x, z)
+        return completed_future(mut vm, chunk)
+    }
+    if try is_lost(vm, world, x, z, makes) {
+        return completed_future(mut vm, NULL)
+    }
+    let future = new_future(mut vm)
+    try wait(mut vm, world, x, z, future, NULL)
+    return future
+}
+
+fn call_later(vm: mut Vm, world: Ref, x: i32, z: i32, makes: bool, calls: Ref) ! Thrown {
+    try need(mut vm, calls, "cb cannot be null")
+    if try is_there(vm, world, x, z) {
+        let chunk = new_chunk(mut vm, world, x, z)
+        call(mut vm, calls, chunk)
+    } else if try is_lost(vm, world, x, z, makes) {
+        call(mut vm, calls, NULL)
+    } else {
+        try wait(mut vm, world, x, z, NULL, calls)
+    }
+}
+
+fn chunk_at(vm: mut Vm, at: Ref) -> (i32, i32) ! Thrown {
+    try need(mut vm, at, "location cannot be null")
+    let (x, _, z) = try block_spot(vm, at)
+    return (x >> 4, z >> 4)
+}
+
+fn chunk_of(vm: Vm, block: Ref) -> (i32, i32) ! Thrown {
+    let (x, _, z) = try position(vm, block)
+    return (x >> 4, z >> 4)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(II)Ljava/util/concurrent/CompletableFuture;
+//@ org/bukkit/World.getChunkAtAsyncUrgently(II)Ljava/util/concurrent/CompletableFuture;
+pub fn later_at(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    return try later(mut vm, this, x, z, true)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(IIZ)Ljava/util/concurrent/CompletableFuture;
+pub fn later_at_if(vm: mut Vm, this: Ref, x: i32, z: i32, makes: bool) -> Ref ! Thrown {
+    return try later(mut vm, this, x, z, makes)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(IIZZ)Ljava/util/concurrent/CompletableFuture;
+pub fn later_at_urgently(vm: mut Vm, this: Ref, x: i32, z: i32, makes: bool, _urgent: bool) -> Ref ! Thrown {
+    return try later(mut vm, this, x, z, makes)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/Location;)Ljava/util/concurrent/CompletableFuture;
+//@ org/bukkit/World.getChunkAtAsyncUrgently(Lorg/bukkit/Location;)Ljava/util/concurrent/CompletableFuture;
+pub fn later_there(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    return try later_there_if(mut vm, this, at, true)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/Location;Z)Ljava/util/concurrent/CompletableFuture;
+//@ org/bukkit/World.getChunkAtAsyncUrgently(Lorg/bukkit/Location;Z)Ljava/util/concurrent/CompletableFuture;
+pub fn later_there_if(vm: mut Vm, this: Ref, at: Ref, makes: bool) -> Ref ! Thrown {
+    let (x, z) = try chunk_at(mut vm, at)
+    return try later(mut vm, this, x, z, makes)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/block/Block;)Ljava/util/concurrent/CompletableFuture;
+//@ org/bukkit/World.getChunkAtAsyncUrgently(Lorg/bukkit/block/Block;)Ljava/util/concurrent/CompletableFuture;
+pub fn later_of(vm: mut Vm, this: Ref, block: Ref) -> Ref ! Thrown {
+    return try later_of_if(mut vm, this, block, true)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/block/Block;Z)Ljava/util/concurrent/CompletableFuture;
+//@ org/bukkit/World.getChunkAtAsyncUrgently(Lorg/bukkit/block/Block;Z)Ljava/util/concurrent/CompletableFuture;
+pub fn later_of_if(vm: mut Vm, this: Ref, block: Ref, makes: bool) -> Ref ! Thrown {
+    let (x, z) = try chunk_of(vm, block)
+    return try later(mut vm, this, x, z, makes)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(IILorg/bukkit/World$ChunkLoadCallback;)V
+//@ org/bukkit/World.getChunkAtAsync(IILjava/util/function/Consumer;)V
+pub fn call_at(vm: mut Vm, this: Ref, x: i32, z: i32, calls: Ref) ! Thrown {
+    try call_later(mut vm, this, x, z, true, calls)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(IIZLjava/util/function/Consumer;)V
+pub fn call_at_if(vm: mut Vm, this: Ref, x: i32, z: i32, makes: bool, calls: Ref) ! Thrown {
+    try call_later(mut vm, this, x, z, makes, calls)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(IIZZLjava/util/function/Consumer;)V
+pub fn call_at_urgently(vm: mut Vm, this: Ref, x: i32, z: i32, makes: bool, _urgent: bool, calls: Ref) ! Thrown {
+    try call_later(mut vm, this, x, z, makes, calls)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/Location;Lorg/bukkit/World$ChunkLoadCallback;)V
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/Location;Ljava/util/function/Consumer;)V
+pub fn call_there(vm: mut Vm, this: Ref, at: Ref, calls: Ref) ! Thrown {
+    try call_there_if(mut vm, this, at, true, calls)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/Location;ZLjava/util/function/Consumer;)V
+pub fn call_there_if(vm: mut Vm, this: Ref, at: Ref, makes: bool, calls: Ref) ! Thrown {
+    let (x, z) = try chunk_at(mut vm, at)
+    try call_later(mut vm, this, x, z, makes, calls)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/block/Block;Lorg/bukkit/World$ChunkLoadCallback;)V
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/block/Block;Ljava/util/function/Consumer;)V
+pub fn call_of(vm: mut Vm, this: Ref, block: Ref, calls: Ref) ! Thrown {
+    try call_of_if(mut vm, this, block, true, calls)
+}
+
+//@ org/bukkit/World.getChunkAtAsync(Lorg/bukkit/block/Block;ZLjava/util/function/Consumer;)V
+pub fn call_of_if(vm: mut Vm, this: Ref, block: Ref, makes: bool, calls: Ref) ! Thrown {
+    let (x, z) = try chunk_of(vm, block)
+    try call_later(mut vm, this, x, z, makes, calls)
+}
+
+/// Runs `then` once every chunk of an area has been there.
+//@ org/bukkit/World.getChunksAtAsync(IIIIZLjava/lang/Runnable;)V
+pub fn call_after_all(vm: mut Vm, this: Ref, x0: i32, z0: i32, x1: i32, z1: i32, _urgent: bool, then: Ref) ! Thrown {
+    try need(mut vm, then, "cb cannot be null")
+    let count = (i64(x1) - i64(x0) + 1).max(0) * (i64(z1) - i64(z0) + 1).max(0)
+    if count == 0 {
+        return
+    }
+    let whole = vm.new_object(CHUNK_WAIT)
+    vm.put_r(whole, CALLS, then)
+    vm.put_i(whole, LEFT, i32.wrap(count.min(i64(i32.MAX))))
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            try call_later(mut vm, this, x, z, true, whole)
+        }
+    }
+}
+
+//@ org/bukkit/World$ChunkLoadCallback.accept(Ljava/lang/Object;)V
+//@ org/bukkit/World$ChunkLoadCallback.accept(Lorg/bukkit/Chunk;)V
+pub fn take_it(vm: mut Vm, this: Ref, chunk: Ref) ! Thrown {
+    try (vm.hooks.take_chunk)(mut vm, this, chunk)
+}
+
+//@ org/bukkit/World.getChunkGenerationStateAsync(II)Ljava/util/concurrent/CompletableFuture;
+pub fn state_later(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    let state = try generation_state(mut vm, this, x, z)
+    return completed_future(mut vm, state)
+}

@@ -195,7 +195,7 @@ int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t 
 
 ## player_kick
 
-理由を付けてプレイヤーを切断します。まだホストになく、`unsupported` を返します。
+`/kick` と同じように、理由を付けてプレイヤーを切断します。呼び出しが終わると `player_kick` が発生し、ハンドラーは理由を変えたりプレイヤーを残したりできます。そのイベントのハンドラーの中では `denied` です。ネットワークのスコープでは、接続中のどのプレイヤーにも使えます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 282 | 1.20 | net, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 296 | 1.20 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1234,3 +1234,153 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | 各軸に沿った距離。 |
 
 成功時は 0 を返します。
+
+## players_known
+
+オンラインかどうかに関係なく、このサーバーにセーブデータがある全員。ファイル名を読むため、誰かが求めた一覧のためのもので、毎 tick 呼ぶものではありません。初めて来たプレイヤーは、保存されるまで含まれません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.27 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. `uuid` と、最後に保存された時刻を 1970 年からのミリ秒で示す `seen` を持つ compound の NBT リスト。
+
+## player_advancement_read
+
+プレイヤーが進捗をどこまで進めたか。この呼び出しで与えた分と取り消した分も反映されます。この ID の進捗がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.27 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bytes`. `done` と `criteria` を持つ NBT 複合タグ。`criteria` は満たした条件の名前ごとに、満たした時刻を 1970 年からのミリ秒で持つ複合タグです。
+
+## player_advancement_change
+
+プレイヤーに進捗の条件を 1 つ与えるか、取り消します。最後に必要な条件を与えると進捗が達成され、報酬とメッセージも伴います。この ID の進捗がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.27 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+| `criterion` | `str` | 条件の名前。 |
+| `grant` | `bool` | 与えるかどうか。 |
+
+結果: `bool`. 何かが変わるかどうか。進捗にない条件、すでに満たしている条件、取り消すときに満たしていない条件の場合は偽。
+
+## player_select_slot
+
+プレイヤーにホットバーの別のスロットを持たせます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.27 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `slot` | `i32` | 0から8までのスロット。 |
+
+成功時は 0 を返します。
+
+## player_cooldown
+
+プレイヤーがアイテムのグループをもう一度使えるまでの時間。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.27 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `group` | `str` | グループ: アイテムのID、または`use_cooldown`にあるもの。 |
+
+件数を返します。 ティック数。待たなくてよければ0。
+
+## player_set_cooldown
+
+プレイヤーがアイテムのグループをもう一度使えるまでの時間を設定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.27 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `group` | `str` | グループ: アイテムのID、または`use_cooldown`にあるもの。 |
+| `ticks` | `i32` | ティック数。0なら待ち時間を終わらせます。 |
+
+成功時は 0 を返します。
+
+## recipe_book_read
+
+プレイヤーのレシピブックにあるレシピ。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.27 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: `bytes`. 追加された順に並んだ、それぞれのIDのNBTリスト。
+
+## recipe_book_change
+
+プレイヤーのレシピブックにレシピを加えるか、そこから取り除きます。どのレシピのものでもないIDは飛ばされます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.27 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `recipes` | `bytes` | レシピのIDのNBTリスト。 |
+| `learn` | `bool` | 加えるかどうか。 |
+
+結果: `i32`. 変わったレシピの数。

@@ -193,6 +193,28 @@ fn is_chatfilter_sample_path(p: String) -> bool {
     return p == "plugins/samples/chatfilter/chatfilter.calx" or p == "plugins/samples/chatfilter/chatfilter.toml" or p == "plugins/samples/chatfilter/calx.toml"
 }
 
+/// The converter of Java plugins, tools/jar2calcite.calx, and the Java library it gives them. Its tests
+/// in src/test run it as a program, so nothing there imports its modules (CAL-2839).
+fn is_java_converter_path(p: String) -> bool {
+    return p == "tools/jar2calcite.calx" or p.starts_with("tools/jar2calcite/")
+}
+
+// Every `plugin_java_*` but `plugin_java_calls`, which is the server's side alone, and the others that have a converted
+// plugin on their server.
+fn java_converter_tests() -> List<String> {
+    var out: List<String> = []
+    for f in glob(under(String("src/test/plugin_java_*.calx")))! {
+        let stem = path.file_stem(f) ?? String()
+        if stem != "plugin_java_calls" { out.push("test.{stem}") }
+    }
+    for f in glob(under(String("src/test/*.calx")))! {
+        let stem = path.file_stem(f) ?? String()
+        if not stem.starts_with("plugin_java_") and (read_text(f)! ?? "").contains("import test.support.java_server.") { out.push("test.{stem}") }
+    }
+    out.sort()
+    return out
+}
+
 /// The test that reads `p`, a file no program imports and that would skip CI otherwise.
 fn doc_reader(p: String) -> str? {
     if p == "docs/plugins/DESIGN.md" { return some("test.plugin_sdk") }
@@ -687,7 +709,7 @@ const RELEASE_SPLIT_MS: u64 = 1500000
 
 /// The shards `Release tests` has on each system where it has jobs of its own, as rig.yml's matrices
 /// list them. A shard spends under a minute on setup.
-const RELEASE_SHARDS: usize = 4
+const RELEASE_SHARDS: usize = 6
 
 fn release_test_shards() -> List<String> {
     var out = List<String>()
@@ -1095,9 +1117,23 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
             }
             if not p.starts_with("docs/") {
                 changed_mods.insert(String("test.plugin_loader"))
+                // A converted plugin is built on the SDK.
+                changed_mods.insert(String("test.plugin_java_convert"))
+                changed_mods.insert(String("test.plugin_java_replies"))
             }
             continue
         }
+        if is_java_converter_path(p) {
+            for t in java_converter_tests() { changed_mods.insert(t.copy()) }
+            continue
+        }
+        // The library takes modules from here as well, and whoever else uses them is found below.
+        if p.starts_with("src/java/") or p == "src/plugin/sql_engine.calx" or p == "src/plugin/native_sqlite.c" {
+            changed_mods.insert(String("test.plugin_java_library"))
+            changed_mods.insert(String("test.plugin_java_versions"))
+        }
+        // It holds the numbers plugins read of the game against the server's.
+        if p == "src/server/network.calx" or p == "src/protocol/ids.calx" { changed_mods.insert(String("test.plugin_java_versions")) }
         // Only the order and the shards of a run come from the weights, so just the runner's own
         // tests and the planner's read them.
         if p == TEST_WEIGHTS {
@@ -4063,14 +4099,15 @@ fn plugin_abi_paths_run_the_abi_test() {
         let p = compute_plan([String(changed)])
         assert(p.run_ci and p.run_tests, "{changed} should run the plugin ABI test")
         // Clock replay, manifest digest, quarantine and replay import the plugin loader's fake runtime.
-        let want: List<String> = if changed.starts_with("docs/") { [String("plugin_abi")] } else { [String("plugin_abi"), String("plugin_clock_replay"), String("plugin_loader"), String("plugin_manifest_digest"), String("plugin_quarantine"), String("replay")] }
+        // A converted Java plugin is built on the SDK.
+        let want: List<String> = if changed.starts_with("docs/") { [String("plugin_abi")] } else { [String("plugin_abi"), String("plugin_clock_replay"), String("plugin_java_convert"), String("plugin_java_replies"), String("plugin_loader"), String("plugin_manifest_digest"), String("plugin_quarantine"), String("replay")] }
         assert(p.tests == want, "{changed}: {p.tests}")
         assert(not p.run_score and not p.run_rig_tests, "{changed} needs no rig run")
     }
     // Every test that builds plugins on the SDK, with the prebuilt fixtures or on its own.
     let sdk = compute_plan([String("plugins/sdk/kit.calx")])
     assert(sdk.run_tests and sdk.test_scope == "subset" and not sdk.run_lockstep, sdk.test_scope)
-    for t in ["plugin_abi", "plugin_loader", "plugin_events", "plugin_spawning", "plugin_boot", "plugin_sdk", "plugin_sdk_content", "plugin_protocol_translate", "plugin_wasm_bundle"] {
+    for t in ["plugin_abi", "plugin_loader", "plugin_events", "plugin_spawning", "plugin_boot", "plugin_sdk", "plugin_sdk_content", "plugin_protocol_translate", "plugin_wasm_bundle", "plugin_java_convert"] {
         assert(sdk.tests.any(|s| s == t), "the SDK should run {t}: {sdk.tests}")
     }
     assert(not sdk.tests.any(|s| s == "anvil" or s == "thread_names"), "the SDK runs plugin tests alone: {sdk.tests}")
@@ -4140,6 +4177,21 @@ fn tests_run_for_the_files_they_read() {
         checked += 1
     }
     assert(checked > 30, "only {checked} files and folders the tests read were found")
+}
+
+@test
+fn java_converter_changes_run_its_tests() {
+    var wanted = java_converter_tests().map(|t| t.trim_prefix("test."))
+    wanted.sort()
+    for changed in ["tools/jar2calcite.calx", "tools/jar2calcite/emit.calx", "tools/jar2calcite/runtime/jrt/lang.calx", "tools/jar2calcite/runtime/classes/core.txt", "tools/jar2calcite/runtime/tests/test_core.calx"] {
+        let p = compute_plan([String(changed)])
+        assert(p.run_ci and p.run_tests and p.test_scope == "subset" and p.tests == wanted, "{changed}: {p.tests}")
+        assert(p.need_wasmtime and not p.run_rig_tests and not p.run_score, "{changed} needs Wasmtime and no rig run")
+    }
+    assert(wanted.contains("plugin_java_convert") and wanted.contains("plugin_java_library") and not wanted.contains("plugin_java_calls"), "the converter's tests: {wanted}")
+    assert(compute_plan([String("src/java/regex.calx")]).tests.contains(String("plugin_java_library")), "the library has java.regex in it")
+    assert(compute_plan([String("src/plugin/sql_engine.calx")]).tests.contains(String("plugin_java_library")), "SQLite's driver is tested on the server's side of it")
+    assert(compute_plan([String("plugins/sdk/abi.calx")]).tests.contains(String("plugin_java_convert")), "a converted plugin is built on the SDK")
 }
 
 @test
@@ -5167,10 +5219,10 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     let calx_bump = compute_pr_plan([String("src/world/anvil.calx")], true)
     assert(calx_bump.run_ci and calx_bump.mode == "full" and calx_bump.test_scope == "all" and calx_bump.score_scope == "all" and not calx_bump.run_debug and not calx_bump.run_stack, "external Calx bump runs full release checks on PR without Debug/Stack")
 
-    // PR touching rig.yml runs full release matrix (4 shards) without blocking on Debug/Stack depth.
+    // PR touching rig.yml runs full release matrix (six shards) without blocking on Debug/Stack depth.
     let wf = compute_pr_plan([String(".github/workflows/rig.yml")], false)
     assert(wf.run_ci and wf.mode == "full" and wf.test_scope == "all" and wf.score_scope == "all", "rig.yml runs full release checks on PR")
-    assert(wf.release_shards == [String("1/4"), String("2/4"), String("3/4"), String("4/4")], "full release tests use 4 shards")
+    assert(wf.release_shards == [String("1/6"), String("2/6"), String("3/6"), String("4/6"), String("5/6"), String("6/6")], "full release tests use 6 shards")
     let matrix = "        shard: [\"{wf.release_shards.join("\", \"")}\"]\n"
     var jobs = 0usize
     for _ in read_text("{root()}/.github/workflows/rig.yml")!!.split(matrix) { jobs += 1 }
@@ -5189,19 +5241,19 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     let main_code = compute_main_push_plan([String("src/world/anvil.calx")])
     assert(main_code.run_ci and main_code.mode == "full" and main_code.run_debug and main_code.run_stack and main_code.test_scope == "all" and main_code.score_scope == "all", "code main push runs full matrix")
 
-    // A smart plan's tests run in the build jobs while they're few, and in four shards of their own
-    // when they take long. Full and main runs always have the four shards. --inline-all, for the jobs
+    // A smart plan's tests run in the build jobs while they're few, and in six shards of their own
+    // when they take long. Full and main runs always have the six shards. --inline-all, for the jobs
     // of an ordinary PR, has none.
     assert(plan_inline_release(anvil_test.run_ci, anvil_test.mode.copy(), anvil_test.release_shards.copy(), false), "1-shard smart PR runs inline")
-    assert(anvil.mode == "smart" and anvil.release_shards.len() == 4, "a smart PR with most of the suite uses 4 shards: {anvil.tests.len()} tests")
-    assert(not plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), false), "a smart PR with 4 shards doesn't run them inline")
+    assert(anvil.mode == "smart" and anvil.release_shards.len() == RELEASE_SHARDS, "a smart PR with most of the suite uses {RELEASE_SHARDS} shards: {anvil.tests.len()} tests")
+    assert(not plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), false), "a smart PR with six shards doesn't run them inline")
     assert(plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), true), "--inline-all keeps a long smart plan inline")
     let two: List<String> = [String("a"), String("b")]
     var split = Map<String, TestWeight>()
     for stem in two { split.insert(stem.copy(), TestWeight { release: RELEASE_SPLIT_MS / 2, debug: 0 }) }
-    assert(plan_release_shards(true, String("subset"), two.copy(), split.copy()).len() == 4, "tests as long as RELEASE_SPLIT_MS get four shards")
+    assert(plan_release_shards(true, String("subset"), two.copy(), split.copy()).len() == RELEASE_SHARDS, "tests as long as RELEASE_SPLIT_MS get six shards")
     assert(plan_release_shards(true, String("subset"), [String("a")], split.copy()).len() == 1, "shorter ones stay in the build jobs")
-    assert(plan_release_shards(true, String("all"), [], split.copy()).len() == 4, "every test gets four shards")
+    assert(plan_release_shards(true, String("all"), [], split.copy()).len() == RELEASE_SHARDS, "every test gets six shards")
     assert(plan_release_shards(false, String("none"), [], split).len() == 1, "no tests need none")
     assert(not plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), false), "full PR keeps separate shards when not forced inline")
     assert(plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), true), "folded PR gate forces full PR inline so Rig gate waits for all tests")

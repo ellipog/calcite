@@ -1,0 +1,234 @@
+/// A player who comes back, for a converted plugin on a live server (CAL-2835): it hears whether they
+/// respawn at their bed, so one that sends everybody else to its own spawn leaves them there, and the
+/// direction it sets is the one they face. In a hardcore world they come back as a spectator, unless a plugin
+/// won't have it.
+module test.plugin_java_respawns
+
+import protocol.play.{ClientboundSetHeldSlot, ClientboundSound, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerLoaded, ServerboundSetCarriedItem}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field boolean refuses
+on PlayerGameModeChangeEvent
+  log "mode", e.getPlayer().getGameMode(), e.getNewGameMode(), e.getCause()
+  if refuses
+    e.setCancelled(true)
+  end
+command refuse
+  refuses = true
+command allow
+  refuses = false
+command hard
+  World w = Bukkit.getWorlds().get(0) as World
+  log "hard", w.isHardcore(), Bukkit.getServer().isHardcore()
+on PlayerRespawnEvent
+  log "back", e.isBedSpawn(), e.isAnchorSpawn(), e.isMissingRespawnBlock(), e.getRespawnReason(), e.getRespawnFlags()
+  if e.getRespawnFlags().isEmpty()
+    e.setRespawnLocation(new Location(e.getPlayer().getWorld(), 5.5, 100.0, 0.5, 45.0f, 10.0f))
+  end
+on PlayerPostRespawnEvent
+  log "there", e.getRespawnReason(), e.getPlayer().isDead(), e.getRespawnedLocation().getX()
+command wake
+  for Player p : Bukkit.getOnlinePlayers()
+    log "asleep", p.isDead(), p.getHealth()
+    p.spigot().respawn()
+    log "awake", p.isDead(), p.getHealth(), p.getLocation().getX(), p.getLocation().getYaw()
+    p.getInventory().setItem(3, new ItemStack(Material.APPLE, 2))
+    p.setLevel(4)
+    p.spigot().respawn()
+  end
+"#
+
+/// Another plugin, which hears of it too, and has them come back higher.
+const OTHER: str = #"
+on PlayerRespawnEvent MONITOR
+  log "also", e.getRespawnReason(), e.getRespawnLocation().getX()
+  if e.getRespawnReason().toString().equals("PLUGIN")
+    e.setRespawnLocation(new Location(e.getPlayer().getWorld(), 6.5, 103.0, 0.5, 90.0f, 0.0f))
+  end
+on PlayerPostRespawnEvent
+  log "back too", e.getRespawnReason(), e.getRespawnedLocation().getX()
+on PlayerTeleportEvent
+  log "a teleport"
+"#
+
+/// Has Ann die and come back, and gives what the plugin logged of it and which way she looks then.
+fn comes_back(s: mut Server, ann: usize) -> (List<String>, String) {
+    s.rig.console("kill Ann")
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    s.rig.tick_n(10)
+    // The rig's client answers a teleport looking south, so this is before it does.
+    let turned = answer_fast(mut s.rig, "data get entity Ann Rotation")
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    s.rig.tick_n(2)
+    s.listen()
+    return (s.log.filter(|l| l.starts_with("[respawns] back ")).map(|l| l.trim_prefix("[respawns] ").copy()), turned)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Respawns.jar")
+    write(jar, plugin_jar("Respawns", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "respawns.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    let other = join(dir.copy(), "Others.jar")
+    write(other, plugin_jar("Others", OTHER))!
+    let theirs = convert(calx, [other], join(plugins, "others.calcite"))
+    assert(not theirs.contains("aren't there") and not theirs.contains("never tells it"), theirs)
+    var s = Server.start(dir.copy(), 2)
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "fill -3 99 -3 8 99 3 stone", "fill -3 100 -3 8 104 3 air", "setblock 1 100 0 red_bed[facing=east,part=foot]", "setblock 2 100 0 red_bed[facing=east,part=head]", "spawnpoint Ann 2 100 0"] { s.rig.console(line) }
+
+    let (bed, _) = comes_back(mut s, ann)
+    s.want(bed == [String("back true false false DEATH [BED_SPAWN]")], "at her bed: {bed}")
+    let near = answer_fast(mut s.rig, "execute positioned 2 100 0 if entity @a[name=Ann,distance=..4]")
+    let sent = answer_fast(mut s.rig, "execute positioned 5.5 100 0.5 if entity @a[name=Ann,distance=..0.1]")
+    let by_it = answer_fast(mut s.rig, "data get entity Ann Pos")
+    s.want(near.contains("passed") and sent.contains("failed"), "she's by it: {by_it}")
+
+    for line in ["setblock 1 100 0 air", "setblock 2 100 0 air", "spawnpoint Ann 2 100 0"] { s.rig.console(line) }
+    let (without, turned) = comes_back(mut s, ann)
+    s.want(without == [String("back false false false DEATH []")], "without one: {without}")
+    let place = answer_fast(mut s.rig, "data get entity Ann Pos")
+    s.want(place.contains("[5.5d, 100.0d, 0.5d]") and turned.contains("45.0f, 10.0f"), "where the plugin says, facing its way: {place} {turned}")
+
+    // A plugin that has her come back goes on with her alive, and what it gives her then is hers.
+    s.rig.console("clear Ann")
+    s.rig.console("kill Ann")
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    s.rig.console("wake")
+    s.rig.tick_n(3)
+    let higher = answer_fast(mut s.rig, "data get entity Ann Pos")
+    let faced = answer_fast(mut s.rig, "data get entity Ann Rotation")
+    s.want(higher.contains("[6.5d, 103.0d, 0.5d]") and faced.contains("90.0f, 0.0f"), "where the other has her: {higher} {faced}")
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    s.rig.tick_n(2)
+    s.listen()
+    let lines: List<str> = [
+        "[respawns] asleep true 0.0",
+        "[respawns] back false false false PLUGIN []",
+        "[respawns] there PLUGIN false 5.5",
+        "[respawns] awake false 20.0 5.5 45.0",
+        // The others hear of it once the call's over, and have a say in where she is.
+        "[others] also PLUGIN 5.5",
+        "[others] back too PLUGIN 6.5",
+    ]
+    let called = s.log.copy()
+    s.want(called == lines.map(|l| String(l)), "in the call: {called}")
+    let items = answer_fast(mut s.rig, "data get entity Ann Inventory")
+    let level = answer_fast(mut s.rig, "data get entity Ann XpLevel")
+    s.want(items.contains("Slot: 3b") and items.contains("minecraft:apple") and level.contains(": 4"), "hers: {items} {level}")
+
+    // The slot she held as she died is hers still, and her client's told of it, as on Paper.
+    s.rig.send(ann, packet(ServerboundSetCarriedItem { slot: 8i16 }, State.Play))
+    s.rig.tick_n(2)
+    _ = s.sent(ann)
+    _ = comes_back(mut s, ann)
+    var held = List<String>()
+    for (name, body) in s.sent(ann) {
+        if name == "respawn" { held.push(name.copy()) }
+        if name == "update_attributes" and not held.is_empty() and held[held.len() - 1] != "attributes" and held.len() < 3 { held.push(String("attributes")) }
+        if name == "set_held_slot" {
+            var r = Reader.new(body.copy())
+            held.push("slot {ClientboundSetHeldSlot.read(mut r)!.slot}")
+        }
+    }
+    s.want(held == [String("respawn"), String("attributes"), String("slot 8")], "told of her slot: {held}")
+    let holds = answer_fast(mut s.rig, "data get entity Ann SelectedItemSlot")
+    s.want(holds.contains(": 8"), "she holds it: {holds}")
+
+    // Into another world she's told her attributes too, before her slot.
+    _ = s.sent(ann)
+    s.rig.console("execute in minecraft:the_nether run tp Ann 0.5 200 0.5")
+    var came = List<String>()
+    for (name, _) in s.sent(ann) {
+        if ["respawn", "container_set_content", "update_attributes", "set_held_slot"].any(|n| name == n) { came.push(name.copy()) }
+    }
+    s.want(came.len() >= 4 and came[..4] == [String("respawn"), String("container_set_content"), String("update_attributes"), String("set_held_slot")], "into the Nether: {came}")
+    s.rig.accept_pending(ann)
+    s.rig.console("execute in minecraft:overworld run tp Ann 5.5 100 0.5")
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+
+    // How far she's gone since her last step counts on over a respawn, as on Paper. With half the knockback she
+    // slides too little for a step in any one death, but not in four.
+    let bob = s.join("Bob")
+    for line in ["tp Bob 8.5 100 2.5", "gamemode creative Bob", "attribute Ann minecraft:knockback_resistance base set 0.5"] { s.rig.console(line) }
+    s.rig.accept_pending(bob)
+    s.rig.tick_n(2)
+    var steps = 0
+    for _ in 0..4 {
+        _ = s.sent(bob)
+        s.rig.console("damage Ann 100 minecraft:player_attack by Bob")
+        s.rig.tick_n(15)
+        for (name, body) in s.sent(bob) {
+            if name != "sound" { continue }
+            var r = Reader.new(body.copy())
+            // A step's the only sound as quiet as this.
+            if ClientboundSound.read(mut r)!.volume < 0.2f32 { steps += 1 }
+        }
+        _ = comes_back(mut s, ann)
+    }
+    s.want(steps > 0 and steps < 4, "heard sliding in some of four deaths: {steps}")
+
+    s.stop()
+    s.all_well()
+    hardcore(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}
+
+/// In a hardcore world, on the same plugins: refused, she lives on as she was, and otherwise she only watches.
+fn hardcore(dir: String) {
+    var s = Server.start(dir, 2, hardcore: true)
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "fill -3 99 -3 8 99 3 stone", "fill -3 100 -3 8 104 3 air", "spawnpoint Ann 2 100 0", "tp Ann 0.5 100 0.5"] { s.rig.console(line) }
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    s.rig.console("hard")
+    s.listen()
+    let hard = s.log.filter(|l| l.contains("] hard ")).map(|l| l.copy())
+    s.want(hard == [String("[respawns] hard true true")], "a hardcore world: {hard}")
+    s.rig.console("refuse")
+    _ = comes_back(mut s, ann)
+    let refused = s.log.filter(|l| l.contains("[respawns] ")).map(|l| l.trim_prefix("[respawns] ").copy())
+    // The mode is the last to change, once everybody has heard that she's back.
+    let order = refused.map(|l| l.split(" ")[0].copy())
+    s.want(order == [String("back"), String("there"), String("mode")], "in this order: {refused}")
+    s.want(refused[refused.len() - 1] == "mode SURVIVAL SPECTATOR HARDCORE_DEATH", "refused: {refused}")
+    let plays = answer_fast(mut s.rig, "execute if entity @a[name=Ann,gamemode=survival]")
+    s.want(plays.contains("passed"), "she plays on: {plays}")
+    s.rig.console("allow")
+    _ = comes_back(mut s, ann)
+    let let_be = s.log.filter(|l| l.contains("[respawns] ")).map(|l| l.trim_prefix("[respawns] ").copy())
+    s.want(let_be == refused, "let be: {let_be}")
+    let watches = answer_fast(mut s.rig, "execute if entity @a[name=Ann,gamemode=spectator]")
+    s.want(watches.contains("passed"), "she only watches: {watches}")
+
+    s.stop()
+    s.all_well()
+}

@@ -23,6 +23,13 @@ import registry.tags.{TagFiles, tag_entries_present}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 
+/// In place of an ingredient, a compound with this has the whole stacks it takes, where a plugin
+/// asked for those and not for their items (CAL-2835). No data pack's ingredient is a compound.
+pub const EXACT: str = "calcite:exact"
+
+/// False in a plugin's smithing recipe whose result doesn't get what its base has (CAL-2839).
+pub const COPIES: str = "calcite:copies"
+
 /// A recipe: its ID, the serializer its `type` names, and its value as its codec read it.
 pub struct Recipe {
     pub id: Identifier
@@ -71,6 +78,8 @@ pub struct Recipes {
     pub asks: bool = false
     /// How the recipe book places each, by its place in `all` (CAL-339).
     pub placings: List<Placing> = List<Placing>()
+    /// The mixes plugins gave the brewing stands, which are no recipes (CAL-2835).
+    pub mixes: List<BrewMix> = List<BrewMix>()
     /// The recipe book's displays of them (CAL-164).
     book: Book = Book()
     // Each recipe's place in `all`, by its whole ID.
@@ -138,6 +147,15 @@ impl RecipeBook {
     pub fn reloaded(self, was: Recipes, now: Recipes) -> RecipeBook {
         var unlogged = List<Entry>()
         return RecipeBook.read(now, self.pack(was), mut unlogged, true)
+    }
+
+    /// The whole IDs of those it knows, in the order they came.
+    pub fn ids(self, book: Recipes) -> List<String> {
+        var out = List<String>()
+        for i in self.known_order {
+            if i < book.all.len() { out.push(book.all[i].id.to_string()) }
+        }
+        return out
     }
 
     /// Whether they know the recipe `id`, `ServerRecipeBook.contains`, as a player predicate's
@@ -214,6 +232,11 @@ impl RecipeBook {
     /// Whether they know the recipe `i`.
     pub fn knows(self, i: usize) -> bool {
         return self.known.contains(i)
+    }
+
+    /// Whether `learn` of the recipe `i` would add it.
+    pub fn is_new(self, recipes: Recipes, i: usize) -> bool {
+        return i < recipes.all.len() and not self.known.contains(i) and not special(recipes.all[i].kind)
     }
 
     /// `addRecipes`' part for the recipe `i` of `recipes`: where they didn't know it and it isn't
@@ -339,11 +362,27 @@ impl RecipeBook {
 /// An ingredient, as `Ingredient` tests a stack: the items it holds, by their whole IDs.
 pub struct Ingredient {
     pub items: Set<String> = Set<String>()
+    /// The very stacks it takes, but for how many, where a plugin asked for those and not for any of
+    /// their items: each by `stack_key` (CAL-2835).
+    pub exact: Set<String>? = none
+}
+
+/// What an exact ingredient knows a stack by: its item, a space, which no ID has, and its
+/// components, whatever its count.
+pub fn stack_key(stack: Tag) -> String {
+    let Tag.Str(id) = field(stack, "id") else return String()
+    let parts = field(stack, "components")
+    let Tag.Compound(m) = parts else return "{id} "
+    return if m.is_empty() { "{id} " } else { "{id} {parts.to_snbt()}" }
 }
 
 impl Ingredient {
     /// `Ingredient.test`: whether `stack` is of one of its items, which nothing isn't.
     pub fn test(self, stack: Tag?) -> bool {
+        if let keys = self.exact {
+            let given = stack else return false
+            return keys.contains(stack_key(given))
+        }
         match stack {
             some(Tag.Compound(m)) => {
                 if not m.contains(String("id")) {
@@ -362,6 +401,19 @@ impl Ingredient {
     pub fn is_empty(self) -> bool {
         return self.items.is_empty()
     }
+
+    /// Whether it takes what the recipe book counted as `counted`: an item's ID, or for one of a
+    /// recipe's exact stacks its `stack_key`.
+    pub fn takes(self, counted: String) -> bool {
+        return if let keys = self.exact { keys.contains(counted) } else { self.items.contains(counted) }
+    }
+}
+
+// The stacks an ingredient a plugin gave whole stacks for takes, or none for any other's.
+fn exact_stacks(ingredient: Tag) -> List<Tag>? {
+    let Tag.Compound(m) = ingredient else return none
+    let Tag.List(stacks) = m.find(EXACT) else return none
+    return some(stacks.copy())
 }
 
 /// How the recipe book places a recipe, its `PlacementInfo` (CAL-339): its ingredients, and for
@@ -387,7 +439,8 @@ pub struct Cutting {
 /// A smithing recipe as a smithing table's menu matches it (CAL-338): its place among the
 /// recipes; whether it's a trim's, `smithing_trim`, rather than a transform's; its template, base
 /// and addition, a transform's template and addition maybe none; and a transform's result, as
-/// `ItemStackTemplate`'s codec writes it, or a trim's pattern, as its holder's codec writes it.
+/// `ItemStackTemplate`'s codec writes it, or a trim's pattern, as its holder's codec writes it; and
+/// whether what it makes has the base's components, as all but a plugin's have.
 pub struct Smithing {
     pub at: usize
     pub trim: bool
@@ -396,6 +449,7 @@ pub struct Smithing {
     pub addition: Ingredient?
     pub result: Tag
     pub pattern: Tag
+    pub copies: bool = true
 }
 
 /// A cooking recipe as a furnace (CAL-336) and `SmeltItemFunction` (D436) match a stack against
@@ -422,12 +476,57 @@ pub struct Brewing {
     pub output: Tag
 }
 
+/// A mix a plugin gave the brewing stands (CAL-2835), Bukkit's `PotionMix`: what it takes and
+/// what each bottle becomes, as a recipe says it, and whether its plugin says of each stack
+/// whether it takes it, as a bottle or as the ingredient, in place of its items.
+pub struct BrewMix {
+    pub recipe: Brewing
+    /// As its plugin gave it, in a recipe's fields.
+    pub data: List<u8>
+    /// Its items are what the slots let in, and an item that's let in needn't be one it takes.
+    pub asks_input: bool
+    pub asks_reagent: bool
+}
+
+/// The same as the server keeps it over a reload of the packs: `data` as a recipe's in a registry.
+pub struct GivenMix {
+    pub id: Identifier
+    pub data: List<u8>
+    pub asks_input: bool
+    pub asks_reagent: bool
+    /// Whether its plugin said what the slots let in where it's asked. Where it didn't, `data` has any
+    /// item in that place.
+    pub lets_input: bool = true
+    pub lets_reagent: bool = true
+}
+
+/// The mixes `given` with the items `r` has, in their order.
+pub fn mixes_in(r: Registries, given: List<GivenMix>) -> List<BrewMix> {
+    if given.is_empty() { return [] }
+    let at = r.find_reloadable(String("recipe")) else return []
+    let i = r.find_builtin(String("item")) else return []
+    var table = Registry.new(r.reloadable[at].name.copy(), false)
+    for mix in given {
+        table.add(mix.id.copy(), none)
+        table.contents.push(mix.data.copy())
+    }
+    var out = List<BrewMix>()
+    for recipe in brewing_in(table, r.builtin[i], RecipeLookup.new(r.builtin[i], r)) {
+        let of = given.position(|m| m.id.to_string() == recipe.id) else continue
+        var kept = recipe.copy()
+        if not given[of].lets_input { kept.input = Ingredient() }
+        if not given[of].lets_reagent { kept.reagent = Ingredient() }
+        out.push(BrewMix { recipe: kept, data: given[of].data.copy(), asks_input: given[of].asks_input, asks_reagent: given[of].asks_reagent })
+    }
+    return out
+}
+
 // The table for menus already contains the packs. For running stations
 // append only the extra recipes to the cooking and brewing lists in Loot.
 // Check both against the same pack IDs, including after a reload.
-fn append_registered(table: mut Registry, packs: Registry, registered: List<(Identifier, List<u8>)>, logs: mut List<Entry>) {
+fn append_registered(table: mut Registry, packs: Registry, registered: List<(Identifier, List<u8>)>, taken: Set<String>, logs: mut List<Entry>) {
     for (id, raw) in registered {
-        if packs.id(id) != none {
+        if packs.id(id) != none and not taken.contains(id.to_string()) {
             logs.push(Entry.warn("Skipped plugin recipe {id.to_string()} because a data pack supplies it"))
             continue
         }
@@ -436,12 +535,12 @@ fn append_registered(table: mut Registry, packs: Registry, registered: List<(Ide
     }
 }
 
-pub fn registered_stations(r: Registries, registered: List<(Identifier, List<u8>)>) -> (List<Cooking>, List<Brewing>) {
+pub fn registered_stations(r: Registries, registered: List<(Identifier, List<u8>)>, taken: Set<String>) -> (List<Cooking>, List<Brewing>) {
     let at = r.find_reloadable(String("recipe")) else return ([], [])
     let i = r.find_builtin(String("item")) else return ([], [])
     var table = Registry.new(r.reloadable[at].name.copy(), false)
     var ignored = List<Entry>()
-    append_registered(mut table, r.reloadable[at], registered, mut ignored)
+    append_registered(mut table, r.reloadable[at], registered, taken, mut ignored)
     let lookup = RecipeLookup.new(r.builtin[i], r)
     return (cooking_in(table, r.builtin[i], lookup), brewing_in(table, r.builtin[i], lookup))
 }
@@ -603,6 +702,26 @@ impl Wire for Stonecutting {
 }
 
 impl Recipes {
+    /// Puts the plugins' mixes for brewing stands with them (CAL-2835). The items of those are let in a
+    /// stand's slots, and clients are told of it as of the recipes'.
+    pub fn add_mixes(mut self, r: Registries, mixes: own List<BrewMix>) {
+        if mixes.is_empty() { return }
+        let at = r.find_builtin(String("item")) else return
+        for set in mut self.item_sets {
+            if set.0.path != "brewing_input" and set.0.path != "brewing_reagent" { continue }
+            let of_bottles = set.0.path == "brewing_input"
+            for mix in mixes {
+                let taken = if of_bottles { mix.recipe.input.items.copy() } else { mix.recipe.reagent.items.copy() }
+                for item in taken {
+                    let id = parsed(item) else continue
+                    if let n = r.builtin[at].id(id) { set.1.push(n) }
+                }
+            }
+            set.1 = distinct(set.1)
+        }
+        self.mixes = mixes
+    }
+
     /// Whether the recipe `i` is special, `Recipe.isSpecial`, which the recipe book doesn't keep
     /// (CAL-164).
     pub fn is_special(self, i: usize) -> bool {
@@ -614,17 +733,28 @@ impl Recipes {
     pub fn of(r: Registries, streams: Streams, logs: mut List<Entry>) -> Recipes {
         let at = r.find_reloadable(String("recipe")) else return Recipes()
         let i = r.find_builtin(String("item")) else return Recipes()
-        return made(r.reloadable[at], r.builtin[i], r, streams, mut logs)
+        return made(r.reloadable[at], r.builtin[i], r, streams, mut logs, Set<String>())
     }
 
     /// Append the successful plugin declarations before building the grid indexes
     /// and client displays. Data packs keep priority even after a pack reload.
-    pub fn with_registered(r: Registries, streams: Streams, logs: mut List<Entry>, registered: List<(Identifier, List<u8>)>) -> Recipes {
+    /// `taken` are the packs' recipes a plugin took away, by their whole IDs (CAL-2835).
+    pub fn with_registered(r: Registries, streams: Streams, logs: mut List<Entry>, registered: List<(Identifier, List<u8>)>, taken: Set<String>) -> Recipes {
         let at = r.find_reloadable(String("recipe")) else return Recipes()
         let i = r.find_builtin(String("item")) else return Recipes()
         var table = r.reloadable[at].copy()
-        append_registered(mut table, r.reloadable[at], registered, mut logs)
-        return made(table, r.builtin[i], r, streams, mut logs, plugin_start: some(r.reloadable[at].entries.len()))
+        append_registered(mut table, r.reloadable[at], registered, taken, mut logs)
+        return made(table, r.builtin[i], r, streams, mut logs, taken, plugin_start: some(r.reloadable[at].entries.len()))
+    }
+
+    /// Only the recipes `added`, as `with_registered` would have them among the packs' (CAL-2839).
+    pub fn of_plugins(r: Registries, added: List<(Identifier, List<u8>)>) -> Recipes {
+        let i = r.find_builtin(String("item")) else return Recipes()
+        let packs = Registry.new(Identifier.parse("recipe")!, false)
+        var table = packs.copy()
+        var ignored = List<Entry>()
+        append_registered(mut table, packs, added, Set<String>(), mut ignored)
+        return made(table, r.builtin[i], r, Streams.new(), mut ignored, Set<String>(), plugin_start: some(0))
     }
 
     /// The recipe of the whole ID `id`, by its place in `all`, `RecipeManager.byKey`.
@@ -900,12 +1030,14 @@ impl RecipeLookup {
 
 // The recipes of `registry`, with what clients are sent of them, against the item registry
 // `items`.
-fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, logs: mut List<Entry>, plugin_start: usize? = none) -> Recipes {
+fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, logs: mut List<Entry>, taken: Set<String>, plugin_start: usize? = none) -> Recipes {
     let lookup = RecipeLookup.new(items, r)
     var out = Recipes()
     let count = registry.entries.len().min(registry.contents.len())
+    let packs = plugin_start ?? count
     out.all.reserve(count)
     for k in 0..count {
+        if k < packs and not taken.is_empty() and taken.contains(registry.entries[k].to_string()) { continue }
         var pos: usize = 0
         var accounter = Accounter.unlimited()
         let value = match read_any(registry.contents[k], mut pos, mut accounter) {
@@ -913,7 +1045,7 @@ fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, lo
             err(_) => continue,
         }
         let kind = text(field(value, "type"))
-        let from_plugin = k >= (plugin_start ?? count)
+        let from_plugin = k >= packs
         if from_plugin {
             // Plugins load before the synced registries. Check the pattern
             // on each rebuild, before publishing a match or a client display.
@@ -975,7 +1107,7 @@ fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, lo
         if recipe.kind == "minecraft:smithing_transform" or recipe.kind == "minecraft:smithing_trim" {
             let template = field(recipe.value, "template")
             let addition = field(recipe.value, "addition")
-            smithing.push(Smithing { at: k, trim: recipe.kind == "minecraft:smithing_trim", template: if template == Tag.End { none } else { some(ingredient_of(template, items, lookup)) }, base: ingredient_of(field(recipe.value, "base"), items, lookup), addition: if addition == Tag.End { none } else { some(ingredient_of(addition, items, lookup)) }, result: field(recipe.value, "result"), pattern: field(recipe.value, "pattern") })
+            smithing.push(Smithing { at: k, trim: recipe.kind == "minecraft:smithing_trim", template: if template == Tag.End { none } else { some(ingredient_of(template, items, lookup)) }, base: ingredient_of(field(recipe.value, "base"), items, lookup), addition: if addition == Tag.End { none } else { some(ingredient_of(addition, items, lookup)) }, result: field(recipe.value, "result"), pattern: field(recipe.value, "pattern"), copies: field(recipe.value, COPIES) != Tag.Byte(0) })
         }
     }
     for s in 0..keys.len() {
@@ -1281,7 +1413,7 @@ fn recipe_displays(recipe: Recipe, items: Registry, lookup: RecipeLookup, stream
             if cell == Tag.End {
                 slot_kind(lookup, "empty", mut w)
             } else {
-                ingredient_display(cell, items, lookup, mut w)
+                ingredient_display(cell, items, lookup, streams, r, mut w)
             }
         }
         write_display(field(recipe.value, "result"), items, lookup, streams, r, mut w)
@@ -1296,7 +1428,7 @@ fn recipe_displays(recipe: Recipe, items: Registry, lookup: RecipeLookup, stream
         }
         w.count(ingredients.len())
         for ingredient in ingredients {
-            ingredient_display(ingredient, items, lookup, mut w)
+            ingredient_display(ingredient, items, lookup, streams, r, mut w)
         }
         write_display(field(recipe.value, "result"), items, lookup, streams, r, mut w)
         item_display("minecraft:crafting_table", lookup, mut w)
@@ -1316,9 +1448,9 @@ fn recipe_displays(recipe: Recipe, items: Registry, lookup: RecipeLookup, stream
             var w = Writer.new()
             display_kind(lookup, "crafting_shapeless", mut w)
             w.varint(count + 1)
-            ingredient_display(input, items, lookup, mut w)
+            ingredient_display(input, items, lookup, streams, r, mut w)
             for _ in 0..count {
-                ingredient_display(material, items, lookup, mut w)
+                ingredient_display(material, items, lookup, streams, r, mut w)
             }
             let size = if added { count + base } else { base }
             transmuted_display(result, input, size, items, lookup, streams, r, mut w)
@@ -1332,11 +1464,11 @@ fn recipe_displays(recipe: Recipe, items: Registry, lookup: RecipeLookup, stream
         w.varint(2)
         let target = field(recipe.value, "target")
         let dye = field(recipe.value, "dye")
-        ingredient_display(target, items, lookup, mut w)
-        dyes_display(dye, items, lookup, mut w)
+        ingredient_display(target, items, lookup, streams, r, mut w)
+        dyes_display(dye, items, lookup, streams, r, mut w)
         slot_kind(lookup, "dyed", mut w)
-        dyes_display(dye, items, lookup, mut w)
-        ingredient_display(target, items, lookup, mut w)
+        dyes_display(dye, items, lookup, streams, r, mut w)
+        ingredient_display(target, items, lookup, streams, r, mut w)
         item_display("minecraft:crafting_table", lookup, mut w)
         out.push(finished(w, mut problems))
     } else if recipe.kind == "minecraft:crafting_imbue" {
@@ -1350,9 +1482,9 @@ fn recipe_displays(recipe: Recipe, items: Registry, lookup: RecipeLookup, stream
         for n in 0..9 {
             if n == 4 {
                 slot_kind(lookup, "with_any_potion", mut w)
-                ingredient_display(source, items, lookup, mut w)
+                ingredient_display(source, items, lookup, streams, r, mut w)
             } else {
-                ingredient_display(material, items, lookup, mut w)
+                ingredient_display(material, items, lookup, streams, r, mut w)
             }
         }
         slot_kind(lookup, "with_any_potion", mut w)
@@ -1371,7 +1503,7 @@ fn recipe_displays(recipe: Recipe, items: Registry, lookup: RecipeLookup, stream
         }
         var w = Writer.new()
         display_kind(lookup, "furnace", mut w)
-        ingredient_display(field(recipe.value, "ingredient"), items, lookup, mut w)
+        ingredient_display(field(recipe.value, "ingredient"), items, lookup, streams, r, mut w)
         slot_kind(lookup, "any_fuel", mut w)
         write_display(field(recipe.value, "result"), items, lookup, streams, r, mut w)
         item_display(station, lookup, mut w)
@@ -1387,28 +1519,28 @@ fn recipe_displays(recipe: Recipe, items: Registry, lookup: RecipeLookup, stream
     } else if recipe.kind == "minecraft:stonecutting" {
         var w = Writer.new()
         display_kind(lookup, "stonecutter", mut w)
-        ingredient_display(field(recipe.value, "ingredient"), items, lookup, mut w)
+        ingredient_display(field(recipe.value, "ingredient"), items, lookup, streams, r, mut w)
         write_display(field(recipe.value, "result"), items, lookup, streams, r, mut w)
         item_display("minecraft:stonecutter", lookup, mut w)
         out.push(finished(w, mut problems))
     } else if recipe.kind == "minecraft:smithing_transform" {
         var w = Writer.new()
         display_kind(lookup, "smithing", mut w)
-        optional_display(field(recipe.value, "template"), items, lookup, mut w)
-        ingredient_display(field(recipe.value, "base"), items, lookup, mut w)
-        optional_display(field(recipe.value, "addition"), items, lookup, mut w)
+        optional_display(field(recipe.value, "template"), items, lookup, streams, r, mut w)
+        ingredient_display(field(recipe.value, "base"), items, lookup, streams, r, mut w)
+        optional_display(field(recipe.value, "addition"), items, lookup, streams, r, mut w)
         write_display(field(recipe.value, "result"), items, lookup, streams, r, mut w)
         item_display("minecraft:smithing_table", lookup, mut w)
         out.push(finished(w, mut problems))
     } else if recipe.kind == "minecraft:smithing_trim" {
         var w = Writer.new()
         display_kind(lookup, "smithing", mut w)
-        ingredient_display(field(recipe.value, "template"), items, lookup, mut w)
-        ingredient_display(field(recipe.value, "base"), items, lookup, mut w)
-        ingredient_display(field(recipe.value, "addition"), items, lookup, mut w)
+        ingredient_display(field(recipe.value, "template"), items, lookup, streams, r, mut w)
+        ingredient_display(field(recipe.value, "base"), items, lookup, streams, r, mut w)
+        ingredient_display(field(recipe.value, "addition"), items, lookup, streams, r, mut w)
         slot_kind(lookup, "smithing_trim", mut w)
-        ingredient_display(field(recipe.value, "base"), items, lookup, mut w)
-        ingredient_display(field(recipe.value, "addition"), items, lookup, mut w)
+        ingredient_display(field(recipe.value, "base"), items, lookup, streams, r, mut w)
+        ingredient_display(field(recipe.value, "addition"), items, lookup, streams, r, mut w)
         // Its pattern's holder, by its ID or given in full, `TrimPattern.STREAM_CODEC` (CAL-702).
         streams.write_trim_pattern(field(recipe.value, "pattern"), r, mut w)
         item_display("minecraft:smithing_table", lookup, mut w)
@@ -1444,25 +1576,32 @@ fn slot_kind(lookup: RecipeLookup, kind: str, w: mut Writer) {
 
 // `Ingredient.display` of `ingredient`, a `TagSlotDisplay` of its holder set, its tag or its
 // items.
-fn ingredient_display(ingredient: Tag, items: Registry, lookup: RecipeLookup, w: mut Writer) {
+fn ingredient_display(ingredient: Tag, items: Registry, lookup: RecipeLookup, streams: Streams, r: Registries, w: mut Writer) {
+    if let stacks = exact_stacks(ingredient) {
+        // Exact stacks are shown with their names and looks, by turns.
+        slot_kind(lookup, "composite", mut w)
+        w.count(stacks.len())
+        for stack in stacks { write_display(stack, items, lookup, streams, r, mut w) }
+        return
+    }
     slot_kind(lookup, "tag", mut w)
     write_ingredient_in(ingredient, items, lookup, mut w)
 }
 
 // `Ingredient.optionalIngredientToDisplay`: an ingredient's display, or `Empty` where there's
 // none.
-fn optional_display(ingredient: Tag, items: Registry, lookup: RecipeLookup, w: mut Writer) {
+fn optional_display(ingredient: Tag, items: Registry, lookup: RecipeLookup, streams: Streams, r: Registries, w: mut Writer) {
     if ingredient == Tag.End {
         slot_kind(lookup, "empty", mut w)
         return
     }
-    ingredient_display(ingredient, items, lookup, mut w)
+    ingredient_display(ingredient, items, lookup, streams, r, mut w)
 }
 
 // A dye recipe's dyes, those of `dye` with the `minecraft:dye` component, `OnlyWithComponent`.
-fn dyes_display(dye: Tag, items: Registry, lookup: RecipeLookup, w: mut Writer) {
+fn dyes_display(dye: Tag, items: Registry, lookup: RecipeLookup, streams: Streams, r: Registries, w: mut Writer) {
     slot_kind(lookup, "only_with_component", mut w)
-    ingredient_display(dye, items, lookup, mut w)
+    ingredient_display(dye, items, lookup, streams, r, mut w)
     match lookup.dye_component {
         some(n) => w.varint(n),
         none => w.refuse(String("no data component type minecraft:dye")),
@@ -1591,6 +1730,11 @@ fn crafting_of(at: usize, kind: String, value: Tag, items: Registry, lookup: Rec
 // The ingredient `ingredient`, as its codec writes it, with its items' whole IDs.
 fn ingredient_of(ingredient: Tag, items: Registry, lookup: RecipeLookup) -> Ingredient {
     var out = Ingredient()
+    if let stacks = exact_stacks(ingredient) {
+        var keys = Set<String>()
+        for stack in stacks { keys.insert(stack_key(stack)) }
+        out.exact = some(keys)
+    }
     for n in item_ids_in(ingredient, items, lookup) {
         if n >= 0 and usize.wrap(n) < lookup.item_names.len() {
             out.items.insert(lookup.item_names[usize.wrap(n)].copy())
@@ -1706,6 +1850,13 @@ fn item_ids_in(ingredient: Tag, items: Registry, lookup: RecipeLookup) -> List<i
             for one in list {
                 for n in item_ids_in(one, items, lookup) {
                     out.push(n)
+                }
+            }
+        },
+        Tag.Compound(_) => {
+            for stack in exact_stacks(ingredient) ?? List<Tag>() {
+                for n in item_ids_in(field(stack, "id"), items, lookup) {
+                    if not out.contains(n) { out.push(n) }
                 }
             }
         },

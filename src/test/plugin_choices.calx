@@ -1,0 +1,516 @@
+/// Checks the events of what players pick and of what hoppers and composters do with items (CAL-2839) on a
+/// live server, natively and on Wasmtime: an item in a bundle, a loom's pattern, a stonecutter's recipe, a
+/// lectern's book and its page, a new map, the middle mouse button, armor put on by using it, the recipe
+/// book, items that cool down, a merchant's payments, hoppers that look for containers and through them,
+/// and composters. The plugin only looks at first, then cancels, and then changes what it may.
+module test.plugin_choices
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundContainerButtonClick, ServerboundInteract, ServerboundPickItemFromBlock, ServerboundPlaceRecipe, ServerboundRecipeBookChangeSettings, ServerboundSelectBundleItem, ServerboundSelectTrade, ServerboundUseItemOn}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, click_slot, load_vanilla_data_for, named, open_server, packet, stopped, use_item}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.menu.{QUICK_MOVE}
+import world.pos.{BlockPos}
+
+// What it does goes by the block below the middle of the world: red concrete cancels, and blue concrete
+// changes what the event lets a plugin change.
+const CHOOSER: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "chooser", api: "1.27")
+pub struct Chooser {
+    bundle: Bundle
+    trade: Trade
+    transfer: Transfer
+    search: Search
+    cooldown: Cooldown
+    loom: Loom
+    cut: Cut
+    page: Page
+    insert: Insert
+    fill: Fill
+    pick: Pick
+    swap: Swap
+    place: Place
+    settings: Settings
+    compost: Compost
+    loaded: Loaded
+}
+
+fn short(tag: Tag) -> String {
+    if let Tag.Compound(of) = tag {
+        if let Tag.String(id) = of.find("id") {
+            let count = if let n = of.find("count") { n.as_int() ?? 1 } else { 1 }
+            return "{count}x{id.trim_prefix("minecraft:")}"
+        }
+    }
+    if let Tag.String(text) = tag { return text.trim_prefix("minecraft:").copy() }
+    return tag.to_snbt()
+}
+
+// Logs it, cancels it where there's red concrete, and says whether it's to be changed.
+fn told(ctx: RegionCtx, what: str, e: Event, can_cancel: bool = true) -> bool ! AbiError {
+    var parts: List<String> = []
+    for (name, value) in e.fields {
+        if ["player", "world", "info", "entity"].any(|n| name == n) { continue }
+        parts.push("{name}={short(value)}")
+    }
+    parts.sort()
+    try ctx.log(LOG_LEVEL_INFO, "{what} {parts.join(" ")}")
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let mark = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: 0, y: -62, z: 0 }))
+    if can_cancel and mark == "minecraft:red_concrete" { try Event.cancel(ctx, true) }
+    return mark == "minecraft:blue_concrete"
+}
+
+fn put(ctx: RegionCtx, name: str, snbt: str) ! AbiError {
+    let ok(tag) = parse_snbt(snbt) else fail AbiError { code: -1 }
+    try ctx.event_set_field(name, to_bytes(tag))
+}
+
+@on("bundle_select")
+pub fn bundle(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = try told(ctx, "bundle_select", e, false)
+}
+
+@on("trade_result")
+pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = try told(ctx, "trade_result", e, false)
+}
+
+@on("hopper_transfer")
+pub fn transfer(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "hopper_transfer", e, false) { try put(ctx, "blocked", "[0]") }
+}
+
+@on("hopper_search")
+pub fn search(ctx: RegionCtx, e: Event) ! AbiError {
+    if (try told(ctx, "hopper_search", e, false)) and e.get<bool>("pushes") == some(false) { try put(ctx, "found", "\{pos:[I;8,-60,-8]\}") }
+}
+
+@on("item_cooldown")
+pub fn cooldown(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "item_cooldown", e) { try put(ctx, "ticks", "60") }
+}
+
+@on("loom_select")
+pub fn loom(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "loom_select", e) { try put(ctx, "pattern", "\"minecraft:creeper\"") }
+}
+
+@on("stonecutter_select")
+pub fn cut(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "stonecutter_select", e) { try put(ctx, "recipe", "\"minecraft:stone_bricks_from_stone_stonecutting\"") }
+}
+
+@on("lectern_page")
+pub fn page(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "lectern_page", e) { try put(ctx, "to", "3") }
+}
+
+@on("lectern_insert")
+pub fn insert(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "lectern_insert", e) { try put(ctx, "item", "\{id:'minecraft:written_book',count:1\}") }
+}
+
+@on("map_fill")
+pub fn fill(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "map_fill", e, false) { try put(ctx, "map", "\{id:'minecraft:diamond',count:1\}") }
+}
+
+@on("item_pick")
+pub fn pick(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "item_pick", e) { try put(ctx, "to", "8") }
+}
+
+@on("equipment_swap")
+pub fn swap(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = try told(ctx, "equipment_swap", e)
+}
+
+@on("recipe_place")
+pub fn place(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "recipe_place", e) { try put(ctx, "all", "1b") }
+}
+
+@on("recipe_book_settings")
+pub fn settings(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = try told(ctx, "recipe_book_settings", e, false)
+}
+
+@on("player_loaded")
+pub fn loaded(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = try told(ctx, "player_loaded", e, false)
+}
+
+@on("compost")
+pub fn compost(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "compost", e, e.fields.contains("player")) { try put(ctx, "levels", "3") }
+}
+"#
+
+// What the server's process says of each thing that's wrong, all of which it tells at once.
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+// The server, and the recipe book's number of oak planks.
+fn started(dir: String, wasm: bool) -> (Rig, i32) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("chooser")] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    var planks = -1
+    for n in 0..20000 {
+        let i = v.recipes.value.display_recipe(n) else break
+        if v.recipes.value.all[i].id.to_string() == "minecraft:oak_planks" {
+            planks = n
+            break
+        }
+    }
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return (Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }, planks)
+}
+
+// What the plugin said since the last time.
+fn said(rig: mut Rig) -> List<String> {
+    var lines: List<String> = []
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => lines.push(text.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return lines
+}
+
+// That the plugin just heard of `line`, or of nothing that starts with `kind` where it's empty.
+fn heard(rig: mut Rig, kind: str, line: str, about: str) {
+    let of_it = said(mut rig).filter(|l| l.starts_with("{kind} "))
+    let right = if line == "" { of_it.is_empty() } else { of_it.any(|l| l == "{kind} {line}") }
+    check(right, "{about}: heard {of_it}, not {kind} {line}")
+}
+
+fn holds(rig: mut Rig, what: String, about: str, want: bool = true) {
+    let got = answer(mut rig, "execute if {what}")
+    check(got.contains("Test passed") == want, "{about}: {what} is {got}, not {want}")
+}
+
+const MODES: [str; 3] = ["look", "stop", "change"]
+
+fn set_mode(rig: mut Rig, mode: str) {
+    let block = match mode { "stop" => "red_concrete", "change" => "blue_concrete", _ => "white_concrete" }
+    rig.console("setblock 0 -62 0 minecraft:{block}")
+    rig.console(String("clear Steve"))
+    rig.tick_n(2)
+    _ = said(mut rig)
+}
+
+fn give(rig: mut Rig, slot: str, item: String) {
+    rig.console("item replace entity Steve {slot} with minecraft:{item}")
+    rig.tick_n(2)
+}
+
+fn use_block(rig: mut Rig, steve: usize, at: (i32, i32, i32), sequence: i32) {
+    rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: at.0, y: at.1, z: at.2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play))
+    rig.tick_n(3)
+}
+
+fn quick_move(rig: mut Rig, steve: usize, slot: i16) {
+    let (menu, state) = (rig.clients[steve].container, rig.clients[steve].state_id)
+    rig.send(steve, click_slot(menu, state, slot, 0, QUICK_MOVE))
+    rig.tick_n(2)
+}
+
+fn press(rig: mut Rig, steve: usize, button: i32) {
+    let menu = rig.clients[steve].container
+    rig.send(steve, packet(ServerboundContainerButtonClick { container_id: menu, button_id: button }, State.Play))
+    rig.tick_n(2)
+}
+
+// The menu's gone, with what was in it.
+fn shut(rig: mut Rig) {
+    rig.console(String("tp Steve 0.5 -60 40.5"))
+    rig.tick_n(3)
+    rig.accept_pending(0)
+    rig.console(String("tp Steve 0.5 -60 0.5"))
+    rig.tick_n(3)
+    rig.accept_pending(0)
+    rig.console(String("clear Steve"))
+    rig.tick_n(2)
+}
+
+fn exercise(dir: String, runtime: String) {
+    let (server, planks) = started(dir, runtime == "wasm")
+    var rig = server
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule advance_weather false", "gamerule random_tick_speed 0", "time set noon", "forceload add -16 -16 15 47"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    for c in ["op Steve", "gamemode survival Steve", "tp Steve 0.5 -60 0.5"] { rig.console(String(c)) }
+    rig.accept_pending(steve)
+    rig.tick_n(65)
+    heard(mut rig, "player_loaded", "timeout=0b", "a client that says it has loaded")
+    rig.send(steve, named(String("player_loaded"), Writer.new()))
+    rig.tick_n(2)
+    heard(mut rig, "player_loaded", "", "one the server didn't wait for any more")
+    rig.console(String("kill Steve"))
+    rig.tick_n(3)
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(3)
+    rig.accept_pending(steve)
+    rig.tick_n(65)
+    heard(mut rig, "player_loaded", "timeout=1b", "one who came back to life and doesn't say it has loaded")
+    rig.console(String("tp Steve 0.5 -60 0.5"))
+    rig.tick_n(3)
+    rig.accept_pending(steve)
+    rig.tick_n(65)
+    heard(mut rig, "player_loaded", "", "once is enough")
+    for mode in MODES {
+        in_hand(mut rig, steve, mode)
+        in_menus(mut rig, steve, mode, planks)
+        on_lecterns(mut rig, steve, mode)
+        by_hoppers(mut rig, steve, mode)
+    }
+    trading(mut rig, steve)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: bundles, looms, stonecutters, lecterns, maps, picked blocks, armor, the recipe book, cooldowns, trades, hoppers and composters")
+}
+
+// What's used in the hand, the recipe book's settings and the middle mouse button.
+fn in_hand(rig: mut Rig, steve: usize, mode: str) {
+    set_mode(mut rig, mode)
+    give(mut rig, "container.9", String("bundle[bundle_contents=[\{id:'minecraft:stone',count:3\},\{id:'minecraft:dirt',count:2\}]]"))
+    rig.send(steve, packet(ServerboundSelectBundleItem { slot_id: 9, selected_item_index: 1 }, State.Play))
+    rig.tick_n(2)
+    heard(mut rig, "bundle_select", "from=-1 item=1xbundle slot=9 to=1", "the second item")
+    rig.send(steve, packet(ServerboundSelectBundleItem { slot_id: 9, selected_item_index: -1 }, State.Play))
+    rig.tick_n(2)
+    heard(mut rig, "bundle_select", "from=1 item=1xbundle slot=9 to=-1", "none any more")
+
+    give(mut rig, "weapon.mainhand", String("ender_pearl 5"))
+    rig.send(steve, use_item(1, 0.0f32, 80.0f32))
+    rig.tick_n(3)
+    heard(mut rig, "item_cooldown", "group=ender_pearl item=ender_pearl ticks=20", "a pearl")
+    rig.tick_n(5)
+    rig.send(steve, use_item(2, 0.0f32, 80.0f32))
+    rig.tick_n(3)
+    heard(mut rig, "item_cooldown", if mode == "stop" { "group=ender_pearl item=ender_pearl ticks=20" } else { "" }, "another one soon after")
+    rig.tick_n(25)
+    rig.send(steve, use_item(3, 0.0f32, 80.0f32))
+    rig.tick_n(3)
+    heard(mut rig, "item_cooldown", if mode == "change" { "" } else { "group=ender_pearl item=ender_pearl ticks=20" }, "a while later")
+    rig.tick_n(65)
+    rig.accept_pending(steve)
+    rig.console(String("tp Steve 0.5 -60 0.5"))
+    rig.console(String("effect give Steve minecraft:instant_health 1 5"))
+    rig.tick_n(3)
+    rig.accept_pending(steve)
+
+    give(mut rig, "weapon.mainhand", String("map 1"))
+    rig.send(steve, use_item(4, 0.0f32, 0.0f32))
+    rig.tick_n(3)
+    heard(mut rig, "map_fill", "item=1xmap map=1xfilled_map", "a new map")
+    holds(mut rig, "items entity Steve weapon.mainhand minecraft:{if mode == "change" { "diamond" } else { "filled_map" }}", "what's in their hand then")
+
+    rig.console(String("item replace entity Steve armor.head with minecraft:leather_helmet"))
+    give(mut rig, "weapon.mainhand", String("iron_helmet"))
+    rig.send(steve, use_item(5, 0.0f32, 0.0f32))
+    rig.tick_n(3)
+    heard(mut rig, "equipment_swap", "item=1xiron_helmet slot=head worn=1xleather_helmet", "a helmet")
+    holds(mut rig, String("items entity Steve armor.head minecraft:iron_helmet"), "it's worn", mode != "stop")
+    holds(mut rig, String("items entity Steve weapon.mainhand minecraft:iron_helmet"), "it's in the hand", mode == "stop")
+
+    rig.send(steve, packet(ServerboundRecipeBookChangeSettings { book_type: 2, is_open: true, is_filtering: mode == "stop" }, State.Play))
+    rig.tick_n(2)
+    heard(mut rig, "recipe_book_settings", if mode == "stop" { "book=blast_furnace filtering=1b open=1b" } else { "book=blast_furnace filtering=0b open=1b" }, "the recipe book")
+
+    rig.console(String("setblock 2 -60 0 minecraft:stone"))
+    give(mut rig, "weapon.mainhand", String("air"))
+    give(mut rig, "container.20", String("stone 7"))
+    rig.send(steve, packet(ServerboundPickItemFromBlock { pos: BlockPos { x: 2, y: -60, z: 0 }, include_data: false }, State.Play))
+    rig.tick_n(2)
+    heard(mut rig, "item_pick", "data=0b from=20 item=1xstone pos=[I;2,-60,0] to=0", "a picked block")
+    let at = match mode { "stop" => "container.20", "change" => "hotbar.8", _ => "hotbar.0" }
+    holds(mut rig, "items entity Steve {at} minecraft:stone", "where it is then")
+    rig.console(String("item replace entity Steve hotbar.8 with minecraft:air"))
+}
+
+// A loom, a stonecutter and the grid in the inventory.
+fn in_menus(rig: mut Rig, steve: usize, mode: str, planks: i32) {
+    set_mode(mut rig, mode)
+    rig.console(String("setblock 2 -60 2 minecraft:loom"))
+    rig.console(String("setblock 2 -60 1 minecraft:stonecutter"))
+    give(mut rig, "container.9", String("white_banner"))
+    give(mut rig, "container.10", String("red_dye"))
+    use_block(mut rig, steve, (2, -60, 2), 6)
+    quick_move(mut rig, steve, 4)
+    quick_move(mut rig, steve, 5)
+    _ = said(mut rig)
+    press(mut rig, steve, 1)
+    let picked = said(mut rig).filter(|l| l.starts_with("loom_select pattern="))
+    check(picked.len() == 1, "a pattern: heard {picked}")
+    quick_move(mut rig, steve, 3)
+    holds(mut rig, String("items entity Steve container.* minecraft:white_banner[minecraft:banner_patterns]"), "a banner is woven", mode != "stop")
+    holds(mut rig, String("items entity Steve container.* minecraft:white_banner[minecraft:banner_patterns=[\{pattern:'minecraft:creeper',color:'red'\}]]"), "with the plugin's pattern", mode == "change")
+    shut(mut rig)
+
+    give(mut rig, "container.9", String("stone"))
+    use_block(mut rig, steve, (2, -60, 1), 7)
+    quick_move(mut rig, steve, 2)
+    _ = said(mut rig)
+    press(mut rig, steve, 0)
+    let cut = said(mut rig).filter(|l| l.starts_with("stonecutter_select recipe="))
+    check(cut.len() == 1 and cut[0] != "stonecutter_select recipe=stone_bricks_from_stone_stonecutting", "a recipe: heard {cut}")
+    quick_move(mut rig, steve, 1)
+    holds(mut rig, String("items entity Steve container.* *"), "something's cut", mode != "stop")
+    holds(mut rig, String("items entity Steve container.* minecraft:stone_bricks"), "by the plugin's recipe", mode == "change")
+    shut(mut rig)
+
+    rig.console(String("recipe give Steve minecraft:oak_planks"))
+    give(mut rig, "container.9", String("oak_log 5"))
+    _ = said(mut rig)
+    rig.send(steve, packet(ServerboundPlaceRecipe { container_id: 0, recipe: planks, use_max: false }, State.Play))
+    rig.tick_n(2)
+    heard(mut rig, "recipe_place", "all=0b recipe=oak_planks", "a click in the recipe book")
+    holds(mut rig, String("items entity Steve player.crafting.* minecraft:oak_log"), "logs in the grid", mode != "stop")
+    holds(mut rig, String("items entity Steve container.* minecraft:oak_log"), "some left", mode != "change")
+    shut(mut rig)
+    rig.console(String("item replace entity Steve player.crafting.0 with minecraft:air"))
+}
+
+// A book put on a lectern, and its pages.
+fn on_lecterns(rig: mut Rig, steve: usize, mode: str) {
+    set_mode(mut rig, mode)
+    rig.console(String("setblock -2 -60 0 minecraft:air"))
+    rig.console(String("setblock -2 -60 0 minecraft:lectern"))
+    give(mut rig, "weapon.mainhand", String("writable_book[writable_book_content=\{pages:['a','b','c','d','e']\}]"))
+    use_block(mut rig, steve, (-2, -60, 0), 8)
+    heard(mut rig, "lectern_insert", "item=1xwritable_book pos=[I;-2,-60,0]", "a book")
+    holds(mut rig, String("block -2 -60 0 minecraft:lectern[has_book=true]"), "it's on the lectern", mode != "stop")
+    holds(mut rig, String("items entity Steve weapon.mainhand minecraft:writable_book"), "it's in the hand", mode == "stop")
+    let book = answer(mut rig, String("data get block -2 -60 0 Book.id"))
+    check(book.contains("written_book") == (mode == "change"), "the book on the lectern in {mode}: {book}")
+
+    rig.console(String("setblock -2 -60 0 minecraft:air"))
+    rig.console(String("setblock -2 -60 0 minecraft:lectern[has_book=true]\{Book:\{id:'minecraft:writable_book',count:1,components:\{'minecraft:writable_book_content':\{pages:['a','b','c','d','e']\}\}\}\}"))
+    give(mut rig, "weapon.mainhand", String("air"))
+    use_block(mut rig, steve, (-2, -60, 0), 9)
+    _ = said(mut rig)
+    press(mut rig, steve, 2)
+    heard(mut rig, "lectern_page", "from=0 item=1xwritable_book jump=0b pos=[I;-2,-60,0] to=1", "the next page")
+    let page = match mode { "stop" => 0, "change" => 3, _ => 1 }
+    let there = answer(mut rig, String("data get block -2 -60 0 Page"))
+    check(there.ends_with(": {page}") or (page == 0 and there.contains("no elements")), "the page in {mode}: {there}")
+    press(mut rig, steve, 104)
+    let jumped = said(mut rig).filter(|l| l.starts_with("lectern_page ") and l.contains("jump=1b") and l.ends_with("to=4"))
+    check(jumped.len() == 1, String("the last page by its number"))
+    shut(mut rig)
+}
+
+// Hoppers and composters.
+fn by_hoppers(rig: mut Rig, steve: usize, mode: str) {
+    set_mode(mut rig, mode)
+    for (x, y, z) in [(-6, -58, -4), (-6, -59, -4), (-6, -60, -4), (8, -60, -8), (4, -59, -4), (4, -60, -4), (0, -60, 2)] { rig.console("setblock {x} {y} {z} minecraft:air") }
+    rig.console(String("kill @e[type=item]"))
+    // Where the plugin has a hopper look instead.
+    rig.console(String("setblock 8 -60 -8 minecraft:barrel\{Items:[\{Slot:1b,id:'minecraft:emerald',count:1\}]\}"))
+    rig.console(String("setblock -6 -58 -4 minecraft:chest\{Items:[\{Slot:0b,id:'minecraft:stone',count:1\},\{Slot:1b,id:'minecraft:dirt',count:1\}]\}"))
+    rig.tick_n(2)
+    _ = said(mut rig)
+    rig.console(String("setblock -6 -59 -4 minecraft:hopper[facing=down]"))
+    rig.tick_n(4)
+    let lines = said(mut rig)
+    let search = "hopper_search found=\{pos:[I;-6,-58,-4]\} pos=[I;-6,-59,-4] pushes=0b search=[I;-6,-58,-4]"
+    check(lines.contains(String(search)), "a hopper looks above it: heard {lines[..lines.len().min(8)].copy()}, not {search}")
+    let from = if mode == "change" { "[I;8,-60,-8]" } else { "[I;-6,-58,-4]" }
+    let through = "hopper_transfer blocked=[] from=\{pos:{from}\} pos=[I;-6,-59,-4] pushes=0b to=\{pos:[I;-6,-59,-4]\}"
+    check(lines.contains(through), "and through it: heard {lines[..lines.len().min(8)].copy()}, not {through}")
+    holds(mut rig, "items block -6 -59 -4 container.0 minecraft:{if mode == "change" { "emerald" } else { "stone" }}", "what it took")
+
+    rig.console(String("setblock 4 -60 -4 minecraft:composter"))
+    rig.console(String("setblock 4 -59 -4 minecraft:hopper[facing=down]\{Items:[\{Slot:1b,id:'minecraft:pumpkin_pie',count:1\}]\}"))
+    rig.tick_n(4)
+    let by_hopper = said(mut rig).filter(|l| l.starts_with("compost "))
+    check(by_hopper == [String("compost item=1xpumpkin_pie levels=1 pos=[I;4,-60,-4]")], "a hopper composts: heard {by_hopper}")
+    holds(mut rig, "block 4 -60 -4 minecraft:composter[level={if mode == "change" { 3 } else { 1 }}]", "how full it is then")
+
+    rig.console(String("setblock 0 -60 2 minecraft:composter"))
+    give(mut rig, "weapon.mainhand", String("pumpkin_pie"))
+    _ = said(mut rig)
+    use_block(mut rig, steve, (0, -60, 2), 10)
+    heard(mut rig, "compost", "item=1xpumpkin_pie levels=1 pos=[I;0,-60,2]", "a player composts")
+    let level = match mode { "stop" => 0, "change" => 3, _ => 1 }
+    holds(mut rig, "block 0 -60 2 minecraft:composter[level={level}]", "how full theirs is then")
+    holds(mut rig, String("items entity Steve weapon.mainhand minecraft:pumpkin_pie"), "the pie's still in the hand", mode == "stop")
+}
+
+fn trading(rig: mut Rig, steve: usize) {
+    set_mode(mut rig, "look")
+    rig.console(String("summon minecraft:villager 0.5 -60 2.5 \{NoAI:1b,VillagerData:\{profession:'minecraft:farmer',type:'minecraft:plains',level:1\},Offers:\{Recipes:[\{buy:\{id:'minecraft:emerald',count:1\},sell:\{id:'minecraft:bread',count:6\},maxUses:9\},\{buy:\{id:'minecraft:emerald',count:2\},sell:\{id:'minecraft:apple',count:4\},maxUses:9\}]\}\}"))
+    rig.tick_n(2)
+    let id = rig.clients[steve].seen[rig.clients[steve].seen.len() - 1]
+    give(mut rig, "container.9", String("emerald 3"))
+    rig.send(steve, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(3)
+    _ = said(mut rig)
+    rig.send(steve, packet(ServerboundSelectTrade { item: 1 }, State.Play))
+    rig.tick_n(2)
+    heard(mut rig, "trade_result", "index=1 result=4xapple", "what three emeralds buy")
+    quick_move(mut rig, steve, 2)
+    holds(mut rig, String("items entity Steve container.* minecraft:apple"), "it's bought")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_CHOICES_DIR") {
+        exercise(dir, variable("CALCITE_CHOICES_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_CHOICES_FIXTURES")
+    let publish = "CALCITE_BUILD_CHOICES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["chooser"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "chooser", String(CHOOSER), "\"events\", \"whole_world\"", runtime == "wasm", "1.27"), "building chooser needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_choices").env("CALCITE_CHOICES_DIR", dir.copy()).env("CALCITE_CHOICES_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

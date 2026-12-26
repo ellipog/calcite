@@ -1,0 +1,172 @@
+module jrt.world_events
+
+import jrt.base.{NULL, Ref}
+import jrt.classes.{CHUNK_LOAD_EVENT, CRAFT_GAME_EVENT, GENERIC_GAME_EVENT, CHUNK_POPULATE_EVENT, CHUNK_UNLOAD_EVENT, ENTITIES_LOAD_EVENT, ENTITIES_UNLOAD_EVENT, PLAYER_CHUNK_LOAD_EVENT, PLAYER_CHUNK_UNLOAD_EVENT, THUNDER_CHANGE_EVENT, THUNDER_CHANGE_EVENT_CAUSE, WEATHER_CHANGE_EVENT, WEATHER_CHANGE_EVENT_CAUSE, WORLD_SAVE_EVENT}
+import jrt.entries.{entry_or_new}
+import jrt.enums_bukkit.{known}
+import jrt.events.{is_heard, new_event}
+import jrt.game_events.{EVENTS}
+import jrt.happenings.{Happening, Reply}
+import jrt.locations.{new_location}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, player_ref}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{all_worlds, new_chunk, world_ref}
+import std.nbt.{Tag}
+
+// Events about chunks and whole worlds.
+
+/// The first place of an event's own, which an event about a chunk has it in. The world is before it.
+const FIRST: usize = 2
+
+fn about_chunk(vm: mut Vm, e: Happening, class: i32) -> Ref? {
+    let id = e.world(vm, "world") else return none
+    let x = e.int("x") else return none
+    let z = e.int("z") else return none
+    let world = world_ref(mut vm, id)
+    let event = new_event(mut vm, class, world)
+    let chunk = new_chunk(mut vm, world, x, z)
+    vm.put_r(event, FIRST, chunk)
+    return some(event)
+}
+
+// Has the plugin's own populators work on a new chunk, those for a region of blocks or those for the chunk.
+fn populate(vm: mut Vm, e: Happening, late: bool) {
+    let terrain = vm.own_terrain else return
+    let id = e.world(vm, "world") else return
+    let x = e.int("x") else return
+    let z = e.int("z") else return
+    (terrain.fresh)(mut vm, id, x, z, late)
+}
+
+// One that was just made is also said to be ready, trees and all, which here it is at once.
+//@on chunk_load org/bukkit/event/world/ChunkLoadEvent org/bukkit/event/world/ChunkPopulateEvent +org/bukkit/generator/BlockPopulator
+pub fn chunk_loads(vm: mut Vm, e: Happening) {
+    let fresh = e.flag("generated")
+    if fresh { populate(mut vm, e, false) }
+    let event = about_chunk(mut vm, e, CHUNK_LOAD_EVENT) else return
+    vm.put_i(event, FIRST, int(fresh))
+    _ = tell(mut vm, event)
+    if fresh {
+        populate(mut vm, e, true)
+        let ready = about_chunk(mut vm, e, CHUNK_POPULATE_EVENT) else return
+        _ = tell(mut vm, ready)
+    }
+}
+
+// The server saves what changed, whatever a plugin says of it.
+//@on chunk_unload org/bukkit/event/world/ChunkUnloadEvent
+pub fn chunk_unloads(vm: mut Vm, e: Happening) {
+    let event = about_chunk(mut vm, e, CHUNK_UNLOAD_EVENT) else return
+    vm.put_i(event, FIRST, 1)
+    _ = tell(mut vm, event)
+}
+
+// A chunk's entities come and go apart from it, and Bukkit has them as a list.
+//@on chunk_entities org/bukkit/event/world/EntitiesLoadEvent org/bukkit/event/world/EntitiesUnloadEvent
+pub fn entities_come_or_go(vm: mut Vm, e: Happening) {
+    let event = about_chunk(mut vm, e, if e.flag("loaded") { ENTITIES_LOAD_EVENT } else { ENTITIES_UNLOAD_EVENT }) else return
+    var all: List<Ref> = []
+    for who in e.entities(vm, "entities") {
+        let entity = entity_ref(mut vm, who)
+        if entity != NULL {
+            all.push(entity)
+        }
+    }
+    let list = vm.new_list(all)
+    vm.put_r(event, FIRST + 1, list)
+    _ = tell(mut vm, event)
+}
+
+// Each chunk a player was sent, or left behind, is an event of its own.
+//@on chunk_view io/papermc/paper/event/packet/PlayerChunkLoadEvent io/papermc/paper/event/packet/PlayerChunkUnloadEvent
+pub fn chunks_seen(vm: mut Vm, e: Happening) {
+    let class = if e.flag("sent") { PLAYER_CHUNK_LOAD_EVENT } else { PLAYER_CHUNK_UNLOAD_EVENT }
+    let id = e.world(vm, "world") else return
+    let who = e.player(vm, "player") else return
+    let Compound(places) = e.tag("chunks") ?? Tag.End else return
+    let IntArray(each) = places.find("chunks")?.copy() ?? Tag.End else return
+    if not is_heard(mut vm, class) {
+        return
+    }
+    let world = world_ref(mut vm, id)
+    let player = player_ref(mut vm, who)
+    var i: usize = 0
+    while i + 1 < each.len() {
+        let event = new_event(mut vm, class, world)
+        let chunk = new_chunk(mut vm, world, each[i], each[i + 1])
+        vm.put_r(event, FIRST, chunk)
+        vm.put_r(event, FIRST + 1, player)
+        _ = tell(mut vm, event)
+        i += 2
+    }
+}
+
+/// Why the weather changes, by the server's number for what changes a world.
+fn weather_cause(cause: i32) -> str {
+    return match cause {
+        0 => "NATURAL",
+        1 => "SLEEP",
+        2 => "PLUGIN",
+        3 => "COMMAND",
+        _ => "UNKNOWN",
+    }
+}
+
+// Rain and thunder each have an event, and a plugin may keep one and let the other come.
+//@on weather_change org/bukkit/event/weather/WeatherChangeEvent org/bukkit/event/weather/ThunderChangeEvent
+pub fn weather_changes(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let id = e.world(vm, "world") else return
+    let world = world_ref(mut vm, id)
+    let why = weather_cause(e.int("cause") ?? -1)
+    var kinds = [("raining", "was_raining", WEATHER_CHANGE_EVENT, WEATHER_CHANGE_EVENT_CAUSE), ("thundering", "was_thundering", THUNDER_CHANGE_EVENT, THUNDER_CHANGE_EVENT_CAUSE)]
+    // By itself the thunder goes first, and the rain by a command.
+    if why == "NATURAL" {
+        kinds.reverse()
+    }
+    for (name, was, class, causes) in kinds {
+        if e.flag(name) == e.flag(was) {
+            continue
+        }
+        let event = new_event(mut vm, class, world)
+        let cause = known(mut vm, causes, why)
+        vm.put_r(event, FIRST, cause)
+        vm.put_i(event, FIRST, int(e.flag(name)))
+        if tell(mut vm, event) {
+            reply.set(name, Tag.Byte(if e.flag(was) { 1 } else { 0 }))
+        }
+    }
+}
+
+// The server saves every world at once.
+//@on autosave org/bukkit/event/world/WorldSaveEvent
+pub fn worlds_save(vm: mut Vm, _e: Happening) {
+    for world in all_worlds(mut vm) {
+        let event = new_event(mut vm, WORLD_SAVE_EVENT, world)
+        _ = tell(mut vm, event)
+    }
+}
+
+//@on game_event org/bukkit/event/world/GenericGameEvent
+pub fn game_event_happens(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let id = e.world(vm, "world") else return
+    let at = e.point("at") else return
+    let world = world_ref(mut vm, id)
+    let event = new_event(mut vm, GENERIC_GAME_EVENT, world)
+    let what = entry_or_new(mut vm, CRAFT_GAME_EVENT, EVENTS, e.text("event") ?? "")
+    let place = new_location(mut vm, world, at, 0.0, 0.0)
+    let entity = if let who = e.who("actor") { entity_ref(mut vm, who) } else { NULL }
+    for (i, o) in [(2usize, what), (3usize, place), (4usize, entity)] {
+        vm.put_r(event, i, o)
+    }
+    let radius = e.int("radius") ?? 0
+    vm.put_i(event, 2, radius)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_i(event, 2)
+    if now != radius {
+        reply.set("radius", Tag.Int(now))
+    }
+}

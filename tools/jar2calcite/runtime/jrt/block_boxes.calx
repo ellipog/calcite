@@ -1,0 +1,263 @@
+module jrt.block_boxes
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_facts}
+import jrt.bounds.{corners, face_ref, new_box, new_ray_hit}
+import jrt.chunk_host.{state_outline}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.entities.{info, value}
+import jrt.entity_host.{entities_in, ray}
+import jrt.enums_bukkit.{constant_name}
+import jrt.game.{need}
+import jrt.locations.{new_vector, spot, world_of}
+import jrt.outside.{Uuid}
+import jrt.vm.{Vm}
+import jrt.worlds.{AT, id_of, is_chunk_loaded, new_block, position, state_there, world_ref}
+import std.nbt.{Tag}
+
+// The boxes of blocks where they stand: how they're outlined, what a line meets of one, and what's in the
+// way of a box or a look.
+
+// The outline of a block where it stands, six numbers for each box.
+fn outline_of(vm: mut Vm, block: Ref) -> List<f64> ! Thrown {
+    let state = try state_there(mut vm, block)
+    let (x, y, z) = try position(vm, block)
+    let facts = state_facts(mut vm)
+    var out = state_outline(vm.host, facts.value, state, x, z)
+    for i in 0..out.len() {
+        out[i] += f64([x, y, z][i % 3])
+    }
+    return out
+}
+
+/// The box around its outline, and one of nothing at 0 for a block without any.
+//@ org/bukkit/block/Block.getBoundingBox()Lorg/bukkit/util/BoundingBox;
+pub fn get_bounding_box(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try outline_of(mut vm, this)
+    if all.is_empty() {
+        return new_box(mut vm, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    }
+    var around = [all[0], all[1], all[2], all[3], all[4], all[5]]
+    for (i, v) in all.enumerate() {
+        let at = i % 6
+        around[at] = if at < 3 { around[at].min(v) } else { around[at].max(v) }
+    }
+    return new_box(mut vm, (around[0], around[1], around[2], around[3], around[4], around[5]))
+}
+
+// What a line meets.
+struct Met {
+    /// How far along the line, from 0 to 1.
+    along: f64
+    at: [f64; 3]
+    face: i32
+}
+
+// Where a line from `from` to `to` enters one of the boxes first. A line that starts inside meets it at once, a
+// thousandth of its length on.
+fn meet(boxes: List<f64>, from: [f64; 3], to: [f64; 3]) -> Met? {
+    let way = [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+    let near = [from[0] + way[0] * 0.001, from[1] + way[1] * 0.001, from[2] + way[2] * 0.001]
+    var best: Met? = none
+    var i: usize = 0
+    while i + 6 <= boxes.len() {
+        if [0usize, 1, 2].all(|k| near[k] >= boxes[i + k] and near[k] < boxes[i + 3 + k]) {
+            return some(Met { along: 0.001, at: near, face: away_from(way) })
+        }
+        for k in 0usize..3 {
+            if way[k].abs() < 0.0000001 {
+                continue
+            }
+            let low = way[k] > 0.0
+            let along = ((if low { boxes[i + k] } else { boxes[i + 3 + k] }) - from[k]) / way[k]
+            let sooner = if let b = best { along < b.along } else { true }
+            if not (along > 0.0 and along < 1.0 and sooner) {
+                continue
+            }
+            let at = [from[0] + way[0] * along, from[1] + way[1] * along, from[2] + way[2] * along]
+            if [0usize, 1, 2].all(|o| o == k or (at[o] > boxes[i + o] - 0.0000001 and at[o] < boxes[i + 3 + o] + 0.0000001)) {
+                // Down, up, north, south, west and east, by the side of the box that's met.
+                let side = [4, 0, 2][k] + (if low { 0 } else { 1 })
+                best = some(Met { along: along, at: at, face: side })
+            }
+        }
+        i += 6
+    }
+    return best
+}
+
+// The side a line comes from, by the axis it goes along most.
+fn away_from(way: [f64; 3]) -> i32 {
+    var most: usize = 0
+    for k in [1usize, 2] {
+        if way[k].abs() > way[most].abs() {
+            most = k
+        }
+    }
+    return [4, 0, 2][most] + (if way[most] > 0.0 { 0 } else { 1 })
+}
+
+// How high the liquid in a state stands, if it has any: `sources` counts none that flows.
+fn liquid_height(vm: mut Vm, state: i32, sources: bool) -> f64? {
+    let table = block_table(mut vm)
+    let name = table.value.name_of(state)
+    let block = table.value.block_of(state)
+    if name == "minecraft:water" or name == "minecraft:lava" {
+        let level = if let s = table.value.spot(block, "level") { table.value.place_in(state, s) } else { 0 }
+        if sources and level != 0 {
+            return none
+        }
+        return some(f64(if level == 0 or level >= 8 { 8 } else { 8 - level }) / 9.0)
+    }
+    let is_wet = ["minecraft:kelp", "minecraft:kelp_plant", "minecraft:seagrass", "minecraft:tall_seagrass", "minecraft:bubble_column"].any(|n| n == name)
+    let logged = if let s = table.value.spot(block, "waterlogged") { table.value.value(state, s) == "true" } else { false }
+    return if is_wet or logged { some(8.0 / 9.0) } else { none }
+}
+
+/// What a line meets of this block alone.
+//@ org/bukkit/block/Block.rayTrace(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;DLorg/bukkit/FluidCollisionMode;)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_block(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, mode: Ref) -> Ref ! Thrown {
+    try need(mut vm, start, "Location start cannot be null")
+    let world = vm.peek_r(this, AT)
+    if (try world_of(mut vm, start)) != world {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Location start cannot be a different world")
+    }
+    try need(mut vm, direction, "Vector direction cannot be null")
+    let d = try spot(vm, direction)
+    let squared = d.0 * d.0 + d.1 * d.1 + d.2 * d.2
+    if squared <= 0.0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Direction's magnitude ({squared}) must be greater than 0")
+    }
+    try need(mut vm, mode, "FluidCollisionMode cannot be null")
+    let fluids = try constant_name(vm, mode)
+    if far < 0.0 {
+        return NULL
+    }
+    let at = try spot(vm, start)
+    let by = far / squared.sqrt()
+    let from = [at.0, at.1, at.2]
+    let to = [at.0 + d.0 * by, at.1 + d.1 * by, at.2 + d.2 * by]
+    var met = meet(try outline_of(mut vm, this), from, to)
+    if fluids != "NEVER" {
+        let state = try state_there(mut vm, this)
+        if let high = liquid_height(mut vm, state, fluids == "SOURCE_ONLY") {
+            let (x, y, z) = try position(vm, this)
+            let (w, b, n) = (f64(x), f64(y), f64(z))
+            if let wet = meet([w, b, n, w + 1.0, b + high, n + 1.0], from, to) {
+                let first = if let m = met { wet.along < m.along } else { true }
+                if first {
+                    met = some(wet)
+                }
+            }
+        }
+    }
+    let hit = met else return NULL
+    let place = new_vector(mut vm, (hit.at[0], hit.at[1], hit.at[2]))
+    let face = face_ref(mut vm, hit.face)
+    return new_ray_hit(mut vm, place, this, face, NULL)
+}
+
+/// Whether nothing one could bump into is between two places of a world, at most 128 blocks apart.
+//@ org/bukkit/RegionAccessor.lineOfSightExists(Lorg/bukkit/Location;Lorg/bukkit/Location;)Z
+pub fn is_in_sight(vm: mut Vm, this: Ref, from: Ref, to: Ref) -> bool ! Thrown {
+    let id = try id_of(vm, this)
+    try need(mut vm, from, "from parameter in lineOfSightExists cannot be null")
+    try need(mut vm, to, "to parameter in lineOfSightExists cannot be null")
+    if (try world_of(mut vm, from)) != (try world_of(mut vm, to)) {
+        return false
+    }
+    let (a, b) = (try spot(vm, from), try spot(vm, to))
+    let way = (b.0 - a.0, b.1 - a.1, b.2 - a.2)
+    let long = (way.0 * way.0 + way.1 * way.1 + way.2 * way.2).sqrt()
+    if long > 128.0 {
+        return false
+    }
+    return long == 0.0 or ray(vm.host, id, a, (way.0 / long, way.1 / long, way.2 / long), long, true, 0) == none
+}
+
+/// Whether a block or an entity that stops others is in a box.
+//@ org/bukkit/RegionAccessor.hasCollisionsIn(Lorg/bukkit/util/BoundingBox;)Z
+pub fn is_in_the_way(vm: mut Vm, this: Ref, box: Ref) -> bool ! Thrown {
+    let id = try id_of(vm, this)
+    try vm.not_null(box)
+    let b = try corners(vm, box)
+    return try stops(mut vm, this, id, b, none)
+}
+
+/// The same, where one entity doesn't count.
+pub fn stops(vm: mut Vm, this: Ref, id: String, b: (f64, f64, f64, f64, f64, f64), but: Uuid?) -> bool ! Thrown {
+    if not (try touched(mut vm, this, id, b, true)).is_empty() {
+        return true
+    }
+    let solid = ["_boat", "_raft", ":shulker"]
+    return entities_in(vm.host, id, some(b)).any(|s| some(s.id) != but and solid.any(|end| s.info.kind.ends_with(end)))
+}
+
+/// Where the blocks are that a box touches, or the first of them only.
+pub fn touched(vm: mut Vm, this: Ref, id: String, b: (f64, f64, f64, f64, f64, f64), is_one: bool) -> List<(i32, i32, i32)> ! Thrown {
+    var out: List<(i32, i32, i32)> = []
+    let facts = state_facts(mut vm)
+    // A fence reaches into the block over it.
+    for x in block_of(b.0)..=block_of(b.3) {
+        for z in block_of(b.2)..=block_of(b.5) {
+            if not try is_chunk_loaded(vm, this, x >> 4, z >> 4) {
+                continue
+            }
+            for y in block_of(b.1).saturating_sub(1)..=block_of(b.4) {
+                let state = vm.host.state_at(id, x, y, z) else continue
+                if touches(facts.value.boxes(state), (f64(x), f64(y), f64(z)), b) {
+                    out.push((x, y, z))
+                    if is_one {
+                        return out
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// What an arrow is stuck in: the blocks its place touches, by as much as Minecraft looks for them.
+fn held_by(vm: mut Vm, this: Ref, is_one: bool) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    let e = (try info(mut vm, this)) else return out
+    let Tag.Byte(is_stuck) = (try value(mut vm, this, "inGround")) ?? Tag.End else return out
+    if is_stuck == 0 {
+        return out
+    }
+    let world = world_ref(mut vm, e.place.world)
+    let p = e.place.copy()
+    let near = (p.x - 0.06, p.y - 0.06, p.z - 0.06, p.x + 0.06, p.y + 0.06, p.z + 0.06)
+    for (x, y, z) in try touched(mut vm, world, p.world, near, is_one) {
+        out.push(new_block(mut vm, world, x, y, z))
+    }
+    return out
+}
+
+//@ org/bukkit/entity/AbstractArrow.getAttachedBlock()Lorg/bukkit/block/Block;
+pub fn attached_block(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try held_by(mut vm, this, true)
+    return if all.is_empty() { NULL } else { all[0] }
+}
+
+//@ org/bukkit/entity/AbstractArrow.getAttachedBlocks()Ljava/util/List;
+pub fn attached_blocks(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try held_by(mut vm, this, false)
+    return vm.new_list(all)
+}
+
+fn block_of(v: f64) -> i32 {
+    return i32.saturate(v.floor())
+}
+
+fn touches(boxes: List<f64>, at: (f64, f64, f64), b: (f64, f64, f64, f64, f64, f64)) -> bool {
+    var i: usize = 0
+    while i + 6 <= boxes.len() {
+        let is_apart = at.0 + boxes[i] >= b.3 or at.0 + boxes[i + 3] <= b.0 or at.1 + boxes[i + 1] >= b.4 or at.1 + boxes[i + 4] <= b.1 or at.2 + boxes[i + 2] >= b.5 or at.2 + boxes[i + 5] <= b.2
+        if not is_apart {
+            return true
+        }
+        i += 6
+    }
+    return false
+}

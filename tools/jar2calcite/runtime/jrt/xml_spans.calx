@@ -1,0 +1,327 @@
+module jrt.xml_spans
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal.{Decimal, decimal_of, new_decimal}
+import jrt.big_integer.{held, low_bits, new_big, ten_to}
+import jrt.calendar.{civil, days_to}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NUMBER_FORMAT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, XML_DURATION, XML_DURATION_IMPL, XML_FIELD}
+import jrt.old_dates.{DATE_FIELD, HOUR_OF_DAY, MILLISECOND, MINUTE, MONTH, SECOND, YEAR, calendar_add, calendar_clone, calendar_millis, calendar_now, calendar_set_time}
+import jrt.vm.{Vm}
+import jrt.xml_dates.{decimal_in, type_named}
+import std.bigint.{BigInt}
+
+// `javax.xml.datatype.Duration`: a span of time as XML Schema has it, `-P1Y2M3DT4H5M6.7S`, whose years and months are as
+// long as where they're counted from makes them.
+
+// refs of one: the six fields, as the `BigInteger` or, for the seconds, the `BigDecimal` that `getField` gives, or null.
+// prims: its sign, 0 for no time at all.
+const SECONDS: usize = 5
+const SIGN: usize = 0
+const LETTERS: [str; 6] = ["Y", "M", "D", "H", "M", "S"]
+const NAMES: [str; 6] = ["YEARS", "MONTHS", "DAYS", "HOURS", "MINUTES", "SECONDS"]
+
+// The same six and what's behind the point, as a `Calendar` numbers them.
+const PLACES: [usize; 7] = [YEAR, MONTH, DATE_FIELD, HOUR_OF_DAY, MINUTE, SECOND, MILLISECOND]
+
+const NOT_KNOWN: i32 = 2
+
+// Reads the fields, each a number and its letter, in their order.
+fn read(text: String) -> (bool, List<String?>)? {
+    let is_below = text.starts_with("-")
+    let after = text.trim_prefix("-")
+    if not after.starts_with("P") { return none }
+    let body = after[1..].copy()
+    let (days, time) = if let (d, t) = body.split_once("T") { (d.copy(), t.copy()) } else { (body.copy(), String()) }
+    if time.is_empty() and body.contains("T") { return none }
+    var out: List<String?> = []
+    if not read_part(days, 0, mut out) or not read_part(time, 3, mut out) { return none }
+
+    return if out.any(|f| f != none) { some((is_below, out)) } else { none }
+}
+
+// Three fields from `first` on.
+fn read_part(text: String, first: usize, out: mut List<String?>) -> bool {
+    var rest = text.copy()
+    for i in first..first + 3 {
+        let b = rest.to_bytes()
+        let n = b.position(|c| not ((c >= b'0' and c <= b'9') or c == b'.')) ?? b.len()
+        if n > 0 and n < b.len() and rest[n..].starts_with(LETTERS[i]) {
+            // Seconds are a decimal, which can end with its point, and the rest are whole, which `span_read` says.
+            let number = rest[..n].copy()
+            if i == SECONDS and (number.starts_with(".") or number.split(".").len() > 2) { return false }
+            out.push(some(number))
+            rest = rest[n + 1..].copy()
+        } else {
+            out.push(none)
+        }
+    }
+    return rest.is_empty()
+}
+
+//@ javax/xml/datatype/DatatypeFactory.newDuration(Ljava/lang/String;)Ljavax/xml/datatype/Duration;
+pub fn span_read(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let said = try vm.text(text)
+    let (is_below, fields) = read(said.copy()) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, said)
+    for i in 0..SECONDS {
+        let number = fields[i].copy() ?? String()
+        if number.contains(".") { fail vm.raise(NUMBER_FORMAT_EXCEPTION, "For input string: \"{number}\"") }
+    }
+    let o = vm.new_object(XML_DURATION_IMPL)
+    var has_any = false
+    for i in 0..6usize {
+        if let number = fields[i] {
+            let d = decimal_in(number.copy())
+            has_any = has_any or not d.n.is_zero()
+            let kept = if i == SECONDS { new_decimal(mut vm, d) } else { new_big(mut vm, d.n) }
+            vm.put_r(o, i, kept)
+        }
+    }
+    vm.put_i(o, SIGN, if not has_any { 0 } else if is_below { -1 } else { 1 })
+    return o
+}
+
+/// One of so many milliseconds, with all its fields: what the calendar shows that long after 1970 began in UTC.
+//@ javax/xml/datatype/DatatypeFactory.newDuration(J)Ljavax/xml/datatype/Duration;
+pub fn span_of_millis(vm: mut Vm, this: Ref, millis: i64) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let seconds = (millis / 1000).abs()
+    let part = (millis % 1000).abs()
+    let c = civil(seconds, 0)
+    let rest = seconds % 86400
+    let o = vm.new_object(XML_DURATION_IMPL)
+    for (i, n) in [c.year - 1970, i64(c.month) - 1, i64(c.day) - 1, rest / 3600, rest / 60 % 60].to_list().enumerate() {
+        let kept = new_big(mut vm, BigInt.from(n))
+        vm.put_r(o, i, kept)
+    }
+    let kept = new_decimal(mut vm, Decimal { n: BigInt.from(rest % 60 * 1000 + part), scale: 3 })
+    vm.put_r(o, SECONDS, kept)
+    vm.put_i(o, SIGN, if millis == 0 { 0 } else if millis < 0 { -1 } else { 1 })
+    return o
+}
+
+/// Which type of the schema has these fields.
+//@ javax/xml/datatype/Duration.getXMLSchemaType()Ljavax/xml/namespace/QName;
+pub fn span_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var has: List<bool> = []
+    for i in 0..6usize { has.push(vm.peek_r(this, i) != NULL) }
+    let has_years = has[0] and has[1]
+    let has_days = has[2] and has[3] and has[4] and has[5]
+    if has_years and has_days { return try type_named(mut vm, String("DURATION")) }
+    if has_days and not has[0] and not has[1] { return try type_named(mut vm, String("DURATION_DAYTIME")) }
+    if has_years and has[2..].all(|h| not h) { return try type_named(mut vm, String("DURATION_YEARMONTH")) }
+    let set = "year set = {has[0]} month set = {has[1]} day set = {has[2]} hour set = {has[3]} minute set = {has[4]} second set = {has[5]}"
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "javax.xml.datatype.Duration#getXMLSchemaType(): this Duration does not match one of the XML Schema date/time datatypes: {set}")
+}
+
+fn field(vm: Vm, this: Ref, i: usize) -> Decimal? ! Thrown {
+    let had = try vm.get_r(this, i)
+    if had == NULL { return none }
+    if i == SECONDS { return some(try decimal_of(vm, had)) }
+    return some(Decimal { n: try held(vm, had), scale: 0 })
+}
+
+// As an int, without what's behind the point, or 0.
+fn whole(vm: Vm, this: Ref, i: usize) -> i32 ! Thrown {
+    let d = (try field(vm, this, i)) else return 0
+    return i32.wrap(low_bits(d.n / try ten_to(i64(d.scale))))
+}
+
+//@ javax/xml/datatype/Duration.getSign()I
+pub fn span_sign(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, SIGN)
+}
+
+//@ javax/xml/datatype/Duration.getYears()I
+pub fn span_years(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try whole(vm, this, 0)
+}
+
+//@ javax/xml/datatype/Duration.getMonths()I
+pub fn span_months(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try whole(vm, this, 1)
+}
+
+//@ javax/xml/datatype/Duration.getDays()I
+pub fn span_days(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try whole(vm, this, 2)
+}
+
+//@ javax/xml/datatype/Duration.getHours()I
+pub fn span_hours(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try whole(vm, this, 3)
+}
+
+//@ javax/xml/datatype/Duration.getMinutes()I
+pub fn span_minutes(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try whole(vm, this, 4)
+}
+
+//@ javax/xml/datatype/Duration.getSeconds()I
+pub fn span_seconds(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try whole(vm, this, SECONDS)
+}
+
+//@ javax/xml/datatype/DatatypeConstants.*:Ljavax/xml/datatype/DatatypeConstants$Field;
+pub fn field_named(vm: mut Vm, name: String) -> Ref {
+    let o = vm.new_object(XML_FIELD)
+    vm.put_i(o, 0, i32.wrap(NAMES.to_list().position(|n| name == n) ?? 0))
+    return o
+}
+
+//@ javax/xml/datatype/DatatypeConstants$Field.getId()I
+pub fn field_id(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ javax/xml/datatype/DatatypeConstants$Field.toString()Ljava/lang/String;
+pub fn field_shown(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return vm.new_text(String(NAMES[usize.wrap(at)]))
+}
+
+//@ javax/xml/datatype/Duration.getField(Ljavax/xml/datatype/DatatypeConstants$Field;)Ljava/lang/Number;
+pub fn span_field(vm: Vm, this: Ref, which: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize.wrap(try vm.get_i(which, 0)))
+}
+
+//@ javax/xml/datatype/Duration.isSet(Ljavax/xml/datatype/DatatypeConstants$Field;)Z
+pub fn span_is_set(vm: Vm, this: Ref, which: Ref) -> bool ! Thrown {
+    return (try span_field(vm, this, which)) != NULL
+}
+
+//@ javax/xml/datatype/Duration.toString()Ljava/lang/String;
+pub fn span_written(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out = String(if (try span_sign(vm, this)) < 0 { "-P" } else { "P" })
+    var has_time = false
+    for i in 0..6usize {
+        if let d = try field(vm, this, i) {
+            if i > 2 and not has_time { out.push_str("T") }
+            has_time = has_time or i > 2
+            out.push_str("{d.plain()}{LETTERS[i]}")
+        }
+    }
+    return vm.new_text(out)
+}
+
+//@ javax/xml/datatype/Duration.negate()Ljavax/xml/datatype/Duration;
+pub fn span_negated(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let sign = try span_sign(vm, this)
+    let o = vm.new_object(XML_DURATION_IMPL)
+    for i in 0..6usize {
+        let kept = vm.peek_r(this, i)
+        vm.put_r(o, i, kept)
+    }
+    vm.put_i(o, SIGN, -sign)
+    return o
+}
+
+// From a time on.
+
+/// Moves a calendar on by each field, the years first.
+//@ javax/xml/datatype/Duration.addTo(Ljava/util/Calendar;)V
+pub fn span_add_to(vm: mut Vm, this: Ref, calendar: Ref) ! Thrown {
+    let sign = try span_sign(vm, this)
+    try vm.not_null(calendar)
+    for i in 0..6usize {
+        let n = try whole(vm, this, i)
+        try calendar_add(mut vm, calendar, i32.wrap(PLACES[i]), n.wrapping_mul(sign))
+    }
+    if let seconds = try field(vm, this, SECONDS) {
+        let unit = try ten_to(i64(seconds.scale))
+        let millis = i32.wrap(low_bits((seconds.n % unit.copy()) * 1000 / unit))
+        try calendar_add(mut vm, calendar, i32.wrap(PLACES[6]), millis * sign)
+    }
+}
+
+/// How long it is from there on.
+//@ javax/xml/datatype/Duration.getTimeInMillis(Ljava/util/Calendar;)J
+pub fn span_millis(vm: mut Vm, this: Ref, from: Ref) -> i64 ! Thrown {
+    try vm.not_null(from)
+    let to = try calendar_clone(mut vm, from)
+    try span_add_to(mut vm, this, to)
+    let end = try calendar_millis(mut vm, to)
+    return end - try calendar_millis(mut vm, from)
+}
+
+//@ javax/xml/datatype/Duration.getTimeInMillis(Ljava/util/Date;)J
+pub fn span_millis_date(vm: mut Vm, this: Ref, from: Ref) -> i64 ! Thrown {
+    let calendar = try calendar_now(mut vm)
+    try calendar_set_time(mut vm, calendar, from)
+    return try span_millis(mut vm, this, calendar)
+}
+
+// Its order. The schema's four dates tell every two spans apart that can be.
+const FROM: [(i64, i32); 4] = [(1696, 9), (1697, 2), (1903, 3), (1903, 7)]
+
+// Its length from each of the four, in units of ten to the power `scale` of a second.
+fn lengths(vm: Vm, this: Ref, scale: i32) -> List<BigInt> ! Thrown {
+    let sign = try span_sign(vm, this)
+    var n: List<BigInt> = []
+    for i in 0..5usize { n.push(if let d = try field(vm, this, i) { d.n.copy() } else { BigInt.zero() }) }
+    // More than two ints' worth has no order, only a hash.
+    let months = (n[0] * 12 + n[1].copy()) % BigInt.from(30000000000i64)
+    var seconds = ((n[2] * 24 + n[3].copy()) * 60 + n[4].copy()) * 60 * try ten_to(i64(scale))
+    if let d = try field(vm, this, SECONDS) { seconds = seconds + d.n * try ten_to(i64(scale - d.scale)) }
+    var out: List<BigInt> = []
+    for (year, month) in FROM {
+        let all = year * 12 + i64(month) - 1 + low_bits(months) * i64(sign)
+        let days = days_to(all.floor_div(12), i32.wrap(all.floor_mod(12)) + 1, 1) - days_to(year, month, 1)
+        out.push(BigInt.from(days) * 86400 * try ten_to(i64(scale)) + (if sign < 0 { -seconds.copy() } else { seconds.copy() }))
+    }
+    return out
+}
+
+// Only spans whose fields are ints have an order.
+fn check_size(vm: mut Vm, this: Ref) ! Thrown {
+    for i in 0..6usize {
+        let d = (try field(vm, this, i)) else continue
+        if d.n / try ten_to(i64(d.scale)) <= BigInt.from(i32.MAX) { continue }
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "com.sun.org.apache.xerces.internal.jaxp.datatype.DurationImpl#compare(Duration duration){NAMES[i]} value \"{d.plain()}\" too large to be supported by this implementation")
+    }
+}
+
+fn scale_of(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if let d = try field(vm, this, SECONDS) { d.scale } else { 0 }
+}
+
+//@ javax/xml/datatype/Duration.compare(Ljavax/xml/datatype/Duration;)I
+pub fn span_compare(vm: mut Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(other)
+    try check_size(mut vm, this)
+    try check_size(mut vm, other)
+    let mine = try scale_of(vm, this)
+    let its = try scale_of(vm, other)
+    let scale = if mine > its { mine } else { its }
+    let a = try lengths(vm, this, scale)
+    let b = try lengths(vm, other, scale)
+    var orders: List<i32> = []
+    for i in 0..4usize { orders.push(if a[i] == b[i] { 0 } else if a[i] < b[i] { -1 } else { 1 }) }
+    return if orders.all(|o| o == orders[0]) { orders[0] } else { NOT_KNOWN }
+}
+
+//@ javax/xml/datatype/Duration.isLongerThan(Ljavax/xml/datatype/Duration;)Z
+pub fn span_is_longer(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return (try span_compare(mut vm, this, other)) == 1
+}
+
+//@ javax/xml/datatype/Duration.isShorterThan(Ljavax/xml/datatype/Duration;)Z
+pub fn span_is_shorter(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return (try span_compare(mut vm, this, other)) == -1
+}
+
+//@ javax/xml/datatype/Duration.equals(Ljava/lang/Object;)Z
+pub fn span_same(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return other != NULL and vm.is_a(other, XML_DURATION) and (try span_compare(mut vm, this, other)) == 0
+}
+
+/// The same for two that are equal, whatever they're written as.
+//@ javax/xml/datatype/Duration.hashCode()I
+pub fn span_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let scale = try scale_of(vm, this)
+    let all = try lengths(vm, this, scale)
+    let whole_seconds = low_bits(all[0] / try ten_to(i64(scale)))
+    return i32.wrap(whole_seconds ^ (whole_seconds >> 32))
+}

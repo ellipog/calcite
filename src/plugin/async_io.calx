@@ -1,11 +1,12 @@
 /// Plugins' async I/O (P7.14, D21, CAL-1564): HTTP and HTTPS requests, files in the plugin's own
 /// folder, the plugin's own SQLite database, and TCP, UDP and WebSocket connections, run off the
 /// tick, whose results enter it as recorded inputs, so `--replay` gives every plugin the same
-/// results at the same ticks with no network, disk or database.
+/// results at the same ticks with no network, disk or database. A TCP connection can be under TLS,
+/// whose certificate is always checked.
 ///
-/// - **Off the tick.** A driver started on first use polls requests and sockets. File and SQL
-///   work, making resource packs (`plugin.packs`), TCP hostname lookups and WebSocket close
-///   handshakes run on separate threads.
+/// - **Off the tick.** A driver started on first use waits on requests and sockets. File and SQL
+///   work, making resource packs (`plugin.packs`), password hashes (`plugin.hashing`), TCP hostname
+///   lookups and WebSocket close handshakes run on separate threads, which wake it.
 /// - **Starting.** The global phase starts an operation at once. A region's tick queues it in its
 ///   `IoQueue`, with a handle the queue makes from the region's ID, and the barrier starts each
 ///   region's in ascending region order, so handles and order don't depend on threads.
@@ -16,10 +17,26 @@
 ///   (`CallKind.async`, its callback, the operation's handle as input), and `async_result` gives
 ///   the result while it lasts: until the next cut for a one-off, until the next message for a
 ///   socket.
+/// - **Ports.** `async_tcp_listen` opens one where the plugin may (`plugin.tcp_listen`). Each
+///   connection that comes is an operation of its own from the cut that finds it, whose handle is in
+///   a result of the port's.
+/// - **Whose certificate.** A TLS connection's is checked, but for one case (D2995): the plugin says it
+///   does without, and the socket is really connected to this machine or to a private address
+///   (`java.reach`). The driver looks at the socket for that, and never at what the plugin says of it.
+///   And where the operator named one certificate for a server, that one is taken and no other
+///   (`plugin.known_certificates`).
+/// - **TLS over an open connection.** `async_start_tls` has a TCP connection go on under TLS. Nothing
+///   can be sent until that has answered, so nothing goes in the clear that wasn't meant to, and what
+///   the server said too early is never given to the plugin as if it had come under TLS: a result
+///   waiting for the plugin stops the call, and one the driver has or gets fails the connection.
+/// - **Waiting.** `async_wait` gives a call the next result at once, where it may hold the server up
+///   (`ServiceHost.async_wait`). It's recorded with the data folder's calls, whose order it's in.
+/// - **Between two ticks.** The driver tells the server's loop when something came for a plugin that's
+///   called between ticks (D2960), which has a cut of its own there.
 /// - **Results.** An NBT compound: `ok`; an HTTP response's `status`, `headers` and `body`; a
 ///   file's `data`, a folder's names as lines; a query's `rows`, each value a compound of `int`,
 ///   `real`, `text` or `blob`, or empty for null, and `last_insert_id`; a socket message's `data`;
-///   or `error`.
+///   what a TLS socket agreed as it opened, `version`, `cipher` and `certificates`; or `error`.
 /// - **Sandbox.** File paths are relative to `plugins/<id>/files/`, and can't climb out of it, be
 ///   absolute, or pass through a symbolic link. The database is `plugins/<id>/plugin.sqlite`.
 ///   UDP addresses are IP literals or `localhost`, so no name is looked up on the tick.
@@ -27,28 +44,35 @@ module plugin.async_io
 
 import plugin.abi_v1.{
     AbiHandle, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ, HANDLE_ASYNC_OP,
-    PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
-    STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING,
+    PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, SOCKET_KIND_TCP, SOCKET_KIND_TLS, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING,
     STATUS_STALE_HANDLE,
 }
 import plugin.bundle.{device_name}
-import plugin.db_copy.{Copier, CopyAsk, CopyEnd, DATABASE}
+import plugin.db_copy.{Copier, CopyAsk, CopyEnd, DATABASE, Wanted}
+import plugin.hashing.{HashAsk, HashQueue, read_ask}
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT, asks_wal, use_wal}
 import plugin.manifest.{id_problem}
 import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_name, published, read_published, valid_pack_name}
+import plugin.known_certificates.{Known, KnownCertificate}
+import plugin.tcp_listen.{Came, ListenOn, MAX_CALLERS, MAX_PLUGIN_PORTS, MAX_UNSENT, PortNote, Ports, Waiting}
 import server.link.{Link, PlayerFileTape}
 import protocol.wire.{DecodeError, Reader, Writer}
-import std.bytes.{hex}
+import java.reach.{Reach, reach_of as of_bytes}
+import std.bytes.{from_base64, hex}
 import std.crypto.{random_bytes}
-import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, metadata, read_part, remove_file, rename}
+import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read_part, real_path, remove_file, rename, metadata}
+import std.hash.{sha256}
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
 import std.nbt.{Tag, decode_any, encode_any}
-import std.net.{Address, Conn, Event, Ip, Net, Udp, resolve}
+import std.net.{Address, Conn, Event, Ip, Net, Udp, Waker, resolve}
+import std.net.tls.{Agreed, Error as TlsError, TlsConn, open as tls_open, start as tls_start}
 import std.path
 import std.sqlite.{Value}
 import std.text.mutf8
 import std.thread.{Task, set_name as thread_name}
+import std.time.{Instant}
 
 /// The most operations a plugin may have in flight at once.
 pub const MAX_IN_FLIGHT: usize = 256
@@ -75,6 +99,8 @@ pub interface IoTape {
     fn data_folder_tape(mut self) -> PlayerFileTape { return PlayerFileTape {} }
     fn records_load_clocks(self) -> bool { return false }
     fn take_load_clocks(mut self) -> List<u8>? { return none }
+    /// The time zone plugins are told the server's in: `found`, or replaying, the log's.
+    fn tape_time_zone(mut self, found: String) -> String { return found.copy() }
     /// Recording, keeps `live`, the cut's completions, and gives them back; replaying, gives the
     /// log's in their place; live, gives `live`.
     fn tape_pass(mut self, live: own List<u8>) -> List<u8>
@@ -90,6 +116,7 @@ impl IoTape for Link {
     fn data_folder_tape(mut self) -> PlayerFileTape { return self.take_data_folder_tape() }
     fn records_load_clocks(self) -> bool { return self.recording() }
     fn take_load_clocks(mut self) -> List<u8>? { return self.take_load_clock_log() }
+    fn tape_time_zone(mut self, found: String) -> String { return self.time_zone(found) }
     fn tape_pass(mut self, live: own List<u8>) -> List<u8> {
         return self.plugin_io(live)
     }
@@ -179,6 +206,47 @@ pub fn failure(why: String) -> List<u8> {
     m.insert(String("ok"), Tag.Byte(0))
     m.insert(String("error"), Tag.String(if mutf8.encoded_len(why) > 65535 { String("error message too long") } else { why.copy() }))
     return nbt_bytes(Tag.Compound(m))
+}
+
+// A TCP socket's first result: it's open, and to which IP address, since a name can stand for any.
+fn connected(to: Address?) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("ok"), Tag.Byte(1))
+    if let a = to { m.insert(String("address"), Tag.String(peer_ip(a.ip).to_string())) }
+    return nbt_bytes(Tag.Compound(m))
+}
+
+// A port's first result: it's open, at `address`, `*` for every one, and `port`.
+fn listens_on(on: ListenOn, port: u16) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("ok"), Tag.Byte(1))
+    m.insert(String("address"), Tag.String(if let ip = on.ip { ip.to_string() } else { String("*") }))
+    m.insert(String("port"), Tag.Int(i32(port)))
+    return nbt_bytes(Tag.Compound(m))
+}
+
+// Its result for a connection that came: the operation it is, and where it's from.
+fn came_from(connection: u64, from: Address) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("ok"), Tag.Byte(1))
+    m.insert(String("connection"), Tag.Long(i64.wrap(connection)))
+    m.insert(String("address"), Tag.String(from.ip.to_string()))
+    m.insert(String("port"), Tag.Int(i32(from.port)))
+    return nbt_bytes(Tag.Compound(m))
+}
+
+// The port and the connection of either, 0 where there's none.
+fn read_port(result: List<u8>) -> (u16, u64) {
+    var at: usize = 0
+    let ok(Tag.Compound(m)) = decode_any(result, mut at) else return (0, 0)
+    let port = match tag_at(m, "port") {
+        some(Tag.Int(n)) => u16.wrap(n),
+        _ => 0,
+    }
+    return match tag_at(m, "connection") {
+        some(Tag.Long(n)) => (port, u64.wrap(n)),
+        _ => (port, 0),
+    }
 }
 
 /// A result that holds `data`, or nothing more.
@@ -381,6 +449,71 @@ pub fn read_request(nbt: List<u8>) -> HttpAsk ! String {
     return ask
 }
 
+// A TLS socket's address: `host:port`, and the certificates it trusts in place of the system's after
+// a line break, in PEM, or nothing for the system's.
+fn tls_address(address: String) -> (String, String) {
+    return address.split_once("\n") ?? (address.copy(), String())
+}
+
+// Whether `host` can be a server's name or address, by its bytes, as std.net.tls has it.
+fn is_host(host: String) -> bool {
+    return not host.is_empty() and host.len() <= 255 and host.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'-' or b == b'_' or b == b':')
+}
+
+// Whether `pem` is one or more certificates that can be read, which std.net.tls takes for granted.
+fn are_certificates(pem: String) -> bool {
+    let (begin, end) = ("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----")
+    var rest = pem.trim().copy()
+    var count = 0
+    while not rest.is_empty() {
+        let from = rest.find(begin) else return false
+        let to = rest.find(end) else return false
+        if from != 0 or to < begin.len() { return false }
+        let der = from_base64(rest[begin.len()..to].split_whitespace().join("")) else return false
+        if der.is_empty() { return false }
+        rest = rest[to + end.len()..].trim().copy()
+        count += 1
+    }
+    return count > 0
+}
+
+// A TLS socket's first result: it's open, with TLS's numbers for its version and its cipher, 0 where
+// the system won't say, and the certificates the server sent, its own first. One nobody checked says so,
+// with the IP address it's to.
+fn tls_opened(agreed: Agreed?, unchecked: String?) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("ok"), Tag.Byte(1))
+    m.insert(String("checked"), Tag.Byte(if unchecked == none { 1 } else { 0 }))
+    if let address = unchecked { m.insert(String("address"), Tag.String(address.copy())) }
+    if let a = agreed {
+        m.insert(String("version"), Tag.Int(i32(a.version)))
+        m.insert(String("cipher"), Tag.Int(i32(a.cipher)))
+        m.insert(String("certificates"), Tag.List(a.certificates.map(|der| Tag.ByteArray(signed(der)))))
+    }
+    return nbt_bytes(Tag.Compound(m))
+}
+
+// Gives a TLS connection's first result once it's open: before anything the server sent, and before
+// the end of one that was open for a moment only.
+fn tell_open(told: mut Set<u64>, done: mut List<(u64, List<u8>, bool)>, h: u64, conn: TlsConn, unchecked: Map<u64, String>) {
+    if told.contains(h) { return }
+    let agreed = conn.agreed()
+    if agreed == none and not conn.is_open() { return }
+    told.insert(h)
+    var address: String? = none
+    if let a = unchecked.find(h) { address = some(a.copy()) }
+    done.push((h, tls_opened(agreed, address), false))
+}
+
+// How near the other end of a connection is.
+fn reach_of(to: Address?) -> Reach {
+    let a = to else return Reach.Far
+    return match peer_ip(a.ip) {
+        Ip.V4(b) => of_bytes(b.to_list()),
+        Ip.V6(b, _) => of_bytes(b.to_list()),
+    }
+}
+
 /// The host and port `host:port` names, a bracketed IPv6 address too, or `none`.
 pub fn host_port(address: String) -> (String, u16)? {
     let colon = address.find_last(":") else return none
@@ -413,6 +546,8 @@ fn peer_ip(ip: Ip) -> Ip {
 // This internal kind is never accepted by async_socket. Only a live,
 // explicitly granted listener can reach it.
 const LISTEN_UDP: u32 = 0xffffffffu32
+// As that, for a port that takes TCP connections (`plugin.tcp_listen`).
+const LISTEN_TCP: u32 = 0xfffffffeu32
 const MAX_LISTENERS: usize = 8
 pub const MAX_PLUGIN_LISTENERS: usize = 4
 const MAX_DATAGRAM: usize = 4096
@@ -441,6 +576,8 @@ pub struct UdpInbox {
     messages: usize = 0
     handle: u64
     batch: Writer? = none
+    // Whether some came since the last cut that there's no room for.
+    crowded: bool = false
 }
 
 impl UdpInbox {
@@ -475,15 +612,21 @@ impl UdpInbox {
     }
 
     pub fn accept(mut self, from: Address, data: List<u8>, next: mut u64) {
-        if data.len() > MAX_DATAGRAM or self.messages >= BATCH_MESSAGES { return }
+        if data.len() > MAX_DATAGRAM { return }
         let current_bytes = if let b = self.batch { b.len() } else { 0usize }
-        if current_bytes + 10 + data.len() > BATCH_BYTES { return }
+        if self.messages >= BATCH_MESSAGES or current_bytes + 10 + data.len() > BATCH_BYTES {
+            self.crowded = true
+            return
+        }
         let key = from.to_string()
         var route = self.routes.get(key) ?? 0u64
         var replied = false
         if route != 0 {
             let (used_msgs, used_bytes) = self.peer_counts.get(route) ?? (0usize, 0usize)
-            if used_msgs >= PEER_BATCH_MESSAGES or used_bytes + data.len() > PEER_BATCH_BYTES { return }
+            if used_msgs >= PEER_BATCH_MESSAGES or used_bytes + data.len() > PEER_BATCH_BYTES {
+                self.crowded = true
+                return
+            }
             if let existing = self.peers.get(route) { replied = existing.replied }
         } else {
             if next == 0xffffffffffffffffu64 { return }
@@ -506,6 +649,7 @@ impl UdpInbox {
 
     pub fn collect(mut self) -> List<u8>? {
         self.cut += 1
+        self.crowded = false
         self.peer_counts.clear()
         if self.cut % 20 == 0 {
             var stale = List<u64>()
@@ -537,22 +681,71 @@ impl UdpInbox {
 // --- the driver ----------------------------------------------------------------------------------
 
 // What the driver thread is asked: to start an operation, by its handle, to send on a socket, to
-// cancel one, to hand over what's completed, or to stop.
+// cancel one, to hand over what's completed, now for the cut or as soon as there's something, or to
+// stop.
 enum Command {
     Http(u64, HttpAsk)
     Work(u64, Job)
     // To make a pack, on a thread of its own, with where its copy goes.
     MakePack(u64, Job, String)
+    Hash(u64, HashAsk)
     Discard(List<String>)
     PauseWorkerForTest(Receiver<bool>)
     FenceWorkerForTest(Sender<bool>)
     CloseDb(String)
     CopyDb(String, String, Sender<CopyEnd>)
-    Socket(u64, u32, String)
+    Socket(u64, u32, String, Known)
+    // To open a port, or take it over from an operation of the version before, by its handle.
+    Port(u64, ListenOn, u64)
+    // Gives a connection that came to a port, by its key, the operation it is from now on.
+    Admit(u64, u64)
     Send(u64, List<u8>)
+    // To go on under TLS over a TCP connection, to a host and with the certificates it trusts after a
+    // line break, whether the plugin does without a check of the server's, and the operator's certificates.
+    StartTls(u64, String, bool, Known)
     Cancel(u64)
-    Collect(Sender<List<(u64, List<u8>, bool)>>)
+    Collect(Sender<Collected>)
+    Await(Sender<Collected>, Limit)
+    // An operation whose plugin wants to hear between two ticks that something came of it, before it's
+    // started, and how the server's loop is told so.
+    Watch(u64)
+    Tell(Line<bool>)
     Stop(Sender<bool>)
+}
+
+// What a collection finds: each result with its operation's handle and whether it ends the operation,
+// and the connections to the plugins' ports that have no operation yet.
+struct Collected {
+    done: List<(u64, List<u8>, bool)> = []
+    waiting: List<Waiting> = []
+    // What the connections to the ports still have to send, by their operations.
+    unsent: List<(u64, usize)> = []
+}
+
+// Until when somebody waits.
+struct Limit {
+    began: Instant
+    ns: u64
+}
+
+impl Limit {
+    fn left(self) -> u64 {
+        let gone = unsafe { Instant.now() }.nanos_since(self.began)
+        return if gone < self.ns { self.ns - gone } else { 0 }
+    }
+}
+
+// A queue whose taker also waits for its sockets, so each message wakes it.
+struct Line<T: Send> {
+    to: Sender<T>
+    waker: Waker?
+}
+
+impl<T: Send> Line<T> {
+    fn send(mut self, m: own T) {
+        self.to.send(m)
+        if let w = self.waker { w.wake() }
+    }
 }
 
 // What an operation waits on, live, on the driver.
@@ -563,6 +756,7 @@ enum Live {
     Udp(Udp, Address)
     Listener(Udp)
     Ws(WebSocket)
+    Tls(TlsConn)
 }
 
 // A file operation or a statement for the worker, with its operation's handle.
@@ -582,7 +776,11 @@ enum Job {
     FenceForTest(Sender<bool>)
 }
 
-// How long the driver waits for a command while something's in flight, before it looks again.
+// Why a connection doesn't go on under TLS when its server spoke before the handshake.
+const TOO_EARLY: str = "the server said more before TLS began, and what comes unencrypted then can't be trusted"
+
+// How long the driver waits for a command while something's in flight, before it looks again, where the
+// system gave it nothing to be woken by, or datagrams there's no room for would wake it all the time.
 const POLL_NS: u64 = 1000000
 
 // How long the worker waits for a job while a copy of a database can't go on, before it tries again.
@@ -602,7 +800,7 @@ fn next_job(jobs: mut Receiver<Job>, copies: mut Copier, dbs: mut Map<String, Da
 // in the order it's given them, and hands each result back to the driver.
 struct Worker {
     jobs: Receiver<Job>
-    back: Sender<(u64, List<u8>)>
+    back: Line<(u64, List<u8>)>
 }
 
 impl Task for Worker {
@@ -682,26 +880,39 @@ impl Task for Worker {
 
 // The thread that holds everything outside the tick: HTTP requests, sockets, and the worker. It
 // keeps each result, with its operation's handle and whether it ends the operation, as it comes,
-// and hands them over when the cut collects them; the cut puts them in order. It never blocks on
-// anything but its commands, so a collect is answered at once.
+// and hands them over when the cut collects them; the cut puts them in order. It waits for its
+// sockets and its commands at once, so a collect is answered at once.
 struct Driver {
     commands: Receiver<Command>
     trust: List<String>
+    net: Net?
+    waker: Waker?
 }
 
-// WebSocket.close waits for the peer. Transfer sole ownership to a closer so
-// neither a cut nor the file/SQL worker waits for that handshake.
+// What a closer closes.
+enum Closing {
+    Ws(WebSocket)
+    Tls(TlsConn)
+}
+
+// WebSocket.close waits for the peer, and TlsConn.close for what was sent to go.
+// Transfer sole ownership to a closer so neither a cut nor the file/SQL worker
+// waits for that.
 struct CloseSocket {
-    socket: WebSocket
+    socket: Closing?
     handle: u64
-    closed: Sender<u64>
+    closed: Line<u64>
 }
 
 impl Task for CloseSocket {
     fn run(own self) {
         thread_name("Plugin close")
         var me = self
-        me.socket.close()
+        match me.socket.take() {
+            some(Closing.Ws(ws)) => ws.close(),
+            some(Closing.Tls(conn)) => conn.close(),
+            none => {},
+        }
         me.closed.send(me.handle)
     }
 }
@@ -711,7 +922,7 @@ impl Task for CloseSocket {
 struct Lookup {
     host: String
     handle: u64
-    back: Sender<(u64, Ip?)>
+    back: Line<(u64, Ip?)>
 }
 
 impl Task for Lookup {
@@ -726,20 +937,51 @@ impl Task for Lookup {
     }
 }
 
+// The thread of one password hash.
+struct HashWorker {
+    handle: u64
+    ask: HashAsk
+    stops: Receiver<bool>
+    back: Line<(u64, List<u8>)>
+}
+
+impl Task for HashWorker {
+    fn run(own self) {
+        thread_name("Plugin hash")
+        var me = self
+        let bytes = me.ask.work(mut me.stops)
+        me.back.send((me.handle, bytes))
+    }
+}
+
 // The driver's state.
 struct DriverState {
     live: SortedMap<u64, Live>
     listeners: Map<u64, UdpInbox> = Map<u64, UdpInbox>()
     last_route: u64 = 0
+    ports: Ports = Ports {}
     requests: usize = 0
     lookups: Map<u64, Thread> = Map<u64, Thread>()
     resolved: Receiver<(u64, Ip?)>
+    // WebSockets and TLS connections, which each have a thread, until those are done.
     websockets: usize = 0
+    // The TLS connections whose first result, that they're open, has been given.
+    told: Set<u64> = Set<u64>()
+    // The TCP connections that are to go on under TLS, as `Command.StartTls` has it, and since when.
+    switching: Map<u64, (String, bool, Known, Instant)> = Map<u64, (String, bool, Known, Instant)>()
+    // Whose server each TLS connection is to, by the name the plugin has for it, and the operator's
+    // certificates.
+    servers: Map<u64, (String, u16, Known)> = Map<u64, (String, u16, Known)>()
+    // The TLS connections whose server's certificate nobody checks, with the IP address each is to.
+    unchecked: Map<u64, String> = Map<u64, String>()
     closing: Map<u64, Thread>
     closed: Receiver<u64>
     net: Net?
+    waker: Waker?
     conns: Map<u32, u64>
     done: List<(u64, List<u8>, bool)>
+    // A call that waits for the next result, whoever's that is, and until when.
+    waiting: (Sender<Collected>, Limit)? = none
     jobs: Sender<Job>?
     worker: Thread? = none
     // Packs can take seconds, so files and statements don't wait for them.
@@ -749,7 +991,15 @@ struct DriverState {
     pack_files: Map<u64, String> = Map<u64, String>()
     job_results: Receiver<(u64, List<u8>)>
     jobs_out: usize
+    hashes: HashQueue = HashQueue {}
+    hash_threads: Map<u64, Thread> = Map<u64, Thread>()
+    hash_results: Receiver<(u64, List<u8>)>
     wanted: Set<u64> = Set<u64>()
+    // The operations whose plugins are called between two ticks (D2960), what tells the server's loop that
+    // something came of one, and whether that's been told since the results were last handed over.
+    watched: Set<u64> = Set<u64>()
+    tells: Line<bool>? = none
+    has_told: bool = false
     // The roots HTTPS requests trust in place of the system's, empty for the system's.
     trust: List<String>
 }
@@ -758,10 +1008,32 @@ impl Task for Driver {
     fn run(own self) {
         thread_name("Plugin IO")
         var me = self
-        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: Receiver<(u64, List<u8>)>(), jobs_out: 0, trust: me.trust.copy() }
+        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: me.net, waker: me.waker, conns: Map<u32, u64>(), done: [], jobs: none, job_results: Receiver<(u64, List<u8>)>(), jobs_out: 0, hash_results: Receiver<(u64, List<u8>)>(), trust: me.trust.copy() }
         loop {
-            let busy = not s.live.is_empty() or s.jobs_out > 0 or not s.closing.is_empty() or not s.lookups.is_empty()
-            let next = if busy { unsafe { me.commands.wait_for(POLL_NS) } } else { me.commands.wait() }
+            var next = me.commands.next()
+            // How long to wait for the sockets, or a wake: not at all, some milliseconds, or -1 for
+            // as long as it takes.
+            var ms: i64 = 0
+            if next == none {
+                if s.is_idle() {
+                    next = me.commands.wait()
+                    if next == none {
+                        // Every sender is gone: the host stopped.
+                        s.stop()
+                        return
+                    }
+                } else {
+                    let left = s.waits_ns()
+                    let sleeps = me.waker != none and not s.is_crowded() and not s.looks_at_ports() and s.switching.is_empty()
+                    if sleeps and left == none {
+                        ms = -1
+                    } else if sleeps and (left ?? 0) >= 1000000 {
+                        ms = i64.wrap((left ?? 0) / 1000000)
+                    } else {
+                        next = unsafe { me.commands.wait_for(POLL_NS.min(left ?? POLL_NS)) }
+                    }
+                }
+            }
             if let c = next {
                 match c {
                     Command.Stop(reply) => {
@@ -771,33 +1043,85 @@ impl Task for Driver {
                         return
                     },
                     Command.Collect(reply) => {
-                        s.poll()
+                        s.poll(0)
+                        s.switch_all()
                         for inbox in mut s.listeners.values() {
                             if let payload = inbox.collect() { s.done.push((inbox.handle, success(some(payload)), false)) }
                         }
-                        for (h, _, _) in s.done { _ = s.pack_files.remove(h) }
-                        var to = reply
-                        to.send(s.done.copy())
-                        s.done.clear()
+                        s.hand_over(reply)
                     },
+                    Command.Await(reply, limit) => s.waiting = some((reply, limit)),
                     other => s.start(other),
                 }
-            } else if not busy {
-                // Every sender is gone: the host stopped.
-                s.stop()
-                return
             }
-            s.poll()
+            s.poll(ms)
+            s.switch_all()
+            s.answer()
+            s.tell()
         }
     }
 }
 
 impl DriverState {
+    // Whether nothing can come but a command.
+    fn is_idle(self) -> bool {
+        return self.waiting == none and self.live.is_empty() and self.jobs_out == 0 and self.hashes.is_empty() and self.closing.is_empty() and self.lookups.is_empty() and not self.ports.is_busy()
+    }
+
+    // Whether something may come to the plugins' ports that it has to look for: each has sockets of its
+    // own, which wake nobody (CLX-910). A port nobody is connected to is looked at as the cut collects,
+    // so the thread sleeps then too, unless a call waits, maybe for whoever comes there.
+    fn looks_at_ports(self) -> bool {
+        return self.ports.is_busy() or (self.waiting != none and self.ports.is_open())
+    }
+
+    fn is_crowded(self) -> bool {
+        for (_, inbox) in self.listeners {
+            if inbox.crowded { return true }
+        }
+        return false
+    }
+
+    // How long the call that waits still does, none where none waits.
+    fn waits_ns(self) -> u64? {
+        let (_, limit) = self.waiting else return none
+        return some(limit.left())
+    }
+
+    // Tells the server's loop once that something came of an operation that's watched, or somebody to a
+    // port that is.
+    fn tell(mut self) {
+        if self.has_told or self.watched.is_empty() { return }
+        if not self.done.any(|d| self.watched.contains(d.0)) and not self.ports.has_news_of(self.watched) { return }
+        if let to = mut self.tells {
+            to.send(true)
+            self.has_told = true
+        }
+    }
+
+    fn hand_over(mut self, reply: own Sender<Collected>) {
+        self.has_told = false
+        for (h, _, ends) in self.done {
+            _ = self.pack_files.remove(h)
+            if ends { self.watched.remove(h) }
+        }
+        var to = reply
+        to.send(Collected { done: self.done.copy(), waiting: self.ports.waiting(), unsent: self.ports.unsent() })
+        self.done.clear()
+    }
+
+    // Gives the call that waits what has come, a connection to a port with it, or nothing once its time
+    // is up.
+    fn answer(mut self) {
+        if self.done.is_empty() and not self.ports.has_news and (self.waits_ns() ?? 1) > 0 { return }
+        if let (reply, _) = self.waiting.take() { self.hand_over(reply) }
+    }
+
     fn job(mut self, j: own Job, reports: bool = true) {
         if self.jobs == none {
             let jobs = Receiver<Job>()
             self.jobs = some(jobs.sender())
-            self.worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: self.job_results.sender() }) })
+            self.worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: Line { to: self.job_results.sender(), waker: self.waker } }) })
         }
         if let to = mut self.jobs {
             to.send(j)
@@ -809,12 +1133,25 @@ impl DriverState {
         if self.pack_jobs == none {
             let jobs = Receiver<Job>()
             self.pack_jobs = some(jobs.sender())
-            self.pack_worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: self.job_results.sender() }) })
+            self.pack_worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: Line { to: self.job_results.sender(), waker: self.waker } }) })
         }
         if let to = mut self.pack_jobs {
             to.send(j)
             if reports { self.jobs_out += 1 }
         }
+    }
+
+    // Starts the hashes that there's room for.
+    fn begin_hashes(mut self) {
+        while let (h, ask, stops) = self.hashes.next() {
+            let task = HashWorker { handle: h, ask: ask, stops: stops, back: Line { to: self.hash_results.sender(), waker: self.waker } }
+            self.hash_threads.insert(h, unsafe { Thread.spawn(task) })
+        }
+    }
+
+    fn end_hash(mut self, h: u64) {
+        self.hashes.finished(h)
+        if let thread = self.hash_threads.remove(h) { thread.join() }
     }
 
     // Removes the copy of a pack nobody waits for any more, once it's made.
@@ -831,7 +1168,9 @@ impl DriverState {
                     return
                 }
                 self.requests += 1
-                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, ask.timeout_ms, MAX_BYTES, redirects: ask.redirects, trust: self.trust.copy()), false))
+                let asked = request(ask.method, ask.url, ask.headers, ask.body, ask.timeout_ms, MAX_BYTES, redirects: ask.redirects, trust: self.trust.copy())
+                if let w = self.waker { asked.wake_on(w) }
+                self.live.insert(h, Live.Http(asked, false))
             },
             Command.Work(h, job) => {
                 self.wanted.insert(h)
@@ -841,6 +1180,11 @@ impl DriverState {
                 self.wanted.insert(h)
                 self.pack_files.insert(h, file)
                 self.pack_job(job, true)
+            },
+            Command.Hash(h, ask) => {
+                self.wanted.insert(h)
+                self.hashes.add(h, ask)
+                self.begin_hashes()
             },
             Command.Discard(files) => self.pack_job(Job.Discard(files), false),
             Command.PauseWorkerForTest(resume) => self.job(Job.PauseForTest(resume), reports: false),
@@ -852,14 +1196,28 @@ impl DriverState {
                 }
             },
             Command.CopyDb(file, to, back) => self.job(Job.CopyDb(file, to, back), reports: false),
-            Command.Socket(h, k, address) => self.open(h, k, address),
+            Command.Watch(h) => self.watched.insert(h),
+            Command.Tell(to) => self.tells = some(to),
+            Command.Socket(h, k, address, known) => self.open(h, k, address, known),
+            Command.Port(h, on, old) => self.open_port(h, on, old),
+            Command.Admit(key, h) => {
+                var came = List<Came>()
+                self.ports.admit(key, h, mut came)
+                self.took(came)
+            },
             Command.Send(h, data) => self.send(h, data),
+            Command.StartTls(h, to, own_check, known) => {
+                self.switching.insert(h, (to, own_check, known, unsafe { Instant.now() }))
+                self.switch(h)
+            },
             Command.Cancel(h) => {
                 // A response may already be queued. With no other operations
                 // the tick won't collect, so discard it here, before the tape.
                 let waiting = self.wanted.contains(h)
                 self.done.retain(|item| item.0 != h)
                 self.wanted.remove(h)
+                self.watched.remove(h)
+                self.hashes.cancel(h)
                 if not waiting { self.drop_pack(h) }
                 self.close(h)
             },
@@ -867,7 +1225,28 @@ impl DriverState {
         }
     }
 
-    fn open(mut self, h: u64, k: u32, address: String) {
+    fn open_port(mut self, h: u64, on: ListenOn, old: u64) {
+        let had = if old != 0 { self.ports.take_over(h, old) } else { none }
+        if let port = had {
+            self.done.push((h, listens_on(on, port), false))
+            return
+        }
+        match self.ports.open(h, on) {
+            ok(port) => self.done.push((h, listens_on(on, port), false)),
+            err(e) => self.done.push((h, failure(e), true)),
+        }
+    }
+
+    // What came to the ports' connections, as results.
+    fn took(mut self, came: List<Came>) {
+        for c in came {
+            if let bytes = c.bytes {
+                self.done.push((c.handle, success(some(bytes.copy())), false))
+            } else { self.done.push((c.handle, failure(String("closed")), true)) }
+        }
+    }
+
+    fn open(mut self, h: u64, k: u32, address: String, known: Known) {
         if k == SOCKET_KIND_WEBSOCKET {
             // Reserve a close slot until the thread is joined, even across cancel/reopen.
             if self.websockets >= MAX_IN_FLIGHT {
@@ -875,7 +1254,25 @@ impl DriverState {
                 return
             }
             self.websockets += 1
-            self.live.insert(h, Live.Ws(ws_open(address, [], HTTP_TIMEOUT_MS, MAX_BYTES)))
+            let ws = ws_open(address, [], HTTP_TIMEOUT_MS, MAX_BYTES)
+            if let w = self.waker { ws.wake_on(w) }
+            self.live.insert(h, Live.Ws(ws))
+            return
+        }
+        if k == SOCKET_KIND_TLS {
+            if self.websockets >= MAX_IN_FLIGHT {
+                self.done.push((h, failure(String("too many TLS connections")), true))
+                return
+            }
+            let (to, roots) = tls_address(address)
+            let (host, port) = host_port(to) ?? (String(), 0u16)
+            let is_known = known.of(host, port) != none
+            let trust = if is_known { List<String>() } else if roots.is_empty() { self.trust.copy() } else { [roots] }
+            self.websockets += 1
+            self.servers.insert(h, (host.copy(), port, known.copy()))
+            let conn = tls_open(host, port, HTTP_TIMEOUT_MS, trust, judge: is_known)
+            if let w = self.waker { conn.wake_on(w) }
+            self.live.insert(h, Live.Tls(conn))
             return
         }
         if self.net == none {
@@ -895,7 +1292,7 @@ impl DriverState {
             } else if self.lookups.len() >= MAX_IN_FLIGHT {
                 self.done.push((h, failure(String("too many address lookups")), true))
             } else {
-                let task = Lookup { host: host, handle: h, back: self.resolved.sender() }
+                let task = Lookup { host: host, handle: h, back: Line { to: self.resolved.sender(), waker: self.waker } }
                 self.lookups.insert(h, unsafe { Thread.spawn(task) })
                 self.live.insert(h, Live.Resolving(port, []))
             }
@@ -938,7 +1335,59 @@ impl DriverState {
         }
     }
 
+    // As `switch`, for each that still has something on its way.
+    fn switch_all(mut self) {
+        if self.switching.is_empty() { return }
+        var all = List<u64>()
+        for (h, _) in self.switching { all.push(h) }
+        all.sort()
+        for h in all { self.switch(h) }
+    }
+
+    // Has a connection that's to go on under TLS do so, once what was sent before has gone. What the
+    // server says after its answer to the switch and before the handshake came in the clear, from anyone
+    // on the way, so it ends the connection rather than reach the plugin as if it had come under TLS.
+    fn switch(mut self, h: u64) {
+        var conn: Conn? = none
+        if let Live.Tcp(c) = self.live.find(h) { conn = some(c) }
+        let why = if let n = self.net { if let c = conn { self.switch_on(n, c, h) } else { some("it isn't an open TCP connection") } } else { some("it isn't an open TCP connection") }
+        let refused = why else return
+        self.done.retain(|d| d.0 != h)
+        self.close(h)
+        self.done.push((h, failure(String(refused)), true))
+    }
+
+    // Why the connection can't go on under TLS, or none where it does or still has something on its way.
+    fn switch_on(mut self, n: Net, conn: Conn, h: u64) -> str? {
+        if self.done.any(|d| d.0 == h) or n.unread(conn) { return some(TOO_EARLY) }
+        if self.websockets >= MAX_IN_FLIGHT { return some("too many TLS connections") }
+        let peer = n.peer(conn)
+        let socket = n.let_go(conn) else {
+            if let (_, _, _, since) = self.switching.find(h) {
+                if unsafe { Instant.now() }.nanos_since(since) > u64(HTTP_TIMEOUT_MS) * 1000000 { return some("timed out") }
+            }
+            return none
+        }
+        _ = self.conns.remove(conn.id())
+        let (to, own_check, known, _) = self.switching.remove(h) ?? (String(), false, Known {}, unsafe { Instant.now() })
+        let (host, roots) = tls_address(to)
+        let port = if let a = peer { a.port } else { 0u16 }
+        let is_known = known.of(host, port) != none
+        // The one case where a certificate that nobody signed will do without the operator. Whoever could
+        // stand in between there could as well read what's sent in the clear, which is allowed there too.
+        let is_near = own_check and not is_known and reach_of(peer) != Reach.Far
+        if is_near { if let a = peer { self.unchecked.insert(h, peer_ip(a.ip).to_string()) } }
+        let trust = if is_near or is_known { List<String>() } else if roots.is_empty() { self.trust.copy() } else { [roots] }
+        self.websockets += 1
+        self.servers.insert(h, (host.copy(), port, known))
+        let under = tls_start(socket, host, HTTP_TIMEOUT_MS, trust, judge: is_near or is_known)
+        if let w = self.waker { under.wake_on(w) }
+        self.live.insert(h, Live.Tls(under))
+        return none
+    }
+
     fn send(mut self, h: u64, data: List<u8>) {
+        if self.ports.send(h, data) { return }
         var failed: String? = none
         if let l = mut self.live.find(h) {
             match mut l {
@@ -966,6 +1415,11 @@ impl DriverState {
                         failed = some("{e}")
                     }
                 },
+                Live.Tls(conn) => {
+                    if let err(e) = conn.send(data) {
+                        failed = some("{e}")
+                    }
+                },
                 Live.Resolving(_, pending) => {
                     if data.len() > MAX_BYTES - pending.len() {
                         failed = some(String("pending TCP writes too large"))
@@ -982,6 +1436,8 @@ impl DriverState {
     }
 
     fn close(mut self, h: u64, stopping: bool = false) {
+        _ = self.switching.remove(h)
+        self.ports.close(h)
         match self.live.remove(h) {
             some(Live.Tcp(conn)) => {
                 if let n = self.net {
@@ -994,7 +1450,8 @@ impl DriverState {
                 sock.close()
             },
             some(Live.Udp(u, _)) => u.close(),
-            some(Live.Ws(ws)) => self.close_ws(h, ws),
+            some(Live.Ws(ws)) => self.close_later(h, Closing.Ws(ws)),
+            some(Live.Tls(conn)) => self.close_later(h, Closing.Tls(conn)),
             some(Live.Http(req, _)) => {
                 if stopping {
                     var taken = req
@@ -1007,8 +1464,24 @@ impl DriverState {
         }
     }
 
-    fn close_ws(mut self, h: u64, ws: own WebSocket) {
-        let task = CloseSocket { socket: ws, handle: h, closed: self.closed.sender() }
+    // Takes the certificate a connection's server showed, or says why it won't do.
+    fn judge(self, h: u64, conn: TlsConn, shown: Agreed) -> String? {
+        if shown.certificates.is_empty() { return some("the TLS handshake failed: the server showed no certificate") }
+        let hash = sha256(shown.certificates[0])
+        if let (host, port, known) = self.servers.find(h) {
+            if let wanted = known.of(host, port) {
+                if wanted.hash != some(hash.copy()) { return some(known.refused(wanted, shown.certificates[0])) }
+            }
+        }
+        _ = conn.accept(hash)
+        return none
+    }
+
+    fn close_later(mut self, h: u64, what: own Closing) {
+        self.told.remove(h)
+        _ = self.unchecked.remove(h)
+        _ = self.servers.remove(h)
+        let task = CloseSocket { socket: some(what), handle: h, closed: Line { to: self.closed.sender(), waker: self.waker } }
         self.closing.insert(h, unsafe { Thread.spawn(task) })
     }
 
@@ -1027,11 +1500,17 @@ impl DriverState {
         for h in hs {
             self.close(h, true)
         }
+        self.ports.stop()
         while not self.lookups.is_empty() {
             let (h, _) = self.resolved.wait() else break
             if let thread = self.lookups.remove(h) {
                 thread.join()
             }
+        }
+        self.hashes.stop()
+        while not self.hash_threads.is_empty() {
+            let (h, _) = self.hash_results.wait() else break
+            self.end_hash(h)
         }
         if let to = mut self.jobs { to.send(Job.StopCopies) }
         self.jobs = none
@@ -1048,9 +1527,11 @@ impl DriverState {
         }
     }
 
-    // Keeps what came since the last look: the worker's results, HTTP responses, WebSocket
-    // messages, and what the sockets got.
-    fn poll(mut self) {
+    // Waits `ms` for the sockets, or a wake, and keeps what came since the last look: the worker's
+    // results, HTTP responses, WebSocket messages, and what the sockets got.
+    fn poll(mut self, ms: i64) {
+        var events = List<Event>()
+        if let n = self.net { n.poll(ms, mut events) }
         while let (h, ip) = self.resolved.next() {
             if let thread = self.lookups.remove(h) {
                 thread.join()
@@ -1076,6 +1557,15 @@ impl DriverState {
             self.wanted.remove(h)
             self.jobs_out -= 1
         }
+        while let (h, bytes) = self.hash_results.next() {
+            self.end_hash(h)
+            if self.wanted.contains(h) and not bytes.is_empty() { self.done.push((h, success(some(bytes)), true)) }
+            self.wanted.remove(h)
+            self.begin_hashes()
+        }
+        var came = List<Came>()
+        self.ports.poll(mut came)
+        self.took(came)
         var finished = List<u64>()
         for (h, l) in self.live {
             match l {
@@ -1108,6 +1598,44 @@ impl DriverState {
                         }
                     }
                 },
+                Live.Tls(conn) => {
+                    // It only asks where that was wanted: nearby, where any will do, and where the operator
+                    // named one.
+                    if let shown = conn.asked() {
+                        if let why = self.judge(h, conn, shown) {
+                            self.done.push((h, failure(why), true))
+                            finished.push(h)
+                            continue
+                        }
+                    }
+                    tell_open(mut self.told, mut self.done, h, conn, self.unchecked)
+                    loop {
+                        match conn.receive(0) {
+                            ok(some(bytes)) => {
+                                tell_open(mut self.told, mut self.done, h, conn, self.unchecked)
+                                var at: usize = 0
+                                while at < bytes.len() {
+                                    let end = at + MAX_BYTES.min(bytes.len() - at)
+                                    self.done.push((h, success(some(bytes[at..end].copy())), false))
+                                    at = end
+                                }
+                            },
+                            ok(none) => break,
+                            err(e) => {
+                                tell_open(mut self.told, mut self.done, h, conn, self.unchecked)
+                                var why = "{e}"
+                                if let TlsError.Tls = e {
+                                    if let (host, port, known) = self.servers.find(h) {
+                                        if not self.unchecked.contains(h) and known.of(host, port) == none { why = known.failed(host, port) }
+                                    }
+                                }
+                                self.done.push((h, failure(why), true))
+                                finished.push(h)
+                                break
+                            },
+                        }
+                    }
+                },
                 _ => {},
             }
         }
@@ -1122,13 +1650,12 @@ impl DriverState {
                         self.done.push((h, response_of(mut taken), true))
                     }
                 },
-                some(Live.Ws(ws)) => self.close_ws(h, ws),
+                some(Live.Ws(ws)) => self.close_later(h, Closing.Ws(ws)),
+                some(Live.Tls(conn)) => self.close_later(h, Closing.Tls(conn)),
                 _ => {},
             }
         }
         let n = self.net else return
-        var events = List<Event>()
-        n.poll(0, mut events)
         for e in events {
             match e {
                 Event.Received(c) => {
@@ -1145,12 +1672,13 @@ impl DriverState {
                 },
                 Event.Connected(c) => {
                     if let h = self.conns.find(c.id()) {
-                        self.done.push((h, success(none), false))
+                        self.done.push((h, connected(n.peer(c)), false))
                     }
                 },
                 Event.Closed(c) => {
                     if let h = self.conns.remove(c.id()) {
                         _ = self.live.remove(h)
+                        _ = self.switching.remove(h)
                         self.done.push((h, failure(String("closed")), true))
                     }
                 },
@@ -1401,7 +1929,24 @@ struct Op {
     plugin: String
     callback: u32
     socket: bool
-    listening: bool = false
+    // `LISTEN_UDP` or `LISTEN_TCP` for one that listens.
+    listens: u32 = 0
+    // The kind of a socket the plugin opened, where that's known here, and whether it was asked to go
+    // on under TLS and hasn't answered.
+    kind_of: u32? = none
+    starts_tls: bool = false
+    // How many results of the last cut the plugin hasn't been called with.
+    coming: usize = 0
+    // What a port listens on, and whether it's one the version before a live reload had open.
+    on: ListenOn? = none
+    kept: bool = false
+    // The port a connection came to, by its operation, until the plugin is told of it.
+    untold_by: u64 = 0
+    // Whether it's a connection that came to a port. Those don't count toward `MAX_IN_FLIGHT`, or
+    // whoever connects could keep the plugin from its own operations.
+    came: bool = false
+    // How much of what the plugin sent on that hasn't gone yet, as far as is known.
+    unsent: usize = 0
     last: List<u8>?
     start_failure: List<u8>? = none
     player: u64? = none
@@ -1413,6 +1958,11 @@ struct Op {
     pack_bytes: u64 = 0
     // Whether it's ended: a one-off with its result, or a socket closed.
     ended: bool
+}
+
+// Whether an operation is that plugin's, or any where none is named.
+fn is_of(op: Op, only: String?) -> bool {
+    return if let id = only { op.plugin == id } else { true }
 }
 
 /// A completion to hand to a plugin: the plugin, the operation's handle, its callback, and its
@@ -1431,8 +1981,10 @@ enum Ask {
     Http(u64, String, u32, HttpAsk)
     File(u64, String, u32, u32, String, List<u8>)
     Sql(u64, String, u32, String, List<Value>)
+    Hash(u64, String, u32, HashAsk)
     Socket(u64, String, u32, u32, String)
     Send(String, u64, List<u8>)
+    StartTls(String, u64, String, bool)
     Cancel(String, u64)
     Pack(u64, String, u32, String, String, u32, List<u8>)
     // One that's refused, as those that wait hold too much, without what it was to be made from.
@@ -1446,8 +1998,12 @@ enum Submission {
     Http(HttpAsk)
     File(u32, String, List<u8>)
     Sql(String, List<Value>)
+    Hash(HashAsk)
     Socket(u32, String)
+    // A port, and the operation of the version before that has it open, or 0.
+    Port(ListenOn, u64)
     Send(List<u8>)
+    StartTls(String, bool)
     Pack(u32, List<u8>)
     Withdraw(String, String)
 }
@@ -1458,8 +2014,10 @@ struct Staged {
     plugin: String
     starts: bool = false
     socket: bool = false
-    listening: bool = false
+    listens: u32 = 0
     cancelled: bool = false
+    // Whether they have an open socket go on under TLS.
+    starts_tls: bool = false
 }
 
 impl Staged {
@@ -1467,16 +2025,25 @@ impl Staged {
     fn see(self, plugin: String) -> OpSeen {
         if self.cancelled { return OpSeen { status: STATUS_STALE_HANDLE } }
         if self.plugin != plugin { return OpSeen { status: STATUS_NOT_FOUND } }
-        return OpSeen { status: STATUS_PENDING, open: self.socket, listening: self.listening }
+        if self.starts_tls { return OpSeen { status: STATUS_OK, open: true, starts_tls: true } }
+        return OpSeen { status: STATUS_PENDING, open: self.socket and self.listens != LISTEN_TCP, listening: self.listens == LISTEN_UDP }
     }
 }
 
 /// What a call finds of an operation: `ok`, `pending` for one that hasn't started, or why it can't
-/// use it, and whether that's an open socket and a UDP listener.
+/// use it, and whether that's an open socket, which a port isn't, and a UDP listener.
 pub struct OpSeen {
     pub status: i32
     open: bool = false
     listening: bool = false
+    // Whether as much waits to be sent on it as may (`MAX_UNSENT`).
+    full: bool = false
+    // Whether it can go on under TLS: a TCP connection the plugin opened, whether it's open yet, whether
+    // it's on its way there, and whether something it got hasn't been given to the plugin.
+    is_tcp: bool = false
+    connected: bool = false
+    starts_tls: bool = false
+    coming: bool = false
 }
 
 /// Requests staged by a guarded call or waiting for a region's barrier.
@@ -1590,8 +2157,10 @@ impl IoQueue {
             Ask.Http(_, p, _, _) => p != plugin,
             Ask.File(_, p, _, _, _, _) => p != plugin,
             Ask.Sql(_, p, _, _, _) => p != plugin,
+            Ask.Hash(_, p, _, _) => p != plugin,
             Ask.Socket(_, p, _, _, _) => p != plugin,
             Ask.Send(p, _, _) => p != plugin,
+            Ask.StartTls(p, _, _, _) => p != plugin,
             Ask.Cancel(p, _) => p != plugin,
             Ask.Pack(_, p, _, _, _, _, _) => p != plugin,
             Ask.BigPack(_, p, _, _, _) => p != plugin,
@@ -1599,10 +2168,14 @@ impl IoQueue {
         })
     }
 
-    fn note(mut self, plugin: String, handle: u64, socket: bool = false, listening: bool = false) {
+    fn note(mut self, plugin: String, handle: u64, socket: bool = false, listens: u32 = 0) {
         let n = (self.queued.get(plugin) ?? 0) + 1
         self.queued.insert(plugin.copy(), n)
-        self.staged.insert(handle, Staged { plugin: plugin.copy(), starts: true, socket: socket, listening: listening })
+        self.staged.insert(handle, Staged { plugin: plugin.copy(), starts: true, socket: socket, listens: listens })
+    }
+
+    fn note_tls(mut self, plugin: String, handle: u64) {
+        self.staged.insert(handle, Staged { plugin: plugin.copy(), starts_tls: true })
     }
 
     fn note_cancel(mut self, plugin: String, handle: u64) {
@@ -1617,10 +2190,20 @@ pub struct AsyncIo {
     ops: SortedMap<u64, Op>
     count: u32
     replays: bool
-    to: Sender<Command>?
+    to: Line<Command>?
     submitted: u64 = 0
     // One-offs that completed at the last cut, dropped at the next.
     finished: List<u64>
+    // What a call that waited, `await_one`, took from the driver and wasn't for it, in the order it
+    // came, for the next such call or cut.
+    early: List<(u64, List<u8>, bool)> = []
+    // One-offs whose result such a call got, dropped at the next of its plugin's or the next cut.
+    awaited: List<u64> = []
+    // The plugins that are called between two ticks, what wakes the server's loop for them, and what the
+    // driver tells it by, once it has been given that (D2960).
+    between: Set<String> = Set<String>()
+    wakes: Waker? = none
+    news: Shared<Receiver<bool>>? = none
     holding: bool = false
     held: List<(u64, Submission)> = []
     // One budget per plugin, shared by guarded calls, regions and the held list.
@@ -1631,6 +2214,16 @@ pub struct AsyncIo {
     later: List<Ask> = []
     /// The sockets that had closed by the time a queue's sends got to them: whose, and how many sends.
     pub lost: SortedMap<u64, (String, usize)> = SortedMap<u64, (String, usize)>()
+    // The plugins that have as many connections to their ports as they can, while more wait.
+    held_back: Set<String> = Set<String>()
+    // What the operator lets a plugin listen on, where `capabilities.toml` says.
+    listen_rules: Map<String, List<ListenOn>> = Map<String, List<ListenOn>>()
+    // And the servers whose certificate the operator has seen to, by the plugin.
+    certificates: Map<String, List<KnownCertificate>> = Map<String, List<KnownCertificate>>()
+    /// What there is to tell the operator of the plugins' ports.
+    pub port_notes: List<PortNote> = []
+    // What a plugin was refused already, so that one that keeps trying is told of once.
+    refused_ports: Set<String> = Set<String>()
     /// The resource packs the plugins have up.
     pub packs: PackTable = PackTable {}
     // Tests only: the roots the driver's HTTPS requests trust in place of the system's.
@@ -1766,10 +2359,27 @@ impl AsyncIo {
             return
         }
         if self.replays { return }
+        self.watch(h)
         match submission {
             Submission.Http(ask) => self.tell(Command.Http(h, ask)),
-            Submission.Socket(kind_of, address) => self.tell(Command.Socket(h, kind_of, address)),
+            Submission.Socket(kind_of, address) => {
+                let known = self.known_of(h)
+                self.tell(Command.Socket(h, kind_of, address, known))
+            },
+            Submission.Port(on, old) => self.tell(Command.Port(h, on, old)),
             Submission.Send(data) => self.tell(Command.Send(h, data)),
+            Submission.StartTls(to, own_check) => {
+                // What a call that waited took from the driver, and the plugin hasn't got: the driver
+                // would have refused the same (`switch`).
+                if self.early.any(|e| e.0 == h) {
+                    self.early.retain(|e| e.0 != h)
+                    self.early.push((h, failure(String(TOO_EARLY)), true))
+                    self.tell(Command.Cancel(h))
+                    return
+                }
+                let known = self.known_of(h)
+                self.tell(Command.StartTls(h, to, own_check, known))
+            },
             Submission.File(op, rel, data) => {
                 let root = self.folder(self.ops[h].plugin)
                 let cancel = Receiver<bool>()
@@ -1790,26 +2400,97 @@ impl AsyncIo {
                 self.ops[h].pack_file = file.copy()
                 self.tell(Command.MakePack(h, Job.Pack(h, source, root, data, file.copy(), cancel), file))
             },
+            Submission.Hash(ask) => self.tell(Command.Hash(h, ask)),
             Submission.Withdraw(_, _) => {},
         }
+    }
+
+    /// Has plugin `id` told of between two ticks, `between_news`, when something comes of what it asks for
+    /// from now on (D2960).
+    pub fn call_between(mut self, id: String) { self.between.insert(id.copy()) }
+
+    /// What wakes the server's loop for that.
+    pub fn wake_on(mut self, waker: Waker) {
+        self.wakes = some(waker)
+        if self.to != none and not self.between.is_empty() { self.give_line() }
+    }
+
+    fn give_line(mut self) {
+        if self.news != none or self.wakes == none { return }
+        let news = Receiver<bool>()
+        let line = Line { to: news.sender(), waker: self.wakes }
+        self.news = some(Shared(news))
+        self.tell(Command.Tell(line))
+    }
+
+    // Whether that plugin has an operation, or any where none is named.
+    fn has_of(self, only: String?) -> bool {
+        for (_, op) in self.ops {
+            if is_of(op, only) { return true }
+        }
+        return false
+    }
+
+    // Has the driver say when something comes of operation `h`, if its plugin is called between two ticks.
+    fn watch(mut self, h: u64) {
+        if self.between.is_empty() { return }
+        let is_for = if let op = self.ops.find(h) { not op.ended and self.between.contains(op.plugin) } else { false }
+        if not is_for { return }
+        self.give_line()
+        self.tell(Command.Watch(h))
+    }
+
+    /// The plugins called between two ticks that something has come for since this was last asked. It's kept
+    /// for their next cut.
+    pub fn between_news(mut self) -> List<String> {
+        var out = List<String>()
+        var news = if let line = self.news { line.value.share() } else { return out }
+        if news.next() == none { return out }
+        // The driver tells it once until it has handed something over.
+        self.early = self.gather(some(Limit { began: unsafe { Instant.now() }, ns: 0 }))
+        for (h, _, _) in self.early {
+            if let op = self.ops.find(h) {
+                if self.between.contains(op.plugin) and not out.contains(op.plugin) { out.push(op.plugin.copy()) }
+            }
+        }
+        return out
     }
 
     fn count_of(self, plugin: String) -> usize {
         var n: usize = 0
         for (_, op) in self.ops {
-            if op.plugin == plugin {
+            if op.plugin == plugin and not op.came {
                 n += 1
             }
         }
         return n
     }
 
-    fn listener_count_of(self, plugin: String) -> usize {
+    fn listener_count_of(self, plugin: String, kind_of: u32) -> usize {
         var n: usize = 0
         for (_, op) in self.ops {
-            if op.plugin == plugin and op.listening and not op.ended {
+            if op.plugin == plugin and op.listens == kind_of and not op.ended {
                 n += 1
             }
+        }
+        return n
+    }
+
+    /// The plugins with a TCP port open, each once and in the order of their names.
+    pub fn plugins_with_ports(self) -> List<String> {
+        var out = List<String>()
+        for (_, op) in self.ops {
+            if op.listens == LISTEN_TCP and not op.ended and not out.contains(op.plugin) { out.push(op.plugin.copy()) }
+        }
+        out.sort()
+        return out
+    }
+
+    // How many connections to `plugin`'s ports are open.
+    fn callers_of(self, plugin: String) -> usize {
+        var n: usize = 0
+        for (_, op) in self.ops {
+            if op.came and not op.ended and op.plugin == plugin { n += 1 }
         }
         return n
     }
@@ -1827,15 +2508,30 @@ impl AsyncIo {
     }
 
     /// Has the thread that runs the plugins' statements copy a plugin's database for a backup. It
-    /// says to `ask.back` how that went.
+    /// says to `ask.back` how that went. Those in the plugins' data folders aren't open here.
     pub fn copy_database(mut self, ask: own CopyAsk) {
-        var to = ask.back
+        var back = ask.back
+        let (name, to) = match ask.what {
+            Wanted.Copy(n, t) => (n.copy(), t.copy()),
+            Wanted.Opened(_) => {
+                back.send(CopyEnd.Opened([]))
+                return
+            },
+        }
         if self.replays or ask.plugins != self.plugins {
-            to.send(CopyEnd.NotOpen)
+            back.send(CopyEnd.NotOpen)
             return
         }
-        let file = path.join(self.folder(ask.plugin), DATABASE)
-        self.drive(Command.CopyDb(file, ask.to, to))
+        // By the path a plugin's statements have for it.
+        let parts = name.split("/")
+        let last = parts[parts.len() - 1].copy()
+        var folder = self.plugins.copy()
+        for part in parts[..parts.len() - 1] { folder = path.join(folder, part.copy()) }
+        if last != DATABASE {
+            // SQLite follows no link on the way, and the way to `plugins/` may have one.
+            if let ok(real) = real_path(folder) { folder = real }
+        }
+        self.drive(Command.CopyDb(path.join(folder, last), to, back))
     }
 
     // Asks the driver. Nothing is asked in a replay.
@@ -1850,8 +2546,14 @@ impl AsyncIo {
     fn drive(mut self, c: own Command) {
         if self.to == none {
             let commands = Receiver<Command>()
-            self.to = some(commands.sender())
-            _ = unsafe { Thread.spawn(Driver { commands: commands, trust: self.trust.copy() }) }
+            // Where the system has none to give, it looks every now and then, and a socket says why.
+            let net: Net? = if let ok(n) = Net.new() { some(n) } else { none }
+            var waker: Waker? = none
+            if let n = net {
+                if let ok(w) = n.waker() { waker = some(w) }
+            }
+            self.to = some(Line { to: commands.sender(), waker: waker })
+            _ = unsafe { Thread.spawn(Driver { commands: commands, trust: self.trust.copy(), net: net, waker: waker }) }
         }
         if let t = mut self.to {
             t.send(c)
@@ -1959,6 +2661,25 @@ impl AsyncIo {
         return (STATUS_OK, h)
     }
 
+    /// `async_hash`: as `http`, for a password's hash.
+    pub fn hash(mut self, queue: mut IoQueue?, plugin: String, nbt: List<u8>, callback: u32) -> (i32, u64) {
+        let ask = read_ask(nbt) else return (STATUS_BAD_ARGUMENT, 0)
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT { return (STATUS_DENIED, 0) }
+        if let q = mut queue {
+            let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
+            q.note(plugin, h)
+            q.asks.push(Ask.Hash(h, plugin.copy(), callback, ask))
+            return (STATUS_OK, h)
+        }
+        let h = self.mint() else return (STATUS_DENIED, 0)
+        self.start_hash(h, plugin, callback, ask)
+        return (STATUS_OK, h)
+    }
+
     /// `resource_pack_publish`: as `http`, for a pack made from `source` and `data`.
     pub fn publish(mut self, queue: mut IoQueue?, plugin: String, name: String, source: u32, data: List<u8>, file_name: String, callback: u32) -> (i32, u64) {
         if not valid_pack_name(name) or source > PACK_SOURCE_ENTRIES or u64(data.len()) > MAX_PACK {
@@ -2020,7 +2741,7 @@ impl AsyncIo {
         return n
     }
 
-    /// `async_socket`: as `http`, for a TCP, UDP or WebSocket connection to `address`.
+    /// `async_socket`: as `http`, for a TCP, UDP, TLS or WebSocket connection to `address`.
     pub fn socket(mut self, queue: mut IoQueue?, plugin: String, kind_of: u32, address: String, callback: u32) -> (i32, u64) {
         if kind_of == SOCKET_KIND_WEBSOCKET {
             if not printable_url(address) or (not address.starts_with("ws://") and not address.starts_with("wss://")) {
@@ -2029,6 +2750,11 @@ impl AsyncIo {
         } else if kind_of == SOCKET_KIND_TCP or kind_of == SOCKET_KIND_UDP {
             let (host, _) = host_port(address) else return (STATUS_BAD_ARGUMENT, 0)
             if kind_of == SOCKET_KIND_UDP and host != "localhost" and Ip.parse(host) == none {
+                return (STATUS_BAD_ARGUMENT, 0)
+            }
+        } else if kind_of == SOCKET_KIND_TLS {
+            let (to, roots) = tls_address(address)
+            if host_port(to) == none or (address.contains("\n") and not are_certificates(roots)) {
                 return (STATUS_BAD_ARGUMENT, 0)
             }
         } else {
@@ -2046,10 +2772,46 @@ impl AsyncIo {
             some(q) => q.queued_listeners_of(plugin),
             none => 0,
         }
-        if self.listener_count_of(plugin) + queued_listeners >= MAX_PLUGIN_LISTENERS {
+        if self.listener_count_of(plugin, LISTEN_UDP) + queued_listeners >= MAX_PLUGIN_LISTENERS {
             return (STATUS_DENIED, 0)
         }
         return self.queue_socket(mut queue, plugin, LISTEN_UDP, address, callback)
+    }
+
+    // What the operator says of the servers of `h`'s plugin.
+    fn known_of(self, h: u64) -> Known {
+        let op = self.ops.find(h) else return Known {}
+        var all: List<KnownCertificate> = []
+        if let some_known = self.certificates.find(op.plugin) { all = some_known.copy() }
+        return Known { plugin: op.plugin.copy(), all: all }
+    }
+
+    /// The servers whose certificate `capabilities.toml` sees to for `plugin`.
+    pub fn set_certificates(mut self, plugin: String, all: List<KnownCertificate>) {
+        if all.is_empty() { _ = self.certificates.remove(plugin.copy()) } else { self.certificates.insert(plugin.copy(), all.copy()) }
+    }
+
+    /// What `capabilities.toml` lets `plugin` listen on, or none where it doesn't say.
+    pub fn set_listen(mut self, plugin: String, rule: List<ListenOn>?) {
+        if let r = rule { self.listen_rules.insert(plugin.copy(), r.copy()) } else { _ = self.listen_rules.remove(plugin.copy()) }
+        self.refused_ports.clear()
+    }
+
+    /// `async_tcp_listen`: as `socket`, for a port that takes connections.
+    pub fn listen_tcp(mut self, queue: mut IoQueue?, plugin: String, address: String, callback: u32) -> (i32, u64) {
+        if self.replays { return (STATUS_DENIED, 0) }
+        let on = ListenOn.parse(address) else return (STATUS_BAD_ARGUMENT, 0)
+        let rule = if let r = self.listen_rules.find(plugin) { some(r.copy()) } else { none }
+        if not on.is_allowed(rule) {
+            let asked = "{plugin} {on.to_string()}"
+            if not self.refused_ports.contains(asked) {
+                // One that tries port after port isn't told of for ever.
+                if self.refused_ports.len() < 64 { self.port_notes.push(PortNote.Refused(plugin.copy(), on)) }
+                self.refused_ports.insert(asked)
+            }
+            return (STATUS_DENIED, 0)
+        }
+        return self.queue_socket(mut queue, plugin, LISTEN_TCP, on.to_string(), callback)
     }
 
     fn queue_socket(mut self, queue: mut IoQueue?, plugin: String, kind_of: u32, address: String, callback: u32) -> (i32, u64) {
@@ -2062,7 +2824,7 @@ impl AsyncIo {
         }
         if let q = mut queue {
             let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
-            q.note(plugin, h, socket: true, listening: kind_of == LISTEN_UDP)
+            q.note(plugin, h, socket: true, listens: if kind_of == LISTEN_UDP or kind_of == LISTEN_TCP { kind_of } else { 0 })
             q.asks.push(Ask.Socket(h, plugin.copy(), callback, kind_of, address.copy()))
             return (STATUS_OK, h)
         }
@@ -2088,6 +2850,7 @@ impl AsyncIo {
         for (h, asked) in queue.staged {
             if let op = mut self.staged.find(h) {
                 op.cancelled = op.cancelled or asked.cancelled
+                op.starts_tls = op.starts_tls or asked.starts_tls
             } else { self.staged.insert(h, asked.copy()) }
         }
         queue.staged.clear()
@@ -2096,6 +2859,7 @@ impl AsyncIo {
         while let a = queue.asks.pop() {
             let waits = match a {
                 Ask.Send(_, _, _) => true,
+                Ask.StartTls(_, _, _, _) => true,
                 Ask.Cancel(_, _) => true,
                 _ => false,
             }
@@ -2110,7 +2874,47 @@ impl AsyncIo {
         let status = self.owned(plugin, handle)
         let op = self.ops.find(handle) else return OpSeen { status: status }
         if status != STATUS_OK { return OpSeen { status: status } }
-        return OpSeen { status: status, open: op.socket and not op.ended, listening: op.listening }
+        return OpSeen {
+            status: status, open: op.socket and not op.ended and op.listens != LISTEN_TCP, listening: op.listens == LISTEN_UDP, full: op.came and op.unsent >= MAX_UNSENT,
+            is_tcp: op.socket and not op.ended and not op.came and op.listens == 0 and (op.kind_of ?? SOCKET_KIND_TCP) == SOCKET_KIND_TCP,
+            connected: op.last != none, starts_tls: op.starts_tls, coming: op.coming > 0,
+        }
+    }
+
+    /// `async_start_tls`: has `plugin`'s open TCP connection go on under TLS with `to`, the server's name and
+    /// after a line break the certificates it trusts in place of the system's. `own_check` is whether the
+    /// plugin does without a check of the server's certificate, which only holds nearby. `seen` is as in
+    /// `send`.
+    pub fn start_tls(mut self, queue: mut IoQueue?, plugin: String, handle: u64, to: String, own_check: bool, seen: OpSeen) -> i32 {
+        if seen.status != STATUS_OK { return seen.status }
+        if seen.starts_tls { return STATUS_PENDING }
+        if not seen.is_tcp { return STATUS_BAD_HANDLE }
+        if not seen.connected { return STATUS_PENDING }
+        let (host, roots) = tls_address(to)
+        if not is_host(host) or (to.contains("\n") and not are_certificates(roots)) { return STATUS_BAD_ARGUMENT }
+        if seen.coming { return STATUS_CONFLICT }
+        if let q = mut queue {
+            q.note_tls(plugin, handle)
+            q.asks.push(Ask.StartTls(plugin.copy(), handle, to.copy(), own_check))
+        } else {
+            self.go_under_tls(plugin, handle, to, own_check)
+        }
+        return STATUS_OK
+    }
+
+    // Nothing is sent on it from here on until its next result, which says how that went.
+    fn go_under_tls(mut self, plugin: String, handle: u64, to: String, own_check: bool) {
+        if self.owned(plugin, handle) != STATUS_OK or self.ops[handle].ended { return }
+        self.ops[handle].starts_tls = true
+        self.submit(handle, Submission.StartTls(to.copy(), own_check))
+    }
+
+    // As a result of `handle`'s is taken in: the first after `go_under_tls` is the answer to that, as
+    // anything the server said before it was refused.
+    fn answered(mut self, handle: u64) {
+        if not self.ops[handle].starts_tls { return }
+        self.ops[handle].starts_tls = false
+        self.ops[handle].kind_of = some(SOCKET_KIND_TLS)
     }
 
     // Reserve before copying the payload. Adopting an accepted write transfers
@@ -2141,8 +2945,10 @@ impl AsyncIo {
         let op = seen ?? self.see(plugin, handle)
         if op.status != STATUS_OK and op.status != STATUS_PENDING { return op.status }
         if not op.open { return STATUS_BAD_HANDLE }
+        if op.starts_tls { return STATUS_PENDING }
         if op.listening and (data.len() < 8 or data.len() > MAX_DATAGRAM + 8) { return STATUS_BAD_ARGUMENT }
-        if not self.reserve_send(plugin, data.len()) { return STATUS_DENIED }
+        if op.full or not self.reserve_send(plugin, data.len()) { return STATUS_DENIED }
+        if self.ops.contains(handle) and self.ops[handle].came { self.ops[handle].unsent += data.len() }
         if let q = mut queue {
             q.asks.push(Ask.Send(plugin.copy(), handle, data.copy()))
         } else {
@@ -2192,6 +2998,7 @@ impl AsyncIo {
         while let a = asks.pop() {
             match a {
                 Ask.Send(plugin, h, data) => self.write(plugin, h, data),
+                Ask.StartTls(plugin, h, to, own_check) => self.go_under_tls(plugin, h, to, own_check),
                 Ask.Cancel(plugin, h) => self.stop_op(plugin, h),
                 _ => {},
             }
@@ -2207,6 +3014,7 @@ impl AsyncIo {
         for h in gone { _ = self.staged.remove(h) }
         self.later.retain(|a| match a {
             Ask.Send(p, _, _) => p != plugin,
+            Ask.StartTls(p, _, _, _) => p != plugin,
             Ask.Cancel(p, _) => p != plugin,
             _ => true,
         })
@@ -2239,9 +3047,17 @@ impl AsyncIo {
         return STATUS_OK
     }
 
-    // Lets go of an operation, and of what it waits on.
+    // Lets go of an operation, and of what it waits on. With a port go the connections its plugin
+    // hasn't been told of. The others stay open.
     fn end(mut self, handle: u64) {
         if let op = self.ops.remove(handle) {
+            if op.listens == LISTEN_TCP {
+                var untold = List<u64>()
+                for (h, other) in self.ops {
+                    if other.untold_by == handle { untold.push(h) }
+                }
+                for h in untold { self.end(h) }
+            }
             if self.holding {
                 for i in 0..self.held.len() {
                     if self.held[i].0 == handle {
@@ -2269,6 +3085,8 @@ impl AsyncIo {
     pub fn deliver(mut self, c: Completion) {
         if self.ops.contains(c.op) {
             self.ops[c.op].last = some(c.result.copy())
+            self.ops[c.op].coming = self.ops[c.op].coming.max(1) - 1
+            self.port_told(c.op, c.result)
         }
     }
 
@@ -2346,6 +3164,7 @@ impl AsyncIo {
             self.release()
             return
         }
+        self.keep_ports(plugin, old)
         self.release()
         self.forget_staged(plugin)
         var gone = List<(u64, u64)>()
@@ -2355,6 +3174,28 @@ impl AsyncIo {
         gone.sort()
         while let (_, h) = gone.pop() {
             self.end(h)
+        }
+    }
+
+    // Hands each port of the version before, `old`, that the new version of `plugin` asks for too on to
+    // it, so that it's never closed in between.
+    fn keep_ports(mut self, plugin: String, old: Set<u64>) {
+        var had = List<(u64, ListenOn)>()
+        for h in old {
+            let op = self.ops.find(h) else continue
+            let on = op.on else continue
+            if op.plugin == plugin and not op.ended and on.port != 0 { had.push((h, on)) }
+        }
+        for entry in mut self.held {
+            let on = match entry.1 {
+                Submission.Port(on, _) => on,
+                _ => continue,
+            }
+            if let i = had.position(|p| p.1 == on) {
+                let (before, _) = had.remove(i)
+                entry.1 = Submission.Port(on, before)
+                self.ops[entry.0].kept = true
+            }
         }
     }
 
@@ -2380,6 +3221,13 @@ impl AsyncIo {
         if let to = mut self.to {
             to.send(Command.CloseDb(file))
         }
+    }
+
+    /// `adopt` for a call that waits and goes on: what it has asked for so far is started, and its later
+    /// calls find that here.
+    pub fn adopt_waiting(mut self, queue: mut IoQueue) {
+        self.adopt(mut queue)
+        queue.staged.clear()
     }
 
     /// Does what `queue` asked for, in the order it asked.
@@ -2419,19 +3267,28 @@ impl AsyncIo {
                         self.start_sql(h, plugin, cb, sql, values)
                     }
                 },
+                Ask.Hash(h, plugin, cb, ask) => {
+                    if self.ops.contains(h) { continue }
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, false, String("too many operations in flight"))
+                    } else {
+                        self.start_hash(h, plugin, cb, ask)
+                    }
+                },
                 Ask.Socket(h, plugin, cb, k, address) => {
                     if self.ops.contains(h) {
                         continue
                     }
                     if self.count_of(plugin) >= MAX_IN_FLIGHT {
                         self.fail_start(h, plugin, cb, true, String("too many operations in flight"))
-                    } else if k == LISTEN_UDP and self.listener_count_of(plugin) >= MAX_PLUGIN_LISTENERS {
+                    } else if k == LISTEN_UDP and self.listener_count_of(plugin, k) >= MAX_PLUGIN_LISTENERS {
                         self.fail_start(h, plugin, cb, true, String("too many UDP listeners"))
                     } else {
                         self.start_socket(h, plugin, cb, k, address)
                     }
                 },
                 Ask.Send(plugin, h, data) => self.write(plugin, h, data),
+                Ask.StartTls(plugin, h, to, own_check) => self.go_under_tls(plugin, h, to, own_check),
                 Ask.Cancel(plugin, h) => self.stop_op(plugin, h),
                 Ask.Pack(h, plugin, cb, name, file_name, source, data) => {
                     if self.ops.contains(h) {
@@ -2485,6 +3342,11 @@ impl AsyncIo {
         self.submit(h, Submission.Sql(statement.copy(), values.copy()))
     }
 
+    fn start_hash(mut self, h: u64, plugin: String, callback: u32, ask: HashAsk) {
+        self.add(h, plugin, callback, false)
+        self.submit(h, Submission.Hash(ask.copy()))
+    }
+
     fn start_pack(mut self, h: u64, plugin: String, callback: u32, name: String, file_name: String, source: u32, data: List<u8>) {
         if self.pack_bytes_of(plugin) + u64(data.len()) > MAX_PACK_WAITING {
             self.refuse_pack(h, plugin, callback, name, file_name)
@@ -2519,27 +3381,174 @@ impl AsyncIo {
     }
 
     fn start_socket(mut self, h: u64, plugin: String, callback: u32, kind_of: u32, address: String) {
+        if kind_of == LISTEN_TCP {
+            self.start_port(h, plugin, callback, address)
+            return
+        }
         self.add(h, plugin, callback, true)
-        self.ops[h].listening = kind_of == LISTEN_UDP
+        self.ops[h].kind_of = some(kind_of)
+        if kind_of == LISTEN_UDP { self.ops[h].listens = kind_of }
         self.submit(h, Submission.Socket(kind_of, address.copy()))
     }
 
-    // What completed outside since the last cut, in the order of the operations, then of arrival:
-    // each with its result and whether it ends the operation.
-    fn gather(mut self) -> List<(u64, List<u8>, bool)> {
-        var out = List<(u64, List<u8>, bool)>()
-        // Ones that failed as they started.
-        for (h, op) in self.ops {
-            if let bytes = op.start_failure {
-                out.push((h, bytes.copy(), true))
-            }
+    fn start_port(mut self, h: u64, plugin: String, callback: u32, address: String) {
+        let on = ListenOn.parse(address) else return
+        // As a live reload's new version starts, the ports of the one before are still there.
+        if not self.holding and self.listener_count_of(plugin, LISTEN_TCP) >= MAX_PLUGIN_PORTS {
+            self.fail_start(h, plugin, callback, true, "a plugin can listen on {MAX_PLUGIN_PORTS} ports at most")
+            return
         }
-        if let t = mut self.to {
-            var reply = Receiver<List<(u64, List<u8>, bool)>>()
-            t.send(Command.Collect(reply.sender()))
-            for got in reply.wait() ?? List<(u64, List<u8>, bool)>() {
-                out.push(got.copy())
+        self.add(h, plugin, callback, true)
+        self.ops[h].listens = LISTEN_TCP
+        self.ops[h].on = some(on)
+        self.submit(h, Submission.Port(on, 0))
+    }
+
+    // Whether something can still come of one of `plugin`'s operations.
+    fn awaits(self, plugin: String) -> bool {
+        for (h, op) in self.ops {
+            if op.plugin == plugin and not op.ended and op.listens != LISTEN_UDP and (op.socket or not self.finished.contains(h)) { return true }
+        }
+        return false
+    }
+
+    // Whether a call of `plugin`'s that waits may have what came of operation `h`.
+    fn is_for(self, h: u64, plugin: String) -> bool {
+        let op = self.ops.find(h) else return false
+        return op.plugin == plugin and op.listens != LISTEN_UDP and not self.staged.contains(h)
+    }
+
+    /// Waits until something has come of one of `plugin`'s operations, for `ns` at most, and gives
+    /// that: the operation, its result and whether it ends it, for `take_awaited` (CAL-2839). What
+    /// comes of others meanwhile stays for the cut. `none` where nothing came. Datagrams to a
+    /// listener are the cut's alone.
+    pub fn await_one(mut self, plugin: String, ns: u64) -> (u64, List<u8>, bool)? {
+        let limit = Limit { began: unsafe { Instant.now() }, ns: ns }
+        loop {
+            let waits = self.to != none and self.awaits(plugin) and not self.has_early(plugin)
+            let left = if waits { limit.left() } else { 0 }
+            self.early = self.gather(some(Limit { began: limit.began, ns: if left > 0 { ns } else { 0 } }))
+            if let i = self.early.position(|e| self.is_for(e.0, plugin)) { return some(self.early.remove(i)) }
+            if left == 0 { return none }
+        }
+    }
+
+    // Whether something of `plugin`'s is there without asking the driver.
+    fn has_early(self, plugin: String) -> bool {
+        if self.early.any(|e| self.is_for(e.0, plugin)) { return true }
+        for (h, op) in self.ops {
+            if op.start_failure != none and self.is_for(h, plugin) { return true }
+        }
+        return false
+    }
+
+    /// Takes in what a call of `plugin`'s waited for, live or from a recording, as the cut would,
+    /// for its `async_result`.
+    pub fn take_awaited(mut self, plugin: String, h: u64, given: List<u8>, ends: bool) {
+        var others = List<u64>()
+        for old in self.awaited.copy() {
+            if not self.ops.contains(old) { continue }
+            if self.ops[old].plugin == plugin { _ = self.ops.remove(old) } else { others.push(old) }
+        }
+        self.awaited = others
+        if not self.ops.contains(h) { return }
+        let result = self.put_up(h, given)
+        self.port_told(h, result)
+        self.answered(h)
+        self.ops[h].last = some(result)
+        if ends { self.ops[h].ended = true }
+        if ends or not self.ops[h].socket {
+            self.finished.push(h)
+            self.awaited.push(h)
+        }
+    }
+
+    /// Whether a call of `plugin`'s can wait for anything.
+    pub fn can_await(self, plugin: String) -> bool {
+        return not self.holding and self.awaits(plugin)
+    }
+
+    // What the driver has, all of it for the cut, or for a call that waits until `limit`.
+    fn collect(mut self, limit: Limit?) -> Collected {
+        let to = mut self.to else return Collected {}
+        var reply = Receiver<Collected>()
+        to.send(if let l = limit { Command.Await(reply.sender(), l) } else { Command.Collect(reply.sender()) })
+        let got = reply.wait() ?? Collected {}
+        for (h, n) in got.unsent {
+            if self.ops.contains(h) { self.ops[h].unsent = n }
+        }
+        return got
+    }
+
+    // Makes the connections that wait at the plugins' ports operations of theirs, while each plugin has
+    // room for more, with a result for the port that says so. Whether there was any.
+    fn admit(mut self, waiting: List<Waiting>, out: mut List<(u64, List<u8>, bool)>) -> bool {
+        var any = false
+        for w in waiting {
+            if not self.ops.contains(w.listener) { continue }
+            let plugin = self.ops[w.listener].plugin.copy()
+            let callback = self.ops[w.listener].callback
+            // Many may be waiting, and one count of who's there does for all of them.
+            if self.held_back.contains(plugin) { continue }
+            if self.callers_of(plugin) >= MAX_CALLERS {
+                self.held_back.insert(plugin)
+                continue
             }
+            let h = self.mint() else continue
+            self.add(h, plugin, callback, true)
+            self.ops[h].came = true
+            self.ops[h].untold_by = w.listener
+            out.push((w.listener, came_from(h, w.from), false))
+            self.tell(Command.Admit(w.key, h))
+            self.watch(h)
+            any = true
+        }
+        return any
+    }
+
+    // As the plugin is told of a port that it's open or that a connection came. A connection whose port
+    // the plugin closes before that has nobody to close it, so it goes with the port (`end`).
+    fn port_told(mut self, h: u64, result: List<u8>) {
+        if self.ops[h].listens != LISTEN_TCP { return }
+        let (number, connection) = read_port(result)
+        if connection != 0 {
+            if self.ops.contains(connection) { self.ops[connection].untold_by = 0 }
+            return
+        }
+        let on = self.ops[h].on else return
+        if number == 0 or self.ops[h].kept { return }
+        let plugin = self.ops[h].plugin.copy()
+        let listed = self.listen_rules.contains(plugin)
+        self.port_notes.push(PortNote.Opened(plugin, on, number, listed))
+    }
+
+    // What completed outside since the last cut, in the order of the operations, then of arrival:
+    // each with its result and whether it ends the operation. With a limit, for a call that waits, it
+    // waits that long for the next to come, and leaves datagrams to a listener to the cut.
+    fn gather(mut self, limit: Limit? = none) -> List<(u64, List<u8>, bool)> {
+        var out = List<(u64, List<u8>, bool)>()
+        while let had = self.early.pop() { out.push(had) }
+        out.reverse()
+        // Ones that failed as they started.
+        var failed = List<u64>()
+        for (h, op) in self.ops {
+            if op.start_failure != none { failed.push(h) }
+        }
+        for h in failed {
+            if let bytes = self.ops[h].start_failure.take() { out.push((h, bytes, true)) }
+        }
+        let now = Limit { began: unsafe { Instant.now() }, ns: 0 }
+        // A connection that its plugin had no room for isn't news to the driver once there is.
+        var has_room = false
+        for p in self.held_back { has_room = has_room or self.callers_of(p) < MAX_CALLERS }
+        if has_room { self.held_back.clear() }
+        var got = self.collect(if limit != none and has_room { some(now) } else { limit })
+        out.extend(got.done)
+        // What a connection sent before it was admitted comes with this collection too, so that a
+        // request doesn't wait another tick. So does whoever came meanwhile.
+        while self.admit(got.waiting, mut out) {
+            got = self.collect(some(now))
+            out.extend(got.done)
         }
         var sorted = List<(u64, usize)>()
         for i in 0..out.len() {
@@ -2555,29 +3564,49 @@ impl AsyncIo {
 
     /// The cut, as the tick starts: what completed since the last, live or from the input log, each
     /// a call to hand its plugin, in operation order. Nothing is recorded when nothing is in
-    /// flight, so a server whose plugins use no I/O logs nothing.
-    pub fn cut<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
+    /// flight, so a server whose plugins use no I/O logs nothing. With `only` it's a cut between two ticks
+    /// (D2960), of what came for that plugin. The rest stays as it is for the tick's.
+    pub fn cut<T: IoTape>(mut self, tape: mut T, only: String? = none) -> List<Completion> {
         if self.holding { return [] }
-        self.packs.keep_lock()
+        if only == none { self.packs.keep_lock() }
+        var others = List<u64>()
         for h in self.finished.copy() {
             var gone = false
             if let op = self.ops.find(h) {
+                if not is_of(op, only) {
+                    others.push(h)
+                    continue
+                }
                 gone = not op.socket or op.ended
             }
             if gone {
                 _ = self.ops.remove(h)
             }
         }
-        self.finished = []
+        self.finished = others
+        var awaited = List<u64>()
+        for h in self.awaited {
+            if let op = self.ops.find(h) { if not is_of(op, only) { awaited.push(h) } }
+        }
+        self.awaited = awaited
         if self.ops.is_empty() {
+            self.early = []
             return []
         }
+        if not self.has_of(only) { return [] }
         var live = List<Tag>()
         if not tape.tape_replays() and not self.replays {
-            for (h, bytes, ends) in self.gather() {
+            // Datagrams to a listener are the tick's, as for a call that waits.
+            let came = if only == none { self.gather() } else { self.gather(some(Limit { began: unsafe { Instant.now() }, ns: 0 })) }
+            for (h, bytes, ends) in came {
+                let is_others = if let op = self.ops.find(h) { not is_of(op, only) } else { false }
+                if is_others {
+                    self.early.push((h, bytes.copy(), ends))
+                    continue
+                }
                 // A recording or replay must never receive a live datagram,
                 // including a late completion queued just before a cancel.
-                if not self.ops.contains(h) or (self.ops[h].listening and not tape.allows_live_services()) { continue }
+                if not self.ops.contains(h) or ((self.ops[h].listens != 0 or self.ops[h].came) and not tape.allows_live_services()) { continue }
                 var m = LinkedMap<String, Tag>()
                 m.insert(String("op"), Tag.Long(i64.wrap(h)))
                 m.insert(String("result"), Tag.ByteArray(signed(bytes)))
@@ -2606,22 +3635,37 @@ impl AsyncIo {
                 some(Tag.ByteArray(b)) => unsigned(b),
                 _ => continue,
             }
-            let ends = tag_at(m, "end") == some(Tag.Byte(1))
+            var ends = tag_at(m, "end") == some(Tag.Byte(1))
             // One cancelled since is dropped, and so is the pack it made where a region did, as the
             // driver hasn't been told.
             if not self.ops.contains(h) {
                 continue
             }
-            if self.staged.contains(h) {
-                let file = self.ops[h].pack_file.copy()
-                self.discard_packs([file])
-                continue
+            var asks_tls: bool? = none
+            if let asked = self.staged.find(h) { asks_tls = some(asked.starts_tls and not asked.cancelled) }
+            if let is_tls = asks_tls {
+                if is_tls {
+                    // It came in the clear after the plugin asked for TLS, which only starts at the
+                    // barrier.
+                    if not ends {
+                        result = failure(String(TOO_EARLY))
+                        ends = true
+                        self.tell(Command.Cancel(h))
+                    }
+                } else {
+                    let file = self.ops[h].pack_file.copy()
+                    self.discard_packs([file])
+                    continue
+                }
             }
             result = self.put_up(h, result)
+            self.answered(h)
             if not seen.contains(h) {
                 seen.insert(h)
                 self.ops[h].last = some(result.copy())
+                self.ops[h].coming = 0
             }
+            self.ops[h].coming += 1
             if ends {
                 self.ops[h].ended = true
             }

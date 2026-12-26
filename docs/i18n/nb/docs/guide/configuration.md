@@ -203,7 +203,7 @@ Sett `require-trusted-plugins=true` for streng modus. Da avviser serveren ferdig
 
 Vil du kjøre `plugin.wasm` i stedet, legger du til plugin-ID-en i `wasm-plugins`. Skill flere ID-er med komma. Da brukes WASM selv om pluginen har en native-utgave eller mangler i `trusted-plugins`. Har du oppgitt ID-en og `plugin.wasm` mangler, lastes ikke pluginen inn. `wasm-plugins=*` velger WASM for alle plugins med `plugin.wasm`. Andre plugins lastes som før, og konsollen varsler én gang hvis de kjører native. Du kan kombinere `*` og ID-er. Plugins du har navngitt, må fortsatt ha `plugin.wasm`.
 
-En plugin som tvinges til å bruke WASM, beholder rettighetene sine. Med `require-trusted-plugins=true` får en klarert plugin fortsatt alle rettigheter den ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, akkurat som når den kjører native. Alle virker i WASM. Datapacken i `data/` lastes bare for native-plugins og blir derfor utelatt. Det er også noen forskjeller i hvordan koden kjører:
+En plugin som tvinges til å bruke WASM, beholder rettighetene sine. Med `require-trusted-plugins=true` får en klarert plugin fortsatt alle rettigheter den ber om unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, akkurat som når den kjører native. Alle virker i WASM. Datapacken i `data/` lastes bare for native-plugins og blir derfor utelatt. Det er også noen forskjeller i hvordan koden kjører:
 
 - `usize` og `isize` er 32 bit i stedet for 64.
 - `plugin-heap-mb` begrenser minnet til hver instans i stedet for minnet til ett kall. Minnet beholdes mellom kall og krymper aldri. Alle kall deler én instans. En terrengplugin har i tillegg opptil 16 instanser for trinnene i verdensgenereringen.
@@ -234,11 +234,13 @@ heap-mb = 512
 
 Alle plugins kan kalle tjenestene en annen plugin tilbyr. Tjenesten kjører som en del av kallet. Grensen per tjenestekall er den laveste av tjenestens eget tick-budsjett og tiden den som kaller har igjen, minus 1 ms. Den som kaller, belastes høyst denne grensen. Bruker tjenesten mer enn 2 ms CPU-tid utover grensen (18 ms for WebAssembly på Windows), føres feilen på tjenesten. Det samme gjelder hvis den bruker mer enn fire ganger grensen i faktisk tid og minst 50 ms. Her regnes også tiden i underliggende tjenester med. Grensen for faktisk tid begrenses av det den som kaller har igjen av sitt firedoble budsjett etter tidligere tjenestekall, men ligger aldri mindre enn 2 ms over grensen per kall. Har den som kaller brukt opp tiden, avvises tjenestekallet. Ticken venter til tjenesten stopper. En WebAssembly-tjeneste stoppes omtrent 1 ms etter grensen, eller 16 ms på Windows, der klokka går i trinn på 15,6 ms. En native-tjeneste stopper når den går tom for drivstoff. Jo lengre tid den bruker per enhet drivstoff, desto senere stopper den. En tjeneste som overskrider grensen kraftig, for eksempel fordi den sover, forsinker ticken ved hvert kall til feilene deaktiverer den. Standardgrensen er fem feil på ett minutt.
 
-Når et ferdigbygd native-bibliotek åpnes, kan det kjøre kode før Calcite rekker å undersøke det. Native-kode kjører direkte i serverprosessen uten sandbox, også for plugins som ikke står på listen. Calcite varsler når det laster inn et slikt bibliotek, og logger utvidede rettigheter som gis automatisk når `require-trusted-plugins=false`. Legg bare til en ID i `trusted-plugins` hvis du stoler på programfilen. I streng modus (`require-trusted-plugins=true`) får plugins utenfor listen bare de 9 grunnleggende rettighetene eller det som gis eksplisitt i `plugins/capabilities.toml`, mens plugins på listen får alle rettigheter de ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`. Disse må du gi eksplisitt i `plugins/capabilities.toml`.
+Når et ferdigbygd native-bibliotek åpnes, kan det kjøre kode før Calcite rekker å undersøke det. Native-kode kjører direkte i serverprosessen uten sandbox, også for plugins som ikke står på listen. Calcite varsler når det laster inn et slikt bibliotek, og logger utvidede rettigheter som gis automatisk når `require-trusted-plugins=false`. Legg bare til en ID i `trusted-plugins` hvis du stoler på programfilen. I streng modus (`require-trusted-plugins=true`) får plugins utenfor listen bare de 9 grunnleggende rettighetene eller det som gis eksplisitt i `plugins/capabilities.toml`, mens plugins på listen får alle rettigheter de ber om unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`. Disse må du gi eksplisitt i `plugins/capabilities.toml`.
 
 Under utvikling legger du bare til ID-er med kildekode du stoler på, i `trusted-source-plugins` (kommaseparert). Det tillater bygg med `--safe-only` uten å gi ekstra rettigheter fra hosten eller tillate ferdigbygde biblioteker. Det er ingen sandbox: Selv en hjelpemodul kan skrive filer eller stoppe serveren. Kildekode som bruker `unsafe`, `extern`, C (`[c]`) eller ekstra avhengigheter, krever `trusted-plugins` i stedet.
 
 Verken `--dev` eller `compile-source-plugins` gjør en plugin klarert. Calcite sjekker klareringen for mapper, kildekode i pakker og mellomlagrede bygg, og kontrollerer mellomlagrede biblioteker mot byggeregisteret. Sørg for at `plugins/` og `cache/plugins/` er under serverens kontroll. En plugin som krasjer serveren, blir værende i karantene til du kjører `quarantine release <id>`.
+
+Første gang Calcite kjører en plugin på WebAssembly, kompileres den, og det kan ta flere sekunder for en stor plugin. Resultatet beholdes i `cache/plugins/modules/`, så senere oppstarter og hot restarts slipper å vente på det igjen. Filene er maskinkode som serveren kjører, så bare serverens egen bruker kan åpne dem. Calcite kaster en fil som er skadet, som en annen bruker kan ha endret, eller som en annen versjon av Wasmtime har laget, og kompilerer pluginen på nytt. En fil som ingen oppstart har brukt på en uke, forsvinner. Til sammen tar de høyst 4 GiB, og Calcite beholder ingen som ville gitt mindre enn 1 GiB ledig på disken: de som har vært ubrukt lengst, går først, og en plugin uten fil kompileres ved hver oppstart. Flere servere kan dele en cache-mappe. Du kan slette mappen når som helst.
 
 [Kameraer og grenser](../plugins/virtual-objects.md#camera-and-border) gjelder per spiller. [Lyder og partikler](../plugins/worlds-and-blocks.md) kan sendes til én spiller eller til spillere i nærheten.
 
@@ -264,6 +266,28 @@ Calcite har en kopi av hver pakke som deles fra porten til spillet, i `cache/plu
 - **Båndbredde:** Nedlastingene deler serverens tilkobling med spillet. Til sammen får de høyst 80 MiB i sekundet, og høyst 256 kan pågå samtidig. Det er denne grensen som beskytter serveren. Grensen per adresse hindrer bare at én klient tar alle plassene.
 - **Omstart:** Når `crash-keep-players` er på, fortsetter en nedlasting gjennom en hot restart. Ellers blir den brutt, og spilleren må starte den på nytt.
 - **Tilgang:** Porten til spillet sender pakkene over HTTP uten kryptering, og alle som har adressen til en pakke, kan laste den ned.
+
+### Plugins konvertert fra Java {#plugins-converted-from-java}
+
+En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugin.toml`, og det er konvertereren som skriver det. Mens en slik plugin kjører, gjør serveren dette som Paper:
+
+| Hva | I spillet | Som på Paper |
+| --- | --- | --- |
+| Det de andre får beskjed om når en spiller blir kastet ut | Navnet kan klikkes på | Navnet er vanlig tekst |
+| Når en spiller først kom inn og sist logget inn | Lagres ikke | Lagres i spillerens fil, i `bukkit` og `Paper` |
+| Ruten på hurtiglinjen en spiller har valgt etter å ha dødd og kommet tilbake | Den første | Den de hadde valgt |
+| Hvor langt en spiller har gått siden forrige fottrinn, etter å ha dødd og kommet tilbake | Telles fra null | Telles videre |
+| Det spillerens klient får sammen med inventaret når spilleren kommer tilbake eller bytter verden | Ingen attributter | Spillerens attributter også |
+| Selektorer, poeng og data i en bok når den åpnes eller legges på en lesepult | De byttes ut med verdiene sine, og boken merkes som ferdig | Boken forblir som den er |
+| Det `/time` og søvn endrer i en verden som en plugin har gitt en egen tid | Tiden i den verdenen og den som alle de andre verdenene deler | Bare tiden i den verdenen |
+
+Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
+
+Konverter flere plugins med `--each`, for eksempel `calx tools/jar2calcite.calx MAPPE --each plugins`. Plugins som trenger hverandre, havner da i samme pakke, og hver av de andre får sin egen. I én pakke bruker plugins som ikke trenger hverandre, mer minne og lengre tid på å laste.
+
+Første start med en ny eller oppdatert plugin kompilerer den, og det tar lengre tid og krever mer minne enn senere starter. Seks plugins brukte rundt et minutt på en i9-13900K med 8 tråder, og høyst 2,2 GiB med hver sin pakke. I én pakke trengte de 5,5 GiB, så en server med 4 GB kunne ikke starte med den. Senere starter tok rundt et sekund og høyst 0,6 GiB. Loggen advarer før serveren kompilerer en plugin som trenger mer minne enn det som er ledig.
+
+Sier loggen at en plugin ble konvertert med en eldre konverterer, må du konvertere jar-filen på nytt.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

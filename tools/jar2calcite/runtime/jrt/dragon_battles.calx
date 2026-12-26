@@ -1,0 +1,229 @@
+module jrt.dragon_battles
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_uuid, uuid_tag}
+import jrt.classes.{CRAFT_DRAGON_BATTLE, ILLEGAL_ARGUMENT_EXCEPTION, RESPAWN_PHASE}
+import jrt.entities.{is_in_world}
+import jrt.entity_host.{entities_in}
+import jrt.enums_bukkit.{constant_at}
+import jrt.game.{elements, need}
+import jrt.game_bars.{game_bar}
+import jrt.locations.{block_spot, new_location}
+import jrt.players.{entity_ref, get_world, uuid_of}
+import jrt.vm.{Vm}
+import jrt.world_state.{change, says}
+import jrt.worlds.{id_of}
+import std.nbt.{Tag}
+
+// The fight for the End: the dragon, the portal it opens, and how it comes back.
+
+const AT: usize = 0
+const BAR: usize = 1
+
+/// How many ways out there are to make, one for each dragon killed.
+const GATEWAYS: i32 = 20
+/// The place in `RespawnPhase` of the one for no return under way.
+const NO_PHASE: i32 = 5
+/// The crystals that heal the dragon stand on pillars, farther from the middle than this.
+const PILLARS_FROM: f64 = 20.0
+const PILLARS_TO: f64 = 64.0
+
+//@ org/bukkit/World.getEnderDragonBattle()Lorg/bukkit/boss/DragonBattle;
+pub fn battle_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if try says(mut vm, this, "battle", "killed") == Tag.End {
+        return NULL
+    }
+    let o = vm.new_object(CRAFT_DRAGON_BATTLE)
+    vm.put_r(o, AT, this)
+    return o
+}
+
+fn fact(vm: mut Vm, this: Ref, name: str) -> Tag ! Thrown {
+    let world = try vm.get_r(this, AT)
+    return try says(mut vm, world, "battle", name)
+}
+
+fn has(vm: mut Vm, this: Ref, name: str) -> bool ! Thrown {
+    return ((try fact(mut vm, this, name)).as_int() ?? 0) != 0
+}
+
+fn act(vm: mut Vm, this: Ref, what: str, to: Tag) ! Thrown {
+    let world = try vm.get_r(this, AT)
+    _ = try change(mut vm, world, "battle", [(what, to.copy())])
+}
+
+/// Null while there's none.
+//@ org/bukkit/boss/DragonBattle.getEnderDragon()Lorg/bukkit/entity/EnderDragon;
+pub fn get_dragon(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if try has(mut vm, this, "killed") {
+        return NULL
+    }
+    let who = tag_uuid(try fact(mut vm, this, "dragon")) else return NULL
+    let dragon = entity_ref(mut vm, who)
+    // It's not there while nobody is near enough.
+    return if try is_in_world(mut vm, dragon) { dragon } else { NULL }
+}
+
+//@ org/bukkit/boss/DragonBattle.getBossBar()Lorg/bukkit/boss/BossBar;
+pub fn get_bar(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var held = try vm.get_r(this, BAR)
+    if held == NULL {
+        let world = vm.peek_r(this, AT)
+        held = try game_bar(mut vm, world, -1)
+        vm.put_r(this, BAR, held)
+    }
+    return held
+}
+
+/// Null until there's one.
+//@ org/bukkit/boss/DragonBattle.getEndPortalLocation()Lorg/bukkit/Location;
+pub fn get_portal(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let IntArray(at) = try fact(mut vm, this, "portal") else return NULL
+    if at.len() != 3 {
+        return NULL
+    }
+    let world = vm.peek_r(this, AT)
+    return new_location(mut vm, world, (f64(at[0]), f64(at[1]), f64(at[2])), 0.0, 0.0)
+}
+
+/// Makes it, and says whether there was none before.
+//@ org/bukkit/boss/DragonBattle.generateEndPortal(Z)Z
+pub fn make_portal(vm: mut Vm, this: Ref, is_open: bool) -> bool ! Thrown {
+    if try get_portal(mut vm, this) != NULL {
+        return false
+    }
+    try act(mut vm, this, "portal", Tag.Byte(if is_open { 1 } else { 0 }))
+    return true
+}
+
+//@ org/bukkit/boss/DragonBattle.hasBeenPreviouslyKilled()Z
+pub fn was_killed(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try has(mut vm, this, "previously_killed")
+}
+
+//@ org/bukkit/boss/DragonBattle.setPreviouslyKilled(Z)V
+pub fn set_killed(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    try act(mut vm, this, "previously_killed", Tag.Byte(if yes { 1 } else { 0 }))
+}
+
+// How it comes back.
+
+fn stage(vm: mut Vm, this: Ref) -> i32? ! Thrown {
+    return if let n = (try fact(mut vm, this, "stage")).as_int() { some(i32.wrap(n)) } else { none }
+}
+
+/// Has it come back by the crystals around its portal, as when a player put them there.
+//@ org/bukkit/boss/DragonBattle.initiateRespawn()V
+pub fn bring_back(vm: mut Vm, this: Ref) ! Thrown {
+    try act(mut vm, this, "respawn", Tag.Byte(1))
+}
+
+/// Has it come back by these crystals. False where it's there already or on its way.
+//@ org/bukkit/boss/DragonBattle.initiateRespawn(Ljava/util/Collection;)Z
+pub fn bring_back_by(vm: mut Vm, this: Ref, crystals: Ref) -> bool ! Thrown {
+    let world = try vm.get_r(this, AT)
+    if not (try has(mut vm, this, "killed")) or (try stage(mut vm, this)) != none {
+        return false
+    }
+    if crystals == NULL {
+        try bring_back(mut vm, this)
+        return true
+    }
+    var ids: List<Tag> = []
+    for crystal in try elements(mut vm, crystals) {
+        try need(mut vm, crystal, "crystal cannot be null")
+        if try get_world(mut vm, crystal) != world {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Crystal is not in the same world as the battle")
+        }
+        ids.push(uuid_tag(try uuid_of(vm, crystal)))
+    }
+    _ = try change(mut vm, world, "battle", [("respawn", Tag.Byte(1)), ("crystals", Tag.List(ids))])
+    return true
+}
+
+//@ org/bukkit/boss/DragonBattle.getRespawnPhase()Lorg/bukkit/boss/DragonBattle$RespawnPhase;
+pub fn get_phase(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = (try stage(mut vm, this)) ?? NO_PHASE
+    return constant_at(mut vm, RESPAWN_PHASE, at)
+}
+
+/// False where it isn't on its way.
+//@ org/bukkit/boss/DragonBattle.setRespawnPhase(Lorg/bukkit/boss/DragonBattle$RespawnPhase;)Z
+pub fn set_phase(vm: mut Vm, this: Ref, phase: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let to = if phase == NULL { NO_PHASE } else { vm.peek_i(phase, 0) }
+    if to == NO_PHASE {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid respawn phase provided: {if phase == NULL { "null" } else { "NONE" }}")
+    }
+    if (try stage(mut vm, this)) == none {
+        return false
+    }
+    try act(mut vm, this, "stage", Tag.Int(to))
+    return true
+}
+
+/// Puts back those on the pillars.
+//@ org/bukkit/boss/DragonBattle.resetCrystals()V
+pub fn reset_crystals(vm: mut Vm, this: Ref) ! Thrown {
+    try act(mut vm, this, "reset", Tag.Byte(1))
+}
+
+//@ org/bukkit/boss/DragonBattle.getRespawnCrystals()Ljava/util/List;
+pub fn respawn_crystals(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    if let List(all) = try fact(mut vm, this, "crystals") {
+        for one in all {
+            if let who = tag_uuid(one) {
+                let crystal = entity_ref(mut vm, who)
+                if try is_in_world(mut vm, crystal) {
+                    out.push(crystal)
+                }
+            }
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/boss/DragonBattle.getHealingCrystals()Ljava/util/List;
+pub fn healing_crystals(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try id_of(vm, try vm.get_r(this, AT))
+    let around = (-PILLARS_TO, -64.0, -PILLARS_TO, PILLARS_TO, 320.0, PILLARS_TO)
+    var out: List<Ref> = []
+    for one in entities_in(vm.host, world, some(around)) {
+        let at = one.info.place.copy()
+        if one.info.kind == "minecraft:end_crystal" and at.x.abs().max(at.z.abs()) > PILLARS_FROM {
+            out.push(entity_ref(mut vm, one.id))
+        }
+    }
+    return vm.new_list(out)
+}
+
+// The ways out to the islands beyond.
+
+fn left(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try fact(mut vm, this, "gateways")).as_int() ?? 0)
+}
+
+/// How many there are by now.
+//@ org/bukkit/boss/DragonBattle.getGatewayCount()I
+pub fn gateway_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return GATEWAYS - try left(mut vm, this)
+}
+
+/// False where all have been made.
+//@ org/bukkit/boss/DragonBattle.spawnNewGateway()Z
+pub fn make_gateway(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if try left(mut vm, this) <= 0 {
+        return false
+    }
+    try act(mut vm, this, "gateway", Tag.Byte(1))
+    return true
+}
+
+//@ org/bukkit/boss/DragonBattle.spawnNewGateway(Lio/papermc/paper/math/Position;)V
+pub fn make_gateway_at(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    let world = try vm.get_r(this, AT)
+    try need(mut vm, at, "position cannot be null")
+    let (x, y, z) = try block_spot(vm, at)
+    _ = try change(mut vm, world, "battle", [("gateway", Tag.Byte(1)), ("pos", Tag.IntArray([x, y, z]))])
+}

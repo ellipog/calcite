@@ -195,7 +195,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_kick
 
-Desconecta a un jugador indicando el motivo. Aún no está en el host: devuelve `unsupported`.
+Desconecta a un jugador indicando el motivo, como hace `/kick`. Al terminar la llamada se dispara `player_kick`, y sus manejadores pueden cambiar el motivo o dejar que el jugador se quede. `denied` en un manejador de ese evento. En el ámbito de red acepta a cualquier jugador conectado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ Indica si un jugador ya ha estado en este servidor, conectado o no: tiene datos 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 282 | 1.20 | net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ El nivel de operador de un jugador, esté conectado o no.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 296 | 1.20 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1234,3 +1234,153 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | Cuánto en cada eje. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## players_known
+
+Todos los que tienen datos guardados en este servidor, conectados o no. Lee los nombres de los archivos, así que es para una lista que alguien ha pedido y no para cada tick. Un jugador que está aquí por primera vez no aparece hasta que se guarda.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Una lista NBT de compuestos con `uuid` y `seen`, cuándo se guardaron por última vez, en milisegundos desde 1970.
+
+## player_advancement_read
+
+Cuánto ha avanzado un jugador en un progreso, contando lo que esta llamada ha dado y quitado. `not_found` si ninguno tiene este ID.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `id` | `str` | El ID del progreso. El espacio de nombres predeterminado es `minecraft`. |
+
+Resultado: `bytes`. Un compuesto NBT con `done` y `criteria`, un compuesto con los criterios obtenidos, por nombre, cada uno con el momento en que se obtuvo, en milisegundos desde 1970.
+
+## player_advancement_change
+
+Da a un jugador un criterio de un progreso, o se lo quita. El último que necesita un progreso lo completa, con sus recompensas y su mensaje. `not_found` si ningún progreso tiene este ID.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `id` | `str` | El ID del progreso. El espacio de nombres predeterminado es `minecraft`. |
+| `criterion` | `str` | El nombre del criterio. |
+| `grant` | `bool` | Si se da. |
+
+Resultado: `bool`. Si eso cambia algo: falso para un criterio que el progreso no tiene, uno que el jugador ya tiene, o uno que no tiene cuando se le quita.
+
+## player_select_slot
+
+Hace que un jugador sostenga otra ranura de su barra rápida.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `slot` | `i32` | La ranura, de 0 a 8. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_cooldown
+
+Cuánto debe esperar un jugador para volver a usar un grupo de objetos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `group` | `str` | El grupo: el ID de un objeto, o el de su `use_cooldown`. |
+
+Devuelve la cantidad. Ticks, 0 si no tiene que esperar.
+
+## player_set_cooldown
+
+Fija cuánto debe esperar un jugador para volver a usar un grupo de objetos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `group` | `str` | El grupo: el ID de un objeto, o el de su `use_cooldown`. |
+| `ticks` | `i32` | Ticks, o 0 para terminar la espera. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## recipe_book_read
+
+Las recetas del libro de recetas de un jugador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+
+Resultado: `bytes`. Una lista NBT con el ID de cada una, en el orden en que llegaron.
+
+## recipe_book_change
+
+Pone recetas en el libro de recetas de un jugador, o las saca de él. Los ID que no son de ninguna receta se omiten.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `recipes` | `bytes` | Una lista NBT con los ID de las recetas. |
+| `learn` | `bool` | Si se ponen en el libro. |
+
+Resultado: `i32`. Cuántas recetas cambió.

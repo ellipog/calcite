@@ -1,0 +1,410 @@
+module jrt.xpath_text
+
+// XPath 1.0 by the W3C's recommendation (https://www.w3.org/TR/xpath-10/), with nothing of the machine in it: an
+// expression's text as a tree of what it asks for.
+
+pub enum Axis {
+    Ancestor
+    AncestorOrSelf
+    Attribute
+    Child
+    Descendant
+    DescendantOrSelf
+    Following
+    FollowingSibling
+    Parent
+    Preceding
+    PrecedingSibling
+    Itself
+}
+
+/// What a step takes of the nodes along its axis.
+pub enum Test {
+    Any
+    Words
+    Comment
+    Instruction(String)
+    /// A prefix or nothing, and a name or `*`.
+    Name(String, String)
+}
+
+pub struct Step {
+    pub axis: Axis
+    pub test: Test
+    /// The places of its conditions in the tree.
+    pub conditions: List<usize> = []
+}
+
+pub enum Expr {
+    Number(f64)
+    Text(String)
+    Variable(String)
+    Call(String, List<usize>)
+    /// An operator by its sign, and what it's between.
+    Both(String, usize, usize)
+    Minus(usize)
+    /// Steps from where the expression is asked, or from the document's root.
+    Path(bool, List<Step>)
+    /// What another expression gives, with conditions, and steps from there.
+    From(usize, List<usize>, List<Step>)
+}
+
+pub struct Tree {
+    pub nodes: List<Expr>
+    pub root: usize = 0
+}
+
+enum Token {
+    Number(f64)
+    Text(String)
+    Name(String)
+    Variable(String)
+    /// An operator or a sign, as it's written. A `*` that isn't one is a name.
+    Sign(String)
+}
+
+fn is_name_char(c: u8, first: bool) -> bool {
+    return c >= 0x80 or c == b'_' or (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (not first and (c == b'-' or c == b'.' or (c >= b'0' and c <= b'9')))
+}
+
+// A name can follow what this is, and an operator can't.
+fn wants_operand(last: Token?) -> bool {
+    return match last {
+        none => true,
+        some(Token.Sign(s)) => s != ")" and s != "]" and s != "." and s != "..",
+        _ => false,
+    }
+}
+
+fn tokens(text: String) -> List<Token> ! String {
+    let b = text.to_bytes()
+    var out: List<Token> = []
+    var at = 0usize
+    while at < b.len() {
+        let c = b[at]
+        if c == b' ' or c == b'\t' or c == b'\n' or c == b'\r' {
+            at += 1
+            continue
+        }
+        let next = if at + 1 < b.len() { b[at + 1] } else { 0 }
+        let operand = wants_operand(if out.is_empty() { none } else { some(out[out.len() - 1].copy()) })
+        if (c >= b'0' and c <= b'9') or (c == b'.' and next >= b'0' and next <= b'9') {
+            let from = at
+            while at < b.len() and b[at] >= b'0' and b[at] <= b'9' { at += 1 }
+            if at < b.len() and b[at] == b'.' {
+                at += 1
+                while at < b.len() and b[at] >= b'0' and b[at] <= b'9' { at += 1 }
+            }
+            out.push(Token.Number(number_in(text[from..at].copy())))
+            continue
+        }
+        if c == b'"' or c == b'\'' {
+            let end = b[at + 1..].position(|x| x == c) else fail "misquoted literal... expected {if c == b'"' { "double" } else { "single" }} quote!"
+            out.push(Token.Text(text[at + 1..at + 1 + end].copy()))
+            at += end + 2
+            continue
+        }
+        let two = "{rune_at(b, at)}{rune_at(b, at + 1)}"
+        if ["::", "..", "//", "!=", "<=", ">="].any(|s| two == s) {
+            out.push(Token.Sign(two))
+            at += 2
+            continue
+        }
+        if c == b'*' {
+            out.push(if operand { Token.Name("*") } else { Token.Sign("*") })
+            at += 1
+            continue
+        }
+        if "()[].@,/|+-=<>".to_bytes().contains(c) {
+            out.push(Token.Sign(rune_at(b, at)))
+            at += 1
+            continue
+        }
+        let is_variable = c == b'$'
+        if is_variable { at += 1 }
+        let from = at
+        while at < b.len() and is_name_char(b[at], at == from) { at += 1 }
+        if at == from { fail "Extra illegal tokens: '{rune_at(b, at)}'" }
+        // A prefix, and what comes after it, but not an axis.
+        if at + 1 < b.len() and b[at] == b':' and b[at + 1] != b':' {
+            at += 1
+            let part = at
+            if b[at] == b'*' and not is_variable { at += 1 } else { while at < b.len() and is_name_char(b[at], at == part) { at += 1 } }
+            if at == part { fail "Extra illegal tokens: ':'" }
+        }
+        let name = text[from..at].copy()
+        if is_variable {
+            out.push(Token.Variable(name))
+        } else if not operand and ["and", "or", "div", "mod"].any(|s| name == s) {
+            out.push(Token.Sign(name))
+        } else {
+            out.push(Token.Name(name))
+        }
+    }
+    return out
+}
+
+fn rune_at(b: List<u8>, at: usize) -> String {
+    return if at < b.len() { String.from_utf8([b[at]]) ?? "?" } else { String() }
+}
+
+struct Reading {
+    all: List<Token>
+    at: usize = 0
+    deep: i32 = 0
+    nodes: List<Expr> = []
+}
+
+// How deep brackets go in one expression.
+const DEEPEST: i32 = 100
+
+/// Reads an expression, or says what's wrong with it.
+pub fn read(text: String) -> Tree ! String {
+    var r = Reading { all: try tokens(text) }
+    if r.all.is_empty() { fail "Empty expression!" }
+    let root = try r.binary(0)
+    if r.at < r.all.len() { fail "Extra illegal tokens: {r.rest()}" }
+    return Tree { nodes: r.nodes, root }
+}
+
+// The operators, those that bind least first.
+const LEVELS: [[str; 4]; 6] = [["or", "", "", ""], ["and", "", "", ""], ["=", "!=", "", ""], ["<", "<=", ">", ">="], ["+", "-", "", ""], ["*", "div", "mod", ""]]
+
+fn axis_named(name: String) -> Axis? {
+    return some(match name {
+        "ancestor" => Axis.Ancestor,
+        "ancestor-or-self" => Axis.AncestorOrSelf,
+        "attribute" => Axis.Attribute,
+        "child" => Axis.Child,
+        "descendant" => Axis.Descendant,
+        "descendant-or-self" => Axis.DescendantOrSelf,
+        "following" => Axis.Following,
+        "following-sibling" => Axis.FollowingSibling,
+        "parent" => Axis.Parent,
+        "preceding" => Axis.Preceding,
+        "preceding-sibling" => Axis.PrecedingSibling,
+        "self" => Axis.Itself,
+        _ => return none,
+    })
+}
+
+impl Reading {
+    fn add(mut self, e: own Expr) -> usize {
+        self.nodes.push(e)
+        return self.nodes.len() - 1
+    }
+
+    fn is_sign(self, s: str, ahead: usize = 0) -> bool {
+        if self.at + ahead >= self.all.len() { return false }
+        return if let Sign(had) = self.all[self.at + ahead] { had == s } else { false }
+    }
+
+    fn takes(mut self, s: str) -> bool {
+        let has = self.is_sign(s)
+        if has { self.at += 1 }
+        return has
+    }
+
+    fn wants(mut self, s: str) ! String {
+        if not self.takes(s) { fail "Expected {s}, but found: {self.rest()}" }
+    }
+
+    fn name_here(self) -> String? {
+        if self.at >= self.all.len() { return none }
+        return if let Name(n) = self.all[self.at] { some(n.copy()) } else { none }
+    }
+
+    // What's left, for what's wrong with it.
+    fn rest(self) -> String {
+        if self.at >= self.all.len() { return "" }
+        return self.all[self.at..].map(|t| match t {
+            Number(n) => "'{n}'",
+            Text(s) => "'{s}'",
+            Name(s) => "'{s}'",
+            Variable(s) => "'${s}'",
+            Sign(s) => "'{s}'",
+        }).join(", ")
+    }
+
+    fn binary(mut self, level: usize) -> usize ! String {
+        if level == LEVELS.len() { return try self.unary() }
+        var left = try self.binary(level + 1)
+        loop {
+            var found = String()
+            for s in LEVELS[level] { if not s.is_empty() and self.is_sign(s) { found = String(s) } }
+            if found.is_empty() { return left }
+            self.at += 1
+            let right = try self.binary(level + 1)
+            left = self.add(Expr.Both(found, left, right))
+        }
+    }
+
+    fn unary(mut self) -> usize ! String {
+        var times = 0
+        while self.takes("-") { times += 1 }
+        var left = try self.path()
+        while self.takes("|") {
+            let right = try self.path()
+            left = self.add(Expr.Both("|", left, right))
+        }
+        for _ in 0..times { left = self.add(Expr.Minus(left)) }
+        return left
+    }
+
+    fn conditions(mut self) -> List<usize> ! String {
+        var out: List<usize> = []
+        while self.takes("[") {
+            out.push(try self.inner())
+            try self.wants("]")
+        }
+        return out
+    }
+
+    // An expression within brackets.
+    fn inner(mut self) -> usize ! String {
+        self.deep += 1
+        if self.deep > DEEPEST { fail "Calcite reads an expression with at most {DEEPEST} brackets in each other" }
+        let e = try self.binary(0)
+        self.deep -= 1
+        return e
+    }
+
+    fn path(mut self) -> usize ! String {
+        if self.at >= self.all.len() { fail "A location path was expected, but the end of the XPath expression was found instead." }
+        // What isn't a step: a number, a text, a variable, brackets, or a function that isn't a test of nodes.
+        let first: Expr? = match self.all[self.at] {
+            Number(n) => some(Expr.Number(n)),
+            Text(s) => some(Expr.Text(s.copy())),
+            Variable(s) => some(Expr.Variable(s.copy())),
+            Name(s) => if self.is_sign("(", 1) and not ["node", "text", "comment", "processing-instruction"].any(|k| s == k) { some(Expr.Call(s.copy(), [])) } else { none },
+            Sign(_) => none,
+        }
+        var from: usize? = none
+        if let e = first {
+            self.at += 1
+            var one = e.copy()
+            if let Call(name, _) = e {
+                try self.wants("(")
+                var given: List<usize> = []
+                if not self.is_sign(")") {
+                    given.push(try self.inner())
+                    while self.takes(",") { given.push(try self.inner()) }
+                }
+                try self.wants(")")
+                one = Expr.Call(name.copy(), given)
+            }
+            from = some(self.add(one))
+        } else if self.takes("(") {
+            from = some(try self.inner())
+            try self.wants(")")
+        }
+        if let of = from {
+            let conditions = try self.conditions()
+            var steps: List<Step> = []
+            if self.is_sign("/") or self.is_sign("//") { steps = try self.steps(false) }
+            return if conditions.is_empty() and steps.is_empty() { of } else { self.add(Expr.From(of, conditions, steps)) }
+        }
+        let is_root = self.is_sign("/") or self.is_sign("//")
+        let all = try self.steps(not is_root)
+        return self.add(Expr.Path(is_root, all))
+    }
+
+    // Steps with `/` and `//` between them, and before the first unless it's `bare`.
+    fn steps(mut self, bare: bool) -> List<Step> ! String {
+        var out: List<Step> = []
+        var first = bare
+        loop {
+            if not first {
+                if self.takes("//") {
+                    out.push(Step { axis: Axis.DescendantOrSelf, test: Test.Any })
+                } else if not self.takes("/") {
+                    return out
+                } else if out.is_empty() and not self.begins_step() {
+                    // Only `/`, which is the document.
+                    return out
+                }
+            }
+            first = false
+            out.push(try self.step())
+        }
+    }
+
+    fn begins_step(self) -> bool {
+        return self.name_here() != none or self.is_sign(".") or self.is_sign("..") or self.is_sign("@")
+    }
+
+    fn step(mut self) -> Step ! String {
+        if self.takes(".") { return Step { axis: Axis.Itself, test: Test.Any } }
+        if self.takes("..") { return Step { axis: Axis.Parent, test: Test.Any } }
+        var axis = Axis.Child
+        if self.takes("@") {
+            axis = Axis.Attribute
+        } else if self.is_sign("::", 1) {
+            let name = self.name_here() ?? String()
+            let named = axis_named(name) else fail if name == "namespace" { "Calcite has no namespace nodes" } else { "illegal axis name: {name}" }
+            axis = named
+            self.at += 2
+        }
+        let name = self.name_here() else fail "A location path was expected, but the following token was encountered:  {self.rest()}"
+        self.at += 1
+        var test = Test.Any
+        if self.takes("(") {
+            var of = String()
+            if self.at < self.all.len() and name == "processing-instruction" {
+                if let Text(s) = self.all[self.at] { of = s.copy() }
+            }
+            if not of.is_empty() { self.at += 1 }
+            try self.wants(")")
+            test = match name {
+                "node" => Test.Any,
+                "text" => Test.Words,
+                "comment" => Test.Comment,
+                "processing-instruction" => Test.Instruction(of),
+                _ => fail "Unknown nodetype: {name}",
+            }
+        } else if let (prefix, local) = name.split_once(":") {
+            test = Test.Name(prefix.copy(), local.copy())
+        } else {
+            test = Test.Name(String(), name)
+        }
+        return Step { axis, test, conditions: try self.conditions() }
+    }
+}
+
+/// A number as XPath writes one: whole ones without a point, and never with an exponent.
+pub fn number_text(n: f64) -> String {
+    if n != n { return "NaN" }
+    if n.is_infinite() { return if n > 0.0 { "Infinity" } else { "-Infinity" } }
+    if n == 0.0 { return "0" }
+    if n == n.floor() and n.abs() < 1e15 { return "{i64.saturate(n)}" }
+    let text = "{n}"
+    let (digits, power) = text.to_lower_root().split_once("e") else return text.trim_suffix(".0").copy()
+    // The point goes so many places on.
+    let below = digits.starts_with("-")
+    let (whole, part) = digits.trim_prefix("-").split_once(".") ?? (digits.trim_prefix("-").copy(), String())
+    let all = "{whole}{if part == "0" { String() } else { part.copy() }}"
+    let point = i32.wrap(whole.len()) + (i32.parse(power) ?? 0)
+    var out = if below { String("-") } else { String() }
+    if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..-point { out.push('0') }
+        out.push_str(all)
+    } else {
+        for i in 0..usize.wrap(point).max(all.len()) {
+            if i32.wrap(i) == point { out.push('.') }
+            out.push_str(if i < all.len() { all[i..i + 1] } else { "0" })
+        }
+    }
+    return out
+}
+
+/// The number in a text, or NaN: digits with a point at most, and a minus. No plus and no exponent.
+pub fn number_in(text: String) -> f64 {
+    let t = text.trim()
+    let digits = t.trim_prefix("-")
+    let b = digits.to_bytes()
+    let points = b.filter(|c| c == b'.').len()
+    if points > 1 or b.len() == points or not b.all(|c| c == b'.' or (c >= b'0' and c <= b'9')) { return f64.NAN }
+    let n = f64.parse("0{digits}{if digits.ends_with(".") { "0" } else { "" }}") ?? f64.NAN
+    return if t.starts_with("-") { -n } else { n }
+}

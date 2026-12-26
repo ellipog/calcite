@@ -1,0 +1,663 @@
+module jrt.minecraft_registries
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.classes.{BLOCK_ENTITY_TYPE, BLOCK_WITH_ENTITY, MINECRAFT_ENCHANTMENT, MINECRAFT_MOB_EFFECT, MINECRAFT_POTION, CORAL_TREE_FEATURE, FALLEN_TREE_FEATURE, HASH_MAP, HOLDER_DIRECT, HOLDER_REFERENCE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, MINECRAFT_DAMAGE_TYPE, MINECRAFT_BIOME, MINECRAFT_NOISE_SETTINGS, MINECRAFT_BLOCK, MINECRAFT_COMPONENT_TYPE, MINECRAFT_DIMENSION_TYPE, MINECRAFT_ENTITY_TYPE, MINECRAFT_FEATURE, MINECRAFT_HOLDER, MINECRAFT_HOLDERS, MINECRAFT_ITEM, MINECRAFT_MENU_TYPE, MINECRAFT_RESOURCE_KEY, MINECRAFT_STRUCTURE, NO_SUCH_METHOD_ERROR, PLACED_FEATURE, RANGED_ATTRIBUTE, REGISTRY_ENTRY, SERVER_REGISTRY, TREE_FEATURE}
+import jrt.entries.{KEY, PLACE, all_entries, entries, entry_constant, entry_key, entry_or_new, find_entry}
+import jrt.enums_bukkit.{constant_name, new_key}
+import jrt.enums_data.{ENTITY_CATEGORIES}
+import jrt.game.{name_in, named_in}
+import jrt.minecraft_blocks.{NUMBER, block_ref}
+import jrt.minecraft_ids.{id_in, identifier}
+import jrt.object.{new_table, shared_box, table_get, table_put, text_of}
+import jrt.optionals.{empty, of}
+import jrt.registries.{MENU_TYPES}
+import jrt.sets.{fixed_set}
+import jrt.streams.{stream_of_list}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Minecraft's registries, as plugins get what a key names from them, and what's in them. The entries are
+// those Calcite has: the library knows the game's own by name, and asks the server about others. Of the
+// registries after the first two it knows no entry, so the server says all of them.
+
+/// The registries there are here, by the number a registry's object holds.
+const ENTITY_TYPES: i32 = 0
+const MENUS: i32 = 1
+pub const VILLAGER_TYPES: i32 = 2
+pub const VILLAGER_PROFESSIONS: i32 = 3
+/// The first of the variants, which stand in the order an entity's values have for them.
+pub const VARIANTS: i32 = 4
+pub const ITEMS: i32 = 16
+pub const COMPONENT_TYPES: i32 = 17
+pub const BIOMES: i32 = 18
+/// What a placed feature places, such as a tree, by its data.
+pub const FEATURES: i32 = 19
+pub const STRUCTURES: i32 = 20
+pub const PLACED_FEATURES: i32 = 21
+/// The blocks, which are those of the server's table: their object holds a number there instead of a name.
+pub const BLOCKS: i32 = 22
+pub const DIMENSION_TYPES: i32 = 23
+pub const NOISE_SETTINGS: i32 = 24
+pub const ENCHANTMENTS: i32 = 25
+pub const POTIONS: i32 = 26
+pub const MOB_EFFECTS: i32 = 27
+pub const BLOCK_ENTITY_TYPES: i32 = 28
+pub const ATTRIBUTES: i32 = 29
+pub const DAMAGE_TYPES: i32 = 30
+
+// The server's names for them.
+const NAMES: str = "entity_type menu villager_type villager_profession cat_variant cat_sound_variant cow_variant cow_sound_variant wolf_variant wolf_sound_variant frog_variant pig_variant pig_sound_variant chicken_variant chicken_sound_variant zombie_nautilus_variant item data_component_type worldgen/biome worldgen/feature worldgen/structure worldgen/placed_feature block dimension_type worldgen/noise_settings enchantment potion mob_effect block_entity_type attribute damage_type"
+
+/// Those Minecraft's `Registries` has a key for that plugins use, each with its ID where that's another.
+const KEYS: str = "advancement attribute biome:worldgen/biome block block_entity_type cat_variant chicken_variant cow_variant damage_type dimension dimension_type enchantment entity_type feature:worldgen/feature fluid frog_variant game_event item item_modifier level_stem:dimension loot_table mob_effect noise_settings:worldgen/noise_settings pig_variant placed_feature:worldgen/placed_feature potion predicate recipe structure:worldgen/structure structure_set:worldgen/structure_set wolf_variant"
+
+/// A registry's name, without `minecraft:`.
+pub fn name_of(which: i32) -> String {
+    for (n, name) in NAMES.split_whitespace().enumerate() {
+        if i32.wrap(n) == which {
+            return name.copy()
+        }
+    }
+    return String()
+}
+
+// The first two as the host has them, which knows their entries' numbers in packets.
+fn numbered(which: i32) -> str {
+    return if which == ENTITY_TYPES { "entity_type" } else { "menu" }
+}
+
+// The class of a registry's entries and their words.
+fn kind_of(which: i32) -> (i32, str) {
+    return match which {
+        ENTITY_TYPES => (MINECRAFT_ENTITY_TYPE, ENTITY_CATEGORIES),
+        MENUS => (MINECRAFT_MENU_TYPE, MENU_TYPES),
+        ITEMS => (MINECRAFT_ITEM, ""),
+        COMPONENT_TYPES => (MINECRAFT_COMPONENT_TYPE, ""),
+        BIOMES => (MINECRAFT_BIOME, ""),
+        FEATURES => (MINECRAFT_FEATURE, ""),
+        STRUCTURES => (MINECRAFT_STRUCTURE, ""),
+        PLACED_FEATURES => (PLACED_FEATURE, ""),
+        BLOCKS => (MINECRAFT_BLOCK, ""),
+        DIMENSION_TYPES => (MINECRAFT_DIMENSION_TYPE, ""),
+        NOISE_SETTINGS => (MINECRAFT_NOISE_SETTINGS, ""),
+        ENCHANTMENTS => (MINECRAFT_ENCHANTMENT, ""),
+        POTIONS => (MINECRAFT_POTION, ""),
+        MOB_EFFECTS => (MINECRAFT_MOB_EFFECT, ""),
+        BLOCK_ENTITY_TYPES => (BLOCK_ENTITY_TYPE, ""),
+        ATTRIBUTES => (RANGED_ATTRIBUTE, ""),
+        DAMAGE_TYPES => (MINECRAFT_DAMAGE_TYPE, ""),
+        _ => (REGISTRY_ENTRY, ""),
+    }
+}
+
+/// The class of a feature whose data says it's of the type `kind`.
+pub fn feature_class(kind: String) -> i32 {
+    return match kind.trim_prefix("minecraft:") {
+        "tree" => TREE_FEATURE,
+        "fallen_tree" => FALLEN_TREE_FEATURE,
+        "coral_tree" => CORAL_TREE_FEATURE,
+        _ => MINECRAFT_FEATURE,
+    }
+}
+
+// Whether a registry's entries are the ones that the server says.
+fn is_served(which: i32) -> bool {
+    return which > MENUS
+}
+
+// The IDs of all that a registry has, in its order.
+fn ids_of(vm: mut Vm, which: i32) -> List<String> {
+    return if which == BLOCKS { block_table(mut vm).value.names.copy() } else { vm.host.bags.registry_names(name_of(which), false) }
+}
+
+// The registry an entry is in, and its ID there.
+fn registry_of(vm: Vm, entry: Ref) -> i32 {
+    return match vm.class_at(entry) {
+        MINECRAFT_ENTITY_TYPE => ENTITY_TYPES,
+        MINECRAFT_MENU_TYPE => MENUS,
+        MINECRAFT_BLOCK | BLOCK_WITH_ENTITY => BLOCKS,
+        _ => vm.peek_i(entry, PLACE),
+    }
+}
+
+pub fn id_of(vm: mut Vm, entry: Ref) -> String ! Thrown {
+    if registry_of(vm, entry) == BLOCKS {
+        return block_table(mut vm).value.names[usize.wrap(vm.peek_i(entry, NUMBER))].copy()
+    }
+    return try entry_key(vm, entry)
+}
+
+fn registry(vm: mut Vm, which: i32) -> Ref {
+    let count = NAMES.split_whitespace().count(|_| true)
+    return shared_box(mut vm, SERVER_REGISTRY, usize.wrap(which), count, i64(which))
+}
+
+// Their fields say what's in them, since a plugin such as ProtocolLib finds the one for a class by that.
+
+//@ net/minecraft/core/registries/BuiltInRegistries.ENTITY_TYPE:Lnet/minecraft/core/DefaultedRegistry<Lnet/minecraft/world/entity/EntityType<*>;>;
+pub fn entity_types(vm: mut Vm) -> Ref {
+    return registry(mut vm, ENTITY_TYPES)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.VILLAGER_TYPE:Lnet/minecraft/core/DefaultedRegistry<Lnet/minecraft/world/entity/npc/villager/VillagerType;>;
+pub fn villager_types(vm: mut Vm) -> Ref {
+    return registry(mut vm, VILLAGER_TYPES)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.VILLAGER_PROFESSION:Lnet/minecraft/core/DefaultedRegistry<Lnet/minecraft/world/entity/npc/villager/VillagerProfession;>;
+pub fn villager_professions(vm: mut Vm) -> Ref {
+    return registry(mut vm, VILLAGER_PROFESSIONS)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.ITEM:Lnet/minecraft/core/DefaultedRegistry<Lnet/minecraft/world/item/Item;>;
+pub fn items(vm: mut Vm) -> Ref {
+    return registry(mut vm, ITEMS)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.BLOCK:Lnet/minecraft/core/DefaultedRegistry<Lnet/minecraft/world/level/block/Block;>;
+pub fn blocks(vm: mut Vm) -> Ref {
+    return registry(mut vm, BLOCKS)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.BLOCK_ENTITY_TYPE:Lnet/minecraft/core/Registry<Lnet/minecraft/world/level/block/entity/BlockEntityType<*>;>;
+pub fn block_entity_types(vm: mut Vm) -> Ref {
+    return registry(mut vm, BLOCK_ENTITY_TYPES)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.DATA_COMPONENT_TYPE:Lnet/minecraft/core/Registry<Lnet/minecraft/core/component/DataComponentType<*>;>;
+pub fn component_types(vm: mut Vm) -> Ref {
+    return registry(mut vm, COMPONENT_TYPES)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.MENU:Lnet/minecraft/core/Registry<Lnet/minecraft/world/inventory/MenuType<*>;>;
+pub fn menu_types(vm: mut Vm) -> Ref {
+    return registry(mut vm, MENUS)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.ATTRIBUTE:Lnet/minecraft/core/Registry<Lnet/minecraft/world/entity/ai/attributes/Attribute;>;
+pub fn attributes(vm: mut Vm) -> Ref {
+    return registry(mut vm, ATTRIBUTES)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.MOB_EFFECT:Lnet/minecraft/core/Registry<Lnet/minecraft/world/effect/MobEffect;>;
+pub fn mob_effects(vm: mut Vm) -> Ref {
+    return registry(mut vm, MOB_EFFECTS)
+}
+
+//@ net/minecraft/core/registries/BuiltInRegistries.POTION:Lnet/minecraft/core/Registry<Lnet/minecraft/world/item/alchemy/Potion;>;
+pub fn potions(vm: mut Vm) -> Ref {
+    return registry(mut vm, POTIONS)
+}
+
+// The keys of registries and of what's in them, of which there's one object for each, so that `==` finds
+// two alike.
+
+/// The one for `id` in a registry with the ID `of_registry`.
+pub fn key_in(vm: mut Vm, of_registry: String, id: String) -> Ref {
+    let all = entries(mut vm, MINECRAFT_RESOURCE_KEY, "")
+    let name = "{of_registry} / {id}"
+    let had = named_in(vm, all, name)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(MINECRAFT_RESOURCE_KEY)
+    let first = identifier(mut vm, of_registry)
+    vm.put_r(made, 0, first)
+    let second = identifier(mut vm, id)
+    vm.put_r(made, 1, second)
+    name_in(mut vm, all, name, made)
+    return made
+}
+
+//@ net/minecraft/core/registries/Registries.*:Lnet/minecraft/resources/ResourceKey; in KEYS
+pub fn registry_key(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let wanted = name.to_lower_root()
+    for one in KEYS.split_whitespace() {
+        let (word, id) = one.split_once(":") ?? (one.copy(), one.copy())
+        if word == wanted {
+            return key_in(mut vm, "minecraft:root", "minecraft:{id}")
+        }
+    }
+    fail vm.raise(NO_SUCH_METHOD_ERROR, "net.minecraft.core.registries.Registries.{name}")
+}
+
+/// The key of something with the ID `id` in the registry that `of_registry` names.
+//@ net/minecraft/resources/ResourceKey.create(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;
+pub fn create_key(vm: mut Vm, of_registry: Ref, id: Ref) -> Ref ! Thrown {
+    let first = try id_in(vm, try vm.get_r(of_registry, 1))
+    let second = try id_in(vm, id)
+    return key_in(mut vm, first, second)
+}
+
+//@ net/minecraft/resources/ResourceKey.identifier()Lnet/minecraft/resources/Identifier;
+pub fn key_id(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ net/minecraft/resources/ResourceKey.toString()Ljava/lang/String;
+pub fn key_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of_registry = try id_in(vm, try vm.get_r(this, 0))
+    let id = try id_in(vm, vm.peek_r(this, 1))
+    return vm.new_text("ResourceKey[{of_registry} / {id}]")
+}
+
+// The registry with an ID, or null.
+fn registry_with(vm: mut Vm, id: String) -> Ref {
+    for (n, name) in NAMES.split_whitespace().enumerate() {
+        if id == "minecraft:{name}" {
+            return registry(mut vm, i32.wrap(n))
+        }
+    }
+    return NULL
+}
+
+/// The registry with a key.
+//@ net/minecraft/core/RegistryAccess$Frozen.lookupOrThrow(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Registry;
+//@ net/minecraft/core/HolderLookup$Provider.lookupOrThrow(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/HolderLookup$RegistryLookup;
+pub fn lookup_or_throw(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    if id == "minecraft:dimension" {
+        if let stems = vm.stems { return try stems(mut vm) }
+    }
+    let found = registry_with(mut vm, id)
+    if found == NULL {
+        // Also for one that Minecraft has and Calcite doesn't give plugins.
+        let words = try vm.text(try key_text(mut vm, key))
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Missing registry: {words}")
+    }
+    return found
+}
+
+//@ net/minecraft/core/RegistryAccess$Frozen.lookup(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;
+pub fn lookup(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    let found = registry_with(mut vm, id)
+    return if found == NULL { empty(mut vm) } else { try of(mut vm, found) }
+}
+
+/// The entity type with an ID the server gave.
+pub fn entity_type_with(vm: mut Vm, id: String) -> Ref {
+    return entry_for(mut vm, ENTITY_TYPES, id)
+}
+
+// The entry with an ID, or null. The server may have some that aren't the game's.
+fn entry_for(vm: mut Vm, which: i32, id: String) -> Ref {
+    let (class, words) = kind_of(which)
+    if which == BLOCKS {
+        return if let number = block_table(mut vm).value.find(id) { block_ref(mut vm, number) } else { NULL }
+    }
+    if is_served(which) {
+        return if vm.host.bags.has_name(name_of(which), id) { thing_in(mut vm, which, id) } else { NULL }
+    }
+    let had = find_entry(mut vm, class, words, id)
+    if had != NULL or vm.host.packets.entry(numbered(which), id) == none {
+        return had
+    }
+    return entry_or_new(mut vm, class, words, id)
+}
+
+/// The one object for an entry of a registry that the server says all of.
+pub fn thing_in(vm: mut Vm, which: i32, id: String) -> Ref {
+    if which == BLOCKS {
+        return entry_for(mut vm, which, id)
+    }
+    let (class, _) = kind_of(which)
+    let all = entries(mut vm, class, "")
+    let name = "{which} {id}"
+    let had = named_in(vm, all, name)
+    if had != NULL {
+        return had
+    }
+    let of_class = if which == FEATURES { feature_class((vm.host.bags.entry_field("worldgen/feature", id, "type") ?? Tag.End).as_str() ?? "") } else { class }
+    let made = vm.new_object(of_class)
+    let (space, path) = id.split_once(":") ?? (String("minecraft"), id.copy())
+    let key = new_key(mut vm, space, path)
+    vm.put_r(made, KEY, key)
+    vm.put_i(made, PLACE, which)
+    name_in(mut vm, all, name, made)
+    return made
+}
+
+// What a registry with a default has for an ID it hasn't got.
+fn default_of(which: i32) -> str {
+    return match which {
+        ENTITY_TYPES => "minecraft:pig",
+        VILLAGER_TYPES => "minecraft:plains",
+        VILLAGER_PROFESSIONS => "minecraft:none",
+        ITEMS | BLOCKS => "minecraft:air",
+        _ => "",
+    }
+}
+
+/// The entry with an ID. A registry with a default gives that for one that isn't there, which of the entity
+/// types is the pig, and one without gives null.
+//@ net/minecraft/core/Registry.getValue(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;
+pub fn get_value(vm: mut Vm, this: Ref, id: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    let found = if id == NULL { NULL } else {
+        let name = try id_in(vm, id)
+        entry_for(mut vm, which, name)
+    }
+    let instead = default_of(which)
+    return if found == NULL and not instead.is_empty() { entry_for(mut vm, which, instead) } else { found }
+}
+
+/// The entry with a key.
+//@ net/minecraft/core/Registry.getValue(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;
+pub fn value_with(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let id = if key == NULL { NULL } else { try vm.get_r(key, 1) }
+    return try get_value(mut vm, this, id)
+}
+
+/// The entry with an ID in its holder, or nothing.
+//@ net/minecraft/core/Registry.get(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;
+pub fn get_holder(vm: mut Vm, this: Ref, id: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    let name = try id_in(vm, id)
+    let found = entry_for(mut vm, which, name)
+    if found == NULL {
+        return empty(mut vm)
+    }
+    let made = holder_of(mut vm, found)
+    return try of(mut vm, made)
+}
+
+/// The entry with a key, in its holder, or nothing.
+//@ net/minecraft/core/Registry.get(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;
+pub fn get_with(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let id = try vm.get_r(key, 1)
+    return try get_holder(mut vm, this, id)
+}
+
+//@ net/minecraft/core/Registry.getOrThrow(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;
+//@ net/minecraft/core/HolderLookup.getOrThrow(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;
+//@ net/minecraft/core/HolderLookup$RegistryLookup.getOrThrow(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;
+pub fn get_or_throw(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    let found = entry_for(mut vm, which, id)
+    if found == NULL {
+        let words = try vm.text(try key_text(mut vm, key))
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Missing element {words}")
+    }
+    return holder_of(mut vm, found)
+}
+
+/// The entry with an ID, or nothing.
+//@ net/minecraft/core/Registry.getOptional(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;
+pub fn get_optional(vm: mut Vm, this: Ref, id: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    let name = try id_in(vm, id)
+    let found = entry_for(mut vm, which, name)
+    return if found == NULL { empty(mut vm) } else { try of(mut vm, found) }
+}
+
+/// The holder of something that's in a registry: always the same one, since plugins look things up by it.
+pub fn holder_of(vm: mut Vm, entry: Ref) -> Ref {
+    let one = vm.single(MINECRAFT_HOLDERS)
+    var all = vm.peek_r(one, 0)
+    if all == NULL {
+        all = new_table(mut vm, HASH_MAP, false)
+        vm.put_r(one, 0, all)
+    }
+    if let ok(had) = table_get(mut vm, all, entry) {
+        if had != NULL {
+            return had
+        }
+    }
+    let made = vm.new_object(HOLDER_REFERENCE)
+    vm.put_r(made, 0, entry)
+    if let err(_) = table_put(mut vm, all, entry, made) {
+        return made
+    }
+    return made
+}
+
+/// The holder of the entry that packets have the number `number` for, or null if there's none.
+pub fn holder_at(vm: mut Vm, which: i32, number: i32) -> Ref {
+    let ids = ids_of(mut vm, which)
+    if number < 0 or number >= i32.wrap(ids.len()) {
+        return NULL
+    }
+    let entry = thing_in(mut vm, which, ids[usize.wrap(number)])
+    return holder_of(mut vm, entry)
+}
+
+/// The entry with a number in a registry of the server's, or null where there's none.
+pub fn entry_with_number(vm: mut Vm, all: Ref, number: i32) -> Ref ! Thrown {
+    let which = try vm.get_i(try vm.cast(all, SERVER_REGISTRY), 0)
+    if not is_served(which) {
+        return if which == ENTITY_TYPES { type_numbered(mut vm, number) } else { menu_numbered(mut vm, number) }
+    }
+    let ids = ids_of(mut vm, which)
+    return if number < 0 or number >= i32.wrap(ids.len()) { NULL } else { thing_in(mut vm, which, ids[usize.wrap(number)]) }
+}
+
+/// An entry's number in a registry of the server's, or -1 for one that isn't there.
+pub fn number_of_entry(vm: mut Vm, all: Ref, entry: Ref) -> i32 ! Thrown {
+    let which = try vm.get_i(try vm.cast(all, SERVER_REGISTRY), 0)
+    if not vm.is_a(entry, kind_of(which).0) or registry_of(vm, entry) != which {
+        return -1
+    }
+    let id = try id_of(mut vm, entry)
+    if not is_served(which) {
+        return vm.host.packets.entry(numbered(which), id) ?? -1
+    }
+    if let n = ids_of(mut vm, which).position(|one| one == id) {
+        return i32.wrap(n)
+    }
+    return -1
+}
+
+/// An entry's number in the registry, or -1 for one that isn't there. A registry with a default says that one's.
+//@ net/minecraft/core/Registry.getId(Ljava/lang/Object;)I
+pub fn get_id(vm: mut Vm, this: Ref, entry: Ref) -> i32 ! Thrown {
+    let number = if entry == NULL { -1 } else { try number_of_entry(mut vm, this, entry) }
+    let which = try vm.get_i(this, 0)
+    let instead = default_of(which)
+    if number != -1 or instead.is_empty() {
+        return number
+    }
+    let its = entry_for(mut vm, which, String(instead))
+    return if its == NULL { -1 } else { try number_of_entry(mut vm, this, its) }
+}
+
+/// The entry with a number, or null. A registry with a default gives that one.
+//@ net/minecraft/core/Registry.byId(I)Ljava/lang/Object;
+pub fn by_id(vm: mut Vm, this: Ref, number: i32) -> Ref ! Thrown {
+    let found = try entry_with_number(mut vm, this, number)
+    let which = try vm.get_i(this, 0)
+    let instead = default_of(which)
+    return if found == NULL and not instead.is_empty() { entry_for(mut vm, which, String(instead)) } else { found }
+}
+
+/// The number packets have for an entry with an ID, or 0 for one that isn't there.
+pub fn number_in(vm: mut Vm, which: i32, id: String) -> i32 {
+    return i32.wrap(ids_of(mut vm, which).position(|one| one == id) ?? 0)
+}
+
+/// The number packets have for what a holder holds, which has to be of that registry.
+pub fn number_held(vm: mut Vm, which: i32, holder: Ref) -> i32 ! Thrown {
+    try vm.not_null(holder)
+    _ = try vm.cast(holder, MINECRAFT_HOLDER)
+    let entry = vm.peek_r(holder, 0)
+    try vm.not_null(entry)
+    if vm.is_a(entry, kind_of(which).0) and registry_of(vm, entry) == which {
+        let id = try id_of(mut vm, entry)
+        for (n, one) in ids_of(mut vm, which).enumerate() {
+            if one == id {
+                return i32.wrap(n)
+            }
+        }
+    }
+    let class = vm.class_name(vm.class_at(entry))
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "this {class} isn't in the server's registry {name_of(which)}")
+}
+
+//@ net/minecraft/core/Registry.getKey(Ljava/lang/Object;)Lnet/minecraft/resources/Identifier;
+pub fn get_key(vm: mut Vm, this: Ref, entry: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    let (class, _) = kind_of(which)
+    if entry != NULL and vm.is_a(entry, class) and registry_of(vm, entry) == which {
+        return try key_of(mut vm, entry)
+    }
+    let instead = default_of(which)
+    return if instead.is_empty() { NULL } else { identifier(mut vm, instead) }
+}
+
+//@ net/minecraft/core/Registry.iterator()Ljava/util/Iterator;
+pub fn iterate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    let all = list_of(mut vm, which)
+    let list = vm.new_list(all)
+    return try (vm.hooks.iterator)(mut vm, list)
+}
+
+// All of a registry's entries, in a list.
+fn list_of(vm: mut Vm, which: i32) -> List<Ref> {
+    let (class, words) = kind_of(which)
+    if not is_served(which) {
+        return all_entries(mut vm, class, words)
+    }
+    var all: List<Ref> = []
+    for id in ids_of(mut vm, which) {
+        all.push(thing_in(mut vm, which, id))
+    }
+    return all
+}
+
+//@ net/minecraft/core/Registry.stream()Ljava/util/stream/Stream;
+pub fn stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    let all = list_of(mut vm, which)
+    return try stream_of_list(mut vm, all)
+}
+
+/// The IDs of all its entries.
+//@ net/minecraft/core/Registry.keySet()Ljava/util/Set;
+pub fn key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    var all: List<Ref> = []
+    for entry in list_of(mut vm, which) {
+        all.push(try key_of(mut vm, entry))
+    }
+    return try fixed_set(mut vm, all, false)
+}
+
+/// The number an entity type or a type of menu has in packets.
+pub fn number_in_packets(vm: mut Vm, entry: Ref) -> i32 ! Thrown {
+    let id = try entry_key(vm, entry)
+    let which = if vm.class_at(entry) == MINECRAFT_ENTITY_TYPE { ENTITY_TYPES } else { MENUS }
+    if let number = vm.host.packets.entry(numbered(which), id) {
+        return number
+    }
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "the server's registry {numbered(which)} has no {id}")
+}
+
+/// The entity type with a number in packets, or null.
+pub fn type_numbered(vm: mut Vm, number: i32) -> Ref {
+    let id = name_numbered(mut vm, "entity_type", number) else return NULL
+    return entity_type_with(mut vm, id)
+}
+
+/// The type of menu with a number in packets, or null.
+pub fn menu_numbered(vm: mut Vm, number: i32) -> Ref {
+    let id = name_numbered(mut vm, "menu", number) else return NULL
+    return find_entry(mut vm, MINECRAFT_MENU_TYPE, MENU_TYPES, id)
+}
+
+// The ID of what a registry has with a number in packets.
+fn name_numbered(vm: mut Vm, kind: str, number: i32) -> String? {
+    let names = vm.host.bags.registry_names(kind, false)
+    // They come in the order of their numbers, but for what the server has beside the game's.
+    if number >= 0 and usize.wrap(number) < names.len() {
+        let id = names[usize.wrap(number)].copy()
+        if vm.host.packets.entry(kind, id) == some(number) { return some(id) }
+    }
+    for id in names {
+        if vm.host.packets.entry(kind, id) == some(number) { return some(id.copy()) }
+    }
+    return none
+}
+
+fn key_of(vm: mut Vm, entry: Ref) -> Ref ! Thrown {
+    let id = try id_of(mut vm, entry)
+    return identifier(mut vm, id)
+}
+
+// What holds an entry. refs: it.
+
+/// One around something that needn't be in a registry.
+//@ net/minecraft/core/Holder.direct(Ljava/lang/Object;)Lnet/minecraft/core/Holder;
+pub fn direct(vm: mut Vm, value: Ref) -> Ref {
+    let made = vm.new_object(HOLDER_DIRECT)
+    vm.put_r(made, 0, value)
+    return made
+}
+
+/// The holder of an entry, as its registry has it.
+//@ net/minecraft/core/Registry.wrapAsHolder(Ljava/lang/Object;)Lnet/minecraft/core/Holder;
+pub fn wrap_as_holder(vm: mut Vm, _this: Ref, entry: Ref) -> Ref {
+    return holder_of(mut vm, entry)
+}
+
+//@ calcite/DirectHolder.toString()Ljava/lang/String;
+pub fn direct_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let inner = try vm.get_r(this, 0)
+    let text = try text_of(mut vm, inner)
+    return vm.new_text("Direct\{{text}\}")
+}
+
+/// The key of what's in it, or nothing for one around something that's in no registry.
+//@ calcite/DirectHolder.unwrapKey()Ljava/util/Optional;
+//@ net/minecraft/core/Holder$Reference.unwrapKey()Ljava/util/Optional;
+pub fn unwrap_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let entry = try held(vm, this)
+    if vm.class_at(this) == HOLDER_DIRECT or entry == NULL {
+        return empty(mut vm)
+    }
+    let of_registry = name_of(registry_of(vm, entry))
+    let id = try id_of(mut vm, entry)
+    let key = key_in(mut vm, "minecraft:{of_registry}", id)
+    return try of(mut vm, key)
+}
+
+//@ calcite/DirectHolder.value()Ljava/lang/Object;
+//@ net/minecraft/core/Holder$Reference.value()Ljava/lang/Object;
+pub fn held(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// Entity types.
+
+//@ net/minecraft/world/entity/EntityTypes.*:Lnet/minecraft/world/entity/EntityType; in ENTITY_CATEGORIES
+pub fn entity_type(vm: mut Vm, name: String) -> Ref ! Thrown {
+    return try entry_constant(mut vm, MINECRAFT_ENTITY_TYPE, ENTITY_CATEGORIES, name)
+}
+
+/// Null for null. Bukkit's own `UNKNOWN` has none.
+//@ org/bukkit/craftbukkit/entity/CraftEntityType.bukkitToMinecraft(Lorg/bukkit/entity/EntityType;)Lnet/minecraft/world/entity/EntityType;
+pub fn from_bukkit_type(vm: mut Vm, of_type: Ref) -> Ref ! Thrown {
+    if of_type == NULL {
+        return NULL
+    }
+    let name = (try constant_name(vm, of_type)).to_lower_root()
+    if name == "unknown" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "EntityType doesn't have key! Is it UNKNOWN?")
+    }
+    return entity_type_with(mut vm, "minecraft:{name}")
+}
+
+/// The key that clients have an entity type's name by.
+//@ net/minecraft/world/entity/EntityType.getDescriptionId()Ljava/lang/String;
+//@ net/minecraft/world/entity/EntityType.toString()Ljava/lang/String;
+pub fn description_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = (try entry_key(vm, this)).replace(":", ".").replace("/", ".")
+    return vm.new_text("entity.{id}")
+}
+
+//@ net/minecraft/world/entity/EntityType.getKey(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/resources/Identifier;
+pub fn type_key(vm: mut Vm, of_type: Ref) -> Ref ! Thrown {
+    return try key_of(mut vm, of_type)
+}

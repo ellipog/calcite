@@ -1,0 +1,199 @@
+module jrt.hiding
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, PLAYER_HIDE_ENTITY_EVENT, PLAYER_SHOW_ENTITY_EVENT}
+import jrt.entities.{uuid_of}
+import jrt.entity_host.{seen_by_default, sees, set_seen_by_default, set_sees, viewers}
+import jrt.events.{new_event}
+import jrt.game.{need, need_there}
+import jrt.happenings.{Happening}
+import jrt.ids.{uuid_from_text}
+import jrt.outside.{Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, is_here, player_ref}
+import jrt.scheduler.{plugin_name}
+import jrt.sets.{fixed_set}
+import jrt.rounds.{is_over}
+import jrt.vm.{Vm}
+
+// What plugins hide from one player and nobody else: another player, who's off their tab list too, or an entity.
+// The server keeps who's hidden from whom and by which plugin, under the plugin's name, until who's hidden leaves
+// or is unloaded. Each plugin's hiding counts on its own, so what two hide is seen when both show it.
+
+// How many of a plugin's own turns are remembered until the server tells of them.
+const MOST_TOLD: usize = 4096
+
+fn turn(vm: mut Vm, this: Ref, plugin: String, other: Ref, shown: bool) ! Thrown {
+    if other == this or not (try is_here(vm, this)) {
+        return
+    }
+    let who = try uuid_of(vm, this)
+    let whom = try uuid_of(vm, other)
+    // While it waits, its event comes as the tick ends, from the server.
+    let changed = set_sees(mut vm.host, who, whom, shown, plugin.copy()) else return
+    if changed {
+        hear(mut vm, who, whom, not shown)
+    }
+}
+
+// The listeners of this plugin hear of it at once, and not again as the server tells everyone of it.
+fn hear(vm: mut Vm, who: Uuid, whom: Uuid, hidden: bool) {
+    if vm.host.sights_told.len() >= MOST_TOLD {
+        _ = vm.host.sights_told.remove(0)
+    }
+    vm.host.sights_told.push((who, whom, hidden))
+    sight_event(mut vm, who, whom, hidden)
+}
+
+fn sight_event(vm: mut Vm, who: Uuid, whom: Uuid, hidden: bool) {
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, if hidden { PLAYER_HIDE_ENTITY_EVENT } else { PLAYER_SHOW_ENTITY_EVENT }, player)
+    let other = entity_ref(mut vm, whom)
+    vm.put_r(event, 2, other)
+    _ = tell(mut vm, event)
+}
+
+fn hide(vm: mut Vm, this: Ref, plugin: Ref, other: Ref) ! Thrown {
+    try need(mut vm, plugin, "Plugin cannot be null")
+    try need(mut vm, other, "Entity hidden cannot be null")
+    let name = plugin_name(vm, plugin)
+    if vm.peek_i(plugin, 0) == 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Plugin ({name}) cannot be disabled")
+    }
+    try turn(mut vm, this, name, other, false)
+}
+
+fn show(vm: mut Vm, this: Ref, plugin: Ref, other: Ref) ! Thrown {
+    try need(mut vm, plugin, "Plugin cannot be null")
+    try need(mut vm, other, "Entity show cannot be null")
+    let name = plugin_name(vm, plugin)
+    try turn(mut vm, this, name, other, true)
+}
+
+//@ org/bukkit/entity/Player.hidePlayer(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/entity/Player;)V
+pub fn hide_player(vm: mut Vm, this: Ref, plugin: Ref, other: Ref) ! Thrown {
+    try hide(mut vm, this, plugin, other)
+}
+
+//@ org/bukkit/entity/Player.showPlayer(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/entity/Player;)V
+pub fn show_player(vm: mut Vm, this: Ref, plugin: Ref, other: Ref) ! Thrown {
+    try show(mut vm, this, plugin, other)
+}
+
+//@ org/bukkit/entity/Player.hideEntity(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/entity/Entity;)V
+pub fn hide_entity(vm: mut Vm, this: Ref, plugin: Ref, other: Ref) ! Thrown {
+    try hide(mut vm, this, plugin, other)
+}
+
+//@ org/bukkit/entity/Player.showEntity(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/entity/Entity;)V
+pub fn show_entity(vm: mut Vm, this: Ref, plugin: Ref, other: Ref) ! Thrown {
+    try show(mut vm, this, plugin, other)
+}
+
+// Without saying which plugin, as plugins from before 1.12.2 do. That counts as one more plugin, whoever does it.
+
+//@ org/bukkit/entity/Player.hidePlayer(Lorg/bukkit/entity/Player;)V
+pub fn hide_player_from_all(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try need(mut vm, other, "Entity hidden cannot be null")
+    try turn(mut vm, this, "", other, false)
+}
+
+//@ org/bukkit/entity/Player.showPlayer(Lorg/bukkit/entity/Player;)V
+pub fn show_player_to_all(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try need(mut vm, other, "Entity show cannot be null")
+    try turn(mut vm, this, "", other, true)
+}
+
+//@ org/bukkit/entity/Player.canSee(Lorg/bukkit/entity/Player;)Z
+//@ org/bukkit/entity/Player.canSee(Lorg/bukkit/entity/Entity;)Z
+pub fn can_see(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let who = try uuid_of(vm, this)
+    try need_there(mut vm, other, "Cannot invoke \"org.bukkit.entity.Entity.isVisibleByDefault()\" because \"entity\" is null")
+    let whom = try uuid_of(vm, other)
+    if who == whom {
+        return true
+    }
+    let now = sees(vm.host, who, whom)
+    // As listeners hear that everyone sees it or nobody does, each still has the answer from before.
+    if let (of, all) = vm.host.turning {
+        if of == whom and all.contains(who) {
+            return not now
+        }
+    }
+    return now
+}
+
+//@ org/bukkit/entity/Entity.setVisibleByDefault(Z)V
+pub fn set_visible_by_default(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    let whom = try uuid_of(vm, this)
+    let all = set_seen_by_default(mut vm.host, whom, to)
+    if all.is_empty() {
+        return
+    }
+    let before = vm.host.turning.copy()
+    vm.host.turning = some((whom, all.copy()))
+    for who in all {
+        hear(mut vm, who, whom, not to)
+    }
+    vm.host.turning = before
+}
+
+//@ org/bukkit/entity/Entity.isVisibleByDefault()Z
+pub fn is_visible_by_default(vm: Vm, this: Ref) -> bool ! Thrown {
+    return seen_by_default(vm.host, try uuid_of(vm, this))
+}
+
+// Who has it on their screen, as far as the server knows.
+fn those_near(vm: mut Vm, this: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for who in viewers(vm.host, try uuid_of(vm, this)) {
+        if vm.host.is_online(who) {
+            out.push(player_ref(mut vm, who))
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/entity/Entity.getTrackedBy()Ljava/util/Set;
+//@ org/bukkit/entity/Entity.getTrackedPlayers()Ljava/util/Set;
+pub fn get_tracked_by(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try those_near(mut vm, this)
+    return try fixed_set(mut vm, all, true)
+}
+
+//@ org/bukkit/entity/Entity.isTrackedBy(Lorg/bukkit/entity/Player;)Z
+pub fn is_tracked_by(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    try need(mut vm, who, "Player cannot be null")
+    return (try those_near(mut vm, this)).contains(who)
+}
+
+//@ org/bukkit/entity/Player$Spigot.getHiddenPlayers()Ljava/util/Set;
+pub fn get_hidden_players(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let me = try vm.get_r(this, 0)
+    let who = try uuid_of(vm, me)
+    var out: List<Ref> = []
+    for other in vm.host.online_players() {
+        if other != who and not sees(vm.host, who, other) {
+            out.push(player_ref(mut vm, other))
+        }
+    }
+    return try fixed_set(mut vm, out, true)
+}
+
+// Any plugin's hiding is told as the tick ends, this one's too, whose listeners have heard of it already but for
+// what it did while an event waited. The server also takes a plugin that hears this for one that hides players, and
+// shows nobody who joins before it had its say.
+//@on player_hide org/bukkit/event/player/PlayerHideEntityEvent org/bukkit/event/player/PlayerShowEntityEvent +hidePlayer +hideEntity +setVisibleByDefault
+pub fn turned(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let text = vm.new_text(e.text("uuid") ?? "")
+    let ok(whom) = uuid_from_text(mut vm, text) else return
+    let id = Uuid { most: vm.peek_l(whom, 0), least: vm.peek_l(whom, 1) }
+    let hidden = e.flag("hidden")
+    if let at = vm.host.sights_told.position(|s| s == (who, id, hidden)) {
+        _ = vm.host.sights_told.remove(at)
+        is_over(mut vm)
+        return
+    }
+    sight_event(mut vm, who, id, hidden)
+}

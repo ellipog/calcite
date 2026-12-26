@@ -146,6 +146,7 @@ Lo que devuelve la llamada a un comando de un plugin cuando no falla.
 | --- | --- | --- |
 | `done` | 0 | Se ejecutó, como indica cualquier otro valor de cero o más. |
 | `unknown` | 1313820229 | Ese comando no existe para quien lo escribió, que recibe la respuesta del propio servidor a un comando desconocido. Es un número que nadie devuelve por accidente. |
+| `threw` | 1414025815 | Salió una excepción de él. A quien dio el comando más externo que se está ejecutando se le dice que falló, con la salida de la llamada como motivo, y lo que aún espera en su cola se descarta, como cuando un comando del propio juego lanza una excepción. |
 
 ### PermissionDefault
 
@@ -272,6 +273,7 @@ Los tipos de sockets asíncronos.
 | `tcp` | 0 | Una conexión TCP. |
 | `udp` | 1 | Un socket UDP. |
 | `websocket` | 2 | Una conexión WebSocket. |
+| `tls` | 3 | Una conexión TCP cifrada con TLS, a un servidor cuyo certificado siempre se comprueba. Los certificados en PEM tras un salto de línea en la dirección sustituyen a los del sistema. |
 
 ### ProtocolState
 
@@ -327,6 +329,7 @@ Por qué el host llama a `calcite_v1_on_call` de un plugin. Si hay entrada, se l
 | `service_undo` | 13 | Se deshizo una llamada a un servicio que solicitó el aviso. Se entrega al terminar la llamada exterior, en el ámbito de la llamada original, con su identificador de servicio y su entrada. |
 | `frame` | 14 | Una trama de protocolo en bruto en una conexión reclamada por este plugin con `connection_translate`, o su aviso de cierre o de inicio de sesión aceptado. `target` empaqueta el estado del protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 hacia el servidor, 1 hacia el cliente, 2 cerrada, 3 aceptada) y el ID de paquete en red (`target >> 16`, o 0 en `closed` y `accepted`). La entrada (`packet_read` o `invocation_input`) es el cuerpo del paquete sin longitud ni ID, vacío en `closed`, o el perfil NBT definitivo en `accepted`. Usa `packet_cancel` para descartar, `packet_replace` para mantener el mismo ID con otro cuerpo, `frame_replace` para cambiar ID y cuerpo, y `frame_emit` para emitir tramas extra en cualquier dirección (solo `clientbound` en `accepted`). En `closed`, la llamada es de solo lectura. Si una llamada `frame` falla, Calcite falla en modo cerrado y desconecta al cliente. |
 | `live` | 15 | Una llamada a la instancia live del plugin. El destino es un `LiveCall` y la entrada es lo que indique esa llamada. |
+| `between` | 16 | El servidor tiene tiempo entre dos ticks, y llegó algo de las operaciones del plugin o este pidió la llamada con `between_ask`. Solo para un plugin con `between_ticks = true` en su `plugin.toml`. El objetivo es 0 y no hay entrada. Lo que llegó se entregó justo antes, cada resultado a su callback. `between_left` dice cuánto más puede durar la llamada. |
 
 ### LiveCall
 
@@ -433,6 +436,19 @@ Lo que `event_flags` indica sobre el evento actual. Un conjunto de bits.
 | `cancellable` | 1 | El manejador puede cancelarlo. Sin este bit, `event_cancel` devuelve `denied`. Aun así, un veto de `player_break_check` o `block_break_check` no se puede retirar. |
 | `writable` | 2 | El manejador puede cambiar al menos uno de sus campos. `event_set_field` aún puede rechazar otro, como `drops` de `block_break` una vez aparecido algún objeto. |
 | `cancelled` | 4 | Está cancelado hasta el momento, como indica `event_cancelled`. |
+
+### EventLevel
+
+Cuándo oye un plugin un evento entre los demás, para `event_levels`. Los seis pueden cambiar y cancelar el resultado. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `first` | 1 | Antes que todos. |
+| `early` | 2 | A la vez que `early` de `Priority`. |
+| `normal` | 4 | A la vez que `normal` de `Priority`. |
+| `late` | 8 | A la vez que `late` de `Priority`. |
+| `last` | 16 | Después de `late`. |
+| `monitor` | 32 | Después de todos los demás, pero antes que `observe` de `Priority`. |
 
 ### ParticleFlag
 
@@ -987,6 +1003,39 @@ El control de volumen con el que el cliente reproduce un sonido.
 | `ambient` | 8 | Ambiente y entorno. |
 | `voice` | 9 | Voz y diálogo. |
 | `ui` | 10 | La interfaz. |
+
+### ChunkLayer
+
+Lo que `chunk_layer` lee de un chunk.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `biomes` | 0 | Sus biomas. |
+| `sky_light` | 1 | Su luz del cielo. |
+| `block_light` | 2 | Su luz de los bloques. |
+| `blocks` | 3 | Sus bloques. |
+
+### AccessList
+
+Una lista que dice quién puede entrar o qué puede hacer.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `operators` | 0 | Los operadores. |
+| `whitelist` | 1 | La lista blanca. |
+| `bans` | 2 | Los jugadores bloqueados. |
+| `ip_bans` | 3 | Las direcciones IP bloqueadas. |
+
+### AsyncWaitEnd
+
+Qué puso fin a un `async_wait`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `result` | 0 | Una de las operaciones del plugin tiene un resultado, o un socket un mensaje. |
+| `time_up` | 1 | No llegó nada en el tiempo pedido. |
+| `limit` | 2 | No llegó nada en el tiempo que el servidor tiene para ello. |
+| `nothing` | 3 | El plugin no tiene ninguna operación en curso, así que no puede llegar nada. |
 
 ## Disposiciones {#layouts}
 
@@ -1742,3 +1791,41 @@ Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
 | `modified` | `i64` | 8 | Cuándo cambió por última vez, en milisegundos desde 1970. |
 | `kind` | `u32` | 16 | Un `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Cero. |
+
+### BlockLook
+
+Cómo es un bloque donde está, aparte de su estado. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Su bioma, una entrada de registro. |
+| `light` | `i32` | 8 | La más fuerte entre la luz del cielo y la de los bloques, de 0 a 15, igual de noche que de día. |
+| `sky_light` | `i32` | 12 | La luz que recibe del cielo. |
+| `block_light` | `i32` | 16 | La luz que recibe de los bloques. |
+| `power` | `u32` | 20 | La señal de redstone que da el bloque hacia cada lado, cuatro bits por lado: abajo, arriba, norte, sur, oeste y este. |
+| `around` | `u32` | 24 | La señal que da hacia este bloque el que está junto a cada lado, de la misma forma. |
+| `direct_power` | `i32` | 28 | La señal más fuerte que le dan directamente los bloques de alrededor. |
+| `temperature` | `f32` | 32 | La temperatura que hace ahí, que baja con la altura. |
+| `downfall` | `f32` | 36 | Lo húmedo que es el bioma. |
+| `stands` | `u32` | 40 | 1 si el estado por el que se pregunta puede quedarse ahí; si no, 0. |
+| `working` | `u32` | 44 | Para un contenedor con tapa, cuántos jugadores lo tienen abierto, y 65536 más mientras un plugin lo mantiene abierto. Para un canalizador, 1 mientras está activo. Para una campana, dos números de 16 bits: en la mitad baja, los ticks que lleva agitándose más 1; en la mitad alta, los ticks que lleva resonando más 1; cada uno 0 mientras no lo hace. 0 para cualquier otro bloque. |
+
+### AsyncWait
+
+En qué acabó `async_wait`. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | La operación, para `async_result`, o 0 si no llegó nada. |
+| `waited_ms` | `u32` | 8 | Cuánto tiempo se detuvo el servidor, en milisegundos, tal como consta en el registro de entradas. `server_now_millis` sigue siendo el que era. |
+| `end` | `u32` | 12 | Un `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+Lo que encontró `data_folder_space`, todo en bytes. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | El tamaño del disco. |
+| `free` | `u64` | 8 | Cuánto está libre, incluido lo que el sistema se reserva. |
+| `usable` | `u64` | 16 | Cuánto puede llenar el servidor. |

@@ -1,0 +1,440 @@
+module jrt.item_data
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{int_value}
+import jrt.classes.{BYTE_ARRAY, EOFEXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, ITEM_META, LINKED_HASH_MAP, LIST, MAP, MATERIAL, NUMBER, STRING, ZIP_EXCEPTION}
+import jrt.component_forms.{in_form}
+import jrt.component_read.{whole_component}
+import jrt.colors.{lacks, put_named, typed_in}
+import jrt.data.{Data}
+import jrt.deflate.{gzip}
+import jrt.enums_bukkit.{find_constant}
+import jrt.game.{elements, need, set_listed}
+import jrt.ids.{uuid_from_text}
+import jrt.items.{item_array, map_pairs}
+import jrt.item_meta.{kind_of_meta, put_on}
+import jrt.meta_fields.{suits}
+import jrt.nbt_order.{as_read, in_order, part_in_order}
+import jrt.object.{box_int, new_table, table_put, text_of}
+import jrt.profiles.{new_profile, new_property}
+import jrt.slots.{catch_up, new_server_item, stack_of}
+import jrt.stack.{Stack, compound, whole}
+import jrt.vm.{Vm}
+import std.nbt.{Tag, decode_named, encode_named, parse_snbt}
+import std.zlib.{Format, decompress}
+
+// Items as data: what `serialize` gives a config and `deserialize` takes from one, and the bytes of
+// `serializeAsBytes`. Each says the version of Minecraft it's from, so one from an older server is
+// brought up to this one's as it's read. Items in configs from before 1.21.5 are of another form,
+// a `type`, an `amount` and a `meta`, and are read too.
+
+/// The version of Minecraft's data that items are written in.
+pub const DATA_VERSION: i32 = 5141
+const MOST_BYTES: usize = 268435456
+/// How long a player's name can be.
+const MOST_IN_NAME: usize = 16
+
+// Bytes.
+
+fn as_bytes(all: List<u8>) -> List<i8> {
+    return all.map(|b| i8.wrap(b))
+}
+
+pub fn array_from(vm: mut Vm, all: List<u8>) -> Ref {
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(as_bytes(all)))
+}
+
+pub fn bytes_in(vm: Vm, array: Ref) -> List<u8> ! Thrown {
+    try vm.not_null(array)
+    if let Bytes(xs) = vm.objects[array.page()].value[array.slot()].data {
+        return xs.map(|b| u8.wrap(b))
+    }
+    return []
+}
+
+/// A compound with the version it's of, packed as Paper has an entity.
+pub fn packed_array(vm: mut Vm, tag: Tag) -> Ref {
+    var root = compound(some(tag.copy()))
+    root.insert("DataVersion", Tag.Int(DATA_VERSION))
+    var out: List<u8> = []
+    encode_named("", Tag.Compound(in_order(root)), mut out)
+    return array_from(mut vm, gzip(out))
+}
+
+/// An item's NBT with the version it's of, packed as Paper has it.
+pub fn packed(s: Stack) -> List<u8> {
+    var root = compound(s.to_nbt())
+    root.insert("DataVersion", Tag.Int(DATA_VERSION))
+    if not s.parts.is_empty() {
+        var parts: LinkedMap<String, Tag> = LinkedMap()
+        for (name, value) in in_order(s.parts) {
+            parts.insert(name.copy(), part_in_order(name.trim_prefix("minecraft:"), value))
+        }
+        root.insert("components", Tag.Compound(parts))
+    }
+    var out: List<u8> = []
+    encode_named("", Tag.Compound(in_order(root)), mut out)
+    return gzip(out)
+}
+
+/// What's in bytes that Paper packed a compound in.
+pub fn unpacked_nbt(vm: mut Vm, array: Ref) -> LinkedMap<String, Tag> ! Thrown {
+    let given = try bytes_in(vm, array)
+    if given.is_empty() {
+        fail vm.raise_plain(EOFEXCEPTION)
+    }
+    let ok(plain) = decompress(given, Format.Gzip, MOST_BYTES) else {
+        fail vm.raise(ZIP_EXCEPTION, "Not in GZIP format")
+    }
+    var at: usize = 0
+    let ok((_, Compound(read))) = decode_named(plain, mut at) else {
+        fail vm.raise(IOEXCEPTION, "Root tag must be a named compound tag")
+    }
+    return read
+}
+
+/// The item in such bytes, brought up to this version, or why it can't be read.
+pub fn unpacked(vm: mut Vm, bytes: List<u8>) -> Stack ! Thrown {
+    let plain = match decompress(bytes, Format.Gzip, MOST_BYTES) {
+        ok(p) => p,
+        err(_) => bytes.copy(),
+    }
+    var at: usize = 0
+    let ok((_, Compound(read))) = decode_named(plain, mut at) else {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not an item's NBT")
+    }
+    return updated(vm, read)
+}
+
+/// An item's fields with the version they're of, as this version has them.
+pub fn updated(vm: Vm, given: LinkedMap<String, Tag>) -> Stack {
+    var m = given.copy()
+    let version = match m.remove("DataVersion") ?? Tag.End {
+        Int(n) => n,
+        _ => DATA_VERSION,
+    }
+    let tag = Tag.Compound(m)
+    var s = Stack.from_nbt(if version < DATA_VERSION { vm.host.bags.upgrade(tag, version) ?? tag } else { tag })
+    s.parts = as_read(s.parts)
+    return s
+}
+
+//@ org/bukkit/inventory/ItemStack.serializeAsBytes()[B
+pub fn serialize_as_bytes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    catch_up(mut vm, this)
+    let s = try stack_of(vm, this)
+    if s.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Empty items cannot be serialized")
+    }
+    if s.count > 99 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Value must be within range [1;99]: {s.count}")
+    }
+    return array_from(mut vm, packed(s))
+}
+
+//@ org/bukkit/inventory/ItemStack.deserializeBytes([B)Lorg/bukkit/inventory/ItemStack;
+pub fn deserialize_bytes(vm: mut Vm, bytes: Ref) -> Ref ! Thrown {
+    try need(mut vm, bytes, "null cannot be deserialized")
+    let all = try bytes_in(vm, bytes)
+    if all.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "cannot deserialize nothing")
+    }
+    let s = try unpacked(mut vm, all)
+    return new_server_item(mut vm, s)
+}
+
+/// Several items: a version, how many there are, and for each its length and its bytes, or 0 for none.
+const SEVERAL: u8 = 1
+
+fn put_int(out: mut List<u8>, n: i32) {
+    for shift in [24, 16, 8, 0] {
+        out.push(u8.wrap(n >> shift))
+    }
+}
+
+fn pack_all(vm: mut Vm, items: List<Ref>) -> Ref ! Thrown {
+    var out: List<u8> = [SEVERAL]
+    put_int(mut out, i32.wrap(items.len()))
+    for item in items {
+        let s = if item == NULL { Stack() } else { try stack_of(vm, item) }
+        if s.is_empty() {
+            put_int(mut out, 0)
+            continue
+        }
+        let one = packed(s)
+        put_int(mut out, i32.wrap(one.len()))
+        out.extend(one)
+    }
+    return array_from(mut vm, out)
+}
+
+//@ org/bukkit/inventory/ItemStack.serializeItemsAsBytes(Ljava/util/Collection;)[B
+pub fn serialize_items(vm: mut Vm, items: Ref) -> Ref ! Thrown {
+    let all = try elements(mut vm, items)
+    return try pack_all(mut vm, all)
+}
+
+//@ org/bukkit/inventory/ItemStack.serializeItemsAsBytes([Lorg/bukkit/inventory/ItemStack;)[B
+pub fn serialize_item_array(vm: mut Vm, items: Ref) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    for i in 0..try vm.array_length(items) {
+        all.push(try vm.load_r(items, i))
+    }
+    return try pack_all(mut vm, all)
+}
+
+fn int_at(all: List<u8>, at: usize) -> i32 {
+    var n = 0
+    for i in at..at + 4 {
+        n = (n << 8) | i32(all[i])
+    }
+    return n
+}
+
+//@ org/bukkit/inventory/ItemStack.deserializeItemsFromBytes([B)[Lorg/bukkit/inventory/ItemStack;
+pub fn deserialize_items(vm: mut Vm, bytes: Ref) -> Ref ! Thrown {
+    let all = try bytes_in(vm, bytes)
+    if all.len() < 5 or all[0] != SEVERAL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unsupported version or bad data")
+    }
+    var out: List<Ref> = []
+    var at = 5usize
+    for _ in 0..int_at(all, 1) {
+        if at + 4 > all.len() {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The data ends in the middle of an item")
+        }
+        let n = usize.wrap(int_at(all, at))
+        at += 4
+        if n == 0 {
+            out.push(new_server_item(mut vm, Stack()))
+            continue
+        }
+        if n > all.len() - at {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The data ends in the middle of an item")
+        }
+        let s = try unpacked(mut vm, all[at..at + n].copy())
+        out.push(new_server_item(mut vm, s))
+        at += n
+    }
+    return item_array(mut vm, out)
+}
+
+// What a config has.
+
+fn put_text(vm: mut Vm, map: Ref, key: str, value: String) ! Thrown {
+    let text = vm.new_text(value.copy())
+    try put_named(mut vm, map, key, text)
+}
+
+fn put_int_in(vm: mut Vm, map: Ref, key: str, value: i32) ! Thrown {
+    let n = box_int(mut vm, value)
+    try put_named(mut vm, map, key, n)
+}
+
+//@ org/bukkit/inventory/ItemStack.serialize()Ljava/util/Map;
+pub fn serialize(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    catch_up(mut vm, this)
+    let s = try stack_of(vm, this)
+    if s.count > 99 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Value must be within range [1;99]: {s.count}")
+    }
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    try put_int_in(mut vm, map, "DataVersion", DATA_VERSION)
+    try put_text(mut vm, map, "id", if s.is_empty() { "minecraft:air" } else { s.id.copy() })
+    if not s.is_empty() {
+        try put_int_in(mut vm, map, "count", s.count)
+    }
+    if not s.parts.is_empty() {
+        let parts = compound(tag_at(compound(s.to_nbt()), "components"))
+        let held = new_table(mut vm, LINKED_HASH_MAP, true)
+        for (name, value) in in_order(parts) {
+            let key = vm.new_text(name.copy())
+            let text = vm.new_text("{value}")
+            _ = try table_put(mut vm, held, key, text)
+        }
+        try put_named(mut vm, map, "components", held)
+    }
+    try put_int_in(mut vm, map, "schema_version", 1)
+    return map
+}
+
+/// A map's values by their keys as text.
+pub fn fields_of(vm: mut Vm, map: Ref) -> LinkedMap<String, Ref> ! Thrown {
+    var out: LinkedMap<String, Ref> = LinkedMap()
+    try vm.not_null(map)
+    for (k, v) in try map_pairs(mut vm, map) {
+        if k != NULL {
+            out.insert(try text_of(mut vm, k), v)
+        }
+    }
+    return out
+}
+
+fn whole_in(vm: Vm, fields: LinkedMap<String, Ref>, name: str, otherwise: i32) -> i32 ! Thrown {
+    let o = fields.get(name) else return otherwise
+    if vm.is_a(o, NUMBER) {
+        return try int_value(vm, o)
+    }
+    return if let ok(text) = vm.text(o) { i32.parse(text) ?? otherwise } else { otherwise }
+}
+
+fn text_at(vm: mut Vm, fields: LinkedMap<String, Ref>, name: str) -> String? ! Thrown {
+    let o = fields.get(name) else return none
+    return if o == NULL { none } else { some(try text_of(mut vm, o)) }
+}
+
+//@ org/bukkit/inventory/ItemStack.deserialize(Ljava/util/Map;)Lorg/bukkit/inventory/ItemStack;
+pub fn deserialize(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    let fields = try fields_of(mut vm, map)
+    if fields.contains("schema_version") {
+        return try of_fields(mut vm, fields)
+    }
+    let s = try from_old(mut vm, fields)
+    return new_server_item(mut vm, s)
+}
+
+/// The item a map of `serialize` is, by its fields.
+pub fn of_fields(vm: mut Vm, fields: LinkedMap<String, Ref>) -> Ref ! Thrown {
+    var root: LinkedMap<String, Tag> = LinkedMap()
+    root.insert("DataVersion", Tag.Int(try whole_in(vm, fields, "DataVersion", DATA_VERSION)))
+    root.insert("id", Tag.String((try text_at(mut vm, fields, "id")) ?? "minecraft:air"))
+    root.insert("count", Tag.Int(try whole_in(vm, fields, "count", 1)))
+    if let held = fields.get("components") {
+        var parts: LinkedMap<String, Tag> = LinkedMap()
+        if vm.is_a(held, MAP) {
+            let given = try fields_of(mut vm, held)
+            for (name, value) in given {
+                let text = try text_of(mut vm, value)
+                let ok(tag) = parse_snbt(text) else {
+                    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Failed to parse component {name}: {text}")
+                }
+                parts.insert(name.copy(), tag)
+            }
+        }
+        root.insert("components", Tag.Compound(parts))
+    }
+    let s = updated(vm, root)
+    if not is_item(mut vm, s.id) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Unknown registry key in ResourceKey[minecraft:root / minecraft:item]: {s.id}")
+    }
+    return whole_item(mut vm, s)
+}
+
+/// An item of what a plugin wrote or kept, each component in the server's form.
+pub fn whole_item(vm: mut Vm, s: Stack) -> Ref {
+    let its = in_form(mut vm, s, some(whole_component))
+    return new_server_item(mut vm, its)
+}
+
+/// Whether there's an item with this ID.
+pub fn is_item(vm: mut Vm, id: String) -> bool {
+    return find_constant(mut vm, MATERIAL, id.trim_prefix("minecraft:").to_upper_root()) != NULL
+}
+
+// The form from before 1.21.5: a Material's name and an ItemMeta.
+fn from_old(vm: mut Vm, fields: LinkedMap<String, Ref>) -> Stack ! Thrown {
+    let kind = (try text_at(mut vm, fields, "type")) ?? ""
+    let version = try whole_in(vm, fields, "v", DATA_VERSION)
+    let number = try vm.cast(fields.get("amount") ?? NULL, NUMBER)
+    let amount = if number == NULL { 1 } else { try int_value(vm, number) }
+    var root: LinkedMap<String, Tag> = LinkedMap()
+    // Names from before 1.13 had other words for some, which the server knows by the version.
+    root.insert("id", Tag.String(whole(kind.trim_prefix("LEGACY_").to_lower_root())))
+    root.insert("count", Tag.Int(amount))
+    root.insert("DataVersion", Tag.Int(version))
+    var s = updated(vm, root)
+    if kind == "" or (s.is_air() and kind != "AIR") or not is_item(mut vm, s.id) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Material cannot be null")
+    }
+    // A map that nothing made a meta of isn't one, and one of another kind of item isn't this one's.
+    let meta = fields.get("meta") ?? NULL
+    if vm.is_a(meta, ITEM_META) {
+        let its = try stack_of(vm, meta)
+        let its_kind = try kind_of_meta(vm, meta)
+        if suits(its_kind, s.id) {
+            put_on(mut vm, mut s, its, its_kind)
+        }
+    }
+    return s
+}
+
+// The smaller things that go with items.
+
+fn list_at(vm: mut Vm, fields: LinkedMap<String, Ref>, name: str) -> List<Ref> ! Thrown {
+    let o = fields.get(name) else return []
+    return if o == NULL { [] } else { try elements(mut vm, o) }
+}
+
+fn tag_at(m: LinkedMap<String, Tag>, name: str) -> Tag? {
+    return if let t = m.find(name) { some(t.copy()) } else { none }
+}
+
+//@ org/bukkit/profile/PlayerProfile.serialize()Ljava/util/Map;
+pub fn serialize_profile(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    let id = vm.peek_r(this, 1)
+    if id != NULL {
+        let text = try text_of(mut vm, id)
+        try put_text(mut vm, map, "uniqueId", text)
+    }
+    let name = vm.peek_r(this, 0)
+    if name != NULL {
+        try put_named(mut vm, map, "name", name)
+    }
+    var all: List<Ref> = []
+    let properties = vm.peek_r(this, 2)
+    for property in try elements(mut vm, properties) {
+        let one = new_table(mut vm, LINKED_HASH_MAP, true)
+        for (at, key) in ["name", "value", "signature"].enumerate() {
+            let held = vm.peek_r(property, at)
+            if held != NULL {
+                try put_named(mut vm, one, key, held)
+            }
+        }
+        all.push(one)
+    }
+    if not all.is_empty() {
+        let list = vm.new_list(all)
+        try put_named(mut vm, map, "properties", list)
+    }
+    return map
+}
+
+/// A profile from what a configuration kept of it, any part of which can be missing.
+pub fn deserialize_profile(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    let fields = try fields_of(mut vm, map)
+    var id = fields.get("uniqueId") ?? NULL
+    if id != NULL {
+        let text = try typed_in(mut vm, id, "uniqueId", STRING)
+        id = try uuid_from_text(mut vm, text)
+    }
+    let name = fields.get("name") ?? NULL
+    if name != NULL {
+        let text = try vm.text(try typed_in(mut vm, name, "name", STRING))
+        if text.utf16_len() > MOST_IN_NAME {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Name cannot be longer than {MOST_IN_NAME} characters")
+        }
+    }
+    var all: List<Ref> = []
+    _ = try vm.cast(fields.get("properties") ?? NULL, LIST)
+    for property in try list_at(mut vm, fields, "properties") {
+        if not vm.is_a(property, MAP) {
+            let shown = try text_of(mut vm, property)
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Property data ({shown}) is not a valid Map")
+        }
+        let given = try fields_of(mut vm, property)
+        let key = try text_at(mut vm, given, "name") else {
+            fail try lacks(mut vm, property, "name")
+        }
+        let value = try text_at(mut vm, given, "value") else {
+            fail try lacks(mut vm, property, "value")
+        }
+        let signature = try text_at(mut vm, given, "signature")
+        all.push(new_property(mut vm, key, value, signature))
+    }
+    let o = new_profile(mut vm, id, name)
+    let kept = vm.peek_r(o, 2)
+    set_listed(mut vm, kept, all)
+    return o
+}

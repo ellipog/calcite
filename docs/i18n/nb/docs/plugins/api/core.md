@@ -203,3 +203,58 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultat: [`layout:PluginLimits`](types.md#pluginlimits). Grensene.
+
+## console_send
+
+Sender konsollen en melding: en linje i serverloggen uten pluginens navn foran, slik serveren skriver sine egne. En konsoll som viser farger, har meldingens, og loggfilen bare teksten, med oversettbare deler på serverens språk. Ett kall gir én linje, med linjeskiftene meldingen har. Den teller mot det et kall kan logge, akkurat som `log`. Det som svarer på en kommando, går med `command_reply`, som RCON også får.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.27 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `message` | `bytes` | Meldingen som en NBT-tekstkomponent. |
+
+Returnerer 0 når kallet lykkes.
+
+## part_running
+
+Sier hvilken del av pluginen som kjører herfra i dette kallet, for en plugin som består av flere, slik en pakke med konverterte plugins gjør. Hvis kallet feiler eller stoppes for tiden, drivstoffet eller minnet sitt, står navnet på delen som kjørte i loggen og rapporten, og den som brukte mest av kallets tid hvis det er en annen. Et tomt navn avslutter det, og hvert kall begynner uten noe.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.27 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Navnet på delen, høyst 256 byte. Et kall kan navngi 256 deler. |
+
+Returnerer 0 når kallet lykkes.
+
+## guards_logins
+
+Sier at pluginen sjekker hvem som får spille, slik en som ber spillerne om et passord gjør, eller at den ikke gjør det lenger. Når en plugin som har sagt det går av, på grunn av feilene sine eller fordi den sier det selv, får loggen og operatørene vite at innlogginger ikke sjekkes, eller hvilken annen plugin som fortsatt gjør det. En ny versjon sier det igjen når den lastes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.27 | global, net, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Hva linjene kaller den, for en plugin som er satt sammen av flere, høyst 256 byte. Tomt for pluginens ID. |
+| `on` | `bool` | Om den sjekker dem. |
+
+Returnerer 0 når kallet lykkes.

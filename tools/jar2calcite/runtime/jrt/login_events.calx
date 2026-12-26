@@ -1,0 +1,515 @@
+module jrt.login_events
+
+import jrt.addresses.{address_of, socket_address}
+import jrt.closed_connections.{closed}
+import jrt.entry_checks.{asked_again, checked}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ASYNC_PLAYER_PRE_LOGIN_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, INET_SOCKET_ADDRESS, LOGIN_RESULT, PLAYER_CONNECTION_CLOSE_EVENT, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT, PLAYER_LOGIN_EVENT, PLAYER_PRE_LOGIN_EVENT, PLAYER_SERVER_FULL_CHECK_EVENT, PLAYER_SPAWN_LOCATION_EVENT, PRE_LOGIN_RESULT, PROFILE_WHITELIST_VERIFY_EVENT}
+import jrt.login_connections.{left_with, let_leave, login_connection, own_address, profile as connection_profile, unknown_connection}
+import jrt.configuration_events.{begin_turn, event_of, forget_turn, held_turn, is_over}
+import jrt.configuring.{connection_in}
+import jrt.entities.{note_place}
+import jrt.enums_bukkit.{known}
+import jrt.event_parts.{from_codes}
+import jrt.events.{is_heard, new_event}
+import jrt.game.{component, json_of}
+import jrt.happenings.{Happening, Reply}
+import jrt.ids.{uuid_from_text, uuid_text}
+import jrt.outside.{Place, Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{forget, offline_uuid, player_ref}
+import jrt.profiles.{get_id, get_name, login_profile, new_profile, profile_of, profile_tag}
+import jrt.rounds.{can_wait}
+import jrt.vm.{Vm, int}
+import jrt.world_state.{get_spawn}
+import jrt.worlds.{all_worlds, location_at, place_at}
+import std.nbt.{Tag}
+
+// A player who's logging in, before they're in the world: whether they may. Bukkit asks twice, first when
+// it only knows who they are, and then once it has checked the bans, the whitelist and the room.
+
+/// How many it remembers it let past, as not all of them get as far as joining.
+const MOST_LET_PAST: usize = 256
+
+// What an event's result and message come to: `none` to let them in, or the message as JSON.
+fn refusal(vm: Vm, event: Ref, result: usize, message: usize, allowed: Ref) -> String? {
+    if vm.peek_r(event, result) == allowed {
+        return none
+    }
+    let json = if let ok(j) = json_of(vm, vm.peek_r(event, message)) { j } else { none }
+    return some(json ?? "\"\"")
+}
+
+fn text_ref(vm: mut Vm, text: String) -> Ref {
+    return vm.new_text(text.copy())
+}
+
+/// Bukkit's first question, before anything's checked but who they are. A plugin can turn them away, or have
+/// them come in as somebody else, which the server only takes from one with `auth`. What it leaves of the
+/// profile it got counts too, set again or not. Somebody a hot restart carried over is in the world already
+/// and stays who they are.
+///
+/// Paper calls the listeners on a thread of its own, so one can ask a database or a website there and only this
+/// login waits for it. Then the server holds the login, and gives the event again once they're done.
+//@on login_profile org/bukkit/event/player/AsyncPlayerPreLoginEvent org/bukkit/event/player/PlayerPreLoginEvent
+pub fn pre_login(vm: mut Vm, e: Happening, reply: mut Reply) {
+    if not is_heard(mut vm, ASYNC_PLAYER_PRE_LOGIN_EVENT) and not is_heard(mut vm, PLAYER_PRE_LOGIN_EVENT) {
+        return
+    }
+    let who = e.player(vm, "player") else return
+    can_wait(mut vm)
+    let raw = u64.wrap(e.long("player") ?? 0)
+    vm.host.greet(who, raw)
+    let is_new = e.tag("name") != none
+    let profile = if is_new { profile_in(mut vm, e, reply) } else { profile_of(mut vm, who) }
+    let had = parts_of(vm, profile)
+    // Behind a proxy the address is the one it forwards, and the connection's own is the proxy's.
+    let (host, peer) = vm.host.connection_with(u64.wrap(e.long("connection") ?? 0))
+    let client = e.text("address") ?? ""
+    let from = address_of(mut vm, client)
+    let real = address_of(mut vm, peer)
+    let called = if is_new { had.0.copy() } else { vm.host.name_with(raw) ?? "" }
+    let port = vm.host.port_with(u64.wrap(e.long("connection") ?? 0))
+    let allowed = known(mut vm, PRE_LOGIN_RESULT, "ALLOWED")
+    let raw_line = e.long("connection") ?? 0
+    let held = held_turn(mut vm, raw_line)
+    var event = NULL
+    if held != NULL {
+        if not is_over(vm, held) {
+            reply.set("hold", Tag.Byte(1))
+            return
+        }
+        event = event_of(vm, held)
+        forget_turn(mut vm, held)
+    } else {
+        let made = unknown_connection(mut vm, called, (client.copy(), peer), port, host, e.flag("transferred"))
+        let named = text_ref(mut vm, called)
+        event = new_event(mut vm, ASYNC_PLAYER_PRE_LOGIN_EVENT, named)
+        vm.put_i(event, 0, 1)
+        vm.put_r(event, 2, from)
+        let id = vm.peek_r(profile, 1)
+        vm.put_r(event, 3, id)
+        // Another bundle's plugin may have turned them away already.
+        let result = if e.is_cancelled { known(mut vm, PRE_LOGIN_RESULT, "KICK_OTHER") } else { allowed }
+        vm.put_r(event, 4, result)
+        let said = component(mut vm, some(if e.is_cancelled { e.json("reason") ?? "\"\"" } else { String("\"\"") }))
+        vm.put_r(event, 5, said)
+        let shown_host = text_ref(mut vm, host)
+        vm.put_r(event, 6, shown_host)
+        vm.put_r(event, 7, real)
+        vm.put_r(event, 8, profile)
+        vm.put_r(event, 9, made)
+        if let ok(socket) = own_address(vm, made) { vm.put_r(event, 10, socket) }
+        vm.put_i(event, 2, if e.flag("transferred") { 1 } else { 0 })
+        if not is_new or not is_heard(mut vm, ASYNC_PLAYER_PRE_LOGIN_EVENT) {
+            _ = tell(mut vm, event)
+        } else {
+            let turn = begin_turn(mut vm, event, "User Authenticator #0", raw_line)
+            if not is_over(vm, turn) {
+                reply.set("hold", Tag.Byte(1))
+                return
+            }
+            // Where the bundle has it in several calls, it's the one from the first.
+            event = event_of(vm, turn)
+        }
+    }
+    let connection = vm.peek_r(event, 9)
+    var against = refusal(vm, event, 4, 5, allowed)
+    let left_as = left_with(vm, connection)
+    if left_as != NULL {
+        against = some(if let ok(some(j)) = json_of(vm, left_as) { j } else { "\"\"" })
+    }
+    // It's asked too where the first already turned them away, and what it ends with counts.
+    if left_as == NULL and is_heard(mut vm, PLAYER_PRE_LOGIN_EVENT) { against = asked_again(mut vm, event) }
+    if let why = against {
+        reply.cancel()
+        reply.set_json("reason", some(why))
+        let now_named = vm.peek_r(event, 1)
+        closed(mut vm, who, now_named, client, port)
+        return
+    }
+    if e.is_cancelled {
+        reply.cancelled = some(false)
+    }
+    if not is_new {
+        return
+    }
+    // Recorded on Paper 26.4.1: without a profile nobody comes in, and one without an ID gets the one its name
+    // has in offline mode. One without a name comes in nameless there, and the server turns it away here.
+    let left = vm.peek_r(event, 8)
+    if left == NULL {
+        reply.cancel()
+        reply.set("reason", Tag.String(String("Failed to verify username!")))
+        return
+    }
+    var now = parts_of(vm, left)
+    if now.1.is_empty() and not now.0.is_empty() {
+        now.1 = offline_uuid(now.0).text()
+    }
+    if now.0 != had.0 {
+        reply.set("name", Tag.String(now.0.copy()))
+    }
+    if now.1 != had.1 {
+        reply.set("uuid", Tag.String(now.1.copy()))
+    }
+    if now.2 != had.2 {
+        reply.set("properties", now.2.copy())
+    }
+}
+
+/// The event has the new one's name and ID from then on.
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.setPlayerProfile(Lcom/destroystokyo/paper/profile/PlayerProfile;)V
+pub fn set_player_profile(vm: mut Vm, this: Ref, profile: Ref) ! Thrown {
+    try vm.set_r(this, 8, profile)
+    if profile != NULL {
+        let name = try get_name(vm, profile)
+        vm.put_r(this, 1, name)
+        let id = try get_id(vm, profile)
+        vm.put_r(this, 3, id)
+    }
+}
+
+// The profile a login has, as the plugins before this one left it, and this one's `PlayerHandshakeEvent`.
+fn profile_in(vm: mut Vm, e: Happening, reply: Reply) -> Ref {
+    let said = text_ref(mut vm, (reply.now(e, "uuid") ?? Tag.End).as_str() ?? "")
+    let id = if let ok(o) = uuid_from_text(mut vm, said) { o } else { NULL }
+    return login_profile(mut vm, id, e.text("name") ?? "", reply.now(e, "properties") ?? Tag.List([]))
+}
+
+// A profile's name and ID, each empty where it has none, and its properties.
+fn parts_of(vm: Vm, profile: Ref) -> (String, String, Tag) {
+    let ok(Tag.Compound(m)) = profile_tag(vm, profile) else return (String(), String(), Tag.List([]))
+    let held = vm.peek_r(profile, 1)
+    let id = if held == NULL { String() } else { uuid_text(vm.peek_l(held, 0), vm.peek_l(held, 1)) }
+    let name = if let t = m.find("name") { t.as_str() ?? "" } else { "" }
+    let properties = if let t = m.find("properties") { t.copy() } else { Tag.List([]) }
+    return (name, id, properties)
+}
+
+// Bukkit has a player who logs in at the first world's spawn already, though they aren't in that world yet.
+fn stand_at_spawn(vm: mut Vm, player: Ref) ! Thrown {
+    let worlds = all_worlds(mut vm)
+    if not worlds.is_empty() {
+        let spawn = try get_spawn(mut vm, worlds[0])
+        let at = try place_at(mut vm, spawn)
+        note_place(mut vm, player, at)
+    }
+}
+
+// Why they may not come in, as JSON, once each of the events has had its say, and nothing where they may.
+// The server's own verdict is where it starts.
+//@on player_login io/papermc/paper/event/connection/PlayerConnectionValidateLoginEvent org/bukkit/event/player/PlayerLoginEvent com/destroystokyo/paper/event/profile/ProfileWhitelistVerifyEvent io/papermc/paper/event/player/PlayerServerFullCheckEvent com/destroystokyo/paper/event/player/PlayerConnectionCloseEvent
+pub fn logging_in(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    vm.host.greet(who, u64.wrap(e.long("player") ?? 0))
+    let name = vm.host.name_with(u64.wrap(e.long("player") ?? 0)) ?? ""
+    // Behind a proxy the address is the one it forwards, and the connection's own is the proxy's.
+    let (host, peer) = vm.host.connection_with(u64.wrap(e.long("connection") ?? 0))
+    let from = address_of(mut vm, e.text("address") ?? "")
+    let real = address_of(mut vm, peer)
+    let given = if e.is_cancelled { some(e.json("reason") ?? "\"\"") } else { none }
+    let client = e.text("address") ?? ""
+    let port = vm.host.port_with(u64.wrap(e.long("connection") ?? 0))
+    let connection = login_connection(mut vm, who, name, (client.copy(), peer), port, host, e.flag("transferred"))
+    let profile = if let ok(p) = connection_profile(vm, connection) { p } else { NULL }
+    var refused = checked(mut vm, who, profile, given)
+    if is_heard(mut vm, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT) {
+        refused = validated(mut vm, connection, refused)
+    }
+    let is_old = is_heard(mut vm, PLAYER_LOGIN_EVENT)
+    if vm.is_first { _ = was_let_past(mut vm, who) }
+    if given != none and refused == none and not is_old {
+        if vm.let_past.len() == MOST_LET_PAST {
+            _ = vm.let_past.remove(0)
+        }
+        vm.let_past.push(who)
+    }
+    if is_old {
+        // Recorded on Paper 26.4.1: where somebody listens to the old event, it begins with the server's own
+        // verdict, and a plugin's refusal in Paper's is only the text it has.
+        let shown = refused.copy() ?? "\"\""
+        refused = old_login(mut vm, who, name, host, (from, real), if given == none { none } else { refused }, shown)
+    }
+    if refused == none and e.is_cancelled {
+        reply.cancelled = some(false)
+    }
+    if refused != none and refused != given {
+        reply.cancel()
+        reply.set_json("reason", refused)
+    }
+    // They never come in, so what the plugin holds is of somebody who's gone, unless they're here
+    // already and tried to come in twice.
+    if vm.is_last and is_old and refused != none and not vm.host.is_online(who) {
+        let player = player_ref(mut vm, who)
+        forget(mut vm, player, none, 0)
+    }
+    if refused != none {
+        let named = text_ref(mut vm, name)
+        closed(mut vm, who, named, client, port)
+    }
+}
+
+// Whether the plugin let `who` past as they logged in, which it's asked once.
+fn was_let_past(vm: mut Vm, who: Uuid) -> bool {
+    let at = vm.let_past.position(|t| t == who) else return false
+    _ = vm.let_past.remove(at)
+    return true
+}
+
+/// Paper asks again once their configuration is done, right before they join. Recorded on Paper 26.4.1: a ban,
+/// the whitelist or a full server refuses them again there, whoever let them past before, so a plugin that
+/// does must do it twice. Where one listens to Bukkit's old event too, only a refusal of a plugin's own
+/// counts here.
+//@on player_entering io/papermc/paper/event/connection/PlayerConnectionValidateLoginEvent com/destroystokyo/paper/event/profile/ProfileWhitelistVerifyEvent io/papermc/paper/event/player/PlayerServerFullCheckEvent com/destroystokyo/paper/event/player/PlayerConnectionCloseEvent
+pub fn entering(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let is_mine = vm.is_last and was_let_past(mut vm, who)
+    var is_asked = false
+    for class in [PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT, PROFILE_WHITELIST_VERIFY_EVENT, PLAYER_SERVER_FULL_CHECK_EVENT, PLAYER_CONNECTION_CLOSE_EVENT] {
+        is_asked = is_asked or is_heard(mut vm, class)
+    }
+    if not is_asked {
+        return
+    }
+    let connection = connection_in(mut vm, e) else return
+    let given = if e.is_cancelled { some(e.json("reason") ?? "\"\"") } else { e.json("waived") }
+    let profile = if let ok(p) = connection_profile(vm, connection) { p } else { NULL }
+    var now = checked(mut vm, who, profile, given)
+    if is_heard(mut vm, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT) {
+        let_leave(mut vm, connection, true)
+        now = validated(mut vm, connection, now)
+        let_leave(mut vm, connection, false)
+    }
+    if now == none {
+        if e.is_cancelled {
+            reply.cancelled = some(false)
+        }
+        return
+    }
+    // The server doesn't refuse them again for what a plugin let them past, so one that did and says
+    // nothing this time refuses them itself. For anybody else's it's no reason.
+    let is_refused = now != given or (is_mine and not e.is_cancelled)
+    if is_refused {
+        reply.cancel()
+        reply.set_json("reason", now)
+    }
+    if is_refused or e.is_cancelled {
+        let port = vm.host.port_with(u64.wrap(e.long("connection") ?? 0))
+        let name = vm.host.name_with(u64.wrap(e.long("player") ?? 0)) ?? ""
+        let named = text_ref(mut vm, name)
+        closed(mut vm, who, named, e.text("address") ?? "", port)
+    }
+}
+
+// Paper's event for it, which has the connection and no player.
+fn validated(vm: mut Vm, connection: Ref, refused: String?) -> String? {
+    let event = new_event(mut vm, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT, connection)
+    let message = if refused == none { NULL } else { component(mut vm, refused) }
+    vm.put_r(event, 2, message)
+    _ = tell(mut vm, event)
+    let left = left_with(vm, connection)
+    let now = if left == NULL { vm.peek_r(event, 2) } else { left }
+    if now == message {
+        return refused.copy()
+    }
+    if now == NULL {
+        return none
+    }
+    let json = if let ok(j) = json_of(vm, now) { j } else { none }
+    return some(json ?? "\"\"")
+}
+
+fn old_login(vm: mut Vm, who: Uuid, name: String, host: String, addresses: (Ref, Ref), refused: String?, given: String) -> String? {
+    let player = named_player(mut vm, who, name)
+    if not vm.host.is_online(who) {
+        if let err(_) = stand_at_spawn(mut vm, player) {}
+    }
+    let event = new_event(mut vm, PLAYER_LOGIN_EVENT, player)
+    let shown_host = text_ref(mut vm, host)
+    vm.put_r(event, 2, shown_host)
+    vm.put_r(event, 3, addresses.0)
+    vm.put_r(event, 4, addresses.1)
+    let result = if refused == none {
+        "ALLOWED"
+    } else if given.contains("multiplayer.disconnect.banned") {
+        "KICK_BANNED"
+    } else if given.contains("multiplayer.disconnect.not_whitelisted") {
+        "KICK_WHITELIST"
+    } else if given.contains("multiplayer.disconnect.server_full") {
+        "KICK_FULL"
+    } else {
+        "KICK_OTHER"
+    }
+    let was = known(mut vm, LOGIN_RESULT, result)
+    vm.put_r(event, 5, was)
+    let message = component(mut vm, some(given.copy()))
+    vm.put_r(event, 6, message)
+    _ = tell(mut vm, event)
+    let allowed = known(mut vm, LOGIN_RESULT, "ALLOWED")
+    let why = refusal(vm, event, 5, 6, allowed) else return none
+    return some(if vm.peek_r(event, 6) == message { given.copy() } else { why })
+}
+
+/// Where somebody who's joining comes in. They aren't here yet, so the plugin can ask who they are and what
+/// they may, and not much else.
+//@on player_join_place org/spigotmc/event/player/PlayerSpawnLocationEvent
+pub fn joins_at(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let world = e.world(vm, "world") else return
+    let (x, y, z) = e.point("at") else return
+    let raw = u64.wrap(e.long("player") ?? 0)
+    vm.host.greet(who, raw)
+    let to = Place { world: world, x: x, y: y, z: z, yaw: f32.nearest(e.decimal("yaw") ?? 0.0), pitch: f32.nearest(e.decimal("pitch") ?? 0.0) }
+    let name = vm.host.name_with(raw) ?? ""
+    let player = named_player(mut vm, who, name)
+    let event = new_event(mut vm, PLAYER_SPAWN_LOCATION_EVENT, player)
+    let at = location_at(mut vm, to)
+    vm.put_r(event, 2, at)
+    _ = tell(mut vm, event)
+    let left = vm.peek_r(event, 2)
+    if left == NULL {
+        return
+    }
+    // One in a world that isn't loaded any more is no place.
+    let ok(now) = place_at(mut vm, left) else return
+    if now.world != to.world {
+        let handle = vm.host.handle_of(now.world) else return
+        reply.set("world", Tag.Long(i64.wrap(handle)))
+    }
+    if (now.x, now.y, now.z) != (x, y, z) {
+        reply.set("at", Tag.List([Tag.Double(now.x), Tag.Double(now.y), Tag.Double(now.z)]))
+    }
+    if now.yaw != to.yaw {
+        reply.set("yaw", Tag.Float(now.yaw))
+    }
+    if now.pitch != to.pitch {
+        reply.set("pitch", Tag.Float(now.pitch))
+    }
+}
+
+//@ org/spigotmc/event/player/PlayerSpawnLocationEvent.setSpawnLocation(Lorg/bukkit/Location;)V
+pub fn set_join_place(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if to == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Location cannot be null")
+    }
+    try vm.set_r(this, 2, to)
+}
+
+// The player `who`, by a name while the server doesn't have them yet.
+fn named_player(vm: mut Vm, who: Uuid, name: String) -> Ref {
+    let player = player_ref(mut vm, who)
+    if vm.peek_r(player, 0) == NULL {
+        let named = text_ref(mut vm, name)
+        vm.put_r(player, 0, named)
+    }
+    return player
+}
+
+// The events as a plugin makes them itself. What it leaves out is as a running Paper 26.4.1 has it.
+
+/// It's asynchronous on the server's own thread too, its host is empty, and the name is the profile's.
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.<init>(Ljava/lang/String;Ljava/net/InetAddress;Ljava/net/InetAddress;Ljava/util/UUID;ZLcom/destroystokyo/paper/profile/PlayerProfile;)V
+pub fn new_pre_login_whole(vm: mut Vm, this: Ref, _name: Ref, from: Ref, real: Ref, id: Ref, transferred: bool, profile: Ref) ! Thrown {
+    let name = try get_name(vm, profile)
+    try vm.set_r(this, 1, name)
+    vm.put_i(this, 0, 1)
+    vm.put_r(this, 2, from)
+    vm.put_r(this, 7, real)
+    vm.put_r(this, 3, id)
+    try allow_pre(mut vm, this)
+    let host = vm.new_text("")
+    vm.put_r(this, 6, host)
+    vm.put_i(this, 2, int(transferred))
+    vm.put_r(this, 8, profile)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.<init>(Ljava/lang/String;Ljava/net/InetAddress;Ljava/net/SocketAddress;Ljava/util/UUID;ZLcom/destroystokyo/paper/profile/PlayerProfile;Ljava/lang/String;Lio/papermc/paper/connection/PlayerLoginConnection;)V
+pub fn new_pre_login_full(vm: mut Vm, this: Ref, name: Ref, from: Ref, socket: Ref, id: Ref, transferred: bool, profile: Ref, host: Ref, connection: Ref) ! Thrown {
+    let real = if vm.is_a(socket, INET_SOCKET_ADDRESS) { try socket_address(vm, socket) } else { from }
+    try new_pre_login_whole(mut vm, this, name, from, real, id, transferred, profile)
+    vm.put_r(this, 6, host)
+    vm.put_r(this, 9, connection)
+    vm.put_r(this, 10, socket)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.<init>(Ljava/lang/String;Ljava/net/InetAddress;Ljava/util/UUID;ZLcom/destroystokyo/paper/profile/PlayerProfile;)V
+pub fn new_pre_login_as(vm: mut Vm, this: Ref, name: Ref, from: Ref, id: Ref, transferred: bool, profile: Ref) ! Thrown {
+    try new_pre_login_whole(mut vm, this, name, from, from, id, transferred, profile)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.<init>(Ljava/lang/String;Ljava/net/InetAddress;Ljava/util/UUID;Z)V
+pub fn new_pre_login(vm: mut Vm, this: Ref, name: Ref, from: Ref, id: Ref, transferred: bool) ! Thrown {
+    let profile = new_profile(mut vm, id, name)
+    try new_pre_login_as(mut vm, this, name, from, id, transferred, profile)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.<init>(Ljava/lang/String;Ljava/net/InetAddress;Ljava/util/UUID;)V
+pub fn new_pre_login_here(vm: mut Vm, this: Ref, name: Ref, from: Ref, id: Ref) ! Thrown {
+    try new_pre_login(mut vm, this, name, from, id, false)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.<init>(Ljava/lang/String;Ljava/net/InetAddress;)V
+pub fn new_pre_login_unknown(vm: mut Vm, this: Ref, name: Ref, from: Ref) ! Thrown {
+    try new_pre_login(mut vm, this, name, from, NULL, false)
+}
+
+//@ org/bukkit/event/player/PlayerLoginEvent.<init>(Lorg/bukkit/entity/Player;Ljava/lang/String;Ljava/net/InetAddress;Lorg/bukkit/event/player/PlayerLoginEvent$Result;Lnet/kyori/adventure/text/Component;Ljava/net/InetAddress;)V
+pub fn new_login_with(vm: mut Vm, this: Ref, player: Ref, host: Ref, from: Ref, result: Ref, message: Ref, real: Ref) ! Thrown {
+    try vm.set_r(this, 1, player)
+    vm.put_r(this, 2, host)
+    vm.put_r(this, 3, from)
+    vm.put_r(this, 4, real)
+    vm.put_r(this, 5, result)
+    vm.put_r(this, 6, message)
+}
+
+//@ org/bukkit/event/player/PlayerLoginEvent.<init>(Lorg/bukkit/entity/Player;Ljava/lang/String;Ljava/net/InetAddress;Ljava/net/InetAddress;)V
+pub fn new_login_from(vm: mut Vm, this: Ref, player: Ref, host: Ref, from: Ref, real: Ref) ! Thrown {
+    try new_login_with(mut vm, this, player, host, from, NULL, NULL, real)
+    try allow(mut vm, this)
+}
+
+//@ org/bukkit/event/player/PlayerLoginEvent.<init>(Lorg/bukkit/entity/Player;Ljava/lang/String;Ljava/net/InetAddress;)V
+pub fn new_login(vm: mut Vm, this: Ref, player: Ref, host: Ref, from: Ref) ! Thrown {
+    try new_login_from(mut vm, this, player, host, from, from)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.allow()V
+pub fn allow_pre(vm: mut Vm, this: Ref) ! Thrown {
+    let allowed = known(mut vm, PRE_LOGIN_RESULT, "ALLOWED")
+    try vm.set_r(this, 4, allowed)
+    let empty = component(mut vm, some("\"\""))
+    vm.put_r(this, 5, empty)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.disallow(Lorg/bukkit/event/player/AsyncPlayerPreLoginEvent$Result;Lnet/kyori/adventure/text/Component;)V
+pub fn disallow_pre(vm: mut Vm, this: Ref, result: Ref, message: Ref) ! Thrown {
+    try vm.set_r(this, 4, result)
+    vm.put_r(this, 5, message)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.disallow(Lorg/bukkit/event/player/AsyncPlayerPreLoginEvent$Result;Ljava/lang/String;)V
+pub fn disallow_pre_text(vm: mut Vm, this: Ref, result: Ref, message: Ref) ! Thrown {
+    let made = try from_codes(mut vm, message)
+    try disallow_pre(mut vm, this, result, made)
+}
+
+//@ org/bukkit/event/player/PlayerLoginEvent.allow()V
+pub fn allow(vm: mut Vm, this: Ref) ! Thrown {
+    let allowed = known(mut vm, LOGIN_RESULT, "ALLOWED")
+    try vm.set_r(this, 5, allowed)
+    let empty = component(mut vm, some("\"\""))
+    vm.put_r(this, 6, empty)
+}
+
+//@ org/bukkit/event/player/PlayerLoginEvent.disallow(Lorg/bukkit/event/player/PlayerLoginEvent$Result;Lnet/kyori/adventure/text/Component;)V
+pub fn disallow(vm: mut Vm, this: Ref, result: Ref, message: Ref) ! Thrown {
+    try vm.set_r(this, 5, result)
+    vm.put_r(this, 6, message)
+}
+
+//@ org/bukkit/event/player/PlayerLoginEvent.disallow(Lorg/bukkit/event/player/PlayerLoginEvent$Result;Ljava/lang/String;)V
+pub fn disallow_text(vm: mut Vm, this: Ref, result: Ref, message: Ref) ! Thrown {
+    let made = try from_codes(mut vm, message)
+    try disallow(mut vm, this, result, made)
+}

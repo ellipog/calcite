@@ -150,7 +150,7 @@ Si el servidor comprueba las cuentas de los jugadores con Mojang, `online-mode`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.20 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 292 | 1.20 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ Cuántos jugadores admite el servidor, `max-players`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.20 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 293 | 1.20 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,10 +178,159 @@ El nombre de la carpeta del mundo, `level-name`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.20 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 294 | 1.20 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultado: `str`. El nombre, como `world`.
+
+## scoreboard_read
+
+El marcador del mundo tal como está ahora, sin lo que esta llamada ha pedido cambiar: el compuesto NBT con el que lo guarda el juego, con `Objectives`, `PlayerScores`, `DisplaySlots` y `Teams`, cada uno omitido si está vacío.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. El marcador.
+
+## scoreboard_change
+
+Cambia el marcador del mundo al terminar la llamada, en el orden dado, como hacen `/scoreboard` y `/team` pero sin decir nada a nadie. Un cambio que no se puede hacer, como la puntuación de un objetivo que no existe, se omite.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.27 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `changes` | `bytes` | Una lista NBT de compuestos, cada uno con un `op`, con las formas que da la guía de jugadores. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## access_read
+
+Una de las listas que dicen quién puede entrar y qué puede hacer, sin lo que esta llamada ha pedido cambiar.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.27 | region, global, net, server, live | `moderation` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | La lista. |
+
+Resultado: `bytes`. Una lista NBT de compuestos. Un operador tiene `uuid`, `name`, `level` y `bypass`; un jugador de la lista blanca, `uuid` y `name`; un bloqueo, `uuid` y `name` o bien `ip`, `created` y `source`, y `expires` y `reason` si los tiene. Los tiempos están en milisegundos desde 1970.
+
+## access_change
+
+Cambia una de esas listas al terminar la llamada y la guarda. No se avisa a nadie ni se desconecta a nadie que esté dentro: eso lo hace `player_kick`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.27 | global, server, live | `moderation` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | La lista. |
+| `entry` | `bytes` | Un compuesto NBT como los que da `access_read`. `uuid`, o `ip`, dice de quién es, y el resto se puede omitir. |
+| `add` | `bool` | Si se añade, sobre la que haya, o se quita. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## server_settings
+
+Los ajustes con los que funciona el servidor ahora, por sus nombres en `server.properties`. Un comando o la API de administración puede haber cambiado alguno desde que arrancó. Están todos los que conoce vanilla menos contraseñas, claves y similares.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.27 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Un compuesto NBT: un byte para cada ajuste que se activa o desactiva, un int para un número y una cadena para el resto. `server-port` es 0 hasta que el servidor escucha.
+
+## server_set_setting
+
+Cambia un ajuste y lo que hace al terminar la llamada, y lo escribe en `server.properties`, como hace la API de administración. `not_found` para uno que no se puede cambiar con el servidor en marcha, y `bad_argument` para un valor que no puede tener.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 513 | 1.27 | global, server, live | `console` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | Su nombre en `server.properties`, como `max-players` o `white-list`. |
+| `value` | `bytes` | El valor, como lo da `server_settings`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## server_data_version
+
+El número que el juego da al formato de sus datos guardados, que sube con cada versión: 5141 para 26.4.1.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.27 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+```
+
+Resultado: `i32`. El número.
+
+## server_data_packs
+
+Los paquetes de datos que ha encontrado el servidor y cuáles están activados, como los tiene `/datapack list`. Un compound NBT con dos listas. `packs` tiene un compound por paquete, en el orden de sus ID: `id`; `title` y `description` como componentes de texto; `shown`, el texto con que lo muestra ese comando; `source` (`built_in`, `feature`, `world` o `plugin`); `compatibility` (`compatible`, `too_old`, `too_new` o `unknown`), y `features`, las características que necesita. `enabled` tiene los ID de los activados, en el orden en que se cargan. Para activar o desactivar uno, ejecuta `datapack` con `command_run_console`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.27 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `refresh` | `bool` | Si antes hay que volver a buscar paquetes, como hace `/datapack list`. Solo se puede en el ámbito del servidor; en los demás da `wrong_scope`. Un paquete que ya no está queda desactivado, y nada más cambia hasta la próxima recarga. |
+
+Resultado: `bytes`. Los paquetes, un compound NBT.
+
+## server_time_zone
+
+El nombre de la zona horaria de la máquina del servidor en la base de datos tz, por ejemplo `Europe/Oslo`. Es para un plugin que muestra una hora del día o espera a una. La diferencia con UTC cambia a lo largo del año, así que búscala para el momento en cuestión. Es `UTC` si la máquina no lo indica. Se lee al arrancar el servidor y se guarda en el registro de entradas, así que `--replay` da el mismo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 670 | 1.27 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. El nombre, por ejemplo `Europe/Oslo`.

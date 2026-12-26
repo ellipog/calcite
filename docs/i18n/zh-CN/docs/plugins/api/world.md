@@ -29,7 +29,7 @@ int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 ## world_name
 
-世界的维度 ID。
+世界的维度 ID。已关闭的世界在它的 `world_unload` 中，以及在不得不离开它的玩家的 `player_change_world` 中，仍能取得该 ID。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
-| `particle` | `bytes` | 一个无名的二进制 NBT compound：`type` 以及该类型的选项，写法与 `/particle` 相同。 |
+| `particle` | `bytes` | 一个无名的二进制 NBT compound：`type` 以及该类型的选项，写法与 `/particle` 相同。自 1.27 起还可包含 `speeds`（三个浮点数，分别用于各坐标轴，取代 `speed`）和 `randomization`（`default`、`alternative` 或 `alternative_with_speed`）。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
 | `count` | `i32` | 粒子数量。为 0 时显示一个粒子，它以 `speed` 的速度沿 `spread` 方向移动。 |
@@ -703,7 +703,7 @@ int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, s
 
 ## world_game_rule
 
-读取已加载世界中的一条游戏规则。各世界共用规则，但 `pvp` 和 `spawn_mobs` 返回 `world_set_pvp` 和 `world_set_spawning` 为该世界设置的值。服务器没有该规则，或其实验性内容未启用时，返回 `not_found`；世界未加载时返回 `stale_handle`，世界仍在打开时返回 `pending`，世界未能打开时返回 `io_error`，句柄不是世界的句柄时返回 `bad_handle`，插件加载期间返回 `wrong_phase`。
+读取已加载世界中的一条游戏规则。各世界共用规则，但 `pvp` 和 `spawn_mobs` 返回 `world_set_pvp` 和 `world_set_spawning`，或在插件创建的世界中用 `/gamerule` 为该世界设置的值。服务器没有该规则，或其实验性内容未启用时，返回 `not_found`；世界未加载时返回 `stale_handle`，世界仍在打开时返回 `pending`，世界未能打开时返回 `io_error`，句柄不是世界的句柄时返回 `bad_handle`，插件加载期间返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -719,3 +719,368 @@ int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* 
 | `rule` | `str` | 规则的 ID，例如 `minecraft:keep_inventory`。可以省略 `minecraft:`。 |
 
 结果： `str`. `true`、`false` 或整数，与 `/gamerule` 显示的一致。
+
+## world_look
+
+读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。`time` 包含所依据的时钟 `clock`（如果有）、该时钟的刻数 `time`（没有时钟时为 0）、时钟是否停住 `paused`、运行速度 `rate`、`game_time`、昼夜不变时的 `fixed`，以及天空亮到无法睡觉时的 `bright`。`weather` 包含 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`rules` 包含服务器的游戏规则，开关类规则为 byte。`settings` 包含 `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、`autosave`、`view_distance`、`simulation_distance`、`structures`（会生成结构时为 1）、`weather`（可以下雨时为 1），以及传给 `world_open` 的 `made` 和 `without`（没有时为 0）。`spawning` 包含 `monsters` 和 `animals`（会自然生成时为 1），以及 `limits` 和 `every`，即每名玩家对应的数量上限和每隔多少刻再生成，依次对应 `monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature` 和 `water_ambient`。`ticks` 包含服务器的刻速率 `rate`、是否冻结 `frozen` 或冲刺 `sprinting`、剩余的 `steps` 和 `sprint`、最近各刻的用时 `times` 及其平均值 `average`（纳秒）。`raids` 包含 `raids`，每项有编号 `raid`、`started`、`status`（`ongoing`、`victory`、`loss` 或 `stopped`）、`ticks`、`omen`、`waves` 中已出现的波数 `spawned`、`pos`、`heroes` 的 UUID、`raiders` 的句柄及其生命值总和 `health`。在有末影龙战斗的世界中，`battle` 包含 `killed`、`previously_killed`、`dragon` 的 UUID、返回传送门的位置 `portal`、复活阶段 `stage`（0 到 4）、尚未出现的 `gateways` 数量，以及用来复活它的 `crystals` 的 UUID。两者都有 `bar`，即玩家屏幕上的 Boss 栏：`title`，数字 `color` 和 `style`，`flags`，为 1 天空变暗、2 音乐、4 迷雾之和，`visible`，`progress`，以及能看到它的 `players` 的 UUID。`border` 包含超出 `buffer` 后每个方块的 `damage`、`warning_distance`，以及以刻为单位的 `warning_time`。`spawn` 包含 `pos`、`yaw` 和 `pitch`；未给该世界设置时只有 `height`，即其生成器会放置它的 Y。`spawn` 还用 `first` 表示玩家是否最先来到该世界。`generator` 包含 `stem`（世界的 `type` 和 `generator`，格式与数据包中的维度相同）、`seed`、`structures` 和 `server`，服务器自己创建的世界的 `server` 为 1。`chunks` 包含已加载的区块 `loaded` 和保持加载的区块 `forced`，按 `x & 0xFFFFFFFF | z << 32` 打包。对其他部分返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 585 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `part` | `str` | 哪个部分。 |
+
+结果： `bytes`. 该部分，为一个 NBT compound。
+
+## world_change
+
+在调用成功后的刻屏障更改已加载世界的某个方面。`world_look` 会立即反映。对不存在的游戏规则返回 `not_found`，对该世界没有的时钟或天气返回 `unsupported`，对其他无法做到的内容返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`rule` 把服务器的游戏规则 `rule` 设为 `value`，开关类规则为 1 或 0；若为 `pvp` 或 `spawn_mobs` 且世界由插件创建，则设置该世界自己的规则。`time` 把世界的时钟设为 `time` 刻。`weather` 设置 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`spawn` 用 `pos`、`yaw` 和 `pitch` 设置出生点，玩家只在主世界中出生于此。`first` 为 1 时，玩家此后最先来到该世界。`border` 设置 `damage`、`buffer`、`warning_distance` 和 `warning_time`。`clock` 用 `paused` 停住世界的时钟，或改变其 `rate`。`autosave` 决定世界是否自动保存。`distances` 设置玩家在其中的可视距离 `view` 和围绕玩家运行的距离 `simulation`，为 2 到 32 个区块，-1 表示用服务器自己的。`spawning` 设置 `monsters` 和 `animals` 是否自然生成，以及某一 `category`（如 `minecraft:monster`）的 `limit` 和 `every`，-1 表示用游戏自己的。`ticks` 设置服务器的刻速率 `rate`，用 `frozen` 冻结，并让它在冻结时运行 `steps` 刻，或以 `sprint` 冲刺若干刻，0 表示停止。`raid` 设置编号为 `raid` 的袭击的 `omen` 和 `waves`。`battle` 设置 `previously_killed`；用 `respawn` 让末影龙回来，使用这些 UUID 的 `crystals` 或传送门周围的水晶；把复活推进到某个 `stage`（0 到 4），或用 -1 结束；用 `reset` 恢复塔上的水晶；创建一个 `gateway`，有 `pos` 时就在那里；并创建返回传送门 `portal`，为 1 时是打开的。`bar` 更改编号为 `raid` 的袭击的 Boss 栏，没有编号时更改末影龙战斗的：可以更改该栏所含的任何一项，并用玩家 UUID 列表 `add` 和 `remove` 决定显示给谁。`game_event` 在三个 double `at` 处产生游戏事件 `event`（如 `minecraft:step`），供幽匿方块听到；带有 `by` 时，视为由该句柄的实体产生。`force` 在 `forced` 为 1 时让区块 `x`、`z` 保持加载，为 0 时将其释放。`ticket` 按 `held` 为该插件做同样的事，直到被释放或插件停止。`load` 在之后的刻中加载区块 `x`、`z`，不久后再释放：`chunk_loaded` 会说明它何时就绪。`inhabited` 把玩家在附近停留的刻数设为 `ticks`。`resend` 把它再次发送给拥有它的玩家。`save` 保存各个世界。`weather` 和 `border` 中省略的内容保持不变。 |
+
+成功时返回 0。
+
+## feature_look
+
+某个 feature（例如一棵树）在某处会放置什么，但不实际放置。每次的结果都不同。周围未加载的区块视为空气。无法读取方块时返回值与 `block_get` 相同，对不存在的 feature 返回 `not_found`，方块多到放不下时返回 `budget_exceeded`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 位置。 |
+| `feature` | `str` | feature 的 ID。 |
+| `is_placed` | `bool` | 是否为已放置 feature 的 ID，它会自行在该位置周围选择地点。 |
+
+结果： `bytes`. 一个 NBT compound：会放置在那里时为 1 的 `placed`，依次列出每个方块的 X、Y、Z 和状态的 `blocks`，方块实体列表 `data`，每个含 `pos` 和 `data`，以及实体数据 `entities`。
+
+## chunk_look
+
+在不加载区块的情况下读取它当前状况的一部分。`state` 有 `loaded`、`generated`、`forced`、玩家在附近停留的刻数 `inhabited`，表示哪些部分会运行游戏刻的 `ticking`（0 为无，1 为方块，2 为实体也运行），以及让它保持加载的插件的 ID `tickets`。超平坦世界中没有放置过任何东西的区块不会保存，因此只有服务器启动后加载过的才算 `generated`。`contents` 有 `block_entities`，依次为每个方块实体的 X、Y 和 Z。`viewers` 有 `players`，即客户端拥有该区块的玩家的句柄。`structures` 有 `structures`，即延伸到其中的结构的列表，每个都有其 `id`、起始区块的 `x` 和 `z`，以及 `pieces`，即每个部件的最低角和最高角，每个六个数。对其他部分返回 `bad_argument`。原生插件查询未加载区块的 `state` 时会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunk_x` | `i32` | 区块的 X。 |
+| `chunk_z` | `i32` | 区块的 Z。 |
+| `part` | `str` | 哪一部分。 |
+
+结果： `bytes`. 该部分，一个 NBT compound。
+
+## chunk_layer
+
+一次调用返回整个已加载区块的方块、生物群系或光照。区块未加载时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunk_x` | `i32` | 区块的 X。 |
+| `chunk_z` | `i32` | 区块的 Z。 |
+| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | 读取哪一种。 |
+
+结果： `bytes`. 从最低处开始的各个区段。每个区段以一个字节开头：1 表示后面是整个区段共用的一个值，0 表示每个方块各有一个值，索引为 `(y * 16 + z) * 16 + x`。方块是小端 `u32`，即其状态，生物群系也是小端 `u32`，即其注册表编号，光照等级是一个字节。
+
+## world_open
+
+在调用等待期间打开一个世界；没有这个名称的世界时会创建它。在这次调用的剩余时间里就可以使用它。以前打开过的世界保留创建时的设置，不受这次给出的设置影响。这些设置在其 `data/minecraft/world_gen_settings.dat` 中，因此插件在世界关闭期间对它的修改会生效。新世界的出生点与原版为新世界选择的位置相同，除非插件自己生成其中的部分地形。如果同名世界已经打开，返回 `conflict`；无法创建或读取时返回 `io_error`，原因写入日志；正在对世界做其他工作时返回 `wrong_phase`，例如在方块自行变化的事件中。原生插件、录制和回放会得到 `unsupported`，它们用 `world_create` 打开世界。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 世界的 ID，可以在任何命名空间中。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type`、字符串 `generator`（噪声设置 ID、`minecraft:flat`，或包含所有方块状态的世界 `minecraft:debug`）、长整数 `seed`、复合标签 `flat`（超平坦世界的设置，格式与 `server.properties` 中的 `generator_settings` 相同）、可选的字符串 `biome`（使用噪声设置的世界中唯一的生物群系），以及可选的字节 `structures`，为 0 时世界中没有结构。可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator`、`seed` 和 `flat`。也可以用复合标签 `stem` 代替 `dimension_type`、`generator` 和 `flat`，但不能与 `like` 同时使用：它包含世界的 `type` 和 `generator`，格式与数据包中的维度相同。字节 `temporary` 为 1 时，世界会在关闭时删除，若服务器崩溃则在下次启动时删除；此时若已有保存过的同名世界，则返回 `io_error`，并且 `world_load` 和 `world_unload` 都不会通知这个世界。整数 `made` 是插件自己生成的部分，用 `1 << stage` 表示 `WorldgenStage` 的 `biomes`、`terrain` 和 `surface_and_carvers` 阶段：有区块等待插件时，会用 `terrain_wanted` 通知。整数 `without` 是原版不生成的部分：1 为噪声，2 为地表，4 为洞穴，8 为地物以及构成结构的方块，16 为区块自带的生物。两者都不随世界保存，打开时不给出它们，世界就由原版生成。复合标签 `rules` 用值为 1 或 0 的字节给出 `pvp`、`spawn_mobs` 或两者，新世界会单独拥有这些值。已存在的世界或从旧世界复制来的世界保留原有的值。字符串 `older` 是插件在 26.1 之前的 Bukkit 服务器上创建的世界的名称，其文件夹位于服务器世界旁边。如果 `name` 还没有文件夹，服务器会按当前的目录结构复制该文件夹，保留其种子、出生点、时间、天气、难度、边界和区块票据，然后打开副本。旧文件夹绝不会被修改。无法复制时返回 `io_error`；有玩家在线而复制超过十秒时也是如此。它需要 `whole_world`，没有时返回 `denied`。 |
+
+结果： [`handle:world`](README.md#handles). 该世界。
+
+## world_close
+
+在调用等待期间关闭一个由插件打开的世界。有 `whole_world` 时，也可以关闭服务器自己的下界或末地，它们会通过 `world_open` 或在下次启动时按原样重新打开。之后它的句柄就不再存在。调用在此之前所做的会先完成：被它送往其他世界的玩家已经离开；使用 `save` 时，它在其中所做的更改也会保存。调用结束后，插件会收到这些玩家的 `player_change_world`。世界里有玩家时返回 `conflict`，主世界，以及没有该权限时的下界和末地返回 `denied`，无法保存时返回 `io_error`，其他情况与 `world_open` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 该世界。 |
+| `save` | `bool` | 是否保存其中的更改。如果不保存，再次打开时它就是上次保存时的样子；服务器每隔几分钟会自动保存世界。 |
+
+成功时返回 0。
+
+## terrain_next
+
+在本插件用 `made` 打开的世界中，下一个等待本插件的区块。区块工作线程会一直等待，直到 `terrain_make` 给出回应。没有区块等待时返回 `not_found`。有区块等待时，事件 `terrain_wanted` 会通知。`chunk_load` 无法等待这样的区块，会返回 0：这时插件先生成正在等待的内容，再重新加载。原生插件会得到 `unsupported`：它们用 `worldgen` 提供者生成地形。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.27 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 复合标签：长整数 `id`，字符串 `name`（世界的 ID），整数 `x` 和 `z`，整数 `stage`（一个 `WorldgenStage`），整数 `min_y` 和 `height`，字节数组 `biomes`，以及在原版已经生成了部分内容时的字节数组 `blocks`，两者的格式都与 `terrain_make` 接受的相同。
+
+## terrain_make
+
+为 `terrain_next` 给出的区块提供方块和生物群系，并让它继续生成。区块已不再等待时返回 `not_found`；方块或生物群系不符合这个世界的区块时返回 `bad_argument`，区块会继续等待。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.27 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `u64` | 区块的 `id`。 |
+| `blocks` | `bytes` | 区块的方块，从最低的区块段开始依次排列；留空则不更改。每个区块段以一个字节开头：为 1 时后面是整个区块段共用的一个状态，为 0 时后面是每个方块各一个状态，索引为 `(y * 16 + z) * 16 + x`。状态是小端序的 `u32`。 |
+| `biomes` | `bytes` | 格式相同的生物群系，每个区块段 64 个，每个方向每 4 个方块一个，索引为 `(y * 4 + z) * 4 + x`；留空则不更改。 |
+| `again` | `bool` | 是否还要为世界中的其他区块向插件请求这个阶段。否则它们从此保持原样。 |
+
+成功时返回 0。
+
+## loot_look
+
+用插件自己的随机数从某个战利品表抽取出的内容，但不放到任何地方。对不存在的表返回 `not_found`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 抽取所在的世界。 |
+| `roll` | `bytes` | 一个 NBT 复合标签，含 `table` 的 ID，以及抽取位置 `pos`，为三个双精度数。没有 `pos` 时只返回该表的 `type`。`random` 是所用随机数的状态，为长整数；`luck` 为浮点数；`this` 是战利品所属实体的句柄，`killer` 是杀死它的玩家的句柄。`filled` 会把内容分散到容器的槽位中：每个槽位一个字节，已有物品处为 1。 |
+
+结果： `bytes`. 一个 NBT 复合标签：该表的 `type`，物品堆 `items`，给出 `filled` 时每个物品堆所在的槽位 `slots`，放不下时为 1 的 `over`，以及随机数之后的状态 `random`。
+
+## template_read
+
+按文件中的样子读取一个结构模板：来自数据包，或来自世界的 `generated` 文件夹。对不存在的模板返回 `not_found`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 模板的 ID，例如 `minecraft:igloo/top`。 |
+
+结果： `bytes`. 该模板，为一个 NBT 复合标签。
+
+## template_look
+
+某个结构模板在某处会放置什么，但不实际放置。未加载的区块视为空气。对不合理的模板返回 `bad_argument`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `template` | `bytes` | 一个 NBT 复合标签，含模板及其放置方式。`size` 是它沿 X、Y、Z 的方块数，每个方向最多 96；`states` 是各方块的状态，先沿 X，再沿 Z，再沿 Y，保持方块不变处为 -1。`data` 列出方块实体，每个含它在 `states` 中的位置 `at` 和 `data`；`entities` 列出实体，每个含三个双精度数的 `pos`、三个整数的 `block` 和 `data`。`pos` 是第一个角的位置，`rotation` 为 `none`、`clockwise_90`、`180` 或 `counterclockwise_90`，`mirror` 为 `none`、`left_right` 或 `front_back`，`integrity` 是保留的方块比例，0 到 1，由长整数 `seed` 选定，`with_entities` 为 0 时不含实体。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`placed`，会放置时为 1；`from` 和 `size`，它占据的范围；`states`，范围内每个方块会变成什么，顺序相同，不变处为 -1；`beside`，周围随之变化的每个方块的 X、Y、Z 和状态；`data`，方块实体列表，每个含 `pos` 和 `data`；`entities`，带有 `Pos` 的实体数据；以及 `random`，用于选定的随机数之后的状态。
+
+## map_look
+
+读取一张地图的一部分。`view` 有中心 `x` 和 `z`，0 到 4 的 `scale`，所属世界的 ID `dimension`，是否显示玩家以及远处玩家的 `tracking` 和 `unlimited`，`locked`，以及由插件绘制时该插件的 ID `drawn`。`picture` 有 `colors`，即 128 乘 128 个像素逐行各一个字节，以及上面的标记 `icons`，每个含 `minecraft:map_decoration_type` 中的 ID `type`，-128 到 127 的 `x` 和 `y`，0 到 15 的 `rotation`，以及可能有的 `name`。对不存在的地图返回 `not_found`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `map` | `i32` | 地图的编号，即物品在 `minecraft:map_id` 中的值。 |
+| `part` | `str` | 哪一部分。 |
+
+结果： `bytes`. 该部分，为一个 NBT 复合标签。
+
+## map_change
+
+立即创建或更改一张地图。对不存在的地图返回 `not_found`。只有 WebAssembly 插件可以这样做：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `act` | `bytes` | 一个 NBT 复合标签，其 `act` 说明要做什么。`make` 创建一张 `world`（句柄）中以 `x`、`z` 为中心的地图，其 `scale`、`tracking` 和 `unlimited` 与 `map_look` 中的相同。`explore` 创建一张像探险家地图那样显示地形轮廓的地图，以 `world` 的 `x`、`z` 为中心，使用 `scale`。`set` 把给出的 `x`、`z`、`scale`、`world`、`tracking`、`unlimited` 和 `locked` 设给 `map`。`draw` 用 `drawn` 说明是否由插件自己绘制 `map`。服务器不会向任何人发送这样的地图：`map_wanted` 会向插件索取，插件用 `entity_act` 的 `show_map` 来显示它。 |
+
+结果： `bytes`. 一个 NBT 复合标签，含 `map` 的编号。
+
+## structure_look
+
+在某处生成的结构会在一个区块中放置什么，但不实际放置。这是世界种子为该处给出的结构，不受生物群系限制。在同一 tick 内依次查询各区块时，始终是同一个结构，其各部分保持第一个区块所定的高度。未加载的区块视为空气。对不存在的结构返回 `not_found`，对世界之外的位置返回 `bad_argument`，区块中的方块多到放不下时返回 `budget_exceeded`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 位置。结构从该位置所在的区块开始。 |
+| `structure` | `str` | 结构的 ID。 |
+| `chunk_x` | `i32` | 区块的 X。任何区块的结果都有 `box`，包括结构不在其中的区块。 |
+| `chunk_z` | `i32` | 区块的 Z。 |
+
+结果： `bytes`. 一个 NBT compound：结构可以位于那里时为 1 的 `placed`；`box`，整个结构的最低角和最高角；以及它会在该区块中放置的内容：与 `feature_look` 形式相同的 `blocks`、`data` 和 `entities`。
+
+## data_upgrade
+
+把旧版 Minecraft 保存的世界中的一部分转换为当前版本保存的形式。`kind` 为 `block_state`、`block_entity`、`entity`、`chunk`、`player` 或 `structure`，也可以是 `item_name` 或 `biome`，它们的 ID 放在 `id` 中。区块可以在 `__context` 中用 `dimension` 给出所在维度，与 Minecraft 的做法相同。已经是当前版本的数据原样返回。种类不存在，或 Minecraft 无法升级该数据时，返回 `bad_argument`。物品堆请使用 `item_upgrade`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.27 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `kind` | `str` | 数据的种类。 |
+| `data` | `bytes` | 该部分的数据，采用该版本结构的 NBT 复合标签。 |
+| `version` | `i32` | 该版本的数据版本，例如 1.20.4 为 3700。 |
+
+结果： `bytes`. 该部分的数据，为 NBT 复合标签。
+
+## chunks_load
+
+像 `chunk_load` 加载一个区块那样，在返回之前加载多个区块，并同时生成其中的新区块。超过 4096 个时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunks` | `bytes` | 每个区块的 X 和 Z，均为小端 `i32`。 |
+
+结果： `u32`. 其中现在已加载的数量。服务器无法等待，或在本刻中已等满允许的时间时，会少于请求的数量。
+
+## world_remove
+
+在调用等待期间删除一个未打开的世界的文件夹。之后该名称可以用于新的世界。它会先一步移到别处，因此服务器中途停止时，世界要么完整保留，要么已被删除。对于不是由服务器创建的文件夹，例如手动复制进来的，插件还需要 `whole_world`。没有该文件夹时返回 `not_found`；没有该权限或是主世界时返回 `denied`；世界已打开或正在打开、由存储提供者保存，或其文件夹中有另一个世界或链接时返回 `conflict`；磁盘出错时返回 `io_error`；其他情况与 `world_open` 相同。原因见 `last_error`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 682 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 世界的 ID，可以是任何命名空间。 |
+
+成功时返回 0。
+
+## world_clone
+
+在调用等待期间把一个世界的文件夹复制为新的名称。它的区块、生物、兴趣点和数据以及创建时的设置会一并复制，用 `world_open` 打开副本。已打开的世界会先保存。副本在旁边制作完成后整个移入，因此服务器中途停止时不会留下残缺的副本。对于不是由服务器创建的文件夹，插件还需要 `whole_world`。没有该世界时返回 `not_found`；新名称已被使用或该世界由存储提供者保存时返回 `conflict`；无法保存或磁盘出错时返回 `io_error`；其他情况与 `world_remove` 相同。原因见 `last_error`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 683 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `from` | `str` | 要复制的世界的 ID，无论是否打开。 |
+| `to` | `str` | 副本的 ID，可以是任何命名空间。 |
+
+成功时返回 0。

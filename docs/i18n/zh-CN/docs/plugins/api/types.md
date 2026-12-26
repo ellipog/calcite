@@ -146,6 +146,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | --- | --- | --- |
 | `done` | 0 | 已执行。其他零或以上的值含义相同。 |
 | `unknown` | 1313820229 | 对输入者来说没有这个命令，服务器会像对待未知命令那样回答。这是一个不会被无意返回的数。 |
+| `threw` | 1414025815 | 命令抛出了异常。正在运行的最外层命令的执行者会被告知命令失败，原因为该调用的输出，队列中仍在等待的内容会被丢弃，与游戏自身的命令抛出异常时相同。 |
 
 ### PermissionDefault
 
@@ -272,6 +273,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `tcp` | 0 | TCP 连接。 |
 | `udp` | 1 | UDP 套接字。 |
 | `websocket` | 2 | WebSocket 连接。 |
+| `tls` | 3 | 使用 TLS 加密的 TCP 连接，始终会检查服务器的证书。地址中换行之后的 PEM 证书会代替系统的证书受到信任。 |
 
 ### ProtocolState
 
@@ -327,6 +329,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `service_undo` | 13 | 已启用通知的服务调用被撤销。最外层调用结束后，通知会在原调用的作用域内发出，并携带原服务句柄和输入。 |
 | `frame` | 14 | 此插件通过 `connection_translate` 接管的连接上的原始协议帧，或其关闭或登录获准通知。`target` 打包了协议状态（`target & 0xFF`）、`FrameDirection`（`(target >> 8) & 0xFF`：0 为发往服务端，1 为发往客户端，2 为关闭，3 为获准）以及线上包 ID（`target >> 16`，`closed` 和 `accepted` 时为 0）。输入（`packet_read` 或 `invocation_input`）为不含长度与包 ID 的包体，`closed` 时为空，`accepted` 时为最终 NBT 档案。可用 `packet_cancel` 丢弃、`packet_replace` 保留原 ID 替换包体、`frame_replace` 同时替换 ID 与包体、`frame_emit` 向任意方向额外发送帧（`accepted` 时仅限 `clientbound`）。`closed` 调用只读。若 `frame` 调用失败，Calcite 按失败即关闭断开客户端。 |
 | `live` | 15 | 对插件的 live 实例的一次调用。目标是一个 `LiveCall`，输入由该调用规定。 |
+| `between` | 16 | 服务器在两刻之间有空闲，并且插件的操作有了结果，或插件用 `between_ask` 请求了这次调用。仅用于 `plugin.toml` 中有 `between_ticks = true` 的插件。目标为 0，没有输入。到来的结果已在此前逐一交给各自的回调。`between_left` 给出这次调用还能持续多久。 |
 
 ### LiveCall
 
@@ -433,6 +436,19 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `cancellable` | 1 | 处理程序可以取消该事件。没有此位时，`event_cancel` 返回 `denied`。即便如此，`player_break_check` 或 `block_break_check` 中的否决也不可撤销。 |
 | `writable` | 2 | 处理程序至少可以修改一个字段。`event_set_field` 仍可能拒绝其他字段，例如已经生成了部分掉落物的 `block_break` 的 `drops`。 |
 | `cancelled` | 4 | 该事件目前已被取消，与 `event_cancelled` 一致。 |
+
+### EventLevel
+
+插件在其他插件之间何时接收事件，用于 `event_levels`。六个级别都可以更改和取消结果。 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `first` | 1 | 最先。 |
+| `early` | 2 | 与 `Priority` 的 `early` 同时。 |
+| `normal` | 4 | 与 `Priority` 的 `normal` 同时。 |
+| `late` | 8 | 与 `Priority` 的 `late` 同时。 |
+| `last` | 16 | 在 `late` 之后。 |
+| `monitor` | 32 | 在其他所有级别之后，但在 `Priority` 的 `observe` 之前。 |
 
 ### ParticleFlag
 
@@ -987,6 +1003,39 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `ambient` | 8 | 环境。 |
 | `voice` | 9 | 声音和语音。 |
 | `ui` | 10 | 界面。 |
+
+### ChunkLayer
+
+`chunk_layer` 从区块中读取的内容。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `biomes` | 0 | 它的生物群系。 |
+| `sky_light` | 1 | 它的天空光照。 |
+| `block_light` | 2 | 它的方块光照。 |
+| `blocks` | 3 | 它的方块。 |
+
+### AccessList
+
+决定谁可以加入或可以做什么的列表。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `operators` | 0 | 管理员。 |
+| `whitelist` | 1 | 白名单。 |
+| `bans` | 2 | 被封禁的玩家。 |
+| `ip_bans` | 3 | 被封禁的 IP 地址。 |
+
+### AsyncWaitEnd
+
+`async_wait` 结束的原因。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `result` | 0 | 插件的某个操作有了结果，或某个套接字收到了消息。 |
+| `time_up` | 1 | 在要求的时间内什么都没有到来。 |
+| `limit` | 2 | 在服务器允许的时间内什么都没有到来。 |
+| `nothing` | 3 | 插件没有进行中的操作，因此不会有任何东西到来。 |
 
 ## 布局 {#layouts}
 
@@ -1742,3 +1791,41 @@ live 调用 `menu_click`、`menu_button` 和 `menu_close` 的输入。 24 字节
 | `modified` | `i64` | 8 | 最后修改时间，自 1970 年起的毫秒数。 |
 | `kind` | `u32` | 16 | 一个 `DataFolderKind`。 |
 | `reserved` | `u32` | 20 | 零。 |
+
+### BlockLook
+
+除状态外，方块在所在位置的情况。 48 字节，按 8 字节对齐。
+
+| 字段 | 类型 | 偏移量 | 含义 |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | 它的生物群系，一个注册表条目。 |
+| `light` | `i32` | 8 | 天空光照和方块光照中较亮的一个，0 到 15，夜晚与白天相同。 |
+| `sky_light` | `i32` | 12 | 来自天空的光照。 |
+| `block_light` | `i32` | 16 | 来自方块的光照。 |
+| `power` | `u32` | 20 | 方块向每一面发出的红石信号，每面四位：下、上、北、南、西、东。 |
+| `around` | `u32` | 24 | 每一面相邻的方块向该方块发出的信号，排列相同。 |
+| `direct_power` | `i32` | 28 | 周围方块直接给它的最强信号。 |
+| `temperature` | `f32` | 32 | 该处的温度，随高度下降。 |
+| `downfall` | `f32` | 36 | 生物群系的湿度。 |
+| `stands` | `u32` | 40 | 所问的状态能留在那里时为 1，否则为 0。 |
+| `working` | `u32` | 44 | 对于有盖子的容器，为打开它的玩家数量；插件使其保持打开时再加 65536。对于潮涌核心，激活时为 1。对于钟，为两个 16 位的数：低半部分为已摇晃的刻数加 1，高半部分为已共鸣的刻数加 1，不在进行时各为 0。其他方块为 0。 |
+
+### AsyncWait
+
+`async_wait` 的结果。 16 字节，按 8 字节对齐。
+
+| 字段 | 类型 | 偏移量 | 含义 |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | 供 `async_result` 使用的操作；什么都没有到来时为 0。 |
+| `waited_ms` | `u32` | 8 | 服务器停下等待的时间，以毫秒计，以输入日志中的记录为准。`server_now_millis` 保持不变。 |
+| `end` | `u32` | 12 | 一个 `AsyncWaitEnd`。 |
+
+### DataFolderSpace
+
+`data_folder_space` 的查询结果，均以字节为单位。 24 字节，按 8 字节对齐。
+
+| 字段 | 类型 | 偏移量 | 含义 |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | 磁盘的大小。 |
+| `free` | `u64` | 8 | 空闲空间，包括系统为自己保留的部分。 |
+| `usable` | `u64` | 16 | 服务器可以使用的空闲空间。 |

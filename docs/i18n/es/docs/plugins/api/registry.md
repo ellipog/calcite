@@ -66,3 +66,268 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON de paquete de datos de hasta 8192 bytes. Los resultados y los ingredientes de la cuadrícula admiten objetos del juego u objetos basados en ellos que este plugin ya haya registrado. En la cuadrícula, `{item, components}` exige que cada componente indicado coincida por completo, incluidos los valores predeterminados del objeto. Estas recetas no aparecen en el libro. Los resultados y las comprobaciones de la cuadrícula admiten nombres, descripción, modelo de objeto, datos de modelo personalizados, `minecraft:potion_contents` y `minecraft:potion_duration_scale` (coma flotante de 0 a 64). Una poción puede combinar una base del juego y hasta 32 efectos personalizados (1–1000000 ticks, amplificador 0–255). Las estaciones usan como entradas ID del juego o listas no vacías de ID. La cocción y el cortapiedras usan un solo `ingredient`. La cocción requiere `cookingtime` (1–32767 ticks). El campo opcional `experience` admite de 0 a 32767 y debe valer 0 para las hogueras. En alquimia, `input` y `reagent` son objetos con `item` y el filtro opcional `potion_contents.potions` para pociones base. `output` produce un objeto por cada frasco que coincida. La herrería requiere `base`, admite `template` y `addition` opcionales y produce un solo objeto en `result`. La transmutación toma ID de Minecraft o listas sin coincidencias para `input` y `material`. Copia los cambios de componentes del objeto de entrada a un único `result` de Minecraft distinto, sin sobrescribir componentes. `material_count` fija de 1 a 8 casillas, 1 por defecto. En alquimia se puede filtrar `potion_contents.effects` con `contains`, `count` y `size`. Cada prueba asocia ID de efectos con intervalos opcionales de `duration` y `amplifier` y valores booleanos `ambient` y `visible`. Cada lista y prueba admite de 1 a 32 entradas. Si se especifican `potions` y `effects`, deben cumplirse ambos filtros. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## advancement_list
+
+Todos los progresos que existen, también los que solo dan recetas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Una lista NBT con el ID de cada uno, en el orden en que los tiene el servidor.
+
+## advancement_read
+
+Qué es un progreso: cómo se muestra, dónde está en su árbol y qué hace falta para completarlo. `not_found` si ninguno tiene este ID.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `id` | `str` | Su ID. El espacio de nombres predeterminado es `minecraft`. |
+
+Resultado: `bytes`. Un compuesto NBT: `id`, `name` tal como aparece en el chat, `criteria`, una lista con los nombres de los criterios, `requirements`, una lista de listas de ellos en la que basta uno de cada una, `parent` si tiene, `root` y `children`, por ID. Uno que se muestra también tiene `display` con `title`, `description`, `icon`, `frame` (`task`, `goal` o `challenge`), `background` si tiene, `toast`, `announce`, `hidden`, `x` e `y`.
+
+## recipe_add
+
+Añade una receta mientras el servidor está en marcha. Sigue ahí hasta `/reload`, un reinicio o `recipe_remove`. `conflict` si ya hay una con ese ID y `bad_argument` si no es una receta.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la receta, en cualquier espacio de nombres. |
+| `recipe` | `bytes` | Un compuesto NBT con los campos que tiene una receta de un paquete de datos. El resultado es una pila de objetos completa con cualquier componente. Un ingrediente puede ser un compuesto con `calcite:exact`, una lista de pilas de objetos, para aceptar solo esas. El resultado de una receta de herrería tiene también los componentes de su base, salvo que `calcite:copies` sea falso. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## recipe_remove
+
+Quita una receta hasta `/reload` o un reinicio, también una de un paquete de datos. `not_found` si no existe esa receta.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la receta. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## recipe_reset
+
+Devuelve las recetas a como las tienen los paquetes de datos, o las quita todas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `empty` | `bool` | Si se quitan todas las recetas. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## recipe_names
+
+El ID de cada receta, en el orden en que el servidor las prueba.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Una lista NBT de cadenas.
+
+## recipe_read
+
+Una receta, tal como la acepta `recipe_add`. `not_found` si no existe esa receta.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la receta. |
+
+Resultado: `bytes`. Un compuesto NBT con los campos de la receta.
+
+## recipe_match
+
+Lo que haría una cuadrícula de fabricación, sin fabricarlo. Usa las recetas tal como estaban al empezar la llamada. `not_found` si no hace nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `width` | `i32` | El ancho de la cuadrícula, de 1 a 3. |
+| `height` | `i32` | El alto de la cuadrícula, de 1 a 3. |
+| `items` | `bytes` | Un compuesto NBT con las pilas de objetos por casilla, contadas desde 0 fila por fila. Omite las casillas vacías. |
+
+Resultado: `bytes`. Un compuesto NBT con `recipe`, su ID, `result`, la pila que hace, y `remaining`, las pilas que quedan en la cuadrícula por casilla, como los cubos vacíos.
+
+## advancement_load
+
+Añade un progreso mientras el servidor está en marcha. El resto de la llamada puede leerlo y concederlo, y los clientes se enteran al terminar el tick, con el aviso si para entonces se ha concedido. `keep` indica si el mundo lo conserva, en su paquete de datos `bukkit`, como hace Paper. Uno que no se conserva sigue ahí hasta `/reload` o un reinicio. `conflict` si ya hay uno con ese ID y `bad_argument` si no es un progreso o, con `keep`, si su ID no puede ser el nombre de un archivo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `id` | `str` | Su ID. El espacio de nombres predeterminado es `minecraft`. |
+| `json` | `str` | El progreso, tal como lo tiene el archivo de un paquete de datos. |
+| `keep` | `bool` | Si el mundo lo conserva. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## advancement_remove
+
+Quita un progreso de lo que el mundo conserva para `advancement_load`. Como en Paper, sigue ahí hasta `/reload` o un reinicio, así que todavía se le puede conceder a un jugador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `id` | `str` | Su ID. El espacio de nombres predeterminado es `minecraft`. |
+
+Resultado: `bool`. Si el mundo lo conservaba.
+
+## brew_mix_add
+
+Añade una mezcla para los soportes para pociones mientras el servidor funciona. Usa una unidad del ingrediente y convierte cada botella que acepta en el resultado. Las mezclas van antes que las recetas, primero la última añadida. No están en la lista de recetas, pero `recipe_read` y `recipe_remove` aceptan sus ID. Permanece hasta un reinicio, `brew_mix_remove` o una recarga de los plugins. `conflict` si ya hay una mezcla o una receta con su ID y `bad_argument` si no es una mezcla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 700 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la mezcla, en cualquier espacio de nombres. |
+| `mix` | `bytes` | Un compuesto NBT con `input`, lo que va en las casillas de las botellas, `ingredient` y `result`, una pila de objetos completa con cualquier componente. Los dos primeros son un ingrediente como los que acepta `recipe_add`, o `calcite:asks` para que el evento `brew_mix` pregunte por cada pila. Las casillas dejan entrar objetos y no pilas, así que con `calcite:asks` di cuáles en `input_items` e `ingredient_items`, cada uno también un ingrediente. Sin el segundo una mezcla nunca se prepara, a no ser que otra receta acepte el objeto del ingrediente. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## brew_mix_remove
+
+Quita una mezcla. `not_found` si no existe esa mezcla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 701 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la mezcla. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## brew_mix_reset
+
+Quita todas las mezclas que añadieron los plugins.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 702 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+Devuelve 0 si la operación se completa correctamente.
+
+## data_pack_file
+
+Pone un archivo en un paquete de datos propio del plugin, que se carga después de los paquetes del mundo y de la carpeta `data` del plugin. Puede añadir entradas a cualquier registro y etiqueta de cualquier espacio de nombres, y cambiar lo que tiene el juego. El paquete se crea de nuevo cada vez que se carga el plugin, así que da todos los archivos cada vez. Con el servidor en marcha, el plugin solo se puede recargar si da los mismos archivos. Devuelve `bad_argument` si la ruta o el JSON no son válidos, con el motivo en `last_error`. Devuelve `denied` sin la capacidad `console` para lo que puede ejecutar comandos: `function`, `structure`, `worldgen`, `trial_spawner` y las etiquetas de funciones. Si el paquete no se puede leer al iniciar el servidor, este desactiva el plugin y se inicia sin él.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.27 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La ruta del archivo en el paquete, como `data/my_plugin/enchantment/zap.json`. La carpeta de un overlay puede ir antes de `data`, y `pack.mcmeta` también es un archivo. |
+| `contents` | `bytes` | El contenido del archivo, de 16 MiB como máximo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## data_pack_read
+
+Lee los archivos JSON de una carpeta de los paquetes de datos que se cargan, antes que el mundo: el paquete propio de Minecraft, los del mundo y los de los plugins cargados antes que este. Lo que da este plugin aún no está. Devuelve `bad_argument` si no es una carpeta que pueda tener un paquete.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.27 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `folder` | `str` | La carpeta en cada espacio de nombres, como `tags/item` o `enchantment`. También cuentan las carpetas que contiene. |
+
+Resultado: `bytes`. Un compuesto NBT con una lista para el ID de cada archivo: el archivo tal como lo tiene cada paquete, como array de bytes, primero el del paquete más bajo.

@@ -54,6 +54,10 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `world_snapshot(world)` | Saves and unloads the world, then keeps a copy of it, in place of the last one. | As `world_unload`, and see below. |
 | `world_rollback(world)` | Unloads the world and puts the snapshot back. | The same. |
 | `world_delete(world)` | Unloads the world and deletes it and its snapshot. The template stays. | The same. |
+| `world_open(name, settings)` | Opens a world in any namespace while the call waits, and makes it where there's none. The handle works at once. | `conflict` for a world that's open or on its way. `bad_argument` as for `world_create`. `io_error` when it couldn't be made or read. `wrong_phase` during load, in a service call and in the middle of other work with the worlds, as in an event about a block that changes by itself. `unsupported` in a native plugin, and while input is recorded or replayed. |
+| `world_close(world, save)` | Closes a world that a plugin opened while the call waits. Without `save`, what changed in it since it was last saved is dropped. Players the same call sent to another world are out of it first. | `conflict` while a player is in the world. `denied` for the Overworld, and for the server's own Nether or End when the plugin has no `whole_world`. `io_error` when it couldn't be saved. Otherwise as `world_open`. |
+| `world_remove(name)` | Deletes the folder of a world that isn't open, while the call waits. | `conflict` for a world that's open or on its way, or with another world or a link in its folder. `denied` for the Overworld, and for a folder the server didn't make when the plugin has no `whole_world`. `not_found` when there's none. `io_error` when the disk fails. Otherwise as `world_open`. |
+| `world_clone(from, to)` | Copies a world to a new name while the call waits, with its chunks, mobs, data and settings. `world_open` opens the copy. An open world is saved first. | `conflict` when the new name is taken. Otherwise as `world_remove`. |
 
 `settings` is an NBT compound:
 
@@ -65,6 +69,8 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `like` | From API 1.11, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
+
+`world_open` is for code that needs the world in the same call, such as a plugin converted from Java, and holds the tick up meanwhile. It takes no `storage` or `source`, a world that's saved already keeps its settings whatever is given, and it knows eight more keys. Those settings are in the world's `data/minecraft/world_gen_settings.dat`, so what a plugin changes there while the world is closed counts. With `minecraft:flat` as `generator`, the compound `flat` has what `generator_settings` in `server.properties` would, and `minecraft:debug` makes the world with every block state. `biome` is the ID of the one biome of a world with noise settings. `stem` is a compound with the world's `type` and `generator` as a dimension in a data pack has them, in place of `dimension_type`, `generator` and `flat`. `structures` is a byte, 0 for a world without any. `temporary` is a byte, 1 for a world that's deleted when it closes, or at the next start after a crash, and that `world_load` and `world_unload` don't tell of. `made` and `without` are for a world whose terrain the plugin [makes itself](worldgen.md#in-the-running-plugin). `rules` is a compound with a byte, 1 or 0, for `pvp`, `spawn_mobs` or both, which a new world then has of its own. One that's there already or copied from an older one keeps what it has. `older` is the name of a world that a plugin made on a Bukkit server from before 26.1, whose folder is beside the server's world. Where `name` has no folder yet, the server copies that one first and never changes it. It takes `whole_world`. A new world gets its spawn where vanilla would put a new world's, unless the plugin makes some of its terrain, and `world_look` has it as `spawn`.
 
 A world that's saved already opens only with the `dimension_type`, `generator`, `seed` and `storage` it was made with. Players and terrain in a created world work as in any other, and it's gone from the list after a restart until the plugin creates it again, with its saved chunks.
 
@@ -167,7 +173,7 @@ These read any loaded world, from a region or the global instance, and need no c
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `world_state(world)` | A `WorldState`: the clock's `time`, the `day` it's in, the `day_length`, the `moon_phase`, the `difficulty` and `WORLD_FLAG_` bits for rain, thunder, PvP, mob spawning and more. | `stale_handle` for a world that isn't loaded, `pending` for one that's still opening and `io_error` for one that couldn't be opened. `bad_handle` for a handle that isn't a world's. `wrong_phase` while the plugin loads. |
-| `world_game_rule(world, rule)` | The rule's value as `/gamerule` shows it: `true`, `false` or a number. `pvp` and `spawn_mobs` are the world's own where a plugin set them. | The same, and `not_found` for a rule the server doesn't have. |
+| `world_game_rule(world, rule)` | The rule's value as `/gamerule` shows it: `true`, `false` or a number. `pvp` and `spawn_mobs` are the world's own where a plugin set them, or `/gamerule` did in a world that a plugin made. | The same, and `not_found` for a rule the server doesn't have. |
 
 Both already show what the same call changed with the calls below, except the moon, which follows a new time once it's applied. `WORLD_FLAG_TIME_RUNNING` stays set during `/tick freeze`. `calcite.worlds` answers the usual questions from them:
 
@@ -212,7 +218,7 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `block_get(world, pos)` | The block state at a position, from the world as it is while the call runs. In `mob_ai`'s `sense` that's as it was before any entity moved this tick, in `act` as it is when the mob's turn begins, with what earlier turns changed, and in a `combat` call as it is at the hit. Above and below the world it's `minecraft:void_air`. | `out_of_region` for another world or a position outside the calling region. `not_found` where its chunk isn't fully loaded. `stale_handle` for a world that isn't loaded. `wrong_phase` in a permission provider's call. |
-| `block_set(world, pos, state, flags)` | Sets the block state at a position, as vanilla's `setBlock` does with `flags`, once the call has succeeded. See [When blocks are set](#when-blocks-are-set). | `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag. `out_of_region` for another world or a position outside the calling region. `not_found` where its chunk isn't fully loaded. `budget_exceeded` past 32,768 blocks in one call, its services' included. `stale_handle` for a world that isn't loaded. `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. |
+| `block_set(world, pos, state, flags)` | Sets the block state at a position, as vanilla's `setBlock` does with `flags`, once the call has succeeded. See [When blocks are set](#when-blocks-are-set). | `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag. `out_of_region` for another world or a position outside the calling region. `not_found` where its chunk isn't fully loaded. `budget_exceeded` past 32,768 blocks in one call, its services' included, or past 262,144 in the `server` scope. `stale_handle` for a world that isn't loaded. `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. |
 | `block_decay_leaves(world, pos, state)` | Queues a natural tick for nonpersistent leaves at distance 7. The state must still match when the write runs. Normal guards, tick rules and drops apply. Asked for while the chunks get their random ticks, it runs after them. | The same as `block_set`. |
 | `blocks_read(world, box)` | Every state in a `BlockBox`, both corners included, as little-endian `u32`s in Y, then Z, then X order, so X changes fastest. At most 4,096 blocks, such as a 16 by 16 by 16 cube. Each block as `block_get` reads it. | `bad_argument` for more than 4,096 blocks or a side the wrong way round. `out_of_region` for another world or a box reaching a chunk outside the calling region. `not_found`, with nothing read, where a chunk in the box isn't fully loaded. `stale_handle` for a world that isn't loaded. `wrong_phase` in a permission provider's call. |
 | `blocks_write(world, box, states, flags)` | Sets every state in a box, in the same order, each as `block_set` sets it. At most 4,096 blocks. | `bad_argument` for more than 4,096 blocks, a side the wrong way round or states that aren't 4 bytes a block. Any refusal `block_set` would give one of the blocks refuses the whole box, and nothing is set. |
@@ -227,6 +233,8 @@ A call's writes aren't set while it runs. The host checks each one as the call m
 The blocks are set as the step that made the call ends. A step is a command, a packet and the events it sets off, a suggestion's answer, a player leaving, or one block or entity's tick. A player's join is a step of its own as they enter play. A tick runs its players' callbacks in three steps, in this order: finished I/O, the messages delivered as the tick starts, any join not called back yet and `tick_start`; the global tick with its global messages and tasks; then the other messages and tasks due that tick. A later step sees the blocks an earlier one set, but a task doesn't see the blocks set by another task due in the same step. Blocks are set in the order the calls made them, after anything the step queued before them. What setting them sets off comes next, round by round: neighbour updates, block callbacks, and the writes those make. A chain more than 512 rounds deep stops there, and the server logs how many blocks it skipped. Setting a block and the callback it sets off take a round each, so a callback that sets a block that calls it again repeats about 256 times.
 
 The `tick_end` handlers form a separate step after the worlds and connections have ticked. Their queued writes apply together after the global handler finishes.
+
+What handlers of an event about a block did to blocks is there before the server goes on with the event. These are `block_break`, `explosion_blocks`, `sign_change`, `player_interact_block`, `player_hit_block`, `bucket_use` and `block_harvest`. A block that a `block_break` handler sets in place of the one being broken is the one that breaks and drops. If the handler sets air, nothing drops.
 
 So neither the call nor the handlers after it in the same step read its writes: `block_get` right after `block_set` gives the old state. The host can't show a write before it's set, because what `setBlock` leaves can differ from the state asked for. Sand set in the air falls, a torch with nothing under it pops, and a block's `onPlace` can change it. Setting blocks only after the call succeeds also means a call that fails partway leaves the world as it was.
 
@@ -383,6 +391,32 @@ fn list(ctx: RegionCtx) ! AbiError {
 | `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for a chunk handle that's no longer good. `budget_exceeded` with too many scratch buffers. |
 
 Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A handle returned by `chunk_at` can be kept across calls; a handle supplied by a chunk event is valid only during its callback. Each read checks that the chunk is still fully loaded in the caller's region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.
+
+## More about blocks, chunks and worlds
+
+Since API 1.21. Each call's reference has what it takes, what it gives and what it fails with.
+
+| Call | Does |
+| --- | --- |
+| [`block_table()`](api/id.md#block_table) | Every block with its states and their properties, to read once: with it a plugin can work with state numbers itself. |
+| [`block_facts()`](api/id.md#block_facts) | What every block state is like, wherever it is, to read once. |
+| [`block_look(world, pos, state)`](api/block.md#block_look) | The biome, the light, the redstone signals and the climate of a block, and whether a state could stay there. |
+| [`block_outline(state, x, z)`](api/block.md#block_outline) | The outline of a block state, as a player who looks at it sees it. |
+| [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | What a block would drop if it were broken, without breaking it. |
+| [`block_act(world, pos, act)`](api/block.md#block_act) | Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. |
+| [`block_update(world, pos, flags)`](api/block.md#block_update) | Does what setting a block that's already there would do, without setting it: tells its neighbors, the clients or both. |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | What a feature, as a tree, would set at a place, without setting it. |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | What a structure made at a place would set in one chunk, without setting it. |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | What a loot table gives, rolled from a random of the plugin's, without putting it anywhere. |
+| [`template_read(name)`](api/world.md#template_read) | Reads a structure template as its file has it: one of the data packs or of the world's `generated` folder. |
+| [`template_look(world, template)`](api/world.md#template_look) | What a structure template would set at a place, without setting it. |
+| [`data_upgrade(kind, data, version)`](api/world.md#data_upgrade) | A piece of an older world, such as a block state or an entity, as this version saves it. |
+| [`map_look(map, part)`](api/world.md#map_look) | Reads one part of a map. |
+| [`map_change(act)`](api/world.md#map_change) | Makes a map or changes one, at once. |
+| [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Reads one part of what a chunk is like as it stands, without loading it. |
+| [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | The blocks, the biomes or the light of a whole loaded chunk in one call. |
+| [`world_look(world, part)`](api/world.md#world_look) | Reads one part of a loaded world, with what this call and those before it did to it counted in. |
+| [`world_change(world, act)`](api/world.md#world_change) | Changes something about a loaded world at the tick barrier after a successful call. |
 
 ## Mirror and rotate a selection
 

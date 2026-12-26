@@ -77,7 +77,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 | 调用 | 能力 | 功能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` 不需要任何能力。协议转换插件所用的各个连接调用和帧调用需要的能力，见[参考文档](../../../../../docs/plugins/api/net.md)（英文）。
 
@@ -135,7 +135,7 @@ protocol = [779]
 
 有三个例外在拦截运行时已经使用客户端 ID：`explode` 中的粒子和声音、下落方块的 `add_entity` 中的方块状态，以及 `container_set_data` 中的附魔和信标效果 ID。替换这些字段时请使用客户端的 ID。
 
-对服务器发送的数据包的每个拦截一开始都对所有连接开启。`packet_intercept_for` 为所有连接或某一个连接关闭或开启它，因此插件可以只拦截它需要的连接。在 net 调用中，更改作用于调用返回后发送的数据包；在区域或全局实例中，则从下一个游戏刻开始时生效。重载会按新版本加载时的设置，为所有连接重新开始每个拦截。
+对服务器发送的数据包的每个拦截一开始都对所有连接开启。`packet_intercept_for` 为所有连接或某一个连接关闭或开启它，因此插件可以只拦截它需要的连接。在 net 调用中，更改作用于调用返回后发送的数据包；在[服务器作用域](calling-the-host.md)中，作用于该调用顺序中在它之后发送的内容；在区域或全局实例中，则从下一个游戏刻开始时生效。重载会按新版本加载时的设置，为所有连接重新开始每个拦截。
 
 Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with_light` 拦截的连接，其区块会在发送时于网络线程上准备，因此发送成本更高。
 
@@ -146,8 +146,10 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | 数据包 | 拦截 |
 | --- | --- |
 | 游戏状态的 `bundle_delimiter`、`start_configuration`、`chunk_batch_start` 和 `chunk_batch_finished`，以及配置状态的 `finish_configuration` | `packet_intercept` 以 `denied` 失败。它们为前后的数据包划定边界，或让客户端进入另一个状态。 |
-| 状态（status）的 `pong_response`。配置状态的 `keep_alive`、`ping`、`registry_data`、`update_tags` 和 `update_enabled_features`。游戏状态的 `keep_alive`、`ping`、`pong_response`、`login`、`respawn`、`player_position`、`set_chunk_cache_center`、`set_chunk_cache_radius`、`forget_level_chunk`、`block_changed_ack`、`set_held_slot`、`player_abilities`、`set_camera`、`commands`、`update_tags`、`game_event`、`player_chat`、`mount_screen_open`、`container_close`、`open_sign_editor`、`set_passengers` 和 `move_vehicle` | 仅在 `PRIORITY_OBSERVE` 可用。在其他优先级中 `packet_intercept` 以 `denied` 失败。服务器靠它们为连接计时、等待客户端回应它们，或保留它们告诉客户端的内容的副本，取消或更改会让两者不一致：世界和维度、玩家的位置、视野、选中的槽位、能力和视角、方块确认、命令树、Calcite 自己的界面以及载具。注册表、标签和功能决定客户端如何读取之后发送的每个注册表 ID，而更改会破坏 `player_chat` 的签名链。 |
+| 状态（status）的 `pong_response`。配置状态的 `keep_alive`、`ping`、`registry_data`、`update_tags` 和 `update_enabled_features`。游戏状态的 `keep_alive`、`ping`、`pong_response`、`respawn`、`player_position`、`set_chunk_cache_center`、`set_chunk_cache_radius`、`forget_level_chunk`、`block_changed_ack`、`set_held_slot`、`player_abilities`、`set_camera`、`commands`、`update_tags`、`game_event`、`mount_screen_open`、`container_close`、`open_sign_editor`、`set_passengers` 和 `move_vehicle` | 仅在 `PRIORITY_OBSERVE` 可用。在其他优先级中 `packet_intercept` 以 `denied` 失败。服务器靠它们为连接计时、等待客户端回应它们，或保留它们告诉客户端的内容的副本，取消或更改会让两者不一致：世界和维度、玩家的位置、视野、选中的槽位、能力和视角、方块确认、命令树、Calcite 自己的界面以及载具。注册表、标签和功能决定客户端如何读取之后发送的每个注册表 ID。 |
 | 配置状态的 `select_known_packs` 和 `code_of_conduct`。游戏状态的 `set_cursor_item`、`player_info_update`、`set_time`、`map_item_data`、`set_health`、`set_experience`、`container_set_data`、`player_rotation` 和 `player_look_at` | `packet_cancel` 以 `denied` 失败。服务器等待客户端回应它们，或保留它们告诉客户端的内容。 |
+| 游戏状态的 `login` | 不能取消，替换会保留玩家的实体 ID、世界列表（顺序不限）、玩家所在世界的类型和 ID，以及当前和之前的游戏模式。 |
+| 游戏状态的 `player_chat` | 被取消的消息视为从未发送给该客户端。替换会保留被签名和计数的内容：消息的位置、发送者、签名、文本、时间、盐值和最后看到的签名。代替文本显示的内容、过滤掩码和聊天类型可以更改。 |
 | 游戏状态的 `level_chunk_with_light` | 不能取消，替换会保留区块坐标，服务器会将该坐标的区块记为已发送。 |
 | 配置状态的 `resource_pack_push` | 不能取消，替换会保留资源包的 UUID，客户端用它来回应。 |
 | 游戏状态的 `open_screen` 和 `container_set_content` | 不能取消，替换会保留前两个字段：容器 ID，然后是菜单类型或状态 ID。客户端每次点击时都会把它们发回。 |
@@ -168,7 +170,7 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 
 `packet_send(connection, state, packet, data)` 向客户端发送插件构建的数据包。`packet` 是它在本协议版本的 `state` 中的 ID，`data` 是它的正文，不含长度和 ID。Calcite 不读取正文，所以客户端读不了的正文会让该客户端断开连接，与任何错误的数据包一样。它与 Calcite 自己的数据包以相同方式发出，与它们一起压缩和加密，连接的注册表重映射也同样作用于它。有三处按原样到达客户端：`explode` 中的粒子和声音、掉落方块的 `add_entity` 中的方块状态，以及 `container_set_data` 的值。
 
-在 net 调用中，它发往调用自己的连接，使用连接的当前状态，在调用返回后发出，与调用的自定义负载保持先后顺序。在区域或全局实例中，它发往处于游戏状态的连接，通过 `player_connection` 给出的有效句柄。成功表示它已排入队列：网络会在下一个游戏刻开始时发送它；如果到那时连接已断开或已离开游戏状态，则会丢弃它。
+在 net 调用中，它发往调用自己的连接，使用连接的当前状态，在调用返回后发出，与调用的自定义负载保持先后顺序。在区域或全局实例中，它发往处于游戏状态的连接，通过 `player_connection` 给出的有效句柄。成功表示它已排入队列：网络会在下一个游戏刻开始时发送它；如果到那时连接已断开或已离开游戏状态，则会丢弃它。在[服务器作用域](calling-the-host.md)中，它不会等到下一个游戏刻。这样的调用发给玩家的消息、标题、菜单、数据包和负载，会在调用结束时按请求的先后顺序发出。
 
 | 失败情况 | 何时 |
 | --- | --- |
@@ -194,6 +196,10 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | `custom_payload_channel()` | 读取当前收到的消息的完整频道名称。数字目标和字节内容保持不变。 | 在此插件自身频道的网络消息之外调用时返回 `wrong_phase`。 |
 | `custom_payload_send(connection, channel, payload)` | 在插件的某个通道上发送负载。在 net 调用中，负载在调用返回后发出。 | 超过 1 MiB 时返回 `bad_argument`。没有任何插件注册该通道时返回 `not_found`。通道属于其他插件时返回 `denied`。在 net 调用中，通道在连接当前状态中未开放时返回 `wrong_phase`，其他连接返回 `stale_handle`。 |
 | `connection_player(connection)` | 返回游戏阶段当前连接上的玩家，例如发送负载的人。 | 不在游戏阶段时返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
+| `channel_open(channel)` | 随时打开一个游戏阶段的通道，与 Bukkit 的插件消息相同。任意数量的插件都可以打开同一个通道。客户端会得知，它们发送的内容会在玩家所在区域触发 `"client_payload"`。插件被禁用或重新加载时会释放其通道。 | 名称不是 ID 时返回 `bad_argument`。对于某个插件在加载时注册的通道、`minecraft:register`、`minecraft:unregister` 和 `velocity:player_info`，返回 `conflict`。 |
+| `channel_close(channel)` | 释放插件打开的通道。不再有插件打开它时会通知客户端。用 `channel_open_quietly` 打开的通道关闭时不通知任何人。 | 与 `channel_open` 相同。 |
+| `channel_open_quietly(channel, at_join)` | 与 `channel_open` 一样打开通道，但只按 Paper 的方式通知客户端，供遵循 Paper 的插件使用。打开或关闭时不通知任何人。使用 `at_join` 时，每个客户端在加入时会得知该通道：配置阶段紧跟在品牌之后发送一个 `minecraft:register`，游戏阶段紧跟在登录之后再发送一个，每个 ID 后面都有一个 NUL 字节。不使用时不通知任何客户端。 | 与 `channel_open` 相同。 |
+| `player_send_payload(player, channel, payload)` | 在调用结束后，通过插件打开的通道向玩家发送数据。如果客户端未声明该通道，则会丢弃。 | 超过 1 MiB 返回 `bad_argument`。玩家已离开时返回 `stale_handle`。 |
 
 在区域或全局实例中，成功表示负载已排入队列。网络会在调用之后发送它；如果连接已断开、连接状态不是该通道开放的状态，或者在游戏状态中客户端尚未公布该通道，则会丢弃它。这些调用需要连接的有效句柄，`player_connection` 会为在线玩家给出它。当前连接句柄在那里会以 `stale_handle` 失败。
 
@@ -245,7 +251,7 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 - 同时指定 `TRANSLATE_FLAG_OWN_LOGIN` 和 `TRANSLATE_FLAG_NOTIFY_ACCEPTED` 可以推迟登录成功回复。调用 `connection_login_complete` 后，待准入检查通过且旧会话退出，插件在登录阶段收到一次包 ID 为零的 `FRAME_DIRECTION_ACCEPTED` 通知。用 `packet_read()` 读取最终档案（无名 NBT，含 `name`、四个整数表示的 `uuid` 和可选的 `properties`）。进入配置或等待确认前用 `clientbound` 方向的 `frame_emit` 回复。该通知没有对应的数据包（`serverbound` 方向的 `frame_emit`、`packet_cancel`、`packet_replace` 和 `frame_replace` 返回 `wrong_phase`）。拒绝登录或中途断开时不发送通知。
 - 对于 1.8 至 26.3 的正式版，协议转换插件可以在登录握手时指定 `TRANSLATE_FLAG_LEGACY_LOGIN`。协议号必须与客户端最初发送的握手一致。在线模式下，Calcite 负责密钥交换、加密和会话验证。请原样传递双向的 `key` 数据包。对于 1.19 至 1.19.2，Calcite 会在转换 `hello` 前读取凭据，并验证质询签名和证书。插件仍需处理压缩切换和登录成功响应的格式转换。此选项不能与 `own_login` 同时使用。设置 `velocity-forwarding=true` 时不进行密钥交换，Calcite 会像对待原生客户端一样，通过 `velocity:player_info` 上的 `custom_query` 向代理询问玩家信息，请原样传递该数据包及其应答。1.13 之前的客户端没有这种数据包，会在握手阶段被拒绝。
 - 使用 `TRANSLATE_FLAG_RESUME` 时，玩家在热重启期间保持连接（次版本 21）。旧进程中的插件会继续转换，直到新进程接管，包括在它的 `on_unload` 之后。随后新进程把客户端最初的握手交给自己的插件，由使用此选项认领连接的插件接管。它最先收到的是 `play` 状态下发往客户端的帧，用于清除客户端的 Boss 栏（`boss_event`）和玩家列表（`player_info_remove`），然后是 `start_configuration`。对于此前的情况，它只知道 ID 相同的插件在旧进程中最后一次用 `connection_state_write` 保存的内容：从 `handshake` 调用起即可用 `connection_state_read` 读取。这些内容可能来自该插件的另一个版本。之后像玩家加入时一样，依次是配置阶段、`login` 和世界数据。对于没有配置阶段的 1.20.2 之前的客户端，插件需要自行应答 `start_configuration` 及后续数据包，并让客户端在收到新的 `login` 时从头开始。如果没有插件认领，连接会被关闭。没有此选项时，玩家会在服务端冻结时被要求重新加入。无论有没有此选项，服务端崩溃时已认领的连接都会关闭，玩家可以重新加入。
-- `connection_state_read` 与 `connection_state_write` 可跨调用为每个连接保存最多 256 KiB 的插件私有状态（断开连接时释放）；`connection_info` 返回连接与服务器协议元数据（含连接的实时句柄）；`connection_disconnect` 发送与当前状态匹配的断开数据包（包括握手阶段的自定义拒绝）；`config_read` 可在 net 作用域使用；`status_ping` 可修改其 `protocol` 字段。
+- `connection_state_read` 与 `connection_state_write` 可跨调用为每个连接保存最多 256 KiB 的插件私有状态（断开连接时释放）；`connection_info` 返回连接与服务器协议元数据（含连接的实时句柄）；`connection_mods` 返回客户端声称安装的模组；`connection_disconnect` 发送与当前状态匹配的断开数据包（包括握手阶段的自定义拒绝）；`config_read` 可在 net 作用域使用；`status_ping` 可修改其 `protocol` 字段。
 - 一些旧版客户端（例如 1.8）由服务器移动其所骑乘的对象，而当前客户端会自行移动并发送 `move_vehicle`。`connection_server_steers(connection, true)` 让 Calcite 为已接管的连接完成移动：玩家驾驭的马、骆驼、猪、炽足兽、鹦鹉螺、快乐恶魂、船或竹筏会按其最近一次 `player_input` 的按键、视线和骑乘跳跃（`player_command`）移动，与当前客户端移动它的方式相同。该玩家会像其他能看到它的人一样收到这些移动，其针对它的 `move_vehicle` 会被忽略。请在 play 状态下调用，例如在 clientbound `login` 的帧中。默认关闭，设置后一直保持，直到再次设置或连接关闭。其他连接不受影响。
 - `connection_clicks_by_item(connection, true)` 用于物品组件无法像服务器那样描述的已接管客户端。`container_click` 会说明客户端在其更改的每个槽位中有什么，Calcite 会重新发送每个不同的槽位。启用后，点击中没有组件（既未设置也未移除）的物品堆仅按物品和数量比较，因此附魔或已命名的物品堆不会在每次点击后重新发送。组件哈希正确时请照常传递，无法正确时请全部省略：带有任何组件的物品堆仍会完整比较。无论哪种情况，服务器移动的都是自己的物品堆，状态 ID 过期的点击仍会收到整个菜单。请在 play 状态下调用。默认关闭，设置后一直保持，直到再次设置或连接关闭。
 - `connection_use_once(connection, true)` 用于看到替代方块或替代物品（而非其不认识的那一种）的已接管客户端。一次点击最多包含四次使用：主手对方块或实体、主手单独使用，然后副手依次同样进行。与服务器版本相同的客户端会在第一次被接受的使用处停止。较旧的客户端以为什么都没有发生，会继续下去，因此把一颗末影珍珠放进饰纹陶罐后又会扔出一颗，用蜜脾给铜块涂蜡后又会放下另一只手中的火把。启用后，排在被接受的使用之后的使用不起任何作用，客户端会重新收到其物品栏和被点击的方块。菜单打开时，副手的槽位以 `set_player_inventory` 发送。如果没有任何使用被接受，则轮到下一次使用。请按客户端发送的原样转发所有内容，包括移动和刻结束：除挥手或对服务器的应答之外的任何内容都会结束这次点击，超过一刻也会结束。唯一的例外是紧接在 `use_item` 之前、只重复当前位置（骑乘时可为任意位置）的移动，1.17 到 1.20.6 的客户端会发送它。请在 play 状态下调用。默认关闭，设置后一直保持，直到再次设置或连接关闭。

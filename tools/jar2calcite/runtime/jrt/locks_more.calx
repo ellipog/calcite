@@ -1,0 +1,295 @@
+module jrt.locks_more
+
+import jrt.atomics.{field_in, int_field_get, long_field_get, long_field_set, ref_field_get}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_MONITOR_STATE_EXCEPTION}
+import jrt.locks.{lock_is_mine, stamped_release_read, stamped_release_write, waiting_for}
+import jrt.times.{scale_of}
+import jrt.vm.{Vm}
+
+// What few ask of locks and of the atomic classes: who has one and who waits, and the last of the ways to change a
+// value that all come to the same where one thread runs at a time.
+
+const HELD_BY: usize = 0
+const HOLDS: usize = 0
+const READER: usize = 0
+const WRITER: usize = 1
+const WAITERS: usize = 1
+
+//@ java/util/concurrent/locks/ReentrantLock.getOwner()Ljava/lang/Thread;
+pub fn owner(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return if (try vm.get_i(this, HOLDS)) > 0 { vm.peek_r(this, HELD_BY) } else { NULL }
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.getOwner()Ljava/lang/Thread;
+pub fn writer(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try owner(vm, try vm.get_r(this, WRITER))
+}
+
+// Whether `thread` waits for the lock.
+fn waits_for(vm: Vm, lock: Ref, thread: Ref) -> bool {
+    for (_, s) in vm.stopped {
+        if s.want.on == lock and s.want.what == "Lock.lock" and s.want.n == i64(thread.id) {
+            return true
+        }
+    }
+    return false
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.hasQueuedThread(Ljava/lang/Thread;)Z
+pub fn has_queued(vm: Vm, this: Ref, thread: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(thread)
+    return waits_for(vm, this, thread)
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.hasQueuedThread(Ljava/lang/Thread;)Z
+pub fn has_queued_either(vm: Vm, this: Ref, thread: Ref) -> bool ! Thrown {
+    try vm.not_null(thread)
+    return waits_for(vm, try vm.get_r(this, READER), thread) or waits_for(vm, vm.peek_r(this, WRITER), thread)
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.getQueueLength()I
+pub fn queue_length(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return waiting_for(vm, try vm.get_r(this, READER)) + waiting_for(vm, vm.peek_r(this, WRITER))
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.hasQueuedThreads()Z
+pub fn has_queue(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try queue_length(vm, this)) > 0
+}
+
+// How many wait on a condition of the lock, which the thread that asks has to have.
+fn waiting_on(vm: mut Vm, lock: Ref, condition: Ref) -> i32 ! Thrown {
+    try vm.not_null(condition)
+    if (try vm.get_r(condition, 0)) != lock {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not owner")
+    }
+    if not try lock_is_mine(mut vm, lock) {
+        fail vm.raise_plain(ILLEGAL_MONITOR_STATE_EXCEPTION)
+    }
+    return i32.wrap((try vm.items(vm.peek_r(condition, WAITERS))).len())
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.getWaitQueueLength(Ljava/util/concurrent/locks/Condition;)I
+pub fn waiters(vm: mut Vm, this: Ref, condition: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return try waiting_on(mut vm, this, condition)
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.hasWaiters(Ljava/util/concurrent/locks/Condition;)Z
+pub fn has_waiters(vm: mut Vm, this: Ref, condition: Ref) -> bool ! Thrown {
+    return (try waiters(mut vm, this, condition)) > 0
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.getWaitQueueLength(Ljava/util/concurrent/locks/Condition;)I
+pub fn writers_waiters(vm: mut Vm, this: Ref, condition: Ref) -> i32 ! Thrown {
+    let lock = try vm.get_r(this, WRITER)
+    return try waiting_on(mut vm, lock, condition)
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.hasWaiters(Ljava/util/concurrent/locks/Condition;)Z
+pub fn writers_has_waiters(vm: mut Vm, this: Ref, condition: Ref) -> bool ! Thrown {
+    return (try writers_waiters(mut vm, this, condition)) > 0
+}
+
+// `StampedLock`. What a stamp was for is in it: one for writing has the bit above the count of readers, one for
+// reading a count, and one for reading along has neither.
+const WRITES: i64 = 128
+const READ_BITS: i64 = 127
+
+//@ java/util/concurrent/locks/StampedLock.isWriteLockStamp(J)Z
+pub fn is_write_stamp(stamp: i64) -> bool {
+    return stamp & (WRITES | READ_BITS) == WRITES
+}
+
+//@ java/util/concurrent/locks/StampedLock.isReadLockStamp(J)Z
+pub fn is_read_stamp(stamp: i64) -> bool {
+    return stamp & READ_BITS != 0
+}
+
+//@ java/util/concurrent/locks/StampedLock.isLockStamp(J)Z
+pub fn is_lock_stamp(stamp: i64) -> bool {
+    return stamp & (WRITES | READ_BITS) != 0
+}
+
+//@ java/util/concurrent/locks/StampedLock.isOptimisticReadStamp(J)Z
+pub fn is_along_stamp(stamp: i64) -> bool {
+    return stamp != 0 and stamp & (WRITES | READ_BITS) == 0
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryUnlockWrite()Z
+pub fn try_unlock_write(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let now = try vm.get_l(this, 0)
+    if now & WRITES == 0 {
+        return false
+    }
+    try stamped_release_write(mut vm, this, now)
+    return true
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryUnlockRead()Z
+pub fn try_unlock_read(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let now = try vm.get_l(this, 0)
+    if now & WRITES != 0 or now & READ_BITS == 0 {
+        return false
+    }
+    try stamped_release_read(mut vm, this, now)
+    return true
+}
+
+/// What's over of a unit is left out, and what doesn't fit a `long` is the most or the least of one.
+//@ java/util/concurrent/TimeUnit.convert(Ljava/time/Duration;)J
+pub fn unit_of_duration(vm: Vm, unit: Ref, duration: Ref) -> i64 ! Thrown {
+    let scale = try scale_of(vm, unit)
+    var seconds = try vm.get_l(duration, 0)
+    var nanos = i64(vm.peek_i(duration, 1))
+    if seconds < 0 and nanos > 0 {
+        seconds += 1
+        nanos -= 1000000000
+    }
+    if scale > 1000000000 {
+        return seconds / (scale / 1000000000)
+    }
+    return seconds.saturating_mul(1000000000 / scale).saturating_add(nanos / scale)
+}
+
+// `Semaphore`.
+
+fn waiting_at(vm: Vm, this: Ref) -> i32 {
+    var n = 0
+    for (_, s) in vm.stopped {
+        if s.want.on == this and s.want.what == "Semaphore.acquire" {
+            n += 1
+        }
+    }
+    return n
+}
+
+//@ java/util/concurrent/Semaphore.getQueueLength()I
+pub fn semaphore_queue(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return waiting_at(vm, this)
+}
+
+//@ java/util/concurrent/Semaphore.hasQueuedThreads()Z
+pub fn semaphore_has_queue(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try semaphore_queue(vm, this)) > 0
+}
+
+/// It can leave fewer than none, unlike `acquire`.
+//@ java/util/concurrent/Semaphore.reducePermits(I)V
+pub fn semaphore_reduce(vm: mut Vm, this: Ref, by: i32) ! Thrown {
+    if by < 0 {
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    let left = try vm.get_i(this, 0)
+    vm.put_i(this, 0, left - by)
+}
+
+// Arrays of atomic values: what was there, whether it changed or not.
+
+//@ java/util/concurrent/atomic/AtomicIntegerArray.compareAndExchange(III)I
+//@ java/util/concurrent/atomic/AtomicIntegerArray.compareAndExchangeAcquire(III)I
+//@ java/util/concurrent/atomic/AtomicIntegerArray.compareAndExchangeRelease(III)I
+pub fn ints_exchange(vm: mut Vm, this: Ref, i: i32, from: i32, to: i32) -> i32 ! Thrown {
+    let had = try vm.load_i(this, i)
+    if had == from {
+        try vm.store_i(this, i, to)
+    }
+    return had
+}
+
+//@ java/util/concurrent/atomic/AtomicLongArray.compareAndExchange(IJJ)J
+//@ java/util/concurrent/atomic/AtomicLongArray.compareAndExchangeAcquire(IJJ)J
+//@ java/util/concurrent/atomic/AtomicLongArray.compareAndExchangeRelease(IJJ)J
+pub fn longs_exchange(vm: mut Vm, this: Ref, i: i32, from: i64, to: i64) -> i64 ! Thrown {
+    let had = try vm.load_l(this, i)
+    if had == from {
+        try vm.store_l(this, i, to)
+    }
+    return had
+}
+
+//@ java/util/concurrent/atomic/AtomicReferenceArray.compareAndExchange(ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/concurrent/atomic/AtomicReferenceArray.compareAndExchangeAcquire(ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/concurrent/atomic/AtomicReferenceArray.compareAndExchangeRelease(ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn refs_exchange(vm: mut Vm, this: Ref, i: i32, from: Ref, to: Ref) -> Ref ! Thrown {
+    let had = try vm.load_r(this, i)
+    if had == from {
+        try vm.store_r(this, i, to)
+    }
+    return had
+}
+
+// Fields that are changed as atomic ones are.
+
+fn int_joined(vm: mut Vm, this: Ref, o: Ref, x: i32, f: Ref) -> (i32, i32) ! Thrown {
+    let had = try int_field_get(vm, this, o)
+    let made = try (vm.hooks.ints_to_int)(mut vm, f, had, x)
+    let at = try field_in(vm, this, o)
+    vm.put_i(o, at, made)
+    return (had, made)
+}
+
+//@ java/util/concurrent/atomic/AtomicIntegerFieldUpdater.accumulateAndGet(Ljava/lang/Object;ILjava/util/function/IntBinaryOperator;)I
+pub fn int_field_join(vm: mut Vm, this: Ref, o: Ref, x: i32, f: Ref) -> i32 ! Thrown {
+    return (try int_joined(mut vm, this, o, x, f)).1
+}
+
+//@ java/util/concurrent/atomic/AtomicIntegerFieldUpdater.getAndAccumulate(Ljava/lang/Object;ILjava/util/function/IntBinaryOperator;)I
+pub fn int_field_then_join(vm: mut Vm, this: Ref, o: Ref, x: i32, f: Ref) -> i32 ! Thrown {
+    return (try int_joined(mut vm, this, o, x, f)).0
+}
+
+fn long_joined(vm: mut Vm, this: Ref, o: Ref, x: i64, f: Ref) -> (i64, i64) ! Thrown {
+    let had = try long_field_get(vm, this, o)
+    let made = try (vm.hooks.longs_to_long)(mut vm, f, had, x)
+    try long_field_set(mut vm, this, o, made)
+    return (had, made)
+}
+
+//@ java/util/concurrent/atomic/AtomicLongFieldUpdater.accumulateAndGet(Ljava/lang/Object;JLjava/util/function/LongBinaryOperator;)J
+pub fn long_field_join(vm: mut Vm, this: Ref, o: Ref, x: i64, f: Ref) -> i64 ! Thrown {
+    return (try long_joined(mut vm, this, o, x, f)).1
+}
+
+//@ java/util/concurrent/atomic/AtomicLongFieldUpdater.getAndAccumulate(Ljava/lang/Object;JLjava/util/function/LongBinaryOperator;)J
+pub fn long_field_then_join(vm: mut Vm, this: Ref, o: Ref, x: i64, f: Ref) -> i64 ! Thrown {
+    return (try long_joined(mut vm, this, o, x, f)).0
+}
+
+fn long_updated(vm: mut Vm, this: Ref, o: Ref, f: Ref) -> (i64, i64) ! Thrown {
+    let had = try long_field_get(vm, this, o)
+    let made = try (vm.hooks.long_to_long)(mut vm, f, had)
+    try long_field_set(mut vm, this, o, made)
+    return (had, made)
+}
+
+//@ java/util/concurrent/atomic/AtomicLongFieldUpdater.updateAndGet(Ljava/lang/Object;Ljava/util/function/LongUnaryOperator;)J
+pub fn long_field_update(vm: mut Vm, this: Ref, o: Ref, f: Ref) -> i64 ! Thrown {
+    return (try long_updated(mut vm, this, o, f)).1
+}
+
+//@ java/util/concurrent/atomic/AtomicLongFieldUpdater.getAndUpdate(Ljava/lang/Object;Ljava/util/function/LongUnaryOperator;)J
+pub fn long_field_then_update(vm: mut Vm, this: Ref, o: Ref, f: Ref) -> i64 ! Thrown {
+    return (try long_updated(mut vm, this, o, f)).0
+}
+
+fn ref_joined(vm: mut Vm, this: Ref, o: Ref, x: Ref, f: Ref) -> (Ref, Ref) ! Thrown {
+    let had = try ref_field_get(vm, this, o)
+    let made = try (vm.hooks.apply_two)(mut vm, f, had, x)
+    let at = try field_in(vm, this, o)
+    vm.put_r(o, at, made)
+    return (had, made)
+}
+
+//@ java/util/concurrent/atomic/AtomicReferenceFieldUpdater.accumulateAndGet(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;
+pub fn ref_field_join(vm: mut Vm, this: Ref, o: Ref, x: Ref, f: Ref) -> Ref ! Thrown {
+    return (try ref_joined(mut vm, this, o, x, f)).1
+}
+
+//@ java/util/concurrent/atomic/AtomicReferenceFieldUpdater.getAndAccumulate(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;
+pub fn ref_field_then_join(vm: mut Vm, this: Ref, o: Ref, x: Ref, f: Ref) -> Ref ! Thrown {
+    return (try ref_joined(mut vm, this, o, x, f)).0
+}

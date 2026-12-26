@@ -1,0 +1,311 @@
+/// A call that waits for its answer (`AsyncIo.await_one`, CAL-2839) gets it as it comes, whatever it asked: a
+/// connection, by address or by name or under TLS, datagrams, a request, a web socket, a file or a statement, or somebody who
+/// comes to a port of its. The thread that asks for it sleeps till one of them wakes it, so one that forgot to
+/// would hold the call up till its limit, and a question after the other takes no part of a millisecond more than
+/// the answer does. That's so again once the plugin's port is closed: it looks for who comes there by itself.
+module test.plugin_io_wakes
+
+import plugin.abi_v1.{FILE_OP_READ, FILE_OP_WRITE, SOCKET_KIND_TCP, SOCKET_KIND_TLS, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_OK}
+import plugin.async_io.{AsyncIo, IoQueue, MemoryTape}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.http.server.{Request, Response, Server, ServerEvent}
+import std.http.websocket.{Message}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.net.{Certificate, Event, Net, resolve}
+import std.path
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+import test.support.self_signed.{self_signed}
+
+const MS: u64 = 1000000
+
+// How long a call here waits at most, and how long it may have waited where it was woken.
+const LIMIT: u64 = 60000 * MS
+const SOON: u64 = 20000 * MS
+
+// Says everything back, on a connection and in datagrams, until it's told to stop. Only `select` takes it a
+// third of a millisecond, as a database that looks something up, and it answers with the nanoseconds that
+// took. Its ports are for connections to 127.0.0.1, to what the system calls `localhost`, for datagrams, and for
+// connections under TLS, which `served` is for.
+struct Echo {
+    ports: Sender<(u16, u16, u16, u16)>
+    served: Certificate
+    stop: Receiver<bool>
+}
+
+impl Task for Echo {
+    fn run(own self) {
+        var me = self
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let named = net.listen(resolve("localhost")![0].to_string(), 0)!
+        let datagrams = net.bind_udp("127.0.0.1", 0)!
+        let secure = net.listen_tls("127.0.0.1", 0, me.served)!
+        me.ports.send((port, named, datagrams.port(), secure))
+        var events = List<Event>()
+        while me.stop.next() == none {
+            net.poll(5, mut events)
+            for e in events {
+                match e {
+                    Event.Received(c) => {
+                        var said = List<u8>()
+                        _ = net.read(c, mut said)
+                        if said == "select".to_bytes() {
+                            let heard = unsafe { Instant.now() }
+                            unsafe { sleep(MS / 3) }
+                            said = "{unsafe { Instant.now() }.nanos_since(heard)}".to_bytes()
+                        }
+                        net.write(c, said)
+                    },
+                    Event.Datagram(u) => {
+                        while let d = u.receive_from() { u.send_to(d.bytes, d.from)! }
+                    },
+                    _ => {},
+                }
+            }
+            net.flush()
+        }
+    }
+}
+
+// Answers a request with its path, and a web socket's messages with themselves.
+struct Web {
+    port: Sender<String>
+    stop: Receiver<bool>
+}
+
+impl Task for Web {
+    fn run(own self) {
+        var me = self
+        var web = Server.listen(0)!
+        web.log = false
+        me.port.send(web.url())
+        while me.stop.next() == none {
+            match web.next_event(5) {
+                some(ServerEvent.Request(asked)) => answer(mut web, asked),
+                some(ServerEvent.Message(socket, Message.Binary(bytes))) => assert(web.send_binary(socket, bytes)),
+                _ => {},
+            }
+        }
+        web.shutdown(100)
+    }
+}
+
+// Comes to a port once somebody has waited there for a while, says something after another while, and stays till
+// the other side closes the connection.
+struct Visitor {
+    port: u16
+}
+
+impl Task for Visitor {
+    fn run(own self) {
+        let net = Net.new()!
+        unsafe { sleep(20 * MS) }
+        _ = net.connect("127.0.0.1", self.port)!
+        var events = List<Event>()
+        var is_there = true
+        while is_there {
+            net.poll(1000, mut events)
+            for e in events {
+                match e {
+                    Event.Connected(c) => {
+                        unsafe { sleep(20 * MS) }
+                        net.write(c, "hello".to_bytes())
+                        net.flush()
+                    },
+                    Event.Closed(_) => { is_there = false },
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+fn answer(web: mut Server, asked: own Request) {
+    if asked.path.contains("socket") {
+        _ = web.upgrade(asked)!
+        return
+    }
+    let said = asked.path.to_bytes()
+    web.respond(asked, Response.new(200, "text/plain", said))
+}
+
+fn field(bytes: List<u8>, name: str) -> Tag? {
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(bytes, mut at)! else return none
+    if let t = m.find(name) { return some(t.copy()) }
+    return none
+}
+
+struct Asker {
+    io: AsyncIo
+    queue: IoQueue? = none
+}
+
+impl Asker {
+    // Waits for the next answer, which has to be to `h`, and gives its bytes under `name`, or its text.
+    fn next(mut self, h: u64, name: str) -> String {
+        let began = unsafe { Instant.now() }
+        let (op, result, ends) = self.io.await_one("asks", LIMIT) ?? panic("no answer for `{name}`")
+        let took = unsafe { Instant.now() }.nanos_since(began)
+        assert(op == h and took < SOON, "`{name}` after {took / MS} ms, for {op} and not {h}")
+        self.io.take_awaited("asks", op, result.copy(), ends)
+        return match field(result, name) {
+            some(Tag.ByteArray(b)) => String.from_utf8(b.map(|x| u8.wrap(x)))!,
+            some(other) => other.to_snbt(),
+            none => panic("no `{name}`: {field(result, "error")}"),
+        }
+    }
+
+    fn open(mut self, kind_of: u32, address: String) -> u64 {
+        let (status, h) = self.io.socket(mut self.queue, "asks", kind_of, address, 1)
+        assert(status == STATUS_OK, "{address}: {status}")
+        return h
+    }
+
+    fn says_back(mut self, h: u64, words: str) {
+        assert(self.io.send(mut self.queue, "asks", h, words.to_bytes()) == STATUS_OK)
+        let said = self.next(h, "data")
+        assert(said == words, "{said}, not {words}")
+    }
+}
+
+// One of each, one after the other.
+fn each_wakes(asker: mut Asker, url: String, port: u16, named: u16, datagrams: u16, secure: String) {
+    for address in ["127.0.0.1:{port}", "localhost:{named}"] {
+        let h = asker.open(SOCKET_KIND_TCP, address)
+        assert(asker.next(h, "ok") == "1b", address)
+        asker.says_back(h, "over a connection")
+    }
+    let t = asker.open(SOCKET_KIND_TLS, secure)
+    assert(asker.next(t, "ok") == "1b", "TLS")
+    asker.says_back(t, "under TLS")
+    let u = asker.open(SOCKET_KIND_UDP, "127.0.0.1:{datagrams}")
+    asker.says_back(u, "in a datagram")
+    let w = asker.open(SOCKET_KIND_WEBSOCKET, "ws{url[4..]}socket")
+    asker.says_back(w, "in a web socket")
+
+    var m = LinkedMap<String, Tag>()
+    m.insert("method", Tag.String("GET"))
+    m.insert("url", Tag.String("{url}page"))
+    var ask = List<u8>()
+    encode_any(Tag.Compound(m), mut ask)
+    let (asked, page) = asker.io.http(mut asker.queue, "asks", ask, 1)
+    assert(asked == STATUS_OK and asker.next(page, "body") == "/page")
+
+    let (written, file) = asker.io.file(mut asker.queue, "asks", FILE_OP_WRITE, "a.txt", "text".to_bytes(), 1)
+    assert(written == STATUS_OK and asker.next(file, "ok") == "1b")
+    let (read, text) = asker.io.file(mut asker.queue, "asks", FILE_OP_READ, "a.txt", [], 1)
+    assert(read == STATUS_OK and asker.next(text, "data") == "text")
+    let (stated, row) = asker.io.sql(mut asker.queue, "asks", "select 41 + 1", [], 1)
+    assert(stated == STATUS_OK and asker.next(row, "rows").contains("42"))
+}
+
+// Somebody comes to a port the plugin opened, and says something.
+fn comes_to_a_port(asker: mut Asker) {
+    let (status, listener) = asker.io.listen_tcp(mut asker.queue, "asks", "127.0.0.1:0", 1)
+    assert(status == STATUS_OK)
+    let port = u16.parse(asker.next(listener, "port"))!
+    let visitor = unsafe { Thread.spawn(Visitor { port: port }) }
+    let there = u64.parse(asker.next(listener, "connection").trim_suffix("L"))!
+    let said = asker.next(there, "data")
+    assert(said == "hello", said)
+    for h in [there, listener] { assert(asker.io.cancel(mut asker.queue, "asks", h) == STATUS_OK) }
+    visitor.join()
+}
+
+// What a hundred questions take beyond the answers' own time for a program that has nothing but a connection and
+// its own thread, the best of ten. On a machine with much else to do that's most of what a plugin's take.
+fn without_a_plugin(port: u16) -> u64 {
+    let net = Net.new()!
+    let c = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var best = u64.MAX
+    for _ in 0..10 {
+        var looked: u64 = 0
+        let began = unsafe { Instant.now() }
+        for _ in 0..100 {
+            net.write(c, "select".to_bytes())
+            net.flush()
+            var said = List<u8>()
+            while said.is_empty() {
+                net.poll(1000, mut events)
+                for e in events {
+                    if let Received(from) = e { _ = net.read(from, mut said) }
+                }
+            }
+            looked += u64.parse(String.from_utf8(said)!)!
+        }
+        best = best.min(unsafe { Instant.now() }.nanos_since(began) - looked)
+    }
+    return best
+}
+
+// A plugin that asks its database a hundred things in a handler waits a hundred times. What it waits beyond
+// the database's own time was most of a millisecond each time as long as it looked for its answers every
+// millisecond.
+fn many_in_a_row(asker: mut Asker, port: u16) {
+    let h = asker.open(SOCKET_KIND_TCP, "127.0.0.1:{port}")
+    assert(asker.next(h, "ok") == "1b")
+    var best = u64.MAX
+    for _ in 0..10 {
+        var looked: u64 = 0
+        let began = unsafe { Instant.now() }
+        for _ in 0..100 {
+            assert(asker.io.send(mut asker.queue, "asks", h, "select".to_bytes()) == STATUS_OK)
+            looked += u64.parse(asker.next(h, "data"))!
+        }
+        best = best.min(unsafe { Instant.now() }.nanos_since(began) - looked)
+    }
+    let least = without_a_plugin(port)
+    println("a hundred questions in a row: {best / 1000} us beyond the answers' own time, and {least / 1000} without a plugin")
+    // Two more threads take part in each.
+    assert(best < 40 * MS or best < least * 4, "{best / 1000} us, and {least / 1000} without a plugin")
+}
+
+// Nothing comes: it waits as long as it was told to, to less than a millisecond too, and what comes for
+// somebody else stays for the cut.
+fn waits_out(asker: mut Asker, port: u16) {
+    let h = asker.open(SOCKET_KIND_TCP, "127.0.0.1:{port}")
+    assert(asker.next(h, "ok") == "1b")
+    let (status, other) = asker.io.socket(mut asker.queue, "others", SOCKET_KIND_TCP, "127.0.0.1:{port}", 1)
+    assert(status == STATUS_OK)
+    for ns in [0u64, 200000, 1500000, 40 * MS] {
+        let began = unsafe { Instant.now() }
+        assert(asker.io.await_one("asks", ns) == none)
+        assert(unsafe { Instant.now() }.nanos_since(began) >= ns, "waited {ns} ns")
+    }
+    var tape = MemoryTape.recording()
+    let came = asker.io.cut(mut tape)
+    assert(came.len() == 1 and came[0].op == other and came[0].plugin == "others", "{came.len()} for the cut")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    make_dir_all(path.join(dir.copy(), "asks"))!
+    let (trusted, served) = self_signed()
+    var ports = Receiver<(u16, u16, u16, u16)>()
+    let stop_echo = Receiver<bool>()
+    var end_echo = stop_echo.sender()
+    let echo = unsafe { Thread.spawn(Echo { ports: ports.sender(), served: served, stop: stop_echo }) }
+    var place = Receiver<String>()
+    let stop_web = Receiver<bool>()
+    var end_web = stop_web.sender()
+    let web = unsafe { Thread.spawn(Web { port: place.sender(), stop: stop_web }) }
+    let (port, named, datagrams, secure) = ports.wait()!
+    let url = place.wait()!
+
+    var asker = Asker { io: AsyncIo.new(dir.copy(), false) }
+    each_wakes(mut asker, url, port, named, datagrams, "127.0.0.1:{secure}\n{trusted}")
+    comes_to_a_port(mut asker)
+    many_in_a_row(mut asker, port)
+    waits_out(mut asker, port)
+    asker.io.stop()
+
+    end_echo.send(true)
+    echo.join()
+    end_web.send(true)
+    web.join()
+    remove_dir_all(dir)!
+    println("ok")
+}

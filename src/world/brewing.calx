@@ -16,7 +16,8 @@ import world.block_level.{BlockLevel, update_output_signal}
 import world.container_loot.{items_of}
 import world.crafting.{crafting_remainder}
 import world.drops.{DropLevel, spill_stack}
-import world.furnace.{container_params}
+import world.furnace.{asked_of, container_params, cook_fields}
+import world.plugin_asks.{WorkAsk}
 import world.level_writer.{UPDATE_LIMIT}
 import world.loot.{Loot, LootParams, context_int, potion_effects_hold, resolvable_float}
 import world.menu.{count_of, with_count}
@@ -35,6 +36,43 @@ pub struct BrewingState {
     pub last: List<bool>? = none
     pub hint: String? = none
     pub refused: (i64, u64, Tag)? = none
+    /// What plugins said of the stacks in it their mixes ask them about, and for how many more
+    /// ticks that's good (CAL-2835).
+    pub said: List<MixAnswer> = List<MixAnswer>()
+    pub good_for: i32 = 0
+}
+
+/// Whether the mix `mix`'s plugin says it takes `stack`, as its ingredient or as a bottle.
+pub struct MixAnswer {
+    pub mix: String
+    pub ingredient: bool
+    pub stack: Tag
+    pub takes: bool
+}
+
+// How long an answer is good for, as a stand looks at what it holds every tick.
+const ANSWERS_FOR: i32 = 20
+
+// What brews a bottle: a plugin's mix or a recipe, by its place in the world's.
+enum Brews {
+    Mix(usize)
+    Recipe(usize)
+}
+
+impl Brews {
+    fn output(self, loot: Loot) -> Tag {
+        return match self {
+            Brews.Mix(i) => loot.mixes[i].recipe.output.copy(),
+            Brews.Recipe(i) => loot.brewing[i].output.copy(),
+        }
+    }
+
+    fn id(self, loot: Loot) -> String {
+        return match self {
+            Brews.Mix(i) => loot.mixes[i].recipe.id.copy(),
+            Brews.Recipe(i) => loot.brewing[i].id.copy(),
+        }
+    }
 }
 
 // The input and result compounds are keyed by the stand's bottle slot,
@@ -54,24 +92,23 @@ pub struct BrewDecision {
 
 // Preview a new or finished brew. The quick check starts at the same
 // recipe as doBrew. The stand still owns the warnings, fuel and remainder.
-pub fn offer_brew(loot: Loot, saved: Tag, hint: String?, finishing: bool) -> BrewOffer? {
+pub fn offer_brew(loot: Loot, saved: Tag, hint: String?, finishing: bool, said: List<MixAnswer> = []) -> BrewOffer? {
     let Tag.Compound(tags) = saved else return none
     if finishing and int_or(tags, "BrewTime", 0) != 1 { return none }
     let slots = brewing_slots(tags)
     let ingredient = slots[3] else return none
     var next = hint.copy()
-    if not is_brewable(loot, slots, mut next) { return none }
+    if not is_brewable(loot, slots, mut next, said) { return none }
     var bottles = JavaHashMap<String, Tag>()
     var recipes = JavaHashMap<String, Tag>()
     var results = JavaHashMap<String, Tag>()
     for i in 0usize..3 {
-        let bottle = slots[i] else continue
-        bottles.insert("{i}", bottle.copy())
-        let r = cached_brewing(loot, slots[i].copy(), slots[3].copy(), mut next) else continue
-        recipes.insert("{i}", Tag.Str(loot.brewing[r].id.copy()))
+        if let bottle = slots[i] { bottles.insert("{i}", bottle.copy()) }
+        let by = cached_brewing(loot, slots[i].copy(), slots[3].copy(), mut next, said) else continue
+        recipes.insert("{i}", Tag.Str(by.id(loot)))
         if not finishing { continue }
         var warned = List<String>()
-        if let result = template_created(loot.items, loot.brewing[r].output.copy(), mut warned) {
+        if let result = template_created(loot.items, by.output(loot), mut warned) {
             results.insert("{i}", result)
         }
     }
@@ -137,7 +174,17 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
                 // (CAL-678).
                 var params = container_params(shared.value, state, x, y, z, saved.copy())
                 level.give_lent_loot(mut params, none)
-                fuel = if c.contains("uses") { context_number(f, mut level, shared.value, params, c["uses"]) } else { 0 }
+                let uses = if c.contains("uses") { context_number(f, mut level, shared.value, params, c["uses"]) } else { 0 }
+                var takes = true
+                var refused_fuel = false
+                fuel = uses
+                if level.asks_work(WorkAsk.BrewFuel) {
+                    let said = level.ask_work(WorkAsk.BrewFuel, x, y, z, asked_of(["item"], [some(s.copy())], ["power"], [uses], ["consume"]))
+                    refused_fuel = said.cancelled
+                    fuel = if refused_fuel { 0 } else { said.int("power", uses).max(0) }
+                    takes = said.flag("consume", true) and not refused_fuel
+                }
+                if refused_fuel { return try shown_bottles(f, mut level, state, x, y, z, slots, keep) }
                 total_fuel = fuel
                 var now_tags = tags.copy()
                 now_tags.insert(String("Fuel"), Tag.Int(fuel))
@@ -145,7 +192,9 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
                 let fuelled = container_params(shared.value, state, x, y, z, Tag.Compound(now_tags))
                 speed = if c.contains("speed_multiplier") { context_speed(f, mut level, shared.value, fuelled, c["speed_multiplier"]) } else { 1.0f32 }
                 let left = with_count(s.copy(), count_of(some(s.copy())) - 1)
-                if let r = crafting_remainder(some(s.copy()), shared.value.items) {
+                if not takes {
+                    // A plugin leaves the fuel there.
+                } else if let r = crafting_remainder(some(s.copy()), shared.value.items) {
                     if left == none {
                         slots[4] = some(r)
                     } else {
@@ -160,8 +209,11 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
             }
         }
     }
+    // One that's about to be done brews what plugins were told it will.
+    if decision == none { keep = ask_mixes(mut level, shared.value, slots, x, y, z, keep, brew_time == 1 or brew_time == 2) }
+    let answers = keep.said.copy()
     var hint = keep.hint.copy()
-    let brewable = is_brewable(shared.value, slots, mut hint)
+    let brewable = is_brewable(shared.value, slots, mut hint, answers)
     if brew_time > 0 {
         brew_time -= 1
         if brew_time == 0 and brewable {
@@ -169,11 +221,11 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
                 if vote.cancelled {
                     keep.refused = some((shared.value.epoch, policy_epoch, batch_inputs(slots)))
                 } else {
-                    brew(mut level, shared.value, mut slots, x, y, z, mut hint, vote.results.copy())
+                    brew(mut level, shared.value, mut slots, x, y, z, mut hint, vote.results.copy(), answers)
                     stacks_changed = true
                 }
             } else {
-                brew(mut level, shared.value, mut slots, x, y, z, mut hint, none)
+                brew(mut level, shared.value, mut slots, x, y, z, mut hint, none, answers)
                 stacks_changed = true
             }
         } else if not brewable or keep.ingredient != some(item_of(slots[3].copy())) {
@@ -185,6 +237,11 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         fuel -= 1
         brew_time = i32.saturate(f64(400.0f32 / s).ceil())
         total_brew = brew_time
+        if level.asks_work(WorkAsk.BlockCook) {
+            let said = level.ask_aside(WorkAsk.BlockCook, x, y, z, cook_fields("brewing_start", slots[3].copy() ?? Tag.End, none, String(), 3, brew_time), false)
+            total_brew = said.int("total", total_brew).max(1)
+            brew_time = said.int("ticks", brew_time).max(1)
+        }
         keep.ingredient = some(item_of(slots[3].copy()))
         changed = true
     }
@@ -206,6 +263,78 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         try update_output_signal(f, mut level, block, x, y, z)
     }
     return try shown_bottles(f, mut level, state, x, y, z, slots, keep)
+}
+
+// `kept` with what plugins say of what the stand holds, where one has a mix that leaves that to it
+// (CAL-2835): of the ingredient first, and of the bottles where that's right. What a stand holds is
+// looked at every tick, so an answer is good for a second, and as long as the stack's the same. An
+// ingredient the slot wouldn't let in isn't asked about, as it brews nothing. A place without a bottle
+// is asked about too once a brew's `ending`, as Paper fills one that's taken.
+fn ask_mixes<L: BlockLevel>(level: mut L, loot: Loot, slots: List<Tag?>, x: i32, y: i32, z: i32, kept: own BrewingState, ending: bool) -> BrewingState {
+    var keep = kept
+    if not loot.mixes.any(|m| m.asks_input or m.asks_reagent) {
+        if not keep.said.is_empty() { keep.said = [] }
+        return keep
+    }
+    keep.good_for -= 1
+    let before = if keep.good_for > 0 { keep.said.copy() } else { [] }
+    if before.is_empty() { keep.good_for = ANSWERS_FOR }
+    var said = List<MixAnswer>()
+    if let ingredient = slots[3] {
+        if is_reagent(loot, some(ingredient.copy())) and (slots[0] != none or slots[1] != none or slots[2] != none) {
+            for m in (0..loot.mixes.len()).rev() {
+                let id = loot.mixes[m].recipe.id.copy()
+                let right = if loot.mixes[m].asks_reagent { mix_takes(mut level, id, true, ingredient, x, y, z, before, mut said) } else { loot.mixes[m].recipe.reagent.test(some(ingredient.copy())) }
+                if not right or not loot.mixes[m].asks_input { continue }
+                for i in 0usize..3 {
+                    if slots[i] == none and not ending { continue }
+                    _ = mix_takes(mut level, id, false, slots[i].copy() ?? Tag.End, x, y, z, before, mut said)
+                }
+            }
+        }
+    }
+    keep.said = said
+    return keep
+}
+
+// Whether the mix `mix`'s plugin takes `stack`, by what it said `before` or by asking it. It's
+// asked of one and not of however many there are, and nothing's `Tag.End`.
+fn mix_takes<L: BlockLevel>(level: mut L, mix: String, ingredient: bool, stack: Tag, x: i32, y: i32, z: i32, before: List<MixAnswer>, said: mut List<MixAnswer>) -> bool {
+    if let had = answer(said, mix, ingredient, some(stack.copy())) { return had }
+    var takes = false
+    if let had = answer(before, mix, ingredient, some(stack.copy())) {
+        takes = had
+    } else if level.asks_work(WorkAsk.BrewMix) {
+        var fields = asked_of(["item"], [if stack == Tag.End { none } else { some(stack.copy()) }], [], [], [])
+        fields.insert(String("mix"), Tag.Str(mix.copy()))
+        fields.insert(String("ingredient"), Tag.Byte(if ingredient { 1i8 } else { 0i8 }))
+        fields.insert(String("takes"), Tag.Byte(0i8))
+        takes = level.ask_aside(WorkAsk.BrewMix, x, y, z, fields, false).flag("takes", false)
+    }
+    said.push(MixAnswer { mix: mix.copy(), ingredient: ingredient, stack: with_count(stack.copy(), 1) ?? stack.copy(), takes: takes })
+    return takes
+}
+
+fn answer(said: List<MixAnswer>, mix: String, ingredient: bool, stack: Tag?) -> bool? {
+    if said.is_empty() { return none }
+    let given = stack.copy() ?? Tag.End
+    let one = with_count(given.copy(), 1) ?? given
+    for a in said {
+        if a.mix == mix and a.ingredient == ingredient and a.stack.java_equals(one) { return some(a.takes) }
+    }
+    return none
+}
+
+// The last added of the plugins' mixes that takes `bottle` and `reagent`, as Paper has it.
+fn mix_for(loot: Loot, bottle: Tag?, reagent: Tag?, said: List<MixAnswer>) -> usize? {
+    for at in (0..loot.mixes.len()).rev() {
+        let id = loot.mixes[at].recipe.id.copy()
+        let has_reagent = if loot.mixes[at].asks_reagent { answer(said, id, true, reagent.copy()) ?? false } else { loot.mixes[at].recipe.reagent.test(reagent.copy()) }
+        if not has_reagent { continue }
+        let has_bottle = if loot.mixes[at].asks_input { answer(said, id, false, bottle.copy()) ?? false } else { loot.mixes[at].recipe.input.test(bottle.copy()) }
+        if has_bottle { return some(at) }
+    }
+    return none
 }
 
 // The bottles the brewing stand at x, y, z shows, `has_bottle_0` to `_2`, set with flags 2 where
@@ -231,7 +360,8 @@ fn shown_bottles<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32
 }
 
 /// Whether `stack`'s item is a brewing reagent, as the property set `BREWING_REAGENTS` holds it:
-/// a reagent of one of the world's brewing recipes.
+/// a reagent of one of the world's brewing recipes, or of a plugin's mix. Only the item counts, also
+/// where a mix takes some stacks of it or asks its plugin, as on Paper (CAL-2835).
 pub fn is_reagent(loot: Loot, stack: Tag?) -> bool {
     let item = item_of(stack.copy())
     for r in loot.brewing {
@@ -239,7 +369,7 @@ pub fn is_reagent(loot: Loot, stack: Tag?) -> bool {
             return true
         }
     }
-    return false
+    return loot.mixes.any(|m| m.recipe.reagent.items.contains(item))
 }
 
 /// The first of the world's brewing recipes, by its place, that brews `bottle` with `reagent`,
@@ -264,9 +394,13 @@ fn brews(loot: Loot, i: usize, bottle: Tag?, reagent: Tag?) -> bool {
 
 // `quickCheck.getRecipeFor` (CAL-711): the recipe the stand last found, `hint`, by its ID, where
 // it brews `bottle` with `reagent`, as `getRecipeFor` with a recipe hint tries it first; else
-// `brewing_for`'s; what it finds kept as the hint, `lastRecipe`.
-fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?) -> usize? {
+// `brewing_for`'s; what it finds kept as the hint, `lastRecipe`. A plugin's mix comes before any
+// recipe, and is no hint.
+fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?, said: List<MixAnswer>) -> Brews? {
     var found: usize? = none
+    if not loot.mixes.is_empty() and count_of(reagent.copy()) > 0 {
+        if let i = mix_for(loot, bottle.copy(), reagent.copy(), said) { return some(Brews.Mix(i)) }
+    }
     if count_of(bottle.copy()) > 0 and count_of(reagent.copy()) > 0 {
         if let h = hint.copy() {
             for i in 0..loot.brewing.len() {
@@ -282,10 +416,9 @@ fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?) ->
     if found == none {
         found = brewing_for(loot, bottle, reagent)
     }
-    if let r = found {
-        hint = some(loot.brewing[r].id.copy())
-    }
-    return found
+    let r = found else return none
+    hint = some(loot.brewing[r].id.copy())
+    return some(Brews.Recipe(r))
 }
 
 /// `PotionsPredicate.matches` of the predicate `p` against `contents`, a stack's
@@ -324,12 +457,12 @@ fn potion_ingredient(loot: Loot, ingredient: Ingredient, potions: Tag?, stack: T
 
 // `isBrewable`: a reagent the world's brewing recipes take, `BREWING_REAGENTS`, and a bottle a
 // recipe brews with it, each found by the stand's `quickCheck`, `hint` (CAL-711).
-fn is_brewable(loot: Loot, slots: List<Tag?>, hint: mut String?) -> bool {
+fn is_brewable(loot: Loot, slots: List<Tag?>, hint: mut String?, said: List<MixAnswer>) -> bool {
     if count_of(slots[3].copy()) <= 0 or not is_reagent(loot, slots[3].copy()) {
         return false
     }
     for dest in 0usize..3 {
-        if count_of(slots[dest].copy()) > 0 and cached_brewing(loot, slots[dest].copy(), slots[3].copy(), mut hint) != none {
+        if count_of(slots[dest].copy()) > 0 and cached_brewing(loot, slots[dest].copy(), slots[3].copy(), mut hint, said) != none {
             return true
         }
     }
@@ -340,14 +473,14 @@ fn is_brewable(loot: Loot, slots: List<Tag?>, hint: mut String?) -> bool {
 // `quickCheck`, `hint` (CAL-711), `assemble`, its output made a stack, else left; one of the
 // reagent used up, what its item leaves taking its place, else dropped; then the level event
 // 1035 for everyone.
-fn brew<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, loot: Loot, slots: mut List<Tag?>, x: i32, y: i32, z: i32, hint: mut String?, edits: JavaHashMap<String, Tag>?) {
+fn brew<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, loot: Loot, slots: mut List<Tag?>, x: i32, y: i32, z: i32, hint: mut String?, edits: JavaHashMap<String, Tag>?, said: List<MixAnswer>) {
     let reagent = slots[3].copy()
     for dest in 0usize..3 {
-        if let r = cached_brewing(loot, slots[dest].copy(), reagent.copy(), mut hint) {
+        if let by = cached_brewing(loot, slots[dest].copy(), reagent.copy(), mut hint, said) {
             // Nothing where its output isn't valid, `ItemStackTemplate.create` (CAL-1088), warned
             // of (CAL-1201).
             var warned = List<String>()
-            slots[dest] = template_created(loot.items, loot.brewing[r].output.copy(), mut warned)
+            slots[dest] = template_created(loot.items, by.output(loot), mut warned)
             if let results = edits {
                 if let stack = results.find("{dest}") { slots[dest] = some(stack.copy()) }
             }

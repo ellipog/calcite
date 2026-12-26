@@ -1,0 +1,617 @@
+module jrt.url_loaders
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, signed, unsigned}
+import jrt.classes.{ARRAY_DEQUE, BYTE_ARRAY, CLASS_NOT_FOUND_EXCEPTION, FACTORY_URLCLASS_LOADER, FILE_NOT_FOUND_EXCEPTION, IOEXCEPTION, OPENED_JAR, PLATFORM_CLASS_LOADER, URL, URLCLASS_LOADER, URLCLASS_PATH, URL_ARRAY}
+import jrt.data.{Data}
+import jrt.files.{disk_file_info, disk_read_file, host_path}
+import jrt.jar_marks.{marks}
+import jrt.loaders.{enumeration, stand_for, standing_for, system_loader}
+import jrt.lists
+import jrt.mirrors.{elements}
+import jrt.net.{TEXT, open_url}
+import jrt.queues
+import jrt.reflection.{class_called}
+import jrt.sources.{NUMBER, PARENT, SERVERS, class_from, class_seen, held_by, jar_address, jars_seen, number_of_loader, own_rules, plugin_count}
+import jrt.vm.{Loading, Vm}
+import jrt.zip_format.{Entry, content, directory, entry_named, place_of}
+import std.url.{decode as percent_decode}
+
+// `URLClassLoader`, and any other loader that a plugin makes: they find the classes of jars that the plugin opens
+// as it runs. It has them in its own jar, or it downloaded them. No code is made from such a jar: the converter
+// had the same one, and its classes were converted with the plugin. `jrt.jar_marks` tells whether a jar is one of
+// those, by the list of files at its end, and one that isn't is said in the log.
+//
+// Like Java's, a loader asks the one above it first, and then looks in its jars in order, and opens each when it
+// comes to it. A plugin can change the lists of them itself, through `Unsafe`, and many that load libraries do.
+//
+// In Java two loaders with the same jar each have its classes, with static fields of their own. Here they share
+// them, and the classes say they're from the first.
+
+const NAME: usize = 1
+/// The place of a loader's URLClassPath.
+const UCP: usize = 2
+
+// A URLClassPath's.
+const ALL: usize = 0
+const UNOPENED: usize = 1
+const OPENED: usize = 2
+const LOOKED_AT: usize = 3
+const CLOSED: usize = 0
+
+// An opened jar's.
+const ADDRESS: usize = 0
+const PATH: usize = 1
+const WHOLE: usize = 2
+const HELD: usize = 0
+const MOVED: usize = 1
+const IS_FOLDER: usize = 2
+
+// What the rest of the library calls once there's such a loader.
+fn parts() -> Loading {
+    return Loading { load, load_resolved, steps, find, seen, added, jars: jars_with, content: content_of, address: address_in, is_closed }
+}
+
+fn is_closed(vm: Vm, loader: Ref) -> bool {
+    let path = path_so_far(vm, loader)
+    return path != NULL and vm.peek_i(path, CLOSED) != 0
+}
+
+// The URLClassPath a loader has by now, or null. One that isn't a URLClassLoader never has any.
+fn path_so_far(vm: Vm, loader: Ref) -> Ref {
+    return if vm.extends(vm.class_at(loader), URLCLASS_LOADER) { vm.peek_r(loader, UCP) } else { NULL }
+}
+
+// The loader's URLClassPath. A plugin's own loader has its jar in it, and the one for its libraries has those.
+fn class_path(vm: mut Vm, loader: Ref) -> Ref ! Thrown {
+    let had = vm.peek_r(loader, UCP)
+    if had != NULL {
+        return had
+    }
+    vm.loading = some(parts())
+    let made = vm.new_object(URLCLASS_PATH)
+    vm.put_r(loader, UCP, made)
+    let number = vm.peek_i(loader, NUMBER) - 1
+    var there: List<Ref> = []
+    if number >= 0 and held_by(vm, number) == none {
+        for source in jars_seen(vm, number) {
+            if source < plugin_count(vm) or (number % 2 == 1 and vm.libraries[usize.wrap(source - plugin_count(vm))].1 >= 0) {
+                let url = vm.new_object(URL)
+                let address = jar_address(vm, source)
+                try open_url(mut vm, url, address)
+                there.push(url)
+            }
+        }
+    }
+    let all = vm.new_list(there)
+    vm.put_r(made, ALL, all)
+    let unopened = vm.new_object(ARRAY_DEQUE)
+    queues.init(mut vm, unopened)
+    vm.put_r(made, UNOPENED, unopened)
+    let open_ones = vm.new_list([])
+    vm.put_r(made, OPENED, open_ones)
+    return made
+}
+
+fn add_url(vm: mut Vm, loader: Ref, url: Ref) ! Thrown {
+    let path = try class_path(mut vm, loader)
+    if url == NULL or vm.peek_i(path, CLOSED) != 0 {
+        return
+    }
+    // One it has already doesn't count, whether it was found there or not.
+    let address = try vm.text(vm.peek_r(url, TEXT))
+    let all = vm.peek_r(path, ALL)
+    for had in try vm.items(all) {
+        if had != NULL and (try vm.text(vm.peek_r(had, TEXT))) == address {
+            return
+        }
+    }
+    _ = try lists.add(mut vm, all, url)
+    let unopened = vm.peek_r(path, UNOPENED)
+    try queues.add_last(mut vm, unopened, url)
+    // What a plugin's own code calls was found when it was converted, so the jar may never be opened for it.
+    if address.contains("-SNAPSHOT") {
+        try look_at_build(mut vm, loader, url)
+    }
+}
+
+// A library whose author can put a newer build in its place: whether the jar that's there is the one the plugin was
+// converted with, said once for each. One that isn't there yet is looked at when it's opened.
+fn look_at_build(vm: mut Vm, loader: Ref, url: Ref) ! Thrown {
+    let path = vm.peek_r(loader, UCP)
+    var seen_so_far = vm.peek_r(path, LOOKED_AT)
+    if seen_so_far == NULL {
+        seen_so_far = vm.new_list([])
+        vm.put_r(path, LOOKED_AT, seen_so_far)
+    }
+    if (try vm.items(seen_so_far)).contains(url) {
+        return
+    }
+    let (at, is_folder) = (try place(vm, url)) else return
+    if is_folder {
+        return
+    }
+    let ok(bytes) = disk_read_file(vm, at) else return
+    let ok((entries, _)) = directory(bytes) else return
+    _ = try lists.add(mut vm, seen_so_far, url)
+    if let h = recognised(vm, loader, entries) {
+        if vm.held[h].library >= 0 and vm.held[h].mark != 0 and vm.held[h].mark != marks(entries).0 {
+            vm.host.log("WARN", "A plugin loads {at}, and its author has put another file in that one's place since the plugin was converted. The plugin has the classes of the older one. Convert it again to have the new ones.")
+        }
+    } else if entries.any(|e| e.name.ends_with(".class")) {
+        vm.host.log("WARN", "A plugin loads {at}, which it wasn't converted with, so the classes in it aren't there. Its author can put another file in that one's place at any time. Convert the plugin again to have the new one.")
+    }
+}
+
+fn begin(vm: mut Vm, this: Ref, urls: Ref, parent: Ref) ! Thrown {
+    vm.put_r(this, PARENT, parent)
+    try vm.not_null(urls)
+    _ = try class_path(mut vm, this)
+    for url in try elements(vm, urls) {
+        try vm.not_null(url)
+        try add_url(mut vm, this, url)
+    }
+}
+
+// One that isn't a `URLClassLoader` has no jars, only what its own `findClass` or `loadClass` gives.
+
+//@ java/lang/ClassLoader.<init>()V
+//@ java/security/SecureClassLoader.<init>()V
+pub fn plain_init(vm: mut Vm, this: Ref) {
+    let parent = system_loader(mut vm)
+    plain_init_under(mut vm, this, parent)
+}
+
+//@ java/lang/ClassLoader.<init>(Ljava/lang/ClassLoader;)V
+//@ java/security/SecureClassLoader.<init>(Ljava/lang/ClassLoader;)V
+pub fn plain_init_under(vm: mut Vm, this: Ref, parent: Ref) {
+    vm.loading = some(parts())
+    vm.put_r(this, PARENT, parent)
+}
+
+//@ java/lang/ClassLoader.<init>(Ljava/lang/String;Ljava/lang/ClassLoader;)V
+//@ java/security/SecureClassLoader.<init>(Ljava/lang/String;Ljava/lang/ClassLoader;)V
+pub fn plain_init_named(vm: mut Vm, this: Ref, name: Ref, parent: Ref) {
+    vm.put_r(this, NAME, name)
+    plain_init_under(mut vm, this, parent)
+}
+
+//@ java/net/URLClassLoader.<init>([Ljava/net/URL;)V
+pub fn init(vm: mut Vm, this: Ref, urls: Ref) ! Thrown {
+    let parent = system_loader(mut vm)
+    try begin(mut vm, this, urls, parent)
+}
+
+//@ java/net/URLClassLoader.<init>([Ljava/net/URL;Ljava/lang/ClassLoader;)V
+pub fn init_under(vm: mut Vm, this: Ref, urls: Ref, parent: Ref) ! Thrown {
+    try begin(mut vm, this, urls, parent)
+}
+
+//@ java/net/URLClassLoader.<init>(Ljava/lang/String;[Ljava/net/URL;Ljava/lang/ClassLoader;)V
+pub fn init_named(vm: mut Vm, this: Ref, name: Ref, urls: Ref, parent: Ref) ! Thrown {
+    vm.put_r(this, NAME, name)
+    try begin(mut vm, this, urls, parent)
+}
+
+//@ java/net/URLClassLoader.newInstance([Ljava/net/URL;Ljava/lang/ClassLoader;)Ljava/net/URLClassLoader;
+pub fn new_under(vm: mut Vm, urls: Ref, parent: Ref) -> Ref ! Thrown {
+    let made = vm.new_object(FACTORY_URLCLASS_LOADER)
+    try begin(mut vm, made, urls, parent)
+    return made
+}
+
+//@ java/net/URLClassLoader.newInstance([Ljava/net/URL;)Ljava/net/URLClassLoader;
+pub fn new_plain(vm: mut Vm, urls: Ref) -> Ref ! Thrown {
+    let parent = system_loader(mut vm)
+    return try new_under(mut vm, urls, parent)
+}
+
+//@ java/net/URLClassLoader.addURL(Ljava/net/URL;)V
+pub fn give_url(vm: mut Vm, this: Ref, url: Ref) ! Thrown {
+    try vm.not_null(this)
+    try add_url(mut vm, this, url)
+}
+
+// Libraries that add a jar to a plugin's own loader take these, since `addURL` isn't for everybody.
+
+//@ java/net/URLClassLoader.ucp:Ljdk/internal/loader/URLClassPath;
+pub fn its_class_path(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try class_path(mut vm, this)
+}
+
+//@ jdk/internal/loader/URLClassPath.path:Ljava/util/ArrayList;
+pub fn its_path(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ALL)
+}
+
+//@ jdk/internal/loader/URLClassPath.unopenedUrls:Ljava/util/ArrayDeque;
+pub fn its_unopened(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, UNOPENED)
+}
+
+//@ java/net/URLClassLoader.getURLs()[Ljava/net/URL;
+pub fn get_urls(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let path = try class_path(mut vm, this)
+    let all = try vm.items(vm.peek_r(path, ALL))
+    return vm.new_array_of(URL_ARRAY, all)
+}
+
+/// It has no files after that and opens no more jars. The classes it found are still there, and here also
+/// the others in the jars it had open.
+//@ java/net/URLClassLoader.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let path = try class_path(mut vm, this)
+    vm.put_i(path, CLOSED, 1)
+    let unopened = vm.peek_r(path, UNOPENED)
+    try queues.clear(mut vm, unopened)
+}
+
+// The jars.
+
+// Where on the disk a URL is, as the host has the path, and whether it's a folder. None for one elsewhere.
+fn place(vm: Vm, url: Ref) -> (String, bool)? ! Thrown {
+    var address = try vm.text(vm.peek_r(url, TEXT))
+    if address.starts_with("jar:") and address.ends_with("!/") {
+        address = address[4..address.len() - 2].copy()
+    }
+    let path = file_in_address(address) else return none
+    return some((host_path(vm, path), path.ends_with("/")))
+}
+
+// The path of `file:/a%20b`, `file:///a b` or `file://localhost/a`.
+fn file_in_address(address: String) -> String? {
+    if not address.starts_with("file:") {
+        return none
+    }
+    var path = address[5..].copy()
+    if path.starts_with("//") {
+        path = path[2..].trim_prefix("localhost").copy()
+    }
+    path = path[..path.find("?") ?? (path.find("#") ?? path.len())].copy()
+    return some(percent_decode(path))
+}
+
+// The jar number `at` that the loader looks in, opened if it comes to it now, or null after the last one.
+fn opened(vm: mut Vm, loader: Ref, at: usize) -> Ref ! Thrown {
+    let path = path_so_far(vm, loader)
+    if path == NULL {
+        return NULL
+    }
+    loop {
+        let had = try vm.items(vm.peek_r(path, OPENED))
+        if at < had.len() {
+            return had[at]
+        }
+        let unopened = vm.peek_r(path, UNOPENED)
+        let url = try queues.poll(mut vm, unopened)
+        if url == NULL {
+            return NULL
+        }
+        // One that isn't there or is no jar is passed over, and not looked for again.
+        let made = try open(mut vm, loader, url)
+        if made != NULL {
+            let all = vm.peek_r(path, OPENED)
+            _ = try lists.add(mut vm, all, made)
+        }
+    }
+}
+
+fn open(vm: mut Vm, loader: Ref, url: Ref) -> Ref ! Thrown {
+    let (at, is_folder) = (try place(vm, url)) else {
+        vm.host.log("WARN", "A plugin wants to load classes from {try vm.text(vm.peek_r(url, TEXT))}. Calcite only takes those from files, so none of them are there.")
+        return NULL
+    }
+    let info = disk_file_info(vm, at) else return NULL
+    let made = vm.new_object(OPENED_JAR)
+    let address = try vm.text(vm.peek_r(url, TEXT))
+    let shown = vm.new_text(if address.starts_with("jar:") { address[4..address.len() - 2].copy() } else { address })
+    vm.put_r(made, ADDRESS, shown)
+    let where_at = vm.new_text(at.copy())
+    vm.put_r(made, PATH, where_at)
+    if is_folder {
+        vm.put_i(made, IS_FOLDER, 1)
+        return if info.is_folder { made } else { NULL }
+    }
+    let ok(bytes) = disk_read_file(vm, at) else return NULL
+    let ok(list) = place_of(bytes) else return NULL
+    let ok((entries, _)) = directory(bytes) else return NULL
+    vm.set_data(made, Data.Bytes(signed(bytes[list.from..list.to])))
+    vm.put_i(made, MOVED, i32.wrap(list.moved))
+    if at.starts_with("/tmp/") {
+        let whole = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(bytes)))
+        vm.put_r(made, WHOLE, whole)
+    }
+    let is_build = at.contains("-SNAPSHOT")
+    if is_build {
+        try look_at_build(mut vm, loader, url)
+    }
+    if let h = recognised(vm, loader, entries) {
+        if vm.held[h].library >= 0 {
+            vm.put_i(made, HELD, i32.wrap(h) + 1)
+            vm.held[h].path = at
+            let number = plugin_count(vm) * 2 + i32.wrap(h)
+            try stand_for(mut vm, number, loader)
+        } else if vm.held[h].library < -1 {
+            vm.host.log("WARN", "A plugin loads {at}, whose licence doesn't let it be in a converted plugin, so the classes in it aren't there.")
+        }
+    } else if not is_build and entries.any(|e| e.name.ends_with(".class")) and not makes_classes(entries) and not is_libbys(entries) {
+        vm.host.log("WARN", "A plugin loads {at}, which wasn't converted with it, so the classes in it aren't there. Convert the plugin again with `--libraries` and the folder that file is in.")
+    }
+    return made
+}
+
+// Whether it's a library that makes classes as it runs. Those are left out on purpose, and the converter has said so.
+fn makes_classes(entries: List<Entry>) -> bool {
+    return entries.any(|e| e.name.ends_with("bytebuddy/ByteBuddy.class") or e.name.ends_with("javassist/ClassPool.class") or e.name.ends_with("cglib/proxy/Enhancer.class"))
+}
+
+// Whether it's the one libby asks which libraries one needs: `jrt.libby` is in its place.
+fn is_libbys(entries: List<Entry>) -> bool {
+    return entries.any(|e| e.name == "com/alessiodp/libby/maven/resolver/TransitiveDependencyCollector.class")
+}
+
+// Which of the jars that were converted it is. Two plugins can each have the same one.
+fn recognised(vm: Vm, loader: Ref, entries: List<Entry>) -> usize? {
+    let (mark, names, ends) = marks(entries)
+    let plugin = plugin_behind(vm, loader)
+    for by in 0..3 {
+        for others in [false, true] {
+            for (i, h) in vm.held.enumerate() {
+                let is_it = match by {
+                    0 => h.mark == mark,
+                    1 => h.names == names,
+                    _ => h.ends != 0 and h.ends == ends,
+                }
+                if (h.plugin != plugin) == others and is_it {
+                    return some(i)
+                }
+            }
+        }
+    }
+    return none
+}
+
+// The plugin that made a loader: whose class it is, or the plugin's loader above it.
+fn plugin_behind(vm: Vm, loader: Ref) -> i32 {
+    let source = vm.source_of(vm.class_at(loader))
+    if source >= 0 and source < plugin_count(vm) {
+        return source
+    }
+    let number = number_of_loader(vm, loader)
+    if let at = held_by(vm, number) {
+        return vm.held[at].plugin
+    }
+    return if number >= 0 { number / 2 } else { 0 }
+}
+
+fn has(vm: Vm, jar: Ref, name: String) -> bool {
+    if vm.peek_i(jar, IS_FOLDER) != 0 {
+        let at = if let ok(path) = vm.text(vm.peek_r(jar, PATH)) { path } else { String() }
+        return disk_file_info(vm, "{at.trim_suffix("/")}/{name}") != none
+    }
+    return entry_in(vm, jar, name) != none
+}
+
+fn entry_in(vm: Vm, jar: Ref, name: String) -> Entry? {
+    if let Bytes(list) = vm.objects[jar.page()].value[jar.slot()].data {
+        return entry_named(unsigned(list), usize.wrap(vm.peek_i(jar, MOVED)), name)
+    }
+    return none
+}
+
+/// The jars it was given with a file called `name`, in order.
+fn jars_with(vm: mut Vm, loader: Ref, name: String) -> List<Ref> {
+    var out: List<Ref> = []
+    if is_closed(vm, loader) {
+        return out
+    }
+    var i: usize = 0
+    while let ok(jar) = opened(mut vm, loader, i) {
+        if jar == NULL {
+            break
+        }
+        if has(vm, jar, name) {
+            out.push(jar)
+        }
+        i += 1
+    }
+    return out
+}
+
+fn read_failure(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(IOEXCEPTION, why)
+}
+
+/// A file in one of them.
+fn content_of(vm: mut Vm, jar: Ref, name: String) -> List<u8> ! Thrown {
+    let at = try vm.text(vm.peek_r(jar, PATH))
+    if vm.peek_i(jar, IS_FOLDER) != 0 {
+        return try read_file(mut vm, "{at.trim_suffix("/")}/{name}")
+    }
+    let e = entry_in(vm, jar, name) else fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "JAR entry {name} not found in {at}")
+    let whole = vm.peek_r(jar, WHOLE)
+    let bytes = if whole != NULL { try byte_array(vm, whole) } else { try read_file(mut vm, at) }
+    match content(bytes, e) {
+        ok(all) => return all,
+        err(why) => fail read_failure(mut vm, why),
+    }
+}
+
+fn read_file(vm: mut Vm, at: String) -> List<u8> ! Thrown {
+    let ok(bytes) = disk_read_file(vm, at) else fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{at} (No such file or directory)")
+    return bytes
+}
+
+fn address_in(vm: Vm, jar: Ref, name: String) -> String {
+    let address = if let ok(text) = vm.text(vm.peek_r(jar, ADDRESS)) { text } else { String() }
+    return if vm.peek_i(jar, IS_FOLDER) != 0 { "{address}{name}" } else { "jar:{address}!/{name}" }
+}
+
+// The classes.
+
+// The class called `name` in the jars the loader was given.
+fn in_jars(vm: mut Vm, loader: Ref, name: String) -> i32? {
+    var i: usize = 0
+    while let ok(jar) = opened(mut vm, loader, i) {
+        if jar == NULL {
+            break
+        }
+        i += 1
+        let held = vm.peek_i(jar, HELD)
+        if held > 0 {
+            let number = plugin_count(vm) * 2 + held - 1
+            if let class = class_from(mut vm, number, name) {
+                return some(class)
+            }
+        }
+        if has(vm, jar, "{name}.class") {
+            // The converter takes the server's class where that has one too.
+            return class_seen(mut vm, SERVERS, name)
+        }
+    }
+    return none
+}
+
+/// The class a loader finds, if nobody has written another `loadClass` or `findClass` for it.
+fn find(vm: mut Vm, loader: Ref, name: String) -> i32? {
+    if own_rules(vm, loader) == none {
+        if loader == NULL or vm.class_at(loader) == PLATFORM_CLASS_LOADER {
+            return if is_javas(name) { class_seen(mut vm, SERVERS, name) } else { none }
+        }
+        let number = number_of_loader(vm, loader)
+        return class_seen(mut vm, number, name)
+    }
+    let above = vm.peek_r(loader, PARENT)
+    if let class = find(mut vm, above, name) {
+        return some(class)
+    }
+    return in_jars(mut vm, loader, name)
+}
+
+// Whether Java comes with a class of that name. Its own loaders find no others.
+fn is_javas(name: String) -> bool {
+    return ["java/", "javax/", "jdk/", "sun/", "com/sun/", "org/w3c/dom/", "org/xml/sax/", "org/ietf/jgss/"].any(|p| name.starts_with(p))
+}
+
+/// What code of the jar that the loader numbered `number` stands for finds.
+fn seen(vm: mut Vm, number: i32, name: String) -> i32? {
+    let loader = standing_for(mut vm, number)
+    if loader != NULL and own_rules(vm, loader) != none {
+        return find(mut vm, loader, name)
+    }
+    // Code that's there without a loader: it finds what its plugin does, and the plugin's other jars.
+    let at = held_by(vm, number) else return none
+    let plugin = vm.held[at].plugin
+    if let class = class_seen(mut vm, plugin * 2, name) {
+        return some(class)
+    }
+    if let class = class_from(mut vm, number, name) {
+        return some(class)
+    }
+    let first = plugin_count(vm) * 2
+    for i in 0..vm.held.len() {
+        if vm.held[i].plugin == plugin {
+            if let class = class_from(mut vm, first + i32.wrap(i), name) {
+                return some(class)
+            }
+        }
+    }
+    return none
+}
+
+/// What the jars have that were given to the loader numbered `number`, a plugin's own.
+fn added(vm: mut Vm, number: i32, name: String) -> i32? {
+    let loader = standing_for(mut vm, number)
+    return if loader == NULL { none } else { in_jars(mut vm, loader, name) }
+}
+
+// `loadClass` of a loader that the plugin made. Java's asks the one above it, and then its own `findClass`. The
+// plugin can have another of each.
+fn load(vm: mut Vm, loader: Ref, name: Ref) -> Ref ! Thrown {
+    return try (vm.hooks.load_class)(mut vm, loader, name)
+}
+
+fn load_resolved(vm: mut Vm, loader: Ref, name: Ref) -> Ref ! Thrown {
+    return try (vm.hooks.load_class_resolved)(mut vm, loader, name, 0)
+}
+
+fn steps(vm: mut Vm, loader: Ref, name: Ref) -> Ref ! Thrown {
+    let text = (try vm.text(name)).replace(".", "/")
+    let above = vm.peek_r(loader, PARENT)
+    if own_rules(vm, above) == none {
+        if let class = find(mut vm, above, text) {
+            return vm.class_object(class)
+        }
+    } else {
+        match (vm.hooks.load_class_resolved)(mut vm, above, name, 0) {
+            ok(class) => return class,
+            err(e) => {
+                let thrown = try vm.landed(e)
+                if not vm.is_a(thrown, CLASS_NOT_FOUND_EXCEPTION) {
+                    fail Thrown.Ex(thrown)
+                }
+            },
+        }
+    }
+    return try (vm.hooks.find_class)(mut vm, loader, name)
+}
+
+//@ java/net/URLClassLoader.findClass(Ljava/lang/String;)Ljava/lang/Class;
+pub fn find_class(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(name)
+    if vm.peek_i(this, NUMBER) > 0 {
+        let number = vm.peek_i(this, NUMBER) - 1
+        if let class = class_called(mut vm, number, text) {
+            return vm.class_object(class)
+        }
+    } else if not text.contains("/") {
+        if let class = in_jars(mut vm, this, text.replace(".", "/")) {
+            return vm.class_object(class)
+        }
+    }
+    fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, text)
+}
+
+// The files that are its own and not from the loaders above it.
+fn own_files(vm: mut Vm, this: Ref, name: String) -> List<Ref> ! Thrown {
+    var all: List<String> = []
+    let number = vm.peek_i(this, NUMBER) - 1
+    if number >= 0 and held_by(vm, number) == none {
+        for source in jars_seen(vm, number) {
+            let is_its_own = if number % 2 == 0 { source == number / 2 } else { vm.libraries[usize.wrap(source - plugin_count(vm))].1 >= 0 }
+            if is_its_own and vm.file_in(source, name) != none {
+                all.push("jar:{jar_address(vm, source)}!/{name}")
+            }
+        }
+    }
+    for jar in jars_with(mut vm, this, name) {
+        all.push(address_in(vm, jar, name))
+    }
+    var out: List<Ref> = []
+    for address in all {
+        let url = vm.new_object(URL)
+        try open_url(mut vm, url, address)
+        out.push(url)
+    }
+    return out
+}
+
+//@ java/net/URLClassLoader.findResource(Ljava/lang/String;)Ljava/net/URL;
+pub fn find_resource(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(name)
+    let all = try own_files(mut vm, this, text)
+    return if all.is_empty() { NULL } else { all[0] }
+}
+
+//@ java/net/URLClassLoader.findResources(Ljava/lang/String;)Ljava/util/Enumeration;
+pub fn find_resources(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(name)
+    let all = try own_files(mut vm, this, text)
+    return try enumeration(mut vm, all)
+}

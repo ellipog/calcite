@@ -1,0 +1,2319 @@
+module rig.judge.compare
+
+// Says whether a server did what Paper did, from the recordings of both.
+//
+// Each recording becomes a list of things that happened: in which step, to which player, of what
+// kind (chat, a menu, a sound), and how it looks. The things of one step, player and kind are
+// compared as a heap, since neither server promises an order, and only chat and titles also by
+// their order. Paper has played each plan twice. What both have must come from the other server
+// too. Where they differ in a part of a text, any text with the same rest will do, and what only
+// one of them has may come or not. What Paper and the other server do differently without any
+// plugin was recorded once, and isn't held against a plugin.
+
+import rig.judge.decode.{Line}
+import rig.judge.look.{Masks, shown, sorted, styled_lines}
+import rig.judge.stage.{Step}
+import std.fs
+import std.json.{Json, parse}
+import std.regex.{Regex}
+import std.yaml
+
+/// The steps of a plan.
+pub fn plan_steps(path: String) -> List<Step> ! String {
+    let text = match fs.read_text(path) {
+        ok(some(t)) => t,
+        ok(none) => fail "{path} isn't text",
+        err(e) => fail "{e}",
+    }
+    var out = List<Step>()
+    for line in text.lines() {
+        match parse(line) {
+            ok(j) => {
+                if j.get("key") != none {
+                    out.push(Step.from_json(j))
+                }
+            },
+            err(e) => fail "{path}: {e}",
+        }
+    }
+    return out
+}
+
+// How far from its own step something may come and still be the same.
+const NEAR: i32 = 2
+
+// How many ticks later or sooner something may come.
+const TICKS: i64 = 12
+
+// How far a count of seconds may be off.
+const SECONDS: i64 = 3
+
+// How often something has to vary between Paper's own two before it may vary anywhere.
+const OFTEN: i32 = 3
+
+// How much of a result is written out for a person to read.
+const MOST: usize = 40
+const MOST_OF_ONE: usize = 8
+const WIDTH: usize = 420
+
+// Something that happened.
+struct Item {
+    step: i32
+    t: i64
+    // "Ann", "Bob", or nobody.
+    who: String
+    channel: String
+    // What it's a state of, or nothing for an event.
+    key: String
+    value: String
+}
+
+struct Run {
+    // Each step's name, by its number from 1.
+    steps: List<String> = []
+    // What was typed in each.
+    typed: List<List<String>> = []
+    items: List<Item> = []
+    // The places it tried to reach.
+    network: List<String> = []
+    // Lines of the log at a warning's level or worse, with their steps.
+    errors: List<Item> = []
+}
+
+/// A way in which the other server differs from Paper.
+struct Diff {
+    step: i32
+    who: String
+    channel: String
+    key: String
+    // What Paper had and the other server hadn't, and the other way round.
+    paper: String = String()
+    other: String = String()
+}
+
+// What kind of thing a packet is, and what it's a part of there.
+fn channel_of(packet: String) -> (String, String) {
+    return match packet {
+        "system_chat" | "player_chat" | "disguised_chat" => ("chat", String()),
+        "set_action_bar_text" => ("action bar", String()),
+        "set_title_text" => ("title", "title"),
+        "set_subtitle_text" => ("title", "subtitle"),
+        "set_titles_animation" => ("title", "times"),
+        "clear_titles" => ("title", "cleared"),
+        "sound" | "sound_entity" | "stop_sound" => ("sound", String()),
+        "level_particles" => ("particles", "level_particles"),
+        "open_screen" | "container_close" | "open_book" | "place_ghost_recipe" | "merchant_offers" => ("menu", packet.copy()),
+        "player_position" | "player_rotation" | "respawn" | "player_combat_kill" | "game_event" => ("player", packet.copy()),
+        "resource_pack_push" | "resource_pack_pop" => ("resource pack", packet.copy()),
+        "custom_payload" => ("plugin message", String()),
+        "show_dialog" | "clear_dialog" => ("dialog", packet.copy()),
+        "command_suggestions" => ("suggestions", String()),
+        "disconnect" => ("disconnect", String()),
+        "entity_event" | "animate" | "swing_animation" | "hurt_animation" | "damage_event" | "take_item_entity" | "add_entity" | "remove_entities" => ("entities", packet.copy()),
+        "block_event" | "level_event" | "explode" => ("blocks", packet.copy()),
+        _ => ("other", packet.copy()),
+    }
+}
+
+// What kind of thing a state is.
+fn channel_of_state(key: String) -> String {
+    let word = if let (first, _) = key.split_once(" ") { first } else { key.copy() }
+    return String(match word {
+        "inventory" | "held-slot" => "inventory",
+        "slot" | "cursor" | "menu-data" => "menu",
+        "block" | "block-entity" | "many" => "blocks",
+        "entity" | "effect" => "entities",
+        "objective" | "display" | "score" | "team" => "scoreboard",
+        "boss-bar" => "boss bar",
+        "tab" | "tab-header" | "tab-footer" => "tab list",
+        "command" | "the" => "commands",
+        "health" | "food" | "experience" | "abilities" | "game" | "world" | "spawn" => "player",
+        "map" => "map",
+        _ => "world",
+    })
+}
+
+// How bad a difference of a kind is, the worst first.
+fn rank(channel: String) -> i32 {
+    return match channel {
+        "server" => 0,
+        "errors" => 1,
+        "couldn't" => 2,
+        "commands" => 3,
+        "disconnect" => 3,
+        "chat" => 4,
+        "menu" => 5,
+        "title" | "action bar" | "dialog" => 6,
+        "player" => 7,
+        "inventory" => 8,
+        "blocks" => 9,
+        "files" => 10,
+        "scoreboard" | "tab list" | "boss bar" => 11,
+        "log" => 12,
+        "entities" => 13,
+        "suggestions" => 14,
+        "resource pack" | "plugin message" => 15,
+        "sound" => 16,
+        "particles" | "map" => 17,
+        "world" => 18,
+        "network" => 19,
+        "order" => 21,
+        "timing" => 22,
+        _ => 20,
+    }
+}
+
+fn str_of(j: Json, key: str) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? String()
+}
+
+// The number and the name of a step, as the recording has them: `12 Ann walks`.
+fn numbered(text: String) -> (i32, String) {
+    if let (n, name) = text.split_once(" ") {
+        return (i32.parse(n) ?? 0, name)
+    }
+    return (0, text.copy())
+}
+
+// The lines of chat a message makes, however it was sent: as a player's or as the server's.
+fn said(j: Json) -> List<String> {
+    let kind = str_of(j, "type").replace("minecraft:", "")
+    if (kind.is_empty() or kind.ends_with("raw")) and j.get("text") != none {
+        return styled_lines(j.get("text") ?? Json.Null)
+    }
+    let body = if j.get("text") != none { shown("text", j.get("text") ?? Json.Null) } else { str_of(j, "said") }
+    let name = shown("name", j.get("name") ?? Json.Null)
+    if kind.is_empty() or kind.ends_with("raw") {
+        return [body]
+    }
+    if kind == "chat" {
+        return ["<{name}> {body}"]
+    }
+    return ["({kind}{if j.get("to") != none { " to {shown("name", j.get("to") ?? Json.Null)}" } else { String() }}) <{name}> {body}"]
+}
+
+// Whether something means nothing: an answer without suggestions, or the dust of digging, which
+// comes as often as there's a tick for it.
+fn is_nothing(packet: String, j: Json) -> bool {
+    if packet == "level_event" {
+        let kind = (j.get("kind") ?? Json.Null).as_i64() ?? 0
+        return kind == 2019 or kind == 2020
+    }
+    if packet == "command_suggestions" {
+        if let Json.Array(list) = j.get("suggestions") ?? Json.Null {
+            return list.is_empty()
+        }
+    }
+    return false
+}
+
+// Whether it's left to luck by the game: where something dropped came to lie, and whether an orb
+// was there before it was picked up.
+fn is_luck(key: String, passed: bool) -> bool {
+    let orb = key.starts_with("entity experience_orb#")
+    return (key.ends_with(" at") and (orb or key.starts_with("entity item#"))) or (orb and passed)
+}
+
+// A creature's flags without the one for being left-handed, which one in twenty is, and a command without
+// what's only true of the packet it came in.
+fn without_luck(key: String, now: Json) -> Json {
+    if key.starts_with("entity ") and key.ends_with(" data 15 byte") {
+        if let flags = now.as_i64() {
+            return Json.Int(flags & ~2)
+        }
+    }
+    return if key.starts_with("command ") { without_places(now) } else { now.copy() }
+}
+
+// A command without the number of each node it leads to, which goes by how many nodes the server sent before.
+// The first is the root, where all commands follow.
+fn without_places(now: Json) -> Json {
+    return match now {
+        Json.Object(m) => {
+            var out = LinkedMap<String, Json>()
+            for (key, value) in m {
+                out.insert(key.copy(), if key == "as" and value != Json.Int(0) { Json.Str("another") } else { without_places(value) })
+            }
+            Json.Object(out)
+        },
+        Json.Array(list) => Json.Array(list.map(|value| without_places(value))),
+        _ => now.copy(),
+    }
+}
+
+// Whether it's one of the two blocks where Ann comes back to life being what they always were.
+// Paper sometimes sends them once more.
+fn is_unchanged(key: String, now: String) -> bool {
+    return (key == "block 0 -60 0" and now == "minecraft:air") or (key == "block 0 -61 0" and now.starts_with("minecraft:grass_block"))
+}
+
+// Reads one play.
+fn load(dir: String, masks: mut Masks) -> Run ! String {
+    let text = match fs.read_text("{dir}/play.jsonl") {
+        ok(some(t)) => t,
+        ok(none) => fail "{dir}/play.jsonl isn't text",
+        err(e) => fail "{e}",
+    }
+    var run = Run()
+    var trace = Regex.new(#"^\s+at |^\s*\.\.\. \d+ (?:more|common)|^Caused by: |^\s*Suppressed: "#)!
+    var label = Regex.new(#"#\d+"#)!
+    // The logger's name in front of what a plugin says.
+    var logger = Regex.new(#"^\[[\w .:+-]{1,48}\] ?"#)!
+    var from = 0i64
+    // How long a start or a join takes is the machine's doing.
+    var untimed = 0
+    var once = Map<String, bool>()
+    var in_list = false
+    // Where the server last put each player, and in which step.
+    var put = Map<String, String>()
+    for line in text.lines() {
+        let j = match parse(line) {
+            ok(v) => v,
+            err(_) => continue,
+        }
+        let (n, name) = numbered(str_of(j, "step"))
+        while i32.wrap(run.steps.len()) < n {
+            run.steps.push(name.copy())
+            run.typed.push([])
+            from = 0
+        }
+        let who = str_of(j, "bot")
+        let t = if n == untimed { -1i64 } else { ((j.get("t") ?? Json.Null).as_i64() ?? 0) - from }
+        if let Json.Array(act) = j.get("do") ?? Json.Null {
+            from = (j.get("t") ?? Json.Null).as_i64() ?? 0
+            let verb = if act.is_empty() { String() } else { act[0].as_str() ?? String() }
+            if verb == "start" or verb == "stop" or verb == "join" {
+                untimed = n
+            }
+            let at = if verb == "console" { 1usize } else { 2usize }
+            if (verb == "command" or verb == "console" or verb == "chat") and act.len() > at {
+                run.typed[run.typed.len() - 1].push(act[at].as_str() ?? String())
+            }
+            continue
+        }
+        if let v = j.get("log") {
+            let raw = v.as_str() ?? String()
+            let bare = unnamed(mut logger, raw.trim_prefix("System chat: ").copy())
+            // Where an exception came from, with the logger's name in front or without.
+            if raw.trim().is_empty() or trace.is_match(raw) or trace.is_match(bare) {
+                continue
+            }
+            // Paper lists the plugins it's about to load, each with its version.
+            in_list = if raw.contains("ukkit plugins (") or raw.contains("aper plugins (") { true } else { in_list and raw.starts_with(" - ") }
+            if in_list {
+                continue
+            }
+            let level = str_of(j, "level")
+            let item = Item { step: n, t: t, who: String(), channel: "log", key: String(), value: masks.hide(bare.trim_end().copy()) }
+            if level == "ERROR" or level == "FATAL" or level == "WARN" {
+                run.errors.push(item.copy())
+            }
+            run.items.push(item)
+            continue
+        }
+        if let v = j.get("network") {
+            let what = v.as_str() ?? String()
+            if not run.network.contains(what) {
+                run.network.push(what)
+            }
+            continue
+        }
+        if let v = j.get("trouble") {
+            run.items.push(Item { step: n, t: t, who: who, channel: "couldn't", key: String(), value: v.as_str() ?? String() })
+            continue
+        }
+        if let v = j.get("ended") {
+            run.items.push(Item { step: n, t: t, who: String(), channel: "server", key: String(), value: "the server ended" })
+            _ = v
+            continue
+        }
+        if let v = j.get("see") {
+            let key = v.as_str() ?? String()
+            if is_luck(key, j.get("now") == none) {
+                continue
+            }
+            let now = if let value = j.get("now") { shown(key, without_luck(key, value)) } else { "{shown(key, j.get("passed") ?? Json.Null)}, for a moment" }
+            if is_unchanged(key, now) {
+                continue
+            }
+            run.items.push(Item { step: n, t: 0, who: who, channel: channel_of_state(key), key: label.replace_all(key, "#"), value: masks.hide(if now.is_empty() { String("nothing") } else { now }) })
+            continue
+        }
+        let packet = str_of(j, "packet")
+        if packet.is_empty() or is_nothing(packet, j) {
+            continue
+        }
+        let (channel, key) = channel_of(packet)
+        if channel == "chat" {
+            for l in said(j) {
+                run.items.push(Item { step: n, t: t, who: who.copy(), channel: channel.copy(), key: key.copy(), value: if l.is_empty() { String("(an empty line)") } else { masks.hide(label.replace_all(l, "#")) } })
+            }
+            continue
+        }
+        var value = String()
+        if let Json.Object(m) = j {
+            var parts = List<String>()
+            for (k, v) in m {
+                if k == "step" or k == "t" or k == "bot" or k == "packet" {
+                    continue
+                }
+                let what = shown(k, v)
+                parts.push(if k == "text" or k == "sound" or k == "particle" { what } else { "{k} {what}" })
+            }
+            value = parts.join(", ")
+        }
+        if value.is_empty() {
+            value = "sent"
+        }
+        if key.is_empty() and channel != "action bar" and channel != "suggestions" and packet != channel and channel != "particles" {
+            value = "{packet.replace("_", " ")}: {value}"
+        }
+        let item = Item { step: n, t: t, who: who, channel: channel, key: key, value: masks.hide(label.replace_all(value, "#")) }
+        if repeats(item) {
+            // Once a step is enough of what's sent over and over.
+            let sign = "{place_of(item)}\t{item.value}"
+            if once.contains(sign) {
+                continue
+            }
+            once.insert(sign, true)
+        }
+        if packet == "player_position" {
+            // A server says again where a player is when an older move of theirs still comes in.
+            let sign = "{n}\t{item.value}"
+            if let last = put.find(item.who) {
+                if last == sign {
+                    continue
+                }
+            }
+            put.insert(item.who.copy(), sign)
+        }
+        run.items.push(item)
+    }
+    return run
+}
+
+// Whether it's of a kind that's sent again and again while something lasts, such as the dust along
+// a border, a line above the hotbar that would fade, and a chest that's open. How often that is in
+// a step, and whether it's in this one or the next, means nothing.
+fn repeats(i: Item) -> bool {
+    return i.channel == "particles" or i.channel == "action bar" or i.key == "block_event"
+}
+
+// A text with places where anything may stand, as its words with `none` in each such place.
+type Pattern = List<String?>
+
+fn words(text: String) -> List<String> {
+    var out = List<String>()
+    var word = String()
+    // A number is one word, with what's behind its point: whether there's been such a point.
+    var point = false
+    for r in text.runes() {
+        if point {
+            point = false
+            if r >= '0' and r <= '9' {
+                word.push('.')
+            } else {
+                out.push(word)
+                word = String()
+                out.push(".")
+            }
+        }
+        if r == '.' and u64.parse(word.trim_prefix("-")) != none {
+            point = true
+        } else if r == '-' and word.is_empty() and (out.is_empty() or [" ", "'", "\"", "=", "(", "[", ",", ":"].any(|w| out[out.len() - 1] == w)) {
+            word.push(r)
+        } else if (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9') or r == '_' or r > '\u{7f}' {
+            word.push(r)
+        } else {
+            if not word.is_empty() {
+                out.push(word)
+                word = String()
+            }
+            out.push("{r}")
+        }
+    }
+    if not word.is_empty() {
+        out.push(word)
+    }
+    if point {
+        out.push(".")
+    }
+    return out
+}
+
+// The steps each thing that repeats came in, by who saw it and how it looked.
+fn when_repeated(run: Run) -> Map<String, List<i32>> {
+    var out = Map<String, List<i32>>()
+    for i in run.items {
+        if not repeats(i) {
+            continue
+        }
+        let sign = "{general(i)}\t{i.value}"
+        if not out.contains(sign) {
+            out.insert(sign.copy(), [])
+        }
+        if let list = mut out.find(sign) {
+            list.push(i.step)
+        }
+    }
+    return out
+}
+
+// Whether something that repeats came in a step nearby.
+fn came_near(when: Map<String, List<i32>>, i: Item) -> bool {
+    if repeats(i) {
+        if let list = when.find("{general(i)}\t{i.value}") {
+            return list.any(|s| (s - i.step).abs() <= NEAR)
+        }
+    }
+    return false
+}
+
+// What two texts have in common, if that's at least half.
+fn common(a: String, b: String) -> Pattern? {
+    let x = words(a)
+    let y = words(b)
+    if x.len() != y.len() or x.is_empty() {
+        return none
+    }
+    var out = Pattern()
+    var same = 0usize
+    for i in 0..x.len() {
+        if x[i] == y[i] {
+            same += 1
+            out.push(some(x[i].copy()))
+        } else {
+            out.push(none)
+        }
+    }
+    return if same * 2 >= x.len() { some(out) } else { none }
+}
+
+fn fits(p: Pattern, text: String) -> bool {
+    let x = words(text)
+    if x.len() != p.len() {
+        return false
+    }
+    for i in 0..x.len() {
+        if let w = p[i] {
+            if w != x[i] {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn told(p: Pattern) -> String {
+    var out = String()
+    for w in p {
+        out.push_str(if let x = w { x.copy() } else { String("*") })
+    }
+    return out
+}
+
+// What Paper has in one step, for one player, of one kind.
+struct Slot {
+    step: i32
+    who: String
+    channel: String
+    key: String
+    a: List<Item> = []
+    b: List<Item> = []
+    c: List<Item> = []
+}
+
+fn place_of(i: Item) -> String {
+    return "{i.step}\t{i.who}\t{i.channel}\t{i.key}"
+}
+
+fn general(i: Item) -> String {
+    return "{i.who}\t{i.channel}\t{i.key}"
+}
+
+fn slots(a: Run, b: Run, c: Run) -> LinkedMap<String, Slot> {
+    var out = LinkedMap<String, Slot>()
+    fill(mut out, a, 0)
+    fill(mut out, b, 1)
+    fill(mut out, c, 2)
+    return out
+}
+
+fn fill(out: mut LinkedMap<String, Slot>, run: Run, n: i32) {
+    for i in run.items {
+        let key = place_of(i)
+        if not out.contains(key) {
+            out.insert(key.copy(), Slot { step: i.step, who: i.who.copy(), channel: i.channel.copy(), key: i.key.copy() })
+        }
+        if let s = mut out.find(key) {
+            if n == 0 {
+                s.a.push(i.copy())
+            } else if n == 1 {
+                s.b.push(i.copy())
+            } else {
+                s.c.push(i.copy())
+            }
+        }
+    }
+}
+
+// Takes out of both lists what they share, and gives it.
+fn take_shared(a: mut List<Item>, b: mut List<Item>) -> List<Item> {
+    var both = List<Item>()
+    var i = 0usize
+    while i < a.len() {
+        if let at = b.position(|x| x.value == a[i].value) {
+            var it = a.remove(i)
+            let other = b.remove(at)
+            // Where the two came at other times, neither says when it should.
+            it.t = if other.t >= 0 and (it.t - other.t).abs() <= 2 { it.t } else { -1 }
+            both.push(it)
+        } else {
+            i += 1
+        }
+    }
+    return both
+}
+
+// What Paper's two plays say of what may vary.
+struct Allowed {
+    // By player, kind and state: the texts with places for anything, and how often each came up.
+    patterns: Map<String, List<(Pattern, i32)>> = Map<String, List<(Pattern, i32)>>()
+    // By the same and the text: how often only one of the two had it.
+    single: Map<String, i32> = Map<String, i32>()
+}
+
+// How a server differs from Paper's two plays, in what happened. With `noise`, the other way
+// round: how Paper's two differ from each other, with the first as what it should be.
+fn against(a: Run, b: Run, c: Run) -> (List<Diff>, i32) {
+    let all = slots(a, b, c)
+    let (when_a, when_b, when_c) = (when_repeated(a), when_repeated(b), when_repeated(c))
+    // What's in only one of Paper's, but in a step nearby in the other, is in both.
+    var lone_a = List<Item>()
+    var lone_b = List<Item>()
+    var must = Map<String, List<Item>>()
+    for (key, s) in all {
+        var x = s.a.copy()
+        var y = s.b.copy()
+        must.insert(key.copy(), take_shared(mut x, mut y))
+        x.retain(|o| not came_near(when_b, o))
+        y.retain(|o| not came_near(when_a, o))
+        lone_a.extend(x)
+        lone_b.extend(y)
+    }
+    var i = 0usize
+    while i < lone_a.len() {
+        let it = lone_a[i].copy()
+        if let at = lone_b.position(|o| o.value == it.value and o.who == it.who and o.channel == it.channel and o.key == it.key and (o.step - it.step).abs() <= NEAR) {
+            _ = lone_b.remove(at)
+            _ = lone_a.remove(i)
+            if let list = mut must.find(place_of(it)) {
+                var kept = it.copy()
+                kept.t = -1
+                list.push(kept)
+            }
+        } else {
+            i += 1
+        }
+    }
+    // The rest varies: partly, or it's there or not.
+    var allowed = Allowed()
+    var varying = Map<String, List<Pattern>>()
+    var maybe = Map<String, List<Item>>()
+    var wild = Map<String, i32>()
+    var left_b = lone_b
+    for it in lone_a {
+        let key = place_of(it)
+        var paired = false
+        for at in 0..left_b.len() {
+            if place_of(left_b[at]) != key {
+                continue
+            }
+            if let p = common(it.value, left_b[at].value) {
+                _ = left_b.remove(at)
+                if not varying.contains(key) {
+                    varying.insert(key.copy(), [])
+                }
+                if let list = mut varying.find(key) {
+                    list.push(p.copy())
+                }
+                learn(mut allowed, general(it), p)
+                paired = true
+                break
+            }
+        }
+        if not paired {
+            if let at = left_b.position(|o| place_of(o) == key) {
+                // Something else each time.
+                wild.insert(key.copy(), (wild.get(key) ?? 0) + 1)
+                let other = left_b.remove(at)
+                note_single(mut allowed, other)
+                push_to(mut maybe, key, other)
+            }
+            note_single(mut allowed, it)
+            push_to(mut maybe, key, it.copy())
+        }
+    }
+    for it in left_b {
+        note_single(mut allowed, it)
+        push_to(mut maybe, place_of(it), it.copy())
+    }
+    // Now the other server.
+    var missing = List<Item>()
+    var extra = List<Item>()
+    var diffs = List<Diff>()
+    var alike = 0
+    for (key, s) in all {
+        var c_left = s.c.copy()
+        var need = List<Item>()
+        if let list = must.find(key) {
+            need = list.copy()
+        }
+        var late = List<(Item, i64)>()
+        var kept = List<Item>()
+        for n in need {
+            if let at = c_left.position(|x| x.value == n.value) {
+                let got = c_left.remove(at)
+                alike += 1
+                if n.t >= 0 and got.t >= 0 and (got.t - n.t).abs() > TICKS {
+                    late.push((n.copy(), got.t))
+                }
+            } else {
+                kept.push(n.copy())
+            }
+        }
+        if let list = varying.find(key) {
+            for p in list {
+                if let at = c_left.position(|x| fits(p, x.value)) {
+                    _ = c_left.remove(at)
+                    alike += 1
+                } else {
+                    kept.push(Item { step: s.step, t: -1, who: s.who.copy(), channel: s.channel.copy(), key: s.key.copy(), value: told(p) })
+                }
+            }
+        }
+        if let list = maybe.find(key) {
+            for o in list {
+                if let at = c_left.position(|x| x.value == o.value) {
+                    _ = c_left.remove(at)
+                }
+            }
+        }
+        c_left.retain(|x| not may_vary(allowed, x) and not came_near(when_a, x) and not came_near(when_b, x))
+        kept.retain(|x| not came_near(when_c, x))
+        var free = wild.get(key) ?? 0
+        while free > 0 and not c_left.is_empty() and c_left.len() > kept.len() {
+            _ = c_left.remove(0)
+            free -= 1
+        }
+        if kept.is_empty() and c_left.is_empty() {
+            if s.key.is_empty() and (s.channel == "chat" or s.channel == "title" or s.channel == "action bar") and not maybe.contains(key) and not varying.contains(key) {
+                let was = s.a.map(|x| x.value.copy())
+                let now = s.c.map(|x| x.value.copy())
+                // What came in the step before or after has no place among the others here.
+                if was == s.b.map(|x| x.value.copy()) and those_in(was, now) != those_in(now, was) {
+                    diffs.push(Diff { step: s.step, who: s.who.copy(), channel: "order", key: s.channel.copy(), paper: was.join(" | "), other: now.join(" | ") })
+                }
+            }
+            if s.channel == "chat" or s.channel == "title" or s.channel == "action bar" or s.channel == "sound" or s.channel == "player" {
+                let kind = if ticks_on(late) { "{CLOCK} {s.channel}" } else { s.channel.copy() }
+                for (n, at) in late {
+                    diffs.push(Diff { step: s.step, who: s.who.copy(), channel: "timing", key: kind.copy(), paper: "after {n.t} ticks: {n.value}", other: "after {at} ticks" })
+                }
+            }
+        }
+        missing.extend(kept)
+        extra.extend(c_left)
+    }
+    // What came a step or two early or late is there.
+    i = 0
+    while i < missing.len() {
+        let it = missing[i].copy()
+        if let at = extra.position(|o| o.value == it.value and o.who == it.who and o.channel == it.channel and o.key == it.key and (o.step - it.step).abs() <= NEAR) {
+            _ = extra.remove(at)
+            _ = missing.remove(i)
+            alike += 1
+        } else {
+            i += 1
+        }
+    }
+    // Two sides of the same place are one difference.
+    for it in missing {
+        var d = Diff { step: it.step, who: it.who.copy(), channel: it.channel.copy(), key: it.key.copy(), paper: it.value.copy() }
+        if let at = extra.position(|o| o.step == it.step and o.who == it.who and o.channel == it.channel and o.key == it.key) {
+            d.other = extra.remove(at).value.copy()
+        }
+        diffs.push(d)
+    }
+    for it in extra {
+        diffs.push(Diff { step: it.step, who: it.who.copy(), channel: it.channel.copy(), key: it.key.copy(), other: it.value.copy() })
+    }
+    return (diffs, alike)
+}
+
+// The texts of one list that are in another too, each as often as it's there.
+fn those_in(list: List<String>, other: List<String>) -> List<String> {
+    var left = other.copy()
+    var out = List<String>()
+    for x in list {
+        if let at = left.position(|o| o == x) {
+            _ = left.remove(at)
+            out.push(x.copy())
+        }
+    }
+    return out
+}
+
+// The kind of a difference in time that's all of a clock's.
+const CLOCK: str = "of a clock's"
+
+// Whether what came at another time is a clock that ticks as it should, only not at the same moment:
+// three times or more, always as far apart, and all of them off by the same, which is less than what's
+// between two. A step begins when players have joined or a server is done, so a clock that began
+// before it's somewhere else in its round.
+fn ticks_on(late: List<(Item, i64)>) -> bool {
+    if late.len() < 3 {
+        return false
+    }
+    let round = late[1].0.t - late[0].0.t
+    let off = late[0].1 - late[0].0.t
+    for i in 1..late.len() {
+        if (late[i].0.t - late[i - 1].0.t - round).abs() > 1 or (late[i].1 - late[i].0.t - off).abs() > 1 {
+            return false
+        }
+    }
+    return off.abs() < round
+}
+
+fn push_to(m: mut Map<String, List<Item>>, key: String, it: own Item) {
+    if not m.contains(key) {
+        m.insert(key.copy(), [])
+    }
+    if let list = mut m.find(key) {
+        list.push(it)
+    }
+}
+
+fn learn(allowed: mut Allowed, key: String, p: Pattern) {
+    if not allowed.patterns.contains(key) {
+        allowed.patterns.insert(key.copy(), [])
+    }
+    if let list = mut allowed.patterns.find(key) {
+        for known in mut list {
+            if known.0 == p {
+                known.1 += 1
+                return
+            }
+        }
+        list.push((p.copy(), 1))
+    }
+}
+
+fn note_single(allowed: mut Allowed, it: Item) {
+    let key = "{general(it)}\t{it.value}"
+    allowed.single.insert(key.copy(), (allowed.single.get(key) ?? 0) + 1)
+}
+
+// Whether something varies so often between Paper's own two that it may come anywhere.
+fn may_vary(allowed: Allowed, it: Item) -> bool {
+    if (allowed.single.get("{general(it)}\t{it.value}") ?? 0) >= OFTEN {
+        return true
+    }
+    if let list = allowed.patterns.find(general(it)) {
+        for (p, n) in list {
+            if n >= OFTEN and fits(p, it.value) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// What was typed in the step, as a word of its own, so an answer that repeats it is the same for
+// every command.
+fn untyped(value: String, typed: List<String>) -> String {
+    var out = value.copy()
+    for t in typed {
+        if out.ends_with("> {t}") {
+            out = "{out[..out.len() - t.len()]}TYPED"
+        }
+        if t.len() < 3 {
+            continue
+        }
+        out = out.replace(t, "TYPED")
+        if t.len() > 10 {
+            // The game shows no more than the end of a long one.
+            out = out.replace(t[t.len() - 10..], "TYPED")
+        }
+        if let (first, _) = t.split_once(" ") {
+            out = out.replace(first, "TYPED")
+        }
+    }
+    return out
+}
+
+fn typed_in(run: Run, step: i32) -> List<String> {
+    let at = usize.wrap(step - 1)
+    return if step > 0 and at < run.typed.len() { run.typed[at].copy() } else { [] }
+}
+
+fn step_name(run: Run, step: i32) -> String {
+    let at = usize.wrap(step - 1)
+    return if step > 0 and at < run.steps.len() { run.steps[at].copy() } else { String() }
+}
+
+fn mark(d: Diff, run: Run, value: String) -> String {
+    return "{d.who}\t{d.channel}\t{d.key}\t{untyped(value, typed_in(run, d.step))}"
+}
+
+// Where a thing belongs when it's asked whether Paper's own plays differ there too: the log, the
+// world around a player, where a player is, or a file. What a plugin says and shows is always
+// held against a server.
+fn surroundings(d: Diff) -> String? {
+    return match d.channel {
+        "log" | "errors" => some(String("log")),
+        "blocks" | "entities" | "particles" | "sound" | "world" | "other" => some(String("around")),
+        "player" => some(String("player")),
+        "files" => some("file {d.key}"),
+        _ => none,
+    }
+}
+
+// The steps Paper's own two plays differ in, by where.
+fn varying_places(a: Run, b: Run) -> Map<String, List<i32>> {
+    var out = Map<String, List<i32>>()
+    let (diffs, _) = against(a, a, b)
+    for d in diffs {
+        if let place = surroundings(d) {
+            if not out.contains(place) {
+                out.insert(place.copy(), [])
+            }
+            if let list = mut out.find(place) {
+                list.push(d.step)
+            }
+        }
+    }
+    return out
+}
+
+// Whether Paper's own two plays differ in the same place in the same step or one nearby, as in a
+// world made from a random seed. A third play has something else again there.
+fn paper_varies(places: Map<String, List<i32>>, d: Diff) -> bool {
+    if let place = surroundings(d) {
+        if let list = places.find(place) {
+            return d.channel == "files" or list.any(|s| (s - d.step).abs() <= NEAR)
+        }
+    }
+    return false
+}
+
+// A line of the log without the logger's name in front. A plugin that puts its own name there too, or
+// that writes to the server's log and not its own, has it once on one server and twice on another.
+fn unnamed(logger: mut Regex, line: String) -> String {
+    let once = logger.replace(line, "")
+    let name = line[..line.len() - once.len()].trim().to_lower_root()
+    let twice = logger.replace(once, "")
+    return if not name.is_empty() and once[..once.len() - twice.len()].trim().to_lower_root() == name { twice } else { once }
+}
+
+// Whether all it says is that a plugin's work took long, which is the machine's doing here.
+fn is_slow(d: Diff) -> bool {
+    return d.channel == "errors" and d.paper.is_empty() and d.other.starts_with("Plugin ") and [" held the server up for ", " held the server up in "].any(|s| d.other.contains(s))
+}
+
+// Whether a difference is only how long something took here.
+fn is_the_machines(d: Diff) -> bool {
+    return seconds_off(d) or is_slow(d) or (d.channel == "timing" and d.key.starts_with(CLOCK))
+}
+
+// Whether two texts are the same but for a count of seconds that's a little off. A cooldown runs by
+// the clock on the wall, and how long the steps before it took is the machine's doing.
+fn seconds_off(d: Diff) -> bool {
+    let units = ["s", "sec", "secs", "second", "seconds"]
+    let x = words(d.paper)
+    let y = words(d.other)
+    if x.len() != y.len() {
+        return false
+    }
+    var off = false
+    for i in 0..x.len() {
+        if x[i] == y[i] or (off and units.any(|u| x[i] == u) and units.any(|u| y[i] == u)) {
+            continue
+        }
+        // "12s" is one word, "12 seconds" three.
+        let short = x[i].ends_with("s") and y[i].ends_with("s")
+        let at = if i + 1 < x.len() and x[i + 1] == " " { i + 2 } else { i + 1 }
+        if not short and (at >= x.len() or not units.any(|u| x[at] == u)) {
+            return false
+        }
+        if let (some(p), some(o)) = (i64.parse(x[i].trim_suffix("s")), i64.parse(y[i].trim_suffix("s"))) {
+            if (p - o).abs() > SECONDS {
+                return false
+            }
+            off = true
+        } else {
+            return false
+        }
+    }
+    return off
+}
+
+// Whether a text has a count of seconds in it: "12s" or "12 seconds".
+fn counts_seconds(text: String) -> bool {
+    let w = words(text)
+    for i in 0..w.len() {
+        if i64.parse(w[i].trim_suffix("s")) == none {
+            continue
+        }
+        let at = if i + 1 < w.len() and w[i + 1] == " " { i + 2 } else { i + 1 }
+        if w[i].ends_with("s") or (at < w.len() and ["s", "sec", "secs", "second", "seconds"].any(|u| w[at] == u)) {
+            return true
+        }
+    }
+    return false
+}
+
+// What a player last saw of the thing a difference is about, by the end of its step.
+fn last_seen(run: Run, d: Diff) -> String {
+    var out = String()
+    for i in run.items {
+        if i.step <= d.step and i.who == d.who and i.channel == d.channel and i.key == d.key and not i.value.ends_with(", for a moment") {
+            out = i.value.copy()
+        }
+    }
+    return out
+}
+
+// Whether it's a countdown on show, such as a boss bar's, that only stood elsewhere as the step ended.
+// A step lasts until nothing changes anymore, which may be before the next second on one server and
+// after it on the other. Who saw no change still has what was there.
+fn counts_on(d: Diff, paper: Run, other: Run) -> bool {
+    if not ["boss bar", "scoreboard", "tab list", "entities"].any(|c| d.channel == c) {
+        return false
+    }
+    var whole = d.copy()
+    if d.paper.is_empty() {
+        whole.paper = last_seen(paper, d)
+    } else if d.other.is_empty() {
+        whole.other = last_seen(other, d)
+    }
+    return seconds_off(whole) or (whole.paper == whole.other and counts_seconds(whole.paper))
+}
+
+fn spot(d: Diff) -> String {
+    return "{d.step}\t{d.who}\t{d.channel}\t{d.key}"
+}
+
+// The places of all such differences, with how full a boss bar is where its text counts.
+fn countdowns(diffs: List<Diff>, paper: Run, other: Run) -> Map<String, bool> {
+    var out = Map<String, bool>()
+    for d in diffs {
+        if counts_on(d, paper, other) {
+            out.insert(spot(d), true)
+            var bar = d.copy()
+            bar.key = d.key.replace(" text", " progress")
+            out.insert(spot(bar), true)
+        }
+    }
+    return out
+}
+
+// The key of a server's own commands, which come as one text.
+const COMMANDS: str = "the server's commands"
+
+// Of a server's own commands, only those the other hasn't.
+fn only_words(d: Diff) -> Diff {
+    if d.key != COMMANDS {
+        return d.copy()
+    }
+    let p = d.paper.split_whitespace()
+    let o = d.other.split_whitespace()
+    var out = d.copy()
+    out.paper = p.filter(|w| not o.contains(w)).join(" ")
+    out.other = o.filter(|w| not p.contains(w)).join(" ")
+    return out
+}
+
+// The two players' IDs, which an offline server makes of their names.
+const ANNS_ID: str = "797bad90-405a-3b0c-bc6e-c386fcab7958"
+const BOBS_ID: str = "faa5dca3-c3d4-354b-ae1b-dde9e5a14b3b"
+
+// The same with the two players in each other's place.
+fn swapped(text: String) -> String {
+    return text.replace("Ann", "\u{1}").replace("Bob", "Ann").replace("\u{1}", "Bob").replace(ANNS_ID, "\u{1}").replace(BOBS_ID, ANNS_ID).replace("\u{1}", BOBS_ID)
+}
+
+// Notes a difference for both players: who of them leaves first, say, is up to the plan.
+fn note_usual(known: mut Map<String, bool>, sign: String) {
+    known.insert(swapped(sign), true)
+    known.insert(sign.copy(), true)
+}
+
+// What two servers do differently without any plugin.
+struct Usual {
+    // What Paper has and the other hasn't, and the other way round.
+    missing: Map<String, bool> = Map<String, bool>()
+    extra: Map<String, bool> = Map<String, bool>()
+    // The two sides of a difference that only counts whole, such as an order.
+    whole: Map<String, bool> = Map<String, bool>()
+}
+
+impl Usual {
+    fn of(diffs: List<Diff>, run: Run) -> Usual {
+        var out = Usual()
+        for d in diffs {
+            if d.channel == "order" or d.channel == "timing" {
+                note_usual(mut out.whole, mark(d, run, "{d.paper}\t{d.other}"))
+                continue
+            }
+            if d.key == COMMANDS {
+                let own_part = only_words(d)
+                for w in own_part.paper.split_whitespace() {
+                    out.missing.insert("{COMMANDS}\t{w}", true)
+                }
+                for w in own_part.other.split_whitespace() {
+                    out.extra.insert("{COMMANDS}\t{w}", true)
+                }
+                continue
+            }
+            if not d.paper.is_empty() {
+                note_usual(mut out.missing, mark(d, run, d.paper))
+            }
+            if not d.other.is_empty() {
+                note_usual(mut out.extra, mark(d, run, d.other))
+            }
+        }
+        return out
+    }
+
+    // What's left of a difference once what's usual is taken from it.
+    fn without(self, d: Diff, run: Run) -> Diff? {
+        if d.channel == "order" or d.channel == "timing" {
+            return if self.whole.contains(mark(d, run, "{d.paper}\t{d.other}")) { none } else { some(d.copy()) }
+        }
+        if d.key == COMMANDS {
+            // A plugin may take a command's name, and the server's own is then the longer one.
+            var own_part = only_words(d)
+            own_part.paper = own_part.paper.split_whitespace().filter(|w| not self.missing.contains("{COMMANDS}\t{w}")).join(" ")
+            own_part.other = own_part.other.split_whitespace().filter(|w| not self.extra.contains("{COMMANDS}\t{w}")).join(" ")
+            return if own_part.paper.is_empty() and own_part.other.is_empty() { none } else { some(own_part) }
+        }
+        var out = d.copy()
+        if self.missing.contains(mark(d, run, d.paper)) {
+            out.paper = String()
+        }
+        if self.extra.contains(mark(d, run, d.other)) {
+            out.other = String()
+        }
+        return if out.paper.is_empty() and out.other.is_empty() { none } else { some(out) }
+    }
+}
+
+// The sounds the game itself plays at a pitch or a volume of its choosing, by their names: those
+// that weren't always the same without plugins.
+fn loose_sounds(runs: List<Run>) -> Map<String, bool> {
+    var first = Map<String, String>()
+    var out = Map<String, bool>()
+    for r in runs {
+        for i in r.items {
+            if i.channel != "sound" {
+                continue
+            }
+            let name = sound_name(i.value)
+            let how = loudness(i.value)
+            if let was = first.find(name) {
+                if was != how {
+                    out.insert(name.copy(), true)
+                }
+            } else {
+                first.insert(name, how)
+            }
+        }
+    }
+    return out
+}
+
+fn sound_name(value: String) -> String {
+    return if let (first, _) = value.split_once(",") { first } else { value.copy() }
+}
+
+fn loudness(value: String) -> String {
+    return if let (_, after) = value.split_once(", volume ") { after } else { String() }
+}
+
+// Leaves out how loud and how high those sounds are.
+fn hush(run: mut Run, loose: Map<String, bool>) {
+    for i in mut run.items {
+        if i.channel == "sound" and loose.contains(sound_name(i.value)) {
+            if let (before, _) = i.value.split_once(", volume ") {
+                i.value = before
+            }
+        }
+    }
+}
+
+// The lines a server's own log has whatever plugins there are.
+fn own_lines(runs: List<Run>, masks: mut Masks) -> Map<String, bool> {
+    var out = Map<String, bool>()
+    for r in runs {
+        for i in r.items {
+            if i.channel == "log" {
+                out.insert(masks.bare(untyped(i.value, typed_in(r, i.step))), true)
+            }
+        }
+    }
+    return out
+}
+
+fn without_own(run: mut Run, own_log: Map<String, bool>, masks: mut Masks) {
+    var kept = List<Item>()
+    for i in run.items {
+        if i.channel == "log" and (own_log.contains(masks.bare(untyped(i.value, typed_in(run, i.step)))) or housekeeping(i.value)) {
+            continue
+        }
+        kept.push(i.copy())
+    }
+    run.items = kept
+    var errors = List<Item>()
+    for i in run.errors {
+        if not own_log.contains(masks.bare(untyped(i.value, typed_in(run, i.step)))) and not housekeeping(i.value) {
+            errors.push(i.copy())
+        }
+    }
+    run.errors = errors
+}
+
+// What a server says of its plugins and players itself.
+fn housekeeping(line: String) -> bool {
+    for start in ["com.mojang.authlib.exceptions.MinecraftClientException: ", "You have plugins listening to the PlayerLoginEvent, ", "Commands that waited: ", "Enabling ", "Disabling ", "Loading server plugin ", "Loading plugin ", "Loaded plugin", "UUID of player ", "Disconnecting ", "Saving ", "Loading libraries", "Loading "] {
+        if line.starts_with(start) {
+            return true
+        }
+    }
+    // Calcite counts them, and says if one wasn't loaded, which isn't housekeeping.
+    if line.contains(" plugins loaded, 0 not, in ") {
+        return true
+    }
+    for part in [" issued server command: ", " lost connection: ", " closed the connection after the server sent it ", " logged in with entity id ", "Initialized ", "plugin.yml", "legacy plugin", "Legacy plugin", "remapp", "Remapp", "- Paper", "Bukkit plugins ("] {
+        if line.contains(part) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_dir_with_play(dir: String) -> bool {
+    return fs.is_file("{dir}/play.jsonl")
+}
+
+// The files.
+
+struct Kept {
+    // Each file by its path, as the snapshot's line.
+    files: LinkedMap<String, Json> = LinkedMap<String, Json>()
+    worlds: List<String> = []
+}
+
+fn listing(path: String) -> Kept {
+    var out = Kept()
+    let text = match fs.read_text(path) {
+        ok(some(t)) => t,
+        _ => return out,
+    }
+    for line in text.lines() {
+        if let ok(j) = parse(line) {
+            let name = str_of(j, "file")
+            if not name.is_empty() {
+                out.files.insert(name, j)
+            } else if j.get("world") != none {
+                out.worlds.push(str_of(j, "world"))
+            }
+        }
+    }
+    return out
+}
+
+fn same_data(a: String, b: String, path: String) -> bool {
+    if path.ends_with(".json") {
+        if let ok(x) = parse(a) {
+            if let ok(y) = parse(b) {
+                return sorted(x) == sorted(y)
+            }
+        }
+        return false
+    }
+    if path.ends_with(".yml") or path.ends_with(".yaml") {
+        if let ok(x) = yaml.parse(a) {
+            if let ok(y) = yaml.parse(b) {
+                return x == y
+            }
+        }
+    }
+    return false
+}
+
+// A file's content as lines to compare: a text's lines, or a database's rows.
+fn content(j: Json, masks: mut Masks) -> List<String> {
+    var out = List<String>()
+    if let t = j.get("text") {
+        for l in (t.as_str() ?? String()).lines() {
+            if not l.trim().is_empty() {
+                out.push(masks.hide(l.trim_end().copy()))
+            }
+        }
+    } else if let t = j.get("nbt") {
+        out.push(masks.hide(t.as_str() ?? String()))
+    } else if let Json.Object(tables) = j.get("tables") ?? Json.Null {
+        for (name, t) in tables {
+            out.push("table {name}")
+            if let Json.Array(rows) = t.get("rows") ?? Json.Null {
+                for r in rows {
+                    out.push("{name}: {masks.hide(r.as_str() ?? String())}")
+                }
+            }
+        }
+    } else if let s = j.get("sha256") {
+        out.push("a file with the hash {s.as_str() ?? String()}")
+    } else {
+        out.push(String("a file"))
+    }
+    return out
+}
+
+// Whether a file is another of a row the server has without plugins too, such as `journal-3.bin`.
+fn numbered_like(path: String, nothing: List<Kept>) -> bool {
+    if path.starts_with("plugins/") {
+        return false
+    }
+    let bare = without_digits(path)
+    for n in nothing {
+        for (other, _) in n.files {
+            if without_digits(other) == bare {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn without_digits(path: String) -> String {
+    var out = String()
+    for r in path.runes() {
+        if r < '0' or r > '9' {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+// Turns a snapshot's files into things that happened, a line each, so they're compared as the
+// rest is. What the server has without plugins isn't among them.
+fn file_items(dir: String, when: str, step: i32, nothing: List<Kept>, masks: mut Masks) -> List<Item> {
+    let k = listing("{dir}/files-{when}.jsonl")
+    var out = List<Item>()
+    for w in k.worlds {
+        if not nothing.any(|n| n.worlds.contains(w)) {
+            out.push(Item { step: step, t: 0, who: String(), channel: "files", key: "the world {w}", value: "is there" })
+        }
+    }
+    for (path, j) in k.files {
+        if nothing.any(|n| n.files.contains(path)) or numbered_like(path, nothing) or path.starts_with("plugins/spark/") or path.starts_with("plugins/bStats/") or path.starts_with("world/") {
+            continue
+        }
+        let lines = content(j, mut masks)
+        // The jar itself or what stands for it, and the libraries a plugin downloaded.
+        if not path.contains("/") or (path.starts_with("plugins/") and path.split("/").len() == 2 and [".jar", ".calcite", ".wasm", ".so", ".dll"].any(|e| path.ends_with(e))) or (path.starts_with("plugins/") and path.ends_with(".jar")) {
+            continue
+        }
+        // A file may be named by the day.
+        let name = masks.hide(path)
+        out.push(Item { step: step, t: 0, who: String(), channel: "files", key: name.copy(), value: "is there" })
+        for l in lines {
+            out.push(Item { step: step, t: 0, who: String(), channel: "files", key: name.copy(), value: l.copy() })
+        }
+    }
+    return out
+}
+
+// Names the other server's files as Paper has them, where only the case or the folder of the
+// plugin's name is another.
+fn rename_files(items: mut List<Item>, paper: List<Item>) {
+    var names = List<String>()
+    for i in paper {
+        if not names.contains(i.key) {
+            names.push(i.key.copy())
+        }
+    }
+    for i in mut items {
+        if names.contains(i.key) {
+            continue
+        }
+        let low = i.key.to_lower_root()
+        let base = low.split("/")[low.split("/").len() - 1].copy()
+        if let at = names.position(|n| n.to_lower_root() == low) {
+            i.key = names[at].copy()
+        } else if names.count(|n| n.to_lower_root().ends_with("/{base}")) == 1 {
+            if let at = names.position(|n| n.to_lower_root().ends_with("/{base}")) {
+                i.key = names[at].copy()
+            }
+        }
+    }
+}
+
+// What a converted plugin does otherwise on purpose, by the heading it has in the converter's list of
+// differences, `tools/jar2calcite/DIFFERENCES.md`.
+
+// bStats and FastStats report on the Java server a plugin runs on, so the converter turns them off.
+const STATISTICS: str = "Statistics for plugins' authors"
+
+// The heading of a difference that's meant.
+fn meant(d: Diff, notice: Map<String, bool>) -> str? {
+    if not d.other.is_empty() {
+        return none
+    }
+    let statistics = match d.channel {
+        "files" => d.key.starts_with("plugins/faststats/") or d.key.starts_with("plugins/bStats/"),
+        "network" => d.paper.contains("faststats.dev") or d.paper.ends_with(" bstats.org"),
+        "log" => notice.contains("{d.step}\t{d.paper}"),
+        _ => false,
+    }
+    return if statistics { some(STATISTICS) } else { none }
+}
+
+// The lines of the notice FastStats puts in the log at a plugin's first start, by step and line.
+// It's between two lines of dashes, and its words change from version to version.
+fn notices(run: Run) -> Map<String, bool> {
+    var out = Map<String, bool>()
+    var step = 0
+    var block = List<String>()
+    for i in run.items {
+        if i.channel != "log" {
+            continue
+        }
+        if i.step != step {
+            step = i.step
+            block.clear()
+        }
+        let line = i.value.len() > 20 and i.value.replace("-", "").is_empty()
+        if block.is_empty() and not line {
+            continue
+        }
+        block.push(i.value.copy())
+        if line and block.len() > 1 {
+            let ours = block.any(|l| l.contains("FastStats"))
+            if ours {
+                for l in block {
+                    out.insert("{step}\t{l}", true)
+                }
+            }
+            block.clear()
+            if not ours {
+                // It may be the first line of the next one.
+                block.push(i.value.copy())
+            }
+        }
+    }
+    return out
+}
+
+// The results.
+
+// Differences that are the same but for the step, as one.
+struct Group {
+    diffs: List<Diff>
+    parts: List<Diff>
+}
+
+fn cut(text: String) -> String {
+    let flat = text.replace("\n", "\\n")
+    if flat.len() <= WIDTH {
+        return flat
+    }
+    var out = String()
+    for r in flat.runes() {
+        if out.len() >= WIDTH {
+            break
+        }
+        out.push(r)
+    }
+    return "{out}... ({flat.len()} long)"
+}
+
+// The two sides of a difference, by which it's another than the next. Lines of the log that only
+// differ in their numbers are one.
+fn told_apart(d: Diff) -> String {
+    let both = "{d.paper}\t{d.other}"
+    return if d.channel == "log" or d.channel == "errors" { without_digits(both) } else { both }
+}
+
+// Puts what differs in the same step, for the same player and of the same kind together, and then
+// the same of several steps.
+fn grouped(diffs: List<Diff>) -> List<Group> {
+    var by_step = LinkedMap<String, List<Diff>>()
+    for d in diffs {
+        // A state of many parts, such as a menu's slots, is one difference.
+        let key = if d.key.is_empty() { "{d.step}\t{d.who}\t{d.channel}\t{told_apart(d)}" } else { "{d.step}\t{d.who}\t{d.channel}\t{if d.channel == "files" or d.channel == "commands" { d.key.copy() } else { String() }}" }
+        if not by_step.contains(key) {
+            by_step.insert(key.copy(), [])
+        }
+        if let list = mut by_step.find(key) {
+            list.push(d.copy())
+        }
+    }
+    var out = List<Group>()
+    var known = Map<String, usize>()
+    for (_, parts) in by_step {
+        var sign = parts[0].channel.copy()
+        if parts[0].key.is_empty() {
+            sign.push_str("\t\t{told_apart(parts[0])}")
+        } else {
+            for p in parts {
+                sign.push_str("\t{p.key}\t{p.paper}\t{p.other}")
+            }
+        }
+        if let at = known.get(sign) {
+            out[at].diffs.push(parts[0].copy())
+        } else {
+            known.insert(sign, out.len())
+            out.push(Group { diffs: [parts[0].copy()], parts: parts.copy() })
+        }
+    }
+    out.sort_by(|x, y| weight(x).cmp(weight(y)))
+    return out
+}
+
+fn weight(g: Group) -> i64 {
+    let d = g.parts[0].copy()
+    var r = i64(rank(d.channel))
+    if d.channel == "commands" and not d.paper.is_empty() and not d.other.is_empty() {
+        // It's there, but something else may follow it.
+        r = 14
+    }
+    if d.key.contains(":") and d.channel == "commands" {
+        r = 18
+    }
+    // Something missing on a server is worse than something else there, and that than something more.
+    let kind = if d.other.is_empty() { 0i64 } else if d.paper.is_empty() { 2 } else { 1 }
+    return r * 1000000 + kind * 100000 + i64(d.step)
+}
+
+fn side(g: Group, paper: bool) -> String {
+    var out = List<String>()
+    for p in g.parts {
+        let value = if paper { p.paper.copy() } else { p.other.copy() }
+        if value.is_empty() {
+            continue
+        }
+        out.push(if p.key.is_empty() or p.channel == "files" { value } else { "{p.key}: {value}" })
+    }
+    if out.len() > 4 {
+        let more = out.len() - 3
+        out.truncate(3)
+        out.push("and {more} more")
+    }
+    return if out.is_empty() { String("nothing") } else { cut(out.join("; ")) }
+}
+
+fn named(g: Group, run: Run) -> String {
+    let d = g.diffs[0].copy()
+    var where = place_in(run, d.step)
+    if d.step > 0 {
+        where = "step {where}"
+    }
+    if g.diffs.len() > 1 {
+        where = "{where}, and {g.diffs.len() - 1} more"
+    }
+    let what = if (d.channel == "files" or d.channel == "timing" or d.channel == "order") and not d.key.is_empty() { "{d.channel} {d.key}" } else { d.channel.copy() }
+    return "{what}{if d.who.is_empty() { String() } else { ", {d.who}" }} ({where})"
+}
+
+// Where the server tried to reach is told over the whole play, as step 0.
+fn place_in(run: Run, step: i32) -> String {
+    return if step == 0 { String("the whole play") } else { "{step} {step_name(run, step)}" }
+}
+
+fn group_json(g: Group, run: Run) -> Json {
+    var m = Line()
+    let d = g.parts[0].copy()
+    m.insert("kind", Json.Str(d.channel.copy()))
+    m.insert("rank", Json.Int(weight(g) / 1000000))
+    m.insert("player", if d.who.is_empty() { Json.Null } else { Json.Str(d.who.copy()) })
+    var steps = List<Json>()
+    for x in g.diffs {
+        steps.push(Json.Str(place_in(run, x.step)))
+    }
+    m.insert("steps", Json.Array(steps))
+    var parts = List<Json>()
+    for p in g.parts {
+        var one = Line()
+        if not p.key.is_empty() {
+            one.insert("of", Json.Str(p.key.copy()))
+        }
+        one.insert("paper", if p.paper.is_empty() { Json.Null } else { Json.Str(p.paper.copy()) })
+        one.insert("other", if p.other.is_empty() { Json.Null } else { Json.Str(p.other.copy()) })
+        parts.push(Json.Object(one))
+    }
+    m.insert("parts", Json.Array(parts))
+    return Json.Object(m)
+}
+
+// The list a person works from.
+fn listed(groups: List<Group>, run: Run, other: str) -> String {
+    var out = String()
+    var shown_all = 0usize
+    var by_kind = Map<String, usize>()
+    var hidden = LinkedMap<String, usize>()
+    for g in groups {
+        let kind = g.parts[0].channel.copy()
+        let n = by_kind.get(kind) ?? 0
+        by_kind.insert(kind.copy(), n + 1)
+        if n >= MOST_OF_ONE or shown_all >= MOST {
+            hidden.insert(kind.copy(), (hidden.get(kind) ?? 0) + 1)
+            continue
+        }
+        shown_all += 1
+        out.push_str("\n{shown_all}. {named(g, run)}\n   Paper: {side(g, true)}\n   {other}: {side(g, false)}\n")
+    }
+    if not hidden.is_empty() {
+        var parts = List<String>()
+        for (kind, n) in hidden {
+            parts.push("{n} of {kind}")
+        }
+        out.push_str("\nNot shown here: {parts.join(", ")}.\n")
+    }
+    return out
+}
+
+fn write(path: String, text: String) ! String {
+    if let err(e) = fs.write_text(path, text) {
+        fail "{path}: {e}"
+    }
+}
+
+// Reads what was recorded in a folder, with the files as they were.
+fn whole_run(dir: String, nothing: List<Kept>, masks: mut Masks) -> Run ! String {
+    var run = try load(dir, mut masks)
+    for when in ["first", "between", "last"] {
+        // Under the step that listed them, which every recording of a plan has at the same number.
+        var step = 0
+        for (i, name) in run.steps.enumerate() {
+            if name == (if when == "first" { "the first files" } else if when == "between" { "the files between" } else { "the last files" }) {
+                step = i32.wrap(i) + 1
+            }
+        }
+        run.items.extend(file_items(dir, when, step, nothing, mut masks))
+    }
+    return run
+}
+
+fn kept_of(dirs: List<String>) -> List<Kept> {
+    var out = List<Kept>()
+    for d in dirs {
+        for when in ["first", "between", "last"] {
+            out.push(listing("{d}/files-{when}.jsonl"))
+        }
+    }
+    return out
+}
+
+// The plays of a server without plugins that are there.
+fn plays(dirs: List<String>, masks: mut Masks) -> List<Run> ! String {
+    var out = List<Run>()
+    for d in dirs {
+        if is_dir_with_play(d) {
+            out.push(try load(d, mut masks))
+        }
+    }
+    return out
+}
+
+/// Writes down how Paper's own two plays in `dir` differ, and gives how many differences those are.
+pub fn noise(dir: String, nothing: String) -> usize ! String {
+    var masks = Masks.new()
+    let bare: List<String> = if dir == nothing { [] } else { ["{nothing}/paper-1", "{nothing}/paper-2"] }
+    let files = kept_of(bare)
+    let paper_none = try plays(bare, mut masks)
+    let own_log = own_lines(paper_none, mut masks)
+    var a = try whole_run("{dir}/paper-1", files, mut masks)
+    var b = try whole_run("{dir}/paper-2", files, mut masks)
+    without_own(mut a, own_log, mut masks)
+    without_own(mut b, own_log, mut masks)
+    let loose = loose_sounds(if paper_none.is_empty() { [a.copy(), b.copy()] } else { paper_none.copy() })
+    hush(mut a, loose)
+    hush(mut b, loose)
+    let (diffs, _) = against(a, a, b)
+    let groups = grouped(diffs)
+    var list = List<Json>()
+    for g in groups {
+        list.push(group_json(g, a))
+    }
+    var m = Line()
+    m.insert("differences", Json.Array(list))
+    try write("{dir}/noise.json", "{Json.Object(m)}\n")
+    try write("{dir}/noise.txt", if groups.is_empty() { String("Paper did the same twice.\n") } else { "{groups.len()} differences between Paper's own two plays\n{listed(groups, a, "Again")}" })
+    return groups.len()
+}
+
+/// The plan with its first restart made a hot one: the server hands over where it stopped, and
+/// isn't started again. The players stay on it, so joining again does nothing.
+pub fn handed_over(steps: List<Step>) -> List<Step> {
+    var out = steps.copy()
+    let stop = out.position(|s| s.acts.any(|a| a[0] == "stop")) else {
+        return out
+    }
+    out[stop].acts = [["hand over"]]
+    for i in stop..out.len() {
+        if out[i].acts.any(|a| a[0] == "start") {
+            out[i].acts.clear()
+            break
+        }
+    }
+    return out
+}
+
+@test
+fn only_the_first_restart_is_a_hot_one() {
+    let plan: List<List<List<String>>> = [[["start"]], [["join", "Ann"]], [["stop"]], [["files", "between"]], [["start"]], [["join", "Ann"]], [["stop"]], [["start"]]]
+    let made = handed_over(plan.map(|acts| Step { key: String("a step"), acts: acts.copy() })).map(|s| s.acts.copy())
+    assert(made[..2] == plan[..2] and made[2] == [["hand over"]] and made[3] == plan[3])
+    assert(made[4].is_empty() and made[5..] == plan[5..])
+}
+
+// The steps from the first stop until both players have joined again, if the server handed over
+// there and went on.
+fn handing_over(played: String, steps: List<String>) -> (i32, i32)? {
+    let run = match fs.read_text("{played}/run.json") {
+        ok(some(text)) => match parse(text) {
+            ok(j) => j,
+            err(_) => return none,
+        },
+        _ => return none,
+    }
+    if (run.get("hot") ?? Json.Null) != Json.Bool(true) {
+        return none
+    }
+    return first_restart(steps)
+}
+
+// The numbers of the steps from the first stop until both players have joined again.
+fn first_restart(steps: List<String>) -> (i32, i32)? {
+    let from = steps.position(|s| s == "the server stops") else {
+        return none
+    }
+    let to = steps[from..].position(|s| s == "Bob joins again") else {
+        return none
+    }
+    return some((i32.wrap(from) + 1, i32.wrap(from + to) + 1))
+}
+
+// The lines with which the plugins say they're disabled, in the steps from one to another. Each
+// server writes them, so they aren't compared elsewhere, but after a hot restart they're all that
+// says whether the old process told the plugins to stop.
+fn disabled(run: Run, from: i32, to: i32) -> List<String> {
+    return run.items.filter(|i| i.channel == "log" and i.step >= from and i.step <= to and i.value.starts_with("Disabling ")).map(|i| i.value.copy())
+}
+
+@test
+fn a_plugin_says_its_disabled_at_a_hot_restart_too() {
+    let run = run_of([logged(3, "Disabling Homes v1"), logged(4, "Disabling Homes v1"), logged(4, "Saving players"), said_in(4, "Disabling chat"), logged(9, "Disabling Homes v1")])
+    assert(disabled(run, 4, 8) == ["Disabling Homes v1"])
+}
+
+@test
+fn a_hot_restart_lasts_until_both_would_be_back() {
+    let steps: List<String> = ["the server starts", "Ann joins", "Bob joins again", "the server stops", "the files between", "the server starts again", "Ann joins again", "Bob joins again", "Ann chats", "the server stops at the end"]
+    assert(first_restart(steps) == some((4, 8)))
+    assert(first_restart(steps[..6].copy()) == none and first_restart(steps[4..].copy()) == none)
+}
+
+/// Compares what a server did, in `played`, with Paper's two plays in `recorded`, and writes the
+/// result there as `result.json` and `result.txt`. `nothing` and `nothing_played` are the same
+/// without plugins.
+pub fn judge(recorded: String, played: String, nothing: String, nothing_played: String, name: String) -> String ! String {
+    var masks = Masks.new()
+    let none_here = recorded == nothing
+    let paper_bare: List<String> = if none_here { [] } else { ["{nothing}/paper-1", "{nothing}/paper-2"] }
+    let other_bare: List<String> = if none_here { [] } else { [nothing_played.copy()] }
+    var paper_none = try plays(paper_bare, mut masks)
+    var other_none = try plays(other_bare, mut masks)
+    // A line either server has without plugins isn't a plugin's.
+    var own_log = own_lines(paper_none, mut masks)
+    for (line, _) in own_lines(other_none, mut masks) {
+        own_log.insert(line.copy(), true)
+    }
+    var a = try whole_run("{recorded}/paper-1", kept_of(paper_bare), mut masks)
+    var b = try whole_run("{recorded}/paper-2", kept_of(paper_bare), mut masks)
+    var c = try whole_run(played, kept_of(other_bare), mut masks)
+    let over = handing_over(played, a.steps)
+    var not_disabled = List<Diff>()
+    if let (from, to) = over {
+        let here = disabled(c, from, to)
+        for line in disabled(a, from, to) {
+            if not here.contains(line) {
+                not_disabled.push(Diff { step: from, who: String(), channel: "log", key: String(), paper: line.copy() })
+            }
+        }
+    }
+    without_own(mut a, own_log, mut masks)
+    without_own(mut b, own_log, mut masks)
+    without_own(mut c, own_log, mut masks)
+    rename_files(mut c.items, a.items.filter(|i| i.channel == "files"))
+    var silent = paper_none.copy()
+    silent.extend(other_none.copy())
+    if none_here {
+        silent = [a.copy(), b.copy(), c.copy()]
+    }
+    let loose = loose_sounds(silent)
+    hush(mut a, loose)
+    hush(mut b, loose)
+    hush(mut c, loose)
+    for r in mut paper_none {
+        hush(mut r, loose)
+    }
+    for r in mut other_none {
+        hush(mut r, loose)
+    }
+    let (raw, alike) = against(a, b, c)
+    var usual = Usual()
+    if paper_none.len() == 2 and other_none.len() == 1 {
+        let (known, _) = against(paper_none[0], paper_none[1], other_none[0])
+        usual = Usual.of(known, paper_none[0])
+    }
+    var diffs = List<Diff>()
+    var excused = 0
+    for d in raw {
+        if d.channel == "server" {
+            diffs.push(d.copy())
+        } else if let left = usual.without(d, a) {
+            diffs.push(left.copy())
+        } else {
+            excused += 1
+        }
+    }
+    data_alike(mut diffs, recorded, played, a.steps)
+    trouble_of(mut diffs, a, b, c)
+    var own_network = List<String>()
+    for r in paper_none {
+        own_network.extend(r.network)
+    }
+    for r in other_none {
+        own_network.extend(r.network)
+    }
+    network_of(mut diffs, a, b, c, own_network)
+    if c.steps.len() < a.steps.len() {
+        // What it never came to says nothing more.
+        diffs.retain(|d| usize.wrap(d.step) <= c.steps.len() and not (d.channel == "server" and d.other == "the server ended"))
+        diffs.push(Diff { step: i32.wrap(c.steps.len()), who: String(), channel: "server", key: String(), paper: "played all {a.steps.len()} steps", other: "stopped after {c.steps.len()}: {gone(played)}" })
+    }
+    // Paper has no hot restart to compare one with, only what comes after.
+    if let (from, to) = over {
+        // Paper's server ends there, and this one isn't meant to.
+        diffs.retain(|d| d.step < from or d.step > to or d.channel == "errors" or (d.channel == "server" and not d.other.is_empty()))
+        diffs.extend(not_disabled.copy())
+    }
+    // What may be luck is told, but not held against the server.
+    let places = varying_places(a, b)
+    let counting = countdowns(diffs, a, c)
+    let lucky = grouped(diffs.filter(|d| paper_varies(places, d) or is_the_machines(d) or counting.contains(spot(d))))
+    diffs.retain(|d| not paper_varies(places, d) and not is_the_machines(d) and not counting.contains(spot(d)))
+    // So is what's meant, by its heading.
+    let notice = notices(a)
+    var on_purpose = LinkedMap<String, List<Diff>>()
+    for d in diffs {
+        let heading = meant(d, notice) else {
+            continue
+        }
+        if not on_purpose.contains(heading) {
+            on_purpose.insert(String(heading), [])
+        }
+        if let list = mut on_purpose.find(heading) {
+            list.push(d.copy())
+        }
+    }
+    diffs.retain(|d| meant(d, notice) == none)
+    let groups = grouped(diffs)
+    let count = Count.of(diffs, on_purpose, i32.wrap(a.steps.len()), over)
+    let result = if groups.is_empty() { "same" } else { "differs" }
+    var list = List<Json>()
+    for g in groups {
+        list.push(group_json(g, a))
+    }
+    var luck = List<Json>()
+    for g in lucky {
+        luck.push(group_json(g, a))
+    }
+    var purposes = Line()
+    var by_heading = String()
+    for (heading, those) in on_purpose {
+        let parts = grouped(those)
+        var out = List<Json>()
+        for g in parts {
+            out.push(group_json(g, a))
+        }
+        purposes.insert(heading.copy(), Json.Array(out))
+        by_heading.push_str("\nMeant, under \"{heading}\" in the converter's DIFFERENCES.md:\n{listed(parts, a, "Here")}")
+    }
+    var m = Line()
+    m.insert("name", Json.Str(name.copy()))
+    m.insert("result", Json.Str(String(result)))
+    m.insert("steps", Json.Int(i64(count.all)))
+    m.insert("steps_the_same", Json.Int(i64(count.same)))
+    m.insert("steps_meant", Json.Int(i64(count.meant)))
+    m.insert("steps_that_differ", Json.Int(i64(count.different)))
+    m.insert("steps_left_out", Json.Int(i64(count.left_out)))
+    m.insert("things_alike", Json.Int(i64(alike)))
+    m.insert("without_plugins_too", Json.Int(i64(excused)))
+    m.insert("differences", Json.Array(list))
+    m.insert("meant", Json.Object(purposes))
+    m.insert("not_counted", Json.Array(luck))
+    try write("{played}/result.json", "{Json.Object(m)}\n")
+    let head = "{name}: {result}, {count.told()}\n"
+    let left_out = if let (from, to) = over { "\nSteps {from} to {to} were a hot restart, which Paper doesn't have, so only errors count in them, and a plugin that isn't told to stop.\n" } else { String() }
+    let rest = if lucky.is_empty() { String() } else { "\nNot counted: {lucky.len()} where Paper's own two plays differ too, where only a count of seconds or a clock's round is a little off, or where the server says a plugin took long.\n{listed(lucky, a, "Here")}" }
+    try write("{played}/result.txt", "{head}{left_out}{listed(groups, a, "Here")}{by_heading}{rest}")
+    return "{result}, {count.told()}"
+}
+
+// How a play's steps went. What's told over the whole play is in none of them.
+struct Count {
+    all: i32
+    different: i32 = 0
+    meant: i32 = 0
+    left_out: i32 = 0
+    same: i32 = 0
+}
+
+impl Count {
+    fn of(diffs: List<Diff>, on_purpose: LinkedMap<String, List<Diff>>, all: i32, over: (i32, i32)?) -> Count {
+        var c = Count { all: all }
+        let (from, to) = over ?? (0, 0)
+        var on = Map<i32, bool>()
+        for those in on_purpose.values() {
+            for d in those {
+                on.insert(d.step, true)
+            }
+        }
+        for step in 1..all + 1 {
+            if diffs.any(|d| d.step == step) {
+                c.different += 1
+            } else if step >= from and step <= to {
+                c.left_out += 1
+            } else if on.contains(step) {
+                c.meant += 1
+            } else {
+                c.same += 1
+            }
+        }
+        return c
+    }
+
+    fn told(self) -> String {
+        let left_out = if self.left_out == 0 { String() } else { ", {self.left_out} left out" }
+        return "{self.same} the same, {self.meant} meant, {self.different} different{left_out} of {self.all} steps"
+    }
+}
+
+fn gone(dir: String) -> String {
+    if let ok(some(text)) = fs.read_text("{dir}/run.json") {
+        if let ok(j) = parse(text) {
+            return str_of(j, "gone")
+        }
+    }
+    return String()
+}
+
+// A file whose data is the same, though it's written another way, is one small difference.
+fn data_alike(diffs: mut List<Diff>, recorded: String, played: String, steps: List<String>) {
+    var seen = Map<String, bool>()
+    var out = List<Diff>()
+    for d in diffs {
+        if d.channel != "files" or not (d.key.ends_with(".yml") or d.key.ends_with(".yaml") or d.key.ends_with(".json")) {
+            out.push(d.copy())
+            continue
+        }
+        let id = "{d.step} {d.key}"
+        if not seen.contains(id) {
+            var same = false
+            let when = which_files(steps, d.step)
+            let x = listing("{recorded}/paper-1/files-{when}.jsonl")
+            let y = listing("{played}/files-{when}.jsonl")
+            if let p = x.files.find(d.key) {
+                for (path, q) in y.files {
+                    if path.to_lower_root() == d.key.to_lower_root() and same_data(str_of(p, "text"), str_of(q, "text"), d.key) {
+                        same = true
+                    }
+                }
+            }
+            seen.insert(id.copy(), same)
+            if same {
+                out.push(Diff { step: d.step, who: String(), channel: "order", key: d.key.copy(), paper: "written one way", other: "the same data, written another way" })
+            }
+        }
+        if not (seen.get(id) ?? false) {
+            out.push(d.copy())
+        }
+    }
+    diffs = out
+}
+
+// Which of a play's lists of files a step wrote.
+fn which_files(steps: List<String>, step: i32) -> str {
+    let key = if step >= 1 and usize.wrap(step) <= steps.len() { steps[usize.wrap(step) - 1].copy() } else { String() }
+    return if key.contains("first files") { "first" } else if key.contains("files between") { "between" } else { "last" }
+}
+
+// Warnings and errors only the other server has, in steps where Paper had none.
+fn trouble_of(diffs: mut List<Diff>, a: Run, b: Run, c: Run) {
+    for e in c.errors {
+        let known = a.errors.any(|x| x.value == e.value) or b.errors.any(|x| x.value == e.value)
+        if known {
+            continue
+        }
+        diffs.retain(|d| not (d.channel == "log" and d.step == e.step and d.other == e.value and d.paper.is_empty()))
+        let paper_too = a.errors.find(|x| x.step == e.step and not c.errors.any(|y| y.step == x.step and y.value == x.value))
+        diffs.push(Diff { step: e.step, who: String(), channel: if paper_too == none { "errors" } else { "log" }, key: String(), paper: if let p = paper_too { p.value.copy() } else { String() }, other: e.value.copy() })
+    }
+}
+
+// Where the two tried to reach, over the whole play, but for what they try without plugins. The
+// metrics many plugins send first go out after some minutes left to luck, so they may come or not.
+fn network_of(diffs: mut List<Diff>, a: Run, b: Run, c: Run, known: List<String>) {
+    for w in a.network {
+        if b.network.contains(w) and not c.network.contains(w) and not known.contains(w) {
+            diffs.push(Diff { step: 0, who: String(), channel: "network", key: String(), paper: w.copy() })
+        }
+    }
+    for w in c.network {
+        if not a.network.contains(w) and not b.network.contains(w) and not known.contains(w) and not w.ends_with(" bstats.org") {
+            diffs.push(Diff { step: 0, who: String(), channel: "network", key: String(), other: w.copy() })
+        }
+    }
+}
+
+/// Writes how every plugin did, in `summary.txt` and `summary.json`.
+pub fn summary(recorded: String, played: String) ! String {
+    var names = match fs.list(recorded) {
+        ok(l) => l,
+        err(e) => fail "{recorded}: {e}",
+    }
+    names.sort()
+    var list = List<Json>()
+    var text = String()
+    var counts = LinkedMap<String, i32>()
+    for n in names {
+        let about = match fs.read_text("{recorded}/{n}/about.json") {
+            ok(some(t)) => t,
+            _ => continue,
+        }
+        var state = String("not checked yet")
+        var what = String()
+        if let ok(j) = parse(about) {
+            if str_of(j, "state") != "recorded" {
+                state = str_of(j, "state")
+                what = str_of(j, "why")
+            }
+        }
+        var m = Line()
+        m.insert("name", Json.Str(n.copy()))
+        if let ok(some(t)) = fs.read_text("{played}/{n}/result.json") {
+            if let ok(j) = parse(t) {
+                state = str_of(j, "result")
+                what = str_of(j, "why")
+                if let Json.Array(d) = j.get("differences") ?? Json.Null {
+                    m.insert("differences", Json.Int(i64.wrap(d.len())))
+                }
+                if j.get("steps_the_same") != none {
+                    var kinds = List<i32>()
+                    for key in ["steps", "steps_that_differ", "steps_meant", "steps_left_out", "steps_the_same"] {
+                        let one = (j.get(key) ?? Json.Null).as_i64() ?? 0
+                        m.insert(String(key), Json.Int(one))
+                        kinds.push(i32.wrap(one))
+                    }
+                    what = Count { all: kinds[0], different: kinds[1], meant: kinds[2], left_out: kinds[3], same: kinds[4] }.told()
+                }
+                if let Json.Array(d) = j.get("not_counted") ?? Json.Null {
+                    m.insert("not_counted", Json.Int(i64.wrap(d.len())))
+                }
+            }
+        }
+        m.insert("result", Json.Str(state.copy()))
+        m.insert("why", Json.Str(what.copy()))
+        list.push(Json.Object(m))
+        if n != "no-plugin" {
+            counts.insert(state.copy(), (counts.get(state) ?? 0) + 1)
+        }
+        text.push_str("{n}: {state}{if what.is_empty() { String() } else { ", {what}" }}\n")
+    }
+    var parts = List<String>()
+    for (state, n) in counts {
+        parts.push("{n} {state}")
+    }
+    try write("{played}/summary.txt", "{parts.join(", ")}\n\n{text}")
+    try write("{played}/summary.json", "{Json.Array(list)}\n")
+}
+
+fn said_in(step: i32, value: str) -> Item {
+    return Item { step: step, t: 1, who: "Ann", channel: "chat", key: String(), value: String(value) }
+}
+
+fn run_of(items: List<Item>) -> Run {
+    return Run { items: items.copy() }
+}
+
+@test
+fn what_paper_does_twice_has_to_come() {
+    let paper = run_of([said_in(1, "Home set"), said_in(2, "Hello")])
+    let (same, alike) = against(paper, paper, paper)
+    assert(same.is_empty() and alike == 2)
+    let (lost, _) = against(paper, paper, run_of([said_in(1, "Home set")]))
+    assert(lost.len() == 1 and lost[0].paper == "Hello" and lost[0].other.is_empty())
+    // Both sides of one place are one difference.
+    let (changed, _) = against(paper, paper, run_of([said_in(1, "Home saved"), said_in(2, "Hello")]))
+    assert(changed.len() == 1 and changed[0].paper == "Home set" and changed[0].other == "Home saved")
+}
+
+fn logged(step: i32, value: str) -> Item {
+    return Item { step: step, t: 1, who: String(), channel: "log", key: String(), value: String(value) }
+}
+
+fn unsafe_in(step: i32, channel: str) -> Diff {
+    return Diff { step: step, who: String(), channel: String(channel), key: String(), other: "Not safe" }
+}
+
+@test
+fn where_paper_varies_a_third_play_may_be_another() {
+    let places = varying_places(run_of([logged(5, "Seed 1 is good"), said_in(5, "Made")]), run_of([logged(5, "Seed 2 is good"), said_in(5, "Made")]))
+
+    assert(paper_varies(places, unsafe_in(6, "log")) and paper_varies(places, unsafe_in(5, "errors")))
+    // Not elsewhere, and never what a player is told.
+    assert(not paper_varies(places, unsafe_in(9, "log")) and not paper_varies(places, unsafe_in(5, "chat")) and not paper_varies(places, unsafe_in(5, "blocks")))
+}
+
+fn told_off(paper: str, other: str) -> bool {
+    return seconds_off(Diff { step: 1, who: "Ann", channel: "chat", key: String(), paper: String(paper), other: String(other) })
+}
+
+@test
+fn a_count_of_seconds_may_be_a_little_off() {
+    assert(told_off("Wait 54 seconds, please", "Wait 53 seconds, please") and told_off("Wait 2 seconds", "Wait 1 second") and told_off("[12s]", "[10s]"))
+    // Another cooldown, another number and other words are something else.
+    assert(not told_off("Wait 60 seconds", "Wait 30 seconds") and not told_off("Wait 5 minutes", "Wait 4 minutes") and not told_off("You have 3 homes", "You have 2 homes"))
+    assert(not told_off("Wait 54 seconds", "Hold 53 seconds") and not told_off("Wait 54 seconds", "Wait 54 seconds") and not told_off("Wait 54 seconds", ""))
+}
+
+@test
+fn what_varies_on_paper_may_vary() {
+    let one = run_of([said_in(1, "You waited 3 seconds"), said_in(2, "Tip: sleep")])
+    let two = run_of([said_in(1, "You waited 5 seconds")])
+    // Any number will do, and what came only once may come or not.
+    let (none_left, _) = against(one, two, run_of([said_in(1, "You waited 9 seconds")]))
+    assert(none_left.is_empty())
+    let (other_words, _) = against(one, two, run_of([said_in(1, "You slept 9 seconds")]))
+    assert(other_words.len() == 1 and other_words[0].paper == "You waited * seconds")
+    // Something else each time is something else here too, but no more than one.
+    let left = run_of([said_in(1, "red")])
+    let right = run_of([said_in(1, "blue")])
+    let (random, _) = against(left, right, run_of([said_in(1, "green")]))
+    assert(random.is_empty())
+    let (more, _) = against(left, right, run_of([said_in(1, "green"), said_in(1, "white")]))
+    assert(more.len() == 1)
+}
+
+@test
+fn a_step_late_is_the_same() {
+    let paper = run_of([said_in(3, "Teleported")])
+    let (late, _) = against(paper, paper, run_of([said_in(4, "Teleported")]))
+    assert(late.is_empty())
+    let (too_late, _) = against(paper, paper, run_of([said_in(9, "Teleported")]))
+    assert(too_late.len() == 2)
+}
+
+fn dust(step: i32, value: str) -> Item {
+    return Item { step: step, t: 1, who: "Ann", channel: "particles", key: "level_particles", value: String(value) }
+}
+
+@test
+fn what_repeats_has_to_come_but_not_as_often() {
+    let paper = run_of([dust(1, "red"), dust(3, "red"), dust(5, "red")])
+    let again = run_of([dust(2, "red"), dust(3, "red"), dust(4, "red"), dust(6, "red")])
+    let (same, _) = against(paper, again, run_of([dust(1, "red"), dust(2, "red"), dust(4, "red"), dust(5, "red"), dust(6, "red")]))
+    assert(same.is_empty())
+    let (none_came, _) = against(paper, again, run_of([]))
+    assert(not none_came.is_empty())
+    let (blue, _) = against(paper, again, run_of([dust(1, "red"), dust(3, "blue"), dust(5, "red")]))
+    assert(blue.len() == 1 and blue[0].other == "blue")
+}
+
+@test
+fn order_and_time_count_in_chat() {
+    let paper = run_of([said_in(1, "first"), said_in(1, "second")])
+    let (order, _) = against(paper, paper, run_of([said_in(1, "second"), said_in(1, "first")]))
+    assert(order.len() == 1 and order[0].channel == "order")
+    var slow = said_in(1, "first")
+    slow.t = 70
+    let (time, _) = against(paper, paper, run_of([slow, said_in(1, "second")]))
+    assert(time.len() == 1 and time[0].channel == "timing")
+}
+
+fn in_bar(step: i32, t: i64, value: str) -> Item {
+    return Item { step: step, t: t, who: "Ann", channel: "action bar", key: String(), value: String(value) }
+}
+
+@test
+fn a_clock_may_be_elsewhere_in_its_round() {
+    let paper = run_of([in_bar(1, 26, "4"), in_bar(1, 46, "3"), in_bar(1, 66, "2"), in_bar(1, 86, "1")])
+    let (early, _) = against(paper, paper, run_of([in_bar(1, 9, "4"), in_bar(1, 29, "3"), in_bar(1, 49, "2"), in_bar(1, 69, "1")]))
+    assert(early.len() == 4 and early.all(|d| is_the_machines(d)))
+    // One that starts a whole round late, or goes slower, is another clock.
+    let (late, _) = against(paper, paper, run_of([in_bar(1, 46, "4"), in_bar(1, 66, "3"), in_bar(1, 86, "2"), in_bar(1, 106, "1")]))
+    assert(late.len() == 4 and not late.any(|d| is_the_machines(d)))
+    let (slow, _) = against(paper, paper, run_of([in_bar(1, 40, "4"), in_bar(1, 80, "3"), in_bar(1, 120, "2"), in_bar(1, 160, "1")]))
+    assert(slow.len() == 4 and not slow.any(|d| is_the_machines(d)))
+    // The one that came a step earlier has no place among the others.
+    let (moved, _) = against(paper, paper, run_of([in_bar(0, 20, "4"), in_bar(1, 40, "3"), in_bar(1, 60, "2"), in_bar(1, 80, "1")]))
+    assert(moved.is_empty())
+}
+
+@test
+fn what_differs_without_plugins_is_no_ones_fault() {
+    let paper = run_of([said_in(1, "Unknown"), said_in(2, "Bye")])
+    let other = run_of([said_in(1, "Not known")])
+    let (known, _) = against(paper, paper, other)
+    let usual = Usual.of(known, paper)
+    let mine = run_of([said_in(5, "Unknown"), said_in(6, "Home set")])
+    let (diffs, _) = against(mine, mine, run_of([said_in(5, "Not known"), said_in(6, "Home lost")]))
+    assert(diffs.filter(|d| usual.without(d, mine) != none).len() == 1)
+    // One side of it may be a plugin's even so.
+    let (half, _) = against(mine, mine, run_of([said_in(5, "Home sweet home"), said_in(6, "Home set")]))
+    assert(half.len() == 1)
+    if let left = usual.without(half[0], mine) {
+        assert(left.paper.is_empty() and left.other == "Home sweet home")
+    }
+}
+
+@test
+fn what_differs_without_plugins_does_so_for_either_player() {
+    let paper = run_of([])
+    var left = said_in(1, "")
+    left.value = "Bob ({BOBS_ID}) left the game"
+    let (known, _) = against(paper, paper, run_of([left.copy()]))
+    let usual = Usual.of(known, paper)
+    left.who = "Bob"
+    left.value = "Ann ({ANNS_ID}) left the game"
+    let (other_way, _) = against(paper, paper, run_of([left.copy()]))
+    assert(other_way.len() == 1 and usual.without(other_way[0], paper) == none)
+    left.value = "Ann ({ANNS_ID}) fell"
+    let (fell, _) = against(paper, paper, run_of([left.copy()]))
+    assert(fell.len() == 1 and usual.without(fell[0], paper) != none)
+}
+
+fn boss_bar(step: i32, part: str, value: str) -> Item {
+    return Item { step: step, t: 0, who: "Ann", channel: "boss bar", key: "boss-bar # {part}", value: String(value) }
+}
+
+@test
+fn a_countdown_on_show_may_stand_elsewhere_as_a_step_ends() {
+    let paper = run_of([boss_bar(1, "text", "In combat: 15s"), boss_bar(1, "progress", "1.0")])
+    // Here the second step lasted three seconds longer, and in the third it began anew.
+    let other = run_of([boss_bar(1, "text", "In combat: 15s"), boss_bar(1, "progress", "1.0"), boss_bar(2, "text", "In combat: 12s"), boss_bar(2, "progress", "0.8"), boss_bar(5, "text", "In combat: 15s"), boss_bar(5, "progress", "1.0")])
+    let (diffs, _) = against(paper, paper, other)
+    let counting = countdowns(diffs, paper, other)
+    assert(diffs.len() == 4 and diffs.all(|d| counting.contains(spot(d))))
+    // Another text, a bar that's gone and a count far off are no such thing.
+    let wrong = run_of([boss_bar(1, "text", "In combat: 15s"), boss_bar(1, "progress", "1.0"), boss_bar(3, "text", "Safe"), boss_bar(6, "text", "nothing"), boss_bar(9, "text", "In combat: 4s"), boss_bar(9, "progress", "0.3")])
+    let (others, _) = against(paper, paper, wrong)
+    assert(others.len() == 4 and countdowns(others, paper, wrong).is_empty())
+    assert(counts_seconds("Wait 3 seconds") and not counts_seconds("You have 3 homes"))
+}
+
+fn commands(step: i32, value: str) -> Item {
+    return Item { step: step, t: 0, who: "Ann", channel: "commands", key: COMMANDS, value: String(value) }
+}
+
+@test
+fn a_command_a_plugin_takes_is_no_difference_in_the_servers_own() {
+    let paper = run_of([commands(1, "about give minecraft:give minecraft:return return")])
+    let (known, _) = against(paper, paper, run_of([commands(1, "diag give return")]))
+    let usual = Usual.of(known, paper)
+    // Both servers' own /return makes room for the plugin's.
+    let mine = run_of([commands(3, "about give minecraft:give minecraft:return")])
+    let (taken, _) = against(mine, mine, run_of([commands(3, "diag give minecraft:return")]))
+    assert(taken.len() == 1 and usual.without(taken[0], mine) == none)
+    // Here the other server's stays where it was, and it has lost another.
+    let (kept, _) = against(mine, mine, run_of([commands(3, "diag minecraft:return return")]))
+    if let left = usual.without(kept[0], mine) {
+        assert(left.paper == "give" and left.other == "return")
+    } else {
+        panic("nothing was left")
+    }
+}
+
+@test
+fn where_a_command_leads_isnt_told_by_the_packets_order() {
+    let lp = |at: i32| without_luck("command lp", parse(#"{"word":"lp","then":[{"word":"run","as":0},{"word":"info","as":AT}]}"#.replace("AT", "{at}"))!)
+    assert(lp(214) == lp(1890) and lp(214) != lp(0), "{lp(214)}")
+}
+
+@test
+fn a_number_is_one_word() {
+    assert(words("pitch 0.95, at -48.0") == ["pitch", " ", "0.95", ",", " ", "at", " ", "-48.0"])
+    assert(words("1-2 - x") == ["1", "-", "2", " ", "-", " ", "x"])
+    assert(words("seed '-35'") == ["seed", " ", "'", "-35", "'"])
+    assert(words("see page 5. Bye") == ["see", " ", "page", " ", "5", ".", " ", "Bye"])
+}
+
+@test
+fn an_answer_that_repeats_what_was_typed_is_the_same_for_all() {
+    assert(untyped("warp home<--[HERE]", ["warp home"]) == untyped("kit tools<--[HERE]", ["kit tools"]))
+    assert(untyped("Unknown command: warp", ["warp home"]) == "Unknown command: TYPED")
+}
+
+@test
+fn usage_statistics_that_are_off_are_meant() {
+    let dashes = "-".repeat(76)
+    var run = Run()
+    for l in [dashes.copy(), String("Loading homes"), dashes.copy(), String("It sends reports with FastStats."), String("Write to nobody to opt out."), dashes.copy(), String("Loaded")] {
+        run.items.push(Item { step: 1, t: 1, who: String(), channel: "log", key: String(), value: l.copy() })
+    }
+    let notice = notices(run)
+    assert(notice.len() == 3 and not notice.contains("1\tLoading homes") and not notice.contains("1\tLoaded"))
+    let missing = |channel: String, key: String, paper: String| Diff { step: 1, who: String(), channel: channel.copy(), key: key.copy(), paper: paper.copy() }
+    for d in [missing("log", "", "Write to nobody to opt out."), missing("log", "", dashes), missing("files", "plugins/faststats/config.properties", "is there"), missing("network", "", "looked up metrics.faststats.dev")] {
+        assert(meant(d, notice) == some(STATISTICS), "{d.paper}")
+    }
+    assert(meant(missing("log", "", "Loading homes"), notice) == none and meant(missing("chat", "", "Write to nobody to opt out."), notice) == none)
+    var there = missing("network", "", "")
+    there.other = "looked up metrics.faststats.dev"
+    assert(meant(there, notice) == none)
+    if let ok(some(text)) = fs.read_text("tools/jar2calcite/DIFFERENCES.md") {
+        assert(text.lines().contains("## {STATISTICS}"))
+    }
+}
+
+@test
+fn a_step_counts_once_and_the_whole_play_is_none() {
+    let at = |step: i32| unsafe_in(step, "log")
+    var purposes = LinkedMap<String, List<Diff>>()
+    purposes.insert(STATISTICS, [at(0), at(1), at(2)])
+    let count = Count.of([at(0), at(2), at(2), at(3)], purposes, 9, none)
+    assert(count.told() == "6 the same, 1 meant, 2 different of 9 steps")
+    let hot = Count.of([at(5)], purposes, 9, some((4, 6)))
+    assert(hot.told() == "4 the same, 2 meant, 1 different, 2 left out of 9 steps")
+}
+
+@test
+fn a_file_is_compared_with_the_same_moment_of_the_other_play() {
+    let steps: List<String> = ["the server starts", "the first files", "the server stops", "the files between", "the last files"]
+    assert(which_files(steps, 2) == "first")
+    assert(which_files(steps, 4) == "between")
+    assert(which_files(steps, 5) == "last")
+}
+
+@test
+fn a_plugins_name_in_front_counts_once() {
+    var logger = Regex.new(#"^\[[\w .:+-]{1,48}\] ?"#)!
+    assert(unnamed(mut logger, "[Maintenance] It's on") == "It's on")
+    assert(unnamed(mut logger, "[maintenance] [Maintenance] It's on") == "It's on")
+    assert(unnamed(mut logger, "[maintenance] [Bob] hello") == "[Bob] hello")
+    assert(unnamed(mut logger, "It's on") == "It's on")
+}

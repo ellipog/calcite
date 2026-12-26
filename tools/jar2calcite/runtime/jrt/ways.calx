@@ -1,0 +1,238 @@
+module jrt.ways
+
+import jrt.base.{NULL, Ref}
+import jrt.classes.{
+    ENTITY_MOVE_EVENT, ENTITY_PORTAL_ENTER_EVENT, ENTITY_PORTAL_EVENT, ENTITY_TELEPORT_EVENT, VEHICLE_BLOCK_COLLISION_EVENT, VEHICLE_ENTITY_COLLISION_EVENT,
+    VEHICLE_MOVE_EVENT, VEHICLE_UPDATE_EVENT,
+}
+import jrt.entity_events.{entity_in}
+import jrt.entity_host.{move_to}
+import jrt.events.{new_event}
+import jrt.happenings.{Happening, Reply}
+import jrt.locations.{new_vector}
+import jrt.outside.{Place}
+import jrt.player_events.{tell}
+import jrt.portal_ready.{portal_type, ready}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{location_at, new_block, place_at, world_ref}
+import std.nbt.{Tag}
+
+// Where entities go: vehicles as they move, and what teleports or goes through a portal. A player's own
+// ways are told by `jrt.plugins` and `jrt.doing_events`.
+
+const FROM: usize = 2
+const TO: usize = 3
+
+fn point_tag(at: Place) -> Tag {
+    return Tag.List([Tag.Double(at.x), Tag.Double(at.y), Tag.Double(at.z)])
+}
+
+// The place in the field `name`, in `world`.
+fn place_in(e: Happening, name: str, world: String, yaw: f32, pitch: f32) -> Place? {
+    let (x, y, z) = e.point(name) else return none
+    return some(Place { world: world.copy(), x: x, y: y, z: z, yaw: yaw, pitch: pitch })
+}
+
+fn turned(e: Happening, name: str) -> f32 {
+    return f32.nearest(e.decimal(name) ?? 0.0)
+}
+
+//@on vehicle_move org/bukkit/event/vehicle/VehicleMoveEvent
+pub fn drove(vm: mut Vm, e: Happening) {
+    let world = e.world(vm, "world") else return
+    let from = place_in(e, "from", world, turned(e, "from_yaw"), turned(e, "from_pitch")) else return
+    let to = place_in(e, "to", world, turned(e, "yaw"), turned(e, "pitch")) else return
+    let vehicle = entity_in(mut vm, e, "entity")
+    if vehicle == NULL {
+        return
+    }
+    let event = trip(mut vm, VEHICLE_MOVE_EVENT, vehicle, from, to)
+    _ = tell(mut vm, event)
+}
+
+// An event of a trip from one place to another.
+fn trip(vm: mut Vm, class: i32, entity: Ref, from: Place, to: Place) -> Ref {
+    let event = new_event(mut vm, class, entity)
+    let start = location_at(mut vm, from)
+    vm.put_r(event, FROM, start)
+    let end = location_at(mut vm, to)
+    vm.put_r(event, TO, end)
+    return event
+}
+
+/// It ran into something: another entity or a block.
+//@on vehicle_meet org/bukkit/event/vehicle/VehicleEntityCollisionEvent org/bukkit/event/vehicle/VehicleBlockCollisionEvent
+pub fn collided(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let vehicle = entity_in(mut vm, e, "entity")
+    if vehicle == NULL {
+        return
+    }
+    if let (x, y, z) = e.block("pos") {
+        let name = e.world(vm, "world") else return
+        let event = new_event(mut vm, VEHICLE_BLOCK_COLLISION_EVENT, vehicle)
+        let world = world_ref(mut vm, name)
+        let block = new_block(mut vm, world, x, y, z)
+        vm.put_r(event, 2, block)
+        let motion = new_vector(mut vm, e.point("motion") ?? (0.0, 0.0, 0.0))
+        vm.put_r(event, 3, motion)
+        _ = tell(mut vm, event)
+        return
+    }
+    let other = entity_in(mut vm, e, "other")
+    if other == NULL {
+        return
+    }
+    let event = new_event(mut vm, VEHICLE_ENTITY_COLLISION_EVENT, vehicle)
+    vm.put_r(event, 2, other)
+    // The one of the two flags that says what comes of it now.
+    let flag = if e.flag("boards") { 2usize } else { 3usize }
+    if tell(mut vm, event) or vm.peek_i(event, flag) != 0 {
+        reply.cancel()
+    }
+}
+
+/// Bukkit has it for every one in every tick, moving or not.
+//@on vehicle_tick org/bukkit/event/vehicle/VehicleUpdateEvent
+pub fn ticked(vm: mut Vm, e: Happening) {
+    let vehicle = entity_in(mut vm, e, "entity")
+    if vehicle == NULL {
+        return
+    }
+    let event = new_event(mut vm, VEHICLE_UPDATE_EVENT, vehicle)
+    _ = tell(mut vm, event)
+}
+
+//@on mob_move io/papermc/paper/event/entity/EntityMoveEvent
+pub fn walked(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.entity(vm, "entity") else return
+    let world = e.world(vm, "world") else return
+    let from = place_in(e, "from", world, turned(e, "from_yaw"), turned(e, "from_pitch")) else return
+    let to = place_in(e, "to", world, turned(e, "yaw"), turned(e, "pitch")) else return
+    let entity = entity_in(mut vm, e, "entity")
+    let event = trip(mut vm, ENTITY_MOVE_EVENT, entity, from, to)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let goal = vm.peek_r(event, TO)
+    let ok(last) = place_at(mut vm, goal) else return
+    if last.world != to.world {
+        _ = move_to(mut vm.host, who, last)
+        return
+    }
+    if (last.x, last.y, last.z) != (to.x, to.y, to.z) {
+        reply.set("to", point_tag(last))
+    }
+    if last.yaw != to.yaw {
+        reply.set("yaw", Tag.Float(last.yaw))
+    }
+    if last.pitch != to.pitch {
+        reply.set("pitch", Tag.Float(last.pitch))
+    }
+}
+
+/// What the plugin teleports itself is told of as it does so.
+//@on entity_moved org/bukkit/event/entity/EntityTeleportEvent
+pub fn jumped(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.entity(vm, "entity") else return
+    let now = vm.host.entity(who) else return
+    let entity = entity_in(mut vm, e, "entity")
+    let world = e.world(vm, "world") else return
+    let goal = e.world(vm, "to_world") else return
+    let from = place_in(e, "from", world, now.place.yaw, now.place.pitch) else return
+    let to = place_in(e, "to", goal, now.place.yaw, now.place.pitch) else return
+    let event = trip(mut vm, ENTITY_TELEPORT_EVENT, entity, from, to)
+    let left = if tell(mut vm, event) { NULL } else { vm.peek_r(event, TO) }
+    if left == NULL {
+        reply.cancel()
+        return
+    }
+    let ok(last) = place_at(mut vm, left) else return
+    if last.world != to.world {
+        if let raw = vm.host.handle_of(last.world) {
+            reply.set("to_world", Tag.Long(i64.wrap(raw)))
+        }
+    }
+    if (last.x, last.y, last.z) != (to.x, to.y, to.z) {
+        reply.set("to", point_tag(last))
+    }
+}
+
+/// They're in one of its blocks. Players too.
+//@on portal_touch org/bukkit/event/entity/EntityPortalEnterEvent
+pub fn touched(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let world = e.world(vm, "world") else return
+    let (x, y, z) = e.block("pos") else return
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    let event = new_event(mut vm, ENTITY_PORTAL_ENTER_EVENT, entity)
+    let there = location_at(mut vm, Place { world: world, x: f64(x), y: f64(y), z: f64(z), yaw: 0.0, pitch: 0.0 })
+    vm.put_r(event, 2, there)
+    let kind = portal_type(mut vm, e.text("kind") ?? "")
+    vm.put_r(event, 3, kind)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+/// An entity's portal, but not a player's. One that's lead elsewhere looks for a portal there if it's a
+/// nether portal. Any other, and one lead within its own world, goes to the very place.
+//@on portal_use org/bukkit/event/entity/EntityPortalEvent io/papermc/paper/event/entity/EntityPortalReadyEvent
+pub fn portals(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.entity(vm, "entity") else return
+    if vm.host.is_online(who) {
+        return
+    }
+    let now = vm.host.entity(who) else return
+    let entity = entity_in(mut vm, e, "entity")
+    let kind = e.text("kind") ?? ""
+    let from = now.place.copy()
+    let world = e.world(vm, "to") else return
+    let first = place_in(e, "at", world, from.yaw, from.pitch) ?? Place { world: world, x: from.x, y: from.y, z: from.z, yaw: from.yaw, pitch: from.pitch }
+    let goal = (if kind == "nether" { ready(mut vm, entity, from, first) } else { some(first.copy()) }) else {
+        reply.cancel()
+        return
+    }
+    let event = trip(mut vm, ENTITY_PORTAL_EVENT, entity, from, goal)
+    let named = portal_type(mut vm, kind)
+    vm.put_r(event, 4, named)
+    let had = (e.int("search_radius") ?? 0, e.flag("creates"), e.int("creation_radius") ?? 0)
+    vm.put_i(event, 2, had.0)
+    vm.put_i(event, 3, int(had.1))
+    vm.put_i(event, 4, had.2)
+    let left = if tell(mut vm, event) { NULL } else { vm.peek_r(event, TO) }
+    if left == NULL {
+        reply.cancel()
+        return
+    }
+    let ok(last) = place_at(mut vm, left) else return
+    // What the server thinks is what it had before either event.
+    let to = first
+    if last != to and (kind != "nether" or last.world == from.world) {
+        if not vm.is_last {
+            return
+        }
+        reply.cancel()
+        _ = move_to(mut vm.host, who, last)
+        return
+    }
+    if last.world != to.world {
+        if let raw = vm.host.handle_of(last.world) {
+            reply.set("to", Tag.Long(i64.wrap(raw)))
+        }
+    }
+    if (last.x, last.y, last.z) != (to.x, to.y, to.z) {
+        reply.set("at", point_tag(last))
+    }
+    if vm.peek_i(event, 2) != had.0 {
+        reply.set("search_radius", Tag.Int(vm.peek_i(event, 2)))
+    }
+    if (vm.peek_i(event, 3) != 0) != had.1 {
+        reply.set("creates", Tag.Byte(if had.1 { 0 } else { 1 }))
+    }
+    if vm.peek_i(event, 4) != had.2 {
+        reply.set("creation_radius", Tag.Int(vm.peek_i(event, 4)))
+    }
+}

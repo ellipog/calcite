@@ -1,0 +1,138 @@
+module jrt.populators
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{OWN_CHUNK, OWN_CHUNKS}
+import jrt.coming_chunks.{save}
+import jrt.game.{add_to, listed, log_thrown, set_listed}
+import jrt.generators.{is_making, is_new, make_next, opened, plan, populating_random, settle}
+import jrt.limited_regions.{put_kept, region_around}
+import jrt.vm.{OwnTerrain, Vm}
+import jrt.world_state.{seed as seed_of}
+import jrt.worlds.{GENERATOR, POPULATORS, PROVIDER, new_chunk, world_ref}
+
+// What a world is populated with once a chunk of it is new: `BlockPopulator`s, of its generator or that a
+// plugin adds to any world. And what `jrt.generators` does is given here to the parts of the library that
+// every plugin has, by whatever a plugin with terrain of its own gets to first.
+
+// What the one `OwnChunks` has: the chunks populated ahead of the server's word of them, and how many
+// populators are at work.
+const EARLY: usize = 1
+const BUSY: usize = 2
+
+pub fn ready(vm: mut Vm) {
+    if vm.own_terrain == none {
+        vm.own_terrain = some(OwnTerrain { plan: plan, opened: opened, settle: settle, bring: bring, fresh: fresh })
+    }
+}
+
+fn is_populated(vm: Vm, world: Ref) -> bool {
+    let list = vm.peek_r(world, POPULATORS)
+    return list != NULL and not listed(vm, list).is_empty()
+}
+
+fn list_of_early(vm: mut Vm) -> Ref {
+    let one = vm.single(OWN_CHUNKS)
+    let had = vm.peek_r(one, EARLY)
+    if had != NULL { return had }
+    let made = vm.new_list([])
+    vm.put_r(one, EARLY, made)
+    return made
+}
+
+fn is_chunk(vm: Vm, one: Ref, world: Ref, x: i32, z: i32) -> bool {
+    return vm.peek_r(one, 0) == world and vm.peek_i(one, 0) == x and vm.peek_i(one, 1) == z
+}
+
+fn note_early(vm: mut Vm, world: Ref, x: i32, z: i32) {
+    let one = vm.new_object(OWN_CHUNK)
+    vm.put_r(one, 0, world)
+    vm.put_i(one, 0, x)
+    vm.put_i(one, 1, z)
+    let list = list_of_early(mut vm)
+    add_to(mut vm, list, one)
+}
+
+/// Loads a chunk now, having the plugin make what waits for it on the way, and populates it if it's new.
+fn bring(vm: mut Vm, id: String, x: i32, z: i32) -> bool {
+    let world = world_ref(mut vm, id)
+    // While the plugin makes a chunk it can't make another.
+    if is_making(mut vm) { return vm.host.load_chunk(id, x, z) }
+    let one = vm.single(OWN_CHUNKS)
+    let late = vm.peek_i(one, BUSY) != 0 or not is_populated(vm, world)
+    let fresh_one = not late and is_new(vm, id, x, z)
+    while not vm.host.load_chunk(id, x, z) {
+        if not make_next(mut vm) { return false }
+    }
+    if fresh_one {
+        populate(mut vm, world, x, z, false)
+        populate(mut vm, world, x, z, true)
+        note_early(mut vm, world, x, z)
+    }
+    return true
+}
+
+/// Has a new chunk populated, unless it was when the plugin loaded it: `last` for what comes after
+/// `ChunkLoadEvent`.
+fn fresh(vm: mut Vm, id: String, x: i32, z: i32, last: bool) {
+    let world = world_ref(mut vm, id)
+    let list = list_of_early(mut vm)
+    let all = listed(vm, list)
+    if all.any(|one| is_chunk(vm, one, world, x, z)) {
+        if last {
+            let others = all.filter(|one| not is_chunk(vm, one, world, x, z))
+            set_listed(mut vm, list, others)
+        }
+        return
+    }
+    populate(mut vm, world, x, z, last)
+}
+
+fn populate(vm: mut Vm, world: Ref, x: i32, z: i32, last: bool) {
+    if not last {
+        if let err(e) = put_kept(mut vm, world, x, z) { log_thrown(mut vm, "ERROR", "Could not put the blocks set before into the chunk {x}, {z}", e) }
+    }
+    if not is_populated(vm, world) { return }
+    let one = vm.single(OWN_CHUNKS)
+    let busy = vm.peek_i(one, BUSY)
+    vm.put_i(one, BUSY, busy + 1)
+    for populator in listed(vm, vm.peek_r(world, POPULATORS)) {
+        if let err(e) = populate_by(mut vm, populator, world, x, z, last) {
+            log_thrown(mut vm, "ERROR", "Could not populate the chunk {x}, {z}", e)
+        }
+    }
+    vm.put_i(one, BUSY, busy)
+    if busy == 0 { save(mut vm) }
+}
+
+fn populate_by(vm: mut Vm, populator: Ref, world: Ref, x: i32, z: i32, last: bool) ! Thrown {
+    let seed = try seed_of(mut vm, world)
+    let r = try populating_random(mut vm, seed, x, z)
+    if last {
+        let chunk = new_chunk(mut vm, world, x, z)
+        try (vm.hooks.populate_chunk)(mut vm, populator, world, r, chunk)
+    } else {
+        let region = region_around(mut vm, world, x, z)
+        try (vm.hooks.populate_region)(mut vm, populator, world, r, x, z, region)
+    }
+}
+
+//@ org/bukkit/World.getGenerator()Lorg/bukkit/generator/ChunkGenerator;
+pub fn get_generator(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, GENERATOR)
+}
+
+//@ org/bukkit/World.getBiomeProvider()Lorg/bukkit/generator/BiomeProvider;
+pub fn get_provider(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PROVIDER)
+}
+
+/// The world's own list, which a plugin adds to.
+//@ org/bukkit/World.getPopulators()Ljava/util/List;
+pub fn get_populators(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    ready(mut vm)
+    let had = try vm.get_r(this, POPULATORS)
+    if had != NULL { return had }
+    let made = vm.new_list([])
+    vm.put_r(this, POPULATORS, made)
+    return made
+}

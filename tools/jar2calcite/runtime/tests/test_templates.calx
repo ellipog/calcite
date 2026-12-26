@@ -1,0 +1,350 @@
+// Structures a plugin takes from a world, loads, saves and places, against the stand-in host. The order of a
+// palette's blocks, where a turned one goes, the file's path and what's null are Paper 26.4.1's answers.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_states.{coming_state}
+import jrt.block_data.{as_text, block_table}
+import jrt.classes.{BLOCK_TRANSFORMER, BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, CRAFT_CHEST, ENTITY_TRANSFORMER, RANDOM, STRUCTURE_MIRROR, STRUCTURE_ROTATION}
+import jrt.block_vectors.{new_block_vector}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{known, new_key}
+import jrt.files.{file_path, new_file}
+import jrt.game.{listed}
+import jrt.ids.{random_init_seed}
+import jrt.limited_regions.{region_around}
+import jrt.locations.{block_spot, new_location, spot}
+import jrt.object.{table_entries}
+import jrt.block_states
+import jrt.persistence
+import jrt.slots.{stack_of}
+import jrt.streams_io
+import jrt.templates
+import jrt.tile_data
+import jrt.vm.{MESSAGE, Vm}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag, parse_snbt}
+
+const WORLD: str = "minecraft:overworld"
+
+fn main() {
+    taken()
+    placed()
+    in_files()
+    managed()
+    older_files()
+    changed_on_the_way()
+    in_pieces()
+    refused()
+    println("templates: all passed")
+}
+
+fn server() -> (Vm, Ref) {
+    var vm = start()
+    vm.host.add_world(WORLD, -64, 384)
+    let world = world_ref(mut vm, WORLD)
+    return (vm, world)
+}
+
+fn snbt(text: str) -> Tag {
+    let ok(tag) = parse_snbt(text) else panic("{text}")
+    return tag
+}
+
+// A chest at 100 100 100 and a stone next to it.
+fn build(vm: mut Vm) {
+    vm.host.worlds[0].blocks.insert((100, 100, 100), "minecraft:chest[facing=north,type=single,waterlogged=false]")
+    vm.host.worlds[0].tiles.insert((100, 100, 100), snbt("\{id:\"minecraft:chest\",x:100,y:100,z:100,Items:[\{Slot:3b,id:\"minecraft:diamond\",count:5\}]\}"))
+    vm.host.worlds[0].blocks.insert((101, 100, 100), "minecraft:stone")
+}
+
+// Puts a pig among what a structure has.
+fn add_pig(vm: mut Vm, one: Ref) {
+    let pig = snbt("\{pos:[0.5d,0.0d,0.5d],block:[I;0,0,0],data:\{id:\"minecraft:pig\",Pos:[1.0d,2.0d,3.0d]\}\}")
+    let parts = vm.peek_r(one, 2)
+    var held = stack_of(vm, parts)!
+    held.parts.insert("entities", Tag.List([pig]))
+    vm.set_data(parts, Data.Item(Shared(held)))
+}
+
+fn has(vm: Vm, state: Ref, name: str) -> bool {
+    let all = tile_data.fields(vm, state)!
+    return all.contains(name)
+}
+
+fn thrown(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return "{vm.class_name(vm.class_at(o)).replace("/", ".")}: {vm.text(vm.peek_r(o, MESSAGE))!}"
+}
+
+fn at(vm: mut Vm, world: Ref, p: (f64, f64, f64)) -> Ref {
+    return new_location(mut vm, world, p, 0.0, 0.0)
+}
+
+fn filled(vm: mut Vm, world: Ref) -> Ref {
+    build(mut vm)
+    let one = templates.create(mut vm, NULL)
+    let a = at(mut vm, world, (102.0, 102.0, 100.0))
+    let b = at(mut vm, world, (100.0, 100.0, 102.0))
+    templates.fill(mut vm, one, a, b, false)!
+    return one
+}
+
+fn blocks(vm: mut Vm, one: Ref, palette: usize) -> List<Ref> {
+    let all = templates.get_palettes(mut vm, one)!
+    let p = listed(vm, all)[palette]
+    let list = templates.get_blocks(mut vm, p)!
+    return listed(vm, list)
+}
+
+fn words(vm: mut Vm, one: Ref, palette: usize) -> List<String> {
+    var out: List<String> = []
+    for state in blocks(mut vm, one, palette) {
+        let data = block_states.get_data(mut vm, state)!
+        let text = as_text(mut vm, data)!
+        out.push("{vm.text(text)!} {vm.peek_i(state, 0)} {vm.peek_i(state, 1)} {vm.peek_i(state, 2)}")
+    }
+    return out
+}
+
+fn taken() {
+    let (made, world) = server()
+    var vm = made
+    let one = templates.create(mut vm, NULL)
+    let none_yet = templates.get_size(mut vm, one)!
+    assert(spot(vm, none_yet)! == (0.0, 0.0, 0.0) and templates.palette_count(vm, one)! == 0 and templates.entity_count(vm, one)! == 0, "a new one is empty")
+    let it = filled(mut vm, world)
+    let size = templates.get_size(mut vm, it)!
+    assert(block_spot(vm, size)! == (2, 2, 2) and templates.palette_count(vm, it)! == 1, "how large it is")
+    let got = words(mut vm, it, 0)
+    assert(got == [
+        "minecraft:stone 1 0 0",
+        "minecraft:air 0 0 1",
+        "minecraft:air 1 0 1",
+        "minecraft:air 0 1 0",
+        "minecraft:air 0 1 1",
+        "minecraft:air 1 1 0",
+        "minecraft:air 1 1 1",
+        "minecraft:chest[facing=north,type=single,waterlogged=false] 0 0 0",
+    ], "whole blocks first, and those with more last: {got}")
+    let chest = blocks(mut vm, it, 0)[7]
+    assert(vm.class_at(chest) == CRAFT_CHEST and not block_states.is_placed(vm, chest)!, "a chest of nowhere")
+    assert(has(vm, chest, "Items") and not has(vm, chest, "x"), "with what's in it, without its place")
+
+    // Structure void leaves a place as it is.
+    vm.host.worlds[0].blocks.insert((100, 101, 100), "minecraft:structure_void")
+    let from = at(mut vm, world, (100.0, 100.0, 100.0))
+    let reach = new_block_vector(mut vm, (2.0, 2.0, 2.0))!
+    let before = templates.get_palettes(mut vm, it)!
+    templates.fill_from(mut vm, it, from, reach, true)!
+    let now = templates.get_palettes(mut vm, it)!
+    assert(templates.block_count(vm, listed(vm, now)[0])! == 7, "one less")
+    assert(templates.block_count(vm, listed(vm, before)[0])! == 8, "what was got before stays")
+}
+
+fn put(vm: mut Vm, one: Ref, to: Ref, turn: str, flip: str, palette: i32, random: Ref) ! Thrown {
+    let way = known(mut vm, STRUCTURE_ROTATION, turn)
+    let side = known(mut vm, STRUCTURE_MIRROR, flip)
+    try templates.put_down(mut vm, one, to, true, way, side, palette, 1.0, random)
+}
+
+fn random_of(vm: mut Vm, seed: i64) -> Ref {
+    let o = vm.new_object(RANDOM)
+    random_init_seed(mut vm, o, seed)!
+    return o
+}
+
+fn block(vm: Vm, x: i32, y: i32, z: i32) -> String {
+    return if let b = vm.host.worlds[0].blocks.find((x, y, z)) { b.copy() } else { "nothing" }
+}
+
+fn placed() {
+    let (made, world) = server()
+    var vm = made
+    let it = filled(mut vm, world)
+    let to = at(mut vm, world, (110.9, 100.2, 100.5))
+    let random = random_of(mut vm, 1)
+    vm.host.template_beside = [109, 100, 100, 0]
+    vm.host.done.clear()
+    put(mut vm, it, to, "CLOCKWISE_90", "NONE", 0, random)!
+    assert(block(vm, 110, 100, 100).starts_with("minecraft:chest") and block(vm, 110, 100, 101) == "minecraft:stone", "turned about its corner")
+    assert(block(vm, 109, 101, 101) == "minecraft:air" and block(vm, 109, 100, 100) == "minecraft:air", "the air too, and what's beside")
+    assert(vm.host.done.any(|line| line.starts_with("act {WORLD} 110 100 100") and line.contains("diamond")), "what's in the chest")
+    let asked = vm.host.done.find(|line| line.starts_with("template ")) ?? ""
+    assert(asked.contains("rotation:\"clockwise_90\"") and asked.contains("mirror:\"none\"") and asked.contains("seed:1L") and asked.contains("integrity:1.0f"), "what the server is asked: {asked}")
+    assert(vm.peek_l(random, 0) == (1 ^ 0x5DEECE66D), "the random is where the server's ended")
+
+    // An entity goes along unless the plugin says not to.
+    add_pig(mut vm, it)
+    assert(templates.entity_count(vm, it)! == 1, "one entity")
+    let born = templates.get_entities(mut vm, it)!
+    assert(listed(vm, born).len() == 1, "in no world")
+    vm.host.done.clear()
+    let far = at(mut vm, world, (130.0, 100.0, 100.0))
+    put(mut vm, it, far, "NONE", "FRONT_BACK", -1, random)!
+    assert(block(vm, 129, 100, 100) == "minecraft:stone", "mirrored")
+    assert(vm.host.done.any(|line| line.contains("minecraft:pig") and line.contains("130.5")), "the pig: {vm.host.done}")
+}
+
+fn key(vm: mut Vm, name: str) -> Ref { return new_key(mut vm, "mine", String(name)) }
+
+fn in_files() {
+    let (made, world) = server()
+    var vm = made
+    let it = filled(mut vm, world)
+    let container = templates.get_container(vm, it)!
+    let k = key(mut vm, "note")
+    let kind = persistence.type_constant(mut vm, "STRING")!
+    let words_kept = vm.new_text("hello")
+    persistence.set(mut vm, container, k, kind, words_kept)!
+    let f = new_file(mut vm, "plugins/house.nbt")
+    templates.save_file(mut vm, NULL, f, it)!
+    let raw: List<u8> = vm.host.files.find("plugins/house.nbt")?.copy() ?? []
+    assert(raw.len() > 2 and raw[0] == 0x1F and raw[1] == 0x8B, "a file as vanilla has them")
+    let again = templates.load_file(mut vm, NULL, f)!
+    assert(words(mut vm, again, 0) == words(mut vm, it, 0), "the same blocks")
+    let theirs = templates.get_container(vm, again)!
+    let kept = persistence.get(mut vm, theirs, k, kind)!
+    assert(vm.text(kept)! == "hello", "its own data")
+    let chest = blocks(mut vm, again, 0)[7]
+    assert(has(vm, chest, "Items"), "and the chest's")
+
+    let bytes = vm.new_with(BYTE_ARRAY, Data.Bytes(raw.map(|b| i8.wrap(b))))
+    let stream = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    streams_io.bytes_init(mut vm, stream, bytes)!
+    let third = templates.load_stream(mut vm, NULL, stream)!
+    assert(templates.palette_count(vm, third)! == 1, "from a stream")
+    let plain = vm.new_with(BYTE_ARRAY, Data.Bytes("text".to_bytes().map(|b| i8.wrap(b))))
+    let other = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    streams_io.bytes_init(mut vm, other, plain)!
+    let err(why) = templates.load_stream(mut vm, NULL, other) else panic("text read as a structure")
+    assert(thrown(mut vm, why) == "java.util.zip.ZipException: Not in GZIP format", "Paper's words")
+    let missing = new_file(mut vm, "nope.nbt")
+    if let err(e) = templates.load_file(mut vm, NULL, missing) {
+        assert(thrown(mut vm, e) == "java.io.FileNotFoundException: nope.nbt (No such file or directory)", "no such file")
+    } else { panic("no such file") }
+}
+
+fn managed() {
+    let (made, world) = server()
+    var vm = made
+    let it = filled(mut vm, world)
+    let k = key(mut vm, "house")
+    assert(templates.register(mut vm, NULL, k, it)! == NULL and templates.register(mut vm, NULL, k, it)! == it, "what was there before")
+    assert(templates.get_structure(mut vm, NULL, k)! == it and templates.load(mut vm, NULL, k)! == it, "registered")
+    let all = templates.get_structures(mut vm, NULL)!
+    let pairs = table_entries(vm, all)!
+    assert(pairs.len() == 1 and pairs[0].1 == it, "all of them")
+    let f = templates.structure_file(mut vm, NULL, k)!
+    assert(file_path(vm, f)! == "world/generated/mine/structure/house.nbt", "where it's kept")
+    templates.save(mut vm, NULL, k)!
+    assert(vm.host.files.contains("world/generated/mine/structure/house.nbt"), "saved")
+    assert(templates.unregister(mut vm, NULL, k)! == it and templates.get_structure(mut vm, NULL, k)! == NULL, "not registered any more")
+    let back = templates.load_as(mut vm, NULL, k, false)!
+    assert(back != NULL and templates.get_structure(mut vm, NULL, k)! == NULL, "read, and not kept")
+    templates.delete(mut vm, NULL, k)!
+    assert(not vm.host.files.contains("world/generated/mine/structure/house.nbt") and templates.load(mut vm, NULL, k)! == NULL, "gone")
+    let other = templates.copy(mut vm, NULL, it)!
+    assert(other != it and words(mut vm, other, 0) == words(mut vm, it, 0), "a copy")
+}
+
+// The game's own, with palettes to choose from, and a file from before states had an ID.
+fn older_files() {
+    let (made, _) = server()
+    var vm = made
+    vm.host.templates.insert("mine:ship", snbt("\{size:[2,1,1],palettes:[[\{Name:\"minecraft:oak_log\",Properties:\{axis:\"x\",colour:\"red\"\}\},\{Name:\"minecraft:grass\"\}],[\{id:\"minecraft:birch_log\",properties:\{axis:\"z\"\}\},\"minecraft:dirt\"]],blocks:[\{pos:[0,0,0],state:0\},\{pos:[1,0,0],state:1\}],entities:[],DataVersion:3000\}"))
+    let k = key(mut vm, "ship")
+    let ship = templates.load(mut vm, NULL, k)!
+    assert(templates.palette_count(vm, ship)! == 2, "both palettes")
+    let first = words(mut vm, ship, 0)
+    assert(first == ["minecraft:oak_log[axis=x] 0 0 0", "minecraft:short_grass 1 0 0"], "the old way: {first}")
+    let second = words(mut vm, ship, 1)
+    assert(second == ["minecraft:birch_log[axis=z] 0 0 0", "minecraft:dirt 1 0 0"], "the new way: {second}")
+    let f = new_file(mut vm, "ship.nbt")
+    templates.save_file(mut vm, NULL, f, ship)!
+    let again = templates.load_file(mut vm, NULL, f)!
+    assert(words(mut vm, again, 1) == second and words(mut vm, again, 0) == first, "both are saved")
+    let nope = key(mut vm, "nope")
+    assert(templates.load(mut vm, NULL, nope)! == NULL, "one there isn't")
+}
+
+fn gold_for_stone(vm: mut Vm, _this: Ref, _region: Ref, x: i32, y: i32, z: i32, state: Ref, seen: Ref) -> Ref ! Thrown {
+    assert(templates.state_as_was(vm, seen)! != NULL and templates.state_there_now(vm, seen)! != NULL, "both looks of it")
+    let number = try block_states.number_of(vm, state)
+    let table = block_table(mut vm)
+    if table.value.name_of(number) != "minecraft:stone" { return state }
+    let there = world_ref(mut vm, WORLD)
+    let b = new_block(mut vm, there, x, y, z)
+    return try coming_state(mut vm, b, table.value.parse("minecraft:gold_block") ?? 0)
+}
+
+fn no_entity(vm: mut Vm, _this: Ref, _region: Ref, _x: i32, _y: i32, _z: i32, entity: Ref, allowed: i32) -> i32 ! Thrown {
+    assert(entity != NULL and allowed == 1, "what's asked about")
+    vm.host.done.push("asked about an entity")
+    return 0
+}
+
+fn changed_on_the_way() {
+    let (made, world) = server()
+    var vm = made
+    let it = filled(mut vm, world)
+    add_pig(mut vm, it)
+    vm.hooks.transform_block = gold_for_stone
+    vm.hooks.transform_entity = no_entity
+    let way = known(mut vm, STRUCTURE_ROTATION, "NONE")
+    let side = known(mut vm, STRUCTURE_MIRROR, "NONE")
+    let random = random_of(mut vm, 1)
+    let one_block = vm.new_object(BLOCK_TRANSFORMER)
+    let one_entity = vm.new_object(ENTITY_TRANSFORMER)
+    let for_blocks = vm.new_list([one_block])
+    let for_entities = vm.new_list([one_entity])
+    let to = at(mut vm, world, (30.0, 100.0, 30.0))
+    vm.host.done.clear()
+    templates.put_down_changed(mut vm, it, to, true, way, side, 0, 1.0, random, for_blocks, for_entities)!
+    assert(block(vm, 31, 100, 30) == "minecraft:gold_block" and block(vm, 30, 100, 30).starts_with("minecraft:chest"), "gold for stone")
+    assert(not vm.host.done.any(|line| line.contains("minecraft:pig") and not line.starts_with("template")), "no pig")
+
+    // Where a populator may build, what's outside is left out.
+    let region = region_around(mut vm, world, 0, 0)
+    let corner = new_block_vector(mut vm, (31.0, 100.0, 0.0))!
+    templates.put_down_in(mut vm, it, region, corner, false, way, side, 0, 1.0, random)!
+    assert(block(vm, 31, 100, 0).starts_with("minecraft:chest") and block(vm, 32, 100, 0) == "nothing", "as far as it may")
+}
+
+fn in_pieces() {
+    let (made, world) = server()
+    var vm = made
+    vm.host.worlds[0].blocks.insert((0, 70, 0), "minecraft:stone")
+    vm.host.worlds[0].blocks.insert((49, 70, 0), "minecraft:gold_block")
+    let one = templates.create(mut vm, NULL)
+    let from = at(mut vm, world, (0.0, 70.0, 0.0))
+    let reach = new_block_vector(mut vm, (50.0, 1.0, 1.0))!
+    templates.fill_from(mut vm, one, from, reach, false)!
+    vm.host.done.clear()
+    let to = at(mut vm, world, (0.0, 90.0, 0.0))
+    let random = random_of(mut vm, 5)
+    put(mut vm, one, to, "COUNTERCLOCKWISE_90", "NONE", 0, random)!
+    assert(vm.host.done.filter(|line| line.starts_with("template ")).len() == 2, "two pieces")
+    assert(block(vm, 0, 90, 0) == "minecraft:stone" and block(vm, 0, 90, -49) == "minecraft:gold_block", "the ends of it")
+}
+
+fn refused() {
+    let (made, world) = server()
+    var vm = made
+    let it = filled(mut vm, world)
+    let random = random_of(mut vm, 1)
+    let to = at(mut vm, world, (0.0, 90.0, 0.0))
+    if let err(e) = put(mut vm, it, to, "NONE", "NONE", 1, random) {
+        assert(thrown(mut vm, e) == "java.lang.IllegalArgumentException: Palette index out of bounds. Got 1 where there are only 1 palettes available.", "palette 1")
+    } else { panic("palette 1") }
+    // Less than 0 is any of them.
+    put(mut vm, it, to, "NONE", "NONE", -2, random)!
+    if let err(e) = templates.get_structure(mut vm, NULL, NULL) {
+        assert(thrown(mut vm, e) == "java.lang.IllegalArgumentException: NamespacedKey structureKey cannot be null", "no key")
+    } else { panic("no key") }
+    let unknown = new_key(mut vm, "stamped", "two")
+    if let err(e) = templates.save(mut vm, NULL, unknown) {
+        assert(thrown(mut vm, e) == "java.lang.NullPointerException: Cannot invoke \"java.util.Optional.isEmpty()\" because \"structureTemplate\" is null", "one that isn't there")
+    } else { panic("one that isn't there") }
+    let empty = templates.create(mut vm, NULL)
+    put(mut vm, empty, to, "NONE", "NONE", 0, random)!
+}

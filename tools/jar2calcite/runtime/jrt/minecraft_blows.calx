@@ -1,0 +1,262 @@
+module jrt.minecraft_blows
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{MINECRAFT_BLOWS, MINECRAFT_DAMAGE_SOURCE}
+import jrt.damage.{new_source, type_message, type_ref}
+import jrt.damage_numbers.{set_damage}
+import jrt.entity_enums.{item_key}
+import jrt.entity_proof.{is_invulnerable_to}
+import jrt.living.{damage_from, set_unhurt_for, unhurt_for}
+import jrt.locations.{new_location}
+import jrt.minecraft_handles.{craft_of, handle_of}
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_levels.{level_of}
+import jrt.minecraft_places.{new_vec, vec_of}
+import jrt.minecraft_registries.{DAMAGE_TYPES, held, holder_of, id_of, thing_in}
+import jrt.minecraft_tags.{is_in, tag_key}
+import jrt.players.{get_world}
+import jrt.vm.{Vm}
+
+// What a class of a plugin's own does as one of its mobs is hurt. The server tells of the damage before anything is
+// taken, and here the mob is asked first and last: whether it can be hurt so at all, before a listener hears of it,
+// and what of it to take, once they all have.
+
+/// The places of what goes on now. refs: the one that's asked, and the one whose class let the damage through before
+/// the server heard of it. prims: whether it has called the game's, and with how much.
+const WHO: usize = 0
+const PASSES: usize = 1
+const CALLED: usize = 0
+const FORCE: usize = 1
+
+/// The place of how much damage an event has.
+const DAMAGE: usize = 3
+
+/// What damage is of that counts even just after other damage.
+const NO_WAIT: str = "minecraft:bypasses_cooldown"
+
+/// Minecraft's source for one of Bukkit's.
+fn source_of(vm: mut Vm, of: Ref) -> Ref {
+    let made = vm.new_object(MINECRAFT_DAMAGE_SOURCE)
+    vm.put_r(made, 0, of)
+    return made
+}
+
+/// The source of damage that nobody and nothing did.
+pub fn plain_source(vm: mut Vm) -> Ref {
+    let kind = type_ref(mut vm, "minecraft:generic")
+    let of = new_source(mut vm, kind, NULL, NULL, NULL)
+    return source_of(mut vm, of)
+}
+
+/// What `asked` says of the event, `this` being asked in it: whether it calls the game's, with how much, and what it
+/// gives. One can hurt another as it's hurt, so what went on before goes on after.
+fn during(vm: mut Vm, this: Ref, force: f32, asked: fn(mut Vm, Ref, Ref, f32) -> i32 ! Thrown, event: Ref) -> (bool, f32, bool) ! Thrown {
+    let now = vm.single(MINECRAFT_BLOWS)
+    let (who, called, had) = (vm.peek_r(now, WHO), vm.peek_i(now, CALLED), vm.peek_f(now, FORCE))
+    vm.put_r(now, WHO, this)
+    vm.put_i(now, CALLED, 0)
+    vm.put_f(now, FORCE, force)
+    var says = 0
+    var thrown: Thrown? = none
+    match asked(mut vm, this, event, force) {
+        ok(gave) => says = gave
+        err(e) => thrown = some(e)
+    }
+    let (does, with) = (vm.peek_i(now, CALLED) != 0, vm.peek_f(now, FORCE))
+    vm.put_r(now, WHO, who)
+    vm.put_i(now, CALLED, called)
+    vm.put_f(now, FORCE, had)
+    if let e = thrown { fail e }
+    return (does, with, says != 0)
+}
+
+fn ask_blow(vm: mut Vm, this: Ref, event: Ref, force: f32) -> i32 ! Thrown {
+    let (level, source) = try around(mut vm, event)
+    return try (vm.hooks.own_blow)(mut vm, this, level, source, force)
+}
+
+fn ask_harm(vm: mut Vm, this: Ref, event: Ref, force: f32) -> i32 ! Thrown {
+    let (level, source) = try around(mut vm, event)
+    return try (vm.hooks.own_harm)(mut vm, this, level, source, force, event)
+}
+
+// The level an event is in, and Minecraft's source of its damage.
+fn around(vm: mut Vm, event: Ref) -> (Ref, Ref) ! Thrown {
+    let craft = vm.peek_r(event, 1)
+    let world = try get_world(mut vm, craft)
+    let level = try level_of(mut vm, world)
+    let of = vm.peek_r(event, 3)
+    let source = source_of(mut vm, of)
+    return (level, source)
+}
+
+/// Whether it can be hurt so, by what its class says of itself: `proof` and `blow` are whether it has each. With
+/// another amount the event is of that one.
+pub fn takes_blow(vm: mut Vm, this: Ref, event: Ref, proof: bool, blow: bool) -> bool ! Thrown {
+    let now = vm.single(MINECRAFT_BLOWS)
+    if vm.peek_r(now, PASSES) == this { return true }
+    if proof {
+        let (level, source) = try around(mut vm, event)
+        if (try (vm.hooks.own_proof)(mut vm, this, level, source)) != 0 { return false }
+    }
+    if not blow { return true }
+    let force = f32.nearest(vm.peek_d(event, DAMAGE))
+    let (does, with, _) = try during(mut vm, this, force, ask_blow, event)
+    if does and with != force { try set_damage(mut vm, event, f64(with)) }
+    return does
+}
+
+/// Whether it's hurt after all, now that everybody has heard. One that gives true and doesn't call the game's looks
+/// hurt and loses nothing.
+pub fn takes_harm(vm: mut Vm, this: Ref, event: Ref) -> bool ! Thrown {
+    let force = f32.nearest(vm.peek_d(event, DAMAGE))
+    let (does, with, is_hurt) = try during(mut vm, this, force, ask_harm, event)
+    let left = if does { with } else { 0.0f32 }
+    if is_hurt and left != force { try set_damage(mut vm, event, f64(left)) }
+    return is_hurt
+}
+
+// What such a class calls of the class above it, and what any plugin can call to hurt somebody.
+
+// Whether `this` is asked now. Then the game's own only has to be noted, since the server goes on with it.
+fn noted(vm: mut Vm, this: Ref, force: f32) -> bool {
+    let now = vm.single(MINECRAFT_BLOWS)
+    if vm.peek_r(now, WHO) != this { return false }
+    vm.put_i(now, CALLED, 1)
+    vm.put_f(now, FORCE, force)
+    return true
+}
+
+//@ net/minecraft/world/entity/Entity.hurtServer(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z
+pub fn usual_blow(vm: mut Vm, this: Ref, _level: Ref, source: Ref, force: f32) -> bool ! Thrown {
+    try vm.not_null(source)
+    if noted(mut vm, this, force) { return true }
+    let craft = try craft_of(mut vm, this)
+    let of = vm.peek_r(source, 0)
+    if try is_invulnerable_to(mut vm, craft, of) { return false }
+    // Its class has been asked already, since this is what it calls.
+    let now = vm.single(MINECRAFT_BLOWS)
+    let had = vm.peek_r(now, PASSES)
+    vm.put_r(now, PASSES, this)
+    // The server knows a source by its type. One of a plugin's own class can say that it needn't wait where its type
+    // doesn't, and then what's left to wait is over.
+    var waited = 0
+    if (try (vm.hooks.has_own_tags)(mut vm, source)) != 0 {
+        let no_wait = tag_key(mut vm, "damage_type", NO_WAIT)
+        if (try (vm.hooks.own_tags)(mut vm, source, no_wait)) != 0 {
+            waited = try unhurt_for(mut vm, craft)
+            if waited > 0 { try set_unhurt_for(mut vm, craft, 0) }
+        }
+    }
+    if let err(e) = damage_from(mut vm, craft, f64(force), of) {
+        vm.put_r(now, PASSES, had)
+        fail e
+    }
+    vm.put_r(now, PASSES, had)
+    // It goes on for one that wasn't hurt after all.
+    if waited > 0 and (try unhurt_for(mut vm, craft)) == 0 { try set_unhurt_for(mut vm, craft, waited) }
+    return true
+}
+
+//@ net/minecraft/world/entity/LivingEntity.actuallyHurt(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;FLorg/bukkit/event/entity/EntityDamageEvent;)Z
+pub fn usual_harm(vm: mut Vm, this: Ref, level: Ref, source: Ref, force: f32, _event: Ref) -> bool ! Thrown {
+    return try usual_blow(mut vm, this, level, source, force)
+}
+
+//@ net/minecraft/world/entity/LivingEntity.isInvulnerableTo(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;)Z
+pub fn usual_proof(vm: mut Vm, this: Ref, _level: Ref, source: Ref) -> bool ! Thrown {
+    try vm.not_null(source)
+    let craft = try craft_of(mut vm, this)
+    let of = vm.peek_r(source, 0)
+    return try is_invulnerable_to(mut vm, craft, of)
+}
+
+// A source of damage. refs: Bukkit's one of it.
+
+/// One made by a plugin, by what did it, who's behind it and where it came from, each or null.
+//@ net/minecraft/world/damagesource/DamageSource.<init>(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/Vec3;)V
+pub fn init_source(vm: mut Vm, this: Ref, kind: Ref, direct: Ref, causing: Ref, at: Ref) ! Thrown {
+    let entry = try held(vm, kind)
+    let id = try id_of(mut vm, entry)
+    let by = if direct == NULL { NULL } else { try craft_of(mut vm, direct) }
+    let behind = if causing == NULL { NULL } else { try craft_of(mut vm, causing) }
+    var place = NULL
+    if at != NULL {
+        let from = try vec_of(vm, at)
+        place = new_location(mut vm, NULL, from, 0.0f32, 0.0f32)
+    }
+    let its = type_ref(mut vm, id)
+    let of = new_source(mut vm, its, behind, by, place)
+    vm.put_r(this, 0, of)
+}
+
+fn made_by(vm: mut Vm, id: String, direct: Ref, causing: Ref) -> Ref ! Thrown {
+    let made = vm.new_object(MINECRAFT_DAMAGE_SOURCE)
+    let kind = thing_in(mut vm, DAMAGE_TYPES, id)
+    let holder = holder_of(mut vm, kind)
+    try init_source(mut vm, made, holder, direct, causing, NULL)
+    return made
+}
+
+//@ net/minecraft/world/damagesource/DamageSources.arrow(Lnet/minecraft/world/entity/projectile/arrow/AbstractArrow;Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/damagesource/DamageSource;
+pub fn by_arrow(vm: mut Vm, this: Ref, arrow: Ref, shooter: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try made_by(mut vm, "minecraft:arrow", arrow, shooter)
+}
+
+//@ net/minecraft/world/damagesource/DamageSources.source(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/damagesource/DamageSource;
+pub fn of_kind(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try of_kind_by(mut vm, this, key, NULL)
+}
+
+//@ net/minecraft/world/damagesource/DamageSources.source(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/damagesource/DamageSource;
+pub fn of_kind_by(vm: mut Vm, this: Ref, key: Ref, by: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    return try made_by(mut vm, id, by, by)
+}
+
+fn type_id(vm: Vm, this: Ref) -> String ! Thrown {
+    return try item_key(vm, try vm.get_r(try vm.get_r(this, 0), 0))
+}
+
+//@ net/minecraft/world/damagesource/DamageSource.typeHolder()Lnet/minecraft/core/Holder;
+pub fn type_holder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try type_id(vm, this)
+    let kind = thing_in(mut vm, DAMAGE_TYPES, id)
+    return holder_of(mut vm, kind)
+}
+
+//@ net/minecraft/world/damagesource/DamageSource.is(Lnet/minecraft/tags/TagKey;)Z
+pub fn is_of(vm: mut Vm, this: Ref, tag: Ref) -> bool ! Thrown {
+    let id = try type_id(vm, this)
+    return try is_in(mut vm, tag, id)
+}
+
+//@ net/minecraft/world/damagesource/DamageSource.is(Lnet/minecraft/resources/ResourceKey;)Z
+pub fn is_kind(vm: Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    return (try type_id(vm, this)) == (try id_in(vm, try vm.get_r(key, 1)))
+}
+
+//@ net/minecraft/world/damagesource/DamageSource.getMsgId()Ljava/lang/String;
+pub fn message_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_r(try vm.get_r(this, 0), 0)
+    return try type_message(mut vm, kind)
+}
+
+/// Null where nobody said it, though whatever did it is somewhere.
+//@ net/minecraft/world/damagesource/DamageSource.sourcePositionRaw()Lnet/minecraft/world/phys/Vec3;
+pub fn came_from(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = vm.peek_r(try vm.get_r(this, 0), 3)
+    if at == NULL { return NULL }
+    let (x, y, z) = (vm.peek_d(at, 0), vm.peek_d(at, 1), vm.peek_d(at, 2))
+    return new_vec(mut vm, x, y, z)
+}
+
+//@ net/minecraft/world/damagesource/DamageSource.getEntity()Lnet/minecraft/world/entity/Entity; = 1
+//@ net/minecraft/world/damagesource/DamageSource.getDirectEntity()Lnet/minecraft/world/entity/Entity; = 2
+pub fn who_did(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(this, 0)
+    let craft = vm.peek_r(of, usize.parse(which) ?? 1)
+    return if craft == NULL { NULL } else { try handle_of(mut vm, craft) }
+}

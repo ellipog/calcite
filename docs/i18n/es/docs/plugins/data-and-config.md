@@ -136,6 +136,8 @@ A un plugin escrito para Calcite le convienen más los registros y la configurac
 
 El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la carpeta. Un plugin no se carga si su carpeta es la de otro plugin o la del código fuente de alguno, sin distinguir mayúsculas de minúsculas. Si dos plugins indican la misma carpeta, no se carga ninguno: quita uno o pon `data_folder` en `deny` para uno de ellos en `plugins/capabilities.toml`. Con `require-trusted-plugins=true`, el operador debe conceder la capacidad o confiar en el plugin.
 
+`data_folder` también puede ser una lista, como `["Vault", "Shop"]`, para un plugin que era varios plugins de Java. Cada nombre sigue las mismas reglas, y entonces una ruta empieza por el nombre de su carpeta: `Vault/config.yml`. `data_folder_rename` puede mover un archivo de una carpeta a otra. Una línea del registro que empieza por `[Vault] ` se muestra con ese nombre en lugar del ID del plugin, y un comando puede llevar delante el nombre de una carpeta: consulta [comandos](commands-and-permissions.md).
+
 | Llamada | Qué hace |
 | --- | --- |
 | `data_folder_read(path)` | Lee un archivo entero, de hasta 16 MiB. |
@@ -146,21 +148,42 @@ El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la
 | `data_folder_make(path)` | Crea una carpeta y las que falten en el camino. 1 si la creó, 0 si ya estaba. |
 | `data_folder_remove(path)` | Elimina un archivo o una carpeta vacía. |
 | `data_folder_rename(from, to)` | Mueve un archivo o una carpeta. Un archivo reemplaza a otro archivo. |
+| `data_folder_space(path)` | Un `DataFolderSpace`: el tamaño del disco, cuánto está libre y cuánto puede llenar el servidor. |
+| `data_folder_set_modified(path, modified)` | Establece cuándo cambió por última vez un archivo o una carpeta, en milisegundos desde 1970. |
 
-Funcionan en una región, en la instancia global y en `NetCtx`. Una ruta es relativa a la carpeta, lleva `/` entre los nombres y ocupa como máximo 512 bytes. Una ruta vacía es la propia carpeta, para `stat`, `list` y `make`. `write`, `append` y `rename` no crean la carpeta donde va el archivo. Cuando una llamada falla, `last_error` dice por qué, por ejemplo `plugins/SetHome/homes.yml: not found`:
+Funcionan en una región, en la instancia global y en `NetCtx`. Una ruta es relativa a la carpeta, lleva `/` entre los nombres y ocupa como máximo 512 bytes. Una ruta vacía es la propia carpeta, para `stat`, `list`, `make` y `space`. `write`, `append` y `rename` no crean la carpeta donde va el archivo. Cuando una llamada falla, `last_error` dice por qué, por ejemplo `plugins/SetHome/homes.yml: not found`:
 
 | Estado | Cuándo |
 | --- | --- |
 | `not_found` | No existe el archivo o una carpeta del camino. |
 | `denied` | La ruta sale de la carpeta o pasa por un enlace, el sistema la rechaza, el archivo es de solo lectura o es `plugin.toml` directamente en la carpeta. |
 | `io_error` | Cualquier otra cosa: un disco lleno, una carpeta donde se espera un archivo, una carpeta que no está vacía o un archivo de más de 16 MiB. |
-| `budget_exceeded` | El plugin ha hecho 4096 llamadas o movido 64 MiB en este tick, o este tick ha esperado 15 segundos por los archivos y [chunks](calling-the-host.md) de los plugins, todos juntos. Es menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. En `on_load` y `on_unload` son 65 536 llamadas y 1 GiB, sin límite de tiempo mientras el servidor arranca y se detiene. |
+| `budget_exceeded` | El plugin ha hecho 4096 llamadas o movido 64 MiB en este tick, o este tick ha esperado 15 segundos por los archivos y [chunks](calling-the-host.md) de los plugins, todos juntos. Es menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. En `on_load` y `on_unload`, y en cada tick de un plugin con [`hold_tick`](capabilities-and-budgets.md), son 65 536 llamadas y 1 GiB. La carga y la descarga no tienen límite de tiempo mientras el servidor arranca y se detiene. |
+
+Desde la 1.27, `world_folder_stat(path)` y `world_folder_list(path)` dicen lo mismo de la carpeta del mundo del servidor, para un plugin que busca mundos ahí: `dimensions/minecraft/the_nether` es la carpeta del Nether. Un mundo abierto tiene sus carpetas `region`, `entities`, `poi` y `data` antes de que se guarde algo en ellas. Dan nombres, tamaños y fechas, nunca el contenido de un archivo, y fuera de `dimensions` solo lo que hay directamente en la carpeta del mundo.
+
+Con la capacidad `world_files`, un plugin, como uno que hace copias de seguridad, ve toda la carpeta del mundo y puede leerla: `world_file_open(path)` da un número, `world_file_read(file, from, length, wait)` partes del archivo y `world_file_close(file)` lo suelta. Lo que lee es una copia que hace el servidor, así que un archivo de región está entero por mucho que tarde el plugin y se guarde lo que se guarde mientras tanto ([D3000](../../../../decisions/D3000.md)). Hasta que la copia está lista, una lectura devuelve `pending`, o la espera con `wait`, que retiene el tick. Cada archivo está entero por sí mismo. Para una copia de seguridad cuyos archivos sean todos del mismo momento, usa `save-off` y `save-all flush` antes y `save-on` después. Un plugin tiene como mucho 16 archivos abiertos. Las copias ocupan juntas como mucho 1 GiB, salvo una que esté abierta sola, y siempre dejan 1 GiB libre en el disco. El secreto del mundo para `seed-protection`, `worldgen_secret.dat`, no se muestra: quien lo tiene puede calcular dónde están las menas. Guarda tú una copia junto a tus copias de seguridad. Una grabación guarda cuántos bytes se leyeron y su suma de verificación, no lo que contenían, así que una reproducción que llega a una lectura deja de ser igual desde ahí.
 
 El servidor espera al disco, como hace Paper, así que un disco lento produce un tick lento. Ese tiempo no se le cobra al plugin: no cuenta para sus [presupuestos](capabilities-and-budgets.md#what-a-budget-measures) ni puede hacer fallar una llamada.
 
-Lo que escribe una llamada se conserva aunque la llamada falle después. Mientras una [recarga](reloading.md) carga una versión nueva, o el proceso nuevo de un reinicio en caliente está a prueba, los cambios se guardan en memoria, donde las llamadas del propio plugin los ven, y se escriben cuando toma el relevo. Una grabación guarda el resultado de cada llamada, incluido el contenido de los archivos, y una reproducción no lee ni escribe nada.
+Lo que escribe una llamada se conserva aunque la llamada falle después. Mientras una [recarga](reloading.md) carga una versión nueva, o el proceso nuevo de un reinicio en caliente está a prueba, los cambios se guardan en memoria, donde las llamadas del propio plugin los ven, y se escriben cuando toma el relevo. Una grabación guarda el resultado de cada llamada, incluido el contenido de los archivos salvo los de un mundo, y una reproducción no lee ni escribe nada.
 
 Si la carpeta se llama igual que el ID del plugin, sin distinguir mayúsculas, no se lee ningún paquete de datos de `plugins/<id>/data/`.
+
+Desde la 1.21, la misma capacidad da a un plugin bases de datos SQLite en su carpeta de datos, como el `homes.db` que tenía en Paper, con las [llamadas de base de datos](api/database.md). Son para código que trae su propio controlador de base de datos: a un plugin escrito para Calcite le conviene más [`async_sql`](async-io.md). Siguen las reglas de la carpeta para las rutas y sus límites de bytes y de tiempo, pero no cuentan entre sus llamadas. Una sentencia que sigue en marcha cuando se agota el tiempo del tick termina con el `interrupted` de SQLite, y una en `on_load` o `on_unload` mientras el servidor arranca o se detiene tiene 10 minutos. Una llamada con `later` retrasa el tick 5 ms como máximo, que comparten todos los plugins, y después sigue fuera de él. SQLite escribe el archivo por sí mismo, así que lo que una versión nueva cambia mientras se carga o está a prueba no se guarda en memoria: está en el archivo enseguida, también si esa versión no toma el relevo. Las bases de datos de la versión antigua se cierran cuando la nueva lo toma.
+
+| Llamada | Qué hace |
+| --- | --- |
+| `database_open(path, flags)` | Abre un archivo, o una base de datos en memoria si la ruta está vacía. |
+| `database_run(database, sql, later)` | Ejecuta todas las sentencias del texto, sin devolver sus filas. |
+| `database_prepare(database, sql)` | Compila una sentencia e indica qué parámetros y columnas tiene. |
+| `database_step(statement, start, values, most, later)` | Continúa una sentencia y devuelve sus siguientes filas. |
+| `database_result(call, wait)` | Devuelve la respuesta de una llamada que siguió fuera del tick. |
+| `database_columns(statement)` | Indica la tabla y el tipo de cada columna. |
+| `database_reset(statement, drop)` | Hace que una sentencia empiece de nuevo, o la descarta. |
+| `database_set(database, setting, value)` | Fija cuánto espera un bloqueo o uno de los límites de SQLite, o detiene lo que está en marcha. |
+| `database_copy(database, name, path, restore)` | Copia una base de datos a un archivo, o un archivo sobre ella. |
+| `database_close(database)` | Cierra una base de datos. |
 
 Los datos de los plugins son independientes de dónde se guardan los chunks del mundo. Un plugin también puede guardar los chunks de los mundos creados con `world_create`: consulta [cómo crear mundos](worlds-and-blocks.md#storage) y el [contrato del proveedor de almacenamiento del mundo](../../../../../docs/plugins/STORAGE.md) (en inglés).
 

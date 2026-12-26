@@ -1,0 +1,355 @@
+// Minecraft's own lists of its packets: the kinds by their constants, and each state's by their IDs.
+import code.{start}
+import jrt.base.{NULL, Ref}
+import jrt.classes.{CLIENTBOUND_SET_ENTITY_DATA_PACKET, CLIENTBOUND_SYSTEM_CHAT_PACKET, PACKET, PACKET_DECODER, PACKET_ENCODER, PLAYER_COMMAND_ACTION, RECORD, SOME_PACKET}
+import jrt.enums_bukkit.{constant_name}
+import jrt.lists
+import jrt.members.{field_info, own_fields, read_field, write_field}
+import jrt.minecraft_packet_codecs as codecs
+import jrt.minecraft_packet_parts as packet_parts
+import jrt.minecraft_packets.{PLAY, bytes_at, bytes_of, packet_from}
+import jrt.minecraft_syncher as data
+import jrt.minecraft_text as texts
+import jrt.netty.{buffer_with, rest_of}
+import jrt.netty_channels as channels
+import jrt.mirrors.{box_value}
+import jrt.object.{text_of}
+import jrt.packet_types as types
+import jrt.reflection.{get_enum_constants}
+import jrt.throwable
+import jrt.vm.{Vm}
+
+fn main() {
+    var failed: usize = 0
+    // One run tells of all that's wrong in any of them.
+    let parts: List<(str, fn(mut List<String>))> = [("kinds", kinds), ("protocols", protocols), ("codecs_by_id", codecs_by_id), ("names_on_the_way", names_on_the_way), ("in_the_pipeline", in_the_pipeline), ("fields", fields), ("fields_of_known_ones", fields_of_known_ones)]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            failed += 1
+            println("{name}: {f}")
+        }
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("packet_types: all passed")
+}
+
+fn want(faults: mut List<String>, is: bool, what: String) {
+    if not is {
+        faults.push(what.copy())
+    }
+}
+
+fn kinds(faults: mut List<String>) {
+    var vm = start()
+    for (constant, words) in [
+        ("CLIENTBOUND_ADD_ENTITY", "clientbound/minecraft:add_entity"),
+        ("CLIENTBOUND_BUNDLE", "clientbound/minecraft:bundle"),
+        ("CLIENTBOUND_COMMANDS", "clientbound/minecraft:commands"),
+        ("CLIENTBOUND_DEBUG_EVENT", "clientbound/minecraft:debug/event"),
+        ("CLIENTBOUND_DEBUG_SAMPLE", "clientbound/minecraft:debug_sample"),
+        ("CLIENT_INTENTION", "serverbound/minecraft:intention"),
+        ("SERVERBOUND_KEEP_ALIVE", "serverbound/minecraft:keep_alive"),
+    ] {
+        let one = types.type_constant(mut vm, constant)!
+        let again = types.type_constant(mut vm, constant)!
+        want(mut faults, one == again, "there are two {constant}")
+        let shown = types.type_text(mut vm, one)!
+        want(mut faults, vm.text(shown)! == words, "{constant} is {vm.text(shown)!}")
+    }
+    if let ok(_) = types.type_constant(mut vm, "CLIENTBOUND_NOTHING") {
+        faults.push("there's a CLIENTBOUND_NOTHING")
+    }
+}
+
+fn protocols(faults: mut List<String>) {
+    var vm = start()
+    let all: List<(Ref, str, str, i32, str)> = [
+        (types.unbound(mut vm, "0"), "PLAY", "CLIENTBOUND", 125, "clientbound/minecraft:system_chat"),
+        (types.unbound(mut vm, "1"), "HANDSHAKING", "SERVERBOUND", 0, "serverbound/minecraft:intention"),
+        (types.unbound(mut vm, "2"), "STATUS", "SERVERBOUND", 1, "serverbound/minecraft:ping_request"),
+        (types.unbound(mut vm, "3"), "STATUS", "CLIENTBOUND", 0, "clientbound/minecraft:status_response"),
+        (types.unbound(mut vm, "4"), "LOGIN", "SERVERBOUND", 3, "serverbound/minecraft:login_acknowledged"),
+        (types.unbound(mut vm, "5"), "LOGIN", "CLIENTBOUND", 2, "clientbound/minecraft:login_finished"),
+        (types.unbound(mut vm, "6"), "CONFIGURATION", "SERVERBOUND", 3, "serverbound/minecraft:finish_configuration"),
+        (types.unbound(mut vm, "7"), "CONFIGURATION", "CLIENTBOUND", 21, "clientbound/minecraft:commands"),
+        (types.unbound_with(mut vm, "8"), "PLAY", "SERVERBOUND", 9, "serverbound/minecraft:chat"),
+    ]
+    for (template, state, way, id, words) in all {
+        let info = types.bind_with(mut vm, template, NULL, NULL)!
+        let its_state = types.protocol_state(mut vm, info)!
+        want(mut faults, constant_name(vm, its_state)! == state, "{words} is in {constant_name(vm, its_state)!}")
+        let its_way = types.protocol_flow(mut vm, info)!
+        want(mut faults, constant_name(vm, its_way)! == way, "{words} goes {constant_name(vm, its_way)!}")
+        let codec = types.protocol_codec(mut vm, info)!
+        let list = types.by_id(mut vm, codec)!
+        let entry = lists.get(mut vm, list, id)!
+        let kind = types.entry_type(vm, entry)!
+        let shown = types.type_text(mut vm, kind)!
+        want(mut faults, vm.text(shown)! == words, "{state} {way} has {vm.text(shown)!} at {id}")
+        // One that the plugin binds a second time is the same.
+        let other = types.bind_simple(mut vm, template, NULL)!
+        want(mut faults, info == other and types.protocol_codec(mut vm, other)! == codec, "{state} {way} is bound to another")
+    }
+}
+
+// What a protocol's codec makes of a packet's bytes, which has the class of its kind and writes the same.
+fn codecs_by_id(faults: mut List<String>) {
+    var vm = start()
+    let up = types.unbound_with(mut vm, "8")
+    let info = types.bind_with(mut vm, up, NULL, NULL)!
+    let codec = types.protocol_codec(mut vm, info)!
+    let list = types.by_id(mut vm, codec)!
+    // `move_player_rot`.
+    let entry = lists.get(mut vm, list, 32)!
+    let one = types.entry_codec(vm, entry)!
+    let bytes: List<i8> = [1, 2, 3, 4, 5, 6, 7, 8, 1]
+    let from = buffer_with(mut vm, bytes.copy())!
+    let packet = codecs.decode(mut vm, one, from)!
+    let class = vm.class_of(packet)!
+    want(mut faults, vm.class_name(class) == "net.minecraft.network.protocol.game.ServerboundMovePlayerPacket$Rot", "it's a {vm.class_name(class)}")
+    let up_class = vm.classes[usize.wrap(class)].parent
+    want(mut faults, vm.class_name(up_class) == "net.minecraft.network.protocol.game.ServerboundMovePlayerPacket", "it extends {vm.class_name(up_class)}")
+    want(mut faults, vm.is_a(packet, PACKET), "it's no Packet")
+    let kind = types.type_of(mut vm, packet)!
+    want(mut faults, kind == types.entry_type(vm, entry)!, "it's of another kind")
+    want(mut faults, bytes_of(mut vm, packet)!.0 == 32, "its ID is another")
+    let into = buffer_with(mut vm, [])!
+    codecs.encode(mut vm, one, into, packet)!
+    let written = rest_of(mut vm, into)!
+    want(mut faults, written == bytes, "it writes {written.len()} bytes")
+}
+
+fn names_on_the_way(faults: mut List<String>) {
+    var vm = start()
+    let early = packet_from(mut vm, true, PLAY, 9, [1])
+    want(mut faults, vm.class_at(early) == SOME_PACKET, "a plugin that never asked gets a class of its own")
+    _ = types.unbound(mut vm, "0")
+    let chat = packet_from(mut vm, true, PLAY, 9, [1])
+    want(mut faults, vm.class_name(vm.class_at(chat)).ends_with(".game.ServerboundChatPacket"), "a chat message is a {vm.class_name(vm.class_at(chat))}")
+    let ping = packet_from(mut vm, false, 3, 5, [0, 0, 0, 1])
+    want(mut faults, vm.class_name(vm.class_at(ping)).ends_with(".common.ClientboundPingPacket"), "a ping is a {vm.class_name(vm.class_at(ping))}")
+    let said = packet_from(mut vm, false, PLAY, 125, [8, 0, 0])
+    want(mut faults, vm.class_at(said) == CLIENTBOUND_SYSTEM_CHAT_PACKET, "a message of the server's lost its class")
+    let none_such = packet_from(mut vm, false, PLAY, 250, [])
+    want(mut faults, vm.class_at(none_such) == SOME_PACKET, "one that isn't there has a class")
+}
+
+// What ProtocolLib goes by: the encoder and the decoder in a pipeline say what the connection is at.
+fn in_the_pipeline(faults: mut List<String>) {
+    var vm = start()
+    let channel = channels.new_early(mut vm, 0, NULL, NULL)
+    let pipeline = channels.its_pipeline(vm, channel)!
+    for (state, name) in [(0, "HANDSHAKING"), (2, "LOGIN"), (3, "CONFIGURATION"), (4, "PLAY")] {
+        let decoder = vm.class_object(PACKET_DECODER)
+        let old = channels.context_with(vm, pipeline, decoder)!
+        channels.set_state(mut vm, channel, state)
+        // ProtocolLib keeps what the connection is at for as long as the same decoder is there.
+        let now = channels.context_with(vm, pipeline, decoder)!
+        want(mut faults, (now == old) == (state == 0) and channels.is_removed(vm, old)! == (state != 0), "{name} has the decoder there was")
+        channels.set_state(mut vm, channel, state)
+        want(mut faults, channels.context_with(vm, pipeline, decoder)! == now, "{name} has another decoder though nothing changed")
+        for (class, is_read) in [(PACKET_ENCODER, false), (PACKET_DECODER, true)] {
+            let object = vm.class_object(class)
+            let handler = channels.get_with(vm, pipeline, object)!
+            let info = if is_read { types.read_by(mut vm, handler)! } else { types.written_by(mut vm, handler)! }
+            if state == 0 and not is_read {
+                want(mut faults, info == NULL, "something is sent before the handshake")
+                continue
+            }
+            let its_state = types.protocol_state(mut vm, info)!
+            want(mut faults, constant_name(vm, its_state)! == name, "{name} is {constant_name(vm, its_state)!}")
+            let its_way = types.protocol_flow(mut vm, info)!
+            want(mut faults, constant_name(vm, its_way)! == (if is_read { "SERVERBOUND" } else { "CLIENTBOUND" }), "{name} goes {constant_name(vm, its_way)!}")
+        }
+    }
+}
+
+// The number in play of the packet with a class, and that class.
+fn number_of(vm: mut Vm, inward: bool, name: str) -> (i32, i32) {
+    for id in 0..160 {
+        let packet = packet_from(mut vm, inward, PLAY, id, [])
+        if vm.class_name(vm.class_at(packet)).ends_with(".{name}") {
+            return (id, vm.class_at(packet))
+        }
+    }
+    panic("no packet of play is a {name}")
+}
+
+// A packet's fields as reflection has them: their names, types and values in their order.
+fn shown_fields(vm: mut Vm, packet: Ref, class: i32) -> String {
+    var out: List<String> = []
+    for f in own_fields(mut vm, class)! {
+        let info = field_info(mut vm, f)!
+        let value = read_field(mut vm, info, packet)!
+        let text = text_of(mut vm, value)!
+        out.push("{info.name}:{info.desc}={text}")
+    }
+    return out.join(" ")
+}
+
+// The same of the packets the library has classes of its own for, whose methods stay.
+fn fields_of_known_ones(faults: mut List<String>) {
+    var vm = start()
+    _ = types.unbound(mut vm, "0")
+    let (data_id, data_class) = number_of(mut vm, false, "game.ClientboundSetEntityDataPacket")
+    want(mut faults, data_class == CLIENTBOUND_SET_ENTITY_DATA_PACKET, "an entity's data has another class")
+    want(mut faults, vm.classes[usize.wrap(data_class)].parent == RECORD, "an entity's data is no record")
+    // Two bytes, the flags and a hand's.
+    let packet = packet_from(mut vm, false, PLAY, data_id, [133, 1, 0, 0, 64, 8, 0, 1, 255])
+    let all = own_fields(mut vm, data_class)!
+    want(mut faults, all.len() == 2, "an entity's data has {all.len()} fields")
+    let whose = field_info(mut vm, all[0])!
+    let list_of = field_info(mut vm, all[1])!
+    let entity = read_field(mut vm, whose, packet)!
+    want(mut faults, whose.name == "id" and text_of(mut vm, entity)! == "133", "the data is {whose.name} {text_of(mut vm, entity)!}'s")
+    let values = read_field(mut vm, list_of, packet)!
+    let held = vm.items(values)!
+    want(mut faults, held.len() == 2, "{held.len()} values of 2")
+    want(mut faults, bytes_of(mut vm, packet)! == (data_id, [133, 1, 0, 0, 64, 8, 0, 1, 255]), "data that was only read is sent as another")
+    // A value that's changed where it is, without setting the packet's list.
+    let flags = box_value(mut vm, b'B', 32)
+    data.set_value_value(mut vm, held[0], flags)!
+    want(mut faults, bytes_of(mut vm, packet)! == (data_id, [133, 1, 0, 0, 32, 8, 0, 1, 255]), "a changed value is sent as {bytes_of(mut vm, packet)!.1}")
+    let one = vm.new_list([held[1]])
+    data.set_value_id(mut vm, held[1], 9)!
+    want(mut faults, write_field(mut vm, list_of, packet, one)!, "a list isn't one of values")
+    let left = packet_parts.data_items(mut vm, packet)!
+    let still = vm.items(left)!
+    want(mut faults, still.len() == 1 and data.value_id(vm, still[0])! == 9, "the class's own method has {still.len()} values")
+    want(mut faults, bytes_of(mut vm, packet)! == (data_id, [133, 1, 9, 0, 1, 255]), "a list that was set is sent as {bytes_of(mut vm, packet)!.1}")
+    // One made empty, as ProtocolLib makes them.
+    let made = vm.create(data_class)!
+    let seven = box_value(mut vm, b'I', 7)
+    _ = write_field(mut vm, whose, made, seven)!
+    _ = write_field(mut vm, list_of, made, one)!
+    want(mut faults, bytes_of(mut vm, made)! == (data_id, [7, 9, 0, 1, 255]), "one made empty is sent as {bytes_of(mut vm, made)!.1}")
+    // A line of the chat, with another text set.
+    let (chat_id, chat_class) = number_of(mut vm, false, "game.ClientboundSystemChatPacket")
+    let line = packet_from(mut vm, false, PLAY, chat_id, [8, 0, 2, b'h', b'i', 0])
+    let its = own_fields(mut vm, chat_class)!
+    let content = field_info(mut vm, its[0])!
+    let words = vm.new_text("so")
+    let lines = texts.from_old(mut vm, words)!
+    let other = vm.load_r(lines, 0)!
+    want(mut faults, write_field(mut vm, content, line, other)!, "a component isn't one")
+    let (_, sent) = bytes_of(mut vm, line)!
+    let again = packet_from(mut vm, false, PLAY, chat_id, sent)
+    let said = read_field(mut vm, content, again)!
+    let shown = texts.get_string(mut vm, said)!
+    want(mut faults, vm.text(shown)! == "so", "the line says {vm.text(shown)!}")
+    // Old colours, line by line.
+    let old = vm.new_text("§cred\nstill")
+    let two = texts.from_old(mut vm, old)!
+    let second = vm.load_r(two, 1)!
+    let json = texts.to_json(mut vm, second)!
+    want(mut faults, vm.text(json)!.contains("red") and vm.text(json)!.contains("still"), "the second line is {vm.text(json)!}")
+    let joined = texts.from_old_lines(mut vm, old, true)!
+    want(mut faults, vm.array_length(joined)! == 1, "one of all the lines")
+}
+
+// What ProtocolLib reads and sets of a packet: its class's fields, by their order.
+fn fields(faults: mut List<String>) {
+    var vm = start()
+    _ = types.unbound(mut vm, "0")
+    // The slot is a short on its way and an `int` in the class.
+    let (slot_id, slot_class) = number_of(mut vm, true, "game.ServerboundSetCarriedItemPacket")
+    let slot = packet_from(mut vm, true, PLAY, slot_id, [0, 5])
+    let its = shown_fields(mut vm, slot, slot_class)
+    want(mut faults, its == "slot:I=5", "the slot's packet has {its}")
+    want(mut faults, bytes_of(mut vm, slot)! == (slot_id, [0, 5]), "one that was only read is written as another")
+    let first = own_fields(mut vm, slot_class)![0]
+    let info = field_info(mut vm, first)!
+    let seven = box_value(mut vm, b'I', 7)
+    want(mut faults, write_field(mut vm, info, slot, seven)!, "7 doesn't fit in a slot")
+    want(mut faults, bytes_of(mut vm, slot)! == (slot_id, [0, 7]), "the slot that was set isn't sent")
+    want(mut faults, bytes_of(mut vm, slot)! == (slot_id, [0, 7]), "the second time it's another")
+    let text = vm.new_text("7")
+    want(mut faults, not write_field(mut vm, info, slot, text)!, "a text fits in a slot")
+    // One made without its constructor, as `Unsafe` makes it, has zeros and its kind's own number.
+    let made = vm.create(slot_class)!
+    let empty = shown_fields(mut vm, made, slot_class)
+    want(mut faults, empty == "slot:I=0", "one made empty has {empty}")
+    _ = write_field(mut vm, info, made, seven)!
+    want(mut faults, bytes_of(mut vm, made)! == (slot_id, [0, 7]), "one made empty is sent as {bytes_of(mut vm, made)!.0}")
+    // Fields of the class that several kinds extend, bits, and what isn't sent.
+    let (move_id, move_class) = number_of(mut vm, true, "game.ServerboundMovePlayerPacket$Pos")
+    var bytes: List<u8> = []
+    for n in [1.5, 64.0, 0.0 - 2.25] {
+        let bits = n.to_bits()
+        for by in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+            bytes.push(u8.wrap(bits >> by))
+        }
+    }
+    bytes.push(2)
+    let moved = packet_from(mut vm, true, PLAY, move_id, bytes)
+    let above = vm.classes[usize.wrap(move_class)].parent
+    want(mut faults, own_fields(mut vm, move_class)!.is_empty(), "a move has fields of its own")
+    let all = shown_fields(mut vm, moved, above)
+    want(mut faults, all == "x:D=1.5 y:D=64.0 z:D=-2.25 yRot:F=0.0 xRot:F=0.0 onGround:Z=false horizontalCollision:Z=true hasPos:Z=true hasRot:Z=false", "a move has {all}")
+    let sixth = own_fields(mut vm, above)![5]
+    let ground = field_info(mut vm, sixth)!
+    let yes = box_value(mut vm, b'Z', 1)
+    _ = write_field(mut vm, ground, moved, yes)!
+    bytes[24] = 3
+    want(mut faults, bytes_of(mut vm, moved)! == (move_id, bytes), "a move that's on the ground now is sent as another")
+    // A place, and what's one of a few.
+    let (dig_id, dig_class) = number_of(mut vm, true, "game.ServerboundPlayerActionPacket")
+    let digs = packet_from(mut vm, true, PLAY, dig_id, [3, 0, 0, 0, 64, 0, 0, 48, 2, 5, 7])
+    let dug = shown_fields(mut vm, digs, dig_class)
+    want(mut faults, dug.contains("=STOP_DESTROY_BLOCK sequence:I=7") and dug.contains("BlockPos\{x=1, y=2, z=3\}") and dug.contains("Direction;=east"), "digging has {dug}")
+    let fourth = own_fields(mut vm, dig_class)![3]
+    let counted = field_info(mut vm, fourth)!
+    _ = write_field(mut vm, counted, digs, seven)!
+    want(mut faults, bytes_of(mut vm, digs)! == (dig_id, [3, 0, 0, 0, 64, 0, 0, 48, 2, 5, 7]), "digging is written as {bytes_of(mut vm, digs)!.1}")
+    let (command_id, command_class) = number_of(mut vm, true, "game.ServerboundClientCommandPacket")
+    let command = packet_from(mut vm, true, PLAY, command_id, [1])
+    let asks = shown_fields(mut vm, command, command_class)
+    want(mut faults, asks.ends_with("$Action;=REQUEST_STATS"), "a command of the client's has {asks}")
+    // What such a field is one of, though nothing in the plugin's code names its class.
+    let kinds_of = vm.class_object(PLAYER_COMMAND_ACTION)
+    let constants = get_enum_constants(mut vm, kinds_of)!
+    let first_kind = vm.load_r(constants, 0)!
+    want(mut faults, constant_name(vm, first_kind)! == "STOP_SLEEPING", "a player's commands start with {constant_name(vm, first_kind)!}")
+    // Texts and UUIDs.
+    let (ask_id, ask_class) = number_of(mut vm, true, "game.ServerboundCommandSuggestionPacket")
+    let asked = packet_from(mut vm, true, PLAY, ask_id, [133, 1, 3, 47, 116, 112])
+    let words = shown_fields(mut vm, asked, ask_class)
+    want(mut faults, words == "id:I=133 command:Ljava/lang/String;=/tp", "a request has {words}")
+    want(mut faults, vm.classes[usize.wrap(ask_class)].parent == RECORD, "a request is no record")
+    let (go_id, go_class) = number_of(mut vm, true, "game.ServerboundTeleportToEntityPacket")
+    let went = packet_from(mut vm, true, PLAY, go_id, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2])
+    let whom = shown_fields(mut vm, went, go_class)
+    want(mut faults, whom == "uuid:Ljava/util/UUID;=00000000-0000-0001-0000-000000000002", "a spectator goes to {whom}")
+    // What has a field that nothing here makes an object of says so, and is sent as it was.
+    let (act_id, act_class) = number_of(mut vm, true, "common.ServerboundClientInformationPacket")
+    let act = packet_from(mut vm, true, PLAY, act_id, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 9])
+    let place = own_fields(mut vm, act_class)![0]
+    let pos = field_info(mut vm, place)!
+    match read_field(mut vm, pos, act) {
+        ok(_) => faults.push("what a client says of itself is read"),
+        err(e) => {
+            let said = vm.caught(e)
+            let message = vm.text(throwable.get_message(vm, said)!)!
+            want(mut faults, message.contains("ServerboundClientInformationPacket") and message.contains("information"), "a client's own says {message}")
+        },
+    }
+    want(mut faults, bytes_of(mut vm, act)! == (act_id, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 9]), "one that can't be read is lost")
+    // Before play the ID 0 is another packet's, and one that isn't in play has no number there.
+    let hello: List<u8> = [139, 6, 2, b'm', b'c', 99, 221, 2]
+    let intention = packet_from(mut vm, true, 0, 0, hello)
+    want(mut faults, vm.class_name(vm.class_at(intention)).ends_with("ClientIntentionPacket"), "the first packet is a {vm.class_name(vm.class_at(intention))}")
+    want(mut faults, bytes_at(mut vm, intention, 0)! == (0, hello), "the first packet is sent as another")
+    if let ok(_) = bytes_of(mut vm, intention) { faults.push("the first packet has a number in play") }
+    // ProtocolLib looks into the login's first one for who it is.
+    let login: List<u8> = [3, b'A', b'n', b'n', 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let started = packet_from(mut vm, true, 2, 0, login)
+    let started_class = vm.class_at(started)
+    let its_fields = shown_fields(mut vm, started, started_class)
+    want(mut faults, its_fields.contains("Ann") and its_fields.contains("00010203-0405-0607-0809-0a0b0c0d0e0f"), "the login starts with {its_fields}")
+    want(mut faults, bytes_at(mut vm, started, 2)! == (0, login), "the login's first is sent as another")
+    let settings: List<u8> = [2, b'n', b'b', 8, 0, 1, 127, 1, 0, 1, 0]
+    let earlier = packet_from(mut vm, true, 3, 0, settings)
+    want(mut faults, vm.class_at(earlier) == act_class and bytes_at(mut vm, earlier, 3)! == (0, settings), "what a client says of itself before play is sent as another")
+}

@@ -80,7 +80,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## フラッド {#floods}
 
-クライアントは一部のイベントを好きなだけ頻繁に発生させられます。接続時の `"status_ping"`、`"pre_auth"`、`"player_login"`、`"configuration_start"` と、プレイ中の `"player_move"`、`"player_move_block"`、`"tab_complete"`、`"block_break"` です。これらのハンドラー、プレイヤーが実行するプラグインコマンドとその候補、クライアントのパケットが届く生のネットワークフックは、tick 予算とは別の、プラグインのクライアント用予算で実行されます。そのため、クライアントが全速で送り続けても、ハンドラーがどれも速いプラグインが無効になることはありません。
+クライアントは一部のイベントを好きなだけ頻繁に発生させられます。接続時の `"status_ping"`、`"pre_auth"`、`"player_login"`、`"configuration_start"`、`"code_of_conduct"`、`"connection_configured"` と、プレイ中の `"player_move"`、`"player_move_block"`、`"tab_complete"`、`"block_break"` です。これらのハンドラー、プレイヤーが実行するプラグインコマンドとその候補、クライアントのパケットが届く生のネットワークフックは、tick 予算とは別の、プラグインのクライアント用予算で実行されます。そのため、クライアントが全速で送り続けても、ハンドラーがどれも速いプラグインが無効になることはありません。`"configuration_click"`、`"cookie_answer"`、`"query"` も同じ予算で実行されます。`"query"` は送信元のアドレスの分になります。
 
 - 各呼び出しは tick 予算をまるごと単独で受け取り、それ自体が予算を超えた場合にだけ障害になります。毎回遅いハンドラーは、`plugin-fault-limit` 回の障害の後でやはり無効になります。
 - 1 tick の中で、生のネットワークフック以外の呼び出しはもう 1 つの tick 予算を共有し、1 つのクライアントの呼び出しが使えるのはその 4 分の 1 までです。クライアントとは、接続がコンフィグレーションに入った後はプレイヤー、それより前は接続元のアドレスで、待機するログインと同じです。
@@ -157,6 +157,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `event_subscribe` | 読み込み時に、ある優先度でイベントを購読します。`@on` がこれを呼び出します。 | [別の権限も必要なイベント](#events-that-need-another-capability)で、プラグインにその権限がなければ `missing_capability`、同じ優先度での 2 回目の購読は `conflict`、プラグイン自身のイベントは `denied`、誰も定義していないプラグインのイベントは `not_found`、このサーバーにない組み込みイベントは `unsupported`、`Observe` を超える優先度は `bad_argument`、読み込み後は `wrong_phase`。 |
 | `event_cancel` | 現在のイベントをキャンセル、またはキャンセルを取り消します。 | `Observe` ハンドラー内、キャンセルできないイベントの場合、`"player_break_check"` や `"block_break_check"` の拒否を取り消そうとした場合は `denied`、イベントハンドラーの外では `wrong_phase`。 |
+| `event_levels` | 購読している組み込みイベントを 6 つの段階のどれで受け取るかを、いつでも指定できます。 | 存在しない段階やプラグイン独自のイベントには `bad_argument`。購読していないイベントには `not_found`。 |
 | `event_cancelled` | 現在のイベントがこの時点でキャンセルされているかどうか。 | イベントハンドラーの外では `wrong_phase`。 |
 | `event_flags` | ハンドラーが現在のイベントに対してできることを `EVENT_FLAG_` のビットで返す。キャンセルできるか、フィールドを変更できるか、この時点でキャンセルされているか。 | イベントハンドラーの外では `wrong_phase`。 |
 | `event_set_field` | 現在のイベントの変更可能なフィールドを 1 つ、NBT で変更します。空のバイト列を渡すと、省略可能なフィールドを省きます。 | イベントにないフィールドは `not_found`、変更可能でないフィールドやもう変更できないフィールド、`Observe` ハンドラー内では `denied`、型の違う値や範囲外の値、未知のアイテムなど無効なアイテムや保存できないアイテムは `bad_argument`、`console` なしでコンソールの `"command_preprocess"` のコマンドを変更しようとした場合は `missing_capability`。 |
@@ -187,17 +188,29 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"status_ping"` | いいえ | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`* |
+| `"status_ping"` | はい | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`*, `sample`*, `hide_players`*, `icon`*?, `contact`* |
 | `"pre_auth"` | はい | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | いいえ | `connection`, `player` |
+| `"login_profile"` | はい | `connection`, `player`, `address`, `transferred`, `name`*, `uuid`*, `properties`*, `reason`*, `hold`*, `left` |
 | `"player_login"` | はい | `connection`, `player`, `address`, `transferred`, `reason`* |
+| `"player_entering"` | はい | `connection`, `player`, `address`, `transferred`, `reason`*, `waived`? |
 | `"resource_pack_status"` | いいえ | `connection`?, `player`?, `pack`, `action` |
+| `"code_of_conduct"` | いいえ | `connection`, `player`, `text`*? |
+| `"connection_configured"` | いいえ | `connection`, `player`, `hold`* |
+| `"configuration_click"` | いいえ | `connection`, `player`, `id`, `payload`? |
+| `"cookie_answer"` | いいえ | `connection`, `player`, `key`, `value`? |
 
-`"status_ping"` の `protocol` の初期値は、クライアントが自分のものとして伝えてきたバージョンです。変更すると応答に入る番号が変わります。クライアントがサーバーを互換性ありと表示するかどうかは、この番号で決まります。
+`"status_ping"` の `protocol` の初期値は、クライアントが自分のものとして伝えてきたバージョンです。変更すると応答に入る番号が変わります。クライアントがサーバーを互換性ありと表示するかどうかは、この番号で決まります。キャンセルできるのは、`api_version` が 1.27 以降のプラグインと、Java プラグインから作られたプラグインだけです。ほかのプラグインには `denied` が返ります。
 
 `"resource_pack_status"` は、クライアントがリソースパックをどうしたと報告しているかを通知します。`pack` はパックの UUID、`action` はその状態です。プレイヤーのコンフィグレーション中は `connection` があり、ネットワークスコープで実行されます。プレイ中は `player` があり、プレイヤーのリージョンで実行されます。`NetCtx` のハンドラーは前者だけ、`RegionCtx` のハンドラーは後者だけを受けます。`u64` のハンドラーは両方を受け、どちらのフィールドがあるかを確認します。必須のパックについてのサーバーの動作は変わりません。
 
-`"player_login"` は、サーバーがプレイヤーの BAN、ホワイトリスト、空きがあるかを確認したあとに発火します。サーバーがログインを拒否する場合、イベントは最初からキャンセルされた状態で、サーバーの理由を持っています。キャンセルを取り消すと、プレイヤーは拒否の原因になったチェックを通れますが、サーバーのほかのチェックはそのまま適用されます。サーバーが通したログインをキャンセルすると、`reason` で拒否されます。
+`"connection_configured"` は、設定中のクライアントにサーバーから尋ねることがなくなり、ワールド内のプレイヤーの位置を準備するだけになったときに発火します。`hold` を設定したハンドラーは、プラグインが `connection_go_on` を呼ぶまでクライアントをそこで待たせます。たとえば `connection_act` でダイアログを表示し、`"configuration_click"` を待てます。プラグインが解放できるのは自分が待たせている分だけで、待たせているプラグインがなくなるとクライアントは先へ進みます。無効化または再読み込みされたプラグインは、待たせていたものをすべて解放します。待っているクライアントもキープアライブに応答する必要があります。オンラインではなく、`max-players` にも数えられません。これはログイン時と、プレイヤーが参加するときにもう一度確認されます。5 分たつと、だれがどのプラグインに待たされているかがログに一度だけ記録されます。ホットリスタートは、設定中のほかのクライアントと同じく、待っているクライアントに参加し直すよう伝えます。待っているクライアントがいる間、同期されるレジストリを変えるリロードは拒否されます。クライアント用の予算が尽きて実行されなかったハンドラーがあれば、1 ティック後に全員がもう一度呼ばれます。
+
+`"player_login"` は、サーバーがプレイヤーの BAN、ホワイトリスト、空きがあるかを確認したあとに発火します。サーバーがログインを拒否する場合、イベントは最初からキャンセルされた状態で、サーバーの理由を持っています。キャンセルを取り消すと、プレイヤーは拒否の原因になったチェックを通れますが、サーバーのほかのチェックはそのまま適用されます。サーバーが通したログインをキャンセルすると、`reason` で拒否されます。プレイヤーはまだオンラインではありませんが、ハンドラーは `player_op_level` と `permission_check_default` でそのプレイヤーについて問い合わせられます。このイベントの間はサーバーが止まるため、サーバーを待たせられるプラグインは、ここでデータベースやウェブに問い合わせ、[`async_wait`](async-io.md#the-calls) で応答を待てます。
+
+`"player_entering"` はプレイヤーを拒否できる最後の機会です。設定が終わったあと、参加する直前に発火し、`"player_login"` と同じように働きます。ログイン後に BAN されたり空きが埋まったりして、サーバーが今そのプレイヤーを拒否する場合は、キャンセルされた状態で始まります。プラグインが `"player_login"` でサーバーのチェックを通していた場合、そのチェックが再び拒否することはなく、本来の拒否理由が `waived` に入ります。このイベントはリソースパックやほかの設定タスクのあとに発生するので、それらを待つプラグインはここで判断できます。
+
+`"login_profile"` はその前、クライアントが誰であるかが決まり、ほかはまだ何も確認されていない時点で発生します。ハンドラーは `name`、`uuid`、`properties` を変更でき、その後の処理はすべて最後のハンドラーが残した内容に従います。対象は `"player_login"`、BAN、ホワイトリスト、オペレーターの一覧、すでにオンラインのプレイヤー、プレイヤーのファイルです。スキンが入っている `properties` はどのプラグインでも変更できます。`name` または `uuid` の変更には `auth` が必要で、どのプラグインが誰を誰として参加させたかがログに記録されます。プレイヤーには使えない名前や UUID が残った場合や、ハンドラーが失敗した場合、クライアントは拒否されます。サーバーに認証プロバイダーがある場合は、そちらが先に応答します。ローカル ID プロバイダーが保証したクライアントの名前と UUID は変わりません。クライアント自身のものと異なる UUID を持つプレイヤーのチャットは署名されません。クライアントの鍵は自身の UUID 用だからです。データベースなどを待つ必要があるハンドラーは `hold` を設定します。プラグインが `connection_go_on` を呼ぶまで待つのはこのログインだけで、その後、同じハンドラーが残した内容でもう一度イベントを受け取り、後のハンドラーが続きます。ログインは最長 30 秒で、それを過ぎた場合や、待たせているプラグインが無効化または再読み込みされた場合、クライアントは拒否されます。ログインを待たせている間にクライアントがいなくなっても、ハンドラーは `left` が設定された状態でイベントを最後まで受け取りますが、残した内容は何にも影響しません。これは遅くともログイン開始から 1 分で終わります。
 
 1 tick に発火する `"player_login"` は最大 16 件です。それを超えたログインや、ハンドラーが実行されなかったログインは、下の `"pre_auth"` と同じように後の tick まで待ちます。1 つのアドレスから待てるログインは一度に 1 件です。
 
@@ -207,44 +220,98 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"player_join"` | いいえ | `player`, `message`*? |
-| `"hot_restart_adopt"` | いいえ | `player`, `how` |
-| `"player_quit"` | いいえ | `player`, `message`*? |
-| `"player_kick"` | はい | `player`, `reason`* |
+| `"player_join_place"` | いいえ | `connection`, `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
+| `"player_arriving"` | いいえ | `player` |
+| `"player_join"` | いいえ | `player`, `message`*?, `to_player`*? |
+| `"hot_restart_adopt"` | いいえ | `player`, `how`, `connection`, `address`, `transferred` |
+| `"player_quit"` | いいえ | `player`, `message`*?, `kicked`? |
+| `"player_kick"` | はい | `player`, `reason`*, `by_plugin`, `leave_message`*?, `cause`? |
 | `"player_transfer"` | はい | `player`, `host`*, `port`* |
 | `"player_move"` | はい | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | はい | `player`, `from`, `to`, `cause` |
-| `"tab_complete"` | いいえ | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | はい | `player`, `from`, `to`*, `to_world`*, `cause` |
+| `"tab_complete"` | いいえ | `player`, `command`, `suggestions`*, `from`*, `length`*, `tooltips`* |
+| `"player_teleport"` | はい | `player`, `from`, `to`*, `to_world`*, `cause`, `gateway`?, `yaw`*?, `pitch`*? |
 | `"player_change_world"` | いいえ | `player`, `from`, `to` |
-| `"player_respawn"` | いいえ | `player`, `world`*, `at`* |
-| `"player_death"` | いいえ | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
+| `"player_respawn"` | いいえ | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
+| `"player_death"` | はい | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
 | `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
-| `"command_preprocess"` | はい | `player`?, `command`* |
-| `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `item`? |
-| `"player_interact_entity"` | はい | `player`, `entity`, `hand` |
-| `"player_attack_entity"` | はい | `player`, `entity` |
+| `"command_preprocess"` | はい | `player`?, `command`*, `rcon`? |
+| `"block_command"` | はい | `world`, `pos`?, `minecart`?, `name`, `command`* |
+| `"unknown_command"` | いいえ | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
+| `"commands_sent"` | いいえ | `player`, `commands`*, `trees`* |
+| `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `at`, `item`? |
+| `"player_interact_entity"` | はい | `player`, `entity`, `hand`, `at` |
+| `"player_attack_entity"` | はい | `player`, `entity`, `aimed`? |
 | `"player_boxes_changed"` | いいえ | `player`, `world`, `change` |
 | `"player_experience_gain"` | はい | `player`, `amount`*, `reason` |
 | `"player_level_change"` | いいえ | `player`, `old_level`, `new_level` |
-| `"player_use_item"` | はい | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
-| `"player_swing"` | いいえ | `player`, `hand`, `item`?, `sneaking` |
+| `"player_use_item"` | はい | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `block`?, `face`?, `at`? |
+| `"bucket_use"` | はい | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
+| `"player_swing"` | いいえ | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
+| `"player_hit_block"` | はい | `player`, `pos`, `face`, `item`?, `instant`* |
+| `"player_dig_abort"` | いいえ | `player`, `pos`, `item`? |
+| `"player_release_item"` | いいえ | `player`, `hand`, `item`, `ticks` |
+| `"item_cooldown"` | はい | `player`, `group`, `item`?, `ticks`* |
+| `"map_fill"` | いいえ | `player`, `item`, `map`* |
+| `"item_pick"` | はい | `player`, `pos`?, `entity`?, `item`, `data`, `to`*, `from`* |
+| `"equipment_swap"` | はい | `player`, `item`, `slot`, `worn`? |
+| `"player_step"` | はい | `player`, `pos` |
+| `"lectern_take"` | はい | `player`, `pos`, `item` |
+| `"lectern_page"` | はい | `player`, `pos`, `item`, `from`, `to`*, `jump` |
+| `"lectern_insert"` | はい | `player`, `pos`, `item`* |
+| `"book_edit"` | はい | `player`, `slot`, `before`, `after`*, `signing` |
+| `"player_game_mode"` | はい | `player`, `from`, `to`, `cause`, `message`*? |
+| `"player_jump"` | はい | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
+| `"elytra_boost"` | はい | `player`, `item`, `hand`, `uuid`, `entity_id`, `nbt`, `spends`* |
+| `"egg_throw"` | いいえ | `player`, `uuid`, `entity_id`, `nbt`, `hatches`*, `count`* |
+| `"sign_open"` | はい | `player`, `pos`, `front`, `cause` |
+| `"sign_written"` | はい | `player`, `world`, `pos`, `front`, `lines` |
+| `"deep_sleep"` | はい | `player` |
+| `"flower_pot"` | はい | `player`, `pos`, `item`, `places` |
+| `"move_failed"` | いいえ | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
+| `"player_velocity"` | はい | `player`, `velocity`*, `before`? |
+| `"player_riptide"` | はい | `player`, `item`, `velocity` |
+| `"advancement_criterion"` | はい | `player`, `advancement`, `criterion`, `granted` |
+| `"advancement_done"` | いいえ | `player`, `advancement`, `message`*? |
+| `"block_harvest"` | はい | `player`, `pos`, `hand`, `items`* |
+| `"bucket_entity"` | はい | `player`, `entity`, `item`, `result`, `hand` |
+| `"recipe_discover"` | はい | `player`, `recipe`, `notify`* |
+| `"inventory_slot_change"` | いいえ | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
+| `"player_hide"` | いいえ | `player`, `uuid`, `hidden` |
+| `"player_bed"` | はい | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
+| `"player_fish"` | はい | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
+| `"player_food"` | はい | `player`, `food`*, `item`?, `why`, `whole` |
+| `"player_exhaustion"` | はい | `player`, `why`, `amount`* |
+| `"player_lunge"` | はい | `player`, `power`* |
+| `"player_statistic"` | はい | `player`, `kind`, `value`, `was`, `now` |
+| `"player_trade"` | はい | `player`, `merchant`?, `offer`*, `gives_xp`*, `counts`* |
+| `"player_spawn_set"` | はい | `player`, `why`, `world`*, `to`*, `yaw`*, `pitch`*, `forced`*, `tells`*, `message`* |
+| `"player_input"` | いいえ | `player`, `input` |
+| `"player_use_unknown"` | いいえ | `player`, `entity_id`, `attack`, `hand`?, `at`? |
+| `"player_toggle"` | はい | `player`, `what`, `on` |
+| `"client_payload"` | いいえ | `player`, `channel`, `payload` |
+| `"client_channels"` | いいえ | `player`, `channels`, `added` |
+| `"client_options"` | いいえ | `player`, `options`, `before` |
+| `"player_op_change"` | いいえ | `player`, `old_level`, `new_level` |
+| `"player_loaded"` | いいえ | `player`, `timeout` |
+| `"custom_click"` | いいえ | `player`, `id`, `payload`? |
 | `"player_slot_change"` | はい | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | いいえ | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
+| `"player_respawned"` | いいえ | `player` |
 
 ホットリスタートで引き継がれたプレイヤーには、`"player_join"` の代わりに `"hot_restart_adopt"` が発火し、両方が発火することはありません。`how` は、プレイしたまま引き継がれたのか、もう一度コンフィギュレーションを通ったのか、トランスファーで一度離れて戻ってきたのかを示します。参加したことは誰にも知らされないので、メッセージはありません。
 
 `"player_join"`、`"player_kick"`、`"player_quit"`、`"player_transfer"`、`"hot_restart_adopt"` の各ハンドラーには、ティックの予算が丸ごと割り当てられます。消費時間はそのプレイヤーの分にだけ計上され、プレイヤーの割り当てを使い切ってもハンドラーは省略されません。ハンドラーが自身の上限を超えた場合は、プラグインの障害として扱われます。
 
-`"player_kick"` は `/kick` の対象になったオンラインのプレイヤーごとに、切断前に 1 回発火します。キャンセルするとそのプレイヤーは接続したままになり、コマンドの結果には含まれません。変更した `reason` は切断画面とコマンドの応答の両方に表示されます。BAN、プロトコルエラー、管理 API による切断、接続の喪失では発火しません。
+`"player_quit"` の中では、退出するプレイヤーを `entity_act` とインベントリからまだ変更でき、その内容はプレイヤーとともに保存されます。そこで倒されたプレイヤーは、戻ってきたときも死亡したままで、持っていたものはその場に落ちます。テレポート、`entity_damage`、`entity_add_effect` など、呼び出しの終了を待つ `entity_` 関数は届きません。
 
-`"player_quit"` は、プレイヤーが退出するときに発火します。ハンドラーがそのプレイヤーに加えた変更（インベントリや体力など）は、保存されることもされないこともあるので、当てにしないでください。残す必要があるものは、プラグイン自身のデータに保存してください。
+`"player_kick"` は `/kick` の対象になったオンラインのプレイヤーごとに、切断前に 1 回発火します。プラグインの `player_kick` では呼び出しが終わったあとに、`by_plugin` が真で発火します。キャンセルするとそのプレイヤーは接続したままになり、コマンドの結果には含まれません。変更した `reason` は切断画面とコマンドの応答の両方に表示されます。BAN、プロトコルエラー、管理 API による切断、接続の喪失では発火しません。
 
 `"player_transfer"` は、`/transfer` やプラグインの `player_transfer` 呼び出しがプレイヤーを別のサーバーに送る前に発火します。キャンセルするとプレイヤーはここに残り、`/transfer` はその人を数えません。ハンドラーは `host` と `port` を変更できます。空のホスト名や、1 から 65535 の範囲外のポートを設定すると、元の値のままになります。ホットリスタート自身のトランスファーでは発火しません。
 
 `"player_move"` は、プレイヤーの位置か向きを変える移動パケットをサーバーが受け入れるたびに、`"player_move_block"` より先に発火します。これがキャンセルされると `"player_move_block"` は発火しません。`to_yaw` と `to_pitch` はサーバーが保持する値で、ヨーは -180 から 180、ピッチは -90 から 90 です。乗っているときや寝ているとき、サーバーがテレポートの応答を待っている間の移動では発火しません。
 
-`"tab_complete"` は、プレイヤーがコマンドの補完候補を求めたときに発火します。ハンドラーは `suggestions` を追加、削除、並べ替えできます。もとからある候補はツールチップを保ち、新しい候補にはツールチップがありません。そのあとサーバーは先頭の 1000 件を送り、どれもコマンドの同じ部分を置き換えます。
+`"tab_complete"` は、プレイヤーがコマンドの補完候補を求めたときに発火します。ハンドラーは `suggestions` を追加、削除、並べ替えできます。もとからある候補はツールチップを保ち、新しい候補にはツールチップがありません。そのあとサーバーは先頭の 1000 件を送り、どれもコマンドの同じ部分を置き換えます。`tooltips` を設定したハンドラーがすべてのツールチップを決めます。`from` と `length` で、候補が置き換えるコマンドの部分を変えられます。
 
 `"player_chat"` は通常のプレイヤーチャットをサーバーがテキストフィルターに通した後、配信する前に、クライアントの予算で実行されます。キャンセルすると誰にも配信されません。プラグインのマスクはテキストフィルターの設定に関わらず、送信者以外の全員に適用されます。有効なマスクが設定されなければ、バニラのマスクは従来どおり設定に従います。署名された本文は変更されません。
 
@@ -253,6 +320,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 一部のプレイヤーにメッセージを見せないようにするには、送信者を無視している全員など、プレイヤーハンドルのリストを `excluded_recipients` に設定します。送信者を入れることもできます。ハンドラーがリストを設定すると前のリストは置き換えられるので、先に読み取ってから追加してください。失効したハンドル、重複したハンドル、プレイヤーのものでないハンドルには効果がありません。
 
 `"command_preprocess"` は、プレイヤーのコマンドの前に、そのプレイヤーのリージョンで実行されます。コンソールコマンドに対してはグローバルインスタンスでも実行され、その場合 `player` はありません。ハンドラーは `u64` を受け取り、両方を受けます。呼び出しに使うコンテキストはそのトークンから作ります。`player` がある場合は `RegionCtx { token: token }`、ない場合は `GlobalCtx { token: token }` です。キャンセルするとコマンドは実行されません。コンソールの `command` を変更するには `console` 権限が必要です。変更後の内容には、プレイヤーが入力する `/` を付けません。`/` で始まるように変更した `command` は、`//set` のようにその名前のコマンドがプラグインにある場合だけ実行され、なければ実行されません。
+
+`"block_command"` は、コマンドブロックまたはコマンドブロック付きトロッコがコマンドを実行する前に、グローバルインスタンスで実行されます。どれかは `pos` か `minecart` でわかります。1 行全体につき 1 回発火し、`execute` が実行する部分で再び発火することはありません。キャンセルするとコマンドは実行されず、ブロックの成功回数は 0 になります。`command` を変更するには、コンソールのコマンドと同じく `console` が必要です。ブロックが動くたびに発火し、毎 tick になることもあるため、ハンドラーは短くしてください。
 
 ブロック、アイテム、エンティティの操作はクライアントの予算で実行されます。ブロックやエンティティの操作をキャンセルすると通常の処理を行いません。`"player_interact_entity"` ハンドラーでは、クリックされたエンティティを `entity_snapshot` で読み取れます。
 
@@ -264,7 +333,11 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_respawn"` は、エンドのクレジット後も含め、サーバーがリスポーンパケットを送る前に発火します。ハンドラーは保存されたスポーン地点を変えずに、今回のリスポーンの `world` と `at` を変更できます。`"player_change_world"` は、リスポーン時も含め、プレイヤーが別のワールドに入った後に発火します。
 
-`"player_death"` は、プレイヤーが死亡したときに、死亡した場所のリージョンで発火します。`source` はダメージタイプです。`attacker` は致命的なダメージを引き起こした接続中のプレイヤーで、`killer` はサーバーがキルを認めるプレイヤーです。この 2 つは別の人のことがあり、溶岩に突き落とされたプレイヤーには `killer` はいますが `attacker` はいません。`weapon` はその時点での `killer` の武器のスナップショットです。`direct` は、ダメージを引き起こした者がそのダメージを直接与えたかどうかを示すので、矢の場合は偽です。この 5 つのフィールドは、どれもないことがあります。
+`"player_bed"` は、プレイヤーがベッドから出るときと、ベッドに横になる直前に発火します。使えないベッドでも発火し、その理由は `result` に入ります。`allows` を true にすると、それでも横になれます。false にすると起きたままです。ネザーのベッドは、ハンドラーが `explodes` を false にしない限り爆発します。`message` はプレイヤーに伝える内容です。キャンセルすると、メッセージも爆発もなく、起きたままです。
+
+`"player_death"` は、プレイヤーが死亡しようとするときに、誰かに知らされる前、何かがドロップする前に、プレイヤーがいるリージョンで発火します。`source` はダメージタイプです。`attacker` は致命的なダメージを引き起こした接続中のプレイヤーで、`killer` はサーバーがキルを認めるプレイヤーです。この 2 つは別の人のことがあり、溶岩に突き落とされたプレイヤーには `killer` はいますが `attacker` はいません。`weapon` はその時点での `killer` の武器のスナップショットです。`direct` は、ダメージを引き起こした者がそのダメージを直接与えたかどうかを示すので、矢の場合は偽です。この 5 つのフィールドは、どれもないことがあります。
+
+キャンセルすると、プレイヤーは `revive` の体力（ない場合は最大体力）で生き残り、死亡に伴うことは何も起こりません。キャンセルしなければ、`message` が全員に知らされ、`screen_message` を設定しない限り死亡画面にも表示されます。`keep_inventory` と `keep_level` の初期値はゲームルール `keepInventory` に従い、`drops` と `xp` は変えません。すべてを保持させるには、両方を有効にして `drops` を空にし、`xp` を 0 にします。一部のアイテムだけを保持させるには、それらを `drops` から `keep_items` に移します。他のプレイヤーには `sound` が聞こえます。イベントをキャンセルするか、このフィールドを外すと何も聞こえません。カーソルやクラフトグリッドにあったものは `drops` に入っていません。リスポーンまたは退出のときに落ち、`"item_spill"` がスタックごとに尋ねます。`drops` に追加したスタックについても同じです。ハンドラーが動く時点で、落ちるものはプレイヤーのインベントリからすでになくなっていて、そこに入れたものはリスポーンすると消えます。Java プラグインから作られたプラグインからは、まだすべて見えます。キャンセルできるのは、`api_version` が 1.27 以降のプラグインと、Java プラグインから作られたプラグインだけです。ほかのプラグインには `denied` が返ります。
 
 このイベントは、消滅の呪いのアイテムが消えた後、何もドロップする前に発火します。`drops` はこれから落ちるインベントリと装備のスタックをスロット順に並べたもので、`xp` はこれからドロップする経験値です。`keepInventory` が有効（またはスペクテイター）のときは `drops` は空、`xp` は 0 です。`drops` を置き換えると地面に落ちるものが変わり、空のリストにすると何も落ちません。墓のプラグインはアイテムを保存したあとにこれを使えます。別のルートテーブルから出るアイテムは `drops` に含まれません。死亡はキャンセルできません。サーバー自身の死亡メッセージは、このイベントの前に送られることも後に送られることもあるので、順序を当てにしないでください。
 
@@ -275,21 +348,42 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_break_check"` | はい | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
 | `"block_break"` | はい | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | いいえ | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
-| `"block_place"` | はい | `player`, `pos`, `state`*, `against` |
-| `"item_drop"` | はい | `player`, `item`* |
+| `"block_place"` | はい | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
+| `"item_drop"` | はい | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | はい | `player`, `entity`, `item` |
+| `"arrow_pickup"` | はい | `player`, `entity`, `item` |
+| `"orb_pickup"` | はい | `player`, `entity` |
 | `"block_break_check"` | はい | `player`, `record` |
 | `"block_break_committed"` | いいえ | `player`, `record` |
 | `"item_pickup_committed"` | いいえ | `player`, `record` |
 | `"world_restore_result"` | いいえ | `request`, `world`, `record` |
-| `"item_consumed"` | はい | `player`, `item` |
-| `"inventory_click"` | はい | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"item_consumed"` | はい | `player`, `item`*, `hand`?, `replacement`*? |
+| `"inventory_click"` | はい | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`? |
 | `"virtual_menu"` | いいえ | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | はい | `player`, `pos`?, `inventory` |
-| `"container_close"` | いいえ | `player`, `inventory` |
+| `"container_open"` | はい | `player`, `pos`?, `inventory`, `info`?, `title`*? |
+| `"container_closing"` | いいえ | `player`, `info`, `reason` |
+| `"container_close"` | いいえ | `player`, `inventory`, `info`?, `reason`? |
 | `"craft_item"` | はい | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | いいえ | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"player_item_wear"` | いいえ | `player`, `changes` |
+| `"menu_drag"` | はい | `player`, `menu`, `kind`, `slots`, `carried`?, `left`*? |
+| `"creative_slot"` | はい | `player`, `slot`, `item`*? |
+| `"inventory_close"` | いいえ | `player` |
+| `"swap_hands"` | はい | `player`, `main`*?, `off`*? |
+| `"item_damage"` | はい | `player`, `item`, `slot`, `amount`*, `asked` |
+| `"item_break"` | いいえ | `player`, `item`, `slot` |
+| `"item_mend"` | はい | `player`, `item`, `slot`, `orb`?, `points`, `amount`* |
+| `"menu_result"` | いいえ | `player`, `info`, `slot`, `result`*?, `recipe`? |
+| `"enchant_offers"` | はい | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_item"` | はい | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
+| `"trade_select"` | はい | `player`, `info`, `index` |
+| `"trade_result"` | いいえ | `player`, `info`, `index`, `result`? |
+| `"bundle_select"` | いいえ | `player`, `info`, `slot`, `item`, `from`, `to` |
+| `"loom_select"` | はい | `player`, `info`, `pattern`* |
+| `"stonecutter_select"` | はい | `player`, `info`, `recipe`* |
+| `"recipe_place"` | はい | `player`, `info`, `recipe`*, `all`* |
+| `"recipe_book_settings"` | いいえ | `player`, `book`, `open`, `filtering` |
+| `"item_spill"` | はい | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 `"player_break_check"`、`"block_break"`、`"player_mined"` には、クライアントが移動入力を報告している場合に `input_flags` が含まれます。ブロックが壊れるティック（二次破壊を含む）に読み取った、最後に報告された入力です: 前進 1、後退 2、左 4、右 8、ジャンプ 16、スニーク 32、ダッシュ 64。未定義の上位ビットは 0 になります。
 
@@ -379,7 +473,7 @@ API 1.6 の `player_break_result` で `reason = "denied"` かつ `check_failed =
 
 次のティックからリージョンまたはグローバルで `poll_breaks(ctx, ticket, offset)` を呼び出すか、`break_batch_result` を直接読み取ります。`offset` は 0 から始めます。各ページの `results` には確定済みの結果が送信順に最大 64 件入ります。成功は `mined` のみですが、失敗も含めて `results.len()` 件分だけ進めます。空のページでは位置を変えず、次のティックまで待ちます。`complete()` が真になったら終了します。これはページの末尾が送信した対象の総数 `count` に達したことを示します。チケットはプラグインインスタンスごとに管理され、完了後 200 ティックで失効します。再読み込み後や期限切れの場合は `not_found` が返ることがあります。結果が見つからないという理由だけで再試行しないでください。
 
-`"inventory_click"` はクライアントの予算で実行されます。キャンセルするとクリックを反映せず、メニューとカーソルのアイテムを再送します。インベントリはメニューのスロット順の読み取り専用スナップショットで、ハンドラ内でのみ有効です。ウィンドウの外のクリックでは `slot` は -999 です。`carried` はカーソル上のスタックで、何もなければこのフィールドはありません。
+`"inventory_click"` はクライアントの予算で実行されます。キャンセルすると、すべて元の場所に残ります。クライアントはすでにアイテムを動かしているため、サーバーはクライアントが変更したと伝えた各スロットとカーソルのアイテムを送り直します。クリックの状態 ID が古い場合は、メニュー全体を送り直します。インベントリはメニューのスロット順の読み取り専用スナップショットで、ハンドラ内でのみ有効です。ウィンドウの外のクリックでは `slot` は -999 です。`carried` はカーソル上のスタックで、何もなければこのフィールドはありません。
 
 `"player_attack_entity"` は、プレイヤーが届く範囲のエンティティを自分の手で攻撃する前に発火します。ほかのプレイヤー、額縁、防具立て、乗り物も含みます。飛び道具では発火しません。
 
@@ -397,7 +491,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"block_break"` は、それが引き起こした進捗の報酬が、プラグインのコマンドや別のプレイヤーへの変更など、サーバーが取り消せないことを実行した場合はキャンセルできません。その時点でブロックはすでになく、報酬も実行済みなので、`Event.cancel` は `denied` を返します。ブロックの破壊が、プラグインが `"block_rules"` で取得したブロックを更新する場合も、サーバーは破壊の前にそのプラグインに問い合わせられないため、キャンセルできません。`drops` と `xp` はまだ変更できますが、チェストの中身やかまどの経験値のように、その種類のものがすでに一部出現している場合は変更できません。`ctx.event_flags()` で事前に確認できます。
 
-`"block_place"` は操作と設置の判定後、ブロックを書き込んだりアイテムを消費したりする前に発生します。`pos` は設置先、`against` はクリックしたブロック、または水上で狙ったブロックです。キャンセルすると、設置によるワールドや手持ちのアイテムの変更はありません。有効な `state` はアイテムの状態を置き換えます。無効な状態や、ベッドやドアのような複数ブロックの設置に対する変更は無視されます。
+`"block_place"` は操作と設置の判定後、ブロックを書き込んだりアイテムを消費したりする前に発生します。`pos` は設置先、`against` はクリックしたブロック、または水上で狙ったブロックです。キャンセルすると、設置によるワールドや手持ちのアイテムの変更はありません。有効な `state` はアイテムの状態を置き換えます。無効な状態や、ベッドやドアのような複数ブロックの設置に対する変更は無視されます。ブロックエンティティを持つブロックでは、アイテムが与えるそのデータが `data` に入ります。ハンドラーはこれを変更でき、ブロックは設置されたあとに受け取ります。
 
 `"item_drop"` は、プレイヤーが手、バンドル、カーソル、メニューのスロットからスタックを捨てる前に発火します。クリエイティブも対象です。クリックの場合は `"inventory_click"` で許可された後に発火します。キャンセルすると元のアイテムを残し、メニューを再送します。クリエイティブで新しく作るアイテムをキャンセルしても、インベントリには何も追加しません。`item` を編集すると地面に落ちるスタックが変わります。元の場所からは当初の個数を取り出します。死亡時のドロップとメニューを閉じたときの返却は別の処理です。ハンドラーが元のスロットに同じアイテムを書き戻した場合も、サーバーは保留中のドロップを取り消します。メニューのクリックでは、処理結果を書き戻すプレイヤーの全スロットが対象です。
 
@@ -405,14 +499,20 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"container_close"` は、仮想メニューを含む開いたメニューを閉じるときや別のメニューに切り替えるときに 1 回発火します。切断時は `"player_quit"` より先に発火します。読み取り専用の `inventory` には閉じる時点のコンテナのスロットだけが含まれ、ハンドラーが終了すると無効になります。このハンドラーでは閉じる操作をキャンセルしたり、仮想メニューを開いたりできません。メニューを開く操作が拒否された場合や、プレイヤー自身のインベントリを閉じた場合は発火しません。
 
+`"container_closing"` はその前に発火します。メニューはまだ開いていて、スロットとカーソルのものはすべてそこにあります。`menu_info` と `inventory_find` でそのままの状態を読み、`inventory_set` で変更できます。ハンドラーが取り出したものは、プレイヤーがサーバーから抜けるときも、プレイヤーには戻りません。閉じる操作はキャンセルできず、ハンドラーが開いたメニューはその後に開きます。
+
 ### エンティティ {#entities}
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"entity_spawn"` | はい | `entity`, `reason` |
-| `"entity_remove"` | いいえ | `entity`, `reason` |
-| `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
-| `"entity_death"` | いいえ | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
+| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_add"` | いいえ | `entity`, `world` |
+| `"entity_shear"` | はい | `player`, `entity`, `item`, `hand`, `items`* |
+| `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
+| `"entity_change_block"` | はい | `entity`, `world`, `pos`, `from`, `state` |
+| `"entity_remove"` | いいえ | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
+| `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`?, `guards`?, `final`*?, `critical`? |
+| `"entity_death"` | はい | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
 | `"entity_heal"` | はい | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | いいえ | `player`, `effect`, `active_again` |
@@ -421,16 +521,125 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"piston_committed"` | いいえ | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | いいえ | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | いいえ | `entity`, `world`, `pos`, `state`, `dropped` |
-| `"projectile_hit"` | はい | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
-| `"entity_target"` | はい | `entity`, `target`*? |
-| `"portal_use"` | はい | `entity`, `from`, `to` |
+| `"projectile_hit"` | はい | `projectile`, `entity`?, `pos`?, `face`? |
+| `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*?, `gone`? |
+| `"explosion_blocks"` | はい | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`?, `gone`? |
+| `"entity_target"` | はい | `entity`, `target`*?, `was`?, `why`? |
+| `"entity_combust"` | はい | `entity`, `seconds`*, `by`?, `why`, `gone`? |
+| `"entity_interact"` | はい | `entity`, `world`, `pos`, `how` |
+| `"entity_mount"` | はい | `entity`, `vehicle`, `on`, `asked` |
+| `"vehicle_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
+| `"vehicle_move"` | いいえ | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
+| `"hanging_break"` | はい | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |
+| `"entity_leash"` | はい | `entity`, `holder`?, `player`?, `hand`?, `why` |
+| `"entity_tame"` | はい | `entity`, `owner` |
+| `"creeper_charge"` | はい | `entity`, `bolt`? |
+| `"entity_knockback"` | はい | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`*, `gone`? |
+| `"item_despawn"` | はい | `entity`, `at` |
+| `"item_merge"` | はい | `entity`, `target` |
+| `"potion_splash"` | はい | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`?, `gone`? |
+| `"entity_breed"` | はい | `entity`, `mother`, `father`, `breeder`?, `xp`* |
+| `"player_totem"` | いいえ | `player`, `hand`?, `saves`* |
+| `"slime_split"` | はい | `body`, `world`, `count`* |
+| `"stand_swap"` | はい | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
+| `"entity_air"` | はい | `entity`, `had`, `air`* |
+| `"merchant_offer"` | はい | `entity`, `offer`* |
+| `"xp_bottle"` | いいえ | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
+| `"cloud_apply"` | はい | `entity`, `targets`* |
+| `"entity_moved"` | はい | `entity`, `world`, `from`, `to_world`*, `to`* |
+| `"portal_touch"` | はい | `entity`, `world`, `pos`, `kind` |
+| `"mob_totem"` | いいえ | `entity`, `hand`?, `saves`* |
+| `"object_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `gone`? |
+| `"slime_pieces"` | はい | `body`, `world`, `pieces` |
+| `"armor_stand_death"` | はい | `entity`, `source`, `attacker`?, `direct`?, `drops`*, `xp`*, `gone`? |
+| `"block_fall"` | はい | `world`, `pos`, `state`, `left` |
+| `"player_effect_end"` | いいえ | `player`, `effect`, `duration`, `amplifier`, `flags`, `cause`, `all` |
+| `"player_effect_give"` | はい | `player`, `effect`, `duration`, `amplifier`, `flags`, `cause`, `replaces`, `source`?, `current_duration`?, `current_amplifier`?, `current_flags`? |
+| `"player_effect_expire"` | はい | `player`, `effect`, `duration`, `amplifier`, `flags` |
+| `"portal_use"` | はい | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
+| `"entity_act"` | はい | `entity`, `world`, `act`, `other`?, `at`?, `word`*, `amount`*, `was`?, `data`*? |
+| `"entity_go"` | はい | `entity`, `world`, `act`, `other`?, `at`?, `amount`* |
+| `"piglin_barter"` | はい | `entity`, `world`, `item`, `items`* |
+| `"vehicle_meet"` | はい | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
+| `"mob_move"` | はい | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
+| `"vehicle_tick"` | いいえ | `entity`, `world` |
+| `"entity_track"` | はい | `player`, `entity`, `on`, `gone`? |
+| `"equipment_change"` | いいえ | `entity`, `world`, `changes` |
 
-`"entity_spawn"`、`"entity_remove"`、`"entity_target"` は、ハンドラーを読み込めますが、まだ発火しません。
+`"entity_add"`、`"entity_remove"`、`"vehicle_move"`、`"portal_touch"` は、ティックの終わりに、そのティックで起きたことについて発火します。`"entity_remove"` のエンティティはそのときもういないため、`body` を読んでください。`"entity_spawn"` と違い、`"entity_add"` はチャンクと一緒に読み込まれたものや、ほかのディメンションから来たものでも発火します。
 
-`"entity_damage"` は、プレイヤーかモブがダメージを受ける直前に発火します。その攻撃に対する無敵はなく、盾、防具、ダメージクールダウンはまだ何も処理していません。キャンセルすると攻撃はなかったことになり、ダメージ、押し出し、音、クールダウンのどれも生じません。`amount` は、盾と防具で軽減される前のダメージです。`knockback` はダメージに伴う押し出しで、0.4 か 0 です。ダッシュ、エンチャント、爆発による追加の押し出しは含みません。どちらにも 0 以上の有限の値を設定します。クールダウンが無視する攻撃では発火しないので、溶岩の中にいてもティックごとには発火しません。クールダウン中のより強い攻撃では、`amount` は前回の攻撃を超えた分だけです。その後の攻撃は、ハンドラーが何を変えても、届いたときの攻撃と比べられます。プラグインが `entity_damage` で与えるダメージでも、[live インスタンス](live-instance.md)が与えるダメージでも発火します。ただし後者は、そのインスタンスのプラグイン自身では発火しません。`/kill` と奈落でも発火するので、すべての攻撃をキャンセルするハンドラーはこれらも止めます。`attacker` は攻撃を引き起こしたエンティティ（矢なら射手など）で、ハンドラーから読み取れます。誰も射ていない矢では、矢自身が `attacker` です。攻撃を引き起こしたものがないか、すでに存在しない場合、このフィールドはありません。プラグインが `invulnerability` を取得していると、判断がその後になるため、プレイヤーへの攻撃ではクールダウン中にも発火します。防具立て、ボート、トロッコ、掛けるエンティティ、エンドクリスタル、アイテム、カスタムエンティティでは発火しません。カスタムエンティティには専用の [`hurt` コールバック](registries.md)があります。防具、盾、クールダウンを変更するには、[`"combat"` プロバイダー](providers.md#combat)を取得します。
+ダメージの原因は、イベントがそれを指すときにはもういないことがあります。当たった雪玉、割れたポーション、爆発した TNT などです。そのハンドルで呼び出しても何も見つからないため、何だったかは `gone` を読んでください。
 
-`"entity_death"` はモブが死亡したときに発火します。`killer` は直近 100 ティックの間にそのモブを傷つけたプレイヤー、`weapon` はモブが死亡した時点でそのプレイヤーが持っていたものです。`source`、`attacker`、`direct` の意味は `"player_death"` と同じです。`drops` と `xp` を変更すると、落ちるものが変わります。ペットの飼い主に届くものなど、サーバー自身の死亡メッセージは、このイベントの前に送られることも後に送られることもあるので、順序を当てにしないでください。プレイヤーの死亡では代わりに `"player_death"` が発火します。
+`"player_lunge"` は、プレイヤーの槍が持ち主を押し出す直前に発火します。突きそのものの結果が出た後で、槍の耐久値が減ったり、空腹が進んだり、音が鳴ったりする前です。満腹度が足りないときなど、押し出さない突きでは発火しません。モブの突きでも発火しません。
+
+`"entity_air"`、`"vehicle_move"`、`"portal_touch"`、`"player_exhaustion"` は、対象のエンティティごとに毎ティック発火することがあります。これらのハンドラーは短時間で終わるようにしてください。
+
+`"entity_go"`、`"mob_move"`、`"vehicle_meet"`、`"vehicle_tick"` は、存在するモブや乗り物ごとに毎ティック発火することがあります。必要なときだけ登録してください。最初のもの以外はティックの終わりに発火し、`"entity_track"`、`"equipment_change"`、`"player_statistic"` も同じです。これらをキャンセルすると、起きたことが元に戻るか、次のティックから反映されます。
+
+`"entity_act"` は、モブ、プレイヤー、そのほかのエンティティがすることのうち、専用のイベントがないものを扱います。何をするかは `act` に入り、ほかのフィールドの意味はそれによって変わります。この表で `*` が付いたフィールドは変更できます。
+
+| `act` | 起きること | フィールド |
+| --- | --- | --- |
+| `fall_in_love` | プレイヤーが動物に餌をやり、繁殖できるようになります。 | `other`：プレイヤー。`amount`*：何ティック続くか。 |
+| `fertilize_egg` | カメ、カエル、スニッファーが交配し、卵を産むようになります。 | `other`：相手。`amount`*：もらえる経験値。`data`：`breeder`、餌をやったプレイヤーの UUID。 |
+| `go_home` | カメが、卵を産む砂浜へ向かいます。 | |
+| `dig` | カメが巣を掘り始めます。 | `at`：場所。 |
+| `lay_eggs` | カメが卵を産みます。 | `at`：場所。`amount`*：個数。 |
+| `regrow_wool` | 草を食べたヒツジの毛が元に戻ります。 | |
+| `dye` | プレイヤーがヒツジやペットの首輪を染めます。 | `other`：プレイヤー。`word`*：色。 |
+| `sit_down`、`stand_up` | ペット、キツネ、パンダが座るか、立ち上がります。 | |
+| `tell_death` | ペットが死に、飼い主に伝わる直前です。 | `other`：飼い主。`data`*：`message`、伝える内容。 |
+| `enter_block` | ミツバチが巣に入ります。 | `at`：巣。 |
+| `change_career` | 村人が職業に就くか、職業を失います。 | `word`*：職業。失うときは `minecraft:none`。 |
+| `restock_trade` | 村人が取引を補充します。 | `data`：取引。 |
+| `get_angry` | ゾンビピグリンが怒ります。 | `other`：怒る相手。`amount`*：何ティック続くか。 |
+| `fall_asleep`、`wake_up` | コウモリが眠るか、目を覚まします。 | |
+| `shiver`、`warm_up` | ストライダーが冷えるか、温まります。 | |
+| `ready_potion`、`drink_potion` | ウィッチがポーションを取り出すか、飲み終えました。 | `data`*：ポーション。 |
+| `throw_potion` | ウィッチがポーションを投げます。 | `other`：投げる相手。`data`*：ポーション。 |
+| `notice_stare` | エンダーマンが、プレイヤーに見つめられているか確かめます。 | `other`：プレイヤー。`amount`*：気にするなら 1、そうでなければ 0。 |
+| `escape` | エンダーマンが自分でテレポートしました。 | `at`：元の場所。`word`：理由。`runaway`、`stare`、`indirect`、`critical_hit` のどれか。 |
+| `cast_spell` | エヴォーカーかイリュージョナーが呪文を唱えます。 | `word`：呪文。 |
+| `ignite` | プレイヤーがクリーパーに着火します。 | `other`：プレイヤー。`amount`*：爆発までのティック数。 |
+| `puff` | フグが膨らむか、縮みます。 | `amount`：膨らみ具合、0 から 2。`was`：前の膨らみ具合。 |
+| `choose_container` | カッパーゴーレムが、向かう容器を選びます。 | `at`：容器。 |
+| `judge_item` | カッパーゴーレムが、持っているアイテムを容器に入れるか確かめます。 | `at`：容器。`data`：アイテム。`word`*：`yes` か `no`。 |
+| `suspect` | ウォーデンの誰かへの怒りが変わります。 | `other`：怒る相手。`amount`*：怒りの大きさ。`was`：前の大きさ。 |
+| `appear` | エルダーガーディアンがプレイヤーの画面に現れます。 | `other`：プレイヤー。 |
+| `spring_trap` | スケルトンホースの罠が作動します。 | |
+| `phase` | エンダードラゴンが別のフェーズに移ります。 | `amount`*：フェーズの番号。`was`：前の番号。 |
+| `load_crossbow` | モブかプレイヤーがクロスボウに装填しました。 | `word`：`mainhand` か `offhand`。`amount`*：0 にすると弾が減りません。`data`：クロスボウ。 |
+| `pose` | モブかプレイヤーの姿勢が変わりました。キャンセルはできません。 | `word`：姿勢。`amount`：その番号。`was`：前の番号。 |
+| `stick_arrows` | モブかプレイヤーに刺さっている矢の数が変わります。 | `amount`*：本数。`was`：前の本数。 |
+| `damage_item` | モブが身に着けているものの耐久値が減ります。 | `word`：スロット。`amount`*：減る量。`data`：アイテム。 |
+| `ride_jump` | ウマかラクダが、人を乗せてジャンプします。 | `other`：乗っている人。`amount`：強さ。 |
+| `merge_orb` | 経験値オーブが別のオーブを取り込みます。 | `other`：取り込まれるオーブ。 |
+| `explode` | ロケット花火が爆発します。 | `at`：場所。 |
+| `name` | プレイヤーが名札でエンティティに名前を付けます。 | `other`：エンティティ。`data`*：`name`。`amount`*：0 にすると、それでも自然に消えることがあります。 |
+| `lock_age` | プレイヤーが子どもの動物の成長を止めるか、また成長するようにします。 | `other`：動物。`amount`：1 か 0。`word`：手。`data`：アイテム。 |
+| `change_frame` | プレイヤーが額縁に何かを入れるか、回すか、取り出します。 | `other`：額縁。`word`：`place`、`rotate`、`remove` のどれか。`data`*：アイテム。 |
+| `smash` | プレイヤーが落下してからメイスでエンティティを攻撃します。 | `other`：エンティティ。`amount`*：強打になるなら 1、そうでなければ 0。`data`：メイス。 |
+| `lower_shield` | 攻撃でプレイヤーの盾が使えなくなります。 | `other`：攻撃した側。`amount`*：何ティック続くか。 |
+| `ready_arrow` | 弓かクロスボウが、プレイヤーの持つ矢を選びます。 | `data`：矢。キャンセルすると次の矢になります。 |
+| `reset_cooldown` | 攻撃のあと、プレイヤーの攻撃がまた溜まり始めます。 | `other`：攻撃した相手。`amount`：どれだけ溜まっていたか、0 から 1。 |
+| `wait_for_xp` | プレイヤーが次のオーブを拾うまで待ちます。 | `amount`*：ティック数。 |
+| `spectate`、`stop_spectating` | スペクテイターが、エンティティの視点で見始めるか、見るのをやめます。 | `other`：エンティティ。 |
+
+`"entity_go"` は、モブの移動について同じことをします。`act` は `find_path`（`at` は行き先、`other` は追っている相手）、`jump`、またはスライムがする `wander`、`swim`、`chase`（`other` は相手）、`turn`（`amount`* は向き、度）です。
+
+見つめられたとき、呪文、スライムの進み方のように、モブが何度も確かめるものがあります。その場合、答えはそのモブの次のティックから反映されます。
+
+`"entity_spawn"` は、エンティティがワールドに入るときに発火します。どのプレイヤーにもまだ見えておらず、ハンドルを使って変更できます。キャンセルすると、エンティティはワールドに入りません。その場合、別のモブに変わるはずだったモブは元のまま残り、エンティティを置いたり投げたりするために使ったアイテムは減りません。`spends` を false にすると、投げたアイテムが減りません。チャンクと一緒に保存または生成されたものと、ほかのディメンションから来たものでは発火しません。プラグインの呼び出しがその場でスポーンさせたものでは、呼び出しが終わったときに発火します。そのときにはすでにワールドにいて、キャンセルすると取り除かれます。
+
+`"entity_target"`、`"entity_combust"`、`"entity_interact"`、`"entity_tame"`、`"creeper_charge"`、`"vehicle_damage"`、`"hanging_break"` は、実際に起きる前に発火するため、キャンセルするとすべて元のままです。同じことがすぐにまた起きる場合があります。火の中に立つモブは毎ティック燃える時間が延び、ターゲットを持てなかったモブはまた探します。これらのハンドラーは短時間で終わるようにしてください。
+
+`"entity_mount"` と `"entity_leash"` は、始まるときと終わるときの両方で発火します。死んだ乗り手と、伸びすぎたリードは、ハンドラーの結果にかかわらず外れます。
+
+`"entity_knockback"` は、攻撃や爆発がモブやプレイヤーを押す前に発火します。1回の攻撃で、攻撃そのものと、ダッシュやエンチャントとで2回押すことがあり、そのたびに発火します。動きに加わる量を変えるには `push` を設定します。
+
+`"entity_damage"` は、プレイヤーかモブがダメージを受ける直前に発火します。その攻撃に対する無敵はなく、盾、防具、ダメージクールダウンはまだ何も処理していません。キャンセルすると攻撃はなかったことになり、ダメージ、押し出し、音、クールダウンのどれも生じません。`amount` は、盾と防具で軽減される前のダメージです。`knockback` はダメージに伴う押し出しで、0.4 か 0 です。ダッシュ、エンチャント、爆発による追加の押し出しは含みません。どちらにも 0 以上の有限の値を設定します。`guards` は、盾、防具、効果、エンチャントがこれから `amount` から引く分です。`final` を設定すると、ちょうどその量が減ります。クールダウンが無視する攻撃では発火しないので、溶岩の中にいてもティックごとには発火しません。クールダウン中のより強い攻撃では、`amount` は前回の攻撃を超えた分だけです。その後の攻撃は、ハンドラーが何を変えても、届いたときの攻撃と比べられます。プラグインが `entity_damage` で与えるダメージでも、[live インスタンス](live-instance.md)が与えるダメージでも発火します。ただし後者は、そのインスタンスのプラグイン自身では発火しません。`/kill` と奈落でも発火するので、すべての攻撃をキャンセルするハンドラーはこれらも止めます。`attacker` は攻撃を引き起こしたエンティティ（矢なら射手など）で、ハンドラーから読み取れます。誰も射ていない矢では、矢自身が `attacker` です。攻撃を引き起こしたものがないか、すでに存在しない場合、このフィールドはありません。プラグインが `invulnerability` を取得していると、判断がその後になるため、プレイヤーへの攻撃ではクールダウン中にも発火します。防具立て、ボート、トロッコ、掛けるエンティティ、エンドクリスタル、アイテム、カスタムエンティティでは発火しません。カスタムエンティティには専用の [`hurt` コールバック](registries.md)があります。防具、盾、クールダウンを変更するには、[`"combat"` プロバイダー](providers.md#combat)を取得します。
+
+`"entity_death"` はモブが死亡しようとするときに発火します。`killer` は直近 100 ティックの間にそのモブを傷つけたプレイヤー、`weapon` はモブが死亡した時点でそのプレイヤーが持っていたものです。`source`、`attacker`、`direct` の意味は `"player_death"` と同じです。`drops` と `xp` を変更すると、落ちるものが変わります。ペットの飼い主に届くものなど、サーバー自身の死亡メッセージは、このイベントの前に送られることも後に送られることもあるので、順序を当てにしないでください。プレイヤーの死亡では代わりに `"player_death"` が発火します。キャンセルするとモブは `revive` の体力で生き残り、何もドロップしませんが、倒した者の討伐記録はすでに付き、襲撃者は襲撃から外れています。`sound` は死亡時に聞こえる音で、キャンセルすると何も聞こえません。死亡の前には、不死のトーテムで助かるかどうかを `"player_totem"` または `"mob_totem"` が尋ねます。`saves` を true にすると、トーテムがなくても助けられます。キャンセルできるのは、`api_version` が 1.27 以降のプラグインと、Java プラグインから作られたプラグインだけです。ほかのプラグインには `denied` が返ります。
 
 `"explosion"` は、爆発がブロックを壊し、エンティティを傷つける前に発火します。`blocks` から取り除いたブロックは壊れません。追加したものは無視されます。`power` を変えるとブロックが計算し直され、`blocks` は無視されます。キャンセルすると、音も含めてすべて止まります。`cause` の番号は [`world_guards_set`](api/world.md#world_guards_set) と同じです。`world_guards_set` を使えば、プラグインを呼ばずに場所を爆発から守れます。
 
@@ -455,6 +664,8 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"portal_use"` は、プレイヤーやその他のエンティティがネザーポータル、エンドポータル、エンドゲートウェイを通る直前、またはプレイヤーがスペクテイターとしてクリックしたときに 1 回発火します。出口が作られる前なので、キャンセルすれば新しいポータル、エンドの足場、ゲートウェイの出口は残りません。歩いて入ってキャンセルされたプレイヤーがもう一度試すには、ポータルから出て 10 ティック待つ必要があります。その他のエンティティは 300 ティック、ボート、トロッコ、プレイヤーが乗っているモブは 10 ティック、飛翔体は 2 ティック、ポータルの外にいる必要があります。エンティティに乗っているものは、プレイヤーも含め、個別のイベントなしで一緒に移動します。プレイヤーを別の場所へ送るには、キャンセルして `player_teleport` を呼びます。これで移動は終わります。その他のエンティティでは、キャンセルして `entity_teleport` を呼びます。正確な出口が必要なら、原因が `portal` の `"player_teleport"` を使ってください。エンドクレジットと、ゲームルール `allow_entering_nether_using_portals` が止める移動では発火しません。
 
+プレイヤーやほかのエンティティがネザーポータルを通る場合と、プレイヤーがエンドポータルを通る場合、ハンドラーは `to` と `at` も変更できます。ネザーポータルはそこで出口を探し、エンドポータルはちょうどその位置にプレイヤーを移動させます。それ以外では、変更すると `denied` が返ります。プレイヤー以外のエンティティは、今いるワールドの中では移動させられず、その場に残ります。
+
 命中、ダメージ、回復、エンティティの移動のイベントは、サーバーのスレッドで 1 つずつ発火します。同じリージョンの中では、エンティティのティック順に発火します。リージョン間の順序には依存しないでください。
 
 `"entity_damage"` と `"entity_heal"` のハンドラーはティックの途中で実行されるため、遅いハンドラーがあるとティックが長くなります。モブの番の中では、ハンドラーはプレイヤーをティック開始時の状態で読み取りますが、プレイヤーのインベントリと NBT、同じワールドの他のエンティティは現在の状態で読み取ります。この NBT には、プレイヤーが乗っているものとエンダーパールは含まれません。NBT を読み取れるモブは、そのモブだけです。ハンドラーによる変更は、その番の後に適用されます。それまでの間、他のハンドラーからはプレイヤーのインベントリの変更は見えますが、NBT には反映されていません。攻撃を受けているプレイヤーにハンドラーが渡したアイテムは、その攻撃の残りの処理で使われるので、手に持たせたトーテムで命が助かります。
@@ -462,6 +673,10 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 `"effect_apply"` は消費アイテム、スプラッシュポーション、効果の雲（残留ポーションを含む）、プレイヤーやモブに命中した効果付きの矢について、対象ごとに効果 1 つにつき 1 回発火します。`cause` は `drink`、`consume`、`splash`、`cloud`、`arrow` のいずれかです。`minecraft:swiftness`、`minecraft:long_swiftness`、`minecraft:strong_swiftness` は `potion` で区別できます。カスタム効果だけの場合は元のポーションがないこともあります。`cloud` の場合、`cloud_uuid` は雲を示し、所有者が分かる場合は `source_uuid` が所有者を示します。同じ雲によるボーナスを 1 回に限るなら、雲、対象、効果を組にして記録してください。複数の雲が同じ所有者を持つことがあります。
 
 `"player_effect_removed"` は、プレイヤーの効果が終わったときに発火します。最後のレイヤーが切れた、コマンドで消された、アイテムで取り除かれた、のいずれかです。次のプラグインのバリアでパケットの順に届き、キャンセルはできません。隠れていたレイヤーに切り替わった場合、効果は有効なままです。死亡時の無通知のリセットや切断では、効果が消えたことは通知されません。同じ種類の効果がもう一度付与された可能性がある場合は、タイマーを止める前に `active_again` を確認してください。
+
+`"player_effect_end"` は同じことを、効果の残りとなくなった理由とともに知らせます。プレイヤーの死亡でなくなる効果も知らせます。
+
+ビーコン、コマンド、モブの効果からプレイヤーを守るには `"player_effect_give"` を使います。ビーコンとコンジットは届く範囲の全員に何度も効果を与え、カメの甲羅は毎ティック与えるため、ハンドラーは短くしてください。`"player_effect_expire"` では、時間が切れた効果を残せます。
 
 `"player_equipment_changed"` では、`initial` の場合も `after` からボーナスを計算し直します。省略されたスロットは空です。`unavailable` が true ならキャッシュしたボーナスを破棄し、新しいスナップショットを待ちます。`world_write` 権限で、同じコールバック内から `ctx.player_equipment_effects(player, revision, rows)` を呼びます。`head` に条件を満たすヘルメットがある場合は `{"minecraft:night_vision":0}` を NBT 複合タグにエンコードします。対応する効果を最大 8 個まとめて送り、解除するには空の複合タグを送ります。同じ種類の通常の効果が優先されます。
 
@@ -481,16 +696,77 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"chunk_load"` | いいえ | `world`, `chunk`, `generated` |
-| `"chunk_unload"` | いいえ | `world`, `chunk` |
+| `"chunk_load"` | いいえ | `world`, `chunk`, `generated`, `x`?, `z`? |
+| `"chunk_unload"` | いいえ | `world`, `chunk`, `x`?, `z`? |
 | `"brew_start"` | いいえ | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
-| `"brew"` | はい | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
+| `"brew"` | はい | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks`, `fuel` |
+| `"item_move"` | はい | `world`, `from`, `to`, `item`*, `pushes` |
+| `"hopper_transfer"` | いいえ | `world`, `pos`, `from`, `to`, `pushes`, `blocked`* |
+| `"hopper_search"` | いいえ | `world`, `pos`, `pushes`, `search`, `found`* |
+| `"hopper_pickup"` | はい | `world`, `pos`, `minecart`?, `entity`, `item` |
+| `"furnace_burn"` | はい | `world`, `pos`, `item`, `burn_time`*, `consume`* |
+| `"furnace_start"` | いいえ | `world`, `pos`, `item`, `recipe`, `ticks`* |
+| `"furnace_smelt"` | はい | `world`, `pos`, `item`, `result`*, `recipe` |
+| `"furnace_extract"` | いいえ | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
+| `"brew_fuel"` | はい | `world`, `pos`, `item`, `power`*, `consume`* |
+| `"brew_mix"` | いいえ | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
+| `"compost"` | はい | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | はい | `world`, `pos`, `state`, `source` |
+| `"block_ignite"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_burn"` | はい | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_spread"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_form"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_fade"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_grow"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"fluid_flow"` | はい | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"structure_grow"` | はい | `world`, `pos`, `feature`, `meal`, `states`*, `source`, `actor`? |
+| `"block_dispense"` | はい | `world`, `pos`, `item`*, `slot`, `count`, `behavior`, `to`, `dropper`, `velocity`*?, `wearer`? |
+| `"sign_change"` | はい | `player`, `world`, `pos`, `front`, `lines`* |
+| `"portal_create"` | はい | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
+| `"sponge_absorb"` | はい | `world`, `pos`, `states`*, `source`, `actor`? |
+| `"cauldron_change"` | はい | `world`, `pos`, `was`, `state`*, `reason`, `source`, `actor`? |
+| `"tnt_prime"` | はい | `world`, `pos`, `reason`, `source`, `actor`?, `from`? |
 | `"redstone_change"` | いいえ | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | はい | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
-| `"weather_change"` | はい | `world`, `raining`*, `thundering`* |
+| `"weather_change"` | はい | `world`, `raining`*, `thundering`*, `was_raining`?, `was_thundering`?, `cause`? |
+| `"chunk_view"` | いいえ | `player`, `world`, `sent`, `chunks` |
+| `"game_event"` | はい | `world`, `pos`, `at`, `event`, `radius`*, `actor`? |
+| `"rule_change"` | はい | `world`, `rule`, `was`, `value`*, `reason`, `actor`? |
+| `"time_skip"` | はい | `world`, `clock`, `reason`, `time`, `amount`* |
+| `"raid_change"` | はい | `world`, `what`, `raid`, `reason`, `actor`?, `raiders`?, `leader`?, `winners`? |
+| `"border_change"` | はい | `world`, `what`, `was`, `size`*, `ticks`*, `from`, `to`* |
+| `"structure_locate"` | はい | `world`, `from`, `structures`*, `radius`*, `found`*? |
+| `"difficulty_change"` | いいえ | `world`, `difficulty`, `reason`, `actor`? |
+| `"world_load"` | いいえ | `world`, `name`, `plugin` |
+| `"world_unload"` | いいえ | `world`, `name`, `plugin` |
+| `"terrain_wanted"` | いいえ | `plugin` |
+| `"chunk_entities"` | いいえ | `world`, `x`, `z`, `loaded`, `entities` |
+| `"fluid_change"` | はい | `world`, `pos`, `was`, `state`*, `cause`, `source`, `actor`? |
+| `"map_ready"` | いいえ | `map` |
+| `"map_wanted"` | いいえ | `player`, `map`, `whole`, `due` |
+| `"loot_generate"` | はい | `world`, `pos`, `at`, `table`, `items`*, `luck`, `entity`?, `source`, `actor`? |
+| `"crafter_craft"` | はい | `world`, `pos`, `recipe`, `result`* |
+| `"block_cook"` | はい | `world`, `pos`, `what`, `item`, `result`*?, `recipe`, `slot`, `ticks`*, `total`*, `source`, `actor`? |
+| `"block_destroy"` | はい | `world`, `pos`, `was`, `state`, `effect`*, `drops`*, `source`, `actor`? |
+| `"block_ring"` | はい | `world`, `pos`, `what`, `instrument`*?, `note`*?, `side`?, `entities`*?, `source`, `actor`? |
+| `"beacon_effect"` | はい | `world`, `pos`, `player`, `effect`*, `primary` |
+| `"anvil_damage"` | はい | `world`, `pos`, `player`, `was`, `state`* |
+| `"target_hit"` | はい | `world`, `pos`, `entity`, `side`, `signal`* |
+| `"vault_change"` | はい | `world`, `pos`, `what`, `was`, `state`, `item`*?, `actor`? |
+| `"block_loot"` | はい | `world`, `pos`, `table`, `items`*, `actor`? |
+| `"block_hears"` | いいえ | `world`, `pos`, `event`, `hears`*, `actor`? |
+| `"lock_check"` | いいえ | `world`, `pos`, `player`, `item`*?, `result`*, `message`*?, `sound`* |
+| `"egg_form"` | はい | `world`, `pos`, `was`, `state`* |
+| `"block_break_block"` | いいえ | `world`, `pos`, `state`, `from`, `items`* |
+| `"block_act"` | はい | `world`, `pos`, `what`, `effect`*?, `from`?, `charge`*? |
+| `"block_can_build"` | いいえ | `player`, `pos`, `state`, `hand`, `allowed`* |
+| `"block_crack"` | いいえ | `world`, `pos`, `stage`, `player`?, `entity`? |
+| `"spawn_change"` | いいえ | `world`, `was_world`, `was`, `was_yaw`, `was_pitch` |
+| `"block_shear"` | はい | `player`, `pos`, `item`, `hand`, `items`* |
+| `"dispenser_shear"` | はい | `entity`, `world`, `pos`, `item`, `items`* |
+| `"beacon_change"` | はい | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 | `"world_state_change"` | いいえ | `world`, `what`, `cause`, `before`, `after` |
-| `"game_rule_change"` | いいえ | `rule`, `cause`, `before`, `after` |
+| `"game_rule_change"` | いいえ | `rule`, `cause`, `before`, `after`, `world`? |
 
 `"brew_start"` は醸造台が新しい醸造に燃料を使うと一度発火します。`ticks` の初期値には燃料による速度が反映されています。1 から 32767 の整数を指定すると、醸造時間と進捗バーを一緒に更新できます。保存済みの醸造を再開する際は発火しません。`"brew"` の直前にレシピを再確認します。
 
@@ -516,17 +792,33 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"block_physics"` は、反応するブロックのリージョンで、隣接ブロックの変更ハンドラーより先に tick 予算で実行されます。`source` は通知が中継された場合も通知元の座標です。キャンセルするとこの反応だけが省かれ、通知元の変更や別個の形状更新には影響しません。
 
+`"block_ignite"`、`"block_burn"`、`"block_spread"`、`"block_form"`、`"block_fade"`、`"block_grow"`、`"fluid_flow"` は、ブロックがひとりでに変わる前に、そのブロックのリージョンで tick 予算を使って実行されます。キャンセルするとブロックはそのままで、何もドロップしません。`state` を変えると、その状態になります。`cause` の番号は [`world_guards_set`](api/world.md#world_guards_set) と同じです。燃え広がる火では `"block_ignite"`、続いて `"block_spread"` が発火します。プラグインやコマンドによる変更と、隣の変更に伴う変化では、どれも発火しません。いずれかを購読するプラグインがある間、ランダムティックは1つのスレッドで実行されます。
+
+`"structure_grow"`、`"portal_create"`、`"sponge_absorb"` は、`states` のどのブロックも変わる前に、ブロックのリージョンでティックの予算を使って実行されます。ハンドラーはブロックを取り除いたり、状態を変えたり、追加したりでき、残ったものだけが変わります。`"block_dispense"`、`"cauldron_change"`、`"tnt_prime"`、`"sign_change"` も、ブロックやアイテムが変わる前に同じ場所で実行されます。プラグインが最初の3つのどれかを購読している間、ランダムティックは1つのスレッドで実行されます。
+
 `"redstone_change"` は、通常と実験的な評価器のどちらでも、レッドストーンダストの信号強度が変わる前に、そのダストのリージョンでティック予算を使って実行されます。変更後の `new_power` は 0～15 に収められ、下流のダストにも反映されます。他のレッドストーン部品ではこのイベントは発火しません。
 
 `whole_world` を持つプラグインは、どちらのイベントでも、すべてのワールドのブロックとエンティティ、プレイヤーの NBT とインベントリを扱えます。木のボタンに当たった矢や草を食べるヒツジのように、感圧板とトリップワイヤー以外の方法でエンティティがイベントを発生させた場合は、読み取れるエンティティがプレイヤーだけになることがあります。このとき `entities_in_box` は `wrong_phase` を、ハンドルでの読み取りは `stale_handle` を返し、プレイヤーの NBT には、乗っているものとエンダーパールは含まれません。
 
 `"weather_change"` は、天候サイクル、コマンド、プラグインによるワールド設定、または睡眠で雨や雷が変わる前に、グローバルインスタンスでサーバーのティック予算を使って実行されます。キャンセルすると以前のフラグが保持されますが、自然の天候サイクルではタイマーと乱数の消費は変わりません。`raining` と `thundering` は編集でき、タイマーだけの変更では発火しません。
 
+`"rule_change"` と `"time_skip"` は、ルールや時計が変わる前に、グローバルインスタンスでサーバーのティック予算を使って実行されます。プラグイン自身による変更では、ティックの終了後に発火します。`"game_event"` と `"fluid_change"` は、ブロックのリージョンでティックの予算を使って実行されます。`"game_event"` はほぼすべての足音とブロックの変化で発火するため、最初に `event` を確認してください。`"chunk_view"` は、そのティックでチャンクが変わったプレイヤーごとに、ティックの最後に発火します。`"chunk_entities"` は、保存されていたチャンクのエンティティがワールドに入ったときと、保存されて出る前に発火します。
+
+`"raid_change"`、`"border_change"`、`"structure_locate"`、`"difficulty_change"` は、グローバルインスタンスでサーバーのティック予算を使って実行されます。襲撃を止められるのは `trigger` のときだけ、境界は `size` と `center` のときだけです。境界や難易度をプラグイン自身が変えた場合は、その呼び出しが終わった後に発火するため、直後に読む境界はまだ設定した値のままです。`"structure_locate"` はコマンド、イルカ、エンダーアイのためのもので、プラグイン自身の検索では発火しません。検索の間サーバーは止まりますが、`found` を返せば検索せずに答えられます。
+
+`"loot_generate"`、`"crafter_craft"`、`"block_cook"`、`"block_destroy"`、`"block_ring"` は、何かが起こる前に、ブロックのリージョンでティックの予算を使って実行されます。`"block_destroy"` はひとりでに、またはコマンドで壊れるブロックのもので、プレイヤーが掘ったときは `"block_break"` が発火します。`"map_ready"` と `"map_wanted"` はティックの最後にグローバルインスタンスで実行されます。`"map_wanted"` は、プラグインが `map_change` で自分で描くと伝えた地図についてだけ発火します。
+
+`"anvil_damage"`、`"beacon_change"`、`"beacon_effect"`、`"block_break_block"`、`"block_hears"`、`"block_loot"`、`"block_shear"`、`"dispenser_shear"`、`"egg_form"`、`"lock_check"`、`"target_hit"`、`"vault_change"` はプラグインが開くものでは発火しません。
+
+`"block_act"`、`"block_crack"` はブロックのリージョンでティックの予算を使って実行されます。`"block_can_build"` は誰かがブロックを置こうとするたびに `"block_place"` より前に発火し、ハンドラは `allowed` で、サーバーが置けないとする場所に置かせたり、その逆にしたりできます。`"block_crack"` は1つのブロックを掘る間に何度も届くので、処理は軽くしてください。`"spawn_change"` は地点が動いたあとにグローバルインスタンスで実行されます。
+
+`"world_load"` と `"world_unload"` は、ワールドを開いた、または閉じた呼び出しが終わった後に、グローバルインスタンスでサーバーのティック予算を使って実行されます。それを行ったプラグイン自身にも発火します。対象はサーバーの稼働中にプラグインが開閉するワールドで、サーバーの起動時や停止時のサーバー自身のワールドでは発火しません。`"world_load"` が発火する前に閉じられたワールドでは、どちらも発火しません。`"world_unload"` の時点でワールドはもうないため、`name` で判断してください。`world` に対しては `world_name` だけがまだ答えます。
+
 `/weather` は共有の天候を変更し、イベントにはオーバーワールドが渡されます。キャンセルすると成功メッセージなしでコマンドが失敗し、`execute store success` は `0` を保存します。時間指定の晴れを雨や雷に変更すると、その天候に指定された時間が使われます。
 
 API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりました。事前に確認を求めるのではなく、変わったことをプラグインに知らせるイベントです。`"world_state_change"` は、ワールドの時刻が動いたとき、時計が動き出したか止まったとき、または天候、難易度、PvP、モブのスポーンが変わったときに、原因を問わず発火します。`what` は `WORLD_STATE_FIELD_` 定数で、`before` と `after` の読み方を示します。`cause` は `STATE_CAUSE_` 定数で、コマンド、睡眠、天候サイクル、プラグイン、オペレーターのメニュー、管理サーバー、ゲームテストのいずれかです。複数のワールドに及ぶコマンドでは、ワールドごとに 1 件届きます。
 
-どちらも次のプラグインバリアで、変わった順に、グローバルインスタンスで実行されます。tick 予算を使い切ったプラグインには、後の tick で届きます。その間に同じものが何度か変わっても 1 件にまとめられ、結局元に戻った場合は届きません。時間の経過、すでに同じ値のルールの設定、ワールドの読み込みやアンロードでは発火しません。`/gamerule pvp false` は、ルールについて `"game_rule_change"` を、PvP を独自に設定していないワールドごとに `"world_state_change"` を発火します。ハンドラーは値を元に戻せます。その変更は 1 tick 後に別のイベントとして届きます。
+どちらも次のプラグインバリアで、変わった順に、グローバルインスタンスで実行されます。tick 予算を使い切ったプラグインには、後の tick で届きます。その間に同じものが何度か変わっても 1 件にまとめられ、結局元に戻った場合は届きません。時間の経過、すでに同じ値のルールの設定、ワールドの読み込みやアンロードでは発火しません。`/gamerule pvp false` は、ルールについて `"game_rule_change"` を、PvP を独自に設定していないワールドごとに `"world_state_change"` を発火します。ハンドラーは値を元に戻せます。その変更は 1 tick 後に別のイベントとして届きます。プラグインが作ったワールドは独自の `pvp` と `spawn_mobs` を持ち、そのワールドで `/gamerule` を使って設定します。API 1.27 以降、その場合のイベントは `world` にそのワールドを持ちます。サーバーのルールではこのフィールドは省かれます。`world` を読まないプラグインには、サーバーのルールが変わったように見えますが、ほかのワールドの値は変わりません。各ワールドの値は `world_game_rule` でわかります。
 
 `"piston_move"` イベントは、ピストンが伸びたり縮んだりする前にそのピストンのリージョンで実行されます。`blocks` には、ピストンが押したり引いたりするブロックの移動前の座標が入り、壊すブロックは含まれません。API 1.5 で `destroyed` と `affected` が加わりました。`destroyed` は動作で壊れるブロック、`affected` は動作で変わるすべての座標です。ピストン本体、ヘッド、動く各ブロックの移動前と移動後の座標、壊れる各ブロックが、それぞれ 1 回ずつ入ります。粘着ピストンが縮むとき、2 つ前方のブロックが同じ向きにまだ押し出されている途中なら（そのピストンによるものか別のピストンによるものかを問わず）、`affected` にはそのブロックが止まるその座標も入ります。イベントから動作までの間に引くものが変わり、`affected` にない座標を変えることになる場合は、ヘッドだけが戻ります。動作の後にブロック更新で変わるブロック（支えを失った松明など）は入りません。保護プラグインは `affected` を確認すれば、保護区域の外のピストンが区域内へブロックを押し込むのを防げます。キャンセルすると動作を中止します。
 
@@ -535,20 +827,24 @@ API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりま�
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
 | `"tick_start"` | いいえ | `tick` |
-| `"tick_end"` | いいえ | `tick` |
+| `"tick_end"` | いいえ | `tick`, `took`, `left` |
 | `"player_break_result"` | いいえ | `request`, `origin`, `op`, `pos`, `reason`, `check_failed`? |
 | `"datapack_reload"` | いいえ | |
 | `"server_started"` | いいえ | `game_port`? |
 | `"server_stopping"` | いいえ | |
+| `"restart_handoff"` | いいえ | |
 | `"autosave"` | いいえ | |
+| `"whitelist_toggled"` | いいえ | `on` |
+| `"whitelist_change"` | はい | `name`, `uuid`, `add` |
+| `"query"` | いいえ | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
 | `"plugin_enabled"` | いいえ | `plugin` |
 | `"plugin_disabled"` | いいえ | `plugin`, `reason` |
 
 これらはグローバルインスタンスで実行されます。`"tick_end"` は各リージョンでも実行されます。`GlobalCtx` のハンドラーは 1 ティックに 1 回、`RegionCtx` のハンドラーはアクティブなリージョンごとに 1 回呼び出され、`u64` のハンドラーはそのすべてを受けます。
 
-ワールドの処理が終わってからバリアに入るまでに、`"tick_end"` はディメンション順、次にリージョン ID 順で、アクティブなリージョンごとに 1 回ずつ実行されます。最後にグローバルインスタンスで 1 回実行されます。プレイヤーがいなくても、ティック用チケットでリージョンがアクティブなままになることがあります。リージョンがなければグローバルの呼び出しだけです。ティックを凍結すると、ゲーム時刻が同じまま繰り返されることがあります。ワールドの準備中や、プレイヤーがいないためにサーバーが一時停止している間は発火しません。各呼び出しはそのティックの残りの予算を共有します。ハンドラは `tick` の変更、キャンセル、再帰的な発火を行えません。
+ワールドの処理が終わってからバリアに入るまでに、`"tick_end"` はディメンション順、次にリージョン ID 順で、アクティブなリージョンごとに 1 回ずつ実行されます。最後にグローバルインスタンスで 1 回実行されます。プレイヤーがいなくても、ティック用チケットでリージョンがアクティブなままになることがあります。リージョンがなければグローバルの呼び出しだけです。ティックを凍結すると、ゲーム時刻が同じまま繰り返されることがあります。ワールドの準備中や、プレイヤーがいないためにサーバーが一時停止している間は発火しません。各呼び出しはそのティックの残りの予算を共有します。ハンドラは `tick` の変更、キャンセル、再帰的な発火を行えません。`took` と `left` は、そのティックの最初の呼び出しの前に一度だけ読み取られます。
 
-`"server_started"` は起動完了時に一度だけ発火します。`"server_stopping"` は、通常の停止やプレイヤー転送を伴う停止で、プラグインのアンロードや最終保存より前に発火します。ホットリスタートで元に戻せる一時停止中には `"server_stopping"` は発火しません。サーバーの停止時に接続しているプレイヤーには、転送の有無にかかわらず `"player_quit"` は発火しないため、プレイヤーごとに保持しているデータは `"server_stopping"` または `on_unload` でも保存してください。どちらのイベントもグローバルインスタンスで実行され、各ハンドラーは `on_load` と同じ 5 秒を使えます。`game_port` は Java 版クライアントの接続先のポートで、サーバーが自身のローカル認証プロバイダーを使い、ポートが分かっている場合にだけあります。
+`"server_started"` は起動完了時に一度だけ発火します。`"server_stopping"` は、通常の停止やプレイヤー転送を伴う停止で、プラグインのアンロードや最終保存より前に発火します。ホットリスタートでは代わりに `"restart_handoff"` が、サーバーがティックを止めた後、保存する前に発火するため、ハンドラーがワールドやインベントリに加えた変更は保存され、新しいプロセスに引き継がれます。その後リスタートに失敗した場合、サーバーはそのまま動き続け、`whole_world` を許可されたプラグインの `@on_reload` 関数が自身のバージョンを渡されて呼ばれます。この 2 つのイベントのハンドラーは、最後に読み込まれたプラグインから順に実行されます。サーバーの停止時に接続しているプレイヤーには、転送の有無にかかわらず `"player_quit"` は発火しないため、プレイヤーごとに保持しているデータは `"server_stopping"` または `on_unload` でも保存してください。3 つのイベントはいずれもグローバルインスタンスで実行され、各ハンドラーは `on_load` と同じ 5 秒を使えます。`game_port` は Java 版クライアントの接続先のポートで、サーバーが自身のローカル認証プロバイダーを使い、ポートが分かっている場合にだけあります。
 
 `"chunk_load"` は、リージョンが所有するチャンクが初めて完全になったときに発火します。`generated` は新規生成なら真、ディスクから読んだ場合は偽です。`"chunk_unload"` は、稼働中に完全になったことのあるチャンクを破棄する直前に発火し、完全状態を失うだけの場合やサーバー停止時には発火しません。どちらも `world` と `chunk` を受け取り、呼び出し中にチャンクを参照でき、所有リージョンの tick 予算を使います。所有者のいない (`GLOBAL`) チャンクではどちらも発火しません。購読者がいなければ従来どおり処理し、リプレイでは呼び出し順序を再現します。
 
@@ -556,8 +852,10 @@ API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりま�
 
 `"autosave"` は定期保存の直前と、プレイヤーがいないためサーバーが一時停止するときに発火します。手動保存や終了時には発火しません。`persistence` 権限で書き込んだ永続レコードはその保存に含まれます。`"datapack_reload"` は `/reload` またはパックの選択変更に成功した後に発火します。どちらもフィールドのないグローバル通知で、ワールドとプレイヤーを検索できます。現在のティックの予算を共有し、キャンセルはできません。
 
+`"whitelist_toggled"` と `"whitelist_change"` は、何かが変わるときだけ発火します。すでにホワイトリストにいるプレイヤーや、2 回続けて有効にした場合には発火しません。
+
 プラグインは、自身の後に読み込みを終えた他のプラグインについて`"plugin_enabled"`を受け取ります。グローバルハンドラーには `plugin` で ID が渡されます。過去の通知は再送されません。必須の依存関係はマニフェストに宣言します。依存先がサービスを公開している場合は、読み込み時に `messaging` 権限で [`service_lookup`](services.md) を使い、必要なバージョンを確認します。
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"advancement_criterion"`、`"advancement_done"`、`"anvil_damage"`、`"armor_stand_death"`、`"arrow_pickup"`、`"autosave"`、`"beacon_change"`、`"beacon_effect"`、`"block_act"`、`"block_break"`、`"block_break_block"`、`"block_break_check"`、`"block_break_committed"`、`"block_burn"`、`"block_can_build"`、`"block_command"`、`"block_cook"`、`"block_crack"`、`"block_destroy"`、`"block_dispense"`、`"block_fade"`、`"block_fall"`、`"block_form"`、`"block_grow"`、`"block_harvest"`、`"block_hears"`、`"block_ignite"`、`"block_loot"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"block_ring"`、`"block_shear"`、`"block_spread"`、`"book_edit"`、`"border_change"`、`"brew"`、`"brew_fuel"`、`"brew_mix"`、`"brew_start"`、`"bucket_entity"`、`"bucket_use"`、`"bundle_select"`、`"cauldron_change"`、`"chunk_entities"`、`"chunk_load"`、`"chunk_unload"`、`"chunk_view"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"cloud_apply"`、`"code_of_conduct"`、`"command_preprocess"`、`"commands_sent"`、`"compost"`、`"configuration_click"`、`"configuration_start"`、`"connection_configured"`、`"container_close"`、`"container_closing"`、`"container_open"`、`"cookie_answer"`、`"craft_item"`、`"crafter_craft"`、`"creative_slot"`、`"creeper_charge"`、`"custom_click"`、`"datapack_reload"`、`"deep_sleep"`、`"difficulty_change"`、`"dispenser_shear"`、`"effect_apply"`、`"egg_form"`、`"egg_throw"`、`"elytra_boost"`、`"enchant_item"`、`"enchant_offers"`、`"entity_act"`、`"entity_add"`、`"entity_air"`、`"entity_breed"`、`"entity_change_block"`、`"entity_combust"`、`"entity_damage"`、`"entity_death"`、`"entity_go"`、`"entity_heal"`、`"entity_interact"`、`"entity_knockback"`、`"entity_leash"`、`"entity_mount"`、`"entity_moved"`、`"entity_remove"`、`"entity_shear"`、`"entity_shoot"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"entity_track"`、`"equipment_change"`、`"equipment_swap"`、`"explosion"`、`"explosion_blocks"`、`"falling_block_land"`、`"flower_pot"`、`"fluid_change"`、`"fluid_flow"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"game_event"`、`"game_rule_change"`、`"hanging_break"`、`"hopper_pickup"`、`"hopper_search"`、`"hopper_transfer"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"inventory_slot_change"`、`"item_break"`、`"item_consumed"`、`"item_cooldown"`、`"item_damage"`、`"item_despawn"`、`"item_drop"`、`"item_mend"`、`"item_merge"`、`"item_move"`、`"item_pick"`、`"item_pickup"`、`"item_pickup_committed"`、`"item_spill"`、`"lectern_insert"`、`"lectern_page"`、`"lectern_take"`、`"lock_check"`、`"login_profile"`、`"loom_select"`、`"loot_generate"`、`"map_fill"`、`"map_ready"`、`"map_wanted"`、`"menu_drag"`、`"menu_result"`、`"merchant_offer"`、`"mob_move"`、`"mob_totem"`、`"move_failed"`、`"object_damage"`、`"orb_pickup"`、`"piglin_barter"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_arriving"`、`"player_attack_entity"`、`"player_bed"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_dig_abort"`、`"player_effect_end"`、`"player_effect_expire"`、`"player_effect_give"`、`"player_effect_removed"`、`"player_entering"`、`"player_equipment_changed"`、`"player_exhaustion"`、`"player_experience_gain"`、`"player_fish"`、`"player_food"`、`"player_game_mode"`、`"player_hide"`、`"player_hit_block"`、`"player_input"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_join_place"`、`"player_jump"`、`"player_kick"`、`"player_level_change"`、`"player_loaded"`、`"player_login"`、`"player_lunge"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_op_change"`、`"player_quit"`、`"player_release_item"`、`"player_respawn"`、`"player_respawned"`、`"player_riptide"`、`"player_slot_change"`、`"player_spawn_set"`、`"player_statistic"`、`"player_step"`、`"player_swing"`、`"player_teleport"`、`"player_toggle"`、`"player_totem"`、`"player_trade"`、`"player_transfer"`、`"player_use_item"`、`"player_use_unknown"`、`"player_velocity"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_create"`、`"portal_touch"`、`"portal_use"`、`"potion_splash"`、`"pre_auth"`、`"projectile_hit"`、`"query"`、`"raid_change"`、`"recipe_book_settings"`、`"recipe_discover"`、`"recipe_place"`、`"redstone_change"`、`"resource_pack_status"`、`"restart_handoff"`、`"rule_change"`、`"server_started"`、`"server_stopping"`、`"sign_change"`、`"sign_open"`、`"sign_written"`、`"slime_pieces"`、`"slime_split"`、`"spawn_change"`、`"sponge_absorb"`、`"stand_swap"`、`"status_ping"`、`"stonecutter_select"`、`"structure_grow"`、`"structure_locate"`、`"swap_hands"`、`"tab_complete"`、`"target_hit"`、`"terrain_wanted"`、`"tick_end"`、`"tick_start"`、`"time_skip"`、`"tnt_prime"`、`"trade_result"`、`"trade_select"`、`"unknown_command"`、`"vault_change"`、`"vehicle_damage"`、`"vehicle_meet"`、`"vehicle_move"`、`"vehicle_tick"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"whitelist_change"`、`"whitelist_toggled"`、`"world_load"`、`"world_restore_result"`、`"world_state_change"`、`"world_unload"`、`"xp_bottle"`、`"world_state_change"`、`"world_unload"`、`"xp_bottle"`、`"world_state_change"`、`"world_unload"`、`"xp_bottle"`、`"world_state_change"`、`"world_unload"`、`"world_unload"`、`"world_unload"`、`"world_unload"`、`"world_unload"`、`"xp_bottle"`、`"xp_bottle"`、`"xp_bottle"`。サーバーはほかのイベントをまだ発火しません。

@@ -1,0 +1,247 @@
+module jrt.rounds
+
+import jrt.base.{NULL, Ref}
+import jrt.classes.{ASYNC_PLAYER_PRE_LOGIN_EVENT, CANCELLABLE, PLAYER_BED_ENTER_EVENT, PLAYER_INTERACT_EVENT}
+import jrt.object.{same}
+import jrt.vm.{ALL_LEVELS, Round, Told, Vm}
+import std.nbt.{Tag}
+
+// On Paper all plugins hear of an event by the priorities of their listeners, one after the other, and each gets the
+// same object. The plugins of a bundle do too. Between bundles the server keeps that order: it calls this one again for
+// every group of levels that has another plugin's before it, and says which they are (`event_levels`).
+//
+// The functions that make Bukkit's event of the server's run in each of those calls, and make a new object each time.
+// What the listeners get is the one from the first call, with what others changed meanwhile put into it.
+
+/// Where `Event`'s own flag for a cancelled one is.
+const CANCELLED: usize = 1
+
+/// The most of these at a time, one inside the other. Only a call the server left out could leave one behind.
+const MOST: usize = 16
+
+/// How many milliseconds one that's held is remembered. The server lets none take more than 30 s.
+pub const MOST_HELD: i64 = 60000
+
+/// Begins a call for the event `event` with the `levels` it's for, of `mask`, all the bundle has. With none it's for all.
+/// One that `waits` can be held between its calls, and others come meanwhile, also of its own kind.
+pub fn begin(vm: mut Vm, event: u32, levels: u32, mask: u32, fields: LinkedMap<String, Tag>, is_cancelled: bool, waits: bool = false) {
+    vm.only = ALL_LEVELS
+    vm.is_first = true
+    vm.is_last = true
+    if levels == 0 or mask == 0 {
+        return
+    }
+    var (low, high) = (0u32, 0u32)
+    while levels >> low & 1 == 0 { low += 1 }
+    while levels >> (high + 1) != 0 { high += 1 }
+    vm.is_first = mask & ((1u32 << low) - 1) == 0
+    vm.is_last = mask >> (high + 1) == 0
+    if vm.is_first and vm.is_last {
+        return
+    }
+    // One that came or went since the server was told is asked in the last call.
+    vm.only = if vm.is_last { levels | (ALL_LEVELS & ~mask) } else { levels }
+    vm.told_now.clear()
+    var is_back = false
+    if waits {
+        if let hold = vm.holds_rounds { is_back = hold(mut vm, some((event, fields.copy()))) }
+    } else if not vm.is_first {
+        // Those above it were never ended.
+        while not vm.rounds.is_empty() {
+            let last = vm.rounds.len() - 1
+            if vm.rounds[last].event == event and is_same_one(vm.rounds[last].fields, fields) { break }
+            _ = vm.rounds.pop()
+        }
+    }
+    if not is_back and (waits or vm.is_first or vm.rounds.is_empty()) {
+        if vm.rounds.len() == MOST { _ = vm.rounds.remove(0) }
+        vm.rounds.push(Round { event: event, came: fields.copy(), fields: fields.copy(), is_cancelled: is_cancelled, waits: waits })
+    }
+    let at = vm.rounds.len() - 1
+    let was = vm.rounds[at].fields.copy()
+    var is_restored = false
+    for (name, to) in vm.rounds[at].came {
+        // Another has put back what this bundle changed.
+        if field(fields, name) == to and field(was, name) != to { is_restored = true }
+    }
+    vm.rounds[at].is_same = fields == was and is_cancelled == vm.rounds[at].is_cancelled
+    vm.rounds[at].is_restored = is_restored
+    vm.rounds[at].is_turned = is_cancelled != vm.rounds[at].is_cancelled
+    vm.rounds[at].came = fields.copy()
+}
+
+/// Has the event that runs be kept between its calls, for one that `waits`. Only plugins that hear of a login need it.
+pub fn can_wait(vm: mut Vm) {
+    vm.holds_rounds = some(hold_round)
+}
+
+// Puts the innermost round aside, or takes the one of this event with these fields up again. Gives whether there was one.
+fn hold_round(vm: mut Vm, of: own (u32, LinkedMap<String, Tag>)?) -> bool {
+    if let (event, fields) = of {
+        let at = vm.held_rounds.position(|r| r.event == event and is_same_one(r.fields, fields)) else return false
+        let round = vm.held_rounds.remove(at)
+        vm.rounds.push(round)
+        return true
+    }
+    var round = vm.rounds.pop() else return false
+    // Whoever left meanwhile doesn't come back for theirs.
+    let now = vm.now_millis()
+    vm.held_rounds.retain(|r| r.since > now - MOST_HELD)
+    round.since = now
+    vm.held_rounds.push(round)
+    return true
+}
+
+// Whether both are about the same: whoever and whatever an event is about never changes.
+fn is_same_one(a: LinkedMap<String, Tag>, b: LinkedMap<String, Tag>) -> bool {
+    return ["player", "entity", "pos", "connection", "projectile"].all(|name| field(a, name) == field(b, name))
+}
+
+fn field(of: LinkedMap<String, Tag>, name: String) -> Tag {
+    return if let t = of.find(name) { t.copy() } else { Tag.End }
+}
+
+/// Ends it, with the event as this call left it.
+pub fn end(vm: mut Vm, changes: List<(String, Tag)>, is_cancelled: bool) {
+    if vm.only != ALL_LEVELS and not vm.rounds.is_empty() {
+        let at = vm.rounds.len() - 1
+        let waits = vm.rounds[at].waits
+        if vm.is_last and not (waits and changes.any(|c| c.0 == "hold")) {
+            _ = vm.rounds.pop()
+        } else {
+            var left = vm.rounds[at].came.copy()
+            for (name, to) in changes {
+                // That's said for the call alone.
+                if name == "hold" { continue }
+                if let End = to { _ = left.remove(name) } else { left.insert(name.copy(), to.copy()) }
+            }
+            vm.rounds[at].fields = left
+            vm.rounds[at].is_cancelled = is_cancelled
+        }
+        if waits and vm.rounds.len() > at {
+            if let hold = vm.holds_rounds { _ = hold(mut vm, none) }
+        }
+    }
+    vm.only = ALL_LEVELS
+    vm.is_first = true
+    vm.is_last = true
+}
+
+/// Has the function that runs now not be asked again for the same event, as what it asked for can only be asked once.
+pub fn is_over(vm: mut Vm) {
+    if vm.only == ALL_LEVELS or vm.rounds.is_empty() { return }
+    let at = vm.rounds.len() - 1
+    let one = vm.asked_now
+    if not vm.rounds[at].over.contains(one) { vm.rounds[at].over.push(one) }
+}
+
+/// Whether the function in the place `one` is to be asked in this call.
+pub fn asks(vm: mut Vm, one: usize) -> bool {
+    vm.asked_now = one
+    if vm.only == ALL_LEVELS { return true }
+    return vm.rounds.is_empty() or not vm.rounds[vm.rounds.len() - 1].over.contains(one)
+}
+
+/// The object the listeners get for `event`: that one in the first call, and the same in each after it.
+pub fn given(vm: mut Vm, event: Ref) -> Ref {
+    let class = vm.class_at(event)
+    var nth = 0usize
+    for c in vm.told_now { if c == class { nth += 1 } }
+    vm.told_now.push(class)
+    let at = vm.rounds.len() - 1
+    let (refs, prims) = slots(vm, event)
+    let found = vm.rounds[at].told.position(|t| t.class == class and t.nth == nth)
+    let i = found else {
+        vm.rounds[at].told.push(Told { class: class, nth: nth, object: event, refs: refs, prims: prims })
+        return event
+    }
+    let kept = vm.rounds[at].told[i].object
+    if not vm.rounds[at].is_same {
+        let built = vm.rounds[at].told[i].copy()
+        let (is_restored, is_turned) = (vm.rounds[at].is_restored, vm.rounds[at].is_turned)
+        let says_no = refusal_slots(vm, event)
+        for (k, now) in refs.enumerate() {
+            let here = vm.peek_r(kept, k)
+            if alike(mut vm, now, here) { continue }
+            // What it's as at the last call is as nobody else touched it: the plugin's own, which the server
+            // can't be told of.
+            let is_no = says_no.contains(k)
+            if not is_restored and not (is_no and is_turned) and alike(mut vm, now, built.refs[k]) { continue }
+            vm.put_r(kept, k, now)
+        }
+        let is_cancellable = vm.is_a(event, CANCELLABLE)
+        for (k, now) in prims.enumerate() {
+            if now == vm.peek_l(kept, k) { continue }
+            if is_cancellable and k == CANCELLED {
+                if is_turned { vm.put_l(kept, k, now) }
+                continue
+            }
+            if not is_restored and now == built.prims[k] { continue }
+            vm.put_l(kept, k, now)
+        }
+    }
+    vm.rounds[at].told[i].refs = refs
+    vm.rounds[at].told[i].prims = prims
+    return kept
+}
+
+/// Puts what `kept`'s listeners left into `event`, for the function that made it to read. What's as it was stays the
+/// same object, as that's how it knows.
+pub fn take_back(vm: mut Vm, kept: Ref, event: Ref) {
+    if kept == event {
+        return
+    }
+    let (refs, prims) = slots(vm, kept)
+    for (k, now) in refs.enumerate() {
+        let made = vm.peek_r(event, k)
+        if not alike(mut vm, made, now) { vm.put_r(event, k, now) }
+    }
+    for (k, now) in prims.enumerate() {
+        vm.put_l(event, k, now)
+    }
+}
+
+fn slots(vm: Vm, o: Ref) -> (List<Ref>, List<i64>) {
+    let info = usize.wrap(vm.class_at(o))
+    var refs: List<Ref> = []
+    var prims: List<i64> = []
+    for k in 0..vm.classes[info].refs { refs.push(vm.peek_r(o, k)) }
+    for k in 0..vm.classes[info].prims { prims.push(vm.peek_l(o, k)) }
+    return (refs, prims)
+}
+
+// Where the events whose refusal isn't `Event`'s flag have it.
+fn refusal_slots(vm: Vm, event: Ref) -> List<usize> {
+    if vm.is_a(event, PLAYER_INTERACT_EVENT) { return [6, 7] }
+    if vm.is_a(event, PLAYER_BED_ENTER_EVENT) { return [4] }
+    if vm.is_a(event, ASYNC_PLAYER_PRE_LOGIN_EVENT) { return [4, 5] }
+    return []
+}
+
+// Whether two values an event can have are the same to a plugin.
+fn alike(vm: mut Vm, a: Ref, b: Ref) -> bool {
+    if a == b { return true }
+    if a == NULL or b == NULL { return false }
+    let class = vm.class_at(a)
+    if class != vm.class_at(b) { return false }
+    if let ok(x) = vm.text(a) {
+        if let ok(y) = vm.text(b) { return x == y }
+    }
+    if let ok(x) = vm.items(a) {
+        if let ok(y) = vm.items(b) {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if not alike(mut vm, x[i], y[i]) { return false }
+            }
+            return true
+        }
+    }
+    let info = usize.wrap(class)
+    if vm.classes[info].refs == 0 and vm.classes[info].prims == 0 and is_plain(vm, a) { return true }
+    return if let ok(is_so) = same(mut vm, a, b) { is_so } else { false }
+}
+
+// Whether an object has nothing in it, so that one is as good as another.
+fn is_plain(vm: Vm, o: Ref) -> bool {
+    return if let Nothing = vm.objects[o.page()].value[o.slot()].data { true } else { false }
+}

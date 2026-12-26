@@ -1,0 +1,255 @@
+/// What comes for a plugin that's called between two ticks (`between_ticks`, D2960) wakes the server's loop, and its
+/// own cut hands it over there, so that what it asks next goes out at once. Another plugin's waits for the tick and
+/// wakes nobody. A replay hands the same over in the same places.
+module test.plugin_between
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{
+    AbiHandle, CAPS_GRANTED, CtxToken, FN_BETWEEN_ASK, FN_BETWEEN_LEFT, Invocation, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, STATUS_OK,
+    STATUS_UNSUPPORTED, STATUS_WRONG_SCOPE, check_call,
+}
+import plugin.async_io.{MemoryTape}
+import plugin.data_folder.{Ask}
+import plugin.manifest.{Manifest}
+import plugin.service_host.{ServiceHost, World}
+import plugin.sql_engine.{SqlAsk, UNDER_WAY}
+import server.link.{PlayerFileInput, PlayerFileTape}
+import std.bytes.{u32_le}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.slow_peers.{Running, start}
+
+const MS: u64 = 1000000
+
+struct Nobody {}
+
+impl World for Nobody {
+    fn player_uuid(self, handle: u64) -> Uuid? { return none }
+    fn op_level(self, handle: u64) -> i32 { return 0 }
+    fn entity_uuid(self, handle: u64) -> Uuid? { return none }
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? { return none }
+    fn world_name(self, handle: u64) -> String? { return none }
+}
+
+fn request(url: String) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert("method", Tag.String("GET"))
+    m.insert("url", Tag.String(url.copy()))
+    var out = List<u8>()
+    encode_any(Tag.Compound(m), mut out)
+    return out
+}
+
+// An answer's body, a message, `connected`, or why there's none.
+fn told(bytes: List<u8>) -> String {
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(bytes, mut at)! else panic("not a result")
+    for name in ["body", "data"] {
+        if let Tag.ByteArray(b) = m.find(name) { return String.from_utf8(b.map(|x| u8.wrap(x)))!.trim().copy() }
+    }
+    if let Tag.String(why) = m.find("error") { return why.copy() }
+    return "connected"
+}
+
+/// What the plugins do, the same live and in the replay: each step's words are compared.
+struct Play {
+    host: ServiceHost
+    net: Net
+    url: String
+    port: u16
+    replays: bool
+    steps: List<String> = []
+    // How many turns still had time when they asked, which on a busy machine isn't every one.
+    in_time: usize = 0
+}
+
+impl Play {
+    fn call(mut self, id: str) -> CtxToken { return self.host.begin(String(id), SCOPE_GLOBAL, none, false, [], some(0)) }
+
+    fn ask(mut self, ctx: CtxToken, after: i32) {
+        var op = AbiHandle { raw: 0 }
+        assert(self.host.async_http(ctx, request("{self.url}{after}"), 7, mut op) == STATUS_OK)
+    }
+
+    // Sleeps until the server's loop would be woken, and gives for whom and after how many milliseconds. Nobody is
+    // where `most` go by before that.
+    fn sleeps(mut self, most: u64) -> (List<String>, u64) {
+        let began = unsafe { Instant.now() }
+        var events = List<Event>()
+        loop {
+            let gone = unsafe { Instant.now() }.nanos_since(began) / MS
+            if gone >= most { return ([], gone) }
+            self.net.poll(i64.wrap(most - gone), mut events)
+            let news = self.host.between_news()
+            if not news.is_empty() { return (news, unsafe { Instant.now() }.nanos_since(began) / MS) }
+        }
+    }
+
+    // The turn of `homes` once something came for it: what that was. It asks for another answer in it if `after`
+    // isn't 0.
+    fn turn(mut self, after: i32, tape: mut MemoryTape) -> String {
+        if not self.replays {
+            let (whose, _) = self.sleeps(20000)
+            assert(whose == ["homes"], "{whose} after {self.steps}")
+        }
+        self.host.begin_between(unsafe { Instant.now() }, 10 * MS)
+        let came = self.host.cut(mut tape, some("homes")).map(|c| "{c.plugin}: {told(c.result)}").join(", ")
+        let ctx = self.call("homes")
+        let left = self.host.between_left(ctx)
+        assert(left >= 0 and left <= 10000, "{left} us")
+        if left > 0 { self.in_time += 1 }
+        if after != 0 { self.ask(ctx, after) }
+        _ = self.host.end(ctx)
+        self.host.end_between()
+        self.steps.push("{came} with {left} us")
+        return came
+    }
+
+    fn cut(mut self, tape: mut MemoryTape) -> String {
+        let came = self.host.cut(mut tape).map(|c| "{c.plugin}: {told(c.result)}").join(", ")
+        self.steps.push("tick {came}")
+        return came
+    }
+
+    fn all(mut self, tape: mut MemoryTape) {
+        self.host.start_tick(1, 1, 0)
+        let (a, b) = (self.call("homes"), self.call("shops"))
+        assert(self.host.between_left(a) == 0, "in a tick there's none")
+        self.ask(b, 1)
+        self.ask(a, 60)
+        _ = self.host.end(b)
+        _ = self.host.end(a)
+        // The other's answer is there first, and it's not told of. Each question goes out before the next tick.
+        for after in [30, 20, 0] {
+            let came = self.turn(after, mut tape)
+            assert(came.starts_with("homes: ") and not came.contains("shops"), came)
+        }
+        assert(self.cut(mut tape) == "shops: 1", "{self.steps}")
+
+        // A connection's messages, and the end, each as it comes.
+        self.host.start_tick(2, 2, 0)
+        for id in ["shops", "homes"] {
+            let ctx = self.call(id)
+            var op = AbiHandle { raw: 0 }
+            assert(self.host.async_socket(ctx, SOCKET_KIND_TCP, "127.0.0.1:{self.port}", 8, mut op) == STATUS_OK)
+            _ = self.host.end(ctx)
+        }
+        var came = List<String>()
+        while came.is_empty() or not came[came.len() - 1].contains("closed") { came.push(self.turn(0, mut tape)) }
+        let all = came.join(" ").replace("homes: ", "").replace(",", "").replace("\n", " ")
+        assert(all == "connected one two closed" and came.len() >= 3, "{came}")
+        assert(self.in_time > 0, "no turn had any time")
+        let rest = self.cut(mut tape)
+        assert(rest.starts_with("shops: connected") and not rest.contains("homes"), rest)
+
+        // It can ask for a turn, which the other can't.
+        self.host.start_tick(3, 3, 0)
+        let (c, d) = (self.call("homes"), self.call("shops"))
+        assert(self.host.between_ask(c) == STATUS_OK and self.host.between_ask(c) == STATUS_OK and self.host.between_ask(d) == STATUS_UNSUPPORTED)
+        _ = self.host.end(c)
+        _ = self.host.end(d)
+        assert(self.host.between_news() == ["homes"] and self.host.between_news().is_empty(), "once")
+        self.databases()
+        _ = self.cut(mut tape)
+    }
+
+    fn sql(mut self, id: str, ask: own SqlAsk) -> List<u8> {
+        let answer = self.host.folders.run(id, Ask.Sql(ask))
+        assert(answer.status == STATUS_OK, "{answer.why}")
+        return answer.data
+    }
+
+    // A question that takes a while goes on off the tick, and only `homes` is told that it's done.
+    fn databases(mut self) {
+        let long = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 1000000) select max(i) from n"
+        for id in ["shops", "homes"] {
+            let open = self.sql(id, SqlAsk.Open("kept.db", 6))
+            let asked = self.sql(id, SqlAsk.Run(1, long.to_bytes(), true))
+            if not self.replays {
+                let (whose, _) = self.sleeps(if id == "homes" { 60000 } else { 500 })
+                assert(whose.join(" ") == (if id == "homes" { "homes" } else { "" }), "{whose}")
+            }
+            assert(asked[4] & UNDER_WAY != 0, "it goes on off the tick")
+            let done = self.sql(id, SqlAsk.Result(u32_le(asked, 33), false))
+            assert(done[4] & UNDER_WAY == 0, "and now it's done")
+            self.steps.push("{open} {asked} {done}")
+        }
+        assert(self.host.between_news().is_empty(), "told of once")
+    }
+}
+
+fn play(dir: String, net: Net, url: String, port: u16, replays: bool) -> Play {
+    var host = ServiceHost.new(join(dir.copy(), "world"), join(dir.copy(), "plugins"), 1, replays, Nobody {})
+    for id in ["homes", "shops"] {
+        _ = host.add_plugin(String(id), join(dir.copy(), "plugins/{id}"), CAPS_GRANTED)
+        host.folders.open(id, [String(id)])
+    }
+    host.call_between("homes")
+    host.wake_on(net.waker()!)
+    return Play { host: host, net: net, url: url.copy(), port: port, replays: replays }
+}
+
+fn recorded_and_replayed(dir: String, net: Net, peers: own Running) {
+    let (url, port) = (peers.url.copy(), peers.port)
+    var live = play(dir, net, url, port, false)
+    live.host.folders.tape = PlayerFileTape { recording: true }
+    var tape = MemoryTape.recording()
+    live.all(mut tape)
+    let kept: List<PlayerFileInput> = live.host.folders.tape.kept.copy()
+
+    // A plugin that isn't called between ticks wakes nobody, and no time is spent on looking for it.
+    let ctx = live.call("shops")
+    live.ask(ctx, 1)
+    _ = live.host.end(ctx)
+    let (whose, ms) = live.sleeps(300)
+    assert(whose.is_empty() and ms >= 300, "{whose} after {ms} ms")
+    peers.end()
+    live.host.stop()
+
+    // Nobody listens where the replay would ask.
+    var again = play(dir, net, url, port, true)
+    again.host.folders.tape = PlayerFileTape { replay: some(kept) }
+    var replayed = MemoryTape.replaying(tape.kept.copy())
+    again.all(mut replayed)
+    assert(again.steps == live.steps, "{again.steps}, not {live.steps}")
+    assert(again.host.folders.problem() == none, "{again.host.folders.problem()}")
+    again.host.stop()
+}
+
+// Only a plugin that says so is called between two ticks.
+fn manifests() {
+    let first = "id = \"homes\"\nversion = \"1.0.0\"\napi_version = \"1.27\"\n"
+    for (line, wants) in [("", false), ("between_ticks = false", false), ("between_ticks = true", true)] {
+        assert(Manifest.parse("{first}{line}")!.between_ticks == wants, line)
+    }
+    if let err(why) = Manifest.parse("{first}between_ticks = 1") {
+        assert(why == "plugin.toml: `between_ticks` must be true or false", why)
+    } else {
+        panic("a number says neither")
+    }
+}
+
+// Neither is for a region's calls.
+fn scopes() {
+    let global = CtxToken.make(SCOPE_GLOBAL, false, 1, 1)
+    let region = CtxToken.make(SCOPE_REGION, false, 1, 1)
+    for id in [FN_BETWEEN_ASK, FN_BETWEEN_LEFT] {
+        assert(check_call(id, global, Invocation { token: global, granted: CAPS_GRANTED, features: u64.MAX }) == STATUS_OK)
+        assert(check_call(id, region, Invocation { token: region, granted: CAPS_GRANTED, features: u64.MAX }) == STATUS_WRONG_SCOPE)
+    }
+}
+
+pub fn main() {
+    manifests()
+    scopes()
+    let dir = temp_dir()!
+    for id in ["homes", "shops"] { make_dir_all(join(dir.copy(), "plugins/{id}"))! }
+    let net = Net.new()!
+    let peers = start()
+    recorded_and_replayed(dir, net, peers)
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,0 +1,303 @@
+module jrt.told
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.board_parts.{team_players}
+import jrt.bodies.{uuid_tag}
+import jrt.charsets.{byte_array}
+import jrt.classes.{CRAFT_PLAYER, LINKED_HASH_MAP, PACK_CALLBACKS}
+import jrt.component.{each, text_of_string}
+import jrt.configuring.{act, connection_with, whose}
+import jrt.entity_host.{open_book as show_book}
+import jrt.enums_bukkit.{whole_key}
+import jrt.game.{json_of, log_thrown}
+import jrt.happenings.{Happening}
+import jrt.ids.{uuid_from_text}
+import jrt.object.{new_table, table_get, table_put, table_remove, text_of}
+import jrt.players.{as_sent, console, everyone, get_players, is_here, part_sent, player_ref, send_component, ticks, uuid_of}
+import jrt.shown.{remove_pack, tell}
+import jrt.text_tags.{json_tag, message_tag}
+import jrt.outside.{TitleTimes, Uuid}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What Adventure has a player told that Bukkit has no methods for: messages as somebody's own, a title
+// one part at a time, books that aren't items, and packs with a callback.
+
+/// What a client says of a pack, by number, as Adventure names it.
+const STATUSES: [str; 8] = ["SUCCESSFULLY_LOADED", "DECLINED", "FAILED_DOWNLOAD", "ACCEPTED", "DOWNLOADED", "INVALID_URL", "FAILED_RELOAD", "DISCARDED"]
+
+// Who's behind Bukkit's audiences.
+
+/// The console first, then the players as they joined, as recorded on Paper 26.4.1.
+//@ org/bukkit/Server.audiences()Ljava/lang/Iterable;
+pub fn server_audiences(vm: mut Vm, _this: Ref) -> Ref {
+    var all: List<Ref> = [console(mut vm)]
+    all.extend(everyone(mut vm))
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/World.audiences()Ljava/lang/Iterable;
+pub fn world_audiences(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try get_players(mut vm, this)
+}
+
+//@ org/bukkit/scoreboard/Team.audiences()Ljava/lang/Iterable;
+pub fn team_audiences(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let members = try team_players(mut vm, this)
+    var out: List<Ref> = []
+    for p in try each(mut vm, members) {
+        if vm.is_a(p, CRAFT_PLAYER) and (try is_here(vm, p)) {
+            out.push(p)
+        }
+    }
+    return vm.new_list(out)
+}
+
+// Messages with a type, which says who they're from.
+
+//@ org/bukkit/command/CommandSender.sendMessage(Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/chat/ChatType$Bound;)V
+pub fn send_as(vm: mut Vm, this: Ref, message: Ref, bound: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(message)
+    try vm.not_null(bound)
+    if not vm.is_a(this, CRAFT_PLAYER) {
+        try send_component(mut vm, this, message)
+        return
+    }
+    let kind = try (vm.hooks.bound_type)(mut vm, bound)
+    let key = try (vm.hooks.key_of_keyed)(mut vm, kind)
+    let name = try (vm.hooks.bound_name)(mut vm, bound)
+    let target = try (vm.hooks.bound_target)(mut vm, bound)
+    let text = (try json_of(vm, message)) ?? ""
+    let from = (try json_of(vm, name)) ?? ""
+    let whom = try json_of(vm, target)
+    let who = try uuid_of(vm, this)
+    var fields: List<(str, Tag)> = [
+        ("text", message_tag(try as_sent(mut vm, who, text))),
+        ("type", Tag.String(try whole_key(vm, key))),
+        ("name", message_tag(try as_sent(mut vm, who, from))),
+    ]
+    if let to = try part_sent(mut vm, who, whom) {
+        fields.push(("target", message_tag(to)))
+    }
+    try tell(mut vm, this, "show_chat", fields)
+}
+
+/// No signature is passed on, so it's as a message nobody signed. The text is what the server made of it
+/// where it did that.
+//@ org/bukkit/command/CommandSender.sendMessage(Lnet/kyori/adventure/chat/SignedMessage;Lnet/kyori/adventure/chat/ChatType$Bound;)V
+pub fn send_signed(vm: mut Vm, this: Ref, message: Ref, bound: Ref) ! Thrown {
+    try vm.not_null(message)
+    var shown = try (vm.hooks.unsigned_content)(mut vm, message)
+    if shown == NULL {
+        let text = try (vm.hooks.signed_text)(mut vm, message)
+        shown = try text_of_string(mut vm, text)
+    }
+    try send_as(mut vm, this, shown, bound)
+}
+
+//@ org/bukkit/entity/Player.deleteMessage(Lnet/kyori/adventure/chat/SignedMessage$Signature;)V
+pub fn delete_signed(vm: mut Vm, this: Ref, signature: Ref) ! Thrown {
+    try vm.not_null(signature)
+    let held = try (vm.hooks.signature_bytes)(mut vm, signature)
+    let bytes = try byte_array(vm, held)
+    try tell(mut vm, this, "delete_chat", [("signature", Tag.ByteArray(bytes.map(|b| i8.wrap(b))))])
+}
+
+// Titles.
+
+//@ org/bukkit/entity/Player.sendTitlePart(Lnet/kyori/adventure/title/TitlePart;Ljava/lang/Object;)V
+pub fn send_title_part(vm: mut Vm, this: Ref, part: Ref, value: Ref) ! Thrown {
+    try vm.not_null(value)
+    let which = try vm.get_i(part, 0)
+    if not (try is_here(vm, this)) {
+        return
+    }
+    let who = try uuid_of(vm, this)
+    match which {
+        0 => {
+            let text = try json_of(vm, value)
+            let said = try part_sent(mut vm, who, text)
+            vm.host.show_title(who, said, none, none)
+        },
+        1 => {
+            let text = try json_of(vm, value)
+            let said = try part_sent(mut vm, who, text)
+            vm.host.show_title(who, none, said, none)
+        },
+        _ => {
+            let times = TitleTimes { fade_in: ticks(vm, value, 0), stay: ticks(vm, value, 1), fade_out: ticks(vm, value, 2) }
+            vm.host.show_title(who, none, none, some(times))
+        },
+    }
+}
+
+// A book of components, which is a written one for as long as it takes to open it. Its title and author
+// aren't on the pages, so nobody sees them.
+
+//@ org/bukkit/entity/Player.openBook(Lnet/kyori/adventure/inventory/Book;)V
+pub fn open_adventure_book(vm: mut Vm, this: Ref, book: Ref) ! Thrown {
+    try vm.not_null(book)
+    var pages: List<Tag> = []
+    let all = try (vm.hooks.book_pages)(mut vm, book)
+    let who = try uuid_of(vm, this)
+    for page in try each(mut vm, all) {
+        let text = (try json_of(vm, page)) ?? ""
+        pages.push(compound([("raw", json_tag(try as_sent(mut vm, who, text)))]))
+    }
+    if not (try is_here(vm, this)) {
+        return
+    }
+    let content = compound([("title", compound([("raw", Tag.String(""))])), ("author", Tag.String("")), ("pages", Tag.List(pages)), ("resolved", Tag.Byte(1))])
+    let stack = compound([("id", Tag.String("minecraft:written_book")), ("count", Tag.Int(1)), ("components", compound([("minecraft:written_book_content", content)]))])
+    _ = show_book(mut vm.host, who, stack)
+}
+
+fn compound(fields: List<(str, Tag)>) -> Tag {
+    var out = LinkedMap<String, Tag>()
+    for (name, value) in fields {
+        out.insert(String(name), value.copy())
+    }
+    return Tag.Compound(out)
+}
+
+// Resource packs. What the client says of one goes to the request's callback, until it's the last of it.
+
+fn callbacks(vm: mut Vm) -> Ref {
+    let all = vm.single(PACK_CALLBACKS)
+    let had = vm.peek_r(all, 0)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(all, 0, made)
+    return made
+}
+
+fn waiting_key(vm: mut Vm, who: Uuid, pack: String) -> Ref {
+    return vm.new_text("{who.text()} {pack}")
+}
+
+//@ org/bukkit/entity/Player.sendResourcePacks(Lnet/kyori/adventure/resource/ResourcePackRequest;)V
+pub fn send_packs(vm: mut Vm, this: Ref, request: Ref) ! Thrown {
+    let who = try uuid_of(vm, this)
+    let is_there = try is_here(vm, this)
+    try send_to(mut vm, this, who, is_there, request)
+}
+
+//@ io/papermc/paper/connection/PaperPlayerConfigurationConnection.sendResourcePacks(Lnet/kyori/adventure/resource/ResourcePackRequest;)V
+pub fn send_early(vm: mut Vm, this: Ref, request: Ref) ! Thrown {
+    let who = try who_is(vm, this)
+    try send_to(mut vm, this, who, true, request)
+}
+
+fn who_is(vm: Vm, connection: Ref) -> Uuid ! Thrown {
+    try vm.not_null(connection)
+    let id = whose(vm, connection)
+    return Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+}
+
+// Does something to a player, or to somebody who's still being configured.
+fn do_to(vm: mut Vm, to: Ref, what: str, fields: List<(str, Tag)>) ! Thrown {
+    if vm.is_a(to, CRAFT_PLAYER) {
+        try tell(mut vm, to, what, fields)
+    } else {
+        try act(mut vm, to, what, fields)
+    }
+}
+
+fn send_to(vm: mut Vm, this: Ref, who: Uuid, is_there: bool, request: Ref) ! Thrown {
+    try vm.not_null(request)
+    if (try (vm.hooks.packs_replace)(mut vm, request)) != 0 {
+        try do_to(mut vm, this, "remove_pack", [])
+    }
+    let required = try (vm.hooks.packs_required)(mut vm, request)
+    let asked = try (vm.hooks.packs_prompt)(mut vm, request)
+    let said = try json_of(vm, asked)
+    let prompt = try part_sent(mut vm, who, said)
+    let callback = try (vm.hooks.packs_callback)(mut vm, request)
+    let packs = try (vm.hooks.packs_of)(mut vm, request)
+    for pack in try each(mut vm, packs) {
+        let id = try (vm.hooks.pack_id)(mut vm, pack)
+        let uri = try (vm.hooks.pack_uri)(mut vm, pack)
+        let hash = try (vm.hooks.pack_hash)(mut vm, pack)
+        let url = try text_of(mut vm, uri)
+        var fields: List<(str, Tag)> = [
+            ("id", uuid_tag(Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) })),
+            ("url", Tag.String(url)),
+            ("hash", Tag.String(try vm.text(hash))),
+            ("required", Tag.Byte(if required != 0 { 1 } else { 0 })),
+        ]
+        if let json = prompt {
+            fields.push(("prompt", json_tag(json)))
+        }
+        if callback != NULL and is_there {
+            let name = try text_of(mut vm, id)
+            let key = waiting_key(mut vm, who, name)
+            let waiting = callbacks(mut vm)
+            _ = try table_put(mut vm, waiting, key, callback)
+        }
+        try do_to(mut vm, this, "add_pack", fields)
+    }
+}
+
+//@on resource_pack_status +sendResourcePacks
+pub fn pack_answered(vm: mut Vm, e: Happening) {
+    // Somebody who's still being configured has only a connection.
+    let early = connection_with(mut vm, u64.wrap(e.long("connection") ?? 0))
+    let given = if let c = early { if let ok(id) = who_is(vm, c) { some(id) } else { none } } else { e.player(vm, "player") }
+    let who = given else return
+    if let err(thrown) = answer(mut vm, who, early ?? NULL, e.text("pack") ?? "", e.int("action") ?? 0) {
+        log_thrown(mut vm, "ERROR", "A callback for a resource pack failed", thrown)
+    }
+}
+
+// `early` is their connection, where they aren't in the world yet.
+fn answer(vm: mut Vm, who: Uuid, early: Ref, pack: String, action: i32) ! Thrown {
+    let waiting = callbacks(mut vm)
+    let key = waiting_key(mut vm, who, pack)
+    let callback = try table_get(mut vm, waiting, key)
+    if callback == NULL {
+        return
+    }
+    let name = STATUSES[usize.wrap(action.max(0).min(7))]
+    if name != "ACCEPTED" and name != "DOWNLOADED" {
+        _ = try table_remove(mut vm, waiting, key)
+    }
+    let pack_text = vm.new_text(pack.copy())
+    let id = try uuid_from_text(mut vm, pack_text)
+    let word = vm.new_text(String(name))
+    let status = try (vm.hooks.pack_status_named)(mut vm, word)
+    let audience = if early != NULL { early } else { player_ref(mut vm, who) }
+    try (vm.hooks.pack_event)(mut vm, callback, id, status, audience)
+}
+
+//@ org/bukkit/entity/Player.removeResourcePacks(Ljava/util/UUID;[Ljava/util/UUID;)V
+pub fn take_packs(vm: mut Vm, this: Ref, first: Ref, others: Ref) ! Thrown {
+    try remove_pack(mut vm, this, first)
+    for id in try each(mut vm, others) {
+        try remove_pack(mut vm, this, id)
+    }
+}
+
+//@ io/papermc/paper/connection/PaperPlayerConfigurationConnection.removeResourcePacks(Ljava/util/UUID;[Ljava/util/UUID;)V
+pub fn take_early(vm: mut Vm, this: Ref, first: Ref, others: Ref) ! Thrown {
+    var all: List<Ref> = [first]
+    all.extend(try each(mut vm, others))
+    for id in all {
+        let pack = Uuid { most: try vm.get_l(id, 0), least: try vm.get_l(id, 1) }
+        try act(mut vm, this, "remove_pack", [("id", uuid_tag(pack))])
+    }
+}
+
+//@ io/papermc/paper/connection/PaperPlayerConfigurationConnection.clearResourcePacks()V
+pub fn clear_early(vm: mut Vm, this: Ref) ! Thrown {
+    try act(mut vm, this, "remove_pack", [])
+}
+
+// Dialogs.
+
+//@ org/bukkit/entity/Player.closeDialog()V
+pub fn close_dialog(vm: mut Vm, this: Ref) ! Thrown {
+    try tell(mut vm, this, "show_dialog", [])
+}

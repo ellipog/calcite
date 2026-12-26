@@ -1,0 +1,589 @@
+module jrt.block_deeds
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_facts}
+import jrt.block_states.{placed_in}
+import jrt.block_table.{FULL_COLLISION, NO_COLLISION}
+import jrt.block_shooters.{set_shooter}
+import jrt.blocks.{do_to}
+import jrt.bodies.{tag_uuid, uuid_tag}
+import jrt.classes.{CRAFT_BLOCK_PROJECTILE_SOURCE, CRAFT_ENTITY, CRAFT_PLAYER, ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.entities.{is_in_world, remove, set_value, uuid_of}
+import jrt.entity_host.{raw_of}
+import jrt.entity_kinds.{kind_of_class}
+import jrt.enums_bukkit.{PLACE, constant_name}
+import jrt.game.{need}
+import jrt.lids.{is_playing, working}
+import jrt.machines.{range_in}
+import jrt.locations.{block_spot, new_location, spot, world_of}
+import jrt.outside.{Place}
+import jrt.players.{entity_ref, everyone, get_location}
+import jrt.snapshots
+import jrt.stack.{compound, int_in, listed_tags, tag_in, text_in}
+import jrt.tile_data.{field, put_field, tile_there, write_there}
+import jrt.tiles.{property}
+import jrt.vm.{Vm}
+import jrt.world_entities.{aimed, spawn_one, turn_of}
+import jrt.worlds.{id_of, new_block, position, put_there, state_in}
+import std.nbt.{Tag}
+
+// What the blocks of states do when a plugin asks: bells ring, jukeboxes play, dispensers dispense and
+// hives let their bees out. All but the last happen as the plugin's turn ends.
+
+fn block_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try placed_in(mut vm, this)
+    let (x, y, z) = try position(vm, this)
+    return new_block(mut vm, world, x, y, z)
+}
+
+// Whether the block there is still one of this class of Minecraft's.
+fn is_still(vm: mut Vm, this: Ref, class: str) -> bool ! Thrown {
+    let world = try placed_in(mut vm, this)
+    let at = try position(vm, this)
+    let state = try state_in(mut vm, world, at)
+    let table = block_table(mut vm)
+    return table.value.class_of(table.value.block_of(state)) == class
+}
+
+fn work(vm: mut Vm, this: Ref, what: str, more: List<(str, Tag)>) ! Thrown {
+    let block = try block_of(mut vm, this)
+    var act = [("act", Tag.String("work")), ("what", Tag.String(String(what)))].to_list()
+    for (name, value) in more {
+        act.push((name, value.copy()))
+    }
+    try do_to(mut vm, block, act)
+}
+
+// Bells.
+
+/// The six sides by their number for the server, as `BlockFace` calls them.
+const FACES: [str; 6] = ["DOWN", "UP", "NORTH", "SOUTH", "WEST", "EAST"]
+
+/// The way from a block to the next one on each of those sides.
+const WAYS: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+
+// The side a block looks to.
+fn facing(vm: mut Vm, this: Ref) -> usize ! Thrown {
+    let way = ((try property(mut vm, this, "facing")) ?? "north").to_upper_root()
+    return FACES.position(|name| way == name) ?? 2
+}
+
+/// Rings it as if somebody hit it from that side, or from the side it looks to. False without a bell there.
+//@ org/bukkit/block/Bell.ring(Lorg/bukkit/entity/Entity;Lorg/bukkit/block/BlockFace;)Z
+pub fn ring(vm: mut Vm, this: Ref, who: Ref, side: Ref) -> bool ! Thrown {
+    var face = try facing(mut vm, this)
+    if side != NULL {
+        let name = try constant_name(vm, side)
+        let found = FACES.position(|each| name == each) else {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "direction must be cartesian, given {name}")
+        }
+        face = found
+    }
+    if not try is_still(mut vm, this, "BellBlock") {
+        return false
+    }
+    var more: List<(str, Tag)> = [("face", Tag.Int(i32.wrap(face)))]
+    if who != NULL {
+        if let raw = raw_of(vm.host, try uuid_of(vm, who)) {
+            more.push(("by", Tag.Long(i64.wrap(raw))))
+        }
+    }
+    try work(mut vm, this, "ring", more)
+    return true
+}
+
+//@ org/bukkit/block/Bell.ring(Lorg/bukkit/entity/Entity;)Z
+pub fn ring_by(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    return try ring(mut vm, this, who, NULL)
+}
+
+//@ org/bukkit/block/Bell.ring(Lorg/bukkit/block/BlockFace;)Z
+pub fn ring_from(vm: mut Vm, this: Ref, side: Ref) -> bool ! Thrown {
+    return try ring(mut vm, this, NULL, side)
+}
+
+//@ org/bukkit/block/Bell.ring()Z
+pub fn ring_alone(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try ring(mut vm, this, NULL, NULL)
+}
+
+// A bell's ticks and one more: of its shaking in the lower half, and of its ringing on in the upper.
+fn bell_ticks(vm: mut Vm, this: Ref) -> (i32, i32) ! Thrown {
+    let both = try working(mut vm, this)
+    return (both & 0xffff, both >> 16)
+}
+
+//@ org/bukkit/block/Bell.isShaking()Z
+pub fn is_shaking(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try bell_ticks(mut vm, this)).0 > 0
+}
+
+//@ org/bukkit/block/Bell.getShakingTicks()I
+pub fn shaking_ticks(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return ((try bell_ticks(mut vm, this)).0 - 1).max(0)
+}
+
+//@ org/bukkit/block/Bell.isResonating()Z
+pub fn is_resonating(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try bell_ticks(mut vm, this)).1 > 0
+}
+
+//@ org/bukkit/block/Bell.getResonatingTicks()I
+pub fn resonating_ticks(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return ((try bell_ticks(mut vm, this)).1 - 1).max(0)
+}
+
+// Jukeboxes. What's asked of one is asked of the block, whatever the state's own copy says.
+
+fn record_there(vm: mut Vm, this: Ref) -> LinkedMap<String, Tag>? ! Thrown {
+    if not try is_still(mut vm, this, "JukeboxBlock") {
+        return none
+    }
+    let data = (try tile_there(vm, this)) else return none
+    let record = compound(tag_in(data, "RecordItem"))
+    return if record.contains("id") { some(record) } else { none }
+}
+
+//@ org/bukkit/block/Jukebox.startPlaying()Z
+pub fn start_playing(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let record = (try record_there(mut vm, this)) else return false
+    let id = text_in(record, "id") ?? ""
+    if not id.contains("music_disc_") and not compound(tag_in(record, "components")).contains("minecraft:jukebox_playable") {
+        return false
+    }
+    if try is_playing(mut vm, this) { return false }
+    try work(mut vm, this, "play", [])
+    return true
+}
+
+//@ org/bukkit/block/Jukebox.stopPlaying()V
+pub fn stop_playing(vm: mut Vm, this: Ref) ! Thrown {
+    if (try record_there(mut vm, this)) != none {
+        try work(mut vm, this, "stop", [])
+    }
+}
+
+//@ org/bukkit/block/Jukebox.eject()Z
+pub fn eject(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if (try record_there(mut vm, this)) == none {
+        return false
+    }
+    try work(mut vm, this, "eject", [])
+    return true
+}
+
+// Dispensers and droppers.
+
+//@ org/bukkit/block/Dispenser.dispense()Z
+pub fn dispense(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if not try is_still(mut vm, this, "DispenserBlock") {
+        return false
+    }
+    let block = try block_of(mut vm, this)
+    try do_to(mut vm, block, [("act", Tag.String("tick"))])
+    return true
+}
+
+//@ org/bukkit/block/Dropper.drop()V
+pub fn drop_one(vm: mut Vm, this: Ref) ! Thrown {
+    if try is_still(mut vm, this, "DropperBlock") {
+        let block = try block_of(mut vm, this)
+        try do_to(mut vm, block, [("act", Tag.String("tick"))])
+    }
+}
+
+/// What can shoot out of it, or null once it's another block.
+//@ org/bukkit/block/Dispenser.getBlockProjectileSource()Lorg/bukkit/projectiles/BlockProjectileSource;
+pub fn projectile_source(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not try is_still(mut vm, this, "DispenserBlock") {
+        return NULL
+    }
+    let block = try block_of(mut vm, this)
+    let o = vm.new_object(CRAFT_BLOCK_PROJECTILE_SOURCE)
+    vm.put_r(o, 0, block)
+    return o
+}
+
+// How something leaves a dispenser: how far in front of its middle, how much higher, how fast and how straight.
+struct Shot {
+    ahead: f64 = 0.7
+    above: f64 = 0.1
+    speed: f64 = 1.1
+    spread: f64 = 6.0
+}
+
+fn shot_of(kind: String) -> Shot? {
+    let how = match kind[10..] {
+        "arrow" | "spectral_arrow" | "snowball" | "egg" | "trident" | "ender_pearl" => Shot(),
+        "experience_bottle" | "splash_potion" | "lingering_potion" => Shot { speed: 1.375, spread: 3.0 },
+        "firework_rocket" => Shot { ahead: 1.0, above: 0.0, speed: 0.5, spread: 1.0 },
+        "wind_charge" | "breeze_wind_charge" | "fireball" | "small_fireball" | "dragon_fireball" | "wither_skull" => Shot { ahead: 1.0, above: 0.0, speed: 1.0, spread: 6.6666665 },
+        "llama_spit" | "shulker_bullet" => Shot(),
+        _ => return none,
+    }
+    return some(how)
+}
+
+//@ org/bukkit/craftbukkit/projectiles/CraftBlockProjectileSource.launchProjectile(Ljava/lang/Class;)Lorg/bukkit/entity/Projectile;
+pub fn shoot(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    return try shoot_set(mut vm, this, class, NULL, NULL)
+}
+
+//@ org/bukkit/craftbukkit/projectiles/CraftBlockProjectileSource.launchProjectile(Ljava/lang/Class;Lorg/bukkit/util/Vector;)Lorg/bukkit/entity/Projectile;
+pub fn shoot_at(vm: mut Vm, this: Ref, class: Ref, velocity: Ref) -> Ref ! Thrown {
+    return try shoot_set(mut vm, this, class, velocity, NULL)
+}
+
+//@ org/bukkit/craftbukkit/projectiles/CraftBlockProjectileSource.launchProjectile(Ljava/lang/Class;Lorg/bukkit/util/Vector;Ljava/util/function/Consumer;)Lorg/bukkit/entity/Projectile;
+pub fn shoot_set(vm: mut Vm, this: Ref, class: Ref, velocity: Ref, setup: Ref) -> Ref ! Thrown {
+    let block = try vm.get_r(this, 0)
+    let world = vm.peek_r(block, 0)
+    let (x, y, z) = try position(vm, block)
+    let state = try state_in(mut vm, world, (x, y, z))
+    let table = block_table(mut vm)
+    let number = table.value.block_of(state)
+    if table.value.class_of(number) != "DispenserBlock" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Block is no longer dispenser")
+    }
+    try need(mut vm, class, "Projectile class cannot be null")
+    let kind = kind_of_class(vm.peek_i(class, 0)) ?? "minecraft:"
+    let how = shot_of(kind) else {
+        let name = vm.class_name(vm.peek_i(class, 0))
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Projectile ({name}) not supported")
+    }
+    var side = String("NORTH")
+    if let s = table.value.spot(number, "facing") {
+        side = table.value.value(state, s).to_upper_root()
+    }
+    let (dx, dy, dz) = WAYS[FACES.position(|name| side == name) ?? 2]
+    let toward = (f64(dx), f64(dy), f64(dz))
+    var way = aimed(mut vm, toward, how.speed, how.spread)
+    let turn = turn_of(way)
+    if velocity != NULL {
+        way = try spot(vm, velocity)
+    }
+    var m = LinkedMap<String, Tag>()
+    m.insert("Motion", Tag.List([Tag.Double(way.0), Tag.Double(way.1), Tag.Double(way.2)]))
+    m.insert("Rotation", Tag.List([Tag.Float(turn.0), Tag.Float(turn.1)]))
+    if kind.ends_with("arrow") {
+        m.insert("pickup", Tag.Byte(1))
+    }
+    let place = Place {
+        world: try id_of(vm, world),
+        x: f64(x) + 0.5 + toward.0 * how.ahead,
+        y: f64(y) + 0.5 + toward.1 * how.ahead + how.above,
+        z: f64(z) + 0.5 + toward.2 * how.ahead,
+        yaw: turn.0,
+        pitch: turn.1,
+    }
+    let shot = try spawn_one(mut vm, kind, place, Tag.Compound(m), NULL, setup)
+    try set_shooter(mut vm, shot, this)
+    return shot
+}
+
+// Sculk.
+
+/// Spreads sculk from the catalyst, starting at the block, as the death of something there would.
+//@ org/bukkit/block/SculkCatalyst.bloom(Lorg/bukkit/block/Block;I)V
+pub fn bloom(vm: mut Vm, this: Ref, block: Ref, charge: i32) ! Thrown {
+    try need(mut vm, block, "block cannot be null")
+    let at = try position(vm, block)
+    try bloom_there(mut vm, this, at, charge)
+}
+
+//@ org/bukkit/block/SculkCatalyst.bloom(Lio/papermc/paper/math/Position;I)V
+pub fn bloom_at(vm: mut Vm, this: Ref, at: Ref, charge: i32) ! Thrown {
+    try need(mut vm, at, "position cannot be null")
+    let there = try block_spot(vm, at)
+    try bloom_there(mut vm, this, there, charge)
+}
+
+fn bloom_there(vm: mut Vm, this: Ref, at: (i32, i32, i32), charge: i32) ! Thrown {
+    _ = try placed_in(mut vm, this)
+    if charge <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "charge must be positive")
+    }
+    try work(mut vm, this, "bloom", [("charge", Tag.Int(charge)), ("at", Tag.IntArray([at.0, at.1, at.2]))])
+}
+
+/// Warns of the warden as if the player made a noise. Nobody makes it shriek for nobody.
+//@ org/bukkit/block/SculkShrieker.tryShriek(Lorg/bukkit/entity/Player;)V
+pub fn try_shriek(vm: mut Vm, this: Ref, who: Ref) ! Thrown {
+    _ = try placed_in(mut vm, this)
+    if who == NULL {
+        return
+    }
+    if let raw = raw_of(vm.host, try uuid_of(vm, who)) {
+        try work(mut vm, this, "shriek", [("by", Tag.Long(i64.wrap(raw)))])
+    }
+}
+
+// Pots, which wobble for something that went in or that didn't.
+
+//@ org/bukkit/block/DecoratedPot.startWobble(Lorg/bukkit/block/DecoratedPot$WobbleStyle;)V
+pub fn start_wobble(vm: mut Vm, this: Ref, style: Ref) ! Thrown {
+    try need(mut vm, style, "style must not be null")
+    let kind = try vm.get_i(style, PLACE)
+    try work(mut vm, this, "wobble", [("face", Tag.Int(kind))])
+}
+
+// Conduits, whose prey the block's data names.
+
+//@ org/bukkit/block/Conduit.getTarget()Lorg/bukkit/entity/LivingEntity;
+pub fn get_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try placed_in(mut vm, this)
+    let data = (try tile_there(vm, this)) else return NULL
+    let id = tag_uuid(tag_in(data, "Target") ?? Tag.End) else return NULL
+    return entity_ref(mut vm, id)
+}
+
+/// True where that's another one than before.
+//@ org/bukkit/block/Conduit.setTarget(Lorg/bukkit/entity/LivingEntity;)Z
+pub fn set_target(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    _ = try placed_in(mut vm, this)
+    var data = (try tile_there(vm, this)) else return false
+    let had = tag_uuid(tag_in(data, "Target") ?? Tag.End)
+    if who == NULL {
+        if had == none {
+            return false
+        }
+        _ = data.remove("Target")
+    } else {
+        let id = try uuid_of(vm, who)
+        if had == some(id) {
+            return false
+        }
+        data.insert("Target", uuid_tag(id))
+    }
+    try write_there(mut vm, this, data)
+    return true
+}
+
+// Creaking hearts.
+
+/// The creaking that's bound to the heart, where it's there.
+//@ org/bukkit/block/CreakingHeart.getCreaking()Lorg/bukkit/entity/Creaking;
+pub fn get_creaking(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = tag_uuid((try field(vm, this, "creaking")) ?? Tag.End) else return NULL
+    return entity_ref(mut vm, id)
+}
+
+//@ org/bukkit/block/CreakingHeart.setCreaking(Lorg/bukkit/entity/Creaking;)V
+pub fn set_creaking(vm: mut Vm, this: Ref, who: Ref) ! Thrown {
+    if who == NULL {
+        try put_field(mut vm, this, "creaking", none)
+        return
+    }
+    _ = try placed_in(mut vm, this)
+    let (x, y, z) = try position(vm, this)
+    _ = try set_value(mut vm, who, "home_pos", Tag.IntArray([x, y, z]))
+    let id = uuid_tag(try uuid_of(vm, who))
+    try put_field(mut vm, this, "creaking", some(id))
+}
+
+fn below(vm: mut Vm, most: i32) -> i32 {
+    return i32.wrap(i64.wrap(vm.host.random_bits() >> 1) % i64(most))
+}
+
+/// Makes a creaking of its own up to 16 blocks away, on firm ground that isn't leaves. Null where five
+/// tries find none.
+//@ org/bukkit/block/CreakingHeart.spawnCreaking()Lorg/bukkit/entity/Creaking;
+pub fn spawn_creaking(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try placed_in(mut vm, this)
+    let (x, y, z) = try position(vm, this)
+    let facts = state_facts(mut vm)
+    let table = block_table(mut vm)
+    for _ in 0..5 {
+        let (tx, tz) = (x + below(mut vm, 33) - 16, z + below(mut vm, 33) - 16)
+        var above = try state_in(mut vm, world, (tx, y + 8, tz))
+        for down in 0..17 {
+            let ty = y + 7 - down
+            let state = try state_in(mut vm, world, (tx, ty, tz))
+            let is_firm = facts.value.is(state, FULL_COLLISION) and not table.value.name_of(state).ends_with("_leaves")
+            if is_firm and facts.value.is(above, NO_COLLISION) {
+                let place = Place { world: try id_of(vm, world), x: f64(tx) + 0.5, y: f64(ty) + 1.0, z: f64(tz) + 0.5, yaw: f32.nearest(f64(below(mut vm, 360))), pitch: 0.0 }
+                var tag: LinkedMap<String, Tag> = LinkedMap()
+                tag.insert("home_pos", Tag.IntArray([x, y, z]))
+                let made = try spawn_one(mut vm, "minecraft:creaking", place, Tag.Compound(tag), NULL, NULL)
+                if made != NULL and try is_in_world(mut vm, made) {
+                    let id = uuid_tag(try uuid_of(vm, made))
+                    try put_field(mut vm, this, "creaking", some(id))
+                    return made
+                }
+                break
+            }
+            above = state
+        }
+    }
+    return NULL
+}
+
+fn shuffled(vm: mut Vm) -> [usize; 6] {
+    var out: [usize; 6] = [0, 1, 2, 3, 4, 5]
+    for i in 1usize..6 {
+        let at = usize.wrap(below(mut vm, i32.wrap(i) + 1))
+        let one = out[i]
+        out[i] = out[at]
+        out[at] = one
+    }
+    return out
+}
+
+/// Where the clump of resin came that it lets out of the logs around it, or null for none.
+//@ org/bukkit/block/CreakingHeart.spreadResin()Lorg/bukkit/Location;
+pub fn spread_resin(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try placed_in(mut vm, this)
+    let start = try position(vm, this)
+    let table = block_table(mut vm)
+    // The logs reached so far in the order they were, each with how many steps away it is.
+    var found: List<((i32, i32, i32), i32)> = [(start, 0)]
+    var at: usize = 0
+    while at < found.len() and at < 64 {
+        let ((x, y, z), steps) = found[at]
+        at += 1
+        if try is_pale_log(mut vm, world, (x, y, z)) {
+            for side in shuffled(mut vm) {
+                let (dx, dy, dz) = WAYS[side]
+                let there = (x + dx, y + dy, z + dz)
+                let state = try state_in(mut vm, world, there)
+                let name = table.value.name_of(state)
+                var clump = state
+                if name.ends_with("air") {
+                    clump = table.value.parse("minecraft:resin_clump") ?? 0
+                } else if name == "minecraft:water" and table.value.text(state).ends_with("[level=0]") {
+                    clump = table.value.parse("minecraft:resin_clump[waterlogged=true]") ?? 0
+                } else if name != "minecraft:resin_clump" {
+                    continue
+                }
+                // The face of the clump that's on the log.
+                let face = FACES[side ^ 1].to_lower_root()
+                let s = table.value.spot(table.value.block_of(clump), face) else continue
+                if table.value.value(clump, s) == "true" {
+                    continue
+                }
+                let yes = table.value.find_value(s, "true") else continue
+                let block = new_block(mut vm, world, there.0, there.1, there.2)
+                try put_there(mut vm, block, table.value.with(clump, s, yes), true)
+                return new_location(mut vm, world, (f64(there.0), f64(there.1), f64(there.2)), 0.0, 0.0)
+            }
+        }
+        if steps < 2 {
+            for side in shuffled(mut vm) {
+                let (dx, dy, dz) = WAYS[side]
+                let next = (x + dx, y + dy, z + dz)
+                if not found.any(|each| each.0 == next) and try is_pale_log(mut vm, world, next) {
+                    found.push((next, steps + 1))
+                }
+            }
+        }
+    }
+    return NULL
+}
+
+fn is_pale_log(vm: mut Vm, world: Ref, at: (i32, i32, i32)) -> bool ! Thrown {
+    let state = try state_in(mut vm, world, at)
+    let name = block_table(mut vm).value.name_of(state)
+    return vm.host.bags.is_tagged("block", "minecraft:pale_oak_logs", name)
+}
+
+// Hives, whose bees come out at once.
+
+/// What a bee leaves outside when it goes in.
+const LEFT_OUTSIDE: str = #"
+    Air drop_chances equipment Brain CanPickUpLoot DeathTime fall_distance FallFlying Fire HurtByTimestamp HurtTime
+    LeftHanded Motion NoGravity OnGround PortalCooldown Pos Rotation sleeping_pos CannotEnterHiveTicks
+    TicksSincePollination CropsGrownSincePollination hive_pos Passengers leash UUID
+"#
+
+/// Lets all of them out in front, where that's free, and says which came.
+//@ org/bukkit/block/EntityBlockStorage.releaseEntities()Ljava/util/List;
+pub fn release_bees(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try placed_in(mut vm, this)
+    var out: List<Ref> = []
+    var data = (try tile_there(vm, this)) else return vm.new_list(out)
+    let bees = listed_tags(tag_in(data, "bees"))
+    let (dx, dy, dz) = WAYS[try facing(mut vm, this)]
+    let (x, y, z) = try position(vm, this)
+    let front = try state_in(mut vm, world, (x + dx, y + dy, z + dz))
+    if bees.is_empty() or not state_facts(mut vm).value.is(front, NO_COLLISION) {
+        return vm.new_list(out)
+    }
+    // Out of the hive first, so nothing a listener does finds them there as well.
+    _ = data.remove("bees")
+    try write_there(mut vm, this, data)
+    for each in bees {
+        let had = compound(tag_in(compound(some(each.copy())), "entity_data"))
+        let kind = text_in(had, "id") ?? "minecraft:bee"
+        var tag: LinkedMap<String, Tag> = LinkedMap()
+        for (name, value) in had {
+            if name != "id" and not LEFT_OUTSIDE.split_whitespace().any(|word| word == name) {
+                tag.insert(name.copy(), value.copy())
+            }
+        }
+        // A grown bee is 0.7 wide and 0.6 high, a young one half of it.
+        let size = if int_in(had, "Age", 0) < 0 { 0.5 } else { 1.0 }
+        let far = 0.55 + 0.35 * size
+        let place = Place {
+            world: try id_of(vm, world),
+            x: f64(x) + 0.5 + f64(dx) * far,
+            y: f64(y) + 0.5 - 0.3 * size,
+            z: f64(z) + 0.5 + f64(dz) * far,
+            yaw: 0.0,
+            pitch: 0.0,
+        }
+        let bee = try spawn_one(mut vm, kind, place, Tag.Compound(tag), NULL, NULL)
+        if bee != NULL and try is_in_world(mut vm, bee) {
+            out.push(bee)
+        }
+    }
+    return vm.new_list(out)
+}
+
+/// Puts one that's in the world into the hive this holds. The block has it once the state is updated.
+//@ org/bukkit/block/EntityBlockStorage.addEntity(Lorg/bukkit/entity/Entity;)V
+pub fn add_bee(vm: mut Vm, this: Ref, who: Ref) ! Thrown {
+    try need(mut vm, who, "Entity must not be null")
+    _ = try placed_in(mut vm, this)
+    if not vm.is_a(who, CRAFT_ENTITY) or vm.is_a(who, CRAFT_PLAYER) or not try is_in_world(mut vm, who) {
+        return
+    }
+    let had = compound(some(try snapshots.whole(mut vm, who)))
+    var kept: LinkedMap<String, Tag> = LinkedMap()
+    for (name, value) in had {
+        if not LEFT_OUTSIDE.split_whitespace().any(|word| word == name) {
+            kept.insert(name.copy(), value.copy())
+        }
+    }
+    var one: LinkedMap<String, Tag> = LinkedMap()
+    one.insert("entity_data", Tag.Compound(kept))
+    one.insert("ticks_in_hive", Tag.Int(0))
+    one.insert("min_ticks_in_hive", Tag.Int(if int_in(had, "HasNectar", 0) != 0 { 2400 } else { 600 }))
+    var bees = listed_tags(try field(vm, this, "bees"))
+    bees.push(Tag.Compound(one))
+    try put_field(mut vm, this, "bees", some(Tag.List(bees)))
+    try remove(mut vm, who)
+}
+
+// Beacons.
+
+/// The players it reaches now, up to the top of the world.
+//@ org/bukkit/block/Beacon.getEntitiesInRange()Ljava/util/Collection;
+pub fn entities_in_range(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try placed_in(mut vm, this)
+    var out: List<Ref> = []
+    let data = (try tile_there(vm, this)) else return vm.new_list(out)
+    let range = range_in(data)
+    let (x, y, z) = try position(vm, this)
+    for who in everyone(mut vm) {
+        let at = try get_location(mut vm, who)
+        if (try world_of(mut vm, at)) != world {
+            continue
+        }
+        let (px, py, pz) = try spot(vm, at)
+        let is_near = px + 0.3 > f64(x) - range and px - 0.3 < f64(x) + 1.0 + range and pz + 0.3 > f64(z) - range and pz - 0.3 < f64(z) + 1.0 + range
+        if is_near and py + 1.8 > f64(y) - range {
+            out.push(who)
+        }
+    }
+    return vm.new_list(out)
+}

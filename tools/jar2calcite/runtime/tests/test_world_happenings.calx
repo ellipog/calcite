@@ -1,0 +1,364 @@
+// The events of raids, borders, the difficulty and searches for structures, brought with the fields the
+// server gives them: what plugins see of each, and what the server's told back.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.border_events
+import jrt.brigadier.{source_executor, source_sender}
+import jrt.classes.{BORDER_CHANGE_TYPE, EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, RAID_FINISH_EVENT, RAID_SPAWN_WAVE_EVENT, RAID_STOP_EVENT, RAID_TRIGGER_EVENT, STRUCTURES_LOCATED, STRUCTURES_LOCATE_EVENT, WORLD_BORDER_BOUNDS_CHANGE_EVENT, WORLD_BORDER_BOUNDS_CHANGE_FINISH_EVENT, WORLD_BORDER_CENTER_CHANGE_EVENT, WORLD_DIFFICULTY_CHANGE_EVENT}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.happenings.{Happening, Reply}
+import jrt.iterators.{elements}
+import jrt.locations.{new_location, spot}
+import jrt.object.{hash_of, same, text_of}
+import jrt.plugins
+import jrt.positions.{block_position}
+import jrt.raid_events
+import jrt.raids
+import jrt.searches
+import jrt.structures.{structure_constant}
+import jrt.vm.{Vm}
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag, parse_snbt}
+
+const PLUGIN_YML: str = ##"
+    name: Happenings
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    raids_go()
+    borders()
+    border_parts()
+    difficulties()
+    searched()
+    searched_here()
+    println("world happenings: all passed")
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    return vm
+}
+
+/// Listens to each of `classes` with `run`, which is every listener's from then on.
+fn listen(vm: mut Vm, classes: List<i32>, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
+    vm.hooks.execute_event = run
+    let name = vm.new_text("Happenings")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    for class in classes {
+        let kind = vm.class_object(class)
+        let listener = vm.new_object(OBJECT)
+        let executor = vm.new_object(OBJECT)
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.map(|l| l.replace("CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\}", "Ann"))
+    vm.host.done.clear()
+    return all
+}
+
+fn happens(fields: List<(str, Tag)>) -> Happening {
+    var all = LinkedMap<String, Tag>()
+    all.insert("world", Tag.Long(2000001))
+    for (name, to) in fields {
+        all.insert(String(name), to.copy())
+    }
+    return Happening { fields: all }
+}
+
+fn ask(vm: mut Vm, run: fn(mut Vm, Happening, mut Reply), fields: List<(str, Tag)>) -> Reply {
+    var reply = Reply()
+    run(mut vm, happens(fields), mut reply)
+    return reply
+}
+
+fn word(text: str) -> Tag {
+    return Tag.String(String(text))
+}
+
+fn id_of(vm: Vm) -> Tag {
+    let id = vm.host.players[0].id
+    return Tag.IntArray([i32.wrap(id.most >> 32), i32.wrap(id.most), i32.wrap(id.least >> 32), i32.wrap(id.least)])
+}
+
+fn ann(vm: Vm) -> Tag {
+    var who = LinkedMap<String, Tag>()
+    who.insert("uuid", id_of(vm))
+    return Tag.Compound(who)
+}
+
+fn class_said(vm: Vm, event: Ref) -> String {
+    let full = vm.class_name(vm.class_of(event)!)
+    let parts = full.split(".")
+    return parts[parts.len() - 1].copy()
+}
+
+fn check(got: List<String>, want: List<str>) {
+    for i in 0..got.len().max(want.len()) {
+        let a = if i < got.len() { got[i].copy() } else { "nothing" }
+        let b = if i < want.len() { want[i] } else { "nothing" }
+        assert(a == b, "line {i} is {a} and not {b}")
+    }
+}
+
+fn on_cancel(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try events.set_cancelled(mut vm, event, true)
+}
+
+// Raids.
+
+fn on_raid(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let raid = vm.peek_r(event, 2)
+    var out: List<String> = [class_said(vm, event), "{try raids.get_id(vm, raid)}"]
+    for i in 3usize..(if vm.is_a(event, RAID_SPAWN_WAVE_EVENT) { 5 } else { 4 }) {
+        let o = vm.peek_r(event, i)
+        if vm.is_a(event, RAID_STOP_EVENT) or vm.is_a(event, RAID_TRIGGER_EVENT) or (i == 3 and vm.is_a(event, RAID_SPAWN_WAVE_EVENT)) {
+            out.push(try text_of(mut vm, o))
+        } else {
+            for one in try elements(mut vm, o) {
+                out.push(try text_of(mut vm, one))
+            }
+        }
+    }
+    vm.host.done.push(out.join(" "))
+}
+
+fn raids_go() {
+    var vm = server()
+    listen(mut vm, [RAID_TRIGGER_EVENT, RAID_SPAWN_WAVE_EVENT, RAID_FINISH_EVENT, RAID_STOP_EVENT], on_raid)
+    let raid = parse_snbt("\{raid: 7, status: \"ongoing\", waves: 5\}")!
+    let base: List<(str, Tag)> = [("raid", raid.copy()), ("reason", word(""))]
+    var trigger = base.copy()
+    trigger.push(("what", word("trigger")))
+    trigger.push(("actor", ann(vm)))
+    assert(ask(mut vm, raid_events.raid_changes, trigger).cancelled == none, "a raid may come")
+    // A test's raider is the player, by their handle.
+    var wave = base.copy()
+    wave.push(("what", word("wave")))
+    wave.push(("raiders", Tag.List([Tag.Long(1000001), Tag.Long(99)])))
+    wave.push(("leader", Tag.Long(1000001)))
+    _ = ask(mut vm, raid_events.raid_changes, wave)
+    var led_by_none = base.copy()
+    led_by_none.push(("what", word("wave")))
+    led_by_none.push(("raiders", Tag.List([])))
+    _ = ask(mut vm, raid_events.raid_changes, led_by_none)
+    for winners in [Tag.List([id_of(vm)]), Tag.List([])] {
+        var finish = base.copy()
+        finish.push(("what", word("finish")))
+        finish.push(("winners", winners.copy()))
+        _ = ask(mut vm, raid_events.raid_changes, finish)
+    }
+    for reason in ["finished", "not_in_village", "rule"] {
+        _ = ask(mut vm, raid_events.raid_changes, [("raid", raid.copy()), ("what", word("stop")), ("reason", word(reason))])
+    }
+    check(done(mut vm), [
+        "RaidTriggerEvent 7 Ann",
+        "RaidSpawnWaveEvent 7 Ann Ann",
+        "RaidSpawnWaveEvent 7 null",
+        "RaidFinishEvent 7 Ann",
+        "RaidFinishEvent 7",
+        "RaidStopEvent 7 FINISHED",
+        "RaidStopEvent 7 NOT_IN_VILLAGE",
+    ])
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, raid_events.raid_changes, trigger).cancelled == some(true), "a raid that doesn't come")
+}
+
+// Borders.
+
+fn at(x: f64, z: f64) -> Tag {
+    return Tag.List([Tag.Double(x), Tag.Double(0.0), Tag.Double(z)])
+}
+
+fn moved(what: str, was: f64, size: f64, ticks: i64) -> List<(str, Tag)> {
+    return [("what", word(what)), ("was", Tag.Double(was)), ("size", Tag.Double(size)), ("ticks", Tag.Long(ticks)), ("from", at(0.0, 0.0)), ("to", at(8.5, -3.0))]
+}
+
+fn on_border(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    var out: List<String> = [class_said(vm, event)]
+    if vm.is_a(event, WORLD_BORDER_CENTER_CHANGE_EVENT) {
+        for i in [3usize, 4usize] {
+            let (x, y, z) = try spot(vm, vm.peek_r(event, i))
+            out.push("{x},{y},{z}")
+        }
+    } else if vm.is_a(event, WORLD_BORDER_BOUNDS_CHANGE_EVENT) {
+        let kind = vm.peek_r(event, 3)
+        out.push(try text_of(mut vm, kind))
+        out.push("{vm.peek_d(event, 2)} to {vm.peek_d(event, 3)} in {vm.peek_l(event, 4)}, {try border_events.get_millis(vm, event)} ms")
+    } else {
+        out.push("{vm.peek_d(event, 2)} to {vm.peek_d(event, 3)} in {vm.peek_d(event, 4)} ms")
+    }
+    vm.host.done.push(out.join(" "))
+}
+
+fn on_border_other(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, WORLD_BORDER_CENTER_CHANGE_EVENT) {
+        let there = new_location(mut vm, NULL, (5.0, 70.0, 6.0), 0.0, 0.0)
+        try border_events.set_center(mut vm, event, there)
+        return
+    }
+    try border_events.set_new_size(mut vm, event, 0.25)
+    try border_events.set_millis(mut vm, event, 3000)
+}
+
+fn borders() {
+    var vm = server()
+    listen(mut vm, [WORLD_BORDER_BOUNDS_CHANGE_EVENT, WORLD_BORDER_BOUNDS_CHANGE_FINISH_EVENT, WORLD_BORDER_CENTER_CHANGE_EVENT], on_border)
+    for move in [moved("size", 100.0, 50.0, 0), moved("size", 100.0, 50.0, 40), moved("finish", 100.0, 50.0, 40), moved("center", 100.0, 100.0, 0)] {
+        assert(ask(mut vm, border_events.border_changes, move).cancelled == none, "it goes on")
+    }
+    check(done(mut vm), [
+        "WorldBorderBoundsChangeEvent INSTANT_MOVE 100.0 to 50.0 in 0, 0 ms",
+        "WorldBorderBoundsChangeEvent STARTED_MOVE 100.0 to 50.0 in 40, 2000 ms",
+        "WorldBorderBoundsChangeFinishEvent 100.0 to 50.0 in 2000.0 ms",
+        "WorldBorderCenterChangeEvent 0.0,0.0,0.0 8.5,0.0,-3.0",
+    ])
+    vm.hooks.execute_event = on_border_other
+    let size = ask(mut vm, border_events.border_changes, moved("size", 100.0, 50.0, 0))
+    assert(size.changes == [("size", Tag.Double(1.0)), ("ticks", Tag.Long(60))], "another size: {size.changes}")
+    let center = ask(mut vm, border_events.border_changes, moved("center", 100.0, 100.0, 0))
+    assert(center.changes == [("to", at(5.0, 6.0))], "another center: {center.changes}")
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, border_events.border_changes, moved("size", 100.0, 50.0, 0)).cancelled == some(true), "it stays")
+    assert(ask(mut vm, border_events.border_changes, moved("center", 100.0, 50.0, 0)).cancelled == some(true), "it stays there")
+}
+
+/// One a plugin makes itself.
+fn border_parts() {
+    var vm = server()
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let event = vm.new_object(WORLD_BORDER_BOUNDS_CHANGE_EVENT)
+    let kind = known(mut vm, BORDER_CHANGE_TYPE, "STARTED_MOVE")
+    border_events.init_bounds(mut vm, event, world, NULL, kind, 10.0, 20.0, 40)!
+    border_events.set_ticks(mut vm, event, 0)!
+    let instant = vm.peek_r(event, 3)
+    assert(text_of(mut vm, instant)! == "INSTANT_MOVE", "at once")
+    border_events.set_millis(mut vm, event, 120)!
+    assert(border_events.get_millis(vm, event)! == 100, "whole ticks")
+    let done_one = vm.new_object(WORLD_BORDER_BOUNDS_CHANGE_FINISH_EVENT)
+    border_events.init_finish(mut vm, done_one, world, NULL, 1.0, 2.0, 3.0)!
+    assert(vm.peek_d(done_one, 4) == 3.0, "how long it took")
+}
+
+// The difficulty.
+
+fn on_difficulty(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let source = vm.peek_r(event, 2)
+    let now = vm.peek_r(event, 3)
+    var by = String("nobody")
+    if source != NULL {
+        let sender = try source_sender(vm, source)
+        let runs = try source_executor(vm, source)
+        by = "{try text_of(mut vm, sender)} as {try text_of(mut vm, runs)}"
+    }
+    let said = try text_of(mut vm, now)
+    vm.host.done.push("{said} by {by}")
+}
+
+fn difficulties() {
+    var vm = server()
+    listen(mut vm, [WORLD_DIFFICULTY_CHANGE_EVENT], on_difficulty)
+    let who = ann(vm)
+    border_events.difficulty_changes(mut vm, happens([("difficulty", Tag.Int(3)), ("reason", word("command")), ("actor", who)]))
+    border_events.difficulty_changes(mut vm, happens([("difficulty", Tag.Int(0)), ("reason", word("plugin"))]))
+    check(done(mut vm), ["HARD by Ann as Ann", "PEACEFUL by nobody"])
+}
+
+// Searches.
+
+fn on_search(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (x, y, z) = try spot(vm, vm.peek_r(event, 2))
+    let list = vm.peek_r(event, 4)
+    var names: List<String> = []
+    for one in try elements(mut vm, list) {
+        names.push(try text_of(mut vm, one))
+    }
+    vm.host.done.push("{x},{y},{z} {names.len()} {names[0]} {vm.peek_i(event, 2)} {vm.peek_i(event, 3)}")
+}
+
+fn igloos(vm: mut Vm) -> Ref ! Thrown {
+    let igloo = try structure_constant(mut vm, "IGLOO")
+    return vm.new_list([igloo])
+}
+
+fn on_search_other(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let list = try igloos(mut vm)
+    vm.put_r(event, 4, list)
+    vm.put_i(event, 2, 9)
+    vm.put_i(event, 3, 1)
+}
+
+fn on_search_found(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let result = vm.new_object(STRUCTURES_LOCATED)
+    let there = block_position(mut vm, 5, 6, 7)
+    let igloo = try structure_constant(mut vm, "IGLOO")
+    try searches.init_located(mut vm, result, there, igloo)
+    vm.put_r(event, 3, result)
+}
+
+const FROM: [i32; 3] = [16, 64, -16]
+
+fn searched() {
+    var vm = server()
+    listen(mut vm, [STRUCTURES_LOCATE_EVENT], on_search)
+    let asks: List<(str, Tag)> = [("from", Tag.IntArray(FROM.to_list())), ("structures", Tag.List([word("minecraft:village_plains"), word("minecraft:village_desert")])), ("radius", Tag.Int(100))]
+    let left = ask(mut vm, searches.locates, asks)
+    assert(left.cancelled == none and left.changes.is_empty(), "a search left alone: {left.changes}")
+    let said = done(mut vm)
+    assert(said.len() == 1 and said[0].starts_with("16.0,64.0,-16.0 2 ") and said[0].ends_with(" 100 0"), "{said}")
+    vm.hooks.execute_event = on_search_other
+    let other = ask(mut vm, searches.locates, asks)
+    assert(other.changes == [("structures", Tag.List([word("minecraft:igloo")])), ("radius", Tag.Int(9))], "another search: {other.changes}")
+    vm.hooks.execute_event = on_search_found
+    let found = ask(mut vm, searches.locates, asks)
+    let answer = parse_snbt("\{structure: \"minecraft:igloo\", pos: [I; 5, 6, 7]\}")!
+    assert(found.changes.len() == 1 and found.changes[0].1.to_snbt() == answer.to_snbt(), "what's found: {found.changes}")
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, searches.locates, asks).cancelled == some(true), "a search for nothing")
+}
+
+/// A plugin's own search is told of too.
+fn searched_here() {
+    var vm = server()
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let from = new_location(mut vm, world, (0.5, 64.0, 0.5), 0.0, 0.0)
+    let village = structure_constant(mut vm, "VILLAGE_PLAINS")!
+    listen(mut vm, [STRUCTURES_LOCATE_EVENT], on_search_other)
+    assert(searches.locate_structure(mut vm, world, from, village, 5, false)! == NULL, "none was found")
+    let said = done(mut vm)
+    assert(said.len() == 1 and said[0].contains("minecraft:igloo") and said[0].contains("radius:9") and said[0].contains("unexplored:1b"), "{said}")
+    vm.hooks.execute_event = on_search_found
+    let found = searches.locate_structure(mut vm, world, from, village, 5, false)!
+    assert(found != NULL and done(mut vm).is_empty(), "the server isn't asked")
+    vm.hooks.execute_event = on_cancel
+    assert(searches.locate_structure(mut vm, world, from, village, 5, false)! == NULL and done(mut vm).is_empty(), "nothing's found")
+    // The record.
+    let igloo = structure_constant(mut vm, "IGLOO")!
+    var two: List<Ref> = []
+    for _ in 0..2 {
+        let there = block_position(mut vm, 5, 6, 7)
+        let one = vm.new_object(STRUCTURES_LOCATED)
+        searches.init_located(mut vm, one, there, igloo)!
+        two.push(one)
+    }
+    assert(same(mut vm, two[0], two[1])!, "two alike")
+    assert(hash_of(mut vm, two[0])! == hash_of(mut vm, two[1])!, "of one hash")
+    let text = text_of(mut vm, two[0])!
+    assert(text.starts_with("Result[pos=") and text.contains(", structure="), text)
+    assert(not same(mut vm, two[0], igloo)!, "and something else")
+    let place = searches.located_place(mut vm, two[0])!
+    assert(spot(vm, place)! == (5.0, 6.0, 7.0), "where")
+}

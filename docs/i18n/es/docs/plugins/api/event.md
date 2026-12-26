@@ -149,3 +149,22 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 Resultado: [`enum:EventFlag`](types.md#eventflag). Los bits de `EventFlag`.
+
+## event_levels
+
+Indica en cuáles de los seis niveles de `EventLevel` oye el plugin un evento integrado al que está suscrito, en lugar de las prioridades de `event_subscribe`. Vale desde que termina la llamada, también con el servidor en marcha, y con un conjunto vacío no se llama al plugin para ese evento. Dentro de un nivel, los manejadores van en el orden en que llegaron. `early`, `normal` y `late` son los mismos que en `Priority`, y `observe` va después de los seis. Cada llamada dice para qué niveles es: su destino es el ID del evento más el conjunto por 2^40. Los niveles seguidos sin nadie más que escuche entre ellos llegan en una sola llamada. Un manejador `@on` del evento se llama para cada una de ellas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 657 | 1.27 | region, global, net, server, live | `events` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `event` | `event` | El ID del evento. Un evento propio de un plugin devuelve `bad_argument`, y uno al que el plugin no está suscrito, `not_found`. |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | Los bits de `EventLevel`, 0 para ninguno. Otros bits devuelven `bad_argument`. |
+
+Devuelve 0 si la operación se completa correctamente.

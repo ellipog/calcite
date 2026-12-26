@@ -1,0 +1,500 @@
+module tools.jar2calcite.rewrites
+
+import tools.jar2calcite.bytecode.{INVOKEVIRTUAL, decode}
+import tools.jar2calcite.classfile.{ClassFile, Const}
+
+// Libraries that do something a converted plugin can't, or needn't, with a method of theirs written anew where their
+// classes are read. Each is recognised by the ends of its classes' names, since plugins move libraries to packages
+// of their own.
+//
+// - jar-relocator, which a plugin that downloads its libraries as it runs gives each of them to, to rename their
+//   packages. It reads every class of a library with ASM and writes it again. In a converted plugin the classes come
+//   from the converter, renamed already, and all that counts of the jar it writes are its classes' names. So a class
+//   goes into that jar under its new name with the bytes it had, which takes a few thousandths of the time and leaves
+//   ASM out.
+// - OkHttp, which speaks HTTP over sockets it encrypts itself, and Calcite has no encrypted sockets for plugins. The
+//   last two of the steps each of its requests goes through connect to the server and exchange the bytes. Here the
+//   first of them does nothing and the second gives the request to Calcite, as `java.net.http` does. Everything
+//   before them is OkHttp's own: interceptors, redirects, compressed answers, its cache and its threads.
+// - argon2-jvm, which hashes passwords with the C library of Argon2 and calls that through JNA. Its three methods that
+//   do so ask the one in Calx instead, and its list of kinds is made without JNA's numbers. What it has for the C
+//   library's whole context, `hashAdvanced` and the like, stays as it was and throws as it's called.
+// - Bouncy Castle's Argon2, which is Java and works as it is, but a hash with 64 MiB takes longer converted than a plugin
+//   may take for a call. Its method that makes the hash asks the one in Calx too.
+// - BCrypt of at.favre.lib's, Bouncy Castle's and jBCrypt, for the same reason, and Bouncy Castle's PBKDF2.
+
+// And one that Paper does itself as it loads a plugin: Bukkit had a `Consumer` of its own before Java's took its place,
+// and a call of the API that has the old one in its parameters is the one with Java's.
+
+const CONNECTS: str = "internal/connection/ConnectInterceptor"
+const CALLS: str = "internal/http/CallServerInterceptor"
+const HASHES: str = "argon2/BaseArgon2"
+const KINDS: str = "argon2/Argon2Factory$Argon2Types"
+const GENERATES: str = "crypto/generators/Argon2BytesGenerator"
+const BLOWFISH: [str; 3] = ["crypto/bcrypt/BCryptOpenBSDProtocol", "crypto/generators/BCrypt", "bcrypt/BCrypt"]
+const STRETCHES: str = "crypto/generators/PKCS5S2ParametersGenerator"
+
+const NOP: u8 = 0x00
+const ACONST_NULL: u8 = 0x01
+const ICONST_0: u8 = 0x03
+const LCONST_1: u8 = 0x0A
+const ICONST_1: u8 = 0x04
+const ICONST_2: u8 = 0x05
+const SIPUSH: u8 = 0x11
+const ILOAD: u8 = 0x15
+const ALOAD: u8 = 0x19
+const ILOAD_1: u8 = 0x1B
+const ILOAD_2: u8 = 0x1C
+const ILOAD_3: u8 = 0x1D
+const LLOAD_1: u8 = 0x1F
+const ALOAD_0: u8 = 0x2A
+const ALOAD_1: u8 = 0x2B
+const ALOAD_2: u8 = 0x2C
+const ALOAD_3: u8 = 0x2D
+const ISTORE: u8 = 0x36
+const ASTORE: u8 = 0x3A
+const ASTORE_2: u8 = 0x4D
+const ASTORE_3: u8 = 0x4E
+const AASTORE: u8 = 0x53
+const POP: u8 = 0x57
+const DUP: u8 = 0x59
+const IADD: u8 = 0x60
+const IMUL: u8 = 0x68
+const LSHL: u8 = 0x79
+const IINC: u8 = 0x84
+const IF_ICMPGE: u8 = 0xA2
+const GOTO: u8 = 0xA7
+const IRETURN: u8 = 0xAC
+const ARETURN: u8 = 0xB0
+const RETURN: u8 = 0xB1
+const GETSTATIC: u8 = 0xB2
+const GETFIELD: u8 = 0xB4
+const INVOKESPECIAL: u8 = 0xB7
+const INVOKESTATIC: u8 = 0xB8
+const INVOKEINTERFACE: u8 = 0xB9
+const NEW: u8 = 0xBB
+const ANEWARRAY: u8 = 0xBD
+const IFNULL: u8 = 0xC6
+
+/// `c` as it was, unless it's one of the classes above.
+pub fn rewritten(given: own ClassFile) -> ClassFile {
+    let c = with_todays_consumer(given)
+    if c.name.ends_with("jarrelocator/JarRelocatorTask") {
+        return without_rewriting(c)
+    }
+    if c.name.ends_with(CONNECTS) {
+        let okhttp = c.name.trim_suffix(CONNECTS).copy()
+        return without_connecting(c, okhttp)
+    }
+    if c.name.ends_with(CALLS) {
+        let okhttp = c.name.trim_suffix(CALLS).copy()
+        return over_the_servers_http(c, okhttp)
+    }
+    if c.name.ends_with(HASHES) {
+        let its = c.name.trim_suffix("BaseArgon2").copy()
+        return hashing_here(c, its)
+    }
+    if c.name.ends_with(KINDS) {
+        return without_numbers(c)
+    }
+    if c.name.ends_with(GENERATES) {
+        let its = c.name.trim_suffix("generators/Argon2BytesGenerator").copy()
+        return generating_here(c, its)
+    }
+    if BLOWFISH.any(|n| c.name.ends_with(n)) {
+        return with_its_blowfish(c)
+    }
+    if c.name.ends_with(STRETCHES) {
+        let its = c.name.trim_suffix("generators/PKCS5S2ParametersGenerator").copy()
+        return stretching_here(c, its)
+    }
+    return c
+}
+
+const OLD_CONSUMER: str = "Lorg/bukkit/util/Consumer;"
+
+fn with_todays_consumer(c: own ClassFile) -> ClassFile {
+    if not c.consts.value.any(|k| if let Utf8(t) = k { t.starts_with("(") and t.contains(OLD_CONSUMER) } else { false }) {
+        return c
+    }
+    var all = c.consts.value.copy()
+    for i in 0..all.len() {
+        let (owner, pair, is_interface) = match all[i] {
+            Method(o, p) => (o, p, false),
+            InterfaceMethod(o, p) => (o, p, true),
+            _ => continue,
+        }
+        let (name, desc) = todays_call(all, owner, pair) else continue
+        // The pair can be another class's method's too, so it gets one of its own.
+        all.push(Const.Utf8(desc))
+        all.push(Const.NameAndType(name, all.len() - 1))
+        let its = all.len() - 1
+        all[i] = if is_interface { Const.InterfaceMethod(owner, its) } else { Const.Method(owner, its) }
+    }
+    var out = c
+    out.consts = Shared(all)
+    return out
+}
+
+// The place of the name of a method of the API's, and what it takes now, if it took the old one.
+fn todays_call(all: List<Const>, owner: usize, pair: usize) -> (usize, String)? {
+    let Class(at) = all[owner] else return none
+    let Utf8(of) = all[at] else return none
+    let NameAndType(name, kind) = all[pair] else return none
+    let Utf8(desc) = all[kind] else return none
+    if not of.starts_with("org/bukkit/") or not desc.contains(OLD_CONSUMER) {
+        return none
+    }
+    return some((name, desc.replace(OLD_CONSUMER, "Ljava/util/function/Consumer;")))
+}
+
+/// The code of a method as it's written, and its class's constants with those it needs.
+struct Writer {
+    consts: List<Const>
+    bytes: List<u8> = []
+}
+
+impl Writer {
+    fn constant(mut self, v: own Const) -> usize {
+        self.consts.push(v)
+        return self.consts.len() - 1
+    }
+
+    fn class(mut self, name: String) -> usize {
+        let text = self.constant(Const.Utf8(name.copy()))
+        return self.constant(Const.Class(text))
+    }
+
+    fn pair(mut self, name: String, desc: String) -> usize {
+        let first = self.constant(Const.Utf8(name.copy()))
+        let second = self.constant(Const.Utf8(desc.copy()))
+        return self.constant(Const.NameAndType(first, second))
+    }
+
+    fn op(mut self, all: List<u8>) {
+        self.bytes.extend(all)
+    }
+
+    fn two(mut self, v: usize) {
+        self.bytes.push(u8.wrap(v >> 8))
+        self.bytes.push(u8.wrap(v))
+    }
+
+    fn named(mut self, op: u8, class: String) {
+        let at = self.class(class)
+        self.bytes.push(op)
+        self.two(at)
+    }
+
+    fn call(mut self, op: u8, owner: String, name: String, desc: String) {
+        let class = self.class(owner)
+        let pair = self.pair(name, desc)
+        let at = self.constant(match op {
+            GETSTATIC | GETFIELD => Const.Field(class, pair),
+            INVOKEINTERFACE => Const.InterfaceMethod(class, pair),
+            _ => Const.Method(class, pair),
+        })
+        self.bytes.push(op)
+        self.two(at)
+        // Java has two more bytes in the call of an interface's method. None here has an argument that counts as two.
+        if op == INVOKEINTERFACE {
+            self.bytes.extend([1 + u8.wrap(desc.find(")")! - 1).min(1), 0])
+        }
+    }
+
+    // A jump to a place that comes later, which `land` gives it.
+    fn jump(mut self, op: u8) -> usize {
+        self.bytes.extend([op, 0, 0])
+        return self.bytes.len() - 3
+    }
+
+    fn land(mut self, from: usize) {
+        let by = self.bytes.len() - from
+        self.bytes[from + 1] = u8.wrap(by >> 8)
+        self.bytes[from + 2] = u8.wrap(by)
+    }
+
+    fn back(mut self, to: usize) {
+        let by = 65536 - (self.bytes.len() - to)
+        self.bytes.push(GOTO)
+        self.two(by)
+    }
+}
+
+// `c` with this for the code of its method `i`.
+fn with_code(c: own ClassFile, i: usize, w: Writer, locals: usize) -> ClassFile {
+    let had = c.methods[i].code.copy() else return c
+    var code = had
+    code.bytes = w.bytes.copy()
+    code.handlers = []
+    code.max_locals = code.max_locals.max(locals)
+    var out = c
+    out.methods[i].code = some(code)
+    out.consts = Shared(w.consts.copy())
+    return out
+}
+
+fn without_rewriting(c: own ClassFile) -> ClassFile {
+    let i = c.find_method("processClass", "(Ljava/lang/String;Ljava/io/InputStream;)V") else return c
+    let code = c.methods[i].code.copy() else return c
+    let ok(all) = decode(code.bytes) else return c
+    // It has the class's bytes once the writer gives them.
+    var end: usize? = none
+    for x in all {
+        if x.op == INVOKEVIRTUAL {
+            if let ok(called) = c.member(usize.wrap(x.a)) {
+                if called.name == "toByteArray" and called.desc == "()[B" and called.owner.ends_with("asm/ClassWriter") {
+                    end = some(usize.wrap(x.next))
+                }
+            }
+        }
+    }
+    let from = end else return c
+    var w = Writer { consts: c.consts.value.copy() }
+    // Nothing before that is used after it, so the bytes there can be anything as long: they read the stream it has.
+    w.op([ALOAD_2])
+    w.call(INVOKEVIRTUAL, "java/io/InputStream", "readAllBytes", "()[B")
+    while w.bytes.len() < from {
+        w.op([NOP])
+    }
+    w.op(code.bytes[from..])
+    return with_code(c, i, w, 0)
+}
+
+// `calcite.Argon2`, which is in the library, has the C library's work. `its` is the package of argon2-jvm.
+fn hashing_here(c: own ClassFile, its: String) -> ClassFile {
+    let made = c.find_method("hashBytes", "(III[B[B)Ljava/lang/String;") else return c
+    let raw = c.find_method("rawHashBytes", "(III[B[BI)[B") else return c
+    let checks = c.find_method("verifyBytes", "(Ljava/lang/String;[B)Z") else return c
+    if c.find_method("getDefaultHashLength", "()I") == none or c.find_method("getType", "()L{its}Argon2Factory$Argon2Types;") == none {
+        return c
+    }
+    let base = c.name.copy()
+    let kinds = "{its}Argon2Factory$Argon2Types"
+    let here = "calcite/Argon2"
+    var w = Writer { consts: c.consts.value.copy() }
+    w.op([ALOAD_0])
+    w.call(INVOKEVIRTUAL, base, "getType", "()L{kinds};")
+    w.call(INVOKEVIRTUAL, kinds, "ordinal", "()I")
+    let kind = w.bytes.copy()
+    w.op([ILOAD_1, ILOAD_2, ILOAD_3, ALOAD, 4, ALOAD, 5, ALOAD_0])
+    w.call(INVOKEVIRTUAL, base, "getDefaultHashLength", "()I")
+    w.call(INVOKESTATIC, here, "text", "(IIII[B[BI)Ljava/lang/String;")
+    w.op([ARETURN])
+    var out = with_code(c, made, w, 6)
+    w.bytes = kind.copy()
+    w.op([ILOAD_1, ILOAD_2, ILOAD_3, ALOAD, 4, ALOAD, 5, ILOAD, 6])
+    w.call(INVOKESTATIC, here, "hash", "(IIII[B[BI)[B")
+    w.op([ARETURN])
+    out = with_code(out, raw, w, 7)
+    w.bytes = kind.copy()
+    w.op([ALOAD_1, ALOAD_2])
+    w.call(INVOKESTATIC, here, "check", "(ILjava/lang/String;[B)Z")
+    w.op([IRETURN])
+    return with_code(out, checks, w, 3)
+}
+
+// The kinds' own numbers for the C library, which are JNA's, aren't needed then.
+fn without_numbers(c: own ClassFile) -> ClassFile {
+    let i = c.find_method("<init>", "(Ljava/lang/String;II)V") else return c
+    var w = Writer { consts: c.consts.value.copy() }
+    w.op([ALOAD_0, ALOAD_1, ILOAD_2])
+    w.call(INVOKESPECIAL, "java/lang/Enum", "<init>", "(Ljava/lang/String;I)V")
+    w.op([RETURN])
+    return with_code(c, i, w, 4)
+}
+
+// `calcite.Argon2` makes the hash, from what the generator was given. `its` is Bouncy Castle's package `crypto`.
+fn generating_here(c: own ClassFile, its: String) -> ClassFile {
+    let i = c.find_method("generateBytes", "([B[BII)I") else return c
+    let costs = "{its}params/Argon2Parameters"
+    if not c.fields.any(|f| f.name == "parameters" and f.desc == "L{costs};") {
+        return c
+    }
+    let base = c.name.copy()
+    var w = Writer { consts: c.consts.value.copy() }
+    for name in ["getType", "getVersion", "getMemory", "getIterations", "getLanes"] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, base, "parameters", "L{costs};")
+        w.call(INVOKEVIRTUAL, costs, name, "()I")
+    }
+    w.op([ALOAD_1])
+    for name in ["getSalt", "getSecret", "getAdditional"] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, base, "parameters", "L{costs};")
+        w.call(INVOKEVIRTUAL, costs, name, "()[B")
+    }
+    w.op([ILOAD, 4])
+    w.call(INVOKESTATIC, "calcite/Argon2", "tag", "(IIIII[B[B[B[BI)[B")
+    w.op([ICONST_0, ALOAD_2, ILOAD_3, ILOAD, 4])
+    w.call(INVOKESTATIC, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V")
+    w.op([ILOAD, 4, IRETURN])
+    return with_code(c, i, w, 5)
+}
+
+// `calcite.BCrypt` makes the 24 bytes of the hash, from the password, the salt and how many times. Everything around
+// that is the library's own: what the hash looks like, what's before it, and how it takes a long password.
+fn with_its_blowfish(c: own ClassFile) -> ClassFile {
+    // Which method it is, where its password and salt are, and how it counts.
+    let ways: List<(str, str, List<u8>)> = [
+        ("cryptRaw", "(J[B[B)[B", [ALOAD, 4, ALOAD_3, LLOAD_1]),
+        ("deriveRawKey", "(I[B[B)[B", [ALOAD_3, ALOAD_2, LCONST_1, ILOAD_1, LSHL]),
+        ("crypt_raw", "([B[BI)[B", [ALOAD_1, ALOAD_2, LCONST_1, ILOAD_3, LSHL]),
+        ("crypt_raw", "([B[BI[I)[B", [ALOAD_1, ALOAD_2, LCONST_1, ILOAD_3, LSHL]),
+    ]
+    for (name, desc, takes) in ways {
+        let i = c.find_method(name, desc) else continue
+        if c.methods[i].flags & 0x0008 != 0 {
+            continue
+        }
+        var w = Writer { consts: c.consts.value.copy() }
+        w.op(takes)
+        w.call(INVOKESTATIC, "calcite/BCrypt", "raw", "([B[BJ)[B")
+        w.op([ARETURN])
+        return with_code(c, i, w, 5)
+    }
+    return c
+}
+
+// `calcite.Pbkdf2` makes the key where it knows the hash, and else what's there does.
+fn stretching_here(c: own ClassFile, its: String) -> ClassFile {
+    let i = c.find_method("generateDerivedKey", "(I)[B") else return c
+    let mac = "{its}Mac"
+    let had = c.methods[i].code.copy() else return c
+    if not had.handlers.is_empty() or not c.fields.any(|f| f.name == "hMac" and f.desc == "L{mac};") {
+        return c
+    }
+    let base = c.name.copy()
+    var w = Writer { consts: c.consts.value.copy() }
+    w.op([ALOAD_0])
+    w.call(GETFIELD, base, "hMac", "L{mac};")
+    w.call(INVOKEINTERFACE, mac, "getAlgorithmName", "()Ljava/lang/String;")
+    for (name, desc) in [("password", "[B"), ("salt", "[B"), ("iterationCount", "I")] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, base, name, desc)
+    }
+    w.op([ILOAD_1])
+    w.call(INVOKESTATIC, "calcite/Pbkdf2", "raw", "(Ljava/lang/String;[B[BII)[B")
+    w.op([DUP])
+    let without = w.jump(IFNULL)
+    w.op([ARETURN])
+    w.land(without)
+    w.op([POP])
+    // A `tableswitch` counts from a multiple of four.
+    while w.bytes.len() % 4 != 0 {
+        w.op([NOP])
+    }
+    w.op(had.bytes)
+    return with_code(c, i, w, 0)
+}
+
+// `return chain.proceed(chain.request())`.
+fn without_connecting(c: own ClassFile, okhttp: String) -> ClassFile {
+    let chain = "{okhttp}Interceptor$Chain"
+    let i = c.find_method("intercept", "(L{chain};)L{okhttp}Response;") else return c
+    var w = Writer { consts: c.consts.value.copy() }
+    w.op([ALOAD_1, ALOAD_1])
+    w.call(INVOKEINTERFACE, chain, "request", "()L{okhttp}Request;")
+    w.call(INVOKEINTERFACE, chain, "proceed", "(L{okhttp}Request;)L{okhttp}Response;")
+    w.op([ARETURN])
+    return with_code(c, i, w, 0)
+}
+
+// Asks `calcite.WebAnswer`, which is in the library, for the answer to a request, and makes a `Response` of it.
+fn over_the_servers_http(c: own ClassFile, okhttp: String) -> ClassFile {
+    let chain = "{okhttp}Interceptor$Chain"
+    let i = c.find_method("intercept", "(L{chain};)L{okhttp}Response;") else return c
+    let named = c.classes_named()
+    let sink = named.find(|n| n.ends_with("/BufferedSink")) else return c
+    let okio = sink.trim_suffix("BufferedSink").copy()
+    // Which has the methods for a request's own times for sure. Before that it's what a client has unless it's told.
+    let has_times = named.any(|n| n == "{okhttp}internal/connection/Exchange")
+    let request = "{okhttp}Request"
+    let headers = "{okhttp}Headers"
+    let builder = "{okhttp}Response$Builder"
+    let web = "calcite/WebAnswer"
+    // 2 the request, 3 its headers' names and values, 4 a count, 5 its body's bytes, 6 the body as it's written and
+    // then the answer, 7 the headers, 8 the answer's type.
+    var w = Writer { consts: c.consts.value.copy() }
+    w.op([ALOAD_1])
+    w.call(INVOKEINTERFACE, chain, "request", "()L{request};")
+    w.op([ASTORE_2, ALOAD_2])
+    w.call(INVOKEVIRTUAL, request, "headers", "()L{headers};")
+    w.op([ASTORE, 7, ALOAD, 7])
+    w.call(INVOKEVIRTUAL, headers, "size", "()I")
+    w.op([ICONST_2, IMUL])
+    w.named(ANEWARRAY, "java/lang/String")
+    w.op([ASTORE_3, ICONST_0, ISTORE, 4])
+    let again = w.bytes.len()
+    w.op([ILOAD, 4, ALOAD, 7])
+    w.call(INVOKEVIRTUAL, headers, "size", "()I")
+    let all = w.jump(IF_ICMPGE)
+    w.op([ALOAD_3, ILOAD, 4, ICONST_2, IMUL, ALOAD, 7, ILOAD, 4])
+    w.call(INVOKEVIRTUAL, headers, "name", "(I)Ljava/lang/String;")
+    w.op([AASTORE, ALOAD_3, ILOAD, 4, ICONST_2, IMUL, ICONST_1, IADD, ALOAD, 7, ILOAD, 4])
+    w.call(INVOKEVIRTUAL, headers, "value", "(I)Ljava/lang/String;")
+    w.op([AASTORE, IINC, 4, 1])
+    w.back(again)
+    w.land(all)
+    w.op([ACONST_NULL, ASTORE, 5, ALOAD_2])
+    w.call(INVOKEVIRTUAL, request, "body", "()L{okhttp}RequestBody;")
+    let bare = w.jump(IFNULL)
+    w.named(NEW, "{okio}Buffer")
+    w.op([DUP])
+    w.call(INVOKESPECIAL, "{okio}Buffer", "<init>", "()V")
+    w.op([ASTORE, 6, ALOAD_2])
+    w.call(INVOKEVIRTUAL, request, "body", "()L{okhttp}RequestBody;")
+    w.op([ALOAD, 6])
+    w.call(INVOKEVIRTUAL, "{okhttp}RequestBody", "writeTo", "(L{okio}BufferedSink;)V")
+    w.op([ALOAD, 6])
+    w.call(INVOKEVIRTUAL, "{okio}Buffer", "readByteArray", "()[B")
+    w.op([ASTORE, 5])
+    w.land(bare)
+    w.op([ALOAD_2])
+    w.call(INVOKEVIRTUAL, request, "method", "()Ljava/lang/String;")
+    w.op([ALOAD_2])
+    w.call(INVOKEVIRTUAL, request, "url", "()L{okhttp}HttpUrl;")
+    w.call(INVOKEVIRTUAL, "{okhttp}HttpUrl", "toString", "()Ljava/lang/String;")
+    w.op([ALOAD_3, ALOAD, 5])
+    for name in ["connectTimeoutMillis", "readTimeoutMillis"] {
+        if has_times {
+            w.op([ALOAD_1])
+            w.call(INVOKEINTERFACE, chain, name, "()I")
+        } else {
+            w.op([SIPUSH, 0x27, 0x10])
+        }
+    }
+    w.call(INVOKESTATIC, web, "to", "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BII)L{web};")
+    w.op([ASTORE, 6, ACONST_NULL, ASTORE, 8, ALOAD, 6])
+    w.call(INVOKEVIRTUAL, web, "type", "()Ljava/lang/String;")
+    let plain = w.jump(IFNULL)
+    w.op([ALOAD, 6])
+    w.call(INVOKEVIRTUAL, web, "type", "()Ljava/lang/String;")
+    w.call(INVOKESTATIC, "{okhttp}MediaType", "parse", "(Ljava/lang/String;)L{okhttp}MediaType;")
+    w.op([ASTORE, 8])
+    w.land(plain)
+    w.named(NEW, builder)
+    w.op([DUP])
+    w.call(INVOKESPECIAL, builder, "<init>", "()V")
+    w.op([ALOAD_2])
+    w.call(INVOKEVIRTUAL, builder, "request", "(L{request};)L{builder};")
+    w.call(GETSTATIC, "{okhttp}Protocol", "HTTP_1_1", "L{okhttp}Protocol;")
+    w.call(INVOKEVIRTUAL, builder, "protocol", "(L{okhttp}Protocol;)L{builder};")
+    w.op([ALOAD, 6])
+    w.call(INVOKEVIRTUAL, web, "status", "()I")
+    w.call(INVOKEVIRTUAL, builder, "code", "(I)L{builder};")
+    w.op([ALOAD, 6])
+    w.call(INVOKEVIRTUAL, web, "message", "()Ljava/lang/String;")
+    w.call(INVOKEVIRTUAL, builder, "message", "(Ljava/lang/String;)L{builder};")
+    w.op([ALOAD, 6])
+    w.call(INVOKEVIRTUAL, web, "headers", "()[Ljava/lang/String;")
+    w.call(INVOKESTATIC, headers, "of", "([Ljava/lang/String;)L{headers};")
+    w.call(INVOKEVIRTUAL, builder, "headers", "(L{headers};)L{builder};")
+    w.op([ALOAD, 8, ALOAD, 6])
+    w.call(INVOKEVIRTUAL, web, "body", "()[B")
+    w.call(INVOKESTATIC, "{okhttp}ResponseBody", "create", "(L{okhttp}MediaType;[B)L{okhttp}ResponseBody;")
+    w.call(INVOKEVIRTUAL, builder, "body", "(L{okhttp}ResponseBody;)L{builder};")
+    w.call(INVOKEVIRTUAL, builder, "build", "()L{okhttp}Response;")
+    w.op([ARETURN])
+    return with_code(c, i, w, 9)
+}

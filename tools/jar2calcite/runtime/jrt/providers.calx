@@ -1,0 +1,407 @@
+module jrt.providers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLASS_NOT_FOUND_EXCEPTION, HASH_MAP, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, NO_SUCH_ALGORITHM_EXCEPTION, NO_SUCH_METHOD_ERROR, NO_SUCH_PROVIDER_EXCEPTION, NULL_POINTER_EXCEPTION, PROVIDER, PROVIDER_ARRAY, PROVIDER_SERVICE, SECURITY}
+import jrt.object.{new_table, table_put, text_of}
+import jrt.properties.{init as init_properties, texts_in}
+import jrt.reflection.{for_name, new_instance}
+import jrt.throwable.{init_both}
+import jrt.vm.{Vm}
+
+// `Security` and `Provider`. Java's own are here by name, and what they do is in `security` and its neighbors. One of a
+// plugin's own, as JavaMail and MySQL's driver have for SASL, is added and listed, and gives what it says it has.
+
+// refs of a Provider, past what `Properties` has: its name, its version and its information, and its services, a list.
+const NAME: usize = 1
+const VERSION: usize = 2
+const INFO: usize = 3
+const SERVICES: usize = 4
+
+// refs of a service: its provider, its type, its algorithm, its class's name, its other names and its attributes, null
+// for none.
+const WHOSE: usize = 0
+const TYPE: usize = 1
+const ALGORITHM: usize = 2
+const CLASS: usize = 3
+const ALIASES: usize = 4
+const ATTRIBUTES: usize = 5
+
+const PROVIDERS: [str; 5] = ["SUN", "SunRsaSign", "SunEC", "SunJSSE", "SunJCE"]
+
+fn set_up(vm: mut Vm, o: Ref, name: Ref, version: Ref, info: Ref) ! Thrown {
+    try init_properties(mut vm, o)
+    let services = vm.new_list([])
+    vm.put_r(o, NAME, name)
+    vm.put_r(o, VERSION, version)
+    vm.put_r(o, INFO, info)
+    vm.put_r(o, SERVICES, services)
+    // What a provider is stands among its entries too.
+    let class = vm.class_name(vm.class_at(o))
+    let own_class = vm.new_text(class)
+    for (key, value) in [("Provider.id name", name), ("Provider.id version", version), ("Provider.id info", info), ("Provider.id className", own_class)] {
+        if value != NULL { try say(mut vm, o, String(key), value) }
+    }
+}
+
+fn say(vm: mut Vm, provider: Ref, key: own String, value: Ref) ! Thrown {
+    let name = vm.new_text(key)
+    _ = try table_put(mut vm, provider, name, value)
+}
+
+// Those installed, in their order.
+fn installed(vm: mut Vm) -> List<Ref> ! Thrown {
+    let holder = vm.single(SECURITY)
+    if vm.peek_r(holder, 0) == NULL {
+        var all: List<Ref> = []
+        for name in PROVIDERS {
+            let o = vm.new_object(PROVIDER)
+            let (text, version) = (vm.new_text(String(name)), vm.new_text("25"))
+            try set_up(mut vm, o, text, version, NULL)
+            all.push(o)
+        }
+        let list = vm.new_list(all)
+        vm.put_r(holder, 0, list)
+    }
+    return try vm.items(vm.peek_r(holder, 0))
+}
+
+fn install(vm: mut Vm, all: own List<Ref>) {
+    let list = vm.new_list(all)
+    let holder = vm.single(SECURITY)
+    vm.put_r(holder, 0, list)
+}
+
+fn place_of(vm: mut Vm, name: String) -> usize? ! Thrown {
+    for (i, p) in (try installed(mut vm)).enumerate() {
+        if (try vm.text(vm.peek_r(p, NAME))) == name { return some(i) }
+    }
+    return none
+}
+
+/// One of Java's own.
+pub fn java_provider(vm: mut Vm, name: str) -> Ref ! Thrown {
+    let text = vm.new_text(String(name))
+    return try provider_named(mut vm, text)
+}
+
+/// Fails unless a provider, or its name, is one of Java's own. Another's algorithms aren't here.
+pub fn own_provider(vm: mut Vm, provider: Ref) ! Thrown {
+    if provider == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "missing provider")
+    }
+    let name = if vm.is_a(provider, PROVIDER) { try vm.text(vm.peek_r(provider, NAME)) } else { try vm.text(provider) }
+    if PROVIDERS.any(|p| name == p) { return }
+    if vm.is_a(provider, PROVIDER) or (try place_of(mut vm, name)) != none {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.security with a Provider of the plugin's own")
+    }
+    fail vm.raise(NO_SUCH_PROVIDER_EXCEPTION, "no such provider: {name}")
+}
+
+//@ java/security/Security.getProvider(Ljava/lang/String;)Ljava/security/Provider;
+pub fn provider_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL { return NULL }
+    let text = try vm.text(name)
+    let at = (try place_of(mut vm, text)) else return NULL
+    return (try installed(mut vm))[at]
+}
+
+//@ java/security/Security.getProviders()[Ljava/security/Provider;
+pub fn providers(vm: mut Vm) -> Ref ! Thrown {
+    let all = try installed(mut vm)
+    return vm.new_array_of(PROVIDER_ARRAY, all)
+}
+
+/// Its place from 1, or -1 if one with its name is there already.
+//@ java/security/Security.addProvider(Ljava/security/Provider;)I
+pub fn add_provider(vm: mut Vm, provider: Ref) -> i32 ! Thrown {
+    return try insert_provider(mut vm, provider, 0)
+}
+
+//@ java/security/Security.insertProviderAt(Ljava/security/Provider;I)I
+pub fn insert_provider(vm: mut Vm, provider: Ref, place: i32) -> i32 ! Thrown {
+    let name = try vm.text(try vm.get_r(provider, NAME))
+    if (try place_of(mut vm, name)) != none { return -1 }
+    let had = try installed(mut vm)
+    let at = if place < 1 or usize.wrap(place) > had.len() { had.len() } else { usize.wrap(place) - 1 }
+    var all = had[..at].copy()
+    all.push(provider)
+    all.extend(had[at..].copy())
+    install(mut vm, all)
+    return i32.wrap(at) + 1
+}
+
+//@ java/security/Security.removeProvider(Ljava/lang/String;)V
+pub fn remove_provider(vm: mut Vm, name: Ref) ! Thrown {
+    if name == NULL { return }
+    let text = try vm.text(name)
+    let at = (try place_of(mut vm, text)) else return
+    var all = try installed(mut vm)
+    _ = all.remove(at)
+    install(mut vm, all)
+}
+
+//@ java/security/Security.getAlgorithms(Ljava/lang/String;)Ljava/util/Set;
+pub fn algorithms(vm: mut Vm, service: Ref) -> Ref ! Thrown {
+    let set = new_table(mut vm, HASH_SET, false)
+    if service == NULL { return set }
+    let kind = (try vm.text(service)).to_lower_root()
+    let names = match kind {
+        "messagedigest" => "MD5 SHA-1 SHA-224 SHA-256 SHA-384 SHA-512 SHA3-224 SHA3-256 SHA3-384 SHA3-512",
+        "mac" => "HMACMD5 HMACSHA1 HMACSHA224 HMACSHA256 HMACSHA384 HMACSHA512",
+        "signature" => "MD5WITHRSA SHA1WITHRSA SHA224WITHRSA SHA256WITHRSA SHA384WITHRSA SHA512WITHRSA",
+        "cipher" => "AES RSA",
+        "keyfactory" | "keypairgenerator" => "RSA",
+        "securerandom" => "NATIVEPRNG SHA1PRNG DRBG",
+        "secretkeyfactory" => "PBKDF2WITHHMACSHA1 PBKDF2WITHHMACSHA224 PBKDF2WITHHMACSHA256 PBKDF2WITHHMACSHA384 PBKDF2WITHHMACSHA512",
+        _ => "",
+    }
+    for n in names.split_whitespace() {
+        let t = vm.new_text(n.copy())
+        _ = try table_put(mut vm, set, t, NULL)
+    }
+    for p in try installed(mut vm) {
+        for s in try services_of(mut vm, p) {
+            if (try vm.text(vm.peek_r(s, TYPE))).to_lower_root() != kind { continue }
+            let its = try vm.text(vm.peek_r(s, ALGORITHM))
+            let t = vm.new_text(its.to_upper_root())
+            _ = try table_put(mut vm, set, t, NULL)
+        }
+    }
+    return set
+}
+
+// `Provider`.
+
+//@ java/security/Provider.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn provider_init(vm: mut Vm, this: Ref, name: Ref, version: Ref, info: Ref) ! Thrown {
+    try vm.not_null(this)
+    try set_up(mut vm, this, name, version, info)
+}
+
+//@ java/security/Provider.<init>(Ljava/lang/String;DLjava/lang/String;)V
+pub fn provider_init_number(vm: mut Vm, this: Ref, name: Ref, version: f64, info: Ref) ! Thrown {
+    let text = vm.new_text("{version}")
+    try provider_init(mut vm, this, name, text, info)
+}
+
+//@ java/security/Provider.getName()Ljava/lang/String;
+pub fn provider_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ java/security/Provider.getVersionStr()Ljava/lang/String;
+pub fn provider_version(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VERSION)
+}
+
+//@ java/security/Provider.getVersion()D
+pub fn provider_number(vm: Vm, this: Ref) -> f64 ! Thrown {
+    let version = try vm.get_r(this, VERSION)
+    if version == NULL { return 0.0 }
+    // `1.2.3` is 1.2 as a number.
+    let words = (try vm.text(version)).split(".")
+    return f64.parse(if words.len() > 1 { "{words[0]}.{words[1]}" } else { words[0].copy() }) ?? 0.0
+}
+
+//@ java/security/Provider.getInfo()Ljava/lang/String;
+pub fn provider_info(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, INFO)
+}
+
+//@ java/security/Provider.toString()Ljava/lang/String;
+pub fn provider_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try vm.get_r(this, NAME))
+    let version = vm.peek_r(this, VERSION)
+    let shown = if version == NULL { String("null") } else { try vm.text(version) }
+    return vm.new_text("{name} version {shown}")
+}
+
+/// What a provider gave `putService`, and what it says of itself in `put`: `SaslClientFactory.XOAUTH2`, with other names in
+/// `Alg.Alias.SaslClientFactory.NAME` and attributes behind a space.
+fn services_of(vm: mut Vm, provider: Ref) -> List<Ref> ! Thrown {
+    var all = try vm.items(try vm.get_r(provider, SERVICES))
+    let entries = try texts_in(mut vm, provider)
+    for (key, value) in entries {
+        let name = try vm.text(key)
+        if name.contains(" ") or name.starts_with("Alg.Alias.") { continue }
+        let (kind, algorithm) = name.split_once(".") else continue
+        var is_there = false
+        for s in all { is_there = is_there or try is_for(vm, s, kind, algorithm) }
+        if is_there { continue }
+        let o = vm.new_object(PROVIDER_SERVICE)
+        vm.put_r(o, WHOSE, provider)
+        let (type_text, algorithm_text) = (vm.new_text(kind.copy()), vm.new_text(algorithm.copy()))
+        for (at, to) in [(TYPE, type_text), (ALGORITHM, algorithm_text), (CLASS, value)] { vm.put_r(o, at, to) }
+        var others: List<Ref> = []
+        let attributes = new_table(mut vm, HASH_MAP, false)
+        var has_any = false
+        for (its_key, its_value) in entries {
+            let its = try vm.text(its_key)
+            if its.starts_with("Alg.Alias.{kind}.") and (try vm.text(its_value)).to_lower_root() == algorithm.to_lower_root() {
+                others.push(vm.new_text(its["Alg.Alias.{kind}.".len()..].copy()))
+            } else if its.starts_with("{name} ") {
+                let attribute = vm.new_text(its[name.len() + 1..].copy())
+                _ = try table_put(mut vm, attributes, attribute, its_value)
+                has_any = true
+            }
+        }
+        if not others.is_empty() {
+            let list = vm.new_list(others)
+            vm.put_r(o, ALIASES, list)
+        }
+        if has_any { vm.put_r(o, ATTRIBUTES, attributes) }
+        all.push(o)
+    }
+    return all
+}
+
+//@ java/security/Provider.putService(Ljava/security/Provider$Service;)V
+pub fn put_service(vm: mut Vm, this: Ref, service: Ref) ! Thrown {
+    try vm.not_null(this)
+    if (try vm.get_r(service, WHOSE)) != this {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "service.getProvider() must match this Provider object")
+    }
+    var all: List<Ref> = []
+    for s in try vm.items(vm.peek_r(this, SERVICES)) {
+        if not try is_for(vm, s, try vm.text(vm.peek_r(service, TYPE)), try vm.text(vm.peek_r(service, ALGORITHM))) { all.push(s) }
+    }
+    all.push(service)
+    let list = vm.new_list(all)
+    vm.put_r(this, SERVICES, list)
+    // It stands among the provider's entries as if it had been put there.
+    let (kind, algorithm) = (try vm.text(vm.peek_r(service, TYPE)), try vm.text(vm.peek_r(service, ALGORITHM)))
+    let (class, main) = (vm.peek_r(service, CLASS), vm.peek_r(service, ALGORITHM))
+    try say(mut vm, this, "{kind}.{algorithm}", class)
+    for other in try given_names(mut vm, service) { try say(mut vm, this, "Alg.Alias.{kind}.{other}", main) }
+    let attributes = vm.peek_r(service, ATTRIBUTES)
+    if attributes == NULL { return }
+    let its_keys = try (vm.hooks.key_set)(mut vm, attributes)
+    let array = try (vm.hooks.to_array)(mut vm, its_keys)
+    for i in 0..try vm.array_length(array) {
+        let key = try vm.load_r(array, i)
+        let value = try (vm.hooks.map_get)(mut vm, attributes, key)
+        let name = try vm.text(key)
+        try say(mut vm, this, "{kind}.{algorithm} {name}", value)
+    }
+}
+
+// A service's other names.
+fn given_names(vm: mut Vm, service: Ref) -> List<String> ! Thrown {
+    var out: List<String> = []
+    let aliases = vm.peek_r(service, ALIASES)
+    if aliases == NULL { return out }
+    let array = try (vm.hooks.to_array)(mut vm, aliases)
+    for i in 0..try vm.array_length(array) { out.push(try vm.text(try vm.load_r(array, i))) }
+    return out
+}
+
+// Whether a service is of this type and has this algorithm, whose names have no case. A type's name has one.
+fn is_for(vm: Vm, service: Ref, kind: String, algorithm: String) -> bool ! Thrown {
+    if (try vm.text(vm.peek_r(service, TYPE))) != kind { return false }
+    let wanted = algorithm.to_lower_root()
+    return (try vm.text(vm.peek_r(service, ALGORITHM))).to_lower_root() == wanted
+}
+
+fn has_alias(vm: mut Vm, service: Ref, kind: String, algorithm: String) -> bool ! Thrown {
+    if (try vm.text(vm.peek_r(service, TYPE))) != kind { return false }
+    let wanted = algorithm.to_lower_root()
+    return (try given_names(mut vm, service)).any(|a| a.to_lower_root() == wanted)
+}
+
+//@ java/security/Provider.getService(Ljava/lang/String;Ljava/lang/String;)Ljava/security/Provider$Service;
+pub fn get_service(vm: mut Vm, this: Ref, kind: Ref, algorithm: Ref) -> Ref ! Thrown {
+    let (wanted, name) = (try vm.text(kind), try vm.text(algorithm))
+    let all = try services_of(mut vm, this)
+    for s in all { if try is_for(vm, s, wanted, name) { return s } }
+    for s in all { if try has_alias(mut vm, s, wanted, name) { return s } }
+    return NULL
+}
+
+//@ java/security/Provider.getServices()Ljava/util/Set;
+pub fn get_services(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let set = new_table(mut vm, HASH_SET, false)
+    for s in try services_of(mut vm, this) { _ = try table_put(mut vm, set, s, NULL) }
+    return set
+}
+
+// `Provider.Service`.
+
+//@ java/security/Provider$Service.<init>(Ljava/security/Provider;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/util/Map;)V
+pub fn service_init(vm: mut Vm, this: Ref, provider: Ref, kind: Ref, algorithm: Ref, class: Ref, aliases: Ref, attributes: Ref) ! Thrown {
+    for given in [provider, kind, algorithm, class] {
+        if given == NULL { fail vm.raise_plain(NULL_POINTER_EXCEPTION) }
+    }
+    for (at, to) in [(WHOSE, provider), (TYPE, kind), (ALGORITHM, algorithm), (CLASS, class), (ALIASES, aliases), (ATTRIBUTES, attributes)] { try vm.set_r(this, at, to) }
+}
+
+/// Whose it is, what it's for, its class, and its other names and its attributes if it has any, each on a line that ends
+/// as Windows' do.
+//@ java/security/Provider$Service.toString()Ljava/lang/String;
+pub fn service_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let whose = try vm.text(vm.peek_r(try vm.get_r(this, WHOSE), NAME))
+    let (kind, algorithm, class) = (try vm.text(vm.peek_r(this, TYPE)), try vm.text(vm.peek_r(this, ALGORITHM)), try vm.text(vm.peek_r(this, CLASS)))
+    var out = "{whose}: {kind}.{algorithm} -> {class}\r\n"
+    let others = try given_names(mut vm, this)
+    if not others.is_empty() { out.push_str("  aliases: [{others.join(", ")}]\r\n") }
+    let attributes = vm.peek_r(this, ATTRIBUTES)
+    if attributes != NULL {
+        let shown = try text_of(mut vm, attributes)
+        if shown != "\{\}" { out.push_str("  attributes: {shown}\r\n") }
+    }
+    return vm.new_text(out)
+}
+
+//@ java/security/Provider$Service.getProvider()Ljava/security/Provider;
+pub fn service_provider(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, WHOSE)
+}
+
+//@ java/security/Provider$Service.getType()Ljava/lang/String;
+pub fn service_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TYPE)
+}
+
+//@ java/security/Provider$Service.getAlgorithm()Ljava/lang/String;
+pub fn service_algorithm(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ALGORITHM)
+}
+
+//@ java/security/Provider$Service.getClassName()Ljava/lang/String;
+pub fn service_class(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CLASS)
+}
+
+//@ java/security/Provider$Service.getAttribute(Ljava/lang/String;)Ljava/lang/String;
+pub fn service_attribute(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(name)
+    let all = try vm.get_r(this, ATTRIBUTES)
+    return if all == NULL { NULL } else { try (vm.hooks.map_get)(mut vm, all, name) }
+}
+
+/// One of its class, by the constructor that takes nothing.
+//@ java/security/Provider$Service.newInstance(Ljava/lang/Object;)Ljava/lang/Object;
+//~ pausable
+pub fn service_made(vm: mut Vm, this: Ref, _parameter: Ref) -> Ref ! Thrown {
+    let name = try vm.get_r(this, CLASS)
+    match made_of(mut vm, name) {
+        ok(o) => return o,
+        err(e) => {
+            if e.passes() { fail e }
+            let cause = try vm.landed(e)
+            let whose = try vm.text(vm.peek_r(vm.peek_r(this, WHOSE), NAME))
+            let is_missing = vm.is_a(cause, CLASS_NOT_FOUND_EXCEPTION)
+            let kind = try vm.text(vm.peek_r(this, TYPE))
+            let said = if is_missing { "class configured for {kind} (provider: {whose}) cannot be found." } else { "Error constructing implementation (algorithm: {try vm.text(vm.peek_r(this, ALGORITHM))}, provider: {whose}, class: {try vm.text(name)})" }
+            let words = vm.new_text(said)
+            let why = vm.new_object(NO_SUCH_ALGORITHM_EXCEPTION)
+            init_both(mut vm, why, words, cause)
+            fail Thrown.Ex(why)
+        },
+    }
+}
+
+//~ pausable
+fn made_of(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let class = try for_name(mut vm, name)
+    return try new_instance(mut vm, class)
+}

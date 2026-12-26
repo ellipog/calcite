@@ -1,0 +1,126 @@
+module jrt.mob_rest
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_uuid}
+import jrt.classes.{ILLAGER, LIVING_ENTITY, TAMEABLE, TRI_STATE}
+import jrt.entities.{body_of, flag_tag, here, info, uuid_of, value}
+import jrt.entity_host.{act, change_saved, look}
+import jrt.enums_bukkit.{known}
+import jrt.game.{need}
+import jrt.locations.{spot}
+import jrt.players.{entity_ref}
+import jrt.scoreboards.{entry_of, main_board, side_name}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Small things about mobs and about what everybody has.
+
+// How a mob looks somewhere, at a speed a plugin says.
+
+//@ org/bukkit/entity/Mob.lookAt(DDDFF)V
+pub fn head_to(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, turn: f32, tilt: f32) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = act(mut vm.host, who, "look", [
+        ("at", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)])),
+        ("turn", Tag.Float(turn)),
+        ("tilt", Tag.Float(tilt)),
+    ])
+}
+
+//@ org/bukkit/entity/Mob.lookAt(Lorg/bukkit/Location;FF)V
+pub fn head_to_place(vm: mut Vm, this: Ref, to: Ref, turn: f32, tilt: f32) ! Thrown {
+    try need(mut vm, to, "location")
+    let (x, y, z) = try spot(vm, to)
+    try head_to(mut vm, this, x, y, z, turn, tilt)
+}
+
+//@ org/bukkit/entity/Mob.lookAt(Lorg/bukkit/entity/Entity;FF)V
+pub fn head_to_entity(vm: mut Vm, this: Ref, to: Ref, turn: f32, tilt: f32) ! Thrown {
+    try need(mut vm, to, "entity")
+    let e = (try info(mut vm, to)) else return
+    let b = (try body_of(mut vm, to)) else return
+    let y = if vm.is_a(to, LIVING_ENTITY) { e.place.y + b.eye_height } else { (b.box.1 + b.box.4) / 2.0 }
+    try head_to(mut vm, this, e.place.x, y, e.place.z, turn, tilt)
+}
+
+/// What it would drop now. Some of it is drawn, so it isn't the same each time.
+//@ org/bukkit/entity/Mob.getPossibleExperienceReward()I
+pub fn experience_reward(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let who = (try here(mut vm, this)) else return 0
+    let said = look(vm.host, who, "get_reward", []) ?? Tag.End
+    return i32.wrap((said.get("experience") ?? Tag.End).as_int() ?? 0)
+}
+
+// Fire as it's seen: on what isn't burning, nowhere though it burns, or as it is.
+const SHOWS: str = "Paper.FireOverride"
+
+//@ org/bukkit/entity/Entity.getVisualFire()Lnet/kyori/adventure/util/TriState;
+pub fn visual_fire(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let on = ((try value(mut vm, this, "HasVisualFire")) ?? Tag.End).as_int() ?? 0
+    if on != 0 {
+        return known(mut vm, TRI_STATE, "TRUE")
+    }
+    // The dot is part of the name, which a path to one value can't say.
+    let all = (try value(mut vm, this, "")) ?? Tag.End
+    return known(mut vm, TRI_STATE, if all.get(SHOWS) == some(Tag.String("FALSE")) { "FALSE" } else { "NOT_SET" })
+}
+
+fn show_fire(vm: mut Vm, this: Ref, on: bool, is_hidden: bool) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    var m = LinkedMap<String, Tag>()
+    m.insert("HasVisualFire", flag_tag(on))
+    m.insert(String(SHOWS), if is_hidden { Tag.String("FALSE") } else { Tag.End })
+    _ = change_saved(mut vm.host, who, Tag.Compound(m))
+}
+
+/// No isn't that fire is never seen, but that it's seen where something burns.
+//@ org/bukkit/entity/Entity.setVisualFire(Z)V
+pub fn set_fire_seen(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try show_fire(mut vm, this, on, false)
+}
+
+//@ org/bukkit/entity/Entity.setVisualFire(Lnet/kyori/adventure/util/TriState;)V
+pub fn set_visual_fire(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try need(mut vm, to, "fire")
+    // `NOT_SET`, `FALSE` and `TRUE`.
+    let to_what = vm.peek_i(to, 0)
+    try show_fire(mut vm, this, to_what == 2, to_what == 1)
+}
+
+// Whose friend it is: its own, those of its team, whoever tamed it, and one illager another's.
+
+fn side_of(vm: Vm, board: Ref, entity: Ref) -> String? ! Thrown {
+    return side_name(vm, board, try entry_of(vm, entity))
+}
+
+fn takes_as_friend(vm: mut Vm, board: Ref, a: Ref, b: Ref) -> bool ! Thrown {
+    if (try uuid_of(vm, a)) == (try uuid_of(vm, b)) {
+        return true
+    }
+    let (one, other) = (try side_of(vm, board, a), try side_of(vm, board, b))
+    if one != none {
+        return one == other
+    }
+    if vm.is_a(a, TAMEABLE) {
+        if let owner = tag_uuid((try value(mut vm, a, "Owner")) ?? Tag.End) {
+            if owner == (try uuid_of(vm, b)) {
+                return true
+            }
+            let tamer = entity_ref(mut vm, owner)
+            if tamer != NULL and tamer != a {
+                let theirs = try side_of(vm, board, tamer)
+                return theirs != none and theirs == other
+            }
+        }
+    }
+    return other == none and vm.is_a(a, ILLAGER) and vm.is_a(b, ILLAGER)
+}
+
+//@ org/bukkit/entity/Entity.isAlliedTo(Lorg/bukkit/entity/Entity;)Z
+pub fn is_allied(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if other == NULL {
+        return false
+    }
+    let board = main_board(mut vm, NULL)
+    return (try takes_as_friend(mut vm, board, this, other)) or (try takes_as_friend(mut vm, board, other, this))
+}

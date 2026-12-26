@@ -1,0 +1,382 @@
+module jrt.minecraft_nbt_files
+
+import jrt.arguments.{syntax_error}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY, EOFEXCEPTION, IOEXCEPTION, NBT_ACCOUNTER, NBT_ACCOUNTER_EXCEPTION, NBT_COMPOUND, ZIP_EXCEPTION}
+import jrt.data.{Data}
+import jrt.deflate.{gzip}
+import jrt.items.{tag_component}
+import jrt.minecraft_nbt.{new_tag, put, tag_in}
+import jrt.nbt_spaced.{laid_out}
+import jrt.streams_io.{drain}
+import jrt.vm.{Vm}
+import std.nbt.{Compression, NbtFile, Tag, parse_snbt}
+import std.zlib.{Format, decompress}
+
+// NBT in files and as text.
+
+const HAS_LIMIT: usize = 0
+const LIMIT: usize = 1
+const USED: usize = 2
+
+/// One that stops what takes more than `most` bytes, as Minecraft counts them: what a tag takes in memory
+/// there, not in the file.
+//@ net/minecraft/nbt/NbtAccounter.create(J)Lnet/minecraft/nbt/NbtAccounter;
+pub fn limit_of(vm: mut Vm, most: i64) -> Ref {
+    let made = vm.new_object(NBT_ACCOUNTER)
+    vm.put_l(made, HAS_LIMIT, 1)
+    vm.put_l(made, LIMIT, most)
+    return made
+}
+
+/// One that only counts.
+//@ net/minecraft/nbt/NbtAccounter.unlimitedHeap()Lnet/minecraft/nbt/NbtAccounter;
+pub fn no_limit(vm: mut Vm) -> Ref {
+    return vm.new_object(NBT_ACCOUNTER)
+}
+
+/// How much was read with it so far.
+//@ net/minecraft/nbt/NbtAccounter.getUsage()J
+pub fn usage(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, USED)
+}
+
+// What tags take in memory, each kind and what's around those in others.
+const ENTRY: i64 = 28
+const ENTRY_END: i64 = 36
+const COMPOUND: i64 = 48
+const LISTED: i64 = 36
+const TEXT: i64 = 36
+const ARRAY: i64 = 24
+const NOTHING: i64 = 8
+
+// What a number of a kind takes, with its object, or none for what isn't one.
+fn number_size(kind: u8) -> i64? {
+    return match kind {
+        1 => some(9),
+        2 => some(10),
+        3 | 5 => some(12),
+        4 | 6 => some(16),
+        _ => none,
+    }
+}
+
+/// What a tag takes in memory in Minecraft.
+//@ net/minecraft/nbt/Tag.sizeInBytes()I
+//@ net/minecraft/nbt/CompoundTag.sizeInBytes()I
+pub fn size_in_bytes(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(size_of(try tag_in(vm, this)))
+}
+
+fn size_of(tag: Tag) -> i64 {
+    return match tag {
+        End => NOTHING,
+        Byte(_) => 9,
+        Short(_) => 10,
+        Int(_) | Float(_) => 12,
+        Long(_) | Double(_) => 16,
+        String(s) => TEXT + 2 * i64(units_in(s)),
+        ByteArray(all) => ARRAY + i64.wrap(all.len()),
+        IntArray(all) => ARRAY + 4 * i64.wrap(all.len()),
+        LongArray(all) => ARRAY + 8 * i64.wrap(all.len()),
+        List(all) => {
+            var sum = LISTED + 4 * i64.wrap(all.len())
+            for one in all {
+                sum += size_of(one)
+            }
+            sum
+        }
+        Compound(all) => {
+            var sum = COMPOUND
+            for (name, value) in all {
+                sum += ENTRY + 2 * i64(units_in(name)) + size_of(value) + ENTRY_END
+            }
+            sum
+        }
+    }
+}
+
+// NBT as it's read: what there is of it so far, how far it has been gone over, what the rest comes from, null
+// where it's all there, and what it took by the accounter.
+struct Feed {
+    all: List<u8> = []
+    at: usize = 0
+    from: Ref = NULL
+    used: i64 = 0
+    most: i64? = none
+}
+
+fn feed_for(vm: Vm, limit: Ref) -> Feed ! Thrown {
+    let has_limit = (try vm.get_l(limit, HAS_LIMIT)) != 0
+    return Feed { used: vm.peek_l(limit, USED), most: if has_limit { some(vm.peek_l(limit, LIMIT)) } else { none } }
+}
+
+// Counts what's about to be read.
+fn count(vm: mut Vm, feed: mut Feed, n: i64) ! Thrown {
+    if let most = feed.most {
+        if feed.used + n > most {
+            fail vm.raise(NBT_ACCOUNTER_EXCEPTION, "Tried to read NBT tag that was too big; tried to allocate: {feed.used} + {n} bytes where max allowed: {most}")
+        }
+    }
+    feed.used += n
+}
+
+/// The compound in a stream that gzip packed.
+//@ net/minecraft/nbt/NbtIo.readCompressed(Ljava/io/InputStream;Lnet/minecraft/nbt/NbtAccounter;)Lnet/minecraft/nbt/CompoundTag;
+pub fn read_compressed(vm: mut Vm, stream: Ref, limit: Ref) -> Ref ! Thrown {
+    let bytes = (try drain(mut vm, stream)).map(|b| u8.wrap(b))
+    if bytes.len() < 2 or bytes[0] != 0x1F or bytes[1] != 0x8B {
+        fail vm.raise(ZIP_EXCEPTION, "Not in GZIP format")
+    }
+    var feed = try feed_for(vm, limit)
+    // Deflate makes at most 1032 bytes of each.
+    feed.all = match decompress(bytes, Format.Gzip, bytes.len() * 1032 + 1024) {
+        ok(plain) => plain,
+        err(e) => fail vm.raise(IOEXCEPTION, "{e}"),
+    }
+    return try compound_in(mut vm, limit, feed)
+}
+
+// Goes over the next `n` bytes.
+fn more(vm: mut Vm, feed: mut Feed, n: i32) ! Thrown {
+    if n < 0 {
+        fail vm.raise(IOEXCEPTION, "a length of {n} in NBT")
+    }
+    if feed.from == NULL {
+        if feed.all.len() - feed.at < usize.wrap(n) {
+            fail vm.raise_plain(EOFEXCEPTION)
+        }
+        feed.at += usize.wrap(n)
+        return
+    }
+    let into = try vm.new_bytes(BYTE_ARRAY, n)
+    try (vm.hooks.data_fully)(mut vm, feed.from, into, 0, n)
+    if let Bytes(got) = vm.objects[into.page()].value[into.slot()].data {
+        for b in got {
+            feed.all.push(u8.wrap(b))
+        }
+    }
+    feed.at = feed.all.len()
+}
+
+// The number in the last `n` bytes.
+fn last_number(feed: Feed, n: usize) -> i32 {
+    var v: u32 = 0
+    for b in feed.all[feed.at - n..feed.at] {
+        v = v << 8 | u32(b)
+    }
+    return i32.wrap(v)
+}
+
+// Goes over a text, and gives how long Java has it: each of its characters begins with one byte that the
+// others of it don't look like.
+fn text_length(vm: mut Vm, feed: mut Feed) -> i64 ! Thrown {
+    try more(mut vm, mut feed, 2)
+    let length = last_number(feed, 2)
+    try more(mut vm, mut feed, length)
+    var units = 0i64
+    for b in feed.all[feed.at - usize.wrap(length)..feed.at] {
+        if b & 0xC0 != 0x80 { units += 1 }
+    }
+    return units
+}
+
+// How deep a tag may be in others.
+const DEEPEST: i32 = 512
+
+// Takes in what a tag of a kind has, and not a byte more: what's behind it is the plugin's.
+fn payload(vm: mut Vm, feed: mut Feed, kind: u8, depth: i32) ! Thrown {
+    if depth > DEEPEST {
+        fail vm.raise(IOEXCEPTION, "this NBT is more than {DEEPEST} deep")
+    }
+    if let size = number_size(kind) {
+        try count(mut vm, mut feed, size)
+        // Beside the number is the object it's in.
+        try more(mut vm, mut feed, i32.wrap(size) - 8)
+        return
+    }
+    match kind {
+        7 | 11 | 12 => {
+            try count(mut vm, mut feed, ARRAY)
+            try more(mut vm, mut feed, 4)
+            let each: i64 = if kind == 7 { 1 } else if kind == 11 { 4 } else { 8 }
+            let bytes = i64(last_number(feed, 4)) * each
+            if bytes > i64(i32.MAX) {
+                fail vm.raise(IOEXCEPTION, "an array of {bytes} bytes in NBT")
+            }
+            try count(mut vm, mut feed, bytes)
+            try more(mut vm, mut feed, i32.wrap(bytes))
+        }
+        8 => {
+            try count(mut vm, mut feed, TEXT)
+            let units = try text_length(mut vm, mut feed)
+            try count(mut vm, mut feed, 2 * units)
+        }
+        9 => {
+            try count(mut vm, mut feed, LISTED)
+            try more(mut vm, mut feed, 5)
+            let of = feed.all[feed.at - 5]
+            let length = last_number(feed, 4)
+            try count(mut vm, mut feed, 4 * i64(length))
+            for _ in 0..length {
+                try payload(mut vm, mut feed, of, depth + 1)
+            }
+        }
+        10 => {
+            try count(mut vm, mut feed, COMPOUND)
+            loop {
+                try more(mut vm, mut feed, 1)
+                let next = feed.all[feed.at - 1]
+                if next == 0 {
+                    break
+                }
+                let units = try text_length(mut vm, mut feed)
+                try count(mut vm, mut feed, ENTRY + 2 * units)
+                try payload(mut vm, mut feed, next, depth + 1)
+                try count(mut vm, mut feed, ENTRY_END)
+            }
+        }
+        0 => {}
+        _ => fail vm.raise(IOEXCEPTION, "Invalid tag id: {kind}"),
+    }
+}
+
+/// The next compound in what's read as it is, with nothing packed.
+//@ net/minecraft/nbt/NbtIo.read(Ljava/io/DataInput;)Lnet/minecraft/nbt/CompoundTag;
+pub fn read_plain(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    let limit = no_limit(mut vm)
+    return try read_plain_up_to(mut vm, from, limit)
+}
+
+fn compound_in(vm: mut Vm, limit: Ref, feed: own Feed) -> Ref ! Thrown {
+    var f = feed
+    try more(mut vm, mut f, 1)
+    if f.all[f.at - 1] != 10 {
+        fail vm.raise(IOEXCEPTION, "Root tag must be a named compound tag")
+    }
+    _ = try text_length(mut vm, mut f)
+    let went_wrong: Thrown? = if let err(e) = payload(mut vm, mut f, 10, 0) { some(e) } else { none }
+    vm.put_l(limit, USED, f.used)
+    if let e = went_wrong { fail e }
+    match NbtFile.decode(f.all) {
+        ok(file) => return try new_tag(mut vm, file.root.copy()),
+        err(e) => fail vm.raise(IOEXCEPTION, "{e}"),
+    }
+}
+
+//@ net/minecraft/nbt/NbtIo.read(Ljava/io/DataInput;Lnet/minecraft/nbt/NbtAccounter;)Lnet/minecraft/nbt/CompoundTag;
+pub fn read_plain_up_to(vm: mut Vm, from: Ref, limit: Ref) -> Ref ! Thrown {
+    try vm.not_null(from)
+    var feed = try feed_for(vm, limit)
+    feed.from = from
+    return try compound_in(mut vm, limit, feed)
+}
+
+/// Writes a compound as it is, with nothing packed. What it's written to stays open.
+//@ net/minecraft/nbt/NbtIo.write(Lnet/minecraft/nbt/CompoundTag;Ljava/io/DataOutput;)V
+pub fn write_plain(vm: mut Vm, tag: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    var file = NbtFile.new(try tag_in(vm, try vm.cast(tag, NBT_COMPOUND)))
+    file.compression = Compression.None
+    let bytes = file.encode()
+    let length = i32.wrap(bytes.len())
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes.map(|b| i8.wrap(b))))
+    try (vm.hooks.data_write)(mut vm, to, array, 0, length)
+}
+
+/// Writes a compound into a stream, packed with gzip, and closes it.
+//@ net/minecraft/nbt/NbtIo.writeCompressed(Lnet/minecraft/nbt/CompoundTag;Ljava/io/OutputStream;)V
+pub fn write_compressed(vm: mut Vm, tag: Ref, stream: Ref) ! Thrown {
+    try vm.not_null(stream)
+    var file = NbtFile.new(try tag_in(vm, try vm.cast(tag, NBT_COMPOUND)))
+    file.compression = Compression.None
+    let packed = gzip(file.encode())
+    let length = i32.wrap(packed.len())
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(packed.map(|b| i8.wrap(b))))
+    try (vm.hooks.write_bytes)(mut vm, stream, array, 0, length)
+    try (vm.hooks.close)(mut vm, stream)
+}
+
+/// The compound that's written in a text, with nothing behind it.
+//@ net/minecraft/nbt/TagParser.parseCompoundFully(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;
+pub fn parse_compound(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let written = try vm.text(text)
+    var why = String("Expected compound tag")
+    var at = units_in(written)
+    match parse_snbt(written) {
+        ok(tag) => {
+            if let Compound(_) = tag {
+                return try new_tag(mut vm, tag)
+            }
+        },
+        err(e) => {
+            let before = text_before(written, e.line, e.column)
+            why = said_as_minecraft(before, e.message)
+            at = units_in(before)
+        },
+    }
+    let shown = tag_component(mut vm, some(Tag.String(why)))
+    fail syntax_error(mut vm, shown, text, at)
+}
+
+// How long Java has a text.
+fn units_in(text: String) -> i32 {
+    var n = 0
+    for c in text.runes() {
+        n += if u32(c) > 0xFFFF { 2 } else { 1 }
+    }
+    return n
+}
+
+// What's before a place in a text, both counted from one.
+fn text_before(text: String, line: usize, column: usize) -> String {
+    var out = String()
+    var (row, place) = (1usize, 1usize)
+    for c in text.runes() {
+        if row == line and place == column {
+            break
+        }
+        out.push(c)
+        if c == '\n' {
+            row += 1
+            place = 1
+        } else {
+            place += 1
+        }
+    }
+    return out
+}
+
+// What's wrong in the words Minecraft has for it, for what goes wrong the most, and else in the reader's own.
+fn said_as_minecraft(before: String, message: String) -> String {
+    if message.ends_with("where a tag should be") {
+        return "Expected a valid unquoted string"
+    }
+    if message.ends_with("where the text should end") {
+        return "Unexpected trailing data"
+    }
+    if message.ends_with("where a key should be") {
+        return "Expected literal \""
+    }
+    let bytes = before.to_bytes()
+    let after_number = not bytes.is_empty() and bytes[bytes.len() - 1] >= b'0' and bytes[bytes.len() - 1] <= b'9'
+    return if after_number and message.contains("where `,` or") { String("Expected literal .") } else { message.copy() }
+}
+
+/// A tag as text over several lines, as structures are saved for people to read.
+//@ net/minecraft/nbt/SnbtPrinterTagVisitor.<init>()V
+pub fn new_printer(_vm: Vm, _this: Ref) {}
+
+//@ net/minecraft/nbt/SnbtPrinterTagVisitor.visit(Lnet/minecraft/nbt/Tag;)Ljava/lang/String;
+pub fn print_tag(vm: mut Vm, _this: Ref, tag: Ref) -> Ref ! Thrown {
+    let its = try tag_in(vm, tag)
+    return vm.new_text(laid_out(its))
+}
+
+/// Puts what the codec makes of a value at `key`.
+//@ net/minecraft/nbt/CompoundTag.store(Ljava/lang/String;Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)V
+pub fn store(vm: mut Vm, this: Ref, key: Ref, codec: Ref, ops: Ref, value: Ref) ! Thrown {
+    let result = try (vm.hooks.encode_start)(mut vm, codec, ops, value)
+    let made = try (vm.hooks.result_or_throw)(mut vm, result)
+    _ = try put(mut vm, this, key, made)
+}

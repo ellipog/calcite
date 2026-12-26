@@ -72,7 +72,7 @@ Se um jogador tem um nó de permissão, como `permission_check` responde, mas co
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.20 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 299 | 1.20 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
@@ -85,3 +85,77 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quem o tem quando nenhum plugin o registrou. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## player_set_permissions
+
+Dá permissões a um jogador ou as retira, não importa o que digam o nível, os valores padrão e o provedor de permissões, como fazem os anexos do Bukkit. As permissões informadas são tudo o que o plugin diz desse jogador a partir de agora: um composto vazio retira o que ele disse antes. Se vários plugins dizem algo da mesma permissão, decide o último que chamou. Vale até o jogador sair ou o plugin ser desativado ou recarregado. Também vale para os comandos do Minecraft, pelos nomes que o Paper usa: `minecraft.command.op` permite que alguém que não é operador execute `/op` e se torne operador. Com `require-trusted-plugins=true`, dar os comandos do Minecraft também exige `session_op`, e tirá-los não.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.27 | region, global, server, live | `player_admin` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `nodes` | `bytes` | Um composto NBT com um byte por permissão, até 4096: 1 se o jogador a tem, 0 se não. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## permission_answers
+
+Faz o servidor perguntar ao plugin se um jogador tem um nó de permissão de que ele não disse nada com `player_set_permissions`, ou parar de perguntar. A pergunta vem em uma chamada do tipo `provider` com o alvo vazio: a entrada é a operação, 0, como `u32`, o handle do jogador como `u64` e o nó, e a saída um byte, 1 se ele tem, 0 se não tem e 2 para sem opinião. Só a verificação de outro plugin no escopo global ou server espera a resposta, nunca uma em uma região. A resposta é guardada até o plugin chamar `player_set_permissions` para esse jogador ou esta função. Se vários plugins respondem, o último a chamar isto é consultado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.27 | region, global, server, live | `player_admin` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `on` | `bool` | Se é para perguntar a ele. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## permission_nodes
+
+Os nós de permissão que os plugins registraram e os que os comandos deles exigem, para um plugin que diz quem os tem. Um composto NBT: `version`, um long que muda quando um é adicionado ou retirado, e, a menos que seja `seen`, `nodes`, um composto com um byte por nó, seu `PermissionDefault`. Um que nenhum plugin registrou tem `op_level_4`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.27 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `seen` | `u64` | A versão que o plugin já tem, ou 0. |
+
+Resultado: `bytes`. Os nós, um composto NBT.
+
+## permission_set_default
+
+Registra um nó de permissão depois que o plugin carregou, ou muda o padrão de um que ele registrou. Vale na hora, também para os comandos que os jogadores veem, e é desfeito se a chamada falhar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.27 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `node` | `str` | O nó de permissão, como `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quem tem a permissão por padrão. |
+
+Retorna 0 se a operação for bem-sucedida.

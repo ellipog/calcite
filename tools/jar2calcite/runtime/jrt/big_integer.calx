@@ -1,0 +1,848 @@
+module jrt.big_integer
+
+import jrt.base.{Ref, Thrown}
+import jrt.boxes.{decimal_digit}
+import jrt.charsets.{byte_array, new_byte_array, signed, unsigned}
+import jrt.classes.{ARITHMETIC_EXCEPTION, BIG_INTEGER, BIG_INTEGER_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, NUMBER_FORMAT_EXCEPTION}
+import jrt.data.{Data}
+import jrt.ids.{next_int}
+import jrt.vm.{Vm}
+import std.bigint.{BigInt}
+
+// `java.math.BigInteger`. One that fits in a `long` is only its first number. A larger one has its
+// sign there, and its magnitude's bytes, the highest first, as its payload.
+
+/// The most bits a number gets before it's an `OutOfMemoryError`: 32 MiB, an eighth of a plugin's memory.
+const MOST_BITS: u64 = 268435456
+
+/// A new `class`, `BigInteger` or `BigDecimal`, with `n` as its number.
+pub fn hold(vm: mut Vm, class: i32, n: BigInt) -> Ref {
+    let o = vm.new_object(class)
+    fill(mut vm, o, n)
+    return o
+}
+
+pub fn fill(vm: mut Vm, o: Ref, n: BigInt) {
+    if let small = n.to_i64() {
+        vm.put_l(o, 0, small)
+        return
+    }
+    vm.put_l(o, 0, i64(n.sign()))
+    vm.set_data(o, Data.Bytes(signed(n.to_bytes_be())))
+}
+
+/// The number in a `BigInteger` or the unscaled one in a `BigDecimal`.
+pub fn held(vm: Vm, o: Ref) -> BigInt ! Thrown {
+    let v = try vm.get_l(o, 0)
+    if let Bytes(xs) = vm.objects[o.page()].value[o.slot()].data {
+        let n = BigInt.from_bytes_be(unsigned(xs))
+        return if v < 0 { -n } else { n }
+    }
+    return BigInt.from(v)
+}
+
+pub fn new_big(vm: mut Vm, n: BigInt) -> Ref {
+    return hold(mut vm, BIG_INTEGER, n)
+}
+
+/// The lowest 64 bits, in two's complement.
+pub fn low_bits(n: BigInt) -> i64 {
+    if let small = n.to_i64() {
+        return small
+    }
+    let bytes = n.to_bytes_be()
+    var bits: u64 = 0
+    for b in bytes[bytes.len() - bytes.len().min(8)..] {
+        bits = (bits << 8) | u64(b)
+    }
+    return i64.wrap(if n.is_negative() { 0 - bits } else { bits })
+}
+
+/// 10 to the power `n`.
+pub fn ten_to(n: i64) -> BigInt ! Thrown {
+    // Ten is a little over 3.32 bits.
+    if n > i64.wrap(MOST_BITS / 4) {
+        fail Thrown.OutOfMemory
+    }
+    return BigInt.from(10).pow(u32.wrap(n.max(0)))
+}
+
+fn arithmetic(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ARITHMETIC_EXCEPTION, message)
+}
+
+fn bad(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(NUMBER_FORMAT_EXCEPTION, message)
+}
+
+// Making one.
+
+/// The digits Java reads at once, for each radix, which its messages show.
+const AT_ONCE: [usize; 37] = [
+    0, 0, 30, 19, 15, 13, 11, 11, 10, 9, 9, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5,
+]
+
+fn digit(r: rune, radix: i32) -> i32 {
+    let c = u32(r)
+    var v = -1
+    if r >= '0' and r <= '9' {
+        v = i32.wrap(c - 48)
+    } else if r >= 'a' and r <= 'z' {
+        v = i32.wrap(c - 87)
+    } else if r >= 'A' and r <= 'Z' {
+        v = i32.wrap(c - 55)
+    } else if c >= 0x80 and c <= 0xFFFF {
+        v = decimal_digit(c)
+    }
+    return if v < radix { v } else { -1 }
+}
+
+/// What `new BigInteger(text, radix)` reads.
+pub fn read(vm: mut Vm, text: String, radix: i32) -> BigInt ! Thrown {
+    if radix < 2 or radix > 36 {
+        fail bad(mut vm, "Radix out of range")
+    }
+    if text.is_empty() {
+        fail bad(mut vm, "Zero length BigInteger")
+    }
+    let has_sign = text.starts_with("-") or text.starts_with("+")
+    let body = if has_sign { text[1..].copy() } else { text.copy() }
+    if body.contains("-") or body.contains("+") {
+        fail bad(mut vm, "Illegal embedded sign character")
+    }
+    if body.is_empty() {
+        fail bad(mut vm, "Zero length BigInteger")
+    }
+    var plain = String()
+    var is_good = true
+    for r in body.runes() {
+        let d = digit(r, radix)
+        if d < 0 {
+            is_good = false
+            break
+        }
+        plain.push(rune(u8.wrap(if d < 10 { d + 48 } else { d + 87 })))
+    }
+    if not is_good {
+        // Java skips the zeros and reads the rest in groups, the odd ones first, and names the group.
+        var rest: List<rune> = []
+        for r in body.runes() {
+            if r != '0' or not rest.is_empty() {
+                rest.push(r)
+            }
+        }
+        let size = AT_ONCE[usize.wrap(radix)]
+        var from: usize = 0
+        var to = if rest.len() % size == 0 { size } else { rest.len() % size }
+        while to < rest.len() and rest[from..to].all(|r| digit(r, radix) >= 0) {
+            from = to
+            to += size
+        }
+        var group = String()
+        for r in rest[from..to] {
+            group.push(r)
+        }
+        let under = if radix == 10 { String() } else { " under radix {radix}" }
+        fail bad(mut vm, "For input string: \"{group}\"{under}")
+    }
+    let n = BigInt.parse_radix(plain, u32.wrap(radix)) ?? BigInt.zero()
+    return if text.starts_with("-") { -n } else { n }
+}
+
+//@ java/math/BigInteger.<init>(Ljava/lang/String;)V
+pub fn init(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let t = try vm.text(text)
+    let n = try read(mut vm, t, 10)
+    fill(mut vm, this, n)
+}
+
+//@ java/math/BigInteger.<init>(Ljava/lang/String;I)V
+pub fn init_radix(vm: mut Vm, this: Ref, text: Ref, radix: i32) ! Thrown {
+    let t = try vm.text(text)
+    let n = try read(mut vm, t, radix)
+    fill(mut vm, this, n)
+}
+
+/// A number from its bytes in two's complement, the highest first.
+pub fn from_twos(bytes: List<u8>) -> BigInt {
+    if bytes.is_empty() or bytes[0] < 0x80 {
+        return BigInt.from_bytes_be(bytes)
+    }
+    return -(BigInt.from_bytes_be(bytes.map(|b| 255 - b)) + 1)
+}
+
+/// The number's bytes in two's complement, `len` of them.
+fn to_twos(n: BigInt, len: usize) -> List<u8> {
+    let is_negative = n.is_negative()
+    let digits = (if is_negative { -n - 1 } else { n.copy() }).to_bytes_be()
+    var out: List<u8> = []
+    for _ in digits.len()..len {
+        out.push(0)
+    }
+    out.extend(digits)
+    return if is_negative { out.map(|b| 255 - b) } else { out }
+}
+
+// How many bits it takes in two's complement, without the sign's.
+fn bits_of(n: BigInt) -> i32 {
+    return i32.wrap((if n.is_negative() { -n - 1 } else { n.copy() }).bit_len())
+}
+
+//@ java/math/BigInteger.<init>([B)V
+pub fn init_bytes(vm: mut Vm, this: Ref, bytes: Ref) ! Thrown {
+    let xs = try byte_array(vm, bytes)
+    if xs.is_empty() {
+        fail bad(mut vm, "Zero length BigInteger")
+    }
+    fill(mut vm, this, from_twos(xs))
+}
+
+//@ java/math/BigInteger.<init>([BII)V
+pub fn init_bytes_part(vm: mut Vm, this: Ref, bytes: Ref, from: i32, count: i32) ! Thrown {
+    let xs = try part_of(vm, bytes, from, count)
+    if xs.is_empty() {
+        fail bad(mut vm, "Zero length BigInteger")
+    }
+    fill(mut vm, this, from_twos(xs))
+}
+
+fn part_of(vm: Vm, bytes: Ref, from: i32, count: i32) -> List<u8> ! Thrown {
+    let xs = try byte_array(vm, bytes)
+    let n = i32.wrap(xs.len())
+    if from < 0 or count < 0 or from > n - count {
+        fail Thrown.Bounds(from, n)
+    }
+    return xs[usize.wrap(from)..usize.wrap(from + count)]
+}
+
+//@ java/math/BigInteger.<init>(I[B)V
+pub fn init_magnitude(vm: mut Vm, this: Ref, sign: i32, bytes: Ref) ! Thrown {
+    let xs = try byte_array(vm, bytes)
+    try set_magnitude(mut vm, this, sign, xs)
+}
+
+//@ java/math/BigInteger.<init>(I[BII)V
+pub fn init_magnitude_part(vm: mut Vm, this: Ref, sign: i32, bytes: Ref, from: i32, count: i32) ! Thrown {
+    let xs = try part_of(vm, bytes, from, count)
+    try set_magnitude(mut vm, this, sign, xs)
+}
+
+fn set_magnitude(vm: mut Vm, this: Ref, sign: i32, bytes: List<u8>) ! Thrown {
+    if sign < -1 or sign > 1 {
+        fail bad(mut vm, "Invalid signum value")
+    }
+    let n = BigInt.from_bytes_be(bytes)
+    if sign == 0 and not n.is_zero() {
+        fail bad(mut vm, "signum-magnitude mismatch")
+    }
+    fill(mut vm, this, if sign < 0 { -n } else { n })
+}
+
+/// From 0 up to 2 to the power `bits`, from a `Random`.
+pub fn random_bits(vm: mut Vm, random: Ref, bits: i32) -> BigInt ! Thrown {
+    // `nextBytes` gives each int's bytes from the lowest, and the first byte loses the bits too many.
+    var bytes: List<u8> = []
+    let count = usize.wrap((i64(bits) + 7) / 8)
+    while bytes.len() < count {
+        let word = try next_int(mut vm, random)
+        for k in 0..(count - bytes.len()).min(4) {
+            bytes.push(u8.wrap(word >> i32.wrap(k * 8)))
+        }
+    }
+    if bits % 8 != 0 {
+        bytes[0] &= u8.wrap((1 << (bits % 8)) - 1)
+    }
+    return BigInt.from_bytes_be(bytes)
+}
+
+//@ java/math/BigInteger.<init>(ILjava/util/Random;)V
+pub fn init_random(vm: mut Vm, this: Ref, bits: i32, random: Ref) ! Thrown {
+    if bits < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "numBits must be non-negative")
+    }
+    let n = try random_bits(mut vm, random, bits)
+    fill(mut vm, this, n)
+}
+
+//@ java/math/BigInteger.<init>(IILjava/util/Random;)V
+pub fn init_prime(vm: mut Vm, this: Ref, bits: i32, _certainty: i32, random: Ref) ! Thrown {
+    let n = try random_prime(mut vm, bits, random)
+    fill(mut vm, this, n)
+}
+
+//@ java/math/BigInteger.probablePrime(ILjava/util/Random;)Ljava/math/BigInteger;
+pub fn probable_prime(vm: mut Vm, bits: i32, random: Ref) -> Ref ! Thrown {
+    let n = try random_prime(mut vm, bits, random)
+    return new_big(mut vm, n)
+}
+
+/// A prime of exactly `bits` bits. Which one differs from Java's for the same `Random`.
+pub fn random_prime(vm: mut Vm, bits: i32, random: Ref) -> BigInt ! Thrown {
+    if bits < 2 {
+        fail arithmetic(mut vm, "bitLength < 2")
+    }
+    let top = BigInt.from(1).shl(u64.wrap(bits - 1))
+    loop {
+        var n = top + try random_bits(mut vm, random, bits - 1)
+        if n.is_even() and bits > 2 {
+            n += 1
+        }
+        while n.bit_len() == u64.wrap(bits) {
+            if is_prime(n) {
+                return n
+            }
+            n += if n.is_even() { 1 } else { 2 }
+        }
+    }
+}
+
+//@ java/math/BigInteger.valueOf(J)Ljava/math/BigInteger;
+pub fn value_of(vm: mut Vm, v: i64) -> Ref {
+    let o = vm.new_object(BIG_INTEGER)
+    vm.put_l(o, 0, v)
+    return o
+}
+
+//@ java/math/BigInteger.*:Ljava/math/BigInteger;
+pub fn constant(vm: mut Vm, name: String) -> Ref {
+    // They're one object each, kept in the class's shared one.
+    let holder = vm.single(BIG_INTEGER)
+    let at: usize = match name {
+        "ZERO" => 0,
+        "ONE" => 1,
+        "TWO" => 2,
+        _ => 3,
+    }
+    if let Refs(xs) = vm.objects[holder.page()].value[holder.slot()].data {
+        return xs[at]
+    }
+    var all: List<Ref> = []
+    for v in [0i64, 1, 2, 10] {
+        all.push(value_of(mut vm, v))
+    }
+    let wanted = all[at]
+    vm.set_data(holder, Data.Refs(all))
+    return wanted
+}
+
+// Arithmetic.
+
+//@ java/math/BigInteger.add(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn add(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let n = (try held(vm, this)) + try held(vm, other)
+    return new_big(mut vm, n)
+}
+
+//@ java/math/BigInteger.subtract(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn subtract(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let n = (try held(vm, this)) - try held(vm, other)
+    return new_big(mut vm, n)
+}
+
+/// `a * b`, or an `OutOfMemoryError` for one past any use.
+pub fn product(a: BigInt, b: BigInt) -> BigInt ! Thrown {
+    if a.bit_len() + b.bit_len() > MOST_BITS {
+        fail Thrown.OutOfMemory
+    }
+    return a * b
+}
+
+//@ java/math/BigInteger.multiply(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+//@ java/math/BigInteger.parallelMultiply(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn multiply(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let a = try held(vm, this)
+    let b = try held(vm, other)
+    let n = try product(a, b)
+    return new_big(mut vm, n)
+}
+
+fn divided(vm: mut Vm, this: Ref, other: Ref) -> (BigInt, BigInt) ! Thrown {
+    let a = try held(vm, this)
+    let b = try held(vm, other)
+    if b.is_zero() {
+        fail arithmetic(mut vm, "BigInteger divide by zero")
+    }
+    return a.div_rem(b)
+}
+
+//@ java/math/BigInteger.divide(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn divide(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let (q, _) = try divided(mut vm, this, other)
+    return new_big(mut vm, q)
+}
+
+//@ java/math/BigInteger.remainder(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn remainder(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let (_, r) = try divided(mut vm, this, other)
+    return new_big(mut vm, r)
+}
+
+//@ java/math/BigInteger.divideAndRemainder(Ljava/math/BigInteger;)[Ljava/math/BigInteger;
+pub fn divide_and_remainder(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let (q, r) = try divided(mut vm, this, other)
+    let a = new_big(mut vm, q)
+    let b = new_big(mut vm, r)
+    return vm.new_array_of(BIG_INTEGER_ARRAY, [a, b])
+}
+
+fn modulus(vm: mut Vm, m: Ref) -> BigInt ! Thrown {
+    let n = try held(vm, m)
+    if n.sign() <= 0 {
+        fail arithmetic(mut vm, "BigInteger: modulus not positive")
+    }
+    return n
+}
+
+//@ java/math/BigInteger.mod(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn mod_by(vm: mut Vm, this: Ref, m: Ref) -> Ref ! Thrown {
+    let by = try modulus(mut vm, m)
+    let n = (try held(vm, this)).floor_mod(by)
+    return new_big(mut vm, n)
+}
+
+/// The number that times `n` is 1 modulo `m`, or `none`.
+pub fn inverse(n: BigInt, m: BigInt) -> BigInt? {
+    var a = n.floor_mod(m)
+    var b = m.copy()
+    var x = BigInt.from(1)
+    var y = BigInt.zero()
+    while not a.is_zero() {
+        let (q, r) = b.div_rem(a)
+        let next = y - q * x
+        b = a
+        a = r
+        y = x
+        x = next
+    }
+    if b != BigInt.from(1) {
+        return none
+    }
+    return some(y.floor_mod(m))
+}
+
+//@ java/math/BigInteger.modInverse(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn mod_inverse(vm: mut Vm, this: Ref, m: Ref) -> Ref ! Thrown {
+    let by = try modulus(mut vm, m)
+    let n = try held(vm, this)
+    let found = inverse(n, by) else fail arithmetic(mut vm, "BigInteger not invertible.")
+    return new_big(mut vm, found)
+}
+
+//@ java/math/BigInteger.modPow(Ljava/math/BigInteger;Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn mod_pow(vm: mut Vm, this: Ref, power: Ref, m: Ref) -> Ref ! Thrown {
+    let by = try modulus(mut vm, m)
+    var base = try held(vm, this)
+    var e = try held(vm, power)
+    if e.is_negative() {
+        let turned = inverse(base, by) else fail arithmetic(mut vm, "BigInteger not invertible.")
+        base = turned
+        e = -e
+    }
+    let n = power_mod(base.floor_mod(by), e, by)
+    return new_big(mut vm, n)
+}
+
+/// `base` to the power `e` modulo `m`, for a `base` from 0 up to `m`.
+pub fn power_mod(base: BigInt, e: BigInt, m: BigInt) -> BigInt {
+    return base.mod_pow(e, m)
+}
+
+//@ java/math/BigInteger.pow(I)Ljava/math/BigInteger;
+pub fn pow(vm: mut Vm, this: Ref, e: i32) -> Ref ! Thrown {
+    if e < 0 {
+        fail arithmetic(mut vm, "Negative exponent")
+    }
+    let base = try held(vm, this)
+    let n = try raised(base, e)
+    return new_big(mut vm, n)
+}
+
+/// `base` to the power `e`, which isn't negative.
+pub fn raised(base: BigInt, e: i32) -> BigInt ! Thrown {
+    if base.bit_len() > 1 and base.bit_len() * u64.wrap(e) > MOST_BITS {
+        fail Thrown.OutOfMemory
+    }
+    return base.pow(u32.wrap(e))
+}
+
+//@ java/math/BigInteger.gcd(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn gcd(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let n = (try held(vm, this)).gcd(try held(vm, other))
+    return new_big(mut vm, n)
+}
+
+//@ java/math/BigInteger.sqrt()Ljava/math/BigInteger;
+pub fn sqrt(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try held(vm, this)
+    if n.is_negative() {
+        fail arithmetic(mut vm, "Negative BigInteger")
+    }
+    return new_big(mut vm, n.isqrt())
+}
+
+//@ java/math/BigInteger.sqrtAndRemainder()[Ljava/math/BigInteger;
+pub fn sqrt_and_remainder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try held(vm, this)
+    let root = try sqrt(mut vm, this)
+    let r = try held(vm, root)
+    let rest = new_big(mut vm, n - r * r)
+    return vm.new_array_of(BIG_INTEGER_ARRAY, [root, rest])
+}
+
+//@ java/math/BigInteger.abs()Ljava/math/BigInteger;
+pub fn abs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return if (try signum(vm, this)) < 0 { try negate(mut vm, this) } else { this }
+}
+
+//@ java/math/BigInteger.negate()Ljava/math/BigInteger;
+pub fn negate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try held(vm, this)
+    return new_big(mut vm, -n)
+}
+
+//@ java/math/BigInteger.signum()I
+//@ java/math/BigDecimal.signum()I
+pub fn signum(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let v = try vm.get_l(this, 0)
+    return if v < 0 { -1 } else if v > 0 { 1 } else { 0 }
+}
+
+// Bits, as in two's complement with the sign going on for ever.
+
+fn both(vm: mut Vm, this: Ref, other: Ref, join: fn(u8, u8) -> u8) -> Ref ! Thrown {
+    let a = try held(vm, this)
+    let b = try held(vm, other)
+    let len = usize.wrap(bits_of(a).max(bits_of(b))) / 8 + 1
+    let xs = to_twos(a, len)
+    let ys = to_twos(b, len)
+    var out: List<u8> = []
+    for (x, y) in xs.zip(ys) {
+        out.push(join(x, y))
+    }
+    return new_big(mut vm, from_twos(out))
+}
+
+fn and_bits(a: u8, b: u8) -> u8 {
+    return a & b
+}
+
+fn or_bits(a: u8, b: u8) -> u8 {
+    return a | b
+}
+
+fn xor_bits(a: u8, b: u8) -> u8 {
+    return a ^ b
+}
+
+fn and_not_bits(a: u8, b: u8) -> u8 {
+    return a & (255 - b)
+}
+
+//@ java/math/BigInteger.and(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn bit_and(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return try both(mut vm, this, other, and_bits)
+}
+
+//@ java/math/BigInteger.or(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn bit_or(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return try both(mut vm, this, other, or_bits)
+}
+
+//@ java/math/BigInteger.xor(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn bit_xor(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return try both(mut vm, this, other, xor_bits)
+}
+
+//@ java/math/BigInteger.andNot(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn bit_and_not(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return try both(mut vm, this, other, and_not_bits)
+}
+
+//@ java/math/BigInteger.not()Ljava/math/BigInteger;
+pub fn bit_not(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try held(vm, this)
+    return new_big(mut vm, -n - 1)
+}
+
+// `n` times 2 to the power `by`, or divided by it and rounded down.
+fn shifted(vm: mut Vm, this: Ref, by: i64) -> Ref ! Thrown {
+    let n = try held(vm, this)
+    if by >= 0 {
+        if not n.is_zero() and n.bit_len() + u64.wrap(by) > MOST_BITS {
+            fail Thrown.OutOfMemory
+        }
+        return new_big(mut vm, n.shl(u64.wrap(by)))
+    }
+    return new_big(mut vm, n.shr(u64.wrap(-by)))
+}
+
+//@ java/math/BigInteger.shiftLeft(I)Ljava/math/BigInteger;
+pub fn shift_left(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    return try shifted(mut vm, this, i64(n))
+}
+
+//@ java/math/BigInteger.shiftRight(I)Ljava/math/BigInteger;
+pub fn shift_right(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    return try shifted(mut vm, this, -i64(n))
+}
+
+fn check_bit(vm: mut Vm, n: i32) ! Thrown {
+    if n < 0 {
+        fail arithmetic(mut vm, "Negative bit address")
+    }
+    if u64.wrap(n) > MOST_BITS {
+        fail Thrown.OutOfMemory
+    }
+}
+
+//@ java/math/BigInteger.testBit(I)Z
+pub fn test_bit(vm: mut Vm, this: Ref, n: i32) -> bool ! Thrown {
+    let v = try held(vm, this)
+    if n < 0 {
+        fail arithmetic(mut vm, "Negative bit address")
+    }
+    return not v.shr(u64.wrap(n)).is_even()
+}
+
+//@ java/math/BigInteger.setBit(I)Ljava/math/BigInteger;
+pub fn set_bit(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    try check_bit(mut vm, n)
+    if try test_bit(mut vm, this, n) {
+        return this
+    }
+    let v = (try held(vm, this)) + BigInt.from(1).shl(u64.wrap(n))
+    return new_big(mut vm, v)
+}
+
+//@ java/math/BigInteger.clearBit(I)Ljava/math/BigInteger;
+pub fn clear_bit(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    try check_bit(mut vm, n)
+    if not try test_bit(mut vm, this, n) {
+        return this
+    }
+    let v = (try held(vm, this)) - BigInt.from(1).shl(u64.wrap(n))
+    return new_big(mut vm, v)
+}
+
+//@ java/math/BigInteger.flipBit(I)Ljava/math/BigInteger;
+pub fn flip_bit(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    try check_bit(mut vm, n)
+    return if try test_bit(mut vm, this, n) { try clear_bit(mut vm, this, n) } else { try set_bit(mut vm, this, n) }
+}
+
+//@ java/math/BigInteger.getLowestSetBit()I
+pub fn lowest_set_bit(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let bytes = (try held(vm, this)).to_bytes_be()
+    for i in 0..bytes.len() {
+        let b = bytes[bytes.len() - 1 - i]
+        if b != 0 {
+            return i32.wrap(i * 8) + b.trailing_zeros()
+        }
+    }
+    return -1
+}
+
+//@ java/math/BigInteger.bitLength()I
+pub fn bit_length(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return bits_of(try held(vm, this))
+}
+
+//@ java/math/BigInteger.bitCount()I
+pub fn bit_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let n = try held(vm, this)
+    var count = 0
+    for b in (if n.is_negative() { -n - 1 } else { n }).to_bytes_be() {
+        count += b.count_ones()
+    }
+    return count
+}
+
+// Primes.
+
+const SMALL_PRIMES: [i32; 24] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89]
+
+/// Whether `n` is a prime, by Miller and Rabin's test on the first 24 primes. That's certain below
+/// 3.3e24, and past it a random number that passes is as good as sure to be one.
+pub fn is_prime(n: BigInt) -> bool {
+    if n < BigInt.from(2) {
+        return false
+    }
+    for p in SMALL_PRIMES {
+        if (n % p).is_zero() {
+            return n == BigInt.from(p)
+        }
+    }
+    let less = n - 1
+    var twos: u64 = 0
+    while less.shr(twos).is_even() {
+        twos += 1
+    }
+    let odd = less.shr(twos)
+    for p in SMALL_PRIMES[..if n.bit_len() < 82 { 13 } else { 24 }] {
+        var x = power_mod(BigInt.from(p), odd, n)
+        if x == BigInt.from(1) or x == less {
+            continue
+        }
+        var passes = false
+        for _ in 1..twos {
+            x = x * x % n
+            if x == less {
+                passes = true
+                break
+            }
+        }
+        if not passes {
+            return false
+        }
+    }
+    return true
+}
+
+//@ java/math/BigInteger.isProbablePrime(I)Z
+pub fn is_probable_prime(vm: Vm, this: Ref, certainty: i32) -> bool ! Thrown {
+    let n = (try held(vm, this)).abs()
+    return certainty <= 0 or is_prime(n)
+}
+
+//@ java/math/BigInteger.nextProbablePrime()Ljava/math/BigInteger;
+pub fn next_probable_prime(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var n = try held(vm, this)
+    if n.is_negative() {
+        fail arithmetic(mut vm, "start < 0: {n}")
+    }
+    n += 1
+    while not is_prime(n) {
+        n += if n.is_even() or n == BigInt.from(1) { 1 } else { 2 }
+    }
+    return new_big(mut vm, n)
+}
+
+// What it is as something else.
+
+//@ java/math/BigInteger.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try held(vm, this)
+    return vm.new_text("{n}")
+}
+
+//@ java/math/BigInteger.toString(I)Ljava/lang/String;
+pub fn to_string_radix(vm: mut Vm, this: Ref, radix: i32) -> Ref ! Thrown {
+    let n = try held(vm, this)
+    return vm.new_text(n.to_radix(if radix < 2 or radix > 36 { 10 } else { u32.wrap(radix) }))
+}
+
+//@ java/math/BigInteger.toByteArray()[B
+pub fn to_byte_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try held(vm, this)
+    return new_byte_array(mut vm, to_twos(n, usize.wrap(bits_of(n)) / 8 + 1))
+}
+
+//@ java/math/BigInteger.intValue()I
+pub fn int_value(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try long_value(vm, this))
+}
+
+//@ java/math/BigInteger.longValue()J
+pub fn long_value(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return low_bits(try held(vm, this))
+}
+
+//@ java/math/BigInteger.byteValue()B
+pub fn byte_value(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try long_value(vm, this))
+}
+
+//@ java/math/BigInteger.shortValue()S
+pub fn short_value(vm: Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try long_value(vm, this))
+}
+
+//@ java/math/BigInteger.doubleValue()D
+pub fn double_value(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try held(vm, this)).to_f64()
+}
+
+//@ java/math/BigInteger.floatValue()F
+pub fn float_value(vm: Vm, this: Ref) -> f32 ! Thrown {
+    let n = try held(vm, this)
+    // By way of a double, a number near the middle of two floats could be rounded twice.
+    return f32.parse("{n}") ?? 0.0
+}
+
+// The value, if it's from `low` to `high`.
+fn exact(vm: mut Vm, this: Ref, low: i64, high: i64, name: str) -> i64 ! Thrown {
+    let v = (try held(vm, this)).to_i64() else fail arithmetic(mut vm, "BigInteger out of {name} range")
+    if v < low or v > high {
+        fail arithmetic(mut vm, "BigInteger out of {name} range")
+    }
+    return v
+}
+
+//@ java/math/BigInteger.longValueExact()J
+pub fn long_exact(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try exact(mut vm, this, i64.MIN, i64.MAX, "long")
+}
+
+//@ java/math/BigInteger.intValueExact()I
+pub fn int_exact(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try exact(mut vm, this, -2147483648, 2147483647, "int"))
+}
+
+//@ java/math/BigInteger.shortValueExact()S
+pub fn short_exact(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try exact(mut vm, this, -32768, 32767, "short"))
+}
+
+//@ java/math/BigInteger.byteValueExact()B
+pub fn byte_exact(vm: mut Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try exact(mut vm, this, -128, 127, "byte"))
+}
+
+// Comparing.
+
+//@ java/math/BigInteger.compareTo(Ljava/math/BigInteger;)I
+//@ java/math/BigInteger.compareTo(Ljava/lang/Object;)I
+pub fn compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    _ = try vm.cast(other, BIG_INTEGER)
+    return order(try held(vm, this), try held(vm, other))
+}
+
+pub fn order(a: BigInt, b: BigInt) -> i32 {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+//@ java/math/BigInteger.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, BIG_INTEGER) and (try held(vm, this)) == (try held(vm, other))
+}
+
+/// `hashCode` of a `BigInteger` that is `n`.
+pub fn hash_of_big(n: BigInt) -> i32 {
+    let digits = n.to_bytes_be()
+    var hash = 0
+    var word = 0
+    for (i, b) in digits.enumerate() {
+        word = word << 8 | i32(b)
+        if (digits.len() - 1 - i) % 4 == 0 {
+            hash = hash * 31 + word
+            word = 0
+        }
+    }
+    return hash * n.sign()
+}
+
+//@ java/math/BigInteger.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return hash_of_big(try held(vm, this))
+}
+
+//@ java/math/BigInteger.min(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn min(vm: Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return if (try compare(vm, this, other)) < 0 { this } else { other }
+}
+
+//@ java/math/BigInteger.max(Ljava/math/BigInteger;)Ljava/math/BigInteger;
+pub fn max(vm: Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return if (try compare(vm, this, other)) > 0 { this } else { other }
+}

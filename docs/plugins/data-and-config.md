@@ -136,6 +136,8 @@ A plugin written for Calcite does better with the records and config above, or w
 
 The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is. A plugin isn't loaded if its folder is the folder of another plugin or of a plugin's sources, whatever the case of the letters. If two plugins name one folder, neither is loaded: remove one, or put `data_folder` under `deny` for one in `plugins/capabilities.toml`. With `require-trusted-plugins=true`, the operator has to grant the capability or trust the plugin.
 
+`data_folder` can also be a list, such as `["Vault", "Shop"]`, for a plugin that was several Java plugins. Each name follows the same rules, and a path then starts with its folder's name: `Vault/config.yml`. `data_folder_rename` can move a file from one folder to another. A line in the log that starts with `[Vault] ` shows that name in place of the plugin's ID, and a command can have a folder's name before it: see [commands](commands-and-permissions.md).
+
 | Call | Does |
 | --- | --- |
 | `data_folder_read(path)` | Reads a whole file, up to 16 MiB. |
@@ -146,21 +148,42 @@ The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is.
 | `data_folder_make(path)` | Makes a folder and those missing on the way. 1 if it made it, 0 if it was there. |
 | `data_folder_remove(path)` | Removes a file or an empty folder. |
 | `data_folder_rename(from, to)` | Moves a file or folder. A file replaces a file. |
+| `data_folder_space(path)` | A `DataFolderSpace`: how big the disk is, how much of it is free, and how much the server can fill. |
+| `data_folder_set_modified(path, modified)` | Sets when a file or folder was last changed, in milliseconds since 1970. |
 
-They work in a region, the global instance and `NetCtx`. A path is relative to the folder, has `/` between names and is at most 512 bytes. An empty path is the folder itself, for `stat`, `list` and `make`. `write`, `append` and `rename` don't make the folder a file goes in. A failed call says why in `last_error`, such as `plugins/SetHome/homes.yml: not found`:
+They work in a region, the global instance and `NetCtx`. A path is relative to the folder, has `/` between names and is at most 512 bytes. An empty path is the folder itself, for `stat`, `list`, `make` and `space`. `write`, `append` and `rename` don't make the folder a file goes in. A failed call says why in `last_error`, such as `plugins/SetHome/homes.yml: not found`:
 
 | Status | When |
 | --- | --- |
 | `not_found` | The file, or a folder on the way to it, isn't there. |
 | `denied` | The path leaves the folder or passes through a link, the system refuses it, the file is read-only, or it's `plugin.toml` right in the folder. |
 | `io_error` | Anything else: a full disk, a folder where a file is wanted, a folder that isn't empty, or a file over 16 MiB. |
-| `budget_exceeded` | The plugin has made 4,096 calls or moved 64 MiB in this tick, or this tick has waited 15 seconds for plugins' files and [chunks](calling-the-host.md), all plugins together. That's less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. In `on_load` and `on_unload` it's 65,536 calls and 1 GiB, with no time limit as the server starts and stops. |
+| `budget_exceeded` | The plugin has made 4,096 calls or moved 64 MiB in this tick, or this tick has waited 15 seconds for plugins' files and [chunks](calling-the-host.md), all plugins together. That's less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. In `on_load` and `on_unload`, and for a plugin with [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow) in every tick, it's 65,536 calls and 1 GiB. Loading and unloading have no time limit as the server starts and stops. |
+
+Since 1.27, `world_folder_stat(path)` and `world_folder_list(path)` say the same of the server's world folder, for a plugin that looks there for worlds: `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`, `entities`, `poi` and `data` folders before anything is saved in them. They give names, sizes and times, never what's in a file, and outside `dimensions` only what's right in the world folder.
+
+With the capability `world_files`, a plugin such as one that makes backups sees all of the world folder and can read it: `world_file_open(path)` gives a number, `world_file_read(file, from, length, wait)` parts of the file, and `world_file_close(file)` lets go of it. What it reads is a copy that the server makes, so a region file is whole however long the plugin takes and whatever is saved meanwhile ([D3000](../decisions/D3000.md)). Until the copy is there a read returns `pending`, or waits for it with `wait`, which holds the tick up. Each file is whole by itself. For a backup whose files are all from one moment, use `save-off` and `save-all flush` before, and `save-on` after. A plugin has at most 16 files open. The server's copies together take at most 1 GiB, but for one that's open alone, and always leave 1 GiB of the disk free. The world's secret for `seed-protection`, `worldgen_secret.dat`, isn't shown: whoever has it can work out where the ores are. Keep a copy of it yourself with your backups. A recording keeps how many bytes were read and their checksum, not what was in them, so a replay that comes to a read is no longer the same from there.
 
 The server waits for the disk, as Paper does, so a slow disk makes a slow tick. That time isn't charged to the plugin: it doesn't count toward its [budgets](capabilities-and-budgets.md#what-a-budget-measures), and can't make a call fault.
 
-What a call writes stays, even if the call then fails. While a [reload](reloading.md) loads a new version, or a hot restart's new process is on trial, changes are kept in memory, where the plugin's own calls see them, and are written once it takes over. A recording keeps what every call came to, file contents included, and a replay reads and writes nothing.
+What a call writes stays, even if the call then fails. While a [reload](reloading.md) loads a new version, or a hot restart's new process is on trial, changes are kept in memory, where the plugin's own calls see them, and are written once it takes over. A recording keeps what every call came to, file contents included but for those of a world, and a replay reads and writes nothing.
 
 If the folder's name is the plugin's own ID, whatever the case, no data pack is read from `plugins/<id>/data/`.
+
+Since 1.21, the same capability gives a plugin SQLite databases in its data folder, such as the `homes.db` it had on Paper, by the [database calls](api/database.md). They're for code that brings a database driver: a plugin written for Calcite does better with [`async_sql`](async-io.md). They follow the folder's rules for paths and its limits in bytes and time, but aren't counted among its calls. A statement still running when the tick's time is up ends with SQLite's `interrupted`, and one in `on_load` or `on_unload` as the server starts or stops has 10 minutes. A call with `later` holds the tick up for 5 ms at most, which all plugins share, and then goes on off it. SQLite writes the file itself, so what a new version changes while it loads or is on trial isn't kept in memory: it's in the file at once, also if that version doesn't take over. The old version's databases close when the new one does.
+
+| Call | Does |
+| --- | --- |
+| `database_open(path, flags)` | Opens a file, or a database in memory where the path is empty. |
+| `database_run(database, sql, later)` | Runs every statement in the text, without giving their rows. |
+| `database_prepare(database, sql)` | Compiles a statement, and says which parameters and columns it has. |
+| `database_step(statement, start, values, most, later)` | Runs a statement on and gives its next rows. |
+| `database_result(call, wait)` | Gives the reply of a call that went on off the tick. |
+| `database_columns(statement)` | Says which table and type each column has. |
+| `database_reset(statement, drop)` | Has a statement start again, or drops it. |
+| `database_set(database, setting, value)` | Sets how long it waits for a lock, or one of SQLite's limits, or stops what's under way. |
+| `database_copy(database, name, path, restore)` | Copies a database to a file, or a file over it. |
+| `database_close(database)` | Closes a database. |
 
 Plugin data is separate from where the world's chunks are kept. A plugin can also store the chunks of worlds made with `world_create`: see [creating worlds](worlds-and-blocks.md#storage) and the [world storage provider contract](STORAGE.md).
 

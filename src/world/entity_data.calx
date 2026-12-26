@@ -25,7 +25,7 @@
 module world.entity_data
 
 import nbt.tag.{Tag}
-import protocol.wire.{Writer}
+import protocol.wire.{DecodeError, Reader, Writer}
 
 /// The serializers' IDs, in `EntityDataSerializers`' list.
 pub const BYTE: i32 = 0
@@ -245,6 +245,15 @@ pub enum Value {
 
 // One value: its serializer, what it is, what it was defined as, `initialValue`, and whether it's
 // changed since it was sent.
+/// One value of an entity's as clients get it: what the packet writes of it, and whether it's
+/// another than it was defined as.
+pub struct SyncedValue {
+    pub id: i32
+    pub serializer: i32
+    pub is_changed: bool
+    pub bytes: List<u8>
+}
+
 struct Item {
     serializer: i32
     value: Value
@@ -760,6 +769,74 @@ impl EntityData {
         self.dirty = true
     }
 
+    /// The value `id` as plugins are given it, by the number it has in the protocol: none where there's
+    /// none, or for one of a kind they aren't given (CAL-2835).
+    pub fn shown(self, id: usize) -> Tag? {
+        if self.lazy_falling or id >= self.items.len() { return none }
+        return self.items.view(|xs: List<Item>| match xs[id].value {
+            Value.Byte(v) => some(Tag.Byte(v)),
+            Value.Number(v) => some(Tag.Int(v)),
+            Value.Long(v) => some(Tag.Long(v)),
+            Value.Float(v) => some(Tag.Float(v)),
+            Value.Bool(v) => some(Tag.Byte(if v { 1i8 } else { 0i8 })),
+            Value.Pos(x, y, z) => some(Tag.IntArray([x, y, z])),
+            Value.Place(x, y, z) => some(Tag.IntArray([x, y, z])),
+            Value.Uuid(most, least) => some(Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)])),
+            Value.Text(s) => some(Tag.Str(s.copy())),
+            Value.Empty => some(Tag.End),
+            _ => none,
+        })
+    }
+
+    /// Makes the value `id` what a plugin says, as `shown` gives it. False where there's none or it's of
+    /// another kind (CAL-2835).
+    pub fn show(mut self, id: usize, to: Tag) -> bool {
+        if self.lazy_falling or id >= self.items.len() { return false }
+        let (now, serializer) = self.items.view(|xs: List<Item>| (xs[id].value.copy(), xs[id].serializer))
+        let made: Value? = match now {
+            Value.Byte(_) => if let n = to.number_int() { some(Value.Byte(i8.wrap(n))) } else { none },
+            Value.Number(_) => if let n = to.number_int() { some(Value.Number(n)) } else { none },
+            Value.Long(_) => if let Tag.Long(n) = to { some(Value.Long(n)) } else { none },
+            Value.Float(_) => if let n = to.number_float() { some(Value.Float(n)) } else { none },
+            Value.Bool(_) => if let n = to.number_int() { some(Value.Bool(n != 0)) } else { none },
+            Value.Text(_) => if let Tag.Str(s) = to { some(Value.Text(s.copy())) } else { none },
+            _ => none,
+        }
+        // One that may be left out, there or not.
+        let is_optional = serializer == OPTIONAL_UNSIGNED_INT or serializer == OPTIONAL_BLOCK_POS or serializer == OPTIONAL_BLOCK_STATE
+        var value = made
+        if is_optional {
+            value = match to {
+                Tag.End => some(Value.Empty),
+                Tag.IntArray(p) => if serializer == OPTIONAL_BLOCK_POS and p.len() == 3 { some(Value.Pos(p[0], p[1], p[2])) } else { none },
+                Tag.Int(n) => if serializer == OPTIONAL_BLOCK_POS { none } else { some(Value.Number(n)) },
+                _ => none,
+            }
+        }
+        let v = value else return false
+        self.set(id, v)
+        return true
+    }
+
+    /// Makes a value what a plugin says as `each_value` writes them for it: its ID, a byte that says
+    /// nothing here, its serializer and what the packet has of it. False for one that isn't here or is of
+    /// another kind, for what every entity has, up to 7, and a health, which have words of their own, and
+    /// for what names something in a registry or a state, where a number of none would have clients leave
+    /// (CAL-2839).
+    pub fn take_sent(mut self, sent: List<u8>) -> bool {
+        var r = Reader.new(sent.copy())
+        let ok(id) = r.u8() else return false
+        if id < 8u8 or id == 9u8 or usize(id) >= self.items.len() { return false }
+        let ok(_) = r.u8() else return false
+        let ok(serializer) = r.varint() else return false
+        if self.items.view(|xs: List<Item>| xs[usize(id)].serializer) != serializer { return false }
+        let ok(value) = read_plain(mut r, serializer) else return false
+        let v = value else return false
+        if r.left() != 0 { return false }
+        self.set(usize(id), v)
+        return true
+    }
+
     /// The value `id` as a vector's or quaternion's floats, none for a value of another kind
     /// (CAL-484).
     pub fn vector(self, id: usize) -> (f32, f32, f32)? {
@@ -1153,6 +1230,24 @@ impl EntityData {
         self.set(SILENT, Value.Bool(silent))
     }
 
+    /// Every value, those that are still what they were defined as too (CAL-2839).
+    pub fn each_value(self) -> List<SyncedValue> {
+        if self.lazy_falling {
+            var whole = self.copy()
+            whole.materialize_falling()
+            return whole.each_value()
+        }
+        return self.items.view(|xs: List<Item>| {
+            var out = List<SyncedValue>()
+            for id in 0..xs.len() {
+                var w = Writer.new()
+                write_value(mut w, xs[id].value)
+                out.push(SyncedValue { id: i32.wrap(id), serializer: xs[id].serializer, is_changed: not same(xs[id].value, xs[id].initial), bytes: w.into_bytes() })
+            }
+            out
+        })
+    }
+
     /// `getNonDefaultValues`: the values that aren't what they were defined as, as the packet
     /// writes them, in ID order, which an entity's pairing sends; none where they all are. They
     /// stay as changed as they were.
@@ -1392,6 +1487,42 @@ fn write_value(w: mut Writer, v: Value) {
         Value.Profile(bytes) => w.raw(bytes),
         Value.Empty => w.varint(0),
     }
+}
+
+// Reads one that says all of itself, as `write_value` writes it: none for a serializer whose values
+// name something else.
+fn read_plain(r: mut Reader, serializer: i32) -> Value? ! DecodeError {
+    return match serializer {
+        BYTE => some(Value.Byte(try r.i8())),
+        INT => some(Value.Number(try r.varint())),
+        LONG => some(Value.Long(try r.varlong())),
+        FLOAT => some(Value.Float(try r.f32())),
+        STRING => some(Value.Text(try r.string(32767))),
+        BOOLEAN => some(Value.Bool(try r.bool())),
+        ROTATIONS => some(Value.Rotations(try r.f32(), try r.f32(), try r.f32())),
+        BLOCK_POS => {
+            let (x, y, z) = unpacked(try r.i64())
+            some(Value.Place(x, y, z))
+        },
+        OPTIONAL_BLOCK_POS => if try r.bool() {
+            let (x, y, z) = unpacked(try r.i64())
+            some(Value.Pos(x, y, z))
+        } else {
+            some(Value.Empty)
+        },
+        OPTIONAL_LIVING_ENTITY_REFERENCE => if try r.bool() { some(Value.Uuid(try r.i64(), try r.i64())) } else { some(Value.Empty) },
+        // It's written one higher, so that 0 says there's none.
+        OPTIONAL_UNSIGNED_INT => {
+            let n = try r.varint()
+            some(if n == 0 { Value.Empty } else { Value.Number(n) })
+        },
+        _ => none,
+    }
+}
+
+// A block's place out of the long the packet has it in.
+fn unpacked(at: i64) -> (i32, i32, i32) {
+    return (i32.wrap(at >> 38), i32.wrap(at << 52 >> 52), i32.wrap(at << 26 >> 38))
 }
 
 // Whether two lists of particles are equal as `List.equals` finds them: as long, and each a plain

@@ -1,0 +1,237 @@
+module jrt.hits
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BLOCK_DAMAGE_ABORT_EVENT, BLOCK_DAMAGE_EVENT, BLOCK_FACE, EQUIPMENT_SLOT, PLAYER_INTERACT_AT_ENTITY_EVENT, PLAYER_INTERACT_ENTITY_EVENT, PLAYER_STOP_USING_ITEM_EVENT}
+import jrt.enums_bukkit.{known}
+import jrt.events.{fire_to, init_about, list_of, new_event, starts_refused}
+import jrt.game.{log_thrown}
+import jrt.happenings.{Happening, Reply}
+import jrt.locations.{new_vector}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, player_ref}
+import jrt.plugins.{Spot, player_interact}
+import jrt.slots.{new_server_item}
+import jrt.stack.{Stack}
+import jrt.vm.{LastClick, Vm, int}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+// Clicks in the order Paper has them, and steps, which Bukkit counts among them. The left button first. A hit on a block is a `PlayerInteractEvent`,
+// and then a `BlockDamageEvent` where the player has to dig. One in the air is told from the arm's
+// swing, and so is one on a block that a player in adventure mode may not break, since their client says
+// nothing else of it.
+
+const FACES: [str; 6] = ["DOWN", "UP", "NORTH", "SOUTH", "WEST", "EAST"]
+const CREATIVE: i32 = 1
+const ADVENTURE: i32 = 2
+
+// A `BlockDamageEvent`'s, after its block.
+const PLAYER: usize = 2
+const FACE: usize = 3
+const ITEM: usize = 4
+const AT_ONCE: usize = 2
+
+fn face_of(e: Happening) -> str {
+    return FACES[usize.wrap((e.int("face") ?? 0).max(0).min(5))]
+}
+
+//@on player_hit_block org/bukkit/event/player/PlayerInteractEvent org/bukkit/event/block/BlockDamageEvent
+pub fn hit_block(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (x, y, z) = e.block("pos") else return
+    let here = vm.host.place_of(who) else return
+    let digs = vm.host.game_mode(who) != CREATIVE
+    let clicked = player_interact(mut vm, who, "LEFT_CLICK_BLOCK", some(Spot { world: here.world.copy(), x: x, y: y, z: z }), face_of(e), "HAND")
+    // Without the item there's no digging, but a player in creative mode breaks it all the same.
+    if clicked.block_denied or (digs and clicked.item_denied) {
+        reply.cancel()
+        return
+    }
+    if not digs {
+        return
+    }
+    let world = world_ref(mut vm, here.world)
+    let block = new_block(mut vm, world, x, y, z)
+    let event = new_event(mut vm, BLOCK_DAMAGE_EVENT, block)
+    let player = player_ref(mut vm, who)
+    vm.put_r(event, PLAYER, player)
+    let face = known(mut vm, BLOCK_FACE, face_of(e))
+    vm.put_r(event, FACE, face)
+    let item = new_server_item(mut vm, Stack.from_nbt(e.tag("item") ?? Tag.End))
+    vm.put_r(event, ITEM, item)
+    let was = e.flag("instant")
+    vm.put_i(event, AT_ONCE, int(was))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    if vm.peek_i(event, AT_ONCE) != 0 and not was {
+        reply.set("instant", Tag.Byte(1))
+    }
+}
+
+// One that a plugin makes itself, to ask the others whether a player may.
+
+//@ org/bukkit/event/block/BlockDamageEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/block/Block;Lorg/bukkit/block/BlockFace;Lorg/bukkit/inventory/ItemStack;Z)V
+pub fn damage_init(vm: mut Vm, this: Ref, player: Ref, block: Ref, face: Ref, item: Ref, at_once: bool) ! Thrown {
+    try init_about(mut vm, this, block)
+    vm.put_r(this, PLAYER, player)
+    vm.put_r(this, FACE, face)
+    vm.put_r(this, ITEM, item)
+    vm.put_i(this, AT_ONCE, int(at_once))
+}
+
+//@ org/bukkit/event/block/BlockDamageEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/block/Block;Lorg/bukkit/inventory/ItemStack;Z)V
+pub fn damage_init_plain(vm: mut Vm, this: Ref, player: Ref, block: Ref, item: Ref, at_once: bool) ! Thrown {
+    try damage_init(mut vm, this, player, block, NULL, item, at_once)
+}
+
+//@ org/bukkit/event/block/BlockBreakEvent.<init>(Lorg/bukkit/block/Block;Lorg/bukkit/entity/Player;)V
+pub fn break_init(vm: mut Vm, this: Ref, block: Ref, player: Ref) ! Thrown {
+    try init_about(mut vm, this, block)
+    vm.put_r(this, PLAYER, player)
+    // It drops its items.
+    vm.put_i(this, 3, 1)
+}
+
+//@on player_swing org/bukkit/event/player/PlayerInteractEvent
+pub fn swung_at(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    // One at something in reach is no click in the air, whoever it's at.
+    if e.long("entity") != none {
+        return
+    }
+    if let (x, y, z) = e.block("block") {
+        if vm.host.game_mode(who) == ADVENTURE {
+            let here = vm.host.place_of(who) else return
+            _ = player_interact(mut vm, who, "LEFT_CLICK_BLOCK", some(Spot { world: here.world, x: x, y: y, z: z }), face_of(e), "HAND")
+        }
+        return
+    }
+    _ = player_interact(mut vm, who, "LEFT_CLICK_AIR", none, "SOUTH", "HAND")
+}
+
+/// They let go of a block before it broke, whatever came of the click.
+//@on player_dig_abort org/bukkit/event/block/BlockDamageAbortEvent
+pub fn let_go_of_block(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let (x, y, z) = e.block("pos") else return
+    let here = vm.host.place_of(who) else return
+    let world = world_ref(mut vm, here.world)
+    let block = new_block(mut vm, world, x, y, z)
+    let event = new_event(mut vm, BLOCK_DAMAGE_ABORT_EVENT, block)
+    let player = player_ref(mut vm, who)
+    vm.put_r(event, PLAYER, player)
+    let item = new_server_item(mut vm, Stack.from_nbt(e.tag("item") ?? Tag.End))
+    vm.put_r(event, 3, item)
+    _ = tell(mut vm, event)
+}
+
+// The right button. A click on a block is one event for each hand the client asks for. It then asks to use
+// the item as well where the block did nothing, which is the same click and no event of its own.
+
+fn hand_of(e: Happening) -> str {
+    return if (e.int("hand") ?? 0) == 1 { "OFF_HAND" } else { "HAND" }
+}
+
+//@on player_interact_block org/bukkit/event/player/PlayerInteractEvent
+pub fn used_block(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (x, y, z) = e.block("pos") else return
+    let here = vm.host.place_of(who) else return
+    let clicked = player_interact(mut vm, who, "RIGHT_CLICK_BLOCK", some(Spot { world: here.world, x: x, y: y, z: z }), face_of(e), hand_of(e), at: e.point("at"))
+    vm.last_click = some(LastClick { who: who, hand: e.int("hand") ?? 0, tick: vm.ticks, block: (x, y, z), item_denied: clicked.item_denied })
+    if clicked.block_denied {
+        reply.cancel()
+    }
+}
+
+//@on player_use_item org/bukkit/event/player/PlayerInteractEvent
+pub fn used_item(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let block = e.block("block")
+    if let was = vm.last_click {
+        let is_theirs = was.who.most == who.most and was.who.least == who.least and was.hand == (e.int("hand") ?? 0)
+        // The second half of a click can come a tick late.
+        if is_theirs and (was.tick == vm.ticks or (was.tick + 1 == vm.ticks and block == some(was.block))) {
+            if was.item_denied {
+                reply.cancel()
+            }
+            return
+        }
+    }
+    // One at an entity, or with nothing in reach: a block behind the entity is told of, and does nothing.
+    var spot: Spot? = none
+    if let (x, y, z) = block {
+        let here = vm.host.place_of(who) else return
+        spot = some(Spot { world: here.world, x: x, y: y, z: z })
+    }
+    let clicked = if spot != none {
+        player_interact(mut vm, who, "RIGHT_CLICK_BLOCK", spot, face_of(e), hand_of(e), at: e.point("at"), starts_denied: true)
+    } else {
+        player_interact(mut vm, who, "RIGHT_CLICK_AIR", none, "SOUTH", hand_of(e))
+    }
+    if clicked.item_denied {
+        reply.cancel()
+    }
+}
+
+/// Bukkit has two events for this and Paper one object, which goes to those who listen to either.
+//@on player_interact_entity org/bukkit/event/player/PlayerInteractEntityEvent org/bukkit/event/player/PlayerInteractAtEntityEvent +net/minecraft/world/entity/Entity.interact(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/InteractionResult; +net/minecraft/world/entity/Mob.mobInteract(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;
+pub fn used_entity(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let what = e.entity(vm, "entity") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_INTERACT_AT_ENTITY_EVENT, player)
+    let entity = entity_ref(mut vm, what)
+    vm.put_r(event, 2, entity)
+    let hand = known(mut vm, EQUIPMENT_SLOT, hand_of(e))
+    vm.put_r(event, 3, hand)
+    let at = new_vector(mut vm, e.point("at") ?? (0.0, 0.0, 0.0))
+    vm.put_r(event, 4, at)
+    let first = list_of(mut vm, PLAYER_INTERACT_ENTITY_EVENT)
+    let was = starts_refused(mut vm, event)
+    if let err(why) = fire_to(mut vm, first, event) {
+        log_thrown(mut vm, "ERROR", "Could not pass an event", why)
+    }
+    let is_off = tell(mut vm, event)
+    if was { vm.takes_back = not is_off }
+    if is_off {
+        reply.cancel()
+        return
+    }
+    // One of a plugin's own class of Minecraft's can see to it itself.
+    if let asks = vm.asks_of_click {
+        match asks(mut vm, entity, player, hand_of(e) == "OFF_HAND", e.point("at") ?? (0.0, 0.0, 0.0)) {
+            ok(goes_on) => {
+                if not goes_on { reply.cancel() }
+            }
+            err(why) => {
+                log_thrown(mut vm, "ERROR", "Entity threw exception", why)
+                reply.cancel()
+            }
+        }
+    }
+}
+
+//@on player_release_item io/papermc/paper/event/player/PlayerStopUsingItemEvent
+pub fn let_go_of_item(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_STOP_USING_ITEM_EVENT, player)
+    let item = new_server_item(mut vm, Stack.from_nbt(e.tag("item") ?? Tag.End))
+    vm.put_r(event, 2, item)
+    vm.put_i(event, 2, e.int("ticks") ?? 0)
+    _ = tell(mut vm, event)
+}
+
+/// A pressure plate that's about to go down, farmland to be trampled or a turtle egg to break.
+//@on player_step org/bukkit/event/player/PlayerInteractEvent
+pub fn stepped(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (x, y, z) = e.block("pos") else return
+    let here = vm.host.place_of(who) else return
+    if player_interact(mut vm, who, "PHYSICAL", some(Spot { world: here.world, x: x, y: y, z: z }), "SELF", "").block_denied {
+        reply.cancel()
+    }
+}

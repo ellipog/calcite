@@ -66,3 +66,268 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON i datapack-format, opptil 8192 byte. Resultater og ingredienser i rutenettet kan bruke innebygde items eller varianter som pluginen allerede har registrert med et innebygd item som grunnlag. I rutenettet krever `{item, components}` nøyaktig samsvar for hver angitt komponent, også når itemets standardverdi gjelder. Slike oppskrifter vises ikke i oppskriftsboken. Resultater og kontroller i rutenettet støtter navn, beskrivelse, item-modell, egendefinerte modelldata, `minecraft:potion_contents` og `minecraft:potion_duration_scale` (flyttall 0–64). En eliksir kan kombinere en innebygd grunneliksir og opptil 32 egendefinerte effekter (1–1000000 tick, forsterker 0–255). Stasjoner tar innebygde ID-er eller ikke-tomme lister med slike ID-er. Varmebehandling og steinhogging bruker ett `ingredient`. Varmebehandling krever `cookingtime` (1–32767 tick). Valgfri `experience` kan være 0–32767, men må være 0 for leirbål. Ved brygging er `input` og `reagent` objekter med `item` og et valgfritt filter for grunneliksirer i `potion_contents.potions`. `output` gir ett item per flaske som passer. Smiing krever `base`, tillater `template` og `addition` som valgfrie felt og gir ett item i `result`. Transmutasjon bruker separate vanlige ID-er eller lister uten overlapp for `input` og `material`. Endringene i komponentene til inngangselementet kopieres til ett annet vanlig `result` uten overstyringer. `material_count` angir et fast antall plasser fra 1 til 8, som standard 1. For brygging kan du også filtrere `potion_contents.effects` med `contains`, `count` og `size`. Hver test knytter effekt-ID-er til valgfrie intervaller for `duration` og `amplifier` og boolske `ambient` og `visible`. Hver liste og test godtar 1 til 32 oppføringer. Angir du både `potions` og `effects`, må begge stemme. |
 
 Returnerer 0 når kallet lykkes.
+
+## advancement_list
+
+Alle advancements som finnes, også de som bare gir oppskrifter.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.27 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-liste med ID-en til hver av dem, i rekkefølgen serveren har dem.
+
+## advancement_read
+
+Hva en advancement er: hvordan den vises, hvor den er i treet sitt og hva som skal til. `not_found` hvis ingen har denne ID-en.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.27 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `id` | `str` | ID-en. Standard navnerom er `minecraft`. |
+
+Resultat: `bytes`. En NBT-sammensetning: `id`, `name` slik den står i chatten, `criteria`, en liste med navnene på kriteriene, `requirements`, en liste med lister av dem, der ett fra hver er nok, `parent` hvis den har en, `root` og `children`, som ID-er. En som vises, har også `display` med `title`, `description`, `icon`, `frame` (`task`, `goal` eller `challenge`), `background` hvis den har en, `toast`, `announce`, `hidden`, `x` og `y`.
+
+## recipe_add
+
+Legger til en oppskrift mens serveren kjører. Den er der til `/reload`, en omstart eller `recipe_remove`. `conflict` hvis det finnes en med samme ID, og `bad_argument` hvis det ikke er en oppskrift.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | ID-en til oppskriften, i et hvilket som helst navnerom. |
+| `recipe` | `bytes` | En NBT-sammensetning med feltene en oppskrift i en datapakke har. Resultatet er en hel gjenstandsstabel med hvilke som helst komponenter. En ingrediens kan være en sammensetning med `calcite:exact`, en liste med gjenstandsstabler, for bare å ta imot dem. Resultatet av en smioppskrift har også komponentene til gjenstanden den lages av, med mindre `calcite:copies` er usann. |
+
+Returnerer 0 når kallet lykkes.
+
+## recipe_remove
+
+Tar bort en oppskrift til `/reload` eller en omstart, også en fra en datapakke. `not_found` hvis oppskriften ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | ID-en til oppskriften. |
+
+Returnerer 0 når kallet lykkes.
+
+## recipe_reset
+
+Setter oppskriftene tilbake slik datapakkene har dem, eller tar bort alle.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `empty` | `bool` | Om alle oppskriftene skal bort. |
+
+Returnerer 0 når kallet lykkes.
+
+## recipe_names
+
+ID-en til hver oppskrift, i rekkefølgen serveren prøver dem.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.27 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-liste med strenger.
+
+## recipe_read
+
+En oppskrift, slik `recipe_add` tar imot den. `not_found` hvis oppskriften ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.27 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | ID-en til oppskriften. |
+
+Resultat: `bytes`. En NBT-sammensetning med feltene til oppskriften.
+
+## recipe_match
+
+Det et håndverksrutenett ville laget, uten å lage det. Den bruker oppskriftene slik de var da kallet begynte. `not_found` hvis det ikke blir noe.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.27 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `width` | `i32` | Bredden på rutenettet, 1 til 3. |
+| `height` | `i32` | Høyden på rutenettet, 1 til 3. |
+| `items` | `bytes` | En NBT-sammensetning med gjenstandsstablene etter plass, talt fra 0 rad for rad. Utelat tomme plasser. |
+
+Resultat: `bytes`. En NBT-sammensetning med `recipe`, ID-en til oppskriften, `result`, stabelen den lager, og `remaining`, stablene som blir igjen i rutenettet etter plass, for eksempel tomme bøtter.
+
+## advancement_load
+
+Legger til en advancement mens serveren kjører. Resten av kallet kan lese den og gi den, og klientene får vite det når ticket er over, med varselet hvis den er gitt innen da. `keep` sier om verdenen skal beholde den, i datapakken `bukkit`, slik Paper gjør. En som ikke beholdes, er der til `/reload` eller en omstart. `conflict` hvis det finnes en med samme ID, og `bad_argument` hvis det ikke er en advancement eller, med `keep`, hvis ID-en ikke kan være et filnavn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `id` | `str` | ID-en. Standard navnerom er `minecraft`. |
+| `json` | `str` | Advancementen, slik fila i en datapakke har den. |
+| `keep` | `bool` | Om verdenen skal beholde den. |
+
+Returnerer 0 når kallet lykkes.
+
+## advancement_remove
+
+Tar en advancement ut av det verdenen beholder for `advancement_load`. Som i Paper blir den værende til `/reload` eller en omstart, så en spiller kan fortsatt få den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `id` | `str` | ID-en. Standard navnerom er `minecraft`. |
+
+Resultat: `bool`. Om verdenen beholdt den.
+
+## brew_mix_add
+
+Legger til en blanding for bryggestativer mens serveren kjører. Den bruker én av ingrediensen og gjør hver flaske den tar til resultatet. Blandinger kommer før oppskrifter, den sist tillagte først. De er ikke i listen over oppskrifter, men `recipe_read` og `recipe_remove` tar ID-ene deres. Den er der til en omstart, `brew_mix_remove` eller en omlasting av pluginene. `conflict` hvis det finnes en blanding eller en oppskrift med samme ID, og `bad_argument` hvis det ikke er en blanding.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 700 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | ID-en til blandingen, i et hvilket som helst navnerom. |
+| `mix` | `bytes` | En NBT-sammensetning med `input`, det som går i plassene til flaskene, `ingredient` og `result`, en hel gjenstandsstabel med hvilke som helst komponenter. De to første er en ingrediens slik `recipe_add` tar den, eller `calcite:asks` for å bli spurt om hver stabel av hendelsen `brew_mix`. Plassene slipper inn gjenstander og ikke stabler, så med `calcite:asks` sier du hvilke i `input_items` og `ingredient_items`, som også er ingredienser. Uten den andre blir blandingen aldri brygget, med mindre en annen oppskrift tar gjenstanden til ingrediensen. |
+
+Returnerer 0 når kallet lykkes.
+
+## brew_mix_remove
+
+Tar bort en blanding igjen. `not_found` hvis blandingen ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 701 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | ID-en til blandingen. |
+
+Returnerer 0 når kallet lykkes.
+
+## brew_mix_reset
+
+Tar bort alle blandinger plugins har lagt til.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 702 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+Returnerer 0 når kallet lykkes.
+
+## data_pack_file
+
+Legger en fil i pluginens egen datapakke, som lastes etter verdenens pakker og pluginens `data`-mappe. Den kan legge til i alle registre og tagger i alle navnerom, og endre det spillet har. Pakken lages på nytt hver gang pluginen lastes, så gi alle filene hver gang. Mens serveren kjører, kan pluginen bare lastes på nytt hvis den gir de samme filene. `bad_argument` hvis banen eller JSON-en er feil, med grunnen i `last_error`. `denied` uten rettigheten `console` for det som kan kjøre kommandoer: `function`, `structure`, `worldgen`, `trial_spawner` og tagger for funksjoner. Hvis pakken ikke kan leses når serveren starter, slår serveren av pluginen og starter uten den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.27 | global, bare i innlastingsfasen | `registries` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filens bane i pakken, som `data/my_plugin/enchantment/zap.json`. En overlay-mappe kan stå foran `data`, og `pack.mcmeta` er også en fil. |
+| `contents` | `bytes` | Innholdet i filen, høyst 16 MiB. |
+
+Returnerer 0 når kallet lykkes.
+
+## data_pack_read
+
+Leser JSON-filene i en mappe i datapakkene som lastes, før verdenen gjør det: Minecrafts egen pakke, verdenens, og dem fra pluginene som er lastet før denne. Det denne pluginen gir, er ikke der ennå. `bad_argument` hvis det ikke er en mappe en pakke kan ha.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.27 | global, bare i innlastingsfasen | `registries` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `folder` | `str` | Mappen i hvert navnerom, som `tags/item` eller `enchantment`. Mappene i den teller også. |
+
+Resultat: `bytes`. En NBT-compound med en liste for hver fils ID: filen slik hver pakke har den, som en byte-array, den laveste pakkens først.

@@ -7,7 +7,7 @@ description: Så fungerar plugin-API:et i Calcite, med anropskonvention, version
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.26, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.27, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -58,7 +58,8 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [RPC för hantering](rpc.md) | Metoder som en plugin lägger till i hanteringsserverns JSON-RPC-API, som dess klienter anropar. |
 | [Resurspaket](resource_pack.md) | Paket som en plugin publicerar medan servern kör, och adressen en spelare hämtar vart och ett från. |
 | [Liveinstans](live.md) | Det som en plugins liveinstans anropar. Varje funktion verkar direkt och ser det som de före den gjorde. Positioner är i vilken laddad chunk som helst i vilken värld som helst. När en av dem tar eller ger en stack är det föremålets id vid körning som en little-endian `u32`, antalet som en little-endian `i32`, sedan, när den har några, dess komponentändringar som ett binärt NBT-compound utan namn, en borttagen som `!` och dess id. Inga byte är en tom stack. En komponent som inte går att koda utelämnas ur en stack som ges, och ett föremål som inte är registrerat gör den till en tom stack. En position mer än 30 000 000 block ut längs x eller z, eller 20 000 000 längs y, och NBT med fler än 496 nivåer är `bad_argument`. Det som en annan plugin skyddar mot plugins med `world_guards_set` ger `conflict`, eller false där funktionen säger om något ändrades. Pluginens egna entiteter och block där kan fortfarande ändras, men nya kan inte sättas dit. |
-| [Datamapp](data_folder.md) | En mapp i `plugins/` som läses och skrivs direkt. Sökvägar är relativa till den, med `/` mellan namnen. Ett anrop som misslyckas ger `not_found` när filen eller en mapp på vägen inte finns, `denied` för en sökväg utanför mappen eller en som systemet nekar, `budget_exceeded` över gränserna för anrop och byte, och `io_error` för allt annat. `last_error` säger sedan varför i ord. Tiden i de här anropen räknas inte mot pluginens budgetar. |
+| [Datamapp](data_folder.md) | En mapp i `plugins/` som läses och skrivs direkt. Sökvägar är relativa till den, med `/` mellan namnen. Där `data_folder` i `plugin.toml` är en lista börjar en sökväg med mappens namn. Ett anrop som misslyckas ger `not_found` när filen eller en mapp på vägen inte finns, `denied` för en sökväg utanför mappen eller en som systemet nekar, `budget_exceeded` över gränserna för anrop och byte, och `io_error` för allt annat. `last_error` säger sedan varför i ord. Tiden i de här anropen räknas inte mot pluginens budgetar. |
+| [Databaser i datamappen](database.md) | SQLite-databaser i pluginens datamapp, styrda ett anrop i taget så som SQLites eget gränssnitt är. Det är för kod som har med sig en databasdrivrutin, som en plugin konverterad från Java. `async_sql` är enklare och håller inte upp ticken. SQL når inga filer utanför mappen: en `ATTACH` som `database_run` får ensam tar en sökväg i den, och alla andra, liksom `VACUUM INTO`, bara en databas i minnet. Varje anrop ger ett svar som börjar med 33 byte, little-endian: SQLites resultatkod (`i32`), flaggor (`u8`: 1 för en öppen transaktion, 2 där anropet misslyckades för att SQLite skulle ha väntat på ett lås, som en annan av pluginens anslutningar kan ha, 4 för ett anrop som fortsätter utanför ticken), `changes()`, `total_changes()` och ID:t för den senast infogade raden (`i64` var), och längden på det SQLite säger om ett fel (`u32`), som står i slutet av svaret. Ett fel i SQLite är också ett sådant svar. Ett anrop som misslyckas ger `bad_handle` för en databas eller en sats som inte finns, `denied` för en sökväg utanför mappen, och `budget_exceeded` över datamappens gränser. Tiden i de här anropen räknas inte mot pluginens budgetar. |
 | [Händelser](events.md) | Varje händelse, dess omfång och dess fält. |
 | [Leverantörer](providers.md) | Varje utbytbart spelsystem och dess åtgärder. |
 | [Typer](types.md) | Enum-typer och layouterna för bulkposter. |
@@ -159,22 +160,22 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `events` | 0 | ja | Prenumerera på händelser och ändra deras utfall. |
 | `commands` | 1 | ja | Registrera kommandon och svara deras avsändare. |
 | `world_write` | 2 | ja | Ändra block, blockentiteter, entiteter och inventarier. |
-| `player_admin` | 3 | ja | Sparka ut och överföra spelare och ändra deras spelläge eller förmågor. |
+| `player_admin` | 3 | ja | Sparka ut och överföra spelare, ändra deras spelläge eller förmågor och ge dem behörigheter, även till alla Minecrafts kommandon, till exempel `/op`. Med `require-trusted-plugins=true` räknas en nod för ett av Minecrafts kommandon, eller `minecraft.commandblock`, som satts till true bara om den kommer från en plugin som också har `session_op`. |
 | `persistence` | 4 | ja | Spara sparad data och sessionsdata bredvid världen (D36). |
 | `messaging` | 5 | ja | Skicka meddelanden till andra pluginer, definiera pluginhändelser, och exportera och anropa tjänster. |
 | `virtual` | 6 | ja | Visa objekt som bara finns i paket och virtuella behållare för spelare. |
 | `files` | 7 | ja | Läsa och skriva filer i pluginens egen mapp. |
 | `sqlite` | 8 | ja | Använda pluginens egen SQLite-databas. |
-| `registries` | 9 | nej | Registrera eget innehåll, vilket ändrar sparade världar och vad klienterna måste känna till. |
+| `registries` | 9 | nej | Registrera eget innehåll, vilket ändrar sparade världar och vad klienterna måste känna till, och lägga till ett datapaket som ändrar spelets data så länge pluginen är laddad. |
 | `providers` | 10 | nej | Omsluta eller ersätta ett spelsystem. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas. |
 | `dynamic_worlds` | 11 | nej | Skapa och ladda ur världar. |
-| `console` | 12 | nej | Köra kommandon som konsolen. |
+| `console` | 12 | nej | Köra kommandon som konsolen, och lägga funktioner, strukturer och världsgenerering, som kan köra kommandon, i ett datapaket som pluginen gör. |
 | `net_http` | 13 | nej | Göra HTTP- och HTTPS-förfrågningar till andra värdar. |
 | `sockets` | 14 | nej | Öppna TCP-, UDP- och WebSocket-anslutningar. |
 | `raw_packets` | 15 | nej | Läsa, ändra och avbryta de råa paket som klienter skickar och får, skicka råa paket och ändra handskakningar. |
-| `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör. |
+| `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör, eller släppa in en spelare med ett annat namn eller UUID. |
 | `modded_clients` | 17 | nej | Registrera egna payload-kanaler och konfigurationsuppgifter, skicka egna payloads, mappa om register-id:n per anslutning, registrera föremål utan `base`, som bara en moddad klient visar, registrera block som en vanilla-klient skulle visas på ett annat sätt än servern har dem, och registrera entiteter vars mått skiljer sig från deras vanilla-`template`. |
-| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. Där behöver även en behörighetsleverantör den för att dess ja till ett av Minecrafts kommandon ska räknas. |
+| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Behövs också för att ge spelare Minecrafts kommandon med `player_set_permissions` där `require-trusted-plugins=true`. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. Där behöver även en behörighetsleverantör den för att dess ja till ett av Minecrafts kommandon ska räknas. |
 | `management_rpc` | 19 | nej | Registrera metoder i hanteringsserverns JSON-RPC-API, som dess klienter anropar med hanteringshemligheten. |
 | `moderation` | 20 | nej | Läsa, skapa och villkorligt ta bort bannlysningar av spelare. |
 | `mine_as_player` | 21 | nej | Begära ytterligare brytningsåtgärder i överlevnad efter att en spelare brutit ett block. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
@@ -188,6 +189,8 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `live` | 31 | nej | Behåll minne mellan anrop och ändra alla världar, entiteter och spelare direkt, på servertråden och utan tickbudget. En plugin som får detta och inte är native, eller är byggd med ett SDK från före 1.22, laddas inte. |
 | `hold_tick` | 30 | nej | Ta upp till 5 sekunder på en tick, som kod skriven för Paper kan, där ett annat plugin skulle stoppas vid sin tickbudget. Servern väntar på det, och loggen säger när det hände. Med `require-trusted-plugins=true` krävs operatörens beviljande eller ett betrott plugin. |
 | `data_folder` | 29 | nej | Läsa och skriva mappen som `data_folder` anger i `plugin.toml`, `plugins/<data_folder>/`, med anrop som svarar direkt. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
+| `world_files` | 33 | nej | Läsa filerna i alla världar på servern med `world_file_open`. Det omfattar alla spelares inventarium, enderkista och position. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
+| `tcp_listen` | 32 | nej | Öppna TCP-portar och ta emot anslutningarna som kommer, på det som `listen` i `plugins/capabilities.toml` tillåter. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 
 ### Importer efter behörighet {#imports-by-capability}
 
@@ -195,34 +198,38 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 
 | Behörighet | Importer |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
-| `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by` |
-| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
+| `events` | `event_subscribe`, `event_lookup`, `event_levels` |
+| `commands` | `command_register`, `command_add`, `command_remove` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `scoreboard_change`, `player_advancement_change`, `menu_open`, `menu_close`, `menu_set_title`, `menu_set_property`, `player_select_slot`, `player_set_cooldown`, `recipe_add`, `recipe_remove`, `recipe_reset`, `recipe_book_change`, `menu_set_offers`, `entity_act`, `world_act`, `block_act`, `world_change`, `map_change`, `menu_leave`, `block_update`, `chunks_load`, `connection_go_on`, `connection_act`, `advancement_load`, `advancement_remove`, `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` |
+| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_run_command`, `player_set_permissions`, `player_run_command_now`, `permission_answers` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
 | `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
-| `registries` | `registry_register`, `block_states_register`, `recipe_register` |
+| `registries` | `registry_register`, `block_states_register`, `recipe_register`, `data_pack_file`, `data_pack_read` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle` |
-| `console` | `command_run_console` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make`, `world_remove`, `world_clone` |
+| `console` | `command_run_console`, `server_set_setting`, `command_run_now` |
 | `net_http` | `async_http` |
-| `sockets` | `async_socket` |
+| `sockets` | `async_socket`, `async_start_tls` |
 | `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
-| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send` |
+| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `channel_open`, `channel_close`, `player_send_payload`, `channel_open_quietly` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
-| `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
+| `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon`, `access_read`, `access_change` |
 | `mine_as_player` | `try_break_as_player`, `break_blocks_as_player`, `break_batch_result` |
 | `action_audit` | `world_changes_watch`, `world_changes_read` |
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
+| `whole_world` | `argument_look` |
 | `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed`, `live_guarded` |
-| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
+| `hold_tick` | `async_wait` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified`, `world_folder_stat`, `world_folder_list` |
+| `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
+| `tcp_listen` | `async_tcp_listen` |
 
 ## Exporter {#exports}
 

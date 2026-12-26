@@ -65,8 +65,8 @@ import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, Retrogen, SaveCache, SaveTables, StructureIndex, Upgrade, join_chunk_sections, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode, encode_cached_level, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
-import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state}
-import storage.store.{MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, RecordKind, RecordStore, StoreId, WriteFailures, take_late}
+import storage.section_delta.{SectionState, read_section_state, MAX_SECTION_PAYLOAD}
+import storage.store.{FILES_HANDED_ON, MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, RecordKind, RecordStore, StoreId, WriteFailures, take_late}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag, saved_block_entities, saved_block_entities_in}
 import world.vibrations.{Carried as VibCarried}
@@ -82,7 +82,7 @@ import worldgen.carried.{Carried}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_twice, with_late_pieces}
-import worldgen.generator.{BLOCK_SHIFT, DecorateJob, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, late_data, named_entities, parked_data, setup_shared_data, started_data}
+import worldgen.generator.{BLOCK_SHIFT, DecorateJob, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Sampling, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, late_data, named_entities, parked_data, setup_shared_data, started_data, unsampled}
 import worldgen.density.{DensitySource}
 import worldgen.custom_features.{FeatureHook}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
@@ -2250,6 +2250,9 @@ pub enum Ask {
     /// Writes only ready chunks permitted by `ChunkGate`, syncs region files, and replies `true`
     /// only when writes and sync succeeded and no uncommitted gated chunks remain (CAL-1761).
     SyncReady(Sender<bool>)
+    /// The file of its folder by the name given copied to a path, for a plugin that reads it (D3000), then
+    /// none sent back, or why it couldn't be.
+    CopyOut(String, String, Sender<String?>)
     /// What's held to write written and the files closed, then whether the store let go sent
     /// back, false only where an instance's drain failed (CAL-1886), and nothing read or written
     /// after till `Unseal`: a hot restart's new process has the files from here.
@@ -2848,7 +2851,7 @@ fn is_read_ask(ask: Ask) -> bool {
 
 fn is_barrier_ask(ask: Ask) -> bool {
     return match ask {
-        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Stopping | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) => true,
+        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Stopping | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) | Ask.CopyOut(_, _, _) => true,
         _ => false,
     }
 }
@@ -3485,6 +3488,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if s.all_saved() {
                 s.sync_ready()
             }
+        },
+        Ask.CopyOut(name, target, to) => {
+            var reply = to
+            reply.send(s.storage.copy_out(name, target))
         },
         // Gated by a journal from its first batch, one opened again after a hot restart
         // that failed among them, whose clean let every chunk go (CAL-1054).
@@ -5157,6 +5164,10 @@ impl IoState {
                 var reply = to
                 reply.send(good)
             },
+            Ask.CopyOut(_, _, to) => {
+                var reply = to
+                reply.send(some(String(FILES_HANDED_ON)))
+            },
             Ask.Starts(_, to) => {
                 var reply = to
                 reply.send(Scanned {})
@@ -6795,9 +6806,10 @@ struct StartsBack {
     logged: List<Entry>
 }
 
-// The quarts whose biomes, the biome source's, an exploration map's preview reads, and where
-// they go (CAL-167).
+// What to ask of the biome source, the quarts it's of, as an exploration map's preview reads their
+// biomes, and where it goes (CAL-167).
 struct SampleAsk {
+    what: Sampling
     quarts: List<(i32, i32, i32)>
     reply: Sender<List<i32>>
 }
@@ -6928,9 +6940,9 @@ impl Task for GenWorker {
                     reply.send(StartsBack { structures: t, logged: logged })
                 },
                 GenTask.Sample(ask) => {
-                    let SampleAsk { quarts: quarts, reply: back } = ask
+                    let SampleAsk { what: what, quarts: quarts, reply: back } = ask
                     var reply = back
-                    reply.send(held[0].noise_biomes(quarts))
+                    reply.send(held[0].sampled(what, quarts))
                 },
                 GenTask.Jobs(epoch, given) => {
                     var jobs = given
@@ -7547,6 +7559,8 @@ struct GenState {
     // The height the spawn is at where no chunk tried has a column to stand on,
     // `getSpawnHeight`: 64, or a flat level's bottom plus its layers (CAL-500).
     spawn_y: i32 = 64
+    // Whether the spawn's looked for from there down, as the dimension has a ceiling.
+    under_ceiling: bool = false
     // What's been logged since the last chunk handed back.
     lines: List<Entry> = List<Entry>()
     // When it last had work, in nanoseconds from when the thread began, and whether it's settled
@@ -8656,13 +8670,9 @@ impl GenOut {
                     s.auxiliary_out += 1
                     s.to_tasks = some(tasks)
                 } else {
-                    let SampleAsk { quarts: quarts, reply: back } = ask
+                    let SampleAsk { what: what, quarts: quarts, reply: back } = ask
                     var reply = back
-                    var none_there = List<i32>()
-                    for _ in quarts {
-                        none_there.push(-1)
-                    }
-                    reply.send(none_there)
+                    reply.send(unsampled(what, quarts.len()))
                 }
             },
             GenIn.Terrain(x, z, bytes) => s.terrain.made(x, z, bytes),
@@ -9683,7 +9693,7 @@ impl GenOut {
         }
         var found: BlockPos? = none
         if let states = s.collisions {
-            found = spawn_in(states, chunk, cx, cz)
+            found = spawn_in(states, chunk, cx, cz, if s.under_ceiling { some(s.spawn_y) } else { none })
         }
         find.at += 1
         find.asked = false
@@ -10646,6 +10656,7 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
     let held_templates = s.saved_starts != none
     s.saved_starts = none
     s.record_terrain = s.record_looks and setup.value.terrain_hook != none
+    s.under_ceiling = setup.value.ceiling
     let center_trace = setup.value.center_trace.copy()
     match setup_shared_data(setup.value, mut s.lines) {
         ok(zip) => {
@@ -11403,6 +11414,14 @@ impl ChunkFlush {
         self.to.send(Ask.FlushReady(reply.sender()))
         return reply
     }
+
+    /// Asks the IO thread to copy the file `name` of its folder to `to`, and to say why if it can't
+    /// (D3000). What's asked for with `ask` is in it once that was answered.
+    pub fn copy_out(mut self, name: String, to: String) -> Receiver<String?> {
+        let reply = Receiver<String?>()
+        self.to.send(Ask.CopyOut(name.copy(), to.copy(), reply.sender()))
+        return reply
+    }
 }
 
 /// What a dimension's generator is working on, for the watchdog's and the hang guard's crash
@@ -11635,6 +11654,8 @@ struct TerrainRecorder {
 }
 
 impl TerrainProvider for TerrainRecorder {
+    fn leaves_out(self) -> u32 { return self.inner.value.leaves_out() }
+    fn hold(self, still: bool) { self.inner.value.hold(still) }
     fn worker_cache(self) -> bool { return self.inner.value.worker_cache() }
     fn claims_starts(self) -> bool { return self.inner.value.claims_starts() }
 
@@ -11915,6 +11936,12 @@ impl ChunkJobs {
             self.gen = some(Shared(setup))
         }
         self.terrain = some(bound)
+    }
+
+    /// Has plugins' terrain wait for nothing from the server's thread, while that waits for the
+    /// workers itself (CAL-2839), or no longer. What isn't made meanwhile is asked for again later.
+    pub fn hold_terrain(self, still: bool) {
+        if let hook = self.terrain { hook.value.hold(still) }
     }
 
     /// Has the generator place the feature types plugins add, before it's started (CAL-2676).
@@ -12335,22 +12362,19 @@ impl ChunkJobs {
         return back.wait()
     }
 
-    /// The biome source's biomes at the quarts `quarts`, by a worker, waited for (CAL-167); -1
-    /// for each where there's no generator.
-    pub fn noise_biomes(mut self, quarts: List<(i32, i32, i32)>) -> List<i32> {
+    /// What the biome source says, `Worker.sampled`, by a worker, waited for (CAL-167): a biome is
+    /// -1 where there's no generator.
+    pub fn sampled(mut self, what: Sampling, quarts: List<(i32, i32, i32)>) -> List<i32> {
         self.start()
         self.start_gen()
-        var none_there = List<i32>()
-        for _ in quarts {
-            none_there.push(-1)
-        }
-        let held = self.to_gen.take() else return none_there
+        let nothing = unsampled(what, quarts.len())
+        let held = self.to_gen.take() else return nothing
         var g = held
         var back = Receiver<List<i32>>()
-        g.send(GenIn.Sample(SampleAsk { quarts: quarts.copy(), reply: back.sender() }))
+        g.send(GenIn.Sample(SampleAsk { what: what, quarts: quarts.copy(), reply: back.sender() }))
         self.to_gen = some(g)
         let _rush = self.rush()
-        return back.wait() ?? none_there
+        return back.wait() ?? nothing
     }
 
     /// Asks which chunks `region`'s file has.
@@ -12370,6 +12394,29 @@ impl ChunkJobs {
         self.to_asks.send(Ask.Starts(pos, reply.sender()))
         let got = reply.wait() else return StartsScan {}
         return starts_scan(self.context, pos, got)
+    }
+
+    /// Whether the chunk at `pos` is saved and was finished, for a plugin that asks (CAL-2839). It
+    /// waits for the IO thread, which reads the chunk where its region has it.
+    pub fn saved_full(mut self, pos: ChunkPos) -> bool {
+        self.start()
+        var asked = Receiver<List<u64>>()
+        self.to_asks.send(Ask.Bits(ChunkPos { x: pos.x >> 5, z: pos.z >> 5 }, asked.sender()))
+        let there = asked.wait() else return false
+        let i = (pos.x & 31) + (pos.z & 31) * 32
+        if (there[usize.wrap(i >> 6)] >> u64.wrap(i & 63)) & 1u64 == 0u64 { return false }
+        var reply = Receiver<Scanned>()
+        self.to_asks.send(Ask.Starts(pos, reply.sender()))
+        let got = reply.wait() else return false
+        let fields = got.fields else return false
+        var status = String("")
+        if let Tag.Str(before) = fields.find("Status") { status = before.copy() }
+        if let Tag.Compound(level) = fields.find("Level") {
+            if let Tag.Str(before) = level.find("Status") { status = before.copy() }
+        }
+        // As this version writes it. The others are from before a chunk's fields were renamed.
+        if let Tag.Str(now) = fields.find("status") { status = now.copy() }
+        return status.trim_prefix("minecraft:") == "full"
     }
 
     /// Asks for the chunk at `pos` read for a status before `FULL`, as a `Proto`, with its starts

@@ -1,0 +1,775 @@
+/// What a player does or has done to them, for a converted plugin on a live server (CAL-2835): each event
+/// comes before it happens, says what it's of, and can be refused where Bukkit's can.
+module test.plugin_java_doings
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ServerboundChangeGameMode, ClientboundSetEntityMotion, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundPlayerLoaded, ServerboundSignUpdate, ServerboundUseItemOn}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, chunks_received, load_nether, named, packet, use_item}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{RELEASE_USE_ITEM}
+import world.item_tracker.{lp_vec3_bytes}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+on PlayerGameModeChangeEvent
+  log "mode", e.getPlayer().getGameMode(), e.getNewGameMode(), e.getCause()
+  if e.getNewGameMode().equals(GameMode.SPECTATOR)
+    e.setCancelled(true)
+    if e.getPlayer().getScoreboardTags().contains("told")
+      e.cancelMessage(Component.text("no other game mode"))
+    end
+  end
+command creative
+  Player p = sender as Player
+  p.setGameMode(GameMode.CREATIVE)
+on PlayerJumpEvent
+  log "jump", e.getFrom().getY(), e.getTo().getY()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+on PlayerFailMoveEvent
+  log "fails", e.getFailReason(), e.isAllowed(), e.getLogWarning(), e.getFrom().getX(), e.getTo().getX()
+  if e.getPlayer().getScoreboardTags().contains("other")
+    e.setAllowed(true)
+  end
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setLogWarning(false)
+  end
+on PlayerElytraBoostEvent
+  log "boost", e.getItemStack().getType(), e.getHand(), e.getFirework().getType(), e.shouldConsume()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+  if e.getPlayer().getScoreboardTags().contains("other")
+    e.setShouldConsume(false)
+  end
+on PlayerEggThrowEvent
+  log "egg", e.getEgg().getType(), e.getHatchingType()
+  e.setHatching(true)
+  e.setNumHatches(2)
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setHatching(false)
+  end
+  if e.getPlayer().getScoreboardTags().contains("other")
+    e.setHatchingType(EntityType.PIG)
+  end
+on PlayerOpenSignEvent
+  log "sign", e.getCause(), e.getSide(), e.getSign().getType()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+on PlayerSignOpenEvent
+  log "its other", e.getCause(), e.getSide()
+  if e.getPlayer().getScoreboardTags().contains("other")
+    e.setCancelled(true)
+  end
+on BroadcastMessageEvent
+  log "all hear", e.isAsynchronous(), e.getMessage(), e.getRecipients().size()
+  e.setMessage("changed")
+on UncheckedSignChangeEvent
+  log "written", e.getEditedBlockPosition().blockX(), e.getSide(), PlainTextComponentSerializer.plainText().serialize(e.lines().get(1) as Component)
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+on SignChangeEvent
+  log "signed", e.getBlock().getX(), e.getSide(), e.getLine(1)
+command openreal
+  Player p = sender as Player
+  p.openSign(Bukkit.getWorld("world").getBlockAt(3, 100, 0).getState() as Sign, Side.BACK)
+command openvirtual
+  Player p = sender as Player
+  p.openVirtualSign(Position.block(6, 100, 0), Side.FRONT)
+command write
+  Sign s = Bukkit.getWorld("world").getBlockAt(3, 100, 0).getState() as Sign
+  s.setLine(0, "for sale")
+  log "wrote", s.update()
+  CreatureSpawner m = Bukkit.getWorld("world").getBlockAt(4, 100, 0).getState() as CreatureSpawner
+  m.setCreatureTypeByName("Pig")
+  log "wrote", m.update()
+command shout
+  log "told", Bukkit.broadcastMessage("first")
+on PlayerDeepSleepEvent
+  log "sleeps", e.getPlayer().getName()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+on PlayerPostRespawnEvent
+  log "is back", e.isBedSpawn(), e.getRespawnReason(), e.getRespawnedLocation().getWorld().getName()
+on PlayerArmorChangeEvent
+  log "wears", e.getSlotType(), e.getSlot(), e.getOldItem().getType(), e.getNewItem().getType()
+on PlayerPortalEvent
+  log "portal", e.getCause(), e.getTo().getWorld().getName(), e.getTo().getX(), e.getSearchRadius(), e.getCanCreatePortal()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+  if e.getPlayer().getScoreboardTags().contains("none")
+    e.setCanCreatePortal(false)
+  end
+  if e.getPlayer().getScoreboardTags().contains("other")
+    e.setTo(new Location(e.getTo().getWorld(), 40.0, 70.0, 40.0))
+  end
+on PlayerVelocityEvent
+  if e.getPlayer().getScoreboardTags().contains("flung")
+    log "moves", e.getVelocity().getX(), e.getVelocity().getY()
+  end
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+  if e.getPlayer().getScoreboardTags().contains("other")
+    e.setVelocity(new Vector(0.5, 0.25, 0.0))
+  end
+on PlayerHarvestBlockEvent
+  log "harvest", e.getHarvestedBlock().getType(), e.getHand(), e.getItemsHarvested().get(0) as ItemStack
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+  if e.getPlayer().getScoreboardTags().contains("other")
+    e.getItemsHarvested().clear()
+    e.getItemsHarvested().add(new ItemStack(Material.EMERALD, 2))
+  end
+on PlayerBucketEntityEvent
+  log "bucket", e.getEntity().getType(), e.getOriginalBucket().getType(), e.getEntityBucket().getType(), e.getHand()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+on PlayerRecipeDiscoverEvent
+  if e.getRecipe().getKey().equals("bread")
+    log "recipe", e.getRecipe(), e.shouldShowNotification()
+    if e.getPlayer().getScoreboardTags().contains("refuse")
+      e.setCancelled(true)
+    end
+  end
+on PlayerInventorySlotChangeEvent
+  if e.getNewItemStack().getType().equals(Material.CLOCK)
+    log "slot", e.getSlot(), e.getRawSlot(), e.getOldItemStack().getType(), e.getNewItemStack().getAmount(), e.shouldTriggerAdvancements()
+  end
+on PlayerRiptideEvent
+  log "riptide", e.getItem().getType(), e.getVelocity().length()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+command fling
+  Player p = sender as Player
+  p.setVelocity(new Vector(0.0, 0.5, 0.0))
+on PlayerRespawnEvent
+  log "back", e.isBedSpawn(), e.isAnchorSpawn(), e.isMissingRespawnBlock(), e.getRespawnReason(), e.getRespawnFlags()
+  if e.isMissingRespawnBlock()
+    e.setRespawnLocation(new Location(e.getPlayer().getWorld(), 5.5, 100.0, 0.5, 45.0f, 10.0f))
+  end
+on PlayerFlowerPotManipulateEvent
+  log "pot", e.getFlowerpot().getType(), e.getItem().getType(), e.isPlacing()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+"#
+
+/// The plugin logged exactly these lines since.
+fn logged(s: mut Server, want: List<str>, what: String) {
+    s.rig.tick_n(2)
+    s.listen()
+    let fine_1 = s.faults.is_empty()
+    let said_1: String = "{what}: faults: {s.faults}"
+    s.want(fine_1, said_1)
+    let got = s.log.map(|l| l.trim_prefix("[doings] ").copy())
+    let fine_2 = got == want.map(|w| String(w))
+    let said_2: String = "{what}: {got}"
+    s.want(fine_2, said_2)
+    s.log.clear()
+}
+
+/// Whether Ann is in a game mode.
+fn is_in(s: mut Server, mode: str) -> bool {
+    return answer_fast(mut s.rig, "execute if entity @a[name=Ann,gamemode={mode}]").contains("passed")
+}
+
+fn modes(s: mut Server, ann: usize) {
+    s.rig.console("gamemode adventure Ann")
+    logged(mut s, ["mode SURVIVAL ADVENTURE COMMAND"], "by a command")
+    s.rig.console("gamemode adventure Ann")
+    logged(mut s, [], "the one she's in")
+    s.rig.console("gamemode spectator Ann")
+    logged(mut s, ["mode ADVENTURE SPECTATOR COMMAND"], "one it refuses")
+    let fine_3 = is_in(mut s, "adventure")
+    let said_3: String = "she stays in adventure mode"
+    s.want(fine_3, said_3)
+    // Whoever gave the command is told what the plugin has to say, and nothing where it says nothing.
+    let quiet = answer_fast(mut s.rig, "gamemode spectator Ann")
+    s.want(quiet.is_empty(), "nothing's said of it: {quiet}")
+    s.rig.console("tag Ann add told")
+    let told = answer_fast(mut s.rig, "gamemode spectator Ann")
+    s.want(told.contains("no other game mode"), "the plugin's own words: {told}")
+    // Her client asks, and she's told the same way, as recorded.
+    s.rig.console("op Ann")
+    s.rig.tick_n(2)
+    _ = s.told(ann)
+    s.rig.send(ann, packet(ServerboundChangeGameMode { mode: 3 }, State.Play))
+    s.rig.tick_n(2)
+    let asked = s.told(ann)
+    s.want(asked.any(|l| l.contains("no other game mode")), "her client asked: {asked}")
+    s.rig.console("deop Ann")
+    s.rig.console("tag Ann remove told")
+    logged(mut s, ["mode ADVENTURE SPECTATOR COMMAND", "mode ADVENTURE SPECTATOR COMMAND", "mode ADVENTURE SPECTATOR GAMEMODE_SWITCHER"], "three more it refuses")
+    _ = s.run(ann, "creative")
+    logged(mut s, ["mode ADVENTURE CREATIVE PLUGIN"], "by the plugin")
+    let fine_4 = is_in(mut s, "creative")
+    let said_4: String = "she's in creative mode"
+    s.want(fine_4, said_4)
+    s.rig.console("gamemode survival Ann")
+    logged(mut s, ["mode CREATIVE SURVIVAL COMMAND"], "back again")
+}
+
+/// Ann's client says she's here now, on the ground or not.
+fn goes(s: mut Server, ann: usize, x: f64, y: f64, ground: bool) {
+    s.rig.send(ann, packet(ServerboundMovePlayerPos { x: x, y: y, z: 0.5, flags: if ground { 1u8 } else { 0u8 } }, State.Play))
+    s.rig.send(ann, packet(ServerboundClientTickEnd {}, State.Play))
+    s.rig.tick()
+}
+
+/// Puts her on the stone floor at 0.5 100 0.5 again, with nothing said of it, and a tag for what the
+/// plugin is to do.
+fn settle(s: mut Server, ann: usize, tag: str) {
+    for old in ["none", "refuse", "other"] { s.rig.console("tag Ann remove {old}") }
+    s.rig.console("tag Ann add {tag}")
+    for line in ["kill @e[type=!player]", "clear Ann", "tp Ann 0.5 100 0.5 -90 0"] { s.rig.console(line) }
+    s.rig.tick()
+    s.rig.accept_pending(ann)
+    // Without it, no more chunks come after she's been back from the dead, nor the mobs in them.
+    s.rig.send(ann, chunks_received())
+    // A teleport's answer from the rig looks south, whatever way she was turned. Only turned: a
+    // second position in the same tick ends her connection.
+    s.rig.send(ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 0.0f32, flags: 1u8 }, State.Play))
+    goes(mut s, ann, 0.5, 100.0, true)
+    s.rig.tick_n(2)
+    let connected = not s.rig.clients[ann].closed
+    s.want(connected, "{tag}: she's still connected")
+    _ = s.sent(ann)
+    s.listen()
+    s.log.clear()
+}
+
+fn clicks(s: mut Server, ann: usize, x: i32, y: i32, z: i32, face: i32) {
+    s.rig.send(ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: face, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    s.rig.tick_n(2)
+}
+
+fn is_there(s: mut Server, what: String) -> bool {
+    return answer_fast(mut s.rig, "execute if {what}").contains("passed")
+}
+
+fn jumps(s: mut Server, ann: usize) {
+    settle(mut s, ann, "none")
+    goes(mut s, ann, 0.5, 100.25, false)
+    logged(mut s, ["jump 100.0 100.25"], "a jump")
+    let fine_5 = is_there(mut s, "entity @a[name=Ann,x=0,y=100.2,z=0,dx=1,dy=1,dz=1]")
+    let said_5: String = "she's up"
+    s.want(fine_5, said_5)
+    settle(mut s, ann, "refuse")
+    goes(mut s, ann, 0.5, 100.25, false)
+    logged(mut s, ["jump 100.0 100.25"], "one it refuses")
+    let fine_6 = answer_fast(mut s.rig, "data get entity Ann Pos[1]").contains("100.0d")
+    let said_6: String = "she's down again: {answer_fast(mut s.rig, "data get entity Ann Pos")}"
+    s.want(fine_6, said_6)
+}
+
+fn fails(s: mut Server, ann: usize) {
+    for (tag, takes, warns) in [("none", false, true), ("refuse", false, false), ("other", true, false)] {
+        settle(mut s, ann, tag)
+        _ = s.rig.server.take_logs()
+        goes(mut s, ann, 20.5, 100.0, true)
+        let said = s.rig.server.take_logs().map(|e| e.message.copy())
+        logged(mut s, ["fails MOVED_TOO_QUICKLY false true 0.5 20.5"], "too far at once, {tag}")
+        let fine_7 = said.any(|l| l.contains("moved too quickly")) == warns
+        let said_7: String = "{tag}: {said}"
+        s.want(fine_7, said_7)
+        let place = answer_fast(mut s.rig, "data get entity Ann Pos[0]")
+        let fine_8 = place.contains("20.5d") == takes
+        let said_8: String = "{tag}: {place}"
+        s.want(fine_8, said_8)
+    }
+    // Into a wall and through it, as recorded: the second check is asked after the first one refuses, and where it
+    // would refuse by itself.
+    for line in ["setblock 1 100 0 stone", "setblock 1 101 0 stone"] { s.rig.console(line) }
+    for (tag, to, both, takes) in [("none", 1.2, true, false), ("other", 1.2, true, true), ("none", 2.5, true, false), ("other", 2.5, false, true)] {
+        settle(mut s, ann, tag)
+        goes(mut s, ann, to, 100.0, true)
+        s.listen()
+        let told = s.log.map(|l| l.trim_prefix("[doings] ").copy())
+        s.log.clear()
+        var want: List<String> = ["fails MOVED_WRONGLY false true 0.5 {to}"]
+        if both { want.push("fails CLIPPED_INTO_BLOCK false false 0.5 {to}") }
+        let is_told = told == want
+        let as_told: String = "a wall, {tag} to {to}: {told}"
+        s.want(is_told, as_told)
+        let stands = answer_fast(mut s.rig, "data get entity Ann Pos[0]")
+        let is_right = stands.contains("{if takes { to } else { 0.5 }}d")
+        let where_to: String = "a wall, {tag} to {to}, she's at {stands}"
+        s.want(is_right, where_to)
+    }
+    for line in ["setblock 1 100 0 air", "setblock 1 101 0 air"] { s.rig.console(line) }
+}
+
+fn boosts(s: mut Server, ann: usize) {
+    for (tag, flies, left) in [("none", true, 4), ("refuse", false, 5), ("other", true, 5)] {
+        settle(mut s, ann, tag)
+        for line in ["item replace entity Ann armor.chest with elytra", "item replace entity Ann weapon.mainhand with firework_rocket 5", "tp Ann 0.5 140 0.5 -90 20"] { s.rig.console(line) }
+        s.rig.tick()
+        s.rig.accept_pending(ann)
+        goes(mut s, ann, 0.5, 139.8, false)
+        s.listen()
+        s.log.clear()
+        s.rig.send(ann, packet(ServerboundPlayerCommand { entity_id: 0, action: 6, data: 0 }, State.Play))
+        s.rig.send(ann, use_item(1, -90.0f32, 20.0f32))
+        s.rig.send(ann, packet(ServerboundClientTickEnd {}, State.Play))
+        s.rig.tick()
+        let rockets = is_there(mut s, "entity @e[type=firework_rocket]")
+        let has = answer_fast(mut s.rig, "clear Ann firework_rocket 0")
+        logged(mut s, ["boost FIREWORK_ROCKET HAND FIREWORK_ROCKET true"], "a boost, {tag}")
+        let fine_9 = rockets == flies and has.contains("Found {left} matching")
+        let said_9: String = "{tag}: a rocket flies: {rockets}, and {has}"
+        s.want(fine_9, said_9)
+    }
+}
+
+fn eggs(s: mut Server, ann: usize) {
+    for (tag, chickens, pigs) in [("none", 2, 0), ("refuse", 0, 0), ("other", 0, 2)] {
+        settle(mut s, ann, tag)
+        s.rig.console("item replace entity Ann weapon.mainhand with egg 5")
+        s.rig.send(ann, use_item(1, -90.0f32, 60.0f32))
+        s.rig.tick_n(15)
+        logged(mut s, ["egg EGG CHICKEN"], "an egg, {tag}")
+        for (kind, count) in [("chicken", chickens), ("pig", pigs)] {
+            let there = answer_fast(mut s.rig, "execute if entity @e[type={kind}]")
+            let fine_10 = if count == 0 { there.contains("failed") } else { there.contains("Count: {count}") }
+            let said_10: String = "{tag}, {kind}: {there}"
+            s.want(fine_10, said_10)
+        }
+        if pigs > 0 {
+            let age = answer_fast(mut s.rig, "data get entity @e[type=pig,limit=1] Age")
+            s.want(age.contains(": -"), "{tag}: they're young: {age}")
+        }
+    }
+}
+
+fn signs(s: mut Server, ann: usize) {
+    for (tag, opens) in [("none", true), ("refuse", false), ("other", false)] {
+        // Bukkit's own event comes after Paper's, unless that one's refused.
+        let has_both = tag != "refuse"
+        settle(mut s, ann, tag)
+        s.rig.console("setblock 2 100 0 air")
+        s.rig.console("item replace entity Ann weapon.mainhand with oak_sign")
+        clicks(mut s, ann, 2, 99, 0, 1)
+        logged(mut s, if has_both { ["sign PLACE FRONT OAK_SIGN", "its other PLACE FRONT"] } else { ["sign PLACE FRONT OAK_SIGN"] }, "one she places, {tag}")
+        let fine_11 = is_there(mut s, "block 2 100 0 oak_sign")
+        let said_11: String = "the sign's there"
+        s.want(fine_11, said_11)
+        let fine_12 = s.sent(ann).any(|p| p.0 == "open_sign_editor") == opens
+        let said_12: String = "{tag}: its editor"
+        s.want(fine_12, said_12)
+        s.rig.console("clear Ann")
+        clicks(mut s, ann, 2, 100, 0, 4)
+        logged(mut s, if has_both { ["sign INTERACT FRONT OAK_SIGN", "its other INTERACT FRONT"] } else { ["sign INTERACT FRONT OAK_SIGN"] }, "one she clicks, {tag}")
+        let fine_13 = s.sent(ann).any(|p| p.0 == "open_sign_editor") == opens
+        let said_13: String = "{tag}: its editor, clicked"
+        s.want(fine_13, said_13)
+    }
+    s.rig.console("setblock 2 100 0 air")
+}
+
+/// Ann writes on the sign whose editor her client has open.
+fn signs_it(s: mut Server, ann: usize, x: i32, front: bool, text: str) {
+    s.rig.send(ann, packet(ServerboundSignUpdate { pos: BlockPos { x: x, y: 100, z: 0 }, line0: String(), line1: String(text), line2: String(), line3: String(), slot: if front { 1 } else { 0 } }, State.Play))
+}
+
+// A command whose packets are looked at afterwards, which `run` would use up.
+fn gives(s: mut Server, ann: usize, line: str) {
+    s.rig.send(ann, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    s.rig.tick_n(3)
+}
+
+/// A sign a plugin has her write on, and one there isn't, which only the plugin hears of.
+fn asks(s: mut Server, ann: usize) {
+    settle(mut s, ann, "none")
+    s.rig.console("setblock 3 100 0 oak_sign")
+    for (tag, second) in [("none", some("signed 3 BACK mine")), ("refuse", none)] {
+        settle(mut s, ann, "none")
+        gives(mut s, ann, "openreal")
+        logged(mut s, ["sign PLUGIN BACK OAK_SIGN", "its other PLUGIN BACK"], "a sign a plugin opens, {tag}")
+        let opened = s.sent(ann).any(|p| p.0 == "open_sign_editor")
+        s.want(opened, "its editor")
+        settle(mut s, ann, tag)
+        signs_it(mut s, ann, 3, false, if tag == "none" { "mine" } else { "yours" })
+        logged(mut s, if let l = second { ["written 3 BACK mine", l] } else { ["written 3 BACK yours"] }, "what she writes there, {tag}")
+        let said = answer_fast(mut s.rig, "data get block 3 100 0 back_text.messages[1]")
+        s.want(said.contains("mine"), "{tag}: the sign says so: {said}")
+    }
+    settle(mut s, ann, "none")
+    gives(mut s, ann, "openvirtual")
+    logged(mut s, [], "a sign that isn't there")
+    let shown = s.sent(ann).any(|p| p.0 == "open_sign_editor")
+    s.want(shown, "an editor all the same")
+    signs_it(mut s, ann, 6, true, "12 apples")
+    logged(mut s, ["written 6 FRONT 12 apples"], "what she writes on it")
+    s.rig.console("setblock 3 100 0 air")
+}
+
+/// A sign and a spawner a plugin writes have it afterwards, which the server only takes from a plugin that asked
+/// for the console, as the converter has it do.
+fn writes(s: mut Server, ann: usize) {
+    settle(mut s, ann, "none")
+    for line in ["setblock 3 100 0 oak_sign", "setblock 4 100 0 spawner"] { s.rig.console(line) }
+    _ = s.run(ann, "write")
+    logged(mut s, ["wrote true", "wrote true"], "a sign and a spawner")
+    let sign = answer_fast(mut s.rig, "data get block 3 100 0 front_text.messages[0]")
+    s.want(sign.contains("for sale"), "the sign says so: {sign}")
+    let spawner = answer_fast(mut s.rig, "data get block 4 100 0 SpawnData.entity.id")
+    s.want(spawner.contains("minecraft:pig"), "the spawner makes pigs: {spawner}")
+    for line in ["setblock 3 100 0 air", "setblock 4 100 0 air"] { s.rig.console(line) }
+}
+
+/// What a plugin tells everybody goes by a listener first, which has it say something else.
+fn shouts(s: mut Server, ann: usize) {
+    settle(mut s, ann, "none")
+    let heard = s.run(ann, "shout")
+    logged(mut s, ["all hear false first 2", "changed", "told 2"], "a broadcast, which the console reads too")
+    s.want(heard.any(|t| t.contains("changed")) and not heard.any(|t| t.contains("first")), "what she reads: {heard}")
+}
+
+fn pots(s: mut Server, ann: usize) {
+    for (tag, goes_in) in [("none", true), ("refuse", false)] {
+        settle(mut s, ann, tag)
+        s.rig.console("setblock 2 100 0 flower_pot")
+        s.rig.console("item replace entity Ann weapon.mainhand with poppy")
+        clicks(mut s, ann, 2, 100, 0, 1)
+        logged(mut s, ["pot FLOWER_POT POPPY true"], "a plant put in, {tag}")
+        let fine_14 = is_there(mut s, "block 2 100 0 potted_poppy") == goes_in
+        let said_14: String = "{tag}: it's in"
+        s.want(fine_14, said_14)
+        let fine_15 = answer_fast(mut s.rig, "clear Ann poppy 0").contains("Found 1 matching") != goes_in
+        let said_15: String = "{tag}: and not in her hand"
+        s.want(fine_15, said_15)
+        s.rig.console("setblock 2 100 0 potted_poppy")
+        s.rig.console("clear Ann")
+        clicks(mut s, ann, 2, 100, 0, 1)
+        logged(mut s, ["pot POTTED_POPPY POPPY false"], "a plant taken out, {tag}")
+        let fine_16 = is_there(mut s, "block 2 100 0 flower_pot") == goes_in
+        let said_16: String = "{tag}: it's out"
+        s.want(fine_16, said_16)
+    }
+    s.rig.console("setblock 2 100 0 air")
+}
+
+fn nights(s: mut Server, ann: usize) {
+    for (tag, passes) in [("refuse", false), ("none", true)] {
+        settle(mut s, ann, tag)
+        for line in ["time set 14000", "setblock 1 100 0 red_bed[facing=east,part=foot]", "setblock 2 100 0 red_bed[facing=east,part=head]"] { s.rig.console(line) }
+        s.rig.tick_n(2)
+        clicks(mut s, ann, 1, 100, 0, 1)
+        s.rig.tick_n(110)
+        logged(mut s, ["sleeps Ann"], "a night, {tag}")
+        let asleep = answer_fast(mut s.rig, "execute if entity @a[name=Ann,nbt=\{SleepTimer:100s\}]")
+        let fine_17 = asleep.contains("passed") != passes
+        let said_17: String = "{tag}: {asleep}"
+        s.want(fine_17, said_17)
+        for line in ["setblock 1 100 0 air", "setblock 2 100 0 air"] { s.rig.console(line) }
+        s.rig.tick_n(3)
+    }
+}
+
+/// What she puts on and takes off, and not what she only holds.
+fn dresses(s: mut Server, ann: usize) {
+    settle(mut s, ann, "none")
+    s.rig.console("item replace entity Ann armor.head with iron_helmet")
+    s.rig.tick_n(2)
+    logged(mut s, ["wears HEAD HEAD AIR IRON_HELMET"], "a helmet")
+    s.rig.console("item replace entity Ann armor.head with golden_helmet")
+    s.rig.console("item replace entity Ann weapon.mainhand with stone")
+    s.rig.tick_n(2)
+    logged(mut s, ["wears HEAD HEAD IRON_HELMET GOLDEN_HELMET"], "another one")
+    s.rig.console("clear Ann")
+    s.rig.tick_n(2)
+    logged(mut s, ["wears HEAD HEAD GOLDEN_HELMET AIR"], "none")
+}
+
+/// Sends that she stands in the portal for `ticks`, each run.
+fn waits_in(s: mut Server, ann: usize, ticks: i32) {
+    for _ in 0..ticks {
+        s.rig.send(ann, packet(ServerboundMovePlayerPos { x: 0.5, y: 100.0, z: 1.5, flags: 1u8 }, State.Play))
+        s.rig.send(ann, packet(ServerboundClientTickEnd {}, State.Play))
+        s.rig.tick()
+    }
+    s.listen()
+}
+
+/// A nether portal she may not use, one that finds no way out and may not make one, and one the plugin has
+/// lead elsewhere, twice, so the second time there's a portal near.
+fn portals(s: mut Server, ann: usize) {
+    load_nether(mut s.rig)
+    s.rig.console("execute in minecraft:the_nether run forceload add 0 0 47 47")
+    s.rig.console("gamerule players_nether_portal_default_delay 1")
+    var places = List<String>()
+    for (tag, passes) in [("refuse", false), ("none", false), ("other", true), ("other", true)] {
+        settle(mut s, ann, tag)
+        // One asked about before, refused or not, doesn't take her again for ten ticks.
+        s.rig.tick_n(15)
+        s.rig.console("fill 0 99 0 0 103 3 obsidian")
+        s.rig.console("fill 0 100 1 0 102 2 nether_portal[axis=z]")
+        s.rig.console("tp Ann 0.5 100 1.5 -90 0")
+        s.rig.tick()
+        s.rig.accept_pending(ann)
+        s.rig.send(ann, named("player_loaded", Writer.new()))
+        waits_in(mut s, ann, 6)
+        let fine_18 = s.faults.is_empty() and not s.log.is_empty() and s.log[0].contains("portal NETHER_PORTAL world_nether 0.0 16 true")
+        let said_18: String = "{tag}: {s.log} {s.faults}"
+        s.want(fine_18, said_18)
+        s.log.clear()
+        let there = is_there(mut s, "entity @a[name=Ann,nbt=\{Dimension:\"minecraft:the_nether\"\}]")
+        let fine_19 = there == passes
+        let said_19: String = "{tag}: she's in the Nether: {there}"
+        s.want(fine_19, said_19)
+        if passes {
+            places.push(answer_fast(mut s.rig, "data get entity Ann Pos"))
+        } else {
+            // It's asked once, however long she stands in it, as recorded on Paper 26.4.1.
+            waits_in(mut s, ann, 30)
+            let again = s.log.filter(|l| l.contains("portal NETHER_PORTAL"))
+            s.want(again.is_empty(), "{tag}: asked again as she stands in it: {again}")
+            s.log.clear()
+        }
+        s.rig.console("execute in minecraft:overworld run fill 0 99 0 0 103 3 air")
+        s.rig.console("execute in minecraft:overworld run fill 0 99 0 0 99 3 stone")
+    }
+    let place = answer_fast(mut s.rig, "execute in minecraft:the_nether positioned 40 70 40 if entity @a[name=Ann,distance=..24]")
+    let fine_20 = place.contains("passed")
+    let said_20: String = "near where the plugin says: {answer_fast(mut s.rig, "data get entity Ann Pos")}"
+    s.want(fine_20, said_20)
+    // The one made the first time is what she comes out of the second, and no other is made.
+    s.want(places.len() == 2 and places[0] == places[1], "the same way out twice: {places}")
+}
+
+/// The plugin throws her up: her client is told so, told something else, or not told at all.
+fn flings(s: mut Server, ann: usize) {
+    s.rig.console("tag Ann add flung")
+    for (tag, wanted) in [("none", some((0.0, 0.5, 0.0))), ("other", some((0.5, 0.25, 0.0))), ("refuse", none)] {
+        settle(mut s, ann, tag)
+        var told = List<List<u8>>()
+        for (name, body) in s.packets_of(ann, "fling") {
+            if name != "set_entity_motion" { continue }
+            var r = Reader.new(body.copy())
+            let sent = ClientboundSetEntityMotion.read(mut r)!
+            told.push(sent.motion.copy())
+        }
+        if tag == "refuse" {
+            // Kept from her client it's hers still, and the plugin is asked each tick with what's left of it, as
+            // recorded on Paper 26.4.1.
+            s.rig.tick_n(3)
+            s.listen()
+            let asked = s.log.map(|l| l.trim_prefix("[doings] ").copy())
+            s.want(asked.len() >= 3 and asked[0] == "moves 0.0 0.5" and asked[1].starts_with("moves 0.0 0.41160"), "asked again, {tag}: {asked}")
+            s.rig.console("tag Ann remove refuse")
+            s.rig.tick_n(2)
+            s.listen()
+            s.log.clear()
+            s.rig.tick_n(3)
+            logged(mut s, [], "and no more once she's been told")
+        } else {
+            logged(mut s, ["moves 0.0 0.5"], "thrown up, {tag}")
+        }
+        if let (x, y, z) = wanted {
+            s.want(told == [lp_vec3_bytes(x, y, z)], "{tag}: what her client is told: {told}")
+        } else {
+            s.want(told.is_empty(), "{tag}: her client is told: {told}")
+        }
+    }
+    s.rig.console("tag Ann remove flung")
+}
+
+/// A trident with Riptide let go in water: it's heard as she's off, and she stays where a plugin says no.
+fn riptides(s: mut Server, ann: usize) {
+    for (tag, goes_off) in [("none", true), ("refuse", false)] {
+        settle(mut s, ann, tag)
+        s.rig.console("fill 0 100 0 0 102 0 water")
+        s.rig.console("item replace entity Ann weapon.mainhand with trident[enchantments=\{riptide:1\}]")
+        s.rig.tick_n(2)
+        s.rig.send(ann, use_item(1, -90.0f32, 0.0f32))
+        s.rig.tick_n(12)
+        s.listen()
+        s.log.clear()
+        _ = s.sent(ann)
+        s.rig.send(ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 2 }, State.Play))
+        s.rig.tick()
+        let names = s.sent(ann).map(|p| p.0.copy())
+        s.want(names.contains("sound_entity") == goes_off, "{tag}: whether she's off: {names}")
+        s.listen()
+        let heard = s.log.any(|l| l.contains("riptide TRIDENT"))
+        let said = "{tag}: the riptide is told of: {s.log}"
+        s.want(heard, said)
+        s.rig.console("fill 0 100 0 0 102 0 air")
+        s.rig.tick_n(25)
+        s.listen()
+        s.log.clear()
+    }
+}
+
+/// What a slot of hers holds changes, by itself and with a chest open, whose menu has 27 slots before hers.
+fn slots(s: mut Server, ann: usize) {
+    settle(mut s, ann, "none")
+    s.rig.console("item replace entity Ann hotbar.3 with clock 2")
+    logged(mut s, ["slot 3 39 AIR 2 true"], "clocks in an empty slot")
+    s.rig.console("give Ann clock")
+    logged(mut s, ["slot 3 39 CLOCK 3 true"], "one more")
+    s.rig.console("item replace entity Ann weapon.offhand with clock")
+    logged(mut s, ["slot 40 45 AIR 1 true"], "the other hand")
+    s.rig.console("setblock 2 100 0 chest")
+    clicks(mut s, ann, 2, 100, 0, 1)
+    s.listen()
+    s.log.clear()
+    s.rig.console("item replace entity Ann inventory.0 with clock 5")
+    logged(mut s, ["slot 9 27 AIR 5 true"], "with a chest open")
+    s.rig.console("setblock 2 100 0 air")
+    s.rig.tick_n(2)
+}
+
+/// A recipe given her comes into her book, or it doesn't.
+fn learns(s: mut Server, ann: usize) {
+    for (tag, comes) in [("refuse", false), ("none", true)] {
+        settle(mut s, ann, tag)
+        s.rig.console("recipe take Ann minecraft:bread")
+        let said = answer_fast(mut s.rig, "recipe give Ann minecraft:bread")
+        logged(mut s, ["recipe minecraft:bread true"], "a recipe, {tag}")
+        s.want(said.contains("Unlocked 1") == comes, "a recipe, {tag}: {said}")
+        let gone = answer_fast(mut s.rig, "recipe take Ann minecraft:bread")
+        s.want(gone.contains("Took 1") == comes, "a recipe, {tag}, taken back: {gone}")
+    }
+}
+
+/// The berries of a bush: they come off, or something else does, or they stay on.
+fn harvests(s: mut Server, ann: usize) {
+    for (tag, age, wanted) in [("none", 1, "sweet_berries"), ("other", 1, "emerald"), ("refuse", 3, "")] {
+        settle(mut s, ann, tag)
+        s.rig.console("setblock 2 99 0 grass_block")
+        s.rig.console("setblock 2 100 0 sweet_berry_bush[age=3]")
+        clicks(mut s, ann, 2, 100, 0, 1)
+        s.listen()
+        let heard = s.log.len() == 1 and s.log[0].contains("harvest SWEET_BERRY_BUSH HAND ItemStack\{SWEET_BERRIES")
+        let log: String = "{tag}: the harvest is told of: {s.log}"
+        s.want(heard, log)
+        s.log.clear()
+        let is_left = is_there(mut s, "block 2 100 0 sweet_berry_bush[age={age}]")
+        s.want(is_left, "{tag}: the bush is at {age}")
+        for kind in ["sweet_berries", "emerald"] {
+            let lies = is_there(mut s, "entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{kind}\"\}\}]")
+            s.want(lies == (kind == wanted), "{tag}: {kind} on the ground: {lies}")
+        }
+    }
+    s.rig.console("setblock 2 100 0 air")
+    s.rig.console("setblock 2 99 0 stone")
+}
+
+/// A cod and an axolotl taken in a bucket, or left where they are.
+fn buckets(s: mut Server, ann: usize) {
+    for (tag, kind, goes_in) in [("none", "cod", true), ("refuse", "cod", false), ("none", "axolotl", true)] {
+        settle(mut s, ann, tag)
+        s.rig.console("item replace entity Ann weapon.mainhand with water_bucket")
+        s.rig.clients[ann].seen.clear()
+        s.rig.console("summon {kind} 2 100 0.5 \{NoAI:1b\}")
+        s.rig.tick_n(2)
+        let seen = s.rig.clients[ann].seen.copy()
+        s.want(seen.len() == 1, "{tag}, {kind}: she sees it: {seen}")
+        if seen.len() != 1 { continue }
+        s.listen()
+        s.log.clear()
+        s.rig.send(ann, packet(ServerboundInteract { entity_id: seen[0], hand: 0, rest: [0u8, 0u8] }, State.Play))
+        let line = "bucket {kind.to_upper_root()} WATER_BUCKET {kind.to_upper_root()}_BUCKET HAND"
+        s.rig.tick_n(2)
+        s.listen()
+        let heard = s.log.any(|l| l.contains(line))
+        let log: String = "{tag}, {kind}: {s.log}"
+        s.want(heard, log)
+        s.log.clear()
+        let is_there_still = is_there(mut s, "entity @e[type={kind}]")
+        s.want(is_there_still != goes_in, "{tag}, {kind}: it's still there: {is_there_still}")
+        let has = answer_fast(mut s.rig, "clear Ann {kind}_bucket 0")
+        s.want(has.contains("Found 1 matching") == goes_in, "{tag}, {kind}: her bucket: {has}")
+    }
+}
+
+/// She comes back at the bed she slept in,
+/// and where the plugin says once that's gone.
+fn returns(s: mut Server, ann: usize) {
+    settle(mut s, ann, "none")
+    var turned = String()
+    for (has_bed, line) in [(true, "back true false false DEATH [BED_SPAWN]"), (false, "back false false true DEATH []")] {
+        if has_bed {
+            for part in ["setblock 1 100 0 red_bed[facing=east,part=foot]", "setblock 2 100 0 red_bed[facing=east,part=head]"] { s.rig.console(part) }
+        } else {
+            for part in ["setblock 1 100 0 air", "setblock 2 100 0 air"] { s.rig.console(part) }
+        }
+        s.rig.console("kill Ann")
+        s.rig.tick_n(2)
+        s.rig.send(ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        s.rig.tick_n(10)
+        turned = answer_fast(mut s.rig, "data get entity Ann Rotation")
+        s.rig.accept_pending(ann)
+        s.rig.send(ann, packet(ServerboundPlayerLoaded {}, State.Play))
+        s.rig.tick_n(2)
+        logged(mut s, [line, if has_bed { "is back true DEATH world" } else { "is back false DEATH world" }], "back again, {if has_bed { "with a bed" } else { "without one" }}")
+    }
+    let place = answer_fast(mut s.rig, "data get entity Ann Pos")
+    let fine_21 = place.contains("[5.5d, 100.0d, 0.5d]") and turned.contains("45.0f, 10.0f")
+    let said_21: String = "where the plugin says, facing its way: {place} {turned}"
+    s.want(fine_21, said_21)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Doings.jar")
+    write(jar, plugin_jar("Doings", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "doings.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.console("gamemode survival Ann")
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    modes(mut s, ann)
+    for line in ["gamemode survival Ann", "fill -3 99 -3 24 99 3 stone", "fill -3 100 -3 24 104 3 air"] { s.rig.console(line) }
+    jumps(mut s, ann)
+    fails(mut s, ann)
+    boosts(mut s, ann)
+    eggs(mut s, ann)
+    signs(mut s, ann)
+    asks(mut s, ann)
+    shouts(mut s, ann)
+    writes(mut s, ann)
+    pots(mut s, ann)
+    nights(mut s, ann)
+    returns(mut s, ann)
+    dresses(mut s, ann)
+    flings(mut s, ann)
+    riptides(mut s, ann)
+    slots(mut s, ann)
+    learns(mut s, ann)
+    harvests(mut s, ann)
+    buckets(mut s, ann)
+    portals(mut s, ann)
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

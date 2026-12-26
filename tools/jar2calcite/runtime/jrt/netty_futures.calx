@@ -1,0 +1,586 @@
+module jrt.netty_futures
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CALLABLE, CANCELLATION_EXCEPTION, EXECUTION_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LOOP_TASK, NETTY_CHANNEL_PROMISE, NETTY_LOOP, NETTY_PROMISE, PROMISE_NEWS, TIMEOUT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.throwable.{caused_by}
+import jrt.game.{add_to, listed, log_thrown, set_listed}
+import jrt.iterators.{list_iterator}
+import jrt.jobs.{IS_DAEMON, NEVER, after_nanos, cancel, current, new_thread, pause, room, run_thread, until}
+import jrt.object.{text_of}
+import jrt.times.{time_unit, unit_convert, unit_nanos}
+import jrt.vm.{Vm, Want}
+
+// Netty's event loop and its futures. Calcite's network isn't Netty's, so all channels have one loop, on
+// one thread of the plugin's own. What's given to it from the server's thread runs as the call that gave
+// it ends, so what it sends still goes out in that call's order.
+
+// A promise's places.
+const VALUE: usize = 0
+const ERROR: usize = 1
+const WAITERS: usize = 2
+const STATE: usize = 0
+const IS_KEPT: usize = 1
+
+const OPEN: i32 = 0
+const DONE: i32 = 1
+const FAILED: i32 = 2
+const CANCELLED: i32 = 3
+
+// What a channel's promise has after those, and a task.
+const CHANNEL: usize = 3
+const WORK: usize = 3
+const JOB: usize = 4
+const RESULT: usize = 5
+const DUE: usize = 2
+const EVERY: usize = 3
+
+const NO_REGISTER: str = "EventLoop.register: Calcite's network isn't Netty's, so a channel of a plugin's own needs an event loop of its own"
+
+/// How many jobs one call sees through. What's left runs in the next tick.
+const MOST: i32 = 1000
+
+/// The loop's thread.
+pub fn loop_thread(vm: mut Vm) -> Ref {
+    let one = vm.single(NETTY_LOOP)
+    let had = vm.peek_r(one, 0)
+    if had != NULL {
+        return had
+    }
+    let made = new_thread(mut vm, "Netty Epoll IO #0")
+    vm.put_i(made, IS_DAEMON, 1)
+    vm.put_r(one, 0, made)
+    vm.enders.push(run_loop)
+    return made
+}
+
+/// Runs what the loop has to do now.
+pub fn run_loop(vm: mut Vm) {
+    let thread = loop_thread(mut vm)
+    run_thread(mut vm, thread, MOST)
+}
+
+/// Whether the loop's thread is the one that runs.
+pub fn is_in_loop(vm: mut Vm) -> bool {
+    let thread = loop_thread(mut vm)
+    return current(mut vm) == thread
+}
+
+// The loop.
+
+fn give(vm: mut Vm, work: Ref, delay: i64, every: i64, from_end: bool) -> Ref ! Thrown {
+    try room(mut vm)
+    let thread = loop_thread(mut vm)
+    return after_nanos(mut vm, work, thread, delay, every, from_end)
+}
+
+//@ calcite/NettyLoop.execute(Ljava/lang/Runnable;)V
+pub fn execute(vm: mut Vm, _this: Ref, work: Ref) ! Thrown {
+    try vm.not_null(work)
+    _ = try give(mut vm, work, 0, 0, false)
+}
+
+fn new_task(vm: mut Vm, work: Ref, value: Ref, delay: i64, every: i64, from_end: bool) -> Ref ! Thrown {
+    try vm.not_null(work)
+    let t = vm.new_object(LOOP_TASK)
+    vm.put_r(t, WORK, work)
+    vm.put_r(t, RESULT, value)
+    let due = vm.now_nanos().saturating_add(delay.max(0))
+    vm.put_l(t, DUE, due)
+    vm.put_l(t, EVERY, every)
+    let job = try give(mut vm, t, delay, every, from_end)
+    vm.put_r(t, JOB, job)
+    return t
+}
+
+//@ calcite/NettyLoop.submit(Ljava/lang/Runnable;)Lio/netty/util/concurrent/Future;
+//@ calcite/NettyLoop.submit(Ljava/util/concurrent/Callable;)Lio/netty/util/concurrent/Future;
+pub fn submit(vm: mut Vm, _this: Ref, work: Ref) -> Ref ! Thrown {
+    return try new_task(mut vm, work, NULL, 0, 0, false)
+}
+
+//@ calcite/NettyLoop.submit(Ljava/lang/Runnable;Ljava/lang/Object;)Lio/netty/util/concurrent/Future;
+pub fn submit_for(vm: mut Vm, _this: Ref, work: Ref, value: Ref) -> Ref ! Thrown {
+    return try new_task(mut vm, work, value, 0, 0, false)
+}
+
+//@ calcite/NettyLoop.schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Lio/netty/util/concurrent/ScheduledFuture;
+//@ calcite/NettyLoop.schedule(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;)Lio/netty/util/concurrent/ScheduledFuture;
+pub fn schedule(vm: mut Vm, _this: Ref, work: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let delay = try unit_nanos(vm, unit, n)
+    return try new_task(mut vm, work, NULL, delay, 0, false)
+}
+
+//@ calcite/NettyLoop.scheduleAtFixedRate(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Lio/netty/util/concurrent/ScheduledFuture; = start
+//@ calcite/NettyLoop.scheduleWithFixedDelay(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Lio/netty/util/concurrent/ScheduledFuture; = end
+pub fn schedule_every(vm: mut Vm, counts_from: str, _this: Ref, work: Ref, first: i64, every: i64, unit: Ref) -> Ref ! Thrown {
+    let delay = try unit_nanos(vm, unit, first)
+    let period = (try unit_nanos(vm, unit, every)).max(1)
+    return try new_task(mut vm, work, NULL, delay, period, counts_from == "end")
+}
+
+//@ calcite/LoopTask.run()V
+pub fn run_task(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, STATE)) != OPEN {
+        return
+    }
+    let work = vm.peek_r(this, WORK)
+    var value = vm.peek_r(this, RESULT)
+    var failed: Thrown? = none
+    if vm.is_a(work, CALLABLE) {
+        match (vm.hooks.callable)(mut vm, work) {
+            ok(given) => value = given,
+            err(e) => failed = some(e),
+        }
+    } else if let err(e) = (vm.hooks.run)(mut vm, work) {
+        failed = some(e)
+    }
+    if let e = failed {
+        let error = vm.caught(e)
+        let job = vm.peek_r(this, JOB)
+        _ = cancel(mut vm, job)
+        _ = settle(mut vm, this, FAILED, NULL, error)
+    } else if vm.peek_l(this, EVERY) == 0 {
+        _ = settle(mut vm, this, DONE, value, NULL)
+    }
+}
+
+//@ calcite/LoopTask.getDelay(Ljava/util/concurrent/TimeUnit;)J
+pub fn task_delay(vm: mut Vm, this: Ref, unit: Ref) -> i64 ! Thrown {
+    let left = (try vm.get_l(this, DUE)) - vm.now_nanos()
+    let nanos = try time_unit(mut vm, "NANOSECONDS")
+    return try unit_convert(vm, unit, left, nanos)
+}
+
+//@ calcite/NettyLoop.inEventLoop()Z
+pub fn in_loop(vm: mut Vm, _this: Ref) -> bool {
+    return is_in_loop(mut vm)
+}
+
+//@ calcite/NettyLoop.inEventLoop(Ljava/lang/Thread;)Z
+pub fn is_loops(vm: mut Vm, _this: Ref, thread: Ref) -> bool {
+    return loop_thread(mut vm) == thread
+}
+
+//@ calcite/NettyLoop.next()Lio/netty/channel/EventLoop;
+//@ calcite/NettyLoop.parent()Lio/netty/channel/EventLoopGroup;
+pub fn same_loop(this: Ref) -> Ref {
+    return this
+}
+
+// The loops of a loop, which is itself.
+//@ calcite/NettyLoop.iterator()Ljava/util/Iterator;
+pub fn its_loops(vm: mut Vm, this: Ref) -> Ref {
+    let one = vm.new_list([this])
+    return list_iterator(mut vm, one, 0)
+}
+
+// The server's network stops with the server, after every plugin.
+//@ calcite/NettyLoop.isShuttingDown()Z
+//@ calcite/NettyLoop.isShutdown()Z
+//@ calcite/NettyLoop.isTerminated()Z
+pub fn is_over(_this: Ref) -> bool {
+    return false
+}
+
+//@ calcite/NettyLoop.shutdown()V = shutdown
+pub fn no_shutdown(vm: mut Vm, what: str, _this: Ref) ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "EventLoop.{what}: the server's network can't be stopped by a plugin")
+}
+
+//@ calcite/NettyLoop.shutdownNow()Ljava/util/List; = shutdownNow
+//@ calcite/NettyLoop.shutdownGracefully()Lio/netty/util/concurrent/Future; = shutdownGracefully
+//@ calcite/NettyLoop.terminationFuture()Lio/netty/util/concurrent/Future; = terminationFuture
+pub fn no_end(vm: mut Vm, what: str, _this: Ref) -> Ref ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "EventLoop.{what}: the server's network can't be stopped by a plugin")
+}
+
+//@ calcite/NettyLoop.register(Lio/netty/channel/Channel;)Lio/netty/channel/ChannelFuture;
+pub fn no_register(vm: mut Vm, _this: Ref, _channel: Ref) -> Ref ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, NO_REGISTER)
+}
+
+//@ calcite/NettyLoop.register(Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+pub fn no_register_promise(vm: mut Vm, _this: Ref, _promise: Ref) -> Ref ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, NO_REGISTER)
+}
+
+//@ calcite/NettyLoop.register(Lio/netty/channel/Channel;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+pub fn no_register_both(vm: mut Vm, _this: Ref, _channel: Ref, _promise: Ref) -> Ref ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, NO_REGISTER)
+}
+
+// Futures.
+
+//@ calcite/NettyLoop.newPromise()Lio/netty/util/concurrent/Promise;
+pub fn new_promise(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.new_object(NETTY_PROMISE)
+}
+
+//@ calcite/NettyLoop.newSucceededFuture(Ljava/lang/Object;)Lio/netty/util/concurrent/Future;
+pub fn new_done(vm: mut Vm, _this: Ref, value: Ref) -> Ref {
+    let p = vm.new_object(NETTY_PROMISE)
+    vm.put_r(p, VALUE, value)
+    vm.put_i(p, STATE, DONE)
+    return p
+}
+
+//@ calcite/NettyLoop.newFailedFuture(Ljava/lang/Throwable;)Lio/netty/util/concurrent/Future;
+pub fn new_failed(vm: mut Vm, _this: Ref, why: Ref) -> Ref ! Thrown {
+    try vm.not_null(why)
+    let p = vm.new_object(NETTY_PROMISE)
+    vm.put_r(p, ERROR, why)
+    vm.put_i(p, STATE, FAILED)
+    return p
+}
+
+/// A promise for something done on a channel.
+pub fn channel_promise(vm: mut Vm, channel: Ref) -> Ref {
+    let p = vm.new_object(NETTY_CHANNEL_PROMISE)
+    vm.put_r(p, CHANNEL, channel)
+    return p
+}
+
+/// One that's done already, or with `why` has failed.
+pub fn settled_promise(vm: mut Vm, channel: Ref, why: Ref) -> Ref {
+    let p = channel_promise(mut vm, channel)
+    vm.put_r(p, ERROR, why)
+    vm.put_i(p, STATE, if why == NULL { DONE } else { FAILED })
+    return p
+}
+
+// Ends a promise, unless something has already.
+fn settle(vm: mut Vm, this: Ref, state: i32, value: Ref, error: Ref) -> bool {
+    if vm.peek_i(this, STATE) != OPEN {
+        return false
+    }
+    vm.put_i(this, STATE, state)
+    vm.put_r(this, VALUE, value)
+    vm.put_r(this, ERROR, error)
+    if vm.peek_r(this, WAITERS) != NULL {
+        tell_soon(mut vm, this)
+    }
+    return true
+}
+
+/// Has a promise be done, one of ours or one a plugin has from Netty's own classes. Nothing if it's over
+/// already, or if there's none.
+pub fn done(vm: mut Vm, promise: Ref) {
+    if promise == NULL {
+        return
+    }
+    if vm.is_a(promise, NETTY_PROMISE) {
+        _ = settle(mut vm, promise, DONE, NULL, NULL)
+    } else if let err(e) = (vm.hooks.promise_done)(mut vm, promise, NULL) {
+        log_thrown(mut vm, "WARN", "Couldn't say that something was sent", e)
+    }
+}
+
+/// Has a promise fail, and says whether there was one to.
+pub fn went_wrong(vm: mut Vm, promise: Ref, error: Ref) -> bool {
+    if promise == NULL {
+        return false
+    }
+    if vm.is_a(promise, NETTY_PROMISE) {
+        return settle(mut vm, promise, FAILED, NULL, error)
+    }
+    return if let ok(heard) = (vm.hooks.promise_failed)(mut vm, promise, error) { heard != 0 } else { false }
+}
+
+/// Why a channel's promise failed, or null for one that didn't.
+pub fn why_failed(vm: Vm, promise: Ref) -> Ref {
+    return if vm.peek_i(promise, STATE) == FAILED { vm.peek_r(promise, ERROR) } else { NULL }
+}
+
+// Who waits hears of it on the loop.
+fn tell_soon(vm: mut Vm, this: Ref) {
+    if is_in_loop(mut vm) {
+        tell(mut vm, this)
+        return
+    }
+    let news = vm.new_object(PROMISE_NEWS)
+    vm.put_r(news, 0, this)
+    let thread = loop_thread(mut vm)
+    _ = after_nanos(mut vm, news, thread, 0, 0, false)
+}
+
+//@ calcite/PromiseNews.run()V
+pub fn bring_news(vm: mut Vm, this: Ref) ! Thrown {
+    let promise = try vm.get_r(this, 0)
+    tell(mut vm, promise)
+}
+
+fn tell(vm: mut Vm, this: Ref) {
+    let all = vm.peek_r(this, WAITERS)
+    if all == NULL {
+        return
+    }
+    vm.put_r(this, WAITERS, NULL)
+    for w in listed(vm, all) {
+        if let err(e) = (vm.hooks.operation_complete)(mut vm, w, this) {
+            let whose = vm.class_name(vm.class_at(w))
+            log_thrown(mut vm, "WARN", "An exception was thrown by {whose}.operationComplete()", e)
+        }
+    }
+}
+
+//@ calcite/NettyPromise.addListener(Lio/netty/util/concurrent/GenericFutureListener;)Lio/netty/util/concurrent/Promise;
+//@ calcite/NettyChannelPromise.addListener(Lio/netty/util/concurrent/GenericFutureListener;)Lio/netty/channel/ChannelPromise;
+pub fn add_listener(vm: mut Vm, this: Ref, listener: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(listener)
+    if vm.peek_r(this, WAITERS) == NULL {
+        let made = vm.new_list([])
+        vm.put_r(this, WAITERS, made)
+    }
+    let all = vm.peek_r(this, WAITERS)
+    add_to(mut vm, all, listener)
+    if vm.peek_i(this, STATE) != OPEN {
+        tell_soon(mut vm, this)
+    }
+    return this
+}
+
+//@ calcite/NettyPromise.addListeners([Lio/netty/util/concurrent/GenericFutureListener;)Lio/netty/util/concurrent/Promise;
+//@ calcite/NettyChannelPromise.addListeners([Lio/netty/util/concurrent/GenericFutureListener;)Lio/netty/channel/ChannelPromise;
+pub fn add_listeners(vm: mut Vm, this: Ref, listeners: Ref) -> Ref ! Thrown {
+    for i in 0..try vm.array_length(listeners) {
+        let one = try vm.load_r(listeners, i)
+        if one == NULL {
+            break
+        }
+        _ = try add_listener(mut vm, this, one)
+    }
+    return this
+}
+
+//@ calcite/NettyPromise.removeListener(Lio/netty/util/concurrent/GenericFutureListener;)Lio/netty/util/concurrent/Promise;
+//@ calcite/NettyChannelPromise.removeListener(Lio/netty/util/concurrent/GenericFutureListener;)Lio/netty/channel/ChannelPromise;
+pub fn remove_listener(vm: mut Vm, this: Ref, listener: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, WAITERS)
+    if all != NULL {
+        let left = listed(vm, all).filter(|w| w != listener)
+        set_listed(mut vm, all, left)
+    }
+    return this
+}
+
+//@ calcite/NettyPromise.isDone()Z
+pub fn is_done(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STATE)) != OPEN
+}
+
+//@ calcite/NettyPromise.isSuccess()Z
+pub fn is_success(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STATE)) == DONE
+}
+
+//@ calcite/NettyPromise.isCancelled()Z
+pub fn is_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STATE)) == CANCELLED
+}
+
+//@ calcite/NettyPromise.isCancellable()Z
+pub fn is_cancellable(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STATE)) == OPEN and vm.peek_i(this, IS_KEPT) == 0
+}
+
+//@ calcite/NettyPromise.setUncancellable()Z
+pub fn set_uncancellable(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let state = try vm.get_i(this, STATE)
+    vm.put_i(this, IS_KEPT, 1)
+    return state != CANCELLED
+}
+
+//@ calcite/NettyPromise.cause()Ljava/lang/Throwable;
+pub fn cause(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ERROR)
+}
+
+//@ calcite/NettyPromise.getNow()Ljava/lang/Object;
+pub fn get_now(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VALUE)
+}
+
+//@ calcite/NettyPromise.cancel(Z)Z
+pub fn cancel_it(vm: mut Vm, this: Ref, _interrupts: bool) -> bool ! Thrown {
+    if not try is_cancellable(vm, this) {
+        return false
+    }
+    if vm.is_a(this, LOOP_TASK) {
+        let job = vm.peek_r(this, JOB)
+        _ = cancel(mut vm, job)
+    }
+    let error = vm.new_object(CANCELLATION_EXCEPTION)
+    return settle(mut vm, this, CANCELLED, NULL, error)
+}
+
+//@ calcite/NettyPromise.trySuccess(Ljava/lang/Object;)Z
+pub fn try_success(vm: mut Vm, this: Ref, value: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return settle(mut vm, this, DONE, value, NULL)
+}
+
+//@ calcite/NettyPromise.tryFailure(Ljava/lang/Throwable;)Z
+pub fn try_failure(vm: mut Vm, this: Ref, why: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(why)
+    return settle(mut vm, this, FAILED, NULL, why)
+}
+
+fn already(vm: mut Vm, this: Ref) -> Thrown ! Thrown {
+    let which = try text_of(mut vm, this)
+    return vm.raise(ILLEGAL_STATE_EXCEPTION, "complete already: {which}")
+}
+
+//@ calcite/NettyPromise.setSuccess(Ljava/lang/Object;)Lio/netty/util/concurrent/Promise;
+//@ calcite/NettyChannelPromise.setSuccess(Ljava/lang/Void;)Lio/netty/channel/ChannelPromise;
+pub fn set_success(vm: mut Vm, this: Ref, value: Ref) -> Ref ! Thrown {
+    if not try try_success(mut vm, this, value) {
+        fail try already(mut vm, this)
+    }
+    return this
+}
+
+//@ calcite/NettyPromise.setFailure(Ljava/lang/Throwable;)Lio/netty/util/concurrent/Promise;
+//@ calcite/NettyChannelPromise.setFailure(Ljava/lang/Throwable;)Lio/netty/channel/ChannelPromise;
+pub fn set_failure(vm: mut Vm, this: Ref, why: Ref) -> Ref ! Thrown {
+    if not try try_failure(mut vm, this, why) {
+        fail try already(mut vm, this)
+    }
+    return this
+}
+
+//@ calcite/NettyChannelPromise.setSuccess()Lio/netty/channel/ChannelPromise;
+pub fn set_done(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try set_success(mut vm, this, NULL)
+}
+
+//@ calcite/NettyChannelPromise.trySuccess()Z
+pub fn try_done(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try try_success(mut vm, this, NULL)
+}
+
+//@ calcite/NettyChannelPromise.channel()Lio/netty/channel/Channel;
+pub fn promise_channel(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CHANNEL)
+}
+
+//@ calcite/NettyChannelPromise.isVoid()Z
+pub fn is_void(_this: Ref) -> bool {
+    return false
+}
+
+//@ calcite/NettyChannelPromise.unvoid()Lio/netty/channel/ChannelPromise;
+pub fn unvoid(this: Ref) -> Ref {
+    return this
+}
+
+// Waiting for one.
+
+fn is_settled(vm: mut Vm, this: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(this, STATE) != OPEN
+}
+
+// False if the time is up first.
+//~ pausable
+fn wait_for(vm: mut Vm, this: Ref, nanos: i64, breaks: bool) -> bool ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(this)
+    return vm.peek_i(this, STATE) != OPEN or try pause(mut vm, Want { what: "a Netty Future", check: is_settled, on: this, until: ends, breaks: breaks })
+}
+
+//@ calcite/NettyPromise.await()Lio/netty/util/concurrent/Promise;
+//@ calcite/NettyChannelPromise.await()Lio/netty/channel/ChannelPromise;
+//~ pausable
+pub fn wait(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try wait_for(mut vm, this, NEVER, true)
+    return this
+}
+
+//@ calcite/NettyPromise.awaitUninterruptibly()Lio/netty/util/concurrent/Promise;
+//@ calcite/NettyChannelPromise.awaitUninterruptibly()Lio/netty/channel/ChannelPromise;
+//~ pausable
+pub fn wait_calmly(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try wait_for(mut vm, this, NEVER, false)
+    return this
+}
+
+//@ calcite/NettyPromise.sync()Lio/netty/util/concurrent/Promise;
+//@ calcite/NettyChannelPromise.sync()Lio/netty/channel/ChannelPromise;
+//~ pausable
+pub fn sync(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try wait_for(mut vm, this, NEVER, true)
+    return try or_thrown(vm, this)
+}
+
+//@ calcite/NettyPromise.syncUninterruptibly()Lio/netty/util/concurrent/Promise;
+//@ calcite/NettyChannelPromise.syncUninterruptibly()Lio/netty/channel/ChannelPromise;
+//~ pausable
+pub fn sync_calmly(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try wait_for(mut vm, this, NEVER, false)
+    return try or_thrown(vm, this)
+}
+
+// The promise, or what it failed with thrown as it is.
+fn or_thrown(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let error = vm.peek_r(this, ERROR)
+    if error != NULL {
+        fail Thrown.Ex(error)
+    }
+    return this
+}
+
+//@ calcite/NettyPromise.await(J)Z
+//~ pausable
+pub fn wait_millis(vm: mut Vm, this: Ref, n: i64) -> bool ! Thrown {
+    return try wait_for(mut vm, this, n.saturating_mul(1000000), true)
+}
+
+//@ calcite/NettyPromise.awaitUninterruptibly(J)Z
+//~ pausable
+pub fn wait_millis_calmly(vm: mut Vm, this: Ref, n: i64) -> bool ! Thrown {
+    return try wait_for(mut vm, this, n.saturating_mul(1000000), false)
+}
+
+//@ calcite/NettyPromise.await(JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn wait_some(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try wait_for(mut vm, this, nanos, true)
+}
+
+//@ calcite/NettyPromise.awaitUninterruptibly(JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn wait_some_calmly(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try wait_for(mut vm, this, nanos, false)
+}
+
+fn result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let error = vm.peek_r(this, ERROR)
+    if error == NULL {
+        return vm.peek_r(this, VALUE)
+    }
+    if vm.is_a(error, CANCELLATION_EXCEPTION) {
+        fail Thrown.Ex(error)
+    }
+    fail Thrown.Ex(try caused_by(mut vm, EXECUTION_EXCEPTION, error))
+}
+
+//@ calcite/NettyPromise.get()Ljava/lang/Object;
+//~ pausable
+pub fn get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try wait_for(mut vm, this, NEVER, true)
+    return try result(mut vm, this)
+}
+
+//@ calcite/NettyPromise.get(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//~ pausable
+pub fn get_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    if not try wait_for(mut vm, this, nanos, true) {
+        fail vm.raise_plain(TIMEOUT_EXCEPTION)
+    }
+    return try result(mut vm, this)
+}

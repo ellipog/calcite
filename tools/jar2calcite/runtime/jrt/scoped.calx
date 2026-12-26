@@ -1,0 +1,156 @@
+module jrt.scoped
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{NO_SUCH_ELEMENT_EXCEPTION, SCOPED_CARRIER, SCOPED_VALUE}
+import jrt.object.{identity_hash}
+import jrt.vm.{Vm}
+
+// `ScopedValue`. A carrier has a value for one of them, and the carrier it was made from, whose values
+// count too. What the job that runs has bound is in its `Run`, so another thread's isn't seen, nor by
+// what runs while one that can't stop waits. A job that stops goes back into each `run` as it goes on,
+// which binds the same again.
+
+// A carrier's references.
+const KEY: usize = 0
+const VALUE: usize = 1
+const BEFORE: usize = 2
+
+//@ java/lang/ScopedValue.newInstance()Ljava/lang/ScopedValue;
+pub fn new_scoped(vm: mut Vm) -> Ref {
+    return vm.new_object(SCOPED_VALUE)
+}
+
+fn carrier(vm: mut Vm, key: Ref, value: Ref, before: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    let made = vm.new_object(SCOPED_CARRIER)
+    vm.put_r(made, KEY, key)
+    vm.put_r(made, VALUE, value)
+    vm.put_r(made, BEFORE, before)
+    return made
+}
+
+//@ java/lang/ScopedValue.where(Ljava/lang/ScopedValue;Ljava/lang/Object;)Ljava/lang/ScopedValue$Carrier;
+pub fn bind(vm: mut Vm, key: Ref, value: Ref) -> Ref ! Thrown {
+    return try carrier(mut vm, key, value, NULL)
+}
+
+//@ java/lang/ScopedValue$Carrier.where(Ljava/lang/ScopedValue;Ljava/lang/Object;)Ljava/lang/ScopedValue$Carrier;
+pub fn bind_more(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try carrier(mut vm, key, value, this)
+}
+
+// The value a carrier or one it was made from has for `key`, the last one given first.
+fn value_in(vm: Vm, from: Ref, key: Ref) -> Ref? {
+    var at = from
+    while at != NULL {
+        if vm.peek_r(at, KEY) == key {
+            return some(vm.peek_r(at, VALUE))
+        }
+        at = vm.peek_r(at, BEFORE)
+    }
+    return none
+}
+
+// What `key` is bound to where the job is now.
+fn bound(vm: Vm, key: Ref) -> Ref? {
+    let scopes = vm.waits.runs[vm.waits.runs.len() - 1].scopes.copy()
+    for i in 0..scopes.len() {
+        if let v = value_in(vm, scopes[scopes.len() - 1 - i], key) {
+            return some(v)
+        }
+    }
+    return none
+}
+
+fn not_bound(vm: mut Vm) -> Thrown {
+    return vm.raise_plain(NO_SUCH_ELEMENT_EXCEPTION)
+}
+
+//@ java/lang/ScopedValue$Carrier.get(Ljava/lang/ScopedValue;)Ljava/lang/Object;
+pub fn carried(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(key)
+    let had = value_in(vm, this, key) else fail not_bound(mut vm)
+    return had
+}
+
+fn enter(vm: mut Vm, this: Ref) {
+    let at = vm.waits.runs.len() - 1
+    vm.waits.runs[at].scopes.push(this)
+}
+
+fn leave(vm: mut Vm) {
+    let at = vm.waits.runs.len() - 1
+    _ = vm.waits.runs[at].scopes.pop()
+}
+
+//@ java/lang/ScopedValue$Carrier.run(Ljava/lang/Runnable;)V
+//~ pausable
+pub fn run_bound(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(work)
+    enter(mut vm, this)
+    match (vm.pausable.run)(mut vm, work) {
+        ok => leave(mut vm),
+        err(e) => {
+            leave(mut vm)
+            fail e
+        },
+    }
+}
+
+//@ java/lang/ScopedValue$Carrier.call(Ljava/lang/ScopedValue$CallableOp;)Ljava/lang/Object;
+//~ pausable
+pub fn call_bound(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(work)
+    enter(mut vm, this)
+    match (vm.pausable.call_scoped)(mut vm, work) {
+        ok(v) => {
+            leave(mut vm)
+            return v
+        },
+        err(e) => {
+            leave(mut vm)
+            fail e
+        },
+    }
+}
+
+//@ java/lang/ScopedValue.get()Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let had = bound(vm, this) else fail not_bound(mut vm)
+    return had
+}
+
+//@ java/lang/ScopedValue.isBound()Z
+pub fn is_bound(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return bound(vm, this) != none
+}
+
+//@ java/lang/ScopedValue.orElse(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn get_or(vm: Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(other)
+    return bound(vm, this) ?? other
+}
+
+//@ java/lang/ScopedValue.orElseThrow(Ljava/util/function/Supplier;)Ljava/lang/Object;
+pub fn get_or_throw(vm: mut Vm, this: Ref, supplier: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(supplier)
+    if let v = bound(vm, this) {
+        return v
+    }
+    let made = try (vm.hooks.supply)(mut vm, supplier)
+    fail Thrown.Ex(vm.thrown(made))
+}
+
+//@ java/lang/ScopedValue.hashCode()I
+pub fn hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return identity_hash(this)
+}

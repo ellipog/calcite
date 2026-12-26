@@ -1,0 +1,586 @@
+/// Checks what a plugin can do with a client before its player joins (CAL-2839), on a live server, natively
+/// and on Wasmtime, with two plugins made of the same code: that `connection_configured` lets each hold a
+/// connection and let go of only its own, that a reload lets go for it, that a held client has to answer
+/// keep-alives and can leave, and that the log says once that somebody waits for long. And the acts of
+/// `connection_act`, the cookies only the plugin that asked hears of, the code of conduct a plugin gives,
+/// clicks in configuration, and what `query`, `status_ping`, `tab_complete`, `tick_end` and the whitelist's
+/// events give and take.
+module test.plugin_held_connections
+
+import chat.component.{Component}
+import nbt.snbt.{parse as parse_snbt}
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter}
+import plugin.loader.{Notice}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.common.{ClickPayload, ClientboundCustomReportDetails, ClientboundKeepAlive, ClientboundResourcePackPop, ClientboundResourcePackPush, ClientboundServerLinks, ClientboundStoreCookie, ClientboundTransfer, ModEntry, ModListPayload, ModProperty, ResourcePackAction, ServerboundClientInformation, ServerboundCustomClickAction, ServerboundCustomPayload, ServerboundKeepAlive, ServerboundResourcePack}
+import protocol.configuration.{ClientboundCodeOfConduct, ServerboundAcceptCodeOfConduct, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.login.{ClientboundCookieRequest, ServerboundCookieResponse}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat, ServerboundCommandSuggestion}
+import protocol.state.{Bound, State}
+import protocol.status.{ServerboundStatusRequest}
+import protocol.wire.{Reader, Writer}
+import resources.identifier.{Identifier}
+import server.query.{QueryState}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Address, Ip, Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.hostile.{Client, Rig, answer, core, information, load_vanilla_data, open_server_with_plugins, packet, stopped}
+import test.support.loopback.{accept}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, plugin_host}
+
+// Who holds a client is in its name: `by_gate`, `by_guard` and `gate_guard`.
+const HOLDER: str = #"
+import calcite.{AbiError, Connection, GlobalCtx, LOG_LEVEL_INFO, NetCtx, Player, RegionCtx, ServerCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+const WHO: str = "gate"
+
+@plugin(id: "gate", api: "1.27")
+pub struct Holder {
+    conduct: Conduct
+    configured: Configured
+    clicked: Clicked
+    answered: Answered
+    packed: Packed
+    toggled: Toggled
+    listed: Listed
+    queried: Queried
+    pinged: Pinged
+    completed: Completed
+    ended: Ended
+    act: Act
+    free: Free
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => t.to_snbt(),
+    }
+}
+
+fn who(ctx: NetCtx, e: Event) -> String {
+    let raw: u64? = e.get("player")
+    return match ctx.player_name(Player { raw: raw ?? 0 }) {
+        ok(n) => n,
+        err(f) => "error {f.code}",
+    }
+}
+
+fn at(e: Event) -> Connection {
+    let raw: u64? = e.get("connection")
+    return Connection { raw: raw ?? 0 }
+}
+
+fn done(what: String) -> List<u8> {
+    let ok(tag) = parse_snbt(what) else return List<u8>()
+    return to_bytes(tag)
+}
+
+// What the server knows of a client's name, whether it was sent here, and its mods.
+fn known(ctx: NetCtx, c: Connection) -> String ! AbiError {
+    let info = try from_bytes(try ctx.connection_info(c))
+    let mods = try from_bytes(try ctx.connection_mods(c))
+    return "{(info.get("brand") ?? Tag.End).to_snbt()} {(info.get("transferred") ?? Tag.End).to_snbt()} {mods.to_snbt()}"
+}
+
+@on("code_of_conduct")
+pub fn conduct(ctx: NetCtx, e: Event) ! AbiError {
+    let name = who(ctx, e)
+    try ctx.log(LOG_LEVEL_INFO, "{WHO} conduct {name} {text(e, "text")}")
+    if WHO == "gate" and name == "Cora" { try ctx.event_set_field("text", to_bytes(Tag.String("Be nice"))) }
+}
+
+@on("connection_configured")
+pub fn configured(ctx: NetCtx, e: Event) ! AbiError {
+    let name = who(ctx, e)
+    try ctx.log(LOG_LEVEL_INFO, "{WHO} configured {name} {text(e, "hold")} {i64.wrap(at(e).raw)}")
+    if name.contains(WHO) { try ctx.event_set_field("hold", to_bytes(Tag.Byte(1))) }
+    if WHO != "gate" or name != "by_gate" { return }
+    let c = at(e)
+    try ctx.log(LOG_LEVEL_INFO, "gate knows {try known(ctx, c)}")
+    try ctx.connection_act(c, "show_dialog", done("\{dialog:\{type:'minecraft:notice',title:'Rules'\}\}"))
+    try ctx.connection_act(c, "store_cookie", done("\{key:'gate:seen',value:[B;1B,2B,3B]\}"))
+    try ctx.connection_act(c, "ask_cookie", done("\{key:'gate:seen'\}"))
+    try ctx.connection_act(c, "show_links", done("\{links:[\{type:6,url:'https://example.com/a'\}]\}"))
+    try ctx.connection_act(c, "report_details", done("\{details:\{Map:'lobby'\}\}"))
+    try ctx.connection_act(c, "reset_chat", done("\{\}"))
+    try ctx.connection_act(c, "show_dialog", done("\{\}"))
+    try ctx.connection_act(c, "add_pack", done("\{id:[I;0,1,0,2],url:'https://example.com/a.zip',hash:'0123',required:1b,prompt:'Take it'\}"))
+}
+
+@on("configuration_click")
+pub fn clicked(ctx: NetCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "{WHO} click {who(ctx, e)} {text(e, "id")} {text(e, "payload")}")
+    if text(e, "id") == "go:{WHO}" { try ctx.connection_go_on(at(e)) }
+}
+
+@on("cookie_answer")
+pub fn answered(ctx: NetCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "{WHO} cookie {who(ctx, e)} {text(e, "key")} {text(e, "value")}")
+}
+
+@on("resource_pack_status")
+pub fn packed(ctx: NetCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "{WHO} pack {text(e, "pack")} {text(e, "action")}")
+    if WHO == "gate" { try ctx.connection_act(at(e), "remove_pack", done("\{id:[I;0,1,0,2]\}")) }
+}
+
+@on("whitelist_toggled")
+pub fn toggled(ctx: GlobalCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "{WHO} whitelist {text(e, "on")}")
+}
+
+@on("whitelist_change")
+pub fn listed(ctx: GlobalCtx, e: Event) ! AbiError {
+    let name = text(e, "name")
+    try ctx.log(LOG_LEVEL_INFO, "{WHO} lists {name} {text(e, "uuid").len()} {text(e, "add")}")
+    if WHO == "gate" and name == "nope" { try Event.cancel(ctx, true) }
+}
+
+@on("query")
+pub fn queried(ctx: GlobalCtx, e: Event) ! AbiError {
+    if WHO == "guard" {
+        try ctx.log(LOG_LEVEL_INFO, "guard query {text(e, "motd")} {text(e, "online")}")
+        return
+    }
+    try ctx.log(LOG_LEVEL_INFO, "gate query {text(e, "address")} {text(e, "full")} {text(e, "online")} {text(e, "max_players")} {text(e, "server_version")} {text(e, "players")} {text(e, "plugins")}")
+    try ctx.event_set_field("motd", to_bytes(Tag.String("Asked")))
+    try ctx.event_set_field("online", to_bytes(Tag.Int(7)))
+    try ctx.event_set_field("players", to_bytes(Tag.List([Tag.String("Ann"), Tag.String("Ben")])))
+    try ctx.event_set_field("plugins", to_bytes(Tag.List([Tag.String("One 1.0"), Tag.String("Two 2.0")])))
+}
+
+@on("status_ping")
+pub fn pinged(ctx: NetCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "{WHO} ping '{text(e, "contact")}'")
+    if WHO == "gate" { try ctx.event_set_field("contact", to_bytes(Tag.String("mail@example.com"))) }
+}
+
+@on("tab_complete")
+pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
+    let typed = text(e, "command")
+    if WHO != "gate" or not typed.starts_with("gate:act") { return }
+    try ctx.log(LOG_LEVEL_INFO, "gate completes {typed} {text(e, "from")} {text(e, "length")} {text(e, "tooltips")}")
+    try ctx.event_set_field("suggestions", to_bytes(Tag.List([Tag.String("show"), Tag.String("store")])))
+    try ctx.event_set_field("tooltips", done("[\{text:'show',tooltip:'Shows it'\},\{text:'gone',tooltip:'No'\}]"))
+    let from: i32 = if typed.ends_with("far") { 9000 } else { 9 }
+    try ctx.event_set_field("from", to_bytes(Tag.Int(from)))
+    try ctx.event_set_field("length", to_bytes(Tag.Int(2)))
+}
+
+@on("tick_end")
+pub fn ended(ctx: ServerCtx, e: Event) ! AbiError {
+    let took: i64? = e.get("took")
+    if WHO == "gate" and (took ?? 0) > 0 { try ctx.log(LOG_LEVEL_INFO, "gate clock {text(e, "took")} {text(e, "left")}") }
+}
+
+@command("act")
+pub fn act(ctx: ServerCtx, src: Source, what: String, with: Greedy) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let c = try ctx.player_connection(me)
+    return match ctx.connection_act(c, what, done(with.text)) {
+        ok => Text.plain("done."),
+        err(e) => Text.plain("refused {e.name()}."),
+    }
+}
+
+@command("free")
+pub fn free(ctx: ServerCtx, raw: i64) -> Text ! Text {
+    return match ctx.connection_go_on(Connection { raw: u64.wrap(raw) }) {
+        ok => Text.plain("done."),
+        err(e) => Text.plain("refused {e.name()}."),
+    }
+}
+"#
+
+/// What the plugins logged since they were last asked, but for what a tick's clock says.
+fn told(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn check(got: List<String>, want: List<String>, what: str) {
+    if got != want { panic("{what}\n got: {got.join(" | ")}\nwant: {want.join(" | ")}") }
+}
+
+/// `line` without the number of the connection it ends with, and that number.
+fn cut(line: String) -> (String, String) {
+    let words = line.split(" ")
+    return (words[0..words.len() - 1].join(" "), words[words.len() - 1].copy())
+}
+
+fn configured_lines(all: List<String>) -> List<String> {
+    return all.map(|l| if l.contains(" configured ") { cut(l).0 } else { l.copy() })
+}
+
+/// A client that has answered all the server itself asks in configuration, and says `first` before that.
+fn arrive(rig: mut Rig, name: str, first: List<ServerboundCustomPayload> = []) -> usize {
+    let at = rig.begin_configuration(String(name))
+    rig.clients[at].early_bytes = some([])
+    for p in first { rig.send(at, packet(ServerboundCustomPayload { channel: p.channel.copy(), payload: p.payload.copy() }, State.Configuration)) }
+    rig.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+    rig.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+    return at
+}
+
+/// What the client at `at` was sent before play since it was last asked, for `ticks` ticks, its keep-alives
+/// answered.
+fn early(rig: mut Rig, at: usize, ticks: i32, answers: bool = true) -> List<(String, List<u8>)> {
+    var out: List<(String, List<u8>)> = []
+    for _ in 0..ticks {
+        rig.tick_step()
+        let sent: List<(String, List<u8>)> = rig.clients[at].early_bytes.take() ?? []
+        rig.clients[at].early_bytes = some([])
+        for (name, bytes) in sent {
+            if name == "keep_alive" {
+                var r = Reader.new(bytes.copy())
+                let challenge = ClientboundKeepAlive.read(mut r)!.challenge
+                if answers { rig.send(at, packet(ServerboundKeepAlive { challenge: challenge }, State.Configuration)) }
+            } else { out.push((name.copy(), bytes.copy())) }
+        }
+    }
+    return out
+}
+
+/// What a client says it is, and a mod it has.
+fn introduction() -> List<ServerboundCustomPayload> {
+    var brand = Writer.new()
+    brand.string("fancy", 32767)
+    var mods = Writer.new()
+    ModListPayload { entries: [ModEntry { id: Identifier.parse("mini:map")!, properties: [ModProperty { key: Identifier.parse("mini:version")!, value: "1.2" }] }] }.write(mut mods)
+    return [
+        ServerboundCustomPayload { channel: Identifier.parse("minecraft:brand")!, payload: brand.into_bytes() },
+        ServerboundCustomPayload { channel: Identifier.parse("minecraft:mod_list")!, payload: mods.into_bytes() },
+    ]
+}
+
+fn click(rig: mut Rig, at: usize, id: str) {
+    rig.send(at, packet(ServerboundCustomClickAction { action: Identifier.parse(id)!, payload: ClickPayload { tag: some(parse_snbt("\{a:1\}")!) } }, State.Configuration))
+}
+
+/// The one body named `name` in `got`.
+fn body(got: List<(String, List<u8>)>, name: str) -> Reader {
+    let there = got.filter(|p| p.0 == name)
+    assert(there.len() == 1, "{name}: {got.map(|p| p.0.copy())}")
+    return Reader.new(there[0].1.copy())
+}
+
+/// The status the server gives a client that asks for it.
+fn status(rig: mut Rig) -> String {
+    let conn = rig.net.connect("127.0.0.1", rig.port)!
+    rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Status, name: String(), early_bytes: some([]) })
+    let at = rig.clients.len() - 1
+    rig.clients[at].server_conn = some(accept(rig.net, mut rig.server, rig.now, mut rig.clients))
+    let net = rig.net
+    rig.clients[at].send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake))
+    rig.send(at, packet(ServerboundStatusRequest {}, State.Status))
+    let sent: List<(String, List<u8>)> = rig.clients[at].early_bytes.take() ?? []
+    var r = body(sent, "status_response")
+    leave(mut rig, at)
+    return r.string(262144)!
+}
+
+/// The client at `at` closes its connection.
+fn leave(rig: mut Rig, at: usize) {
+    rig.net.close(rig.clients[at].conn)
+    rig.clients[at].closed = true
+    rig.settle()
+    rig.tick()
+}
+
+/// What the player at `at` is told of `/gate:act` or `/guard:act`, and what else named `name` they got.
+fn acted(rig: mut Rig, at: usize, who: str, what: str, name: str) -> (String, List<List<u8>>) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    rig.clients[at].play_bytes = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: "{who}:act {what}" }, State.Play))
+    var said = String()
+    var got = List<List<u8>>()
+    var ticks = 200
+    while ticks > 0 {
+        ticks -= 1
+        rig.tick()
+        let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+        rig.clients[at].play_bytes = some([])
+        for (id, bytes) in sent {
+            if names[usize.wrap(id)] == "system_chat" {
+                var r = Reader.new(bytes.copy())
+                said = ClientboundSystemChat.read(mut r)!.content.to_json()
+                ticks = ticks.min(3)
+            } else if names[usize.wrap(id)] == name { got.push(bytes.copy()) }
+        }
+    }
+    rig.clients[at].play_bytes = none
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    return (said, got)
+}
+
+fn exercise(dir: String, runtime: String) {
+    let host = plugin_host(dir.copy(), [String("gate"), String("guard")], wasm: runtime == "wasm")
+    let net = Net.new()!
+    var given = load_vanilla_data()
+    // A rig's server doesn't look at the clock.
+    given.world.settings.rig_gate = false
+    let server = open_server_with_plugins(given, net, host, join(dir, "world"))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+
+    // Ticks 50 ms apart on a clock that's always past that, with the next due at 60 s: a plugin of a region's own
+    // isn't told of a tick's end once the tick is over its time, and a busy machine takes long over the first. The
+    // first ticks have no end to tell of while the levels' chunks aren't there yet.
+    let origin = unsafe { Instant.now() }
+    var clock = List<String>()
+    var tries = 200
+    while clock.is_empty() and tries > 0 {
+        tries -= 1
+        unsafe { sleep(60000000) }
+        rig.now += 50000000
+        rig.server.tick(rig.now, some((origin, 60000000000)))
+        rig.settle()
+        clock = told(mut rig).filter(|l| l.starts_with("gate clock "))
+    }
+    assert(clock.len() == 1, "the clock is told once: {clock}")
+    let parts = clock[0].replace("L", "").split(" ")
+    let (took, left) = (i64.parse(parts[2])!, i64.parse(parts[3])!)
+    assert(took >= 10000000 and took + left == 60000000000 - i64.wrap(rig.now), "how long the tick took and what's left: {took} {left}")
+
+    // How to reach whoever runs the server.
+    let shown = status(mut rig)
+    assert(shown.contains("\"contact\":\"mail@example.com\""), "the contact: {shown}")
+    check(told(mut rig), ["gate ping ''", "guard ping 'mail@example.com'"], "the pings")
+
+    // Nobody holds this one, and there's no code of conduct.
+    let free = rig.join(String("Free"))
+    check(configured_lines(told(mut rig)), ["gate conduct Free -", "guard conduct Free -", "gate configured Free 0b", "guard configured Free 0b"], "a client nobody holds")
+
+    // A code of conduct a plugin gives is asked for as the server's own would be.
+    let cora = arrive(mut rig, "Cora")
+    var r = body(early(mut rig, cora, 10), "code_of_conduct")
+    assert(ClientboundCodeOfConduct.read(mut r)!.code == "Be nice", "the text")
+    assert(not rig.clients[cora].finished, "asked first")
+    check(told(mut rig), ["gate conduct Cora -", "guard conduct Cora Be nice"], "one plugin's text reaches the next")
+    rig.send(cora, packet(ServerboundAcceptCodeOfConduct {}, State.Configuration))
+    rig.until_finished(cora)
+    rig.finish_join(cora)
+    _ = told(mut rig)
+
+    // Held by one plugin, which does all it can meanwhile. Only it hears of the cookie it asked for.
+    let one = arrive(mut rig, "by_gate", introduction())
+    let got = early(mut rig, one, 40)
+    assert(not rig.clients[one].finished, "held")
+    r = body(got.filter(|p| p.0 != "clear_dialog"), "show_dialog")
+    let dialog = r.nbt(Accounter.unlimited())!
+    assert(r.rest().is_empty() and dialog.to_snbt().contains("Rules"), "the dialog whole, without a number: {dialog.to_snbt()}")
+    r = body(got, "store_cookie")
+    let stored = ClientboundStoreCookie.read(mut r)!
+    assert(stored.key.to_string() == "gate:seen" and stored.payload == [1, 2, 3], "the cookie stored")
+    r = body(got, "cookie_request")
+    assert(ClientboundCookieRequest.read(mut r)!.key.to_string() == "gate:seen", "the cookie asked for")
+    r = body(got, "server_links")
+    let links = ClientboundServerLinks.read(mut r)!.links
+    assert(links[0].link == "https://example.com/a", "the link")
+    r = body(got, "custom_report_details")
+    let details = ClientboundCustomReportDetails.read(mut r)!.details
+    assert(details.len() == 1 and details[0].title == "Map" and details[0].text == "lobby", "the crash report's text")
+    _ = body(got, "reset_chat")
+    _ = body(got, "clear_dialog")
+    r = body(got, "resource_pack_push")
+    let pack = ClientboundResourcePackPush.read(mut r)!
+    let its_id = Uuid.new(1, 2)
+    assert(pack.pack == its_id and pack.url == "https://example.com/a.zip" and pack.hash == "0123" and pack.required and pack.prompt != none, "the resource pack")
+    check(configured_lines(told(mut rig)), ["gate conduct by_gate -", "guard conduct by_gate -", "gate configured by_gate 0b", "gate knows \"fancy\" 0b [\{id:\"mini:map\",properties:\{\"mini:version\":\"1.2\"\}\}]", "guard configured by_gate 0b"], "each starts from no")
+    // What the client does with the pack ends none of the server's own steps, and it's still held.
+    for action in [ResourcePackAction.Accepted, ResourcePackAction.SuccessfullyLoaded] {
+        rig.send(one, packet(ServerboundResourcePack { pack: its_id, action: action }, State.Configuration))
+    }
+    let after = early(mut rig, one, 5)
+    assert(not rig.clients[one].finished and not rig.clients[one].closed, "still held after the pack")
+    let gone_ones = after.filter(|p| p.0 == "resource_pack_pop")
+    assert(gone_ones.len() == 2, "taken away: {after.map(|p| p.0.copy())}")
+    var popped = Reader.new(gone_ones[0].1.copy())
+    assert(ClientboundResourcePackPop.read(mut popped)!.pack == some(its_id), "that pack")
+    check(told(mut rig), ["gate pack 00000000-0000-0001-0000-000000000002 3", "guard pack 00000000-0000-0001-0000-000000000002 3", "gate pack 00000000-0000-0001-0000-000000000002 0", "guard pack 00000000-0000-0001-0000-000000000002 0"], "the pack's answers")
+    rig.send(one, packet(ServerboundCookieResponse { key: Identifier.parse("gate:seen")!, payload: some([1, 2, 3]) }, State.Configuration))
+    check(told(mut rig), ["gate cookie by_gate gate:seen [B;1B,2B,3B]"], "the cookie's answer")
+    // One plugin can't let go for another.
+    click(mut rig, one, "go:guard")
+    _ = early(mut rig, one, 5)
+    assert(not rig.clients[one].finished, "still held")
+    click(mut rig, one, "go:gate")
+    rig.until_finished(one)
+    rig.finish_join(one)
+    check(told(mut rig), ["gate click by_gate go:guard \{a:1\}", "guard click by_gate go:guard \{a:1\}", "gate click by_gate go:gate \{a:1\}", "guard click by_gate go:gate \{a:1\}"], "the clicks")
+    // An answer nobody asked for ends the connection, as vanilla's.
+    rig.send(one, packet(ServerboundCookieResponse { key: Identifier.parse("gate:seen")!, payload: none }, State.Play))
+    assert(rig.closes(one), "unasked")
+    rig.tick()
+
+    // Held by both, it goes on when both have let go.
+    let both = arrive(mut rig, "gate_guard")
+    _ = early(mut rig, both, 5)
+    click(mut rig, both, "go:gate")
+    _ = early(mut rig, both, 5)
+    assert(not rig.clients[both].finished, "the other still holds it")
+    click(mut rig, both, "go:guard")
+    rig.until_finished(both)
+    rig.finish_join(both)
+    _ = told(mut rig)
+
+    // A client that leaves while it's held is gone, and letting go of it then does nothing.
+    let gone = arrive(mut rig, "by_guard")
+    _ = early(mut rig, gone, 5)
+    assert(not rig.clients[gone].finished, "held before it leaves")
+    let held = told(mut rig).filter(|l| l.starts_with("guard configured"))
+    let (_, raw) = cut(held[0])
+    leave(mut rig, gone)
+    let again = arrive(mut rig, "by_guard")
+    _ = early(mut rig, again, 5)
+    let late = answer(mut rig, "guard:free {raw}")
+    assert(late.contains("refused stale_handle."), "of one that left: {late}")
+    _ = early(mut rig, again, 5)
+    assert(not rig.clients[again].finished, "the next one in its place is still held")
+    // A reload lets go of all the plugin held.
+    let reloaded = answer(mut rig, "plugin reload guard")
+    rig.until_finished(again)
+    rig.finish_join(again)
+    assert(not rig.clients[again].closed, "let in after the reload: {reloaded}")
+    _ = told(mut rig)
+
+    // A held client that says nothing is dropped as any is, and one that answers waits on. The log says so once.
+    let silent = arrive(mut rig, "gate_silent")
+    _ = early(mut rig, silent, 640, false)
+    assert(rig.clients[silent].closed, "a client that doesn't answer keep-alives")
+    let patient = arrive(mut rig, "gate_patient")
+    _ = rig.server.take_logs()
+    _ = early(mut rig, patient, 5900)
+    let line = "gate_patient has been waiting to join for 5 minutes, held by the plugin gate"
+    assert(not rig.server.take_logs().any(|e| e.message == line), "not yet")
+    _ = early(mut rig, patient, 400)
+    assert(rig.server.take_logs().filter(|e| e.message == line).len() == 1, "the log says it once")
+    assert(not rig.clients[patient].closed and not rig.clients[patient].finished, "it waits on")
+    click(mut rig, patient, "go:gate")
+    rig.until_finished(patient)
+    rig.finish_join(patient)
+    _ = told(mut rig)
+
+    // In play, and what's refused.
+    rig.console("op Free")
+    rig.tick_n(5)
+    let (stored_too, cookies) = acted(mut rig, free, "gate", "store_cookie \{key:'gate:a',value:[B;5B]\}", "store_cookie")
+    assert(stored_too.contains("done.") and cookies.len() == 1, "a cookie in play: {stored_too}")
+    let (reset, none_sent) = acted(mut rig, free, "gate", "reset_chat \{\}", "reset_chat")
+    assert(reset.contains("done.") and none_sent.is_empty(), "only in configuration: {reset}")
+    assert(rig.server.take_logs().any(|e| e.message == "gate couldn't do `reset_chat` to a connection: the client is in play"), "why is logged")
+    for (who, what, want) in [("gate", "nope \{\}", "refused bad_argument."), ("guard", "transfer \{host:'example.com'\}", "refused denied."), ("guard", "disconnect \{\}", "refused denied."), ("gate", "payload \{channel:'gate:x'\}", "refused denied.")] {
+        let (said, _) = acted(mut rig, free, who, what, "transfer")
+        assert(said.contains(want), "{who} {what}: {said}")
+    }
+    let (sent_on, transfers) = acted(mut rig, free, "gate", "transfer \{host:'example.com',port:1234\}", "transfer")
+    assert(sent_on.contains("done.") and transfers.len() == 1, "sent on: {sent_on}")
+    r = Reader.new(transfers[0].copy())
+    let transfer = ClientboundTransfer.read(mut r)!
+    assert(transfer.host == "example.com" and transfer.port == 1234, "to where")
+    _ = told(mut rig)
+
+    // Suggestions with what they replace and what's shown about them, kept within the command.
+    for (typed, from, length) in [("/gate:act sh", 10, 2), ("/gate:act far", 13, 0)] {
+        rig.clients[free].command_packets = some([])
+        rig.send(free, packet(ServerboundCommandSuggestion { request: 3, command: String(typed) }, State.Play))
+        rig.tick_n(3)
+        let sent = rig.clients[free].command_packets.take()!.filter(|p| p.0 == "command_suggestions")
+        assert(sent.len() == 1, "{typed}: one answer")
+        r = Reader.new(sent[0].1.copy())
+        let found = ClientboundCommandSuggestions.read(mut r)!
+        assert(found.request == 3 and found.start == from and found.length == length, "{typed}: {found.start} {found.length}")
+        assert(found.suggestions.len() == 2 and found.suggestions[0].text == "show" and found.suggestions[1].tooltip == none, "{typed}: the suggestions")
+        assert((found.suggestions[0].tooltip.copy() ?? Component.literal("")).to_json() == "\"Shows it\"", "{typed}: the tooltip")
+    }
+    let completes = told(mut rig)
+    assert(completes.len() == 2 and completes[0].starts_with("gate completes gate:act sh 9 2 ") and completes[1].starts_with("gate completes gate:act far 9 3 "), "what the handler sees: {completes}")
+
+    // A query's answer, as the plugins leave it, and no more than 16 a tick.
+    let from = Address { ip: Ip.V4([127, 0, 0, 1]), port: 5 }
+    let says = QueryState { motd: "Mine", game_version: "26.4", map: "world", host: "127.0.0.1", port: 25565, online: 1, max_players: 20, plugins: "Calcite 1.21: gate 1.0.0; guard 1.0.0", players: [String("Free")] }
+    assert(rig.server.hears_query(), "somebody listens")
+    let changed = rig.server.queried(from, true, says.copy())
+    assert(changed.motd == "Asked" and changed.online == 7 and changed.players == [String("Ann"), String("Ben")], "what's changed")
+    assert(changed.plugins == "Calcite 1.21: One 1.0; Two 2.0" and changed.map == "world" and changed.port == 25565, "the plugins: {changed.plugins}")
+    check(told(mut rig), ["gate query 127.0.0.1 1b 1 20 Calcite 1.21 [\"Free\"] [\"gate 1.0.0\",\"guard 1.0.0\"]", "guard query Asked 7"], "the query")
+    for _ in 1..16 { _ = rig.server.queried(from, false, says.copy()) }
+    assert(not rig.server.hears_query(), "that's all for a tick")
+    rig.tick()
+    assert(rig.server.hears_query(), "and again")
+    _ = told(mut rig)
+
+    // The whitelist, told where something changes, and a plugin can keep somebody off it.
+    let nope = answer(mut rig, "whitelist add Nope")
+    assert(nope == "Player is already whitelisted", "kept off: {nope}")
+    _ = answer(mut rig, "whitelist add Free")
+    _ = answer(mut rig, "whitelist add Free")
+    _ = answer(mut rig, "whitelist on")
+    _ = answer(mut rig, "whitelist on")
+    _ = answer(mut rig, "whitelist remove Free")
+    _ = answer(mut rig, "whitelist off")
+    check(told(mut rig), [
+        "gate lists nope 36 1b", "guard lists nope 36 1b", "gate lists Free 36 1b", "guard lists Free 36 1b", "gate whitelist 1b", "guard whitelist 1b",
+        "gate lists Free 36 0b", "guard lists Free 36 0b", "gate whitelist 0b", "guard whitelist 0b",
+    ], "the whitelist")
+
+    // The last one's told why, and gone.
+    let (_, bye) = acted(mut rig, cora, "gate", "disconnect \{reason:'Bye'\}", "disconnect")
+    assert(bye.len() == 1 and rig.closes(cora), "ended")
+    stopped(mut rig)
+    println(runtime)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HELD_CONNECTIONS_DIR") {
+        exercise(dir, variable("CALCITE_HELD_CONNECTIONS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_HELD_CONNECTIONS_FIXTURES")
+    let publish = "CALCITE_BUILD_HELD_CONNECTIONS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["gate", "guard"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            let caps = "\"commands\", \"events\", \"whole_world\", \"world_write\""
+            assert(build_plugin(dir.copy(), "gate", String(HOLDER), "\"player_admin\", \"commands\", \"events\", \"whole_world\", \"world_write\"", runtime == "wasm", "1.27"), "building gate needs calx")
+            let other = HOLDER.replace("const WHO: str = \"gate\"", "const WHO: str = \"guard\"").replace("id: \"gate\"", "id: \"guard\"")
+            assert(build_plugin(dir.copy(), "guard", other, caps, runtime == "wasm", "1.27"), "building guard needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_held_connections").env("CALCITE_HELD_CONNECTIONS_DIR", dir.copy()).env("CALCITE_HELD_CONNECTIONS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

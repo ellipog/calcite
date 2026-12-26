@@ -1,0 +1,838 @@
+module tools.jar2calcite.downloads
+
+import std.bytes.{base64, hex}
+import std.fs.{is_dir, is_file, list, metadata, read, read_text}
+import std.hash.{md5, sha1, sha256}
+import std.path
+import std.zip.{Zip}
+import tools.jar2calcite.classfile.{ClassFile}
+import tools.jar2calcite.jar.{Jar, PluginInfo}
+import tools.jar2calcite.licences.{judge, licensed_elsewhere}
+import tools.jar2calcite.loaders.{LibraryJar, open_downloaded}
+import tools.jar2calcite.marks.{Marks}
+import tools.jar2calcite.maven.{Artifact, MOST_JAR, NOT_THERE, Named, Resolved, Store, about_by_own_pom, artifact, is_not_asked, is_not_there}
+import tools.jar2calcite.mined.{Wanted, by_its_file, has_hole, mine, shown_with_hole}
+import tools.jar2calcite.renames.{Rule, moved}
+import tools.jar2calcite.repacked.{licensed_by_parts}
+import tools.repo.{root}
+
+// The libraries a plugin downloads itself as it runs, with a loader of its own or somebody else's such as libby.
+// It still does all that on Calcite: it downloads the jar, checks it, and opens it. But no code can be made from it
+// then, so the converter needs the same jars. `mined.calx` finds their names in the plugin's code, and this gets
+// them: from the folder given with `--libraries`, or from where the plugin itself would, with its checksums. What
+// it can't get is said, and the plugin finds none of its classes.
+
+/// What's left out and why, from the repository's root.
+const LIST: str = "tools/jar2calcite/downloads.txt"
+/// How much code a plugin's downloads can come to with every library that's only for a service: 12 MiB of classes.
+/// LuckPerms' come to 30, and to 17 without those.
+const MANY: u64 = 12582912
+/// The most of a file that could be a list of libraries, and of a POM in a jar.
+const MOST_LIST: usize = 1048576
+/// How many jars are looked at in the folder that's given, and how far down.
+const MOST_LOCAL: usize = 1000
+const MOST_DEEP: i32 = 8
+/// How many names one line has, and how many libraries that couldn't be got have a line of their own.
+const MOST_NAMES: usize = 10
+const MOST_LINES: usize = 3
+
+/// What whoever converts the plugin asked for.
+pub struct Wishes {
+    /// The folder with libraries, or nothing.
+    pub folder: String = ""
+    /// Whether nothing may be downloaded that only the plugin asks for.
+    pub is_offline: bool = false
+    /// Whether the bundle is to be passed on, so that no library may be in it that says how.
+    pub is_to_share: bool = false
+    /// The libraries that Calx has classes for, as `GROUP:NAME`. Those are used where the licence asks for more than a
+    /// notice.
+    pub ours: List<String> = []
+}
+
+impl Wishes {
+    /// What the licence of `a` is called and whether its source has to be told of, or why it isn't in the plugin.
+    pub fn takes(self, a: Artifact, all: List<Named>) -> (String, bool) ! String {
+        return match judge(all) {
+            Fine(id) => (id, false),
+            WithSource(id) => (id, true),
+            Alike(id) => {
+                if self.is_to_share or self.ours.contains("{a.group}:{a.name}") {
+                    fail id
+                }
+                (id, true)
+            },
+            No(why) => fail why,
+        }
+    }
+}
+
+/// A library that can't be in a plugin because of its licence.
+pub struct Refused {
+    pub artifact: Artifact
+    /// What its licence is, for a sentence.
+    pub why: String
+    /// Whether the plugin downloads it itself, and how it renames its packages then.
+    pub is_downloaded: bool = false
+    pub rules: List<Rule> = []
+    /// What its jar is known by then: see `marks.calx`.
+    pub mark: Marks? = none
+    /// The names of its classes, if Paper would download it and its jar could be got, for the report alone.
+    pub classes: List<String> = []
+}
+
+// A jar in the folder that's given.
+struct Local {
+    file: String
+    /// Its checksums in every way one is written, and what it says it is.
+    sums: List<String>
+    artifact: Artifact?
+    is_used: bool = false
+}
+
+// A library that's here, and where it's from.
+struct Here {
+    wanted: Wanted
+    bytes: List<u8>
+    from: String
+    host: String
+    is_given: bool
+}
+
+// Libraries that are left out, by `GROUP:NAME`, each with a part of its packages' names and why it can't work, or
+// what service it's for.
+struct LeftOut {
+    never: Map<String, (String, String)> = Map()
+    clients: Map<String, String> = Map()
+}
+
+/// The jars the plugin downloads, as it has them once it has renamed what it renames. `nested` are the ones in its
+/// own jar, and `tell` says what's downloaded before that's done. `refused` gets those that can't be in a plugin.
+/// `needs` gets what `jrt/libby.calx` answers with, if the plugin has a libby that can ask what a library needs.
+pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, info: PluginInfo, wishes: Wishes, tell: Fn(String), said: mut List<String>, refused: mut List<Refused>, needs: mut String?) -> List<LibraryJar> ! Error {
+    var out: List<LibraryJar> = []
+    if not jar.opens_jars {
+        return out
+    }
+    var classes = jar.classes.copy()
+    for l in nested {
+        classes.extend(l.classes())
+    }
+    let mined = mine(classes, jar.small_files())
+    if mined.asks_libby and needs == none {
+        needs = some(String())
+    }
+    let left_out = try read_left_out()
+    var wanted: List<Wanted> = []
+    for w in mined.libraries {
+        if info.libraries.any(|l| is_of(l, w.artifact)) {
+            continue
+        }
+        if let known = left_out.never.find(place_of(w.artifact)) {
+            if is_named(classes, known.0) {
+                said.push("it downloads {w.artifact.shown()} as it runs, and that isn't in the plugin: {known.1}. What the plugin does with it doesn't work")
+            }
+            continue
+        }
+        wanted.push(w.copy())
+    }
+    var local: List<Local> = if wishes.folder.is_empty() { [] } else { try jars_in(wishes.folder) }
+    if wanted.is_empty() and local.is_empty() {
+        return out
+    }
+    if not wishes.folder.is_empty() and local.is_empty() {
+        said.push("there's no .jar in {wishes.folder}, which --libraries names")
+    }
+    var shop = store.for_downloads(mined.repositories, wishes.is_offline)
+    let looks_up = wanted.any(|w| not w.guesses.is_empty() or (mined.reads_poms and not has_hole(w.artifact) and not shop.has_jar(w.artifact, w.sums)))
+    if looks_up and not wishes.is_offline and not shop.places().is_empty() {
+        tell("  {info.name} downloads libraries as it runs. To find out which, and what they need, this asks {shop.places().join(" or ")}")
+    }
+    var nowhere: List<String> = []
+    var not_asked: List<String> = []
+    var failed: List<(String, String)> = []
+    var unknown: List<String> = []
+    var sure: List<Wanted> = []
+    for w in wanted {
+        if not has_hole(w.artifact) {
+            sure.push(w.copy())
+            continue
+        }
+        let name = shown_with_hole(w.artifact)
+        match which(mut shop, local, w) {
+            ok(a) => {
+                if not sure.any(|s| s.artifact.shown() == a.shown()) {
+                    var it = w.copy()
+                    it.artifact = a
+                    sure.push(it)
+                }
+            },
+            err(e) => {
+                if is_not_asked("{e}") {
+                    not_asked.push(name)
+                } else if is_not_there("{e}") {
+                    unknown.push(name)
+                } else {
+                    failed.push((name, "{e}"))
+                }
+            },
+        }
+    }
+    wanted = sure
+    if not unknown.is_empty() {
+        said.push("it downloads {some_of(unknown)} as it runs, with something in place of the * that can't be told before that. {how_else(info)}")
+    }
+    if mined.reads_poms and not wanted.is_empty() {
+        add_needed(mut shop, mut wanted)
+    }
+    let brings = if mined.asks_libby { needed_by_each(mut shop, wanted) } else { [] }
+    var here: List<Here> = []
+    var left: List<Wanted> = []
+    for w in wanted {
+        if let k = local.position(|l| l.is_one(w)) {
+            local[k].is_used = true
+            let bytes = try read(local[k].file)
+            let sum = hex(sha256(bytes))
+            here.push(Here { wanted: w.copy(), bytes: bytes, from: "from the folder given with --libraries, SHA-256 {sum}", host: "", is_given: true })
+        } else {
+            left.push(w.copy())
+        }
+    }
+    let to_get = left.filter(|w| not shop.has_jar(w.artifact, w.sums))
+    if not to_get.is_empty() and not wishes.is_offline and not shop.places().is_empty() {
+        let how_many = if to_get.len() == 1 { String("1 library") } else { "{to_get.len()} libraries" }
+        tell("  {info.name} downloads {how_many} as it runs, so this gets the same, with the POMs that have their licences, from {shop.places().join(" or ")}: {to_get.map(|w| w.artifact.shown()).join(", ")}")
+    }
+    for w in left {
+        match shop.own_jar(w.artifact, w.sums) {
+            ok(got) => {
+                if not got.build.is_empty() {
+                    said.push("it downloads {w.artifact.shown()} as it runs, whose author can put a newer build in its place at any time. The plugin has {got.build}. Once there's a newer one, it goes on with this one's classes, or it doesn't find them and the server's log says so. Convert it again then")
+                }
+                here.push(Here { wanted: w.copy(), bytes: got.bytes, from: "from {w.artifact.address_of(got.host, got.build)}, SHA-256 {got.sum}", host: got.host, is_given: false })
+            },
+            err(e) => {
+                if is_not_there("{e}") and shop.has_no_jar(w.artifact) {
+                    said.push("it asks for {w.artifact.shown()} as it runs, which has no jar there, so a Paper server doesn't get one either")
+                } else if is_not_there("{e}") {
+                    nowhere.push(w.artifact.shown())
+                } else if is_not_asked("{e}") {
+                    not_asked.push(w.artifact.shown())
+                } else {
+                    failed.push((w.artifact.shown(), "{e}"))
+                }
+            },
+        }
+    }
+    if not not_asked.is_empty() {
+        said.push("it downloads {some_of(not_asked)} as it runs, and nothing is downloaded here with --no-downloads. {how_else(info)}")
+    }
+    if not nowhere.is_empty() {
+        said.push("it downloads {some_of(nowhere)} as it runs, and that isn't in a repository it names. {how_else(info)}")
+    }
+    for (_, why) in failed[..failed.len().min(MOST_LINES)] {
+        said.push("it downloads a library as it runs that couldn't be got. {why}. {how_else(info)}")
+    }
+    if failed.len() > MOST_LINES {
+        said.push("it downloads more libraries as it runs that couldn't be got: {some_of(failed[MOST_LINES..].map(|f| f.0.copy()))}")
+    }
+    if let had = needs.take() {
+        needs = some("{had}{needs_text(brings, here)}")
+    }
+    if here.map(|h| code_in(h.bytes)).sum() > MANY {
+        here = without_older(here, mut said)
+        here = without_clients(here, left_out, info, mut said)
+    }
+    // The names are only known once all of them are here.
+    var opened: List<LibraryJar> = []
+    var renames: List<List<(String, String)>> = []
+    // The place in `refused` of each that can't be in the plugin, whose new names there are wanted all the same.
+    var refusals: List<usize?> = []
+    // Whether the plugin names each itself, and not only another library's POM.
+    var is_asked: List<bool> = []
+    var places: List<String> = []
+    for h in here {
+        let r = about(mut shop, h.wanted.artifact, h.bytes, tell)
+        let before = refused.len()
+        if let l = opened_with_licence(wishes, r, h.bytes, h.from, h.host, mut said, mut refused) {
+            opened.push(l)
+            refusals.push(none)
+        } else if refused.len() > before {
+            let ok(l) = open_downloaded("", h.bytes.copy(), "", "", "", "") else continue
+            opened.push(l)
+            refusals.push(some(before))
+        } else {
+            continue
+        }
+        // A library's group and its name aren't a package and its new one.
+        renames.push(h.wanted.renames.filter(|p| not wanted.any(|w| w.artifact.group == p.0 and w.artifact.name == p.1)))
+        is_asked.push(mined.libraries.any(|w| w.artifact.group == h.wanted.artifact.group and w.artifact.name == h.wanted.artifact.name))
+        places.push(place_of(h.wanted.artifact))
+    }
+    var known = rules_for(opened, renames, classes)
+    let worked_out = unsaid_rules(opened, is_asked, known, nobodys(classes), info.main)
+    for i in 0..known.len() {
+        // What the plugin says itself goes first.
+        let more = worked_out.filter(|r| not known[i].any(|had| had.from == r.from))
+        known[i].extend(more)
+    }
+    let in_one = adds_to_a_loader(classes)
+    // The first library with each class.
+    var firsts = Map<String, usize>()
+    for (i, rules) in known.enumerate() {
+        if let at = refusals[i] {
+            refused[at].rules = rules.copy()
+            refused[at].mark = some(opened[i].marks_by(rules))
+            continue
+        }
+        var l = opened[i].copy()
+        l.hold(rules)
+        if in_one {
+            for name in l.names() {
+                if let first = firsts.get(name) {
+                    if places[first] != places[i] {
+                        l.leave_out(name)
+                    }
+                } else {
+                    firsts.insert(name.copy(), i)
+                }
+            }
+        }
+        out.push(l)
+    }
+    // What else it had on a server where it ran: a library whose name isn't written out in its code.
+    for l in local {
+        if l.is_used {
+            continue
+        }
+        let bytes = try read(l.file)
+        let name = path.file_name(l.file) ?? l.file.copy()
+        match open_downloaded(name, bytes.copy(), "", "", "", "") {
+            ok(plain) => {
+                var held = plain.copy()
+                held.hold([])
+                // The same one again, with its packages renamed already.
+                if out.any(|o| o.has_same_names(held)) {
+                    continue
+                }
+            },
+            err(why) => {
+                said.push("{name} in {wishes.folder} can't be converted: {why}")
+                continue
+            },
+        }
+        let a = l.artifact.copy() else {
+            said.push("{name} in {wishes.folder} doesn't say which library it is, so its licence can't be told, and it isn't in the plugin")
+            continue
+        }
+        let licensed = about(mut shop, a, bytes, tell)
+        let sum = hex(sha256(bytes))
+        if let one = opened_with_licence(wishes, licensed, bytes, "from the folder given with --libraries, SHA-256 {sum}", "", mut said, mut refused) {
+            var held = one.copy()
+            held.hold([])
+            out.push(held)
+        }
+    }
+    store.count(shop)
+    return out
+}
+
+// Which library it is where the plugin only puts a part of the name in as it runs: the one in the folder that's
+// given, or else the first that a repository has with this version of Minecraft there.
+fn which(shop: mut Store, local: List<Local>, w: Wanted) -> Artifact ! Error {
+    for l in local {
+        if let a = by_its_file(w.artifact, l.file) {
+            return a
+        }
+    }
+    var why = "{shown_with_hole(w.artifact)}: {NOT_THERE}"
+    for g in w.guesses {
+        match shop.look_for(g) {
+            ok => return g.copy(),
+            err(e) => {
+                if is_not_there(why) {
+                    why = "{e}"
+                }
+            },
+        }
+    }
+    fail why
+}
+
+fn read_left_out() -> LeftOut ! Error {
+    var out = LeftOut()
+    let file = path.join(root(), LIST)
+    let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
+    for (i, line) in text.lines().enumerate() {
+        let words = line.split_whitespace()
+        if words.is_empty() or words[0].starts_with("#") {
+            continue
+        }
+        if words[0] == "never" and words.len() > 3 {
+            out.never.insert(words[1].copy(), (words[2].copy(), words[3..].join(" ")))
+        } else if words[0] == "client" and words.len() > 2 {
+            out.clients.insert(words[1].copy(), words[2..].join(" "))
+        } else {
+            fail "{LIST}:{i + 1}: expected `never GROUP:NAME PART WHY` or `client GROUP:NAME SERVICE`"
+        }
+    }
+    return out
+}
+
+// Whether one of the classes names one in a package with `part` in its name.
+fn is_named(classes: List<ClassFile>, part: String) -> bool {
+    let within = "/{part}/"
+    for c in classes {
+        for x in c.consts.value {
+            let Class(at) = x else continue
+            let Utf8(name) = c.consts.value[at] else continue
+            if name.contains(within) or name.starts_with(within[1..]) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Whether the plugin's code adds jars to a class loader that's there by reflection, as `libby` does. That's the
+// plugin's own, so all it adds is in one, where the first jar with a class is the only one that counts. A library in
+// another can have classes of its own by the same names.
+fn adds_to_a_loader(classes: List<ClassFile>) -> bool {
+    for c in classes {
+        for x in c.consts.value {
+            let Text(at) = x else continue
+            let Utf8(s) = c.consts.value[at] else continue
+            if s == "addURL" or s == "unopenedUrls" {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn place_of(a: Artifact) -> String {
+    return "{a.group}:{a.name}"
+}
+
+// The libraries without the older one where a plugin has two versions of the same. It has the older for what it wrote
+// with that before, such as a database's file.
+fn without_older(here: List<Here>, said: mut List<String>) -> List<Here> {
+    var kept: List<Here> = []
+    for h in here {
+        let a = h.wanted.artifact.copy()
+        let newer = here.position(|o| place_of(o.wanted.artifact) == place_of(a) and o.wanted.artifact.classifier == a.classifier and is_older(a.version, o.wanted.artifact.version))
+        if let k = newer {
+            if not h.is_given {
+                said.push("it downloads {a.shown()} as it runs and {here[k].wanted.artifact.version} of the same. The older isn't in the plugin, so it can't read what it wrote with that version")
+                continue
+            }
+        }
+        kept.push(h.copy())
+    }
+    return kept
+}
+
+// Whether a version comes before another, by its numbers.
+fn is_older(a: String, b: String) -> bool {
+    let first = numbers(a)
+    let second = numbers(b)
+    for i in 0..first.len().max(second.len()) {
+        let x = if i < first.len() { first[i] } else { 0i64 }
+        let y = if i < second.len() { second[i] } else { 0i64 }
+        if x != y {
+            return x < y
+        }
+    }
+    return false
+}
+
+fn numbers(version: String) -> List<i64> {
+    return version.replace("-", ".").split(".").map(|p| i64.parse(p) ?? 0)
+}
+
+// The libraries without those that are only for a service, for a plugin with many. Nobody said that the server has
+// one, and all of them together are more than anybody uses.
+fn without_clients(here: own List<Here>, left_out: LeftOut, info: PluginInfo, said: mut List<String>) -> List<Here> {
+    var kept: List<Here> = []
+    var services: List<String> = []
+    for h in here {
+        if not h.is_given {
+            if let service = left_out.clients.find(place_of(h.wanted.artifact)) {
+                if not services.contains(service) {
+                    services.push(service.copy())
+                }
+                continue
+            }
+        }
+        kept.push(h.copy())
+    }
+    if not services.is_empty() {
+        services.sort()
+        said.push("it can use {services.join(", ")}, each with libraries it downloads as it runs. They'd make it very large, so they aren't in it. If your server uses one, {lower_first(how_else(info))}")
+    }
+    return kept
+}
+
+fn lower_first(text: String) -> String {
+    return "{text[..1].to_lower_root()}{text[1..]}"
+}
+
+// The first of a list of names, and how many more there are.
+fn some_of(names: List<String>) -> String {
+    if names.len() <= MOST_NAMES {
+        return names.join(", ")
+    }
+    return "{names[..MOST_NAMES].join(", ")} and {names.len() - MOST_NAMES} more"
+}
+
+// How many bytes of classes are in a jar.
+fn code_in(bytes: List<u8>) -> u64 {
+    let ok(z) = Zip.open(bytes.copy()) else return 0
+    return z.entries().filter(|e| e.name.ends_with(".class")).map(|e| u64(e.size)).sum()
+}
+
+fn how_else(info: PluginInfo) -> String {
+    return "Let it run once on a Paper server, and add --libraries with the folder that has their jars there, as in --libraries plugins/{info.name}"
+}
+
+// Whether `named`, from the plugin's description, is a version of `a`, so Paper gets it.
+fn is_of(named: String, a: Artifact) -> bool {
+    return if let ok(b) = artifact(named) { b.group == a.group and b.name == a.name } else { false }
+}
+
+// Adds what the libraries need themselves, for a plugin that works that out from their POMs. If it can't be told,
+// the ones that are named are still there.
+fn add_needed(shop: mut Store, wanted: mut List<Wanted>) {
+    var lost: List<Artifact> = []
+    let ok(all) = shop.resolve(wanted.map(|w| w.artifact.copy()), mut lost) else return
+    // It renames in them what it renames in the ones that need them.
+    var renames: List<(String, String)> = []
+    for w in wanted {
+        for r in w.renames {
+            if not renames.any(|had| had.0 == r.0) {
+                renames.push(r.copy())
+            }
+        }
+    }
+    for r in all {
+        if not wanted.any(|w| w.artifact.group == r.artifact.group and w.artifact.name == r.artifact.name) {
+            wanted.push(Wanted { artifact: r.artifact.copy(), sums: [], renames: renames.copy(), beside: 0 })
+        }
+    }
+}
+
+// Each library whose POM is there, with what it needs, in the versions that all of them together take.
+fn needed_by_each(shop: mut Store, wanted: List<Wanted>) -> List<(Artifact, List<Artifact>)> {
+    var out: List<(Artifact, List<Artifact>)> = []
+    for w in wanted {
+        var lost: List<Artifact> = []
+        let ok(all) = shop.resolve([w.artifact.copy()], mut lost) else continue
+        if lost.any(|l| l.shown() == w.artifact.shown()) {
+            continue
+        }
+        var its: List<Artifact> = []
+        for r in all {
+            let one = wanted.find(|o| o.artifact.group == r.artifact.group and o.artifact.name == r.artifact.name) else continue
+            if place_of(one.artifact) != place_of(w.artifact) {
+                its.push(one.artifact.copy())
+            }
+        }
+        out.push((w.artifact.copy(), its))
+    }
+    return out
+}
+
+// The same as `jrt/libby.calx` reads it, with where each is from. One that can change isn't at its own address.
+fn needs_text(brings: List<(Artifact, List<Artifact>)>, here: List<Here>) -> String {
+    var out = String()
+    for (a, its) in brings {
+        out.push_str("{a.shown()}\n")
+        for one in its {
+            let from = here.find(|h| h.wanted.artifact.shown() == one.shown())
+            let host = if let h = from { if one.version.ends_with("-SNAPSHOT") { String() } else { h.host.copy() } } else { String() }
+            out.push_str(" {one.group}:{one.name}:{one.version}:{one.classifier} {host}\n")
+        }
+    }
+    return out
+}
+
+// A library's licences: by its POM where it's from, or the one in its own jar, or by what it's packed from.
+fn about(shop: mut Store, a: Artifact, bytes: List<u8>, tell: Fn(String)) -> Resolved {
+    if let ok(r) = shop.about(a) {
+        if not r.licences.is_empty() {
+            return r
+        }
+    }
+    if let ok(z) = Zip.open(bytes.copy()) {
+        if let at = z.entries().position(|e| e.name == "META-INF/maven/{a.group}/{a.name}/pom.xml" and e.size <= MOST_LIST) {
+            if let ok(text) = z.read(at) {
+                let said = about_by_own_pom(a, String.from_utf8(text) ?? "")
+                if not said.licences.is_empty() {
+                    return said
+                }
+            }
+        }
+    }
+    if let ok(found) = licensed_elsewhere(a) {
+        if let r = found {
+            return r
+        }
+    }
+    return licensed_by_parts(mut shop, a, bytes, tell) ?? Resolved { artifact: a.copy(), licences: [], about: "" }
+}
+
+fn opened_with_licence(wishes: Wishes, r: Resolved, bytes: List<u8>, from: String, host: String, said: mut List<String>, refused: mut List<Refused>) -> LibraryJar? {
+    let (id, source) = match wishes.takes(r.artifact, r.licences) {
+        ok((id, tells)) => (id, if tells { r.artifact.source(host) } else { String() }),
+        err(why) => {
+            refused.push(Refused { artifact: r.artifact.copy(), why: why, is_downloaded: true })
+            return none
+        },
+    }
+    match open_downloaded(r.artifact.jar_name().trim_suffix(".jar").copy(), bytes.copy(), id, r.about, source, "{r.artifact.shown()} {from}") {
+        ok(l) => return some(l),
+        err(why) => {
+            said.push("it downloads {r.artifact.shown()} as it runs, which can't be converted: {why}")
+            return none
+        },
+    }
+}
+
+// The jars in the folder that's given, which is a plugin's on a server or one with only them.
+fn jars_in(folder: String) -> List<Local> ! Error {
+    if not is_dir(folder) {
+        fail "there's no folder {folder}, which --libraries names"
+    }
+    var out: List<Local> = []
+    var folders: List<(String, i32)> = [(folder.copy(), 0)]
+    var at: usize = 0
+    while at < folders.len() {
+        let (here, deep) = folders[at].copy()
+        at += 1
+        var names = try list(here)
+        names.sort()
+        for n in names {
+            let file = path.join(here, n)
+            if is_dir(file) {
+                if deep < MOST_DEEP and folders.len() < MOST_LOCAL {
+                    folders.push((file, deep + 1))
+                }
+                continue
+            }
+            if not n.ends_with(".jar") or not is_file(file) or (try metadata(file)).size > u64(MOST_JAR) {
+                continue
+            }
+            if out.len() >= MOST_LOCAL {
+                fail "{folder} has over {MOST_LOCAL} jars in it, and --libraries takes the folder of one plugin"
+            }
+            let bytes = try read(file)
+            let sum = sha256(bytes)
+            out.push(Local { file: file, sums: [base64(sum), hex(sum), hex(sha1(bytes)), hex(md5(bytes))], artifact: said_in(bytes) })
+        }
+    }
+    return out
+}
+
+// What a jar says it is, as Maven writes it down in one. A jar with others packed into it says several.
+fn said_in(bytes: List<u8>) -> Artifact? {
+    let ok(z) = Zip.open(bytes.copy()) else return none
+    var found: List<Artifact> = []
+    for (i, e) in z.entries().enumerate() {
+        if not e.name.starts_with("META-INF/maven/") or not e.name.ends_with("/pom.properties") or e.size > MOST_LIST {
+            continue
+        }
+        let ok(raw) = z.read(i) else continue
+        let text = String.from_utf8(raw) else continue
+        var values = Map<String, String>()
+        for line in text.lines() {
+            if let (key, value) = line.split_once("=") {
+                values.insert(key.trim().copy(), value.trim().copy())
+            }
+        }
+        if let ok(a) = artifact("{value_of(values, "groupId")}:{value_of(values, "artifactId")}:{value_of(values, "version")}") {
+            found.push(a)
+        }
+    }
+    return if found.len() == 1 { some(found[0].copy()) } else { none }
+}
+
+fn value_of(values: Map<String, String>, key: str) -> String {
+    return if let v = values.find(key) { v.copy() } else { "" }
+}
+
+impl Local {
+    // Whether it's the library the plugin wants. A checksum decides, and else what it's called.
+    fn is_one(self, w: Wanted) -> bool {
+        if not w.sums.is_empty() {
+            return w.sums.any(|s| self.sums.contains(if s.len() == 44 { s.copy() } else { s.to_lower_root() }))
+        }
+        if let a = self.artifact.copy() {
+            if a.group == w.artifact.group and a.name == w.artifact.name {
+                return a.version == w.artifact.version
+            }
+        }
+        // Some loaders put the group before the name.
+        let name = path.file_name(self.file) else return false
+        return name == w.artifact.jar_name() or name == "{w.artifact.group}.{w.artifact.jar_name()}"
+    }
+}
+
+// The rules by which the plugin renames the packages of each library. It says a package's new name in full, or only
+// what comes after a start that all of them have. That start is in the plugin's code: it names classes that nobody
+// has, which are the libraries' own once the packages are renamed.
+fn rules_for(all: List<LibraryJar>, renames: List<List<(String, String)>>, classes: List<ClassFile>) -> List<List<Rule>> {
+    var there = Set<String>()
+    for l in all {
+        for n in l.names() {
+            there.insert(n.copy())
+        }
+    }
+    var ids: List<(String, String)> = []
+    for some_of_them in renames {
+        for r in some_of_them {
+            if not r.1.contains(".") and not ids.contains(r) {
+                ids.push(r.copy())
+            }
+        }
+    }
+    var starts = SortedMap<String, usize>()
+    if not ids.is_empty() {
+        for name in nobodys(classes) {
+            for (from, id) in ids {
+                if let at = name.find("/{id}/") {
+                    if there.contains("{from.replace(".", "/")}{name[at + 1 + id.len()..]}") {
+                        let start = name[..at + 1].copy()
+                        let had = starts.get(start) ?? 0
+                        starts.insert(start, had + 1)
+                    }
+                }
+            }
+        }
+    }
+    var best = String()
+    var most: usize = 0
+    for (start, n) in starts {
+        if n > most {
+            most = n
+            best = start.copy()
+        }
+    }
+    var out: List<List<Rule>> = []
+    for some_of_them in renames {
+        var rules: List<Rule> = []
+        for (from, to) in some_of_them {
+            if to.contains(".") {
+                rules.push(Rule { from: from.replace(".", "/"), to: to.replace(".", "/") })
+            } else if not best.is_empty() {
+                rules.push(Rule { from: from.replace(".", "/"), to: "{best}{to}" })
+            }
+        }
+        out.push(rules)
+    }
+    return out
+}
+
+// The rules of a plugin that puts the packages' new names together as it runs: SayanVanish has the text `org{}sayandev`
+// for each library, and puts what's after the last of these behind a start of its own. They show in what the plugin's
+// code names: a class in the plugin's own package that nobody has, which ends as a class does of a library it asks for.
+// Another that comes along may be Paper's too, such as Adventure, and its names stay.
+fn unsaid_rules(all: List<LibraryJar>, is_asked: List<bool>, known: List<List<Rule>>, nobodys_names: List<String>, main: String) -> List<Rule> {
+    let parts = main.split("/")
+    if parts.len() < 2 {
+        return []
+    }
+    let home = "{parts[..(parts.len() - 1).min(3)].join("/")}/"
+    var now = Set<String>()
+    var there = Set<String>()
+    // The libraries' classes by their last package and their name.
+    var by_end = Map<String, List<String>>()
+    for (i, l) in all.enumerate() {
+        for n in l.names() {
+            now.insert(moved(known[i], n))
+            if not is_asked[i] or there.contains(n) {
+                continue
+            }
+            there.insert(n.copy())
+            let end = end_of(n) else continue
+            if let same = mut by_end.find(end) {
+                same.push(n.copy())
+            } else {
+                by_end.insert(end, [n.copy()])
+            }
+        }
+    }
+    let missing = nobodys_names.filter(|n| n.starts_with(home) and not now.contains(n))
+    var seen: List<(String, String)> = []
+    for n in missing {
+        let end = end_of(n) else continue
+        var best: (String, String)? = none
+        var longest: usize = 0
+        if let ones = by_end.find(end) {
+            for c in ones {
+                let (long, from, to) = apart(c, n)
+                if long > longest {
+                    longest = long
+                    best = some((from, to))
+                }
+            }
+        }
+        if let pair = best {
+            if not seen.contains(pair) {
+                seen.push(pair)
+            }
+        }
+    }
+    var out: List<Rule> = []
+    for (from, to) in seen {
+        let under = missing.filter(|n| n.starts_with("{to}/"))
+        let found = under.filter(|n| there.contains("{from}{n[to.len()..]}")).len()
+        if found * 2 >= under.len() and not out.any(|r| r.from == from) {
+            out.push(Rule { from: from.copy(), to: to.copy() })
+        }
+    }
+    // The longest first, as one can be in another's package.
+    out.sort_by(|a, b| if a.from.len() == b.from.len() { a.from.cmp(b.from) } else { b.from.len().cmp(a.from.len()) })
+    return out
+}
+
+// The last package and the name of a class that's in one.
+fn end_of(name: String) -> String? {
+    let parts = name.split("/")
+    return if parts.len() < 2 { none } else { some(parts[parts.len() - 2..].join("/")) }
+}
+
+// How many of their last parts two names have in common, and both up to the first of these.
+fn apart(one: String, other: String) -> (usize, String, String) {
+    let a = one.split("/")
+    let b = other.split("/")
+    var n: usize = 0
+    while n < a.len() and n < b.len() and a[a.len() - 1 - n] == b[b.len() - 1 - n] {
+        n += 1
+    }
+    return (n, a[..a.len() - n + 1].join("/"), b[..b.len() - n + 1].join("/"))
+}
+
+@test
+fn names_put_together_as_a_plugin_runs_show_in_what_it_names() {
+    assert(apart("org/lib/note/bukkit/Note", "me/mine/own/lib/note/bukkit/Note") == (4, "org/lib", "me/mine/own/lib"))
+    assert(apart("org/say/note/bukkit/Note", "me/mine/own/lib/note/bukkit/Note") == (3, "org/say/note", "me/mine/own/lib/note"))
+    assert(apart("redis/clients/jedis/Jedis", "me/mine/own/lib/clients/jedis/Jedis") == (3, "redis/clients", "me/mine/own/lib/clients"))
+}
+
+// The classes that the plugin's code names and that aren't its own or Java's.
+fn nobodys(classes: List<ClassFile>) -> List<String> {
+    var own_ones = Set<String>()
+    for c in classes {
+        own_ones.insert(c.name.copy())
+    }
+    var seen = Set<String>()
+    var out: List<String> = []
+    for c in classes {
+        for n in c.classes_named() {
+            if not own_ones.contains(n) and not seen.contains(n) and not n.starts_with("java/") {
+                seen.insert(n.copy())
+                out.push(n.copy())
+            }
+        }
+    }
+    return out
+}

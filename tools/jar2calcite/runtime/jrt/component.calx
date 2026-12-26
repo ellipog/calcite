@@ -1,0 +1,2122 @@
+module jrt.component
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chat.{Click, Contents, Hover, MARKS, COLOR_NAMES, COLOR_VALUES, Node, Style, Translation, color_name, hex_color, nearest_color}
+import jrt.chat_read.{from_json as node_from_json}
+import jrt.charsets.{compare_texts}
+import jrt.classes.{ADVENTURE_CONSTANTS, ADVENTURE_KEY, ARGBLIKE, CLICK_EVENT, CLICK_EVENT_ACTION_CHANGE_PAGE, CLICK_EVENT_ACTION_COPY_TO_CLIPBOARD, CLICK_EVENT_ACTION_CUSTOM, CLICK_EVENT_ACTION_OPEN_FILE, CLICK_EVENT_ACTION_OPEN_URL, CLICK_EVENT_ACTION_RUN_COMMAND, CLICK_EVENT_ACTION_SHOW_DIALOG, CLICK_EVENT_ACTION_SUGGEST_COMMAND, COMPONENT, COMPONENT_BUILDER, COMPONENT_LIKE, EMPTY_AUDIENCE, HOVER_EVENT, HOVER_EVENT_ACTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_KEY_EXCEPTION, JOIN_CONFIGURATION_IMPL, JOIN_CONFIGURATION_IMPL_BUILDER_IMPL, KEYBIND_COMPONENT_IMPL, KEYBIND_COMPONENT_IMPL_BUILDER_IMPL, KEY_IMPL, LINKED_HASH_MAP, NAMED_TEXT_COLOR, NULL_POINTER_EXCEPTION, OBJECT_COMPONENT_IMPL, OBJECT_COMPONENT_IMPL_BUILDER_IMPL, SCORE_COMPONENT_IMPL, SCORE_COMPONENT_IMPL_BUILDER_IMPL, SELECTOR_COMPONENT_IMPL_BUILDER_IMPL, SELECTOR_COMPONENT_IMPL, SHADOW_COLOR, SHADOW_COLOR_IMPL, STYLE, STYLE_BUILDER, STYLE_IMPL, STYLE_IMPL_BUILDER_IMPL, STYLE_MERGE_STRATEGY, TEXT_COLOR, TEXT_COLOR_IMPL, TEXT_COMPONENT_IMPL, TEXT_COMPONENT_IMPL_BUILDER_IMPL, TEXT_DECORATION, TEXT_DECORATION_AND_STATE, TEXT_DECORATION_AND_STATE_IMPL, TEXT_DECORATION_STATE, TRANSLATABLE_COMPONENT_IMPL, TRANSLATABLE_COMPONENT_IMPL_BUILDER_IMPL, VIRTUAL_COMPONENT_IMPL}
+import jrt.classes.{BLOCK_NBTCOMPONENT_IMPL, BLOCK_NBTCOMPONENT_IMPL_BUILDER_IMPL, ENTITY_NBTCOMPONENT_IMPL, ENTITY_NBTCOMPONENT_IMPL_BUILDER_IMPL, STORAGE_NBTCOMPONENT_IMPL, STORAGE_NBTCOMPONENT_IMPL_BUILDER_IMPL}
+import jrt.data.{Data}
+import jrt.functions.{identity}
+import jrt.object.{new_table, table_entries, table_put, text_of}
+import jrt.vm.{Vm, char_text}
+import std.json.{parse}
+
+// Kyori Adventure's components, styles, colors and events. The Bukkit part reads a component with
+// `json_of`, and makes one with `component_from_json`.
+//
+// Most methods are the same on a component, a style and a builder of either, so one function answers
+// for them all. `change` puts the result in the builder itself, or in a new object for the others.
+
+// A component as the rest of the library sees it.
+
+/// A component, or what a builder has so far.
+pub fn node_of(vm: Vm, o: Ref) -> Node ! Thrown {
+    try vm.not_null(o)
+    let Chat(n) = vm.objects[o.page()].value[o.slot()].data else fail Thrown.BadCast(try vm.class_of(o), COMPONENT)
+    return n.value.copy()
+}
+
+/// What Adventure takes where it wants a `ComponentLike`: a component as it is, what a builder builds, and what a
+/// plugin's own says it is.
+pub fn like(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    if o != NULL and vm.is_a(o, COMPONENT_BUILDER) {
+        return try build(mut vm, o)
+    }
+    if o == NULL or vm.is_a(o, COMPONENT) or not vm.is_a(o, COMPONENT_LIKE) {
+        return o
+    }
+    return try (vm.hooks.as_component)(mut vm, o)
+}
+
+pub fn style_of(vm: Vm, o: Ref) -> Style ! Thrown {
+    try vm.not_null(o)
+    let Chat(n) = vm.objects[o.page()].value[o.slot()].data else fail Thrown.BadCast(try vm.class_of(o), STYLE)
+    return n.value.style.copy()
+}
+
+/// Minecraft's JSON of a component, or of what a builder has so far.
+pub fn json_of(vm: Vm, o: Ref) -> String ! Thrown {
+    return (try node_of(vm, o)).json()
+}
+
+/// The component in Minecraft's JSON.
+pub fn component_from_json(vm: mut Vm, json: String) -> Ref ! Thrown {
+    let v = match parse(json) {
+        ok(tree) => tree,
+        err(e) => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{e}"),
+    }
+    let n = match node_from_json(v) {
+        ok(node) => node,
+        err(e) => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, e),
+    }
+    return new_component(mut vm, n)
+}
+
+pub fn new_component(vm: mut Vm, n: own Node) -> Ref {
+    if n.is_nothing() {
+        return empty(mut vm)
+    }
+    let class = match n.contents {
+        Text(_) => TEXT_COMPONENT_IMPL,
+        Virtual(_) | Rendered(_) => VIRTUAL_COMPONENT_IMPL,
+        Translatable(_) => TRANSLATABLE_COMPONENT_IMPL,
+        Keybind(_) => KEYBIND_COMPONENT_IMPL,
+        Score(_, _, _) => SCORE_COMPONENT_IMPL,
+        Selector(_, _) => SELECTOR_COMPONENT_IMPL,
+        Nbt(t) => match t.source {
+            "block" => BLOCK_NBTCOMPONENT_IMPL,
+            "entity" => ENTITY_NBTCOMPONENT_IMPL,
+            _ => STORAGE_NBTCOMPONENT_IMPL,
+        },
+        Object(_) => OBJECT_COMPONENT_IMPL,
+        // An argument of a translation is a text wherever it's asked for as a component.
+        Literal(v) => return new_component(mut vm, Node { contents: Contents.Text("{v}"), style: n.style.copy(), extra: n.extra.copy() }),
+    }
+    return vm.new_with(class, Data.Chat(Box(n)))
+}
+
+pub fn new_styled(vm: mut Vm, class: i32, style: own Style) -> Ref {
+    if class == STYLE_IMPL and style.is_empty() {
+        return empty_style(mut vm)
+    }
+    return vm.new_with(class, Data.Chat(Box(Node { contents: Contents.Text(""), style: style })))
+}
+
+fn is_builder(vm: Vm, o: Ref) -> bool {
+    return vm.is_a(o, COMPONENT_BUILDER) or vm.is_a(o, STYLE_BUILDER)
+}
+
+// What a method that sets something gives back: the builder itself, or a new object.
+pub fn change(vm: mut Vm, this: Ref, n: own Node) -> Ref ! Thrown {
+    if is_builder(vm, this) {
+        vm.set_data(this, Data.Chat(Box(n)))
+        return this
+    }
+    let class = try vm.class_of(this)
+    if n.is_nothing() and class == TEXT_COMPONENT_IMPL {
+        return empty(mut vm)
+    }
+    if n.is_nothing() and class == STYLE_IMPL {
+        return empty_style(mut vm)
+    }
+    return vm.new_with(class, Data.Chat(Box(n)))
+}
+
+// The parts a builder must be given before it builds, and what it says without one.
+fn needs(contents: Contents) -> List<str> {
+    return match contents {
+        Translatable(_) => ["key must be set"],
+        Keybind(_) => ["keybind must be set"],
+        Score(_, _, _) => ["name must be set", "objective must be set"],
+        Selector(_, _) => ["pattern must be set"],
+        Nbt(t) => match t.source {
+            "block" => ["nbt path must be set", "pos must be set"],
+            "entity" => ["nbt path must be set", "selector must be set"],
+            _ => ["nbt path must be set", "storage must be set"],
+        },
+        Object(_) => ["contents must be set"],
+        _ => [],
+    }
+}
+
+/// Notes in a builder that it was given the part at place `at` of `needs`.
+pub fn given_part(vm: mut Vm, this: Ref, at: i32) {
+    if is_builder(vm, this) {
+        let had = vm.peek_i(this, 0)
+        vm.put_i(this, 0, had | 1 << at)
+    }
+}
+
+pub fn restyled(vm: mut Vm, this: Ref, style: own Style) -> Ref ! Thrown {
+    var n = try node_of(vm, this)
+    n.style = style
+    return try change(mut vm, this, n)
+}
+
+/// Everything in an array or an `Iterable`.
+pub fn each(vm: mut Vm, all: Ref) -> List<Ref> ! Thrown {
+    try vm.not_null(all)
+    match vm.objects[all.page()].value[all.slot()].data {
+        Refs(xs) => return xs.copy(),
+        Items(xs) => return xs.list.copy(),
+        _ => {},
+    }
+    var out: List<Ref> = []
+    let it = try (vm.hooks.iterator)(mut vm, all)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        out.push(try (vm.hooks.next)(mut vm, it))
+    }
+    return out
+}
+
+pub fn maybe_text(vm: Vm, o: Ref) -> String? ! Thrown {
+    return if o == NULL { none } else { some(try vm.text(o)) }
+}
+
+pub fn maybe_node(vm: Vm, o: Ref) -> Node? ! Thrown {
+    return if o == NULL { none } else { some(try node_of(vm, o)) }
+}
+
+pub fn new_maybe_text(vm: mut Vm, text: String?) -> Ref {
+    return if let t = text { vm.new_text(t.copy()) } else { NULL }
+}
+
+// Constants, one object each, kept in `ADVENTURE_CONSTANTS` from these places on.
+const NAMED_COLORS: usize = 0
+const DECORATIONS: usize = 16
+const STATES: usize = 21
+const STRATEGIES: usize = 24
+const CLICK_ACTIONS: usize = 27
+const HOVER_ACTIONS: usize = 35
+pub const TITLE_PARTS: usize = 40
+pub const CHAT_COLORS: usize = 43
+pub const BUNGEE_COLORS: usize = 65
+const EMPTY_TEXT: usize = 96
+const NEWLINE: usize = 97
+const SPACE: usize = 98
+const EMPTY_STYLE: usize = 99
+const NO_SHADOW: usize = 100
+pub const DEFAULT_FONT: usize = 101
+pub const INDEXES: usize = 102
+
+// The one object there is of something, since plugins compare such a one with `==`: `Component.empty()`
+// for each text that has nothing, and a style that says nothing.
+fn single_of(vm: mut Vm, at: usize, class: i32, text: str) -> Ref {
+    let all = vm.single(ADVENTURE_CONSTANTS)
+    let had = vm.peek_r(all, at)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_with(class, Data.Chat(Box(Node.text(text))))
+    vm.put_r(all, at, made)
+    return made
+}
+
+/// The constant at place `at`, made with its name first and its number if it's the first use.
+pub fn constant(vm: mut Vm, class: i32, at: usize, name: String, number: i32) -> Ref {
+    let all = vm.single(ADVENTURE_CONSTANTS)
+    let had = vm.peek_r(all, at)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(class)
+    let text = vm.new_text(name.copy())
+    vm.put_r(made, 0, text)
+    vm.put_i(made, 0, number)
+    vm.put_r(all, at, made)
+    return made
+}
+
+// An enum's constant by its name in Java, such as `DARK_RED`, or null.
+fn enum_named(vm: mut Vm, class: i32, at: usize, names: List<String>, name: String) -> Ref {
+    let i = names.position(|n| n == name) else return NULL
+    return constant(mut vm, class, at + i, name, i32.wrap(i))
+}
+
+/// The constants of an enum as the array its `values()` gives.
+pub fn enum_values(vm: mut Vm, class: i32, at: usize, names: List<String>, array: String) -> Ref {
+    var out: List<Ref> = []
+    for (i, n) in names.enumerate() {
+        out.push(constant(mut vm, class, at + i, n, i32.wrap(i)))
+    }
+    let kind = vm.class_named(array)
+    return vm.new_array_of(kind, out)
+}
+
+/// An enum's `valueOf`.
+pub fn enum_value_of(vm: mut Vm, class: i32, at: usize, names: List<String>, name: Ref) -> Ref ! Thrown {
+    let wanted = try vm.text(name)
+    let found = enum_named(mut vm, class, at, names, wanted)
+    if found == NULL {
+        let shown = vm.class_name(class).replace("$", ".")
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No enum constant {shown}.{wanted}")
+    }
+    return found
+}
+
+fn decoration_names() -> List<String> {
+    var out: List<String> = []
+    for m in MARKS {
+        out.push(m.to_upper_root())
+    }
+    return out
+}
+
+fn state_names() -> List<String> {
+    return ["NOT_SET", "FALSE", "TRUE"]
+}
+
+fn strategy_names() -> List<String> {
+    return ["ALWAYS", "NEVER", "IF_ABSENT_ON_TARGET"]
+}
+
+pub const CLICK_NAMES: [str; 8] = ["open_url", "open_file", "run_command", "suggest_command", "change_page", "copy_to_clipboard", "show_dialog", "custom"]
+pub const HOVER_NAMES: [str; 4] = ["show_text", "show_item", "show_entity", "show_achievement"]
+
+//@ net/kyori/adventure/text/format/NamedTextColor.*:Lnet/kyori/adventure/text/format/NamedTextColor;
+pub fn named_text_color(vm: mut Vm, name: String) -> Ref {
+    let at = COLOR_NAMES.position(|n| n == name.to_lower_root()) else return NULL
+    return constant(mut vm, NAMED_TEXT_COLOR, NAMED_COLORS + at, COLOR_NAMES[at], COLOR_VALUES[at])
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration.*:Lnet/kyori/adventure/text/format/TextDecoration;
+pub fn text_decoration(vm: mut Vm, name: String) -> Ref {
+    return enum_named(mut vm, TEXT_DECORATION, DECORATIONS, decoration_names(), name)
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration.values()[Lnet/kyori/adventure/text/format/TextDecoration;
+pub fn text_decorations(vm: mut Vm) -> Ref {
+    return enum_values(mut vm, TEXT_DECORATION, DECORATIONS, decoration_names(), "[Lnet/kyori/adventure/text/format/TextDecoration;")
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration.valueOf(Ljava/lang/String;)Lnet/kyori/adventure/text/format/TextDecoration;
+pub fn text_decoration_of(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try enum_value_of(mut vm, TEXT_DECORATION, DECORATIONS, decoration_names(), name)
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration$State.*:Lnet/kyori/adventure/text/format/TextDecoration$State;
+pub fn decoration_state(vm: mut Vm, name: String) -> Ref {
+    return enum_named(mut vm, TEXT_DECORATION_STATE, STATES, state_names(), name)
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration$State.values()[Lnet/kyori/adventure/text/format/TextDecoration$State;
+pub fn decoration_states(vm: mut Vm) -> Ref {
+    return enum_values(mut vm, TEXT_DECORATION_STATE, STATES, state_names(), "[Lnet/kyori/adventure/text/format/TextDecoration$State;")
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration$State.byBoolean(Z)Lnet/kyori/adventure/text/format/TextDecoration$State;
+pub fn state_of_bool(vm: mut Vm, on: bool) -> Ref {
+    return state_object(mut vm, some(on))
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration$State.byBoolean(Ljava/lang/Boolean;)Lnet/kyori/adventure/text/format/TextDecoration$State;
+pub fn state_of_boxed(vm: mut Vm, on: Ref) -> Ref {
+    let given: bool? = if on == NULL { none } else { some(vm.peek_i(on, 0) != 0) }
+    return state_object(mut vm, given)
+}
+
+/// From Adventure's own enum of three, whose constants have the same names.
+//@ net/kyori/adventure/text/format/TextDecoration$State.byTriState(Lnet/kyori/adventure/util/TriState;)Lnet/kyori/adventure/text/format/TextDecoration$State;
+pub fn state_of_three(vm: mut Vm, state: Ref) -> Ref ! Thrown {
+    let name = try vm.get_r(state, 0)
+    return try decoration_state_of(mut vm, name)
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration$State.valueOf(Ljava/lang/String;)Lnet/kyori/adventure/text/format/TextDecoration$State;
+pub fn decoration_state_of(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try enum_value_of(mut vm, TEXT_DECORATION_STATE, STATES, state_names(), name)
+}
+
+//@ net/kyori/adventure/text/format/Style$Merge$Strategy.*:Lnet/kyori/adventure/text/format/Style$Merge$Strategy;
+pub fn merge_strategy(vm: mut Vm, name: String) -> Ref {
+    return enum_named(mut vm, STYLE_MERGE_STRATEGY, STRATEGIES, strategy_names(), name)
+}
+
+//@ net/kyori/adventure/text/format/Style$Merge$Strategy.values()[Lnet/kyori/adventure/text/format/Style$Merge$Strategy;
+pub fn merge_strategies(vm: mut Vm) -> Ref {
+    return enum_values(mut vm, STYLE_MERGE_STRATEGY, STRATEGIES, strategy_names(), "[Lnet/kyori/adventure/text/format/Style$Merge$Strategy;")
+}
+
+//@ net/kyori/adventure/text/format/Style$Merge$Strategy.valueOf(Ljava/lang/String;)Lnet/kyori/adventure/text/format/Style$Merge$Strategy;
+pub fn merge_strategy_of(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try enum_value_of(mut vm, STYLE_MERGE_STRATEGY, STRATEGIES, strategy_names(), name)
+}
+
+// Each has a class of its own since Adventure 5, where 4 had an enum.
+const CLICK_CLASSES: [i32; 8] = [CLICK_EVENT_ACTION_OPEN_URL, CLICK_EVENT_ACTION_OPEN_FILE, CLICK_EVENT_ACTION_RUN_COMMAND, CLICK_EVENT_ACTION_SUGGEST_COMMAND, CLICK_EVENT_ACTION_CHANGE_PAGE, CLICK_EVENT_ACTION_COPY_TO_CLIPBOARD, CLICK_EVENT_ACTION_SHOW_DIALOG, CLICK_EVENT_ACTION_CUSTOM]
+
+//@ net/kyori/adventure/text/event/ClickEvent$Action.*:Lnet/kyori/adventure/text/event/ClickEvent$Action;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.*:Lnet/kyori/adventure/text/event/ClickEvent$Action$OpenUrl;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.*:Lnet/kyori/adventure/text/event/ClickEvent$Action$OpenFile;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.*:Lnet/kyori/adventure/text/event/ClickEvent$Action$RunCommand;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.*:Lnet/kyori/adventure/text/event/ClickEvent$Action$SuggestCommand;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.*:Lnet/kyori/adventure/text/event/ClickEvent$Action$ChangePage;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.*:Lnet/kyori/adventure/text/event/ClickEvent$Action$CopyToClipboard;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.*:Lnet/kyori/adventure/text/event/ClickEvent$Action$ShowDialog;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.*:Lnet/kyori/adventure/text/event/ClickEvent$Action$Custom;
+pub fn click_action(vm: mut Vm, name: String) -> Ref {
+    let at = CLICK_NAMES.position(|n| n == name.to_lower_root()) else return NULL
+    return constant(mut vm, CLICK_CLASSES[at], CLICK_ACTIONS + at, CLICK_NAMES[at], i32.wrap(at))
+}
+
+//@ net/kyori/adventure/text/event/ClickEvent$Action.hashCode()I
+pub fn click_action_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, 0))).java_hash()
+}
+
+//@ net/kyori/adventure/text/event/HoverEvent$Action.*:Lnet/kyori/adventure/text/event/HoverEvent$Action;
+pub fn hover_action(vm: mut Vm, name: String) -> Ref {
+    let at = HOVER_NAMES.position(|n| n == name.to_lower_root()) else return NULL
+    return constant(mut vm, HOVER_EVENT_ACTION, HOVER_ACTIONS + at, HOVER_NAMES[at], i32.wrap(at))
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration.name()Ljava/lang/String;
+//@ net/kyori/adventure/text/format/TextDecoration$State.name()Ljava/lang/String;
+//@ net/kyori/adventure/text/format/Style$Merge$Strategy.name()Ljava/lang/String;
+//@ net/kyori/adventure/text/format/Style$Merge$Strategy.toString()Ljava/lang/String;
+//@ net/kyori/adventure/text/format/NamedTextColor.name()Ljava/lang/String;
+//@ net/kyori/adventure/text/format/NamedTextColor.toString()Ljava/lang/String;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.name()Ljava/lang/String;
+//@ net/kyori/adventure/text/event/ClickEvent$Action.toString()Ljava/lang/String;
+//@ net/kyori/adventure/text/event/HoverEvent$Action.name()Ljava/lang/String;
+//@ net/kyori/adventure/text/event/HoverEvent$Action.toString()Ljava/lang/String;
+pub fn constant_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration.toString()Ljava/lang/String;
+//@ net/kyori/adventure/text/format/TextDecoration$State.toString()Ljava/lang/String;
+pub fn constant_small_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try vm.get_r(this, 0))
+    return vm.new_text(name.to_lower_root())
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration.ordinal()I
+//@ net/kyori/adventure/text/format/TextDecoration$State.ordinal()I
+//@ net/kyori/adventure/text/format/Style$Merge$Strategy.ordinal()I
+pub fn constant_ordinal(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+// Colors.
+
+fn color_of(vm: mut Vm, o: Ref) -> i32? ! Thrown {
+    if o == NULL {
+        return none
+    }
+    let color = try vm.cast(o, TEXT_COLOR)
+    return some(try rgb_of(mut vm, color))
+}
+
+/// Red, green and blue in one number, of whatever has them.
+pub fn rgb_of(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    try vm.not_null(o)
+    if vm.is_a(o, TEXT_COLOR_IMPL) or vm.is_a(o, NAMED_TEXT_COLOR) or vm.is_a(o, SHADOW_COLOR_IMPL) {
+        return vm.peek_i(o, 0) & 0xFFFFFF
+    }
+    if vm.is_a(o, TEXT_COLOR) {
+        return (try (vm.hooks.color_value)(mut vm, o)) & 0xFFFFFF
+    }
+    if vm.is_a(o, SHADOW_COLOR) {
+        return (try (vm.hooks.shadow_value)(mut vm, o)) & 0xFFFFFF
+    }
+    let r = try (vm.hooks.red_of)(mut vm, o)
+    let g = try (vm.hooks.green_of)(mut vm, o)
+    let b = try (vm.hooks.blue_of)(mut vm, o)
+    return (r & 255) << 16 | (g & 255) << 8 | (b & 255)
+}
+
+/// The same with how much of it isn't seen through first.
+pub fn argb_of(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    try vm.not_null(o)
+    if vm.is_a(o, SHADOW_COLOR_IMPL) {
+        return vm.peek_i(o, 0)
+    }
+    if vm.is_a(o, SHADOW_COLOR) {
+        return try (vm.hooks.shadow_value)(mut vm, o)
+    }
+    let like_it = try vm.cast(o, ARGBLIKE)
+    let a = try (vm.hooks.alpha_of)(mut vm, like_it)
+    return (a & 255) << 24 | (try rgb_of(mut vm, o))
+}
+
+pub fn color_object(vm: mut Vm, rgb: i32) -> Ref {
+    if let name = color_name(rgb & 0xFFFFFF) {
+        return named_text_color(mut vm, name)
+    }
+    let made = vm.new_object(TEXT_COLOR_IMPL)
+    vm.put_i(made, 0, rgb & 0xFFFFFF)
+    return made
+}
+
+fn maybe_color(vm: mut Vm, rgb: i32?) -> Ref {
+    return if let c = rgb { color_object(mut vm, c) } else { NULL }
+}
+
+//@ net/kyori/adventure/text/format/TextColor.color(I)Lnet/kyori/adventure/text/format/TextColor;
+pub fn text_color(vm: mut Vm, rgb: i32) -> Ref {
+    return color_object(mut vm, rgb)
+}
+
+//@ net/kyori/adventure/text/format/TextColor.color(III)Lnet/kyori/adventure/text/format/TextColor;
+pub fn text_color_parts(vm: mut Vm, r: i32, g: i32, b: i32) -> Ref {
+    return color_object(mut vm, (r & 255) << 16 | (g & 255) << 8 | (b & 255))
+}
+
+//@ net/kyori/adventure/text/format/TextColor.color(FFF)Lnet/kyori/adventure/text/format/TextColor;
+pub fn text_color_floats(vm: mut Vm, r: f32, g: f32, b: f32) -> Ref {
+    return text_color_parts(mut vm, i32.saturate(r * 255.0), i32.saturate(g * 255.0), i32.saturate(b * 255.0))
+}
+
+//@ net/kyori/adventure/text/format/TextColor.fromHexString(Ljava/lang/String;)Lnet/kyori/adventure/text/format/TextColor;
+pub fn text_color_hex(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let rgb = hex_color(try vm.text(text))
+    return maybe_color(mut vm, rgb)
+}
+
+//@ net/kyori/adventure/text/format/TextColor.fromCSSHexString(Ljava/lang/String;)Lnet/kyori/adventure/text/format/TextColor;
+pub fn text_color_css(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let s = try vm.text(text)
+    if not s.starts_with("#") or (s.len() != 4 and s.len() != 7) {
+        return NULL
+    }
+    var long = String("#")
+    for r in s[1..].runes() {
+        long.push(r)
+        if s.len() == 4 {
+            long.push(r)
+        }
+    }
+    return maybe_color(mut vm, hex_color(long))
+}
+
+/// The color `t` of the way from `a` to `b`, as `TextColor.lerp` mixes them.
+pub fn mix(t: f32, a: i32, b: i32) -> i32 {
+    let part = t.max(0.0).min(1.0)
+    var out = 0
+    for shift in [16, 8, 0] {
+        let from = a >> shift & 255
+        let to = b >> shift & 255
+        out |= i32.round(f32.nearest(from) + part * f32.nearest(to - from)) << shift
+    }
+    return out
+}
+
+//@ net/kyori/adventure/text/format/TextColor.lerp(FLnet/kyori/adventure/util/RGBLike;Lnet/kyori/adventure/util/RGBLike;)Lnet/kyori/adventure/text/format/TextColor;
+pub fn text_color_mix(vm: mut Vm, t: f32, a: Ref, b: Ref) -> Ref ! Thrown {
+    let from = try rgb_of(mut vm, a)
+    let to = try rgb_of(mut vm, b)
+    return color_object(mut vm, mix(t, from, to))
+}
+
+//@ net/kyori/adventure/text/format/NamedTextColor.namedColor(I)Lnet/kyori/adventure/text/format/NamedTextColor;
+pub fn named_color_of(vm: mut Vm, rgb: i32) -> Ref {
+    return if color_name(rgb) == none { NULL } else { color_object(mut vm, rgb) }
+}
+
+//@ net/kyori/adventure/text/format/NamedTextColor.nearestTo(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/format/NamedTextColor;
+pub fn nearest_named(vm: mut Vm, color: Ref) -> Ref ! Thrown {
+    let nearest = nearest_color(try rgb_of(mut vm, color))
+    return color_object(mut vm, nearest)
+}
+
+//@ net/kyori/adventure/text/format/TextColor.value()I
+//@ net/kyori/adventure/text/format/TextColorImpl.hashCode()I
+//@ net/kyori/adventure/text/format/ShadowColor.value()I
+//@ net/kyori/adventure/text/format/ShadowColorImpl.hashCode()I
+pub fn color_value(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ net/kyori/adventure/text/format/TextColor.red()I
+//@ net/kyori/adventure/text/format/ShadowColor.red()I
+pub fn color_red(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try rgb_of(mut vm, this)) >> 16
+}
+
+//@ net/kyori/adventure/text/format/TextColor.green()I
+//@ net/kyori/adventure/text/format/ShadowColor.green()I
+pub fn color_green(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try rgb_of(mut vm, this)) >> 8 & 255
+}
+
+//@ net/kyori/adventure/text/format/TextColor.blue()I
+//@ net/kyori/adventure/text/format/ShadowColor.blue()I
+pub fn color_blue(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try rgb_of(mut vm, this)) & 255
+}
+
+//@ net/kyori/adventure/text/format/ShadowColor.alpha()I
+pub fn color_alpha(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try argb_of(mut vm, this)) >>> 24
+}
+
+//@ net/kyori/adventure/text/format/TextColor.asHexString()Ljava/lang/String;
+//@ net/kyori/adventure/text/format/TextColorImpl.toString()Ljava/lang/String;
+pub fn color_hex(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let rgb = try rgb_of(mut vm, this)
+    return vm.new_text("#{rgb:06X}")
+}
+
+//@ net/kyori/adventure/text/format/TextColorImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/format/ShadowColorImpl.equals(Ljava/lang/Object;)Z
+pub fn color_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return other != NULL and vm.class_of(this)! == vm.class_of(other)! and vm.peek_i(this, 0) == vm.peek_i(other, 0)
+}
+
+//@ net/kyori/adventure/text/format/TextColor.compareTo(Lnet/kyori/adventure/text/format/TextColor;)I
+//@ net/kyori/adventure/text/format/TextColor.compareTo(Ljava/lang/Object;)I
+pub fn color_compare(vm: mut Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let a = try rgb_of(mut vm, this)
+    let second = try vm.cast(other, TEXT_COLOR)
+    let b = try rgb_of(mut vm, second)
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+//@ net/kyori/adventure/text/format/ShadowColor.none()Lnet/kyori/adventure/text/format/ShadowColor;
+pub fn no_shadow(vm: mut Vm) -> Ref {
+    let all = vm.single(ADVENTURE_CONSTANTS)
+    let had = vm.peek_r(all, NO_SHADOW)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(SHADOW_COLOR_IMPL)
+    vm.put_r(all, NO_SHADOW, made)
+    return made
+}
+
+//@ net/kyori/adventure/text/format/ShadowColor.shadowColor(I)Lnet/kyori/adventure/text/format/ShadowColor;
+pub fn shadow_color(vm: mut Vm, argb: i32) -> Ref {
+    if argb == 0 {
+        return no_shadow(mut vm)
+    }
+    let made = vm.new_object(SHADOW_COLOR_IMPL)
+    vm.put_i(made, 0, argb)
+    return made
+}
+
+//@ net/kyori/adventure/text/format/ShadowColor.shadowColor(IIII)Lnet/kyori/adventure/text/format/ShadowColor;
+pub fn shadow_color_parts(vm: mut Vm, r: i32, g: i32, b: i32, a: i32) -> Ref {
+    return shadow_color(mut vm, (a & 255) << 24 | (r & 255) << 16 | (g & 255) << 8 | (b & 255))
+}
+
+//@ net/kyori/adventure/text/format/ShadowColor.shadowColor(Lnet/kyori/adventure/util/RGBLike;I)Lnet/kyori/adventure/text/format/ShadowColor;
+pub fn shadow_color_of(vm: mut Vm, color: Ref, a: i32) -> Ref ! Thrown {
+    let rgb = try rgb_of(mut vm, color)
+    return shadow_color(mut vm, (a & 255) << 24 | rgb)
+}
+
+//@ net/kyori/adventure/text/format/ShadowColor.asHexString()Ljava/lang/String;
+pub fn shadow_hex(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let argb = try argb_of(mut vm, this)
+    return vm.new_text("#{argb & 0xFFFFFF:06X}{argb >>> 24:02X}")
+}
+
+// Decorations.
+
+fn mark_of(vm: Vm, decoration: Ref) -> usize ! Thrown {
+    return usize.wrap(try vm.get_i(try vm.cast(decoration, TEXT_DECORATION), 0))
+}
+
+// `NOT_SET`, `FALSE` and `TRUE` as a mark.
+fn mark_state(ordinal: i32) -> bool? {
+    return if ordinal == 0 { none } else { some(ordinal == 2) }
+}
+
+fn state_object(vm: mut Vm, mark: bool?) -> Ref {
+    let at: usize = if let on = mark { if on { 2 } else { 1 } } else { 0 }
+    return decoration_state(mut vm, state_names()[at])
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration.withState(Z)Lnet/kyori/adventure/text/format/TextDecorationAndState;
+pub fn decoration_with_bool(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    let state = state_of_bool(mut vm, on)
+    return try decoration_with(mut vm, this, state)
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration.withState(Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/format/TextDecorationAndState;
+pub fn decoration_with(vm: mut Vm, this: Ref, state: Ref) -> Ref ! Thrown {
+    let decoration = try vm.get_i(this, 0)
+    let ordinal = try vm.get_i(state, 0)
+    let made = vm.new_object(TEXT_DECORATION_AND_STATE_IMPL)
+    vm.put_i(made, 0, decoration)
+    vm.put_i(made, 1, ordinal)
+    return made
+}
+
+//@ net/kyori/adventure/text/format/TextDecoration.withState(Lnet/kyori/adventure/util/TriState;)Lnet/kyori/adventure/text/format/TextDecorationAndState;
+pub fn decoration_with_three(vm: mut Vm, this: Ref, state: Ref) -> Ref ! Thrown {
+    let its_own = try state_of_three(mut vm, state)
+    return try decoration_with(mut vm, this, its_own)
+}
+
+//@ net/kyori/adventure/text/format/TextDecorationAndState.decoration()Lnet/kyori/adventure/text/format/TextDecoration;
+pub fn stated_decoration(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = usize.wrap(try vm.get_i(this, 0))
+    return text_decoration(mut vm, decoration_names()[at])
+}
+
+//@ net/kyori/adventure/text/format/TextDecorationAndState.state()Lnet/kyori/adventure/text/format/TextDecoration$State;
+pub fn stated_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let mark = mark_state(try vm.get_i(this, 1))
+    return state_object(mut vm, mark)
+}
+
+//@ net/kyori/adventure/text/format/TextDecorationAndStateImpl.equals(Ljava/lang/Object;)Z
+pub fn stated_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, TEXT_DECORATION_AND_STATE_IMPL) and vm.peek_i(this, 0) == vm.peek_i(other, 0) and vm.peek_i(this, 1) == vm.peek_i(other, 1)
+}
+
+//@ net/kyori/adventure/text/format/TextDecorationAndStateImpl.hashCode()I
+pub fn stated_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, 0)) * 31 + vm.peek_i(this, 1)
+}
+
+//@ net/kyori/adventure/text/format/TextDecorationAndStateImpl.toString()Ljava/lang/String;
+pub fn stated_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let decoration = MARKS[usize.wrap(try vm.get_i(this, 0))]
+    let state = state_names()[usize.wrap(vm.peek_i(this, 1))].to_lower_root()
+    return vm.new_text("TextDecorationAndStateImpl[decoration={decoration}, state={state}]")
+}
+
+// Making components. `look` is a `Style` or a `TextColor`, or null for neither.
+
+pub fn looking(vm: mut Vm, contents: own Contents, look: Ref) -> Ref ! Thrown {
+    var n = Node { contents: contents }
+    if vm.is_a(look, STYLE) {
+        n.style = try style_of(vm, look)
+    } else {
+        n.style.color = try color_of(mut vm, look)
+    }
+    return new_component(mut vm, n)
+}
+
+pub fn decorated(vm: mut Vm, contents: own Contents, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    var n = Node { contents: contents }
+    n.style.color = try color_of(mut vm, color)
+    for d in try each(mut vm, decorations) {
+        n.style.marks[try mark_of(vm, d)] = some(true)
+    }
+    return new_component(mut vm, n)
+}
+
+//@ net/kyori/adventure/text/Component.empty()Lnet/kyori/adventure/text/TextComponent;
+pub fn empty(vm: mut Vm) -> Ref {
+    return single_of(mut vm, EMPTY_TEXT, TEXT_COMPONENT_IMPL, "")
+}
+
+//@ net/kyori/adventure/text/Component.newline()Lnet/kyori/adventure/text/TextComponent;
+pub fn newline(vm: mut Vm) -> Ref {
+    return single_of(mut vm, NEWLINE, TEXT_COMPONENT_IMPL, "\n")
+}
+
+//@ net/kyori/adventure/text/Component.space()Lnet/kyori/adventure/text/TextComponent;
+pub fn space(vm: mut Vm) -> Ref {
+    return single_of(mut vm, SPACE, TEXT_COMPONENT_IMPL, " ")
+}
+
+//@ net/kyori/adventure/text/Component.text(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_of_string(vm: mut Vm, v: Ref) -> Ref ! Thrown {
+    let s = try vm.text(v)
+    return new_component(mut vm, Node.text(s))
+}
+
+//@ net/kyori/adventure/text/Component.text(Ljava/lang/String;Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_in(vm: mut Vm, v: Ref, look: Ref) -> Ref ! Thrown {
+    let s = try vm.text(v)
+    return try looking(mut vm, Contents.Text(s), look)
+}
+
+//@ net/kyori/adventure/text/Component.text(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;Ljava/util/Set;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_decorated(vm: mut Vm, v: Ref, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    let s = try vm.text(v)
+    return try decorated(mut vm, Contents.Text(s), color, decorations)
+}
+
+//@ net/kyori/adventure/text/Component.text(Z)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_z(vm: mut Vm, v: bool) -> Ref {
+    return new_component(mut vm, Node.text("{v}"))
+}
+
+//@ net/kyori/adventure/text/Component.text(ZLnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(ZLnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_z_in(vm: mut Vm, v: bool, look: Ref) -> Ref ! Thrown {
+    return try looking(mut vm, Contents.Text("{v}"), look)
+}
+
+//@ net/kyori/adventure/text/Component.text(ZLnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(ZLnet/kyori/adventure/text/format/TextColor;Ljava/util/Set;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_z_decorated(vm: mut Vm, v: bool, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    return try decorated(mut vm, Contents.Text("{v}"), color, decorations)
+}
+
+//@ net/kyori/adventure/text/Component.text(C)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_c(vm: mut Vm, v: u16) -> Ref {
+    return match v {
+        10 => newline(mut vm),
+        32 => space(mut vm),
+        _ => new_component(mut vm, Node.text(char_text(i32(v)))),
+    }
+}
+
+//@ net/kyori/adventure/text/Component.text(CLnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(CLnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_c_in(vm: mut Vm, v: u16, look: Ref) -> Ref ! Thrown {
+    return try looking(mut vm, Contents.Text(char_text(i32(v))), look)
+}
+
+//@ net/kyori/adventure/text/Component.text(CLnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(CLnet/kyori/adventure/text/format/TextColor;Ljava/util/Set;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_c_decorated(vm: mut Vm, v: u16, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    return try decorated(mut vm, Contents.Text(char_text(i32(v))), color, decorations)
+}
+
+//@ net/kyori/adventure/text/Component.text(I)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_i(vm: mut Vm, v: i32) -> Ref {
+    return new_component(mut vm, Node.text("{v}"))
+}
+
+//@ net/kyori/adventure/text/Component.text(ILnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(ILnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_i_in(vm: mut Vm, v: i32, look: Ref) -> Ref ! Thrown {
+    return try looking(mut vm, Contents.Text("{v}"), look)
+}
+
+//@ net/kyori/adventure/text/Component.text(ILnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(ILnet/kyori/adventure/text/format/TextColor;Ljava/util/Set;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_i_decorated(vm: mut Vm, v: i32, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    return try decorated(mut vm, Contents.Text("{v}"), color, decorations)
+}
+
+//@ net/kyori/adventure/text/Component.text(J)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_j(vm: mut Vm, v: i64) -> Ref {
+    return new_component(mut vm, Node.text("{v}"))
+}
+
+//@ net/kyori/adventure/text/Component.text(JLnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(JLnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_j_in(vm: mut Vm, v: i64, look: Ref) -> Ref ! Thrown {
+    return try looking(mut vm, Contents.Text("{v}"), look)
+}
+
+//@ net/kyori/adventure/text/Component.text(JLnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(JLnet/kyori/adventure/text/format/TextColor;Ljava/util/Set;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_j_decorated(vm: mut Vm, v: i64, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    return try decorated(mut vm, Contents.Text("{v}"), color, decorations)
+}
+
+//@ net/kyori/adventure/text/Component.text(F)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_f(vm: mut Vm, v: f32) -> Ref {
+    return new_component(mut vm, Node.text("{v}"))
+}
+
+//@ net/kyori/adventure/text/Component.text(FLnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(FLnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_f_in(vm: mut Vm, v: f32, look: Ref) -> Ref ! Thrown {
+    return try looking(mut vm, Contents.Text("{v}"), look)
+}
+
+//@ net/kyori/adventure/text/Component.text(FLnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(FLnet/kyori/adventure/text/format/TextColor;Ljava/util/Set;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_f_decorated(vm: mut Vm, v: f32, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    return try decorated(mut vm, Contents.Text("{v}"), color, decorations)
+}
+
+//@ net/kyori/adventure/text/Component.text(D)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_d(vm: mut Vm, v: f64) -> Ref {
+    return new_component(mut vm, Node.text("{v}"))
+}
+
+//@ net/kyori/adventure/text/Component.text(DLnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(DLnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_d_in(vm: mut Vm, v: f64, look: Ref) -> Ref ! Thrown {
+    return try looking(mut vm, Contents.Text("{v}"), look)
+}
+
+//@ net/kyori/adventure/text/Component.text(DLnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/Component.text(DLnet/kyori/adventure/text/format/TextColor;Ljava/util/Set;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_d_decorated(vm: mut Vm, v: f64, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    return try decorated(mut vm, Contents.Text("{v}"), color, decorations)
+}
+
+//@ net/kyori/adventure/text/Component.text()Lnet/kyori/adventure/text/TextComponent$Builder;
+pub fn text_builder(vm: mut Vm) -> Ref {
+    return vm.new_with(TEXT_COMPONENT_IMPL_BUILDER_IMPL, Data.Chat(Box(Node.text(""))))
+}
+
+//@ net/kyori/adventure/text/Component.text(Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_built(vm: mut Vm, consumer: Ref) -> Ref ! Thrown {
+    let builder = text_builder(mut vm)
+    try (vm.hooks.accept)(mut vm, consumer, builder)
+    return try build(mut vm, builder)
+}
+
+//@ net/kyori/adventure/text/Component.textOfChildren([Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TextComponent;
+pub fn text_of_children(vm: mut Vm, all: Ref) -> Ref ! Thrown {
+    var n = Node.text("")
+    for c in try each(mut vm, all) {
+        let one = try like(mut vm, c)
+        n.add(try node_of(vm, one))
+    }
+    return new_component(mut vm, n)
+}
+
+//@ net/kyori/adventure/text/Component.keybind(Ljava/lang/String;)Lnet/kyori/adventure/text/KeybindComponent;
+pub fn keybind(vm: mut Vm, key: Ref) -> Ref ! Thrown {
+    return try keybind_in(mut vm, key, NULL)
+}
+
+//@ net/kyori/adventure/text/Component.keybind(Ljava/lang/String;Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/KeybindComponent;
+//@ net/kyori/adventure/text/Component.keybind(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/KeybindComponent;
+pub fn keybind_in(vm: mut Vm, key: Ref, look: Ref) -> Ref ! Thrown {
+    let s = try vm.text(key)
+    return try looking(mut vm, Contents.Keybind(s), look)
+}
+
+//@ net/kyori/adventure/text/Component.keybind()Lnet/kyori/adventure/text/KeybindComponent$Builder;
+pub fn keybind_builder(vm: mut Vm) -> Ref {
+    return vm.new_with(KEYBIND_COMPONENT_IMPL_BUILDER_IMPL, Data.Chat(Box(Node { contents: Contents.Keybind("") })))
+}
+
+//@ net/kyori/adventure/text/KeybindComponent.keybind()Ljava/lang/String;
+pub fn keybind_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try node_of(vm, this)
+    return if let Keybind(k) = n.contents { vm.new_text(k.copy()) } else { NULL }
+}
+
+//@ net/kyori/adventure/text/KeybindComponent.keybind(Ljava/lang/String;)Lnet/kyori/adventure/text/KeybindComponent;
+//@ net/kyori/adventure/text/KeybindComponent$Builder.keybind(Ljava/lang/String;)Lnet/kyori/adventure/text/KeybindComponent$Builder;
+pub fn set_keybind_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    var n = try node_of(vm, this)
+    n.contents = Contents.Keybind(try vm.text(key))
+    given_part(mut vm, this, 0)
+    return try change(mut vm, this, n)
+}
+
+// Translations.
+
+fn translated(vm: mut Vm, key: Ref, fallback: Ref, look: Ref, args: Ref) -> Ref ! Thrown {
+    var t = Translation { key: try vm.text(key), fallback: try maybe_text(vm, fallback) }
+    if args != NULL {
+        t.args = try argument_nodes(mut vm, args)
+    }
+    return try looking(mut vm, Contents.Translatable(t), look)
+}
+
+/// What a translation is given, each a component or one of Adventure's `TranslationArgument`s, which can be a
+/// number or a yes or no.
+pub fn argument_nodes(vm: mut Vm, args: Ref) -> List<Node> ! Thrown {
+    var out: List<Node> = []
+    for a in try each(mut vm, args) {
+        if a == NULL {
+            fail vm.raise(NULL_POINTER_EXCEPTION, "likes[{out.len()}]")
+        }
+        if not vm.is_a(a, COMPONENT) and not vm.is_a(a, COMPONENT_BUILDER) {
+            if let class = vm.find_class("net/kyori/adventure/text/TranslationArgumentLike") {
+                if vm.is_a(a, class) {
+                    let argument = try (vm.hooks.as_argument)(mut vm, a)
+                    let value = try (vm.hooks.argument_value)(mut vm, argument)
+                    if not vm.is_a(value, COMPONENT) {
+                        let shown = try text_of(mut vm, value)
+                        if let ok(json) = parse(shown) {
+                            out.push(Node { contents: Contents.Literal(json) })
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        let one = try like(mut vm, a)
+        out.push(try node_of(vm, one))
+    }
+    return out
+}
+
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;)Lnet/kyori/adventure/text/TranslatableComponent;
+pub fn translatable(vm: mut Vm, key: Ref) -> Ref ! Thrown {
+    return try translated(mut vm, key, NULL, NULL, NULL)
+}
+
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Ljava/lang/String;)Lnet/kyori/adventure/text/TranslatableComponent;
+pub fn translatable_or(vm: mut Vm, key: Ref, fallback: Ref) -> Ref ! Thrown {
+    return try translated(mut vm, key, fallback, NULL, NULL)
+}
+
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TranslatableComponent;
+pub fn translatable_in(vm: mut Vm, key: Ref, look: Ref) -> Ref ! Thrown {
+    return try translated(mut vm, key, NULL, look, NULL)
+}
+
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;[Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Ljava/util/List;)Lnet/kyori/adventure/text/TranslatableComponent;
+pub fn translatable_with(vm: mut Vm, key: Ref, args: Ref) -> Ref ! Thrown {
+    try vm.not_null(args)
+    return try translated(mut vm, key, NULL, NULL, args)
+}
+
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Lnet/kyori/adventure/text/format/Style;[Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Lnet/kyori/adventure/text/format/Style;Ljava/util/List;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;Ljava/util/List;)Lnet/kyori/adventure/text/TranslatableComponent;
+pub fn translatable_in_with(vm: mut Vm, key: Ref, look: Ref, args: Ref) -> Ref ! Thrown {
+    try vm.not_null(args)
+    return try translated(mut vm, key, NULL, look, args)
+}
+
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Ljava/lang/String;[Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TranslatableComponent;
+pub fn translatable_or_with(vm: mut Vm, key: Ref, fallback: Ref, args: Ref) -> Ref ! Thrown {
+    try vm.not_null(args)
+    return try translated(mut vm, key, fallback, NULL, args)
+}
+
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/Component.translatable(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;Ljava/util/Set;)Lnet/kyori/adventure/text/TranslatableComponent;
+pub fn translatable_decorated(vm: mut Vm, key: Ref, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    let t = Translation { key: try vm.text(key) }
+    return try decorated(mut vm, Contents.Translatable(t), color, decorations)
+}
+
+//@ net/kyori/adventure/text/Component.translatable()Lnet/kyori/adventure/text/TranslatableComponent$Builder;
+pub fn translatable_builder(vm: mut Vm) -> Ref {
+    let n = Node { contents: Contents.Translatable(Translation { key: "" }) }
+    return vm.new_with(TRANSLATABLE_COMPONENT_IMPL_BUILDER_IMPL, Data.Chat(Box(n)))
+}
+
+pub fn translation_of(vm: Vm, this: Ref) -> Translation ! Thrown {
+    let n = try node_of(vm, this)
+    return if let Translatable(t) = n.contents { t.copy() } else { Translation { key: "" } }
+}
+
+fn set_translation(vm: mut Vm, this: Ref, t: own Translation) -> Ref ! Thrown {
+    var n = try node_of(vm, this)
+    n.contents = Contents.Translatable(t)
+    return try change(mut vm, this, n)
+}
+
+//@ net/kyori/adventure/text/TranslatableComponent.key()Ljava/lang/String;
+pub fn translation_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try translation_of(vm, this)
+    return vm.new_text(t.key)
+}
+
+//@ net/kyori/adventure/text/TranslatableComponent.fallback()Ljava/lang/String;
+pub fn translation_fallback(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try translation_of(vm, this)
+    return new_maybe_text(mut vm, t.fallback)
+}
+
+//@ net/kyori/adventure/text/TranslatableComponent.args()Ljava/util/List;
+pub fn translation_args(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try translation_of(vm, this)
+    return new_components(mut vm, t.args)
+}
+
+//@ net/kyori/adventure/text/TranslatableComponent.key(Ljava/lang/String;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/TranslatableComponent$Builder.key(Ljava/lang/String;)Lnet/kyori/adventure/text/TranslatableComponent$Builder;
+pub fn set_translation_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    var t = try translation_of(vm, this)
+    t.key = try vm.text(key)
+    given_part(mut vm, this, 0)
+    return try set_translation(mut vm, this, t)
+}
+
+//@ net/kyori/adventure/text/TranslatableComponent.fallback(Ljava/lang/String;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/TranslatableComponent$Builder.fallback(Ljava/lang/String;)Lnet/kyori/adventure/text/TranslatableComponent$Builder;
+pub fn set_translation_fallback(vm: mut Vm, this: Ref, fallback: Ref) -> Ref ! Thrown {
+    var t = try translation_of(vm, this)
+    t.fallback = try maybe_text(vm, fallback)
+    return try set_translation(mut vm, this, t)
+}
+
+//@ net/kyori/adventure/text/TranslatableComponent.arguments([Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/TranslatableComponent.arguments(Ljava/util/List;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/TranslatableComponent.args([Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/TranslatableComponent.args(Ljava/util/List;)Lnet/kyori/adventure/text/TranslatableComponent;
+//@ net/kyori/adventure/text/TranslatableComponent$Builder.arguments([Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TranslatableComponent$Builder;
+//@ net/kyori/adventure/text/TranslatableComponent$Builder.arguments(Ljava/util/List;)Lnet/kyori/adventure/text/TranslatableComponent$Builder;
+//@ net/kyori/adventure/text/TranslatableComponent$Builder.args([Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TranslatableComponent$Builder;
+//@ net/kyori/adventure/text/TranslatableComponent$Builder.args(Ljava/util/List;)Lnet/kyori/adventure/text/TranslatableComponent$Builder;
+pub fn set_translation_args(vm: mut Vm, this: Ref, args: Ref) -> Ref ! Thrown {
+    var t = try translation_of(vm, this)
+    t.args = try argument_nodes(mut vm, args)
+    return try set_translation(mut vm, this, t)
+}
+
+// What a component holds.
+
+//@ net/kyori/adventure/text/TextComponent.content()Ljava/lang/String;
+//@ net/kyori/adventure/text/TextComponent$Builder.content()Ljava/lang/String;
+pub fn get_content(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try node_of(vm, this)
+    return if let Text(t) = n.contents { vm.new_text(t.copy()) } else { vm.new_text("") }
+}
+
+//@ net/kyori/adventure/text/TextComponent.content(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/TextComponent$Builder.content(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent$Builder;
+pub fn set_content(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    var n = try node_of(vm, this)
+    n.contents = Contents.Text(try vm.text(text))
+    return try change(mut vm, this, n)
+}
+
+fn new_components(vm: mut Vm, nodes: List<Node>) -> Ref {
+    var out: List<Ref> = []
+    for n in nodes {
+        out.push(new_component(mut vm, n.copy()))
+    }
+    return vm.new_list(out)
+}
+
+//@ net/kyori/adventure/text/Component.children()Ljava/util/List;
+//@ net/kyori/adventure/text/ComponentBuilder.children()Ljava/util/List;
+pub fn get_children(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try node_of(vm, this)
+    return new_components(mut vm, n.extra)
+}
+
+//@ net/kyori/adventure/text/Component.children(Ljava/util/List;)Lnet/kyori/adventure/text/Component;
+pub fn set_children(vm: mut Vm, this: Ref, all: Ref) -> Ref ! Thrown {
+    var n = try node_of(vm, this)
+    n.extra.clear()
+    for c in try each(mut vm, all) {
+        let one = try like(mut vm, c)
+        n.add(try node_of(vm, one))
+    }
+    return try change(mut vm, this, n)
+}
+
+fn append_node(vm: mut Vm, this: Ref, more: own Node) -> Ref ! Thrown {
+    var n = try node_of(vm, this)
+    n.add(more)
+    return try change(mut vm, this, n)
+}
+
+//@ net/kyori/adventure/text/Component.append(Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/Component.append(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/Component.append(Lnet/kyori/adventure/text/ComponentBuilder;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.append(Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/ComponentBuilder.append(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/ComponentBuilder.append(Lnet/kyori/adventure/text/ComponentBuilder;)Lnet/kyori/adventure/text/ComponentBuilder;
+pub fn append(vm: mut Vm, this: Ref, more: Ref) -> Ref ! Thrown {
+    let one = try like(mut vm, more)
+    let added = try node_of(vm, one)
+    return try append_node(mut vm, this, added)
+}
+
+//@ net/kyori/adventure/text/Component.append([Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/Component.append(Ljava/util/List;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.append([Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/ComponentBuilder.append([Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/ComponentBuilder.append(Ljava/lang/Iterable;)Lnet/kyori/adventure/text/ComponentBuilder;
+pub fn append_all(vm: mut Vm, this: Ref, all: Ref) -> Ref ! Thrown {
+    var n = try node_of(vm, this)
+    for c in try each(mut vm, all) {
+        let one = match like(mut vm, c) {
+            ok(built) => built,
+            err(e) => {
+                // A builder keeps those that came before one that can't be built.
+                if is_builder(vm, this) { _ = try change(mut vm, this, n) }
+                fail e
+            },
+        }
+        n.add(try node_of(vm, one))
+    }
+    return try change(mut vm, this, n)
+}
+
+//@ net/kyori/adventure/text/Component.appendNewline()Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.appendNewline()Lnet/kyori/adventure/text/ComponentBuilder;
+pub fn append_newline(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try append_node(mut vm, this, Node.text("\n"))
+}
+
+//@ net/kyori/adventure/text/Component.appendSpace()Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.appendSpace()Lnet/kyori/adventure/text/ComponentBuilder;
+pub fn append_space(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try append_node(mut vm, this, Node.text(" "))
+}
+
+//@ net/kyori/adventure/text/Component.compact()Lnet/kyori/adventure/text/Component;
+pub fn compact(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try node_of(vm, this)
+    return new_component(mut vm, n.compact(none))
+}
+
+//@ net/kyori/adventure/text/Component.compact(Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/Component;
+pub fn compact_in(vm: mut Vm, this: Ref, style: Ref) -> Ref ! Thrown {
+    let n = try node_of(vm, this)
+    let around: Style? = if style == NULL { none } else { some(try style_of(vm, style)) }
+    return new_component(mut vm, n.compact(around))
+}
+
+//@ net/kyori/adventure/text/ComponentLike.asComponent()Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.build()Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.build()Lnet/kyori/adventure/text/BuildableComponent;
+//@ net/kyori/adventure/text/ComponentBuilder.build()Ljava/lang/Object;
+pub fn build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not is_builder(vm, this) {
+        // A component is its own.
+        try vm.not_null(this)
+        return try like(mut vm, this)
+    }
+    let n = try node_of(vm, this)
+    for (i, problem) in needs(n.contents).enumerate() {
+        if vm.peek_i(this, 0) >> i32.wrap(i) & 1 == 0 {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, String(problem))
+        }
+    }
+    return new_component(mut vm, n)
+}
+
+//@ net/kyori/adventure/util/Buildable.toBuilder()Ljava/lang/Object;
+//@ net/kyori/adventure/text/Component.toBuilder()Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/TextComponent.toBuilder()Lnet/kyori/adventure/text/TextComponent$Builder;
+//@ net/kyori/adventure/text/TranslatableComponent.toBuilder()Lnet/kyori/adventure/text/TranslatableComponent$Builder;
+//@ net/kyori/adventure/text/KeybindComponent.toBuilder()Lnet/kyori/adventure/text/KeybindComponent$Builder;
+//@ net/kyori/adventure/text/ScoreComponent.toBuilder()Lnet/kyori/adventure/text/ScoreComponent$Builder;
+//@ net/kyori/adventure/text/SelectorComponent.toBuilder()Lnet/kyori/adventure/text/SelectorComponent$Builder;
+//@ net/kyori/adventure/text/NBTComponent.toBuilder()Lnet/kyori/adventure/text/NBTComponentBuilder;
+//@ net/kyori/adventure/text/BlockNBTComponent.toBuilder()Lnet/kyori/adventure/text/BlockNBTComponent$Builder;
+//@ net/kyori/adventure/text/EntityNBTComponent.toBuilder()Lnet/kyori/adventure/text/EntityNBTComponent$Builder;
+//@ net/kyori/adventure/text/StorageNBTComponent.toBuilder()Lnet/kyori/adventure/text/StorageNBTComponent$Builder;
+//@ net/kyori/adventure/text/ObjectComponent.toBuilder()Lnet/kyori/adventure/text/ObjectComponent$Builder;
+pub fn to_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try node_of(vm, this)
+    let class = match n.contents {
+        Translatable(_) => TRANSLATABLE_COMPONENT_IMPL_BUILDER_IMPL,
+        Keybind(_) => KEYBIND_COMPONENT_IMPL_BUILDER_IMPL,
+        Score(_, _, _) => SCORE_COMPONENT_IMPL_BUILDER_IMPL,
+        Selector(_, _) => SELECTOR_COMPONENT_IMPL_BUILDER_IMPL,
+        Nbt(t) => match t.source {
+            "block" => BLOCK_NBTCOMPONENT_IMPL_BUILDER_IMPL,
+            "entity" => ENTITY_NBTCOMPONENT_IMPL_BUILDER_IMPL,
+            _ => STORAGE_NBTCOMPONENT_IMPL_BUILDER_IMPL,
+        },
+        Object(_) => OBJECT_COMPONENT_IMPL_BUILDER_IMPL,
+        _ => TEXT_COMPONENT_IMPL_BUILDER_IMPL,
+    }
+    let is_whole = not needs(n.contents).is_empty()
+    let made = vm.new_with(class, Data.Chat(Box(n)))
+    if is_whole {
+        // It was made from one that has all of its parts.
+        vm.put_i(made, 0, 3)
+    }
+    return made
+}
+
+//@ net/kyori/adventure/text/ComponentBuilder.apply(Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/ComponentBuilder;
+pub fn builder_apply(vm: mut Vm, this: Ref, consumer: Ref) -> Ref ! Thrown {
+    try (vm.hooks.accept)(mut vm, consumer, this)
+    return this
+}
+
+// These and `toString` are on the classes themselves, since Java looks for them in `Object` before an
+// interface.
+
+//@ net/kyori/adventure/text/TextComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/VirtualComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/TranslatableComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/KeybindComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/ScoreComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/SelectorComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/BlockNBTComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/EntityNBTComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/StorageNBTComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/ObjectComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/format/StyleImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/event/ClickEvent.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/event/HoverEvent.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/event/HoverEvent$ShowItem.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/event/HoverEvent$ShowEntity.equals(Ljava/lang/Object;)Z
+pub fn chat_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or vm.class_of(this)! != vm.class_of(other)! {
+        return false
+    }
+    return (try node_of(vm, this)) == (try node_of(vm, other))
+}
+
+//@ net/kyori/adventure/text/TextComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/VirtualComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/TranslatableComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/KeybindComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/ScoreComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/SelectorComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/BlockNBTComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/EntityNBTComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/StorageNBTComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/ObjectComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/format/StyleImpl.hashCode()I
+//@ net/kyori/adventure/text/event/ClickEvent.hashCode()I
+//@ net/kyori/adventure/text/event/HoverEvent.hashCode()I
+//@ net/kyori/adventure/text/event/HoverEvent$ShowItem.hashCode()I
+//@ net/kyori/adventure/text/event/HoverEvent$ShowEntity.hashCode()I
+pub fn chat_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try json_of(vm, this)).java_hash()
+}
+
+// Style, on a component, a style or a builder.
+
+//@ net/kyori/adventure/text/Component.style()Lnet/kyori/adventure/text/format/Style;
+pub fn get_style(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    return new_styled(mut vm, STYLE_IMPL, s)
+}
+
+//@ net/kyori/adventure/text/Component.style(Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/Component.style(Lnet/kyori/adventure/text/format/Style$Builder;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.style(Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/ComponentBuilder;
+pub fn set_style(vm: mut Vm, this: Ref, style: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, style)
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.style(Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.style(Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.edit(Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/format/Style;
+pub fn edit_style(vm: mut Vm, this: Ref, consumer: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    let builder = new_styled(mut vm, STYLE_IMPL_BUILDER_IMPL, s)
+    try (vm.hooks.accept)(mut vm, consumer, builder)
+    let edited = try style_of(vm, builder)
+    return try restyled(mut vm, this, edited)
+}
+
+//@ net/kyori/adventure/text/ComponentBuilder.resetStyle()Lnet/kyori/adventure/text/ComponentBuilder;
+pub fn reset_style(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try restyled(mut vm, this, Style())
+}
+
+//@ net/kyori/adventure/text/Component.mergeStyle(Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.mergeStyle(Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.merge(Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.merge(Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/format/Style$Builder;
+pub fn merge_style(vm: mut Vm, this: Ref, that: Ref) -> Ref ! Thrown {
+    let s = (try style_of(vm, that)).over(try style_of(vm, this))
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/format/Style.merge(Lnet/kyori/adventure/text/format/Style;Lnet/kyori/adventure/text/format/Style$Merge$Strategy;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.merge(Lnet/kyori/adventure/text/format/Style;Lnet/kyori/adventure/text/format/Style$Merge$Strategy;)Lnet/kyori/adventure/text/format/Style$Builder;
+pub fn merge_style_by(vm: mut Vm, this: Ref, that: Ref, strategy: Ref) -> Ref ! Thrown {
+    let s = merged(try style_of(vm, this), try style_of(vm, that), try vm.get_i(strategy, 0))
+    return try restyled(mut vm, this, s)
+}
+
+/// `given` put on `mine` as the merge strategy at that place in the enum does.
+pub fn merged(mine: Style, given: Style, strategy: i32) -> Style {
+    return match strategy {
+        0 => given.over(mine),
+        1 => mine.copy(),
+        _ => mine.over(given),
+    }
+}
+
+//@ net/kyori/adventure/text/format/Style.unmerge(Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/format/Style;
+pub fn unmerge_style(vm: mut Vm, this: Ref, that: Ref) -> Ref ! Thrown {
+    let s = (try style_of(vm, this)).without(try style_of(vm, that))
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.applyFallbackStyle(Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/Component;
+pub fn fallback_style(vm: mut Vm, this: Ref, that: Ref) -> Ref ! Thrown {
+    let s = (try style_of(vm, this)).over(try style_of(vm, that))
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.applyFallbackStyle([Lnet/kyori/adventure/text/format/StyleBuilderApplicable;)Lnet/kyori/adventure/text/Component;
+pub fn fallback_style_parts(vm: mut Vm, this: Ref, parts: Ref) -> Ref ! Thrown {
+    let given = try style_from_parts(mut vm, parts)
+    let s = (try style_of(vm, this)).over(given)
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.hasStyling()Z
+pub fn has_styling(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not (try style_of(vm, this)).is_empty()
+}
+
+//@ net/kyori/adventure/text/format/Style.isEmpty()Z
+pub fn style_is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try style_of(vm, this)).is_empty()
+}
+
+//@ net/kyori/adventure/text/format/Style.empty()Lnet/kyori/adventure/text/format/Style;
+pub fn empty_style(vm: mut Vm) -> Ref {
+    return single_of(mut vm, EMPTY_STYLE, STYLE_IMPL, "")
+}
+
+//@ net/kyori/adventure/text/format/Style.style()Lnet/kyori/adventure/text/format/Style$Builder;
+pub fn style_builder(vm: mut Vm) -> Ref {
+    return new_styled(mut vm, STYLE_IMPL_BUILDER_IMPL, Style())
+}
+
+//@ net/kyori/adventure/text/format/Style.style(Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/format/Style;
+pub fn style_built(vm: mut Vm, consumer: Ref) -> Ref ! Thrown {
+    let builder = style_builder(mut vm)
+    try (vm.hooks.accept)(mut vm, consumer, builder)
+    return try build_style(mut vm, builder)
+}
+
+//@ net/kyori/adventure/text/format/Style.style(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style.style(Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/Style;
+pub fn style_of_part(vm: mut Vm, part: Ref) -> Ref ! Thrown {
+    var s = Style()
+    if part != NULL {
+        try add_part(mut vm, mut s, part)
+    }
+    return new_styled(mut vm, STYLE_IMPL, s)
+}
+
+//@ net/kyori/adventure/text/format/Style.style(Lnet/kyori/adventure/text/format/TextColor;[Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style.style(Lnet/kyori/adventure/text/format/TextColor;Ljava/util/Set;)Lnet/kyori/adventure/text/format/Style;
+pub fn style_decorated(vm: mut Vm, color: Ref, decorations: Ref) -> Ref ! Thrown {
+    var s = try style_from_parts(mut vm, decorations)
+    s.color = try color_of(mut vm, color)
+    return new_styled(mut vm, STYLE_IMPL, s)
+}
+
+//@ net/kyori/adventure/text/format/Style.style([Lnet/kyori/adventure/text/format/StyleBuilderApplicable;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style.style(Ljava/lang/Iterable;)Lnet/kyori/adventure/text/format/Style;
+pub fn style_of_parts(vm: mut Vm, parts: Ref) -> Ref ! Thrown {
+    let s = try style_from_parts(mut vm, parts)
+    return new_styled(mut vm, STYLE_IMPL, s)
+}
+
+//@ net/kyori/adventure/text/format/Style.toBuilder()Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/Style.toBuilder()Ljava/lang/Object;
+pub fn style_to_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    return new_styled(mut vm, STYLE_IMPL_BUILDER_IMPL, s)
+}
+
+//@ net/kyori/adventure/text/format/Style$Builder.build()Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.build()Ljava/lang/Object;
+pub fn build_style(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try get_style(mut vm, this)
+}
+
+/// The style of a list of colors, decorations and events.
+pub fn style_from_parts(vm: mut Vm, parts: Ref) -> Style ! Thrown {
+    var s = Style()
+    for p in try each(mut vm, parts) {
+        if p != NULL {
+            try add_part(mut vm, mut s, p)
+        }
+    }
+    return s
+}
+
+/// Applies a `StyleBuilderApplicable`, one of the plugin's own too.
+pub fn add_part(vm: mut Vm, s: mut Style, part: Ref) ! Thrown {
+    if vm.is_a(part, TEXT_COLOR) {
+        s.color = some(try rgb_of(mut vm, part))
+    } else if vm.is_a(part, SHADOW_COLOR) {
+        s.shadow = some(try argb_of(mut vm, part))
+    } else if vm.is_a(part, TEXT_DECORATION) {
+        s.marks[try mark_of(vm, part)] = some(true)
+    } else if vm.is_a(part, TEXT_DECORATION_AND_STATE) {
+        s.marks[usize.wrap(vm.peek_i(part, 0))] = mark_state(vm.peek_i(part, 1))
+    } else if vm.is_a(part, CLICK_EVENT) or vm.is_a(part, HOVER_EVENT) {
+        s = (try style_of(vm, part)).over(s)
+    } else {
+        try vm.not_null(part)
+        let builder = new_styled(mut vm, STYLE_IMPL_BUILDER_IMPL, s.copy())
+        try (vm.hooks.apply_to_style)(mut vm, part, builder)
+        s = try style_of(vm, builder)
+    }
+}
+
+//@ net/kyori/adventure/text/format/Style$Builder.apply(Lnet/kyori/adventure/text/format/StyleBuilderApplicable;)Lnet/kyori/adventure/text/format/Style$Builder;
+pub fn apply_part(vm: mut Vm, this: Ref, part: Ref) -> Ref ! Thrown {
+    try vm.not_null(part)
+    var s = try style_of(vm, this)
+    try add_part(mut vm, mut s, part)
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.color()Lnet/kyori/adventure/text/format/TextColor;
+//@ net/kyori/adventure/text/format/StyleGetter.color()Lnet/kyori/adventure/text/format/TextColor;
+pub fn get_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    return maybe_color(mut vm, s.color)
+}
+
+//@ net/kyori/adventure/text/Component.color(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.color(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.color(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.color(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.color(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_color(vm: mut Vm, this: Ref, color: Ref) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    s.color = try color_of(mut vm, color)
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.colorIfAbsent(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.colorIfAbsent(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.colorIfAbsent(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.colorIfAbsent(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.colorIfAbsent(Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_color_if_absent(vm: mut Vm, this: Ref, color: Ref) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    s.color = s.color ?? (try color_of(mut vm, color))
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.shadowColor()Lnet/kyori/adventure/text/format/ShadowColor;
+//@ net/kyori/adventure/text/format/StyleGetter.shadowColor()Lnet/kyori/adventure/text/format/ShadowColor;
+pub fn get_shadow(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    return if let v = s.shadow { shadow_color(mut vm, v) } else { NULL }
+}
+
+//@ net/kyori/adventure/text/Component.shadowColor(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.shadowColor(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.shadowColor(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.shadowColor(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.shadowColor(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_shadow(vm: mut Vm, this: Ref, color: Ref) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    s.shadow = if color == NULL { none } else { some(try argb_of(mut vm, color)) }
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.shadowColorIfAbsent(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.shadowColorIfAbsent(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.shadowColorIfAbsent(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.shadowColorIfAbsent(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.shadowColorIfAbsent(Lnet/kyori/adventure/util/ARGBLike;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_shadow_if_absent(vm: mut Vm, this: Ref, color: Ref) -> Ref ! Thrown {
+    let had = (try style_of(vm, this)).shadow
+    return if had == none { try set_shadow(mut vm, this, color) } else { this }
+}
+
+//@ net/kyori/adventure/text/Component.hasDecoration(Lnet/kyori/adventure/text/format/TextDecoration;)Z
+//@ net/kyori/adventure/text/format/StyleGetter.hasDecoration(Lnet/kyori/adventure/text/format/TextDecoration;)Z
+pub fn has_decoration(vm: Vm, this: Ref, decoration: Ref) -> bool ! Thrown {
+    return (try style_of(vm, this)).marks[try mark_of(vm, decoration)] ?? false
+}
+
+//@ net/kyori/adventure/text/Component.decoration(Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/TextDecoration$State;
+//@ net/kyori/adventure/text/format/StyleGetter.decoration(Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/TextDecoration$State;
+pub fn get_decoration(vm: mut Vm, this: Ref, decoration: Ref) -> Ref ! Thrown {
+    let mark = (try style_of(vm, this)).marks[try mark_of(vm, decoration)]
+    return state_object(mut vm, mark)
+}
+
+fn set_mark(vm: mut Vm, this: Ref, decoration: Ref, mark: bool?) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    s.marks[try mark_of(vm, decoration)] = mark
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.decorate(Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.decorate(Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.decorate(Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.decorate(Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.decorate(Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn decorate(vm: mut Vm, this: Ref, decoration: Ref) -> Ref ! Thrown {
+    return try set_mark(mut vm, this, decoration, some(true))
+}
+
+//@ net/kyori/adventure/text/ComponentBuilder.decorate([Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style$Builder.decorate([Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.decorate([Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/StyleSetter;
+//@ net/kyori/adventure/text/format/MutableStyleSetter.decorate([Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/format/MutableStyleSetter;
+pub fn decorate_all(vm: mut Vm, this: Ref, decorations: Ref) -> Ref ! Thrown {
+    return try set_decorations(mut vm, this, decorations, true)
+}
+
+//@ net/kyori/adventure/text/ComponentBuilder.decorations(Ljava/util/Set;Z)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/Component.decorations(Ljava/util/Set;Z)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/format/Style.decorations(Ljava/util/Set;Z)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.decorations(Ljava/util/Set;Z)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.decorations(Ljava/util/Set;Z)Lnet/kyori/adventure/text/format/StyleSetter;
+//@ net/kyori/adventure/text/format/MutableStyleSetter.decorations(Ljava/util/Set;Z)Lnet/kyori/adventure/text/format/MutableStyleSetter;
+pub fn set_decorations(vm: mut Vm, this: Ref, decorations: Ref, on: bool) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    for d in try each(mut vm, decorations) {
+        s.marks[try mark_of(vm, d)] = some(on)
+    }
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Z)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Z)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Z)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Z)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Z)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_decoration(vm: mut Vm, this: Ref, decoration: Ref, on: bool) -> Ref ! Thrown {
+    return try set_mark(mut vm, this, decoration, some(on))
+}
+
+//@ net/kyori/adventure/text/Component.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.decoration(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_decoration_state(vm: mut Vm, this: Ref, decoration: Ref, state: Ref) -> Ref ! Thrown {
+    let mark = mark_state(try vm.get_i(state, 0))
+    return try set_mark(mut vm, this, decoration, mark)
+}
+
+//@ net/kyori/adventure/text/Component.decorationIfAbsent(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.decorationIfAbsent(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.decorationIfAbsent(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.decorationIfAbsent(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.decorationIfAbsent(Lnet/kyori/adventure/text/format/TextDecoration;Lnet/kyori/adventure/text/format/TextDecoration$State;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_decoration_if_absent(vm: mut Vm, this: Ref, decoration: Ref, state: Ref) -> Ref ! Thrown {
+    let given = mark_state(try vm.get_i(state, 0))
+    let had = (try style_of(vm, this)).marks[try mark_of(vm, decoration)]
+    return try set_mark(mut vm, this, decoration, had ?? given)
+}
+
+//@ net/kyori/adventure/text/Component.decorations()Ljava/util/Map;
+//@ net/kyori/adventure/text/format/StyleGetter.decorations()Ljava/util/Map;
+pub fn get_decorations(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    let out = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (i, name) in decoration_names().enumerate() {
+        let key = text_decoration(mut vm, name)
+        let state = state_object(mut vm, s.marks[i])
+        _ = try table_put(mut vm, out, key, state)
+    }
+    return out
+}
+
+//@ net/kyori/adventure/text/Component.decorations(Ljava/util/Map;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.decorations(Ljava/util/Map;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.decorations(Ljava/util/Map;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.decorations(Ljava/util/Map;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.decorations(Ljava/util/Map;)Lnet/kyori/adventure/text/format/StyleSetter;
+//@ net/kyori/adventure/text/format/MutableStyleSetter.decorations(Ljava/util/Map;)Lnet/kyori/adventure/text/format/MutableStyleSetter;
+pub fn set_decoration_map(vm: mut Vm, this: Ref, map: Ref) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    for (key, state) in try table_entries(vm, map) {
+        s.marks[try mark_of(vm, key)] = mark_state(try vm.get_i(state, 0))
+    }
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.insertion()Ljava/lang/String;
+//@ net/kyori/adventure/text/format/StyleGetter.insertion()Ljava/lang/String;
+pub fn get_insertion(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    return new_maybe_text(mut vm, s.insertion)
+}
+
+//@ net/kyori/adventure/text/Component.insertion(Ljava/lang/String;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.insertion(Ljava/lang/String;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.insertion(Ljava/lang/String;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.insertion(Ljava/lang/String;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.insertion(Ljava/lang/String;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_insertion(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    s.insertion = try maybe_text(vm, text)
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.font()Lnet/kyori/adventure/key/Key;
+//@ net/kyori/adventure/text/format/StyleGetter.font()Lnet/kyori/adventure/key/Key;
+pub fn get_font(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    return if let f = s.font { try new_key(mut vm, f) } else { NULL }
+}
+
+//@ net/kyori/adventure/text/Component.font(Lnet/kyori/adventure/key/Key;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.font(Lnet/kyori/adventure/key/Key;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.font(Lnet/kyori/adventure/key/Key;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.font(Lnet/kyori/adventure/key/Key;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.font(Lnet/kyori/adventure/key/Key;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_font(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    s.font = if key == NULL { none } else { some(try text_of(mut vm, key)) }
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.clickEvent()Lnet/kyori/adventure/text/event/ClickEvent;
+//@ net/kyori/adventure/text/format/StyleGetter.clickEvent()Lnet/kyori/adventure/text/event/ClickEvent;
+pub fn get_click_event(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    return if let c = s.click { new_click(mut vm, c.copy()) } else { NULL }
+}
+
+//@ net/kyori/adventure/text/Component.clickEvent(Lnet/kyori/adventure/text/event/ClickEvent;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.clickEvent(Lnet/kyori/adventure/text/event/ClickEvent;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.clickEvent(Lnet/kyori/adventure/text/event/ClickEvent;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.clickEvent(Lnet/kyori/adventure/text/event/ClickEvent;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.clickEvent(Lnet/kyori/adventure/text/event/ClickEvent;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_click_event(vm: mut Vm, this: Ref, event: Ref) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    s.click = if event == NULL { none } else { (try style_of(vm, event)).click.copy() }
+    return try restyled(mut vm, this, s)
+}
+
+//@ net/kyori/adventure/text/Component.hoverEvent()Lnet/kyori/adventure/text/event/HoverEvent;
+//@ net/kyori/adventure/text/format/StyleGetter.hoverEvent()Lnet/kyori/adventure/text/event/HoverEvent;
+pub fn get_hover_event(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try style_of(vm, this)
+    return if let h = s.hover { new_hover(mut vm, h.copy()) } else { NULL }
+}
+
+//@ net/kyori/adventure/text/Component.hoverEvent(Lnet/kyori/adventure/text/event/HoverEventSource;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/ComponentBuilder.hoverEvent(Lnet/kyori/adventure/text/event/HoverEventSource;)Lnet/kyori/adventure/text/ComponentBuilder;
+//@ net/kyori/adventure/text/format/Style.hoverEvent(Lnet/kyori/adventure/text/event/HoverEventSource;)Lnet/kyori/adventure/text/format/Style;
+//@ net/kyori/adventure/text/format/Style$Builder.hoverEvent(Lnet/kyori/adventure/text/event/HoverEventSource;)Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/StyleSetter.hoverEvent(Lnet/kyori/adventure/text/event/HoverEventSource;)Lnet/kyori/adventure/text/format/StyleSetter;
+pub fn set_hover_event(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    var s = try style_of(vm, this)
+    s.hover = if source == NULL { none } else { try hover_from(mut vm, source) }
+    return try restyled(mut vm, this, s)
+}
+
+// A `HoverEventSource`: an event, a component to show, or an item, an entity or a plugin's own, which says
+// itself what it shows.
+fn hover_from(vm: mut Vm, source: Ref) -> Hover? ! Thrown {
+    if vm.is_a(source, HOVER_EVENT) {
+        return (try style_of(vm, source)).hover.copy()
+    }
+    if vm.is_a(source, COMPONENT) {
+        let n = try node_of(vm, source)
+        return some(Hover.Text(Box(n)))
+    }
+    let as_it_is = identity(mut vm)
+    let event = try (vm.hooks.as_hover_event)(mut vm, source, as_it_is)
+    return if event == NULL { none } else { (try style_of(vm, event)).hover.copy() }
+}
+
+// Events.
+
+pub fn new_click(vm: mut Vm, click: own Click) -> Ref {
+    return new_styled(mut vm, CLICK_EVENT, Style { click: some(click) })
+}
+
+pub fn new_hover(vm: mut Vm, hover: own Hover) -> Ref {
+    return new_styled(mut vm, HOVER_EVENT, Style { hover: some(hover) })
+}
+
+/// Whether a link can be opened: `http` or `https`, with only what Java's `URI` takes.
+pub fn is_link(url: String) -> bool {
+    let small = url.to_lower_root()
+    if not small.starts_with("http://") and not small.starts_with("https://") {
+        return false
+    }
+    let rest = url[(url.find("//") ?? 0) + 2..].copy()
+    if rest.is_empty() or rest.starts_with("/") {
+        return false
+    }
+    let bytes = rest.to_bytes()
+    var is_after_path = false
+    var has_fragment = false
+    for (i, b) in bytes.enumerate() {
+        if b <= 32 or b == 127 or (b < 128 and "\"<>\\^`\{|\}".contains("{rune(b)}")) {
+            return false
+        }
+        if (b == b'[' or b == b']') and not is_after_path {
+            return false
+        }
+        if b == b'#' and has_fragment {
+            return false
+        }
+        has_fragment = has_fragment or b == b'#'
+        is_after_path = is_after_path or b == b'?' or b == b'#'
+        if b == b'%' and (i + 2 >= bytes.len() or not is_hex(bytes[i + 1]) or not is_hex(bytes[i + 2])) {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_hex(b: u8) -> bool {
+    return (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F')
+}
+
+/// A UUID's two halves as Java writes it.
+pub fn uuid_text(high: i64, low: i64) -> String {
+    let d = "{u64.wrap(high):016x}{u64.wrap(low):016x}"
+    return "{d[..8]}-{d[8..12]}-{d[12..16]}-{d[16..20]}-{d[20..]}"
+}
+
+//@ net/kyori/adventure/text/event/HoverEventSource.asHoverEvent()Lnet/kyori/adventure/text/event/HoverEvent;
+pub fn as_hover_event(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let h = (try hover_from(mut vm, this)) else return NULL
+    return new_hover(mut vm, h.copy())
+}
+
+// Keys.
+
+/// A `Key` from its text, whose namespace is `minecraft` if it has none.
+pub fn new_key(vm: mut Vm, text: String) -> Ref ! Thrown {
+    let (namespace, value) = split_key(text, ":")
+    return try make_key(mut vm, namespace, value)
+}
+
+/// A `Key` of these two.
+pub fn make_key(vm: mut Vm, namespace: String, value: String) -> Ref ! Thrown {
+    let first = vm.new_text(namespace.copy())
+    let second = vm.new_text(value.copy())
+    if let problem = key_problem(namespace, value) {
+        let e = vm.new_throwable(INVALID_KEY_EXCEPTION, problem)
+        vm.put_r(e, WRONG_NAMESPACE, first)
+        vm.put_r(e, WRONG_VALUE, second)
+        fail Thrown.Ex(e)
+    }
+    let made = vm.new_object(KEY_IMPL)
+    vm.put_r(made, 0, first)
+    vm.put_r(made, 1, second)
+    return made
+}
+
+/// The places of an `InvalidKeyException`'s references, after a `Throwable`'s own.
+pub const WRONG_NAMESPACE: usize = 3
+pub const WRONG_VALUE: usize = 4
+
+/// A key's namespace and value in a text with `by` between them, or `minecraft` and the text.
+pub fn split_key(text: String, by: String) -> (String, String) {
+    let at = text.find(by) else return ("minecraft", text.copy())
+    return (if at == 0 { "minecraft" } else { text[..at].copy() }, text[at + by.len()..].copy())
+}
+
+/// Where a key's namespace, or its value, first has what it can't, counted as Java does, or -1 for a
+/// namespace of `..`.
+pub fn wrong_in_key(text: String, is_value: bool) -> i32? {
+    let (at, _) = wrong_and_what(text, is_value) else return none
+    return some(at)
+}
+
+fn wrong_and_what(text: String, is_value: bool) -> (i32, rune)? {
+    if text == ".." and not is_value {
+        return some((-1, '.'))
+    }
+    var at = 0
+    for r in text.runes() {
+        if not in_key(r, is_value) {
+            return some((at, r))
+        }
+        at += 1
+    }
+    return none
+}
+
+/// Whether a key's namespace, or its value, can have it.
+pub fn in_key(r: rune, is_value: bool) -> bool {
+    return (r >= 'a' and r <= 'z') or (r >= '0' and r <= '9') or r == '_' or r == '-' or r == '.' or (is_value and r == '/')
+}
+
+fn key_problem(namespace: String, value: String) -> String? {
+    return problem_in("namespace", namespace, "{namespace}:{value}") ?? problem_in("value", value, "{namespace}:{value}")
+}
+
+fn problem_in(part: str, text: String, key: String) -> String? {
+    let is_value = part == "value"
+    let (at, wrong) = wrong_and_what(text, is_value) else return none
+    if at < 0 {
+        return some("'{text}' is not a valid value for {part}")
+    }
+    let pattern = if is_value { #"[a-z0-9_\-./]+"# } else { #"^(?!\.\.$)[a-z0-9_.-]+$"# }
+    // Java has a character past the first 65536 in two halves, and shows half of one as a question mark.
+    let shown = if u32(wrong) > 0xFFFF { String("?") } else { "{wrong}" }
+    var bytes: List<String> = []
+    for b in shown.to_bytes() {
+        bytes.push("{i8.wrap(b)}")
+    }
+    return some("Non {pattern} character in {part} of Key[{key}] at index {at} ('{shown}', bytes: [{bytes.join(", ")}])")
+}
+
+/// A key's text with its namespace, or `none` if it isn't one.
+pub fn full_key(text: String) -> String? {
+    let (namespace, value) = split_key(text, ":")
+    return if key_problem(namespace, value) == none { some("{namespace}:{value}") } else { none }
+}
+
+//@ net/kyori/adventure/key/Key.key(Ljava/lang/String;)Lnet/kyori/adventure/key/Key;
+pub fn key_from(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let s = try vm.text(text)
+    return try new_key(mut vm, s)
+}
+
+//@ net/kyori/adventure/key/Key.key(Ljava/lang/String;Ljava/lang/String;)Lnet/kyori/adventure/key/Key;
+pub fn key_in(vm: mut Vm, namespace: Ref, value: Ref) -> Ref ! Thrown {
+    let first = try vm.text(namespace)
+    let second = try vm.text(value)
+    return try make_key(mut vm, first, second)
+}
+
+//@ net/kyori/adventure/key/KeyImpl.namespace()Ljava/lang/String;
+pub fn key_namespace(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ net/kyori/adventure/key/KeyImpl.value()Ljava/lang/String;
+pub fn key_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+fn key_text(vm: Vm, this: Ref) -> String ! Thrown {
+    return "{try vm.text(try vm.get_r(this, 0))}:{try vm.text(try vm.get_r(this, 1))}"
+}
+
+//@ net/kyori/adventure/key/KeyImpl.asString()Ljava/lang/String;
+//@ net/kyori/adventure/key/KeyImpl.toString()Ljava/lang/String;
+pub fn key_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try key_text(vm, this)
+    return vm.new_text(s)
+}
+
+/// A key has itself for a key, a `NamespacedKey` too.
+//@ net/kyori/adventure/key/Key.key()Lnet/kyori/adventure/key/Key;
+pub fn key_itself(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+/// A key's namespace and its value, whatever class it is.
+pub fn key_halves(vm: mut Vm, key: Ref) -> (String, String) ! Thrown {
+    try vm.not_null(key)
+    let whole = try (vm.hooks.key_string)(mut vm, key)
+    let text = try vm.text(whole)
+    let at = text.find(":") ?? 0
+    return (text[..at], text[at + 1..])
+}
+
+/// By the value first and then by the namespace.
+//@ net/kyori/adventure/key/Key.compareTo(Lnet/kyori/adventure/key/Key;)I
+pub fn key_compare(vm: mut Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let (its_namespace, its_value) = try key_halves(mut vm, this)
+    let (namespace, value) = try key_halves(mut vm, other)
+    let first = compare_texts(its_value, value)
+    return if first != 0 { first } else { compare_texts(its_namespace, namespace) }
+}
+
+//@ net/kyori/adventure/key/Key.compareTo(Ljava/lang/Object;)I
+pub fn key_compare_any(vm: mut Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let key = try vm.cast(other, ADVENTURE_KEY)
+    return try key_compare(mut vm, this, key)
+}
+
+//@ net/kyori/adventure/key/KeyImpl.equals(Ljava/lang/Object;)Z
+pub fn key_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other or not vm.is_a(other, ADVENTURE_KEY) {
+        return this == other
+    }
+    let mine = try key_text(vm, this)
+    let (namespace, value) = try key_halves(mut vm, other)
+    return mine == "{namespace}:{value}"
+}
+
+//@ net/kyori/adventure/key/KeyImpl.hashCode()I
+pub fn key_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let namespace = try vm.text(try vm.get_r(this, 0))
+    return namespace.java_hash() * 31 + (try vm.text(vm.peek_r(this, 1))).java_hash()
+}
+
+// `Component.join`. A configuration and its builder hold the same, in these places.
+pub const PREFIX: usize = 0
+pub const SUFFIX: usize = 1
+pub const SEPARATOR: usize = 2
+pub const LAST_SEPARATOR: usize = 3
+pub const LAST_IF_SERIAL: usize = 4
+pub const CONVERTOR: usize = 5
+pub const PREDICATE: usize = 6
+pub const PARENT_STYLE: usize = 7
+
+fn join_with(vm: mut Vm, separator: Ref, last: Ref) -> Ref {
+    let made = vm.new_object(JOIN_CONFIGURATION_IMPL)
+    vm.put_r(made, SEPARATOR, separator)
+    vm.put_r(made, LAST_SEPARATOR, last)
+    return made
+}
+
+fn join_with_text(vm: mut Vm, separator: String) -> Ref {
+    let s = new_component(mut vm, Node.text(separator))
+    return join_with(mut vm, s, NULL)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration.builder()Lnet/kyori/adventure/text/JoinConfiguration$Builder;
+pub fn join_builder(vm: mut Vm) -> Ref {
+    return vm.new_object(JOIN_CONFIGURATION_IMPL_BUILDER_IMPL)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration.noSeparators()Lnet/kyori/adventure/text/JoinConfiguration;
+pub fn join_no_separators(vm: mut Vm) -> Ref {
+    return join_with(mut vm, NULL, NULL)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration.newlines()Lnet/kyori/adventure/text/JoinConfiguration;
+pub fn join_newlines(vm: mut Vm) -> Ref {
+    return join_with_text(mut vm, "\n")
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration.spaces()Lnet/kyori/adventure/text/JoinConfiguration;
+pub fn join_spaces(vm: mut Vm) -> Ref {
+    return join_with_text(mut vm, " ")
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration.commas(Z)Lnet/kyori/adventure/text/JoinConfiguration;
+pub fn join_commas(vm: mut Vm, spaces: bool) -> Ref {
+    return join_with_text(mut vm, if spaces { ", " } else { "," })
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration.arrayLike()Lnet/kyori/adventure/text/JoinConfiguration;
+pub fn join_array_like(vm: mut Vm) -> Ref {
+    let made = join_with_text(mut vm, ", ")
+    let open = new_component(mut vm, Node.text("["))
+    let close = new_component(mut vm, Node.text("]"))
+    vm.put_r(made, PREFIX, open)
+    vm.put_r(made, SUFFIX, close)
+    return made
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration.separator(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/JoinConfiguration;
+pub fn join_separator(vm: mut Vm, separator: Ref) -> Ref ! Thrown {
+    let between = try like(mut vm, separator)
+    return join_with(mut vm, between, NULL)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration.separators(Lnet/kyori/adventure/text/ComponentLike;Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/JoinConfiguration;
+pub fn join_separators(vm: mut Vm, separator: Ref, last: Ref) -> Ref ! Thrown {
+    let between = try like(mut vm, separator)
+    let before_last = try like(mut vm, last)
+    return join_with(mut vm, between, before_last)
+}
+
+fn set_join(vm: mut Vm, this: Ref, at: usize, v: Ref) -> Ref ! Thrown {
+    let one = try like(mut vm, v)
+    try vm.set_r(this, at, one)
+    return this
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.prefix(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/JoinConfiguration$Builder;
+pub fn join_set_prefix(vm: mut Vm, this: Ref, v: Ref) -> Ref ! Thrown {
+    return try set_join(mut vm, this, PREFIX, v)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.suffix(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/JoinConfiguration$Builder;
+pub fn join_set_suffix(vm: mut Vm, this: Ref, v: Ref) -> Ref ! Thrown {
+    return try set_join(mut vm, this, SUFFIX, v)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.separator(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/JoinConfiguration$Builder;
+pub fn join_set_separator(vm: mut Vm, this: Ref, v: Ref) -> Ref ! Thrown {
+    return try set_join(mut vm, this, SEPARATOR, v)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.lastSeparator(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/JoinConfiguration$Builder;
+pub fn join_set_last(vm: mut Vm, this: Ref, v: Ref) -> Ref ! Thrown {
+    return try set_join(mut vm, this, LAST_SEPARATOR, v)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.lastSeparatorIfSerial(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/JoinConfiguration$Builder;
+pub fn join_set_last_if_serial(vm: mut Vm, this: Ref, v: Ref) -> Ref ! Thrown {
+    return try set_join(mut vm, this, LAST_IF_SERIAL, v)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.convertor(Ljava/util/function/Function;)Lnet/kyori/adventure/text/JoinConfiguration$Builder;
+pub fn join_set_convertor(vm: mut Vm, this: Ref, v: Ref) -> Ref ! Thrown {
+    try vm.not_null(v)
+    return try set_join(mut vm, this, CONVERTOR, v)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.predicate(Ljava/util/function/Predicate;)Lnet/kyori/adventure/text/JoinConfiguration$Builder;
+pub fn join_set_predicate(vm: mut Vm, this: Ref, v: Ref) -> Ref ! Thrown {
+    try vm.not_null(v)
+    return try set_join(mut vm, this, PREDICATE, v)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.parentStyle(Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/JoinConfiguration$Builder;
+pub fn join_set_parent_style(vm: mut Vm, this: Ref, v: Ref) -> Ref ! Thrown {
+    try vm.not_null(v)
+    return try set_join(mut vm, this, PARENT_STYLE, v)
+}
+
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.build()Lnet/kyori/adventure/text/JoinConfiguration;
+//@ net/kyori/adventure/text/JoinConfiguration$Builder.build()Ljava/lang/Object;
+pub fn join_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(JOIN_CONFIGURATION_IMPL)
+    for i in 0usize..8 {
+        let v = vm.peek_r(this, i)
+        vm.put_r(made, i, v)
+    }
+    return made
+}
+
+//@ net/kyori/adventure/text/Component.join(Lnet/kyori/adventure/text/JoinConfiguration;[Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/Component.join(Lnet/kyori/adventure/text/JoinConfiguration;Ljava/lang/Iterable;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/Component.join(Lnet/kyori/adventure/text/JoinConfiguration$Builder;[Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/Component.join(Lnet/kyori/adventure/text/JoinConfiguration$Builder;Ljava/lang/Iterable;)Lnet/kyori/adventure/text/Component;
+pub fn join(vm: mut Vm, config: Ref, components: Ref) -> Ref ! Thrown {
+    try vm.not_null(config)
+    let all = try each(mut vm, components)
+    let prefix = try maybe_node(vm, vm.peek_r(config, PREFIX))
+    let suffix = try maybe_node(vm, vm.peek_r(config, SUFFIX))
+    let parent = vm.peek_r(config, PARENT_STYLE)
+    let around = if parent == NULL { Style() } else { try style_of(vm, parent) }
+    var out = Node.styled(around)
+    if all.len() < 2 {
+        var only = Node.text("")
+        if let c = all.find(|_| true) {
+            if let n = try joining(mut vm, config, c) {
+                only = n
+            }
+        }
+        if prefix == none and suffix == none {
+            if around.is_empty() {
+                return new_component(mut vm, only)
+            }
+            out.add(only)
+            return new_component(mut vm, out)
+        }
+        var inner = Node.text("")
+        inner.add(prefix ?? Node.text(""))
+        inner.add(only)
+        inner.add(suffix ?? Node.text(""))
+        if around.is_empty() {
+            return new_component(mut vm, inner)
+        }
+        out.add(inner)
+        return new_component(mut vm, out)
+    }
+    let separator = try maybe_node(vm, vm.peek_r(config, SEPARATOR))
+    let last = try maybe_node(vm, vm.peek_r(config, LAST_SEPARATOR))
+    let serial = try maybe_node(vm, vm.peek_r(config, LAST_IF_SERIAL))
+    out.add(prefix ?? Node.text(""))
+    var seen = 0
+    for (i, c) in all.enumerate() {
+        if let n = try joining(mut vm, config, c) {
+            out.add(n)
+            seen += 1
+            // The separator before the last one can be another, and another again after two.
+            var between = Node.text("")
+            if i + 2 < all.len() {
+                between = separator.copy() ?? between
+            } else if i + 2 == all.len() {
+                let serial_one = if seen > 1 { serial.copy() } else { none }
+                between = serial_one ?? last.copy() ?? separator.copy() ?? between
+            }
+            out.add(between)
+        }
+    }
+    out.add(suffix ?? Node.text(""))
+    return new_component(mut vm, out)
+}
+
+// One of the components to join, converted, or `none` if the predicate leaves it out.
+fn joining(vm: mut Vm, config: Ref, c: Ref) -> Node? ! Thrown {
+    try vm.not_null(c)
+    let predicate = vm.peek_r(config, PREDICATE)
+    if predicate != NULL {
+        if (try (vm.hooks.test_one)(mut vm, predicate, c)) == 0 {
+            return none
+        }
+    }
+    let convertor = vm.peek_r(config, CONVERTOR)
+    let converted = if convertor == NULL { c } else { try (vm.hooks.apply)(mut vm, convertor, c) }
+    let one = try like(mut vm, converted)
+    return some(try node_of(vm, one))
+}
+
+// Nobody, whom Java sends things to so that nothing happens.
+
+//@ net/kyori/adventure/audience/Audience.empty()Lnet/kyori/adventure/audience/Audience;
+pub fn empty_audience(vm: mut Vm) -> Ref {
+    return vm.single(EMPTY_AUDIENCE)
+}

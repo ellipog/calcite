@@ -189,6 +189,7 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `item_make(item, count, components)` | 用 `item`（物品的注册表条目）构建一个数量为 `count` 的堆叠，并带上 `components`：一个数据组件补丁复合标签，格式与堆叠的 `components` 相同，ID 前加 `!` 表示移除该组件；不带组件时传入空字节。以 NBT 形式返回该堆叠，格式与 `inventory_set` 接受的相同。堆叠按原版检查由命令物品参数构建的堆叠的方式检查：每个组件按其编解码器检查，数量须在 1 到物品的最大堆叠数量之间。 | 条目不是物品时返回 `bad_handle`。空气、数量不在 1 到最大堆叠数量之间、组件类型不存在、值不被其编解码器接受、插件组件只发送而不保存、`custom_data` 设置了 `"calcite:item"`、堆叠的 NBT 超过 2 MiB，或 `components` 不是复合标签时返回 `bad_argument`。`components` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时（如在 `on_load` 中）返回 `wrong_phase`。 |
 | `item_component(stack, component)` | 根据组件类型的注册表条目，以 NBT 形式返回堆叠的某个数据组件：堆叠自身的值，否则为物品的默认值。两者都没有时，或堆叠为空时，返回空字节。 | 条目不是组件类型时返回 `bad_handle`。堆叠无法读取为堆叠时返回 `bad_argument`。`stack` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时返回 `wrong_phase`。 |
+| `item_parse(text)` | 读取按命令写法书写的物品，如 `minecraft:stick[max_stack_size=5]`，返回 NBT 复合标签：`item` 是数量为一的堆叠，`read` 是该物品在文本中占用的 UTF-16 单元数。物品之后的内容不会读取。文本不是物品时只有 `error`，用英文说明错误所在。 | 文本过长时返回 `bad_argument`。世界尚未加载注册表时返回 `wrong_phase`。 |
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -205,7 +206,7 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | 调用成功后打开界面，并返回其物品栏，供在同一调用中用 `inventory_set` 填充。`menu` 是 `minecraft:generic_9x1` 至 `minecraft:generic_9x6`（9 到 54 个槽位）、`minecraft:anvil`（3 个）或 `minecraft:hopper`（5 个）。`title` 是文本组件。 | 其他菜单返回 `unsupported`。不是菜单的条目返回 `bad_handle`。在 `"container_open"` 或 `"container_close"` 处理函数中返回 `denied`。标题有问题时返回 `bad_layout` 或 `bad_argument`。 |
+| `inventory_open_virtual(player, menu, title)` | 调用成功后打开界面，并返回其物品栏，供在同一调用中用 `inventory_set` 填充。`menu` 是 `minecraft:generic_9x1` 至 `minecraft:generic_9x6`（9 到 54 个槽位）、`minecraft:anvil`（3 个）或 `minecraft:hopper`（5 个）。`title` 是文本组件。 | 其他菜单返回 `unsupported`。不是菜单的条目返回 `bad_handle`。在 `"container_open"`、`"container_closing"` 或 `"container_close"` 处理函数中返回 `denied`。标题有问题时返回 `bad_layout` 或 `bad_argument`。 |
 | `inventory_track_virtual(inventory, key)` | 在同一调用中，请求接收该界面的 `"virtual_menu"` 事件，并返回其视图编号。`key` 是插件自选的数字，用来区分自己的菜单。 | 键为负数时返回 `bad_argument`。已在跟踪时返回 `conflict`。界面属于其他插件时返回 `denied`。 |
 | `inventory_set_virtual_interactive(inventory, put, take)` | 在同一调用中，开始跟踪界面之后，允许玩家向某些槽位放入物品，并从某些槽位取出物品。`put` 和 `take` 中每个槽位占一位，最低位对应槽位 0。 | 尚未跟踪时返回 `conflict`。铁砧返回 `unsupported`。有超出最后一个槽位的位时返回 `bad_argument`。界面属于其他插件或已经打开时返回 `denied`。 |
 | `inventory_edit_virtual(player, view)` | 返回已打开界面的槽位副本，供用 `inventory_set` 更改。调用成功后，所有槽位一次性更改。 | 该界面已不再打开时返回 `stale_handle`。界面属于其他插件时返回 `denied`。有编辑或关闭正在等待时返回 `conflict`。 |
@@ -266,6 +267,82 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 它申请 `commands`、`events`、`persistence`、`virtual` 和 `world_write`。[事件](events.md#blocks-items-and-inventories)进一步说明了各个阶段，以及 `"inventory_click"` 如何先一步阻止点击。如果客户端在看到第一次点击的结果之前又发送了第二次点击，第二次点击不会传给插件：服务器会改为重新发送界面。
 
 要让玩家在这样的界面中存放物品，请在 `inventory_track_virtual` 之后调用 `inventory_set_virtual_interactive`。对于箱子的前两行，`put` 和 `take` 都是 `(1u64 << 18) - 1`，其余槽位仍是按钮。物品在其中的移动方式与箱子相同，每次点击后都会触发 `"virtual_menu"`，并带有点击后的槽位。这些槽位中的物品属于插件，因此请在每次点击时保存。关闭界面只会把光标上的物品还给玩家，`closed` 会再次给出这些槽位。
+
+## 在任何容器上打开菜单 {#menus-over-anything}
+
+[服务器作用域](calling-the-host.md)中的调用可以在任何有槽位的对象上打开菜单：玩家的物品栏或末影箱、世界中的箱子，或插件自己创建的槽位。它是普通菜单，点击会移动物品，打开同一个菜单的玩家共享其内容，`"container_open"` 处理函数可以阻止它。`/bin` 打开一个所有人都能放东西的箱子：
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+它请求 `commands`、`world_write` 和 `whole_world`。 最后一名玩家关闭后，里面的物品就会消失。`"container_close"` 带有这些槽位，供需要保存它们的插件使用。
+
+| 调用 | 作用 |
+| --- | --- |
+| `menu_open`、`menu_close` | 在调用返回时打开菜单，以及关闭玩家打开着的菜单。铁砧、工作台等自行工作的菜单不需要对应任何对象，商人的菜单则使用 `offers`。 |
+| `menu_leave` | 关闭菜单但不通知客户端，客户端会一直显示到下一个菜单打开。鼠标指针保持原位。 |
+| `menu_info` | 玩家打开着的菜单。 |
+| `menu_set_title`、`menu_refresh` | 更改标题，以及将菜单内容重新发送给玩家。 |
+| `menu_property`、`menu_set_property` | 菜单显示的数值，例如铁砧的花费。 |
+| `menu_set_offers` | 插件打开的商人菜单所出售的内容。 |
+| `inventory_find`、`inventory_read` | 任何拥有物品栏的对象的物品栏，以及一次读取其全部槽位。同一次调用中放置的容器也可以放入物品。 |
+| `container_revision` | 插件的容器自上次查看后是否有变化。 |
+| `player_select_slot` | 让玩家手持快捷栏的另一个槽位。 |
+| `player_cooldown`、`player_set_cooldown` | 玩家还要多久才能再次使用某物品。 |
+| `item_upgrade` | 将旧版本游戏保存的物品转换为当前版本的格式。 |
+| `item_to_packet`、`item_from_packet` | 物品在发给客户端的数据包中的形式，供自己读写数据包的插件使用。 |
+| `tag_entries` | 标签中的内容，例如所有原木。 |
+
+以下事件在菜单或物品发生变化之前触发，处理函数可以阻止或更改它：
+
+| 事件 | 时机 |
+| --- | --- |
+| `"menu_drag"`、`"creative_slot"`、`"trade_select"` | 玩家拖过多个槽位、在创造模式下将物品放入槽位，或选择商人的交易。 |
+| `"menu_result"` | 合成格、铁砧、砂轮或锻造台做出了物品。 |
+| `"container_closing"` | 菜单即将关闭，里面的物品都还在。处理函数取走的物品归插件所有。 |
+| `"inventory_close"`、`"swap_hands"` | 玩家关闭自己的物品栏，或交换双手的物品。 |
+| `"item_damage"`、`"item_break"`、`"item_mend"` | 物品磨损、损坏，或被经验修复。 |
+| `"item_move"`、`"hopper_pickup"` | 漏斗、投掷器或合成器移动物品，或漏斗从地上拾取物品。 |
+| `"furnace_burn"`、`"furnace_start"`、`"furnace_smelt"`、`"furnace_extract"` | 熔炉点燃燃料、开始烧制物品、烧制完成，或玩家取出成品。 |
+| `"brew_fuel"` | 酿造台消耗烈焰粉。 |
+| `"enchant_offers"`、`"enchant_item"` | 附魔台显示选项，或玩家选择其中一项。 |
+
+## 服务器运行时的配方 {#recipes-while-the-server-runs}
+
+[注册表](registries.md)在插件加载时添加配方。服务器作用域中的调用之后也可以更改配方，每名玩家的配方书会随之更新。更改会持续到服务器停止或数据包重新加载。
+
+| 调用 | 作用 |
+| --- | --- |
+| `recipe_add`、`recipe_remove` | 添加一个以数据包格式编写的配方，或移除任意配方。 |
+| `recipe_reset` | 恢复为数据包自带的配方。 |
+| `brew_mix_add`、`brew_mix_remove`、`brew_mix_reset` | 为酿造台添加一种混合方式、移除一种，或全部移除。混合方式可以通过 `brew_mix` 事件就每个物品堆叠询问插件。 |
+| `recipe_names`、`recipe_read` | 所有配方的 ID，以及其中一个配方。 |
+| `recipe_match` | 一组物品能合成什么。 |
+| `recipe_book_read`、`recipe_book_change` | 玩家已知的配方。 |
 
 ## 发放完整礼包 {#giving-a-whole-kit}
 

@@ -189,6 +189,7 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `item_make(item, count, components)` | アイテムのレジストリエントリ `item` から、個数 `count` のスタックを `components` 付きで作ります。`components` はデータコンポーネントのパッチの複合タグで、スタックの `components` と同じ形です。ID の前の `!` はそのコンポーネントを取り除きます。パッチがなければ空のバイト列を渡します。スタックを `inventory_set` が受け取る NBT で返します。スタックはバニラがコマンドのアイテム引数から作るスタックと同じように検証されます：各コンポーネントをコーデックで、個数を 1 からアイテムの最大スタック数までで。 | アイテムでないエントリは `bad_handle`。空気、1 から最大スタック数の外の個数、存在しないコンポーネントの種類、コーデックが受け付けない値、送信だけで保存されないプラグインのコンポーネント、`"calcite:item"` を設定する `custom_data`、NBT で 2 MiB を超えるスタック、複合タグでない `components` は `bad_argument`。`components` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前（`on_load` の中など）は `wrong_phase`。 |
 | `item_component(stack, component)` | コンポーネントの種類のレジストリエントリから、スタックのデータコンポーネントの 1 つを NBT で返します。スタック自身の値、なければアイテムの既定値です。どちらにもない場合と空のスタックでは空のバイト列。 | コンポーネントの種類でないエントリは `bad_handle`。スタックとして読めないスタックは `bad_argument`。`stack` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前は `wrong_phase`。 |
+| `item_parse(text)` | `minecraft:stick[max_stack_size=5]` のようにコマンドと同じ書き方のアイテムを読み、NBT コンパウンドで返します。`item` は 1 個のスタック、`read` はテキストのうちアイテムが占める UTF-16 単位の数です。アイテムより後ろは読みません。アイテムでないテキストでは `error` だけがあり、何が間違っているかを英語で示します。 | 長すぎるテキストは `bad_argument`。ワールドのレジストリが揃う前は `wrong_phase`。 |
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -205,7 +206,7 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | 呼び出しが成功した後に画面を開き、そのインベントリを返します。中身は同じ呼び出しの中で `inventory_set` を使って入れます。`menu` は `minecraft:generic_9x1` から `minecraft:generic_9x6`（9 から 54 スロット）、`minecraft:anvil`（3）、`minecraft:hopper`（5）のいずれかです。`title` はテキストコンポーネントです。 | ほかのメニューは `unsupported`。メニューでないものは `bad_handle`。`"container_open"` か `"container_close"` のハンドラーの中では `denied`。タイトルについては `bad_layout` か `bad_argument`。 |
+| `inventory_open_virtual(player, menu, title)` | 呼び出しが成功した後に画面を開き、そのインベントリを返します。中身は同じ呼び出しの中で `inventory_set` を使って入れます。`menu` は `minecraft:generic_9x1` から `minecraft:generic_9x6`（9 から 54 スロット）、`minecraft:anvil`（3）、`minecraft:hopper`（5）のいずれかです。`title` はテキストコンポーネントです。 | ほかのメニューは `unsupported`。メニューでないものは `bad_handle`。`"container_open"`、`"container_closing"`、`"container_close"` のハンドラーの中では `denied`。タイトルについては `bad_layout` か `bad_argument`。 |
 | `inventory_track_virtual(inventory, key)` | 同じ呼び出しの中で、この画面についての `"virtual_menu"` イベントを要求し、そのビュー番号を返します。`key` は、プラグインが自分のメニューを区別するために決める数値です。 | 負の `key` は `bad_argument`。すでに追跡しているときは `conflict`。ほかのプラグインの画面は `denied`。 |
 | `inventory_set_virtual_interactive(inventory, put, take)` | 同じ呼び出しの中で、画面の追跡を始めた後に、プレイヤーがアイテムを入れられるスロットと取り出せるスロットを決めます。`put` と `take` にはスロットごとに 1 ビットがあり、最下位がスロット 0 です。 | 追跡していないときは `conflict`。金床は `unsupported`。最後のスロットより先のビットは `bad_argument`。ほかのプラグインの画面と、すでに開いている画面は `denied`。 |
 | `inventory_edit_virtual(player, view)` | 開いている画面のスロットのコピー。`inventory_set` で変更します。変更は、呼び出しが成功した後にすべて同時に反映されます。 | その画面がもう開いていなければ `stale_handle`。ほかのプラグインの画面は `denied`。編集か閉じる操作が待機中のときは `conflict`。 |
@@ -266,6 +267,82 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 このプラグインは `commands`、`events`、`persistence`、`virtual`、`world_write` を要求します。フェーズの詳細と、`"inventory_click"` で先にクリックを止める方法は、[イベント](events.md#blocks-items-and-inventories)で説明しています。1 回目のクリックの結果がクライアントに届く前に送られた 2 回目のクリックは、プラグインに渡されません：サーバーは代わりに画面を再送します。
 
 このような画面にプレイヤーがアイテムを入れられるようにするには、`inventory_track_virtual` の後に `inventory_set_virtual_interactive` を呼び出します。チェストの上 2 行なら `put` も `take` も `(1u64 << 18) - 1` で、ほかのスロットはボタンのままです。アイテムはチェストと同じように動き、クリックのたびに、その結果のスロットとともに `"virtual_menu"` が届きます。これらのスロットのアイテムはプラグインのものなので、クリックのたびに保存してください。画面を閉じたときプレイヤーに戻るのはカーソル上のものだけで、`closed` にはもう一度スロットの内容が入ります。
+
+## 何にでも開けるメニュー {#menus-over-anything}
+
+[サーバースコープ](calling-the-host.md)の呼び出しでは、スロットを持つものなら何の上にでもメニューを開けます。プレイヤーのインベントリやエンダーチェスト、ワールドのチェスト、プラグインが作ったスロットなどです。普通のメニューなので、クリックするとアイテムが動き、同じものを開いたプレイヤーは中身を共有し、`"container_open"` のハンドラーで止められます。`/bin` は、だれでも物を入れられるチェストを開きます。
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+このプラグインは `commands`、`world_write`、`whole_world` を要求します。 中身は、最後のプレイヤーが閉じると消えます。残しておくプラグインのために、`"container_close"` にはスロットが入っています。
+
+| 呼び出し | 内容 |
+| --- | --- |
+| `menu_open`、`menu_close` | 呼び出しが終わるとメニューを開きます。また、プレイヤーが開いているものを閉じます。金床や作業台のようにそれだけで動くメニューには、開く対象は要りません。商人のメニューには `offers` を渡します。 |
+| `menu_leave` | クライアントに知らせずにメニューを閉じます。次のメニューが開くまで表示されたままで、マウスポインターの位置も変わりません。 |
+| `menu_info` | プレイヤーが開いているメニュー。 |
+| `menu_set_title`、`menu_refresh` | タイトルを変えます。また、中身をすべてプレイヤーに送り直します。 |
+| `menu_property`、`menu_set_property` | 金床のコストなど、メニューが表示する数値。 |
+| `menu_set_offers` | プラグインが開いた商人のメニューで売るもの。 |
+| `inventory_find`、`inventory_read` | インベントリを持つものすべてのインベントリと、その全スロットを1回で読む呼び出し。同じ呼び出しで置いたコンテナーにもアイテムを入れられます。 |
+| `container_revision` | プラグインのコンテナが前に見たときから変わったかどうか。 |
+| `player_select_slot` | プレイヤーにホットバーの別のスロットを持たせます。 |
+| `player_cooldown`、`player_set_cooldown` | プレイヤーがアイテムをまた使えるようになるまでの時間。 |
+| `item_upgrade` | 古いバージョンのゲームが保存したアイテムを、このバージョンの形にしたもの。 |
+| `item_to_packet`、`item_from_packet` | クライアントへのパケットの中での形のアイテム。自分でパケットを読み書きするプラグインのためのもの。 |
+| `tag_entries` | すべての原木など、タグの中身。 |
+
+次のイベントは、メニューやアイテムに何かが起こる前に届き、ハンドラーで止めたり変えたりできます。
+
+| イベント | いつ |
+| --- | --- |
+| `"menu_drag"`、`"creative_slot"`、`"trade_select"` | プレイヤーがスロットの上をドラッグするとき、クリエイティブモードでスロットにアイテムを置くとき、商人の取引を選ぶとき。 |
+| `"menu_result"` | クラフトのマス、金床、砥石、鍛冶台が何かを作ったとき。 |
+| `"container_closing"` | メニューが中身をすべて残したまま閉じる直前。ハンドラーが取り出したものはプラグインのものになる。 |
+| `"inventory_close"`、`"swap_hands"` | プレイヤーが自分のインベントリを閉じるとき、両手の持ち物を入れ替えるとき。 |
+| `"item_damage"`、`"item_break"`、`"item_mend"` | アイテムが傷むとき、壊れるとき、経験値で修理されるとき。 |
+| `"item_move"`、`"hopper_pickup"` | ホッパー、ドロッパー、クラフターがアイテムを動かすとき、ホッパーが地面から拾うとき。 |
+| `"furnace_burn"`、`"furnace_start"`、`"furnace_smelt"`、`"furnace_extract"` | かまどが燃料に火をつけるとき、アイテムを焼き始めるとき、焼き終わるとき、プレイヤーができたものを取るとき。 |
+| `"brew_fuel"` | 醸造台がブレイズパウダーを使うとき。 |
+| `"enchant_offers"`、`"enchant_item"` | エンチャントテーブルが選択肢を示すとき、プレイヤーがその1つを選ぶとき。 |
+
+## サーバーの動作中のレシピ {#recipes-while-the-server-runs}
+
+[レジストリ](registries.md)では、プラグインの読み込み時にレシピを追加します。サーバースコープの呼び出しなら後からも変えられ、各プレイヤーのレシピブックにも反映されます。変更は、サーバーが止まるかデータパックが再読み込みされるまで続きます。
+
+| 呼び出し | 内容 |
+| --- | --- |
+| `recipe_add`、`recipe_remove` | データパックと同じ形で書いたレシピを追加します。また、どのレシピでも取り除けます。 |
+| `recipe_reset` | データパックのレシピに戻します。 |
+| `brew_mix_add`、`brew_mix_remove`、`brew_mix_reset` | 醸造台の調合を追加する、1つを取り除く、またはすべて取り除きます。調合は`brew_mix`イベントでスタックごとにプラグインへ尋ねることもできます。 |
+| `recipe_names`、`recipe_read` | すべてのレシピのIDと、そのうちの1つ。 |
+| `recipe_match` | 並べたアイテムからできるもの。 |
+| `recipe_book_read`、`recipe_book_change` | プレイヤーが知っているレシピ。 |
 
 ## キットをまとめて渡す {#giving-a-whole-kit}
 

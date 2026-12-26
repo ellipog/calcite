@@ -1,0 +1,247 @@
+// Minecraft's own classes, as plugins reach them from Bukkit's objects, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boss_bars
+import jrt.classes.{BAR_COLOR, BAR_STYLE, CLIENTBOUND_CLEAR_TITLES_PACKET, CLIENTBOUND_OPEN_SCREEN_PACKET, CLIENTBOUND_SET_ACTION_BAR_TEXT_PACKET, CLIENTBOUND_SET_SUBTITLE_TEXT_PACKET, CLIENTBOUND_SET_TITLES_ANIMATION_PACKET, CLIENTBOUND_SET_TITLE_TEXT_PACKET, CLIENTBOUND_SYSTEM_CHAT_PACKET, CLIENTBOUND_TAB_LIST_PACKET, INVENTORY_MENU, JAVA_PLUGIN, MINECRAFT_ENTITY, MINECRAFT_LIVING_ENTITY, OBJECT_ARRAY, SERVER_PLAYER}
+import jrt.enums_bukkit.{known}
+import jrt.inventories
+import jrt.menus
+import jrt.minecraft_boss as mc_boss
+import jrt.minecraft_handles as handles
+import jrt.minecraft_menus as mc_menus
+import jrt.minecraft_network as network
+import jrt.minecraft_shown as shown
+import jrt.minecraft_text as mc_text
+import jrt.outside.{Uuid}
+import jrt.player_list
+import jrt.players.{forget, player_ref, uuid_of}
+import jrt.plugins
+import jrt.vm.{MESSAGE, Vm}
+
+const PLUGIN_YML: str = ##"
+    name: Packets
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    var failed: usize = 0
+    // One run tells of all that's wrong in any of them.
+    let parts: List<(str, fn(mut List<String>))> = [
+        ("handles_of_players", handles_of_players),
+        ("a_menu_with_another_title", a_menu_with_another_title),
+        ("texts_over_the_game", texts_over_the_game),
+        ("what_is_over_the_list", what_is_over_the_list),
+        ("a_bars_title", a_bars_title),
+    ]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            println("{name}: {f}")
+        }
+        failed += faults.len()
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("minecraft: all passed")
+}
+
+fn server() -> (Vm, Ref, Ref) {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let ann = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let bob = vm.host.add_player("Bob", 10.0, 70.0, 10.0)
+    vm.host.packets.entries.insert("menu minecraft:generic_9x3", 2)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    let a = player_ref(mut vm, ann)
+    let b = player_ref(mut vm, bob)
+    return (vm, a, b)
+}
+
+// What an exception says, with its class.
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return "{vm.class_name(vm.class_of(o)!)}: {vm.text(vm.peek_r(o, MESSAGE))!}"
+}
+
+/// One object for as long as Bukkit's, whichever way it's asked for.
+fn handles_of_players(faults: mut List<String>) {
+    let (made_vm, ann, bob) = server()
+    var vm = made_vm
+    let a = handles.get_handle(mut vm, ann)!
+    let b = handles.get_handle(mut vm, bob)!
+    want(mut faults, vm.class_of(a)! == SERVER_PLAYER and vm.is_a(a, MINECRAFT_LIVING_ENTITY) and vm.is_a(a, MINECRAFT_ENTITY), "a player's class")
+    want(mut faults, a != b and handles.get_handle(mut vm, ann)! == a, "one for each")
+    let c = handles.connection(mut vm, a)!
+    let line = network.network(mut vm, c)!
+    want(mut faults, network.packet_listener(mut vm, line)! == c, "whose connection hears its packets")
+    want(mut faults, handles.connection(mut vm, a)! == c and handles.connection(mut vm, b)! != c, "and one connection")
+    if let ok(_) = handles.get_handle(mut vm, NULL) { faults.push("a handle of null") }
+}
+
+fn body(vm: Vm, at: usize) -> (Uuid, i32, String) {
+    let (who, id, bytes) = vm.host.packets.sent[at].copy()
+    return (who, id, bytes.map(|b| "{b:02x}").join(""))
+}
+
+/// What crazycrates does to a menu that's open.
+fn a_menu_with_another_title(faults: mut List<String>) {
+    let (made_vm, ann, _) = server()
+    var vm = made_vm
+    let who = uuid_of(vm, ann)!
+    let player = handles.get_handle(mut vm, ann)!
+    let theirs = mc_menus.container_menu(mut vm, player)!
+    want(mut faults, vm.class_of(theirs)! == INVENTORY_MENU and mc_menus.container_id(vm, theirs)! == 0, "their own inventory's")
+    let title = vm.new_text("First")
+    let inventory = inventories.create_named(mut vm, NULL, 27, title)!
+    _ = menus.open_inventory(mut vm, ann, inventory)!
+    let menu = mc_menus.container_menu(mut vm, player)!
+    let id = mc_menus.container_id(vm, menu)!
+    want(mut faults, id != 0 and menu != theirs and mc_menus.container_menu(mut vm, player)! == menu, "the menu {id}")
+
+    let kind = mc_menus.type_for_inventory(mut vm, inventory)!
+    let json = vm.new_text("\{\"text\":\"Hi\",\"color\":\"red\"\}")
+    let text = mc_text.from_json(mut vm, json)!
+    let packet = vm.new_object(CLIENTBOUND_OPEN_SCREEN_PACKET)
+    mc_menus.new_open_screen(mut vm, packet, id, kind, text)!
+    let connection = handles.connection(mut vm, player)!
+    handles.send(mut vm, connection, packet)!
+    vm.host.bags.done.clear()
+    mc_menus.send_all(mut vm, menu)!
+    let (to, number, bytes) = body(vm, 0)
+    // The menu's number, its type's, and a compound of two strings.
+    want(mut faults, to == who and number == 61 and bytes.starts_with("{id:02x}020a08") and bytes.contains("000474657874") and bytes.contains("00024869") and bytes.ends_with("00"), "{number} {bytes}")
+    want(mut faults, vm.host.bags.done == ["resend {who.text()}"], "{vm.host.bags.done}")
+
+    // Nothing's sent of a menu that's closed, and another has another number.
+    menus.close_inventory(mut vm, ann)!
+    vm.host.bags.done.clear()
+    mc_menus.send_all(mut vm, menu)!
+    want(mut faults, vm.host.bags.done.is_empty(), "{vm.host.bags.done}")
+    want(mut faults, mc_menus.container_id(vm, mc_menus.container_menu(mut vm, player)!)! == 0, "back to their own")
+
+    want(mut faults, mc_text.from_json(mut vm, NULL)! == NULL, "no text of nothing")
+    let ours = mc_text.as_adventure(vm, text)!
+    let and_back = mc_text.as_vanilla(mut vm, ours)
+    want(mut faults, ours != NULL and mc_text.as_adventure(vm, and_back)! == ours and mc_text.as_adventure(vm, NULL)! == NULL, "Paper's own way from the one to the other")
+    let broken = vm.new_text("\{")
+    if let err(e) = mc_text.from_json(mut vm, broken) { want(mut faults, not why(mut vm, e).is_empty(), "check 8 of it") } else { faults.push("a text that isn't one") }
+    forget(mut vm, ann, none, 0)
+    handles.send(mut vm, connection, packet)!
+    if let ok = handles.send(mut vm, connection, NULL) { faults.push("nothing was sent") }
+}
+
+/// The packets with a text, a title's times, and the one that takes it away.
+fn texts_over_the_game(faults: mut List<String>) {
+    let (made_vm, ann, _) = server()
+    var vm = made_vm
+    let player = handles.get_handle(mut vm, ann)!
+    let connection = handles.connection(mut vm, player)!
+    let json = vm.new_text("\"Hi\"")
+    let text = mc_text.from_json(mut vm, json)!
+    // A string's tag without a name, two letters long.
+    let hi = "0800024869"
+
+    let chat = vm.new_object(CLIENTBOUND_SYSTEM_CHAT_PACKET)
+    shown.new_system_chat(mut vm, chat, text, false)!
+    let over = vm.new_object(CLIENTBOUND_SYSTEM_CHAT_PACKET)
+    shown.new_system_chat(mut vm, over, text, true)!
+    let bar = vm.new_object(CLIENTBOUND_SET_ACTION_BAR_TEXT_PACKET)
+    shown.new_action_bar(mut vm, bar, text)!
+    let title = vm.new_object(CLIENTBOUND_SET_TITLE_TEXT_PACKET)
+    shown.new_title(mut vm, title, text)!
+    let subtitle = vm.new_object(CLIENTBOUND_SET_SUBTITLE_TEXT_PACKET)
+    shown.new_subtitle(mut vm, subtitle, text)!
+    let times = vm.new_object(CLIENTBOUND_SET_TITLES_ANIMATION_PACKET)
+    shown.new_title_times(mut vm, times, 1, 300, -1)
+    let away = vm.new_object(CLIENTBOUND_CLEAR_TITLES_PACKET)
+    shown.new_clear_titles(mut vm, away, true)
+    let list = vm.new_object(CLIENTBOUND_TAB_LIST_PACKET)
+    shown.new_tab_list(mut vm, list, text, text)!
+
+    let wanted: List<(Ref, i32, String)> = [
+        (chat, 125, "{hi}00"),
+        (over, 125, "{hi}01"),
+        (bar, 90, "{hi}"),
+        (title, 117, "{hi}"),
+        (subtitle, 115, "{hi}"),
+        (times, 118, "000000010000012cffffffff"),
+        (away, 15, "01"),
+        (list, 126, "{hi}{hi}"),
+    ]
+    for (packet, _, _) in wanted { handles.send(mut vm, connection, packet)! }
+    for (at, (_, number, bytes)) in wanted.enumerate() {
+        let (_, got, said) = body(vm, at)
+        want(mut faults, got == number and said == bytes, "packet {at}: {got} {said}, not {number} {bytes}")
+    }
+    if let ok = shown.new_action_bar(mut vm, bar, NULL) { faults.push("an action bar of nothing") }
+}
+
+/// A boss bar's title with more in it than Bukkit's has, which players see once it's broadcast.
+fn a_bars_title(faults: mut List<String>) {
+    let (made_vm, ann, bob) = server()
+    var vm = made_vm
+    let empty = vm.new_text("")
+    let red = known(mut vm, BAR_COLOR, "RED")
+    let whole = known(mut vm, BAR_STYLE, "SOLID")
+    let flags = vm.new_array_of(OBJECT_ARRAY, [])
+    let bar = boss_bars.create(mut vm, NULL, empty, red, whole, flags)!
+    boss_bars.add_player(mut vm, bar, ann)!
+    plugins.tick(mut vm)
+    vm.host.done.clear()
+
+    let event = mc_boss.handle(mut vm, bar)!
+    want(mut faults, mc_boss.handle(mut vm, bar)! == event, "one for each")
+    let json = vm.new_text("\{\"text\":\"Boss\",\"font\":\"a:b\"\}")
+    let text = mc_text.from_json(mut vm, json)!
+    mc_boss.set_name(mut vm, event, text)!
+    let title = mc_boss.name(mut vm, event)!
+    want(mut faults, mc_text.adventure_text(vm, title)! == mc_text.adventure_text(vm, text)!, "what it's called")
+    plugins.tick(mut vm)
+    want(mut faults, vm.host.done.is_empty(), "nobody is told yet: {vm.host.done}")
+    let packet = mc_boss.name_changed(mut vm, event)!
+    mc_boss.tell(mut vm, event, packet)!
+    plugins.tick(mut vm)
+    let done = vm.host.done.copy()
+    want(mut faults, done.len() == 1 and done[0].starts_with("hud bar 1 ") and done[0].contains("font") and done[0].contains("a:b"), "the new title: {done}")
+
+    // Another packet goes to those who see it, and one of a bar only to nobody by itself.
+    let away = vm.new_object(CLIENTBOUND_CLEAR_TITLES_PACKET)
+    shown.new_clear_titles(mut vm, away, false)
+    mc_boss.tell(mut vm, event, away)!
+    let (who, id, bytes) = body(vm, 0)
+    want(mut faults, vm.host.packets.sent.len() == 1 and who == uuid_of(vm, ann)! and id == 15 and bytes == "00", "one packet: {id} {bytes}")
+    let theirs = handles.get_handle(mut vm, bob)!
+    let connection = handles.connection(mut vm, theirs)!
+    let err(e) = handles.send(mut vm, connection, packet) else panic("a bar's packet has no bytes")
+    let said = why(mut vm, e)
+    want(mut faults, said == "java.lang.UnsupportedOperationException: a net.minecraft.network.protocol.game.ClientboundBossEventPacket made this way can't be sent to a player, since only the server knows what's in it", said)
+    boss_bars.set_visible(mut vm, bar, false)!
+    mc_boss.tell(mut vm, event, away)!
+    want(mut faults, vm.host.packets.sent.len() == 1, "nothing of one that's hidden")
+}
+
+/// The two texts Paper keeps in a player's fields, which libraries set themselves.
+fn what_is_over_the_list(faults: mut List<String>) {
+    let (made_vm, ann, bob) = server()
+    var vm = made_vm
+    let json = vm.new_text("\"Hi\"")
+    let text = mc_text.adventure_text(vm, mc_text.from_json(mut vm, json)!)!
+    want(mut faults, player_list.get_one(mut vm, "0", ann)! == NULL and player_list.get_one(mut vm, "1", ann)! == NULL, "nothing at first")
+    player_list.keep_one(mut vm, "1", ann, text)!
+    want(mut faults, player_list.get_one(mut vm, "0", ann)! == NULL and player_list.get_one(mut vm, "1", ann)! == text, "what's under it")
+    want(mut faults, player_list.get_one(mut vm, "1", bob)! == NULL, "and only theirs")
+    let vanilla = mc_text.as_vanilla(mut vm, text)
+    want(mut faults, mc_text.adventure_text(vm, vanilla)! == text and mc_text.as_vanilla(mut vm, NULL) == NULL, "there and back")
+}
+
+/// Writes down what's said if it isn't so.
+fn want(faults: mut List<String>, is_so: bool, said: String) {
+    if not is_so {
+        faults.push(said.copy())
+    }
+}

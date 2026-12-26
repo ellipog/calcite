@@ -1,0 +1,156 @@
+module jrt.properties_xml
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{charset_of, encode, get_name}
+import jrt.classes.{INVALID_PROPERTIES_FORMAT_EXCEPTION, IOEXCEPTION, PROPERTIES_PARSE_EXCEPTION, STRING, UTF_8}
+import jrt.maps.{pairs_of}
+import jrt.properties.{store_stream}
+import jrt.streams_io.{charset_named, drain, put_bytes}
+import jrt.throwable.{caused_by}
+import jrt.vm.{MESSAGE, Vm}
+import jrt.xml_read.{text_in}
+import jrt.xml_text.{Reader}
+
+// `Properties` as XML, and what `save` leaves unsaid.
+
+//@ java/util/Properties.save(Ljava/io/OutputStream;Ljava/lang/String;)V
+pub fn save(vm: mut Vm, this: Ref, stream: Ref, comments: Ref) ! Thrown {
+    if let err(e) = store_stream(mut vm, this, stream, comments) {
+        let o = try vm.landed(e)
+        if not vm.is_a(o, IOEXCEPTION) {
+            fail Thrown.Ex(o)
+        }
+    }
+}
+
+// Only what the charset has stands for itself.
+fn escaped(text: String, is_key: bool, most: u32) -> String {
+    var out = String()
+    for r in text.runes() {
+        match r {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if is_key => out.push_str("&quot;"),
+            _ => if u32(r) > most { out.push_str("&#{u32(r)};") } else { out.push(r) },
+        }
+    }
+    return out
+}
+
+//@ java/util/Properties.storeToXML(Ljava/io/OutputStream;Ljava/lang/String;Ljava/nio/charset/Charset;)V
+pub fn store_in(vm: mut Vm, this: Ref, stream: Ref, comment: Ref, charset: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(stream)
+    try vm.not_null(charset)
+    let name = try vm.text(try get_name(vm, charset))
+    let most: u32 = if name == "US-ASCII" { 0x7F } else if name == "ISO-8859-1" { 0xFF } else { 0x10FFFF }
+    var out = "<?xml version=\"1.0\" encoding=\"{name}\"?>\n<!DOCTYPE properties SYSTEM \"http://java.sun.com/dtd/properties.dtd\">\n<properties>\n"
+    if comment != NULL {
+        out.push_str("<comment>{escaped(try vm.text(comment), false, most)}</comment>\n")
+    }
+    for (key, value) in try pairs_of(mut vm, this) {
+        let k = try vm.text(try vm.cast(key, STRING))
+        let v = try vm.text(try vm.cast(value, STRING))
+        out.push_str("<entry key=\"{escaped(k, true, most)}\">{escaped(v, false, most)}</entry>\n")
+    }
+    out.push_str("</properties>\n")
+    let bytes = try encode(vm, out, charset)
+    try put_bytes(mut vm, stream, bytes.map(|b| i8.wrap(b)))
+    try (vm.hooks.flush)(mut vm, stream)
+}
+
+//@ java/util/Properties.storeToXML(Ljava/io/OutputStream;Ljava/lang/String;)V
+pub fn store(vm: mut Vm, this: Ref, stream: Ref, comment: Ref) ! Thrown {
+    let charset = charset_of(mut vm, UTF_8)
+    try store_in(mut vm, this, stream, comment, charset)
+}
+
+//@ java/util/Properties.storeToXML(Ljava/io/OutputStream;Ljava/lang/String;Ljava/lang/String;)V
+pub fn store_named(vm: mut Vm, this: Ref, stream: Ref, comment: Ref, encoding: Ref) ! Thrown {
+    try vm.not_null(stream)
+    let charset = try charset_named(mut vm, encoding)
+    try store_in(mut vm, this, stream, comment, charset)
+}
+
+/// Nothing goes in unless all of it can be read.
+//@ java/util/Properties.loadFromXML(Ljava/io/InputStream;)V
+pub fn load(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(stream)
+    let bytes = try drain(mut vm, stream)
+    let text = try text_in(mut vm, bytes.map(|b| u8.wrap(b)), NULL)
+    let pairs = match pairs_in(text) {
+        ok(all) => all,
+        err(why) => {
+            let cause = vm.new_throwable(PROPERTIES_PARSE_EXCEPTION, why)
+            fail Thrown.Ex(try caused_by(mut vm, INVALID_PROPERTIES_FORMAT_EXCEPTION, cause))
+        },
+    }
+    for (key, value) in pairs {
+        let k = vm.new_text(key.copy())
+        let v = vm.new_text(value.copy())
+        _ = try (vm.hooks.map_put)(mut vm, this, k, v)
+    }
+    try (vm.hooks.close)(mut vm, stream)
+}
+
+//@ jdk/internal/org/xml/sax/SAXParseException.toString()Ljava/lang/String;
+pub fn parse_exception_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let why = try vm.text(try vm.get_r(this, MESSAGE))
+    return vm.new_text("jdk.internal.org.xml.sax.SAXParseException; {why}")
+}
+
+// Every `entry` of a document, by the one DTD there is for them: a comment perhaps, and then entries of text. Java
+// says nothing of why a document isn't XML.
+fn pairs_in(text: String) -> List<(String, String)> ! String {
+    var reader = Reader.new(text)
+    var out: List<(String, String)> = []
+    var depth = 0
+    var has_type = false
+    var key: String? = none
+    var value = String()
+    loop {
+        let piece = match reader.next() {
+            ok(p) => p,
+            err(_) => fail "",
+        }
+        let now = piece else break
+        match now {
+            Doctype(_) => has_type = true,
+            Start(name, attributes, is_end) => {
+                if not has_type {
+                    fail "An XML properties document must contain the DOCTYPE declaration as defined by java.util.Properties."
+                }
+                if depth == 0 and name != "properties" {
+                    fail "Document root element \"{name}\", must match DOCTYPE root \"properties\"."
+                }
+                if depth > 1 or (depth == 1 and name != "entry" and name != "comment") {
+                    fail "Element type \"{name}\" must be declared."
+                }
+                if name == "entry" {
+                    let (_, its_key) = attributes.find(|a| a.0 == "key") else fail "Attribute \"key\" is required and must be specified for element type \"entry\"."
+                    key = some(its_key.copy())
+                    value = ""
+                }
+                if not is_end {
+                    depth += 1
+                } else if let k = key {
+                    out.push((k, ""))
+                    key = none
+                }
+            },
+            End(_) => {
+                depth -= 1
+                if let k = key {
+                    out.push((k, value.copy()))
+                    key = none
+                }
+            },
+            Words(words) => if key != none { value.push_str(words) },
+            Cdata(words) => if key != none { value.push_str(words) },
+            _ => {},
+        }
+    }
+    return out
+}

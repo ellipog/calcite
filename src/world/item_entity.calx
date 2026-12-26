@@ -61,10 +61,18 @@ pub struct ItemEntity {
     /// Who threw it, and whom alone it's for, by UUID.
     pub thrower: (i64, i64)? = none
     pub target: (i64, i64)? = none
+    /// Whether a plugin keeps mobs from taking it (CAL-2835).
+    pub no_mobs: bool = false
     /// Whether its stack was set since its tracker last sent its data, `DATA_ITEM` dirty.
     pub stack_changed: bool = false
     /// Whether it's due to look for others to merge with this tick.
     pub merge_due: bool = false
+    /// Whether plugins are asked before it goes for having lain there long enough, as its level sets
+    /// it each tick (CAL-2835).
+    pub asks_end: bool = false
+    /// Whether they are as a block sets it alight, and before a block or its fire hurts it.
+    pub asks_burn: bool = false
+    pub asks_hurt: bool = false
     /// The item its body's `dampens` was found for, `dampensVibrations` (CAL-615).
     pub dampens_of: String = String()
     pub dampens_checked: bool = false
@@ -251,7 +259,7 @@ impl ItemEntity {
     pub fn tick_moving<B: CollisionBlocks + Rain + Gateways, W: Wearing>(mut self, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, items: W, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         self.merge_due = false
         self.resting_air_fast = false
-        if not self.body.first_tick and not self.body.removed and self.body.vehicle == none and self.body.portal_process == none and self.body.portal_cooldown == 0 and self.body.fire == 0 and not self.body.in_water and not self.body.in_lava() and not self.body.in_swimmable and self.body.in_own.depth == 0.0 and self.body.others.is_empty() and not self.body.no_gravity and not self.body.player and self.body.extras.is_empty() and not self.body.still and self.body.boat_top == none and self.body.own_box == none and self.body.sunk == 0.0 and not self.body.emits_events and not self.body.emits_sounds and self.body.moves.is_empty() and self.body.stuck.0 == 0.0 and self.body.stuck.1 == 0.0 and self.body.stuck.2 == 0.0 and self.body.y >= f64(min_y - 64) and not self.is_empty() and not blocks.intersections_asked() {
+        if not self.body.first_tick and not self.body.removed and self.body.friction_says == none and self.body.vehicle == none and self.body.portal_process == none and self.body.portal_cooldown == 0 and self.body.fire == 0 and not self.body.in_water and not self.body.in_lava() and not self.body.in_swimmable and self.body.in_own.depth == 0.0 and self.body.others.is_empty() and not self.body.no_gravity and not self.body.player and self.body.extras.is_empty() and not self.body.still and self.body.boat_top == none and self.body.own_box == none and self.body.sunk == 0.0 and not self.body.emits_events and not self.body.emits_sounds and self.body.moves.is_empty() and self.body.stuck.0 == 0.0 and self.body.stuck.1 == 0.0 and self.body.stuck.2 == 0.0 and self.body.y >= f64(min_y - 64) and not self.is_empty() and not blocks.intersections_asked() {
             let x = self.body.x
             let y = self.body.y
             let z = self.body.z
@@ -580,7 +588,7 @@ impl ItemEntity {
         if self.body.fire > 0 {
             let immune = self.fire_immune(types, items)
             if self.body.fire_tick(immune) {
-                _ = self.hurt(types, items, types.id("on_fire"), 1.0f32, false, EventSource {}, sounds.len())
+                _ = self.hurt_self(types, items, types.id("on_fire"), 1.0f32, sounds.len())
             }
         }
         if self.body.y < f64(min_y - 64) {
@@ -647,9 +655,12 @@ impl ItemEntity {
                 let (bx, by, bz) = self.body.on_pos(f, t, blocks, 0.999999f32)
                 ground = ground * m.friction_of(f, counted_ground(f, blocks, bx, by, bz))
             }
-            self.body.vx = self.body.vx * f64(ground)
+            // One a plugin has slide keeps how fast it goes across (CAL-2835).
+            if self.body.friction_says ?? true {
+                self.body.vx = self.body.vx * f64(ground)
+                self.body.vz = self.body.vz * f64(ground)
+            }
             self.body.vy = self.body.vy * f64(air)
-            self.body.vz = self.body.vz * f64(ground)
             if self.body.on_ground and self.body.vy < 0.0 {
                 self.body.vx = self.body.vx * 1.0
                 self.body.vy = self.body.vy * -0.5
@@ -680,9 +691,7 @@ impl ItemEntity {
             if dx * dx + dy * dy + dz * dz > 0.01 {
                 self.body.needs_sync = true
             }
-            if self.age >= LIFETIME {
-                self.body.removed = true
-            }
+            if self.age >= LIFETIME { self.end(sounds.len()) }
             return
         }
         if self.age != INFINITE_LIFETIME {
@@ -703,9 +712,12 @@ impl ItemEntity {
         if dx * dx + dy * dy + dz * dz > 0.01 {
             self.body.needs_sync = true
         }
-        if self.age >= LIFETIME {
-            self.body.removed = true
-        }
+        if self.age >= LIFETIME { self.end(sounds.len()) }
+    }
+
+    // It has lain there long enough: it goes, or its level asks plugins first.
+    fn end(mut self, heard: usize) {
+        if self.asks_end { self.act(Acted.Ended, heard) } else { self.body.removed = true }
     }
 
     pub fn can_try_merge(self) -> bool {
@@ -750,18 +762,7 @@ impl ItemEntity {
     /// sounds before. A player in creative mode, where `creative`, hurts it however invulnerable
     /// it is, `isCreativePlayer` (CAL-611).
     pub fn hurt<W: Wearing>(mut self, types: DamageTypes, items: W, kind: i32, amount: f32, creative: bool, by: EventSource, heard: usize) -> bool {
-        if self.body.removed {
-            return false
-        }
-        // Invulnerable for good or for now, `isInvulnerable`, its time unhurt kept as it's saved,
-        // as lightning's cushion leaves its item (CAL-490).
-        if self.body.is_invulnerable() and not types.is(kind, BYPASSES_INVULNERABILITY) and not creative {
-            return false
-        }
-        if types.is(kind, IS_FIRE) and self.fire_immune(types, items) {
-            return false
-        }
-        if resists(items.worn_component(self.stack.copy(), String("minecraft:damage_resistant")), types, kind) {
+        if not self.takes_hurt(types, items, kind, creative) {
             return false
         }
         self.body.sync_velocity = true
@@ -776,6 +777,22 @@ impl ItemEntity {
             self.body.removed = true
         }
         return true
+    }
+
+    /// Whether damage of the kind `kind` hurts it, a player in creative mode's where `creative`.
+    pub fn takes_hurt<W: Wearing>(self, types: DamageTypes, items: W, kind: i32, creative: bool) -> bool {
+        if self.body.removed {
+            return false
+        }
+        // Invulnerable for good or for now, `isInvulnerable`, its time unhurt kept as it's saved,
+        // as lightning's cushion leaves its item (CAL-490).
+        if self.body.is_invulnerable() and not types.is(kind, BYPASSES_INVULNERABILITY) and not creative {
+            return false
+        }
+        if types.is(kind, IS_FIRE) and self.fire_immune(types, items) {
+            return false
+        }
+        return not resists(items.worn_component(self.stack.copy(), String("minecraft:damage_resistant")), types, kind)
     }
 
     // What its stack holds, which it lets go of as it's destroyed, `onDestroyed` (CAL-172): a
@@ -904,7 +921,7 @@ impl ItemEntity {
                     c.advance(i.step)
                     match touch_block_with(f, t.inside, i, mut c, false, true, self.body.on_ground, self.body.y) {
                         Touched.Cactus => {
-                            _ = self.hurt(types, items, types.id("cactus"), 1.0f32, false, EventSource {}, sounds.len())
+                            _ = self.hurt_self(types, items, types.id("cactus"), 1.0f32, sounds.len())
                         },
                         Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
                         Touched.Plate(at) => {
@@ -984,11 +1001,13 @@ impl ItemEntity {
                                 self.frozen_changed = true
                             }
                         } else {
+                            let had = self.body.fire
                             self.apply_effect(kind, immune)
+                            if self.asks_burn and self.body.fire > had and kind == FIRE_IGNITE { self.act(Acted.Burns(had), sounds.len()) }
                         }
                     },
                     BlockEffect.InFire(amount) => {
-                        _ = self.hurt(types, items, types.id("in_fire"), amount, false, EventSource {}, sounds.len())
+                        _ = self.hurt_self(types, items, types.id("in_fire"), amount, sounds.len())
                     },
                     BlockEffect.LavaHurt => self.lava_hurt(types, items, immune, mut sounds),
                     BlockEffect.Doused(at) => {
@@ -1045,8 +1064,20 @@ impl ItemEntity {
         if immune {
             return
         }
-        let hurt = self.hurt(types, items, types.id("lava"), 4.0f32, false, EventSource {}, sounds.len())
-        if hurt and (self.health <= 0 or self.body.tick_count % 10 == 0) and not self.body.extras.contains("Silent") {
+        if self.hurt_self(types, items, types.id("lava"), 4.0f32, sounds.len(), true) { self.lava_heard(mut sounds) }
+    }
+
+    // `hurt` in its own tick by `amount` of a block or its fire, `lava` where that's lava it lies in: not
+    // where plugins are asked before, as its level does then and there (CAL-2835).
+    fn hurt_self<W: Wearing>(mut self, types: DamageTypes, items: W, kind: i32, amount: f32, heard: usize, lava: bool = false) -> bool {
+        if not self.asks_hurt { return self.hurt(types, items, kind, amount, false, EventSource {}, heard) }
+        if self.takes_hurt(types, items, kind, false) { self.act(Acted.Hurts((kind, amount, lava)), heard) }
+        return false
+    }
+
+    /// The burn heard where lava hurt it, `lava_hurt`.
+    pub fn lava_heard(mut self, sounds: mut List<EntitySound>) {
+        if (self.health <= 0 or self.body.tick_count % 10 == 0) and not self.body.extras.contains("Silent") {
             let pitch = 2.0f32 + self.body.random.next_float() * 0.4f32
             sounds.push(EntitySound { sound: String("entity.generic.burn"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 0.4f32, pitch: pitch, source: self.body.sound_source })
         }

@@ -1,0 +1,534 @@
+module jrt.sax
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{units_of}
+import jrt.classes.{CHAR_ARRAY, IOEXCEPTION, PARSER_CONFIGURATION_EXCEPTION, SAX_ATTRIBUTES, SAX_LOCATOR, SAX_NOT_RECOGNIZED_EXCEPTION, SAX_NOT_SUPPORTED_EXCEPTION, SAX_PARSER_FACTORY_IMPL, SAX_PARSER_IMPL, SAXPARSE_EXCEPTION, SAX_READER_IMPL}
+import jrt.data.{Data}
+import jrt.files.{file_path, read_path}
+import jrt.streams_io.{drain, read_text}
+import jrt.strings.{intern}
+import jrt.throwable.{log_lines, no_address}
+import jrt.vm.{Vm}
+import jrt.xml_events.{Events, Name}
+import jrt.xml_read.{INCLUDES, KNOWN, NAMESPACES, NO_DOCTYPE, READER, SECURE, STREAM, VALIDATES, bit_of, check_source, encoding_of, has, parse_exception_init, set, system_of, text_in}
+
+// SAX, `org.xml.sax` with `javax.xml.parsers.SAXParser`: a document that's told to a plugin's handler piece by piece. As
+// everywhere here, nothing outside the document is ever read, so no resolver is asked. How a factory keeps what it's asked
+// for is as for `DocumentBuilderFactory`, in `xml_read`.
+
+// refs of a reader, which a parser has one of: who hears of the content, of errors and of what nobody here tells of, the
+// notations and the resolver. prims: what was asked for, as bits.
+const CONTENT: usize = 0
+const ERRORS: usize = 1
+const NOTATIONS: usize = 2
+const RESOLVER: usize = 3
+
+// What a feature that nothing hangs on is called, past those `DocumentBuilderFactory` knows.
+const MORE: [str; 6] = [
+    "http://xml.org/sax/features/namespace-prefixes",
+    "http://xml.org/sax/features/string-interning",
+    "http://xml.org/sax/features/use-entity-resolver2",
+    "http://apache.org/xml/features/validation/schema",
+    "http://apache.org/xml/features/validation/dynamic",
+    "http://apache.org/xml/features/validation/schema-full-checking",
+]
+
+// The factory.
+
+//@ javax/xml/parsers/SAXParserFactory.newInstance()Ljavax/xml/parsers/SAXParserFactory;
+//@ javax/xml/parsers/SAXParserFactory.newDefaultInstance()Ljavax/xml/parsers/SAXParserFactory;
+pub fn new_factory(vm: mut Vm) -> Ref {
+    return vm.new_object(SAX_PARSER_FACTORY_IMPL)
+}
+
+//@ javax/xml/parsers/SAXParserFactory.newNSInstance()Ljavax/xml/parsers/SAXParserFactory;
+//@ javax/xml/parsers/SAXParserFactory.newDefaultNSInstance()Ljavax/xml/parsers/SAXParserFactory;
+pub fn new_factory_aware(vm: mut Vm) -> Ref {
+    let made = vm.new_object(SAX_PARSER_FACTORY_IMPL)
+    vm.put_i(made, 0, NAMESPACES)
+    return made
+}
+
+//@ javax/xml/parsers/SAXParserFactory.setNamespaceAware(Z)V
+pub fn set_aware(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try set(mut vm, this, NAMESPACES, on)
+}
+
+//@ javax/xml/parsers/SAXParserFactory.isNamespaceAware()Z
+pub fn is_aware(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has(vm, this, NAMESPACES)
+}
+
+//@ javax/xml/parsers/SAXParserFactory.setValidating(Z)V
+pub fn set_validating(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try set(mut vm, this, VALIDATES, on)
+}
+
+//@ javax/xml/parsers/SAXParserFactory.isValidating()Z
+pub fn is_validating(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has(vm, this, VALIDATES)
+}
+
+//@ javax/xml/parsers/SAXParserFactory.setXIncludeAware(Z)V
+pub fn set_includes(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try set(mut vm, this, INCLUDES, on)
+}
+
+//@ javax/xml/parsers/SAXParserFactory.isXIncludeAware()Z
+pub fn is_including(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has(vm, this, INCLUDES)
+}
+
+fn check_feature(vm: mut Vm, name: Ref) -> String ! Thrown {
+    try vm.not_null(name)
+    let text = try vm.text(name)
+    if text != SECURE and not KNOWN.any(|k| text == k) and not MORE.any(|k| text == k) {
+        fail vm.raise(SAX_NOT_RECOGNIZED_EXCEPTION, "Feature '{text}' is not recognized.")
+    }
+    return text
+}
+
+/// Of a factory and of a reader. Those that would lead out of the document have nothing to do here.
+//@ javax/xml/parsers/SAXParserFactory.setFeature(Ljava/lang/String;Z)V
+//@ org/xml/sax/XMLReader.setFeature(Ljava/lang/String;Z)V
+pub fn set_feature(vm: mut Vm, this: Ref, name: Ref, on: bool) ! Thrown {
+    let text = try check_feature(mut vm, name)
+    if let (bit, turned) = bit_of(text) {
+        if bit == VALIDATES and on and vm.is_a(this, SAX_READER_IMPL) {
+            fail vm.raise(SAX_NOT_SUPPORTED_EXCEPTION, "Calcite can't check a document against its type")
+        }
+        try set(mut vm, this, bit, on != turned)
+    }
+}
+
+//@ javax/xml/parsers/SAXParserFactory.getFeature(Ljava/lang/String;)Z
+//@ org/xml/sax/XMLReader.getFeature(Ljava/lang/String;)Z
+pub fn get_feature(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    let text = try check_feature(mut vm, name)
+    if let (bit, turned) = bit_of(text) { return (try has(vm, this, bit)) != turned }
+    // What declares a prefix is told as an attribute where names aren't in namespaces.
+    if text == "http://xml.org/sax/features/namespace-prefixes" { return not try has(vm, this, NAMESPACES) }
+    return text == "http://xml.org/sax/features/string-interning"
+}
+
+fn new_reader_with(vm: mut Vm, asked: i32) -> Ref {
+    let reader = vm.new_object(SAX_READER_IMPL)
+    vm.put_i(reader, 0, asked)
+    return reader
+}
+
+//@ javax/xml/parsers/SAXParserFactory.newSAXParser()Ljavax/xml/parsers/SAXParser;
+pub fn new_parser(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let asked = try vm.get_i(this, 0)
+    for (bit, what) in [(VALIDATES, "check a document against its type"), (INCLUDES, "read what a document includes")] {
+        if asked & bit != 0 { fail vm.raise(PARSER_CONFIGURATION_EXCEPTION, "Calcite can't {what}") }
+    }
+    let parser = vm.new_object(SAX_PARSER_IMPL)
+    let reader = new_reader_with(mut vm, asked)
+    vm.put_r(parser, 0, reader)
+    return parser
+}
+
+/// The one there is, whose names are in namespaces.
+//@ org/xml/sax/helpers/XMLReaderFactory.createXMLReader()Lorg/xml/sax/XMLReader;
+pub fn new_reader(vm: mut Vm) -> Ref {
+    return new_reader_with(mut vm, NAMESPACES)
+}
+
+// The parser and its reader.
+
+//@ javax/xml/parsers/SAXParser.getXMLReader()Lorg/xml/sax/XMLReader;
+pub fn reader_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ javax/xml/parsers/SAXParser.isNamespaceAware()Z
+pub fn parser_is_aware(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has(vm, try vm.get_r(this, 0), NAMESPACES)
+}
+
+//@ javax/xml/parsers/SAXParser.isValidating()Z
+//@ javax/xml/parsers/SAXParser.isXIncludeAware()Z
+pub fn parser_has_none(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ javax/xml/parsers/SAXParser.reset()V
+pub fn reset(vm: mut Vm, this: Ref) ! Thrown {
+    let reader = try vm.get_r(this, 0)
+    for at in [CONTENT, ERRORS, NOTATIONS, RESOLVER] { vm.put_r(reader, at, NULL) }
+}
+
+//@ org/xml/sax/XMLReader.setContentHandler(Lorg/xml/sax/ContentHandler;)V
+pub fn set_content(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, CONTENT, to)
+}
+
+//@ org/xml/sax/XMLReader.getContentHandler()Lorg/xml/sax/ContentHandler;
+pub fn get_content(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CONTENT)
+}
+
+//@ org/xml/sax/XMLReader.setErrorHandler(Lorg/xml/sax/ErrorHandler;)V
+pub fn set_errors(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, ERRORS, to)
+}
+
+//@ org/xml/sax/XMLReader.getErrorHandler()Lorg/xml/sax/ErrorHandler;
+pub fn get_errors(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ERRORS)
+}
+
+//@ org/xml/sax/XMLReader.setDTDHandler(Lorg/xml/sax/DTDHandler;)V
+pub fn set_notations(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, NOTATIONS, to)
+}
+
+//@ org/xml/sax/XMLReader.getDTDHandler()Lorg/xml/sax/DTDHandler;
+pub fn get_notations(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NOTATIONS)
+}
+
+//@ org/xml/sax/XMLReader.setEntityResolver(Lorg/xml/sax/EntityResolver;)V
+pub fn set_resolver(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, RESOLVER, to)
+}
+
+//@ org/xml/sax/XMLReader.getEntityResolver()Lorg/xml/sax/EntityResolver;
+pub fn get_resolver(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RESOLVER)
+}
+
+// Reading.
+
+// What an `InputSource` has.
+fn source_text(vm: mut Vm, source: Ref) -> String ! Thrown {
+    let reader = vm.peek_r(source, READER)
+    if reader != NULL { return try read_text(mut vm, reader) }
+    let stream = vm.peek_r(source, STREAM)
+    if stream == NULL {
+        if (try system_of(vm, source)) == NULL { fail no_address(mut vm) }
+        fail vm.raise(IOEXCEPTION, "Calcite reads XML only from a stream, a reader or a file, not from an address")
+    }
+    let bytes = try drain(mut vm, stream)
+    let encoding = try encoding_of(vm, source)
+    return try text_in(mut vm, bytes.map(|b| u8.wrap(b)), encoding)
+}
+
+//@ org/xml/sax/XMLReader.parse(Lorg/xml/sax/InputSource;)V
+pub fn read_source(vm: mut Vm, this: Ref, source: Ref) ! Thrown {
+    try vm.not_null(this)
+    try check_source(mut vm, source, "InputSource")
+    let text = try source_text(mut vm, source)
+    let system = try system_of(vm, source)
+    try tell(mut vm, this, text, system)
+}
+
+// A `DefaultHandler` hears of everything.
+fn handled_by(vm: mut Vm, this: Ref, handler: Ref) -> Ref ! Thrown {
+    let reader = try vm.get_r(this, 0)
+    if handler != NULL {
+        for at in [CONTENT, ERRORS, NOTATIONS, RESOLVER] { vm.put_r(reader, at, handler) }
+    }
+    return reader
+}
+
+//@ javax/xml/parsers/SAXParser.parse(Lorg/xml/sax/InputSource;Lorg/xml/sax/helpers/DefaultHandler;)V
+pub fn parse_source(vm: mut Vm, this: Ref, source: Ref, handler: Ref) ! Thrown {
+    try check_source(mut vm, source, "InputSource")
+    let reader = try handled_by(mut vm, this, handler)
+    try read_source(mut vm, reader, source)
+}
+
+//@ javax/xml/parsers/SAXParser.parse(Ljava/io/InputStream;Lorg/xml/sax/helpers/DefaultHandler;)V
+pub fn parse_stream(vm: mut Vm, this: Ref, stream: Ref, handler: Ref) ! Thrown {
+    try parse_stream_of(mut vm, this, stream, handler, NULL)
+}
+
+//@ javax/xml/parsers/SAXParser.parse(Ljava/io/InputStream;Lorg/xml/sax/helpers/DefaultHandler;Ljava/lang/String;)V
+pub fn parse_stream_of(vm: mut Vm, this: Ref, stream: Ref, handler: Ref, system: Ref) ! Thrown {
+    try check_source(mut vm, stream, "InputStream")
+    let reader = try handled_by(mut vm, this, handler)
+    let bytes = try drain(mut vm, stream)
+    let text = try text_in(mut vm, bytes.map(|b| u8.wrap(b)), NULL)
+    try tell(mut vm, reader, text, system)
+}
+
+//@ javax/xml/parsers/SAXParser.parse(Ljava/io/File;Lorg/xml/sax/helpers/DefaultHandler;)V
+pub fn parse_file(vm: mut Vm, this: Ref, file: Ref, handler: Ref) ! Thrown {
+    try check_source(mut vm, file, "File")
+    let reader = try handled_by(mut vm, this, handler)
+    let path = try file_path(vm, file)
+    let bytes = try read_path(mut vm, path)
+    let text = try text_in(mut vm, bytes, NULL)
+    let system = vm.new_text("file:{path}")
+    try tell(mut vm, reader, text, system)
+}
+
+// A name as Java gives it: always the same object, so a plugin that compares two with `==` is right.
+fn shared(vm: mut Vm, text: String) -> Ref ! Thrown {
+    let made = vm.new_text(text.copy())
+    return try intern(mut vm, made)
+}
+
+fn whole_name(name: Name) -> String {
+    return if name.prefix.is_empty() { name.local.copy() } else { "{name.prefix}:{name.local}" }
+}
+
+// The namespace, the name in it and the whole name of a tag or of an attribute. Without namespaces the first is empty, and
+// so is a tag's second, but an attribute's is all of its name.
+fn told_name(vm: mut Vm, name: Name, has_local: bool) -> (Ref, Ref, Ref) ! Thrown {
+    let uri = try shared(mut vm, name.uri)
+    let local = try shared(mut vm, if has_local { name.local.copy() } else { String() })
+    let whole = try shared(mut vm, whole_name(name))
+    return (uri, local, whole)
+}
+
+// Tells the reader's handlers all of a document.
+fn tell(vm: mut Vm, this: Ref, text: String, system: Ref) ! Thrown {
+    try vm.need(text.len(), 2)
+    let asked = try vm.get_i(this, 0)
+    let content = vm.peek_r(this, CONTENT)
+    var events = Events.new(text)
+    events.aware = asked & NAMESPACES != 0
+    events.reader.no_doctype = asked & NO_DOCTYPE != 0
+    let locator = vm.new_object(SAX_LOCATOR)
+    vm.put_r(locator, 0, system)
+    vm.put_i(locator, 0, 1)
+    vm.put_i(locator, 1, 1)
+    if content != NULL {
+        try (vm.hooks.sax_locator)(mut vm, content, locator)
+        try (vm.hooks.sax_begin)(mut vm, content)
+    }
+    let since = vm.began()
+    loop {
+        if vm.is_full() { vm.clean(since, [this, content, locator, system]) }
+        let next = match events.next() {
+            ok(e) => e,
+            err(p) => {
+                let words = vm.new_text(p.words.copy())
+                let e = vm.new_object(SAXPARSE_EXCEPTION)
+                parse_exception_init(mut vm, e, words, NULL, system, p.line, p.column)
+                let errors = vm.peek_r(this, ERRORS)
+                if errors != NULL {
+                    try (vm.hooks.fatal_error)(mut vm, errors, e)
+                } else {
+                    let whose = if system == NULL { String() } else { try vm.text(system) }
+                    log_lines(mut vm, "WARN", "[Fatal Error] {whose}:{p.line}:{p.column}: {p.words}")
+                }
+                fail Thrown.Ex(e)
+            },
+        }
+        if content == NULL {
+            if next == none { return }
+            continue
+        }
+        // Behind the last of it, it's nowhere.
+        vm.put_i(locator, 0, if next == none { -1 } else { events.place.line })
+        vm.put_i(locator, 1, if next == none { -1 } else { events.place.column })
+        let event = next else {
+            try (vm.hooks.sax_end)(mut vm, content)
+            return
+        }
+        match event {
+            Start(name, given) => {
+                for (prefix, uri) in events.declared {
+                    let (before, there) = (try shared(mut vm, prefix), try shared(mut vm, uri))
+                    try (vm.hooks.sax_prefix)(mut vm, content, before, there)
+                }
+                let (uri, local, whole) = try told_name(mut vm, name, events.aware)
+                var all: List<Ref> = []
+                for (n, value) in given {
+                    let (its_uri, its_local, its_whole) = try told_name(mut vm, n, true)
+                    let held = vm.new_text(value.copy())
+                    all.extend([its_uri, its_local, its_whole, held])
+                }
+                let attributes = vm.new_with(SAX_ATTRIBUTES, Data.Refs(all))
+                try (vm.hooks.sax_start)(mut vm, content, uri, local, whole, attributes)
+            },
+            End(name) => {
+                let (uri, local, whole) = try told_name(mut vm, name, events.aware)
+                try (vm.hooks.sax_stop)(mut vm, content, uri, local, whole)
+                for prefix in events.gone {
+                    let before = try shared(mut vm, prefix)
+                    try (vm.hooks.sax_prefix_end)(mut vm, content, before)
+                }
+            },
+            Words(words) => try tell_text(mut vm, content, words),
+            Cdata(words) => try tell_text(mut vm, content, words),
+            Instruction(target, words) => {
+                let (named, held) = (vm.new_text(target.copy()), vm.new_text(words.copy()))
+                try (vm.hooks.sax_instruction)(mut vm, content, named, held)
+            },
+            // Only a LexicalHandler hears of these.
+            Comment(_) => {},
+            Doctype(_) => {},
+        }
+    }
+}
+
+fn tell_text(vm: mut Vm, content: Ref, words: String) ! Thrown {
+    let units = units_of(words)
+    let n = i32.wrap(units.len())
+    if n == 0 { return }
+    let chars = vm.new_with(CHAR_ARRAY, Data.Chars(units))
+    try (vm.hooks.sax_text)(mut vm, content, chars, 0, n)
+}
+
+// The attributes of a tag: a namespace, a name in it, a whole name and a value for each, as its payload.
+
+fn attribute(vm: Vm, this: Ref, index: i32, which: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return if index < 0 or index >= try attribute_count(vm, this) { NULL } else { try vm.load_r(this, index * 4 + which) }
+}
+
+//@ org/xml/sax/Attributes.getLength()I
+pub fn attribute_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.array_length(this)) / 4
+}
+
+//@ org/xml/sax/Attributes.getURI(I)Ljava/lang/String;
+pub fn attribute_uri(vm: Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    return try attribute(vm, this, index, 0)
+}
+
+//@ org/xml/sax/Attributes.getLocalName(I)Ljava/lang/String;
+pub fn attribute_local(vm: Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    return try attribute(vm, this, index, 1)
+}
+
+//@ org/xml/sax/Attributes.getQName(I)Ljava/lang/String;
+pub fn attribute_name(vm: Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    return try attribute(vm, this, index, 2)
+}
+
+//@ org/xml/sax/Attributes.getValue(I)Ljava/lang/String;
+pub fn attribute_value(vm: Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    return try attribute(vm, this, index, 3)
+}
+
+//@ org/xml/sax/Attributes.getIndex(Ljava/lang/String;)I
+pub fn index_of(vm: Vm, this: Ref, name: Ref) -> i32 ! Thrown {
+    let n = try attribute_count(vm, this)
+    if name == NULL { return -1 }
+    let wanted = try vm.text(name)
+    for i in 0..n { if (try vm.text(try vm.load_r(this, i * 4 + 2))) == wanted { return i } }
+    return -1
+}
+
+//@ org/xml/sax/Attributes.getIndex(Ljava/lang/String;Ljava/lang/String;)I
+pub fn index_in(vm: Vm, this: Ref, uri: Ref, local: Ref) -> i32 ! Thrown {
+    let n = try attribute_count(vm, this)
+    if local == NULL { return -1 }
+    let space = if uri == NULL { String() } else { try vm.text(uri) }
+    let wanted = try vm.text(local)
+    for i in 0..n {
+        if (try vm.text(try vm.load_r(this, i * 4 + 1))) == wanted and (try vm.text(try vm.load_r(this, i * 4))) == space { return i }
+    }
+    return -1
+}
+
+//@ org/xml/sax/Attributes.getValue(Ljava/lang/String;)Ljava/lang/String;
+pub fn value_of(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    return try attribute(vm, this, try index_of(vm, this, name), 3)
+}
+
+//@ org/xml/sax/Attributes.getValue(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn value_in(vm: Vm, this: Ref, uri: Ref, local: Ref) -> Ref ! Thrown {
+    return try attribute(vm, this, try index_in(vm, this, uri, local), 3)
+}
+
+// Only a document's type gives an attribute another.
+fn type_at(vm: mut Vm, index: i32, count: i32) -> Ref {
+    return if index < 0 or index >= count { NULL } else { vm.new_text("CDATA") }
+}
+
+//@ org/xml/sax/Attributes.getType(I)Ljava/lang/String;
+pub fn attribute_type(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    let n = try attribute_count(vm, this)
+    return type_at(mut vm, index, n)
+}
+
+//@ org/xml/sax/Attributes.getType(Ljava/lang/String;)Ljava/lang/String;
+pub fn type_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try index_of(vm, this, name)
+    return try attribute_type(mut vm, this, at)
+}
+
+//@ org/xml/sax/Attributes.getType(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn type_in(vm: mut Vm, this: Ref, uri: Ref, local: Ref) -> Ref ! Thrown {
+    let at = try index_in(vm, this, uri, local)
+    return try attribute_type(mut vm, this, at)
+}
+
+// Where the reader is: the line and the column behind what it tells of.
+
+//@ org/xml/sax/Locator.getLineNumber()I
+pub fn locator_line(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ org/xml/sax/Locator.getColumnNumber()I
+pub fn locator_column(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+//@ org/xml/sax/Locator.getSystemId()Ljava/lang/String;
+pub fn locator_system(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/xml/sax/Locator.getPublicId()Ljava/lang/String;
+pub fn locator_public(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+// `DefaultHandler`, which does nothing but throw what ends the document.
+
+//@ org/xml/sax/helpers/DefaultHandler.<init>()V
+//@ org/xml/sax/helpers/DefaultHandler.startDocument()V
+//@ org/xml/sax/helpers/DefaultHandler.endDocument()V
+pub fn hears(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/xml/sax/helpers/DefaultHandler.setDocumentLocator(Lorg/xml/sax/Locator;)V
+//@ org/xml/sax/helpers/DefaultHandler.endPrefixMapping(Ljava/lang/String;)V
+//@ org/xml/sax/helpers/DefaultHandler.skippedEntity(Ljava/lang/String;)V
+//@ org/xml/sax/helpers/DefaultHandler.warning(Lorg/xml/sax/SAXParseException;)V
+//@ org/xml/sax/helpers/DefaultHandler.error(Lorg/xml/sax/SAXParseException;)V
+pub fn hears_one(_this: Ref, _a: Ref) {
+}
+
+//@ org/xml/sax/helpers/DefaultHandler.startPrefixMapping(Ljava/lang/String;Ljava/lang/String;)V
+//@ org/xml/sax/helpers/DefaultHandler.processingInstruction(Ljava/lang/String;Ljava/lang/String;)V
+pub fn hears_two(_this: Ref, _a: Ref, _b: Ref) {
+}
+
+//@ org/xml/sax/helpers/DefaultHandler.endElement(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+//@ org/xml/sax/helpers/DefaultHandler.notationDecl(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn hears_three(_this: Ref, _a: Ref, _b: Ref, _c: Ref) {
+}
+
+//@ org/xml/sax/helpers/DefaultHandler.startElement(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lorg/xml/sax/Attributes;)V
+//@ org/xml/sax/helpers/DefaultHandler.unparsedEntityDecl(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn hears_four(_this: Ref, _a: Ref, _b: Ref, _c: Ref, _d: Ref) {
+}
+
+//@ org/xml/sax/helpers/DefaultHandler.characters([CII)V
+//@ org/xml/sax/helpers/DefaultHandler.ignorableWhitespace([CII)V
+pub fn hears_text(_this: Ref, _chars: Ref, _from: i32, _count: i32) {
+}
+
+//@ org/xml/sax/helpers/DefaultHandler.fatalError(Lorg/xml/sax/SAXParseException;)V
+pub fn throws(vm: Vm, _this: Ref, e: Ref) ! Thrown {
+    try vm.not_null(e)
+    fail Thrown.Ex(e)
+}
+
+//@ org/xml/sax/helpers/DefaultHandler.resolveEntity(Ljava/lang/String;Ljava/lang/String;)Lorg/xml/sax/InputSource;
+pub fn resolves(_this: Ref, _public: Ref, _system: Ref) -> Ref {
+    return NULL
+}

@@ -1,0 +1,1043 @@
+/// Checks `block_look`, `block_drops` and `block_act` (CAL-2839) on a live server, natively and on
+/// Wasmtime: what a block's light, signals, biome and climate are, what it would drop for a tool,
+/// and what's done to it as the game does it, a break with its drops, bone meal, a tick and a
+/// block entity's whole data. A call of the server scope reads the data it gave a block entity, also
+/// one it placed in the same call. `block_update` does what setting a block would, for one that was put
+/// there without it, in the same call or later, and such a call sets more than 32,768 blocks. Then what
+/// `world_look`, `world_change`, `feature_look`, `structure_look` and `chunk_look`
+/// say and do of the world: its rules, clock, weather, spawn, border and forced chunks, read back in
+/// the call that changed them and as the game has them after, a tree that's only looked at, and a
+/// swamp hut, which stands as it was looked at once a command places it there. Of a
+/// chunk: who sees it, what's in it, its layers, a plugin's ticket for it, one loaded without waiting,
+/// and the outline of a block.
+module test.plugin_block_deeds
+
+import plugin.abi_v1.{STATUS_UNSUPPORTED}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
+
+const MASON: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, Inventory, REGISTRY_BIOME, RegionCtx, RegistryEntry, ServerCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Phrase, Text}
+import std.bytes.{u32_le, u64_le}
+import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
+
+@plugin(id: "mason", api: "1.27")
+pub struct Mason {
+    look: Look
+    act: Act
+    lay: Lay
+    update: Update
+    many: Many
+    chest: Chest
+    biome: Biome
+    drops: Drops
+    piece: Piece
+    change: Change
+    feature: Feature
+    structure: Structure
+    chunk: Chunk
+    layer: Layer
+    laid: Laid
+    outline: Outline
+    seek: Seek
+    store: Store
+    mined: Mined
+    placing: Placing
+}
+
+fn code(e: AbiError) -> Text {
+    return Text.plain("refused {e.code}.")
+}
+
+fn written(tag: Tag) -> List<u8> {
+    var out: List<u8> = []
+    encode_any(tag, mut out)
+    return out
+}
+
+fn read(bytes: List<u8>) -> String {
+    var at: usize = 0
+    return decode_any(bytes, mut at)!.to_snbt()
+}
+
+fn compound(text: Phrase) -> List<u8> ! Text {
+    let ok(tag) = parse_snbt(text.text) else fail Text.plain("that isn't SNBT.")
+    return written(tag)
+}
+
+fn overworld(ctx: ServerCtx) -> World ! Text {
+    return match ctx.world_by_name("minecraft:overworld") {
+        ok(w) => w,
+        err(e) => fail code(e),
+    }
+}
+
+// What the block is like, and whether `state` could stay there.
+@command("look")
+pub fn look(ctx: ServerCtx, x: i32, y: i32, z: i32, state: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let of = match ctx.block_state_resolve(state.text) { ok(n) => n, err(e) => fail code(e) }
+    let l = match ctx.block_look(w, BlockPos { x: x, y: y, z: z }, of) { ok(l) => l, err(e) => fail code(e) }
+    let there = match ctx.id_name(RegistryEntry { raw: l.biome }) { ok(k) => k, err(e) => fail Text.plain("biome {l.biome:x} has no name, {e.code}.") }
+    return Text.plain("{there} light {l.light} {l.sky_light} {l.block_light} power {l.power:x} around {l.around:x} direct {l.direct_power} climate {l.temperature} {l.downfall} stands {l.stands} working {l.working}.")
+}
+
+// Does something to a block, and reads it back in the same call.
+@command("act")
+pub fn act(ctx: ServerCtx, x: i32, y: i32, z: i32, how: Phrase) -> Text ! Text {
+    let w = try overworld(ctx)
+    let at = BlockPos { x: x, y: y, z: z }
+    if let err(e) = ctx.block_act(w, at, try compound(how)) { fail code(e) }
+    return Text.plain("did {try held(ctx, w, at)}.")
+}
+
+fn held(ctx: ServerCtx, w: World, at: BlockPos) -> String ! Text {
+    return match ctx.block_entity_nbt_read(w, at) {
+        ok(bytes) => read(bytes),
+        err(e) => "{e.code}",
+    }
+}
+
+// Sets a block that nothing around it hears of, and then has `update_flags` done for it unless they're 0.
+@command("lay")
+pub fn lay(ctx: ServerCtx, x: i32, y: i32, z: i32, flags: i32, update_flags: i32, state: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let at = BlockPos { x: x, y: y, z: z }
+    let of = match ctx.block_state_resolve(state.text) { ok(n) => n, err(e) => fail code(e) }
+    if let err(e) = ctx.block_set(w, at, of, u32.wrap(flags)) { fail code(e) }
+    if update_flags != 0 { if let err(e) = ctx.block_update(w, at, u32.wrap(update_flags)) { fail code(e) } }
+    return Text.plain("laid.")
+}
+
+@command("update")
+pub fn update(ctx: ServerCtx, x: i32, y: i32, z: i32, flags: i32) -> Text ! Text {
+    if let err(e) = ctx.block_update(try overworld(ctx), BlockPos { x: x, y: y, z: z }, u32.wrap(flags)) { fail code(e) }
+    return Text.plain("updated.")
+}
+
+// Sets that many cubes of 4,096 blocks above each other to glass, all in one call.
+@command("many")
+pub fn many(ctx: ServerCtx, cubes: i32) -> Text ! Text {
+    let w = try overworld(ctx)
+    let of = match ctx.block_state_resolve("minecraft:glass") { ok(n) => n, err(e) => fail code(e) }
+    var states: List<u8> = []
+    for _ in 0..4096 { for k in 0u32..4 { states.push(u8.wrap(of >> (k * 8))) } }
+    for i in 0..cubes {
+        let low = i * 16
+        if let err(e) = ctx.blocks_write(w, BlockBox { min_x: 0, min_y: low, min_z: 0, max_x: 15, max_y: low + 15, max_z: 15 }, states, 18) { fail code(e) }
+    }
+    return Text.plain("set {cubes}.")
+}
+
+// A chest placed and filled in one call.
+@command("chest")
+pub fn chest(ctx: ServerCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let w = try overworld(ctx)
+    let at = BlockPos { x: x, y: y, z: z }
+    let of = match ctx.block_state_resolve("minecraft:chest") { ok(n) => n, err(e) => fail code(e) }
+    if let err(e) = ctx.block_set(w, at, of, 3) { fail code(e) }
+    let fresh = try held(ctx, w, at)
+    let ok(tag) = parse_snbt("\{act:\"data\",data:\{CustomName:\"Box\",Items:[\{Slot:4b,id:\"minecraft:stick\",count:3\}]\}\}") else fail Text.plain("that isn't SNBT.")
+    if let err(e) = ctx.block_act(w, at, written(tag)) { fail code(e) }
+    return Text.plain("placed {fresh} then {try held(ctx, w, at)}.")
+}
+
+fn put(ctx: ServerCtx, inside: Inventory, slot: u32, stack: String) ! Text {
+    let ok(item) = parse_snbt("\{id:\"minecraft:{stack}\",count:1\}") else fail Text.plain("no {stack}.")
+    if let err(e) = ctx.inventory_set(inside, slot, if stack.is_empty() { [] } else { written(item) }) { fail code(e) }
+}
+
+fn inside_of(ctx: ServerCtx, w: World, at: BlockPos) -> Inventory ! Text {
+    var name: LinkedMap<String, Tag> = LinkedMap()
+    name.insert("block", Tag.IntArray([at.x, at.y, at.z]))
+    name.insert("world", Tag.Long(i64.wrap(w.raw)))
+    return match ctx.inventory_find(written(Tag.Compound(name))) { ok(i) => i, err(e) => fail code(e) }
+}
+
+// Every slot of an inventory that has something, with what it is.
+fn listed(ctx: ServerCtx, inside: Inventory) -> String ! Text {
+    let bytes = match ctx.inventory_read(inside) { ok(b) => b, err(e) => fail code(e) }
+    var at: usize = 0
+    let Tag.List(all) = decode_any(bytes, mut at)! else fail Text.plain("no list.")
+    var out: List<String> = ["{all.len()}"]
+    for (n, one) in all.enumerate() {
+        let Tag.Compound(fields) = one else continue
+        if let Tag.String(id) = fields.find("id") { out.push("{n}:{id.trim_prefix("minecraft:")}") }
+    }
+    return out.join(" ")
+}
+
+// What a call does to a chest and what's in it, one thing after another: `s` with a state sets the block and `f`
+// the one east of it, `d` sets it too and lets what was there drop what it held, `p` with a slot and an item puts that in, `n` names it, `b` breaks it with what it holds
+// and `r` reads what it has.
+@command("store")
+pub fn store(ctx: ServerCtx, x: i32, y: i32, z: i32, steps: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let at = BlockPos { x: x, y: y, z: z }
+    var said: List<String> = []
+    for step in steps.text.split(";") {
+        let words = step.split(" ")
+        if words[0] == "s" or words[0] == "d" or words[0] == "f" {
+            let of = match ctx.block_state_resolve("minecraft:{words[1]}") { ok(n) => n, err(e) => fail code(e) }
+            let to = if words[0] != "f" { at } else { BlockPos { x: x + 1, y: y, z: z } }
+            if let err(e) = ctx.block_set(w, to, of, if words[0] == "d" { 3 } else { 259 }) { fail code(e) }
+        } else if words[0] == "p" {
+            try put(ctx, try inside_of(ctx, w, at), u32.parse(words[1]) ?? 0, if words.len() > 2 { words[2].copy() } else { String() })
+        } else if words[0] == "r" {
+            said.push(try listed(ctx, try inside_of(ctx, w, at)))
+        } else {
+            let deed = if words[0] == "b" { String("\{act:\"break\",drop:1b\}") } else {
+                let Tag.Compound(had) = (match ctx.block_entity_nbt_read(w, at) { ok(b) => tag_of(b), err(e) => fail code(e) }) else fail Text.plain("no data.")
+                var all = had.copy()
+                all.insert("CustomName", Tag.String("Box"))
+                "\{act:\"data\",data:{Tag.Compound(all).to_snbt()}\}"
+            }
+            let ok(how) = parse_snbt(deed) else fail Text.plain("that isn't SNBT.")
+            if let err(e) = ctx.block_act(w, at, written(how)) { fail code(e) }
+        }
+    }
+    return Text.plain("stored {said.join(", ")}.")
+}
+
+// Empties the first slot of the container at one place before a player breaks it, so that isn't dropped.
+@on("block_break")
+pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else return
+    if pos != [-2, -60, 3] { return }
+    let whole = ServerCtx { token: ctx.token }
+    let w = try whole.world_by_name("minecraft:overworld")
+    let ok(inside) = inside_of(whole, w, BlockPos { x: pos[0], y: pos[1], z: pos[2] }) else fail AbiError { code: -1 }
+    try whole.inventory_set(inside, 0, [])
+}
+
+// Gives what's placed in one column another name, a second item where it holds some and a mob where it's a
+// spawner, before it's there. In another it gives what it was to have a type that it hasn't.
+@on("block_place")
+pub fn placing(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else return
+    let given = e.fields.find("data") else return
+    let Tag.Compound(had) = given else return
+    var all = had.copy()
+    if pos[0] == -3 {
+        all.insert("id", Tag.String("minecraft:furnace"))
+        all.insert("CustomName", Tag.String("Wrong"))
+    } else if pos[0] == -2 {
+        all.insert("CustomName", Tag.String("Placed"))
+        if let Tag.List(items) = had.find("Items") {
+            var more: List<Tag> = items.copy()
+            let ok(bread) = parse_snbt("\{Slot:1b,id:\"minecraft:bread\",count:1\}") else return
+            more.push(bread)
+            all.insert("Items", Tag.List(more))
+        }
+        if had["id"] == Tag.String("minecraft:mob_spawner") {
+            let ok(pig) = parse_snbt("\{entity:\{id:\"minecraft:pig\"\}\}") else return
+            all.insert("SpawnData", pig)
+        }
+    } else {
+        return
+    }
+    try ctx.event_set_field("data", written(Tag.Compound(all)))
+}
+
+fn tag_of(bytes: List<u8>) -> Tag {
+    var at: usize = 0
+    return decode_any(bytes, mut at)!
+}
+
+// The biome of the 4 by 4 by 4 blocks the block is one of.
+@command("biome")
+pub fn biome(ctx: ServerCtx, x: i32, y: i32, z: i32, name: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let entry = match ctx.id_resolve(REGISTRY_BIOME, name.text) { ok(e) => e, err(e) => fail code(e) }
+    var fields: LinkedMap<String, Tag> = LinkedMap()
+    fields.insert("act", Tag.String("biome"))
+    fields.insert("biome", Tag.Long(i64.wrap(entry.raw)))
+    if let err(e) = ctx.block_act(w, BlockPos { x: x, y: y, z: z }, written(Tag.Compound(fields))) { fail code(e) }
+    return Text.plain("painted.")
+}
+
+@command("drops")
+pub fn drops(ctx: ServerCtx, x: i32, y: i32, z: i32, how: Phrase) -> Text ! Text {
+    let w = try overworld(ctx)
+    let at = BlockPos { x: x, y: y, z: z }
+    let of = match ctx.block_get(w, at) { ok(n) => n, err(e) => fail code(e) }
+    let bytes = match ctx.block_drops(w, at, of, try compound(how)) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("drops {read(bytes)}.")
+}
+
+fn piece_of(ctx: ServerCtx, w: World, what: String) -> String ! Text {
+    return match ctx.world_look(w, what) {
+        ok(bytes) => read(bytes),
+        err(e) => fail code(e),
+    }
+}
+
+@command("piece")
+pub fn piece(ctx: ServerCtx, what: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    return Text.plain("has {try piece_of(ctx, w, what.text)}.")
+}
+
+// Changes the world, and reads a part of it back in the same call.
+@command("change")
+pub fn change(ctx: ServerCtx, how: Phrase, what: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    if let err(e) = ctx.world_change(w, try compound(how)) { fail code(e) }
+    return Text.plain("now {try piece_of(ctx, w, what.text)}.")
+}
+
+@command("feature")
+pub fn feature(ctx: ServerCtx, x: i32, y: i32, z: i32, is_placed: bool, name: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let bytes = match ctx.feature_look(w, BlockPos { x: x, y: y, z: z }, name.text, is_placed) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("{try looked_at(ctx, bytes)}.")
+}
+
+@command("structure")
+pub fn structure(ctx: ServerCtx, x: i32, y: i32, z: i32, cx: i32, cz: i32, name: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let bytes = match ctx.structure_look(w, BlockPos { x: x, y: y, z: z }, name.text, cx, cz) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("{try looked_at(ctx, bytes)}.")
+}
+
+// Whether something would be placed, its box, which entities it has, how many block entities, and every
+// eighth of the blocks that would be there in the end.
+fn looked_at(ctx: ServerCtx, bytes: List<u8>) -> String ! Text {
+    var at: usize = 0
+    let Tag.Compound(fields) = decode_any(bytes, mut at)! else fail Text.plain("no compound.")
+    let Tag.Byte(placed) = fields.find("placed") else fail Text.plain("no placed.")
+    let Tag.IntArray(blocks) = fields.find("blocks") else fail Text.plain("no blocks.")
+    let Tag.List(data) = fields.find("data") else fail Text.plain("no data.")
+    let Tag.List(entities) = fields.find("entities") else fail Text.plain("no entities.")
+    var kinds: List<String> = []
+    for one in entities {
+        if let Tag.Compound(all) = one {
+            if let Tag.String(id) = all.find("id") { kinds.push(id.copy()) }
+            for (name, _) in all { if name.starts_with("calcite:") { kinds.push(name.copy()) } }
+        }
+    }
+    var last: LinkedMap<(i32, i32, i32), i32> = LinkedMap()
+    var i: usize = 0
+    while i + 3 < blocks.len() {
+        last.insert((blocks[i], blocks[i + 1], blocks[i + 2]), blocks[i + 3])
+        i += 4
+    }
+    var some_of: List<String> = []
+    var n = 0
+    for ((x, y, z), state) in last {
+        if n % 8 == 0 {
+            let name = match ctx.block_state_name(u32.wrap(state)) { ok(t) => t, err(e) => fail code(e) }
+            some_of.push("{x} {y} {z} {name}")
+        }
+        n += 1
+    }
+    let box = if let t = fields.find("box") { t.to_snbt() } else { "none" }
+    return "placed {placed} with {if last.len() >= 4 { "blocks" } else { "nothing" }} box {box} entities {kinds.join(" ")} data {data.len()} blocks {some_of.join(";")}"
+}
+
+@command("chunk")
+pub fn chunk(ctx: ServerCtx, x: i32, z: i32, part: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let bytes = match ctx.chunk_look(w, x, z, part.text) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("chunk {read(bytes)}.")
+}
+
+// How many sections a layer of a chunk has, and what the block at `at`, counted from the chunk's
+// lowest corner by X, then Z, then Y, has in it.
+@command("layer")
+pub fn layer(ctx: ServerCtx, x: i32, z: i32, which: i32, at: i32) -> Text ! Text {
+    let w = try overworld(ctx)
+    return try layer_at(ctx, w, x, z, which, at)
+}
+
+// The same of a chunk's blocks once this call has set the one at `at`.
+@command("laid")
+pub fn laid(ctx: ServerCtx, x: i32, z: i32, at: i32, state: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let to = match ctx.block_state_resolve(state.text) { ok(n) => n, err(e) => fail code(e) }
+    let pos = BlockPos { x: x * 16 + (at & 15), y: (at >> 8) - 64, z: z * 16 + ((at >> 4) & 15) }
+    if let err(e) = ctx.block_set(w, pos, to, 3) { fail code(e) }
+    return try layer_at(ctx, w, x, z, 3, at)
+}
+
+fn layer_at(ctx: ServerCtx, w: World, x: i32, z: i32, which: i32, at: i32) -> Text ! Text {
+    let bytes = match ctx.chunk_layer(w, x, z, u32.wrap(which)) { ok(b) => b, err(e) => fail code(e) }
+    let wide: usize = if which == 0 or which == 3 { 4 } else { 1 }
+    let (section, inside) = (usize.wrap(at / 4096), usize.wrap(at % 4096))
+    var i: usize = 0
+    var sections: usize = 0
+    var value: u32 = 0
+    while i < bytes.len() {
+        let alike = bytes[i] == 1
+        let first = i + 1
+        if sections == section {
+            let there = first + (if alike { 0usize } else { inside * wide })
+            value = if wide == 4 { u32_le(bytes, there) } else { u32(bytes[there]) }
+        }
+        i = first + (if alike { wide } else { 4096 * wide })
+        sections += 1
+    }
+    if which == 3 {
+        let name = match ctx.block_state_name(value) { ok(n) => n, err(e) => fail code(e) }
+        return Text.plain("{sections} sections with {name}.")
+    }
+    return Text.plain("{sections} sections with {value}.")
+}
+
+// What one of the world's acts that only look finds.
+@command("seek")
+pub fn seek(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let ok(Tag.Compound(fields)) = parse_snbt(how.text) else fail Text.plain("that isn't SNBT.")
+    let Tag.String(what) = fields.find("act") else fail Text.plain("no act.")
+    let bytes = match ctx.world_act(w, what, written(Tag.Compound(fields.copy()))) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("sees {if bytes.is_empty() { String("nothing") } else { read(bytes) }}.")
+}
+
+@command("outline")
+pub fn outline(ctx: ServerCtx, state: Greedy) -> Text ! Text {
+    let of = match ctx.block_state_resolve(state.text) { ok(n) => n, err(e) => fail code(e) }
+    let bytes = match ctx.block_outline(of, 0, 0) { ok(b) => b, err(e) => fail code(e) }
+    var edges: List<String> = []
+    for i in 0..bytes.len() / 8 { edges.push("{f64.from_bits(u64_le(bytes, i * 8))}") }
+    return Text.plain("outline {edges.join(" ")}.")
+}
+"#
+
+// What the server's process says of each thing that's wrong, all of which it tells at once.
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("mason")], fault_limit: 5 }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    let folder = join(dir, "world")
+    var server = open_server(v, net, RsaKey.generate(1024), folder.copy(), true)
+    // Else no chunk is ever saved.
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What Steve is told after running `line`, its text alone.
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    var reply: String? = none
+    for _ in 0..400 {
+        rig.tick()
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
+                }
+            }
+        }
+        if reply != none { break }
+    }
+    let got = reply ?? "no answer to {line}"
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    rig.settle()
+    return got.replace("\\\"", "\"")
+}
+
+fn expect(rig: mut Rig, at: usize, line: String, want: String) {
+    let got = said(mut rig, at, line.copy())
+    check(got.contains(want), "{line}: {got}, not {want}")
+}
+
+fn holds(rig: mut Rig, what: String) -> bool {
+    return answer(mut rig, "execute if {what}").contains("Test passed")
+}
+
+// What one call puts in a container goes with what it does to the block, in the order it does it, and it
+// reads both (D2972).
+fn stores(rig: mut Rig, steve: usize) {
+    let has = "data get block 2 -60 20 Items"
+    rig.console(String("kill @e[type=item]"))
+    // Placed and filled.
+    expect(mut rig, steve, String("mason:store 2 -60 20 s chest;p 4 stick;p 0 apple;r"), String("stored 27 0:apple 4:stick."))
+    let filled = answer(mut rig, String(has))
+    check(filled.contains("minecraft:stick") and filled.contains("minecraft:apple"), "a chest filled as it's placed: {filled}")
+    // Filled and then named by its whole data, which has what was put in it.
+    expect(mut rig, steve, String("mason:store 2 -60 20 p 5 bread;p 0;n;r"), String("stored 27 4:stick 5:bread."))
+    let named = answer(mut rig, String("data get block 2 -60 20"))
+    check(named.contains("bread") and named.contains("stick") and not named.contains("apple") and named.contains("CustomName: \"Box\""), "a chest filled and named: {named}")
+    // Another block in its place has nothing, and what comes after is that one's.
+    expect(mut rig, steve, String("mason:store 2 -60 20 p 1 clay;s air;s barrel;r;p 2 brick;r"), String("stored 27, 27 2:brick."))
+    let other = answer(mut rig, String(has))
+    check(other.contains("brick") and not other.contains("clay") and not other.contains("stick"), "a barrel in its place: {other}")
+    check(not holds(mut rig, String("entity @e[type=item]")), String("the chest it replaced dropped what it held"))
+    // Filled and replaced in one call, it drops what it was filled with.
+    expect(mut rig, steve, String("mason:store 4 -60 20 s chest;p 0 bone;d stone"), String("stored ."))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:bone\"\}\}]")), String("a chest filled and replaced dropped nothing"))
+    // Emptied and broken, it drops itself alone, and filled and broken it drops that.
+    rig.console(String("kill @e[type=item]"))
+    expect(mut rig, steve, String("mason:store 2 -60 20 p 2;b"), String("stored ."))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:barrel\"\}\}]")), String("a barrel broken dropped nothing"))
+    check(not holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:brick\"\}\}]")), String("an emptied barrel dropped what it had"))
+    expect(mut rig, steve, String("mason:store 2 -60 20 s barrel;p 9 clay;b"), String("stored ."))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:clay\"\}\}]")), String("a barrel filled and broken lost what it had"))
+    // Both halves of a large chest, the first of which is the one to the east, also under a block that keeps
+    // it shut.
+    rig.console(String("setblock 2 -59 20 minecraft:stone"))
+    expect(mut rig, steve, String("mason:store 2 -60 20 s chest[facing=north,type=left];f chest[facing=north,type=right];p 0 apple;p 30 stick;r"), String("stored 54 0:apple 30:stick."))
+    let (first, second) = (answer(mut rig, String("data get block 3 -60 20 Items")), answer(mut rig, String(has)))
+    check(first.contains("apple") and second.contains("stick") and second.contains("Slot: 3b"), "a large chest: {first} and {second}")
+    expect(mut rig, steve, String("mason:store 3 -60 20 p 31 clay;r"), String("stored 54 0:apple 30:stick 31:clay."))
+    expect(mut rig, steve, String("mason:store 2 -60 20 r"), String("stored 54 0:apple 30:stick 31:clay."))
+    // Emptied as a player breaks it, it doesn't drop what was taken out, and drops the rest.
+    rig.console(String("setblock -2 -60 3 minecraft:barrel\{Items:[\{Slot:0b,id:\"minecraft:brick\"\},\{Slot:1b,id:\"minecraft:bone\"\}]\}"))
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: -2, y: -60, z: 3 }, direction: 1u8, sequence: 1 }, State.Play))
+    rig.tick_n(3)
+    check(holds(mut rig, String("block -2 -60 3 minecraft:air")), String("Steve broke no barrel"))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:bone\"\}\}]")), String("a barrel broken lost what nobody took out"))
+    check(not holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:brick\"\}\}]")), String("a barrel broken dropped what a plugin took out"))
+    // A pot and a jukebox have a field for theirs, and a stone has nothing.
+    expect(mut rig, steve, String("mason:store 6 -60 20 s decorated_pot;p 0 stick;r"), String("stored 1 0:stick."))
+    let pot = answer(mut rig, String("data get block 6 -60 20 item"))
+    check(pot.contains("minecraft:stick"), "a pot: {pot}")
+    expect(mut rig, steve, String("mason:store 8 -60 20 s jukebox;p 0 music_disc_cat;r"), String("stored 1 0:music_disc_cat."))
+    expect(mut rig, steve, String("mason:store 10 -60 20 s stone;r"), String("refused "))
+    rig.console(String("kill @e[type=item]"))
+}
+
+// Steve puts `item` on the ground at x, in creative mode, and the block entity that's there then.
+fn placed_at(rig: mut Rig, at: usize, item: String, x: i32) -> String {
+    rig.console("item replace entity Steve weapon.mainhand with {item}")
+    rig.tick_n(2)
+    rig.send(at, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: -61, z: -3 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 7 }, State.Play))
+    rig.tick_n(3)
+    let there = answer(mut rig, "data get block {x} -60 -3")
+    rig.console("setblock {x} -60 -3 minecraft:air")
+    rig.console(String("kill @e[type=item]"))
+    rig.tick_n(2)
+    return there
+}
+
+// What a block's data will be as it's placed, a handler changes before it's there (D2973).
+fn placed_with(rig: mut Rig, steve: usize) {
+    let chest = "chest[custom_name=\"Mine\",container=[\{slot:0,item:\{id:\"minecraft:apple\",count:3\}\}]]"
+    let plain = placed_at(mut rig, steve, String(chest), 2)
+    check(plain.contains("apple") and plain.contains("Mine") and not plain.contains("bread"), "a chest nobody changed: {plain}")
+    let changed = placed_at(mut rig, steve, String(chest), -2)
+    check(changed.contains("apple") and changed.contains("bread") and changed.contains("Placed") and not changed.contains("Mine"), "a chest named and filled as it's placed: {changed}")
+    let spawner = placed_at(mut rig, steve, String("spawner"), -2)
+    check(spawner.contains("minecraft:pig"), "a spawner that was given a mob: {spawner}")
+    let other = placed_at(mut rig, steve, String(chest), -3)
+    check(other.contains("apple") and other.contains("Mine") and not other.contains("Wrong"), "a chest given a furnace's data: {other}")
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime == "wasm")
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "time set noon"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    for c in ["op Steve", "gamemode creative Steve", "tp Steve 0.5 -60 0.5"] { rig.console(String(c)) }
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+
+    // A lever's signal, weak around it and strong in what it's on, which gives it back.
+    rig.console(String("setblock 4 -60 4 minecraft:stone"))
+    rig.console(String("setblock 4 -59 4 minecraft:lever[face=floor,powered=true]"))
+    rig.console(String("setblock 6 -60 4 minecraft:glowstone"))
+    rig.tick_n(5)
+    expect(mut rig, steve, "mason:look 4 -59 4 minecraft:lever[face=floor]", "minecraft:plains light 15 15 ")
+    expect(mut rig, steve, "mason:look 4 -59 4 minecraft:lever[face=floor]", " power ffffff around f direct 0 climate 0.8 0.4 stands 1 working 0.")
+    expect(mut rig, steve, "mason:look 4 -60 4 minecraft:lever[face=floor]", " power ffffff around f0 direct 15 ")
+    expect(mut rig, steve, "mason:look 5 -60 4 minecraft:wheat", "light 15 15 14 power 0 around f0000 direct 0 climate 0.8 0.4 stands 0 working 0.")
+    expect(mut rig, steve, "mason:look 4 400 4 minecraft:stone", "refused ")
+
+    // Lids a plugin holds open show and sound as if a player had them open, and stay so until it lets go.
+    for (x, block) in [(20, "chest"), (22, "barrel"), (24, "shulker_box"), (26, "ender_chest")] {
+        rig.console("setblock {x} -60 4 minecraft:{block}")
+        rig.tick_n(2)
+        _ = said(mut rig, steve, "mason:act {x} -60 4 \"\{act:'lid',open:1b\}\"")
+        rig.tick_n(30)
+        expect(mut rig, steve, "mason:look {x} -60 4 minecraft:stone", " working 65536.")
+        check(block != "barrel" or holds(mut rig, String("block 22 -60 4 minecraft:barrel[open=true]")), String("a barrel held open looks closed"))
+        _ = said(mut rig, steve, "mason:act {x} -60 4 \"\{act:'lid',open:0b\}\"")
+        rig.tick_n(30)
+        expect(mut rig, steve, "mason:look {x} -60 4 minecraft:stone", " working 0.")
+        check(block != "barrel" or holds(mut rig, String("block 22 -60 4 minecraft:barrel[open=false]")), String("a barrel let go looks open"))
+    }
+    // It's gone with the block, and a block without a lid has none.
+    _ = said(mut rig, steve, "mason:act 20 -60 4 \"\{act:'lid',open:1b\}\"")
+    rig.console(String("setblock 20 -60 4 minecraft:stone"))
+    rig.tick_n(2)
+    rig.console(String("setblock 20 -60 4 minecraft:chest"))
+    expect(mut rig, steve, "mason:look 20 -60 4 minecraft:stone", " working 0.")
+    _ = said(mut rig, steve, "mason:act 4 -60 4 \"\{act:'lid',open:1b\}\"")
+    expect(mut rig, steve, "mason:look 4 -60 4 minecraft:stone", " working 0.")
+
+    // What a block drops goes by the tool, and by what its block entity has.
+    rig.console(String("setblock 8 -60 4 minecraft:stone"))
+    expect(mut rig, steve, "mason:drops 8 -60 4 \"\{\}\"", "minecraft:cobblestone")
+    expect(mut rig, steve, "mason:drops 8 -60 4 \"\{tool:\{id:'minecraft:diamond_pickaxe',count:1,components:\{'minecraft:enchantments':\{'minecraft:silk_touch':1\}\}\}\}\"", "minecraft:stone")
+    rig.console(String("setblock 8 -60 6 minecraft:glass"))
+    expect(mut rig, steve, "mason:drops 8 -60 6 \"\{\}\"", "items:[]")
+    check(holds(mut rig, String("block 8 -60 4 minecraft:stone")), String("asking what stone drops broke it"))
+
+    // Broken without drops, and then with them, and the water it stood in left, where it reaches nothing else.
+    _ = said(mut rig, steve, String("mason:act 8 -60 4 \"\{act:'break'\}\""))
+    check(holds(mut rig, String("block 8 -60 4 minecraft:air")), String("a stone broken stayed"))
+    check(not holds(mut rig, String("entity @e[type=item]")), String("a break without drops dropped something"))
+    rig.console(String("setblock 4 -60 14 minecraft:oak_fence[waterlogged=true]"))
+    _ = said(mut rig, steve, String("mason:act 4 -60 14 \"\{act:'break',drop:1b,effect:1b,experience:1b\}\""))
+    check(holds(mut rig, String("block 4 -60 14 minecraft:water")), String("a waterlogged fence broken left no water"))
+    check(holds(mut rig, String("entity @e[type=item,x=4,y=-60,z=14,distance=..12,nbt=\{Item:\{id:\"minecraft:oak_fence\"\}\}]")), String("a fence broken dropped nothing"))
+    rig.console(String("setblock 4 -60 14 minecraft:air"))
+    rig.console(String("kill @e[type=item]"))
+
+    // Bone meal on wheat and on grass, and not on stone.
+    rig.console(String("setblock 12 -61 4 minecraft:farmland[moisture=7]"))
+    rig.console(String("setblock 12 -60 4 minecraft:wheat[age=0]"))
+    _ = said(mut rig, steve, String("mason:act 12 -60 4 \"\{act:'meal',face:1\}\""))
+    check(holds(mut rig, String("block 12 -60 4 minecraft:wheat")) and not holds(mut rig, String("block 12 -60 4 minecraft:wheat[age=0]")), String("bone meal didn't grow the wheat"))
+
+    // A tick, for what a block asked for one.
+    rig.console(String("setblock 14 -60 4 minecraft:stone"))
+    rig.console(String("setblock 14 -59 4 minecraft:stone_button[face=floor,powered=true]"))
+    _ = said(mut rig, steve, String("mason:act 14 -59 4 \"\{act:'tick'\}\""))
+    check(holds(mut rig, String("block 14 -59 4 minecraft:stone_button[powered=false]")), String("a tick left the button pressed"))
+    // What a bed's foot does once it's placed sets its head.
+    rig.console(String("setblock 18 -60 8 minecraft:red_bed[part=foot,facing=south]"))
+    _ = said(mut rig, steve, String("mason:act 18 -60 8 \"\{act:'placed',item:\{id:'minecraft:red_bed',count:1\}\}\""))
+    check(holds(mut rig, String("block 18 -60 9 minecraft:red_bed[part=head,facing=south]")), String("a bed that was placed has no head"))
+    rig.console(String("setblock 16 -61 4 minecraft:farmland[moisture=3]"))
+    _ = said(mut rig, steve, String("mason:act 16 -61 4 \"\{act:'random_tick'\}\""))
+    check(holds(mut rig, String("block 16 -61 4 minecraft:farmland[moisture=2]")), String("a random tick didn't dry the farmland"))
+
+    updates(mut rig, steve)
+
+    // A block entity's whole data, read back in the call that gave it.
+    expect(mut rig, steve, String("mason:chest 2 -60 2"), String("CustomName:\"Box\""))
+    let kept = answer(mut rig, "data get block 2 -60 2")
+    check(kept.contains("minecraft:stick") and kept.contains("CustomName: \"Box\"") and kept.contains("id: \"minecraft:chest\""), kept.copy())
+    _ = said(mut rig, steve, String("mason:act 2 -60 2 \"\{act:'data',data:\{Items:[\{Slot:0b,id:'minecraft:apple',count:1\}],id:'minecraft:furnace',x:99\}\}\""))
+    let now = answer(mut rig, "data get block 2 -60 2")
+    check(now.contains("minecraft:apple") and not now.contains("minecraft:stick") and not now.contains("CustomName"), now.copy())
+    check(now.contains("id: \"minecraft:chest\"") and now.contains("x: 2"), now.copy())
+    // A furnace that's told how fast it cooks and not how long it takes has the time for what's in it, and
+    // keeps what that had.
+    rig.console(String("setblock 4 -60 2 minecraft:furnace"))
+    let holds_iron = "Items:[\{Slot:0b,id:'minecraft:raw_iron',count:3\}],lit_time_remaining:1600,lit_total_time:1600,cooking_time_spent:9"
+    for (speed, total) in [("2.0", "100"), ("0.5", "400"), ("0.0", "2147483647"), ("3.3", "61"), ("1.0", "200")] {
+        _ = said(mut rig, steve, "mason:act 4 -60 2 \"\{act:'data',data:\{{holds_iron},Paper.CookSpeedMultiplier:{speed}d\}\}\"")
+        let time = answer(mut rig, "data get block 4 -60 2 cooking_total_time")
+        check(time.ends_with(": {total}"), "at {speed} times the speed: {time}")
+        let spent = answer(mut rig, "data get block 4 -60 2 cooking_time_spent")
+        check(not spent.ends_with(": 0"), "at {speed} times the speed it starts again: {spent}")
+    }
+    _ = said(mut rig, steve, String("mason:act 4 -60 2 \"\{act:'data',data:\{Paper.CookSpeedMultiplier:4.0d\}\}\""))
+    let empty = answer(mut rig, "data get block 4 -60 2 cooking_total_time")
+    check(empty.ends_with(": 200"), "with nothing in it: {empty}")
+    // A block's own data outlives the block entity's fields the game knows.
+    _ = said(mut rig, steve, String("mason:act 2 -60 2 \"\{act:'data',data:\{components:\{'minecraft:custom_data':\{'mason:owner':7\}\}\}\}\""))
+    let own_data = answer(mut rig, "data get block 2 -60 2 components")
+    check(own_data.contains("mason:owner") and own_data.contains("7"), own_data.copy())
+    expect(mut rig, steve, String("mason:biome 20 -60 20 minecraft:desert"), String("painted."))
+    expect(mut rig, steve, String("mason:look 20 -60 20 minecraft:stone"), String("minecraft:desert "))
+    expect(mut rig, steve, String("mason:look 21 -60 20 minecraft:stone"), String("minecraft:plains "))
+    expect(mut rig, steve, String("mason:act 2 -60 2 \"\{act:'dance'\}\""), String("refused "))
+    expect(mut rig, steve, String("mason:act 2 -60 2 \"\{\}\""), String("refused "))
+
+    stores(mut rig, steve)
+    placed_with(mut rig, steve)
+    works(mut rig, steve)
+
+    rig.console(String("kill @e[type=item]"))
+    world(mut rig, steve, runtime == "wasm")
+    tuning(mut rig, steve, runtime == "wasm")
+
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("a plugin fault in {f.handler}: {f.message}") }
+        }
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: blocks looked at, asked for their drops, broken, grown, ticked and given their data, and the world read and changed")
+}
+
+fn block_is(rig: mut Rig, x: i32, y: i32, z: i32, state: str, otherwise: str) {
+    check(holds(mut rig, "block {x} {y} {z} minecraft:{state}"), String(otherwise))
+}
+
+// What setting a block does around it, done after it's set or in the call that sets it. 18 is a block
+// that clients are sent and nothing around hears of.
+fn updates(rig: mut Rig, steve: usize) {
+    // A torch on a stone that goes stays until the shapes around are told, in a call after it or in the same.
+    for (x, update) in [(20, 0), (24, 2)] {
+        rig.console("setblock {x} -60 10 minecraft:stone")
+        rig.console("setblock {x + 1} -60 10 minecraft:wall_torch[facing=east]")
+        _ = said(mut rig, steve, "mason:lay {x} -60 10 18 {update} minecraft:air")
+        block_is(mut rig, x, -60, 10, "air", "a block laid isn't there")
+        if update == 0 {
+            block_is(mut rig, x + 1, -60, 10, "wall_torch", "a torch heard of a block that nothing was told of")
+            _ = said(mut rig, steve, "mason:update {x} -60 10 2")
+        }
+        block_is(mut rig, x + 1, -60, 10, "air", "a torch hangs on nothing")
+    }
+    // A lamp next to a block of redstone, told of it later, in the same call, and by itself.
+    for (x, update) in [(20, 0), (24, 17), (28, -1)] {
+        rig.console("setblock {x + 1} -60 14 minecraft:redstone_lamp")
+        _ = said(mut rig, steve, "mason:lay {x} -60 14 18 {update.max(0)} minecraft:redstone_block")
+        if update < 1 { block_is(mut rig, x + 1, -60, 14, "redstone_lamp[lit=false]", "a lamp heard of a block that nothing was told of") }
+        if update == 0 { _ = said(mut rig, steve, "mason:update {x} -60 14 17") }
+        if update < 0 { _ = said(mut rig, steve, "mason:act {x + 1} -60 14 \"\{act:'neighbor',state:0\}\"") }
+        block_is(mut rig, x + 1, -60, 14, "redstone_lamp[lit=true]", "a lamp next to a block of redstone is dark")
+    }
+    // A lever that goes tells what's around the stone it was on, unless it was put away first and only what's
+    // around itself is told.
+    for (x, update) in [(20, 0), (24, 17)] {
+        rig.console("setblock {x} -60 18 minecraft:stone")
+        rig.console("setblock {x + 1} -60 18 minecraft:redstone_lamp")
+        rig.console("setblock {x} -59 18 minecraft:lever[face=floor,powered=true]")
+        // `setblock` tells only what's around the lever, and the lamp isn't.
+        _ = said(mut rig, steve, "mason:act {x + 1} -60 18 \"\{act:'neighbor',state:0\}\"")
+        rig.tick_n(2)
+        block_is(mut rig, x + 1, -60, 18, "redstone_lamp[lit=true]", "a lamp next to a powered stone is dark")
+        _ = said(mut rig, steve, "mason:lay {x} -59 18 {if update == 0 { 19 } else { 18 }} {update} minecraft:air")
+        rig.tick_n(10)
+        block_is(mut rig, x + 1, -60, 18, if update == 0 { "redstone_lamp[lit=false]" } else { "redstone_lamp[lit=true]" }, "a lamp isn't as a lever that goes leaves it")
+    }
+    // Their light is gone for what's asked of the chunk later.
+    for (x, z) in [(20, 14), (24, 14), (28, 14), (20, 18), (24, 18)] {
+        rig.console("setblock {x} -60 {z} minecraft:air")
+        rig.console("setblock {x + 1} -60 {z} minecraft:air")
+    }
+    rig.console("setblock 24 -59 18 minecraft:air")
+    // Sand that wasn't put there hangs until it is.
+    _ = said(mut rig, steve, String("mason:lay 20 -50 22 530 0 minecraft:sand"))
+    rig.tick_n(10)
+    block_is(mut rig, 20, -50, 22, "sand", "sand that was only laid fell")
+    _ = said(mut rig, steve, String("mason:act 20 -50 22 \"\{act:'place',state:0\}\""))
+    rig.tick_n(10)
+    block_is(mut rig, 20, -50, 22, "air", "sand that was put there hangs")
+    expect(mut rig, steve, String("mason:act 20 -50 22 \"\{act:'place'\}\""), String("did "))
+    expect(mut rig, steve, String("mason:act 20 -50 22 \"\{act:'neighbor',state:-1\}\""), String("refused "))
+    expect(mut rig, steve, String("mason:update 20 400 22 3"), String("refused "))
+
+    // More than a `/fill` can.
+    expect(mut rig, steve, String("mason:many 10"), String("set 10."))
+    block_is(mut rig, 0, 0, 0, "glass", "the first of many blocks isn't there")
+    block_is(mut rig, 15, 159, 15, "glass", "the last of many blocks isn't there")
+}
+
+// What a bell, a pot, a jukebox and a catalyst are for, done with no player and no redstone there.
+fn works(rig: mut Rig, steve: usize) {
+    rig.console(String("setblock 4 -60 24 minecraft:bell[attachment=floor,facing=north]"))
+    rig.console(String("setblock 6 -60 24 minecraft:decorated_pot"))
+    rig.console(String("setblock 8 -60 24 minecraft:jukebox[has_record=true]\{RecordItem:\{id:'minecraft:music_disc_cat',count:1\}\}"))
+    rig.console(String("setblock 11 -60 24 minecraft:sculk_catalyst"))
+    rig.tick_n(2)
+    rig.clients[steve].play_bytes = some([])
+    _ = said(mut rig, steve, String("mason:act 4 -60 24 \"\{act:'work',what:'ring',face:2\}\""))
+    check(told(rig, steve, "block_event") == 1, String("the bell didn't ring"))
+    // It shakes for 50 ticks, and nobody near it makes it resonate.
+    let shaking = said(mut rig, steve, String("mason:look 4 -60 24 minecraft:stone"))
+    check(not shaking.contains("working 0") and shaking.contains("working "), "the bell hangs still: {shaking}")
+    _ = said(mut rig, steve, String("mason:act 6 -60 24 \"\{act:'work',what:'wobble',face:1\}\""))
+    check(told(rig, steve, "block_event") == 2, String("the pot stood still"))
+    // What a block isn't for does nothing.
+    _ = said(mut rig, steve, String("mason:act 6 -60 24 \"\{act:'work',what:'ring',face:2\}\""))
+    check(told(rig, steve, "block_event") == 2, String("a pot rang"))
+
+    _ = said(mut rig, steve, String("mason:act 8 -60 24 \"\{act:'work',what:'play'\}\""))
+    let playing = answer(mut rig, "data get block 8 -60 24")
+    check(playing.contains("ticks_since_song_started"), playing.copy())
+    _ = said(mut rig, steve, String("mason:act 8 -60 24 \"\{act:'work',what:'stop'\}\""))
+    let stopped_now = answer(mut rig, "data get block 8 -60 24")
+    check(not stopped_now.contains("ticks_since_song_started") and stopped_now.contains("music_disc_cat"), stopped_now.copy())
+    _ = said(mut rig, steve, String("mason:act 8 -60 24 \"\{act:'work',what:'eject'\}\""))
+    check(holds(mut rig, String("block 8 -60 24 minecraft:jukebox[has_record=false]")), String("the jukebox kept its disc"))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:music_disc_cat\"\}\}]")), String("the disc is nowhere"))
+
+    _ = said(mut rig, steve, String("mason:act 11 -60 24 \"\{act:'work',what:'bloom',charge:30,at:[I;11,-60,26]\}\""))
+    rig.tick_n(60)
+    expect(mut rig, steve, String("mason:look 4 -60 24 minecraft:stone"), String(" working 0."))
+    let spread = answer(mut rig, "fill 8 -61 22 14 -61 30 minecraft:stone replace minecraft:sculk")
+    check(spread.contains("Successfully"), "no sculk spread: {spread}")
+    expect(mut rig, steve, String("mason:act 11 -60 24 \"\{act:'work',what:'dance'\}\""), String("refused "))
+    expect(mut rig, steve, String("mason:act 11 -60 24 \"\{act:'work',what:'ring',face:9\}\""), String("refused "))
+    rig.console(String("fill 4 -60 24 11 -60 24 minecraft:air"))
+}
+
+// The state of a chunk that isn't loaded has `want`. A native plugin can't wait for what's saved of
+// it, and is told so.
+fn unloaded(rig: mut Rig, steve: usize, waits: bool, x: i32, z: i32, want: str) {
+    expect(mut rig, steve, "mason:chunk {x} {z} state", if waits { String(want) } else { "refused {STATUS_UNSUPPORTED}." })
+}
+
+// What a plugin tunes of a world and of the server's ticks, and what it looks for in it, which only one
+// that `waits` can.
+fn tuning(rig: mut Rig, steve: usize, waits: bool) {
+    expect(mut rig, steve, String("mason:change \"\{act:'clock',paused:1b,rate:2f\}\" time"), String("paused:1b"))
+    expect(mut rig, steve, String("mason:piece time"), String("rate:2.0f"))
+    expect(mut rig, steve, String("mason:change \"\{act:'clock',paused:0b,rate:1f\}\" time"), String("paused:0b"))
+    expect(mut rig, steve, String("mason:piece settings"), String("autosave:1b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'autosave',autosave:0b\}\" settings"), String("autosave:0b"))
+    expect(mut rig, steve, String("mason:piece settings"), String("autosave:0b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'autosave',autosave:1b\}\" settings"), String("autosave:1b"))
+
+    // Only the world's own distances are told, and they go back to the server's.
+    rig.clients[steve].play_bytes = some([])
+    expect(mut rig, steve, String("mason:change \"\{act:'distances',view:5,simulation:3\}\" settings"), String("simulation_distance:3"))
+    expect(mut rig, steve, String("mason:piece settings"), String("view_distance:5"))
+    rig.tick_n(2)
+    check(told(rig, steve, "set_chunk_cache_radius") == 1, String("nobody told Steve how far they see now"))
+    expect(mut rig, steve, String("mason:change \"\{act:'distances',view:1\}\" settings"), String("refused "))
+    expect(mut rig, steve, String("mason:change \"\{act:'distances',view:-1,simulation:-1\}\" settings"), String("flat:1b"))
+    expect(mut rig, steve, String("mason:piece settings"), String("view_distance:2"))
+
+    expect(mut rig, steve, String("mason:piece spawning"), String("limits:[I;70,10,15,5,5,5,20]"))
+    expect(mut rig, steve, String("mason:piece spawning"), String("every:[I;1,400,1,1,1,1,1]"))
+    expect(mut rig, steve, String("mason:change \"\{act:'spawning',category:'minecraft:monster',limit:3,every:7,animals:0b\}\" spawning"), String("limits:[I;3,10,"))
+    expect(mut rig, steve, String("mason:piece spawning"), String("every:[I;7,400,"))
+    expect(mut rig, steve, String("mason:piece spawning"), String("animals:0b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'spawning',category:'minecraft:monster',limit:-1,every:-1,animals:1b\}\" spawning"), String("animals:1b"))
+    expect(mut rig, steve, String("mason:piece spawning"), String("limits:[I;70,10,"))
+    expect(mut rig, steve, String("mason:change \"\{act:'spawning',category:'minecraft:nothing',limit:3\}\" spawning"), String("refused "))
+
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',rate:40f\}\" ticks"), String("rate:40.0f"))
+    check(answer(mut rig, "tick query").contains("40.0"), String("the server doesn't tick faster"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',rate:20f,frozen:1b\}\" ticks"), String("frozen:1b"))
+    expect(mut rig, steve, String("mason:piece ticks"), String("frozen:1b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',steps:3\}\" ticks"), String("steps:3"))
+    rig.tick_n(6)
+    expect(mut rig, steve, String("mason:piece ticks"), String("steps:0"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',frozen:0b\}\" ticks"), String("frozen:0b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',steps:-1\}\" ticks"), String("refused "))
+    expect(mut rig, steve, String("mason:piece ticks"), String("rate:20.0f"))
+    expect(mut rig, steve, String("mason:piece raids"), String("raids:[]"))
+    expect(mut rig, steve, String("mason:piece battle"), String("has \{\}."))
+
+    // What a plugin does in the world is heard by what listens there.
+    rig.console(String("setblock 12 -60 -12 minecraft:sculk_sensor"))
+    rig.tick_n(2)
+    expect(mut rig, steve, String("mason:change \"\{act:'game_event',event:'minecraft:explode',at:[12.5d,-59.5d,-9.5d]\}\" weather"), String("raining:0b"))
+    check(holds(mut rig, String("block 12 -60 -12 minecraft:sculk_sensor[sculk_sensor_phase=active]")), String("the sensor heard nothing"))
+    rig.console(String("setblock 12 -60 -12 minecraft:air"))
+
+    // The spawn can move to where players come first.
+    expect(mut rig, steve, String("mason:change \"\{act:'spawn',pos:[I;8,-60,8],first:1b\}\" spawn"), String("first:1b"))
+    expect(mut rig, steve, String("mason:piece spawn"), String("first:1b"))
+
+    rig.console(String("setblock 9 -60 9 minecraft:lectern"))
+    rig.tick_n(2)
+    let librarian = "of:['minecraft:librarian'],pos:[I;4,-60,9]"
+    if not waits {
+        expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16\}", String("refused "))
+        return
+    }
+    expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16\}", String("found:[\"minecraft:librarian\"]"))
+    expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16,taken:0\}", String("at:[[I;9,-60,9]]"))
+    expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:4\}", String("found:[]"))
+    expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16,taken:1\}", String("found:[]"))
+    expect(mut rig, steve, String("mason:seek \{act:'get_path_type',pos:[I;5,-60,7]\}"), String("type:\"walkable\""))
+    expect(mut rig, steve, String("mason:seek \{act:'get_path_type',pos:[I;5,-58,7]\}"), String("type:\"open\""))
+    expect(mut rig, steve, String("mason:seek \{act:'get_path_type'\}"), String("refused "))
+    expect(mut rig, steve, String("mason:seek \{act:'get_synced_type',of:'minecraft:zombie'\}"), String("[B;9B,0B,3B,"))
+    expect(mut rig, steve, String("mason:seek \{act:'get_synced_type',of:'minecraft:oak_boat'\}"), String("refused "))
+    // This world has no generator to look for biomes with, as `plugin_world_opens` does, but it's known what's
+    // everywhere.
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',natural:'biome',pos:[I;5000,-60,7]\}"), String("found:\"minecraft:plains\""))
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',natural:'all'\}"), String("found:[\"minecraft:plains\"]"))
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',natural:'climate',pos:[I;5,-60,7]\}"), String("climate:[I;0,0,0,0,0,0]"))
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',natural:'biome'\}"), String("refused "))
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',of:['minecraft:plains'],pos:[I;5,-60,7],across:0\}"), String("refused "))
+    expect(mut rig, steve, String("mason:seek \{act:'get_structure',of:['minecraft:end_city'],pos:[I;5,-60,7],radius:4\}"), String("sees nothing."))
+}
+
+// How many of the packets Steve got since `play_bytes` was emptied are `name`.
+fn told(rig: Rig, at: usize, name: str) -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var n = 0
+    if let packets = rig.clients[at].play_bytes {
+        for (id, _) in packets { if names[usize.wrap(id)] == name { n += 1 } }
+    }
+    return n
+}
+
+// A swamp hut looked at, which then stands as it was told once `place structure` makes it there.
+fn hut(rig: mut Rig, steve: usize, waits: bool) {
+    let line = String("mason:structure 40 -60 40 2 2 minecraft:swamp_hut")
+    if not waits {
+        expect(mut rig, steve, line, "refused {STATUS_UNSUPPORTED}.")
+        return
+    }
+    rig.console(String("difficulty easy"))
+    let seen = said(mut rig, steve, line)
+    for part in ["placed 1 with blocks box [I;", "entities minecraft:witch minecraft:cat data 0 "] { check(seen.contains(part), "the hut: {seen}, not {part}") }
+    let outside = said(mut rig, steve, String("mason:structure 40 -60 40 9 9 minecraft:swamp_hut"))
+    for part in ["placed 1 with nothing box [I;", "entities  data 0 "] { check(outside.contains(part), "a chunk without the hut: {outside}, not {part}") }
+    expect(mut rig, steve, String("mason:structure 40 -60 40 2 2 minecraft:no_such_hut"), String("refused "))
+    expect(mut rig, steve, String("mason:structure 40 -60 40 2000000 2 minecraft:swamp_hut"), String("refused "))
+    check(not holds(mut rig, String("entity @e[type=minecraft:witch]")), String("the witch of a hut that was only looked at is there"))
+    let (_, listed) = seen.split_once(" blocks ") ?? (String(), String())
+    let (_, blocks) = listed.split_once(" blocks ") ?? (String(), String())
+    let (whole, _) = blocks.split_once(".\"") ?? (blocks.copy(), String())
+    let all: List<String> = whole.split(";").map(|t| t.copy())
+    check(all.len() >= 10, "too few blocks of the hut: {seen}")
+    var standing: usize = 0
+    for one in all { if holds(mut rig, "block {one}") { standing += 1 } }
+    check(standing < all.len() / 2, "{standing} of {all.len()} blocks of the hut stand before it's there")
+    rig.console(String("place structure minecraft:swamp_hut 40 -60 40"))
+    rig.tick_n(5)
+    for one in all { check(holds(mut rig, "block {one}"), "the hut hasn't {one}") }
+    check(holds(mut rig, String("entity @e[type=minecraft:witch]")), String("the placed hut has no witch"))
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick_n(25)
+}
+
+// The world's own state, as a plugin reads and changes it. One that `waits` can ask the threads
+// that read and make chunks.
+fn world(rig: mut Rig, steve: usize, waits: bool) {
+    expect(mut rig, steve, String("mason:piece settings"), String("flat:1b"))
+    expect(mut rig, steve, String("mason:piece nothing"), String("refused "))
+    expect(mut rig, steve, String("mason:change \"\{act:'rule',rule:'random_tick_speed',value:7\}\" rules"), String("random_tick_speed:7"))
+    check(answer(mut rig, "gamerule random_tick_speed").contains("7"), String("the rule isn't set"))
+    expect(mut rig, steve, String("mason:change \"\{act:'rule',rule:'keep_inventory',value:1b\}\" rules"), String("keep_inventory:1b"))
+    check(answer(mut rig, "gamerule keep_inventory").contains("true"), String("the flag isn't set"))
+    expect(mut rig, steve, String("mason:change \"\{act:'rule',rule:'no_such_rule',value:1\}\" rules"), String("refused "))
+    expect(mut rig, steve, String("mason:change \"\{act:'rule',rule:'random_tick_speed',value:-1\}\" rules"), String("refused "))
+    rig.console(String("gamerule advance_time false"))
+    expect(mut rig, steve, String("mason:change \"\{act:'time',time:30000L\}\" time"), String("time:30000L"))
+    check(answer(mut rig, "time query time").contains("30000"), String("the clock isn't set"))
+    expect(mut rig, steve, String("mason:piece time"), String("time:30000L"))
+    expect(mut rig, steve, String("mason:change \"\{act:'time',time:-1L\}\" time"), String("refused "))
+    expect(mut rig, steve, String("mason:change \"\{act:'weather',raining:1b,rain:6000,clear:0\}\" weather"), String("raining:1b"))
+    expect(mut rig, steve, String("mason:piece weather"), String("raining:1b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'weather',raining:0b\}\" weather"), String("raining:0b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'spawn',pos:[I;10,-59,-20],yaw:90f\}\" spawn"), String("pos:[I;10,-59,-20]"))
+    expect(mut rig, steve, String("mason:piece spawn"), String("pos:[I;10,-59,-20]"))
+    expect(mut rig, steve, String("mason:change \"\{act:'border',damage:1.5d,warning_distance:9\}\" border"), String("damage:1.5d"))
+    expect(mut rig, steve, String("mason:piece border"), String("warning_distance:9"))
+    expect(mut rig, steve, String("mason:change \"\{act:'force',x:3,z:-3,forced:1b\}\" chunks"), String("forced:[L;-12884901885L]"))
+    check(answer(mut rig, "forceload query").contains("[3, -3]"), String("the chunk isn't forced"))
+    expect(mut rig, steve, String("mason:change \"\{act:'force',x:3,z:-3,forced:0b\}\" chunks"), String("forced:[L;]"))
+
+    expect(mut rig, steve, String("mason:feature 30 -60 30 false minecraft:oak"), if waits { String("placed 1 with blocks ") } else { "refused {STATUS_UNSUPPORTED}." })
+    expect(mut rig, steve, String("mason:feature 30 -60 30 true minecraft:oak_checked"), if waits { String("placed 1 with blocks ") } else { "refused {STATUS_UNSUPPORTED}." })
+    check(holds(mut rig, String("block 30 -60 30 minecraft:air")), String("a tree that was only looked at stands"))
+    expect(mut rig, steve, String("mason:feature 30 -60 30 false minecraft:no_such_tree"), String("refused "))
+    expect(mut rig, steve, String("mason:feature 30 -60 30 true minecraft:no_such_tree"), String("refused "))
+    hut(mut rig, steve, waits)
+    expect(mut rig, steve, String("mason:chunk 0 0 state"), String("loaded:1b"))
+    expect(mut rig, steve, String("mason:chunk 0 0 state"), String("generated:1b"))
+    expect(mut rig, steve, String("mason:chunk 0 0 state"), String("ticking:2b"))
+    expect(mut rig, steve, String("mason:chunk 0 0 contents"), String("2,-60,2"))
+    expect(mut rig, steve, String("mason:chunk 0 0 structures"), String("structures:["))
+    expect(mut rig, steve, String("mason:chunk 0 0 weather"), String("refused "))
+    unloaded(mut rig, steve, waits, 900, 900, "loaded:0b")
+    unloaded(mut rig, steve, waits, 900, 900, "generated:0b")
+    unloaded(mut rig, steve, waits, 900, 900, "ticking:0b")
+    check(not said(mut rig, steve, String("mason:chunk 0 0 viewers")).contains("players:[L;]"), String("nobody sees the chunk Steve is in"))
+    expect(mut rig, steve, String("mason:chunk 900 900 viewers"), String("players:[L;]"))
+    expect(mut rig, steve, String("mason:change \"\{act:'inhabited',x:0,z:0,ticks:7000000L\}\" weather"), String("raining:0b"))
+    expect(mut rig, steve, String("mason:chunk 0 0 state"), String("inhabited:7000"))
+    expect(mut rig, steve, String("mason:change \"\{act:'inhabited',x:0,z:0,ticks:-1L\}\" weather"), String("refused "))
+    expect(mut rig, steve, String("mason:change \"\{act:'resend',x:0,z:0\}\" weather"), String("raining:0b"))
+
+    // The chunk the plugin holds is there until it lets go, and stays saved.
+    expect(mut rig, steve, String("mason:change \"\{act:'ticket',x:60,z:60\}\" weather"), String("raining:0b"))
+    rig.tick_n(100)
+    expect(mut rig, steve, String("mason:chunk 60 60 state"), String("loaded:1b"))
+    expect(mut rig, steve, String("mason:chunk 60 60 state"), String("tickets:[\"mason\"]"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticket',x:60,z:60,held:0b\}\" weather"), String("raining:0b"))
+    // Asked from the tick after on, so also while it's packed and written: it's never one to make.
+    if waits { for _ in 0..40 { unloaded(mut rig, steve, waits, 60, 60, "generated:1b") } }
+    rig.tick_n(100)
+    unloaded(mut rig, steve, waits, 60, 60, "loaded:0b")
+    unloaded(mut rig, steve, waits, 60, 60, "generated:1b")
+    unloaded(mut rig, steve, waits, 60, 60, "tickets:[]")
+    // One that's only asked for comes, and goes again.
+    expect(mut rig, steve, String("mason:change \"\{act:'load',x:-60,z:60\}\" weather"), String("raining:0b"))
+    rig.tick_n(200)
+    unloaded(mut rig, steve, waits, -60, 60, "generated:1b")
+    unloaded(mut rig, steve, waits, -60, 60, "loaded:0b")
+
+    // The flat world's sky lights the block above its grass, and none in it.
+    expect(mut rig, steve, String("mason:layer 1 1 1 1024"), String("24 sections with 15."))
+    expect(mut rig, steve, String("mason:layer 1 1 1 768"), String("24 sections with 0."))
+    expect(mut rig, steve, String("mason:layer 1 1 2 1024"), String("24 sections with 0."))
+    expect(mut rig, steve, String("mason:layer 1 1 0 1024"), String("24 sections with "))
+    // Its blocks are there with one the same call sets, in a section that was all air too.
+    expect(mut rig, steve, String("mason:layer 1 1 3 0"), String("24 sections with minecraft:bedrock."))
+    expect(mut rig, steve, String("mason:layer 1 1 3 768"), String("24 sections with minecraft:grass_block[snowy=false]."))
+    expect(mut rig, steve, String("mason:layer 1 1 3 8192"), String("24 sections with minecraft:air."))
+    expect(mut rig, steve, String("mason:laid 1 1 0 minecraft:stone"), String("24 sections with minecraft:stone."))
+    expect(mut rig, steve, String("mason:laid 1 1 8196 minecraft:oak_log[axis=x]"), String("24 sections with minecraft:oak_log[axis=x]."))
+    expect(mut rig, steve, String("mason:layer 1 1 3 8196"), String("24 sections with minecraft:oak_log[axis=x]."))
+    expect(mut rig, steve, String("mason:layer 1 1 3 8197"), String("24 sections with minecraft:air."))
+    expect(mut rig, steve, String("mason:layer 1 1 4 0"), String("refused "))
+    expect(mut rig, steve, String("mason:layer 900 900 1 0"), String("refused "))
+
+    expect(mut rig, steve, String("mason:outline minecraft:stone"), String("outline 0.0 0.0 0.0 1.0 1.0 1.0."))
+    expect(mut rig, steve, String("mason:outline minecraft:oak_slab[type=bottom]"), String("outline 0.0 0.0 0.0 1.0 0.5 1.0."))
+    expect(mut rig, steve, String("mason:outline minecraft:air"), String("outline ."))
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BLOCK_DEEDS_DIR") {
+        exercise(dir, variable("CALCITE_BLOCK_DEEDS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_BLOCK_DEEDS_FIXTURES")
+    let publish = "CALCITE_BUILD_BLOCK_DEEDS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["mason"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "mason", String(MASON), "\"commands\", \"events\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.27"), "building mason needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_block_deeds").env("CALCITE_BLOCK_DEEDS_DIR", dir.copy()).env("CALCITE_BLOCK_DEEDS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

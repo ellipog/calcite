@@ -1,0 +1,806 @@
+// Paper's `ArgumentTypes`: what the server is asked of each, what a plugin gets of what it answers, and
+// what a command's source tells who gave the command.
+import code.{start}
+import jrt.argument_kinds.{COMPLETER}
+import jrt.argument_values
+import jrt.arguments
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{create_parsed, state_of}
+import jrt.block_states.{number_of}
+import jrt.board_parts.{criteria_get_name}
+import jrt.brigadier.{EXECUTOR, WHERE, new_source, source_as, source_at}
+import jrt.classes.{AXES_ARGUMENT, BLOCK_STATE_ARGUMENT, BLOCK_TEST_ARGUMENT, COLOR_ARGUMENT, COMMAND_CHECK, COMPONENT_ARGUMENT, COMPONENT_MESSAGE, CONSTANT_ARGUMENT, CRAFT_PLAYER, CRITERIA_ARGUMENT, ENTITY_ARGUMENT, ENTITY_SELECTOR, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_ARGUMENT, ITEM_TEST_ARGUMENT, KEY_ARGUMENT, MESSAGE_ARGUMENT, MINECRAFT_ENTITY_ARGUMENT, OBJECT_ARRAY, PLACE_ARGUMENT, PROFILE_ARGUMENT, RANGE_ARGUMENT, READ_BLOCK, READ_COLUMN, READ_ENTITIES, READ_LINE, READ_PLAYERS, READ_POINT, READ_PROFILES, READ_ROTATION, RESOURCE_ARGUMENT, SELECTOR_ARGUMENT, STYLE_ARGUMENT, TIME_ARGUMENT, UUID_ARGUMENT, WORLD_ARGUMENT, JAVA_PLUGIN, WATCHED_CHECK}
+import jrt.command_checks
+import jrt.command_sources
+import jrt.component.{color_value, component_from_json, set_style}
+import jrt.entity_host.{put_entity}
+import jrt.futures.{future_join}
+import jrt.bukkit.{get_server}
+import jrt.game.{elements, json_of}
+import jrt.item_types.{item_from_text}
+import jrt.items.{component_tag, stack_nbt}
+import jrt.lang.{enum_name}
+import jrt.legacy.{gson, gson_named_colors, legacy_section, plain_text}
+import jrt.lists.{add}
+import jrt.minimessage.{mini_message}
+import jrt.minecraft_arguments
+import jrt.object.{text_of}
+import jrt.outside.{Place}
+import jrt.paper_texts
+import jrt.players.{console, player_ref}
+import jrt.profiles.{get_id, get_name}
+import jrt.registries.{registry_key_constant}
+import jrt.tooltips
+import jrt.vm.{CAUSE, Vm}
+import jrt.worlds.{location_at, new_block, world_ref}
+import std.nbt.{Tag, parse_snbt}
+
+fn the_mini(vm: mut Vm) -> Ref ! Thrown {
+    return mini_message(mut vm)
+}
+
+fn main() {
+    var vm = start()
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    vm.host.add_world("minecraft:the_nether", 0, 256)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    _ = vm.host.add_player("Bob", 10.0, 70.0, 10.0)
+    fake_brigadier(mut vm)
+    selectors(mut vm)
+    texts_of_paper(mut vm)
+    mistakes(mut vm)
+    places(mut vm)
+    profiles_and_messages(mut vm)
+    blocks_and_items(mut vm)
+    values(mut vm)
+    ranges(mut vm)
+    suggestions(mut vm)
+    of_a_server(mut vm)
+    told(mut vm)
+    checks(mut vm)
+    tooltip_contexts(mut vm)
+    println("arguments: all passed")
+}
+
+// Mojang's library is in a jar, so its objects here are arrays: a reader or a builder is its text, where
+// it is as a number in a text, and what's been suggested. An exception's message is all there is to one.
+
+// Hooks take the machine to change it, and these only read it.
+fn called(vm: mut Vm) {
+    vm.host.clock += 1
+}
+
+fn array(vm: mut Vm, items: List<Ref>) -> Ref {
+    return vm.new_array_of(OBJECT_ARRAY, items.copy())
+}
+
+fn at_place(vm: mut Vm, words: str, at: i32) -> Ref {
+    let line = vm.new_text(String(words))
+    let mark = vm.new_text("{at}")
+    let said = vm.new_list([])
+    return array(mut vm, [line, mark, said])
+}
+
+fn first(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    called(mut vm)
+    return try vm.load_r(o, 0)
+}
+
+fn second(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    called(mut vm)
+    return i32.parse(try vm.text(try vm.load_r(o, 1)))!
+}
+
+fn go_to(vm: mut Vm, o: Ref, at: i32) ! Thrown {
+    let mark = vm.new_text("{at}")
+    try vm.store_r(o, 1, mark)
+}
+
+fn from(vm: mut Vm, o: Ref, at: i32) -> Ref ! Thrown {
+    let mark = vm.new_text("{at}")
+    let line = try vm.load_r(o, 0)
+    let said = try vm.load_r(o, 2)
+    return array(mut vm, [line, mark, said])
+}
+
+fn note(vm: mut Vm, o: Ref, line: String) ! Thrown {
+    let at = try second(mut vm, o)
+    let said = try vm.load_r(o, 2)
+    let one = vm.new_text("{at} {line}")
+    _ = try add(mut vm, said, one)
+}
+
+fn tip(vm: Vm, message: Ref) -> String ! Thrown {
+    return (try json_of(vm, vm.peek_r(message, 0)))!
+}
+
+fn suggest(vm: mut Vm, o: Ref, option: Ref) -> Ref ! Thrown {
+    let words = try vm.text(option)
+    try note(mut vm, o, words)
+    return o
+}
+
+fn suggest_with(vm: mut Vm, o: Ref, option: Ref, message: Ref) -> Ref ! Thrown {
+    let words = try vm.text(option)
+    let about = try tip(vm, message)
+    try note(mut vm, o, "{words} ({about})")
+    return o
+}
+
+fn suggest_number(vm: mut Vm, o: Ref, n: i32) -> Ref ! Thrown {
+    try note(mut vm, o, "#{n}")
+    return o
+}
+
+fn suggest_number_with(vm: mut Vm, o: Ref, n: i32, message: Ref) -> Ref ! Thrown {
+    let about = try tip(vm, message)
+    try note(mut vm, o, "#{n} ({about})")
+    return o
+}
+
+fn suggested(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    called(mut vm)
+    return try vm.load_r(o, 2)
+}
+
+fn itself(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    called(mut vm)
+    return o
+}
+
+fn error(vm: mut Vm, _kind: Ref, message: Ref) -> Ref ! Thrown {
+    assert(vm.is_a(message, COMPONENT_MESSAGE), "a message of Paper's")
+    let said = try tip(vm, message)
+    return vm.new_throwable(ILLEGAL_ARGUMENT_EXCEPTION, said)
+}
+
+fn error_at(vm: mut Vm, _kind: Ref, message: Ref, line: Ref, at: i32) -> Ref ! Thrown {
+    let words = try vm.text(line)
+    let said = try tip(vm, message)
+    return vm.new_throwable(ILLEGAL_ARGUMENT_EXCEPTION, "{said} at {at} of {words}")
+}
+
+fn both(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    return array(mut vm, [a, b])
+}
+
+fn nothing(vm: mut Vm) -> Ref ! Thrown {
+    called(mut vm)
+    return NULL
+}
+
+// `ArgumentType` is Mojang's too, so what the machine would find by the object's class is found here.
+fn parse_for(vm: mut Vm, this: Ref, reader: Ref, source: Ref) -> Ref ! Thrown {
+    return match vm.class_at(this) {
+        SELECTOR_ARGUMENT => try arguments.parse_selector(mut vm, this, reader, source),
+        MINECRAFT_ENTITY_ARGUMENT => try minecraft_arguments.parse_entity(mut vm, this, reader, source),
+        PROFILE_ARGUMENT => try arguments.parse_profiles(mut vm, this, reader, source),
+        PLACE_ARGUMENT => try arguments.parse_place(mut vm, this, reader, source),
+        BLOCK_STATE_ARGUMENT => try argument_values.parse_block_state(mut vm, this, reader, source),
+        BLOCK_TEST_ARGUMENT => try argument_values.parse_block_test(mut vm, this, reader, source),
+        AXES_ARGUMENT => try argument_values.parse_axes(mut vm, this, reader, source),
+        ITEM_ARGUMENT => try argument_values.parse_item(mut vm, this, reader, source),
+        ITEM_TEST_ARGUMENT => try argument_values.parse_item_test(mut vm, this, reader, source),
+        COLOR_ARGUMENT => try argument_values.parse_color(mut vm, this, reader, source),
+        COMPONENT_ARGUMENT => try argument_values.parse_component(mut vm, this, reader, source),
+        STYLE_ARGUMENT => try argument_values.parse_style(mut vm, this, reader, source),
+        MESSAGE_ARGUMENT => try argument_values.parse_message(mut vm, this, reader, source),
+        CONSTANT_ARGUMENT => try argument_values.parse_constant(mut vm, this, reader, source),
+        KEY_ARGUMENT => try argument_values.parse_key(mut vm, this, reader, source),
+        RESOURCE_ARGUMENT => try argument_values.parse_resource(mut vm, this, reader, source),
+        WORLD_ARGUMENT => try argument_values.parse_world(mut vm, this, reader, source),
+        UUID_ARGUMENT => try argument_values.parse_uuid(mut vm, this, reader, source),
+        CRITERIA_ARGUMENT => try argument_values.parse_criteria(mut vm, this, reader, source),
+        TIME_ARGUMENT => try argument_values.parse_time(mut vm, this, reader, source),
+        RANGE_ARGUMENT => try argument_values.parse_range(mut vm, this, reader, source),
+        other => panic("no argument is a {other}"),
+    }
+}
+
+fn fake_brigadier(vm: mut Vm) {
+    vm.hooks.parse_argument_for = parse_for
+    vm.hooks.reader_text = first
+    vm.hooks.reader_cursor = second
+    vm.hooks.reader_goes_to = go_to
+    vm.hooks.builder_text = first
+    vm.hooks.builder_start = second
+    vm.hooks.builder_from = from
+    vm.hooks.suggest_text = suggest
+    vm.hooks.suggest_text_with = suggest_with
+    vm.hooks.suggest_number = suggest_number
+    vm.hooks.suggest_number_with = suggest_number_with
+    vm.hooks.builder_done = suggested
+    vm.hooks.context_source = first
+    vm.hooks.new_syntax_type = itself
+    vm.hooks.new_syntax_error = error
+    vm.hooks.new_syntax_error_at = error_at
+    vm.hooks.range_closed = both
+    vm.hooks.range_at_least = itself
+    vm.hooks.range_at_most = itself
+    vm.hooks.range_all = nothing
+    vm.hooks.system_message = both
+}
+
+// Helpers of the tests themselves.
+
+fn compound(fields: List<(str, Tag)>) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    for (key, held) in fields { m.insert(String(key), held.copy()) }
+    return Tag.Compound(m)
+}
+
+fn text(s: str) -> Tag { return Tag.String(String(s)) }
+
+fn answers(vm: mut Vm, key: str, fields: List<(str, Tag)>) {
+    vm.host.bodies.answers.insert("argument {key}", compound(fields))
+}
+
+fn asked(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.filter(|l| l.starts_with("argument "))
+    vm.host.done.clear()
+    return all
+}
+
+fn only_asked(vm: mut Vm, want: str, what: str) {
+    let got = asked(mut vm)
+    assert(got.len() == 1 and got[0] == want, "{what}: asked {got}")
+}
+
+fn same(got: String, want: str, what: str) {
+    assert(got == want, "{what}: got {got}, not {want}")
+}
+
+fn player(vm: mut Vm, name: str) -> Ref {
+    let id = vm.host.find_player(name)!
+    return player_ref(mut vm, id)
+}
+
+fn source_of(vm: mut Vm, name: str) -> Ref {
+    let who = if name.is_empty() { console(mut vm) } else { player(mut vm, name) }
+    return new_source(mut vm, who)!
+}
+
+/// Reads `line` from `at` on by `argument`, and gives what that is.
+fn read(vm: mut Vm, argument: Ref, line: str, at: i32, source: Ref) -> Ref {
+    let reader = at_place(mut vm, line, at)
+    return (vm.hooks.parse_argument_for)(mut vm, argument, reader, source)!
+}
+
+/// What a resolver finds.
+fn resolve(vm: mut Vm, held: Ref, source: Ref) -> Ref ! Thrown {
+    return match vm.class_at(held) {
+        READ_ENTITIES | READ_PLAYERS => try arguments.resolve_entities(mut vm, held, source),
+        READ_PROFILES => try arguments.resolve_profiles(mut vm, held, source),
+        READ_BLOCK => try arguments.resolve_block(mut vm, held, source),
+        READ_COLUMN => try arguments.resolve_column(mut vm, held, source),
+        READ_POINT => try arguments.resolve_point(mut vm, held, source),
+        READ_LINE => try arguments.resolve_line(mut vm, held, source),
+        READ_ROTATION => try arguments.resolve_rotation(mut vm, held, source),
+        _ => panic("no resolver"),
+    }
+}
+
+/// What a block's state keeps.
+fn kept(vm: Vm, state: Ref) -> Tag {
+    let Item(s) = vm.objects[state.page()].value[state.slot()].data else return Tag.End
+    return Tag.Compound(s.value.parts.copy())
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    return text_of(mut vm, o)!
+}
+
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return vm.text(vm.peek_r(o, 0))!
+}
+
+fn lines(vm: mut Vm, list: Ref) -> List<String> {
+    var out: List<String> = []
+    for o in elements(mut vm, list)! { out.push(shown(mut vm, o)) }
+    return out
+}
+
+fn text_in(vm: Vm, o: Ref) -> String {
+    let t = component_tag(vm, o)! else panic("no text")
+    if let String(s) = t { return s.copy() }
+    if let String(s) = t.get("text") { return s.copy() }
+    return "{t}"
+}
+
+// `PaperComponents`: only what the server alone can tell is asked of it.
+fn texts_of_paper(vm: mut Vm) {
+    _ = asked(mut vm)
+    let ann = player(mut vm, "Ann")
+    let bob = player(mut vm, "Bob")
+    let plain = component_from_json(mut vm, String(#"{"text":"Hi ","extra":[{"text":"there","bold":true}]}"#))!
+    let same_text = paper_texts.resolve(mut vm, plain, NULL, NULL)!
+    assert(json_of(vm, same_text)! == json_of(vm, plain)!, "a text without questions")
+    assert(asked(mut vm).is_empty(), "nobody's asked")
+    if let ok(_) = paper_texts.resolve(mut vm, NULL, ann, NULL) { panic("no text") }
+
+    let near = component_from_json(mut vm, String(#"{"selector":"@p"}"#))!
+    answers(mut vm, #"find component {selector:"@p"}"#, [("found", compound([("text", text("Ann"))]))])
+    let found = paper_texts.resolve(mut vm, near, ann, bob)!
+    same(text_in(vm, found), "Ann", "who's found")
+    only_asked(mut vm, #"argument find component {selector:"@p"} by Ann at minecraft:overworld 1.5 64.0 -2.5 about Bob"#, "a selector")
+    // It may go by who they are.
+    _ = paper_texts.resolve_allowed(mut vm, near, ann, NULL, false)!
+    only_asked(mut vm, #"argument find component {selector:"@p"} by Ann at minecraft:overworld 1.5 64.0 -2.5 without selectors"#, "whose selector she may not use")
+    let nobodys = paper_texts.resolve(mut vm, near, NULL, NULL)!
+    same(text_in(vm, nobodys), "", "nobody finds anyone")
+    assert(asked(mut vm).is_empty(), "the server isn't asked for nobody")
+
+    answers(mut vm, #"find component {selector:"@p"}"#, [("error", compound([("text", text("made up"))]))])
+    match paper_texts.resolve(mut vm, near, ann, NULL) {
+        ok(_) => panic("an error"),
+        err(e) => same(why(mut vm, e), "java.lang.IllegalArgumentException: \"made up\"", "the exception it comes from, and what's wrong"),
+    }
+    _ = asked(mut vm)
+
+    assert(paper_texts.paper_gson(mut vm) == gson(mut vm) and paper_texts.paper_plain(mut vm) == plain_text(mut vm), "Adventure's own")
+    assert(paper_texts.paper_gson_named_colors(mut vm) == gson_named_colors(mut vm) and paper_texts.paper_legacy(mut vm) == legacy_section(mut vm), "each time the same")
+    assert(gson_named_colors(mut vm) != gson(mut vm), "two of them")
+}
+
+fn tooltip_contexts(vm: mut Vm) {
+    let plain = tooltips.create_plain(mut vm)
+    same(shown(mut vm, plain), "TooltipContextImpl[isAdvanced=false, isCreative=false]", "a plain one")
+    let long = tooltips.as_advanced(mut vm, plain)!
+    same(shown(mut vm, long), "TooltipContextImpl[isAdvanced=true, isCreative=false]", "F3+H")
+    let twice = tooltips.as_creative(mut vm, long)!
+    same(shown(mut vm, twice), "TooltipContextImpl[isAdvanced=true, isCreative=true]", "both")
+    let made = tooltips.create(mut vm, true, false)
+    assert(tooltips.same_context(vm, long, made)! and not tooltips.same_context(vm, long, twice)! and not tooltips.same_context(vm, long, NULL)!, "compared")
+    assert(tooltips.hash(vm, made)! == tooltips.hash(vm, long)!, "their numbers")
+    same("{tooltips.hash(vm, plain)!}", "39584", "a number")
+}
+
+// Who a selector finds is asked again as the command runs, for whoever it runs for.
+fn selectors(vm: mut Vm) {
+    let ann = source_of(mut vm, "Ann")
+    let kind = arguments.players(mut vm)
+    answers(mut vm, "read entity @a hello", [("end", Tag.Int(9))])
+    let reader = at_place(mut vm, "tell to @a hello", 8)
+    let found = (vm.hooks.parse_argument_for)(mut vm, kind, reader, ann)!
+    assert(second(mut vm, reader)! == 9, "the reader is past it")
+    only_asked(mut vm, "argument read entity @a hello single=0b players=1b by Ann at minecraft:overworld 1.5 64.0 -2.5 without selectors", "what's read")
+    // An operator may use one.
+    vm.host.players[0].op = true
+    _ = read(mut vm, kind, "tell to @a hello", 8, ann)
+    only_asked(mut vm, "argument read entity @a hello single=0b players=1b by Ann at minecraft:overworld 1.5 64.0 -2.5", "an operator's")
+    vm.host.players[0].op = false
+
+    let id = put_entity(mut vm.host, "minecraft:pig", Place { world: "minecraft:overworld", x: 5.0, y: 64.0, z: 5.0 }, compound([]))
+    let number = vm.host.bodies.all[vm.host.bodies.at(id)!].body.number
+    answers(mut vm, "find entity @a hello", [("found", Tag.LongArray([-2, i64(number), 99999]))])
+    let all = resolve(mut vm, found, ann)!
+    let who = elements(mut vm, all)!
+    assert(who.len() == 2 and who[0] == player(mut vm, "Bob") and not vm.is_a(who[1], CRAFT_PLAYER), "Bob and the pig")
+    only_asked(mut vm, "argument find entity @a hello single=0b players=1b by Ann at minecraft:overworld 1.5 64.0 -2.5 without selectors", "what's found")
+
+    // As somebody else, somewhere else.
+    let there = location_at(mut vm, Place { world: "minecraft:the_nether", x: 7.0, y: 8.0, z: 9.0 })
+    let bob = player(mut vm, "Bob")
+    let as_bob = source_as(mut vm, ann, bob)!
+    let moved = source_at(mut vm, as_bob, there)!
+    _ = resolve(mut vm, found, moved)!
+    only_asked(mut vm, "argument find entity @a hello single=0b players=1b by Bob at minecraft:the_nether 7.0 8.0 9.0 without selectors", "as Bob in the Nether")
+
+    // One of them.
+    let one = arguments.entity(mut vm)
+    answers(mut vm, "read entity Bob", [("end", Tag.Int(3))])
+    let alone = read(mut vm, one, "Bob", 0, NULL)
+    only_asked(mut vm, "argument read entity Bob single=1b players=0b by nobody at minecraft:overworld 0.0 0.0 0.0", "nobody's line")
+    answers(mut vm, "find entity Bob", [("error", compound([("translate", text("argument.entity.notfound.entity"))])), ("cursor", Tag.Int(-1))])
+    if let err(e) = resolve(mut vm, alone, ann) {
+        same(why(mut vm, e), #"{"translate":"argument.entity.notfound.entity"}"#, "nobody's there")
+    } else {
+        panic("somebody was found")
+    }
+    _ = asked(mut vm)
+
+    // Minecraft's own, which a plugin makes by its class, is read the same way.
+    let its_own = vm.new_object(ENTITY_ARGUMENT)
+    minecraft_arguments.init_entity_argument(mut vm, its_own, true, true)
+    let given = minecraft_arguments.to_brigadier(mut vm, its_own)!
+    let named = read(mut vm, given, "Bob", 0, NULL)
+    only_asked(mut vm, "argument read entity Bob single=1b players=1b by nobody at minecraft:overworld 0.0 0.0 0.0", "Minecraft's own")
+    answers(mut vm, "read entity @a hello", [("end", Tag.Int(9))])
+    let players = minecraft_arguments.new_entity(mut vm, "players")
+    let everyone = minecraft_arguments.to_brigadier(mut vm, players)!
+    let chosen = read(mut vm, everyone, "tell to @a hello", 8, NULL)
+    only_asked(mut vm, "argument read entity @a hello single=0b players=1b by nobody at minecraft:overworld 0.0 0.0 0.0", "everyone")
+    assert(vm.is_a(named, ENTITY_SELECTOR) and vm.is_a(chosen, ENTITY_SELECTOR), "what they're read as")
+    assert(not minecraft_arguments.uses_selector(vm, named)! and minecraft_arguments.uses_selector(vm, chosen)!, "a name and a selector")
+}
+
+// What's wrong with one is Minecraft's own message, at its place in the whole line.
+fn mistakes(vm: mut Vm) {
+    let ann = source_of(mut vm, "Ann")
+    let kind = arguments.block_argument(mut vm)
+    answers(mut vm, "read block_pos 1 x 3", [("error", compound([("translate", text("argument.pos.missing.int"))])), ("cursor", Tag.Int(7))])
+    let reader = at_place(mut vm, "home 1 x 3", 5)
+    if let err(e) = (vm.hooks.parse_argument_for)(mut vm, kind, reader, ann) {
+        same(why(mut vm, e), #"{"translate":"argument.pos.missing.int"} at 7 of home 1 x 3"#, "a mistake")
+    } else {
+        panic("it read")
+    }
+    assert(second(mut vm, reader)! == 5, "the reader stays")
+    // The server can't be asked.
+    let zeroes = at_place(mut vm, "0 0 0", 0)
+    if let err(e) = (vm.hooks.parse_argument_for)(mut vm, kind, zeroes, ann) {
+        same(why(mut vm, e), "Can't read an argument now: there's no answer for `argument read block_pos 0 0 0`", "no answer")
+    } else {
+        panic("it read")
+    }
+    // A world that isn't there.
+    let world = argument_values.world(mut vm)
+    answers(mut vm, "read dimension a:b", [("end", Tag.Int(3)), ("value", text("a:b"))])
+    let name = at_place(mut vm, "a:b", 0)
+    if let err(e) = (vm.hooks.parse_argument_for)(mut vm, world, name, ann) {
+        same(why(mut vm, e), #"{"translate":"argument.dimension.invalid","with":["a:b"]}"#, "no such world")
+    } else {
+        panic("there is one")
+    }
+    _ = asked(mut vm)
+}
+
+fn place(vm: mut Vm, kind: Ref, name: str, line: str, found: Tag) -> String {
+    let ann = source_of(mut vm, "Ann")
+    vm.host.bodies.answers.insert("argument read {name} {line}", compound([("end", Tag.Int(1))]))
+    vm.host.bodies.answers.insert("argument find {name} {line}", compound([("found", found.copy())]))
+    let held = read(mut vm, kind, line, 0, ann)
+    let o = resolve(mut vm, held, ann)!
+    return shown(mut vm, o)
+}
+
+fn places(vm: mut Vm) {
+    let block = arguments.block_argument(mut vm)
+    same(place(mut vm, block, "block_pos", "~ ~ ~1", Tag.IntArray([1, 64, -2])), "BlockPositionImpl[blockX=1, blockY=64, blockZ=-2]", "a block")
+    let column = arguments.column_argument(mut vm)
+    same(place(mut vm, column, "column_pos", "~ ~", Tag.IntArray([1, -3])), "ColumnBlockPositionImpl[blockX=1, blockZ=-3]", "a column")
+    _ = asked(mut vm)
+    let fine = arguments.fine_argument(mut vm)
+    same(place(mut vm, fine, "vec3", "1 2 3", Tag.List([Tag.Double(1.0), Tag.Double(2.0), Tag.Double(3.0)])), "FinePositionImpl[x=1.0, y=2.0, z=3.0]", "a point")
+    assert(asked(mut vm)[0].starts_with("argument read vec3 1 2 3 center=0b"), "whole numbers stay")
+    let centered = arguments.fine_argument_centered(mut vm, true)
+    _ = place(mut vm, centered, "vec3", "1 2 3", Tag.List([Tag.Double(1.5), Tag.Double(2.0), Tag.Double(3.5)]))
+    assert(asked(mut vm)[0].starts_with("argument read vec3 1 2 3 center=1b"), "or are a block's middle")
+    let line = arguments.fine_column_argument(mut vm)
+    same(place(mut vm, line, "vec2", "1 3", Tag.List([Tag.Double(1.25), Tag.Double(3.0)])), "ColumnFinePositionImpl[x=1.25, z=3.0]", "a line")
+    let turn = arguments.rotation_argument(mut vm)
+    same(place(mut vm, turn, "rotation", "~90 0", Tag.List([Tag.Float(90.0), Tag.Float(-15.5)])), "RotationImpl[yaw=90.0, pitch=-15.5]", "a turn")
+
+    // An angle is a number and no object.
+    let ann = source_of(mut vm, "Ann")
+    let angle = arguments.angle_argument(mut vm)
+    answers(mut vm, "read angle ~10", [("end", Tag.Int(3))])
+    answers(mut vm, "find angle ~10", [("found", Tag.Float(10.5))])
+    let held = read(mut vm, angle, "~10", 0, ann)
+    assert(arguments.resolve_angle(mut vm, held, ann)! == 10.5, "an angle")
+
+    let at = arguments.absolute(mut vm, 45.0)
+    let again = arguments.absolute(mut vm, 45.0)
+    let by = arguments.relative(mut vm, 45.0)
+    assert(arguments.angle_equals(vm, at, again)! and not arguments.angle_equals(vm, at, by)!, "angles are what they say")
+    assert(arguments.is_relative(vm, by)! and not arguments.is_relative(vm, at)! and arguments.degrees_of(vm, by)! == 45.0, "an angle's parts")
+    _ = asked(mut vm)
+}
+
+fn profiles_and_messages(vm: mut Vm) {
+    let ann = source_of(mut vm, "Ann")
+    let kind = arguments.player_profiles(mut vm)
+    answers(mut vm, "read game_profile Zoe", [("end", Tag.Int(3))])
+    answers(mut vm, "find game_profile Zoe", [("found", Tag.List([compound([("uuid", Tag.IntArray([0, 1, -1, -2])), ("name", text("Zoe"))])]))])
+    let held = read(mut vm, kind, "Zoe", 0, ann)
+    let all = resolve(mut vm, held, ann)!
+    let who = elements(mut vm, all)!
+    assert(who.len() == 1, "one profile")
+    let id = get_id(vm, who[0])!
+    same(shown(mut vm, id), "00000000-0000-0001-ffff-fffffffffffe", "its UUID")
+    let name = get_name(vm, who[0])!
+    same(shown(mut vm, name), "Zoe", "its name")
+
+    let message = argument_values.message_argument(mut vm)
+    answers(mut vm, "read message hi @p", [("end", Tag.Int(5)), ("value", text("hi @p"))])
+    answers(mut vm, "find message hi @p", [("found", compound([("text", text("hi ")), ("extra", Tag.List([text("Ann")]))]))])
+    let said = read(mut vm, message, "hi @p", 0, ann)
+    let content = argument_values.message_content(vm, said)!
+    same(shown(mut vm, content), "hi @p", "what was typed")
+    let context = array(mut vm, [ann])
+    let coming = argument_values.resolve_message(mut vm, said, NULL, context)!
+    let signed = future_join(mut vm, coming)!
+    let parts = [vm.load_r(signed, 0)!, vm.load_r(signed, 1)!]
+    same(shown(mut vm, parts[0]), "hi @p", "the message's text")
+    same(json_of(vm, parts[1])!!, #"{"extra":["Ann"],"text":"hi "}"#, "with who's found")
+    _ = asked(mut vm)
+}
+
+fn blocks_and_items(vm: mut Vm) {
+    let ann = source_of(mut vm, "Ann")
+    let kind = argument_values.block_state(mut vm)
+    let server = get_server(mut vm)
+    let named = vm.new_text("minecraft:chest[facing=west]")
+    let chest = create_parsed(mut vm, server, named)!
+    let number = state_of(vm, chest)!
+    answers(mut vm, "read block_state chest[facing=west]", [("end", Tag.Int(1)), ("value", compound([("state", Tag.Int(number)), ("nbt", compound([("CustomName", text("Loot"))]))]))])
+    let state = read(mut vm, kind, "chest[facing=west]", 0, ann)
+    assert(number_of(vm, state)! == number, "the block as it's said")
+    assert(kept(vm, state).get("CustomName") == some(text("Loot")), "and what's in it")
+
+    let test = argument_values.block_test(mut vm)
+    answers(mut vm, "read block_predicate #logs", [("end", Tag.Int(5))])
+    let holds = read(mut vm, test, "#logs", 0, ann)
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let block = new_block(mut vm, world, 1, 64, 1)
+    _ = asked(mut vm)
+    for (passed, want) in [(1, "TRUE"), (0, "FALSE"), (-1, "UNLOADED_CHUNK")] {
+        answers(mut vm, "test block_predicate #logs", [("passed", Tag.Byte(i8.wrap(passed)))])
+        let result = argument_values.test_block(mut vm, holds, block)!
+        same(shown(mut vm, result), want, "whether it's a log")
+        assert(argument_values.is_true(mut vm, result)! == (passed == 1), "yes or no")
+    }
+    assert(asked(mut vm)[0] == "argument test block_predicate #logs on minecraft:overworld 1 64 1", "where it's tested")
+
+    let stack = argument_values.item_stack(mut vm)
+    answers(mut vm, "read item_stack stick[damage=1]", [("end", Tag.Int(1)), ("value", compound([("id", text("minecraft:stick")), ("count", Tag.Int(1)), ("components", compound([("minecraft:damage", Tag.Int(1))]))]))])
+    let item = read(mut vm, stack, "stick[damage=1]", 0, ann)
+    let saved = stack_nbt(vm, item)!!
+    assert(saved.get("id") == some(text("minecraft:stick")) and saved.get("count") == some(Tag.Int(1)), "an item")
+    // `createItemStack` has the server read it too.
+    let same_text = vm.new_text("stick[damage=1]")
+    answers(mut vm, "read item_stack stick[damage=1]", [("end", Tag.Int(15)), ("value", saved)])
+    let made = item_from_text(mut vm, NULL, same_text)!
+    assert(stack_nbt(vm, made)!! == stack_nbt(vm, item)!!, "the same one")
+    answers(mut vm, "read item_stack sti", [("error", parse_snbt("\{translate:\"argument.item.id.invalid\",with:[\"sti\"]\}")!), ("cursor", Tag.Int(0))])
+    let wrong = vm.new_text("sti")
+    if let err(e) = item_from_text(mut vm, NULL, wrong) {
+        let o = vm.caught(e)
+        assert(vm.is_a(o, ILLEGAL_ARGUMENT_EXCEPTION) and vm.peek_r(o, CAUSE) != NULL, "there's no such item")
+    } else {
+        panic("sti is an item")
+    }
+    let again = stack_nbt(vm, item)!!
+    answers(mut vm, "read item_stack stick more", [("end", Tag.Int(5)), ("value", again)])
+    let more = vm.new_text("stick more")
+    assert(if let err(_) = item_from_text(mut vm, NULL, more) { true } else { false }, "nothing may come after it")
+
+    let like = argument_values.item_test(mut vm)
+    answers(mut vm, "read item_predicate *[damage]", [("end", Tag.Int(9))])
+    answers(mut vm, "test item_predicate *[damage]", [("passed", Tag.Byte(1))])
+    let fits = read(mut vm, like, "*[damage]", 0, ann)
+    _ = asked(mut vm)
+    assert((vm.hooks.test_one)(mut vm, fits, item)! == 1, "an item that fits")
+    let line = asked(mut vm)[0].copy()
+    assert(line.starts_with("argument test item_predicate *[damage] on ") and line.contains("minecraft:stick"), "what's tested: {line}")
+    _ = (vm.hooks.test_one)(mut vm, fits, NULL)!
+    assert(asked(mut vm)[0].contains("minecraft:air"), "no item is an empty one")
+}
+
+/// What `word` reads as, said by the server as `value`.
+fn value(vm: mut Vm, kind: Ref, name: str, word: str, said: Tag) -> Ref {
+    vm.host.bodies.answers.insert("argument read {name} {word}", compound([("end", Tag.Int(1)), ("value", said.copy())]))
+    return read(mut vm, kind, word, 0, NULL)
+}
+
+fn values(vm: mut Vm) {
+    let slot = argument_values.display_slot(mut vm)
+    for (word, want) in [("list", "PLAYER_LIST"), ("sidebar", "SIDEBAR"), ("below_name", "BELOW_NAME"), ("sidebar.team.dark_red", "SIDEBAR_TEAM_DARK_RED")] {
+        let o = value(mut vm, slot, "scoreboard_slot", word, text(word))
+        let name = enum_name(vm, o)!
+        same(shown(mut vm, name), want, "a slot")
+    }
+    for (kind, name, word, want) in [
+        (argument_values.game_mode(mut vm), "gamemode", "creative", "CREATIVE"),
+        (argument_values.height_map(mut vm), "heightmap", "motion_blocking_no_leaves", "MOTION_BLOCKING_NO_LEAVES"),
+        (argument_values.entity_anchor(mut vm), "entity_anchor", "eyes", "EYES"),
+        (argument_values.template_mirror(mut vm), "template_mirror", "left_right", "LEFT_RIGHT"),
+        (argument_values.template_rotation(mut vm), "template_rotation", "180", "CLOCKWISE_180"),
+        (argument_values.template_rotation(mut vm), "template_rotation", "counterclockwise_90", "COUNTERCLOCKWISE_90"),
+    ] {
+        let o = value(mut vm, kind, name, word, text(word))
+        same(shown(mut vm, o), want, name)
+    }
+
+    let axes = argument_values.axes(mut vm)
+    let given = value(mut vm, axes, "swizzle", "zx", text("xz"))
+    assert(lines(mut vm, given) == ["X", "Z"], "axes")
+
+    let color = argument_values.named_color_argument(mut vm)
+    let red = value(mut vm, color, "team_color", "red", text("red"))
+    same(shown(mut vm, red), "red", "a color by its name")
+    let hex = argument_values.hex_color_argument(mut vm)
+    let blue = value(mut vm, hex, "hex_color", "0AF", Tag.Int(0x00AAFF))
+    assert(color_value(vm, blue)! == 0x00AAFF, "a color by its number")
+
+    let words = argument_values.component_argument(mut vm)
+    let hi = value(mut vm, words, "component", "'hi'", text("hi"))
+    same(json_of(vm, hi)!!, #""hi""#, "a text")
+    let style = argument_values.style_argument(mut vm)
+    let bold = value(mut vm, style, "style", "bold", compound([("bold", Tag.Byte(1)), ("color", text("red"))]))
+    let hello = component_from_json(mut vm, #""hello""#)!
+    let styled = set_style(mut vm, hello, bold)!
+    same(json_of(vm, styled)!!, #"{"bold":true,"color":"red","text":"hello"}"#, "a style")
+
+    let key = argument_values.key_argument(mut vm)
+    let id = value(mut vm, key, "resource_location", "a:b/c", text("a:b/c"))
+    same(shown(mut vm, id), "a:b/c", "a key")
+    let world = argument_values.world(mut vm)
+    let nether = value(mut vm, world, "dimension", "the_nether", text("minecraft:the_nether"))
+    assert(nether == world_ref(mut vm, "minecraft:the_nether"), "a world")
+    let uuid = argument_values.uuid(mut vm)
+    let whose = value(mut vm, uuid, "uuid", "1-2-3-4-5", Tag.IntArray([1, 0x00020003, 0x00040000, 5]))
+    same(shown(mut vm, whose), "00000001-0002-0003-0004-000000000005", "a UUID")
+    let criteria = argument_values.criteria(mut vm)
+    let dummy = value(mut vm, criteria, "objective_criteria", "dummy", text("dummy"))
+    let name = criteria_get_name(vm, dummy)!
+    same(shown(mut vm, name), "dummy", "criteria")
+    _ = asked(mut vm)
+    let time = argument_values.time_from(mut vm, 5)
+    let ticks = value(mut vm, time, "time", "2s", Tag.Int(40))
+    same(shown(mut vm, ticks), "40", "a time")
+    assert(asked(mut vm)[0].contains(" min=5 "), "the least it can be")
+
+    let registry = registry_key_constant(mut vm, "ENCHANTMENT")!
+    let resource = argument_values.resource(mut vm, registry)!
+    let sharp = value(mut vm, resource, "resource", "sharpness", text("minecraft:sharpness"))
+    let sharp_key = vm.peek_r(sharp, 0)
+    same(shown(mut vm, sharp_key), "minecraft:sharpness", "an enchantment")
+    assert(asked(mut vm)[0].contains(" registry=\"enchantment\" "), "of its registry")
+    let own_one = value(mut vm, resource, "resource", "pack:own", text("pack:own"))
+    let own_key = vm.peek_r(own_one, 0)
+    same(shown(mut vm, own_key), "pack:own", "a data pack's")
+
+    // What each is like, as Minecraft has it.
+    let examples = arguments.examples(mut vm, slot)!
+    assert(lines(mut vm, examples) == ["sidebar", "sidebar.team.red"], "examples")
+}
+
+fn ranges(vm: mut Vm) {
+    let ints = argument_values.integer_range(mut vm)
+    let some_ints = value(mut vm, ints, "int_range", "1..5", compound([("min", Tag.Int(1)), ("max", Tag.Int(5))]))
+    let closed = argument_values.range(mut vm, some_ints)!
+    let ends = [vm.load_r(closed, 0)!, vm.load_r(closed, 1)!]
+    same("{shown(mut vm, ends[0])} {shown(mut vm, ends[1])}", "1 5", "both ends")
+    let doubles = argument_values.double_range(mut vm)
+    let up = value(mut vm, doubles, "float_range", "2.5..", compound([("min", Tag.Double(2.5))]))
+    let from_there = argument_values.range(mut vm, up)!
+    same(shown(mut vm, from_there), "2.5", "one end")
+    _ = asked(mut vm)
+}
+
+fn suggestions(vm: mut Vm) {
+    let ann = source_of(mut vm, "Ann")
+    let context = array(mut vm, [ann])
+    let kind = argument_values.item_stack(mut vm)
+    let completer = vm.peek_r(kind, COMPLETER)
+    answers(mut vm, "suggest item_stack sti", [("start", Tag.Int(5)), ("end", Tag.Int(8)), ("options", Tag.List([
+        compound([("text", text("minecraft:stick"))]),
+        compound([("text", text("minecraft:sticky_piston")), ("tooltip", text("sticky"))]),
+    ]))])
+    let builder = at_place(mut vm, "give sti", 5)
+    let given = arguments.server_suggestions(mut vm, completer, context, builder)!
+    assert(lines(mut vm, given) == ["5 minecraft:stick", "5 minecraft:sticky_piston (\"sticky\")"], "suggestions: {lines(mut vm, given)}")
+    only_asked(mut vm, "argument suggest item_stack sti by Ann at minecraft:overworld 1.5 64.0 -2.5 without selectors", "who asks")
+
+    // Ones that start further on, and numbers.
+    answers(mut vm, "suggest item_stack stick[damage=", [("start", Tag.Int(18)), ("end", Tag.Int(18)), ("options", Tag.List([
+        compound([("text", text("1")), ("number", Tag.Int(1))]),
+        compound([("text", text("2")), ("number", Tag.Int(2)), ("tooltip", text("two"))]),
+    ])), ("total", Tag.Int(20000))])
+    let further = at_place(mut vm, "give stick[damage=", 5)
+    vm.host.done.clear()
+    let numbers = arguments.server_suggestions(mut vm, completer, context, further)!
+    assert(lines(mut vm, numbers) == ["18 #1", "18 #2 (\"two\")"], "numbers: {lines(mut vm, numbers)}")
+    assert(vm.host.done.any(|l| l.contains("Only 2 of the 20000 completions")), "it says so where some are left out: {vm.host.done}")
+    vm.host.done.clear()
+
+    // A plugin can't ask for them itself.
+    if let err(e) = arguments.refuse_suggestions(mut vm, kind, context, further) {
+        let said = why(mut vm, e)
+        assert(said.starts_with("Invalid context: "), "asked by a plugin: {said}")
+    } else {
+        panic("a plugin is given completions")
+    }
+}
+
+fn of_a_server(vm: mut Vm) {
+    let server = get_server(mut vm)
+    let ann = player(mut vm, "Ann")
+    answers(mut vm, "read entity @a", [("end", Tag.Int(2))])
+    answers(mut vm, "find entity @a", [("found", Tag.LongArray([-1, -2]))])
+    let selector = vm.new_text("@a")
+    let all = arguments.select_entities(mut vm, server, ann, selector)!
+    assert(elements(mut vm, all)!.len() == 2, "everyone")
+    // Nobody at all is no mistake here.
+    answers(mut vm, "find entity @a", [("error", compound([("translate", text("argument.entity.notfound.entity"))])), ("cursor", Tag.Int(-1))])
+    let nobody = arguments.select_entities(mut vm, server, ann, selector)!
+    assert(elements(mut vm, nobody)!.is_empty(), "nobody")
+    for (line, said) in [("@x", compound([("error", text("no")), ("cursor", Tag.Int(1))])), ("@a b", compound([("end", Tag.Int(2))]))] {
+        vm.host.bodies.answers.insert("argument read entity {line}", said.copy())
+        let wrong = vm.new_text(String(line))
+        if let err(e) = arguments.select_entities(mut vm, server, ann, wrong) {
+            let o = vm.caught(e)
+            assert(vm.is_a(o, ILLEGAL_ARGUMENT_EXCEPTION), "what it throws")
+            assert((vm.peek_r(o, CAUSE) != NULL) == (line == "@x"), "what Minecraft says is wrong comes with it")
+        } else {
+            panic("{line} is a selector")
+        }
+    }
+    _ = asked(mut vm)
+}
+
+// What a source tells the sender and the others.
+fn told(vm: mut Vm) {
+    let ann = source_of(mut vm, "Ann")
+    let hi = component_from_json(mut vm, #""hi""#)!
+    vm.host.done.clear()
+    command_sources.send_reply(mut vm, ann, hi)!
+    command_sources.send_failure(mut vm, ann, hi)!
+    assert(vm.host.done.len() == 2 and vm.host.done.all(|l| l.contains("Ann") and l.contains("hi")), "to Ann: {vm.host.done}")
+    // An operator hears of what others do, and so does the console.
+    vm.host.done.clear()
+    vm.host.players[1].op = true
+    let here = vm.host.world_at("minecraft:overworld")!
+    vm.host.worlds[here].parts.insert("rules send_command_feedback", Tag.Int(1))
+    vm.host.worlds[here].parts.insert("rules log_admin_commands", Tag.Int(1))
+    command_sources.send_success_to_all(mut vm, ann, hi)!
+    let said = vm.host.done.join("\n")
+    vm.host.players[1].op = false
+    assert(vm.host.done.len() == 3 and said.contains("Bob") and said.contains("chat.type.admin"), "to the operators: {said}")
+    vm.host.done.clear()
+    command_sources.send_success(mut vm, ann, hi, false)!
+    assert(vm.host.done.len() == 1, "only to Ann")
+    vm.host.done.clear()
+    vm.host.worlds[here].parts.insert("rules send_command_feedback", Tag.Int(0))
+    command_sources.send_success(mut vm, ann, hi, false)!
+    assert(vm.host.done.is_empty(), "not even to her where the world says so")
+    vm.hooks.mini_message = the_mini
+    let rich = vm.new_text("<red>hi")
+    let her = player(mut vm, "Ann")
+    command_sources.send_rich(mut vm, her, rich)!
+    assert(vm.host.done.len() == 1 and vm.host.done[0].contains("red"), "in color: {vm.host.done}")
+    vm.host.done.clear()
+
+    // The console is no player and no entity, and it's where players spawn.
+    let server = source_of(mut vm, "")
+    assert(vm.peek_r(server, EXECUTOR) == NULL and vm.peek_r(server, WHERE) != NULL, "the console's source")
+    if let err(e) = command_sources.player_or_throw(mut vm, server) {
+        same(why(mut vm, e), #"{"translate":"permissions.requires.player"}"#, "no player")
+    } else {
+        panic("the console is a player")
+    }
+    if let err(e) = command_sources.entity_or_throw(mut vm, server) {
+        same(why(mut vm, e), #"{"translate":"permissions.requires.entity"}"#, "no entity")
+    } else {
+        panic("the console is an entity")
+    }
+    assert(command_sources.player_or_throw(mut vm, ann)! == player(mut vm, "Ann"), "Ann is one")
+}
+
+fn checks(vm: mut Vm) {
+    let ann = source_of(mut vm, "Ann")
+    let node = vm.new_text("home.use")
+    let check = command_sources.checked(mut vm, node)!
+    assert((vm.hooks.test_one)(mut vm, check, ann)! == 0, "she may not")
+    vm.host.players[0].given.insert("home.use", true)
+    assert((vm.hooks.test_one)(mut vm, check, ann)! == 1, "now she may")
+    let guarded = command_sources.checked(mut vm, check)!
+    assert((vm.hooks.test_one)(mut vm, guarded, ann)! == 1, "it asks the check it's over")
+
+    // One that throws lets nobody in, and says so once.
+    let watched = vm.new_object(WATCHED_CHECK)
+    let bad = vm.new_object(COMMAND_CHECK)
+    vm.put_r(watched, 0, bad)
+    let shop = vm.new_text("shop")
+    vm.put_r(watched, 1, shop)
+    let plugin = vm.new_object(JAVA_PLUGIN)
+    vm.put_r(watched, 2, plugin)
+    vm.host.done.clear()
+    for _ in 0..2 { assert(not command_checks.holds(mut vm, watched, ann)!, "nobody may") }
+    assert(vm.host.done.len() == 1 and vm.host.done[0].contains("/shop") and vm.host.done[0].contains("NullPointerException"), "said once: {vm.host.done}")
+    vm.host.done.clear()
+    vm.put_r(watched, 0, check)
+    assert(command_checks.holds(mut vm, watched, ann)!, "it's the check it's over")
+}

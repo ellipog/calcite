@@ -1,0 +1,306 @@
+module jrt.old_kinds
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, material_state, new_data}
+import jrt.classes.{HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, MATERIAL, NULL_POINTER_EXCEPTION, OLD_MATERIAL, OLD_MATERIALS}
+import jrt.entity_numbers.{named_by, number_of}
+import jrt.enums_bukkit.{FACTS, IS_ITEM, MODERN, NAME, PLACE, all_constants, constant, find_constant, get_material, matched_name, name_of_now, value_of}
+import jrt.game.{array_of, need}
+import jrt.object.{new_table, table_get, table_put}
+import jrt.old_parts.{EACH}
+import jrt.vm.{Vm}
+
+// `LEGACY_` materials. They're made when the first is asked for, and only a plugin that asks for them carries
+// the table of them. Each knows what it's called now, which is what
+// everything that takes a material goes by.
+
+/// The place of a material's kind among an old one's numbers.
+const KIND: usize = 2
+
+const PREFIX: str = "LEGACY_"
+
+/// The constant of the kind in this place, `LEGACY_WOOL`.
+pub fn old_material(vm: mut Vm, kind: i32) -> Ref {
+    vm.old.read()
+    let one = vm.single(OLD_MATERIALS)
+    var all = vm.peek_r(one, 0)
+    if all == NULL {
+        vm.old_item = item_for
+        var none_yet: List<Ref> = []
+        for _ in vm.old.kinds {
+            none_yet.push(NULL)
+        }
+        all = vm.new_list(none_yet)
+        vm.put_r(one, 0, all)
+    }
+    let at = usize.wrap(kind)
+    if let Items(xs) = vm.objects[all.page()].value[all.slot()].data {
+        if xs.list[at] != NULL {
+            return xs.list[at]
+        }
+    }
+    let name = vm.old.kinds[at].name.copy()
+    let called = vm.old.kinds[at].now.to_upper_root()
+    let now = find_constant(mut vm, MATERIAL, called)
+    let count = i32.wrap(all_constants(mut vm, MATERIAL).len())
+    let o = vm.new_object(OLD_MATERIAL)
+    let shown = vm.new_text("{PREFIX}{name}")
+    vm.put_r(o, NAME, shown)
+    vm.put_r(o, MODERN, now)
+    let before = vm.old.kinds[at].before
+    vm.put_i(o, PLACE, count + before)
+    var facts = vm.peek_i(now, FACTS)
+    // Some are called what the block on a wall is now, and were the item too.
+    if name == "TORCH" or name == "REDSTONE_TORCH_ON" {
+        facts |= IS_ITEM
+    }
+    vm.put_i(o, FACTS, facts)
+    vm.put_i(o, KIND, kind)
+    if let Items(xs) = mut vm.objects[all.page()].value[all.slot()].data {
+        xs.list[at] = o
+    }
+    return o
+}
+
+/// The place of an old material's kind, or `none` for one of today's.
+pub fn kind_of(vm: Vm, material: Ref) -> i32? {
+    return if vm.class_at(material) == OLD_MATERIAL { some(vm.peek_i(material, KIND)) } else { none }
+}
+
+/// The table, with the state of each kind and number.
+pub fn read_kinds(vm: mut Vm) {
+    let table = block_table(mut vm)
+    vm.old.read_states(table.value)
+}
+
+/// The kind and number a material is, `kind * EACH + number`: an old one with the number 0, and one of
+/// today's as its block or its item is by itself.
+pub fn kind_and_number(vm: mut Vm, material: Ref) -> i32 ! Thrown {
+    if let kind = kind_of(vm, material) {
+        return kind * EACH
+    }
+    read_kinds(mut vm)
+    let table = block_table(mut vm)
+    return vm.old.of_name(try name_of_now(vm, material), table.value)
+}
+
+/// The kind and number of a state.
+pub fn kind_of_state(vm: mut Vm, state: i32) -> (i32, i32) {
+    read_kinds(mut vm)
+    let table = block_table(mut vm)
+    let whole = vm.old.of_state(state, table.value)
+    return (whole / EACH, whole % EACH)
+}
+
+/// The entities with a number that had no egg yet.
+const WITHOUT_EGG: [str; 4] = ["ENDER_DRAGON", "WITHER", "SNOW_GOLEM", "IRON_GOLEM"]
+
+/// The number Paper has for an egg of a turtle, which came without one.
+const TURTLE: i32 = -1
+
+/// The entity an egg of this number was for, `ZOMBIE`, or `none`. One without a number is a pig's.
+fn hatched(vm: mut Vm, number: i32) -> String? {
+    if number == 0 { return some(String("PIG")) }
+    if number == TURTLE { return some(String("TURTLE")) }
+    let name = named_by(number) else return none
+    if WITHOUT_EGG.any(|one| name == one) or find_constant(mut vm, MATERIAL, "{name}_SPAWN_EGG") == NULL { return none }
+    return some(name)
+}
+
+/// The number of the egg for an entity, or `none`.
+fn egg_of(vm: mut Vm, entity: String) -> i32? {
+    let number = if entity == "TURTLE" { TURTLE } else { number_of(entity) ?? 0 }
+    return if hatched(mut vm, number) == some(entity.copy()) { some(number) } else { none }
+}
+
+/// The kind and number of an item, `minecraft:lime_wool`, that's this worn.
+pub fn kind_of_item(vm: mut Vm, id: String, damage: i32) -> (i32, i32) {
+    let name = id.trim_prefix("minecraft:").copy()
+    if name.ends_with("_spawn_egg") {
+        // Air for an entity that came later.
+        let n = egg_of(mut vm, name.trim_suffix("_spawn_egg").to_upper_root()) else return (0, 0)
+        return (vm.old.find("MONSTER_EGG") ?? 0, n)
+    }
+    read_kinds(mut vm)
+    let table = block_table(mut vm)
+    let whole = vm.old.of_name(name, table.value)
+    let kind = whole / EACH
+    return (kind, if vm.old.kinds[usize.wrap(kind)].wears { damage } else { whole % EACH })
+}
+
+/// The state a material and a number were: also one of today's stands for its kind.
+pub fn old_state(vm: mut Vm, material: Ref, number: i32) -> i32 ! Thrown {
+    let kind = (try kind_and_number(mut vm, material)) / EACH
+    read_kinds(mut vm)
+    return vm.old.state(kind, number)
+}
+
+/// The state a method that takes a material and a number means: the block as it is by itself where neither
+/// is from before 1.13. It's `none` for a material that isn't a block.
+pub fn numbered_state(vm: mut Vm, material: Ref, number: i32) -> i32? ! Thrown {
+    let state = (try material_state(mut vm, material)) else return none
+    if number == 0 and kind_of(vm, material) == none {
+        return some(state)
+    }
+    return some(try old_state(mut vm, material, number))
+}
+
+/// The item a kind was by its number, `lime_wool`, or `none`.
+pub fn item_by(vm: mut Vm, kind: i32, number: i32) -> String? {
+    if vm.old.kinds[usize.wrap(kind)].name == "MONSTER_EGG" {
+        let of = hatched(mut vm, number) else return some(String("air"))
+        return some("{of.to_lower_root()}_spawn_egg")
+    }
+    return vm.old.item(kind, number)
+}
+
+/// The item an old material and a number were, which `Vm.old_item` finds. It fails for one that was no item.
+fn item_for(vm: mut Vm, material: Ref, number: i32) -> String ! Thrown {
+    let kind = kind_of(vm, material) ?? 0
+    if let id = item_by(mut vm, kind, number) {
+        return id
+    }
+    let name = vm.old.kinds[usize.wrap(kind)].name.copy()
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{PREFIX}{name} isn't an item")
+}
+
+// `Material`'s own.
+
+//@ org/bukkit/Material.LEGACY_*:Lorg/bukkit/Material;
+pub fn old_constant(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let found = old_named(mut vm, name)
+    return if found == NULL { try constant(mut vm, MATERIAL, name) } else { found }
+}
+
+// The old material with this whole name, or null.
+fn old_named(vm: mut Vm, name: String) -> Ref {
+    if not name.starts_with(PREFIX) {
+        return NULL
+    }
+    vm.old.read()
+    let kind = vm.old.find(name.trim_prefix(PREFIX)) else return NULL
+    return old_material(mut vm, kind)
+}
+
+// Java's own list of an enum's constants. A plugin's calls of `values` give those of today only, and what goes by the
+// class, such as `getEnumConstants` and `EnumSet.allOf`, has the old ones after them.
+//@ org/bukkit/Material.$values()[Lorg/bukkit/Material;
+pub fn every_material(vm: mut Vm) -> Ref {
+    let all = with_old(mut vm)
+    return array_of(mut vm, "org/bukkit/Material", all)
+}
+
+fn with_old(vm: mut Vm) -> List<Ref> {
+    var all = all_constants(mut vm, MATERIAL)
+    vm.old.read()
+    for kind in vm.old.in_order.copy() {
+        all.push(old_material(mut vm, kind))
+    }
+    return all
+}
+
+//@ org/bukkit/Material.valueOf(Ljava/lang/String;)Lorg/bukkit/Material;
+pub fn material_value_of(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name != NULL {
+        let wanted = try vm.text(name)
+        let old = old_named(mut vm, wanted)
+        if old != NULL {
+            return old
+        }
+    }
+    return try value_of(mut vm, MATERIAL, name)
+}
+
+/// Bukkit's own private map of them by their names, the old ones too. Some libraries get at it by reflection. What
+/// they put into it, `getMaterial` finds.
+//@ org/bukkit/Material.BY_NAME:Ljava/util/Map;
+pub fn by_name(vm: mut Vm) -> Ref ! Thrown {
+    let one = vm.single(OLD_MATERIALS)
+    let had = vm.peek_r(one, 1)
+    if had != NULL { return had }
+    let map = new_table(mut vm, HASH_MAP, false)
+    for m in with_old(mut vm) {
+        let name = vm.peek_r(m, NAME)
+        _ = try table_put(mut vm, map, name, m)
+    }
+    vm.put_r(one, 1, map)
+    return map
+}
+
+//@ org/bukkit/Material.getMaterial(Ljava/lang/String;)Lorg/bukkit/Material;
+pub fn material_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let one = vm.single(OLD_MATERIALS)
+    let map = vm.peek_r(one, 1)
+    if map != NULL { return try table_get(mut vm, map, name) }
+    let found = try get_material(mut vm, name)
+    if found != NULL or name == NULL {
+        return found
+    }
+    let wanted = try vm.text(name)
+    return old_named(mut vm, wanted)
+}
+
+/// By what it was called before 1.13 if `old`, which gives the one of today.
+//@ org/bukkit/Material.getMaterial(Ljava/lang/String;Z)Lorg/bukkit/Material;
+pub fn material_named_as(vm: mut Vm, name: Ref, old: bool) -> Ref ! Thrown {
+    if not old {
+        return try material_named(mut vm, name)
+    }
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"String.startsWith(String)\" because \"name\" is null")
+    }
+    let given = try vm.text(name)
+    let found = old_named(mut vm, if given.starts_with(PREFIX) { given.copy() } else { "{PREFIX}{given}" })
+    return if found == NULL { NULL } else { vm.peek_r(found, MODERN) }
+}
+
+//@ org/bukkit/Material.matchMaterial(Ljava/lang/String;)Lorg/bukkit/Material;
+pub fn material_like(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try material_like_as(mut vm, name, false)
+}
+
+//@ org/bukkit/Material.matchMaterial(Ljava/lang/String;Z)Lorg/bukkit/Material;
+pub fn material_like_as(vm: mut Vm, name: Ref, old: bool) -> Ref ! Thrown {
+    try need(mut vm, name, "Name cannot be null")
+    let wanted = matched_name(try vm.text(name))
+    let text = vm.new_text(wanted)
+    return try material_named_as(mut vm, text, old)
+}
+
+fn refuse(vm: mut Vm, what: str) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot get {what} of Modern Material")
+}
+
+/// The number Minecraft had for it, which only an old one has.
+//@ org/bukkit/Material.getId()I
+pub fn material_id(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let kind = kind_of(vm, this) else fail refuse(mut vm, "ID")
+    return vm.old.kinds[usize.wrap(kind)].id
+}
+
+/// What it's called now, itself for one of today's.
+//@ org/bukkit/UnsafeValues.fromLegacy(Lorg/bukkit/Material;)Lorg/bukkit/Material;
+pub fn from_legacy(vm: Vm, _this: Ref, material: Ref) -> Ref {
+    return if kind_of(vm, material) == none { material } else { vm.peek_r(material, MODERN) }
+}
+
+//@ org/bukkit/UnsafeValues.toLegacy(Lorg/bukkit/Material;)Lorg/bukkit/Material;
+pub fn to_legacy(vm: mut Vm, _this: Ref, material: Ref) -> Ref ! Thrown {
+    if material == NULL or kind_of(vm, material) != none {
+        return material
+    }
+    let id = try name_of_now(vm, material)
+    let (kind, _) = kind_of_item(mut vm, id, 0)
+    return old_material(mut vm, kind)
+}
+
+/// The block a material and a number were. It's air for a number no block had.
+//@ org/bukkit/UnsafeValues.fromLegacy(Lorg/bukkit/Material;B)Lorg/bukkit/block/data/BlockData;
+pub fn data_from_legacy(vm: mut Vm, _this: Ref, material: Ref, number: i8) -> Ref ! Thrown {
+    if material == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.Material.isLegacy()\" because \"material\" is null")
+    }
+    let state = if number < 0 or number > 15 { 0 } else { try old_state(mut vm, material, i32(number)) }
+    return new_data(mut vm, state)
+}

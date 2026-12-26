@@ -195,7 +195,7 @@ Returns 0 on success.
 
 ## player_kick
 
-Disconnects a player with a reason. Not in the host yet: it returns `unsupported`.
+Disconnects a player with a reason, as `/kick` does. Once the call is over `player_kick` fires, and its handlers can change the reason or keep the player. `denied` in a handler of that event. In the net scope it takes any player who's online.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ Whether a player has been on this server before, online or not: they have saved 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | none | `core` | version-resilient |
+| 282 | 1.20 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ A player's operator level, online or not.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server, live | none | `core` | version-resilient |
+| 296 | 1.20 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1234,3 +1234,153 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | How far along each axis. |
 
 Returns 0 on success.
+
+## players_known
+
+Everybody with saved data on this server, online or not. It reads the names of the files, so it's for a list somebody asked for and not for every tick. A player who's here for the first time isn't in it until they're saved.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT list of compounds with `uuid` and `seen`, when they were last saved in milliseconds since 1970.
+
+## player_advancement_read
+
+How far a player is with an advancement, after what this call has granted and revoked. `not_found` if there's none with this ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `id` | `str` | The advancement's ID. The namespace defaults to `minecraft`. |
+
+Result: `bytes`. An NBT compound with `done` and `criteria`, a compound of those obtained by name, each with when, in milliseconds since 1970.
+
+## player_advancement_change
+
+Grants a player one criterion of an advancement, or takes it back. The last one an advancement needs completes it, with its rewards and message. `not_found` if there's no advancement with this ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `id` | `str` | The advancement's ID. The namespace defaults to `minecraft`. |
+| `criterion` | `str` | The criterion's name. |
+| `grant` | `bool` | Whether to grant it. |
+
+Result: `bool`. Whether that changes anything: false for a criterion the advancement doesn't have, one they already have, or one they don't have when it's taken back.
+
+## player_select_slot
+
+Has a player hold another slot of their hotbar.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `slot` | `i32` | The slot, 0 to 8. |
+
+Returns 0 on success.
+
+## player_cooldown
+
+How long a player must wait to use a group of items again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `group` | `str` | The group: an item's ID, or the one in its `use_cooldown`. |
+
+Returns the count. Ticks, 0 if they needn't.
+
+## player_set_cooldown
+
+Sets how long a player must wait to use a group of items again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `group` | `str` | The group: an item's ID, or the one in its `use_cooldown`. |
+| `ticks` | `i32` | Ticks, or 0 to end it. |
+
+Returns 0 on success.
+
+## recipe_book_read
+
+The recipes in a player's recipe book.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Result: `bytes`. An NBT list with the ID of each, in the order they came.
+
+## recipe_book_change
+
+Puts recipes in a player's recipe book, or takes them out of it. IDs of no recipe are skipped.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.27 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `recipes` | `bytes` | An NBT list with the recipes' IDs. |
+| `learn` | `bool` | Whether to put them in. |
+
+Result: `i32`. How many recipes that changed.

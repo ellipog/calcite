@@ -1,0 +1,288 @@
+module jrt.block_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, new_data, state_of}
+import jrt.block_states.{coming_state, number_of}
+import jrt.block_table.{BlockTable}
+import jrt.classes.{BLOCK_BURN_EVENT, BLOCK_FACE, BLOCK_FADE_EVENT, BLOCK_FORM_EVENT, BLOCK_FROM_TO_EVENT, BLOCK_GROW_EVENT, BLOCK_IGNITE_EVENT, BLOCK_IGNITE_EVENT_IGNITE_CAUSE, BLOCK_PHYSICS_EVENT, FLUID_LEVEL_CHANGE_EVENT, BLOCK_PISTON_EXTEND_EVENT, BLOCK_PISTON_RETRACT_EVENT, BLOCK_REDSTONE_EVENT, BLOCK_SPREAD_EVENT, ENTITY_BLOCK_FORM_EVENT, LEAVES_DECAY_EVENT, MOISTURE_CHANGE_EVENT}
+import jrt.enums_bukkit.{find_constant, known, opposite_face}
+import jrt.events.{new_event}
+import jrt.happenings.{Happening, Reply}
+import jrt.locations.{WORLD}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref}
+import jrt.vm.{Vm}
+import jrt.worlds.{new_block, position, state_there, world_ref}
+import std.nbt.{Tag}
+
+// What blocks do by themselves, and what's done to them by what isn't a player, which plugins can stop
+// or change. The server says it of one block at a time, before it's so.
+
+/// The first place of an event's own. The block is before it.
+const FIRST: usize = 2
+
+/// The sides of a block by the server's numbers: the way each goes, and what Bukkit calls it.
+pub const SIDES: [(i32, i32, i32, str); 6] = [
+    (0, -1, 0, "DOWN"),
+    (0, 1, 0, "UP"),
+    (0, 0, -1, "NORTH"),
+    (0, 0, 1, "SOUTH"),
+    (-1, 0, 0, "WEST"),
+    (1, 0, 0, "EAST"),
+]
+
+/// The face that's between two blocks beside each other, or `SELF`.
+fn face_to(vm: mut Vm, from: (i32, i32, i32), to: (i32, i32, i32)) -> Ref {
+    for (x, y, z, name) in SIDES {
+        if (from.0 + x, from.1 + y, from.2 + z) == to {
+            return known(mut vm, BLOCK_FACE, name)
+        }
+    }
+    return known(mut vm, BLOCK_FACE, "SELF")
+}
+
+pub fn block_in(vm: mut Vm, e: Happening, name: str) -> Ref? {
+    let world = e.world(vm, "world") else return none
+    let (x, y, z) = e.block(name) else return none
+    let there = world_ref(mut vm, world)
+    return some(new_block(mut vm, there, x, y, z))
+}
+
+fn blocks_in(vm: mut Vm, world: Ref, all: List<(i32, i32, i32)>) -> Ref {
+    var out: List<Ref> = []
+    for (x, y, z) in all {
+        out.push(new_block(mut vm, world, x, y, z))
+    }
+    return vm.new_list(out)
+}
+
+/// Whoever's behind it, or null.
+pub fn actor(vm: mut Vm, e: Happening) -> Ref {
+    let who = e.who("actor") else return NULL
+    return entity_ref(mut vm, who)
+}
+
+// An event of `class` about the block that's to be another, with what it's to be, or `none` where the
+// server didn't say.
+fn about_change(vm: mut Vm, e: Happening, class: i32) -> Ref? {
+    let block = block_in(mut vm, e, "pos") else return none
+    let number = e.int("state") else return none
+    let event = new_event(mut vm, class, block)
+    let ok(state) = coming_state(mut vm, block, number) else return none
+    vm.put_r(event, FIRST, state)
+    return some(event)
+}
+
+// Tells of it, and has the server do what plugins left of it.
+fn tell_change(vm: mut Vm, e: Happening, reply: mut Reply, event: Ref) {
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let state = vm.peek_r(event, FIRST)
+    if let ok(now) = number_of(vm, state) {
+        if e.int("state") != some(now) {
+            reply.set("state", Tag.Int(now))
+        }
+    }
+}
+
+// Growing, spreading, forming and going away.
+
+/// Bamboo that gets higher spreads from the stalk below it, and a chorus plant from the flower that
+/// goes on. All else grows.
+//@on block_grow org/bukkit/event/block/BlockGrowEvent org/bukkit/event/block/BlockSpreadEvent
+pub fn grows(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let becomes = block_table(mut vm).value.name_of(e.int("state") ?? 0)
+    if (becomes == "minecraft:bamboo" or becomes == "minecraft:chorus_flower") and e.block("from") != none {
+        spreads(mut vm, e, mut reply)
+        return
+    }
+    let event = about_change(mut vm, e, BLOCK_GROW_EVENT) else return
+    tell_change(mut vm, e, mut reply, event)
+}
+
+//@on block_spread org/bukkit/event/block/BlockSpreadEvent
+pub fn spreads(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about_change(mut vm, e, BLOCK_SPREAD_EVENT) else return
+    let source = block_in(mut vm, e, "from") else return
+    vm.put_r(event, FIRST + 1, source)
+    tell_change(mut vm, e, mut reply, event)
+}
+
+//@on block_form org/bukkit/event/block/BlockFormEvent org/bukkit/event/block/EntityBlockFormEvent
+pub fn forms(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = actor(mut vm, e)
+    let event = about_change(mut vm, e, if who == NULL { BLOCK_FORM_EVENT } else { ENTITY_BLOCK_FORM_EVENT }) else return
+    if who != NULL {
+        vm.put_r(event, FIRST + 1, who)
+    }
+    tell_change(mut vm, e, mut reply, event)
+}
+
+/// A block that forms as an event of its own, `class`, says, which has `more` after the state.
+pub fn forms_as(vm: mut Vm, e: Happening, reply: mut Reply, class: i32, more: Ref) {
+    let event = about_change(mut vm, e, class) else return
+    vm.put_r(event, FIRST + 1, more)
+    tell_change(mut vm, e, mut reply, event)
+}
+
+fn is_leaves(table: BlockTable, state: i32) -> bool {
+    return table.name_of(state).ends_with("_leaves")
+}
+
+// Leaves that decay and farmland that dries or gets wet have events of their own.
+//@on block_fade org/bukkit/event/block/BlockFadeEvent org/bukkit/event/block/LeavesDecayEvent org/bukkit/event/block/MoistureChangeEvent
+pub fn fades(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let table = block_table(mut vm)
+    let was = e.int("was") ?? 0
+    if is_leaves(table.value, was) {
+        let block = block_in(mut vm, e, "pos") else return
+        let event = new_event(mut vm, LEAVES_DECAY_EVENT, block)
+        if tell(mut vm, event) {
+            reply.cancel()
+        }
+        return
+    }
+    let dries = table.value.name_of(was) == "minecraft:farmland" and table.value.name_of(e.int("state") ?? 0) == "minecraft:farmland"
+    let event = about_change(mut vm, e, if dries { MOISTURE_CHANGE_EVENT } else { BLOCK_FADE_EVENT }) else return
+    tell_change(mut vm, e, mut reply, event)
+}
+
+// Water and lava, from the block it's from to the one it goes to.
+//@on fluid_flow org/bukkit/event/block/BlockFromToEvent
+pub fn flows(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "from") else return
+    let to = block_in(mut vm, e, "pos") else return
+    let event = new_event(mut vm, BLOCK_FROM_TO_EVENT, block)
+    let ok(a) = position(vm, block) else return
+    let ok(b) = position(vm, to) else return
+    let face = face_to(mut vm, a, b)
+    vm.put_r(event, FIRST, face)
+    vm.put_r(event, FIRST + 1, to)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+// Water and lava that sink as nothing feeds them any more, or are gone.
+//@on fluid_change org/bukkit/event/block/FluidLevelChangeEvent
+pub fn sinks(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let data = new_data(mut vm, e.int("state") ?? 0)
+    let event = new_event(mut vm, FLUID_LEVEL_CHANGE_EVENT, block)
+    vm.put_r(event, FIRST, data)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let ok(now) = state_of(vm, vm.peek_r(event, FIRST)) else return
+    if e.int("state") != some(now) {
+        reply.set("state", Tag.Int(now))
+    }
+}
+
+// Fire.
+
+//@on block_burn org/bukkit/event/block/BlockBurnEvent
+pub fn burns(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let event = new_event(mut vm, BLOCK_BURN_EVENT, block)
+    if let fire = block_in(mut vm, e, "from") {
+        vm.put_r(event, FIRST, fire)
+    }
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+/// Bukkit's name for what lights a fire, by the server's number for what changes blocks.
+fn light_name(cause: i32) -> str {
+    return match cause {
+        1 => "FLINT_AND_STEEL",
+        18 => "FLINT_AND_STEEL",
+        6 => "FIREBALL",
+        9 => "SPREAD",
+        11 => "LAVA",
+        12 => "LIGHTNING",
+        20 => "ARROW",
+        _ => "EXPLOSION",
+    }
+}
+
+//@on block_ignite org/bukkit/event/block/BlockIgniteEvent
+pub fn ignites(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let event = new_event(mut vm, BLOCK_IGNITE_EVENT, block)
+    let cause = known(mut vm, BLOCK_IGNITE_EVENT_IGNITE_CAUSE, light_name(e.int("cause") ?? 0))
+    vm.put_r(event, FIRST, cause)
+    let who = actor(mut vm, e)
+    vm.put_r(event, FIRST + 1, who)
+    if let from = block_in(mut vm, e, "from") {
+        vm.put_r(event, FIRST + 2, from)
+    }
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+// Pistons.
+
+// Where a piston moves blocks: the way it faces, but a sticky one that goes back pulls them the other way.
+fn piston_way(vm: mut Vm, block: Ref, extends: bool) -> Ref ! Thrown {
+    let state = try state_there(mut vm, block)
+    let table = block_table(mut vm)
+    let s = table.value.spot(table.value.block_of(state), "facing") else return known(mut vm, BLOCK_FACE, "SELF")
+    let face = find_constant(mut vm, BLOCK_FACE, table.value.value(state, s).to_upper_root())
+    if extends or table.value.name_of(state) != "minecraft:sticky_piston" {
+        return face
+    }
+    return try opposite_face(mut vm, face)
+}
+
+//@on piston_move org/bukkit/event/block/BlockPistonExtendEvent org/bukkit/event/block/BlockPistonRetractEvent
+pub fn piston(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let extends = e.flag("extending")
+    let event = new_event(mut vm, if extends { BLOCK_PISTON_EXTEND_EVENT } else { BLOCK_PISTON_RETRACT_EVENT }, block)
+    let ok(way) = piston_way(mut vm, block, extends) else return
+    vm.put_r(event, FIRST, way)
+    let world = vm.peek_r(block, WORLD)
+    // What breaks is among what moves, after it.
+    var all = e.blocks("blocks")
+    all.extend(e.blocks("destroyed"))
+    let moved = blocks_in(mut vm, world, all)
+    vm.put_r(event, FIRST + 1, moved)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+// Physics and redstone.
+
+//@on block_physics org/bukkit/event/block/BlockPhysicsEvent
+pub fn physics(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let source = block_in(mut vm, e, "source") else return
+    let event = new_event(mut vm, BLOCK_PHYSICS_EVENT, block)
+    vm.put_r(event, FIRST, source)
+    // What Bukkit calls changed is the block that's told, not the one it's told of.
+    let changed = new_data(mut vm, e.int("state") ?? 0)
+    vm.put_r(event, FIRST + 1, changed)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on redstone_change org/bukkit/event/block/BlockRedstoneEvent
+pub fn redstone(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let event = new_event(mut vm, BLOCK_REDSTONE_EVENT, block)
+    vm.put_i(event, FIRST, e.int("old_power") ?? 0)
+    vm.put_i(event, FIRST + 1, e.int("new_power") ?? 0)
+    _ = tell(mut vm, event)
+    let now = vm.peek_i(event, FIRST + 1)
+    if e.int("new_power") != some(now) {
+        reply.set("new_power", Tag.Int(now))
+    }
+}

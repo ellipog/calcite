@@ -1,0 +1,302 @@
+/// One argument of a command by itself, for a plugin that reads its commands with code of its own
+/// (CAL-2839): what Minecraft reads at a place in a line and how far, what it suggests there, and
+/// what's wrong with it, all by the readers and the suggestions of the server's own commands,
+/// `command.dispatcher`. What an argument names is found by the server, `server.network`, which
+/// answers `argument_look`.
+module command.argument_look
+
+import chat.component.{Component}
+import command.coordinates.{Origin}
+import command.dispatcher.{ArgType, Builder, Known, NOWHERE, Suggestions, Tree, Value, create, plain_type, read_lone, suggest_argument}
+import command.reader.{Reader}
+import math.mth.{floor, wrap_degrees}
+import nbt.snbt.{SyntaxError}
+import nbt.tag.{Tag}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import world.scoreboard.{color_name, slot_name}
+
+/// The longest line looked at, in UTF-16 units: what a command block takes.
+pub const MOST_TEXT: usize = 32767
+/// The most suggestions given at once. `total` says how many there were where there are more.
+pub const MOST_OPTIONS: usize = 16384
+/// The most entities found at once.
+pub const MOST_FOUND: usize = 65536
+
+/// What an `argument_look` asks of which argument.
+pub struct Ask {
+    /// `read`, `suggest`, `find` or `test`.
+    pub what: String
+    pub name: String
+    pub reads: ArgType
+    pub text: String
+    /// Where in `text` the argument starts, in UTF-16 units.
+    pub at: usize
+    /// Whether who asks may use selectors.
+    pub selectors: bool
+}
+
+/// Why an `Ask` can't be.
+pub enum BadAsk {
+    /// What's wrong with it.
+    Wrong(String)
+    /// Its text is longer than `MOST_TEXT`.
+    Long
+}
+
+fn word(m: JavaHashMap<String, Tag>, key: str) -> String? {
+    if not m.contains(key) { return none }
+    let Tag.Str(s) = m[key] else return none
+    return some(s.copy())
+}
+
+fn whole(m: JavaHashMap<String, Tag>, key: str) -> i32? {
+    return if m.contains(key) { m[key].number_int() } else { none }
+}
+
+fn long(m: JavaHashMap<String, Tag>, key: str) -> i64? {
+    if not m.contains(key) { return none }
+    let Tag.Long(n) = m[key] else return if let n = m[key].number_int() { some(i64(n)) } else { none }
+    return some(n)
+}
+
+fn real(m: JavaHashMap<String, Tag>, key: str) -> f64? {
+    return if m.contains(key) { m[key].number_double() } else { none }
+}
+
+fn is_on(m: JavaHashMap<String, Tag>, key: str, other: bool) -> bool {
+    return if let n = whole(m, key) { n != 0 } else { other }
+}
+
+fn registry_of(props: JavaHashMap<String, Tag>) -> String ! BadAsk {
+    let name = word(props, "registry") else fail BadAsk.Wrong("no `registry` in its `props`")
+    return match Identifier.parse(name.copy()) {
+        ok(id) => id.to_string(),
+        err(_) => fail BadAsk.Wrong("{name} isn't a registry's name"),
+    }
+}
+
+// How the type `name` reads with `props`, as a command's spec has them.
+fn type_with(name: String, props: JavaHashMap<String, Tag>) -> ArgType ! BadAsk {
+    return match name {
+        "entity" => ArgType.Entity(is_on(props, "single", false), is_on(props, "players", false)),
+        "vec3" => if is_on(props, "center", true) { ArgType.Vec3 } else { ArgType.Vec3Uncentered },
+        "vec2" => if is_on(props, "center", true) { ArgType.Vec2 } else { ArgType.Vec2Uncentered },
+        "time" => ArgType.Time(whole(props, "min") ?? 0, whole(props, "max") ?? i32.MAX),
+        "integer" => ArgType.Integer(whole(props, "min") ?? i32.MIN, whole(props, "max") ?? i32.MAX),
+        "long" => ArgType.Long(long(props, "min") ?? i64.MIN, long(props, "max") ?? i64.MAX),
+        "float" => ArgType.Float(f32.nearest(real(props, "min") ?? -f64(f32.MAX)), f32.nearest(real(props, "max") ?? f64(f32.MAX))),
+        "double" => ArgType.Double(real(props, "min") ?? -f64.MAX, real(props, "max") ?? f64.MAX),
+        "resource" => ArgType.Resource(try registry_of(props), none),
+        "resource_or_tag" => ArgType.ResourceOrTag(try registry_of(props)),
+        "resource_selector" => ArgType.ResourceSelector(try registry_of(props)),
+        _ => match plain_type(name.copy()) {
+            some(reads) => reads,
+            none => fail BadAsk.Wrong("{name} isn't a type of argument `argument_look` has"),
+        },
+    }
+}
+
+/// What `m` asks, or why it asks nothing.
+pub fn read_ask(m: JavaHashMap<String, Tag>) -> Ask ! BadAsk {
+    let what = word(m, "do") ?? String()
+    if what != "read" and what != "suggest" and what != "find" and what != "test" {
+        fail BadAsk.Wrong("`do` has to be read, suggest, find or test")
+    }
+    let named = word(m, "type") else fail BadAsk.Wrong("no `type`")
+    let name = named.trim_prefix("minecraft:").trim_prefix("brigadier:")
+    var props = JavaHashMap<String, Tag>()
+    if m.contains("props") {
+        let Tag.Compound(given) = m["props"] else fail BadAsk.Wrong("`props` isn't a compound")
+        props = given.copy()
+    }
+    let reads = try type_with(name, props)
+    let text = word(m, "text") else fail BadAsk.Wrong("no `text`")
+    let units = text.utf16_len()
+    if units > MOST_TEXT { fail BadAsk.Long }
+    let at = if m.contains("at") { m["at"].number_int() ?? -1 } else { 0 }
+    if at < 0 or usize.wrap(at) > units { fail BadAsk.Wrong("`at` isn't in `text`") }
+    var selectors = false
+    if m.contains("by") {
+        let Tag.Compound(by) = m["by"] else fail BadAsk.Wrong("`by` isn't a compound")
+        selectors = is_on(by, "selectors", false)
+    }
+    return Ask { what: what, name: name, reads: reads, text: text, at: usize.wrap(at), selectors: selectors }
+}
+
+/// What reading an argument came to.
+pub enum Read {
+    /// What it is, and where it ends.
+    Whole(Value, usize)
+    Wrong(SyntaxError)
+}
+
+/// The argument read.
+pub fn read_at(t: Tree, ask: Ask, level: i32, types: Registry) -> Read {
+    var r = Reader.new(ask.text)
+    r.at = ask.at
+    return match read_lone(t, ask.reads, mut r, level, types) {
+        ok(value) => Read.Whole(value, r.at),
+        err(e) => Read.Wrong(e),
+    }
+}
+
+fn compound(fields: own List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (key, value) in fields { m.insert(String(key), value.copy()) }
+    return Tag.Compound(m)
+}
+
+/// What's said of an argument that reads: where it ends, and its value where that's more than what
+/// was written.
+pub fn said_of(reads: ArgType, value: Value, end: usize) -> Tag {
+    var fields: List<(str, Tag)> = [("end", Tag.Int(i32.wrap(end)))]
+    if let tag = value_tag(reads, value) { fields.push(("value", tag)) }
+    return compound(fields)
+}
+
+/// What's said of one that doesn't: Minecraft's message, and its place, -1 for none.
+pub fn said_wrong(message: Component, cursor: usize) -> Tag {
+    let where = if cursor == NOWHERE { -1 } else { i32.wrap(cursor) }
+    return compound([("error", message.to_nbt()), ("cursor", Tag.Int(where))])
+}
+
+fn axes(bits: u8) -> String {
+    var out = String()
+    for (bit, name) in [(1u8, "x"), (2u8, "y"), (4u8, "z")] {
+        if bits & bit != 0 { out.push_str(name) }
+    }
+    return out
+}
+
+// `value` as a tag. None for what's looked up only as the command runs, `find`, and what only tests.
+fn value_tag(reads: ArgType, value: Value) -> Tag? {
+    return match value {
+        Value.Bool(b) => some(Tag.Byte(if b { 1 } else { 0 })),
+        Value.Float(f) => some(Tag.Float(f)),
+        Value.Double(d) => some(Tag.Double(d)),
+        Value.Int(n) => some(match reads {
+            ArgType.TeamColor => Tag.Str(String(color_name(n))),
+            ArgType.Slot => Tag.Str(slot_name(usize.wrap(n))),
+            _ => Tag.Int(n),
+        }),
+        Value.Long(n) => some(Tag.Long(n)),
+        Value.Text(s) => some(Tag.Str(s.copy())),
+        Value.Mode(m) => some(Tag.Str(m.name())),
+        Value.Swing(n) => some(Tag.Str(String(if n == 1 { "whack" } else if n == 2 { "stab" } else { "none" }))),
+        Value.Id(id) => some(Tag.Str(id.to_string())),
+        Value.Message(m) => some(Tag.Str(m.text.copy())),
+        Value.Range(r) => {
+            var ends: List<(str, Tag)> = []
+            if let n = r.min { ends.push(("min", Tag.Int(n))) }
+            if let n = r.max { ends.push(("max", Tag.Int(n))) }
+            some(compound(ends))
+        },
+        Value.Doubles(r) => {
+            var ends: List<(str, Tag)> = []
+            if let n = r.min { ends.push(("min", Tag.Double(n))) }
+            if let n = r.max { ends.push(("max", Tag.Double(n))) }
+            some(compound(ends))
+        },
+        Value.Particle(name, options) => some(compound([("type", Tag.Str(name.copy())), ("options", options.copy())])),
+        Value.Shown(c) => some(c.to_nbt()),
+        Value.Eyes(eyes) => some(Tag.Str(String(if eyes { "eyes" } else { "feet" }))),
+        Value.Stack(item) => {
+            var changed = JavaHashMap<String, Tag>()
+            for (name, tag) in item.patch { changed.insert(name.copy(), tag.copy()) }
+            // Air's is an empty stack.
+            let count = if item.item == "minecraft:air" { 0 } else { 1 }
+            some(compound([("id", Tag.Str(item.item.copy())), ("count", Tag.Int(count)), ("components", Tag.Compound(changed))]))
+        },
+        Value.Block(b) => {
+            var fields: List<(str, Tag)> = [("state", Tag.Int(i32.wrap(b.state)))]
+            if let tag = b.nbt { fields.push(("nbt", tag.copy())) }
+            some(compound(fields))
+        },
+        Value.Nbt(t) => some(t.copy()),
+        Value.Axes(bits) => some(Tag.Str(axes(bits))),
+        Value.Function(id, tag) => some(Tag.Str(if tag { "#{id.to_string()}" } else { id.to_string() })),
+        Value.Loot(t) => some(t.copy()),
+        Value.Slots(_, t) => some(t.copy()),
+        Value.Key(id, tag) => some(Tag.Str(if tag { "#{id.to_string()}" } else { id.to_string() })),
+        Value.Id128(u) => some(Tag.IntArray(u.ints())),
+        Value.Ids(ids) => some(Tag.List(ids.map(|id| Tag.Str(id.to_string())))),
+        Value.Entities(_) | Value.Holder(_) | Value.Place(_) | Value.Angle(_, _) | Value.Path(_) | Value.BlockTest(_) | Value.ItemTest(_) => none,
+    }
+}
+
+fn place(x: f64, y: f64, z: f64) -> Tag {
+    return Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)])
+}
+
+/// Where the coordinates or the turn `value` is for who's at `from`, as `found`. None for any other.
+pub fn found_place(reads: ArgType, value: Value, from: Origin) -> Tag? {
+    match value {
+        Value.Angle(degrees, relative) => return some(compound([("found", Tag.Float(wrap_degrees(if relative { degrees + from.yaw } else { degrees })))])),
+        Value.Place(at) => {
+            let (x, y, z) = from.point(at)
+            let tag = match reads {
+                ArgType.Rotation => {
+                    let (pitch, yaw) = at.turn(from.pitch, from.yaw)
+                    Tag.List([Tag.Float(yaw), Tag.Float(pitch)])
+                },
+                ArgType.BlockPos => Tag.IntArray([floor(x), floor(y), floor(z)]),
+                ArgType.ColumnPos => Tag.IntArray([floor(x), floor(z)]),
+                ArgType.Vec2 | ArgType.Vec2Uncentered => Tag.List([Tag.Double(x), Tag.Double(z)]),
+                _ => place(x, y, z),
+            }
+            return some(compound([("found", tag)]))
+        },
+        _ => return none,
+    }
+}
+
+/// What the argument suggests for what's been typed of it, up to the end of the text.
+pub fn suggested(t: Tree, ask: Ask, known: Known) -> Tag {
+    var b = Builder.new(ask.text, ask.at)
+    match ask.reads {
+        // `SharedSuggestionProvider` of a source that isn't a client's, which points at no block.
+        ArgType.BlockPos | ArgType.Vec3 | ArgType.Vec3Uncentered => suggest_point(t, ask.reads, mut b, known, 3),
+        ArgType.ColumnPos | ArgType.Vec2 | ArgType.Vec2Uncentered => suggest_point(t, ask.reads, mut b, known, 2),
+        reads => suggest_argument(t, reads, mut b, known),
+    }
+    let units = b.units.len()
+    let all = create(ask.text, b.list)
+    return options_tag(all, ask.at, units)
+}
+
+fn options_tag(all: Suggestions, at: usize, end: usize) -> Tag {
+    var options = List<Tag>()
+    for s in all.list {
+        if options.len() == MOST_OPTIONS { break }
+        var one: List<(str, Tag)> = [("text", Tag.Str(s.text.copy()))]
+        if let tip = s.tooltip { one.push(("tooltip", tip.to_nbt())) }
+        if let n = s.number { one.push(("number", Tag.Int(n))) }
+        options.push(compound(one))
+    }
+    let is_empty = all.list.is_empty()
+    var fields: List<(str, Tag)> = [("start", Tag.Int(i32.wrap(if is_empty { at } else { all.start }))), ("end", Tag.Int(i32.wrap(if is_empty { end } else { all.end }))), ("options", Tag.List(options))]
+    if all.list.len() > MOST_OPTIONS { fields.push(("total", Tag.Int(i32.wrap(all.list.len())))) }
+    return compound(fields)
+}
+
+// `suggestCoordinates` and `suggest2DCoordinates` of `~ ~ ~`, or `^ ^ ^` after a `^`: what's typed
+// with one more number and with all of them, where that reads.
+fn suggest_point(t: Tree, reads: ArgType, b: mut Builder, known: Known, numbers: usize) {
+    let typed = b.remaining()
+    let mark = if typed.starts_with("^") { "^" } else { "~" }
+    var fields = List<String>()
+    for f in typed.split(" ") { fields.push(f.copy()) }
+    while not fields.is_empty() and fields[fields.len() - 1].is_empty() { _ = fields.pop() }
+    if fields.len() >= numbers { return }
+    var texts = List<String>()
+    var line = fields.join(" ")
+    for _ in fields.len()..numbers {
+        if not line.is_empty() { line.push_str(" ") }
+        line.push_str(mark)
+        texts.push(line.copy())
+    }
+    var r = Reader.new(line)
+    if let err(_) = read_lone(t, reads, mut r, known.level, known.types) { return }
+    b.suggest_matching(texts)
+}

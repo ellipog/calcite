@@ -203,7 +203,7 @@ Set `require-trusted-plugins=true` for strict mode: refuse unlisted prebuilt nat
 
 To run a plugin's `plugin.wasm` instead, add its ID to `wasm-plugins` (comma-separated). It then runs on WASM even where it has a native build or isn't in `trusted-plugins`, and a listed plugin with no `plugin.wasm` isn't loaded. `wasm-plugins=*` does the same for every plugin with a `plugin.wasm`. A plugin without one loads as it would without the setting, and the console warns once if it runs native. `*` and IDs can be combined: a listed ID with no `plugin.wasm` is still refused.
 
-A plugin forced to WASM keeps its capabilities: under `require-trusted-plugins=true`, a trusted one still gets every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only native plugins load a bundled `data/` pack. It also runs differently:
+A plugin forced to WASM keeps its capabilities: under `require-trusted-plugins=true`, a trusted one still gets every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only native plugins load a bundled `data/` pack. It also runs differently:
 
 - `usize` and `isize` are 32 bits, not 64.
 - `plugin-heap-mb` caps the memory of each of its instances rather than what one call holds, and that memory lasts between calls and never shrinks. Its calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages.
@@ -234,11 +234,13 @@ heap-mb = 512
 
 A plugin that exports services runs in other plugins' calls, and any plugin can call it. Each call to a service is stopped at its cap, the smaller of the service's tick budget and what its caller has left less 1 ms, and the caller is charged at most that. A service whose CPU time ends more than 2 ms past its cap is at fault, not its caller (18 ms for a WebAssembly service on Windows), and so is one that takes more than four times its cap in real time, and at least 50 ms. That real-time limit counts the service's own services' real time too, and is never more than what its caller has left of its own four times its budget, which the real time of the caller's earlier services counts toward, nor less than 2 ms past its cap, and a caller with none of it left has its service calls refused. The tick waits for the service to stop, though: a WebAssembly one is stopped within about 1 ms past its cap, or 16 ms on Windows, where the system's timer runs in 15.6 ms steps, and a native one when its fuel runs out, later the slower its code runs for its fuel. A service that faults by running further past its cap, such as a native one that sleeps, holds the tick longer each time, until its faults disable it: with the defaults, after 5 in a minute.
 
-Opening a prebuilt native library can run code before Calcite can inspect it. Native code runs in the server process without a sandbox, even if the plugin is not listed. Calcite warns when it loads an unlisted native library and logs any elevated capabilities granted automatically when `require-trusted-plugins=false`. Add an ID to `trusted-plugins` only if you trust its binary. In strict mode (`require-trusted-plugins=true`), unlisted plugins get only the 9 capabilities granted on request or explicit entries in `plugins/capabilities.toml`, while listed plugins get every requested capability except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which require explicit grants in `plugins/capabilities.toml`.
+Opening a prebuilt native library can run code before Calcite can inspect it. Native code runs in the server process without a sandbox, even if the plugin is not listed. Calcite warns when it loads an unlisted native library and logs any elevated capabilities granted automatically when `require-trusted-plugins=false`. Add an ID to `trusted-plugins` only if you trust its binary. In strict mode (`require-trusted-plugins=true`), unlisted plugins get only the 9 capabilities granted on request or explicit entries in `plugins/capabilities.toml`, while listed plugins get every requested capability except `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which require explicit grants in `plugins/capabilities.toml`.
 
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 
 Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
+
+The first time Calcite runs a plugin on WebAssembly it compiles it, which can take seconds for a big one. It keeps the result in `cache/plugins/modules/`, so later starts and hot restarts don't wait for that again. These files are machine code that the server runs, so only the server's own user can open them. Calcite throws away one that's damaged, that another user could have changed, or that another version of Wasmtime made, and compiles the plugin again. A file that no start has used for a week goes. Together they take at most 4 GiB, and Calcite keeps none that would leave less than 1 GiB free on the disk: the ones unused for longest go first, and a plugin without a file is compiled at each start. Several servers can share a cache folder. You can delete the folder at any time.
 
 [Cameras and borders](../plugins/virtual-objects.md#camera-and-border) are per player. [Sounds and particles](../plugins/worlds-and-blocks.md) can target one player or nearby players.
 
@@ -264,6 +266,28 @@ Calcite keeps a copy of each pack that the game's port serves, in `cache/plugins
 - **Bandwidth:** Downloads share the server's connection with the game. All of them together get at most 80 MiB per second, and at most 256 run at once. This is the limit that protects the server. The one per address only keeps one client from taking every place.
 - **Restarts:** With `crash-keep-players` on, a download goes on through a hot restart. Without it the download is cut, and the player has to start it again.
 - **Access:** The game's port sends packs over plain HTTP, and anyone who has a pack's address can download it.
+
+### Plugins converted from Java
+
+A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugin.toml`, which the converter writes. While such a plugin runs, the server does these things as Paper does:
+
+| What | In the game | As on Paper |
+| --- | --- | --- |
+| What the others are told when a player is kicked | The name can be clicked | The name is plain text |
+| When a player first joined and last logged in | Not saved | Saved in the player's file, in `bukkit` and `Paper` |
+| The hotbar slot a player holds after they die and respawn | The first | The one they held |
+| The way a player has gone since their last footstep, after they die and respawn | Counted from zero | Counted on |
+| What a player's client gets with the inventory after a respawn or a change of world | No attributes | The player's attributes too |
+| Selectors, scores and data in a book, as it's opened or put on a lectern | They're filled in and the book is marked as done | The book stays as it is |
+| What `/time` and sleep change in a world that a plugin gave a time of its own | That world's time and the one all other worlds share | That world's time alone |
+
+Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
+
+Convert several plugins with `--each`, as in `calx tools/jar2calcite.calx FOLDER --each plugins`. Plugins that need each other then go into one bundle, and each of the others gets its own. In one bundle, plugins that don't need each other take more memory and longer to load.
+
+The first start with a new or updated plugin compiles it, which takes longer and needs more memory than later starts. Six plugins took about a minute on an i9-13900K with 8 threads, and at most 2.2 GiB with a bundle each. As one bundle they needed 5.5 GiB, so a server with 4 GB couldn't start with it. Later starts took about a second and at most 0.6 GiB. The log warns before the server compiles a plugin that needs more memory than is free.
+
+If the log says that a plugin was converted with an older converter, convert its jar again.
 
 ### The plugin directory
 

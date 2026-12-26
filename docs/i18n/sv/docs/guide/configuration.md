@@ -203,7 +203,7 @@ Sätt `require-trusted-plugins=true` för strikt läge: avvisa förbyggda native
 
 För att köra en plugins `plugin.wasm` i stället, lägg till dess id i `wasm-plugins` (kommaseparerat). Den körs då på WASM även där den har ett native bygge eller inte står i `trusted-plugins`, och en listad plugin utan `plugin.wasm` läses inte in. `wasm-plugins=*` gör samma sak för varje plugin med en `plugin.wasm`. En plugin utan en läses in som den skulle utan inställningen, och konsolen varnar en gång om den körs native. `*` och id:n kan kombineras: ett listat id utan `plugin.wasm` avvisas fortfarande.
 
-En plugin som tvingas till WASM behåller sina behörigheter: under `require-trusted-plugins=true` får en betrodd plugin fortfarande alla behörigheter den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som native, och var och en av dem fungerar på WASM. Dess `data/`-paket läses inte in, eftersom bara native pluginer läser in ett paketerat `data/`-paket. Den körs också annorlunda:
+En plugin som tvingas till WASM behåller sina behörigheter: under `require-trusted-plugins=true` får en betrodd plugin fortfarande alla behörigheter den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som native, och var och en av dem fungerar på WASM. Dess `data/`-paket läses inte in, eftersom bara native pluginer läser in ett paketerat `data/`-paket. Den körs också annorlunda:
 
 - `usize` och `isize` är 32 bitar, inte 64.
 - `plugin-heap-mb` begränsar minnet för var och en av dess instanser i stället för vad ett anrop håller, och det minnet finns kvar mellan anropen och krymper aldrig. Dess anrop delar en instans, och en terrängplugin har upp till 16 till för sina steg i världsgenereringen.
@@ -234,11 +234,13 @@ heap-mb = 512
 
 En plugin som exporterar tjänster körs i andra pluginers anrop, och vilken plugin som helst kan anropa den. Varje anrop till en tjänst stoppas vid sitt tak, det minsta av tjänstens tickbudget och det anroparen har kvar minus 1 ms, och anroparen debiteras högst det. En tjänst vars CPU-tid slutar mer än 2 ms efter taket är den som har felat, inte anroparen (18 ms för en WebAssembly-tjänst på Windows), och detsamma gäller en som tar mer än fyra gånger sitt tak i verklig tid, och minst 50 ms. Den gränsen för verklig tid räknar också verklig tid för tjänstens egna tjänster, och är aldrig mer än vad anroparen har kvar av sina egna fyra gånger budgeten, som verklig tid för anroparens tidigare tjänster räknas mot, och aldrig mindre än 2 ms efter taket. En anropare som inte har något kvar av den får sina tjänsteanrop avvisade. Ticken väntar dock på att tjänsten stoppas: en WebAssembly-tjänst stoppas inom ungefär 1 ms efter sitt tak, eller 16 ms på Windows, där systemets timer går i steg om 15,6 ms, och en native tjänst när dess bränsle tar slut, senare ju långsammare dess kod körs för sitt bränsle. En tjänst som felar genom att gå längre över sitt tak, som en native tjänst som sover, håller upp ticken längre varje gång, tills dess fel inaktiverar den: med standardvärdena efter 5 på en minut.
 
-Att öppna ett förbyggt native bibliotek kan köra kod innan Calcite kan granska det. Native kod körs i serverprocessen utan sandlåda, även om pluginen inte är listad. Calcite varnar när den läser in ett olistat native bibliotek och loggar eventuella utökade behörigheter som beviljas automatiskt när `require-trusted-plugins=false`. Lägg bara till ett id i `trusted-plugins` om du litar på dess binärfil. I strikt läge (`require-trusted-plugins=true`) får olistade pluginer bara de 9 behörigheter som ges på begäran eller uttryckliga poster i `plugins/capabilities.toml`, medan listade pluginer får alla behörigheter de ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som kräver uttryckliga tilldelningar i `plugins/capabilities.toml`.
+Att öppna ett förbyggt native bibliotek kan köra kod innan Calcite kan granska det. Native kod körs i serverprocessen utan sandlåda, även om pluginen inte är listad. Calcite varnar när den läser in ett olistat native bibliotek och loggar eventuella utökade behörigheter som beviljas automatiskt när `require-trusted-plugins=false`. Lägg bara till ett id i `trusted-plugins` om du litar på dess binärfil. I strikt läge (`require-trusted-plugins=true`) får olistade pluginer bara de 9 behörigheter som ges på begäran eller uttryckliga poster i `plugins/capabilities.toml`, medan listade pluginer får alla behörigheter de ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som kräver uttryckliga tilldelningar i `plugins/capabilities.toml`.
 
 För utveckling, lägg bara till id:n vars källkod du litar på i `trusted-source-plugins` (kommaseparerat). Det tillåter byggen med `--safe-only` utan att ge extra värdbehörigheter eller tillåta förbyggda bibliotek. Det är ingen sandlåda: även en hjälpmodul kan skriva filer eller stoppa servern. Källkod som använder `unsafe`, `extern`, C (`[c]`) eller extra beroenden kräver `trusted-plugins` i stället.
 
 Varken `--dev` eller `compile-source-plugins` ger förtroende. Calcite kontrollerar förtroende för mappar, paketerad källkod och cachade byggen, och kontrollerar cachade bibliotek mot byggposten. Håll `plugins/` och `cache/plugins/` under serverns kontroll. En plugin som kraschar servern stannar i karantän tills `quarantine release <id>`.
+
+Första gången Calcite kör ett plugin på WebAssembly kompileras det, och det kan ta flera sekunder för ett stort plugin. Resultatet sparas i `cache/plugins/modules/`, så senare starter och hot restarts behöver inte vänta på det igen. Filerna är maskinkod som servern kör, så bara serverns egen användare kan öppna dem. Calcite kastar en fil som är skadad, som en annan användare kan ha ändrat eller som en annan version av Wasmtime har gjort, och kompilerar pluginet på nytt. En fil som ingen start har använt på en vecka försvinner. Tillsammans tar de högst 4 GiB, och Calcite sparar ingen som skulle lämna mindre än 1 GiB ledigt på disken: de som har varit oanvända längst går först, och ett plugin utan fil kompileras vid varje start. Flera servrar kan dela en cachemapp. Du kan ta bort mappen när som helst.
 
 [Kameror och gränser](../plugins/virtual-objects.md#camera-and-border) gäller per spelare. [Ljud och partiklar](../plugins/worlds-and-blocks.md) kan riktas mot en spelare eller spelare i närheten.
 
@@ -264,6 +266,28 @@ Calcite har en kopia av varje paket som delas från spelets port, i `cache/plugi
 - **Bandbredd:** Nedladdningarna delar serverns anslutning med spelet. Tillsammans får de högst 80 MiB per sekund, och högst 256 kan pågå samtidigt. Det är den gränsen som skyddar servern. Gränsen per adress hindrar bara en enskild klient från att ta alla platser.
 - **Omstarter:** När `crash-keep-players` är på fortsätter en nedladdning genom en hot restart. Annars bryts den, och spelaren måste börja om.
 - **Åtkomst:** Spelets port skickar paketen över HTTP utan kryptering, och alla som har adressen till ett paket kan ladda ner det.
+
+### Pluginer som konverterats från Java {#plugins-converted-from-java}
+
+En plugin som gjorts av en Java-plugin för Paper har `follows = "paper"` i sin `plugin.toml`, och det är konverteraren som skriver det. Medan en sådan plugin körs gör servern det här som Paper:
+
+| Vad | I spelet | Som på Paper |
+| --- | --- | --- |
+| Vad de andra får veta när en spelare sparkas ut | Namnet går att klicka på | Namnet är vanlig text |
+| När en spelare först kom in och senast loggade in | Sparas inte | Sparas i spelarens fil, i `bukkit` och `Paper` |
+| Rutan i snabbfältet som en spelare har vald efter att ha dött och återuppstått | Den första | Den de hade vald |
+| Hur långt en spelare har gått sedan sitt senaste fotsteg, efter att ha dött och återuppstått | Räknas från noll | Räknas vidare |
+| Vad spelarens klient får tillsammans med inventariet när spelaren återuppstår eller byter värld | Inga attribut | Spelarens attribut också |
+| Selektorer, poäng och data i en bok när den öppnas eller läggs på en läspulpet | De byts ut mot sina värden och boken märks som klar | Boken förblir som den är |
+| Vad `/time` och sömn ändrar i en värld som ett plugin har gett en egen tid | Tiden i den världen och den som alla andra världar delar | Bara tiden i den världen |
+
+Allt annat är som i spelet, och på en server utan en sådan plugin är det här det också. Sätt `follow-paper=false` i `calcite.properties` för att behålla även det här som i spelet. Standard är `true`. En konverterad plugin som räknar med något av det kan då bete sig annorlunda än på Paper.
+
+Konvertera flera pluginer med `--each`, till exempel `calx tools/jar2calcite.calx MAPP --each plugins`. Pluginer som behöver varandra hamnar då i samma paket, och var och en av de andra får sitt eget. I ett enda paket tar pluginer som inte behöver varandra mer minne och längre tid att läsa in.
+
+Första starten med en ny eller uppdaterad plugin kompilerar den, och det tar längre tid och kräver mer minne än senare starter. Sex pluginer tog ungefär en minut på en i9-13900K med 8 trådar, och som mest 2,2 GiB med var sitt paket. I ett enda paket behövde de 5,5 GiB, så en server med 4 GB kunde inte starta med det. Senare starter tog ungefär en sekund och som mest 0,6 GiB. Loggen varnar innan servern kompilerar en plugin som behöver mer minne än vad som är ledigt.
+
+Om loggen säger att en plugin konverterades med en äldre konverterare ska du konvertera dess jar igen.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

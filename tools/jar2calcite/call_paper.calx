@@ -1,0 +1,918 @@
+module tools.jar2calcite.call_paper
+
+import std.env.{args, variable}
+import std.fs.{make_dir_all, read_text, write}
+import std.json.{Json, parse}
+import std.path
+import std.process.{Command, exit}
+import tools.jar2calcite.classfile.{signature}
+import tools.jar2calcite.every.compare.{compare}
+import tools.jar2calcite.every.javadoc.{Facts, above, read_facts}
+import tools.jar2calcite.every.plugin_text.{boxed, call_method, caught, class_in, long_form, switch, text_line}
+import tools.jar2calcite.library.{Lib, read_library}
+import tools.repo.{root}
+
+// Makes a plugin of the calls that `call_every.calx` made, so the same ones can be made on a real Paper and on
+// Calcite, and what each gave be compared.
+//
+// `call_every.calx` calls the converter's library without a plugin in between, and only sees whether a call goes
+// wrong. This writes each of its calls as the bytecode a compiler makes of it. The plugin writes a line for each
+// to `answers.txt` in its folder, with what came back or was thrown.
+//
+// These are the calls that change nothing in the world. What they take is made anew for each: blocks are only
+// looked at, and mobs and the states of blocks are in no world.
+
+const HELP: str = #"
+Makes a plugin of the calls that call_every.calx made.
+
+  calx run --release tools/jar2calcite/call_paper.calx -- RUN FACTS OUT [--bad | --pairs | --world] [--only WORD]
+      RUN is the folder call_every.calx was run in, and FACTS what every/facts.calx made of the Javadoc.
+      Writes OUT/Every.jar, OUT/plan.txt with a line for each call, and OUT/left_out.txt with those that
+      aren't in it, and why. --only is for the calls with WORD in their name.
+      --bad makes the same calls with a null and with values that are wrong in the place of each value, and --pairs
+      gives each method that sets something a value and asks for it: of the object, of its clone, of what comes back
+      from a configuration or an item's bytes, and of the object once its clone was given another. --world is for
+      what the others leave out, on mobs and blocks that are put in the world for each call and on the two players:
+      what's set there is asked for at once and a tick later. For --pairs and --world, the harness has to have run
+      with --pairs.
+
+  calx run --release tools/jar2calcite/call_paper.calx -- --compare PLAN PAPER OURS OUT [USES]
+      Compares the two servers' answers.txt, and writes to OUT what differs, by the cause that most methods share.
+      With USES, what old_calls.calx --uses writes, it's by the cause that most plugins meet.
+      every/differs.txt has what's right all the same, and why.
+"#
+
+/// The same for the calls in the world.
+const WORLD_GROUPS: [str; 6] = ["entities", "players", "blocks", "inventories", "worlds", "the server"]
+
+/// What isn't called in the world either: it ends the server or this plugin, waits, or is about who may join.
+const NEVER_IN_WORLD: [str; 44] = [
+    "org/bukkit/plugin/", "org/bukkit/scheduler/", "io/papermc/paper/threadedregions/", "org/bukkit/event/HandlerList", "org/bukkit/BanList", "io/papermc/paper/ban/", "org/bukkit/ban/", "org/bukkit/BanEntry", "org/bukkit/conversations/", "org/bukkit/help/", "org/bukkit/Warning",
+    "shutdown", "restart", "reload", "ban", "unban", "kick", "setWhitelist", "getWhitelist", "getBan", "getIPBans", "setBanned", "isBanned", "savePlayers", "save", "unloadWorld", "createWorld", "loadWorld", "transfer", "createExplosion", "explode", "strikeLightning", "detonate", "updateCommands", "updateResources", "unloadChunk", "regenerateChunk", "refreshChunk", "generateTree", "dispatchCommand", "performCommand", "chat", "getChunkAtAsync", "sleep",
+]
+/// How many classes a method is called on in the world.
+const PLACES: usize = 3
+
+const PLUGIN: str = "tools/jar2calcite/every/paper_plugin.txt"
+const JAR: str = "src/test/support/java_text_jar.calx"
+const DIFFERS: str = "tools/jar2calcite/every/differs.txt"
+/// How many calls a class of the plugin has.
+const AT_ONCE: usize = 200
+
+/// What the calls are of, in the order they're made: what plugins call most is first, so a run that's cut short is
+/// worth it too.
+const GROUPS: [str; 8] = ["items", "texts", "configurations", "events", "block data", "recipes", "constants", "Java"]
+
+const ITEMS: [str; 19] = ["org/bukkit/inventory/ItemStack", "org/bukkit/inventory/ItemFactory", "org/bukkit/inventory/ItemRarity", "org/bukkit/inventory/ItemFlag", "org/bukkit/inventory/ItemType", "org/bukkit/inventory/EquipmentSlot", "org/bukkit/inventory/meta/", "org/bukkit/inventory/CreativeCategory", "io/papermc/paper/datacomponent/", "io/papermc/paper/inventory/", "io/papermc/paper/persistence/", "org/bukkit/persistence/", "org/bukkit/FireworkEffect", "org/bukkit/Color", "org/bukkit/DyeColor", "org/bukkit/block/banner/", "org/bukkit/attribute/AttributeModifier", "org/bukkit/enchantments/", "org/bukkit/Material"]
+const MORE_ITEMS: [str; 5] = ["org/bukkit/material/", "org/bukkit/potion/", "com/destroystokyo/paper/inventory/meta/", "org/bukkit/MusicInstrument", "com/destroystokyo/paper/Namespaced"]
+const TEXTS: [str; 4] = ["net/kyori/", "net/md_5/", "org/bukkit/ChatColor", "io/papermc/paper/text/"]
+const CONFIGURATIONS: [str; 5] = ["org/bukkit/configuration/", "org/bukkit/util/", "org/bukkit/Location", "org/bukkit/NamespacedKey", "org/yaml/"]
+const BLOCK_DATA: [str; 4] = ["org/bukkit/block/data/", "org/bukkit/block/BlockType", "org/bukkit/block/BlockFace", "org/bukkit/block/structure/"]
+const JAVA: [str; 14] = ["java/", "javax/", "com/google/", "com/mojang/", "io/netty/", "it/unimi/", "org/slf4j/", "org/w3c/", "org/xml/", "org/joml/", "org/apache/", "com/sun/", "com/mysql/", "org/json/"]
+
+/// A method of any class with one of these names isn't called: it says nothing that's the same twice, or waits.
+const NEVER: [str; 7] = ["wait", "notify", "notifyAll", "finalize", "getClass", "hashCode", "now"]
+
+/// What's left out of Java's own: it ends or changes the whole process, waits, goes to files and sockets, or is
+/// the work of threads, which is done or not when it's asked.
+const LEFT_OUT: [str; 40] = ["java/lang/System.", "java/lang/Runtime.", "java/lang/Thread", "java/lang/Process", "java/lang/ClassLoader", "java/lang/Shutdown", "java/util/Timer", "java/util/logging/", "java/util/Locale.setDefault", "java/util/TimeZone.setDefault", "java/net/Socket", "java/net/Server", "java/net/Http", "java/net/URLConnection", "java/net/URL.open", "java/net/URL.getContent", "java/net/URL.setURL", "java/net/Inet", "java/net/Datagram", "java/net/URLClassLoader", "java/net/http/", "java/net/Proxy", "java/net/Network", "java/io/File", "java/io/RandomAccessFile", "java/nio/file/", "java/nio/channels/", "java/sql/", "javax/sql/", "javax/net/", "java/security/Security", "java/util/zip/ZipFile", "java/util/jar/JarFile", "io/netty/channel/", "io/netty/bootstrap/", "org/slf4j/", "java/util/Scanner.<init>(Ljava/io/File", "java/util/Random", "java/lang/Math.random", "java/util/UUID.randomUUID"]
+const OF_THREADS: [str; 20] = ["java/util/concurrent/locks/", "java/util/concurrent/Executor", "java/util/concurrent/AbstractExecutor", "java/util/concurrent/ThreadPool", "java/util/concurrent/ThreadLocalRandom", "java/util/concurrent/ForkJoin", "java/util/concurrent/Recursive", "java/util/concurrent/Scheduled", "java/util/concurrent/CountDownLatch", "java/util/concurrent/CyclicBarrier", "java/util/concurrent/Semaphore", "java/util/concurrent/Phaser", "java/util/concurrent/SynchronousQueue", "java/util/concurrent/DelayQueue", "java/io/Piped", "java/util/concurrent/Exchanger", "java/util/concurrent/TimeUnit.sleep", "java/util/concurrent/TimeUnit.timed", "java/util/concurrent/CompletableFuture.get(", "java/util/concurrent/CompletableFuture.join("]
+/// What isn't left out all the same.
+const BUT: [str; 17] = ["java/lang/System.lineSeparator", "java/lang/System.arraycopy", "java/lang/RuntimeException", "java/sql/Date", "java/sql/Time", "java/sql/Types", "java/nio/file/Path", "java/nio/file/InvalidPathException", "java/io/FileNotFoundException", "java/io/File.<init>", "java/io/File.getName", "java/io/File.getPath", "java/io/File.getParent", "java/io/File.toPath", "java/io/File.toURI", "java/io/File.compareTo", "java/io/File.equals"]
+
+/// What a call may do on the server, a world, a block or a mob to have what another call takes.
+const HARMLESS: [str; 26] = ["<init>", "get", "is", "has", "as", "to", "of", "clone", "copy", "key", "value", "builder", "build", "empty", "text", "createEntity", "createBlockState", "createInventory", "createBlockData", "createProfile", "createPlayerProfile", "from", "serialize", "locale", "iterator", "name"]
+
+fn main() {
+    let given = args()
+    if given.len() >= 5 and given[0] == "--compare" {
+        match against(given) {
+            ok(told) => println(told),
+            err(e) => {
+                eprintln("call_paper: {e}")
+                exit(1)
+            },
+        }
+        return
+    }
+    if given.len() < 3 or given[0].starts_with("-") {
+        println(HELP.trim())
+        return
+    }
+    var only = String()
+    var which = Which.Good
+    for (i, w) in given.enumerate() {
+        if w == "--only" and i + 1 < given.len() { only = given[i + 1].copy() }
+        if w == "--bad" { which = Which.Bad }
+        if w == "--pairs" { which = Which.Pairs }
+        if w == "--world" { which = Which.World }
+    }
+    match make(given[0], given[1], given[2], which, only) {
+        ok(told) => println(told),
+        err(e) => {
+            eprintln("call_paper: {e}")
+            exit(1)
+        },
+    }
+}
+
+fn read(file: String) -> String ! Error {
+    let text = (try read_text(file)) else fail "{file} isn't UTF-8"
+    return text
+}
+
+fn against(given: List<String>) -> String ! Error {
+    return try compare(given[1], given[2], given[3], try read(path.join(root(), DIFFERS)), given[4], if given.len() > 5 { try read(given[5]) } else { String() })
+}
+
+/// Which calls the plugin makes.
+enum Which {
+    /// Those that worked, or were refused.
+    Good
+    Bad
+    Pairs
+    World
+}
+
+fn make(run: String, facts: String, out: String, which: Which, only: String) -> String ! Error {
+    var w = Writer {
+        lib: try read_library(path.join(root(), "tools/jar2calcite/runtime")),
+        facts: try read_facts(facts),
+        in_world: which == Which.World,
+    }
+    let fields = w.read_plan(try read(path.join(run, "calls")))
+    var calls: List<(String, String, Json)> = []
+    for line in (try read(path.join(run, "results"))).lines() {
+        let p = line.split("\t")
+        if p[0] == "P" {
+            w.pool.push((p[1].copy(), try as_json(p[4])))
+        } else if p[0] == "C" and which != Which.Pairs and (which != Which.World or not p[2].contains("[\"unknown\"]")) {
+            calls.push((p[1].copy(), p[2].copy(), try as_json(p[2])))
+        } else if p[0] == "D" and (which == Which.Pairs or which == Which.World) {
+            let other = if p[6].is_empty() { Json.Null } else { try as_json(p[6]) }
+            calls.push((p[1].copy(), p[2..].copy().join(" "), Json.Array([Json.Str(String("pair")), Json.Str(word(try as_json(p[2]), 1)), try as_json(p[2]), try as_json(p[3]), Json.Str(p[4].copy()), Json.Str(p[5].copy()), other])))
+        }
+    }
+    for _ in w.pool { w.made.push(Made.NotYet) }
+
+    // Those of each group in the order they were made in, and each once.
+    var names: List<str> = []
+    if which == Which.World { for x in WORLD_GROUPS { names.push(x) } } else { for x in GROUPS { names.push(x) } }
+    var groups: List<List<(String, String, String, Json)>> = []
+    for _ in names { groups.push([]) }
+    // In the world, what's only asked comes after what's set.
+    var asked = groups.copy()
+    var seen = Set<String>()
+    var places: Map<String, usize> = Map()
+    var left: Map<String, usize> = Map()
+    for (place, text, call) in calls {
+        let key = word(call, 1)
+        if not only.is_empty() and not key.contains(only) { continue }
+        // Constants are asked further down.
+        let how = if let x = w.hows.find(key) { x.copy() } else { String() }
+        let once = if which == Which.Bad { "{place} {key}" } else { "{place} {text}" }
+        if how == "any" or how == "field" or seen.contains(once) { continue }
+        seen.insert(once)
+        let real = w.real(key, place) else {
+            count(mut left, "no class of Paper's or Java's has it\t{key}")
+            continue
+        }
+        let is_pair = word(call, 0) == "pair"
+        let its_group = if which == Which.World { world_group(real.owner, place) } else { group_of(real.owner) }
+        let at = its_group else {
+            if which != Which.World { count(mut left, "it's of what a running server has\t{real.owner}") }
+            continue
+        }
+        if let why = w.reason(real) {
+            count(mut left, "{why}\t{real.owner}.{real.name}")
+            continue
+        }
+        if which == Which.World {
+            let it = "{is_pair} {key} {word(call.at(3) ?? Json.Null, 1)}"
+            let had = places.get(it) ?? 0
+            places.insert(it, had + 1)
+            if had >= PLACES { continue }
+            if is_pair {
+                groups[at].push((place.copy(), text.copy(), "{key} then {asked_of(call)}", call.copy()))
+            } else {
+                asked[at].push((place.copy(), text.copy(), key, call.copy()))
+            }
+        } else if which == Which.Bad {
+            for bad in with_wrong(call, real.desc) { groups[at].push((place.copy(), "{bad}", key.copy(), bad.copy())) }
+        } else {
+            groups[at].push((place.copy(), text.copy(), if which == Which.Pairs { "{key} then {asked_of(call)}" } else { key }, call.copy()))
+        }
+    }
+    for (owner, name, desc) in fields {
+        if which != Which.Good or (not only.is_empty() and not "{owner}.{name}".contains(only)) { continue }
+        let at: usize = if JAVA.any(|x| owner.starts_with(x)) { 7 } else { 6 }
+        groups[at].push(("", "", "{owner}.{name} {desc}", Json.Null))
+    }
+    for (g, more) in asked.enumerate() { groups[g].extend(more.copy()) }
+    var plan: List<String> = []
+    var told: List<String> = []
+    for (g, name) in names.enumerate() {
+        let before = plan.len()
+        for (place, text, key, call) in groups[g] {
+            if let Null = call {
+                w.constant(plan.len(), key)
+                plan.push("{plan.len()}\t{name}\t{key}\t\t")
+                continue
+            }
+            match w.write_one(plan.len(), place, call) {
+                ok => plan.push("{plan.len()}\t{name}\t{key}\t{place}\t{text}"),
+                err(why) => count(mut left, "{why}\t{key}"),
+            }
+        }
+        told.push("{plan.len() - before} of {name}")
+    }
+    try make_dir_all(out)
+    let text = path.join(out, "every.txt")
+    try write(text, w.whole(try read(path.join(root(), PLUGIN)), plan.len()).to_bytes())
+    try Command.new(variable("CALX_BIN") ?? "calx").args(["run", "--release", path.join(root(), JAR), "--", text.copy(), path.join(out, "Every.jar")]).run()
+    try write(path.join(out, "plan.txt"), "{plan.join("\n")}\n".to_bytes())
+    var lines: List<String> = []
+    var total: usize = 0
+    for (why, n) in left {
+        lines.push("{n}\t{why}")
+        total += n
+    }
+    lines.sort_by(|a, b| (usize.parse(b.split("\t")[0]) ?? 0).cmp(usize.parse(a.split("\t")[0]) ?? 0))
+    try write(path.join(out, "left_out.txt"), "{lines.join("\n")}\n".to_bytes())
+    return "{plan.len()} calls: {told.join(", ")}. {total} left out."
+}
+
+// The name of the method that asks for what a pair sets.
+fn asked_of(pair: Json) -> String {
+    let key = word(pair.at(3) ?? Json.Null, 1)
+    let cut = key.find("(") ?? key.len()
+    return key[(key[..cut].find_last(".") ?? 0) + 1..].copy()
+}
+
+// The call with a null in the place of each object it takes, and with what's wrong in the place of each value.
+fn with_wrong(call: Json, desc: String) -> List<Json> {
+    let ok(sig) = signature(desc) else return []
+    var out: List<Json> = []
+    let (takes, in_numbers) = (items(call, 4), items(call, 5))
+    var (at, n): (usize, usize) = (0, 0)
+    for p in sig.params {
+        var others: List<Json> = []
+        if p.len() == 1 {
+            let wrong: List<str> = match p.byte_at(0) {
+                b'I' | b'S' => ["-1", "1000"],
+                b'J' => ["-1", "1000000"],
+                b'B' => ["-1"],
+                b'C' => ["0"],
+                // -1 and what isn't a number.
+                b'F' => ["3212836864", "2143289344"],
+                b'D' => ["-4616189618054758400", "9221120237041090560"],
+                _ => [],
+            }
+            for x in wrong { out.push(put(call, 5, put(Json.Array(in_numbers.copy()), n, Json.Str(String(x))))) }
+            n += 1
+            continue
+        }
+        if takes[at] != Json.Null { others.push(Json.Null) }
+        let five = Json.Array([Json.Str(String("int")), Json.Str(String("5"))])
+        match p {
+            "Ljava/lang/String;" | "Ljava/lang/CharSequence;" => {
+                for x in ["", "No such one!"] { others.push(Json.Array([Json.Str(String("text")), Json.Str(String(x))])) }
+            },
+            "Ljava/util/List;" | "Ljava/util/Collection;" | "Ljava/lang/Iterable;" => others.push(Json.Array([Json.Str(String("list")), five, Json.Null])),
+            "Ljava/util/Set;" => others.push(Json.Array([Json.Str(String("set")), Json.Array([Json.Str(String("list")), five, Json.Null])])),
+            "Ljava/util/Map;" => others.push(Json.Array([Json.Str(String("map")), five.copy(), five])),
+            _ => if p.starts_with("[L") { others.push(Json.Array([Json.Str(String("array")), Json.Str(p.copy()), Json.Null])) },
+        }
+        for x in others { out.push(put(call, 4, put(Json.Array(takes.copy()), at, x))) }
+        at += 1
+    }
+    return out
+}
+
+// `e` with another value in the place `i`.
+fn put(e: Json, i: usize, value: Json) -> Json {
+    var all = items_after(e, 0)
+    all[i] = value.copy()
+    return Json.Array(all)
+}
+
+fn count(m: mut Map<String, usize>, key: String) {
+    let had = m.get(key) ?? 0
+    m.insert(key.copy(), had + 1)
+}
+
+fn as_json(text: String) -> Json ! Error {
+    match parse(text) {
+        ok(j) => return j,
+        err(e) => fail "{text}: {e}",
+    }
+}
+
+fn word(e: Json, i: usize) -> String {
+    let one = e.at(i) ?? Json.Null
+    return if let Str(s) = one { s.copy() } else { String() }
+}
+
+fn items(e: Json, i: usize) -> List<Json> {
+    let one = e.at(i) ?? Json.Null
+    return if let Array(xs) = one { xs.copy() } else { [] }
+}
+
+fn whole_number(e: Json, i: usize) -> i64 {
+    return (e.at(i) ?? Json.Null).as_i64() ?? 0
+}
+
+fn group_of(owner: String) -> usize? {
+    if owner.contains("/event/") and not JAVA.any(|x| owner.starts_with(x)) { return some(3) }
+    if (owner.contains("Recipe") and owner.starts_with("org/bukkit/inventory/")) or owner == "io/papermc/paper/potion/PotionMix" { return some(5) }
+    if ITEMS.any(|x| owner.starts_with(x)) or MORE_ITEMS.any(|x| owner.starts_with(x)) { return some(0) }
+    if TEXTS.any(|x| owner.starts_with(x)) { return some(1) }
+    if CONFIGURATIONS.any(|x| owner.starts_with(x)) { return some(2) }
+    if BLOCK_DATA.any(|x| owner.starts_with(x)) { return some(4) }
+    if JAVA.any(|x| owner.starts_with(x)) { return some(7) }
+    return none
+}
+
+/// The group of what's called in the world, or none if it's in one of the others.
+fn world_group(owner: String, place: String) -> usize? {
+    if group_of(owner) != none { return none }
+    if place.ends_with("CraftPlayer") { return some(1) }
+    if owner.starts_with("org/bukkit/entity/") or place.contains("/entity/") { return some(0) }
+    if owner.starts_with("org/bukkit/block/") or place.contains("/block/") { return some(2) }
+    if owner.contains("nventory") { return some(3) }
+    if ["org/bukkit/World", "org/bukkit/Chunk", "org/bukkit/RegionAccessor", "org/bukkit/WorldBorder"].any(|x| owner.starts_with(x)) { return some(4) }
+    return some(5)
+}
+
+/// Why a method isn't called, if a plugin can name it.
+fn harm(m: Real, in_world: bool) -> str? {
+    let whole = "{m.owner}.{m.name}{m.desc}"
+    if in_world and NEVER_IN_WORLD.any(|x| if x.contains("/") { whole.starts_with(x) } else { m.name.starts_with(x) and m.name != "banner" }) { return some("it ends the server or this plugin, waits, or is about who may join") }
+    if NEVER.any(|x| x == m.name) { return some("it waits, or says nothing that's the same twice") }
+    // One of these waited till Paper's watchdog came, and with a wrong number so do those that wait for a time.
+    let waits = whole.starts_with("java/lang/ref/ReferenceQueue.remove") or (whole.starts_with("java/util/concurrent/") and (whole.contains(".take") or (whole.contains("JLjava/util/concurrent/TimeUnit;)") and not whole.starts_with("java/util/concurrent/TimeUnit."))))
+    if waits { return some("it waits") }
+    if not BUT.any(|x| whole.starts_with(x)) {
+        if LEFT_OUT.any(|x| whole.starts_with(x)) { return some("it's the process's, or goes to files and sockets") }
+        if OF_THREADS.any(|x| whole.starts_with(x)) or (m.owner.starts_with("java/util/concurrent/") and (m.name.ends_with("Async") or m.name.contains("Timeout") or m.name == "delayedExecutor")) { return some("it's of threads") }
+    }
+    // A constant is only read, and what makes something of a class only makes it.
+    let is_making = m.how == "any" or m.how == "field" or (m.how == "static" and m.owner != "org/bukkit/Bukkit")
+    if not in_world and group_of(m.owner) == none and not is_making and m.name != "create" and not HARMLESS.any(|x| if x == "<init>" { m.name == x } else { m.name.starts_with(x) }) { return some("it changes something in the world") }
+    return none
+}
+
+/// The method that makes an object of the pool, or why there's none.
+enum Made {
+    NotYet
+    As(String)
+    Never(String)
+}
+
+/// A method as a plugin names it.
+struct Real {
+    owner: String
+    name: String
+    desc: String
+    how: String
+    on_interface: bool
+}
+
+struct Writer {
+    lib: Lib
+    facts: Facts
+    /// Whether the calls are made on what's in the world.
+    in_world: bool
+    /// What's asked a tick after a call, by the call's number.
+    later: Map<usize, String> = Map()
+    /// `static`, `on` and so on, by the method's whole name.
+    hows: Map<String, String> = Map()
+    /// The methods of each interface the plugin has a class for.
+    hooks: Map<String, List<String>> = Map()
+    /// What each class says of itself: its methods that take nothing.
+    getters: Map<String, List<String>> = Map()
+    /// The class and the making of each object that others take.
+    pool: List<(String, Json)> = []
+    made: List<Made> = []
+    /// The plugin's own functions, by their text.
+    own_ones: Map<String, usize> = Map()
+    own_text: String = ""
+    calls: List<String> = []
+    /// The class that calls the getters of each class.
+    askers: Map<String, i64> = Map()
+    asker_text: String = ""
+    /// The numbers of the plugin's functions that are being written, for one that gives another of its kind.
+    open: List<i64> = []
+}
+
+impl Writer {
+    /// The methods, and all constants as `(owner, name, descriptor)`.
+    fn read_plan(mut self, plan: String) -> List<(String, String, String)> {
+        var out: List<(String, String, String)> = []
+        for line in plan.lines() {
+            let p = line.split("\t")
+            if p[0] == "H" {
+                if not self.hooks.contains(p[1]) { self.hooks.insert(p[1].copy(), []) }
+                self.hooks[p[1]].push(p[2].copy())
+            }
+            if p.len() < 13 or p[0] == "R" { continue }
+            let (how, owner, name, desc) = (p[1].copy(), p[2].copy(), p[3].copy(), p[4].copy())
+            self.hows.insert("{owner}.{name}{desc}", how.copy())
+            if how == "any" and not p[11].is_empty() {
+                if self.is_known(owner) { out.push((owner, p[11].copy(), desc[1..].copy())) }
+            } else if how == "field" {
+                if self.is_known(owner) { out.push((owner, name, desc[1..].copy())) }
+            } else if how == "on" and desc.starts_with("()") and desc != "()V" {
+                if not self.getters.contains(owner) { self.getters.insert(owner.copy(), []) }
+                self.getters[owner].push("{name}{desc}")
+            }
+        }
+        return out
+    }
+
+    // Whether a plugin can name the class: it's not one of the library's own, nor of the server's.
+    fn is_known(self, class: String) -> bool {
+        if self.facts.classes.contains(class) { return true }
+        // What Java's Javadoc doesn't have isn't public, and Java refuses each call that names it.
+        if class.starts_with("java/") or class.starts_with("javax/") { return false }
+        return self.lib.by_name.contains(class) and not class.contains("Impl") and (JAVA.any(|x| class.starts_with(x)) or class.starts_with("org/yaml/") or class.starts_with("net/kyori/"))
+    }
+
+    fn is_interface(self, class: String) -> bool {
+        if self.facts.classes.contains(class) { return self.facts.is_interface(class) }
+        return if let i = self.lib.by_name.get(class) { self.lib.classes[i].is_interface } else { false }
+    }
+
+    /// How a plugin calls a method of the library's on an object of the class `place`.
+    fn real(self, key: String, place: String) -> Real? {
+        let how = (if let x = self.hows.find(key) { x.copy() } else { return none })
+        let cut = key.find("(") ?? key.find(":") ?? key.len()
+        let dot = key[..cut].find_last(".") ?? 0
+        let (owner, name, desc) = (key[..dot].copy(), key[dot + 1..cut].copy(), key[cut..].copy())
+        if self.is_known(owner) { return some(Real { owner: owner.copy(), name: name, desc: desc, how: how, on_interface: self.is_interface(owner) }) }
+        if how != "on" { return none }
+        // One of the library's own, as `calcite/TableMap` is, has what a class or interface of Java's declares.
+        for up in above(self.lib, place) {
+            if not self.is_known(up) { continue }
+            let sig = match signature(desc) {
+                ok(s) => s,
+                err(_) => continue,
+            }
+            let said = self.facts.of(self.lib, up, name, sig.params) else continue
+            // A plugin's code has `Object` where the class says `E`, and the library an `ItemStack` for its own.
+            var all = sig.params.copy()
+            all.push(sig.result.copy())
+            var types = said.params.copy()
+            types.push(said.result.replace("/", "."))
+            var fits = true
+            for (i, t) in types.enumerate() {
+                let is_variable = all[i].len() > 1 and not t.contains(".")
+                if is_variable and all[i].contains("/") and not all[i].ends_with("Ljava/lang/Object;") { fits = false }
+            }
+            if fits { return some(Real { owner: up.copy(), name: name, desc: desc, how: how, on_interface: self.is_interface(up) }) }
+        }
+        return none
+    }
+
+    /// Why a method isn't called, if it isn't. A plugin's class can't call one that's protected, and with one such
+    /// call in it, Java takes none of the class.
+    fn reason(self, m: Real) -> str? {
+        if m.desc.starts_with("(") {
+            if let ok(sig) = signature(m.desc) {
+                if let said = self.facts.of(self.lib, m.owner, m.name, sig.params) {
+                    if said.modifiers.contains("protected") { return some("it's protected") }
+                }
+            }
+        }
+        return harm(m, self.in_world)
+    }
+
+    // The instructions that put `e` on the stack, as a `want`.
+    fn push(mut self, e: Json, want: String, stands: List<Json>) -> String ! String {
+        let kind = word(e, 0)
+        let (text, is): (String, String) = match kind {
+            "" => ("aconst_null\n", want.copy()),
+            "text" => (text_line(word(e, 1)), "java/lang/String"),
+            "int" => ("ldc_w int {word(e, 1)}\n{boxed("I")}", "java/lang/Integer"),
+            "long" => ("ldc2_w long {word(e, 1)}\n{boxed("J")}", "java/lang/Long"),
+            "double" => ("ldc2_w double {word(e, 1)}\n{boxed("D")}", "java/lang/Double"),
+            "float" => ("ldc_w float {word(e, 1)}\n{boxed("F")}", "java/lang/Float"),
+            "boolean" => ("iconst_{word(e, 1)}\n{boxed("Z")}", "java/lang/Boolean"),
+            "class" => ("ldc_w class {word(e, 1)}\n", "java/lang/Class"),
+            "list" => ("{try self.objects(e, stands)}invokestatic ask/Make.list ([Ljava/lang/Object;)Ljava/util/ArrayList;\n", "java/util/ArrayList"),
+            "set" => ("{try self.push(e.at(1) ?? Json.Null, "java/util/Collection", stands)}invokestatic ask/Make.set (Ljava/util/Collection;)Ljava/util/LinkedHashSet;\n", "java/util/LinkedHashSet"),
+            "map" | "table" => ("{try self.objects(e, stands)}invokestatic ask/Make.{kind} ([Ljava/lang/Object;)Ljava/util/Map;\n", "java/util/Map"),
+            "some" => ("{try self.push(e.at(1) ?? Json.Null, "", stands)}invokestatic ask/Make.some (Ljava/lang/Object;)Ljava/lang/Object;\n", ""),
+            "optional" => ("{try self.push(e.at(1) ?? Json.Null, "", stands)}invokestatic java/util/Optional.of (Ljava/lang/Object;)Ljava/util/Optional;\n", "java/util/Optional"),
+            "stream" => {
+                let from = e.at(1) ?? Json.Null
+                if word(from, 0) == "numbers" {
+                    let letter = word(from, 1)
+                    let of: str = if letter == "[I" { "Int" } else if letter == "[J" { "Long" } else { "Double" }
+                    ("{numbers(letter)}invokestatic java/util/Arrays.stream ({letter})Ljava/util/stream/{of}Stream;\n", "java/util/stream/{of}Stream")
+                } else {
+                    ("{try self.push(from, "java/util/Collection", stands)}invokeinterface java/util/Collection.stream ()Ljava/util/stream/Stream;\n", String("java/util/stream/Stream"))
+                }
+            },
+            "numbers" => (numbers(word(e, 1)), word(e, 1)),
+            "bytes" => ("ldc_w int {whole_number(e, 1)}\nldc_w int {whole_number(e, 2)}\ninvokestatic ask/Make.bytes (II)[B\n", "[B"),
+            "array" => {
+                let name = word(e, 1)
+                let of = if name.starts_with("[L") { name[2..name.len() - 1].copy() } else { name[1..].copy() }
+                let all = items_after(e, 2)
+                var made = "ldc_w int {all.len()}\nanewarray {of}\n"
+                for (i, one) in all.enumerate() {
+                    made.push_str("dup\nldc_w int {i}\n{try self.push(one, of, stands)}aastore\n")
+                }
+                (made, name)
+            },
+            "pool" => {
+                let at = usize.wrap(whole_number(e, 1))
+                try self.make_one(at)
+                ("invokestatic ask/M{at / AT_ONCE}.m{at} ()Ljava/lang/Object;\n", String())
+            },
+            "own" => {
+                let n = try self.own_one(e, stands)
+                ("new ask/F{n}\ndup\ninvokespecial ask/F{n}.<init> ()V\n", "ask/F{n}")
+            },
+            "world" => ("invokestatic ask/Make.world ()Lorg/bukkit/World;\n", "org/bukkit/World"),
+            "player" => ("{text_line(word(e, 1))}invokestatic ask/Make.player (Ljava/lang/String;)Lorg/bukkit/entity/Player;\n", "org/bukkit/entity/Player"),
+            "plugin" => ("getstatic ask/Main.me Lask/Main;\n", "ask/Main"),
+            "spawned" => ("{try self.push(e.at(1) ?? Json.Null, "org/bukkit/entity/EntityType", stands)}invokestatic ask/Make.{if self.in_world { "spawned" } else { "entity" }} (Lorg/bukkit/entity/EntityType;)Lorg/bukkit/entity/Entity;\n", "org/bukkit/entity/Entity"),
+            "written" => ("invokestatic ask/Make.written ()Ljava/io/InputStream;\n", "java/io/InputStream"),
+            // What a pair is about, and what comes back from where that was saved.
+            "local" => ("aload_0\n", String()),
+            "saved" => ("aload_0\ninvokestatic ask/Make.saved (Ljava/lang/Object;)Ljava/lang/Object;\n", String()),
+            "from bytes" => ("{try self.push(e.at(1) ?? Json.Null, "org/bukkit/inventory/ItemStack", stands)}aload_0\ninvokestatic ask/Make.from_bytes (Lorg/bukkit/inventory/ItemStack;Ljava/lang/Object;)Ljava/lang/Object;\n", String()),
+            "do" if self.in_world and word(e, 1).starts_with("org/bukkit/block/data/BlockData.createBlockState()") => {
+                ("{try self.push(e.at(3) ?? Json.Null, "org/bukkit/block/data/BlockData", stands)}invokestatic ask/Make.placed (Lorg/bukkit/block/data/BlockData;)Lorg/bukkit/block/BlockState;\n", "org/bukkit/block/BlockState")
+            },
+            "do" => {
+                let (call, result) = try self.called(e, "", false)
+                ("{call}{boxed(result)}", if result.starts_with("L") { result[1..result.len() - 1].copy() } else if result.starts_with("[") { result.copy() } else { String() })
+            },
+            _ => fail "there's no way to make a {kind}",
+        }
+        if want.is_empty() or want == "java/lang/Object" or want == is { return text }
+        return "{text}checkcast {want}\n"
+    }
+
+    // An array of what `e` has from its second on.
+    fn objects(mut self, e: Json, stands: List<Json>) -> String ! String {
+        let all = items_after(e, 1)
+        var text = "ldc_w int {all.len()}\nanewarray java/lang/Object\n"
+        for (i, one) in all.enumerate() {
+            text.push_str("dup\nldc_w int {i}\n{try self.push(one, "", stands)}aastore\n")
+        }
+        return text
+    }
+
+    // Writes the method that makes the object `at` of the pool, unless there is one.
+    fn make_one(mut self, at: usize) ! String {
+        match self.made[at] {
+            As(_) => return,
+            Never(why) => fail why.copy(),
+            NotYet => {},
+        }
+        self.made[at] = Made.Never("it takes itself")
+        let (_, how) = self.pool[at].copy()
+        match self.push(how, "", []) {
+            ok(text) => self.made[at] = Made.As("method m{at} ()Ljava/lang/Object; public static\nstack 60 4\n{text}areturn\nend\n"),
+            err(why) => {
+                self.made[at] = Made.Never(why.copy())
+                fail why
+            },
+        }
+    }
+
+    // The instructions of one call, and the descriptor of what it gives. `is_asked` is for the call that's
+    // asked about, not one that makes something for it.
+    fn called(mut self, e: Json, place: String, is_asked: bool) -> (String, String) ! String {
+        let (key, field, on) = (word(e, 1), word(e, 2), e.at(3) ?? Json.Null)
+        var its_class = place.copy()
+        if its_class.is_empty() and word(on, 0) == "pool" { its_class = self.pool[usize.wrap(whole_number(on, 1))].0.copy() }
+        if its_class.is_empty() { its_class = key[..key.find(".") ?? 0].copy() }
+        let real = self.real(key, its_class) else fail "no class of Paper's or Java's has {key}"
+        if let why = self.reason(real) { fail "it takes what {real.owner}.{real.name} gives, and {why}" }
+        let stands = items(e, 6)
+        let ready: str = if is_asked { "invokestatic ask/Say.ready ()V\n" } else { "" }
+        var text = String()
+        if real.how == "any" or real.how == "field" {
+            return ("{ready}getstatic {real.owner}.{if field.is_empty() { real.name.copy() } else { field }} {real.desc[1..]}\n", real.desc[1..].copy())
+        }
+        if real.how == "new" { text.push_str("new {real.owner}\ndup\n") }
+        if real.how == "on" {
+            text.push_str(try self.push(on, if is_asked { "" } else { real.owner.copy() }, stands))
+            if is_asked { text.push_str("invokestatic ask/Say.on (Ljava/lang/Object;)Ljava/lang/Object;\ncheckcast {real.owner}\n") }
+        }
+        let sets = real.desc.starts_with(":") and real.name.ends_with("=")
+        var params: List<String> = if sets { [real.desc[1..].copy()] } else { [] }
+        var result = if sets { String("V") } else { real.desc[1..].copy() }
+        if real.desc.starts_with("(") {
+            match signature(real.desc) {
+                ok(sig) => {
+                    params = sig.params.copy()
+                    result = sig.result.copy()
+                },
+                err(_) => fail "{real.desc} isn't a method's type",
+            }
+        }
+        let (takes, given_numbers) = (items(e, 4), items(e, 5))
+        var (at, n): (usize, usize) = (0, 0)
+        for p in params {
+            if p.len() == 1 {
+                let v = if let Str(s) = given_numbers[n] { s.copy() } else { String("0") }
+                n += 1
+                text.push_str(match p.byte_at(0) {
+                    b'J' => "ldc2_w long {v}\n",
+                    b'D' => "ldc2_w double-bits {v}\n",
+                    b'F' => "ldc_w float-bits {v}\n",
+                    _ => "ldc_w int {v}\n",
+                })
+            } else {
+                text.push_str(try self.push(takes[at], class_in(p), stands))
+                at += 1
+            }
+        }
+        text.push_str(ready)
+        let desc = if real.desc.starts_with(":") { real.desc[1..].copy() } else { real.desc.copy() }
+        let named = "{real.owner}.{real.name.trim_suffix("=")} {desc}"
+        text.push_str(match real.how {
+            "new" => "invokespecial {named}\n",
+            "static" => "invokestatic {named}{if real.on_interface { " interface" } else { "" }}\n",
+            _ => if sets { "putfield {named}\n" } else if real.desc.starts_with(":") { "getfield {named}\n" } else if real.on_interface { "invokeinterface {named}\n" } else { "invokevirtual {named}\n" },
+        })
+        if real.how == "new" { result = "L{real.owner};" }
+        return (text, result)
+    }
+
+    fn write_one(mut self, n: usize, place: String, e: Json) ! String {
+        if word(e, 0) == "pair" { try self.pair(n, place, e) } else { try self.call(n, place, e) }
+    }
+
+    /// Writes the call with the number `n`.
+    fn call(mut self, n: usize, place: String, e: Json) ! String {
+        let (text, result) = try self.called(e, place, true)
+        let gives = if result == "V" { String("invokestatic ask/Say.done ()V\n") } else { "{boxed(result)}invokestatic ask/Say.gave (Ljava/lang/Object;)V\n" }
+        self.calls.push(call_method(n, "{text}{gives}"))
+    }
+
+    /// Writes what sets a value and asks for it, `["pair", NAME, SET, GET, BUILD, CLONE, SET ANOTHER]`. The object is
+    /// the method's first variable.
+    fn pair(mut self, n: usize, place: String, e: Json) ! String {
+        let local = Json.Array([Json.Str(String("local"))])
+        let (set, get, other) = (e.at(2) ?? Json.Null, e.at(3) ?? Json.Null, e.at(6) ?? Json.Null)
+        let (build, clone) = (word(e, 4), word(e, 5))
+        let on = set.at(3) ?? Json.Null
+        let (sets, result) = try self.called(put(set, 3, local), place, false)
+        var text = "{try self.push(on, "", items(set, 6))}astore_0\ninvokestatic ask/Say.ready ()V\n{sets}"
+        text.push_str(match if result == "V" { b'V' } else { result.byte_at(0) } {
+            b'V' => "",
+            b'J' | b'D' => "pop2\n",
+            // One that can't change gives another.
+            b'L' | b'[' => "aload_0\ninvokestatic ask/Make.same (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;\nastore_0\n",
+            _ => "pop\n",
+        })
+        if not build.is_empty() {
+            text.push_str(part("built", try self.asks(put(get, 3, asked_on(build, local)), "")))
+            self.calls.push(call_method(n, "{text}invokestatic ask/Say.after ()V\n"))
+            return
+        }
+        text.push_str(part("get", try self.asks(put(get, 3, local), place)))
+        if self.in_world {
+            var after = part("later", try self.asks(put(get, 3, local), place))
+            if above(self.lib, place).any(|up| up == "org/bukkit/block/BlockState") {
+                text.push_str("aload_0\ninvokestatic ask/Make.update (Ljava/lang/Object;)V\n")
+                let block = asked_on("org/bukkit/block/BlockState.getBlock()Lorg/bukkit/block/Block;", local)
+                let state = asked_on("org/bukkit/block/Block.getState()Lorg/bukkit/block/BlockState;", block)
+                after.push_str(part("placed", try self.asks(put(get, 3, state), place)))
+            }
+            self.later.insert(n, after)
+            self.calls.push(call_method(n, "{text}aload_0\nputstatic ask/Say.subject Ljava/lang/Object;\n"))
+            return
+        }
+        if not clone.is_empty() {
+            let twin = asked_on(clone, local)
+            text.push_str(part("clone", try self.asks(put(get, 3, twin), place)))
+            if other != Json.Null {
+                let (again, its_result) = try self.called(put(other, 3, twin), place, false)
+                let rest: str = if its_result == "V" { "" } else if its_result == "J" or its_result == "D" { "pop2\n" } else { "pop\n" }
+                text.push_str(part("still", "{again}{rest}{try self.asks(put(get, 3, local), place)}"))
+            }
+        }
+        if above(self.lib, place).any(|up| up == "org/bukkit/configuration/serialization/ConfigurationSerializable") {
+            text.push_str(part("saved", try self.asks(put(get, 3, Json.Array([Json.Str(String("saved"))])), place)))
+        }
+        if word(on, 0) == "pool" {
+            let made = self.pool[usize.wrap(whole_number(on, 1))].1.copy()
+            if word(made, 1).starts_with("org/bukkit/inventory/ItemStack.getItemMeta()") {
+                text.push_str(part("bytes", try self.asks(put(get, 3, Json.Array([Json.Str(String("from bytes")), made.at(3) ?? Json.Null])), place)))
+            }
+        }
+        self.calls.push(call_method(n, "{text}invokestatic ask/Say.after ()V\n"))
+    }
+
+    // A call that leaves what it gives as an object.
+    fn asks(mut self, e: Json, place: String) -> String ! String {
+        let (text, result) = try self.called(e, place, false)
+        return "{text}{boxed(result)}"
+    }
+
+    /// Writes what asks a constant all it says of itself. `key` is its name and its type.
+    fn constant(mut self, n: usize, key: String) {
+        let (name, desc) = key.split_once(" ") ?? (key.copy(), String())
+        var text = "invokestatic ask/Say.ready ()V\ngetstatic {name} {desc}\n{boxed(desc)}astore_0\nldc_w text \"\naload_0\ninvokestatic ask/Say.part (Ljava/lang/String;Ljava/lang/Object;)V\n"
+        if desc.starts_with("L") {
+            if let at = self.asker(desc[1..desc.len() - 1].copy()) { text.push_str("aload_0\ninvokestatic ask/G{at}.all (Ljava/lang/Object;)V\n") }
+        }
+        self.calls.push(call_method(n, "{text}invokestatic ask/Say.after ()V\n"))
+    }
+
+    // The number of the class that calls each getter of `class`, or none if it says nothing of itself.
+    fn asker(mut self, class: String) -> i64? {
+        if let had = self.askers.get(class) { return if had < 0 { none } else { some(had) } }
+        var (all, each): (String, String) = ("", "")
+        var seen = Set<String>()
+        var i: usize = 0
+        for up in above(self.lib, class) {
+            if class.starts_with("java/") or not self.is_known(up) { break }
+            let theirs = if let x = self.getters.find(up) { x.copy() } else { List<String>() }
+            for one in theirs {
+                let (name, rest) = one.split_once("(") ?? (one.copy(), String())
+                if seen.contains(one) or self.reason(Real { owner: up.copy(), name: name.copy(), desc: "({rest}", how: "on", on_interface: false }) != none { continue }
+                seen.insert(one.copy())
+                let result = rest[1..].copy()
+                let named = "{up}.{name} ({rest}"
+                all.push_str("aload_0\ninvokestatic ask/G{self.askers.len()}.g{i} (Ljava/lang/Object;)V\n")
+                each.push_str("method g{i} (Ljava/lang/Object;)V public static\nlabel a\nldc_w text \"{name}\naload_0\ncheckcast {up}\n{if self.is_interface(up) { "invokeinterface" } else { "invokevirtual" }} {named}\n{boxed(result)}invokestatic ask/Say.part (Ljava/lang/String;Ljava/lang/Object;)V\nreturn\nlabel b\ncatch a b b java/lang/Throwable\nframe Ljava/lang/Object; stack Ljava/lang/Throwable;\nastore_1\nldc_w text \"{name}\naload_1\ninvokestatic ask/Say.part_threw (Ljava/lang/String;Ljava/lang/Throwable;)V\nreturn\nend\n")
+                i += 1
+            }
+        }
+        let n = i64.wrap(self.askers.len())
+        if i == 0 {
+            // Its place is taken all the same, so each has a number of its own.
+            self.askers.insert(class.copy(), -1)
+            return none
+        }
+        self.askers.insert(class.copy(), n)
+        self.asker_text.push_str("class ask/G{n}\nmethod all (Ljava/lang/Object;)V public static\n{all}return\nend\n{each}endclass\n")
+        return some(n)
+    }
+
+    // The number of the class of a function of the plugin's.
+    fn own_one(mut self, e: Json, stands: List<Json>) -> usize ! String {
+        let (id, kind) = (whole_number(e, 1), word(e, 2))
+        if not self.is_interface(kind) { fail "{kind} isn't an interface, so the plugin has no function for it" }
+        if self.open.contains(id) { fail "a function gives itself" }
+        self.open.push(id)
+        let body = match self.own_methods(id, kind, stands) {
+            ok(text) => text,
+            err(why) => {
+                _ = self.open.pop()
+                fail why
+            },
+        }
+        _ = self.open.pop()
+        let whole = "implements {kind}\nmethod <init> ()V public\naload_0\ninvokespecial java/lang/Object.<init> ()V\nreturn\nend\n{body}"
+        if let had = self.own_ones.get(whole) { return had }
+        let n = self.own_ones.len()
+        self.own_text.push_str("class ask/F{n} {whole}endclass\n")
+        self.own_ones.insert(whole, n)
+        return n
+    }
+
+    fn own_methods(mut self, id: i64, kind: String, stands: List<Json>) -> String ! String {
+        var gives: Map<String, Json> = Map()
+        if let one = stands.find(|s| whole_number(s, 0) == id) {
+            for pair in items_after(one, 2) { gives.insert(word(pair, 0), pair.at(1) ?? Json.Null) }
+        }
+        var out = String()
+        var seen = Set<String>()
+        let hooks = if let all = self.hooks.find(kind) { all.copy() } else { List<String>() }
+        for key in hooks {
+            let open = key.find("(") ?? 0
+            let name = key[(key[..open].find_last(".") ?? 0) + 1..open].copy()
+            let desc = key[open..].copy()
+            if seen.contains("{name}{desc}") { continue }
+            seen.insert("{name}{desc}")
+            let sig = match signature(desc) {
+                ok(s) => s,
+                err(_) => fail "{desc} isn't a method's type",
+            }
+            var text = "ldc_w text \"{name}\nldc_w int {sig.params.len()}\nanewarray java/lang/Object\n"
+            var slot = 1
+            var objects: List<i32> = []
+            for (i, p) in sig.params.enumerate() {
+                text.push_str("dup\nldc_w int {i}\n{load(p)} {slot}\n{boxed(p)}aastore\n")
+                if p.len() > 1 { objects.push(slot) }
+                slot += if p == "J" or p == "D" { 2 } else { 1 }
+            }
+            text.push_str("invokestatic ask/Say.heard (Ljava/lang/String;[Ljava/lang/Object;)V\n")
+            let is_order = key.starts_with("java/util/Comparator.")
+            text.push_str(match sig.result.byte_at(0) {
+                b'V' => String("return\n"),
+                b'J' => String("lconst_1\nlreturn\n"),
+                b'F' => String("fconst_1\nfreturn\n"),
+                b'D' => String("dconst_1\ndreturn\n"),
+                b'L' | b'[' => {
+                    let what = if let one = gives.find(key) { one.copy() } else { Json.Null }
+                    if word(what, 0) == "given" {
+                        "aload {objects[usize.wrap(whole_number(what, 1))]}\ncheckcast {class_in(sig.result)}\nareturn\n"
+                    } else {
+                        // One that gives another of its own kind gives nothing further down.
+                        let made = match self.push(what, class_in(sig.result), stands) {
+                            ok(x) => x,
+                            err(_) => "aconst_null\n",
+                        }
+                        "{made}areturn\n"
+                    }
+                },
+                _ => if is_order { String("iconst_0\nireturn\n") } else { String("iconst_1\nireturn\n") },
+            })
+            out.push_str("method {name} {desc} public\nstack 60 {slot + 2}\n{text}end\n")
+        }
+        return out
+    }
+
+    /// The text of the whole jar.
+    fn whole(self, plugin: String, all: usize) -> String {
+        var out: List<String> = ["file plugin.yml\nname: Every\nversion: '1.0'\nmain: ask.Main\napi-version: '1.21'\nendfile\n"]
+        for line in plugin.lines() { out.push(long_form(line)) }
+        let parts = (self.calls.len() + AT_ONCE - 1) / AT_ONCE
+        out.push("class ask/Calls\nversion 49\nmethod count ()I public static\nldc_w int {all}\nireturn\nend\n")
+        for name in ["run", "later"] {
+            out.push("method {name} (I)V public static\niload_0\nldc_w int {AT_ONCE}\nidiv\n{switch(0, parts, |k| "iload_0\ninvokestatic ask/C{k}.{name} (I)V", "")}end\n")
+        }
+        out.push("endclass\n")
+        for k in 0..parts {
+            let (from, end) = (k * AT_ONCE, ((k + 1) * AT_ONCE).min(self.calls.len()))
+            out.push("class ask/C{k}\nmethod run (I)V public static\niload_0\n{switch(from, end - from, |i| "invokestatic ask/C{k}.c{i} ()V", "frame I\n")}end\n")
+            out.push("method later (I)V public static\niload_0\n{switch(from, end - from, |i| if self.later.contains(i) { "invokestatic ask/C{k}.l{i} ()V" } else { "nop" }, "frame I\n")}end\n")
+            out.extend(self.calls[from..end])
+            for i in from..end {
+                let text = self.later.find(i) else continue
+                out.push("method l{i} ()V public static\nstack 60 4\nlabel a\ngetstatic ask/Say.subject Ljava/lang/Object;\nastore_0\n{text}invokestatic ask/Say.after ()V\nreturn\n{caught()}")
+            }
+            out.push("endclass\n")
+        }
+        for k in 0..(self.made.len() + AT_ONCE - 1) / AT_ONCE {
+            out.push("class ask/M{k}\n")
+            for at in k * AT_ONCE..((k + 1) * AT_ONCE).min(self.made.len()) {
+                if let As(text) = self.made[at] { out.push(text.copy()) }
+            }
+            out.push("endclass\n")
+        }
+        out.push(self.own_text.copy())
+        out.push(self.asker_text.copy())
+        return out.join("")
+    }
+}
+
+// One of a pair's answers, or what was thrown instead. `text` leaves an object.
+fn part(name: str, text: String) -> String {
+    return "label {name}1\nldc_w text \"{name}\n{text}invokestatic ask/Say.part (Ljava/lang/String;Ljava/lang/Object;)V\nlabel {name}2\ngoto {name}4\nlabel {name}3\ncatch {name}1 {name}2 {name}3 java/lang/Throwable\nframe Ljava/lang/Object; stack Ljava/lang/Throwable;\nastore_1\nldc_w text \"{name}\naload_1\ninvokestatic ask/Say.part_threw (Ljava/lang/String;Ljava/lang/Throwable;)V\nlabel {name}4\nframe Ljava/lang/Object;\n"
+}
+
+// A call of a method that takes nothing.
+fn asked_on(key: String, on: Json) -> Json {
+    return Json.Array([Json.Str(String("do")), Json.Str(key.copy()), Json.Str(String()), on.copy(), Json.Array([]), Json.Array([]), Json.Array([])])
+}
+
+fn items_after(e: Json, from: usize) -> List<Json> {
+    if let Array(xs) = e { return xs[from.min(xs.len())..].copy() }
+    return []
+}
+
+fn load(desc: String) -> str {
+    return match desc.byte_at(0) {
+        b'J' => "lload",
+        b'F' => "fload",
+        b'D' => "dload",
+        b'L' | b'[' => "aload",
+        _ => "iload",
+    }
+}
+
+// An array of numbers, as `every/run/every_values.calx` makes it.
+fn numbers(desc: String) -> String {
+    let (kind, store, all): (str, str, List<String>) = match desc {
+        "[Z" => ("boolean", "bastore", words("int 1 0 1 1 0 0 1 0")),
+        "[B" => ("byte", "bastore", words("int 72 105 33 10 72 105 33 10")),
+        "[S" => ("short", "sastore", words("int 1 2 3 4 5 6 7 8")),
+        "[C" => ("char", "castore", words("int 72 105 33 32 72 105 33 32")),
+        "[I" => ("int", "iastore", words("int 1 2 3 4 5 6 7 8")),
+        "[J" => ("long", "lastore", words("long 1 2 3 4 5 6 7 8")),
+        "[F" => ("float", "fastore", words("float 1.0 0.5 2.0 0.0 1.0 0.5 2.0 0.0")),
+        _ => ("double", "dastore", words("double 1.0 0.5 2.0 0.0 1.0 0.5 2.0 0.0")),
+    }
+    let puts: str = if kind == "long" or kind == "double" { "ldc2_w" } else { "ldc_w" }
+    var out = "ldc_w int 8\nnewarray {kind}\n"
+    for i in 1..all.len() {
+        out.push_str("dup\nldc_w int {i - 1}\n{puts} {all[0]} {all[i]}\n{store}\n")
+    }
+    return out
+}
+
+fn words(text: str) -> List<String> {
+    return text.split(" ").map(|x| x.copy())
+}

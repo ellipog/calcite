@@ -1,0 +1,229 @@
+// Minecraft's NBT as plugins build it and take it apart.
+import code.{start}
+import jrt.base.{NULL, Ref}
+import jrt.boxes.{int_value}
+import jrt.classes.{BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, DATA_INPUT_STREAM, DATA_OUTPUT_STREAM, NBT_BYTES, NBT_COMPOUND, NBT_LIST}
+import jrt.data.{Data}
+import jrt.lists
+import jrt.minecraft_nbt as nbt
+import jrt.minecraft_nbt_files as files
+import jrt.object.{same}
+import jrt.optionals
+import jrt.streams_io as streams
+import jrt.vm.{Vm}
+import std.nbt.{Tag, parse_snbt}
+
+fn main() {
+    var failed: usize = 0
+    let parts: List<(str, fn(mut List<String>))> = [
+        ("what_goes_in_comes_out", what_goes_in_comes_out),
+        ("as_it_is_in_a_stream", as_it_is_in_a_stream), ("sizes", sizes),
+        ("one_kind_for_another", one_kind_for_another),
+        ("the_same_object_inside", the_same_object_inside),
+        ("lists_of_tags", lists_of_tags),
+        ("keys_as_paper_has_them", keys_as_paper_has_them),
+    ]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            println("{name}: {f}")
+        }
+        failed += faults.len()
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("minecraft_nbt: all passed")
+}
+
+const EVERYTHING: str = "\{a:1b,b:2s,c:3,d:4L,e:5.5f,f:6.5d,g:\"seven\",h:[B;8B,9B],i:[1,2,3],j:\{k:\"in\"\},l:[I;10,11],m:[L;12L]\}"
+
+fn want(faults: mut List<String>, is_so: bool, said: String) {
+    if not is_so {
+        faults.push(said.copy())
+    }
+}
+
+fn text(vm: Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { vm.text(o)! }
+}
+
+fn made(vm: mut Vm, snbt: String) -> Ref {
+    return nbt.new_tag(mut vm, parse_snbt(snbt)!)!
+}
+
+fn key(vm: mut Vm, name: str) -> Ref {
+    return vm.new_text(String(name))
+}
+
+// What's in an `Optional`, or null.
+fn inside(vm: Vm, found: Ref) -> Ref {
+    return optionals.or_else(vm, found, NULL)!
+}
+
+fn what_goes_in_comes_out(faults: mut List<String>) {
+    var vm = start()
+    let all = made(mut vm, EVERYTHING)
+    let written = nbt.written(mut vm, all)!
+    want(mut faults, text(vm, written) == EVERYTHING, "it's written as {text(vm, written)}")
+    let copied = nbt.copy_of(mut vm, all)!
+    want(mut faults, copied != all and nbt.compound_equals(mut vm, all, copied)!, "a copy is another object with the same in it")
+    want(mut faults, nbt.compound_hash(mut vm, all)! == nbt.compound_hash(mut vm, copied)!, "both have one hash")
+    let a = key(mut vm, "a")
+    nbt.put_int(mut vm, copied, a, 1)!
+    want(mut faults, not nbt.compound_equals(mut vm, all, copied)!, "an int isn't the byte that was there")
+    want(mut faults, nbt.kind_number(vm, all)! == 10, "a compound's number is 10")
+    let kind = nbt.kind_of(mut vm, all)!
+    let kind_name = nbt.kind_name(mut vm, kind)!
+    want(mut faults, text(vm, kind_name) == "COMPOUND", "its kind is {text(vm, kind_name)}")
+    let nothing = nbt.end(mut vm)
+    want(mut faults, nbt.kind_number(vm, nothing)! == 0, "the end's number is 0")
+}
+
+/// Two compounds behind each other in a stream, and a number behind those.
+fn as_it_is_in_a_stream(faults: mut List<String>) {
+    var vm = start()
+    let out = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+    streams.bytes_out_init(mut vm, out)
+    let data_out = vm.new_object(DATA_OUTPUT_STREAM)
+    streams.filter_out_init(mut vm, data_out, out)
+    let all = made(mut vm, EVERYTHING)
+    let other = made(mut vm, "\{a:[],b:[\"x\",\"yz\"],c:[\{\},\{d:[[1b],[]]\}],e:\{\}\}")
+    files.write_plain(mut vm, all, data_out)!
+    files.write_plain(mut vm, other, data_out)!
+    streams.write_int(mut vm, data_out, 77)!
+    let bytes = streams.to_byte_array(mut vm, out)!
+    let input = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    streams.bytes_init(mut vm, input, bytes)!
+    let data_in = vm.new_object(DATA_INPUT_STREAM)
+    streams.filter_input_init(mut vm, data_in, input)
+    let one = files.read_plain(mut vm, data_in)!
+    let two = files.read_plain(mut vm, data_in)!
+    want(mut faults, nbt.compound_equals(mut vm, one, all)! and nbt.compound_equals(mut vm, two, other)!, "both come back")
+    want(mut faults, streams.read_int(mut vm, data_in)! == 77, "and what's behind them is left")
+    if let ok(_) = files.read_plain(mut vm, data_in) { faults.push("a compound past the end") }
+    let again = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    streams.bytes_init(mut vm, again, bytes)!
+    streams.filter_input_init(mut vm, data_in, again)
+    let few = files.limit_of(mut vm, 20)
+    if let ok(_) = files.read_plain_up_to(mut vm, data_in, few) { faults.push("a compound larger than it may be") }
+}
+
+// What tags take, by themselves and as they're read, where what they are in counts too.
+fn sizes(faults: mut List<String>) {
+    var vm = start()
+    for (snbt, alone, read) in [
+        ("\{\}", 48, 48i64), ("\{a:5b\}", 123, 123), ("\{a:\"\u{e9}\"\}", 152, 152), ("\{abc:[I;1,2]\}", 150, 150),
+        ("\{a:[1,2]\}", 182, 182), ("\{a:\{b:1.5d\}\}", 244, 244), ("\{a:[1,\"a\"]\}", 208, 432),
+    ] {
+        let tag = made(mut vm, snbt)
+        want(mut faults, files.size_in_bytes(vm, tag)! == alone, "{snbt} takes {files.size_in_bytes(vm, tag)!}")
+        let out = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+        streams.bytes_out_init(mut vm, out)
+        let data_out = vm.new_object(DATA_OUTPUT_STREAM)
+        streams.filter_out_init(mut vm, data_out, out)
+        files.write_plain(mut vm, tag, data_out)!
+        let bytes = streams.to_byte_array(mut vm, out)!
+        // As much as it takes is enough, and one less isn't.
+        for (most, fits) in [(read, true), (read - 1, false)] {
+            let input = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+            streams.bytes_init(mut vm, input, bytes)!
+            let data_in = vm.new_object(DATA_INPUT_STREAM)
+            streams.filter_input_init(mut vm, data_in, input)
+            let limit = files.limit_of(mut vm, most)
+            match files.read_plain_up_to(mut vm, data_in, limit) {
+                ok(_) => want(mut faults, fits and files.usage(vm, limit)! == read, "{snbt} read up to {most} took {files.usage(vm, limit)!}"),
+                err(e) => {
+                    let Ex(o) = e else panic("something else")
+                    let said = vm.text(vm.peek_r(o, 0))!
+                    let used = files.usage(vm, limit)!
+                    want(mut faults, not fits and said.ends_with("tried to allocate: {used} + {read - used} bytes where max allowed: {most}"), "{snbt} up to {most}: {said}")
+                },
+            }
+        }
+    }
+}
+
+fn one_kind_for_another(faults: mut List<String>) {
+    var vm = start()
+    let all = made(mut vm, "\{small:1b,long:4294967298L,down:-1.5d,yes:300,text:\"5\"\}")
+    let (small, long, down, yes, words, none_there) = (key(mut vm, "small"), key(mut vm, "long"), key(mut vm, "down"), key(mut vm, "yes"), key(mut vm, "text"), key(mut vm, "nowhere"))
+    let as_int = nbt.get_int(mut vm, all, small)!
+    want(mut faults, int_value(vm, inside(vm, as_int))! == 1, "a byte does for an int")
+    want(mut faults, nbt.int_or(mut vm, all, long, 7)! == 2, "a long's lower half is its int")
+    want(mut faults, nbt.int_or(mut vm, all, down, 7)! == -2, "a double goes down to an int")
+    want(mut faults, nbt.byte_or(mut vm, all, yes, 7)! == 44, "300 as a byte is 44")
+    want(mut faults, nbt.float_or(mut vm, all, down, 7.0)! == -1.5, "a double does for a float")
+    want(mut faults, nbt.int_or(mut vm, all, words, 7)! == 7, "a text isn't a number")
+    want(mut faults, nbt.int_or(mut vm, all, none_there, 7)! == 7, "nothing isn't a number")
+    let as_text = nbt.get_string(mut vm, all, small)!
+    want(mut faults, inside(vm, as_text) == NULL, "a number isn't a text")
+    let as_yes = nbt.get_boolean(mut vm, all, small)!
+    want(mut faults, int_value(vm, inside(vm, as_yes))! == 1, "a byte of 1 is a yes")
+    let as_list = nbt.get_list(mut vm, all, small)!
+    want(mut faults, inside(vm, as_list) == NULL, "a number isn't a list")
+}
+
+fn the_same_object_inside(faults: mut List<String>) {
+    var vm = start()
+    let all = made(mut vm, "\{in:\{\}\}")
+    let (name, n) = (key(mut vm, "in"), key(mut vm, "n"))
+    let found = nbt.get_compound(mut vm, all, name)!
+    let inner = inside(vm, found)
+    nbt.put_int(mut vm, inner, n, 5)!
+    want(mut faults, nbt.tag_in(vm, all)!.to_snbt() == "\{in:\{n:5\}\}", "it's {nbt.tag_in(vm, all)!.to_snbt()} once the one in it is changed")
+    let elsewhere = key(mut vm, "elsewhere")
+    let new_one = nbt.compound_or_empty(mut vm, all, elsewhere)!
+    nbt.put_int(mut vm, new_one, n, 6)!
+    want(mut faults, not nbt.contains(mut vm, all, elsewhere)!, "a new one for a key that isn't there stays out of it")
+    let other = made(mut vm, "\{in:\{m:1b\},x:2b\}")
+    _ = nbt.merge(mut vm, all, other)!
+    want(mut faults, nbt.tag_in(vm, all)!.to_snbt() == "\{in:\{m:1b,n:5\},x:2b\}", "merged it's {nbt.tag_in(vm, all)!.to_snbt()}")
+    let had = nbt.remove(mut vm, all, name)!
+    want(mut faults, had == inner, "what's taken out is what was in it")
+    let bytes = vm.new_with(BYTE_ARRAY, Data.Bytes([1, 2]))
+    let whole = vm.new_object(NBT_BYTES)
+    nbt.new_array(mut vm, whole, bytes)
+    _ = nbt.put(mut vm, all, name, whole)!
+    let array = nbt.get_bytes(mut vm, all, name)!
+    want(mut faults, inside(vm, array) == bytes, "an array is the one that was put in")
+    let tag = nbt.child(mut vm, all, name)!
+    want(mut faults, tag == whole, "and the tag is the one around it")
+}
+
+fn lists_of_tags(faults: mut List<String>) {
+    var vm = start()
+    let list = vm.new_object(NBT_LIST)
+    nbt.new_list(mut vm, list)
+    let one = nbt.new_float(mut vm, 1.5)
+    want(mut faults, lists.add(mut vm, list, one)!, "a tag can be added as to any list")
+    want(mut faults, nbt.float_at_or(vm, list, 0, 9.0)! == 1.5 and nbt.float_at_or(vm, list, 1, 9.0)! == 9.0, "a number at a place, or another past the end")
+    // A name of nothing is what Minecraft wraps with, and nothing it reads from a text.
+    var bare_one: LinkedMap<String, Tag> = LinkedMap()
+    bare_one.insert("", Tag.String("bare"))
+    let wrapped = nbt.new_tag(mut vm, Tag.Compound(bare_one))!
+    nbt.add_unwrapped(mut vm, list, wrapped)!
+    let bare = nbt.string_at(mut vm, list, 1)!
+    want(mut faults, text(vm, inside(vm, bare)) == "bare", "a tag comes out of what only wraps it")
+    want(mut faults, nbt.tag_in(vm, list)!.to_snbt() == "[1.5f,\"bare\"]", "it's {nbt.tag_in(vm, list)!.to_snbt()}")
+    let first = nbt.list_get(mut vm, list, 0)!
+    want(mut faults, first == one, "the first is the very one")
+    let empty = nbt.compound_at_or_empty(mut vm, list, 0)!
+    want(mut faults, vm.class_at(empty) == NBT_COMPOUND and nbt.is_empty(vm, empty)!, "a number isn't a compound, so there's an empty one")
+    let again = made(mut vm, "[1.5f,bare]")
+    want(mut faults, same(mut vm, list, again)!, "two lists with the same in them are equal")
+}
+
+// The table Paper has a compound in, which the order of its keys shows.
+fn keys_as_paper_has_them(faults: mut List<String>) {
+    var vm = start()
+    let all = made(mut vm, "\{x:1,y:2,z:3,id:\"minecraft:chest\",Items:[]\}")
+    let keys = nbt.key_set(mut vm, all)!
+    let order = nbt.values_in(vm, all)!
+    var names: List<String> = []
+    for (name, _) in order {
+        names.push(name.copy())
+    }
+    want(mut faults, names.len() == 5, "it has {names.len()} keys")
+    let written = (vm.hooks.to_string)(mut vm, keys)!
+    want(mut faults, text(vm, written) == "[{names.join(", ")}]", "its keys are {text(vm, written)}, and it goes over {names.join(", ")}")
+}

@@ -1,0 +1,248 @@
+module jrt.deeds
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BLOCK_SHEAR_ENTITY_EVENT, ENTITY_BREAK_DOOR_EVENT, ENTITY_CHANGE_BLOCK_EVENT, ENTITY_SHOOT_BOW_EVENT, ENTITY_TOGGLE_GLIDE_EVENT, ENTITY_TOGGLE_SWIM_EVENT, FOOD_LEVEL_CHANGE_EVENT, PLAYER_BED_LEAVE_EVENT, PLAYER_FISH_EVENT, PLAYER_FISH_EVENT_STATE, PLAYER_SHEAR_ENTITY_EVENT, PLAYER_TOGGLE_FLIGHT_EVENT, PLAYER_TOGGLE_SNEAK_EVENT, PLAYER_TOGGLE_SPRINT_EVENT}
+import jrt.comings.{tell_kept_out}
+import jrt.entities.{uuid_of}
+import jrt.entity_events.{entity_in, is_living}
+import jrt.entity_host.{remove}
+import jrt.enums_bukkit.{known, material_of}
+import jrt.equipment.{slot_ref}
+import jrt.events.{new_event}
+import jrt.happenings.{Happening, Reply}
+import jrt.items.{stack_ref}
+import jrt.lists.{unmodifiable_list}
+import jrt.loot.{items_of, say_loot}
+import jrt.outside.{Uuid}
+import jrt.player_events.{about, tell}
+import jrt.stack.{listed_tags}
+import jrt.vm.{Vm, int}
+import jrt.world_entities.{tell_coming}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+// What players and mobs do, as the server tells of it before it's done: shoot, change a block, sneak,
+// sprint, fly, glide, swim, eat, fish, shear and go to bed.
+
+// The block a field has, in the world another has.
+/// The block the event names.
+pub fn block_there(vm: mut Vm, e: Happening) -> Ref {
+    let (x, y, z) = e.block("pos") else return NULL
+    let id = e.world(vm, "world") else return NULL
+    let world = world_ref(mut vm, id)
+    return if world == NULL { NULL } else { new_block(mut vm, world, x, y, z) }
+}
+
+pub fn hand_in(vm: mut Vm, e: Happening) -> Ref {
+    return slot_ref(mut vm, if (e.int("hand") ?? 0) == 0 { "mainhand" } else { "offhand" })
+}
+
+// The stack a field has, or null without one.
+fn item_in(vm: mut Vm, e: Happening, name: str) -> Ref {
+    let t = e.tag(name) else return NULL
+    return stack_ref(mut vm, t)
+}
+
+// Whether the stack a field has is of the item `id`.
+fn is_of(e: Happening, name: str, id: str) -> bool {
+    let Compound(t) = e.tag(name) ?? Tag.End else return false
+    let named = t.find("id") else return false
+    let String(kind) = named else return false
+    return kind == id
+}
+
+//@on entity_shoot org/bukkit/event/entity/EntityShootBowEvent
+pub fn shot(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    let event = new_event(mut vm, ENTITY_SHOOT_BOW_EVENT, entity)
+    let bow = item_in(mut vm, e, "weapon")
+    vm.put_r(event, 2, bow)
+    let ammo = item_in(mut vm, e, "ammo")
+    vm.put_r(event, 3, ammo)
+    let projectile = entity_in(mut vm, e, "projectile")
+    let ok(shot_one) = uuid_of(vm, projectile) else return
+    vm.put_r(event, 4, projectile)
+    let hand = hand_in(mut vm, e)
+    vm.put_r(event, 5, hand)
+    // A crossbow has only one force to Bukkit, whatever it shoots and whoever holds it.
+    let is_crossbow = is_of(e, "weapon", "minecraft:crossbow")
+    vm.put_f(event, 2, if is_crossbow { 1.0 } else { f32.nearest(e.decimal("force") ?? 0.0) })
+    vm.put_i(event, 3, 1)
+    if tell_coming(mut vm, shot_one, event) {
+        reply.cancel()
+        tell_kept_out(mut vm, projectile)
+        return
+    }
+    // With another in its place, which the plugin has in the world already, this one goes and nobody hears of
+    // it. The shot counts as one all the same.
+    if vm.is_last and vm.peek_r(event, 4) != projectile {
+        if remove(mut vm.host, shot_one) {
+            // Nothing takes them out where the plugin doesn't listen for what's removed.
+            if vm.host.replaced.len() >= 100 { _ = vm.host.replaced.remove(0) }
+            vm.host.replaced.push(shot_one)
+        } else {
+            reply.cancel()
+        }
+    }
+}
+
+// Blocks.
+
+//@on entity_change_block org/bukkit/event/entity/EntityChangeBlockEvent org/bukkit/event/entity/EntityBreakDoorEvent
+pub fn changed_block(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let entity = entity_in(mut vm, e, "entity")
+    let block = block_there(mut vm, e)
+    if entity == NULL or block == NULL {
+        return
+    }
+    // A door that's gone is what a zombie broke.
+    let was_door = vm.host.state_name(u32.wrap(e.int("from") ?? 0)).split("[")[0].ends_with("_door")
+    let is_broken = was_door and is_living(vm, entity) and not vm.host.state_name(u32.wrap(e.int("state") ?? 0)).split("[")[0].ends_with("_door")
+    let event = new_event(mut vm, if is_broken { ENTITY_BREAK_DOOR_EVENT } else { ENTITY_CHANGE_BLOCK_EVENT }, entity)
+    vm.put_r(event, 2, block)
+    vm.put_i(event, 2, e.int("state") ?? 0)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@ org/bukkit/event/entity/EntityChangeBlockEvent.getTo()Lorg/bukkit/Material;
+pub fn becomes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, 2)
+    let name = vm.host.state_name(u32.wrap(state))
+    return material_of(mut vm, name)
+}
+
+// Sneaking and the like.
+
+//@on player_toggle org/bukkit/event/player/PlayerToggleSneakEvent org/bukkit/event/player/PlayerToggleSprintEvent org/bukkit/event/player/PlayerToggleFlightEvent org/bukkit/event/entity/EntityToggleGlideEvent org/bukkit/event/entity/EntityToggleSwimEvent
+pub fn toggled(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let class = match e.text("what") ?? "" {
+        "sneak" => PLAYER_TOGGLE_SNEAK_EVENT,
+        "sprint" => PLAYER_TOGGLE_SPRINT_EVENT,
+        "fly" => PLAYER_TOGGLE_FLIGHT_EVENT,
+        "glide" => ENTITY_TOGGLE_GLIDE_EVENT,
+        "swim" => ENTITY_TOGGLE_SWIM_EVENT,
+        _ => return,
+    }
+    let event = about(mut vm, e, class) else return
+    vm.put_i(event, 2, int(e.flag("on")))
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+// Food.
+
+//@on player_food org/bukkit/event/entity/FoodLevelChangeEvent
+pub fn fed(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, FOOD_LEVEL_CHANGE_EVENT) else return
+    let item = item_in(mut vm, e, "item")
+    vm.put_r(event, 2, item)
+    let had = e.int("whole") ?? e.int("food") ?? 0
+    vm.put_i(event, 2, had)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_i(event, 2)
+    if now != had {
+        reply.set("food", Tag.Int(now.max(0).min(20)))
+    }
+}
+
+// Fishing.
+
+//@on player_fish org/bukkit/event/player/PlayerFishEvent
+pub fn fished(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, PLAYER_FISH_EVENT) else return
+    let caught = entity_in(mut vm, e, "caught")
+    vm.put_r(event, 2, caught)
+    let hook = entity_in(mut vm, e, "hook")
+    vm.put_r(event, 3, hook)
+    let state = match e.text("state") ?? "" {
+        "fishing" => "FISHING",
+        "caught_fish" => "CAUGHT_FISH",
+        "caught_entity" => "CAUGHT_ENTITY",
+        "in_ground" => "IN_GROUND",
+        _ => "REEL_IN",
+    }
+    // They use a rod with one hand, and the hook is reeled in with whichever holds it.
+    let hand = hand_in(mut vm, e)
+    vm.put_r(event, 4, hand)
+    let what = known(mut vm, PLAYER_FISH_EVENT_STATE, state)
+    vm.put_r(event, 5, what)
+    let had = e.int("xp") ?? 0
+    vm.put_i(event, 2, had)
+    // The hook they cast isn't in the world yet.
+    let cast: Uuid? = if state == "FISHING" { e.entity(vm, "hook") } else { none }
+    if if let who = cast { tell_coming(mut vm, who, event) } else { tell(mut vm, event) } {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_i(event, 2)
+    if now != had {
+        reply.set("xp", Tag.Int(now.max(0)))
+    }
+}
+
+// Shears.
+
+//@on entity_shear org/bukkit/event/player/PlayerShearEntityEvent
+pub fn sheared(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, PLAYER_SHEAR_ENTITY_EVENT) else return
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    vm.put_r(event, 2, entity)
+    let item = item_in(mut vm, e, "item")
+    vm.put_r(event, 3, item)
+    let hand = hand_in(mut vm, e)
+    vm.put_r(event, 4, hand)
+    tell_of_drops(mut vm, e, event, 5, mut reply)
+}
+
+//@on dispenser_shear org/bukkit/event/block/BlockShearEntityEvent
+pub fn sheared_by_block(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let entity = entity_in(mut vm, e, "entity")
+    let block = block_there(mut vm, e)
+    if entity == NULL or block == NULL { return }
+    let event = new_event(mut vm, BLOCK_SHEAR_ENTITY_EVENT, block)
+    vm.put_r(event, 2, entity)
+    let tool = item_in(mut vm, e, "item")
+    vm.put_r(event, 3, tool)
+    tell_of_drops(mut vm, e, event, 4, mut reply)
+}
+
+// Tells of the shears `event` with what comes off at `at`, and says what a plugin left of that.
+fn tell_of_drops(vm: mut Vm, e: Happening, event: Ref, at: usize, reply: mut Reply) {
+    let had = listed_tags(e.tag("items"))
+    var drops = items_of(mut vm, had)
+    // A dispenser's can be set but not changed.
+    if vm.class_at(event) == BLOCK_SHEAR_ENTITY_EVENT {
+        if let ok(fixed) = unmodifiable_list(mut vm, drops) { drops = fixed }
+    }
+    vm.put_r(event, at, drops)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let left = vm.peek_r(event, at)
+    say_loot(mut vm, mut reply, left, had)
+}
+
+// Beds.
+
+/// `jrt.beds` has getting in.
+//@on player_bed org/bukkit/event/player/PlayerBedLeaveEvent
+pub fn got_up(vm: mut Vm, e: Happening) {
+    if (e.text("what") ?? "") != "leave" { return }
+    let event = about(mut vm, e, PLAYER_BED_LEAVE_EVENT) else return
+    let bed = block_there(mut vm, e)
+    vm.put_r(event, 2, bed)
+    _ = tell(mut vm, event)
+}

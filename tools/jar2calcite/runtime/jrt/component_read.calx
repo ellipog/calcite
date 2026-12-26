@@ -1,0 +1,594 @@
+module jrt.component_read
+
+import jrt.base.{NULL, Thrown}
+import jrt.classes.{MATERIAL}
+import jrt.component_forms.{only}
+import jrt.enums_bukkit.{find_constant}
+import jrt.gson_reader.{Fault, Reader, is_number}
+import jrt.items.{first_line}
+import jrt.legacy.{text_json}
+import jrt.stack.{flag, text_in, whole}
+import jrt.text_tags.{json_tag, settled, unwrapped}
+import jrt.vm.{Vm}
+import std.json.{Json}
+import std.nbt.{Tag, parse_snbt}
+
+// A text component of a configuration. Paper takes any text for one there: JSON as Minecraft's own
+// reader takes it, which doesn't mind much, and what's no component as text with `§` codes in it.
+
+const DEEPEST: i32 = 255
+const COLORS: str = "black dark_blue dark_green dark_aqua dark_red dark_purple gold gray dark_gray blue green aqua red light_purple yellow white"
+/// How a component looks that's either so or not.
+const LOOKS: [str; 5] = ["bold", "italic", "underlined", "strikethrough", "obfuscated"]
+
+/// The component a text is, as Minecraft itself would write it. A name or a line of lore ends where the
+/// first line of its text does.
+pub fn loose_component(vm: mut Vm, text: String, is_line: bool) -> Tag ! Thrown {
+    if let t = json_component(mut vm, text) {
+        return t
+    }
+    let read = try text_json(mut vm, if is_line { first_line(text) } else { text.copy() })
+    return settled(json_tag(read))
+}
+
+/// The component a text is in JSON, or `none`.
+pub fn json_component(vm: mut Vm, text: String) -> Tag? {
+    let json = loose_json(text) else return none
+    let ok(t) = component(json) else return none
+    return if shows_items(mut vm, t) { some(settled(t)) } else { none }
+}
+
+/// A component as someone's SNBT has it, the way Minecraft itself would write it. What's none stays as it is.
+pub fn whole_component(vm: mut Vm, t: Tag) -> Tag {
+    let ok(made) = component(json_of("", t)) else return t.copy()
+    return if shows_items(mut vm, made) { settled(made) } else { t.copy() }
+}
+
+/// SNBT as what JSON has of it. What a component keeps as it is comes as its text under no name.
+fn json_of(name: String, t: Tag) -> Json {
+    if name == "components" or name == "payload" or name == "dialog" {
+        return keeping(t)
+    }
+    let is_flag = name == "hat" or name == "interpret" or name == "plain" or LOOKS[..].any(|look| look == name)
+    return match t {
+        String(text) => Json.Str(text.copy()),
+        List(all) => Json.Array(all.map(|one| json_of(name, unwrapped(one)))),
+        IntArray(all) => Json.Array(all.map(|n| Json.Int(i64(n)))),
+        Compound(m) => {
+            var out: LinkedMap<String, Json> = LinkedMap()
+            for (key, one) in m {
+                out.insert(key.copy(), if key == "player" and one.as_str() == none { keeping(one) } else { json_of(key, one) })
+            }
+            Json.Object(out)
+        },
+        _ => if name == "with" {
+            keeping(t)
+        } else if is_flag {
+            Json.Bool(t.as_bool() ?? false)
+        } else if let n = t.as_int() {
+            Json.Int(n)
+        } else {
+            Json.Float(t.as_float() ?? 0.0)
+        },
+    }
+}
+
+fn keeping(t: Tag) -> Json {
+    var out: LinkedMap<String, Json> = LinkedMap()
+    out.insert("", Json.Str("{t}"))
+    return Json.Object(out)
+}
+
+/// What `json_of` kept as text, or `none`.
+fn kept_in(json: Json) -> Tag? {
+    let Object(m) = json else return none
+    if let Str(text) = m.find("") {
+        if let ok(t) = parse_snbt(text) {
+            return some(t)
+        }
+    }
+    return none
+}
+
+/// JSON in NBT.
+fn as_tag(json: Json) -> Tag {
+    return kept_in(json) ?? json_tag("{json}")
+}
+
+/// A number as NBT takes it from JSON: in as little as it fits in.
+fn number_tag(n: f64) -> Tag {
+    let least = i64.saturate(n)
+    if f64.nearest(least) != n {
+        return if f64(f32.nearest(n)) == n { Tag.Float(f32.nearest(n)) } else { Tag.Double(n) }
+    }
+    return whole_tag(least)
+}
+
+fn whole_tag(n: i64) -> Tag {
+    return if i64(i8.wrap(n)) == n {
+        Tag.Byte(i8.wrap(n))
+    } else if i64(i16.wrap(n)) == n {
+        Tag.Short(i16.wrap(n))
+    } else if i64(i32.wrap(n)) == n {
+        Tag.Int(i32.wrap(n))
+    } else {
+        Tag.Long(n)
+    }
+}
+
+/// Whether there is such an item for each one that a component shows.
+fn shows_items(vm: mut Vm, t: Tag) -> bool {
+    match t {
+        List(all) => {
+            for one in all {
+                if not shows_items(mut vm, one) {
+                    return false
+                }
+            }
+        },
+        Compound(m) => {
+            if text_in(m, "action") == some("show_item") {
+                let id = text_in(m, "id") ?? ""
+                return find_constant(mut vm, MATERIAL, id.trim_prefix("minecraft:").to_upper_root()) != NULL
+            }
+            for (_, one) in m {
+                if not shows_items(mut vm, one) {
+                    return false
+                }
+            }
+        },
+        _ => {},
+    }
+    return true
+}
+
+// JSON.
+
+/// What a text is in JSON to a reader that takes words without quotes and the like, or `none`.
+fn loose_json(text: String) -> Json? {
+    var r = Reader { text: text.copy() }
+    let ok(json) = read_value(mut r, 0) else return none
+    // A comment can be anywhere but here.
+    return if text[r.at..].trim() == "" { some(json) } else { none }
+}
+
+fn read_value(r: mut Reader, depth: i32) -> Json ! Fault {
+    let b = try r.next()
+    if b == b'"' or b == b'\'' {
+        return Json.Str(try r.quoted(b))
+    }
+    if b == b'\{' or b == b'[' {
+        if depth >= DEEPEST {
+            fail Fault.Bad("Nesting limit {DEEPEST} reached")
+        }
+        r.at += 1
+        return if b == b'[' { try read_array(mut r, depth) } else { try read_object(mut r, depth) }
+    }
+    let word = r.word()
+    if word.is_empty() {
+        fail Fault.Bad("Expected value")
+    }
+    return match word.to_lower_root() {
+        "null" => Json.Null,
+        "true" => Json.Bool(true),
+        "false" => Json.Bool(false),
+        _ => if not is_number(word) {
+            Json.Str(word)
+        } else if let n = i64.parse(word) {
+            Json.Int(n)
+        } else {
+            Json.Float(f64.parse(word) ?? 0.0)
+        },
+    }
+}
+
+/// What comes after a value: whether there's more.
+fn goes_on(r: mut Reader, end: u8) -> bool ! Fault {
+    let after = try r.next()
+    r.at += 1
+    if after != end and after != b',' and after != b';' {
+        fail Fault.Bad("Unterminated")
+    }
+    return after != end
+}
+
+fn read_array(r: mut Reader, depth: i32) -> Json ! Fault {
+    var out: List<Json> = []
+    loop {
+        let b = try r.next()
+        if b == b']' {
+            r.at += 1
+            // A comma at the end leaves a null after it.
+            if not out.is_empty() {
+                out.push(Json.Null)
+            }
+            return Json.Array(out)
+        }
+        if b == b',' or b == b';' {
+            r.at += 1
+            out.push(Json.Null)
+            continue
+        }
+        out.push(try read_value(mut r, depth + 1))
+        if not try goes_on(mut r, b']') {
+            return Json.Array(out)
+        }
+    }
+}
+
+fn read_object(r: mut Reader, depth: i32) -> Json ! Fault {
+    var out: LinkedMap<String, Json> = LinkedMap()
+    if (try r.next()) == b'\}' {
+        r.at += 1
+        return Json.Object(out)
+    }
+    loop {
+        let b = try r.next()
+        let key = if b == b'"' or b == b'\'' { try r.quoted(b) } else { r.word() }
+        let mid = try r.next()
+        r.at += 1
+        if mid == b'=' and r.peek() == b'>' {
+            r.at += 1
+        }
+        if (key.is_empty() and b != b'"' and b != b'\'') or (mid != b':' and mid != b'=') {
+            fail Fault.Bad("Expected ':'")
+        }
+        out.insert(key, try read_value(mut r, depth + 1))
+        if not try goes_on(mut r, b'\}') {
+            return Json.Object(out)
+        }
+    }
+}
+
+// Components.
+
+/// What's no component.
+struct Wrong {}
+
+/// A component's NBT. A field Minecraft doesn't know is left out.
+fn component(json: Json) -> Tag ! Wrong {
+    match json {
+        Str(text) => return Tag.String(text.copy()),
+        Array(_) => return Tag.List(try components(json)),
+        Object(m) => {
+            var out = try contents(m)
+            if let extra = field(m, "extra") {
+                out.insert("extra", Tag.List(try components(extra)))
+            }
+            try style(m, mut out)
+            return Tag.Compound(out)
+        },
+        _ => fail Wrong(),
+    }
+}
+
+/// One or more components.
+fn components(json: Json) -> List<Tag> ! Wrong {
+    let Array(all) = json else fail Wrong()
+    if all.is_empty() {
+        fail Wrong()
+    }
+    var out: List<Tag> = []
+    for one in all {
+        out.push(try component(one))
+    }
+    return out
+}
+
+/// A field. One that's null isn't there.
+fn field(m: LinkedMap<String, Json>, name: str) -> Json? {
+    let found = m.find(name) else return none
+    return if found.is_null() { none } else { some(found.copy()) }
+}
+
+fn text_field(m: LinkedMap<String, Json>, name: str) -> String? {
+    if let Str(text) = field(m, name) ?? Json.Null {
+        return some(text)
+    }
+    return none
+}
+
+fn needed(m: LinkedMap<String, Json>, name: str) -> String ! Wrong {
+    let text = text_field(m, name) else fail Wrong()
+    return text
+}
+
+/// A whole ID, or `none` for what can't be one.
+pub fn identifier(text: String) -> String? {
+    let (space, path) = whole(text).split_once(":") else return none
+    let is_plain = space.to_bytes().all(|b| in_id(b)) and path.to_bytes().all(|b| in_id(b) or b == b'/')
+    return if is_plain { some("{if space == "" { String("minecraft") } else { space.copy() }}:{path}") } else { none }
+}
+
+fn in_id(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'.' or b == b'-'
+}
+
+fn id_field(m: LinkedMap<String, Json>, name: str) -> String ! Wrong {
+    let id = identifier(try needed(m, name)) else fail Wrong()
+    return id
+}
+
+// What it is. The first of these that it has all of is what it is, unless it says so itself.
+fn contents(m: LinkedMap<String, Json>) -> LinkedMap<String, Tag> ! Wrong {
+    let kinds = ["text", "translatable", "keybind", "score", "selector", "nbt", "object"]
+    if field(m, "type") != none {
+        let named = try needed(m, "type")
+        let kind = kinds[..].find(|k| k == named) else fail Wrong()
+        return try contents_of(kind, m)
+    }
+    for kind in kinds {
+        if let ok(out) = contents_of(kind, m) {
+            return out
+        }
+    }
+    fail Wrong()
+}
+
+fn contents_of(kind: str, m: LinkedMap<String, Json>) -> LinkedMap<String, Tag> ! Wrong {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    match kind {
+        "text" | "keybind" => out.insert(String(kind), Tag.String(try needed(m, kind))),
+        "translatable" => {
+            out.insert("translate", Tag.String(try needed(m, "translate")))
+            if let text = text_field(m, "fallback") {
+                out.insert("fallback", Tag.String(text))
+            }
+            if let with = field(m, "with") {
+                let Array(all) = with else fail Wrong()
+                var given: List<Tag> = []
+                for one in all {
+                    given.push(match one {
+                        Int(n) => whole_tag(n),
+                        Float(n) => number_tag(n),
+                        Bool(yes) => flag(yes),
+                        _ => kept_in(one) ?? (try component(one)),
+                    })
+                }
+                if not given.is_empty() {
+                    out.insert("with", Tag.List(given))
+                }
+            }
+        },
+        "score" => {
+            let Object(of) = field(m, "score") ?? Json.Null else fail Wrong()
+            var score: LinkedMap<String, Tag> = LinkedMap()
+            for name in ["name", "objective"] {
+                score.insert(String(name), Tag.String(try needed(of, name)))
+            }
+            out.insert("score", Tag.Compound(score))
+        },
+        "selector" => {
+            let text = try needed(m, "selector")
+            if not is_selector(text) {
+                fail Wrong()
+            }
+            out.insert("selector", Tag.String(text))
+            if let separator = field(m, "separator") {
+                out.insert("separator", settled(try component(separator)))
+            }
+        },
+        "nbt" => {
+            out.insert("nbt", Tag.String(try needed(m, "nbt")))
+            for name in ["interpret", "plain"] {
+                if field(m, name) == some(Json.Bool(true)) {
+                    out.insert(String(name), flag(true))
+                }
+            }
+            if let separator = field(m, "separator") {
+                if let ok(t) = component(separator) {
+                    out.insert("separator", settled(t))
+                }
+            }
+            let sources = ["entity", "block", "storage"]
+            let named = text_field(m, "source")
+            let source = sources[..].find(|s| if let name = named { s == name } else { text_field(m, s) != none }) else fail Wrong()
+            let from = if source == "storage" { try id_field(m, source) } else { try needed(m, source) }
+            out.insert(String(source), Tag.String(from))
+        },
+        _ => {
+            if let player = if text_field(m, "sprite") == none { field(m, "player") } else { none } {
+                out.insert("player", match player {
+                    Str(name) => only("name", Tag.String(name.copy())),
+                    Object(_) => as_tag(player),
+                    _ => fail Wrong(),
+                })
+                if field(m, "hat") == some(Json.Bool(false)) {
+                    out.insert("hat", flag(false))
+                }
+            } else {
+                out.insert("sprite", Tag.String(try id_field(m, "sprite")))
+                if field(m, "atlas") != none {
+                    let atlas = try id_field(m, "atlas")
+                    if atlas != "minecraft:blocks" {
+                        out.insert("atlas", Tag.String(atlas))
+                    }
+                }
+            }
+            if let fallback = field(m, "fallback") {
+                out.insert("fallback", settled(try component(fallback)))
+            }
+        },
+    }
+    return out
+}
+
+/// Whether a text can name entities: a name, a UUID or `@` with a letter and what's in brackets.
+fn is_selector(text: String) -> bool {
+    if not text.starts_with("@") {
+        return not text.is_empty() and not text.contains(" ") and (text.utf16_len() <= 16 or text.len() == 36)
+    }
+    if text.len() < 2 or not "aeprsn".contains(text[1..2]) {
+        return false
+    }
+    return text.len() == 2 or (text[2..].starts_with("[") and text.ends_with("]"))
+}
+
+// How it looks and what it does.
+fn style(m: LinkedMap<String, Json>, out: mut LinkedMap<String, Tag>) ! Wrong {
+    if field(m, "color") != none {
+        out.insert("color", Tag.String(try color(try needed(m, "color"))))
+    }
+    if let shadow = field(m, "shadow_color") {
+        out.insert("shadow_color", Tag.Int(match shadow {
+            Int(n) => i32.wrap(n),
+            Float(n) => i32.saturate(n),
+            _ => try mixed(shadow),
+        }))
+    }
+    for name in LOOKS {
+        if let is_so = field(m, name) {
+            let Bool(yes) = is_so else fail Wrong()
+            out.insert(String(name), flag(yes))
+        }
+    }
+    if let event = field(m, "click_event") {
+        out.insert("click_event", try click(event))
+    }
+    if let event = field(m, "hover_event") {
+        out.insert("hover_event", try hover(event))
+    }
+    if field(m, "insertion") != none {
+        out.insert("insertion", Tag.String(try needed(m, "insertion")))
+    }
+    if field(m, "font") != none {
+        out.insert("font", Tag.String(try id_field(m, "font")))
+    }
+}
+
+/// A colour's name, or its number in capitals.
+fn color(text: String) -> String ! Wrong {
+    if not text.starts_with("#") {
+        if not COLORS.split(" ").contains(text) {
+            fail Wrong()
+        }
+        return text.copy()
+    }
+    let n = i64.parse_radix(text[1..], 16) ?? -1
+    if n < 0 or n > 0xFFFFFF {
+        fail Wrong()
+    }
+    return "#{n:06X}"
+}
+
+/// Red, green, blue and how solid, each up to 1, as one number.
+fn mixed(json: Json) -> i32 ! Wrong {
+    let Array(all) = json else fail Wrong()
+    var parts: List<i32> = []
+    for one in all {
+        let part = match one {
+            Int(n) => f32.nearest(n),
+            Float(n) => f32.nearest(n),
+            _ => fail Wrong(),
+        }
+        parts.push(i32.saturate((part * 255.0).floor()) & 0xFF)
+    }
+    if parts.len() != 4 {
+        fail Wrong()
+    }
+    return (parts[3] << 24) | (parts[0] << 16) | (parts[1] << 8) | parts[2]
+}
+
+fn click(json: Json) -> Tag ! Wrong {
+    let Object(m) = json else fail Wrong()
+    let does = try needed(m, "action")
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert("action", Tag.String(does.copy()))
+    match does {
+        "run_command" | "suggest_command" => {
+            let text = try needed(m, "command")
+            // What a player couldn't type.
+            if text.contains("§") or text.to_bytes().any(|b| b < b' ' or b == 0x7F) {
+                fail Wrong()
+            }
+            out.insert("command", Tag.String(text))
+        },
+        "copy_to_clipboard" => out.insert("value", Tag.String(try needed(m, "value"))),
+        "open_url" => {
+            let text = try needed(m, "url")
+            let start = text.to_lower_root()
+            let is_web = start.starts_with("http://") or start.starts_with("https://")
+            if not is_web or text.to_bytes().any(|b| b <= b' ' or "\"<>\\^`\{|\}".to_bytes().contains(b)) {
+                fail Wrong()
+            }
+            out.insert("url", Tag.String(text))
+        },
+        "change_page" => {
+            let Int(n) = field(m, "page") ?? Json.Null else fail Wrong()
+            if n < 1 {
+                fail Wrong()
+            }
+            out.insert("page", Tag.Int(i32.wrap(n)))
+        },
+        "show_dialog" => {
+            let dialog = field(m, "dialog") else fail Wrong()
+            out.insert("dialog", as_tag(dialog))
+        },
+        "custom" => {
+            out.insert("id", Tag.String(try id_field(m, "id")))
+            if let payload = field(m, "payload") {
+                out.insert("payload", as_tag(payload))
+            }
+        },
+        _ => fail Wrong(),
+    }
+    return Tag.Compound(out)
+}
+
+fn hover(json: Json) -> Tag ! Wrong {
+    let Object(m) = json else fail Wrong()
+    let does = try needed(m, "action")
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert("action", Tag.String(does.copy()))
+    match does {
+        "show_text" => out.insert("value", settled(try component(field(m, "value") ?? Json.Null))),
+        "show_item" => {
+            out.insert("id", Tag.String(try id_field(m, "id")))
+            if let Int(n) = field(m, "count") ?? Json.Null {
+                if n != 1 {
+                    out.insert("count", Tag.Int(i32.wrap(n)))
+                }
+            }
+            if let parts = field(m, "components") {
+                out.insert("components", as_tag(parts))
+            }
+        },
+        "show_entity" => {
+            out.insert("id", Tag.String(try id_field(m, "id")))
+            out.insert("uuid", try four(field(m, "uuid") ?? Json.Null))
+            if let name = field(m, "name") {
+                out.insert("name", settled(try component(name)))
+            }
+        },
+        _ => fail Wrong(),
+    }
+    return Tag.Compound(out)
+}
+
+/// A UUID as four numbers, from those or from its text.
+fn four(json: Json) -> Tag ! Wrong {
+    var out: List<i32> = []
+    match json {
+        Array(all) => {
+            for one in all {
+                let Int(n) = one else fail Wrong()
+                out.push(i32.wrap(n))
+            }
+        },
+        Str(text) => {
+            let hex = text.replace("-", "")
+            if hex.len() != 32 or text.split("-").len() != 5 {
+                fail Wrong()
+            }
+            for at in [0usize, 8, 16, 24] {
+                let part = i64.parse_radix(hex[at..at + 8], 16) else fail Wrong()
+                out.push(i32.wrap(part))
+            }
+        },
+        _ => fail Wrong(),
+    }
+    if out.len() != 4 {
+        fail Wrong()
+    }
+    return Tag.IntArray(out)
+}

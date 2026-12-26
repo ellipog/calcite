@@ -1,0 +1,1494 @@
+module jrt.plugins
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ENTITY_ADD_TO_WORLD_EVENT, ENTITY_REMOVE_FROM_WORLD_EVENT, ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_FACE, CLASS_CAST_EXCEPTION, CRAFT_SERVER, DUMMY_BUKKIT_PLUGIN_LOADER, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_PLUGIN_EXCEPTION, INVOCATION_TARGET_EXCEPTION, JAVA_PLUGIN, LINKED_HASH_MAP, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_POST_RESPAWN_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_RESPAWN_EVENT_RESPAWN_REASON, PLAYER_TELEPORT_END_GATEWAY_EVENT, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE, WORLD_INIT_EVENT, WORLD_LOAD_EVENT}
+import jrt.closed_connections.{quit}
+import jrt.command_map.{sync_commands}
+import jrt.commands.{CommandPlan, add_command, complete_line, find_command, new_command, owner_of as command_owner, run_line, say_waits}
+import jrt.enums_bukkit.{default_named, find_constant, known}
+import jrt.block_states.{get_state}
+import jrt.events.{CANCELLED, CAUSE, CLICK_POINT, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, is_heard, new_event, set_click_cancelled, starts_refused, takes_refusal, unregister_all_of}
+import jrt.game.{PLUGINS, add_to, all_plugins, array_of, component, jar_of, json_of, list_in, listed, log_thrown, plugin_of, plugin_with, set_listed}
+import jrt.outside.{Comeback, LineRan, Place, Uuid}
+import jrt.file_systems.{at_exit}
+import jrt.lang
+import jrt.lists.{fixed_list_with_nulls}
+import jrt.logging.{logger_name as name_of_logger, new_logger}
+import jrt.object.{box_bool, box_double, box_int, box_long, new_table, same, table_put, text_of}
+import jrt.plugin_events.{tell, tell_started, tell_started_again}
+import jrt.permissions.{add_permission, find_permission, new_permission, settle_defaults}
+import jrt.players.{Who, everyone, for_everybody, forget, player_ref, sender}
+import jrt.region_schedulers.{cancel_all as cancel_region_tasks}
+import jrt.scheduler.{cancel_all, has_workers, owners_at_it}
+import jrt.jobs.{run_due, see_out}
+import jrt.services
+import jrt.system.{run_hooks}
+import jrt.throwable.{init_both}
+import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_FOLDER, PLUGIN_LOGGER, PLUGIN_NAME, ALL_LEVELS, Vm, int}
+import jrt.worlds.{location_at, new_block, place_at, world_ref}
+import std.yaml.{Yaml, parse}
+
+// The plugin: its description, turning it on and off, and what the generated main module calls. The
+// functions under "What the server calls" take and give plain Calx types, and none of them fails: an
+// exception that would reach Paper is logged as Paper logs it.
+
+/// Whether a plugin is enabled.
+const ENABLED: usize = 0
+
+// The places in a `PluginDescriptionFile`.
+pub const NAME: usize = 0
+pub const VERSION: usize = 1
+pub const MAIN: usize = 2
+pub const ABOUT: usize = 3
+pub const AUTHORS: usize = 4
+pub const WEBSITE: usize = 5
+pub const PREFIX: usize = 6
+pub const API_VERSION: usize = 7
+pub const DEPENDS: usize = 8
+pub const SOFT_DEPENDS: usize = 9
+pub const LOADS_BEFORE: usize = 10
+pub const CONTRIBUTORS: usize = 11
+pub const MADE_PERMISSIONS: usize = 12
+pub const PROVIDES: usize = 13
+pub const OWN_COMMANDS: usize = 14
+pub const LIBRARIES: usize = 15
+/// When it loads, the `PermissionDefault` of its permissions and what it's aware of, each as the text in the
+/// file or null.
+pub const LOADS_AT: usize = 16
+pub const USUAL_DEFAULT: usize = 17
+pub const AWARE_OF: usize = 18
+pub const RAW_NAME: usize = 19
+
+// plugin.yml.
+
+/// Paper's own description file, which it takes over `plugin.yml` where a jar has both.
+const PAPER_FILE: str = "paper-plugin.yml"
+
+// The description in the jar a plugin is from, and whether it's Paper's.
+fn plugin_yml(vm: mut Vm, plugin: Ref) -> (Yaml, bool) ! Thrown {
+    let jar = jar_of(vm, plugin)
+    return try yml_in(mut vm, jar)
+}
+
+/// What a plugin's own file says, and whether it's Paper's kind.
+pub fn yml_in(vm: mut Vm, jar: i32) -> (Yaml, bool) ! Thrown {
+    var file = PAPER_FILE
+    var bytes = vm.file_in(jar, file)
+    if bytes == none {
+        file = "plugin.yml"
+        bytes = vm.file_in(jar, file)
+    }
+    let found = bytes else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Jar does not contain plugin.yml")
+    // The tag of an old plugin's `awareness`, which PyYAML's reading has no place for.
+    match parse((String.from_utf8(found.copy()) ?? "").replace("!@UTF8", "UTF8")) {
+        ok(y) => return (y, file == PAPER_FILE),
+        err(e) => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Invalid {file}: {e}"),
+    }
+}
+
+// A value as text, a number too: `version: 1.0` is the text `1.0`.
+fn shown(v: Yaml) -> String? {
+    return match v {
+        Null | Seq(_) | Map(_) => none,
+        Str(s) => some(s.copy()),
+        Float(f) => some("{f}"),
+        Bool(b) => some("{b}"),
+        Int(n) => some("{n}"),
+        _ => some("{v}"),
+    }
+}
+
+/// The description of plugin `number`, before there is one.
+pub fn description_in(vm: mut Vm, number: i32) -> Ref ! Thrown {
+    let (y, _) = try yml_in(mut vm, number)
+    return try new_description(mut vm, y)
+}
+
+/// What the plugin that `about` describes is called in the log.
+pub fn log_name(vm: Vm, about: Ref) -> String ! Thrown {
+    let prefix = vm.peek_r(about, PREFIX)
+    return try vm.text(if prefix == NULL { vm.peek_r(about, NAME) } else { prefix })
+}
+
+fn text_at(y: Yaml, key: str) -> String? {
+    return if let v = y.get(key) { shown(v) } else { none }
+}
+
+/// A list of texts, or one text as a list of it.
+pub fn texts_at(y: Yaml, key: String) -> List<String> {
+    let v = y.get(key) else return []
+    if let one = shown(v) {
+        return [one]
+    }
+    var out: List<String> = []
+    var i: usize = 0
+    while let item = v.at(i) {
+        if let t = shown(item) {
+            out.push(t)
+        }
+        i += 1
+    }
+    return out
+}
+
+fn new_description(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
+    let o = vm.new_object(PLUGIN_DESCRIPTION_FILE)
+    for (at, key) in [(NAME, "name"), (RAW_NAME, "name"), (VERSION, "version"), (MAIN, "main"), (ABOUT, "description"), (WEBSITE, "website"), (PREFIX, "prefix"), (API_VERSION, "api-version"), (LOADS_AT, "load"), (USUAL_DEFAULT, "default-permission")] {
+        if let t = text_at(y, key) {
+            let held = vm.new_text(if at == NAME { t.replace(" ", "_") } else { t })
+            vm.put_r(o, at, held)
+        }
+    }
+    for at in [NAME, VERSION, MAIN] {
+        if vm.peek_r(o, at) == NULL {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "plugin.yml needs a name, a version and a main class")
+        }
+    }
+    var authors = texts_at(y, "author")
+    authors.extend(texts_at(y, "authors"))
+    let who = fixed_texts(mut vm, authors)
+    vm.put_r(o, AUTHORS, who)
+    for (at, key) in [(DEPENDS, "depend"), (SOFT_DEPENDS, "softdepend"), (LOADS_BEFORE, "loadbefore"), (CONTRIBUTORS, "contributors"), (PROVIDES, "provides"), (LIBRARIES, "libraries"), (AWARE_OF, "awareness")] {
+        let held = fixed_texts(mut vm, texts_at(y, key).map(|t| if [DEPENDS, SOFT_DEPENDS, LOADS_BEFORE, PROVIDES].contains(at) { t.replace(" ", "_") } else { t.copy() }))
+        vm.put_r(o, at, held)
+    }
+    let made = try new_permissions(mut vm, y)
+    vm.put_r(o, MADE_PERMISSIONS, made)
+    let commands = try new_commands(mut vm, y)
+    vm.put_r(o, OWN_COMMANDS, commands)
+    return o
+}
+
+/// A list of texts that can't be changed.
+pub fn fixed_texts(vm: mut Vm, texts: List<String>) -> Ref {
+    var all: List<Ref> = []
+    for t in texts {
+        let o = vm.new_text(t.copy())
+        all.push(o)
+    }
+    return fixed_list_with_nulls(mut vm, all)
+}
+
+// A setting of a command's as Paper has it: a number stays a number, and what has no value isn't there.
+fn setting(vm: mut Vm, v: Yaml) -> Ref ! Thrown {
+    return match v {
+        Null => NULL,
+        Bool(b) => box_bool(mut vm, b),
+        Float(f) => box_double(mut vm, f),
+        Int(n) => if n >= i64(i32.MIN) and n <= i64(i32.MAX) { box_int(mut vm, i32.wrap(n)) } else { box_long(mut vm, n) },
+        Seq(all) => {
+            var out: List<Ref> = []
+            for one in all {
+                let o = try setting(mut vm, one)
+                if o != NULL {
+                    out.push(o)
+                }
+            }
+            fixed_list_with_nulls(mut vm, out)
+        },
+        Map(all) => {
+            let out = new_table(mut vm, LINKED_HASH_MAP, true)
+            for (key, about) in all {
+                let word = try setting(mut vm, key)
+                let held = try setting(mut vm, about)
+                _ = try table_put(mut vm, out, word, held)
+            }
+            out
+        },
+        _ => vm.new_text(shown(v) ?? ""),
+    }
+}
+
+// The commands in it: each one's settings.
+fn new_commands(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_MAP, true)
+    if let Map(all) = y.get("commands") ?? Yaml.Null {
+        for (key, about) in all {
+            let one = new_table(mut vm, LINKED_HASH_MAP, true)
+            if let Map(settings) = about {
+                for (name, value) in settings {
+                    let held = try setting(mut vm, value)
+                    if held != NULL {
+                        let named = vm.new_text(shown(name) ?? "null")
+                        _ = try table_put(mut vm, one, named, held)
+                    }
+                }
+            }
+            let called = vm.new_text(shown(key) ?? "null")
+            _ = try table_put(mut vm, out, called, one)
+        }
+    }
+    return out
+}
+
+fn new_permissions(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
+    var usual = default_named(mut vm, text_at(y, "default-permission") ?? "op")
+    if usual == NULL {
+        usual = known(mut vm, PERMISSION_DEFAULT, "OP")
+    }
+    var out: List<Ref> = []
+    if let Map(all) = y.get("permissions") ?? Yaml.Null {
+        for (key, about) in all {
+            let name = shown(key) ?? "null"
+            // One that's wrong is left out.
+            if let err(e) = read_permission(mut vm, name, about, usual, mut out) {
+                log_thrown(mut vm, "ERROR", "Permission node '{name}' in plugin description file for {text_at(y, "name") ?? ""} v{text_at(y, "version") ?? ""} is invalid", e)
+            }
+        }
+    }
+    return fixed_list_with_nulls(mut vm, out)
+}
+
+// One permission, after those written out under its children. Paper's words for what's wrong with one, as its log
+// had them.
+fn read_permission(vm: mut Vm, name: String, about: Yaml, usual: Ref, out: mut List<Ref>) ! Thrown {
+    if about.is_null() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Data cannot be null")
+    }
+    let Map(_) = about else fail vm.raise(CLASS_CAST_EXCEPTION, "{about.kind()} cannot be cast to class java.util.Map")
+    var fallback = usual
+    if let word = text_at(about, "default") {
+        fallback = default_named(mut vm, word)
+        if fallback == NULL {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'default' key contained unknown value")
+        }
+    }
+    var children: List<(String, bool)> = []
+    match about.get("children") ?? Yaml.Null {
+        Null => {},
+        Seq(_) => children = texts_at(about, "children").map(|c| (c.copy(), true)),
+        Map(given) => {
+            for (key, held) in given {
+                let child = shown(key) ?? "null"
+                match held {
+                    Bool(has) => children.push((child, has)),
+                    Map(_) => {
+                        try read_permission(mut vm, child, held, usual, mut out)
+                        children.push((child, true))
+                    },
+                    _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Child '{child}' contains invalid value"),
+                }
+            }
+        },
+        _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'children' key is of wrong type"),
+    }
+    let made = try new_permission(mut vm, name, text_at(about, "description") ?? "", fallback, children)
+    out.push(made)
+}
+
+// The commands `plugin.yml` has, and what's wrong with those that can't be.
+fn command_plans(y: Yaml) -> (List<CommandPlan>, List<String>) {
+    var out: List<CommandPlan> = []
+    var problems: List<String> = []
+    let plugin = (text_at(y, "name") ?? "").replace(" ", "_")
+    if let Map(all) = y.get("commands") ?? Yaml.Null {
+        for (key, about) in all {
+            let name = shown(key) ?? "null"
+            if name.contains(":") {
+                problems.push("Could not load command {name} for plugin {plugin}: Illegal Characters")
+                continue
+            }
+            var aliases: List<String> = []
+            for a in texts_at(about, "aliases") {
+                if a.contains(":") {
+                    problems.push("Could not load alias {a} for plugin {plugin}: Illegal Characters")
+                } else {
+                    aliases.push(a.copy())
+                }
+            }
+            out.push(CommandPlan { name: name, aliases: aliases, usage: text_at(about, "usage") ?? "", about: text_at(about, "description") ?? "", permission: text_at(about, "permission"), permission_message: text_at(about, "permission-message") })
+        }
+    }
+    return (out, problems)
+}
+
+// `JavaPlugin`. `getConfig` and the others that read and write files are in the part for those.
+
+/// What a jar's second plugin ends with.
+pub fn made_before(vm: mut Vm) -> Thrown {
+    let first = vm.new_throwable(ILLEGAL_STATE_EXCEPTION, "Initial initialization")
+    let e = vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION)
+    let words = vm.new_text("Plugin already initialized!")
+    init_both(mut vm, e, words, first)
+    return Thrown.Ex(e)
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.<init>()V
+pub fn init(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    // Paper's class loader fills these in from here too, so a plugin's own constructor can use them.
+    let number = jar_of(vm, this)
+    if all_plugins(mut vm).any(|p| jar_of(vm, p) == number) {
+        fail made_before(mut vm)
+    }
+    var about = if let given = vm.boot_about { given(mut vm, number) } else { NULL }
+    if about == NULL {
+        about = try description_in(mut vm, number)
+    }
+    let name = vm.peek_r(about, NAME)
+    vm.put_r(this, PLUGIN_NAME, name)
+    vm.put_r(this, PLUGIN_DESCRIPTION, about)
+    let folder = vm.new_object(FILE)
+    let called = try vm.text(name)
+    let path = vm.new_text("plugins/{called}")
+    vm.put_r(folder, 0, path)
+    vm.put_r(this, PLUGIN_FOLDER, folder)
+    let logger_name = try log_name(vm, about)
+    let logger = new_logger(mut vm, logger_name)
+    vm.put_r(this, PLUGIN_LOGGER, logger)
+    let all = list_in(mut vm, PLUGINS)
+    add_to(mut vm, all, this)
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.getName()Ljava/lang/String;
+//@ org/bukkit/plugin/Plugin.getName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PLUGIN_NAME)
+}
+
+//@ org/bukkit/plugin/Plugin.getLogger()Ljava/util/logging/Logger;
+pub fn get_logger(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PLUGIN_LOGGER)
+}
+
+//@ org/bukkit/plugin/Plugin.getDescription()Lorg/bukkit/plugin/PluginDescriptionFile;
+//@ org/bukkit/plugin/Plugin.getPluginMeta()Lio/papermc/paper/plugin/configuration/PluginMeta;
+pub fn get_description(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PLUGIN_DESCRIPTION)
+}
+
+//@ org/bukkit/plugin/Plugin.getPluginLoader()Lorg/bukkit/plugin/PluginLoader;
+pub fn plugin_loader(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(DUMMY_BUKKIT_PLUGIN_LOADER)
+}
+
+//@ org/bukkit/plugin/Plugin.getServer()Lorg/bukkit/Server;
+pub fn get_server(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(CRAFT_SERVER)
+}
+
+//@ org/bukkit/plugin/Plugin.isEnabled()Z
+pub fn is_enabled(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, ENABLED)) != 0
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.getCommand(Ljava/lang/String;)Lorg/bukkit/command/PluginCommand;
+pub fn get_command(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let wanted = try vm.text(name)
+    let found = find_command(mut vm, wanted)
+    if found == NULL or command_owner(vm, found) == this {
+        return found
+    }
+    // Another plugin has it by that name, and this one's is only there with its own before it.
+    let own_name = try vm.text(vm.peek_r(this, PLUGIN_NAME))
+    let own_one = find_command(mut vm, "{own_name.to_lower_root()}:{wanted}")
+    return if own_one != NULL and command_owner(vm, own_one) == this { own_one } else { NULL }
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.onLoad()V
+//@ org/bukkit/plugin/java/JavaPlugin.onEnable()V
+//@ org/bukkit/plugin/java/JavaPlugin.onDisable()V
+pub fn on_nothing(_this: Ref) {
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.onCommand(Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn on_command(_this: Ref, _who: Ref, _command: Ref, _label: Ref, _args: Ref) -> bool {
+    return false
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.onTabComplete(Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+pub fn on_tab_complete(_this: Ref, _who: Ref, _command: Ref, _label: Ref, _args: Ref) -> Ref {
+    return NULL
+}
+
+/// The generator a plugin has for a world by that name. One that makes worlds has its own in this one's place.
+//@ org/bukkit/plugin/java/JavaPlugin.getDefaultWorldGenerator(Ljava/lang/String;Ljava/lang/String;)Lorg/bukkit/generator/ChunkGenerator;
+//@ org/bukkit/plugin/java/JavaPlugin.getDefaultBiomeProvider(Ljava/lang/String;Ljava/lang/String;)Lorg/bukkit/generator/BiomeProvider;
+pub fn no_generator(_this: Ref, _world: Ref, _id: Ref) -> Ref {
+    return NULL
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.getPlugin(Ljava/lang/Class;)Lorg/bukkit/plugin/java/JavaPlugin;
+pub fn plugin_of_class(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    let wanted = try vm.get_i(class, 0)
+    let plugin = plugin_with(mut vm, wanted)
+    if plugin == NULL or not vm.is_a(plugin, wanted) {
+        fail not_provided(mut vm, wanted)
+    }
+    return plugin
+}
+
+fn not_provided(vm: mut Vm, class: i32) -> Thrown {
+    let name = vm.class_name(class)
+    // Its own plugin isn't made yet.
+    if vm.is_making and vm.source_of(class) >= 0 {
+        return vm.raise(ILLEGAL_STATE_EXCEPTION, "Cannot get plugin for class {name} from a static initializer")
+    }
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "class {name} is not provided by class org.bukkit.plugin.java.PluginClassLoader")
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.getProvidingPlugin(Ljava/lang/Class;)Lorg/bukkit/plugin/java/JavaPlugin;
+pub fn providing_plugin(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    let wanted = try vm.get_i(class, 0)
+    let plugin = plugin_with(mut vm, wanted)
+    if plugin == NULL {
+        fail not_provided(mut vm, wanted)
+    }
+    return plugin
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.equals(Ljava/lang/Object;)Z
+pub fn plugin_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, JAVA_PLUGIN) {
+        return false
+    }
+    let a = try vm.get_r(this, PLUGIN_NAME)
+    let b = vm.peek_r(other, PLUGIN_NAME)
+    return try same(mut vm, a, b)
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.hashCode()I
+pub fn plugin_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, PLUGIN_NAME))).java_hash()
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.toString()Ljava/lang/String;
+pub fn plugin_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let name = full_name(vm, this)
+    return vm.new_text(name)
+}
+
+// `PluginDescriptionFile`, and Paper's `PluginMeta`, which it is too.
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getName()Ljava/lang/String;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getName()Ljava/lang/String;
+pub fn meta_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+/// With its spaces, which `getName()` has as `_`.
+//@ org/bukkit/plugin/PluginDescriptionFile.getRawName()Ljava/lang/String;
+pub fn meta_raw_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RAW_NAME)
+}
+
+/// The plugin's name in small letters, which its own keys have.
+//@ io/papermc/paper/plugin/configuration/PluginMeta.namespace()Ljava/lang/String;
+pub fn meta_namespace(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try vm.get_r(this, NAME))
+    return vm.new_text(name.to_lower_root())
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getVersion()Ljava/lang/String;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getVersion()Ljava/lang/String;
+pub fn meta_version(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VERSION)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getMain()Ljava/lang/String;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getMainClass()Ljava/lang/String;
+pub fn meta_main(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MAIN)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getDescription()Ljava/lang/String;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getDescription()Ljava/lang/String;
+pub fn meta_about(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ABOUT)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getAuthors()Ljava/util/List;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getAuthors()Ljava/util/List;
+pub fn meta_authors(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, AUTHORS)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getContributors()Ljava/util/List;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getContributors()Ljava/util/List;
+pub fn meta_contributors(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CONTRIBUTORS)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getWebsite()Ljava/lang/String;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getWebsite()Ljava/lang/String;
+pub fn meta_website(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, WEBSITE)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getPrefix()Ljava/lang/String;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getLoggerPrefix()Ljava/lang/String;
+pub fn meta_prefix(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PREFIX)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getAPIVersion()Ljava/lang/String;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getAPIVersion()Ljava/lang/String;
+pub fn meta_api_version(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, API_VERSION)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getDepend()Ljava/util/List;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getPluginDependencies()Ljava/util/List;
+pub fn meta_depends(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, DEPENDS)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getSoftDepend()Ljava/util/List;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getPluginSoftDependencies()Ljava/util/List;
+//@ org/bukkit/plugin/PluginDescriptionFile.softDepend:Ljava/util/List;
+pub fn meta_soft_depends(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SOFT_DEPENDS)
+}
+
+/// Libraries put a plugin whose classes they use in there by reflection, as adventure-platform does.
+//@ org/bukkit/plugin/PluginDescriptionFile.softDepend=:Ljava/util/List;
+pub fn set_soft_depends(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try vm.set_r(this, SOFT_DEPENDS, all)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getLoadBefore()Ljava/util/List;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getLoadBeforePlugins()Ljava/util/List;
+pub fn meta_loads_before(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LOADS_BEFORE)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getProvides()Ljava/util/List;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getProvidedPlugins()Ljava/util/List;
+pub fn meta_provides(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PROVIDES)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getPermissions()Ljava/util/List;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getPermissions()Ljava/util/List;
+pub fn meta_permissions(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MADE_PERMISSIONS)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getCommands()Ljava/util/Map;
+pub fn meta_commands(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWN_COMMANDS)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getFullName()Ljava/lang/String;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getDisplayName()Ljava/lang/String;
+pub fn meta_full_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try vm.get_r(this, NAME))
+    let version = vm.peek_r(this, VERSION)
+    let said = if version == NULL { String("null") } else { try vm.text(version) }
+    return vm.new_text("{name} v{said}")
+}
+
+// `System.out` and `System.err`, as recorded from a running Paper 26.4.1. A String's `println` gets the
+// plugin's name and the stream's, and a warning after the first. A warning comes again with the 200th
+// such line after the last one, or the first that's over five minutes after it: the recording has none
+// at 300 seconds and one at 320. Both streams share the count. Everything else that's printed goes to
+// the log as it is, which `jrt.lang` does.
+
+const WARNED_FOR: i64 = 300000
+const LINES_A_WARNING: i64 = 200
+
+//@ calcite/LogStream.println(Ljava/lang/String;)V
+pub fn println_text(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
+    try vm.not_null(this)
+    let plugin = plugin_of(mut vm)
+    if plugin == NULL {
+        try lang.println_object(mut vm, this, o)
+        return
+    }
+    let text = if o == NULL { String("null") } else { try vm.text(o) }
+    let name = try vm.text(try name_of_logger(vm, vm.peek_r(plugin, PLUGIN_LOGGER)))
+    let (level, stream) = if vm.peek_i(this, 0) == 1 { ("ERROR", "STDERR") } else { ("INFO", "STDOUT") }
+    vm.host.log(level, "[{name}] [{stream}] {text}")
+    let kept = lang.first_out(mut vm)
+    let now = vm.host.now_millis()
+    let warned_at = vm.peek_l(kept, 2)
+    let lines = vm.peek_l(kept, 1) + 1
+    if warned_at != 0 and lines < LINES_A_WARNING and now - warned_at <= WARNED_FOR {
+        vm.put_l(kept, 1, lines)
+        return
+    }
+    vm.put_l(kept, 1, 0)
+    vm.put_l(kept, 2, now)
+    try nag(mut vm, plugin, "WARN", "their usage of System.out/err.print. Please use your plugin's logger instead (JavaPlugin#getLogger).")
+}
+
+// Names the plugin's authors in the log, as Paper does where a plugin should do something another way.
+fn nag(vm: mut Vm, plugin: Ref, level: str, about: str) ! Thrown {
+    let meta = vm.peek_r(plugin, PLUGIN_DESCRIPTION)
+    let listed_authors = try vm.get_r(meta, AUTHORS)
+    let authors = try text_of(mut vm, listed_authors)
+    let full = full_name(vm, plugin)
+    vm.host.log(level, "Nag author(s): '{authors}' of '{full}' about {about}")
+}
+
+// `PluginManager`. The plugins there are are those converted together: another one is on the other side
+// of a wall.
+
+/// The one plugin manager.
+pub fn manager(vm: mut Vm) -> Ref {
+    return vm.single(SIMPLE_PLUGIN_MANAGER)
+}
+
+//@ org/bukkit/plugin/PluginManager.getPlugin(Ljava/lang/String;)Lorg/bukkit/plugin/Plugin;
+pub fn plugin_named(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        return NULL
+    }
+    let wanted = (try vm.text(name)).replace(" ", "_").to_lower_root()
+    let all = all_plugins(mut vm)
+    for p in all {
+        if (try vm.text(vm.peek_r(p, PLUGIN_NAME))).to_lower_root() == wanted {
+            return p
+        }
+    }
+    // One that says it stands in for the plugin of that name.
+    for p in all {
+        let others = listed(vm, vm.peek_r(vm.peek_r(p, PLUGIN_DESCRIPTION), PROVIDES))
+        for o in others {
+            if (try vm.text(o)).replace(" ", "_").to_lower_root() == wanted {
+                return p
+            }
+        }
+    }
+    return NULL
+}
+
+//@ org/bukkit/plugin/PluginManager.getPlugins()[Lorg/bukkit/plugin/Plugin;
+pub fn get_plugins(vm: mut Vm, _this: Ref) -> Ref {
+    let all = all_plugins(mut vm)
+    return array_of(mut vm, "org/bukkit/plugin/Plugin", all)
+}
+
+//@ org/bukkit/plugin/PluginManager.isPluginEnabled(Ljava/lang/String;)Z
+pub fn is_named_enabled(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    let plugin = try plugin_named(mut vm, this, name)
+    return plugin != NULL and vm.peek_i(plugin, ENABLED) != 0
+}
+
+//@ org/bukkit/plugin/PluginManager.isPluginEnabled(Lorg/bukkit/plugin/Plugin;)Z
+pub fn is_plugin_enabled(vm: Vm, _this: Ref, plugin: Ref) -> bool {
+    return plugin != NULL and vm.peek_i(plugin, ENABLED) != 0
+}
+
+//@ org/bukkit/plugin/PluginManager.enablePlugin(Lorg/bukkit/plugin/Plugin;)V
+pub fn enable_plugin(vm: mut Vm, _this: Ref, plugin: Ref) ! Thrown {
+    try vm.not_null(plugin)
+    _ = enable(mut vm, plugin)
+}
+
+//@ org/bukkit/plugin/PluginManager.disablePlugins()V
+pub fn disable_plugins(vm: mut Vm, _this: Ref) {
+    var all = all_plugins(mut vm)
+    all.reverse()
+    for p in all {
+        disable(mut vm, p)
+    }
+}
+
+//@ org/bukkit/plugin/PluginManager.disablePlugin(Lorg/bukkit/plugin/Plugin;)V
+pub fn disable_plugin(vm: mut Vm, _this: Ref, plugin: Ref) ! Thrown {
+    try vm.not_null(plugin)
+    disable(mut vm, plugin)
+}
+
+// Turning it on and off.
+
+fn say(vm: mut Vm, plugin: Ref, text: String) {
+    let (logger, _) = names(vm, plugin)
+    vm.host.log("INFO", "[{logger}] {text}")
+}
+
+// What the plugin's logger is called, which is its `prefix` if it has one, and the plugin's own name.
+pub fn names(vm: Vm, plugin: Ref) -> (String, String) {
+    let logger = vm.peek_r(plugin, PLUGIN_LOGGER)
+    let shown_name = if let ok(n) = vm.text(vm.peek_r(logger, 0)) { n } else { String() }
+    let own_name = if let ok(n) = vm.text(vm.peek_r(plugin, PLUGIN_NAME)) { n } else { shown_name.copy() }
+    return (shown_name, own_name)
+}
+
+/// Makes each plugin with its one of `makers`, in the order they load, which their jars are in too.
+/// `folders` has the folders they have in `plugins/`, to name one by. One whose constructor throws isn't
+/// there, and the others are, those that depend on it too, as recorded from Paper 26.4.1. Says how many are.
+/// Their bootstrappers have all run before the first is made, and one whose own failed isn't.
+pub fn make_all(vm: mut Vm, makers: List<fn(mut Vm) -> Ref ! Thrown>, folders: List<str>) -> usize {
+    vm.worlds_there = some([])
+    vm.has_parts = makers.len() > 1
+    vm.is_making = true
+    vm.is_booting = true
+    for i in 0..vm.boots.len() {
+        let boot = vm.boots[i]
+        boot(mut vm)
+    }
+    if let after = vm.after_boots {
+        after(mut vm)
+    }
+    vm.is_booting = false
+    let all = list_in(mut vm, PLUGINS)
+    for (i, make) in makers.enumerate() {
+        let had = listed(vm, all)
+        if let ask = vm.boot_asks {
+            if ask(mut vm, i32.wrap(i), String(folders[i]), NULL) {
+                continue
+            }
+        }
+        vm.turn_to_new(String(folders[i]))
+        var thrown: Thrown? = none
+        if let err(e) = make(mut vm) { thrown = some(e) }
+        vm.turn_to_new("")
+        if let e = thrown {
+            set_listed(mut vm, all, had)
+            if e == Thrown.Exited {
+                continue
+            }
+            let why = vm.caught(e)
+            if let ask = vm.boot_asks {
+                if ask(mut vm, i32.wrap(i), String(folders[i]), why) {
+                    continue
+                }
+            }
+            let tried = vm.new_object(INVOCATION_TARGET_EXCEPTION)
+            init_both(mut vm, tried, NULL, why)
+            let main_class = if let ok(found) = yml_in(mut vm, i32.wrap(i)) { text_at(found.0, "main") ?? "" } else { "" }
+            let invalid = vm.new_object(INVALID_PLUGIN_EXCEPTION)
+            let text = vm.new_text("Exception initializing main class `{main_class}'")
+            init_both(mut vm, invalid, text, tried)
+            log_thrown(mut vm, "ERROR", "[ModernPluginLoadingStrategy] Could not load plugin '{folders[i]}.calcite' in folder 'plugins'", Thrown.Ex(invalid))
+        }
+    }
+    vm.is_making = false
+    return listed(vm, all).len()
+}
+
+/// Runs each plugin's `onLoad`, and once all have had theirs, registers their permissions and commands.
+pub fn load_all(vm: mut Vm) {
+    for p in all_plugins(mut vm) {
+        run_on_load(mut vm, p)
+    }
+    for p in in_turn(mut vm) {
+        take_in(mut vm, p)
+    }
+    sync(mut vm)
+}
+
+// Tells the server what's new of the plugins' permissions, which their commands go by, and then of those.
+fn sync(vm: mut Vm) {
+    if let err(e) = settle_defaults(mut vm) {
+        log_thrown(mut vm, "ERROR", "Could not work out who has the plugins' permissions", e)
+    }
+    sync_commands(mut vm)
+}
+
+// The plugins that say `load: STARTUP`, which Paper enables first, and the rest, each in the order they load.
+fn early_and_late(vm: mut Vm) -> (List<Ref>, List<Ref>) {
+    var early: List<Ref> = []
+    var late: List<Ref> = []
+    for p in all_plugins(mut vm) {
+        var is_early = false
+        if let ok(found) = plugin_yml(mut vm, p) {
+            is_early = (text_at(found.0, "load") ?? "").to_upper_root() == "STARTUP"
+        }
+        if is_early {
+            early.push(p)
+        } else {
+            late.push(p)
+        }
+    }
+    return (early, late)
+}
+
+fn in_turn(vm: mut Vm) -> List<Ref> {
+    let (early, late) = early_and_late(mut vm)
+    var all = early
+    all.extend(late)
+    return all
+}
+
+// Paper makes the worlds once the early plugins are enabled. They hear of each as it's made, when only those
+// before it are there, and of all again once they're loaded, with those they made meanwhile.
+fn bring_worlds(vm: mut Vm) {
+    for w in vm.host.loaded_worlds() {
+        if let there = mut vm.worlds_there { there.push(w.id.copy()) }
+        let world = world_ref(mut vm, w.id)
+        tell(mut vm, WORLD_INIT_EVENT, world)
+    }
+    let all: List<String> = vm.worlds_there.copy() ?? List<String>()
+    vm.worlds_there = none
+    for id in all {
+        let world = world_ref(mut vm, id)
+        tell(mut vm, WORLD_LOAD_EVENT, world)
+    }
+}
+
+/// Enables every plugin that isn't, as the server starts, and then says it has.
+pub fn enable_all(vm: mut Vm) {
+    enable_each(mut vm, false)
+    tell_started(mut vm)
+    sync(mut vm)
+}
+
+/// The same on a server that's running already, as after `/reload`. The worlds are all there.
+pub fn enable_again(vm: mut Vm) {
+    enable_each(mut vm, true)
+    tell_started_again(mut vm)
+    sync(mut vm)
+}
+
+fn enable_each(vm: mut Vm, again: bool) {
+    let (early, late) = early_and_late(mut vm)
+    vm.worlds_there = if again { none } else { some([]) }
+    for p in early {
+        _ = enable(mut vm, p)
+    }
+    if not again {
+        bring_worlds(mut vm)
+    }
+    for p in late {
+        _ = enable(mut vm, p)
+    }
+    for i in 0..vm.starters.len() {
+        let begin = vm.starters[i]
+        begin(mut vm)
+    }
+    vm.is_set_up = true
+}
+
+/// How long Paper 26.4.1 waited for an asynchronous task that didn't end as it stopped, and how long the
+/// threads went on after that, while it saved the smallest of worlds.
+const SEEN_OUT: i64 = 5000000000
+const SAVING: i64 = 200000000
+
+/// Disables every plugin as the server stops or puts them away, and lets their threads get done with what
+/// they're at, such as a player's row on its way to a database. Then come the threads they gave
+/// `Runtime.addShutdownHook`, which Java runs as it ends, so not when only one plugin is disabled.
+pub fn shut_down(vm: mut Vm) {
+    disable_all(mut vm)
+    see_out(mut vm, SEEN_OUT, has_workers)
+    for owner in owners_at_it(mut vm) {
+        if let err(e) = nag(mut vm, owner, "ERROR", "the following: This plugin is not properly shutting down its async tasks when it is being shut down. This task may throw errors during the final shutdown logs and might not complete before process dies.") {
+            let name = full_name(vm, owner)
+            log_thrown(mut vm, "ERROR", "Error occurred while disabling {name}", e)
+        }
+    }
+    see_out(mut vm, SAVING, any_wait)
+    run_hooks(mut vm)
+    say_waits(mut vm)
+}
+
+fn any_wait(vm: mut Vm) -> bool {
+    vm.touch()
+    return true
+}
+
+/// Disables every plugin, the last one to load first.
+pub fn disable_all(vm: mut Vm) {
+    var all = all_plugins(mut vm)
+    all.reverse()
+    for p in all {
+        // The server knows that it stops them, or tells of it itself.
+        if vm.peek_i(p, ENABLED) != 0 {
+            disable_in(mut vm, p)
+        }
+    }
+}
+
+/// Runs the plugin's `onLoad`, once its constructor is done, and then registers its permissions and
+/// commands. An `onLoad` that throws is logged, and the plugin is still enabled after. Paper
+/// registers them just before `onEnable`, but Calcite takes them only while a plugin loads. The
+/// plugin can't tell: neither is there yet in `onLoad`.
+pub fn load(vm: mut Vm, plugin: Ref) {
+    run_on_load(mut vm, plugin)
+    take_in(mut vm, plugin)
+    sync(mut vm)
+}
+
+// Whether it's a plugin that doesn't say which version of the API it's for, which Paper calls legacy.
+fn is_legacy(vm: mut Vm, plugin: Ref) -> bool {
+    if let ok((y, is_papers)) = plugin_yml(mut vm, plugin) {
+        return not is_papers and (y.get("api-version") ?? Yaml.Null) == Yaml.Null
+    }
+    return false
+}
+
+fn run_on_load(vm: mut Vm, plugin: Ref) {
+    let name = full_name(vm, plugin)
+    if is_legacy(mut vm, plugin) {
+        vm.host.log("WARN", "Legacy plugin {name} does not specify an api-version.")
+    }
+    say(mut vm, plugin, "Loading server plugin {name}")
+    let was = vm.turn_to(plugin)
+    var thrown: Thrown? = none
+    if let err(e) = (vm.hooks.on_load)(mut vm, plugin) { thrown = some(e) }
+    _ = vm.turn_to(was)
+    if let e = thrown {
+        // Recorded from Paper 26.4.1, which names the jar.
+        let (logger, file) = names(vm, plugin)
+        log_thrown(mut vm, "ERROR", "[{logger}] Error initializing plugin '{file}.calcite' in folder 'plugins' (Is it up to date?)", e)
+    }
+}
+
+fn take_in(vm: mut Vm, plugin: Ref) {
+    let name = full_name(vm, plugin)
+    if let err(e) = register(mut vm, plugin) {
+        log_thrown(mut vm, "ERROR", "Error occurred while registering the commands of {name}", e)
+    }
+}
+
+/// Runs the plugin's `onEnable`. If that throws, it's logged and the plugin is disabled again, as
+/// Paper does. Says whether it's enabled.
+pub fn enable(vm: mut Vm, plugin: Ref) -> bool {
+    if vm.peek_i(plugin, ENABLED) != 0 {
+        return true
+    }
+    let name = full_name(vm, plugin)
+    // Paper registers them now, and Calcite took them as the plugin loaded.
+    if let ok((y, is_papers)) = plugin_yml(mut vm, plugin) {
+        if not is_papers {
+            for line in command_plans(y).1 {
+                vm.host.log("ERROR", line)
+            }
+        }
+    }
+    let star = if is_legacy(mut vm, plugin) { "*" } else { "" }
+    say(mut vm, plugin, "Enabling {name}{star}")
+    vm.put_i(plugin, ENABLED, 1)
+    if let look = vm.look_at_guards {
+        look(mut vm, plugin, true)
+    }
+    let was = vm.turn_to(plugin)
+    var thrown: Thrown? = none
+    if let err(e) = (vm.hooks.on_enable)(mut vm, plugin) { thrown = some(e) }
+    _ = vm.turn_to(was)
+    if let e = thrown {
+        // One that told the server to stop is on until that disables it.
+        if e != Thrown.Exited {
+            log_thrown(mut vm, "ERROR", "Error occurred while enabling {name} (Is it up to date?)", e)
+            disable(mut vm, plugin)
+        }
+    } else {
+        tell(mut vm, PLUGIN_ENABLE_EVENT, plugin)
+    }
+    return vm.peek_i(plugin, ENABLED) != 0
+}
+
+fn register(vm: mut Vm, plugin: Ref) ! Thrown {
+    let about = vm.peek_r(plugin, PLUGIN_DESCRIPTION)
+    for p in listed(vm, vm.peek_r(about, MADE_PERMISSIONS)) {
+        let node = (try vm.text(vm.peek_r(p, 0))).to_lower_root()
+        if find_permission(mut vm, node) == NULL {
+            try add_permission(mut vm, p)
+        }
+    }
+    let (y, is_papers) = try plugin_yml(mut vm, plugin)
+    // Paper takes no commands from its own file.
+    if is_papers {
+        return
+    }
+    for plan in command_plans(y).0 {
+        try add_command(mut vm, plugin, plan)
+    }
+}
+
+/// The commands in a plugin's `plugin.yml`, made anew. What's wrong with the others is logged.
+pub fn parsed_commands(vm: mut Vm, plugin: Ref) -> List<Ref> ! Thrown {
+    let (y, is_papers) = try plugin_yml(mut vm, plugin)
+    if is_papers {
+        return []
+    }
+    let (plans, problems) = command_plans(y)
+    for line in problems {
+        vm.host.log("ERROR", line)
+    }
+    var out: List<Ref> = []
+    for plan in plans {
+        out.push(try new_command(mut vm, plugin, plan))
+    }
+    return out
+}
+
+/// Runs the plugin's `onDisable`, then takes away its tasks and listeners.
+pub fn disable(vm: mut Vm, plugin: Ref) {
+    if vm.peek_i(plugin, ENABLED) == 0 {
+        return
+    }
+    disable_in(mut vm, plugin)
+    // One that asks players to log in and goes off is the server's to tell of.
+    if let look = vm.look_at_guards {
+        look(mut vm, plugin, false)
+    }
+}
+
+fn disable_in(vm: mut Vm, plugin: Ref) {
+    let name = full_name(vm, plugin)
+    say(mut vm, plugin, "Disabling {name}")
+    tell(mut vm, PLUGIN_DISABLE_EVENT, plugin)
+    vm.put_i(plugin, ENABLED, 0)
+    let was = vm.turn_to(plugin)
+    var thrown: Thrown? = none
+    if let err(e) = (vm.hooks.on_disable)(mut vm, plugin) { thrown = some(e) }
+    _ = vm.turn_to(was)
+    if let e = thrown {
+        log_thrown(mut vm, "ERROR", "Error occurred while disabling {name}", e)
+    }
+    if let err(e) = cancel_all(mut vm, plugin) {
+        log_thrown(mut vm, "ERROR", "Error occurred while cancelling tasks for {name}", e)
+    }
+    if let err(e) = cancel_region_tasks(mut vm, plugin, -1) {
+        log_thrown(mut vm, "ERROR", "Error occurred while cancelling tasks for {name} (Is it up to date?)", e)
+    }
+    if let err(e) = services.unregister_all(mut vm, plugin) {
+        log_thrown(mut vm, "ERROR", "Error occurred while unregistering services for {name} (Is it up to date?)", e)
+    }
+    if let err(e) = unregister_all_of(mut vm, plugin) {
+        log_thrown(mut vm, "ERROR", "Error occurred while unregistering events for {name}", e)
+    }
+    at_exit(mut vm)
+    for i in 0..vm.leavers.len() {
+        let let_go = vm.leavers[i]
+        let_go(mut vm, plugin)
+    }
+}
+
+// What the server calls. Between two of these the machine may collect its garbage.
+
+/// Runs a line without its `/` that the server gives the plugin, `outer` the outermost command that runs, where
+/// that's another.
+pub fn run_command(vm: mut Vm, who: Who, line: String, outer: String = String()) -> LineRan {
+    let from = sender(mut vm, who)
+    return run_from(mut vm, from, line, if outer.is_empty() { line.copy() } else { outer.copy() })
+}
+
+/// The same for a sender's object.
+pub fn run_from(vm: mut Vm, from: Ref, line: String, outer: String) -> LineRan {
+    match run_line(mut vm, from, line, outer) {
+        ok(ran) => return ran,
+        err(e) => {
+            log_thrown(mut vm, "ERROR", "Command exception: /{outer}", e)
+            return LineRan.Done
+        },
+    }
+}
+
+/// The plugin's own turn in the queue of a command that runs.
+pub fn run_turn(vm: mut Vm, number: i64, outer: String) -> LineRan {
+    let run_it = vm.takes_turn else return LineRan.Done
+    match run_it(mut vm, number, outer) {
+        ok(ran) => return ran,
+        err(e) => {
+            log_thrown(mut vm, "ERROR", "Command exception: /{outer}", e)
+            return LineRan.Done
+        },
+    }
+}
+
+/// What completes a line without its `/`: the words that can take the last one's place.
+pub fn complete_command(vm: mut Vm, who: Who, line: String) -> List<String> {
+    let from = sender(mut vm, who)
+    match complete_line(mut vm, from, line) {
+        ok(all) => return all,
+        err(e) => {
+            log_thrown(mut vm, "ERROR", "Exception when completing /{line}", e)
+            return []
+        },
+    }
+}
+
+/// Runs what's due, Bukkit's tasks and then those of Java's own executors. Once a server tick.
+pub fn tick(vm: mut Vm) {
+    let now = vm.host.now_millis()
+    vm.ticks += 1
+    if not vm.dying.is_empty() {
+        take_dead(mut vm)
+    }
+    if not vm.came_back.is_empty() {
+        tell_back(mut vm)
+    }
+    run_due(mut vm, now)
+    sync(mut vm)
+    for i in 0..vm.tickers.len() {
+        let work = vm.tickers[i]
+        work(mut vm)
+    }
+}
+
+// Fires an event. Only a broken event of the plugin's own can fail here.
+fn give(vm: mut Vm, event: Ref) {
+    if let err(e) = fire(mut vm, event) {
+        log_thrown(mut vm, "ERROR", "Could not pass an event", e)
+    }
+}
+
+// The same for one the server asks about, which begins cancelled where that's refused already. Gives whether it ended so.
+fn give_asked(vm: mut Vm, event: Ref) -> bool {
+    let was = starts_refused(mut vm, event)
+    give(mut vm, event)
+    let is_off = was_cancelled(vm, event)
+    if was {
+        vm.takes_back = not is_off
+    }
+    return is_off
+}
+
+fn was_cancelled(vm: Vm, event: Ref) -> bool {
+    return if let ok(c) = is_cancelled(vm, event) { c } else { false }
+}
+
+// The message an event has now. One the plugin left alone goes back exactly as the server wrote it.
+fn message_in(vm: Vm, event: Ref, given: Ref, message: String?) -> String? {
+    let now = vm.peek_r(event, MESSAGE)
+    if now == given {
+        return message.copy()
+    }
+    return if let ok(json) = json_of(vm, now) { json } else { none }
+}
+
+fn text_in(vm: Vm, event: Ref, at: usize) -> String {
+    return if let ok(t) = vm.text(vm.peek_r(event, at)) { t } else { "" }
+}
+
+fn place_in(vm: mut Vm, event: Ref, at: usize) -> Place? {
+    let there = vm.peek_r(event, at)
+    return if let ok(p) = place_at(mut vm, there) { some(p) } else { none }
+}
+
+// One of Paper's two events of what goes out of a world or comes into one, for a player.
+fn passes(vm: mut Vm, class: i32, who: Uuid, id: String) {
+    if not is_heard(mut vm, class) {
+        return
+    }
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, class, player)
+    let world = world_ref(mut vm, id)
+    vm.put_r(event, 2, world)
+    give(mut vm, event)
+}
+
+/// A player is in the world `id` from now on.
+pub fn arrives(vm: mut Vm, who: Uuid, id: String) {
+    vm.out_of_world.retain(|w| w != who)
+    passes(mut vm, ENTITY_ADD_TO_WORLD_EVENT, who, id)
+}
+
+// One that comes along with another is told to everybody at once, whatever levels that is told at now.
+fn to_all(vm: mut Vm, passes_by: fn(mut Vm, Uuid, String), who: Uuid, id: String) {
+    let only = vm.only
+    vm.only = ALL_LEVELS
+    passes_by(mut vm, who, id)
+    vm.only = only
+}
+
+/// A player is out of the world `id`, unless that's been told.
+pub fn leaves(vm: mut Vm, who: Uuid, id: String) {
+    vm.dying.retain(|d| d.0 != who)
+    if vm.out_of_world.contains(who) {
+        return
+    }
+    vm.out_of_world.push(who)
+    vm.going = some(who)
+    passes(mut vm, ENTITY_REMOVE_FROM_WORLD_EVENT, who, id)
+    vm.going = none
+}
+
+// Those who died 20 ticks ago go out of their world, unless they have respawned or a plugin has kept them.
+fn take_dead(vm: mut Vm) {
+    let now = vm.host.current_tick()
+    for (who, due) in vm.dying.copy() {
+        if now < due {
+            continue
+        }
+        vm.dying.retain(|d| d.0 != who)
+        let e = vm.host.entity(who) else continue
+        let at = vm.host.place_of(who) else continue
+        if e.health <= 0.0 {
+            leaves(mut vm, who, at.world)
+        }
+    }
+}
+
+/// A player joined. Takes the message everyone sees, a component as JSON, and gives what the plugin
+/// made of it, and whether it set it, even to the same.
+pub fn player_join(vm: mut Vm, who: Uuid, message: String?) -> (String?, bool) {
+    if let at = if vm.is_first { vm.host.place_of(who) } else { none } {
+        to_all(mut vm, arrives, who, at.world)
+    }
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_JOIN_EVENT, player)
+    let text = component(mut vm, message.copy())
+    vm.put_r(event, MESSAGE, text)
+    give(mut vm, event)
+    let now = message_in(vm, event, text, message)
+    let said = for_everybody(mut vm, now)
+    let is_other = said != now
+    return (said, is_other or vm.peek_r(event, MESSAGE) != text)
+}
+
+/// A player is leaving, while the server still has them. `reason` is a `QuitReason`.
+pub fn player_quit(vm: mut Vm, who: Uuid, message: String?, reason: str) -> String? {
+    vm.asked_back.retain(|w| w != who)
+    let player = player_ref(mut vm, who)
+    // The server closes its own menus. One the plugin runs itself closes here, before their leaving is told.
+    if let closes = vm.closes_own {
+        if let err(why) = closes(mut vm, player, String("CANT_USE"), false) {
+            log_thrown(mut vm, "ERROR", "Could not close a plugin's menu", why)
+        }
+    }
+    let event = new_event(mut vm, PLAYER_QUIT_EVENT, player)
+    let text = component(mut vm, message.copy())
+    vm.put_r(event, MESSAGE, text)
+    let why = known(mut vm, QUIT_REASON, reason)
+    vm.put_r(event, 3, why)
+    give(mut vm, event)
+    if vm.is_last {
+        if let last = vm.host.place_of(who) {
+            to_all(mut vm, leaves, who, last.world)
+            vm.out_of_world.retain(|w| w != who)
+        }
+        quit(mut vm, player, who)
+        let mode = vm.host.game_mode(who)
+        let at = vm.host.place_of(who)
+        forget(mut vm, player, at, mode)
+    }
+    let now = message_in(vm, event, text, message)
+    return for_everybody(mut vm, now)
+}
+
+// Where `PlayerTeleportEndGatewayEvent` has its gateway.
+const GATEWAY: usize = 5
+
+/// What a plugin made of a move or a teleport. `to` is where it ends now, the same as before unless
+/// the plugin changed it.
+pub struct Moved {
+    pub is_cancelled: bool
+    pub to: Place
+}
+
+fn moving(vm: mut Vm, class: i32, who: Uuid, from: Place, to: Place, cause: str, gateway: (i32, i32, i32)? = none) -> Moved {
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, class, player)
+    let start = location_at(mut vm, from)
+    vm.put_r(event, FROM, start)
+    let end = location_at(mut vm, to)
+    vm.put_r(event, TO, end)
+    if class != PLAYER_MOVE_EVENT {
+        let found = find_constant(mut vm, TELEPORT_CAUSE, cause)
+        let why = if found == NULL { known(mut vm, TELEPORT_CAUSE, "UNKNOWN") } else { found }
+        vm.put_r(event, CAUSE, why)
+    }
+    if let (x, y, z) = gateway {
+        let world = world_ref(mut vm, from.world)
+        let block = new_block(mut vm, world, x, y, z)
+        if let ok(state) = get_state(mut vm, block) {
+            vm.put_r(event, GATEWAY, state)
+        }
+    }
+    let is_off = give_asked(mut vm, event)
+    let now = place_in(mut vm, event, TO)
+    return Moved { is_cancelled: is_off, to: now ?? to.copy() }
+}
+
+/// A player moved or turned.
+pub fn player_move(vm: mut Vm, who: Uuid, from: Place, to: Place) -> Moved {
+    return moving(mut vm, PLAYER_MOVE_EVENT, who, from, to, "")
+}
+
+/// Something other than this plugin is teleporting a player. `cause` is a `TeleportCause`. The plugin's
+/// own teleports fire their event themselves, so the server must not send them here. An end gateway, at
+/// `gateway`, has an event of its own, which those who listen to teleports get too, and no `PlayerPortalEvent`:
+/// recorded on Paper 26.4.1.
+pub fn player_teleport(vm: mut Vm, who: Uuid, from: Place, to: Place, cause: str, gateway: (i32, i32, i32)? = none) -> Moved {
+    return moving(mut vm, if gateway != none { PLAYER_TELEPORT_END_GATEWAY_EVENT } else { PLAYER_TELEPORT_EVENT }, who, from, to, cause, gateway)
+}
+
+// What both events of a respawn say of it.
+fn put_comeback(vm: mut Vm, event: Ref, how: Comeback) {
+    let why = known(mut vm, PLAYER_RESPAWN_EVENT_RESPAWN_REASON, if how.ends { "END_PORTAL" } else if how.is_asked { "PLUGIN" } else { "DEATH" })
+    vm.put_r(event, 3, why)
+    vm.put_i(event, 2, int(how.is_bed))
+    vm.put_i(event, 3, int(how.is_anchor))
+    vm.put_i(event, 4, int(how.is_missing))
+}
+
+/// Paper's event for a player who's back, for `one` alone where that's said: as the server says so, or in the
+/// call that has them respawn. Whoever's left is told of as the next tick begins.
+pub fn tell_back(vm: mut Vm, one: Uuid? = none) {
+    let all = vm.came_back.filter(|b| one == none or one == some(b.0))
+    vm.came_back.retain(|b| one != none and one != some(b.0))
+    for (who, how) in all {
+        let here = vm.host.place_of(who) else continue
+        // In another world they were told of already.
+        if vm.out_of_world.contains(who) {
+            arrives(mut vm, who, here.world)
+        }
+        let player = player_ref(mut vm, who)
+        let event = new_event(mut vm, PLAYER_POST_RESPAWN_EVENT, player)
+        let at = location_at(mut vm, here)
+        vm.put_r(event, 2, at)
+        put_comeback(mut vm, event, how)
+        give(mut vm, event)
+    }
+}
+
+/// A player respawns at a place. Gives where the plugin wants them.
+pub fn player_respawn(vm: mut Vm, who: Uuid, at: Place, how: Comeback) -> Place {
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_RESPAWN_EVENT, player)
+    let there = location_at(mut vm, at)
+    vm.put_r(event, 2, there)
+    var full = how
+    full.is_asked = how.is_asked or vm.asked_back.contains(who)
+    if vm.is_last { vm.asked_back.retain(|w| w != who) }
+    put_comeback(mut vm, event, full)
+    vm.respawning = some(who)
+    give(mut vm, event)
+    vm.respawning = none
+    if vm.is_last {
+        if let last = vm.host.place_of(who) {
+            to_all(mut vm, leaves, who, last.world)
+        }
+        if is_heard(mut vm, PLAYER_POST_RESPAWN_EVENT) or is_heard(mut vm, ENTITY_ADD_TO_WORLD_EVENT) {
+            vm.came_back.push((who, full))
+        }
+    }
+    let now = place_in(mut vm, event, 2)
+    return now ?? at.copy()
+}
+
+/// A player who has seen the credits goes out of the End, which has the event of a respawn too, as recorded on
+/// Paper 26.4.1. They aren't dead for it, and `PlayerPostRespawnEvent` doesn't follow. Gives where the plugin
+/// wants them.
+pub fn player_leaves_end(vm: mut Vm, who: Uuid, at: Place) -> Place {
+    if not is_heard(mut vm, PLAYER_RESPAWN_EVENT) {
+        return at.copy()
+    }
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_RESPAWN_EVENT, player)
+    let there = location_at(mut vm, at)
+    vm.put_r(event, 2, there)
+    put_comeback(mut vm, event, Comeback { ends: true })
+    give(mut vm, event)
+    let now = place_in(mut vm, event, 2)
+    return now ?? at.copy()
+}
+
+/// What a plugin made of a chat message. The server shows `format` with the player's name and the
+/// message in place of `%1$s` and `%2$s`.
+pub struct Chat {
+    pub is_cancelled: bool
+    pub message: String
+    pub format: String
+    /// Whether the plugin changed who gets it. If it didn't, `recipients` is everyone.
+    pub recipients: List<Uuid>
+}
+
+/// A player wrote in chat, and whether that's refused already.
+pub fn player_chat(vm: mut Vm, who: Uuid, message: String, is_refused: bool = false) -> Chat {
+    let all = everyone(mut vm)
+    return chat_told(mut vm, ASYNC_PLAYER_CHAT_EVENT, who, all, Chat { is_cancelled: is_refused, message: message.copy(), format: "<%1$s> %2$s", recipients: [] })
+}
+
+/// The same by the event of Bukkit's of `class`, with `chat` as it is so far, which `to` get.
+pub fn chat_told(vm: mut Vm, class: i32, who: Uuid, to: List<Ref>, chat: Chat) -> Chat {
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, class, player)
+    vm.put_i(event, CANCELLED, int(chat.is_cancelled))
+    let text = vm.new_text(chat.message.copy())
+    vm.put_r(event, MESSAGE, text)
+    let format = vm.new_text(chat.format.copy())
+    vm.put_r(event, 3, format)
+    let all = new_table(mut vm, HASH_SET, false)
+    for p in to {
+        if let err(e) = table_put(mut vm, all, p, NULL) {
+            log_thrown(mut vm, "ERROR", "Could not pass an event", e)
+        }
+    }
+    vm.put_r(event, 4, all)
+    give(mut vm, event)
+    var recipients: List<Uuid> = []
+    if let Table(t) = vm.objects[all.page()].value[all.slot()].data {
+        var node = t.start()
+        while node >= 0 {
+            let p = t.key(node)
+            recipients.push(Uuid { most: vm.peek_l(p, 0), least: vm.peek_l(p, 1) })
+            node = t.following(node)
+        }
+    }
+    return Chat { is_cancelled: was_cancelled(vm, event), message: text_in(vm, event, MESSAGE), format: text_in(vm, event, 3), recipients: recipients }
+}
+
+/// A block's place.
+pub struct Spot {
+    pub world: String
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+fn block_of(vm: mut Vm, at: Spot) -> Ref {
+    let world = world_ref(mut vm, at.world)
+    return new_block(mut vm, world, at.x, at.y, at.z)
+}
+
+/// What a plugin made of a click: whether the block it hit and the item in the hand do anything.
+pub struct Clicked {
+    pub block_denied: bool
+    pub item_denied: bool
+}
+
+/// A player clicked, or stepped on something. `action` is an `Action`, `face` a `BlockFace` and `hand`
+/// an `EquipmentSlot`, empty for a step.
+/// `at` is where on the block, and one that `starts_denied` is as if it were cancelled already.
+pub fn player_interact(vm: mut Vm, who: Uuid, action: str, block: Spot?, face: str, hand: str, at: (f64, f64, f64)? = none, starts_denied: bool = false) -> Clicked {
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_INTERACT_EVENT, player)
+    let kind = known(mut vm, ACTION, action)
+    vm.put_r(event, 2, kind)
+    if let place = block {
+        let hit = block_of(mut vm, place)
+        vm.put_r(event, 3, hit)
+    }
+    if let (x, y, z) = at {
+        if let place = block {
+            let there = location_at(mut vm, Place { world: place.world.copy(), x: x, y: y, z: z })
+            vm.put_r(event, CLICK_POINT, there)
+        }
+    }
+    let side = known(mut vm, BLOCK_FACE, if face.is_empty() { "SELF" } else { face })
+    vm.put_r(event, 4, side)
+    if not hand.is_empty() {
+        let held = known(mut vm, EQUIPMENT_SLOT, hand)
+        vm.put_r(event, 5, held)
+    }
+    // Paper starts a click in the air as if it were cancelled, for the block it doesn't have.
+    let block_result = known(mut vm, EVENT_RESULT, if block == none or starts_denied { "DENY" } else { "ALLOW" })
+    vm.put_r(event, 6, block_result)
+    let item_result = known(mut vm, EVENT_RESULT, "DEFAULT")
+    vm.put_r(event, 7, item_result)
+    let was = takes_refusal(mut vm)
+    if was {
+        if let err(_) = set_click_cancelled(mut vm, event, true) {}
+    }
+    give(mut vm, event)
+    let deny = known(mut vm, EVENT_RESULT, "DENY")
+    let block_denied = if let ok(d) = is_click_cancelled(mut vm, event) { d } else { false }
+    let item_denied = vm.peek_r(event, 7) == deny
+    if was {
+        vm.takes_back = not item_denied and (block == none or starts_denied or not block_denied)
+    }
+    return Clicked { block_denied: block_denied, item_denied: item_denied }
+}
+
+/// A player is about to run a command, `line` with its `/`. Gives the line to run, or `none` where the
+/// plugin cancelled it.
+pub fn command_preprocess(vm: mut Vm, who: Uuid, line: String) -> String? {
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_COMMAND_PREPROCESS_EVENT, player)
+    let text = vm.new_text(line.copy())
+    vm.put_r(event, MESSAGE, text)
+    return if give_asked(mut vm, event) { none } else { some(text_in(vm, event, MESSAGE)) }
+}

@@ -1,0 +1,253 @@
+/// What plugins read of a world besides its blocks (CAL-2839): the parts `world_look` gives, and what
+/// `chunk_look` and `chunk_layer` say of a chunk.
+module server.plugin_worlds
+
+import plugin.abi_v1.{CHUNK_LAYER_BIOMES, CHUNK_LAYER_BLOCKS, CHUNK_LAYER_SKY_LIGHT}
+import std.bytes.{put_u32_le}
+import nbt.tag.{Tag}
+import server.level.{Level}
+import server.play.{Dimension, World}
+import storage.level.{Spawn}
+import world.pos.{ChunkPos}
+import world.game_rule_map.{rule_is_number}
+import world.natural.{max_per_chunk, persistent}
+import worldgen.flat_gen.{spawn_height}
+
+fn flag(on: bool) -> Tag {
+    return Tag.Byte(if on { 1 } else { 0 })
+}
+
+fn put(fields: mut JavaHashMap<String, Tag>, name: str, value: own Tag) {
+    fields.insert(String(name), value)
+}
+
+/// The part `part` of world `d`, whose level is `level`, as it stands. `none` for a part there isn't.
+pub fn world_part(world: World, respawn: Spawn, d: usize, level: Level, part: String) -> JavaHashMap<String, Tag>? {
+    return part_of(world, world.dims[d], respawn, level, part)
+}
+
+fn part_of(world: World, dim: Dimension, respawn: Spawn, level: Level, part: String) -> JavaHashMap<String, Tag>? {
+    var out = JavaHashMap<String, Tag>()
+    match part {
+        "time" => {
+            let clocks = dim.clocks_override.copy() ?? world.clocks.copy()
+            var time: i64 = 0
+            if let clock = dim.default_clock {
+                if let i = clocks.index_of(clock) {
+                    time = clocks.clocks[i].total_ticks
+                    put(mut out, "clock", Tag.Str(clocks.clocks[i].name.to_string()))
+                    put(mut out, "paused", flag(clocks.clocks[i].paused))
+                    put(mut out, "rate", Tag.Float(clocks.clocks[i].rate))
+                }
+            }
+            put(mut out, "time", Tag.Long(time))
+            put(mut out, "game_time", Tag.Long(world.game_time))
+            put(mut out, "fixed", flag(dim.fixed_time))
+            // `isBrightOutside`, by the sky as the last tick left it.
+            put(mut out, "bright", flag(not dim.fixed_time and dim.sky_darken < 4))
+        },
+        "weather" => {
+            let weather = dim.weather_override ?? world.weather
+            put(mut out, "raining", flag(weather.raining))
+            put(mut out, "thundering", flag(weather.thundering))
+            put(mut out, "clear", Tag.Int(weather.clear_weather_time))
+            put(mut out, "rain", Tag.Int(weather.rain_time))
+            put(mut out, "thunder", Tag.Int(weather.thunder_time))
+        },
+        "rules" => {
+            for (name, value) in world.game_rules.rules() {
+                let number = rule_is_number(name.copy()) ?? true
+                out.insert(name.copy(), if number { Tag.Int(value) } else { flag(value != 0) })
+            }
+            if let on = dim.pvp_override { put(mut out, "pvp", flag(on)) }
+            if let on = dim.spawn_mobs_override { put(mut out, "spawn_mobs", flag(on)) }
+        },
+        "settings" => {
+            settings_part(world, dim, mut out)
+            put(mut out, "autosave", flag(not level.no_save))
+            put(mut out, "view_distance", Tag.Int(dim.tuning.view ?? world.settings.view_distance))
+            put(mut out, "simulation_distance", Tag.Int(dim.tuning.simulation ?? world.settings.simulation_distance))
+        },
+        "generator" => {
+            if let stem = dim.stem { put(mut out, "stem", stem.copy()) }
+            put(mut out, "seed", Tag.Long(if let g = dim.gen { g.seed } else { world.seed }))
+            put(mut out, "structures", flag(if let g = dim.gen { g.structures } else { false }))
+        },
+        "spawning" => {
+            put(mut out, "monsters", flag(dim.tuning.monsters ?? true))
+            put(mut out, "animals", flag(dim.tuning.animals ?? true))
+            var limits = List<i32>()
+            var every = List<i32>()
+            for i in 0..7usize {
+                let category = i32.wrap(i)
+                limits.push(dim.tuning.limit_of(i) ?? max_per_chunk(category))
+                every.push(dim.tuning.every_of(i) ?? (if persistent(category) { 400 } else { 1 }))
+            }
+            put(mut out, "limits", Tag.IntArray(limits))
+            put(mut out, "every", Tag.IntArray(every))
+        },
+        "battle" => {
+            if let fight = dim.fight {
+                put(mut out, "killed", flag(fight.killed))
+                put(mut out, "previously_killed", flag(fight.previously_killed))
+                if let id = fight.dragon { put(mut out, "dragon", Tag.IntArray(id.ints())) }
+                if let at = fight.exit_portal { put(mut out, "portal", Tag.IntArray([at.x, at.y, at.z])) }
+                if let stage = fight.respawn_stage { put(mut out, "stage", Tag.Int(stage)) }
+                put(mut out, "gateways", Tag.Int(i32.wrap(fight.gateways.len())))
+                var ids = List<Tag>()
+                for id in fight.respawn_crystals { ids.push(Tag.IntArray(id.ints())) }
+                put(mut out, "crystals", Tag.List(ids))
+                if let bar = fight.bar { put(mut out, "bar", bar.told()) }
+            }
+        },
+        "border" => {
+            put(mut out, "damage", Tag.Double(dim.border.damage_per_block))
+            put(mut out, "buffer", Tag.Double(dim.border.safe_zone))
+            put(mut out, "warning_distance", Tag.Int(dim.border.warning_blocks))
+            put(mut out, "warning_time", Tag.Int(dim.border.warning_time))
+        },
+        "spawn" => {
+            put(mut out, "first", flag(dim.id == respawn.dimension))
+            if let spawn = spawn_of(dim, respawn) {
+                put(mut out, "pos", Tag.IntArray([spawn.pos.x, spawn.pos.y, spawn.pos.z]))
+                put(mut out, "yaw", Tag.Float(spawn.yaw))
+                put(mut out, "pitch", Tag.Float(spawn.pitch))
+            } else {
+                put(mut out, "height", Tag.Int(start_height(dim)))
+            }
+        },
+        "chunks" => {
+            put(mut out, "loaded", Tag.LongArray(level.full_list()))
+            put(mut out, "forced", Tag.LongArray(level.forced_chunks()))
+        },
+        _ => return none,
+    }
+    return some(out)
+}
+
+// The name of a world's dimension type.
+fn type_of(world: World, dim: Dimension) -> String {
+    let r = world.registries else return String()
+    let at = r.value.find(String("dimension_type")) else return String()
+    let i = usize.wrap(dim.type_id)
+    let names = r.value.synced[at].entries.len()
+    return if i < names { r.value.synced[at].entries[i].to_string() } else { String() }
+}
+
+fn settings_part(world: World, dim: Dimension, out: mut JavaHashMap<String, Tag>) {
+    put(mut out, "dimension_type", Tag.Str(type_of(world, dim)))
+    // One a plugin opened has its own.
+    put(mut out, "seed", Tag.Long(if let g = dim.gen { g.seed } else { world.seed }))
+    put(mut out, "difficulty", Tag.Int((dim.difficulty_override ?? world.settings.difficulty).id()))
+    put(mut out, "hardcore", flag(world.settings.hardcore))
+    put(mut out, "pvp", flag(dim.pvp_override ?? world.pvp))
+    put(mut out, "spawning", flag(dim.spawn_mobs_override ?? world.spawn_rules.mobs))
+    put(mut out, "sea_level", Tag.Int(dim.sea_level))
+    put(mut out, "logical_height", Tag.Int(dim.logical_height))
+    put(mut out, "scale", Tag.Double(dim.scale))
+    put(mut out, "ambient_light", Tag.Float(dim.ambient_light))
+    put(mut out, "sky_light", flag(dim.sky_light))
+    put(mut out, "ceiling", flag(dim.ceiling))
+    put(mut out, "flat", flag(dim.flat))
+    put(mut out, "structures", flag(if let g = dim.gen { g.structures } else { false }))
+    put(mut out, "weather", flag(dim.weathered))
+}
+
+/// `getSpawnHeight`, where a new world's spawn starts out.
+pub fn start_height(dim: Dimension) -> i32 {
+    if let g = dim.gen {
+        if let f = g.flat { return spawn_height(i32.wrap(f.layers.len()), g.min_y, g.height) }
+    }
+    return 64
+}
+
+/// Where players and compasses are led to in a world: the server's spawn where that's in it, else what
+/// a plugin gave the world. `none` where nobody gave it any.
+pub fn spawn_of(dim: Dimension, respawn: Spawn) -> Spawn? {
+    if respawn.dimension == dim.id { return some(respawn.copy()) }
+    return dim.spawn_override.copy()
+}
+
+/// The part `part` of the chunk at `pos` as it stands, but for who sees it and whether it was
+/// generated, which the network tells. `none` for a part there isn't.
+pub fn chunk_part(level: Level, pos: ChunkPos, part: String) -> JavaHashMap<String, Tag>? {
+    let k = pos.pack()
+    var out = JavaHashMap<String, Tag>()
+    match part {
+        "state" => {
+            put(mut out, "loaded", flag(level.full(pos)))
+            put(mut out, "forced", flag(level.is_forced(k)))
+            put(mut out, "inhabited", Tag.Long(level.inhabited_at(pos.x, pos.z) ?? 0))
+            put(mut out, "ticking", Tag.Byte(level.ticks_of(pos)))
+            var owners = List<Tag>()
+            if let held = level.plugin_tickets.find(k) {
+                for id in held { owners.push(Tag.Str(id.copy())) }
+            }
+            put(mut out, "tickets", Tag.List(owners))
+        },
+        "contents" => {
+            var places = List<i32>()
+            for at in level.block_entity_places(k) { places.extend([at.x, at.y, at.z]) }
+            put(mut out, "block_entities", Tag.IntArray(places))
+        },
+        "structures" => {
+            var all = List<Tag>()
+            for (id, start, saved) in level.structures_reaching(pos) {
+                let Tag.Compound(fields) = saved else continue
+                var boxes = List<i32>()
+                if let Tag.List(pieces) = fields.find("Children") {
+                    for piece in pieces {
+                        let Tag.Compound(of) = piece else continue
+                        if let Tag.IntArray(box) = of.find("BB") { if box.len() == 6 { boxes.extend(box) } }
+                    }
+                }
+                var one = JavaHashMap<String, Tag>()
+                put(mut one, "id", Tag.Str(id.copy()))
+                put(mut one, "x", Tag.Int(start.x))
+                put(mut one, "z", Tag.Int(start.z))
+                put(mut one, "pieces", Tag.IntArray(boxes))
+                all.push(Tag.Compound(one))
+            }
+            put(mut out, "structures", Tag.List(all))
+        },
+        _ => return none,
+    }
+    return some(out)
+}
+
+/// A loaded chunk's blocks, biomes or light, a section after the other from the lowest: a byte that
+/// says whether one value for all of it follows or one for each block, and those. Blocks of `over`
+/// come first, which a plugin has set and the world hasn't yet.
+pub fn chunk_layer(level: Level, pos: ChunkPos, layer: u32, over: List<(i32, i32, i32, u32)>) -> List<u8>? {
+    if not level.full(pos) { return none }
+    if layer == CHUNK_LAYER_BLOCKS { return level.block_layer(pos, over) }
+    let (low, high) = level.build_height()
+    let (x0, z0) = (pos.x * 16, pos.z * 16)
+    var out = List<u8>()
+    var y = low
+    while y < high {
+        var values = List<i32>()
+        values.reserve(4096)
+        var alike = true
+        for dy in 0..16 {
+            for dz in 0..16 {
+                for dx in 0..16 {
+                    let v = if layer == CHUNK_LAYER_BIOMES {
+                        level.biome_at(x0 + dx, y + dy, z0 + dz).max(0)
+                    } else {
+                        level.light_at(layer == CHUNK_LAYER_SKY_LIGHT, x0 + dx, y + dy, z0 + dz)
+                    }
+                    if not values.is_empty() and v != values[0] { alike = false }
+                    values.push(v)
+                }
+            }
+        }
+        out.push(if alike { 1 } else { 0 })
+        let count: usize = if alike { 1 } else { 4096 }
+        for i in 0usize..count {
+            if layer == CHUNK_LAYER_BIOMES { put_u32_le(mut out, u32.wrap(values[i])) } else { out.push(u8.wrap(values[i])) }
+        }
+        y += 16
+    }
+    return some(out)
+}

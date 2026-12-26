@@ -10,19 +10,23 @@ module test.plugin_io
 
 import plugin.abi_v1.{
     CAPS_GRANTED, CAP_FILES, CAP_NET_HTTP, CAP_SOCKETS, CAP_SQLITE, CAP_UDP_LISTEN, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
-    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, FN_ASYNC_UDP_LISTEN, HANDLE_ASYNC_OP, HANDLE_PLAYER, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
-    STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
+    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, FN_ASYNC_UDP_LISTEN, HANDLE_ASYNC_OP, HANDLE_PLAYER, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_TLS, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
+    STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
     CtxToken, check_call,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MAX_PEERS, MAX_PLUGIN_LISTENERS, MemoryTape, PEER_BATCH_MESSAGES, UdpInbox, host_port, http_result, read_request, sandboxed}
+import plugin.capabilities.{Budgets, Policy}
+import plugin.known_certificates.{KnownCertificate}
 import plugin.local_sql.{Database}
 import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
 import server.link.{Link}
-import std.crypto.{P256Key, X509Builder, X509Name}
+
+import std.bytes.{hex}
 import std.env.{os, variable}
 import std.fs.{Kind, exists, kind, list, make_dir_all, make_link, metadata, read, remove_dir_all, set_modified, temp_dir, write, write_parts}
+import std.hash.{sha256}
 import std.http.{Header}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
@@ -33,7 +37,8 @@ import std.path
 import std.process.{Command, current_exe, which}
 import std.sqlite.{Database as Sqlite}
 import std.thread.{sleep}
-import std.time.{Instant, ThreadClock, Timestamp}
+import std.time.{Instant, Timestamp, ThreadClock}
+import test.support.self_signed.{self_signed}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -127,6 +132,11 @@ fn checks(dir: String) {
     check(io.socket(mut none_q, String("homes"), SOCKET_KIND_UDP, String("example.com:53"), 1).0 == STATUS_BAD_ARGUMENT, String("UDP to a name, which would be looked up on the tick"))
     check(io.socket(mut none_q, String("homes"), SOCKET_KIND_WEBSOCKET, String("http://x/"), 1).0 == STATUS_BAD_ARGUMENT, String("a WebSocket that isn't ws://"))
     check(io.socket(mut none_q, String("homes"), 9, String("x:1"), 1).0 == STATUS_BAD_ARGUMENT, String("a socket kind there isn't"))
+    // `[` and `]` stand for the lines around a certificate.
+    for address in ["nope", "x:0", "x:1\n", "x:1\nnot a certificate", "x:1\n[*]", "x:1\n[]", "x:1\n[MAA=", "x:1\n[MAA=]and more"] {
+        let given = address.replace("[", "-----BEGIN CERTIFICATE-----\n").replace("]", "\n-----END CERTIFICATE-----\n")
+        same(io.socket(mut none_q, String("homes"), SOCKET_KIND_TLS, given, 1).0, STATUS_BAD_ARGUMENT, "a TLS address with no host or no certificates")
+    }
     check(io.http(mut none_q, String("homes"), [1, 2], 1).0 == STATUS_BAD_ARGUMENT, String("a request that isn't NBT"))
     check(io.sql(mut none_q, String("homes"), String("  "), [], 1).0 == STATUS_BAD_ARGUMENT, String("an empty statement"))
 
@@ -246,6 +256,14 @@ enum Act {
     Sql(String, List<u8>)
     Socket(u32, String)
     Send(usize, List<u8>)
+    // One that's refused, with the status it gets.
+    NotSent(usize, i32)
+    // To go on under TLS, to a host, and the status that gets: once everything of a cut has been given, or
+    // before the last of it is.
+    StartTls(usize, String, i32)
+    CutAndStartTls(usize, String, i32)
+    // One that does without a check of the server's certificate.
+    StartTlsUnchecked(usize, String)
     Cancel(usize)
     Cut
 }
@@ -284,6 +302,17 @@ impl Runner {
                 self.ops.push(h)
             },
             Act.Send(i, data) => same(self.io.send(mut none_q, String("homes"), self.ops[i], data), STATUS_OK, "a send"),
+            Act.NotSent(i, want) => same(self.io.send(mut none_q, String("homes"), self.ops[i], "secret".to_bytes()), want, "a send that's refused"),
+            Act.StartTls(i, to, want) => self.start_tls(i, to, want),
+            Act.StartTlsUnchecked(i, to) => self.start_tls(i, to, STATUS_OK, own_check: true),
+            Act.CutAndStartTls(i, to, want) => {
+                let came = self.io.cut(mut self.tape)
+                for k in 0..came.len() {
+                    if k > 0 and k + 1 == came.len() { self.start_tls(i, to, want) }
+                    self.io.deliver(came[k])
+                    self.seen.push("op {i} got {came[k].result.len()} bytes")
+                }
+            },
             Act.Cancel(i) => same(self.io.cancel(mut none_q, String("homes"), self.ops[i]), STATUS_OK, "a cancel"),
             Act.Cut => {
                 for c in self.io.cut(mut self.tape) {
@@ -301,6 +330,12 @@ impl Runner {
                 }
             },
         }
+    }
+
+    fn start_tls(mut self, i: usize, to: String, want: i32, own_check: bool = false) {
+        var none_q: IoQueue? = none
+        let seen = self.io.see(String("homes"), self.ops[i])
+        same(self.io.start_tls(mut none_q, String("homes"), self.ops[i], to, own_check, seen), want, "a start of TLS")
     }
 
     // Does `a`, and keeps it in the script.
@@ -822,21 +857,6 @@ fn sockets_gate(dir: String) {
     host.stop()
 }
 
-// A self-signed P-256 certificate for 127.0.0.1, valid from an hour ago for a day: its PEM, which
-// a client would trust, and the certificate with its key, which a server serves.
-fn self_signed() -> (String, Certificate) {
-    let now = unsafe { Timestamp.now() }
-    let key = P256Key.generate()
-    let cert = X509Builder {
-        subject: X509Name { common_name: "localhost" },
-        not_before: Timestamp { unix_ms: now.unix_ms - 3600000 },
-        not_after: Timestamp { unix_ms: now.unix_ms + 86400000 },
-        dns: ["localhost"],
-        ips: [Ip.parse("127.0.0.1") ?? panic("the loopback address")],
-    }.sign(key)
-    return (cert.pem(), Certificate.from_pem(cert.pem(), key.pem())!)
-}
-
 // Has `r` send a GET to `srv`'s /secure and cuts till it completes: the server never gets it, and
 // it fails in the TLS handshake.
 fn refused_handshake(r: mut Runner, srv: mut Server, what: str) {
@@ -859,6 +879,269 @@ fn refused_handshake(r: mut Runner, srv: mut Server, what: str) {
         }
     }
     check(got.contains("ok:0b") and got.contains("the TLS handshake failed"), "{what}: the HTTPS request failed in the TLS handshake: {r.seen}")
+}
+
+// Has `r` open a TLS socket and send on it at once, to a server that sends the same back and closes:
+// what the plugin got of it.
+fn over_tls(r: mut Runner, server: Net, address: String, what: str) -> List<String> {
+    let op = r.ops.len()
+    let before = r.seen.len()
+    r.live(Act.Socket(SOCKET_KIND_TLS, address.copy()))
+    r.live(Act.Send(op, "echo".to_bytes()))
+    var mine = List<String>()
+    let start = unsafe { Instant.now() }
+    while mine.is_empty() or not mine[mine.len() - 1].contains("ok:0b") {
+        check(unsafe { Instant.now() }.nanos_since(start) < 20000000000, "{what}: it goes on: {mine}")
+        var events = List<Event>()
+        server.poll(1, mut events)
+        for e in events {
+            if let Event.Received(c) = e {
+                var bytes = List<u8>()
+                _ = server.read(c, mut bytes)
+                server.write(c, bytes)
+                server.close(c)
+            }
+        }
+        server.flush()
+        r.live(Act.Cut)
+        mine = List<String>()
+        for i in before..r.seen.len() {
+            if r.seen[i].starts_with("op {op} cb ") { mine.push(r.seen[i].copy()) }
+        }
+    }
+    return mine
+}
+
+fn echoed_over_tls(r: mut Runner, server: Net, address: String, what: str) {
+    let got = over_tls(mut r, server, address, what)
+    check(got.len() == 3, "{what}: it's open, the echo and the end: {got}")
+    // TLS 1.3 is all std.net's servers speak. A system that doesn't say has 0.
+    check(got[0].contains("ok:1b") and (got[0].contains("version:772") or got[0].contains("version:0")) and got[0].contains("certificates:[[B;48B,"), "{what}: what was agreed: {got[0]}")
+    check(got[1].contains("data:[B;101B,99B,104B,111B]"), "{what}: the echo: {got[1]}")
+    check(got[2].contains("the connection is closed"), "{what}: the end: {got[2]}")
+}
+
+fn refused_over_tls(r: mut Runner, server: Net, address: String, what: str) {
+    let got = over_tls(mut r, server, address, what)
+    check(got.len() == 1 and got[0].contains("the TLS handshake failed"), "{what}: nothing but why: {got}")
+}
+
+// A server that begins in the clear: it greets, says `go` to `tls` and goes over to TLS, and says what it
+// gets back and closes. `clear` keeps what it got that wasn't under TLS.
+struct Switches {
+    net: Net
+    cert: Certificate
+    under: Set<u32> = Set<u32>()
+    last: Conn? = none
+    clear: String = String()
+}
+
+impl Switches {
+    fn turn(mut self) {
+        var events = List<Event>()
+        self.net.poll(1, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => {
+                    self.last = some(c)
+                    self.net.write(c, "hi".to_bytes())
+                },
+                Event.Received(c) => {
+                    var bytes = List<u8>()
+                    _ = self.net.read(c, mut bytes)
+                    let text = String.from_utf8(bytes.copy()) ?? String("?")
+                    if self.under.contains(c.id()) {
+                        self.net.write(c, bytes)
+                        self.net.close(c)
+                        continue
+                    }
+                    self.clear.push_str(text)
+                    self.net.write(c, "go".to_bytes())
+                    if text == "tls" {
+                        check(self.net.start_tls(c, self.cert), String("the server goes over to TLS"))
+                        self.under.insert(c.id())
+                    }
+                },
+                _ => {},
+            }
+        }
+        self.net.flush()
+    }
+
+    // Has `r` cut until `n` more came.
+    fn until(mut self, r: mut Runner, n: usize, what: str) {
+        let want = r.seen.len() + n
+        let start = unsafe { Instant.now() }
+        while r.seen.len() < want {
+            check(unsafe { Instant.now() }.nanos_since(start) < 20000000000, "{what}: {r.seen}")
+            self.turn()
+            r.live(Act.Cut)
+        }
+    }
+
+    // A connection of `r`'s that has said `ask` and read the answer.
+    fn asked(mut self, r: mut Runner, place: String, ask: str) -> usize {
+        let op = r.ops.len()
+        r.live(Act.Socket(SOCKET_KIND_TCP, place.copy()))
+        r.live(Act.StartTls(op, String("127.0.0.1"), STATUS_PENDING))
+        self.until(mut r, 2, "open and greeted")
+        r.live(Act.Send(op, ask.to_bytes()))
+        self.until(mut r, 1, "the answer")
+        return op
+    }
+
+    // Says something more, and waits until the plugin's side has it.
+    fn says(self, words: str) {
+        self.net.write(self.last!, words.to_bytes())
+        self.net.flush()
+        unsafe { sleep(100000000) }
+    }
+}
+
+// A connection that begins in the clear and goes on under TLS (`async_start_tls`).
+fn goes_under_tls(r: mut Runner, cert: Certificate, roots: String, strange: String) {
+    let net = Net.new()!
+    let port = net.listen(String("127.0.0.1"), 0)!
+    let place = "127.0.0.1:{port}"
+    var server = Switches { net: net, cert: cert }
+    let to = "127.0.0.1\n{roots}"
+
+    let op = server.asked(mut r, place, "tls")
+    for bad in ["", "a b", "127.0.0.1\n", "127.0.0.1\nnot a certificate"] { r.live(Act.StartTls(op, String(bad), STATUS_BAD_ARGUMENT)) }
+    r.live(Act.StartTls(op, to.copy(), STATUS_OK))
+    // Nothing goes until it's known how that went, and it isn't started twice.
+    r.live(Act.NotSent(op, STATUS_PENDING))
+    r.live(Act.StartTls(op, to.copy(), STATUS_PENDING))
+    server.until(mut r, 1, "under TLS")
+    let agreed = r.seen[r.seen.len() - 1].copy()
+    check(agreed.starts_with("op {op} cb 44: ") and agreed.contains("ok:1b") and agreed.contains("certificates:[[B;48B,"), "what was agreed: {agreed}")
+    r.live(Act.StartTls(op, to.copy(), STATUS_BAD_HANDLE))
+    r.live(Act.Send(op, "echo".to_bytes()))
+    server.until(mut r, 2, "the echo and the end")
+    check(r.seen[r.seen.len() - 2].contains("data:[B;101B,99B,104B,111B]") and r.seen[r.seen.len() - 1].contains("the connection is closed"), "the echo and the end: {r.seen}")
+
+    // A certificate it doesn't trust ends the connection, which is never the plain one again.
+    let wrong = server.asked(mut r, place, "tls")
+    r.live(Act.StartTls(wrong, "127.0.0.1\n{strange}", STATUS_OK))
+    server.until(mut r, 1, "refused")
+    check(r.seen[r.seen.len() - 1].contains("the TLS handshake failed"), "why not: {r.seen}")
+    r.live(Act.NotSent(wrong, STATUS_BAD_HANDLE))
+
+    // What the operator says of the server counts instead, as `capabilities.toml` has it. Without a hash no
+    // certificate will do, also not one the plugin would take, and the error has the line that allows it.
+    let shows = KnownCertificate.parse(place)!
+    r.io.set_certificates("homes", [shows.copy()])
+    var line = String()
+    for own_check in [false, true] {
+        let unseen = server.asked(mut r, place, "tls")
+        r.live(if own_check { Act.StartTlsUnchecked(unseen, String("127.0.0.1")) } else { Act.StartTls(unseen, to.copy(), STATUS_OK) })
+        server.until(mut r, 1, "shown")
+        let said = r.seen[r.seen.len() - 1].copy()
+        check(said.contains("the TLS handshake failed: no certificate is allowed for this server yet. Put this under [plugins.homes] in plugins/capabilities.toml: "), "what to do: {said}")
+        line = said[said.find("certificates = [")!..].split_once("]")!.0.replace("\\", "")
+        r.live(Act.NotSent(unseen, STATUS_BAD_HANDLE))
+    }
+    let policy = Policy.parse("[plugins.homes]\n{line}]", [], Budgets {})!
+    let allowed = policy.certificates("homes")
+    check(allowed.len() == 1 and allowed[0].hash != none and policy.certificates("another").is_empty(), "the line reads: {line}")
+    for bad in ["\"db:3306\"", "[3306]", "[\"db\"]", "[\"db:3306 abcd\"]", "[\"db:3306\", \"DB:3306\"]"] {
+        if let ok(_) = Policy.parse("[plugins.homes]\ncertificates = {bad}", [], Budgets {}) { panic("{bad} reads") }
+    }
+    r.io.set_certificates("homes", allowed)
+    // By another's certificate in place of the roots it was refused above.
+    let taken = server.asked(mut r, place, "tls")
+    r.live(Act.StartTls(taken, "127.0.0.1\n{strange}", STATUS_OK))
+    server.until(mut r, 1, "allowed")
+    check(r.seen[r.seen.len() - 1].contains("ok:1b") and r.seen[r.seen.len() - 1].contains("checked:1b"), "it's the one that's allowed: {r.seen}")
+    r.live(Act.Send(taken, "echo".to_bytes()))
+    server.until(mut r, 2, "the echo and the end")
+    check(r.seen[r.seen.len() - 2].contains("data:[B;101B,99B,104B,111B]"), "the echo: {r.seen}")
+    // Another one from there won't do, whoever signed it.
+    r.io.set_certificates("homes", [KnownCertificate { host: shows.host.copy(), port: shows.port, hash: some(sha256(roots.to_bytes())) }])
+    let other = server.asked(mut r, place, "tls")
+    r.live(Act.StartTls(other, to.copy(), STATUS_OK))
+    server.until(mut r, 1, "another")
+    let changed = r.seen[r.seen.len() - 1].copy()
+    let now = hex(allowed[0].hash!)
+    check(changed.contains("THE CERTIFICATE OF {place} HAS CHANGED") and changed.contains("allowed certificate has the SHA-256 {hex(sha256(roots.to_bytes()))}") and changed.contains("{place} {now}"), "that it changed, from what and to what: {changed}")
+    r.live(Act.NotSent(other, STATUS_BAD_HANDLE))
+    // What's allowed for another port, another host or another plugin doesn't hold for this one: it's the system's
+    // check again, which doesn't trust it.
+    let elsewhere = KnownCertificate { host: shows.host.copy(), port: shows.port ^ 1, hash: allowed[0].hash.copy() }
+    let named = KnownCertificate { host: "localhost", port: shows.port, hash: allowed[0].hash.copy() }
+    for (plugin, all) in [("homes", [elsewhere, named].to_list()), ("another", allowed.copy())] {
+        r.io.set_certificates("homes", [])
+        r.io.set_certificates(plugin, all)
+        let missed = server.asked(mut r, place, "tls")
+        r.live(Act.StartTls(missed, "127.0.0.1\n{strange}", STATUS_OK))
+        server.until(mut r, 1, "it's not for this one")
+        check(r.seen[r.seen.len() - 1].contains("the TLS handshake failed. Maybe nobody who's trusted signed"), "the system's check: {r.seen[r.seen.len() - 1]}")
+        r.live(Act.NotSent(missed, STATUS_BAD_HANDLE))
+    }
+    r.io.set_certificates("another", [])
+    r.io.set_certificates("homes", [])
+
+    // A plugin that does without the check gets there, as the server is on this machine, and is told so and
+    // where it is.
+    let nearby = server.asked(mut r, place, "tls")
+    r.live(Act.StartTlsUnchecked(nearby, String("db.example")))
+    server.until(mut r, 1, "unchecked")
+    let shown = r.seen[r.seen.len() - 1].copy()
+    check(shown.contains("checked:0b") and shown.contains(#"address:"127.0.0.1""#) and shown.contains("certificates:[[B;48B,") and agreed.contains("checked:1b") and not agreed.contains("address:"), "what's said of the check: {shown}, {agreed}")
+    r.live(Act.Send(nearby, "echo".to_bytes()))
+    server.until(mut r, 2, "the echo and the end")
+    check(r.seen[r.seen.len() - 2].contains("data:[B;101B,99B,104B,111B]"), "the echo: {r.seen}")
+
+    // What the server says before the handshake is never given out as if it had come under TLS: what the
+    // driver has by then ends the connection.
+    let early = server.asked(mut r, place, "wait")
+    server.says("more")
+    r.live(Act.StartTls(early, to.copy(), STATUS_OK))
+    server.until(mut r, 1, "too early")
+    check(r.seen[r.seen.len() - 1].contains("the server said more before TLS began"), "why not: {r.seen}")
+
+    // And what the cut has, which the plugin hasn't been given, keeps it from starting.
+    let two = server.asked(mut r, place, "wait")
+    server.says("one")
+    server.says("two")
+    r.live(Act.CutAndStartTls(two, to.copy(), STATUS_CONFLICT))
+    check(r.seen[r.seen.len() - 2].starts_with("op {two} got") and r.seen[r.seen.len() - 1].starts_with("op {two} got"), "both came in one cut: {r.seen}")
+    r.live(Act.Cancel(two))
+
+    let datagrams = r.ops.len()
+    r.live(Act.Socket(SOCKET_KIND_UDP, place.copy()))
+    r.live(Act.StartTls(datagrams, to.copy(), STATUS_BAD_HANDLE))
+    r.live(Act.Cancel(datagrams))
+    check(server.clear == "tlstlstlstlstlstlstlstlstlswaitwait", "nothing else came in the clear: {server.clear}")
+}
+
+// The same from a region's tick, whose calls take effect at the barrier.
+fn goes_under_tls_at_the_barrier(r: mut Runner, cert: Certificate, roots: String) {
+    let net = Net.new()!
+    let port = net.listen(String("127.0.0.1"), 0)!
+    var server = Switches { net: net, cert: cert }
+    let op = server.asked(mut r, "127.0.0.1:{port}", "tls")
+    let (plugin, h) = (String("homes"), r.ops[op])
+    var asks = IoQueue.new(5)
+    var q: IoQueue? = some(asks)
+    let open = r.io.see(plugin, h)
+    same(r.io.start_tls(mut q, plugin, h, "127.0.0.1\n{roots}", false, open), STATUS_OK, "a region's start of TLS")
+    asks = q ?? IoQueue.new(5)
+    let found = asks.see(plugin, h, r.io.see(plugin, h))
+    var after: IoQueue? = some(asks)
+    same(r.io.send(mut after, plugin, h, "secret".to_bytes(), some(found)), STATUS_PENDING, "a send of the same call")
+    asks = after ?? IoQueue.new(5)
+    r.io.expect(mut asks)
+    var elsewhere: IoQueue? = some(IoQueue.new(6))
+    let expected = r.io.see(plugin, h)
+    same(r.io.send(mut elsewhere, plugin, h, "secret".to_bytes(), some(expected)), STATUS_PENDING, "a send from another region's")
+    var queues = SortedMap<u32, IoQueue>()
+    queues.insert(5, asks)
+    r.io.barrier(mut queues)
+    server.until(mut r, 1, "under TLS")
+    check(r.seen[r.seen.len() - 1].contains("certificates:"), "under TLS from the barrier on: {r.seen}")
+    check(server.clear == "tls", "nothing else came in the clear: {server.clear}")
+    r.live(Act.Cancel(op))
 }
 
 // A folder's entries come with their sizes and times, but for links and what a write goes to
@@ -896,8 +1179,8 @@ fn recorded_and_replayed(dir: String) {
     var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
     // HTTPS requests trust `root_pem`, `served`'s certificate, in place of the system's roots.
     let (root_pem, served) = self_signed()
-    let (_, stranger) = self_signed()
-    r.io.set_trust_for_test([root_pem])
+    let (strange_pem, stranger) = self_signed()
+    r.io.set_trust_for_test([root_pem.copy()])
 
     // Files: written whole, appended, read, listed, removed, and read once gone.
     r.live(Act.File(FILE_OP_WRITE, String("notes/a.txt"), "hello".to_bytes()))
@@ -972,7 +1255,7 @@ fn recorded_and_replayed(dir: String) {
             break
         }
     }
-    check(r.seen.len() >= 12 and r.seen[10].contains("ok:1b") and r.seen[11].contains("data:[B;104B,105B]"), "connected, then greeted: {r.seen}")
+    check(r.seen.len() >= 12 and r.seen[10].contains("ok:1b") and r.seen[10].contains("address:\"127.0.0.1\"") and r.seen[11].contains("data:[B;104B,105B]"), "connected, then greeted: {r.seen}")
     r.live(Act.Send(10, "ping".to_bytes()))
     let before_echo = r.seen.len()
     for _ in 0..5000 {
@@ -1087,6 +1370,29 @@ fn recorded_and_replayed(dir: String) {
     // own tape, so the replay below doesn't see it.
     var plain = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
     refused_handshake(mut plain, mut trusted_srv, "a driver without the roots")
+
+    // TLS for a protocol of the plugin's own. The certificate is always checked: against the
+    // system's, or against those the plugin gives with the address, and those only.
+    let secure = Net.new()!
+    let secure_port = secure.listen_tls(String("127.0.0.1"), 0, served)!
+    let place = "127.0.0.1:{secure_port}"
+    echoed_over_tls(mut r, secure, place, "a TLS socket")
+    refused_over_tls(mut plain, secure, place, "one without the roots")
+    echoed_over_tls(mut plain, secure, "{place}\n{root_pem}", "one with the server's certificate")
+    refused_over_tls(mut plain, secure, "{place}\n{strange_pem}", "one with another's")
+    refused_over_tls(mut r, secure, "{place}\n{strange_pem}", "one with another's in place of the roots")
+    // The one the operator allows, for a connection under TLS from its start.
+    r.io.set_certificates("homes", [KnownCertificate.parse(place)!])
+    let shown = over_tls(mut r, secure, place, "one nobody allowed yet")
+    check(shown.len() == 1, "nothing but why: {shown}")
+    let hash = shown[0][shown[0].find("{place} ")! + place.len() + 1..][..64].copy()
+    r.io.set_certificates("homes", [KnownCertificate.parse("{place} {hash}")!])
+    echoed_over_tls(mut r, secure, "{place}\n{strange_pem}", "the one that's allowed")
+    r.io.set_certificates("homes", [])
+    let again = over_tls(mut r, secure, "{place}\n{strange_pem}", "without the operator's word")
+    check(again.len() == 1 and again[0].contains("Put this under [plugins.homes] in plugins/capabilities.toml: certificates = [") and again[0].contains("Then the error says which certificate it is"), "how to find out: {again}")
+    goes_under_tls(mut r, served, root_pem, strange_pem)
+    goes_under_tls_at_the_barrier(mut plain, served, root_pem)
     plain.io.stop()
     trusted_srv.shutdown(1000)
     ws_srv.shutdown(1000)

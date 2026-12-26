@@ -1,0 +1,755 @@
+module jrt.boss_bars
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{coded_text}
+import jrt.classes.{ADVENTURE_BAR_FLAG, BOSS_BARS, COMPONENT, CRAFT_BOSS_BAR, CRAFT_KEYED_BOSS_BAR, CRAFT_PLAYER, GAME_BAR, ILLEGAL_ARGUMENT_EXCEPTION, KYORI_BOSS_BAR, LINKED_HASH_MAP, LINKED_HASH_SET}
+import jrt.component.{like, new_component, node_of}
+import jrt.enums_bukkit.{constant_at, whole_key}
+import jrt.game.{component, elements, in_language, json_of, listed, log_thrown, need, set_listed, values_of}
+import jrt.legacy.{text_json}
+import jrt.lists.{unmodifiable_collection}
+import jrt.object.{new_table, same, table_get, table_put, table_remove, text_of}
+import jrt.players.{is_here, language_of_all, uuid_of}
+import jrt.sets.{unmodifiable_set}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Boss bars, Bukkit's and Adventure's, which hold the same. A bar is one of the server's virtual ones,
+// brought up to date at the end of a tick, so one that moves every tick is sent once.
+
+pub const TITLE: usize = 0
+pub const COLOR: usize = 1
+pub const STYLE: usize = 2
+pub const VIEWERS: usize = 3
+/// Those it's shown to by now.
+const SHOWN: usize = 4
+/// A keyed one's key.
+const KEY: usize = 5
+/// Who's told when one of Adventure's changes, by the plugin.
+const LISTENERS: usize = 5
+/// Minecraft's object for one of Bukkit's, once it's asked for: `jrt.minecraft_boss`.
+pub const HANDLE: usize = 6
+/// The boss of one of the game's own, null once it's gone: `jrt.game_bars`.
+pub const WHOSE: usize = 7
+const ID: usize = 0
+pub const VISIBLE: usize = 1
+pub const FLAGS: usize = 2
+pub const PROGRESS: usize = 3
+/// Whether the server has it.
+const EXISTS: usize = 4
+
+// The places of what's kept: the bars that changed, and the keyed ones.
+const CHANGED: usize = 0
+const KEYED: usize = 1
+/// Adventure's bars that somebody sees, which are there for as long as they do.
+const SEEN: usize = 2
+
+fn kept(vm: mut Vm) -> Ref {
+    let o = vm.single(BOSS_BARS)
+    if vm.peek_r(o, CHANGED) == NULL {
+        let all = vm.new_list([])
+        vm.put_r(o, CHANGED, all)
+        let keyed = new_table(mut vm, LINKED_HASH_MAP, true)
+        vm.put_r(o, KEYED, keyed)
+        let seen = vm.new_list([])
+        vm.put_r(o, SEEN, seen)
+        vm.tickers.push(show_bars)
+    }
+    return o
+}
+
+/// One that nobody sees yet, its title as JSON.
+pub fn new_bar(vm: mut Vm, class: i32, title: String, color: Ref, style: Ref, flags: i32) -> Ref {
+    let store = kept(mut vm)
+    let number = vm.peek_i(store, 0) + 1
+    vm.put_i(store, 0, number)
+    let bar = vm.new_object(class)
+    let name = component(mut vm, some(title.copy()))
+    vm.put_r(bar, TITLE, name)
+    vm.put_r(bar, COLOR, color)
+    vm.put_r(bar, STYLE, style)
+    for at in [VIEWERS, SHOWN] {
+        let all = vm.new_list([])
+        vm.put_r(bar, at, all)
+    }
+    vm.put_i(bar, ID, number)
+    vm.put_i(bar, VISIBLE, 1)
+    vm.put_i(bar, FLAGS, flags)
+    vm.put_d(bar, PROGRESS, 1.0)
+    return bar
+}
+
+/// Notes that a bar has to be shown again.
+pub fn changed(vm: mut Vm, bar: Ref) {
+    let store = kept(mut vm)
+    let list = vm.peek_r(store, CHANGED)
+    var all = listed(vm, list)
+    if not all.contains(bar) {
+        all.push(bar)
+        set_listed(mut vm, list, all)
+    }
+}
+
+/// Shows every bar that changed. Once a tick.
+pub fn show_bars(vm: mut Vm) {
+    let store = kept(mut vm)
+    let list = vm.peek_r(store, CHANGED)
+    let all = listed(vm, list)
+    if all.is_empty() {
+        return
+    }
+    set_listed(mut vm, list, [])
+    for bar in all {
+        show(mut vm, bar)
+    }
+}
+
+fn show(vm: mut Vm, bar: Ref) {
+    // The server shows those of the game's.
+    if vm.class_at(bar) == GAME_BAR and vm.peek_r(bar, WHOSE) != NULL {
+        return
+    }
+    let key = "bar {vm.peek_i(bar, ID)}"
+    let viewers = vm.peek_r(bar, VIEWERS)
+    let shown = vm.peek_r(bar, SHOWN)
+    var here: List<Ref> = []
+    for p in listed(vm, viewers) {
+        if let ok(yes) = is_here(vm, p) {
+            if yes {
+                here.push(p)
+            }
+        }
+    }
+    set_listed(mut vm, viewers, here.copy())
+    note_seen(mut vm, bar, not here.is_empty())
+    let had = listed(vm, shown)
+    if vm.peek_i(bar, VISIBLE) == 0 {
+        here = []
+    }
+    if here.is_empty() {
+        if vm.peek_i(bar, EXISTS) != 0 {
+            vm.host.hud(key, none)
+            vm.put_i(bar, EXISTS, 0)
+        }
+        set_listed(mut vm, shown, [])
+        return
+    }
+    let is_new = vm.peek_i(bar, EXISTS) == 0
+    var spec = LinkedMap<String, Tag>()
+    let title = if let ok(j) = json_of(vm, vm.peek_r(bar, TITLE)) { j ?? "\"\"" } else { "\"\"" }
+    let shared = language_of_all(vm, here)
+    let said = match in_language(mut vm, title.copy(), shared) {
+        ok(j) => j,
+        err(why) => {
+            log_thrown(mut vm, "ERROR", "Could not translate a boss bar's title", why)
+            title
+        },
+    }
+    spec.insert("title", json_tag(said))
+    spec.insert("progress", Tag.Float(f32.nearest(vm.peek_d(bar, PROGRESS))))
+    spec.insert("color", Tag.Int(vm.peek_i(vm.peek_r(bar, COLOR), 0)))
+    spec.insert("overlay", Tag.Int(vm.peek_i(vm.peek_r(bar, STYLE), 0)))
+    spec.insert("flags", Tag.Int(vm.peek_i(bar, FLAGS)))
+    vm.host.hud(key, some(Tag.Compound(spec)))
+    vm.put_i(bar, EXISTS, 1)
+    for p in here {
+        if is_new or not had.contains(p) {
+            if let ok(who) = uuid_of(vm, p) {
+                vm.host.hud_show(key, who, true)
+            }
+        }
+    }
+    for p in had {
+        if not here.contains(p) {
+            if let ok(who) = uuid_of(vm, p) {
+                vm.host.hud_show(key, who, false)
+            }
+        }
+    }
+    set_listed(mut vm, shown, here)
+}
+
+// Keeps one of Adventure's bars among those somebody sees, or takes it out.
+fn note_seen(vm: mut Vm, bar: Ref, on: bool) {
+    if not vm.is_a(bar, KYORI_BOSS_BAR) {
+        return
+    }
+    let list = vm.peek_r(kept(mut vm), SEEN)
+    var all = listed(vm, list)
+    if all.contains(bar) == on {
+        return
+    }
+    if on {
+        all.push(bar)
+    } else {
+        all.retain(|b| b != bar)
+    }
+    set_listed(mut vm, list, all)
+}
+
+/// Adventure's bars that a player sees, and not Bukkit's.
+//@ org/bukkit/entity/Player.activeBossBars()Ljava/lang/Iterable;
+pub fn active_bars(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let list = vm.peek_r(kept(mut vm), SEEN)
+    var theirs: List<Ref> = []
+    for bar in listed(vm, list) {
+        if listed(vm, vm.peek_r(bar, VIEWERS)).contains(this) {
+            theirs.push(bar)
+        }
+    }
+    let out = vm.new_list(theirs)
+    return try unmodifiable_collection(mut vm, out)
+}
+
+fn see(vm: mut Vm, bar: Ref, player: Ref, on: bool) ! Thrown {
+    let list = try vm.get_r(bar, VIEWERS)
+    var all = listed(vm, list)
+    if all.contains(player) == on {
+        return
+    }
+    if on {
+        all.push(player)
+    } else {
+        all.retain(|p| p != player)
+    }
+    let any = not all.is_empty()
+    set_listed(mut vm, list, all)
+    note_seen(mut vm, bar, any)
+    changed(mut vm, bar)
+}
+
+// Bukkit's.
+
+fn flags_of(vm: Vm, flags: List<Ref>) -> i32 ! Thrown {
+    var out = 0
+    for f in flags {
+        out |= 1 << try vm.get_i(f, 0)
+    }
+    return out
+}
+
+fn array_flags(vm: Vm, array: Ref) -> i32 ! Thrown {
+    var all: List<Ref> = []
+    for i in 0..try vm.array_length(array) {
+        all.push(try vm.load_r(array, i))
+    }
+    return try flags_of(vm, all)
+}
+
+/// The title a plugin gives one, as JSON.
+pub fn bar_title(vm: mut Vm, title: Ref) -> String ! Thrown {
+    // One without a title is only the bar.
+    if title == NULL {
+        return "\"\""
+    }
+    let text = try vm.text(title)
+    return try text_json(mut vm, text)
+}
+
+//@ org/bukkit/Server.createBossBar(Ljava/lang/String;Lorg/bukkit/boss/BarColor;Lorg/bukkit/boss/BarStyle;[Lorg/bukkit/boss/BarFlag;)Lorg/bukkit/boss/BossBar;
+pub fn create(vm: mut Vm, _this: Ref, title: Ref, color: Ref, style: Ref, flags: Ref) -> Ref ! Thrown {
+    let text = try bar_title(mut vm, title)
+    let bits = try array_flags(vm, flags)
+    try vm.not_null(color)
+    try vm.not_null(style)
+    return new_bar(mut vm, CRAFT_BOSS_BAR, text, color, style, bits)
+}
+
+//@ org/bukkit/Server.createBossBar(Lorg/bukkit/NamespacedKey;Ljava/lang/String;Lorg/bukkit/boss/BarColor;Lorg/bukkit/boss/BarStyle;[Lorg/bukkit/boss/BarFlag;)Lorg/bukkit/boss/KeyedBossBar;
+pub fn create_keyed(vm: mut Vm, _this: Ref, key: Ref, title: Ref, color: Ref, style: Ref, flags: Ref) -> Ref ! Thrown {
+    try need(mut vm, key, "key cannot be null")
+    let text = try bar_title(mut vm, title)
+    let bits = try array_flags(vm, flags)
+    try vm.not_null(color)
+    try vm.not_null(style)
+    let bar = new_bar(mut vm, CRAFT_KEYED_BOSS_BAR, text, color, style, bits)
+    vm.put_r(bar, KEY, key)
+    let store = kept(mut vm)
+    let all = vm.peek_r(store, KEYED)
+    _ = try table_put(mut vm, all, key, bar)
+    return bar
+}
+
+//@ org/bukkit/Server.getBossBar(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/boss/KeyedBossBar;
+pub fn get_keyed(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
+    try need(mut vm, key, "key cannot be null")
+    let store = kept(mut vm)
+    let all = vm.peek_r(store, KEYED)
+    return try table_get(mut vm, all, key)
+}
+
+//@ org/bukkit/Server.getBossBars()Ljava/util/Iterator;
+pub fn all_keyed(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let store = kept(mut vm)
+    let all = values_of(vm, vm.peek_r(store, KEYED))
+    let list = vm.new_list(all)
+    return try (vm.hooks.iterator)(mut vm, list)
+}
+
+/// The bars plugins made with a key, for `Registry.BOSS_BARS`. Asking makes no store for them.
+pub fn keyed_bars(vm: mut Vm) -> List<Ref> {
+    let store = vm.single(BOSS_BARS)
+    let all = vm.peek_r(store, KEYED)
+    return if all == NULL { [] } else { values_of(vm, all) }
+}
+
+/// The bar with a whole key, or null.
+pub fn keyed_bar(vm: mut Vm, id: String) -> Ref ! Thrown {
+    for bar in keyed_bars(mut vm) {
+        if (try whole_key(vm, vm.peek_r(bar, KEY))) == id {
+            return bar
+        }
+    }
+    return NULL
+}
+
+//@ org/bukkit/Server.removeBossBar(Lorg/bukkit/NamespacedKey;)Z
+pub fn remove_keyed(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    let bar = try get_keyed(mut vm, this, key)
+    if bar == NULL {
+        return false
+    }
+    let store = kept(mut vm)
+    let all = vm.peek_r(store, KEYED)
+    _ = try table_remove(mut vm, all, key)
+    try remove_all(mut vm, bar)
+    return true
+}
+
+//@ org/bukkit/boss/KeyedBossBar.getKey()Lorg/bukkit/NamespacedKey;
+pub fn bar_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, KEY)
+}
+
+//@ org/bukkit/boss/BossBar.getTitle()Ljava/lang/String;
+pub fn get_title(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let json = (try json_of(vm, try vm.get_r(this, TITLE))) ?? "\"\""
+    return coded_text(mut vm, json)
+}
+
+//@ org/bukkit/boss/BossBar.setTitle(Ljava/lang/String;)V
+pub fn set_title(vm: mut Vm, this: Ref, title: Ref) ! Thrown {
+    let json = try bar_title(mut vm, title)
+    let made = component(mut vm, some(json))
+    try vm.set_r(this, TITLE, made)
+    changed(mut vm, this)
+}
+
+//@ org/bukkit/boss/BossBar.getColor()Lorg/bukkit/boss/BarColor;
+pub fn get_color(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, COLOR)
+}
+
+//@ org/bukkit/boss/BossBar.setColor(Lorg/bukkit/boss/BarColor;)V
+pub fn set_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    try vm.not_null(color)
+    try vm.set_r(this, COLOR, color)
+    changed(mut vm, this)
+}
+
+//@ org/bukkit/boss/BossBar.getStyle()Lorg/bukkit/boss/BarStyle;
+pub fn get_style(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, STYLE)
+}
+
+//@ org/bukkit/boss/BossBar.setStyle(Lorg/bukkit/boss/BarStyle;)V
+pub fn set_style(vm: mut Vm, this: Ref, style: Ref) ! Thrown {
+    try vm.not_null(style)
+    try vm.set_r(this, STYLE, style)
+    changed(mut vm, this)
+}
+
+//@ org/bukkit/boss/BossBar.hasFlag(Lorg/bukkit/boss/BarFlag;)Z
+pub fn has_flag(vm: Vm, this: Ref, flag: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, FLAGS)) & (1 << try vm.get_i(flag, 0)) != 0
+}
+
+//@ org/bukkit/boss/BossBar.addFlag(Lorg/bukkit/boss/BarFlag;)V
+pub fn add_flag(vm: mut Vm, this: Ref, flag: Ref) ! Thrown {
+    let bits = (try vm.get_i(this, FLAGS)) | (1 << try vm.get_i(flag, 0))
+    vm.put_i(this, FLAGS, bits)
+    changed(mut vm, this)
+}
+
+//@ org/bukkit/boss/BossBar.removeFlag(Lorg/bukkit/boss/BarFlag;)V
+pub fn remove_flag(vm: mut Vm, this: Ref, flag: Ref) ! Thrown {
+    let bits = (try vm.get_i(this, FLAGS)) & ~(1 << try vm.get_i(flag, 0))
+    vm.put_i(this, FLAGS, bits)
+    changed(mut vm, this)
+}
+
+//@ org/bukkit/boss/BossBar.getProgress()D
+pub fn get_progress(vm: Vm, this: Ref) -> f64 ! Thrown {
+    try vm.not_null(this)
+    return vm.peek_d(this, PROGRESS)
+}
+
+//@ org/bukkit/boss/BossBar.setProgress(D)V
+pub fn set_progress(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    try vm.not_null(this)
+    try possible_progress(mut vm, to)
+    // The game keeps it as a float.
+    vm.put_d(this, PROGRESS, f64(f32.nearest(to)))
+    changed(mut vm, this)
+}
+
+pub fn possible_progress(vm: mut Vm, to: f64) ! Thrown {
+    if not (to >= 0.0 and to <= 1.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Progress must be between 0.0 and 1.0 ({to})")
+    }
+}
+
+//@ org/bukkit/boss/BossBar.addPlayer(Lorg/bukkit/entity/Player;)V
+pub fn add_player(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
+    try need(mut vm, player, "player == null")
+    if try is_here(vm, player) {
+        try see(mut vm, this, player, true)
+    }
+}
+
+//@ org/bukkit/boss/BossBar.removePlayer(Lorg/bukkit/entity/Player;)V
+pub fn remove_player(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
+    try need(mut vm, player, "player == null")
+    try see(mut vm, this, player, false)
+}
+
+//@ org/bukkit/boss/BossBar.removeAll()V
+pub fn remove_all(vm: mut Vm, this: Ref) ! Thrown {
+    let list = try vm.get_r(this, VIEWERS)
+    if not listed(vm, list).is_empty() {
+        set_listed(mut vm, list, [])
+        changed(mut vm, this)
+    }
+}
+
+//@ org/bukkit/boss/BossBar.getPlayers()Ljava/util/List;
+pub fn get_players(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = listed(vm, try vm.get_r(this, VIEWERS))
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/boss/BossBar.isVisible()Z
+pub fn is_visible(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, VISIBLE)) != 0
+}
+
+//@ org/bukkit/boss/BossBar.setVisible(Z)V
+pub fn set_visible(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.set_i(this, VISIBLE, if on { 1 } else { 0 })
+    changed(mut vm, this)
+}
+
+//@ org/bukkit/boss/BossBar.show()V
+pub fn show_it(vm: mut Vm, this: Ref) ! Thrown {
+    try set_visible(mut vm, this, true)
+}
+
+//@ org/bukkit/boss/BossBar.hide()V
+pub fn hide_it(vm: mut Vm, this: Ref) ! Thrown {
+    try set_visible(mut vm, this, false)
+}
+
+// Adventure's.
+
+//@ net/kyori/adventure/bossbar/BossBar.MIN_PROGRESS:F
+pub fn min_progress() -> f32 {
+    return 0.0f32
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.MAX_PROGRESS:F
+pub fn max_progress() -> f32 {
+    return 1.0f32
+}
+
+fn check_progress(vm: mut Vm, to: f32) ! Thrown {
+    if to < 0.0f32 or to > 1.0f32 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "progress must be between 0.0 and 1.0, was {to}")
+    }
+}
+
+// What a bar is called: the component itself, or what a builder or the like has by now.
+fn called(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let one = try like(mut vm, name)
+    let n = try node_of(vm, one)
+    return if vm.is_a(one, COMPONENT) { one } else { new_component(mut vm, n) }
+}
+
+fn listeners_of(vm: Vm, bar: Ref) -> List<Ref> {
+    let all = vm.peek_r(bar, LISTENERS)
+    return if all == NULL { [] } else { listed(vm, all) }
+}
+
+fn flag_set(vm: mut Vm, bits: i32) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for at in 0..3 {
+        if bits & (1 << at) != 0 {
+            let flag = constant_at(mut vm, ADVENTURE_BAR_FLAG, at)
+            _ = try table_put(mut vm, out, flag, NULL)
+        }
+    }
+    return out
+}
+
+// Gives one of Adventure's bars these flags, and tells its listeners which are new and which gone.
+fn set_bits(vm: mut Vm, bar: Ref, bits: i32) ! Thrown {
+    let had = vm.peek_i(bar, FLAGS)
+    if bits == had {
+        return
+    }
+    vm.put_i(bar, FLAGS, bits)
+    changed(mut vm, bar)
+    for l in listeners_of(vm, bar) {
+        let added = try flag_set(mut vm, bits & ~had)
+        let removed = try flag_set(mut vm, had & ~bits)
+        try (vm.hooks.bar_flags_changed)(mut vm, l, bar, added, removed)
+    }
+}
+
+// A listener that leaves one of these out hears nothing of it.
+
+//@ net/kyori/adventure/bossbar/BossBar$Listener.bossBarNameChanged(Lnet/kyori/adventure/bossbar/BossBar;Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/text/Component;)V
+//@ net/kyori/adventure/bossbar/BossBar$Listener.bossBarColorChanged(Lnet/kyori/adventure/bossbar/BossBar;Lnet/kyori/adventure/bossbar/BossBar$Color;Lnet/kyori/adventure/bossbar/BossBar$Color;)V
+//@ net/kyori/adventure/bossbar/BossBar$Listener.bossBarOverlayChanged(Lnet/kyori/adventure/bossbar/BossBar;Lnet/kyori/adventure/bossbar/BossBar$Overlay;Lnet/kyori/adventure/bossbar/BossBar$Overlay;)V
+//@ net/kyori/adventure/bossbar/BossBar$Listener.bossBarFlagsChanged(Lnet/kyori/adventure/bossbar/BossBar;Ljava/util/Set;Ljava/util/Set;)V
+pub fn not_told(_vm: Vm, _this: Ref, _bar: Ref, _was: Ref, _is: Ref) {}
+
+//@ net/kyori/adventure/bossbar/BossBar$Listener.bossBarProgressChanged(Lnet/kyori/adventure/bossbar/BossBar;FF)V
+pub fn not_told_progress(_vm: Vm, _this: Ref, _bar: Ref, _was: f32, _is: f32) {}
+
+//@ net/kyori/adventure/bossbar/BossBar.addListener(Lnet/kyori/adventure/bossbar/BossBar$Listener;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn add_bar_listener(vm: mut Vm, this: Ref, listener: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var all = listeners_of(vm, this)
+    all.push(listener)
+    let list = vm.new_list(all)
+    vm.put_r(this, LISTENERS, list)
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.removeListener(Lnet/kyori/adventure/bossbar/BossBar$Listener;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn remove_bar_listener(vm: mut Vm, this: Ref, listener: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var all = listeners_of(vm, this)
+    for (i, l) in all.copy().enumerate() {
+        if try same(mut vm, listener, l) {
+            _ = all.remove(i)
+            let list = vm.new_list(all)
+            vm.put_r(this, LISTENERS, list)
+            return this
+        }
+    }
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBarImpl.toString()Ljava/lang/String;
+pub fn describe_bar(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var listeners: List<String> = []
+    for l in listeners_of(vm, this) {
+        listeners.push(try text_of(mut vm, l))
+    }
+    var parts: List<String> = []
+    let set = try bar_flags(mut vm, this)
+    for o in [vm.peek_r(this, TITLE), vm.peek_r(this, COLOR), vm.peek_r(this, STYLE), set] {
+        parts.push(try text_of(mut vm, o))
+    }
+    let progress = try bar_progress(vm, this)
+    return vm.new_text("BossBarImpl\{listeners=[{listeners.join(", ")}], name={parts[0]}, progress={progress}, color={parts[1]}, overlay={parts[2]}, flags={parts[3]}\}")
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.bossBar(Lnet/kyori/adventure/text/Component;FLnet/kyori/adventure/bossbar/BossBar$Color;Lnet/kyori/adventure/bossbar/BossBar$Overlay;)Lnet/kyori/adventure/bossbar/BossBar;
+//@ net/kyori/adventure/bossbar/BossBar.bossBar(Lnet/kyori/adventure/text/ComponentLike;FLnet/kyori/adventure/bossbar/BossBar$Color;Lnet/kyori/adventure/bossbar/BossBar$Overlay;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn boss_bar(vm: mut Vm, name: Ref, progress: f32, color: Ref, overlay: Ref) -> Ref ! Thrown {
+    return try boss_bar_with(mut vm, name, progress, color, overlay, NULL)
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.bossBar(Lnet/kyori/adventure/text/Component;FLnet/kyori/adventure/bossbar/BossBar$Color;Lnet/kyori/adventure/bossbar/BossBar$Overlay;Ljava/util/Set;)Lnet/kyori/adventure/bossbar/BossBar;
+//@ net/kyori/adventure/bossbar/BossBar.bossBar(Lnet/kyori/adventure/text/ComponentLike;FLnet/kyori/adventure/bossbar/BossBar$Color;Lnet/kyori/adventure/bossbar/BossBar$Overlay;Ljava/util/Set;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn boss_bar_with(vm: mut Vm, name: Ref, progress: f32, color: Ref, overlay: Ref, flags: Ref) -> Ref ! Thrown {
+    try check_progress(mut vm, progress)
+    let title = try called(mut vm, name)
+    try vm.not_null(color)
+    try vm.not_null(overlay)
+    var bits = 0
+    if flags != NULL {
+        let all = try elements(mut vm, flags)
+        bits = try flags_of(vm, all)
+    }
+    let bar = new_bar(mut vm, KYORI_BOSS_BAR, "\"\"", color, overlay, bits)
+    vm.put_r(bar, TITLE, title)
+    vm.put_d(bar, PROGRESS, f64(progress))
+    return bar
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.name()Lnet/kyori/adventure/text/Component;
+pub fn bar_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TITLE)
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.name(Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/bossbar/BossBar;
+//@ net/kyori/adventure/bossbar/BossBar.name(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn set_bar_name(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = try called(mut vm, name)
+    let had = vm.peek_r(this, TITLE)
+    vm.put_r(this, TITLE, made)
+    changed(mut vm, this)
+    for l in listeners_of(vm, this) {
+        try (vm.hooks.bar_name_changed)(mut vm, l, this, had, made)
+    }
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.progress()F
+//@ net/kyori/adventure/bossbar/BossBar.percent()F
+pub fn bar_progress(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return f32.nearest(try get_progress(vm, this))
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.progress(F)Lnet/kyori/adventure/bossbar/BossBar;
+//@ net/kyori/adventure/bossbar/BossBar.percent(F)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn set_bar_progress(vm: mut Vm, this: Ref, to: f32) -> Ref ! Thrown {
+    try check_progress(mut vm, to)
+    let had = try bar_progress(vm, this)
+    if to != had {
+        vm.put_d(this, PROGRESS, f64(to))
+        changed(mut vm, this)
+        for l in listeners_of(vm, this) {
+            try (vm.hooks.bar_progress_changed)(mut vm, l, this, had, to)
+        }
+    }
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.color()Lnet/kyori/adventure/bossbar/BossBar$Color;
+pub fn bar_color(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, COLOR)
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.color(Lnet/kyori/adventure/bossbar/BossBar$Color;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn set_bar_color(vm: mut Vm, this: Ref, color: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, COLOR)
+    try set_color(mut vm, this, color)
+    if color != had {
+        for l in listeners_of(vm, this) {
+            try (vm.hooks.bar_color_changed)(mut vm, l, this, had, color)
+        }
+    }
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.overlay()Lnet/kyori/adventure/bossbar/BossBar$Overlay;
+pub fn bar_overlay(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, STYLE)
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.overlay(Lnet/kyori/adventure/bossbar/BossBar$Overlay;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn set_bar_overlay(vm: mut Vm, this: Ref, overlay: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, STYLE)
+    try set_style(mut vm, this, overlay)
+    if overlay != had {
+        for l in listeners_of(vm, this) {
+            try (vm.hooks.bar_overlay_changed)(mut vm, l, this, had, overlay)
+        }
+    }
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.flags()Ljava/util/Set;
+pub fn bar_flags(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bits = try vm.get_i(this, FLAGS)
+    let out = try flag_set(mut vm, bits)
+    return try unmodifiable_set(mut vm, out)
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.flags(Ljava/util/Set;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn set_bar_flags(vm: mut Vm, this: Ref, flags: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = try elements(mut vm, flags)
+    let bits = try flags_of(vm, all)
+    try set_bits(mut vm, this, bits)
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.hasFlag(Lnet/kyori/adventure/bossbar/BossBar$Flag;)Z
+pub fn bar_has_flag(vm: Vm, this: Ref, flag: Ref) -> bool ! Thrown {
+    return try has_flag(vm, this, flag)
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.addFlag(Lnet/kyori/adventure/bossbar/BossBar$Flag;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn bar_add_flag(vm: mut Vm, this: Ref, flag: Ref) -> Ref ! Thrown {
+    let bits = (try vm.get_i(this, FLAGS)) | (try flags_of(vm, [flag]))
+    try set_bits(mut vm, this, bits)
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.removeFlag(Lnet/kyori/adventure/bossbar/BossBar$Flag;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn bar_remove_flag(vm: mut Vm, this: Ref, flag: Ref) -> Ref ! Thrown {
+    let bits = (try vm.get_i(this, FLAGS)) & ~(try flags_of(vm, [flag]))
+    try set_bits(mut vm, this, bits)
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.addFlags([Lnet/kyori/adventure/bossbar/BossBar$Flag;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn bar_add_flags(vm: mut Vm, this: Ref, flags: Ref) -> Ref ! Thrown {
+    let bits = (try vm.get_i(this, FLAGS)) | (try array_flags(vm, flags))
+    try set_bits(mut vm, this, bits)
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.addFlags(Ljava/lang/Iterable;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn bar_add_each(vm: mut Vm, this: Ref, flags: Ref) -> Ref ! Thrown {
+    let all = try elements(mut vm, flags)
+    let bits = (try vm.get_i(this, FLAGS)) | (try flags_of(vm, all))
+    try set_bits(mut vm, this, bits)
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.removeFlags(Ljava/lang/Iterable;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn bar_remove_each(vm: mut Vm, this: Ref, flags: Ref) -> Ref ! Thrown {
+    let all = try elements(mut vm, flags)
+    let bits = (try vm.get_i(this, FLAGS)) & ~(try flags_of(vm, all))
+    try set_bits(mut vm, this, bits)
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.removeFlags([Lnet/kyori/adventure/bossbar/BossBar$Flag;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn bar_remove_flags(vm: mut Vm, this: Ref, flags: Ref) -> Ref ! Thrown {
+    let bits = (try vm.get_i(this, FLAGS)) & ~(try array_flags(vm, flags))
+    try set_bits(mut vm, this, bits)
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.viewers()Ljava/lang/Iterable;
+pub fn bar_viewers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try get_players(mut vm, this)
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.addViewer(Lnet/kyori/adventure/audience/Audience;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn add_viewer(vm: mut Vm, this: Ref, viewer: Ref) -> Ref ! Thrown {
+    try vm.not_null(viewer)
+    try (vm.hooks.tell_boss_bar)(mut vm, viewer, this)
+    return this
+}
+
+//@ net/kyori/adventure/bossbar/BossBar.removeViewer(Lnet/kyori/adventure/audience/Audience;)Lnet/kyori/adventure/bossbar/BossBar;
+pub fn remove_viewer(vm: mut Vm, this: Ref, viewer: Ref) -> Ref ! Thrown {
+    try vm.not_null(viewer)
+    try (vm.hooks.take_boss_bar)(mut vm, viewer, this)
+    return this
+}
+
+//@ org/bukkit/entity/Player.showBossBar(Lnet/kyori/adventure/bossbar/BossBar;)V
+pub fn show_bar_to(vm: mut Vm, this: Ref, bar: Ref) ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, CRAFT_PLAYER) and (try is_here(vm, this)) {
+        try see(mut vm, bar, this, true)
+    }
+}
+
+//@ org/bukkit/entity/Player.hideBossBar(Lnet/kyori/adventure/bossbar/BossBar;)V
+pub fn hide_bar_from(vm: mut Vm, this: Ref, bar: Ref) ! Thrown {
+    try vm.not_null(this)
+    try see(mut vm, bar, this, false)
+}

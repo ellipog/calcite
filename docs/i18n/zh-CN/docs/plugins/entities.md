@@ -104,6 +104,278 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
 
+## 面向整个服务器 {#for-the-whole-server}
+
+获得 [`whole_world`](calling-the-host.md#the-whole-world) 的插件可以在服务器作用域的调用中做更多事情：读取实体的更多状态，并对实体执行游戏能执行的大部分操作。这些调用接受任何世界中的实体，也接受玩家，读取的是服务器此刻的状态。在其他地方，它们返回 `wrong_phase`。
+
+| 调用 | 作用 | 失败时返回 |
+| --- | --- | --- |
+| `entity_body(entity)` | 实体保存的数据里没有的当前状态，以 NBT 复合标签返回，内容见下文。 | `stale_handle`。 |
+| `entity_attribute(entity, attribute)` | 以 NBT 复合标签返回一个属性：`base`、计入所有修饰符的 `value`，以及 `modifiers`，每个修饰符有 `id`、`amount` 和 `operation`。 | 实体没有该属性时返回 `not_found`。 |
+| `world_entities(world)` | 世界中每个已加载实体的 `EntitySnapshot`：先是按加入顺序排列的玩家，再是按实体 ID 排列的其他实体。 | 世界未加载时返回 `stale_handle`。 |
+| `entity_act(entity, act, with)` | 对实体执行下文的一个[操作](#acts)。 | 没有该操作时返回 `bad_argument`。实体受 `set_guards` 保护时返回 `denied`。 |
+| `world_act(world, act, with)` | 执行一个针对世界的操作。 | `bad_argument`。 |
+
+`entity_act` 和 `world_act` 需要 `world_write`。下面的命令会扣掉一名玩家两颗心，无论其穿着什么，执行命令的人就是攻击者：
+
+```calx
+import calcite.{Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.27")
+pub struct StrikePlugin {
+    strike: Strike
+}
+
+@command("strike")
+pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can strike.")
+    var with = LinkedMap<String, Tag>()
+    with.insert(String("type"), Tag.String(String("minecraft:player_attack")))
+    with.insert(String("amount"), Tag.Float(4.0f32))
+    with.insert(String("final"), Tag.Float(4.0f32))
+    with.insert(String("by"), Tag.Long(i64.wrap((try ctx.player_entity(me)).raw)))
+    let answer = try ctx.entity_act(try ctx.player_entity(target), String("hurt"), to_bytes(Tag.Compound(with)))
+    let name = try ctx.player_name(target)
+    if let Tag.Compound(said) = try from_bytes(answer) {
+        if let Tag.Byte(1) = said["dead"] { return Text.plain("{name} is dead.") }
+    }
+    return Text.plain("{name} was struck.")
+}
+```
+
+### 实体的状态 {#what-an-entity-is}
+
+`entity_body` 有以下键，与该实体无关的键会省略：
+
+| 键 | 内容 |
+| --- | --- |
+| `number` | 它在数据包中的 ID。 |
+| `box` | 它的碰撞箱：先是最低角的 `x`、`y`、`z`，再是最高角的。 |
+| `eyes` | 眼睛离脚的高度。 |
+| `pose` | 它的姿势，例如 `standing`。 |
+| `ticks` | 它存在了多少游戏刻。 |
+| `vehicle`、`passengers` | 它骑乘的对象和骑乘它的对象，以 UUID 表示。 |
+| `target` | 生物正在追击的目标，以 UUID 表示。 |
+| `killer` | 最后伤害它、会被计为击杀者的玩家，以 UUID 表示。 |
+| `camera` | 旁观者正以谁的视角观看，以 UUID 表示。 |
+| `item`、`hand`、`using`、`used` | 正在使用的物品，使用的手（0 为主手，1 为副手），剩余的游戏刻，对玩家还有已经过的游戏刻。 |
+| `last_damage`、`no_damage_ticks` | 上次受到的伤害，以及不超过它的攻击在多少游戏刻内无效。 |
+| `attack_ticks` | 玩家上次攻击后经过的游戏刻。数值小时下一次攻击较弱。 |
+| `arrows`、`stingers` | 身上插着的箭和蜂刺的数量。 |
+| `flags` | 符合的状态列表：`water`、`lava`、`rain`、`snow`、`bubbles`、`climbing`、`gliding`、`swimming`、`sneaking`、`sprinting`、`jumping`、`blocking`、`glowing` 和 `invisible`。 |
+
+### 操作 {#acts}
+
+一个操作由一个词和一个装有所需内容的 NBT 复合标签组成，没有特别说明的键都可以省略。其中，实体用它的句柄表示，类型为 long；`at` 和 `to` 是三个 double 的列表；`pos` 是三个 int 的数组；文本是组件的 NBT。
+
+操作会立即执行，排在本次调用先前为实体排队的更改之后，因此调用接下来读到的内容已包含结果。即使调用随后失败，操作也不会撤销，插件也不会收到相关事件，只有它生成的实体会在调用结束后触发 `"entity_spawn"`。如果有其他插件处理 `"entity_damage"`，`hurt` 也会等到那时才执行，以便该插件阻止它。复合标签中带有 `after` 时，操作会在调用结束后执行，插件会收到事件。
+
+在事件的处理函数中，服务器正处于一个步骤中间，因此操作会在该步骤结束时执行，返回 `{later:1b}`。`"server_started"`、`"server_stopping"`、`"restart_handoff"` 和 `"player_join"` 是例外：操作在那里会立即执行。原生插件的操作总是等到调用结束后才执行。
+
+以下操作适用于任何实体：
+
+| 操作 | 作用 | 接受 |
+| --- | --- | --- |
+| `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，先移除的键的列表，因此同时出现在两者中的键会被整个替换。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。将 `lasts` 设为 1 时，`set` 对玩家所做的更改会在重生后保留，行走速度、飞行速度和传送门冷却也会保留。 |
+| `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。`register` 为实体添加其类型所没有的属性，取该属性自身的默认值。已有的属性会重新开始。 |
+| `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。带有 `told` 时，不会运行该插件自己的 `"entity_damage"` 处理程序。 |
+| `kill` | 杀死它。 | `type`。 |
+| `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 |
+| `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。 |
+| `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；`velocity`，以三个数的列表表示的运动，在受击事件中设置时，这次受击的推力会加在它上面；以及[状态词](#states)中的词。 |
+| `swing` | 挥动一只手。 | `hand`。 |
+| `sight_range` | 让它在这么远的地方也能被看到，但不超出玩家的视野，直到所在区块卸载。没有 `blocks` 时恢复为该类型的距离。 | `blocks`。 |
+| `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
+| `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它，这会随它一起保存。给出 `changed`，即因此开始或不再看到它的玩家的 UUID，按加入顺序排列。 | `on`，0 或 1。 |
+| `target`、`attack` | 让生物追击某个对象，或攻击它一次。 | `to`。`target` 不带它时，生物放弃目标。 |
+| `shoot` | 让会射击或投掷的生物在它的下一回合向某个对象出手。 | `entity`，以及拉弓的力度 `power`，省略时为 1。 |
+| `blink` | 让末影人传送。返回 `moved`。 | `entity`，传送到某个对象附近；省略则为 32 格以内的任意位置。 |
+| `burst` | 让投掷出的药水或风弹在原地迸裂，之后它就消失了。 | |
+| `sleep`, `wake` | 让村民躺到床上，或起床。返回 `slept` 或 `woken`。 | `pos`，床的方块。 |
+| `drink` | 让女巫喝下药水。 | `item`。 |
+| `swallow`, `ignite_cube` | 让硫磺怪吞下物品，或点燃它带着的方块。返回 `did`。 | `item`，或 `soon`，1 表示短引信。 |
+| `disturb` | 让没有对任何人发怒的监守者去查看一个方块。 | `pos`。 |
+| `rouse` | 让嘎枝针对一名玩家活动起来，或重新静止。 | `entity`，或不填。 |
+| `school` | 让鳕鱼、鲑鱼或热带鱼跟着另一条游，或不再跟随。 | `entity`，或不填。 |
+| `walk` | 让生物走到某处。 | `to` 和 `speed`。不带 `to` 时停下。返回 `goes`，即是否有路可走。 |
+| `look` | 让生物看向某处。 | `at`，以及 `turn` 和 `tilt`，每刻最多转多少度、头最多倾斜多少度。 |
+| `use` | 让它使用手中的物品。 | `do`（`start`、`stop` 或 `finish`）、`hand`，以及剩余时间 `ticks`。 |
+| `wear` | 磨损它拿着或穿着的物品，如同使用时那样。 | `amount` 和 `slot`：0 主手、1 副手、2 到 5 从脚到头、6 身体、7 鞍。 |
+| `pickup` | 显示它捡起一个物品，物品仍留在原处。 | `entity`（该物品）和 `amount`。 |
+| `shear` | 给生物剪毛等，它会掉落应有的物品。 | |
+| `zombify` | 把村民变成僵尸村民。返回它的 `uuid`。 | |
+| `trades` | 改变村民出售的东西。返回 `added`，它多了几项交易。 | `do` 为 `restock`、只重新计算价格的 `demand`、`add` 或 `levels`；`amount` 是该等级的交易数，或要升的等级数。`make` 让还没有人询问过的村民或流浪商人立即生成所出售的东西，`added` 是这些交易的数量。 |
+| `memory` | 让有大脑的生物记住某事，或忘掉它。 | `name`，例如 `minecraft:home`，以及与存档形式相同的 `value`；省略则为忘掉。`ticks` 是记住多久，省略则为永久。 |
+| `combat` | 更改玩家或生物在当前战斗中记下的伤害，死亡消息由这些伤害得出。 | `reset`，为 1 时全部忘掉；`entries`，改为保留的伤害；`add`，再加一条。每条的形式与 `get_combat` 相同。 |
+| `goals_out` | 在生物加载期间去掉它的目标：某个 `name` 的、占用某项 `controls` 的，或全部。 | `name`，与 `get_goals` 中相同，以及 `controls`：1 移动、2 看向、4 跳跃、8 攻击对象，相加。带 `priority` 时只去掉该优先级的。 |
+| `goal` | 在生物的目标中为插件自己运行的目标保留一个位置。当它想运行（`wants`）并占有其控制时，`priority` 数值更大的目标得不到这些控制。 | 插件自选的编号 `id`、`priority`、`controls` 和 `wants`。`gone` 放弃该位置。`firm` 使它运行时别的目标不能拿走它的控制。带 `name` 时它是 Minecraft 自己的目标，例如 `PanicGoal`，由服务器运行，用 `speed`、`interval`、`chance`、`distance`、`up`、`within`、`of` 以及是或否的 `level`、`checks_idle`、`follows_unseen`、`alerts` 和 `must_see` 创建。`of` 列出它寻找的种类，`mobs` 表示全部。 |
+| `move` | 立即移动生物，直到被途中的方块挡住。 | `by`，三个 double。 |
+| `travel` | 让生物像在自己的刻里那样移动，能穿过水和空气，也能上台阶，速度为它的 `speed`。 | `by`，三个 double：横向、向上和向前。 |
+| `jump` | 让生物按其种类的方式从地面跳起，无论它在哪里。 | |
+| `run` | 立即执行生物回合中的一个部分，供用 `NoAI` 关闭其 AI 并自行移动它的插件使用，之后再用 `travel`。 | `part`：`navigation`、`moves`、`look`、`jump` 或 `body`。有 `as` 时，`moves` 按 `walking`、`flying`（`tilt` 和 `hovers`）或 `swimming`（`tilt`、`turn`、`in_water`、`out_of_water` 和 `held_up`）执行，`look` 按 `walking` 或 `swimming`（`turn`）执行，而不是按它的种类执行。 |
+| `gets_about` | 让生物用不同于其种类的方式寻路，直到它被重新加载。它会放弃当前的路径。 | `way`：`ground`、`flying`、`swimming`、`amphibious` 或 `climbing`。`costs`，寻路时各路径类型的代价，例如 `{walkable: 0.0f}`。 `way` 也可以是 `own`，恢复它这种生物自己的方式。 |
+| `path_costs` | 更改各路径类型对生物的代价，直到它被重新加载。 | `costs`，由路径类型（例如 `water_border`）和浮点数组成的 compound。小于 0 时它会避开这些类型。 |
+
+以下操作适用于玩家：
+
+| 操作 | 作用 | 接受 |
+| --- | --- | --- |
+| `kick` | 断开玩家的连接。 | `reason`。 |
+| `say` | 像玩家自己输入一样在聊天中发言，插件会得知。 | `text`，最多 256 个字符。 |
+| `respawn` | 在调用结束后让死亡的玩家重生。要在调用期间完成，先使用 `ask`：它会找出位置，并像 `player_respawn` 那样返回 `world`、`at`、`yaw`、`pitch`、`kind` 和 `missing`；如果必须等到调用结束，则返回 `later`。然后用 `go` 让玩家出现在那里。这样不会询问你自己的 `player_respawn` 处理程序，只会询问其他插件的。 | `ask` 或 `go`。使用 `go` 时还可以有 `world`、`at`、`yaw` 和 `pitch`，让玩家出现在别处。 |
+| `respawn_point` | 设置重生位置，或清除它。 | `pos`、`dimension`、`yaw`、`pitch` 和 `forced`。 |
+| `sleep`、`wake` | 让玩家上床或起床。`sleep` 返回 `slept`。 | `pos`；带 `forced` 时任何时间都能睡。 |
+| `sleep_ignored` | 不等该玩家入睡也能度过夜晚。 | `on`。 |
+| `open_sign` | 调用结束后，打开玩家所在世界中某个告示牌的编辑界面。 | `pos`；背面时 `front` 为 0。 |
+| `camera` | 让旁观者以某个对象的视角观看。 | `to`，不带则恢复自己的视角。 |
+| `stat` | 设置一项统计。 | `kind`、`value` 和 `count`。 |
+| `cooldown` | 设置物品多久不能使用。 | `group` 和 `ticks`。 |
+| `mend` | 用经验修补玩家穿戴的物品。返回剩余的经验 `left`。 | `amount`。 |
+| `active` | 对 `player-idle-timeout` 而言，算作玩家做了某事。 | |
+| `break_block` | 用玩家手中的物品破坏方块，如同玩家挖掉它。返回 `broke`。 | `pos`。 |
+| `view_distance` | 设置发送给玩家的区块距离，最多为服务器发送的距离。 | `chunks`，为 0 时与服务器相同。 |
+| `simulation_distance` | 设置世界在玩家周围多少区块内进行刻更新，与服务器自身的距离无关。 | `chunks`，2 到 32，为 0 时与服务器相同。 |
+| `save` | 立即保存玩家。 | |
+| `commands` | 重新向玩家发送命令。 | |
+| `hide` | 对玩家隐藏或显示另一名玩家或实体。这会持续到插件离开，或被隐藏者离开或被卸载。在 `by` 中给出名称时，算作该名称的插件所为，你的插件离开后仍然有效。给出 `changed`，即玩家看到的内容是否因此改变。 | `uuid`、`on`，以及可选的 `by`。 |
+| `list` | 让某名玩家不出现或出现在该玩家的玩家列表中。 | `uuid` 和 `on`。 |
+| `tab_name`、`tab_order` | 设置玩家在玩家列表中的名字或位置。 | `name` 或 `order`。 |
+| `tab_text` | 设置玩家列表上方和下方的文本。 | `header` 和 `footer`。 |
+| `transfer` | 将玩家转到另一台服务器。 | `host` 和 `port`。 |
+| `store_cookie` | 在玩家的客户端存放字节。 | `key` 和 `value`，最多 5120 字节。 |
+| `completions` | 更改聊天为玩家补全的内容。 | `action`，0 添加、1 移除、2 设置，以及 `words`。 |
+| `add_pack`、`remove_pack` | 提供一个资源包，或移除一个。 | `id`、`url`、`hash`、`required` 和 `prompt`。不带 `id` 时移除全部。 |
+
+以下操作只更改玩家客户端显示的内容，直到服务器下次发送真实内容：
+
+| 操作 | 显示 | 接受 |
+| --- | --- | --- |
+| `show_block`、`show_blocks` | 其他方块。 | `pos` 和 `state`；或 `blocks`，一个 int 数组，依次为每个方块的 `x`、`y`、`z` 和状态。 |
+| `show_tile` | 方块实体的其他数据。 | `pos`、`type` 和 `data`。 |
+| `show_sign` | 某个不必真实存在的告示牌的编辑界面。玩家写下的内容会以 `"sign_written"` 事件返回。 | `pos`；背面时 `front` 为 0。 |
+| `show_crack` | 正在被破坏的方块。 | `pos`；`id`，每个所显示方块各用一个数字；`stage`，0 到 9。 |
+| `show_level_event` | 世界事件。 | `pos`、`event` 和 `data`；事件需要歌曲时用 `record`，即那张唱片的物品。 |
+| `show_map` | 地图上的内容。 | `map`、`scale`、`locked`，`icons`（每个含 `type`、`x`、`y`、`rotation`，可能有 `name`），以及 `x`、`y`、`width`、`height` 和 `colors`，即图像中变化的部分。 |
+| `show_experience` | 其他经验条。 | `progress`、`level` 和 `total`。 |
+| `show_health` | 其他生命值和饥饿值，或恢复玩家自己的。 | `health`、`food` 和 `saturation`。 |
+| `health_scale` | 把满生命值显示为这么多点，两点为一颗心，持续到玩家离开。 | `scale` 和 `on`。 |
+| `compass` | 指南针指向的另一个位置。 | `pos`、`dimension` 和 `yaw`。 |
+| `show_effect` | 一个效果，带 `gone` 时则没有效果。 | `entity`、`id`、`amplifier`、`duration` 和 `flags`。 |
+| `show_event`、`show_hurt` | 实体事件，或受伤时的晃动。 | `entity`，以及 `event` 或 `yaw`。 |
+| `show_equipment` | 实体手持和穿戴的物品。 | `entity` 和 `slots`，物品的复合标签。 |
+| `stop_sound` | 停止声音。 | `sound` 和 `category`。 |
+| `game_event` | 游戏事件，例如下雨。 | `event` 和 `param`。 |
+
+`world_act` 有两个执行更改的操作：`explode`，接受 `at`、最大为 128 的 `power`、`fire`、为 0 时不破坏方块的 `breaks`，以及 `source`。没有 `source` 时，被破坏的方块全部掉落；有 `source` 时，由 TNT 或生物的游戏规则决定。另一个 `save` 像 `save-all flush` 一样保存所有世界，调用返回时文件已经写完。
+
+### 查询 {#looks}
+
+名字以 `get_` 开头的操作只查看并返回所找到的内容，在事件的处理函数中也是如此。对原生插件，它们返回 `wrong_phase`。
+
+| 查询 | 返回 | 接受 |
+| --- | --- | --- |
+| `get_data` | 实体保存的数据。 | `keys`，一个列表，只要其中的键。 |
+| `get_state` | [状态词](#states)中它拥有的词。 | `of`，一个词列表。 |
+| `get_synced` | `values`，客户端拥有的每个值各一个字节数组：值的 ID，不是默认值时为 1，否则为 0，然后是序列化器的 ID 和值，与 `set_entity_data` 中的写法相同。 | |
+| `get_sight_range` | 能从多远看到它，以方块计：`blocks` 是它自身的距离，`reach` 还算上骑在它上面的实体。尚未被追踪时为空。 | |
+| `get_path` | 生物正在走的路径，或它会找到的路径：`nodes`，每个点的 `x`、`y`、`z` 组成的整数数组；`next`，它正走向的点；`reached`，能否到达终点。没有时为空。 | `to`，以及距离多少方块即算到达的 `reach`。 |
+| `get_goals` | `goals`，生物的每个目标各一个 compound：`name`，插件自己的则为 `id`，以及 `priority`、`controls` 和 `running`。`targets` 表示它是否选择生物的攻击对象。与它们并列的 `chooses` 表示目标是否在下一个 tick 开始和停止，每隔一个 tick 如此。 | |
+| `get_dig` | 对嗅探兽：`can`，它能否在所在处挖掘；或 `at`，它可以挖掘的一个方块，每次不同，找不到时不出现。 | `finds`，为 1 时给出 `at`。 |
+| `get_memory` | `value`，生物的大脑以该名称记住的内容，没有时不出现。 | `name`。 |
+| `get_combat` | 玩家或生物当前的战斗。`entries` 是它受到的伤害，最早的在先：`type`，伤害类型，`cause` 和 `direct`，造成者和直接击中它的东西的 UUID，`amount`，`distance`，当时已下落的距离，以及 `fall`，从什么上落下：`generic`、`ladder`、`vines`、`weeping_vines`、`twisting_vines`、`scaffolding`、`other_climbable` 或 `water`。`significant` 是其中最严重的一次摔落的位置，`hurting` 和 `fighting` 是战斗是否仍在继续以及是否有对手，`duration` 是持续的游戏刻数，`last` 是最后一次受伤时它存在的时间，`falling` 是现在会从什么上落下。 | `message`，加上它时还会返回现在死亡时的 `message`。 |
+| `get_reward` | `experience`，生物此刻会掉落的经验。其中一部分每次随机决定。 | |
+| `get_hangs` | 1；若这样更改后画或物品展示框会掉落则为 0。 | 展示框用 `Facing`，画用 `facing` 或 `variant`，与各自保存的写法相同。 |
+| `get_viewers` | `viewers`，客户端中有它的玩家的 UUID，以及 `by_default`。 | |
+| `get_guards` | `guards`，各种防护会从某次伤害中减去多少。 | `type` 和 `amount`。 |
+| `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |
+| `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。 | |
+| `get_respawn` | 玩家的床或重生锚会让其在哪里重生：`dimension`、`at`、`yaw` 和 `pitch`。 | |
+| `get_stat`、`get_cooldown` | `count` 或 `ticks`。 | `kind` 和 `value`，或 `group`。 |
+
+对于世界，使用 `world_act`：
+
+| 查询 | 返回 | 接受 |
+| --- | --- | --- |
+| `get_ray` | 一条线最先碰到的方块：`at`、`block` 和 `face`。 | `from`；`to`；`solid`，1 表示只看阻挡移动的方块；`fluids`，1 表示液体源，2 表示任何液体。 |
+| `get_near` | `entities`，一个区域内所有对象的句柄；`boxes`，每个对象六个 double。 | `box`，六个 double。 |
+| `get_structure` | 最近结构的 ID `found` 及其位置 `at`，或没有。 | `pos`；`of`，结构 ID 列表；`radius`，向外查找多少个放置网格，省略时为 100；`unexplored`，为 1 时只找还没有探险家地图指向过的。 |
+| `get_biome` | 最近生物群系的 ID `found` 及其位置 `at`，或没有。 | `pos`；`of`，生物群系 ID 列表；`radius`，以方块计；查找的步长 `across` 和 `up`，省略时为 32 和 64。 |
+| `get_biome` 加 `natural` | 世界自身的生成器给出的结果，与区块中的内容无关：`found`，`biome` 时为某处生物群系的 ID，`all` 时为它能生成的全部生物群系的列表；或 `climate`，某处的温度、湿度、大陆性、侵蚀度、深度和怪异度，以万分之一计。 | `natural`，为 `biome`、`all` 或 `climate` 之一；`pos`，用于指定位置。 |
+| `get_poi` | 周围兴趣点的类型 `found` 及各自的位置 `at`。 | `pos`；`of`，类型 ID 列表；`radius`，以方块计，最多 4096；`taken`，0 表示还有空位的，1 表示已被占用的。 |
+| `get_attributes` | `attributes`，某类实体初始拥有的属性，各带其基础值。 | `of`，类型的 ID。 |
+| `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
+| `get_synced_type` | `values`，某类生物刚生成时客户端拥有的值，写法与 `get_synced` 相同。 | `of`，类型的 ID。 |
+| `get_path_type` | 某处对行走的生物来说是什么，`type`：Minecraft 所用名称的小写，如 `walkable`。 | `pos`。 |
+| `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
+| `get_player_entity` | 玩家的 `entity`。与 `player_entity` 不同，它对已死亡但尚未重生的玩家也有答复，其属性和数据仍可读取。 | `player`。 |
+
+### 状态词 {#states}
+
+操作 `state` 更改这些词，查询 `get_state` 读取它们。除了 `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself` 之外，它们不会被保存。这些词一旦被更改，实体就会以 Paper 使用的名称（例如 `Bukkit.Aware`）将其保存。实体没有的词会被忽略，查询也不会返回它。重生的玩家会保留 `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`。
+
+是或否为 1 或 0。另一个实体在操作中是它的句柄，没有则为 0；在查询中是它的 UUID，没有时查询会省略这个词。
+
+| 适用于 | 词 |
+| --- | --- |
+| 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。`full_regen_every`，饱食时两次恢复之间的刻数，通常为 10；`regen_every`，未完全饱食时的间隔，通常为 80；`starve_every`，饥饿再次造成伤害之前的刻数，通常为 80。`hurt_yaw`，最近一次受击来自哪个方向，以偏离其面向的角度表示。只读：`view_chunks`，由 `view_distance` 设置的值；以及 `simulation_chunks`，由 `simulation_distance` 设置的值。 |
+| 玩家、生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`collides`，为 0 时其他实体不会推动它，弹射物也会穿过它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。`exempt`，对其 `collides` 相反的实体的 UUID 列表。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
+| 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`blast_power`，火球或凋灵之首的爆炸有多强，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 `size`，它的宽和高，两个 float，在决定其大小的东西改变之前有效；空列表恢复平常的大小。只能查看：`controller`，谁在驾驭它；`can_be_shot`，弹射物能否击中它；`lets_through`，火球是否仍会穿过它。`ticks_itself`，为 0 时服务器不会对它执行刻，它会保持原样，直到插件更改它。`step_height`，它一步能上多高，而活物的则由属性决定。 `friction`，为 0 时空气和地面都不会使它减速，为 1 时总会减速，为 -1 时按其种类而定。物品只保持水平速度，矿车不受其影响。`needs_sync`，设为1则在本刻内告知客户端它如何移动。只能查看：`was_at`，它上一刻开始时所在的位置，三个double；`collided`，它当时撞到了什么，相加：墙为1，上方或下方的东西为2，地面为4。 |
+| 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。`moves_to`，它沿直线去的地方和速度，四个 double，空列表则停下。`operation`，0 为等待，1 为正在前往，2 为横向移动，3 为跳上方块。`behaviors`，它的大脑是否有事可做，0 则全部去掉。只能更改：`behaving`，0 结束它的大脑正在做的事，下次思考时重新开始；`path_next`，它接下来走向所在路径的哪个节点；`strafes`，向前和向侧面走多少，两个 float；`jumps`，1 让它跳。只能查看：`moves` 和 `looks`，它是否正沿直线前进、是否看向某处；`looks_to`，看向哪里。 |
+| 生物、盔甲架 | `arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw` 和 `head_yaw`，身体和头部的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。`forwards`、`sideways` 和 `upwards`，它的行进方向，以及 `speed`，它朝那里走得多快。`travels`，为 0 时它会定方向但不会自行移动，供用 `travel` 移动它的插件使用。`hurt_ticks`，它还会显得受伤多久。`steps_heard`，为 0 时脚步无声。只能更改：`step_sound`，脚步的声音。只读：`steps`，它走了多少无声的步子。 `fire_immune` 和 `fall_immune`，火焰和摔落是否对它无效。 `jumps_itself`，为 0 时它本该跳跃时不会离开地面，供用 `jump` 让它跳跃的插件使用；只读的 `jumps_tried` 是它本该跳跃的次数。`eyes_in_water` 和 `dismounts_underwater`，它的眼睛是否算在水下，以及骑乘者在水下是否必须下来：1、0，或 -1 表示照常。只能更改：`shown_as`，此后开始看到它的玩家把它当作的类型，空文本表示它自己的类型。 生成时数据中带有 `CalciteShownAs` 的实体从一开始就是这样。 |
+| 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`turns_body`、`moves_itself` 和 `looks_itself` 为 0 时，身体如何转动、如何移动以及看向哪里交给插件，由它用 `run` 执行。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`；`sunlight`，假如它会被阳光点燃，每刻被点燃的几率。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。只能更改：`ambient_sound`、`hurt_sound` 和 `death_sound`，用来代替它自己声音的声音 ID，空文本则无声。 `goes_in_peaceful`，和平难度下是否离开世界，-1 表示按其类型。 只能更改的 `synced` 是一个值列表，写法与 `get_synced` 相同，用于该种类自己的 8 号及以后的值，生命值除外，指向其他内容的值（如变种或物品）也除外。 |
+| 马及同类 | `rearing`。`most_temper`，脾气的上限，100，羊驼为 30。 |
+| 羊驼 | `caravan_head` 和 `caravan_tail`，它跟随谁，谁跟随它。 |
+| 猪、炽足兽 | `boost_ticks`，加速持续多久；`boosted_ticks`，已经过去多少。炽足兽还有 `shivering`。 |
+| 狼 | `interested`，它是否歪着头。只读：`wet`。 |
+| 狐狸 | `interested`、`pouncing`、`faceplanted` 和 `defending`。 |
+| 猫 | `lying` 和 `head_up`。 |
+| 熊猫 | `sitting`、`on_back`、`rolling` 和 `sneezing`。`unhappy`、`sneeze` 和 `eating`，以游戏刻计。只读：`thunder`，它是否害怕雷暴。 |
+| 村民、流浪商人 | `unhappy`，它摇头多少游戏刻。 |
+| 悦灵 | `dancing` 和 `can_duplicate`。`keeps_dancing`，为 1 时没有唱片机也继续跳舞。`jukebox`，它随之跳舞的唱片机的位置，三个 int 的数组。 |
+| 可以剪的生物 | 只读：`shearable`，现在是否有东西可剪。 |
+| 史莱姆、岩浆怪、硫磺怪 | `wanders`，为 0 时没有攻击对象就留在原处。 |
+| 流浪商人 | `drinks_potions` 和 `drinks_milk`，为 0 时不喝它们。 |
+| 犰狳 | `pose`：0 平静，1 正在蜷缩，2 受惊，3 正在展开。 |
+| 嗅探兽 | `pose`：0 平静，1 开心，2 闻气味，3 嗅探，4 搜寻，5 挖掘，6 起身。 |
+| 铜傀儡 | `pose`：0 平静，1 取物品，2 没有找到，3 放物品，4 没有放下。 |
+| 美西螈 | `playing_dead`。 |
+| 蝙蝠 | `flies_to`，三个 int 的数组。 |
+| 蜜蜂 | `rolling`；以及 `sting_ticks`，蜇刺后经过的时间。 `keeps_rolling`，1 或 0 表示让它翻滚或不翻滚，-1 表示由蜜蜂自己决定。 |
+| 硫磺怪 | 仅供查看：`can_explode`，是否带着会爆炸且尚未点燃的东西。 |
+| 幻翼 | 仅供查看：`came_for`，它自行前来寻找的玩家的 UUID。 |
+| 鳕鱼、鲑鱼、热带鱼 | 仅供查看：`school_size` 和 `school_most`，鱼群的数量和上限，以及 `school_leader`，它跟着谁游。 |
+| 骆驼 | `dashing`。 |
+| 海豚 | `treasure`，三个 int 的数组。 |
+| 青蛙 | `tongue_target`，舌头的目标。 |
+| 鹦鹉 | 只读：`ride_ticks`，它离开肩膀的时间。 |
+| 北极熊 | `standing`。 |
+| 海龟 | `laying`。只读：`going_home`。 |
+| 嘎枝 | `active`。 |
+| 苦力怕 | `swell`，离爆炸有多近：0 尚未开始，30 即将爆炸。`igniter`，点燃它的实体的 UUID，与存档中的格式相同。 |
+| 末影人 | `screaming` 和 `stared_at`。 |
+| 恶魂、恼鬼 | `charging`。 |
+| 守卫者 | `moving`；以及 `beam_target`，光束的目标。 `beam_ticks`，光束离造成伤害的进度，从 -10 到 80，远古守卫者到 60。 |
+| 猪灵 | `charging_crossbow` 和 `dancing`。`barter_items` 和 `loved_items`，除游戏自带的以外它愿意以物易物和想要的物品的 ID 列表，随它一起保存。只写：`dance_ticks`，从现在起跳舞的时间。 |
+| 僵尸 | `drowning`，它是否在变成溺尸时颤抖。 |
+| 袭击者 | `celebrating`。 |
+| 唤魔者、幻术师 | `spell`：0 无，1 恼鬼，2 尖牙，3 wololo，4 消失，5 失明。唤魔者还有 `wololo`，它想染红的绵羊。 |
+| 女巫 | `drinking`；以及 `using_ticks`，喝完药水前的时间。 |
+| 凋灵 | `head_0`、`head_1` 和 `head_2`，每个头的目标，中间的在先。`boss_bar`，它的 Boss 栏的复合标签，形式与世界的 `raids` 中的相同，也可用 `add` 和 `remove`。 只能查看：`head_turns`，两侧的头朝向哪里，然后是向下多少，四个 float。 |
+| 末影龙 | `podium`，它盘旋并降落的方块，三个数的 int array，没有插件更改时为 0, 0, 0。只读：`parts`，身体各部分的列表，每个有 `id`、`uuid`、`pos`、`width`、`height` 和 `gone`。 |
+| 盔甲架 | `moves`，为 0 时停在原处。`ticks_itself`，为 0 时它不会发生任何变化。 |
+| 物品 | `mob_pickup`，为 0 时生物不能捡起它。 |
+| 下落的方块 | `expires`，为 0 时可以一直下落。 |
+| 矿车 | `damage`，离损坏有多近。`max_speed`，以方块每游戏刻计。`slows_empty`，无人乘坐时是否减速。`in_air` 和 `derailed`，三个 double，在空中和脱离铁轨时每游戏刻与速度相乘。 |
+| 船 | 只读：`status`：0 在水面，1 在水下，2 在流动的水下，3 在陆地，4 在空中。 |
+| 浮漂 | `hooked`，它钩住了谁。`wait_ticks`，鱼到来前的时间；`bite_ticks`，咬钩前的时间。`least_wait`、`most_wait`、`least_bite` 和 `most_bite`，它们的取值范围。`least_angle` 和 `most_angle`，鱼来的方向。`lures`、`sky` 和 `rain`，为 0 时不计饵钓、天空被遮挡和下雨对等待时间的影响。只读：`hook_state`，0 飞行中，1 已钩住，2 浮动；以及 `bites` 和 `open_water`，还有 `angler`，抛出它的人的 UUID。 |
+| 烟花火箭 | `attached`，它拉着谁。 |
+| 闪电 | `visual_only`；`flashes`，剩余次数；`bolt_ticks`，这一次持续多久；`cause`，召来它的玩家。 |
+| 末影之眼 | `eye_ticks`，它飞行的时间。`drops_item`，是否掉落为物品。`target_at`，三个 double，它飞往的位置。 |
+| 三叉戟 | `loyalty` 和 `glint`。 |
+
 ## 自定义实体类型 {#custom-entity-types}
 
 插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它会停在原处，除非该类型有 [`physics` 回调](registries.md#callbacks)，由该回调在每个游戏刻移动它。保存时，它会保留服务器不读取的每个键，比如插件自己的键。如果已保存实体的插件没有加载，它会在所在区块加载时被丢弃，就像原版丢弃它不认识类型的实体一样。

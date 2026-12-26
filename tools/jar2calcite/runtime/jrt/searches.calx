@@ -1,0 +1,387 @@
+module jrt.searches
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.biomes.{biome_of, biome_text}
+import jrt.classes.{CRAFT_BIOME_SEARCH_RESULT, CRAFT_STRUCTURE, CRAFT_STRUCTURE_SEARCH_RESULT, NULL_POINTER_EXCEPTION, PAPER_POI_TYPE, POI_SEARCH_RESULT_IMPL, STRUCTURES_LOCATED, STRUCTURES_LOCATE_EVENT}
+import jrt.entries.{all_entries, entry_key, entry_or_new}
+import jrt.events.{is_heard, new_event}
+import jrt.game.{need}
+import jrt.happenings.{Happening, Reply}
+import jrt.iterators.{elements}
+import jrt.locations.{block_spot, new_location, spot}
+import jrt.object.{hash_of, same, text_of}
+import jrt.player_events.{tell}
+import jrt.poi_types.{POI_TYPES, occupancy_number, poi_of}
+import jrt.structures.{STRUCTURES}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{id_of, world_ref}
+import std.nbt.{Tag}
+
+// The nearest structure, biome or point of interest in a world, as the server finds them. A search for the
+// first two can take the server a while, as `/locate` does.
+
+/// What a result has: what was found, and where.
+const FOUND: usize = 0
+const PLACE: usize = 1
+
+/// Where an event about a search has where it's from, what a plugin gave as found and the structures, and
+/// among its numbers how far it goes and whether it's only for those nobody has been to.
+const ORIGIN: usize = 2
+const RESULT: usize = 3
+const WANTED: usize = 4
+const RADIUS: usize = 2
+const UNEXPLORED: usize = 3
+
+/// What plugins left of a search: what they gave as found, or else what to look for.
+enum Search {
+    Nothing
+    Found(String, (i32, i32, i32))
+    Look(List<String>, i32, bool)
+}
+
+fn choose(vm: mut Vm, world: Ref, from: Ref, of: List<String>, radius: i32, unexplored: bool) -> Search {
+    let event = new_event(mut vm, STRUCTURES_LOCATE_EVENT, world)
+    vm.put_r(event, ORIGIN, from)
+    var wanted: List<Ref> = []
+    for name in of {
+        wanted.push(entry_or_new(mut vm, CRAFT_STRUCTURE, STRUCTURES, name))
+    }
+    let list = vm.new_list(wanted)
+    vm.put_r(event, WANTED, list)
+    vm.put_i(event, RADIUS, radius)
+    vm.put_i(event, UNEXPLORED, int(unexplored))
+    if tell(mut vm, event) {
+        return Search.Nothing
+    }
+    let given = vm.peek_r(event, RESULT)
+    if given != NULL {
+        if let ok(name) = entry_key(vm, vm.peek_r(given, 1)) {
+            if let ok(at) = block_spot(vm, vm.peek_r(given, 0)) {
+                return Search.Found(name, at)
+            }
+        }
+    }
+    var names: List<String> = []
+    let left = vm.peek_r(event, WANTED)
+    if let ok(all) = elements(mut vm, left) {
+        for one in all {
+            if let ok(name) = entry_key(vm, one) {
+                names.push(name)
+            }
+        }
+    }
+    return Search.Look(names, vm.peek_i(event, RADIUS), vm.peek_i(event, UNEXPLORED) != 0)
+}
+
+/// The server's own searches. Whether those are only for unexplored ones is the server's to know.
+//@on structure_locate io/papermc/paper/event/world/StructuresLocateEvent
+pub fn locates(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let id = e.world(vm, "world") else return
+    let at = e.block("from") else return
+    let world = world_ref(mut vm, id)
+    let from = place(mut vm, world, at)
+    let of = e.texts("structures")
+    let radius = e.int("radius") ?? 0
+    match choose(mut vm, world, from, of, radius, false) {
+        Nothing => reply.cancel(),
+        Found(name, there) => {
+            var found: LinkedMap<String, Tag> = LinkedMap()
+            found.insert("structure", Tag.String(name))
+            found.insert("pos", Tag.IntArray([there.0, there.1, there.2]))
+            reply.set("found", Tag.Compound(found))
+        },
+        Look(names, far, _) => {
+            if names != of {
+                reply.set("structures", Tag.List(names.map(|n| Tag.String(n.copy()))))
+            }
+            if far != radius {
+                reply.set("radius", Tag.Int(far))
+            }
+        },
+    }
+}
+
+/// The nearest structure of these IDs, which it is and where, `radius` chunks around a place at most.
+/// Bukkit tells plugins of a search one of them asks for too.
+pub fn nearest_structure(vm: mut Vm, world: Ref, from: Ref, of: List<String>, radius: i32, unexplored: bool) -> (String, (i32, i32, i32))? ! Thrown {
+    let id = try id_of(vm, world)
+    try from_nowhere(mut vm, from)
+    let at = try block_spot(vm, from)
+    if of.is_empty() or radius < 0 {
+        return none
+    }
+    if is_heard(mut vm, STRUCTURES_LOCATE_EVENT) {
+        match choose(mut vm, world, from, of, radius, unexplored) {
+            Nothing => return none,
+            Found(name, there) => return some((name, there)),
+            Look(names, far, fresh) => {
+                if names.is_empty() or far < 0 {
+                    return none
+                }
+                return look(mut vm, id, at, names, far, fresh)
+            },
+        }
+    }
+    return look(mut vm, id, at, of, radius, unexplored)
+}
+
+fn look(vm: mut Vm, id: String, at: (i32, i32, i32), of: List<String>, radius: i32, unexplored: bool) -> (String, (i32, i32, i32))? {
+    return found_in(vm.host.seek(id, "get_structure", asked(at, of, radius, [("unexplored", Tag.Byte(if unexplored { 1 } else { 0 }))])))
+}
+
+/// Refuses a search from null in Java's own words.
+pub fn from_nowhere(vm: mut Vm, from: Ref) ! Thrown {
+    if from == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.Location.getBlockX()\" because \"loc\" is null")
+    }
+}
+
+fn asked(from: (i32, i32, i32), of: List<String>, radius: i32, more: List<(str, Tag)>) -> Tag {
+    var all: LinkedMap<String, Tag> = LinkedMap()
+    all.insert("pos", Tag.IntArray([from.0, from.1, from.2]))
+    all.insert("of", Tag.List(of.map(|n| Tag.String(n.copy()))))
+    all.insert("radius", Tag.Int(radius))
+    for (name, value) in more {
+        all.insert(String(name), value.copy())
+    }
+    return Tag.Compound(all)
+}
+
+const STRUCTURE_FILES: str = "worldgen/structure"
+
+fn found_in(said: Tag?) -> (String, (i32, i32, i32))? {
+    let t = said else return none
+    let String(what) = t.get("found") ?? Tag.End else return none
+    let IntArray(at) = t.get("at") ?? Tag.End else return none
+    return if at.len() == 3 { some((what, (at[0], at[1], at[2]))) } else { none }
+}
+
+pub fn place(vm: mut Vm, world: Ref, at: (i32, i32, i32)) -> Ref {
+    return new_location(mut vm, world, (f64(at.0), f64(at.1), f64(at.2)), 0.0, 0.0)
+}
+
+fn result(vm: mut Vm, class: i32, what: Ref, world: Ref, at: (i32, i32, i32)) -> Ref {
+    let o = vm.new_object(class)
+    let there = place(mut vm, world, at)
+    vm.put_r(o, FOUND, what)
+    vm.put_r(o, PLACE, there)
+    return o
+}
+
+/// The IDs of every structure of a type, those of data packs too.
+pub fn structures_of(vm: mut Vm, kind: Ref) -> List<String> ! Thrown {
+    let name = (try entry_key(vm, kind)).trim_prefix("minecraft:").copy()
+    var out: List<String> = []
+    for id in vm.host.bags.registry_names(String(STRUCTURE_FILES), false) {
+        let its = vm.host.bags.entry_field(String(STRUCTURE_FILES), id.copy(), "type") ?? Tag.End
+        if (its.as_str() ?? "").trim_prefix("minecraft:") == name {
+            out.push(id.copy())
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/World.locateNearestStructure(Lorg/bukkit/Location;Lorg/bukkit/generator/structure/Structure;IZ)Lorg/bukkit/util/StructureSearchResult;
+pub fn locate_structure(vm: mut Vm, this: Ref, from: Ref, what: Ref, radius: i32, unexplored: bool) -> Ref ! Thrown {
+    try vm.not_null(what)
+    let of = [try entry_key(vm, what)].to_list()
+    return try structure_result(mut vm, this, from, of, radius, unexplored)
+}
+
+//@ org/bukkit/World.locateNearestStructure(Lorg/bukkit/Location;Lorg/bukkit/generator/structure/StructureType;IZ)Lorg/bukkit/util/StructureSearchResult;
+pub fn locate_structure_of(vm: mut Vm, this: Ref, from: Ref, kind: Ref, radius: i32, unexplored: bool) -> Ref ! Thrown {
+    try vm.not_null(kind)
+    let of = try structures_of(mut vm, kind)
+    return try structure_result(mut vm, this, from, of, radius, unexplored)
+}
+
+fn structure_result(vm: mut Vm, world: Ref, from: Ref, of: List<String>, radius: i32, unexplored: bool) -> Ref ! Thrown {
+    let (name, at) = try nearest_structure(mut vm, world, from, of, radius, unexplored) else return NULL
+    let what = entry_or_new(mut vm, CRAFT_STRUCTURE, STRUCTURES, name)
+    return result(mut vm, CRAFT_STRUCTURE_SEARCH_RESULT, what, world, at)
+}
+
+// Biomes. The search goes out in steps across and up, so one smaller than those can be missed.
+
+fn nearest_biome(vm: mut Vm, world: Ref, from: Ref, of: List<Ref>, radius: i32, across: i32, up: i32) -> (String, (i32, i32, i32))? ! Thrown {
+    let id = try id_of(vm, world)
+    if from == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.Location.getBlockX()\" because \"loc\" is null")
+    }
+    let (x, y, z) = try block_spot(vm, from)
+    var names: List<String> = []
+    for one in of {
+        try need(mut vm, one, "Biome cannot be null")
+        names.push(try biome_text(vm, one))
+    }
+    if names.is_empty() or radius < 0 {
+        return none
+    }
+    return found_in(vm.host.seek(id, "get_biome", asked((x, y, z), names, radius, [("across", Tag.Int(across)), ("up", Tag.Int(up))])))
+}
+
+/// How far apart it looks where it isn't told.
+const ACROSS: i32 = 32
+const UP: i32 = 64
+
+//@ org/bukkit/World.locateNearestBiome(Lorg/bukkit/Location;I[Lorg/bukkit/block/Biome;)Lorg/bukkit/util/BiomeSearchResult;
+pub fn locate_biomes(vm: mut Vm, this: Ref, from: Ref, radius: i32, of: Ref) -> Ref ! Thrown {
+    return try locate_biomes_by(mut vm, this, from, radius, ACROSS, UP, of)
+}
+
+//@ org/bukkit/World.locateNearestBiome(Lorg/bukkit/Location;III[Lorg/bukkit/block/Biome;)Lorg/bukkit/util/BiomeSearchResult;
+pub fn locate_biomes_by(vm: mut Vm, this: Ref, from: Ref, radius: i32, across: i32, up: i32, of: Ref) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    for i in 0..try vm.array_length(of) {
+        all.push(try vm.load_r(of, i))
+    }
+    let (name, at) = try nearest_biome(mut vm, this, from, all, radius, across.max(1), up.max(1)) else return NULL
+    let what = biome_of(mut vm, name)
+    return result(mut vm, CRAFT_BIOME_SEARCH_RESULT, what, this, at)
+}
+
+//@ org/bukkit/World.locateNearestBiome(Lorg/bukkit/Location;Lorg/bukkit/block/Biome;I)Lorg/bukkit/Location;
+pub fn locate_biome(vm: mut Vm, this: Ref, from: Ref, what: Ref, radius: i32) -> Ref ! Thrown {
+    return try locate_biome_by(mut vm, this, from, what, radius, 8)
+}
+
+//@ org/bukkit/World.locateNearestBiome(Lorg/bukkit/Location;Lorg/bukkit/block/Biome;II)Lorg/bukkit/Location;
+pub fn locate_biome_by(vm: mut Vm, this: Ref, from: Ref, what: Ref, radius: i32, step: i32) -> Ref ! Thrown {
+    let (_, at) = try nearest_biome(mut vm, this, from, [what], radius, step.max(1), step.max(1)) else return NULL
+    return place(mut vm, this, at)
+}
+
+// Points of interest.
+
+// Those of these types about a place, each with its type and where it is, in the server's order.
+pub fn points(vm: mut Vm, world: Ref, from: (i32, i32, i32), of: List<String>, radius: i32, taken: i32) -> List<(String, (i32, i32, i32))> ! Thrown {
+    let id = try id_of(vm, world)
+    if of.is_empty() or radius < 0 {
+        return []
+    }
+    let said = vm.host.seek(id, "get_poi", asked(from, of, radius, if taken < 0 { [] } else { [("taken", Tag.Int(taken))] })) else return []
+    let List(places) = said.get("at") ?? Tag.End else return []
+    let List(kinds) = said.get("found") ?? Tag.End else return []
+    var out: List<(String, (i32, i32, i32))> = []
+    for (i, one) in places.enumerate() {
+        let IntArray(at) = one else continue
+        if at.len() == 3 and i < kinds.len() {
+            out.push((kinds[i].as_str() ?? String(), (at[0], at[1], at[2])))
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/World.locateNearestPoi(Lorg/bukkit/Location;Lio/papermc/paper/entity/poi/PoiType;I)Lorg/bukkit/Location;
+pub fn locate_poi(vm: mut Vm, this: Ref, from: Ref, kind: Ref, radius: i32) -> Ref ! Thrown {
+    return try nearest_point(mut vm, this, from, kind, radius, -1)
+}
+
+//@ org/bukkit/World.locateNearestPoi(Lorg/bukkit/Location;Lio/papermc/paper/entity/poi/PoiType;ILio/papermc/paper/entity/poi/PoiType$Occupancy;)Lorg/bukkit/Location;
+pub fn locate_poi_with(vm: mut Vm, this: Ref, from: Ref, kind: Ref, radius: i32, occupancy: Ref) -> Ref ! Thrown {
+    let taken = try occupancy_number(mut vm, occupancy)
+    return try nearest_point(mut vm, this, from, kind, radius, taken)
+}
+
+fn nearest_point(vm: mut Vm, world: Ref, from: Ref, kind: Ref, radius: i32, taken: i32) -> Ref ! Thrown {
+    try need(mut vm, from, "Location cannot be null")
+    try need(mut vm, kind, "PoiType cannot be null")
+    let (x, y, z) = try block_spot(vm, from)
+    let of = [try entry_key(vm, kind)].to_list()
+    var nearest = 0i64
+    var best: (i32, i32, i32)? = none
+    for (_, at) in try points(mut vm, world, (x, y, z), of, radius, taken) {
+        let (dx, dy, dz) = (i64(at.0 - x), i64(at.1 - y), i64(at.2 - z))
+        let far = dx * dx + dy * dy + dz * dz
+        if best == none or far < nearest {
+            nearest = far
+            best = some(at)
+        }
+    }
+    let at = best else return NULL
+    return place(mut vm, world, at)
+}
+
+//@ org/bukkit/World.locateAllPoiInRange(Lorg/bukkit/Location;Ljava/util/function/Predicate;I)Ljava/util/List;
+pub fn locate_points(vm: mut Vm, this: Ref, from: Ref, keep: Ref, radius: i32) -> Ref ! Thrown {
+    return try all_points(mut vm, this, from, keep, radius, -1)
+}
+
+//@ org/bukkit/World.locateAllPoiInRange(Lorg/bukkit/Location;Ljava/util/function/Predicate;ILio/papermc/paper/entity/poi/PoiType$Occupancy;)Ljava/util/List;
+pub fn locate_points_with(vm: mut Vm, this: Ref, from: Ref, keep: Ref, radius: i32, occupancy: Ref) -> Ref ! Thrown {
+    let taken = try occupancy_number(mut vm, occupancy)
+    return try all_points(mut vm, this, from, keep, radius, taken)
+}
+
+fn all_points(vm: mut Vm, world: Ref, from: Ref, keep: Ref, radius: i32, taken: i32) -> Ref ! Thrown {
+    try need(mut vm, from, "Location cannot be null")
+    try need(mut vm, keep, "Predicate cannot be null")
+    let (x, y, z) = try block_spot(vm, from)
+    var of: List<String> = []
+    for kind in all_entries(mut vm, PAPER_POI_TYPE, POI_TYPES) {
+        if (try (vm.hooks.test_one)(mut vm, keep, kind)) != 0 {
+            of.push(try entry_key(vm, kind))
+        }
+    }
+    var out: List<Ref> = []
+    for (name, at) in try points(mut vm, world, (x, y, z), of, radius, taken) {
+        let kind = poi_of(mut vm, name)
+        out.push(result(mut vm, POI_SEARCH_RESULT_IMPL, kind, world, at))
+    }
+    return vm.new_list(out)
+}
+
+// What a listener gives as found: where, and which structure.
+
+//@ io/papermc/paper/event/world/StructuresLocateEvent$Result.<init>(Lio/papermc/paper/math/Position;Lorg/bukkit/generator/structure/Structure;)V
+pub fn init_located(vm: mut Vm, this: Ref, at: Ref, what: Ref) ! Thrown {
+    try vm.set_r(this, 0, at)
+    vm.put_r(this, 1, what)
+}
+
+//@ io/papermc/paper/event/world/StructuresLocateEvent$Result.pos()Lio/papermc/paper/math/Position;
+pub fn located_at(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ io/papermc/paper/event/world/StructuresLocateEvent$Result.structure()Lorg/bukkit/generator/structure/Structure;
+pub fn located_structure(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+/// In no world.
+//@ io/papermc/paper/event/world/StructuresLocateEvent$Result.position()Lorg/bukkit/Location;
+pub fn located_place(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try spot(vm, try vm.get_r(this, 0))
+    return new_location(mut vm, NULL, at, 0.0, 0.0)
+}
+
+//@ io/papermc/paper/event/world/StructuresLocateEvent$Result.toString()Ljava/lang/String;
+pub fn located_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (pos, structure) = (try vm.get_r(this, 0), try vm.get_r(this, 1))
+    let at = try text_of(mut vm, pos)
+    let what = try text_of(mut vm, structure)
+    return vm.new_text("Result[pos={at}, structure={what}]")
+}
+
+//@ io/papermc/paper/event/world/StructuresLocateEvent$Result.hashCode()I
+pub fn located_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let (pos, structure) = (try vm.get_r(this, 0), try vm.get_r(this, 1))
+    let at = try hash_of(mut vm, pos)
+    let what = try hash_of(mut vm, structure)
+    return i32.wrap(i64(at) * 31 + i64(what))
+}
+
+//@ io/papermc/paper/event/world/StructuresLocateEvent$Result.equals(Ljava/lang/Object;)Z
+pub fn located_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if not vm.is_a(other, STRUCTURES_LOCATED) {
+        return false
+    }
+    for i in 0usize..2 {
+        let (ours, theirs) = (try vm.get_r(this, i), try vm.get_r(other, i))
+        if not (try same(mut vm, ours, theirs)) {
+            return false
+        }
+    }
+    return true
+}

@@ -1,0 +1,1059 @@
+module jrt.threads
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_THREAD_STATE_EXCEPTION, INTERRUPTED_EXCEPTION, MONITOR_WAITER, NULL_POINTER_EXCEPTION, STACK_TRACE_ARRAY, THREAD, THREAD_BUILDER, THREAD_FACTORY_MADE, THREAD_GROUP, THREAD_LOCAL, THREAD_STATE}
+import jrt.data.{Data}
+import jrt.jobs.{HANDLER, IS_DAEMON, IS_DONE, IS_INTERRUPTED, IS_STARTED, IS_VIRTUAL, NEVER, PERMIT, PRIORITY, THREAD_GROUP as GROUP, THREAD_HANDLER, THREAD_LOADER, THREAD_NAME, THREAD_NUMBER, THREAD_WORK, UNNAMED_COUNT, after_nanos, busy_threads, current, give_way, has_work, holds_monitor, let_go, next_of, not_the_owner, pause, queue, room, set_up_thread, sleep, take_again, take_interrupt, uncaught, until, wanted_by}
+import jrt.lang.{library_enum}
+import jrt.maps.{put}
+import jrt.object.{identity_hash}
+import jrt.table.{Table, capacity_for}
+import jrt.throwable.{log_lines, stack_now}
+import jrt.times.{unit_nanos}
+import jrt.vm.{Vm, Want, absent}
+import jrt.waits.{OBJECT_WAIT_FRAME}
+
+// `java.lang.Thread` and what goes with it: groups, builders, `ThreadLocal`, `Object.wait` and
+// `LockSupport`. `jrt.jobs` has the queue that runs them.
+
+// `Thread`.
+
+fn unnamed(vm: mut Vm) -> Ref {
+    let n = next_of(mut vm, UNNAMED_COUNT)
+    return vm.new_text("Thread-{n}")
+}
+
+// Every thread is in the group of the one that makes it, which is the server's.
+fn main_group(vm: mut Vm) -> Ref {
+    let group = vm.single(THREAD_GROUP)
+    if vm.peek_r(group, 0) == NULL {
+        let name = vm.new_text("main")
+        vm.put_r(group, 0, name)
+        vm.put_i(group, 0, 10)
+    }
+    return group
+}
+
+//@ java/lang/Thread.<init>()V
+pub fn thread_init(vm: mut Vm, this: Ref) {
+    let name = unnamed(mut vm)
+    set_up_thread(mut vm, this, NULL, name)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/Runnable;)V
+pub fn thread_init_work(vm: mut Vm, this: Ref, work: Ref) {
+    let name = unnamed(mut vm)
+    set_up_thread(mut vm, this, work, name)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/String;)V
+pub fn thread_init_name(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try thread_init_both(mut vm, this, NULL, name)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/Runnable;Ljava/lang/String;)V
+pub fn thread_init_both(vm: mut Vm, this: Ref, work: Ref, name: Ref) ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "'name' is null")
+    }
+    set_up_thread(mut vm, this, work, name)
+    // A thread is a daemon if the one that makes it is.
+    let by = current(mut vm)
+    let daemon = vm.peek_i(by, IS_DAEMON)
+    vm.put_i(this, IS_DAEMON, daemon)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;)V
+pub fn thread_init_group_work(vm: mut Vm, this: Ref, group: Ref, work: Ref) {
+    thread_init_work(mut vm, this, work)
+    vm.put_r(this, GROUP, group)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/String;)V
+pub fn thread_init_group_name(vm: mut Vm, this: Ref, group: Ref, name: Ref) ! Thrown {
+    try thread_init_both(mut vm, this, NULL, name)
+    vm.put_r(this, GROUP, group)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;)V
+pub fn thread_init_group(vm: mut Vm, this: Ref, group: Ref, work: Ref, name: Ref) ! Thrown {
+    try thread_init_both(mut vm, this, work, name)
+    vm.put_r(this, GROUP, group)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V
+pub fn thread_init_stack(vm: mut Vm, this: Ref, group: Ref, work: Ref, name: Ref, _stack: i64) ! Thrown {
+    try thread_init_group(mut vm, this, group, work, name)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;JZ)V
+pub fn thread_init_locals(vm: mut Vm, this: Ref, group: Ref, work: Ref, name: Ref, _stack: i64, _inherits: bool) ! Thrown {
+    try thread_init_group(mut vm, this, group, work, name)
+}
+
+//@ java/lang/Thread.currentThread()Ljava/lang/Thread;
+pub fn current_thread(vm: mut Vm) -> Ref {
+    return current(mut vm)
+}
+
+//@ java/lang/Thread.start()V
+pub fn thread_start(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, IS_STARTED)) != 0 {
+        fail vm.raise_plain(ILLEGAL_THREAD_STATE_EXCEPTION)
+    }
+    try room(mut vm)
+    vm.put_i(this, IS_STARTED, 1)
+    _ = after_nanos(mut vm, this, this, 0, 0, false)
+}
+
+//@ java/lang/Thread.run()V
+//~ pausable
+pub fn thread_run(vm: mut Vm, this: Ref) ! Thrown {
+    let work = try vm.get_r(this, THREAD_WORK)
+    if work != NULL {
+        try (vm.pausable.run)(mut vm, work)
+    }
+}
+
+fn is_alive(vm: Vm, t: Ref) -> bool {
+    return vm.peek_i(t, IS_STARTED) != 0 and vm.peek_i(t, IS_DONE) == 0
+}
+
+//@ java/lang/Thread.isAlive()Z
+pub fn thread_is_alive(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return is_alive(vm, this)
+}
+
+fn has_ended(vm: mut Vm, t: Ref, _n: i64) -> bool {
+    vm.touch()
+    return not is_alive(vm, t)
+}
+
+//~ pausable
+fn join(vm: mut Vm, this: Ref, nanos: i64) -> bool ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(this)
+    return try pause(mut vm, Want { what: "Thread.join", check: has_ended, on: this, until: ends })
+}
+
+//@ java/lang/Thread.join()V
+//~ pausable
+pub fn thread_join(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try join(mut vm, this, NEVER)
+}
+
+//@ java/lang/Thread.join(J)V
+//~ pausable
+pub fn thread_join_for(vm: mut Vm, this: Ref, millis: i64) ! Thrown {
+    if millis < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "timeout value is negative")
+    }
+    _ = try join(mut vm, this, if millis == 0 { NEVER } else { millis.saturating_mul(1000000) })
+}
+
+//@ java/lang/Thread.join(JI)V
+//~ pausable
+pub fn thread_join_nanos(vm: mut Vm, this: Ref, millis: i64, nanos: i32) ! Thrown {
+    try check_nanos(mut vm, nanos)
+    try thread_join_for(mut vm, this, if nanos > 0 and millis >= 0 { millis.saturating_add(1) } else { millis })
+}
+
+//@ java/lang/Thread.join(Ljava/time/Duration;)Z
+//~ pausable
+pub fn thread_join_duration(vm: mut Vm, this: Ref, time: Ref) -> bool ! Thrown {
+    let nanos = try duration_nanos(vm, time)
+    if (try vm.get_i(this, IS_STARTED)) == 0 {
+        fail vm.raise(ILLEGAL_THREAD_STATE_EXCEPTION, "Thread not started")
+    }
+    return try join(mut vm, this, nanos.max(0))
+}
+
+// A `Duration`'s seconds and nanoseconds as one number.
+fn duration_nanos(vm: Vm, time: Ref) -> i64 ! Thrown {
+    let seconds = try vm.get_l(time, 0)
+    let nanos = vm.peek_l(time, 1)
+    return seconds.saturating_mul(1000000000).saturating_add(nanos)
+}
+
+fn check_nanos(vm: mut Vm, nanos: i32) ! Thrown {
+    if nanos < 0 or nanos > 999999 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "nanosecond timeout value out of range")
+    }
+}
+
+//@ java/lang/Thread.sleep(J)V
+//~ pausable
+pub fn thread_sleep(vm: mut Vm, millis: i64) ! Thrown {
+    if millis < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "timeout value is negative")
+    }
+    try sleep(mut vm, millis.saturating_mul(1000000))
+}
+
+//@ java/lang/Thread.sleep(JI)V
+//~ pausable
+pub fn thread_sleep_nanos(vm: mut Vm, millis: i64, nanos: i32) ! Thrown {
+    try check_nanos(mut vm, nanos)
+    if millis < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "timeout value is negative")
+    }
+    try sleep(mut vm, millis.saturating_mul(1000000).saturating_add(i64(nanos)))
+}
+
+//@ java/lang/Thread.sleep(Ljava/time/Duration;)V
+//~ pausable
+pub fn thread_sleep_duration(vm: mut Vm, time: Ref) ! Thrown {
+    let nanos = try duration_nanos(vm, time)
+    if nanos >= 0 {
+        try sleep(mut vm, nanos)
+    }
+}
+
+//@ java/util/concurrent/TimeUnit.sleep(J)V
+//~ pausable
+pub fn unit_sleep(vm: mut Vm, this: Ref, n: i64) ! Thrown {
+    let nanos = try unit_nanos(vm, this, n)
+    if n > 0 {
+        try sleep(mut vm, nanos)
+    }
+}
+
+//@ java/util/concurrent/TimeUnit.timedJoin(Ljava/lang/Thread;J)V
+//~ pausable
+pub fn unit_join(vm: mut Vm, this: Ref, thread: Ref, n: i64) ! Thrown {
+    let nanos = try unit_nanos(vm, this, n)
+    if n > 0 {
+        _ = try join(mut vm, thread, nanos)
+    }
+}
+
+//@ java/util/concurrent/TimeUnit.timedWait(Ljava/lang/Object;J)V
+//~ pausable
+pub fn unit_wait(vm: mut Vm, this: Ref, o: Ref, n: i64) ! Thrown {
+    let nanos = try unit_nanos(vm, this, n)
+    if n > 0 {
+        try wait_on(mut vm, o, nanos)
+    }
+}
+
+/// Hints, and here also what lets another thread run.
+//@ java/lang/Thread.yield()V
+//@ java/lang/Thread.onSpinWait()V
+//~ pausable
+pub fn thread_yield(vm: mut Vm) ! Thrown {
+    try give_way(mut vm)
+}
+
+//@ java/lang/Thread.getName()Ljava/lang/String;
+pub fn thread_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, THREAD_NAME)
+}
+
+//@ java/lang/Thread.setName(Ljava/lang/String;)V
+pub fn thread_set_name(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "name cannot be null")
+    }
+    try vm.set_r(this, THREAD_NAME, name)
+}
+
+//@ java/lang/Thread.isDaemon()Z
+pub fn thread_is_daemon(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_DAEMON)) != 0
+}
+
+//@ java/lang/Thread.setDaemon(Z)V
+pub fn thread_set_daemon(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    if (try vm.get_i(this, IS_VIRTUAL)) != 0 {
+        if not on {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'false' not legal for virtual threads")
+        }
+        return
+    }
+    if try thread_is_alive(vm, this) {
+        fail vm.raise_plain(ILLEGAL_THREAD_STATE_EXCEPTION)
+    }
+    vm.put_i(this, IS_DAEMON, if on { 1 } else { 0 })
+}
+
+//@ java/lang/Thread.isVirtual()Z
+pub fn thread_is_virtual(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_VIRTUAL)) != 0
+}
+
+//@ java/lang/Thread.getPriority()I
+pub fn thread_priority(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, PRIORITY)
+}
+
+//@ java/lang/Thread.setPriority(I)V
+pub fn thread_set_priority(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to < 1 or to > 10 {
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    if (try vm.get_i(this, IS_VIRTUAL)) == 0 {
+        vm.put_i(this, PRIORITY, to)
+    }
+}
+
+//@ java/lang/Thread.MIN_PRIORITY:I
+pub fn min_priority() -> i32 {
+    return 1
+}
+
+//@ java/lang/Thread.NORM_PRIORITY:I
+pub fn normal_priority() -> i32 {
+    return 5
+}
+
+//@ java/lang/Thread.MAX_PRIORITY:I
+pub fn max_priority() -> i32 {
+    return 10
+}
+
+//@ java/lang/Thread.getId()J
+//@ java/lang/Thread.threadId()J
+pub fn thread_id(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, THREAD_NUMBER)
+}
+
+/// What the thread waits for ends with this, if it's something that can.
+//@ java/lang/Thread.interrupt()V
+pub fn thread_interrupt(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, IS_INTERRUPTED, 1)
+}
+
+//@ java/lang/Thread.isInterrupted()Z
+pub fn thread_is_interrupted(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_INTERRUPTED)) != 0
+}
+
+//@ java/lang/Thread.interrupted()Z
+pub fn thread_take_interrupt(vm: mut Vm) -> bool {
+    return take_interrupt(mut vm)
+}
+
+//@ java/lang/Thread.setContextClassLoader(Ljava/lang/ClassLoader;)V
+pub fn thread_set_loader(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, THREAD_LOADER, to)
+}
+
+//@ java/lang/Thread.getUncaughtExceptionHandler()Ljava/lang/Thread$UncaughtExceptionHandler;
+pub fn thread_handler(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, THREAD_HANDLER)
+    return if given == NULL { try thread_group(mut vm, this) } else { given }
+}
+
+//@ java/lang/Thread.setUncaughtExceptionHandler(Ljava/lang/Thread$UncaughtExceptionHandler;)V
+pub fn thread_set_handler(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, THREAD_HANDLER, to)
+}
+
+//@ java/lang/Thread.getDefaultUncaughtExceptionHandler()Ljava/lang/Thread$UncaughtExceptionHandler;
+pub fn default_handler(vm: mut Vm) -> Ref {
+    let q = queue(mut vm)
+    return vm.peek_r(q, HANDLER)
+}
+
+//@ java/lang/Thread.setDefaultUncaughtExceptionHandler(Ljava/lang/Thread$UncaughtExceptionHandler;)V
+pub fn set_default_handler(vm: mut Vm, to: Ref) {
+    let q = queue(mut vm)
+    vm.put_r(q, HANDLER, to)
+}
+
+/// Only the thread that asks has any: what the others are in the middle of isn't kept by name.
+//@ java/lang/Thread.getStackTrace()[Ljava/lang/StackTraceElement;
+pub fn thread_stack(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let frames = if current(mut vm) == this { stack_now(mut vm) } else { [] }
+    return vm.new_array_of(STACK_TRACE_ARRAY, frames)
+}
+
+// The server's own thread in the queue, and the thread of one of its jobs, where `jrt.jobs` has them.
+const SERVER_THREAD: usize = 1
+const JOB_THREAD: usize = 1
+
+/// Every thread that has started and isn't over, with what `getStackTrace` gives for it.
+//@ java/lang/Thread.getAllStackTraces()Ljava/util/Map;
+pub fn all_stacks(vm: mut Vm) -> Ref ! Thrown {
+    let q = queue(mut vm)
+    let now = current(mut vm)
+    var all = [now].to_list()
+    let server = vm.peek_r(q, SERVER_THREAD)
+    if server != NULL and server != now {
+        all.push(server)
+    }
+    var jobs: List<Ref> = []
+    if let Items(xs) = vm.objects[q.page()].value[q.slot()].data {
+        jobs = xs.list.copy()
+    }
+    for j in jobs {
+        let t = vm.peek_r(j, JOB_THREAD)
+        // The library's own work can be on something that isn't a `Thread`, which nobody is to see.
+        if t != NULL and vm.is_a(t, THREAD) and not all.contains(t) {
+            all.push(t)
+        }
+    }
+    let map = vm.new_with(HASH_MAP, Data.Table(Table.new(false, capacity_for(i32.wrap(all.len())))))
+    for t in all {
+        if vm.peek_i(t, IS_DONE) == 0 {
+            let stack = try thread_stack(mut vm, t)
+            _ = try put(mut vm, map, t, stack)
+        }
+    }
+    return map
+}
+
+/// The first line of what Java prints. A converted plugin has no stack's frames to go below it.
+//@ java/lang/Thread.dumpStack()V
+pub fn dump_stack(vm: mut Vm) {
+    log_lines(mut vm, "WARN", "java.lang.Exception: Stack trace")
+}
+
+//@ java/lang/Thread.holdsLock(Ljava/lang/Object;)Z
+pub fn holds_lock(vm: mut Vm, o: Ref) -> bool ! Thrown {
+    try vm.not_null(o)
+    return holds_monitor(mut vm, o)
+}
+
+//@ java/lang/Thread.toString()Ljava/lang/String;
+pub fn describe_thread(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try vm.get_r(this, THREAD_NAME))
+    let number = vm.peek_l(this, THREAD_NUMBER)
+    let priority = vm.peek_i(this, PRIORITY)
+    if vm.peek_i(this, IS_VIRTUAL) != 0 {
+        let state = try vm.text(vm.peek_r(try thread_state(mut vm, this), 0))
+        return vm.new_text("VirtualThread[#{number}{if name.is_empty() { String() } else { ",{name}" }}]/{state.to_lower_root()}")
+    }
+    let group = try thread_group(mut vm, this)
+    let of = if group == NULL { String() } else { try vm.text(vm.peek_r(group, 0)) }
+    return vm.new_text("Thread[#{number},{name},{priority},{of}]")
+}
+
+// `Thread.State`.
+
+const STATES: [str; 6] = ["NEW", "RUNNABLE", "BLOCKED", "WAITING", "TIMED_WAITING", "TERMINATED"]
+
+//@ java/lang/Thread$State.*:Ljava/lang/Thread$State;
+pub fn state_named(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let at = STATES.position(|s| name == s) else return try absent<Ref>(mut vm, "that java/lang/Thread$State")
+    return library_enum(mut vm, THREAD_STATE, i32.wrap(at), name)
+}
+
+//@ java/lang/Thread.getState()Ljava/lang/Thread$State;
+pub fn thread_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var name = if vm.peek_i(this, IS_STARTED) == 0 { "NEW" } else if vm.peek_i(this, IS_DONE) != 0 { "TERMINATED" } else { "RUNNABLE" }
+    if let want = wanted_by(mut vm, this) {
+        name = if want.what == "synchronized" { "BLOCKED" } else if want.outside { "RUNNABLE" } else if want.until == NEVER { "WAITING" } else { "TIMED_WAITING" }
+    } else if name == "RUNNABLE" and this != current(mut vm) and not has_work(mut vm, this) {
+        // One of a pool's or the scheduler's, which waits for work.
+        name = "WAITING"
+    }
+    return try state_named(mut vm, name)
+}
+
+// `ThreadGroup`. It has a name, the group it's in and a list of those in it, and the threads made in it say so.
+
+const GROUPS: usize = 2
+
+//@ java/lang/ThreadGroup.<init>(Ljava/lang/String;)V
+pub fn group_init(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let up = main_group(mut vm)
+    try group_init_in(mut vm, this, up, name)
+}
+
+//@ java/lang/ThreadGroup.<init>(Ljava/lang/ThreadGroup;Ljava/lang/String;)V
+pub fn group_init_in(vm: mut Vm, this: Ref, up: Ref, name: Ref) ! Thrown {
+    try vm.not_null(up)
+    vm.put_r(this, 0, name)
+    vm.put_r(this, 1, up)
+    vm.put_i(this, 0, 10)
+    var all = try groups_in(vm, up)
+    all.push(this)
+    let list = vm.new_list(all)
+    vm.put_r(up, GROUPS, list)
+}
+
+fn groups_in(vm: Vm, group: Ref) -> List<Ref> ! Thrown {
+    let had = vm.peek_r(group, GROUPS)
+    return if had == NULL { List<Ref>() } else { try vm.items(had) }
+}
+
+// Those in a group, each with those below it if they're asked for.
+fn groups_below(vm: Vm, group: Ref, below: bool) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for g in try groups_in(vm, group) {
+        out.push(g)
+        if below { out.extend(try groups_below(vm, g, true)) }
+    }
+    return out
+}
+
+//@ java/lang/ThreadGroup.activeGroupCount()I
+pub fn group_groups(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap((try groups_below(vm, this, true)).len())
+}
+
+//@ java/lang/ThreadGroup.enumerate([Ljava/lang/ThreadGroup;Z)I
+pub fn group_list(vm: mut Vm, this: Ref, to: Ref, below: bool) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let most = try vm.array_length(to)
+    var n: i32 = 0
+    for g in try groups_below(vm, this, below) {
+        if n == most { break }
+        try vm.store_r(to, n, g)
+        n += 1
+    }
+    return n
+}
+
+//@ java/lang/ThreadGroup.enumerate([Ljava/lang/ThreadGroup;)I
+pub fn group_list_all(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    return try group_list(mut vm, this, to, true)
+}
+
+//@ java/lang/Thread.getThreadGroup()Ljava/lang/ThreadGroup;
+pub fn thread_group(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, GROUP)
+    if vm.peek_i(this, IS_DONE) != 0 {
+        return NULL
+    }
+    return if given == NULL { main_group(mut vm) } else { given }
+}
+
+//@ java/lang/ThreadGroup.getName()Ljava/lang/String;
+pub fn group_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/lang/ThreadGroup.getParent()Ljava/lang/ThreadGroup;
+pub fn group_parent(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/lang/ThreadGroup.parentOf(Ljava/lang/ThreadGroup;)Z
+pub fn group_is_above(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    var at = other
+    while at != NULL {
+        if at == this {
+            return true
+        }
+        at = vm.peek_r(at, 1)
+    }
+    return false
+}
+
+// The threads with something to do that are in a group, or in one below it.
+fn members(vm: mut Vm, group: Ref, below: bool) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for thread in busy_threads(mut vm) {
+        let its = try thread_group(mut vm, thread)
+        if its == group or (below and try group_is_above(vm, group, its)) {
+            out.push(thread)
+        }
+    }
+    return out
+}
+
+fn enumerated(vm: mut Vm, group: Ref, to: Ref, below: bool) -> i32 ! Thrown {
+    let most = try vm.array_length(to)
+    var n: i32 = 0
+    for thread in try members(mut vm, group, below) {
+        if n < most {
+            try vm.store_r(to, n, thread)
+            n += 1
+        }
+    }
+    return n
+}
+
+//@ java/lang/ThreadGroup.activeCount()I
+pub fn group_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap((try members(mut vm, this, true)).len())
+}
+
+//@ java/lang/ThreadGroup.enumerate([Ljava/lang/Thread;)I
+pub fn group_threads(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return try enumerated(mut vm, this, to, true)
+}
+
+//@ java/lang/ThreadGroup.enumerate([Ljava/lang/Thread;Z)I
+pub fn group_threads_below(vm: mut Vm, this: Ref, to: Ref, below: bool) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return try enumerated(mut vm, this, to, below)
+}
+
+//@ java/lang/ThreadGroup.interrupt()V
+pub fn group_interrupt(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    for thread in try members(mut vm, this, true) {
+        try thread_interrupt(mut vm, thread)
+    }
+}
+
+// Java hasn't done anything with either since version 19.
+//@ java/lang/ThreadGroup.isDestroyed()Z
+pub fn group_is_gone(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ java/lang/ThreadGroup.destroy()V
+//@ java/lang/ThreadGroup.checkAccess()V
+//@ java/lang/Thread.checkAccess()V
+pub fn group_destroy(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/lang/Thread.activeCount()I
+pub fn active_count(vm: mut Vm) -> i32 ! Thrown {
+    let thread = current(mut vm)
+    let group = try thread_group(mut vm, thread)
+    return i32.wrap((try members(mut vm, group, true)).len())
+}
+
+//@ java/lang/Thread.enumerate([Ljava/lang/Thread;)I
+pub fn enumerate_threads(vm: mut Vm, to: Ref) -> i32 ! Thrown {
+    let thread = current(mut vm)
+    let group = try thread_group(mut vm, thread)
+    return try enumerated(mut vm, group, to, true)
+}
+
+//@ java/lang/ThreadGroup.getMaxPriority()I
+pub fn group_priority(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/lang/ThreadGroup.setMaxPriority(I)V
+pub fn group_set_priority(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to >= 1 and to <= 10 {
+        try vm.set_i(this, 0, to)
+    }
+}
+
+/// What a thread without a handler of its own does with an exception.
+//@ java/lang/ThreadGroup.uncaughtException(Ljava/lang/Thread;Ljava/lang/Throwable;)V
+pub fn group_uncaught(vm: mut Vm, this: Ref, thread: Ref, e: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(thread)
+    // Its handler is this group, so without it the exception goes where all do.
+    let had = vm.peek_r(thread, THREAD_HANDLER)
+    vm.put_r(thread, THREAD_HANDLER, NULL)
+    uncaught(mut vm, thread, Thrown.Ex(e))
+    vm.put_r(thread, THREAD_HANDLER, had)
+}
+
+// `Thread.ofPlatform`, `Thread.ofVirtual` and the factories they give. A builder's references are the
+// name it starts with, its handler and its group. Its numbers are the count it puts after the name or
+// -1, whether they're daemons, their priority, and whether they're virtual.
+
+fn new_builder(vm: mut Vm, virtual_ones: i32) -> Ref {
+    let b = vm.new_object(THREAD_BUILDER)
+    vm.put_l(b, 0, -1)
+    vm.put_i(b, 1, virtual_ones)
+    vm.put_i(b, 2, 5)
+    vm.put_i(b, 3, virtual_ones)
+    return b
+}
+
+//@ java/lang/Thread.ofPlatform()Ljava/lang/Thread$Builder$OfPlatform;
+pub fn of_platform(vm: mut Vm) -> Ref {
+    return new_builder(mut vm, 0)
+}
+
+//@ java/lang/Thread.ofVirtual()Ljava/lang/Thread$Builder$OfVirtual;
+pub fn of_virtual(vm: mut Vm) -> Ref {
+    return new_builder(mut vm, 1)
+}
+
+//@ java/lang/Thread$Builder.name(Ljava/lang/String;)Ljava/lang/Thread$Builder;
+//@ java/lang/Thread$Builder$OfPlatform.name(Ljava/lang/String;)Ljava/lang/Thread$Builder$OfPlatform;
+//@ java/lang/Thread$Builder$OfVirtual.name(Ljava/lang/String;)Ljava/lang/Thread$Builder$OfVirtual;
+pub fn builder_name(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(name)
+    try vm.set_r(this, 0, name)
+    vm.put_l(this, 0, -1)
+    return this
+}
+
+//@ java/lang/Thread$Builder.name(Ljava/lang/String;J)Ljava/lang/Thread$Builder;
+//@ java/lang/Thread$Builder$OfPlatform.name(Ljava/lang/String;J)Ljava/lang/Thread$Builder$OfPlatform;
+//@ java/lang/Thread$Builder$OfVirtual.name(Ljava/lang/String;J)Ljava/lang/Thread$Builder$OfVirtual;
+pub fn builder_name_from(vm: mut Vm, this: Ref, name: Ref, from: i64) -> Ref ! Thrown {
+    try vm.not_null(name)
+    if from < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'start' is negative")
+    }
+    try vm.set_r(this, 0, name)
+    vm.put_l(this, 0, from)
+    return this
+}
+
+//@ java/lang/Thread$Builder$OfPlatform.daemon()Ljava/lang/Thread$Builder$OfPlatform;
+pub fn builder_daemon(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try builder_set_daemon(mut vm, this, true)
+}
+
+//@ java/lang/Thread$Builder$OfPlatform.daemon(Z)Ljava/lang/Thread$Builder$OfPlatform;
+pub fn builder_set_daemon(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    try vm.set_i(this, 1, if on { 1 } else { 0 })
+    return this
+}
+
+//@ java/lang/Thread$Builder$OfPlatform.priority(I)Ljava/lang/Thread$Builder$OfPlatform;
+pub fn builder_priority(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    if to < 1 or to > 10 {
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    try vm.set_i(this, 2, to)
+    return this
+}
+
+//@ java/lang/Thread$Builder$OfPlatform.group(Ljava/lang/ThreadGroup;)Ljava/lang/Thread$Builder$OfPlatform;
+pub fn builder_group(vm: mut Vm, this: Ref, group: Ref) -> Ref ! Thrown {
+    try vm.not_null(group)
+    try vm.set_r(this, 2, group)
+    return this
+}
+
+//@ java/lang/Thread$Builder.uncaughtExceptionHandler(Ljava/lang/Thread$UncaughtExceptionHandler;)Ljava/lang/Thread$Builder;
+//@ java/lang/Thread$Builder$OfPlatform.uncaughtExceptionHandler(Ljava/lang/Thread$UncaughtExceptionHandler;)Ljava/lang/Thread$Builder$OfPlatform;
+//@ java/lang/Thread$Builder$OfVirtual.uncaughtExceptionHandler(Ljava/lang/Thread$UncaughtExceptionHandler;)Ljava/lang/Thread$Builder$OfVirtual;
+pub fn builder_handler(vm: mut Vm, this: Ref, handler: Ref) -> Ref ! Thrown {
+    try vm.not_null(handler)
+    try vm.set_r(this, 1, handler)
+    return this
+}
+
+//@ java/lang/Thread$Builder.inheritInheritableThreadLocals(Z)Ljava/lang/Thread$Builder;
+//@ java/lang/Thread$Builder$OfPlatform.inheritInheritableThreadLocals(Z)Ljava/lang/Thread$Builder$OfPlatform;
+//@ java/lang/Thread$Builder$OfVirtual.inheritInheritableThreadLocals(Z)Ljava/lang/Thread$Builder$OfVirtual;
+pub fn builder_locals(vm: Vm, this: Ref, _on: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ java/lang/Thread$Builder.unstarted(Ljava/lang/Runnable;)Ljava/lang/Thread;
+//@ java/lang/Thread$Builder$OfPlatform.unstarted(Ljava/lang/Runnable;)Ljava/lang/Thread;
+//@ java/lang/Thread$Builder$OfVirtual.unstarted(Ljava/lang/Runnable;)Ljava/lang/Thread;
+pub fn builder_unstarted(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    try vm.not_null(work)
+    let base = try vm.get_r(this, 0)
+    let count = vm.peek_l(this, 0)
+    let is_virtual = vm.peek_i(this, 3)
+    var name = base
+    if base == NULL {
+        name = if is_virtual != 0 { vm.new_text("") } else { unnamed(mut vm) }
+    } else if count >= 0 {
+        let text = try vm.text(base)
+        name = vm.new_text("{text}{count}")
+        vm.put_l(this, 0, count + 1)
+    }
+    let t = vm.new_object(THREAD)
+    set_up_thread(mut vm, t, work, name)
+    let (handler, group, daemon, priority) = (vm.peek_r(this, 1), vm.peek_r(this, 2), vm.peek_i(this, 1), vm.peek_i(this, 2))
+    vm.put_r(t, THREAD_HANDLER, handler)
+    vm.put_r(t, GROUP, group)
+    vm.put_i(t, IS_DAEMON, daemon)
+    vm.put_i(t, PRIORITY, priority)
+    vm.put_i(t, IS_VIRTUAL, is_virtual)
+    return t
+}
+
+//@ java/lang/Thread$Builder.start(Ljava/lang/Runnable;)Ljava/lang/Thread;
+//@ java/lang/Thread$Builder$OfPlatform.start(Ljava/lang/Runnable;)Ljava/lang/Thread;
+//@ java/lang/Thread$Builder$OfVirtual.start(Ljava/lang/Runnable;)Ljava/lang/Thread;
+pub fn builder_start(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    let t = try builder_unstarted(mut vm, this, work)
+    try thread_start(mut vm, t)
+    return t
+}
+
+//@ java/lang/Thread.startVirtualThread(Ljava/lang/Runnable;)Ljava/lang/Thread;
+pub fn start_virtual(vm: mut Vm, work: Ref) -> Ref ! Thrown {
+    let b = new_builder(mut vm, 1)
+    return try builder_start(mut vm, b, work)
+}
+
+/// A factory goes on from where the builder is, and what's done to the builder later isn't its concern.
+//@ java/lang/Thread$Builder.factory()Ljava/util/concurrent/ThreadFactory;
+//@ java/lang/Thread$Builder$OfPlatform.factory()Ljava/util/concurrent/ThreadFactory;
+//@ java/lang/Thread$Builder$OfVirtual.factory()Ljava/util/concurrent/ThreadFactory;
+pub fn builder_factory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let own_builder = vm.new_object(THREAD_BUILDER)
+    for i in 0usize..3 {
+        let given = vm.peek_r(this, i)
+        vm.put_r(own_builder, i, given)
+    }
+    for i in 0usize..4 {
+        let given = vm.peek_l(this, i)
+        vm.put_l(own_builder, i, given)
+    }
+    let made = vm.new_object(THREAD_FACTORY_MADE)
+    vm.put_r(made, 0, own_builder)
+    return made
+}
+
+//@ java/lang/ThreadBuilders$ThreadFactory.newThread(Ljava/lang/Runnable;)Ljava/lang/Thread;
+pub fn made_factory_thread(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    let builder = try vm.get_r(this, 0)
+    return try builder_unstarted(mut vm, builder, work)
+}
+
+// `Object.wait` and `notify`. Who waits is a list in `Waits`, and each has an object that says whether
+// it's been told. `THREADS.md` says when a plugin has monitors at all.
+
+fn was_told(vm: mut Vm, waiter: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(waiter, 0) != 0
+}
+
+fn is_mine_to_take(vm: mut Vm, o: Ref, me: i64) -> bool {
+    vm.touch()
+    let (thread, _) = vm.waits.taken.get(o.id) else return true
+    return i64(thread.id) == me
+}
+
+// Its frame has the waiter, how many times over it had the monitor, whether it's been waiting for that
+// again already, and whether an interrupt ended the wait.
+//~ pausable
+fn wait_on(vm: mut Vm, o: Ref, nanos: i64) ! Thrown {
+    var waiter = NULL
+    var times: i64 = 0
+    var takes_again = false
+    var broke = false
+    if let f = vm.back_to(OBJECT_WAIT_FRAME) {
+        waiter = f.refs[0]
+        times = f.prims[0]
+        takes_again = f.prims[1] != 0
+        broke = f.prims[2] != 0
+    } else {
+        try vm.not_null(o)
+        if not holds_monitor(mut vm, o) {
+            fail not_the_owner(mut vm)
+        }
+        waiter = vm.new_object(MONITOR_WAITER)
+        times = let_go(mut vm, o)
+        vm.waits.waiters.push((o, waiter))
+    }
+    if not takes_again {
+        let ends = until(mut vm, nanos)
+        if let err(e) = pause(mut vm, Want { what: "Object.wait", check: was_told, on: waiter, until: ends }) {
+            if e.passes() {
+                fail vm.leave(e, OBJECT_WAIT_FRAME, [waiter], [times, 0, 0])
+            }
+            if not vm.is_a(vm.caught(e), INTERRUPTED_EXCEPTION) {
+                take_again(mut vm, o, times)
+                fail e
+            }
+            broke = true
+        }
+        vm.waits.waiters.retain(|w| w.1 != waiter)
+    }
+    let ends = until(mut vm, NEVER)
+    let me = current(mut vm)
+    if let err(e) = pause(mut vm, Want { what: "synchronized", check: is_mine_to_take, on: o, n: i64(me.id), until: ends, breaks: false }) {
+        fail vm.leave(e, OBJECT_WAIT_FRAME, [waiter], [times, 1, if broke { 1i64 } else { 0 }])
+    }
+    take_again(mut vm, o, times)
+    if broke {
+        fail vm.raise_plain(INTERRUPTED_EXCEPTION)
+    }
+}
+
+//@ java/lang/Object.wait()V
+//~ pausable
+pub fn object_wait(vm: mut Vm, this: Ref) ! Thrown {
+    try wait_on(mut vm, this, NEVER)
+}
+
+//@ java/lang/Object.wait(J)V
+//~ pausable
+pub fn object_wait_for(vm: mut Vm, this: Ref, millis: i64) ! Thrown {
+    if millis < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "timeout value is negative")
+    }
+    try wait_on(mut vm, this, if millis == 0 { NEVER } else { millis.saturating_mul(1000000) })
+}
+
+//@ java/lang/Object.wait(JI)V
+//~ pausable
+pub fn object_wait_nanos(vm: mut Vm, this: Ref, millis: i64, nanos: i32) ! Thrown {
+    try check_nanos(mut vm, nanos)
+    try object_wait_for(mut vm, this, if nanos > 0 and millis >= 0 { millis.saturating_add(1) } else { millis })
+}
+
+fn tell(vm: mut Vm, o: Ref, everyone: bool) ! Thrown {
+    try vm.not_null(o)
+    if not vm.waits.has_monitors {
+        // Nothing in the plugin can be waiting.
+        return
+    }
+    if not holds_monitor(mut vm, o) {
+        fail not_the_owner(mut vm)
+    }
+    var told: List<Ref> = []
+    for w in vm.waits.waiters {
+        if w.0 == o and (everyone or told.is_empty()) {
+            told.push(w.1)
+        }
+    }
+    for w in told {
+        vm.put_i(w, 0, 1)
+    }
+    vm.waits.waiters.retain(|w| not told.contains(w.1))
+}
+
+//@ java/lang/Object.notify()V
+pub fn object_notify(vm: mut Vm, this: Ref) ! Thrown {
+    try tell(mut vm, this, false)
+}
+
+//@ java/lang/Object.notifyAll()V
+pub fn object_notify_all(vm: mut Vm, this: Ref) ! Thrown {
+    try tell(mut vm, this, true)
+}
+
+// `LockSupport`.
+
+fn may_go(vm: mut Vm, thread: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(thread, PERMIT) != 0 or vm.peek_i(thread, IS_INTERRUPTED) != 0
+}
+
+// An interrupt ends it too, and stays for the caller to see.
+//~ pausable
+fn park_for(vm: mut Vm, nanos: i64) ! Thrown {
+    let ends = until(mut vm, nanos)
+    let me = current(mut vm)
+    _ = try pause(mut vm, Want { what: "LockSupport.park", check: may_go, on: me, until: ends, breaks: false })
+    vm.put_i(me, PERMIT, 0)
+}
+
+//@ java/util/concurrent/locks/LockSupport.park()V
+//~ pausable
+pub fn park(vm: mut Vm) ! Thrown {
+    try park_for(mut vm, NEVER)
+}
+
+//@ java/util/concurrent/locks/LockSupport.park(Ljava/lang/Object;)V
+//~ pausable
+pub fn park_on(vm: mut Vm, _blocker: Ref) ! Thrown {
+    try park_for(mut vm, NEVER)
+}
+
+//@ java/util/concurrent/locks/LockSupport.parkNanos(J)V
+//~ pausable
+pub fn park_nanos(vm: mut Vm, nanos: i64) ! Thrown {
+    if nanos > 0 {
+        try park_for(mut vm, nanos)
+    }
+}
+
+//@ java/util/concurrent/locks/LockSupport.parkNanos(Ljava/lang/Object;J)V
+//~ pausable
+pub fn park_nanos_on(vm: mut Vm, _blocker: Ref, nanos: i64) ! Thrown {
+    try park_nanos(mut vm, nanos)
+}
+
+//@ java/util/concurrent/locks/LockSupport.parkUntil(J)V
+//~ pausable
+pub fn park_until(vm: mut Vm, millis: i64) ! Thrown {
+    let left = millis.saturating_mul(1000000).saturating_sub(vm.now_nanos())
+    try park_for(mut vm, left.max(0))
+}
+
+//@ java/util/concurrent/locks/LockSupport.parkUntil(Ljava/lang/Object;J)V
+//~ pausable
+pub fn park_until_on(vm: mut Vm, _blocker: Ref, millis: i64) ! Thrown {
+    try park_until(mut vm, millis)
+}
+
+//@ java/util/concurrent/locks/LockSupport.unpark(Ljava/lang/Thread;)V
+pub fn unpark(vm: mut Vm, thread: Ref) {
+    if thread != NULL {
+        vm.put_i(thread, PERMIT, 1)
+    }
+}
+
+// `ThreadLocal`. A table from each thread to its value.
+
+//@ java/lang/ThreadLocal.<init>()V
+//@ java/lang/InheritableThreadLocal.<init>()V
+pub fn thread_local_init(vm: mut Vm, this: Ref) {
+    vm.set_data(this, Data.Table(Table.new(false, -1)))
+}
+
+//@ java/lang/ThreadLocal.withInitial(Ljava/util/function/Supplier;)Ljava/lang/ThreadLocal;
+pub fn thread_local_with(vm: mut Vm, supplier: Ref) -> Ref ! Thrown {
+    try vm.not_null(supplier)
+    let made = vm.new_object(THREAD_LOCAL)
+    thread_local_init(mut vm, made)
+    vm.put_r(made, 0, supplier)
+    return made
+}
+
+//@ java/lang/ThreadLocal.initialValue()Ljava/lang/Object;
+pub fn thread_local_initial(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let supplier = try vm.get_r(this, 0)
+    return if supplier == NULL { NULL } else { try (vm.hooks.supply)(mut vm, supplier) }
+}
+
+fn local_node(vm: Vm, this: Ref, thread: Ref) -> i32 {
+    if let Table(t) = vm.objects[this.page()].value[this.slot()].data {
+        var node = t.first(identity_hash(thread))
+        while node >= 0 and t.key(node) != thread {
+            node = t.next_same(node)
+        }
+        return node
+    }
+    return -1
+}
+
+//@ java/lang/ThreadLocal.get()Ljava/lang/Object;
+pub fn thread_local_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let thread = current_thread(mut vm)
+    let node = local_node(vm, this, thread)
+    if node >= 0 {
+        if let Table(t) = vm.objects[this.page()].value[this.slot()].data {
+            return t.value(node)
+        }
+    }
+    let first = try (vm.hooks.initial_value)(mut vm, this)
+    try thread_local_set(mut vm, this, first)
+    return first
+}
+
+//@ java/lang/ThreadLocal.set(Ljava/lang/Object;)V
+pub fn thread_local_set(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    try vm.not_null(this)
+    let thread = current_thread(mut vm)
+    let node = local_node(vm, this, thread)
+    if let Table(t) = mut vm.objects[this.page()].value[this.slot()].data {
+        if node >= 0 {
+            t.set_value(node, value)
+        } else {
+            _ = t.insert(identity_hash(thread), thread, value, false)
+        }
+    }
+}
+
+//@ java/lang/ThreadLocal.remove()V
+pub fn thread_local_remove(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let thread = current_thread(mut vm)
+    let node = local_node(vm, this, thread)
+    if node >= 0 {
+        if let Table(t) = mut vm.objects[this.page()].value[this.slot()].data {
+            t.remove(node)
+        }
+    }
+}

@@ -1,0 +1,142 @@
+module jrt.handshakes
+
+import jrt.access_lists.{field}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{HANDSHAKES, ILLEGAL_ARGUMENT_EXCEPTION, PLAYER_HANDSHAKE_EVENT}
+import jrt.event_parts.{from_codes}
+import jrt.events.{CANCELLED, is_heard, new_event, takes_refusal}
+import jrt.game.{component, json_of, listed, set_listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.ids.{uuid_text}
+import jrt.player_events.{tell}
+import jrt.vm.{Vm, int}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+// The first thing Paper tells of somebody who's coming in, for plugins that read what a proxy put into the handshake.
+// The event comes cancelled, as recorded on Paper 26.4.1 (round 15), and only counts where a plugin undoes that. Here
+// it comes once the client has said its name, as the server asks nobody before that. A proxy's own forwarding is the
+// server's, so the host and the address can't be changed.
+
+// The event's places.
+const HANDSHAKE: usize = 1
+const ADDRESS: usize = 2
+const ID: usize = 5
+const PROPERTIES: usize = 6
+const MESSAGE: usize = 7
+const FAILED: usize = 2
+const CONNECTION: usize = 3
+
+/// The most that are remembered of those who haven't got as far as their profile.
+const MOST_KEPT: usize = 256
+
+const NO_REASON: str = #"{"color":"yellow","text":"This server takes players from a proxy only. Turn on IP forwarding in the proxy's settings."}"#
+
+fn kept(vm: mut Vm) -> Ref {
+    let state = vm.single(HANDSHAKES)
+    let had = vm.peek_r(state, 0)
+    if had != NULL { return had }
+    let made = vm.new_list([])
+    vm.put_r(state, 0, made)
+    return made
+}
+
+//@on pre_auth com/destroystokyo/paper/event/player/PlayerHandshakeEvent
+pub fn shaken(vm: mut Vm, e: Happening, reply: mut Reply) {
+    if not is_heard(mut vm, PLAYER_HANDSHAKE_EVENT) { return }
+    let raw = e.long("connection") ?? 0
+    let (host, _) = vm.host.connection_with(u64.wrap(raw))
+    let words = host.split(":")
+    let port = words[words.len() - 1].copy()
+    let bare = if words.len() > 1 and u16.parse(port) != none { host.trim_suffix(":{port}") } else { host.copy() }
+    let said = vm.new_text(bare)
+    let event = new_event(mut vm, PLAYER_HANDSHAKE_EVENT, said)
+    vm.put_i(event, 0, 1)
+    vm.put_i(event, CANCELLED, 1)
+    let from = vm.new_text(e.text("address") ?? "")
+    vm.put_r(event, ADDRESS, from)
+    let was = takes_refusal(mut vm)
+    let why = component(mut vm, some(if was { e.json("reason") ?? "\"\"" } else { String(NO_REASON) }))
+    vm.put_r(event, MESSAGE, why)
+    vm.put_i(event, FAILED, int(was))
+    vm.put_l(event, CONNECTION, raw)
+    if tell(mut vm, event) { return }
+    if vm.peek_i(event, FAILED) != 0 {
+        let json = if let ok(j) = json_of(vm, vm.peek_r(event, MESSAGE)) { j } else { none }
+        reply.cancel()
+        reply.set_json("reason", some(json ?? "\"\""))
+        return
+    }
+    if was { vm.takes_back = true }
+    if vm.peek_r(event, ID) == NULL and vm.peek_r(event, PROPERTIES) == NULL { return }
+    let all = kept(mut vm)
+    var waiting = listed(vm, all).filter(|h| vm.peek_l(h, CONNECTION) != raw)
+    if waiting.len() >= MOST_KEPT { _ = waiting.remove(0) }
+    waiting.push(event)
+    set_listed(mut vm, all, waiting)
+}
+
+/// Gives somebody the UUID and the properties a plugin read out of their handshake, where the server doesn't ask
+/// Mojang or a proxy who they are.
+//@on login_profile com/destroystokyo/paper/event/player/PlayerHandshakeEvent
+pub fn told_who(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let raw = e.long("connection") ?? 0
+    let all = kept(mut vm)
+    let waiting = listed(vm, all)
+    let event = waiting.find(|h| vm.peek_l(h, CONNECTION) == raw).map(|h| h) else return
+    set_listed(mut vm, all, waiting.filter(|h| h != event))
+    let set = vm.host.settings()
+    let is_asked = (field(set, "online-mode").as_int() ?? 0) != 0 or (field(set, "velocity").as_int() ?? 0) != 0
+    if is_asked or e.tag("name") == none { return }
+    let id = vm.peek_r(event, ID)
+    if id != NULL { reply.set("uuid", Tag.String(uuid_text(vm.peek_l(id, 0), vm.peek_l(id, 1)))) }
+    let properties = vm.peek_r(event, PROPERTIES)
+    if properties == NULL { return }
+    let ok(text) = vm.text(properties) else return
+    if let said = properties_in(text) {
+        reply.set("properties", said)
+    } else {
+        vm.host.log("WARN", "The properties a plugin gave the profile of {e.text("name") ?? ""} aren't a list of names and values")
+    }
+}
+
+// A profile's properties as the server takes them, or none where the text isn't that.
+fn properties_in(text: String) -> Tag? {
+    let ok(Json.Array(all)) = parse(text) else return none
+    var out: List<Tag> = []
+    for each in all {
+        let Json.Object(said) = each else return none
+        var one = LinkedMap<String, Tag>()
+        for name in ["name", "value", "signature"] {
+            var value: String? = none
+            if let Json.Str(t) = said.find(name) { value = some(t.copy()) }
+            if let t = value { one.insert(String(name), Tag.String(t)) } else if name != "signature" { return none }
+        }
+        out.push(Tag.Compound(one))
+    }
+    return some(Tag.List(out))
+}
+
+//@ com/destroystokyo/paper/event/player/PlayerHandshakeEvent.setFailMessage(Ljava/lang/String;)V
+pub fn set_fail_message(vm: mut Vm, this: Ref, said: Ref) ! Thrown {
+    let is_empty = if said == NULL { true } else { (try vm.text(said)) == "" }
+    if is_empty { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "fail message cannot be null or empty") }
+    let why = try from_codes(mut vm, said)
+    try vm.set_r(this, MESSAGE, why)
+}
+
+//@ com/destroystokyo/paper/event/player/PlayerHandshakeEvent.<init>(Ljava/lang/String;Z)V
+pub fn new_handshake(vm: mut Vm, this: Ref, said: Ref, is_cancelled: bool) ! Thrown {
+    let from = vm.new_text("127.0.0.1")
+    try new_whole(mut vm, this, said, from, is_cancelled)
+}
+
+//@ com/destroystokyo/paper/event/player/PlayerHandshakeEvent.<init>(Ljava/lang/String;Ljava/lang/String;Z)V
+pub fn new_whole(vm: mut Vm, this: Ref, said: Ref, from: Ref, is_cancelled: bool) ! Thrown {
+    try vm.set_r(this, HANDSHAKE, said)
+    vm.put_i(this, 0, 1)
+    vm.put_i(this, CANCELLED, int(is_cancelled))
+    vm.put_r(this, ADDRESS, from)
+    let why = component(mut vm, some(NO_REASON))
+    vm.put_r(this, MESSAGE, why)
+}

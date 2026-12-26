@@ -7,7 +7,7 @@ description: Calcite 插件 API 的工作方式：调用约定、版本、能力
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.26，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.27，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -58,7 +58,8 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [管理 RPC](rpc.md) | 插件为管理服务器的 JSON-RPC API 添加的方法，供管理客户端调用。 |
 | [资源包](resource_pack.md) | 插件在服务器运行时发布的资源包，以及玩家下载每个资源包的地址。 |
 | [live 实例](live.md) | 插件的 live 实例所调用的函数。每个函数立即生效，并能看到之前函数的结果。位置可以在任何世界的任何已加载区块中。函数接受或给出物品堆时，其格式为物品的运行时 ID（小端序 `u32`）、数量（小端序 `i32`），以及（如有）其组件补丁，即一个无名二进制 NBT 复合标签，被移除的组件写作 `!` 加其 ID；没有字节即为空物品堆。给出的物品堆会略去无法编码的组件，物品未注册时则为空物品堆。沿 x 或 z 超过 30,000,000 格、沿 y 超过 20,000,000 格的位置，以及嵌套超过 496 层的 NBT，均为 `bad_argument`。其他插件用 `world_guards_set` 针对插件加以保护之处返回 `conflict`；若函数返回是否有改变，则返回 false。那里的本插件自有实体和方块仍可更改，但不能放入新的。 |
-| [数据文件夹](data_folder.md) | `plugins/` 中可即时读写的一个文件夹。路径相对于该文件夹，名称之间用 `/` 分隔。调用失败时，文件或途经的文件夹不存在返回 `not_found`；路径在文件夹之外或被系统拒绝返回 `denied`；超出调用次数或字节数上限返回 `budget_exceeded`；其他情况返回 `io_error`。随后可用 `last_error` 获取文字说明。这些调用花费的时间不计入插件的预算。 |
+| [数据文件夹](data_folder.md) | `plugins/` 中可即时读写的一个文件夹。路径相对于该文件夹，名称之间用 `/` 分隔。如果 `plugin.toml` 中的 `data_folder` 是列表，路径以文件夹名称开头。调用失败时，文件或途经的文件夹不存在返回 `not_found`；路径在文件夹之外或被系统拒绝返回 `denied`；超出调用次数或字节数上限返回 `budget_exceeded`；其他情况返回 `io_error`。随后可用 `last_error` 获取文字说明。这些调用花费的时间不计入插件的预算。 |
+| [数据文件夹中的数据库](database.md) | 插件数据文件夹中的 SQLite 数据库，与 SQLite 自身的接口一样，每次调用完成一个操作。它供自带数据库驱动的代码使用，例如从 Java 转换来的插件。`async_sql` 更简单，也不会拖慢 tick。SQL 无法访问该文件夹之外的文件：单独传给 `database_run` 的 `ATTACH` 接受文件夹内的路径，其他 `ATTACH` 与 `VACUUM INTO` 一样，只接受内存中的数据库。每次调用都返回一个回复，开头是 33 个小端字节：SQLite 的结果代码（`i32`）、标志（`u8`：1 表示有未结束的事务，2 表示调用失败是因为 SQLite 本应等待一个锁，该锁可能由插件的另一个连接持有，4 表示调用在 tick 之外继续）、`changes()`、`total_changes()` 和最后插入行的 ID（各为 `i64`），以及 SQLite 错误说明的长度（`u32`），说明位于回复末尾。SQLite 的错误也以这种回复返回。调用失败时，数据库或语句不存在返回 `bad_handle`；路径在文件夹之外返回 `denied`；超出数据文件夹的上限返回 `budget_exceeded`。这些调用花费的时间不计入插件的预算。 |
 | [事件](events.md) | 所有事件及其作用域和字段。 |
 | [提供器](providers.md) | 所有可替换的游戏系统及其操作。 |
 | [类型](types.md) | 枚举及批量记录的布局。 |
@@ -159,22 +160,22 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `events` | 0 | 是 | 订阅事件并更改其结果。 |
 | `commands` | 1 | 是 | 注册命令并回复发送者。 |
 | `world_write` | 2 | 是 | 更改方块、方块实体、实体和物品栏。 |
-| `player_admin` | 3 | 是 | 踢出和转移玩家，更改其游戏模式或能力。 |
+| `player_admin` | 3 | 是 | 踢出和转移玩家，更改其游戏模式或能力，并给予他们权限，其中包括 Minecraft 的所有命令的权限，例如 `/op`。设为 `require-trusted-plugins=true` 时，设为 true 的 Minecraft 命令节点或 `minecraft.commandblock` 只有来自同时拥有 `session_op` 的插件时才有效。 |
 | `persistence` | 4 | 是 | 在世界数据旁存储持久数据和会话数据（D36）。 |
 | `messaging` | 5 | 是 | 向其他插件发送消息、定义插件事件，以及导出和调用服务。 |
 | `virtual` | 6 | 是 | 向玩家显示仅通过数据包呈现的对象和虚拟容器。 |
 | `files` | 7 | 是 | 读写插件自身目录内的文件。 |
 | `sqlite` | 8 | 是 | 使用插件自身的 SQLite 数据库。 |
-| `registries` | 9 | 否 | 注册自定义内容，这会更改保存的世界及客户端需要掌握的信息。 |
+| `registries` | 9 | 否 | 注册自定义内容，这会更改保存的世界及客户端需要掌握的信息；并添加一个数据包，在插件加载期间更改游戏的数据。 |
 | `providers` | 10 | 否 | 包装或替换游戏系统。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。 |
 | `dynamic_worlds` | 11 | 否 | 创建和卸载世界。 |
-| `console` | 12 | 否 | 以控制台身份执行命令。 |
+| `console` | 12 | 否 | 以控制台身份执行命令，并将可以执行命令的函数、结构和世界生成内容放入插件创建的数据包。 |
 | `net_http` | 13 | 否 | 向其他主机发出 HTTP 和 HTTPS 请求。 |
 | `sockets` | 14 | 否 | 打开 TCP、UDP 和 WebSocket 连接。 |
 | `raw_packets` | 15 | 否 | 读取、修改和取消客户端收发的原始数据包，发送原始数据包并更改握手。 |
-| `auth` | 16 | 否 | 作为身份验证提供器决定是否允许登录。 |
+| `auth` | 16 | 否 | 作为身份验证提供器决定是否允许登录，或让玩家以其他名称或 UUID 加入。 |
 | `modded_clients` | 17 | 否 | 注册自定义载荷通道和配置任务、发送自定义载荷、按连接重新映射注册表 ID、注册只有模组客户端才能显示的无 `base` 物品、注册原版客户端看到的外观与服务端不同的方块，以及注册尺寸与原版 `template` 不同的实体。 |
-| `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。此时，权限提供者对 Minecraft 命令的授予也需要它才有效。 |
+| `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。在 `require-trusted-plugins=true` 的服务器上，用 `player_set_permissions` 给予玩家 Minecraft 的命令也需要它。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。此时，权限提供者对 Minecraft 命令的授予也需要它才有效。 |
 | `management_rpc` | 19 | 否 | 在管理服务器的 JSON-RPC API 中注册方法；客户端使用管理密钥调用它们。 |
 | `moderation` | 20 | 否 | 读取、创建和有条件地解除玩家封禁。 |
 | `mine_as_player` | 21 | 否 | 玩家挖掘方块后，请求以该玩家的身份在生存模式下继续挖掘。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
@@ -188,6 +189,8 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `live` | 31 | 否 | 在调用之间保留内存，并在服务器线程上即时更改任何世界、实体和玩家，不受刻预算限制。获得此能力但不是原生插件，或用 1.22 之前的 SDK 构建的插件不会被加载。 |
 | `hold_tick` | 30 | 否 | 像为 Paper 编写的代码那样，在一刻内最多耗时 5 秒，而其他插件会在用完刻预算时被终止。服务器会等待它，并在日志中说明。`require-trusted-plugins=true` 时，需要管理员授予，或该插件受信任。 |
 | `data_folder` | 29 | 否 | 通过即时返回结果的调用，读写 `plugin.toml` 中 `data_folder` 指定的文件夹 `plugins/<data_folder>/`。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
+| `world_files` | 33 | 否 | 使用 `world_file_open` 读取本服务器上所有世界的文件，其中包括每位玩家的物品栏、末影箱和位置。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
+| `tcp_listen` | 32 | 否 | 打开 TCP 端口并接受到来的连接，范围以 `plugins/capabilities.toml` 中的 `listen` 所允许的为准。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 
@@ -195,34 +198,38 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 
 | 能力 | 导入 |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
-| `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by` |
-| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
+| `events` | `event_subscribe`, `event_lookup`, `event_levels` |
+| `commands` | `command_register`, `command_add`, `command_remove` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `scoreboard_change`, `player_advancement_change`, `menu_open`, `menu_close`, `menu_set_title`, `menu_set_property`, `player_select_slot`, `player_set_cooldown`, `recipe_add`, `recipe_remove`, `recipe_reset`, `recipe_book_change`, `menu_set_offers`, `entity_act`, `world_act`, `block_act`, `world_change`, `map_change`, `menu_leave`, `block_update`, `chunks_load`, `connection_go_on`, `connection_act`, `advancement_load`, `advancement_remove`, `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` |
+| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_run_command`, `player_set_permissions`, `player_run_command_now`, `permission_answers` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
 | `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
-| `registries` | `registry_register`, `block_states_register`, `recipe_register` |
+| `registries` | `registry_register`, `block_states_register`, `recipe_register`, `data_pack_file`, `data_pack_read` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle` |
-| `console` | `command_run_console` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make`, `world_remove`, `world_clone` |
+| `console` | `command_run_console`, `server_set_setting`, `command_run_now` |
 | `net_http` | `async_http` |
-| `sockets` | `async_socket` |
+| `sockets` | `async_socket`, `async_start_tls` |
 | `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
-| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send` |
+| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `channel_open`, `channel_close`, `player_send_payload`, `channel_open_quietly` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
-| `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
+| `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon`, `access_read`, `access_change` |
 | `mine_as_player` | `try_break_as_player`, `break_blocks_as_player`, `break_batch_result` |
 | `action_audit` | `world_changes_watch`, `world_changes_read` |
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
+| `whole_world` | `argument_look` |
 | `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed`, `live_guarded` |
-| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
+| `hold_tick` | `async_wait` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified`, `world_folder_stat`, `world_folder_list` |
+| `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
+| `tcp_listen` | `async_tcp_listen` |
 
 ## 导出 {#exports}
 

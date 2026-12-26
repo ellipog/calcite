@@ -1,0 +1,456 @@
+/// What a converted plugin finds by name where there are several jars (CAL-2839), as Java's class
+/// loaders decide it: `Class.forName`, proxies, services and the files in jars. Two plugins are in one
+/// bundle, each with a class of the same name and a library of its own, in two versions, and there's a
+/// library of Paper's.
+///
+/// Code finds Paper's classes first, then its own jar's, its libraries', the ones of the plugins it
+/// depends on, and everybody else's. A library finds what's beside it, and no plugin's. The services in
+/// `META-INF/services` are those of every jar the loader has.
+module test.plugin_java_loaders
+
+import std.fs.{read, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+import test.support.java_libraries.{DRIVER, World, library, plugin, said}
+import test.support.java_probes.{build_converter}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.wasm_program.{HOOKS, Runner}
+
+/// A class both plugins have, with an annotation and a member class of their own too. `OWNER` is whose.
+const BOX: str = #"
+class shaded/Note flags public interface annotation implements java/lang/annotation/Annotation
+class-annotation Ljava/lang/annotation/Retention; value=e:Ljava/lang/annotation/RetentionPolicy;:RUNTIME
+method value ()Ljava/lang/String; public abstract
+end
+method kind ()Ljava/lang/Class; public abstract
+end
+endclass
+class shaded/Box
+class-annotation Lshaded/Note; value=s:OWNER's%20note kind=c:Lshaded/Box$Part;
+inner shaded/Box$Part shaded/Box Part public static
+field secret Ljava/lang/String; private static
+field parts Ljava/util/List; public
+field-signature Ljava/util/List<Lshaded/Box$Part;>;
+method <clinit> ()V static
+ldc text "OWNER's secret
+putstatic shaded/Box.secret Ljava/lang/String;
+return
+end
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method what ()Ljava/lang/String; static public
+ldc text "OWNER's box
+areturn
+end
+endclass
+class shaded/Box$Part
+inner shaded/Box$Part shaded/Box Part public static
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+# A class in another may read its private fields, by reflection too.
+method what ()Ljava/lang/String; static public
+ldc class shaded/Box
+ldc text "secret
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+aconst_null
+invokevirtual java/lang/reflect/Field.get (Ljava/lang/Object;)Ljava/lang/Object;
+checkcast java/lang/String
+areturn
+end
+endclass
+"#
+
+/// What each plugin asks. `CALLED` calls the static `what` of the class with a name.
+const CHECKS: str = #"
+class OWNER/Checks
+method called (Ljava/lang/String;)Ljava/lang/String; static
+label from
+aload_0
+invokestatic java/lang/Class.forName (Ljava/lang/String;)Ljava/lang/Class;
+ldc text "what
+iconst_0
+anewarray java/lang/Class
+invokevirtual java/lang/Class.getMethod (Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+aconst_null
+iconst_0
+anewarray java/lang/Object
+invokevirtual java/lang/reflect/Method.invoke (Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+checkcast java/lang/String
+areturn
+label to
+invokestatic java/lang/String.valueOf (Ljava/lang/Object;)Ljava/lang/String;
+areturn
+catch from to to java/lang/Exception
+end
+method both ()Ljava/lang/String; static public
+ldc text "shaded.Box
+invokestatic OWNER/Checks.called (Ljava/lang/String;)Ljava/lang/String;
+ldc text "shaded.Box$Part
+invokestatic OWNER/Checks.called (Ljava/lang/String;)Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@, @
+areturn
+end
+method libraries ()Ljava/lang/String; static public
+ldc text "things.Tool
+invokestatic OWNER/Checks.called (Ljava/lang/String;)Ljava/lang/String;
+ldc text "tool.Tool
+invokestatic OWNER/Checks.called (Ljava/lang/String;)Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@, @
+areturn
+end
+method others ()Ljava/lang/String; static public
+ldc text "OTHER.Only
+invokestatic OWNER/Checks.called (Ljava/lang/String;)Ljava/lang/String;
+ldc text "nobody.Here
+invokestatic OWNER/Checks.called (Ljava/lang/String;)Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@, @
+areturn
+end
+# A library's code finds no plugin's class by itself, and does by a plugin's loader.
+method library_asks ()Ljava/lang/String; static public
+ldc text "OWNER.Only
+invokestatic tool/Tool.find (Ljava/lang/String;)Ljava/lang/String;
+ldc text "OWNER.Only
+ldc class OWNER/Main
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+invokestatic tool/Tool.find_by (Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@, @
+areturn
+end
+method types ()Ljava/lang/String; static public
+ldc class shaded/Box
+ldc text "parts
+invokevirtual java/lang/Class.getField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+invokevirtual java/lang/reflect/Field.getGenericType ()Ljava/lang/reflect/Type;
+checkcast java/lang/reflect/ParameterizedType
+astore_0
+aload_0
+aload_0
+invokeinterface java/lang/reflect/ParameterizedType.getActualTypeArguments ()[Ljava/lang/reflect/Type;
+iconst_0
+aaload
+ldc class shaded/Box$Part
+invokevirtual java/lang/Object.equals (Ljava/lang/Object;)Z
+concat (Ljava/lang/Object;Z)Ljava/lang/String; "@ of its own: @
+areturn
+end
+method annotation ()Ljava/lang/String; static public
+ldc class shaded/Box
+ldc class shaded/Note
+invokevirtual java/lang/Class.getAnnotation (Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+checkcast shaded/Note
+astore_0
+aload_0
+invokeinterface shaded/Note.value ()Ljava/lang/String;
+aload_0
+invokeinterface shaded/Note.kind ()Ljava/lang/Class;
+ldc class shaded/Box$Part
+invokevirtual java/lang/Object.equals (Ljava/lang/Object;)Z
+concat (Ljava/lang/String;Z)Ljava/lang/String; "@, for its own: @
+areturn
+end
+method loaders ()Ljava/lang/String; static public
+ldc class shaded/Box
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+ldc class OWNER/Main
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+invokevirtual java/lang/Object.equals (Ljava/lang/Object;)Z
+ldc class tool/Tool
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+invokevirtual java/lang/Class.getName ()Ljava/lang/String;
+concat (ZLjava/lang/String;)Ljava/lang/String; "@, @
+areturn
+end
+# A proxy for the library's interface: its plugin's loader has it, and the server's hasn't.
+method proxies ()Ljava/lang/String; static public
+ldc class OWNER/Main
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+invokestatic OWNER/Checks.proxy (Ljava/lang/ClassLoader;)Ljava/lang/String;
+invokestatic java/lang/ClassLoader.getSystemClassLoader ()Ljava/lang/ClassLoader;
+invokestatic OWNER/Checks.proxy (Ljava/lang/ClassLoader;)Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@, @
+areturn
+end
+method proxy (Ljava/lang/ClassLoader;)Ljava/lang/String; static
+label from
+aload_0
+iconst_1
+anewarray java/lang/Class
+dup
+iconst_0
+ldc class tool/Plug
+aastore
+new OWNER/Handler
+dup
+invokespecial OWNER/Handler.<init> ()V
+invokestatic java/lang/reflect/Proxy.newProxyInstance (Ljava/lang/ClassLoader;[Ljava/lang/Class;Ljava/lang/reflect/InvocationHandler;)Ljava/lang/Object;
+checkcast tool/Plug
+invokeinterface tool/Plug.name ()Ljava/lang/String;
+areturn
+label to
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+invokevirtual java/lang/Class.getSimpleName ()Ljava/lang/String;
+areturn
+catch from to to java/lang/IllegalArgumentException
+end
+# The files: its own, the library's through its loader, and the library's own code.
+method files ()Ljava/lang/String; static public
+ldc class OWNER/Main
+ldc text "/notes.txt
+invokevirtual java/lang/Class.getResourceAsStream (Ljava/lang/String;)Ljava/io/InputStream;
+invokevirtual java/io/InputStream.read ()I
+ldc class OWNER/Main
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+ldc text "tool/data.txt
+invokevirtual java/lang/ClassLoader.getResource (Ljava/lang/String;)Ljava/net/URL;
+invokevirtual java/net/URL.openStream ()Ljava/io/InputStream;
+invokevirtual java/io/InputStream.read ()I
+invokestatic tool/Tool.data ()I
+concat (III)Ljava/lang/String; "@ @ @
+areturn
+end
+# The services of a plugin's jar and of its library's, and what the server's own loader has.
+method services ()Ljava/lang/String; static public
+ldc class tool/Plug
+ldc class OWNER/Main
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+invokestatic java/util/ServiceLoader.load (Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;
+invokestatic OWNER/Checks.names (Ljava/util/ServiceLoader;)Ljava/lang/String;
+ldc class tool/Plug
+invokestatic java/util/ServiceLoader.load (Ljava/lang/Class;)Ljava/util/ServiceLoader;
+invokestatic OWNER/Checks.names (Ljava/util/ServiceLoader;)Ljava/lang/String;
+invokestatic tool/Tool.plugs ()Ljava/lang/String;
+invokestatic things/Kinds.all ()Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "[@] [@] [@] [@]
+areturn
+end
+method names (Ljava/util/ServiceLoader;)Ljava/lang/String; static
+aload_0
+invokevirtual java/util/ServiceLoader.iterator ()Ljava/util/Iterator;
+astore_1
+ldc text "
+astore_2
+label next
+aload_1
+invokeinterface java/util/Iterator.hasNext ()Z
+ifeq done
+aload_2
+aload_1
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+checkcast tool/Plug
+invokeinterface tool/Plug.name ()Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@@;
+astore_2
+goto next
+label done
+aload_2
+areturn
+end
+endclass
+class OWNER/Handler implements java/lang/reflect/InvocationHandler
+method <init> ()V
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method invoke (Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object; public
+ldc text "OWNER's proxy
+areturn
+end
+endclass
+class OWNER/Only
+method what ()Ljava/lang/String; static public
+ldc text "only OWNER has it
+areturn
+end
+endclass
+class OWNER/OwnPlug implements tool/Plug
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method name ()Ljava/lang/String; public
+ldc text "OWNER's plug
+areturn
+end
+endclass
+"#
+
+/// The library, whose version is `VERSION`. It reads its own file, and looks for its own services.
+const TOOL: str = #"
+class tool/Plug flags public interface abstract
+method name ()Ljava/lang/String; public abstract
+end
+endclass
+class tool/LibPlug implements tool/Plug
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method name ()Ljava/lang/String; public
+ldc text "library VERSION's plug
+areturn
+end
+endclass
+class tool/Tool
+method what ()Ljava/lang/String; static public
+ldc text "version VERSION
+areturn
+end
+method find (Ljava/lang/String;)Ljava/lang/String; static public
+label from
+aload_0
+invokestatic java/lang/Class.forName (Ljava/lang/String;)Ljava/lang/Class;
+invokevirtual java/lang/Class.getName ()Ljava/lang/String;
+areturn
+label to
+invokestatic java/lang/String.valueOf (Ljava/lang/Object;)Ljava/lang/String;
+areturn
+catch from to to java/lang/ClassNotFoundException
+end
+method find_by (Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/String; static public
+aload_0
+iconst_1
+aload_1
+invokestatic java/lang/Class.forName (Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
+invokevirtual java/lang/Class.getName ()Ljava/lang/String;
+areturn
+end
+method data ()I static public
+ldc class tool/Tool
+ldc text "data.txt
+invokevirtual java/lang/Class.getResourceAsStream (Ljava/lang/String;)Ljava/io/InputStream;
+invokevirtual java/io/InputStream.read ()I
+ireturn
+end
+method plugs ()Ljava/lang/String; static public
+ldc class tool/Plug
+ldc class tool/Tool
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+invokestatic java/util/ServiceLoader.load (Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;
+invokevirtual java/util/ServiceLoader.iterator ()Ljava/util/Iterator;
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+checkcast tool/Plug
+invokeinterface tool/Plug.name ()Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
+const THINGS: str = #"
+class things/Tool
+method what ()Ljava/lang/String; static public
+ldc text "Paper's
+areturn
+end
+endclass
+class things/Kind flags public interface abstract
+method kind ()Ljava/lang/String; public abstract
+end
+endclass
+class things/PaperKind implements things/Kind
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method kind ()Ljava/lang/String; public
+ldc text "Paper's kind
+areturn
+end
+endclass
+class things/Kinds
+method all ()Ljava/lang/String; static public
+ldc class things/Kind
+ldc class things/Kind
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+invokestatic java/util/ServiceLoader.load (Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;
+invokevirtual java/util/ServiceLoader.iterator ()Ljava/util/Iterator;
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+checkcast things/Kind
+invokeinterface things/Kind.kind ()Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
+const WANTED: str = #"
+[A] a's box, a's secret
+[A] Paper's, version 1
+[A] only b has it, java.lang.ClassNotFoundException: nobody.Here
+[A] java.lang.ClassNotFoundException: a.Only, a.Only
+[A] java.util.List<shaded.Box$Part> of its own: true
+[A] a's note, for its own: true
+[A] true, java.net.URLClassLoader
+[A] a's proxy, IllegalArgumentException
+[A] 97 49 49
+[A] [a's plug;library 1's plug;] [] [library 1's plug] [Paper's kind]
+[B] b's box, b's secret
+[B] Paper's, version 2
+[B] only a has it, java.lang.ClassNotFoundException: nobody.Here
+[B] java.lang.ClassNotFoundException: b.Only, b.Only
+[B] java.util.List<shaded.Box$Part> of its own: true
+[B] b's note, for its own: true
+[B] true, java.net.URLClassLoader
+[B] b's proxy, IllegalArgumentException
+[B] 98 50 50
+[B] [b's plug;library 2's plug;] [] [library 2's plug] [Paper's kind]
+"#
+
+const SHOWS: [str; 10] = ["both", "libraries", "others", "library_asks", "types", "annotation", "loaders", "proxies", "files", "services"]
+
+fn service(name: String, provider: String) -> String {
+    return "file META-INF/services/{name}\n{provider}\nendfile\n"
+}
+
+fn asking(name: String, other: String, more: String) -> List<u8> {
+    let classes = "{BOX}\n{CHECKS}\n".replace("OWNER", name).replace("OTHER", other)
+    // Its own copy of a class of Paper's never counts.
+    let copy = "class things/Tool\nmethod what ()Ljava/lang/String; static public\nldc text \"a copy\nareturn\nend\nendclass\n"
+    let files = "file notes.txt\n{name}\nendfile\n{service("tool.Plug", "{name}.OwnPlug # its own")}"
+    return plugin(name.to_upper_root(), more, "{files}{classes}{copy}", SHOWS.to_list().map(|s| "{name}/Checks.{s}"))
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let w = World { dir: dir.copy(), converter: build_converter(calx, dir) }
+    let things = library(dir, "org.paper:things:1", THINGS, files: service("things.Kind", "things.PaperKind"))
+    write_text(w.at("libraries.txt"), "library org.paper:things:1 central MIT {things} things/\n")!
+    for v in ["1", "2"] {
+        _ = library(dir, "org.free:tool:{v}", TOOL.replace("VERSION", v), files: "file tool/data.txt\n{v}\nendfile\n{service("tool.Plug", "tool.LibPlug")}")
+    }
+    let a = w.jar("a", asking("a", "b", "libraries: ['org.free:tool:1']"))
+    let b = w.jar("b", asking("b", "a", "libraries: ['org.free:tool:2']\ndepend: [A]"))
+    let out = w.at("out")
+    let done = w.run(["--calx", a, b, out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+
+    write_text(join(out.copy(), "drive.calx"), DRIVER)!
+    write_text(join(out.copy(), "drive_wasm.calx"), "{DRIVER}{HOOKS}")!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out.copy()).output()!
+    assert(ran.status.success(), "it doesn't run: {said(ran)}")
+    assert(ran.text().trim() == WANTED.trim(), "it printed\n{ran.text()}and should print\n{WANTED}")
+    if has_wasm_ld() {
+        let built = Command.new(calx).args(["build", "--target", "wasm32", "drive_wasm.calx", "-o", "drive.wasm"]).dir(out.copy()).output()!
+        assert(built.status.success(), "it doesn't build for wasm32: {said(built)}")
+        let runner = Runner.open()
+        let got = runner.run(read(join(out, "drive.wasm"))!, ["main"])
+        assert(got[0].ok and got[0].text.trim() == WANTED.trim(), "as WebAssembly it printed\n{got[0].text}and should print\n{WANTED}")
+        runner.close()
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

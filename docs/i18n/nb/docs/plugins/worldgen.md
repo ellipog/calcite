@@ -54,6 +54,21 @@ Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde t
 
 [Kart over verdener og generatorer](../guide/maps.md) viser hvordan du tegner det en generator lager uten en server, og hvordan du sjekker at den lager de samme chunkene hver gang.
 
+## I pluginen som kjører {#in-the-running-plugin}
+
+En leverandør kjører i kopier av pluginen, som ikke vet noe om det pluginen har i minnet. Når generatoren er et objekt i pluginen som kjører, som i en som er konvertert fra Java, åpner pluginen verdenen sin med [`world_open`](worlds-and-blocks.md) og oppgir stegene den lager selv i `made`. Da venter chunk-arbeiderne på pluginen.
+
+| Kall | Returnerer | Regler og feil |
+| --- | --- | --- |
+| `terrain_next()` | Den neste chunken som venter, som en NBT-compound: `id`, navnet på verdenen i `name`, `x`, `z`, `stage`, `min_y`, `height`, biomene den har så langt i `biomes` og, når vanilla har laget noe av den, blokkene i `blocks`. | `not_found` når ingen venter. |
+| `terrain_make(id, blocks, biomes, again)` | Ingenting. | Blokker og biomer kommer seksjon for seksjon i formen som står i [referansen](api/world.md), eller er tomme for å bli som de er. Uten `again` blir ikke pluginen spurt om dette steget for de andre chunkene i verdenen. `bad_argument` for blokker eller biomer som ikke passer i verdenen, og da venter chunken fortsatt. |
+
+`"terrain_wanted"` sier at chunker venter. Hendelsen kjører på serverens tråd og holder ticken oppe, så lag noen få og returner: Serveren spør igjen med en gang så lenge flere venter. `without` oppgir det vanilla lar være å lage: 1 for støyen, 2 for overflaten, 4 for huler, 8 for features og det strukturer bygges av, og 16 for mobbene en chunk kommer med.
+
+`chunk_load` kan ikke vente på en chunk som venter på den samme pluginen, og gir 0. Lag det som venter, og last den inn på nytt. Det å lage den teller også som venting, uten at det teller mot pluginens budsjetter, men én chunk kan ikke ta lengre tid enn et kall får. En tick venter 15 sekunder til sammen. Før serverens første tick gjelder ikke den grensen.
+
+Bare WASM-plugins kan gjøre dette, og native plugins får `unsupported`. Verken `made` eller `without` lagres, så oppgi dem hver gang verdenen åpnes.
+
 ## Arbeiderbuffer {#worker-cache}
 
 Velg `init` (3) med `provider_claim_ops(claim, 9)` ved lasting, eller `init` og `shutdown` (4) med maske `25`. Dette gjelder bare chunkgenerering, ikke spawnposisjon eller strukturoppslag. `init` får rå seed, minste Y, høyde og verdens-ID. Returner opptil 64 KiB med `invocation_output`. Chunktrinn leser dataene etter operasjons-ID-en i `invocation_input`. Hosten holder dataene uforanderlige for registreringen i hver arbeiderkopi.

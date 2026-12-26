@@ -146,6 +146,7 @@ What a plugin's command call returns when it didn't fail.
 | --- | --- | --- |
 | `done` | 0 | It ran, as any other value of zero or more says. |
 | `unknown` | 1313820229 | There's no such command for whoever gave it, who gets the server's own answer for an unknown command. It's a number nobody returns by accident. |
+| `threw` | 1414025815 | An exception came out of it. Whoever gave the outermost command that runs is told it failed, with the call's output as the reason, and what still waits in its queue is dropped, as for a command of the game's that throws. |
 
 ### PermissionDefault
 
@@ -272,6 +273,7 @@ The kinds of async sockets.
 | `tcp` | 0 | A TCP connection. |
 | `udp` | 1 | A UDP socket. |
 | `websocket` | 2 | A WebSocket connection. |
+| `tls` | 3 | A TCP connection encrypted with TLS, to a server whose certificate is always checked. Certificates in PEM after a line break in the address are trusted in place of the system's. |
 
 ### ProtocolState
 
@@ -327,6 +329,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `service_undo` | 13 | An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input. |
 | `frame` | 14 | A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close or login-accepted notice. `target` packs the protocol state (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed, 3 accepted) and wire packet ID (`target >> 16`, or 0 on `closed` and `accepted`). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, empty on `closed`, or the resolved profile NBT on `accepted`. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction (`clientbound` only on `accepted`). On `closed`, the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects the client. |
 | `live` | 15 | A call of the plugin's live instance. The target is a `LiveCall` and the input what that call says. |
+| `between` | 16 | The server has time between two ticks, and something came of the plugin's operations or it asked for this call with `between_ask`. Only for a plugin with `between_ticks = true` in its `plugin.toml`. The target is 0 and there's no input. What came was handed over right before, each result to its callback. `between_left` says how much longer the call may go on. |
 
 ### LiveCall
 
@@ -433,6 +436,19 @@ What `event_flags` says of the current event. A bit set.
 | `cancellable` | 1 | The handler can cancel it. Without this bit, `event_cancel` returns `denied`. A veto in `player_break_check` or `block_break_check` still can't be taken back. |
 | `writable` | 2 | The handler can change at least one of its fields. `event_set_field` can still refuse another, such as a `block_break`'s `drops` once some have spawned. |
 | `cancelled` | 4 | It's cancelled so far, as `event_cancelled` says. |
+
+### EventLevel
+
+When a plugin hears an event among others, for `event_levels`. All six can change and cancel the outcome. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `first` | 1 | Before all others. |
+| `early` | 2 | Along with `Priority`'s `early`. |
+| `normal` | 4 | Along with `Priority`'s `normal`. |
+| `late` | 8 | Along with `Priority`'s `late`. |
+| `last` | 16 | After `late`. |
+| `monitor` | 32 | After all the others, but before `Priority`'s `observe`. |
 
 ### ParticleFlag
 
@@ -987,6 +1003,39 @@ The volume slider a client plays a sound under.
 | `ambient` | 8 | Ambient and environment. |
 | `voice` | 9 | Voice and speech. |
 | `ui` | 10 | The interface. |
+
+### ChunkLayer
+
+What `chunk_layer` reads of a chunk.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `biomes` | 0 | Its biomes. |
+| `sky_light` | 1 | Its light from the sky. |
+| `block_light` | 2 | Its light from blocks. |
+| `blocks` | 3 | Its blocks. |
+
+### AccessList
+
+A list that says who may join, or what they may do.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `operators` | 0 | The operators. |
+| `whitelist` | 1 | The whitelist. |
+| `bans` | 2 | The banned players. |
+| `ip_bans` | 3 | The banned IP addresses. |
+
+### AsyncWaitEnd
+
+What ended an `async_wait`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `result` | 0 | One of the plugin's operations has a result, or a socket a message. |
+| `time_up` | 1 | Nothing came in the time asked for. |
+| `limit` | 2 | Nothing came in the time the server has for it. |
+| `nothing` | 3 | No operation of the plugin's is under way, so nothing can come. |
 
 ## Layouts
 
@@ -1742,3 +1791,41 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 | `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
 | `kind` | `u32` | 16 | A `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### BlockLook
+
+What a block is like where it is, besides its state. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Its biome, a registry entry. |
+| `light` | `i32` | 8 | The brighter of its light from the sky and from blocks, 0 to 15, by night as by day. |
+| `sky_light` | `i32` | 12 | Its light from the sky. |
+| `block_light` | `i32` | 16 | Its light from blocks. |
+| `power` | `u32` | 20 | The redstone signal the block has toward each side, four bits each: down, up, north, south, west and east. |
+| `around` | `u32` | 24 | The signal the block next to each side has toward this one, in the same way. |
+| `direct_power` | `i32` | 28 | The strongest signal the blocks around power it with directly. |
+| `temperature` | `f32` | 32 | How warm it is there, which falls with height. |
+| `downfall` | `f32` | 36 | How wet the biome is. |
+| `stands` | `u32` | 40 | 1 if the state asked about can stay there, or else 0. |
+| `working` | `u32` | 44 | For a container with a lid, how many players have it open, and 65536 more while a plugin holds it open. For a conduit, 1 while it's active. For a bell, two numbers of 16 bits: in the lower half the ticks it has been shaking plus 1, in the upper half the ticks it has been resonating plus 1, each 0 while it isn't. 0 for any other block. |
+
+### AsyncWait
+
+What `async_wait` came to. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | The operation, for `async_result`, or 0 where nothing came. |
+| `waited_ms` | `u32` | 8 | How long the server was held up, in milliseconds, as recorded in the input log. `server_now_millis` stays what it was. |
+| `end` | `u32` | 12 | An `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+What `data_folder_space` found, each in bytes. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | How big the disk is. |
+| `free` | `u64` | 8 | How much of it is free, with what the system keeps back for itself. |
+| `usable` | `u64` | 16 | How much of it the server can fill. |

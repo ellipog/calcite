@@ -146,6 +146,16 @@ pub struct CartTicked {
     pub paused: bool = false
 }
 
+/// How a minecart goes: its top speed in blocks a tick, half in water, whether it slows sooner with
+/// nobody in it, and what a tick leaves of its motion in the air and on the ground off the rails, each
+/// the game's own where there's none (CAL-2835).
+pub struct CartGoing {
+    pub most: f64? = none
+    pub slows_empty: bool = true
+    pub flying: (f64, f64, f64)? = none
+    pub derailed: (f64, f64, f64)? = none
+}
+
 /// A minecart.
 pub struct Minecart {
     /// What every entity has, `world.body`'s; and its values, `Entity`'s and its own.
@@ -161,6 +171,8 @@ pub struct Minecart {
     /// them (CAL-315).
     pub experimental: bool = false
     pub max_cart_speed: i32 = 8
+    /// How it goes where a plugin says so (CAL-2835).
+    pub going: Box<CartGoing>? = none
     /// The steps of its way since its tracker last sent them, `lerpSteps`.
     pub lerp_steps: List<CartStep> = List<CartStep>()
     /// Where it was after each move of its own this tick, for its level to take in what's about it
@@ -244,6 +256,8 @@ pub struct Minecart {
     pub ignited_cause: i32 = -1
     pub tnt_explodes: bool = true
     pub primed_now: bool = false
+    /// Whether a plugin keeps the damage about to come from breaking it (CAL-2835).
+    pub spared: bool = false
     pub blasts: List<Blast> = List<Blast>()
     /// Where a fall that blew it up came among what it did, so many of its acts and of its
     /// tick's sounds before it, for its level to set its blast off there, before its `HIT_GROUND`
@@ -297,6 +311,19 @@ impl Minecart {
         return c
     }
 
+    /// The damage it has taken so far, or none where damage of the kind `kind` doesn't hurt it.
+    pub fn wear(self, types: DamageTypes, kind: i32, creative: bool) -> f32? {
+        if self.body.removed or (self.body.is_invulnerable() and not types.is(kind, BYPASSES_INVULNERABILITY) and not creative) { return none }
+        return some(self.data.float(VEHICLE_DAMAGE))
+    }
+
+    /// Whether it's a TNT minecart that damage of the kind `kind` sets off, `damageSourceIgnitesTnt`:
+    /// by a projectile only one that's `fired`, burning.
+    pub fn lights(self, types: DamageTypes, kind: i32, fired: bool?) -> bool {
+        if not self.is_tnt() { return false }
+        return fired ?? (types.is(kind, IS_FIRE) or types.is(kind, IS_EXPLOSION))
+    }
+
     /// Whether it's a TNT minecart, `MinecartTNT`.
     pub fn is_tnt(self) -> bool {
         return self.kind == "minecraft:tnt_minecart"
@@ -340,7 +367,7 @@ impl Minecart {
             let power = f32.nearest(f64(self.power_base) + f64(self.speed_factor) * self.body.random.next_double() * 1.5 * speed)
             let (x, y, z) = (self.body.x, self.body.y, self.body.z)
             let snap = nonliving_snapshot(String("minecraft:tnt_minecart"), self.body, self.saved(), none)
-            self.blasts.push(Blast { at: (x, y, z), x: x, y: y, z: z, power: power, portal: false, owner: self.ignited_by, silent: self.silent(), cart: true, rails: self.fuse > -1, name: self.body.custom_name_tag(), wet: self.body.in_water, cause_id: self.ignited_cause, loot: some(snap) })
+            self.blasts.push(Blast { at: (x, y, z), x: x, y: y, z: z, power: power, portal: false, owner: self.ignited_by, silent: self.silent(), cart: true, rails: self.fuse > -1, name: self.body.custom_name_tag(), wet: self.body.in_water, fire: self.body.blast_fire ?? false, cause_id: self.ignited_cause, loot: some(snap) })
             self.body.removed = true
             if self.removed_pos == none {
                 self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, self.flipped))
@@ -599,7 +626,10 @@ impl Minecart {
     // water, else half.
     fn max_speed(self) -> f64 {
         // `NewMinecartBehavior.getMaxSpeed`: the game rule's blocks a second, half in water.
-        let base = if self.experimental { f64(self.max_cart_speed) * (if self.body.in_water { 0.5 } else { 1.0 }) / 20.0 } else if self.body.in_water { 0.2 } else { 0.4 }
+        var base = if self.experimental { f64(self.max_cart_speed) * (if self.body.in_water { 0.5 } else { 1.0 }) / 20.0 } else if self.body.in_water { 0.2 } else { 0.4 }
+        if let own_way = self.going {
+            if let most = own_way.value.most { base = if self.body.in_water { most / 2.0 } else { most } }
+        }
         if self.is_furnace() {
             return if self.body.in_water { base * 0.75 } else { base * 0.5 }
         }
@@ -693,7 +723,19 @@ impl Minecart {
         if not self.body.removed and not self.body.passengers.is_empty() {
             return 0.997
         }
+        if let own_way = self.going { if not own_way.value.slows_empty { return 0.997 } }
         return if self.experimental { 0.975 } else { 0.96 }
+    }
+
+    // Slows it on the ground off the rails, or in the air, by what a tick leaves it.
+    fn slow_off(mut self, in_air: bool) {
+        let half = 0.5
+        let drag = f64(0.95f32)
+        var by = if in_air { (drag, drag, drag) } else { (half, half, half) }
+        if let own_way = self.going { by = (if in_air { own_way.value.flying } else { own_way.value.derailed }) ?? by }
+        self.body.vx = self.body.vx * by.0
+        self.body.vy = self.body.vy * by.1
+        self.body.vz = self.body.vz * by.2
     }
 
     /// Its tick among `blocks`, as `tickNonPassenger` and `AbstractMinecart.tick` run it, in a
@@ -1204,11 +1246,7 @@ impl Minecart {
         let most = self.max_speed()
         self.body.vx = clamp(self.body.vx, -most, most)
         self.body.vz = clamp(self.body.vz, -most, most)
-        if self.body.on_ground {
-            self.body.vx = self.body.vx * 0.5
-            self.body.vy = self.body.vy * 0.5
-            self.body.vz = self.body.vz * 0.5
-        }
+        if self.body.on_ground { self.slow_off(false) }
         let old_y = self.body.y
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
         // `AbstractMinecart.move` (`AbstractMinecart.java:414-431`, 26.4):
@@ -1226,12 +1264,7 @@ impl Minecart {
             self.body.check_fall_now(f, t, blocks, fall_dy)
             self.moved_acts(f, m, t, blocks, mut sounds)
         }
-        if not self.body.on_ground {
-            let drag = f64(0.95f32)
-            self.body.vx = self.body.vx * drag
-            self.body.vy = self.body.vy * drag
-            self.body.vz = self.body.vz * drag
-        }
+        if not self.body.on_ground { self.slow_off(true) }
     }
 
     // `OldMinecartBehavior.moveAlongTrack` on the rail `state` at rx, ry, rz.
@@ -1453,11 +1486,12 @@ impl Minecart {
         // `MinecartTNT.destroy`, burning 0 to 38 ticks. Dealt by a projectile, only one on fire
         // sets it off, whatever the damage, `damageSourceIgnitesTnt`; a wither skull never is,
         // `WitherSkull.isOnFire`, so its hit and its explosion break it (CAL-700, CAL-1290).
-        let lights = match fired {
-            some(burning) => burning,
-            none => types.is(kind, IS_FIRE) or types.is(kind, IS_EXPLOSION),
+        let ignites = self.lights(types, kind, fired)
+        if self.spared {
+            self.spared = false
+            self.data.set(VEHICLE_DAMAGE, Value.Float(40.0f32))
+            return true
         }
-        let ignites = self.is_tnt() and lights
         if self.is_tnt() and (ignites or (not creative and damage > 40.0f32)) {
             let speed = self.body.vx * self.body.vx + self.body.vz * self.body.vz
             if ignites or speed >= f64(0.01f32) {
@@ -2324,19 +2358,10 @@ impl Minecart {
         let most = self.max_speed()
         self.body.vx = clamp(self.body.vx, -most, most)
         self.body.vz = clamp(self.body.vz, -most, most)
-        if self.body.on_ground {
-            self.body.vx = self.body.vx * 0.5
-            self.body.vy = self.body.vy * 0.5
-            self.body.vz = self.body.vz * 0.5
-        }
+        if self.body.on_ground { self.slow_off(false) }
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
         self.move_new(f, m, t, blocks, vx, vy, vz, false, mut sounds)
-        if not self.body.on_ground {
-            let drag = f64(0.95f32)
-            self.body.vx = self.body.vx * drag
-            self.body.vy = self.body.vy * drag
-            self.body.vz = self.body.vz * drag
-        }
+        if not self.body.on_ground { self.slow_off(true) }
     }
 }
 

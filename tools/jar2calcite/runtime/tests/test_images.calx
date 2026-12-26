@@ -1,0 +1,286 @@
+// Pictures: what's read of a PNG, colors, and one drawn onto another in another size.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BUFFERED_IMAGE, BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, FILE, MEMORY_CACHE_IMAGE_INPUT_STREAM, XML_ELEMENT}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.files.{write_path}
+import jrt.drawing as pictures
+import jrt.image_readers
+import jrt.images
+import jrt.iterators.{array_items}
+import jrt.object.{text_of}
+import jrt.streams_io
+import jrt.vm.{Vm}
+import jrt.xml_dom
+import std.image.png
+import std.zlib
+
+// A chunk of a PNG, with its length before it and its sum after it.
+fn piece(kind: str, data: List<u8>) -> List<u8> {
+    var body = kind.to_bytes()
+    body.extend(data)
+    var out = big_end_first(u32.wrap(data.len()))
+    out.extend(body)
+    out.extend(big_end_first(zlib.crc32(body)))
+    return out
+}
+
+fn big_end_first(v: u32) -> List<u8> {
+    return [u8.wrap(v >> 24), u8.wrap(v >> 16), u8.wrap(v >> 8), u8.wrap(v)]
+}
+
+fn tree_text(vm: mut Vm, node: Ref) -> String {
+    let name = vm.text(xml_dom.node_name(vm, node)!)!
+    var said = name
+    for a in xml_dom.attributes_of(vm, node) {
+        said.push_str(" {vm.text(xml_dom.node_name(vm, a)!)!}={vm.text(xml_dom.node_value(vm, a)!)!}")
+    }
+    var below: List<String> = []
+    var child = xml_dom.first_child(vm, node)!
+    while child != NULL {
+        below.push(tree_text(mut vm, child))
+        child = xml_dom.next_sibling(vm, child)!
+    }
+    return if below.is_empty() { said } else { "{said} ({below.join("; ")})" }
+}
+
+// `ImageReader`: a picture's size and what else its file says.
+fn readers() {
+    var vm = start()
+    let plain = png.encode(2, 1, 1, [10, 200])
+    var whole = plain[..33].copy()
+    whole.extend(piece("gAMA", [0, 0, 177, 143]))
+    whole.extend(piece("tRNS", [0, 200]))
+    whole.extend(piece("tEXt", "Author\u{0}Ann".to_bytes()))
+    whole.extend(piece("tEXt", "Title\u{0}Two".to_bytes()))
+    whole.extend(piece("caLx", [1, 2, 3]))
+    whole.extend(plain[33..])
+    let source = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    let array = new_byte_array(mut vm, whole)
+    streams_io.bytes_init(mut vm, source, array)!
+    let stream = vm.new_object(MEMORY_CACHE_IMAGE_INPUT_STREAM)
+    image_readers.stream_init(mut vm, stream, source)!
+    let found = image_readers.readers_of(mut vm, stream)!
+    assert((vm.hooks.has_next)(mut vm, found)! != 0, "there's a reader for a PNG")
+    let reader = (vm.hooks.next)(mut vm, found)!
+    if let err(e) = image_readers.width(mut vm, reader, 0) { is_thrown(mut vm, e, "java.lang.IllegalStateException") } else { panic("without a picture") }
+    image_readers.set_input_whole(mut vm, reader, stream, false, false)!
+    assert(image_readers.width(mut vm, reader, 0)! == 2 and image_readers.height(mut vm, reader, 0)! == 1, "its size")
+    if let err(e) = image_readers.width(mut vm, reader, 1) { is_thrown(mut vm, e, "java.lang.IndexOutOfBoundsException") } else { panic("a second picture") }
+    let image = image_readers.read(mut vm, reader, 0)!
+    assert(images.width(vm, image)! == 2, "the picture")
+    let about = image_readers.metadata(mut vm, reader, 0)!
+    let format = image_readers.native_format(mut vm, about)!
+    let root = image_readers.as_tree(mut vm, about, format)!
+    let said = tree_text(mut vm, root)
+    let want = "javax_imageio_png_1.0 (IHDR bitDepth=8 colorType=Grayscale compressionMethod=deflate filterMethod=adaptive height=1 interlaceMethod=none width=2; gAMA value=45455; tEXt (tEXtEntry keyword=Author value=Ann; tEXtEntry keyword=Title value=Two); tRNS (tRNS_Grayscale gray=200); UnknownChunks (UnknownChunk type=caLx))"
+    assert(said == want, said)
+    let unknown = xml_dom.first_child(vm, xml_dom.last_child(vm, root)!)!
+    let held = image_readers.user_object(vm, unknown)!
+    assert(byte_array(vm, held)! == [1, 2, 3], "a chunk nobody knows")
+    assert(vm.is_a(root, XML_ELEMENT), "a node is an Element")
+    let standard = vm.new_text("javax_imageio_1.0")
+    if let err(e) = image_readers.as_tree(mut vm, about, standard) { is_thrown(mut vm, e, "java.lang.UnsupportedOperationException") } else { panic("the format for every kind") }
+
+    let text = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    let words = new_byte_array(mut vm, "no picture".to_bytes())
+    streams_io.bytes_init(mut vm, text, words)!
+    let other = image_readers.new_image_input(mut vm, text)!
+    let none_found = image_readers.readers_of(mut vm, other)!
+    assert((vm.hooks.has_next)(mut vm, none_found)! == 0, "no reader for a text")
+}
+
+fn is_thrown(vm: mut Vm, e: Thrown, class: str) {
+    let o = vm.caught(e)
+    let name = vm.class_name(vm.class_at(o))
+    assert(name == class, "{name} and not {class}")
+}
+
+fn main() {
+    readers()
+    var vm = start()
+    reading(mut vm)!
+    colors(mut vm)!
+    drawing(mut vm)!
+    writing(mut vm)!
+    parts(mut vm)!
+    worked_in(mut vm)!
+    println("images: all passed")
+}
+
+fn hex(v: i32) -> String {
+    return "{u32.wrap(v):08x}"
+}
+
+fn read(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+    let array = new_byte_array(mut vm, bytes)
+    let stream = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    try streams_io.bytes_init(mut vm, stream, array)
+    return try images.read_stream(mut vm, stream)
+}
+
+fn threw(vm: mut Vm, e: Thrown, want: str) {
+    let o = vm.caught(e)
+    let got = text_of(mut vm, o)!
+    assert(got == want, "got {got}, not {want}")
+}
+
+fn reading(vm: mut Vm) ! Thrown {
+    let gray = png.encode(2, 1, 1, [0, 128])
+    let g = try read(mut vm, gray)
+    assert((try images.image_type(vm, g)) == 10 and (try images.width(vm, g)) == 2 and (try images.height(vm, g)) == 1, "a gray one")
+    let color = try images.get_color(mut vm, g, 1, 0)
+    assert(hex(try images.get_color(mut vm, g, 0, 0)) == "ff000000" and hex(color) == "ffbcbcbc", "a linear gray is lighter as a color: {hex(color)}")
+    let solid = try read(mut vm, png.encode(1, 2, 3, [1, 2, 3, 250, 251, 252]))
+    assert((try images.image_type(vm, solid)) == 5 and hex(try images.get_color(mut vm, solid, 0, 1)) == "fffafbfc", "one without alpha")
+    let clear = try read(mut vm, png.encode(1, 1, 4, [10, 20, 30, 64]))
+    assert((try images.image_type(vm, clear)) == 6 and hex(try images.get_color(mut vm, clear, 0, 0)) == "400a141e", "one with alpha")
+    // Two colors of a palette: a type of its own, and colors as any.
+    let few = try read(mut vm, png.encode_indexed(2, 1, [1, 0], [255, 0, 0, 255, 0, 0, 255, 255]))
+    assert((try images.image_type(vm, few)) == 12 and hex(try images.get_color(mut vm, few, 0, 0)) == "ff0000ff" and hex(try images.get_color(mut vm, few, 1, 0)) == "ffff0000", "one with a palette")
+
+    assert(try read(mut vm, "No picture, but text that is long enough".to_bytes()) == NULL and try read(mut vm, []) == NULL, "no kind anybody reads")
+    if let err(e) = read(mut vm, [0xff, 0xd8, 0xff, 0xe0, 0, 16]) { threw(mut vm, e, "javax.imageio.IIOException: Calcite can't read a JPEG, only a PNG") } else { panic("a JPEG") }
+    if let err(e) = read(mut vm, "GIF89a".to_bytes()) { threw(mut vm, e, "javax.imageio.IIOException: Calcite can't read a GIF, only a PNG") } else { panic("a GIF") }
+    match read(mut vm, gray[..gray.len() - 20].copy()) {
+        ok(_) => panic("half a file was read"),
+        err(e) => assert(vm.class_name(vm.class_at(vm.caught(e))) == "javax.imageio.IIOException", "half a file"),
+    }
+    write_path(mut vm, "map.png", gray, false)!
+    let file = vm.new_object(FILE)
+    let path = vm.new_text("map.png")
+    vm.put_r(file, 0, path)
+    assert((try images.width(vm, try images.read_file(mut vm, file))) == 2, "a file")
+    let gone = vm.new_text("gone.png")
+    vm.put_r(file, 0, gone)
+    if let err(e) = images.read_file(mut vm, file) { threw(mut vm, e, "javax.imageio.IIOException: Can't read input file!") } else { panic("it isn't there") }
+    var names: List<String> = []
+    for s in try array_items(vm, images.suffixes(mut vm)) { names.push(try vm.text(s)) }
+    assert(names == ["png"], "what it can read")
+}
+
+fn blank(vm: mut Vm, w: i32, h: i32, kind: i32) -> Ref ! Thrown {
+    let made = vm.new_object(BUFFERED_IMAGE)
+    try images.init(mut vm, made, w, h, kind)
+    return made
+}
+
+fn colors(vm: mut Vm) ! Thrown {
+    let solid = try blank(mut vm, 3, 2, 1)
+    assert(hex(try images.get_color(mut vm, solid, 2, 1)) == "ff000000", "black to begin with")
+    try images.set_color(mut vm, solid, 2, 1, 0x00123456)
+    assert(hex(try images.get_color(mut vm, solid, 2, 1)) == "ff123456", "without alpha")
+    let clear = try blank(mut vm, 3, 2, 2)
+    try images.set_color(mut vm, clear, 0, 0, 0x40123456)
+    assert(hex(try images.get_color(mut vm, clear, 0, 0)) == "40123456" and (try images.get_color(mut vm, clear, 1, 0)) == 0, "with alpha")
+    if let err(e) = images.get_color(mut vm, clear, 3, 0) { threw(mut vm, e, "java.lang.ArrayIndexOutOfBoundsException: Coordinate out of bounds!") } else { panic("past its width") }
+    for (w, kind) in [(0, 1), (3, 99)] {
+        match blank(mut vm, w, 2, kind) {
+            ok(_) => panic("no image is {w} wide and of type {kind}"),
+            err(e) => assert(vm.class_name(vm.class_at(vm.caught(e))) == "java.lang.IllegalArgumentException", "{w} and {kind}"),
+        }
+    }
+    // More than there's memory for is Java's error, and no panic.
+    match blank(mut vm, 40000, 40000, 2) {
+        ok(_) => panic("6 GB of pixels"),
+        err(e) => assert(vm.class_name(vm.class_at(vm.caught(e))) == "java.lang.OutOfMemoryError", "6 GB of pixels"),
+    }
+}
+
+// What's written is read again as it was.
+fn writing(vm: mut Vm) ! Thrown {
+    let file = vm.new_object(FILE)
+    let path = vm.new_text("made.png")
+    vm.put_r(file, 0, path)
+    let format = vm.new_text("PNG")
+    for (kind, v) in [(1, 0xff123456u32), (2, 0x40123456)] {
+        let image = try blank(mut vm, 2, 1, kind)
+        try images.set_color(mut vm, image, 1, 0, i32.wrap(v))
+        assert(try images.write_file(mut vm, image, format, file), "it's written")
+        let back = try images.read_file(mut vm, file)
+        assert((try images.get_color(mut vm, back, 1, 0)) == i32.wrap(v) and (try images.get_color(mut vm, back, 0, 0)) == try images.get_color(mut vm, image, 0, 0), "type {kind}")
+    }
+    let gray = try read(mut vm, png.encode(1, 1, 1, [99]))
+    let out = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+    streams_io.bytes_out_init(mut vm, out)
+    assert(try images.write_stream(mut vm, gray, format, out), "to a stream")
+    let array = try streams_io.to_byte_array(mut vm, out)
+    let bytes = try byte_array(vm, array)
+    let again = try read(mut vm, bytes)
+    assert((try images.image_type(vm, again)) == 10, "and a gray one stays gray")
+    let unknown = vm.new_text("webp")
+    assert(not try images.write_file(mut vm, gray, unknown, file), "nobody writes that")
+    let photo = vm.new_text("jpg")
+    if let err(e) = images.write_file(mut vm, gray, photo, file) { threw(mut vm, e, "javax.imageio.IIOException: Calcite can't write a JPG, only a PNG") } else { panic("a JPEG") }
+    if let err(e) = images.write_file(mut vm, NULL, format, file) { threw(mut vm, e, "java.lang.IllegalArgumentException: im == null!") } else { panic("no image") }
+}
+
+// A part has the same pixels as the whole.
+fn parts(vm: mut Vm) ! Thrown {
+    let whole = try blank(mut vm, 4, 3, 2)
+    let part = try images.part_of(mut vm, whole, 1, 1, 2, 2)
+    try images.set_color(mut vm, part, 1, 0, 0x11223344)
+    assert((try images.get_color(mut vm, whole, 2, 1)) == 0x11223344 and (try images.width(vm, part)) == 2, "what's drawn on one is on the other")
+    let inner = try images.part_of(mut vm, part, 1, 0, 1, 2)
+    assert((try images.get_color(mut vm, inner, 0, 0)) == 0x11223344, "a part of a part")
+    let all = try images.get_colors(mut vm, part, 0, 0, 2, 2, NULL, 1, 3)
+    assert((try vm.array_length(all)) == 7 and (try vm.load_i(all, 2)) == 0x11223344 and (try vm.load_i(all, 1)) == 0, "the colors of a rectangle")
+    try images.set_colors(mut vm, whole, 0, 0, 2, 1, all, 1, 3)
+    assert((try images.get_color(mut vm, whole, 1, 0)) == 0x11223344, "and put there")
+    let g = try images.graphics(mut vm, part)
+    _ = try pictures.draw_image(mut vm, g, inner, 0, 1, NULL)
+    // A color this clear comes out a few steps off, as each is made as strong as it's solid.
+    assert((try images.get_color(mut vm, whole, 1, 2)) == 0x111e2d4b and (try images.get_color(mut vm, whole, 0, 2)) == 0, "drawing goes by the part")
+    match images.part_of(mut vm, whole, 3, 0, 2, 1) {
+        ok(_) => panic("past its width"),
+        err(e) => assert(vm.class_name(vm.class_at(vm.caught(e))) == "java.awt.image.RasterFormatException", "past its width"),
+    }
+}
+
+// The colors of an image that has its alpha worked in are what a running Paper gave.
+fn worked_in(vm: mut Vm) ! Thrown {
+    let image = try blank(mut vm, 3, 1, 3)
+    assert((try images.get_color(mut vm, image, 0, 0)) == 0, "nothing to begin with")
+    for (x, v) in [(0, 0x167a0000), (1, 0x02400000), (2, 0x00ff0000)] { try images.set_color(mut vm, image, x, 0, v) }
+    var row: List<String> = []
+    for x in 0..3 { row.push(hex(try images.get_color(mut vm, image, x, 0))) }
+    assert(row == ["16800000", "02800000", "00000000"], "to the nearest that's left: {row}")
+    let other = try blank(mut vm, 3, 1, 2)
+    let g = try images.graphics(mut vm, other)
+    _ = try pictures.draw_image(mut vm, g, image, 0, 0, NULL)
+    assert(hex(try images.get_color(mut vm, other, 0, 0)) == "167f0000" and hex(try images.get_color(mut vm, other, 1, 0)) == "02800000", "one less for some that's drawn: {hex(try images.get_color(mut vm, other, 0, 0))}")
+    // Onto one of its kind, half of white over red.
+    let red = try blank(mut vm, 1, 1, 3)
+    try images.set_color(mut vm, red, 0, 0, i32.wrap(0xffff0000u32))
+    let half = try blank(mut vm, 1, 1, 2)
+    try images.set_color(mut vm, half, 0, 0, i32.wrap(0x80ffffffu32))
+    let on = try images.graphics(mut vm, red)
+    _ = try pictures.draw_image(mut vm, on, half, 0, 0, NULL)
+    assert(hex(try images.get_color(mut vm, red, 0, 0)) == "ffff8080", "half of white over red: {hex(try images.get_color(mut vm, red, 0, 0))}")
+}
+
+fn drawing(vm: mut Vm) ! Thrown {
+    // Twice as wide, and half as wide.
+    let from = try blank(mut vm, 2, 2, 2)
+    for (i, v) in [0xff0000aau32, 0xff0000bb, 0xff0000cc, 0xff0000dd].enumerate() { try images.set_color(mut vm, from, i32.wrap(i % 2), i32.wrap(i / 2), i32.wrap(v)) }
+    let wide = try blank(mut vm, 4, 2, 2)
+    let g = try images.graphics(mut vm, wide)
+    assert(try images.draw_scaled(mut vm, g, from, 0, 0, 4, 2, NULL), "it's all there")
+    var row: List<String> = []
+    for x in 0..4 { row.push(hex(try images.get_color(mut vm, wide, x, 1))) }
+    assert(row == ["ff0000cc", "ff0000cc", "ff0000dd", "ff0000dd"], "twice as wide: {row}")
+    // Partly outside, and seen through.
+    let half = try blank(mut vm, 1, 1, 2)
+    try images.set_color(mut vm, half, 0, 0, i32.wrap(0x80ffffffu32))
+    _ = try images.draw_scaled(mut vm, g, half, -1, 0, 2, 1, NULL)
+    assert(hex(try images.get_color(mut vm, wide, 0, 0)) == "ff8080d5" and hex(try images.get_color(mut vm, wide, 1, 0)) == "ff0000aa", "half of white over it: {hex(try images.get_color(mut vm, wide, 0, 0))}")
+    // A gray one's numbers stay what they are.
+    let gray = try read(mut vm, png.encode(2, 1, 1, [7, 128]))
+    let solid = try blank(mut vm, 2, 1, 1)
+    let on = try images.graphics(mut vm, solid)
+    _ = try pictures.draw_image(mut vm, on, gray, 0, 0, NULL)
+    assert(hex(try images.get_color(mut vm, solid, 1, 0)) == "ff808080", "a gray one onto colors")
+    try images.dispose(mut vm, on)
+    _ = try pictures.draw_image(mut vm, on, from, 0, 0, NULL)
+    assert(hex(try images.get_color(mut vm, solid, 0, 0)) == "ff070707", "nothing after it's disposed of")
+}

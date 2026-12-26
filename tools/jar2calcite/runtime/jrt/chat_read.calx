@@ -1,0 +1,404 @@
+module jrt.chat_read
+
+import jrt.chat.{BLOCK_ATLAS, Click, Contents, Hover, HoverEntity, HoverItem, MARKS, NbtText, Node, ObjectText, Picture, PlayerHead, Style, Translation, hex_color, named_color, tag_tree}
+import std.json.{Json, parse}
+import std.nbt.{Tag, parse_snbt}
+
+// Reading a component's JSON from the server, in today's format and in the ones from before 1.21.5 and
+// 1.16. It follows adventure-text-serializer-gson 5.2.0 (MIT, see licences/kyori.txt), and
+// `jrt.gson_components` reads what a plugin has its serializer read.
+
+/// The component in JSON, or what's wrong with it.
+pub fn from_json(v: Json) -> Node ! String {
+    match v {
+        Str(s) => return Node.text(s),
+        Bool(_) | Int(_) | UInt(_) | Big(_) | Float(_) => return Node.text("{v}"),
+        Null => fail "Don't know how to turn null into a Component",
+        Array(items) => {
+            if items.is_empty() {
+                fail "Don't know how to turn [] into a Component"
+            }
+            var out = try from_json(items[0])
+            for item in items[1..] {
+                out.add(try from_json(item))
+            }
+            return out
+        },
+        Object(_) => {},
+    }
+    var out = Node { contents: try contents_in(v), style: try style_in(v) }
+    if let extra = v.get("extra") {
+        let Array(items) = extra else fail "Expected a list of components: {extra}"
+        for item in items {
+            out.add(try from_json(item))
+        }
+    }
+    return out
+}
+
+fn text_in(v: Json, name: str) -> String? {
+    let field = v.get(name) else return none
+    return match field {
+        Str(s) => some(s.copy()),
+        Null | Array(_) | Object(_) => none,
+        _ => some("{field}"),
+    }
+}
+
+// A key, whose namespace can be left out.
+fn key_in(v: Json, name: str) -> String? {
+    let text = text_in(v, name) else return none
+    return some(whole_key(text))
+}
+
+fn whole_key(text: String) -> String {
+    return if text.contains(":") { text.copy() } else { "minecraft:{text}" }
+}
+
+// `true`, or text or a number that stands for it.
+fn flag_in(v: Json, name: str) -> bool? ! String {
+    let field = v.get(name) else return none
+    return match field {
+        Bool(on) => some(on),
+        Str(s) => some(s.to_lower_root() == "true"),
+        Null | Array(_) | Object(_) => fail "Token of type {kind_of(field)} cannot be interpreted as a boolean",
+        _ => some("{field}" == "1"),
+    }
+}
+
+fn kind_of(v: Json) -> str {
+    return match v {
+        Null => "NULL",
+        Array(_) => "BEGIN_ARRAY",
+        _ => "BEGIN_OBJECT",
+    }
+}
+
+fn boxed_in(v: Json, name: str) -> Box<Node>? ! String {
+    let s = v.get(name) else return none
+    if let Null = s {
+        return none
+    }
+    // Calx loses the box if `try` fails inside `Box(...)`, so what goes in one is read first.
+    let n = try from_json(s)
+    return some(Box(n))
+}
+
+fn contents_in(v: Json) -> Contents ! String {
+    if let t = text_in(v, "text") {
+        return Contents.Text(t)
+    }
+    if let key = text_in(v, "translate") {
+        var t = Translation { key: key, fallback: text_in(v, "fallback") }
+        if let with = v.get("with") {
+            let Array(items) = with else fail "Expected a list of components: {with}"
+            for item in items {
+                match item {
+                    Bool(_) | Int(_) | UInt(_) | Big(_) | Float(_) => t.args.push(Node { contents: Contents.Literal(item.copy()) }),
+                    _ => t.args.push(try from_json(item)),
+                }
+            }
+        }
+        return Contents.Translatable(t)
+    }
+    if let score = v.get("score") {
+        let name = text_in(score, "name") else fail "A score component requires a name and objective"
+        let objective = text_in(score, "objective") else fail "A score component requires a name and objective"
+        return Contents.Score(name, objective, text_in(score, "value"))
+    }
+    if let s = text_in(v, "selector") {
+        return Contents.Selector(s, try boxed_in(v, "separator"))
+    }
+    if let k = text_in(v, "keybind") {
+        return Contents.Keybind(k)
+    }
+    if let path = text_in(v, "nbt") {
+        for source in ["block", "entity", "storage"] {
+            if let from = if source == "storage" { key_in(v, source) } else { text_in(v, source) } {
+                let interpret = (try flag_in(v, "interpret")) ?? false
+                let plain = (try flag_in(v, "plain")) ?? false
+                if interpret and plain {
+                    fail "Cannot have `plain` and `interpret` set to true at the same time"
+                }
+                return Contents.Nbt(NbtText { path: path, source: String(source), from: from, interpret: interpret, plain: plain, separator: try boxed_in(v, "separator") })
+            }
+        }
+    }
+    if let sprite = key_in(v, "sprite") {
+        let picture = Picture.Sprite(key_in(v, "atlas") ?? BLOCK_ATLAS, sprite)
+        return Contents.Object(ObjectText { shows: picture, fallback: try boxed_in(v, "fallback") })
+    }
+    if let player = v.get("player") {
+        if let head = try head_in(player) {
+            var h = head.copy()
+            h.hat = (try flag_in(v, "hat")) ?? true
+            return Contents.Object(ObjectText { shows: Picture.Head(h), fallback: try boxed_in(v, "fallback") })
+        }
+    }
+    fail "Don't know how to turn {v} into a Component"
+}
+
+fn head_in(player: Json) -> PlayerHead? ! String {
+    if let Str(name) = player {
+        return some(PlayerHead { name: name.copy() })
+    }
+    let Object(_) = player else return none
+    var h = PlayerHead { name: text_in(player, "name") ?? "", texture: key_in(player, "texture") ?? "" }
+    if let id = player.get("id") {
+        h.uuid = uuid_text(id)
+    }
+    match player.get("properties") ?? Json.Null {
+        Array(all) => {
+            for one in all {
+                let name = text_in(one, "name") else fail "A profile property requires both a name and value"
+                let value = text_in(one, "value") else fail "A profile property requires both a name and value"
+                h.properties.push((name, value, text_in(one, "signature")))
+            }
+        },
+        // The older form, with each name's values.
+        Object(m) => {
+            for (name, values) in m {
+                if let Array(all) = values {
+                    for one in all {
+                        if let Str(value) = one {
+                            h.properties.push((name.copy(), value.copy(), none))
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return some(h)
+}
+
+fn style_in(v: Json) -> Style ! String {
+    var out = Style()
+    for i in 0usize..5 {
+        out.marks[i] = try flag_in(v, MARKS[i])
+    }
+    if let c = text_in(v, "color") {
+        out.color = named_color(c) ?? hex_color(c)
+        if out.color == none {
+            if let i = MARKS.position(|m| m == c) {
+                out.marks[i] = some(true)
+            } else if c != "reset" {
+                fail "Don't know how to parse {c}"
+            }
+        }
+    }
+    if let s = v.get("shadow_color") {
+        out.shadow = shadow_in(s)
+    }
+    out.insertion = text_in(v, "insertion")
+    out.font = key_in(v, "font")
+    if let c = v.get("click_event") ?? v.get("clickEvent") {
+        out.click = try click_in(c)
+    }
+    if let h = v.get("hover_event") ?? v.get("hoverEvent") {
+        out.hover = try hover_in(h)
+    }
+    return out
+}
+
+fn shadow_in(v: Json) -> i32? {
+    if let n = v.as_i64() {
+        return some(i32.wrap(n))
+    }
+    if let Array(items) = v {
+        if items.len() == 4 {
+            let part = items.map(|x| i32.saturate(f32.nearest(x.as_f64() ?? 0.0) * 255.0) & 255)
+            return some(part[3] << 24 | part[0] << 16 | part[1] << 8 | part[2])
+        }
+    }
+    return none
+}
+
+fn click_in(v: Json) -> Click? ! String {
+    let action = text_in(v, "action") else return none
+    match action {
+        "change_page" => {
+            let page = text_in(v, "page") ?? text_in(v, "value") else return none
+            return if i32.parse(page) == none { none } else { some(Click { action: action, value: page }) }
+        },
+        "custom" => {
+            let key = key_in(v, "id") else return none
+            var click = Click { action: action, value: key }
+            click.payload = if let p = v.get("payload") { some(snbt_of(p)) } else { none }
+            return some(click)
+        },
+        "show_dialog" => {
+            let dialog = v.get("dialog") else return none
+            return some(Click { action: action, value: "{dialog}" })
+        },
+        "open_file" => {
+            let path = text_in(v, "path") ?? text_in(v, "value") else return none
+            return some(Click { action: action, value: path })
+        },
+        "open_url" | "run_command" | "suggest_command" | "copy_to_clipboard" => {},
+        _ => return none,
+    }
+    for name in ["value", "url", "command"] {
+        if let value = text_in(v, name) {
+            return some(Click { action: action, value: value })
+        }
+    }
+    return none
+}
+
+/// A tree of JSON as SNBT, with each number in as little as it fits in, as Minecraft turns one into
+/// the other.
+pub fn snbt_of(v: Json) -> String {
+    return "{tag_of(v)}"
+}
+
+fn tag_of(v: Json) -> Tag {
+    return match v {
+        Null => Tag.Compound(LinkedMap()),
+        Bool(on) => Tag.Byte(if on { 1 } else { 0 }),
+        Str(s) => Tag.String(s.copy()),
+        Array(all) => Tag.List(all.map(|one| tag_of(one))),
+        Object(m) => {
+            var out: LinkedMap<String, Tag> = LinkedMap()
+            for (name, one) in m {
+                out.insert(name.copy(), tag_of(one))
+            }
+            Tag.Compound(out)
+        },
+        _ => if let n = v.as_i64() {
+            if i64(i8.wrap(n)) == n {
+                Tag.Byte(i8.wrap(n))
+            } else if i64(i16.wrap(n)) == n {
+                Tag.Short(i16.wrap(n))
+            } else if i64(i32.wrap(n)) == n {
+                Tag.Int(i32.wrap(n))
+            } else {
+                Tag.Long(n)
+            }
+        } else {
+            Tag.Double(v.as_f64() ?? 0.0)
+        },
+    }
+}
+
+fn is_nothing(v: Json) -> bool {
+    return match v {
+        Null => true,
+        Array(all) => all.is_empty(),
+        Object(m) => m.is_empty(),
+        _ => false,
+    }
+}
+
+fn hover_in(v: Json) -> Hover? ! String {
+    let action = text_in(v, "action") else return none
+    let is_text = action == "show_text"
+    if not is_text and action != "show_item" and action != "show_entity" {
+        return none
+    }
+    let contents = v.get("contents")
+    let given = contents.copy() ?? v.get("value")
+    if let g = given {
+        if is_nothing(g) {
+            fail "Don't know how to turn {g} into a Component"
+        }
+    }
+    if is_text {
+        let text = given else fail "Don't know how to turn {v} into a Component"
+        let n = try from_json(text)
+        return some(Hover.Text(Box(n)))
+    }
+    // Since 1.21.5 the fields are beside `action`, and before that they were in `contents`. Before 1.16
+    // they were text with SNBT in `value`.
+    if contents == none {
+        if let old = v.get("value") {
+            let shown = try from_json(old)
+            return try old_hover(action, shown.plain())
+        }
+    }
+    let fields = contents ?? v.copy()
+    if action == "show_item" {
+        if let Str(id) = fields {
+            return some(Hover.Item(HoverItem { id: whole_key(id), count: 1 }))
+        }
+        let id = key_in(fields, "id") else fail "Not sure how to deserialize show_item hover event"
+        var item = HoverItem { id: id, count: i32.wrap((fields.get("count") ?? Json.Null).as_i64() ?? 1), tag: text_in(fields, "tag") }
+        if let Object(components) = fields.get("components") ?? Json.Null {
+            item.tag = none
+            for (name, value) in components {
+                let is_gone = name.starts_with("!")
+                let key = whole_key(name.trim_prefix("!").copy())
+                item.components.push((if is_gone { "!{key}" } else { key }, if is_gone { "\{\}" } else { "{value}" }))
+            }
+        }
+        return some(Hover.Item(item))
+    }
+    var kind = key_in(fields, "type")
+    var uuid = if let u = fields.get("uuid") { some(uuid_text(u)) } else { none }
+    if let id = fields.get("id") {
+        let text = uuid_text(id)
+        if is_uuid(text) {
+            uuid = some(text)
+        } else if not text.is_empty() {
+            kind = some(whole_key(text))
+        }
+    }
+    let shown_kind = kind else fail "A show entity hover event needs type and id fields to be deserialized"
+    let shown_uuid = uuid else fail "A show entity hover event needs type and id fields to be deserialized"
+    return some(Hover.Entity(HoverEntity { kind: shown_kind, uuid: shown_uuid, name: try boxed_in(fields, "name") }))
+}
+
+fn tag_in(m: LinkedMap<String, Tag>, name: str) -> Tag {
+    return if let v = m.find(name) { v.copy() } else { Tag.End }
+}
+
+/// An item or an entity from the SNBT it was before 1.16.
+pub fn old_hover(action: String, snbt: String) -> Hover? ! String {
+    let tag = match parse_snbt(snbt) {
+        ok(t) => t,
+        err(e) => fail "{e}",
+    }
+    let Compound(m) = tag else fail "Don't know how to turn {snbt} into a Component"
+    let id = if let String(s) = tag_in(m, "id") { s.copy() } else { "" }
+    if action == "show_item" {
+        let count = tag_in(m, "Count").as_int() ?? tag_in(m, "count").as_int() ?? 1
+        var item = HoverItem { id: whole_key(id), count: i32.wrap(count) }
+        if let inner = m.find("tag") {
+            item.tag = some("{inner}")
+        }
+        if let Compound(components) = tag_in(m, "components") {
+            for (name, value) in components {
+                item.components.push((whole_key(name), "{tag_tree(value)}"))
+            }
+        }
+        return some(Hover.Item(item))
+    }
+    let kind = if let String(s) = tag_in(m, "type") { s.copy() } else { "minecraft:pig" }
+    var name: Box<Node>? = none
+    if let String(json) = tag_in(m, "name") {
+        let shown = match parse(json) {
+            ok(tree) => try from_json(tree),
+            err(_) => Node.text(json),
+        }
+        name = some(Box(shown))
+    }
+    return some(Hover.Entity(HoverEntity { kind: whole_key(kind), uuid: id, name: name }))
+}
+
+fn is_uuid(text: String) -> bool {
+    let parts = text.split("-")
+    return parts.len() == 5 and parts.all(|p| u64.parse_radix(p, 16) != none)
+}
+
+// A UUID that's text, or four numbers.
+fn uuid_text(v: Json) -> String {
+    if let Str(s) = v {
+        return s.copy()
+    }
+    let Array(items) = v else return ""
+    if items.len() != 4 {
+        return ""
+    }
+    let d = items.map(|x| "{u32.wrap(x.as_i64() ?? 0):08x}").join("")
+    return "{d[..8]}-{d[8..12]}-{d[12..16]}-{d[16..20]}-{d[20..]}"
+}

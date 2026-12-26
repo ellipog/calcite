@@ -1,0 +1,1050 @@
+module jrt.brigadier
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{quoted}
+import jrt.classes.{BASIC_COMMAND_WRAPPER, BOOT_CONTEXT, BOOT_EVENT_TYPE, BOOT_HANDLERS, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, ENTITY, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, LINKED_HASH_MAP, MESSAGE_SERIALIZER, NULL_COMMAND_SENDER, NULL_POINTER_EXCEPTION, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
+import jrt.command_checks.{NODE, OWN_NODES, check_command}
+import jrt.command_map.{ABOUT, ALIASES, FIRST, NAME, REGISTERED, USAGE, get_known, register, server_map}
+import jrt.commands.{init_named}
+import jrt.component.{like}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{known}
+import jrt.events.{full_name}
+import jrt.game.{add_to, all_plugins, component, elements, json_of, listed, log_thrown, named_in, need, need_there, text_list, texts_in}
+import jrt.legacy.{plain_serialize, plain_text}
+import jrt.locations.{new_location, spot}
+import jrt.maps.{pairs_of}
+import jrt.object.{new_table, table_entries, table_put, table_remove}
+import jrt.outside.{Completed}
+import jrt.permissions.{allowed}
+import jrt.players.{location, send_json}
+import jrt.sets.{unmodifiable_set}
+import jrt.table.{Table}
+import jrt.text_tags.{json_tag}
+import jrt.futures.{future_join}
+import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_NAME, Vm}
+import jrt.world_state.{get_spawn}
+import jrt.worlds.{world_ref}
+
+// Paper's commands: a plugin takes part in the `COMMANDS` lifecycle event, and registers trees of Mojang's
+// Brigadier or a `BasicCommand` with the `Commands` it's given. Brigadier itself is Mojang's library as it
+// is, so this only makes a dispatcher for each command, hands it the line and sends what it says is wrong.
+//
+// Each is in the command map as any command is, so the server knows it by the same names. A player's client
+// is told of one argument that goes to the line's end, and asks the server for each word of it.
+
+/// The place of `Commands`' table of the commands whose names a handler's took.
+const REPLACED: usize = 3
+/// And of whether its event is over, a number.
+const IS_OVER: usize = 0
+
+// Lifecycle events.
+
+//@ io/papermc/paper/plugin/lifecycle/event/LifecycleEventOwner.getPluginMeta()Lio/papermc/paper/plugin/configuration/PluginMeta;
+pub fn owner_meta(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PLUGIN_DESCRIPTION)
+}
+
+//@ org/bukkit/plugin/Plugin.getLifecycleManager()Lio/papermc/paper/plugin/lifecycle/event/LifecycleEventManager;
+pub fn lifecycle_manager(vm: mut Vm, plugin: Ref) -> Ref ! Thrown {
+    try vm.not_null(plugin)
+    let o = vm.new_object(LIFECYCLE_MANAGER)
+    vm.put_r(o, 0, plugin)
+    return o
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/types/LifecycleEvents.COMMANDS:Lio/papermc/paper/plugin/lifecycle/event/types/LifecycleEventType$Prioritizable;
+pub fn commands_type(vm: mut Vm) -> Ref {
+    return vm.single(COMMANDS_EVENT_TYPE)
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/types/LifecycleEventType.name()Ljava/lang/String;
+pub fn type_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return if vm.class_at(this) == COMMANDS_EVENT_TYPE { vm.new_text("commands") } else { vm.peek_r(this, 0) }
+}
+
+fn new_handler(vm: mut Vm, kind: Ref, handler: Ref) -> Ref ! Thrown {
+    try vm.not_null(handler)
+    let o = vm.new_object(LIFECYCLE_HANDLER)
+    vm.put_r(o, 0, handler)
+    vm.put_r(o, 2, kind)
+    return o
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/types/LifecycleEventType.newHandler(Lio/papermc/paper/plugin/lifecycle/event/handler/LifecycleEventHandler;)Lio/papermc/paper/plugin/lifecycle/event/handler/configuration/LifecycleEventHandlerConfiguration;
+pub fn configured(vm: mut Vm, this: Ref, handler: Ref) -> Ref ! Thrown {
+    return try new_handler(mut vm, this, handler)
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/types/LifecycleEventType$Prioritizable.newHandler(Lio/papermc/paper/plugin/lifecycle/event/handler/LifecycleEventHandler;)Lio/papermc/paper/plugin/lifecycle/event/handler/configuration/PrioritizedLifecycleEventHandlerConfiguration;
+pub fn configured_by_priority(vm: mut Vm, this: Ref, handler: Ref) -> Ref ! Thrown {
+    return try new_handler(mut vm, this, handler)
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/handler/configuration/PrioritizedLifecycleEventHandlerConfiguration.priority(I)Lio/papermc/paper/plugin/lifecycle/event/handler/configuration/PrioritizedLifecycleEventHandlerConfiguration;
+pub fn set_priority(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    try vm.set_i(this, 0, to)
+    vm.put_i(this, 1, 0)
+    return this
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/handler/configuration/PrioritizedLifecycleEventHandlerConfiguration.monitor()Lio/papermc/paper/plugin/lifecycle/event/handler/configuration/PrioritizedLifecycleEventHandlerConfiguration;
+//@ io/papermc/paper/plugin/lifecycle/event/handler/configuration/MonitorLifecycleEventHandlerConfiguration.monitor()Lio/papermc/paper/plugin/lifecycle/event/handler/configuration/MonitorLifecycleEventHandlerConfiguration;
+pub fn set_monitor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, 1, 1)
+    return this
+}
+
+fn wait_for_commands(vm: mut Vm, what: Ref) {
+    let event = vm.single(COMMANDS_EVENT)
+    if vm.peek_r(event, WAITING) == NULL {
+        let made = vm.new_list([])
+        vm.put_r(event, WAITING, made)
+        vm.starters.push(bring_event)
+    }
+    let all = vm.peek_r(event, WAITING)
+    add_to(mut vm, all, what)
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/LifecycleEventManager.registerEventHandler(Lio/papermc/paper/plugin/lifecycle/event/handler/configuration/LifecycleEventHandlerConfiguration;)V
+pub fn register_handler(vm: mut Vm, this: Ref, handler: Ref) ! Thrown {
+    let plugin = try vm.get_r(this, 0)
+    try vm.set_r(handler, 1, plugin)
+    let kind = vm.peek_r(handler, 2)
+    try vm.not_null(kind)
+    if vm.class_at(kind) == COMMANDS_EVENT_TYPE {
+        wait_for_commands(mut vm, handler)
+        return
+    }
+    let name = full_name(vm, plugin)
+    if vm.class_at(plugin) != BOOT_CONTEXT {
+        let called = try vm.text(vm.peek_r(kind, 0))
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "You cannot register the lifecycle event '{called}' on {name}")
+    }
+    // `jrt.boot_events` tells it, once every bootstrapper has run.
+    if vm.class_at(kind) == BOOT_EVENT_TYPE {
+        let holder = vm.single(BOOT_HANDLERS)
+        if vm.peek_r(holder, 0) == NULL {
+            let made = vm.new_list([])
+            vm.put_r(holder, 0, made)
+        }
+        let all = vm.peek_r(holder, 0)
+        add_to(mut vm, all, handler)
+        return
+    }
+    let event = try vm.text(vm.peek_r(kind, 1))
+    vm.host.log("WARN", "{name} waits for the event {event}, which doesn't come on Calcite. What it would do then isn't done")
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/LifecycleEventManager.registerEventHandler(Lio/papermc/paper/plugin/lifecycle/event/types/LifecycleEventType;Lio/papermc/paper/plugin/lifecycle/event/handler/LifecycleEventHandler;)V
+pub fn register_handler_for(vm: mut Vm, this: Ref, kind: Ref, handler: Ref) ! Thrown {
+    let made = try new_handler(mut vm, kind, handler)
+    try register_handler(mut vm, this, made)
+}
+
+// A bootstrapper registers before there's a plugin, with what stands in for it.
+fn plugin_for(vm: mut Vm, owner: Ref) -> Ref {
+    if vm.class_at(owner) != BOOT_CONTEXT {
+        return owner
+    }
+    let name = full_name(vm, owner)
+    for p in all_plugins(mut vm) {
+        if full_name(vm, p) == name {
+            return p
+        }
+    }
+    return owner
+}
+
+// The event, once every plugin is enabled.
+
+//@ io/papermc/paper/plugin/lifecycle/event/registrar/RegistrarEvent.registrar()Lio/papermc/paper/plugin/lifecycle/event/registrar/Registrar;
+pub fn registrar(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(PAPER_COMMANDS)
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/registrar/ReloadableRegistrarEvent.cause()Lio/papermc/paper/plugin/lifecycle/event/registrar/ReloadableRegistrarEvent$Cause;
+pub fn cause(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let again = (try vm.get_i(this, IS_AGAIN)) != 0
+    return known(mut vm, REGISTRAR_CAUSE, if again { "RELOAD" } else { "INITIAL" })
+}
+
+/// Whether the event that gave it is over, when Paper takes no more commands. Incendo's cloud, a library for commands,
+/// turns this off by reflection while it registers some later, and back on after it. Here the calls that say whose the
+/// command is take one either way.
+//@ calcite/PaperCommands.invalid:Z
+pub fn is_over(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_OVER)) != 0
+}
+
+//@ calcite/PaperCommands.invalid=:Z
+pub fn set_over(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    try vm.set_i(this, IS_OVER, if to { 1 } else { 0 })
+}
+
+/// The places of the event's handlers: those that wait for it, and every one there has been. The number is
+/// whether the server reads its data again.
+const WAITING: usize = 0
+const HANDLERS: usize = 1
+const IS_AGAIN: usize = 0
+
+/// Brings everyone the event.
+pub fn bring_event(vm: mut Vm) {
+    let event = vm.single(COMMANDS_EVENT)
+    if vm.peek_r(event, WAITING) == NULL {
+        return
+    }
+    let all = listed(vm, vm.peek_r(event, WAITING))
+    vm.put_r(event, WAITING, NULL)
+    if vm.peek_r(event, HANDLERS) == NULL {
+        let none_yet = vm.new_list([])
+        vm.put_r(event, HANDLERS, none_yet)
+        // Before the topics of `/help` are written again.
+        vm.reloaders.insert(0, bring_again)
+    }
+    let kept = vm.peek_r(event, HANDLERS)
+    for h in all {
+        add_to(mut vm, kept, h)
+    }
+    tell_handlers(mut vm, all)
+}
+
+/// The same once the server has read its data packs again, which makes its commands anew: what the handlers
+/// gave before goes, and they give what they'd have now, as recorded on Paper 26.4.1.
+fn bring_again(vm: mut Vm) {
+    let commands = vm.single(PAPER_COMMANDS)
+    if let err(e) = take_back(mut vm, commands) {
+        log_thrown(mut vm, "ERROR", "Could not take back the plugins' commands", e)
+        return
+    }
+    let event = vm.single(COMMANDS_EVENT)
+    let every = vm.peek_r(event, HANDLERS)
+    let late = vm.peek_r(event, WAITING)
+    if late != NULL {
+        vm.put_r(event, WAITING, NULL)
+        for h in listed(vm, late) {
+            add_to(mut vm, every, h)
+        }
+    }
+    vm.put_i(event, IS_AGAIN, 1)
+    let all = listed(vm, every)
+    tell_handlers(mut vm, all)
+    vm.put_i(event, IS_AGAIN, 0)
+}
+
+// Takes what the handlers registered out of the map, and gives those they replaced their names again.
+fn take_back(vm: mut Vm, commands: Ref) ! Thrown {
+    vm.put_r(commands, 0, NULL)
+    vm.put_r(commands, OWN_NODES, NULL)
+    let map = server_map(mut vm, NULL)
+    let known_ones = try get_known(vm, map)
+    for (name, command) in try table_entries(vm, known_ones) {
+        if command != NULL and (vm.is_a(command, BRIGADIER_COMMAND) or vm.is_a(command, BASIC_COMMAND_WRAPPER)) {
+            _ = try table_remove(mut vm, known_ones, name)
+        }
+    }
+    let replaced = vm.peek_r(commands, REPLACED)
+    if replaced == NULL {
+        return
+    }
+    vm.put_r(commands, REPLACED, NULL)
+    for (name, command) in try table_entries(vm, replaced) {
+        _ = try table_put(mut vm, known_ones, name, command)
+    }
+}
+
+// By priority and then as they registered, those that only look last.
+fn tell_handlers(vm: mut Vm, all: List<Ref>) {
+    let event = vm.single(COMMANDS_EVENT)
+    let commands = vm.single(PAPER_COMMANDS)
+    var order: List<(i32, i32, i32, Ref)> = []
+    for (i, h) in all.enumerate() {
+        let is_handler = vm.class_at(h) == LIFECYCLE_HANDLER
+        order.push((if is_handler { vm.peek_i(h, 1) } else { 0 }, if is_handler { vm.peek_i(h, 0) } else { 0 }, i32.wrap(i), h))
+    }
+    order.sort_by_key(|o| (o.0, o.1, o.2))
+    vm.put_i(commands, IS_OVER, 0)
+    for (_, _, _, h) in order {
+        let is_handler = vm.class_at(h) == LIFECYCLE_HANDLER
+        let owner = vm.peek_r(h, if is_handler { 1 } else { 4 })
+        let plugin = plugin_for(mut vm, owner)
+        if vm.peek_i(plugin, 0) == 0 {
+            continue
+        }
+        vm.put_r(commands, 1, plugin)
+        var thrown: Thrown? = none
+        if is_handler {
+            let handler = vm.peek_r(h, 0)
+            if let err(e) = (vm.hooks.handle_lifecycle)(mut vm, handler, event) { thrown = some(e) }
+        } else if let err(e) = register_pending(mut vm, h, plugin) {
+            thrown = some(e)
+        }
+        if let e = thrown {
+            let name = full_name(vm, plugin)
+            log_thrown(mut vm, "ERROR", "Could not run 'commands' lifecycle event handler from {name}", e)
+        }
+        if let err(e) = take_direct(mut vm, commands) {
+            let name = full_name(vm, plugin)
+            log_thrown(mut vm, "ERROR", "Could not register the commands of {name}", e)
+        }
+    }
+    vm.put_i(commands, IS_OVER, 1)
+    vm.put_r(commands, 1, NULL)
+}
+
+// `Commands`. Its two functions' names are no words: a word in a text here, as `argument` is in some below,
+// would count as a call to them, and bring Brigadier into every plugin.
+
+//@ io/papermc/paper/command/brigadier/Commands.literal(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;
+pub fn literal_builder(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try (vm.hooks.new_literal)(mut vm, name)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.argument(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;
+pub fn argument_builder(vm: mut Vm, name: Ref, kind: Ref) -> Ref ! Thrown {
+    return try (vm.hooks.new_argument)(mut vm, name, kind)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.getDispatcher()Lcom/mojang/brigadier/CommandDispatcher;
+pub fn dispatcher(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 0)
+    if had != NULL {
+        return had
+    }
+    let made = try (vm.hooks.new_dispatcher)(mut vm)
+    vm.put_r(this, 0, made)
+    return made
+}
+
+// The commands a plugin gave the dispatcher itself, which are the server's from then on.
+fn take_direct(vm: mut Vm, commands: Ref) ! Thrown {
+    let own_one = vm.peek_r(commands, 0)
+    if own_one == NULL {
+        return
+    }
+    let root = try (vm.hooks.dispatcher_root)(mut vm, own_one)
+    let nodes = try (vm.hooks.node_children)(mut vm, root)
+    let plugin = vm.peek_r(commands, 1)
+    let known_ones = own_nodes(mut vm, commands)
+    let had = listed(vm, known_ones)
+    for node in try elements(mut vm, nodes) {
+        if not had.contains(node) {
+            add_to(mut vm, known_ones, node)
+            _ = try add_node(mut vm, plugin, node, NULL, [])
+        }
+    }
+}
+
+/// The dispatcher's nodes that are a command's already, one for each of its names.
+pub fn own_nodes(vm: mut Vm, commands: Ref) -> Ref {
+    let had = vm.peek_r(commands, OWN_NODES)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_list([])
+    vm.put_r(commands, OWN_NODES, made)
+    return made
+}
+
+/// Gives the dispatcher a command under one of its names, in place of the one that has it. Each name has a node of
+/// its own with what's under the first: a line is read with the name it's typed by, as recorded on Paper 26.4.1.
+/// Under the command's own name it's the command's node itself, so what a plugin puts under that later counts.
+pub fn put_node(vm: mut Vm, node: Ref, name: String) ! Thrown {
+    let commands = vm.single(PAPER_COMMANDS)
+    let own_one = try dispatcher(mut vm, commands)
+    let root = try (vm.hooks.dispatcher_root)(mut vm, own_one)
+    let word = vm.new_text(name.copy())
+    let had = try (vm.hooks.node_child)(mut vm, root, word)
+    if had == node {
+        return
+    }
+    if had != NULL {
+        let by_name = try (vm.hooks.nodes_by_name)(mut vm, root)
+        _ = try table_remove(mut vm, by_name, word)
+        let literals = try (vm.hooks.literals_by_name)(mut vm, root)
+        _ = try table_remove(mut vm, literals, word)
+    }
+    let known_ones = own_nodes(mut vm, commands)
+    let own_name = try (vm.hooks.node_name)(mut vm, node)
+    if (try vm.text(own_name)) == name {
+        try (vm.hooks.node_add)(mut vm, root, node)
+        add_to(mut vm, known_ones, node)
+        return
+    }
+    let runs = try (vm.hooks.node_command)(mut vm, node)
+    let check = try (vm.hooks.node_requirement)(mut vm, node)
+    let to = try (vm.hooks.node_redirect)(mut vm, node)
+    let modifier = try (vm.hooks.node_modifier)(mut vm, node)
+    let forks = try (vm.hooks.node_forks)(mut vm, node)
+    let made = try (vm.hooks.new_literal_node)(mut vm, word, runs, check, to, modifier, forks)
+    let under = try (vm.hooks.node_children)(mut vm, node)
+    for c in try elements(mut vm, under) {
+        try (vm.hooks.node_add)(mut vm, made, c)
+    }
+    try (vm.hooks.node_add)(mut vm, root, made)
+    add_to(mut vm, known_ones, made)
+}
+
+fn plugin_name(vm: Vm, plugin: Ref) -> String ! Thrown {
+    return (try vm.text(try vm.get_r(plugin, PLUGIN_NAME))).to_lower_root()
+}
+
+// Adds a command to the map, and gives the names it has. Its own name is its from then on, whoever had it, and its
+// other names only if they're free, as recorded on Paper 26.4.1. In what order they're put into the set is seen from
+// the sets recorded there: the plugin's first of its own name, and last of the others.
+fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, aliases: List<String>) -> List<String> ! Thrown {
+    let text = vm.new_text(name.copy())
+    try init_named(mut vm, command, text)
+    vm.put_r(command, USAGE, NULL)
+    vm.put_r(command, OWNER, plugin)
+    if about != NULL {
+        vm.put_r(command, ABOUT, about)
+    }
+    let owner = try plugin_name(vm, plugin)
+    let map = server_map(mut vm, NULL)
+    let known_ones = try get_known(vm, map)
+    let own_name = vm.new_text(name.to_lower_root())
+    let had = try table_remove(mut vm, known_ones, own_name)
+    if had != NULL and not vm.is_a(had, BRIGADIER_COMMAND) and not vm.is_a(had, BASIC_COMMAND_WRAPPER) {
+        try note_replaced(mut vm, own_name, had)
+    }
+    var names: List<String> = ["{owner}:{name}"]
+    if try register(mut vm, map, name, owner, command) {
+        names.push(name.copy())
+    }
+    let whole = vm.new_text(names[0].to_lower_root())
+    let second = try new_name(mut vm, command, names[0])
+    _ = try table_put(mut vm, known_ones, whole, second)
+    var others: List<String> = []
+    // Those it says it has: one it has only with the plugin's name before it isn't among them.
+    var said: List<String> = []
+    for a in aliases {
+        var has_plain = false
+        for n in [a.copy(), "{owner}:{a}"] {
+            let key = n.to_lower_root()
+            if named_in(vm, known_ones, key) != NULL {
+                continue
+            }
+            let held = vm.new_text(key)
+            let other = try new_name(mut vm, command, n)
+            _ = try table_put(mut vm, known_ones, held, other)
+            others.push(n.copy())
+            has_plain = has_plain or n == a
+            if has_plain { said.push(n.copy()) }
+        }
+    }
+    for c in [command, second] {
+        let given = text_list(mut vm, said)
+        vm.put_r(c, ALIASES, given)
+    }
+    names.extend(others)
+    return names
+}
+
+// Another name of a command, which is an object of its own that runs the same.
+fn new_name(vm: mut Vm, command: Ref, name: String) -> Ref ! Thrown {
+    let class = vm.class_at(command)
+    let o = vm.new_object(class)
+    let text = vm.new_text(name.copy())
+    try init_named(mut vm, o, text)
+    vm.put_r(o, USAGE, NULL)
+    for at in [ABOUT, NODE, OWNER] {
+        let its = vm.peek_r(command, at)
+        vm.put_r(o, at, its)
+    }
+    vm.put_r(o, FIRST, command)
+    vm.put_i(o, REGISTERED, 1)
+    return o
+}
+
+// Keeps a command whose name a handler's command took.
+fn note_replaced(vm: mut Vm, name: Ref, had: Ref) ! Thrown {
+    let commands = vm.single(PAPER_COMMANDS)
+    if vm.peek_r(commands, REPLACED) == NULL {
+        let made = new_table(mut vm, LINKED_HASH_MAP, true)
+        vm.put_r(commands, REPLACED, made)
+    }
+    let replaced = vm.peek_r(commands, REPLACED)
+    _ = try table_put(mut vm, replaced, name, had)
+}
+
+// The names a command has, as `Commands.register` gives them: a set as large as recorded on Paper 26.4.1, since a
+// plugin that writes it to the log shows its order.
+fn name_set(vm: mut Vm, names: List<String>) -> Ref ! Thrown {
+    let out = vm.new_with(HASH_SET, Data.Table(Table.new(false, i32.wrap(names.len()))))
+    for n in names {
+        let held = vm.new_text(n.copy())
+        _ = try table_put(mut vm, out, held, NULL)
+    }
+    return try unmodifiable_set(mut vm, out)
+}
+
+/// Registers a node as a command of `plugin`'s, and gives the names it has.
+pub fn add_node(vm: mut Vm, plugin: Ref, node: Ref, about: Ref, aliases: List<String>) -> Ref ! Thrown {
+    let command = vm.new_object(BRIGADIER_COMMAND)
+    vm.put_r(command, NODE, node)
+    let held = try (vm.hooks.node_name)(mut vm, node)
+    let name = try vm.text(held)
+    let names = try add_command(mut vm, plugin, command, name, about, aliases)
+    for n in names {
+        try put_node(mut vm, node, n)
+    }
+    return try name_set(mut vm, names)
+}
+
+fn alias_texts(vm: mut Vm, aliases: Ref) -> List<String> ! Thrown {
+    return if aliases == NULL { [] } else { try texts_in(mut vm, aliases) }
+}
+
+// The plugin whose handler runs. Once the event's over it's nobody's turn, as recorded on Paper 26.4.1.
+fn whose_turn(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let plugin = try vm.get_r(this, 1)
+    if plugin == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "No lifecycle owner context is set")
+    }
+    return plugin
+}
+
+// Aliases a plugin gives itself, which it can't leave out with a null, as recorded on Paper 26.4.1.
+fn need_aliases(vm: mut Vm, aliases: Ref) ! Thrown {
+    if aliases == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.Collection.size()\" because \"aliases\" is null") }
+}
+
+fn plain_register(vm: mut Vm, this: Ref, node: Ref, about: Ref) -> Ref ! Thrown {
+    let plugin = try whose_turn(mut vm, this)
+    return try register_for(mut vm, plugin, node, about, NULL)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Lcom/mojang/brigadier/tree/LiteralCommandNode;Ljava/lang/String;Ljava/util/Collection;)Ljava/util/Set;
+pub fn register_node(vm: mut Vm, this: Ref, node: Ref, about: Ref, aliases: Ref) -> Ref ! Thrown {
+    let plugin = try whose_turn(mut vm, this)
+    try need_aliases(mut vm, aliases)
+    return try register_for(mut vm, plugin, node, about, aliases)
+}
+
+fn register_for(vm: mut Vm, plugin: Ref, node: Ref, about: Ref, aliases: Ref) -> Ref ! Thrown {
+    try vm.not_null(node)
+    try check_command(mut vm, plugin, node)
+    let names = try alias_texts(mut vm, aliases)
+    return try add_node(mut vm, plugin, node, about, names)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Lcom/mojang/brigadier/tree/LiteralCommandNode;)Ljava/util/Set;
+pub fn register_only(vm: mut Vm, this: Ref, node: Ref) -> Ref ! Thrown {
+    return try plain_register(mut vm, this, node, NULL)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Lcom/mojang/brigadier/tree/LiteralCommandNode;Ljava/lang/String;)Ljava/util/Set;
+pub fn register_about(vm: mut Vm, this: Ref, node: Ref, about: Ref) -> Ref ! Thrown {
+    return try plain_register(mut vm, this, node, about)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Lcom/mojang/brigadier/tree/LiteralCommandNode;Ljava/util/Collection;)Ljava/util/Set;
+pub fn register_aliases(vm: mut Vm, this: Ref, node: Ref, aliases: Ref) -> Ref ! Thrown {
+    return try register_node(mut vm, this, node, NULL, aliases)
+}
+
+// The plugin whose description `meta` is, or the one whose turn it is.
+fn plugin_of_meta(vm: mut Vm, this: Ref, meta: Ref) -> Ref ! Thrown {
+    for p in all_plugins(mut vm) {
+        if meta != NULL and vm.peek_r(p, PLUGIN_DESCRIPTION) == meta {
+            return p
+        }
+    }
+    return try whose_turn(mut vm, this)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Lio/papermc/paper/plugin/configuration/PluginMeta;Lcom/mojang/brigadier/tree/LiteralCommandNode;Ljava/lang/String;Ljava/util/Collection;)Ljava/util/Set;
+pub fn register_as(vm: mut Vm, this: Ref, meta: Ref, node: Ref, about: Ref, aliases: Ref) -> Ref ! Thrown {
+    let plugin = try plugin_of_meta(mut vm, this, meta)
+    try need_aliases(mut vm, aliases)
+    return try register_for(mut vm, plugin, node, about, aliases)
+}
+
+// A `BasicCommand`, which has the words of its line as an executor does.
+
+/// The place of the plugin that a command of either kind is from.
+const OWNER: usize = 11
+
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.getPlugin()Lorg/bukkit/plugin/Plugin;
+//@ calcite/BasicCommandWrapper.getPlugin()Lorg/bukkit/plugin/Plugin;
+pub fn command_plugin(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWNER)
+}
+
+fn plain_basic(vm: mut Vm, this: Ref, label: Ref, about: Ref, basic: Ref) -> Ref ! Thrown {
+    let plugin = try whose_turn(mut vm, this)
+    return try add_basic(mut vm, plugin, label, about, NULL, basic)
+}
+
+fn add_basic(vm: mut Vm, plugin: Ref, label: Ref, about: Ref, aliases: Ref, basic: Ref) -> Ref ! Thrown {
+    try vm.not_null(basic)
+    let command = vm.new_object(BASIC_COMMAND_WRAPPER)
+    vm.put_r(command, BASIC, basic)
+    let name = try vm.text(label)
+    let names = try alias_texts(mut vm, aliases)
+    let all = try add_command(mut vm, plugin, command, name, about, names)
+    return try name_set(mut vm, all)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Ljava/lang/String;Ljava/lang/String;Ljava/util/Collection;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
+pub fn register_basic(vm: mut Vm, this: Ref, label: Ref, about: Ref, aliases: Ref, basic: Ref) -> Ref ! Thrown {
+    let plugin = try whose_turn(mut vm, this)
+    try need_aliases(mut vm, aliases)
+    return try add_basic(mut vm, plugin, label, about, aliases, basic)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Ljava/lang/String;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
+pub fn register_basic_only(vm: mut Vm, this: Ref, label: Ref, basic: Ref) -> Ref ! Thrown {
+    return try plain_basic(mut vm, this, label, NULL, basic)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Ljava/lang/String;Ljava/lang/String;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
+pub fn register_basic_about(vm: mut Vm, this: Ref, label: Ref, about: Ref, basic: Ref) -> Ref ! Thrown {
+    return try plain_basic(mut vm, this, label, about, basic)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Ljava/lang/String;Ljava/util/Collection;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
+pub fn register_basic_aliases(vm: mut Vm, this: Ref, label: Ref, aliases: Ref, basic: Ref) -> Ref ! Thrown {
+    return try register_basic(mut vm, this, label, NULL, aliases, basic)
+}
+
+//@ io/papermc/paper/command/brigadier/Commands.register(Lio/papermc/paper/plugin/configuration/PluginMeta;Ljava/lang/String;Ljava/lang/String;Ljava/util/Collection;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
+pub fn register_basic_as(vm: mut Vm, this: Ref, meta: Ref, label: Ref, about: Ref, aliases: Ref, basic: Ref) -> Ref ! Thrown {
+    let plugin = try plugin_of_meta(mut vm, this, meta)
+    try need_aliases(mut vm, aliases)
+    return try add_basic(mut vm, plugin, label, about, aliases, basic)
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.registerCommand(Ljava/lang/String;Ljava/lang/String;Ljava/util/Collection;Lio/papermc/paper/command/brigadier/BasicCommand;)V
+pub fn plugin_command(vm: mut Vm, plugin: Ref, label: Ref, about: Ref, aliases: Ref, basic: Ref) ! Thrown {
+    try vm.not_null(plugin)
+    try vm.not_null(basic)
+    let o = vm.new_object(PENDING_COMMAND)
+    for (i, r) in [label, about, aliases, basic, plugin].enumerate() {
+        vm.put_r(o, i, r)
+    }
+    wait_for_commands(mut vm, o)
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.registerCommand(Ljava/lang/String;Lio/papermc/paper/command/brigadier/BasicCommand;)V
+pub fn plugin_command_only(vm: mut Vm, plugin: Ref, label: Ref, basic: Ref) ! Thrown {
+    try plugin_command(mut vm, plugin, label, NULL, NULL, basic)
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.registerCommand(Ljava/lang/String;Ljava/lang/String;Lio/papermc/paper/command/brigadier/BasicCommand;)V
+pub fn plugin_command_about(vm: mut Vm, plugin: Ref, label: Ref, about: Ref, basic: Ref) ! Thrown {
+    try plugin_command(mut vm, plugin, label, about, NULL, basic)
+}
+
+//@ org/bukkit/plugin/java/JavaPlugin.registerCommand(Ljava/lang/String;Ljava/util/Collection;Lio/papermc/paper/command/brigadier/BasicCommand;)V
+pub fn plugin_command_aliases(vm: mut Vm, plugin: Ref, label: Ref, aliases: Ref, basic: Ref) ! Thrown {
+    try plugin_command(mut vm, plugin, label, NULL, aliases, basic)
+}
+
+fn register_pending(vm: mut Vm, p: Ref, plugin: Ref) ! Thrown {
+    let label = vm.peek_r(p, 0)
+    let about = vm.peek_r(p, 1)
+    let aliases = vm.peek_r(p, 2)
+    let basic = vm.peek_r(p, 3)
+    _ = try add_basic(mut vm, plugin, label, about, aliases, basic)
+}
+
+// What a `BasicCommand` doesn't say itself.
+
+//@ io/papermc/paper/command/brigadier/BasicCommand.suggest(Lio/papermc/paper/command/brigadier/CommandSourceStack;[Ljava/lang/String;)Ljava/util/Collection;
+pub fn suggest_nothing(vm: mut Vm, _this: Ref, _source: Ref, _args: Ref) -> Ref {
+    return vm.new_list([])
+}
+
+//@ io/papermc/paper/command/brigadier/BasicCommand.permission()Ljava/lang/String;
+pub fn no_permission(_this: Ref) -> Ref {
+    return NULL
+}
+
+//@ io/papermc/paper/command/brigadier/BasicCommand.canUse(Lorg/bukkit/command/CommandSender;)Z
+pub fn may_use(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    let node = try (vm.hooks.basic_permission)(mut vm, this)
+    if node == NULL {
+        return true
+    }
+    let name = try vm.text(node)
+    return try allowed(mut vm, who, name)
+}
+
+// Running one.
+
+/// The place of what a `BasicCommandWrapper` is around, after a command's own. `NODE` is a Brigadier one's.
+const BASIC: usize = 9
+
+/// The places of a `CommandSource`'s sender, who it's run as and where.
+pub const SENDER: usize = 0
+pub const EXECUTOR: usize = 1
+pub const WHERE: usize = 2
+
+/// The source a command of `who`'s has: an entity where it is, and the console where players spawn.
+pub fn new_source(vm: mut Vm, who: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(COMMAND_SOURCE)
+    vm.put_r(o, SENDER, who)
+    if vm.is_a(who, ENTITY) {
+        vm.put_r(o, EXECUTOR, who)
+        let at = try location(mut vm, who)
+        vm.put_r(o, WHERE, at)
+        return o
+    }
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let spawn = try get_spawn(mut vm, world)
+    let place = try spot(vm, spawn)
+    let at = new_location(mut vm, world, place, 0.0, 0.0)
+    vm.put_r(o, WHERE, at)
+    return o
+}
+
+//@ io/papermc/paper/command/brigadier/CommandSourceStack.getSender()Lorg/bukkit/command/CommandSender;
+//@ com/destroystokyo/paper/brigadier/BukkitBrigadierCommandSource.getBukkitSender()Lorg/bukkit/command/CommandSender;
+pub fn source_sender(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SENDER)
+}
+
+//@ io/papermc/paper/command/brigadier/CommandSourceStack.getExecutor()Lorg/bukkit/entity/Entity;
+//@ com/destroystokyo/paper/brigadier/BukkitBrigadierCommandSource.getBukkitEntity()Lorg/bukkit/entity/Entity;
+pub fn source_executor(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, EXECUTOR)
+}
+
+//@ io/papermc/paper/command/brigadier/CommandSourceStack.getLocation()Lorg/bukkit/Location;
+//@ com/destroystokyo/paper/brigadier/BukkitBrigadierCommandSource.getBukkitLocation()Lorg/bukkit/Location;
+pub fn source_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_r(this, WHERE)
+    // Nobody is nowhere.
+    if at == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"net.minecraft.world.level.Level.getWorld()\" because \"level\" is null") }
+    return at
+}
+
+//@ com/destroystokyo/paper/brigadier/BukkitBrigadierCommandSource.getBukkitWorld()Lorg/bukkit/World;
+pub fn source_world(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try vm.get_r(this, WHERE), 0)
+}
+
+fn with(vm: mut Vm, this: Ref, at: usize, to: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let o = vm.new_object(COMMAND_SOURCE)
+    for i in 0usize..3 {
+        let had = vm.peek_r(this, i)
+        vm.put_r(o, i, if i == at { to } else { had })
+    }
+    return o
+}
+
+//@ io/papermc/paper/command/brigadier/CommandSourceStack.withLocation(Lorg/bukkit/Location;)Lio/papermc/paper/command/brigadier/CommandSourceStack;
+pub fn source_at(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    if to == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.Location.x()\" because \"location\" is null")
+    }
+    return try with(mut vm, this, WHERE, to)
+}
+
+//@ io/papermc/paper/command/brigadier/CommandSourceStack.withExecutor(Lorg/bukkit/entity/Entity;)Lio/papermc/paper/command/brigadier/CommandSourceStack;
+pub fn source_as(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    if to == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Executor cannot be null.")
+    }
+    return try with(mut vm, this, EXECUTOR, to)
+}
+
+// The line as Brigadier has it, and the dispatcher that reads it: the name it was typed by, or the command's own if
+// that isn't one of the dispatcher's, and the rest.
+fn line_of(vm: mut Vm, this: Ref, label: Ref, args: Ref) -> (Ref, String) ! Thrown {
+    let commands = vm.single(PAPER_COMMANDS)
+    let own_one = try dispatcher(mut vm, commands)
+    let root = try (vm.hooks.dispatcher_root)(mut vm, own_one)
+    var typed = label
+    if label == NULL or (try (vm.hooks.node_child)(mut vm, root, label)) == NULL {
+        let node = vm.peek_r(this, NODE)
+        typed = try (vm.hooks.node_name)(mut vm, node)
+    }
+    var line = try vm.text(typed)
+    for i in 0..try vm.array_length(args) {
+        line.push_str(" ")
+        line.push_str(try vm.text(try vm.load_r(args, i)))
+    }
+    return (own_one, line)
+}
+
+// How a command is used, which is read out of its tree each time it's asked for unless it was given one: what's under
+// it goes in a line each, but for what its requirement keeps from a sender who's nobody. As recorded on Paper 26.4.1.
+
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.getUsage()Ljava/lang/String;
+pub fn node_usage(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, USAGE)
+    if given != NULL { return given }
+    let node = vm.peek_r(this, NODE)
+    let name = try vm.text(vm.peek_r(this, NAME))
+    let commands = vm.single(PAPER_COMMANDS)
+    let own_one = try dispatcher(mut vm, commands)
+    let nobody = vm.new_object(COMMAND_SOURCE)
+    let sender = vm.single(NULL_COMMAND_SENDER)
+    vm.put_r(nobody, SENDER, sender)
+    let ways = try (vm.hooks.dispatcher_usage)(mut vm, own_one, node, nobody)
+    var lines: List<String> = []
+    for (_, way) in try pairs_of(mut vm, ways) { lines.push("{name} {try vm.text(way)}") }
+    return vm.new_text(if lines.is_empty() { name } else { lines.join("\n") })
+}
+
+//@ calcite/BasicCommandWrapper.getUsage()Ljava/lang/String;
+pub fn basic_usage(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, USAGE)
+    if given != NULL { return given }
+    let name = try vm.text(vm.peek_r(this, NAME))
+    return vm.new_text("{name} [<args>]")
+}
+
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.testPermissionSilent(Lorg/bukkit/command/CommandSender;)Z
+pub fn node_allows(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    let source = try new_source(mut vm, who)
+    let node = vm.peek_r(this, NODE)
+    return (try (vm.hooks.node_can_use)(mut vm, node, source)) != 0
+}
+
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn execute(vm: mut Vm, this: Ref, who: Ref, label: Ref, args: Ref) -> bool ! Thrown {
+    let (own_one, line) = try line_of(mut vm, this, label, args)
+    let text = vm.new_text(line)
+    let source = try new_source(mut vm, who)
+    let parsed = try (vm.hooks.dispatcher_parse)(mut vm, own_one, text, source)
+    let reader = try (vm.hooks.parse_reader)(mut vm, parsed)
+    let is_unread = (try (vm.hooks.reader_goes_on)(mut vm, reader)) != 0
+    if let err(e) = (vm.hooks.dispatcher_execute)(mut vm, own_one, parsed) {
+        if e.passes() {
+            fail e
+        }
+        let why = vm.caught(e)
+        let class = vm.find_class("com/mojang/brigadier/exceptions/CommandSyntaxException") ?? 0
+        // A plugin that has a line run which can't be read to its end gets that itself, and nobody's told. What's
+        // wrong with one that can, its sender is told all the same.
+        if class == 0 or not vm.is_a(why, class) or (vm.runs_own and is_unread) {
+            fail Thrown.Ex(why)
+        }
+        try tell_syntax(mut vm, who, why)
+    }
+    return true
+}
+
+/// A message of Brigadier's own as Minecraft has it, which translates them, or as it is.
+fn translated(text: String) -> String {
+    let plain: List<(str, str)> = [
+        ("Unknown command", "command.unknown.command"), ("Incorrect argument for command", "command.unknown.argument"),
+        ("Expected whitespace to end one argument, but found trailing data", "command.expected.separator"),
+        ("Expected quote to start a string", "parsing.quote.expected.start"), ("Unclosed quoted string", "parsing.quote.expected.end"),
+        ("Expected bool", "parsing.bool.expected"), ("Expected integer", "parsing.int.expected"), ("Expected long", "parsing.long.expected"),
+        ("Expected double", "parsing.double.expected"), ("Expected float", "parsing.float.expected"),
+    ]
+    for (said, key) in plain {
+        if text == said {
+            return "\{\"translate\":\"{key}\"\}"
+        }
+    }
+    // Those with one thing in them, between what's before it and after.
+    let one: List<(str, str, str)> = [
+        ("Could not parse command: ", "", "command.exception"), ("Invalid escape sequence '", "' in quoted string", "parsing.quote.escape"),
+        ("Invalid bool, expected true or false but found '", "'", "parsing.bool.invalid"), ("Invalid integer '", "'", "parsing.int.invalid"),
+        ("Invalid long '", "'", "parsing.long.invalid"), ("Invalid double '", "'", "parsing.double.invalid"), ("Invalid float '", "'", "parsing.float.invalid"),
+        ("Expected literal ", "", "argument.literal.incorrect"), ("Expected '", "'", "parsing.expected"),
+    ]
+    for (first, last, key) in one {
+        if text.starts_with(first) and text.ends_with(last) and text.len() >= first.len() + last.len() {
+            return "\{\"translate\":\"{key}\",\"with\":[{quoted(text[first.len()..text.len() - last.len()].copy())}]\}"
+        }
+    }
+    for (kind, key) in [("Integer", "integer"), ("Long", "long"), ("Double", "double"), ("Float", "float")] {
+        for (word, end) in [("less", "low"), ("more", "big")] {
+            let start = "{kind} must not be {word} than "
+            if text.starts_with(start) {
+                if let (limit, found) = text[start.len()..].split_once(", found ") {
+                    return "\{\"translate\":\"argument.{key}.{end}\",\"with\":[{quoted(limit)},{quoted(found)}]\}"
+                }
+            }
+        }
+    }
+    return quoted(text)
+}
+
+/// A message as the text component a client is shown, or none for null.
+pub fn message_json(vm: mut Vm, message: Ref) -> String? ! Thrown {
+    if vm.is_a(message, COMPONENT_MESSAGE) {
+        return try json_of(vm, vm.peek_r(message, 0))
+    }
+    if message == NULL {
+        return none
+    }
+    let held = try (vm.hooks.message_string)(mut vm, message)
+    return some(translated(try vm.text(held)))
+}
+
+// Says what's wrong with a line and where, as Minecraft does.
+fn tell_syntax(vm: mut Vm, who: Ref, why: Ref) ! Thrown {
+    let raw = try (vm.hooks.syntax_message)(mut vm, why)
+    let message = (try message_json(mut vm, raw)) ?? "\"\""
+    try send_json(mut vm, who, "\{\"text\":\"\",\"extra\":[{message}],\"color\":\"red\"\}")
+    let held = try (vm.hooks.syntax_input)(mut vm, why)
+    let cursor = try (vm.hooks.syntax_cursor)(mut vm, why)
+    if held == NULL or cursor < 0 {
+        return
+    }
+    let input = try vm.text(held)
+    // It counts in Java's units, and only ASCII is the same in bytes.
+    var at: usize = 0
+    var units = 0
+    for r in input.runes() {
+        if units >= cursor {
+            break
+        }
+        units += if u32(r) > 0xFFFF { 2 } else { 1 }
+        at += "{r}".len()
+    }
+    var from = at
+    var back = 0
+    while from > 0 and back < 10 {
+        from -= 1
+        while from > 0 and input.byte_at(from) & 0xC0 == 0x80 {
+            from -= 1
+        }
+        back += 1
+    }
+    var parts: List<String> = []
+    if from > 0 {
+        parts.push("\"...\"")
+    }
+    parts.push(quoted(input[from..at].copy()))
+    if at < input.len() {
+        parts.push("\{\"text\":{quoted(input[at..].copy())},\"color\":\"red\",\"underlined\":true\}")
+    }
+    parts.push("\{\"translate\":\"command.context.here\",\"color\":\"red\",\"italic\":true\}")
+    try send_json(mut vm, who, "\{\"text\":\"\",\"extra\":[\{\"text\":\"\",\"extra\":[{parts.join(",")}],\"color\":\"gray\",\"click_event\":\{\"action\":\"suggest_command\",\"command\":{quoted("/{input}")}\}\}],\"color\":\"red\"\}")
+}
+
+// What the plugin suggests, once it has it. The server wants it now, so others run on top until then.
+//~ boundary
+fn suggested(vm: mut Vm, future: Ref) -> Ref ! Thrown {
+    let hidden = vm.pin()
+    match future_join(mut vm, future) {
+        ok(found) => {
+            vm.unpin(hidden)
+            return found
+        },
+        err(e) => {
+            vm.unpin(hidden)
+            fail e
+        },
+    }
+}
+
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+pub fn complete(vm: mut Vm, this: Ref, who: Ref, label: Ref, args: Ref) -> Ref ! Thrown {
+    let (own_one, line) = try line_of(mut vm, this, label, args)
+    let text = vm.new_text(line.copy())
+    let source = try new_source(mut vm, who)
+    let parsed = try (vm.hooks.dispatcher_parse)(mut vm, own_one, text, source)
+    let future = try (vm.hooks.dispatcher_suggest)(mut vm, own_one, parsed)
+    let found = try suggested(mut vm, future)
+    let list = try (vm.hooks.suggestion_list)(mut vm, found)
+    // Bukkit's completions take the last word's place, and Brigadier's may start before it.
+    let word = if let at = line.find_last(" ") { at + 1 } else { 0 }
+    let number_class = vm.find_class("com/mojang/brigadier/suggestion/IntegerSuggestion") ?? -1
+    let first = line.split(" ")[0].utf16_len() + 1
+    // The client is sent each as Brigadier has it: they all start at one place of the line.
+    var whole = Completed { from: 0, options: [] }
+    var out: List<String> = []
+    for s in try elements(mut vm, list) {
+        let held = try (vm.hooks.suggestion_text)(mut vm, s)
+        let shown = try vm.text(held)
+        let range = try (vm.hooks.suggestion_range)(mut vm, s)
+        let start = usize.wrap(try (vm.hooks.range_start)(mut vm, range))
+        let about = try (vm.hooks.suggestion_tooltip)(mut vm, s)
+        let tooltip = try message_json(mut vm, about)
+        let number: i32? = if number_class >= 0 and vm.is_a(s, number_class) { some(try (vm.hooks.suggestion_number)(mut vm, s)) } else { none }
+        whole.from = start - start.min(first)
+        whole.options.push((shown.copy(), if let json = tooltip { some(json_tag(json)) } else { none }, number))
+        if start < word and line.to_bytes().all(|b| b < 128) {
+            let typed = line[start..word].copy()
+            if shown.starts_with(typed) {
+                out.push(shown[typed.len()..].copy())
+            }
+            continue
+        }
+        out.push(shown)
+    }
+    vm.completed = some(whole)
+    return text_list(mut vm, out)
+}
+
+//@ calcite/BasicCommandWrapper.testPermissionSilent(Lorg/bukkit/command/CommandSender;)Z
+pub fn basic_allows(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    let basic = vm.peek_r(this, BASIC)
+    return (try (vm.hooks.basic_can_use)(mut vm, basic, who)) != 0
+}
+
+//@ calcite/BasicCommandWrapper.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn execute_basic(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> bool ! Thrown {
+    let source = try new_source(mut vm, who)
+    let basic = vm.peek_r(this, BASIC)
+    try (vm.hooks.basic_execute)(mut vm, basic, source, args)
+    return true
+}
+
+//@ calcite/BasicCommandWrapper.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+pub fn complete_basic(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> Ref ! Thrown {
+    let source = try new_source(mut vm, who)
+    let basic = vm.peek_r(this, BASIC)
+    let given = try (vm.hooks.basic_suggest)(mut vm, basic, source, args)
+    let all: List<String> = if given == NULL { [] } else { try texts_in(mut vm, given) }
+    return text_list(mut vm, all)
+}
+
+// Messages that are components.
+
+//@ io/papermc/paper/command/brigadier/MessageComponentSerializer.message()Lio/papermc/paper/command/brigadier/MessageComponentSerializer;
+pub fn message_serializer(vm: mut Vm) -> Ref {
+    return vm.single(MESSAGE_SERIALIZER)
+}
+
+//@ io/papermc/paper/command/brigadier/MessageComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Lcom/mojang/brigadier/Message;
+//@ io/papermc/paper/command/brigadier/MessageComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/Object;
+pub fn to_message(vm: mut Vm, _this: Ref, text: Ref) -> Ref ! Thrown {
+    try need(mut vm, text, "component")
+    let o = vm.new_object(COMPONENT_MESSAGE)
+    vm.put_r(o, 0, text)
+    return o
+}
+
+//@ io/papermc/paper/command/brigadier/MessageComponentSerializer.deserialize(Ljava/lang/Object;)Lnet/kyori/adventure/text/Component;
+pub fn from_message(vm: mut Vm, _this: Ref, message: Ref) -> Ref ! Thrown {
+    if vm.is_a(message, COMPONENT_MESSAGE) {
+        return vm.peek_r(message, 0)
+    }
+    let held = try (vm.hooks.message_string)(mut vm, message)
+    let text = translated(try vm.text(held))
+    return component(mut vm, some(text))
+}
+
+// The same by its older name.
+
+//@ io/papermc/paper/brigadier/PaperBrigadier.message(Lnet/kyori/adventure/text/ComponentLike;)Lcom/mojang/brigadier/Message;
+pub fn message_of(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    try need_there(mut vm, text, "Cannot invoke \"net.kyori.adventure.text.ComponentLike.asComponent()\" because \"componentLike\" is null")
+    let asked = try like(mut vm, text)
+    return try to_message(mut vm, NULL, asked)
+}
+
+//@ io/papermc/paper/brigadier/PaperBrigadier.componentFromMessage(Lcom/mojang/brigadier/Message;)Lnet/kyori/adventure/text/Component;
+pub fn component_of(vm: mut Vm, message: Ref) -> Ref ! Thrown {
+    return try from_message(mut vm, NULL, message)
+}
+
+//@ io/papermc/paper/adventure/AdventureComponent.getString()Ljava/lang/String;
+pub fn message_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try vm.get_r(this, 0)
+    let serializer = plain_text(mut vm)
+    return try plain_serialize(mut vm, serializer, text)
+}

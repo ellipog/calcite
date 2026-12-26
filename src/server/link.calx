@@ -116,6 +116,8 @@ pub enum Input {
     /// Requests a management client sent to run on the server's thread: its connection, its
     /// number, and the requests, as `server.rpc` writes them for the log (CAL-509).
     Rpc(u32, i32, String)
+    /// The plugin with this ID was called between two ticks (D2960).
+    Between(String)
     /// The dimension, by its place in the world's (CAL-69), the region, by region coordinates,
     /// and which of its chunks its file has, a bit each by `x + z * 32` in 16 words.
     Region(usize, ChunkPos, List<Entry>, List<u64>)
@@ -391,6 +393,16 @@ const FLUSH_FAILED: u8 = 79
 // kept, and its replay searches as each command runs.
 const LOCATED: u8 = 80
 
+// The time zone of the server's machine, which plugins ask for. A log without one is of a server in UTC, or
+// one made before it was kept (D2951).
+const STARTUP_TIME_ZONE: u8 = 82
+
+// The most characters a time zone's name may be.
+const MAX_ZONE_NAME: i32 = 64
+
+// A plugin's turn between two ticks (D2960), with its ID.
+const BETWEEN: u8 = 81
+
 // The most characters what a data folder call asks may be: a plugin's ID and two paths.
 const MAX_FOLDER_CALL: i32 = 2048
 
@@ -405,6 +417,7 @@ const ADOPTION_STAGE_HANDSHAKE: u8 = 9
 const ADOPTION_STAGE_HOOKS: u8 = 10
 const ADOPTION_STAGE_HOST: u8 = 11
 const ADOPTION_STAGE_PACK: u8 = 12
+const ADOPTION_STAGE_RENAMED: u8 = 13
 
 // Staging and joining ask for files and can be separated by ordinary
 // worker inputs. Keep the calls in the stream, not in a startup snapshot.
@@ -427,8 +440,8 @@ fn read_adoption(r: mut Reader) -> AdoptionStep ! DecodeError {
     let tag = try r.u8()
     let step = match tag {
         0 => AdoptionStep.Counts(try r.i32(), u64.wrap(try r.i64()), u64.wrap(try r.i64())),
-        ADOPTION_STAGE_PLAYERS | ADOPTION_STAGE_CANCELLED_BREAK | ADOPTION_STAGE_KEPT_ENTITIES | ADOPTION_STAGE_LOGIN_WAIVER | ADOPTION_STAGE_HANDSHAKE | ADOPTION_STAGE_HOST | ADOPTION_STAGE_PACK | ADOPTION_STAGE_HOOKS => {
-            let format = if tag == ADOPTION_STAGE_HOOKS { 15 } else if tag == ADOPTION_STAGE_PACK { 14 } else if tag == ADOPTION_STAGE_HOST { 13 } else if tag == ADOPTION_STAGE_HANDSHAKE { 12 } else if tag == ADOPTION_STAGE_LOGIN_WAIVER { 11 } else if tag == ADOPTION_STAGE_KEPT_ENTITIES { 10 } else if tag == ADOPTION_STAGE_CANCELLED_BREAK { 9 } else { 8 }
+        ADOPTION_STAGE_PLAYERS | ADOPTION_STAGE_CANCELLED_BREAK | ADOPTION_STAGE_KEPT_ENTITIES | ADOPTION_STAGE_LOGIN_WAIVER | ADOPTION_STAGE_HANDSHAKE | ADOPTION_STAGE_HOST | ADOPTION_STAGE_PACK | ADOPTION_STAGE_HOOKS | ADOPTION_STAGE_RENAMED => {
+            let format = if tag == ADOPTION_STAGE_RENAMED { 16 } else if tag == ADOPTION_STAGE_HOOKS { 15 } else if tag == ADOPTION_STAGE_PACK { 14 } else if tag == ADOPTION_STAGE_HOST { 13 } else if tag == ADOPTION_STAGE_HANDSHAKE { 12 } else if tag == ADOPTION_STAGE_LOGIN_WAIVER { 11 } else if tag == ADOPTION_STAGE_KEPT_ENTITIES { 10 } else if tag == ADOPTION_STAGE_CANCELLED_BREAK { 9 } else { 8 }
             let now = u64.wrap(try r.i64())
             var players = List<HandedPlayer>()
             let n = try r.count(100000)
@@ -441,6 +454,9 @@ fn read_adoption(r: mut Reader) -> AdoptionStep ! DecodeError {
             }
             if tag == ADOPTION_STAGE_LOGIN_WAIVER and not players.any(|p| p.waived != 0) {
                 fail DecodeError { message: "missing login waiver" }
+            }
+            if tag == ADOPTION_STAGE_RENAMED and not players.any(|p| p.renamed) {
+                fail DecodeError { message: "missing player with another UUID" }
             }
             if tag == ADOPTION_STAGE_HOOKS and not players.any(|p| not p.hooks.is_plain()) {
                 fail DecodeError { message: "missing plugins' connection state" }
@@ -545,6 +561,7 @@ pub fn kind_name(tag: u8) -> String {
         AUTH_LOGIN => String("asked an offline auth provider"),
         STARTUP_GAME_PORT => String("started with a game port to tell plugins"),
         STARTUP_PARALLEL_REGIONS => String("started with regions ticked in parallel"),
+        STARTUP_TIME_ZONE => String("started in a time zone to tell plugins"),
         PLUGIN_ROSTER => String("listed the plugins it started with"),
         BOOT_PLUGINS_HELD => String("held its plugins back as it started"),
         ADOPTION => String("took over a server"),
@@ -565,6 +582,7 @@ pub fn kind_name(tag: u8) -> String {
         WORLD_LIFECYCLE_DONE => String("settled a dynamic world lifecycle request"),
         FLUSH_FAILED => String("waited for a save that failed"),
         LOCATED => String("looked for what a locate search had come to"),
+        BETWEEN => String("called a plugin between two ticks"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -686,6 +704,8 @@ pub struct Link {
     recorded_game_port: u16 = 0
     // Replaying: whether the recording ran natural spawning and random ticks by region.
     recorded_parallel_regions: bool = false
+    // The time zone plugins have been told, or replaying, the recording's.
+    zone: String? = none
     // Whether the end of the replay counted what the plugin host left of them, as once.
     clocks_counted: bool = false
     boot_plugins_held: bool = false
@@ -784,6 +804,12 @@ impl Link {
             } else if tag == STARTUP_PARALLEL_REGIONS {
                 if not body.is_empty() { fail "the log has an invalid parallel regions record" }
                 link.recorded_parallel_regions = true
+            } else if tag == STARTUP_TIME_ZONE {
+                if link.zone != none { fail "the log has more than one time zone" }
+                var name = Reader.new(body)
+                let ok(value) = name.string(MAX_ZONE_NAME) else fail "the log has an invalid time zone"
+                if value.is_empty() or name.left() != 0 { fail "the log has an invalid time zone" }
+                link.zone = some(value)
             } else if tag == PLUGIN_ROSTER {
                 if link.plugin_roster != none { fail "the log has more than one startup plugin roster" }
                 link.plugin_roster = some(match read_plugin_roster(body) {
@@ -861,6 +887,19 @@ impl Link {
         if self.replaying() { return self.recorded_parallel_regions }
         if self.recording() and wanted { self.put(STARTUP_PARALLEL_REGIONS, Writer.new()) }
         return wanted
+    }
+
+    /// The name of the time zone plugins are told the server's in: `found`, or replaying, the
+    /// recording's, wherever the replay runs.
+    pub fn time_zone(mut self, found: String) -> String {
+        if self.replaying() { return self.zone.copy() ?? "UTC" }
+        if self.recording() and self.zone == none and found != "UTC" {
+            var w = Writer.new()
+            w.string(found, MAX_ZONE_NAME)
+            self.put(STARTUP_TIME_ZONE, w)
+            self.zone = some(found.copy())
+        }
+        return found.copy()
     }
 
     pub fn keep_plugin_roster(mut self, plugins: List<ReplayPlugin>) {
@@ -1009,13 +1048,14 @@ impl Link {
                 let translated = players.any(|p| p.claim != none)
                 let waived = players.any(|p| p.waived != 0)
                 let guarded = players.any(|p| p.digging.stop_cancelled)
+                let renamed = players.any(|p| p.renamed)
                 let hooked = players.any(|p| not p.hooks.is_plain())
                 let placed = players.any(|p| p.handshake != none)
                 let packed = players.any(|p| p.pack_known)
-                w.u8(if hooked { ADOPTION_STAGE_HOOKS } else if packed { ADOPTION_STAGE_PACK } else if placed { ADOPTION_STAGE_HOST } else if translated { ADOPTION_STAGE_HANDSHAKE } else if waived { ADOPTION_STAGE_LOGIN_WAIVER } else if queued { ADOPTION_STAGE_KEPT_ENTITIES } else if guarded { ADOPTION_STAGE_CANCELLED_BREAK } else { ADOPTION_STAGE_PLAYERS })
+                w.u8(if renamed { ADOPTION_STAGE_RENAMED } else if hooked { ADOPTION_STAGE_HOOKS } else if packed { ADOPTION_STAGE_PACK } else if placed { ADOPTION_STAGE_HOST } else if translated { ADOPTION_STAGE_HANDSHAKE } else if waived { ADOPTION_STAGE_LOGIN_WAIVER } else if queued { ADOPTION_STAGE_KEPT_ENTITIES } else if guarded { ADOPTION_STAGE_CANCELLED_BREAK } else { ADOPTION_STAGE_PLAYERS })
                 w.i64(i64.wrap(now))
                 w.count(players.len())
-                for p in players { p.write_stage(mut w, if hooked { 15 } else if packed { 14 } else if placed { 13 } else if translated { 12 } else if waived { 11 } else if queued { 10 } else if guarded { 9 } else { 8 }) }
+                for p in players { p.write_stage(mut w, if renamed { 16 } else if hooked { 15 } else if packed { 14 } else if placed { 13 } else if translated { 12 } else if waived { 11 } else if queued { 10 } else if guarded { 9 } else { 8 }) }
             },
             AdoptionStep.Check => w.u8(2),
             AdoptionStep.Go(now, changes, behind, locale, auto) => {
@@ -1146,6 +1186,15 @@ impl Link {
             w.varint(client)
             w.raw(runs.to_bytes())
             self.put(RPC, w)
+        }
+    }
+
+    /// Records that the plugin `id` is called between two ticks (D2960).
+    pub fn between(mut self, id: String) {
+        if self.recording() {
+            var w = Writer.new()
+            w.raw(id.to_bytes())
+            self.put(BETWEEN, w)
         }
     }
 
@@ -2936,6 +2985,14 @@ fn read_input(tag: u8, r: mut Reader) -> Input? ! DecodeError {
                 fail DecodeError { message: String("a management client's requests aren't UTF-8") }
             }
             return some(Input.Rpc(conn, client, runs))
+        },
+        BETWEEN => {
+            let n = r.left()
+            let bytes = try r.bytes(n)
+            let id = String.from_utf8(bytes) else {
+                fail DecodeError { message: String("the ID of a plugin called between two ticks isn't UTF-8") }
+            }
+            return some(Input.Between(id))
         },
         SAVED => return some(Input.Saved(try read_entries(mut r))),
         SPAWN => return some(Input.Spawn(BlockPos { x: try r.varint(), y: try r.varint(), z: try r.varint() })),

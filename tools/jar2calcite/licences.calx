@@ -1,0 +1,314 @@
+module tools.jar2calcite.licences
+
+import std.fs.{is_file, read_text}
+import std.path
+import std.zip.{Zip}
+import tools.jar2calcite.maven.{Artifact, Named, Resolved, about_by_own_pom}
+import tools.repo.{root}
+
+// What a library's licence lets a converted plugin do with it. A plugin has a library's code in it once
+// it's converted, so whoever passes the plugin on passes that on too. This is what the licences say of
+// themselves, and nobody's legal advice.
+
+/// Where the licences' texts are, from the repository's root.
+const TEXTS: str = "tools/jar2calcite/licences"
+/// The licences that authors give elsewhere than in a POM, from the repository's root.
+const ELSEWHERE: str = "tools/jar2calcite/licences.txt"
+
+/// What a library nobody has rights in has in place of a licence's name.
+const PUBLIC_DOMAIN: str = "Public-Domain"
+
+pub enum Verdict {
+    /// It may be in a plugin, with its notice: the licence's name.
+    Fine(String)
+    /// It may be, if the plugin says where its source is.
+    WithSource(String)
+    /// It may be, but then the plugin can only be passed on by this licence's own terms, as the GPL's.
+    Alike(String)
+    /// It may not, or nobody can tell: what the licence is called.
+    No(String)
+}
+
+/// What to do with a library whose POM names these licences. With several, Maven's rule is that
+/// whoever uses it picks one.
+pub fn judge(all: List<Named>) -> Verdict {
+    var best = Verdict.No(if all.is_empty() { "no licence that its POM names" } else { all.map(|l| if l.name.is_empty() { l.url.copy() } else { l.name.copy() }).join(" and ") })
+    for l in all {
+        let text = "{l.name} {l.url}".to_lower_root()
+        if let id = free(text) {
+            return Verdict.Fine(id)
+        }
+        if let id = with_source(text) {
+            best = Verdict.WithSource(id)
+        } else if let id = alike(text) {
+            if let No(_) = best {
+                best = Verdict.Alike(id)
+            }
+        }
+    }
+    return best
+}
+
+/// What a library under the licence called `id` means for the plugin it's in, or nothing if it only wants its notice.
+pub fn terms(id: String) -> String? {
+    let mine = "The converted plugin can be used by whoever made it."
+    if id.starts_with("AGPL") {
+        return some("{mine} It can only be passed on as a whole under {id}, with its source, and players on a server with it have to be offered that too")
+    }
+    if id.starts_with("GPL") {
+        return some("{mine} It can only be passed on as a whole under {id}, with its source")
+    }
+    if id.starts_with("LGPL") {
+        return some("{mine} It can only be passed on with this library under {id}, the library's source, and a way to put a changed library in")
+    }
+    if ["CDDL", "EPL-1", "MPL-1"].any(|w| id.starts_with(w)) {
+        return some("{mine} It can only be passed on with this library under {id} and the library's source")
+    }
+    return none
+}
+
+/// The libraries that somebody has packed into a jar with these files, by the POMs they have in it, and the licence of
+/// each that says how what it's in can be passed on.
+pub fn packed_in(poms: List<(String, List<u8>)>) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    for (name, bytes) in poms {
+        let parts = name.split("/")
+        let text = String.from_utf8(bytes.copy()) else continue
+        let a = Artifact { group: parts[2].copy(), name: parts[3].copy(), version: "", classifier: "" }
+        if let Alike(id) = judge(about_by_own_pom(a, text).licences) {
+            out.push(("{a.group}:{a.name}", id))
+        }
+    }
+    return out
+}
+
+/// Whether a file in a jar is the POM of what's in it.
+pub fn is_pom(name: String) -> bool {
+    return name.starts_with("META-INF/maven/") and name.ends_with("/pom.xml") and name.split("/").len() == 5
+}
+
+@test
+fn licences_say_how_a_plugin_can_be_passed_on() {
+    for (name, url, wanted) in [
+        ("GNU General Public License, Version 3", "", "GPL-3.0"), ("GPL-3.0-or-later", "", "GPL-3.0"), ("", "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html", "GPL-2.0"),
+        ("GNU General Public License", "", "GPL-3.0"), ("LGPL-2.1-or-later", "", "LGPL-2.1"), ("GNU Lesser General Public License", "https://www.gnu.org/licenses/lgpl-3.0.html", "LGPL-3.0"),
+        ("GNU Affero General Public License v3", "", "AGPL-3.0"), ("CDDL/GPLv2+CE", "", "CDDL-1.1"), ("Eclipse Public License 1.0", "", "EPL-1.0"), ("Mozilla Public License 1.1", "", "MPL-1.1"),
+        ("Eclipse Public License 2.0", "", ""), ("The Unlicense", "", ""), ("Proprietary", "", ""), ("GPL v3 with Commons Clause", "", ""),
+    ] {
+        let id = if let Alike(is) = judge([Named { name: String(name), url: String(url) }]) { is } else { "" }
+        assert(id == wanted, "{name} {url}: {id}")
+        assert(id.is_empty() or (terms(id) != none and is_file(path.join(path.join(root(), TEXTS), "{id}.txt"))), "{id} has no text or no terms")
+    }
+    // Whoever uses a library with several picks one.
+    if let Fine(id) = judge([Named { name: "GPL", url: "" }, Named { name: "MIT", url: "" }]) { assert(id == "MIT", id) } else { panic("GPL and MIT") }
+    assert(terms("MIT") == none and terms("MPL-2.0") == none, "those that only want their notice, or a word on their source")
+    let pom = "<project><licenses><license><name>GPL-3.0</name></license></licenses></project>"
+    assert(packed_in([("META-INF/maven/org.gnu/tool/pom.xml", pom.to_bytes())]) == [("org.gnu:tool", "GPL-3.0")], "one packed in a jar")
+}
+
+/// A library whose POM names no licence, with the one its author gives elsewhere, if somebody looked that up.
+pub fn licensed_elsewhere(a: Artifact) -> Resolved? ! Error {
+    let file = path.join(root(), ELSEWHERE)
+    let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
+    for (i, line) in text.lines().enumerate() {
+        let words = line.split_whitespace()
+        if words.is_empty() or words[0].starts_with("#") {
+            continue
+        }
+        let (group, name) = words[0].split_once(":") ?? (String(), String())
+        if words.len() < 4 or group.is_empty() {
+            fail "{ELSEWHERE}:{i + 1}: expected `GROUP:NAME LICENCE ADDRESS COPYRIGHT`"
+        }
+        let is_group = if group.ends_with(".*") { a.group.starts_with(group[..group.len() - 1]) } else { a.group == group }
+        if is_group and a.name == name {
+            return some(Resolved { artifact: a.copy(), licences: [Named { name: words[1].copy(), url: words[2].copy() }], about: "{words[3..].join(" ")}, {words[2]}" })
+        }
+    }
+    return none
+}
+
+@test
+fn licences_that_authors_give_elsewhere_are_known() {
+    for (group, name, wanted) in [("com.artillexstudios.axapi.nms.v26_4", "axapi", "MIT"), ("com.github.kyngs", "LegacyMessage", "MPL-2.0"), ("com.grack", "nanojson", "Apache-2.0"), ("com.grack", "other", ""), ("com.artillexstudios.axapi", "axapi", "")] {
+        let found = licensed_elsewhere(Artifact { group: String(group), name: String(name), version: "1", classifier: "" })!
+        let id = match if let r = found { judge(r.licences) } else { Verdict.No("") } {
+            Verdict.Fine(is) => is.copy(),
+            Verdict.WithSource(is) => is.copy(),
+            Verdict.Alike(_) => String("one with terms of its own"),
+            Verdict.No(why) => why.copy(),
+        }
+        assert(id == wanted, "{group}:{name}: {id}")
+    }
+}
+
+// The licence that asks for its notice and no more.
+fn free(text: String) -> String? {
+    // These have words of the others' in them.
+    if text.contains("gpl") or text.contains("general public") or text.contains("cddl") or text.contains("commons clause") or text.contains("non-commercial") or text.contains("noncommercial") {
+        return none
+    }
+    let words = text.replace("-", " ").replace("/", " ").replace("(", " ").replace(")", " ").replace(".", " ").replace(",", " ").split_whitespace()
+    let id = if (text.contains("apache") or has(words, "asl")) and has(words, "2") {
+        "Apache-2.0"
+    } else if has(words, "mit") or has(words, "expat") or text.contains("bouncy castle") {
+        "MIT"
+    } else if has(words, "bsd") and (has(words, "2") or text.contains("simplified")) {
+        "BSD-2-Clause"
+    } else if has(words, "bsd") or has(words, "edl") or text.contains("eclipse distribution license") {
+        "BSD-3-Clause"
+    } else if has(words, "isc") {
+        "ISC"
+    } else if text.contains("public domain") or has(words, "cc0") or has(words, "unlicense") {
+        // Whoever made it gave up their rights in it, as org.json's did, which Jedis brings.
+        PUBLIC_DOMAIN
+    } else if has(words, "0bsd") {
+        "0BSD"
+    } else {
+        return none
+    }
+    return some(String(id))
+}
+
+// The licence that also wants the source of the library itself to be there for whoever gets it.
+fn with_source(text: String) -> String? {
+    if text.contains("gpl") or text.contains("general public") {
+        return none
+    }
+    if (text.contains("mozilla") or text.contains("mpl")) and text.contains("2") {
+        return some("MPL-2.0")
+    }
+    if (text.contains("eclipse public") or text.contains("epl")) and text.contains("2") {
+        return some("EPL-2.0")
+    }
+    return none
+}
+
+// The free licence that says how the whole of what it's in can be passed on, or that its own part stays under it. Where
+// the GPL is named without its version, any is meant.
+fn alike(text: String) -> String? {
+    if text.contains("commons clause") or text.contains("non-commercial") or text.contains("noncommercial") {
+        return none
+    }
+    let words = text.replace("-", " ").replace("/", " ").replace("(", " ").replace(")", " ").replace(",", " ").split_whitespace()
+    if text.contains("cddl") or text.contains("common development and distribution") {
+        return some("CDDL-1.1")
+    }
+    if text.contains("agpl") or text.contains("affero") {
+        return some("AGPL-3.0")
+    }
+    if text.contains("lgpl") or text.contains("lesser general public") or text.contains("library general public") {
+        return some(if text.contains("2.1") or (text.contains("2") and not text.contains("3")) { "LGPL-2.1" } else { "LGPL-3.0" })
+    }
+    if text.contains("gpl") or text.contains("general public") {
+        return some(if text.contains("2") and not text.contains("3") { "GPL-2.0" } else { "GPL-3.0" })
+    }
+    if (text.contains("mozilla") or has(words, "mpl")) and text.contains("1.1") {
+        return some("MPL-1.1")
+    }
+    if (text.contains("eclipse public") or has(words, "epl")) and text.contains("1") {
+        return some("EPL-1.0")
+    }
+    return none
+}
+
+/// The licence and notice files in a library's jar, by the names they have there.
+fn own_files(jar: Zip) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    for (i, e) in jar.entries().enumerate() {
+        let name = e.name[(e.name.find_last("/") ?? 0)..].trim_prefix("/").to_lower_root()
+        let is_one = ["license", "licence", "notice", "copying"].any(|w| name == w or name.starts_with("{w}.") or name.starts_with("{w}-")) or e.name.to_lower_root().starts_with("licenses/")
+        if e.is_dir() or not is_one or name.ends_with(".class") or e.size > 262144 {
+            continue
+        }
+        if let ok(bytes) = jar.read(i) {
+            if let text = String.from_utf8(bytes) {
+                out.push((e.name.copy(), text))
+            }
+        }
+    }
+    return out
+}
+
+/// What goes into the bundle for a library called `name`, by the files' names there. `licence` is a
+/// licence's name, or `NAME/FILE` with the file here that has its text, and `about` who made it.
+pub fn notices(name: String, licence: String, about: String, source: String, jar: Zip) -> List<(String, String)> ! Error {
+    var out: List<(String, String)> = []
+    // A version can have a `+` in it, which no name in a bundle can.
+    let folder = "licenses/{plain_path(name)}"
+    for (file, text) in own_files(jar) {
+        out.push(("{folder}/{plain_path(file.trim_prefix("META-INF/").copy())}", text.copy()))
+    }
+    let (id, given) = licence.split_once("/") ?? (licence.copy(), String())
+    let has_text = out.any(|f| not f.0.to_lower_root().contains("notice"))
+    if not has_text {
+        let file = path.join(path.join(root(), TEXTS), if given.is_empty() { "{id}.txt" } else { given })
+        if is_file(file) {
+            let text = (try read_text(file)) else fail "{file} isn't UTF-8"
+            out.push(("{folder}/LICENSE.txt", text.replace("COPYRIGHT\n", "Copyright of {name}'s authors{if about.is_empty() { "" } else { ": " }}{about}\n")))
+        }
+    }
+    let standing = if id == PUBLIC_DOMAIN { String("in the public domain") } else { "under {id}" }
+    var said = "{name}, {standing}.\n{about}\nIts Java bytecode was translated for this plugin by tools/jar2calcite.calx.\n"
+    if not source.is_empty() {
+        said.push_str("Its source, as it was before that: {source}\n")
+    }
+    if let how = terms(id) {
+        said.push_str("\n{how}.\n")
+    }
+    out.push(("{folder}/ABOUT.txt", said))
+    return out
+}
+
+// The library's functions with something of CLDR's in them: names of countries, languages and scripts by their
+// codes, months, days and zones, the order of a date and a time, and the signs in numbers, money and percentages.
+const FROM_CLDR: [str; 11] = [
+    "locales.listed", "words.words_of", "words.date_pattern", "words.time_pattern", "words.between_date_and_time",
+    "words.zone_words", "format.symbols", "money.symbol_in", "calendar.weeks_in", "number_format.money_instance_in",
+    "number_format.percent_instance_in",
+]
+
+/// What goes into the bundle for data the library itself has from others, where a program can get to it. `uses` says
+/// whether it gets to a function of the library's.
+pub fn data_notices<F: Fn(String) -> bool>(uses: F) -> List<(String, String)> ! Error {
+    var out: List<(String, String)> = []
+    if FROM_CLDR.any(|name| uses(String(name))) {
+        let file = path.join(path.join(root(), TEXTS), "unicode.txt")
+        let text = (try read_text(file)) else fail "{file} isn't there"
+        out.push(("licenses/cldr-47/LICENSE.txt", text))
+        out.push(("licenses/cldr-47/ABOUT.txt", "How this plugin writes dates and numbers in people's languages, and the names of months, days, time zones, countries, languages and scripts it has for that, are from Unicode's CLDR 47, under the Unicode License.\nhttps://cldr.unicode.org\n"))
+    }
+    if uses("unicode_scripts.found") {
+        let file = path.join(path.join(root(), TEXTS), "unicode.txt")
+        let text = (try read_text(file)) else fail "{file} isn't there"
+        out.push(("licenses/unicode-16/LICENSE.txt", text))
+        out.push(("licenses/unicode-16/ABOUT.txt", "Which script and which block each character is of comes from the Unicode Character Database 16.0, under the Unicode License.\nhttps://www.unicode.org/Public/16.0.0/ucd/\n"))
+    }
+    if uses("fonts.face_of") {
+        let file = path.join(path.join(root(), TEXTS), "pillow.txt")
+        let text = (try read_text(file)) else fail "{file} isn't there"
+        out.push(("licenses/pillow-font/LICENSE.txt", text))
+        out.push(("licenses/pillow-font/ABOUT.txt", "The font this plugin draws text with in pictures, where it hasn't one of its own, is Aileron Regular by Sora Sagano, in the public domain, as Pillow cut it down.\nhttps://dotcolon.net/fonts/aileron\nhttps://python-pillow.github.io\n"))
+    }
+    return out
+}
+
+/// A path with only what an entry of a bundle can have in its name.
+pub fn plain_path(name: String) -> String {
+    var out: List<String> = []
+    for part in name.split("/") {
+        var p = String()
+        for b in part.to_bytes() {
+            let fine = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-'
+            p.push_str(if fine { "{rune(b)}" } else { "_" })
+        }
+        let trimmed = p.trim_prefix(".").trim_suffix(".")
+        if not trimmed.is_empty() {
+            out.push(trimmed.copy())
+        }
+    }
+    return out.join("/")
+}
+
+fn has(words: List<String>, word: str) -> bool {
+    return words.any(|w| w == word)
+}

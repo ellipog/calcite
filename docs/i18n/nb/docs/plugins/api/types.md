@@ -146,6 +146,7 @@ Hva et kall til en plugins kommando returnerer når det ikke feilet.
 | --- | --- | --- |
 | `done` | 0 | Den kjørte, slik alle andre verdier fra null og opp også sier. |
 | `unknown` | 1313820229 | Kommandoen finnes ikke for den som ga den, og serveren svarer som for en ukjent kommando. Tallet er ett ingen returnerer ved et uhell. |
+| `threw` | 1414025815 | Det kom et unntak ut av den. Den som ga den ytterste kommandoen som kjører, får vite at den feilet, med det kallet ga ut som grunn, og det som fortsatt venter i køen, droppes, som når en av spillets egne kommandoer kaster et unntak. |
 
 ### PermissionDefault
 
@@ -272,6 +273,7 @@ Typer asynkrone sockets.
 | `tcp` | 0 | En TCP-tilkobling. |
 | `udp` | 1 | En UDP-socket. |
 | `websocket` | 2 | En WebSocket-tilkobling. |
+| `tls` | 3 | En TCP-tilkobling kryptert med TLS, til en server som alltid får sertifikatet sitt kontrollert. Sertifikater i PEM etter et linjeskift i adressen brukes i stedet for systemets. |
 
 ### ProtocolState
 
@@ -327,6 +329,7 @@ Hvorfor hosten kaller pluginens `calcite_v1_on_call`. Les eventuelle inndata med
 | `service_undo` | 13 | Et tjenestekall som hadde bedt om varsling, ble angret. Varselet leveres etter det ytterste kallet i tjenestekallets kontekst med opprinnelig tjenestehandle og inndata. |
 | `frame` | 14 | En rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`, eller et varsel om lukking eller godkjent innlogging. `target` pakker protokolltilstand (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 mot server, 1 mot klient, 2 lukket, 3 godkjent) og pakke-ID på linjen (`target >> 16`, eller 0 ved `closed` og `accepted`). Inndata (`packet_read` eller `invocation_input`) er pakkekroppen uten lengde og ID, tom ved `closed`, eller den endelige NBT-profilen ved `accepted`. Bruk `packet_cancel` for å droppe, `packet_replace` for å bytte kropp med samme ID, `frame_replace` for å bytte både ID og kropp, og `frame_emit` for å sende ekstra rammer i begge retninger (bare `clientbound` ved `accepted`). Ved `closed` er kallet skrivebeskyttet. Hvis et `frame`-kall feiler, feiler Calcite lukket og kobler fra klienten. |
 | `live` | 15 | Et kall til pluginens live-instans. Målet er en `LiveCall`, og inndataene er det som står under det kallet. |
+| `between` | 16 | Serveren har tid mellom to tick, og noe kom av pluginens operasjoner eller den ba om dette kallet med `between_ask`. Bare for en plugin med `between_ticks = true` i `plugin.toml`. Målet er 0, og det er ingen inndata. Det som kom, ble levert rett før, hvert resultat til sin callback. `between_left` sier hvor mye lenger kallet kan vare. |
 
 ### LiveCall
 
@@ -433,6 +436,19 @@ Hva `event_flags` sier om den aktive hendelsen. Et sett med bitflagg.
 | `cancellable` | 1 | Håndtereren kan avbryte den. Uten denne biten gir `event_cancel` `denied`. Et veto i `player_break_check` eller `block_break_check` kan likevel ikke trekkes tilbake. |
 | `writable` | 2 | Håndtereren kan endre minst ett av feltene. `event_set_field` kan likevel avvise et annet, for eksempel `drops` i `block_break` når noen items allerede har spawnet. |
 | `cancelled` | 4 | Den er avbrutt så langt, som `event_cancelled` sier. |
+
+### EventLevel
+
+Når en plugin hører en hendelse blant andre plugins, for `event_levels`. Alle seks kan endre og avbryte utfallet. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `first` | 1 | Først av alle. |
+| `early` | 2 | Samtidig med `early` i `Priority`. |
+| `normal` | 4 | Samtidig med `normal` i `Priority`. |
+| `late` | 8 | Samtidig med `late` i `Priority`. |
+| `last` | 16 | Etter `late`. |
+| `monitor` | 32 | Etter alle de andre, men før `observe` i `Priority`. |
 
 ### ParticleFlag
 
@@ -987,6 +1003,39 @@ Volumglidebryteren en klient spiller en lyd under.
 | `ambient` | 8 | Omgivelser. |
 | `voice` | 9 | Stemmer og tale. |
 | `ui` | 10 | Brukergrensesnittet. |
+
+### ChunkLayer
+
+Hva `chunk_layer` leser av en chunk.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `biomes` | 0 | Biomene. |
+| `sky_light` | 1 | Lyset fra himmelen. |
+| `block_light` | 2 | Lyset fra blokker. |
+| `blocks` | 3 | Blokkene. |
+
+### AccessList
+
+En liste som sier hvem som får bli med, eller hva de får gjøre.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `operators` | 0 | Operatørene. |
+| `whitelist` | 1 | Hvitelisten. |
+| `bans` | 2 | De utestengte spillerne. |
+| `ip_bans` | 3 | De utestengte IP-adressene. |
+
+### AsyncWaitEnd
+
+Hva som avsluttet en `async_wait`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `result` | 0 | En av pluginens operasjoner har et resultat, eller en socket en melding. |
+| `time_up` | 1 | Ingenting kom i løpet av tiden det ble bedt om. |
+| `limit` | 2 | Ingenting kom i løpet av tiden serveren har til det. |
+| `nothing` | 3 | Ingen av pluginens operasjoner pågår, så ingenting kan komme. |
 
 ## Minneoppsett {#layouts}
 
@@ -1742,3 +1791,41 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 | `modified` | `i64` | 8 | Når den sist ble endret, i millisekunder siden 1970. |
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### BlockLook
+
+Hvordan en blokk er der den står, utenom tilstanden. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Biomet dens, en registeroppføring. |
+| `light` | `i32` | 8 | Det sterkeste av lyset fra himmelen og fra blokker, 0 til 15, om natten som om dagen. |
+| `sky_light` | `i32` | 12 | Lyset fra himmelen. |
+| `block_light` | `i32` | 16 | Lyset fra blokker. |
+| `power` | `u32` | 20 | Redstone-signalet blokken gir mot hver side, fire bit hver: ned, opp, nord, sør, vest og øst. |
+| `around` | `u32` | 24 | Signalet blokken ved hver side gir mot denne, på samme måte. |
+| `direct_power` | `i32` | 28 | Det sterkeste signalet blokkene rundt gir den direkte. |
+| `temperature` | `f32` | 32 | Hvor varmt det er der. Det blir kaldere med høyden. |
+| `downfall` | `f32` | 36 | Hvor vått biomet er. |
+| `stands` | `u32` | 40 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
+| `working` | `u32` | 44 | For en beholder med lokk, hvor mange spillere som har den åpen, og 65536 i tillegg så lenge en plugin holder den åpen. For en kanaliserer, 1 så lenge den er aktiv. For en klokke, to tall på 16 biter: i den nedre halvdelen hvor mange tikk den har ristet pluss 1, i den øvre hvor mange tikk den har gitt gjenklang pluss 1, hvert av dem 0 så lenge den ikke gjør det. 0 for alle andre blokker. |
+
+### AsyncWait
+
+Hva `async_wait` førte til. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | Operasjonen, for `async_result`, eller 0 når ingenting kom. |
+| `waited_ms` | `u32` | 8 | Hvor lenge serveren ble holdt igjen, i millisekunder, slik det er registrert i inndataloggen. `server_now_millis` forblir det den var. |
+| `end` | `u32` | 12 | En `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+Det `data_folder_space` fant, alt i byte. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | Hvor stor disken er. |
+| `free` | `u64` | 8 | Hvor mye av den som er ledig, medregnet det systemet holder av til seg selv. |
+| `usable` | `u64` | 16 | Hvor mye av den serveren kan fylle. |

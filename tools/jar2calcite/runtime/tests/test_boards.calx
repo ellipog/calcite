@@ -1,0 +1,246 @@
+// Scoreboards against the stand-in host: a plugin's own board and what players see of it, and the
+// world's, which is read from the server and changed there.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.board_parts
+import jrt.board_views
+import jrt.classes.{DISPLAY_SLOT, ENTITY_TYPE, FIXED_FORMAT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, MATERIAL, OBJECT_ARRAY, STATISTIC, STYLED_FORMAT, TEAM_OPTION, TEAM_OPTION_STATUS}
+import jrt.component.{named_text_color}
+import jrt.enums_bukkit.{known}
+import jrt.game.{component, json_of}
+import jrt.object.{hash_of, same, text_of}
+import jrt.player_list
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.scoreboards
+import jrt.statistics
+import jrt.text_tags.{json_tag}
+import jrt.vm.{MESSAGE, Vm}
+import std.nbt.{Tag}
+
+fn main() {
+    own_board()
+    worlds_board()
+    list_texts()
+    what_is_counted()
+    formats()
+    println("boards: all passed")
+}
+
+// What a statistic's criteria are called is what the server knows them by.
+fn what_is_counted() {
+    var vm = server()
+    let (jumps, mined, killed) = (known(mut vm, STATISTIC, "JUMP"), known(mut vm, STATISTIC, "MINE_BLOCK"), known(mut vm, STATISTIC, "KILL_ENTITY"))
+    let (stone, cow) = (known(mut vm, MATERIAL, "STONE"), known(mut vm, ENTITY_TYPE, "COW"))
+    let plain = statistics.criteria_plain(mut vm, jumps)!
+    let of_stone = statistics.criteria_with(mut vm, "material", mined, stone)!
+    let of_cows = statistics.criteria_with(mut vm, "entity", killed, cow)!
+    for (criteria, name) in [(plain, "minecraft.custom:minecraft.jump"), (of_stone, "minecraft.mined:minecraft.stone"), (of_cows, "minecraft.killed:minecraft.cow")] {
+        let said = board_parts.criteria_get_name(vm, criteria)!
+        assert(vm.text(said)! == name, "{name}")
+        assert(not board_parts.criteria_read_only(vm, criteria)!, "a plugin may set it")
+    }
+    assert(statistics.criteria_plain(mut vm, jumps)! == plain, "one object for each name")
+    // One about blocks has one without a block all the same.
+    let bare = statistics.criteria_plain(mut vm, mined)!
+    let bare_name = board_parts.criteria_get_name(vm, bare)!
+    assert(vm.text(bare_name)! == "minecraft.custom:minecraft.mine_block", "without a block")
+    let used = known(mut vm, STATISTIC, "USE_ITEM")
+    let (sword, water, nobody) = (known(mut vm, MATERIAL, "DIAMOND_SWORD"), known(mut vm, MATERIAL, "WATER"), known(mut vm, ENTITY_TYPE, "UNKNOWN"))
+    for (takes, statistic, of, wanted) in [
+        ("material", NULL, stone, "statistic must not be null"), ("material", mined, NULL, "material must not be null"), ("entity", mined, NULL, "entityType must not be null"),
+        ("material", mined, sword, "statistic type is BLOCK but got non-block Material, DIAMOND_SWORD"), ("material", used, water, "statistic type is ITEM but got non-item Material, WATER"),
+        ("material", killed, stone, "statistic type must be either BLOCK or ITEM, given ENTITY"), ("material", jumps, stone, "statistic type must be either BLOCK or ITEM, given UNTYPED"),
+        ("entity", mined, cow, "statistic type must be ENTITY, given BLOCK"), ("entity", used, cow, "statistic type must be ENTITY, given ITEM"),
+        ("entity", jumps, cow, "statistic type must be ENTITY, given UNTYPED"), ("entity", killed, nobody, "EntityType doesn't have key! Is it UNKNOWN?"),
+    ] {
+        let err(thrown) = statistics.criteria_with(mut vm, takes, statistic, of) else panic(wanted)
+        let why = vm.caught(thrown)
+        let said = vm.text(vm.peek_r(why, MESSAGE))!
+        assert(said == wanted, said)
+    }
+}
+
+// What a score is shown as, each of the class Paper has for it.
+fn formats() {
+    var vm = server()
+    let blank = board_parts.blank_format(mut vm)
+    let plain = board_parts.plain_format(mut vm)
+    assert(blank == board_parts.blank_format(mut vm) and plain == board_parts.plain_format(mut vm))
+    assert(shown(mut vm, blank) == "BlankFormatImpl[]" and shown(mut vm, plain).starts_with("StyledFormatImpl[style=StyleImpl"), shown(mut vm, plain))
+    assert(vm.is_a(plain, STYLED_FORMAT) and not vm.is_a(plain, FIXED_FORMAT))
+    let a = component(mut vm, some("\{\"text\":\"a\",\"color\":\"red\"\}"))
+    let one = board_parts.fixed_format(mut vm, a)!
+    let two = board_parts.fixed_format(mut vm, a)!
+    assert(one != two and same(mut vm, one, two)! and not same(mut vm, one, plain)!)
+    assert(hash_of(mut vm, one)! == hash_of(mut vm, two)!)
+    assert(vm.is_a(one, FIXED_FORMAT) and not vm.is_a(one, STYLED_FORMAT) and shown(mut vm, one).starts_with("FixedFormatImpl[component=TextComponentImpl"), shown(mut vm, one))
+    let style = board_parts.format_style(mut vm, plain)!
+    let red = named_text_color(mut vm, "red")
+    let parts = vm.new_array_of(OBJECT_ARRAY, [red])
+    let styled = board_parts.styled_format_of(mut vm, parts)!
+    let again = board_parts.styled_format_of(mut vm, parts)!
+    assert(same(mut vm, styled, again)! and not same(mut vm, styled, plain)! and not same(mut vm, style, red)!)
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    _ = vm.host.add_player("Bob", 10.0, 70.0, 10.0)
+    return vm
+}
+
+fn text(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn throws(vm: mut Vm, got: Thrown, class: i32, message: str) {
+    let e = vm.caught(got)
+    let said = vm.text(vm.peek_r(e, 0))!
+    assert(vm.is_a(e, class) and said == message, "{vm.class_name(vm.class_at(e))}: {said}")
+}
+
+fn set_score(vm: mut Vm, objective: Ref, holder: str, to: i32) {
+    let name = text(mut vm, holder)
+    let score = board_parts.get_score(mut vm, objective, name)!
+    board_parts.set_score(mut vm, score, to)!
+}
+
+fn own_board() {
+    var vm = server()
+    let manager = scoreboards.manager(mut vm, NULL)
+    let board = scoreboards.fresh_board(mut vm, manager)
+    let ann_id = vm.host.players[0].id
+    let ann = player_ref(mut vm, ann_id)
+    let name = text(mut vm, "side")
+    let dummy = text(mut vm, "dummy")
+    let title = text(mut vm, "§aMine")
+    let side = scoreboards.register_text(mut vm, board, name, dummy, title)!
+    let err(twice) = scoreboards.register_plain(mut vm, board, name, dummy) else panic("twice")
+    throws(mut vm, twice, ILLEGAL_ARGUMENT_EXCEPTION, "An objective of name 'side' already exists")
+    let slot = known(mut vm, DISPLAY_SLOT, "SIDEBAR")
+    board_parts.set_display_slot(mut vm, side, slot)!
+    assert(board_parts.get_display_slot(mut vm, side)! == slot, "where it shows")
+    let title_now = board_parts.objective_title_text(mut vm, side)!
+    assert(shown(mut vm, title_now) == "§aMine", "its title: {shown(mut vm, title_now)}")
+    // One without a title is titled by its name, whose codes count. A team's name is shown as it is.
+    for (called, its_title) in [("c", "\"c\""), ("§cd", #"{"color":"red","text":"d"}"#)] {
+        let its_name = text(mut vm, called)
+        let plain = scoreboards.register_plain(mut vm, board, its_name, dummy)!
+        let its = board_parts.objective_title(mut vm, plain)!
+        assert((json_of(vm, its)! ?? "") == its_title, "the title of {called}: {json_of(vm, its)! ?? ""}")
+        board_parts.unregister_objective(mut vm, plain)!
+        let named_so = scoreboards.register_team(mut vm, board, its_name)!
+        let shown_as = board_parts.team_part(mut vm, "title", named_so)!
+        assert((json_of(vm, shown_as)! ?? "") == "\"{called}\"", "the title of team {called}: {json_of(vm, shown_as)! ?? ""}")
+        board_parts.unregister_team(mut vm, named_so)!
+    }
+    set_score(mut vm, side, "Kills", 3)
+    set_score(mut vm, side, "§1", 5)
+    // A line whose text is its team's, as most sidebars are drawn.
+    let line = text(mut vm, "line")
+    let team = scoreboards.register_team(mut vm, board, line)!
+    let entry = text(mut vm, "§1")
+    board_parts.add_entry(mut vm, team, entry)!
+    let prefix = text(mut vm, "Online: ")
+    let suffix = text(mut vm, "2")
+    board_parts.set_team_part_text(mut vm, "prefix", team, prefix)!
+    board_parts.set_team_part_text(mut vm, "suffix", team, suffix)!
+    assert(done(mut vm).is_empty(), "nobody sees it yet")
+
+    board_views.set_scoreboard(mut vm, ann, board)!
+    assert(board_views.get_scoreboard(mut vm, ann)! == board, "Ann has it")
+    vm.host.done.clear()
+    plugins.tick(mut vm)
+    let first = done(mut vm)
+    assert(first.len() == 2 and first[0].starts_with("hud board ") and first[0].contains("Online: ") and first[0].contains("score:5") and first[0].contains("Kills") and first[1].starts_with("show board ") and first[1].ends_with(" Ann"), "the sidebar: {first}")
+    assert(first[0].find("Online: ")! < first[0].find("Kills")!, "the highest score is first")
+    plugins.tick(mut vm)
+    assert(done(mut vm).is_empty(), "nothing's new")
+    // Many changes in a tick are shown once.
+    for n in 0..5 {
+        set_score(mut vm, side, "Kills", 10 + n)
+    }
+    plugins.tick(mut vm)
+    let second = done(mut vm)
+    assert(second.len() == 1 and second[0].contains("score:14"), "one change: {second}")
+    // A team with a player in it is shown as one.
+    let player = text(mut vm, "Bob")
+    board_parts.add_entry(mut vm, team, player)!
+    plugins.tick(mut vm)
+    let third = done(mut vm)
+    assert(third.len() == 2 and third[0].contains(" team line ") and third[0].contains("members:[Bob]") and third[1].starts_with("show board "), "a team: {third}")
+
+    board_parts.unregister_team(mut vm, team)!
+    let err(late) = board_parts.team_name(mut vm, team) else panic("it's gone")
+    throws(mut vm, late, ILLEGAL_STATE_EXCEPTION, "Unregistered scoreboard component")
+    let worlds = scoreboards.main_board(mut vm, manager)
+    board_views.set_scoreboard(mut vm, ann, worlds)!
+    let last = done(mut vm)
+    assert(last.len() == 2 and last.all(|l| l.ends_with(" gone")), "she sees none of it: {last}")
+}
+
+// NBT from JSON, for the world's saved board.
+fn saved(json: str) -> Tag {
+    return json_tag(String(json))
+}
+
+fn worlds_board() {
+    var vm = server()
+    vm.host.board = some(saved(#"{"text":"","Objectives":[{"Name":"kills","CriteriaName":"playerKillCount","DisplayName":"Kills"},{"Name":"hp","CriteriaName":"health","DisplayName":"HP","RenderType":"hearts"}],"PlayerScores":[{"Name":"Ann","Objective":"kills","Score":4}],"DisplaySlots":{"sidebar":"kills"},"Teams":[{"Name":"red","DisplayName":"Red","TeamColor":"red","Players":["Ann"],"NameTagVisibility":"hideForOtherTeams"}]}"#))
+    let manager = scoreboards.manager(mut vm, NULL)
+    let board = scoreboards.main_board(mut vm, manager)
+    let name = text(mut vm, "kills")
+    let kills = scoreboards.get_objective(mut vm, board, name)!
+    let ann = text(mut vm, "Ann")
+    let score = board_parts.get_score(mut vm, kills, ann)!
+    assert(board_parts.score_value(mut vm, score)! == 4 and board_parts.is_score_set(mut vm, score)!, "Ann's score")
+    let red = scoreboards.entry_team(mut vm, board, ann)!
+    let color = board_parts.team_chat_color(mut vm, red)!
+    let tags = known(mut vm, TEAM_OPTION, "NAME_TAG_VISIBILITY")
+    let others = known(mut vm, TEAM_OPTION_STATUS, "FOR_OTHER_TEAMS")
+    assert(shown(mut vm, color) == "§c" and board_parts.team_option(mut vm, red, tags)! == others, "her team")
+
+    board_parts.set_score(mut vm, score, 6)!
+    assert(board_parts.score_value(mut vm, score)! == 6, "it's changed at once")
+    let bob = text(mut vm, "Bob")
+    board_parts.add_entry(mut vm, red, bob)!
+    let all = done(mut vm)
+    assert(all.len() == 2 and all[0].starts_with("board \{op:score,holder:Ann,objective:kills,value:6") and all[1] == "board \{op:join,holder:Bob,name:red\}", "the server's told: {all}")
+    // The next call reads it again, and what the server has counts.
+    vm.host.call += 1
+    assert(board_parts.score_value(mut vm, score)! == 4, "read again")
+    let health = text(mut vm, "hp")
+    let hp = scoreboards.get_objective(mut vm, board, health)!
+    let held = board_parts.get_score(mut vm, hp, ann)!
+    let err(no) = board_parts.set_score(mut vm, held, 3) else panic("health is the game's")
+    throws(mut vm, no, ILLEGAL_STATE_EXCEPTION, "Cannot modify read-only score")
+}
+
+fn list_texts() {
+    var vm = server()
+    let ann_id = vm.host.players[0].id
+    let ann = player_ref(mut vm, ann_id)
+    let over = text(mut vm, "§aWelcome")
+    let under = text(mut vm, "2 online")
+    player_list.set_both(mut vm, ann, over, under)!
+    let first = done(mut vm)
+    assert(first.len() == 2 and first[0].starts_with("hud tab ") and first[0].contains("Welcome") and first[0].contains("2 online") and first[1].starts_with("show tab ") and first[1].ends_with(" Ann"), "both: {first}")
+    let now = text(mut vm, "3 online")
+    player_list.set_one(mut vm, "1", ann, now)!
+    let second = done(mut vm)
+    assert(second.len() == 1 and second[0].contains("Welcome") and second[0].contains("3 online"), "a new footer: {second}")
+    let shown_now = player_list.get_one_text(mut vm, "0", ann)!
+    assert(shown(mut vm, shown_now) == "§aWelcome", "the header")
+}

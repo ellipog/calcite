@@ -1,0 +1,326 @@
+module plugin.menus
+
+import chat.component.{Component}
+import nbt.tag.{Tag}
+import plugin.net_hooks.{ChannelUse}
+import resources.identifier.{portable_name}
+import world.advancements.{Advancement, Advancements, Progress}
+import world.recipes.{Recipes}
+
+// The menus players have open and what's in them, as a call in the server scope reads and changes
+// them (CAL-2835). A call's changes wait in `MenuOp`s until it returns, like a player's own inventory
+// does in `InventoryChange`s, and its reads go over them, so it sees what it did.
+
+/// Somewhere with slots. Players and entities are named by their handles, and a world by its.
+pub enum BagKey {
+    /// A player's own, as `player_inventory` numbers it.
+    Player(u64)
+    Ender(u64)
+    /// Every slot of the menu a player has open, in its order, then the cursor.
+    Menu(u64)
+    /// A block's, both halves of a large chest.
+    Block(u64, i32, i32, i32)
+    /// What a chest boat, a minecart, a mount or a villager carries.
+    Entity(u64)
+    /// What an entity holds and wears: main hand, off hand, feet, legs, chest, head, body and saddle.
+    Gear(u64)
+    /// The same slots, where what's put on makes no sound.
+    QuietGear(u64)
+    /// The slots of the menu a player has open, where nothing's made of what's put there, as with a stack that
+    /// changes where it lies (CAL-2839).
+    QuietMenu(u64)
+    /// A plugin's own, by its slot in the load order, its reload epoch and the number it gave it.
+    Container(u32, u64, i64)
+}
+
+/// The bag whose slots `bag` has, which two names can share.
+pub fn slots_of(bag: BagKey) -> BagKey {
+    return match bag {
+        BagKey.QuietGear(raw) => BagKey.Gear(raw),
+        BagKey.QuietMenu(raw) => BagKey.Menu(raw),
+        _ => bag,
+    }
+}
+
+/// The menu a player has open.
+pub struct MenuView {
+    /// Another one for each opening, 0 for the player's own inventory.
+    pub number: i64 = 0
+    /// What the client knows it by, `AbstractContainerMenu.containerId`: 0 for the player's own, or from 1
+    /// to 100. And the last one that was given out, which the next follows.
+    pub id: i32 = 0
+    pub last_id: i32 = 0
+    /// Whether their client goes on showing a menu that a plugin closed without telling it.
+    pub left: bool = false
+    /// The menu type's ID, `inventory` for the player's own, and `mount` for a mount's.
+    pub menu: String = "inventory"
+    pub title: Component? = none
+    /// The slots above the player's own.
+    pub size: i32 = 5
+    /// The slots of the whole menu.
+    pub slots: i32 = 46
+    /// The plugin's container it shows: its owner's slot and epoch, and its number.
+    pub container: (u32, u64, i64)? = none
+    pub world: u64 = 0
+    pub block: (i32, i32, i32)? = none
+    pub entity: u64 = 0
+    /// What it's the menu of: a block's ID, or an entity type's.
+    pub of: String = ""
+    /// What's typed in an anvil.
+    pub name: String? = none
+    /// What a merchant sells, each as `MerchantOffer.CODEC` writes it.
+    pub offers: List<Tag> = List<Tag>()
+}
+
+/// What a menu is opened over.
+pub enum MenuSource {
+    /// Slots of their own, for a menu that needs nothing behind it but the slots.
+    Bag(BagKey)
+    /// One that works by itself, as an anvil's does: the block it's at, or `none` for where the player
+    /// is.
+    Station((i32, i32, i32)?, StationRules)
+    /// A merchant's, with what it sells, and its plugin's slot in the load order and reload epoch.
+    Merchant(List<Tag>, u32, u64)
+}
+
+/// What a plugin says of a menu that works by itself.
+pub struct StationRules {
+    /// Whether it stays open away from its block.
+    pub stays: bool = false
+    /// Whether what's in its own slots is the plugin's, which nobody gets back as it closes (D2932).
+    pub keeps: bool = false
+    /// The number the client gets for it, or 0 for the next.
+    pub id: i32 = 0
+}
+
+pub struct MenuOpening {
+    pub player: u64
+    pub number: i64
+    pub menu: String
+    pub title: Component?
+    pub source: MenuSource
+    /// What's in it as it opens, for a plugin's container nobody has open, and for a station.
+    pub items: List<Tag?> = []
+}
+
+pub enum MenuOp {
+    Open(MenuOpening)
+    Close(u64)
+    /// Closes it too, but the player's client isn't told, and goes on showing it (D2932).
+    Leave(u64)
+    Title(u64, Component)
+    Refresh(u64)
+    Property(u64, i32, i32)
+    Put(BagKey, i32, Tag?)
+    /// What the plugin's own merchant sells now, and whether the player's told.
+    Sell(u64, List<Tag>, bool)
+    Hold(u64, i32)
+    Cooldown(u64, String, i32)
+    /// Recipes put in a player's book, or taken out of it.
+    Book(u64, List<String>, bool)
+    /// A criterion of an advancement granted a player or taken back: the player, the advancement's ID, the
+    /// criterion, whether it's granted, and when.
+    Advancement(u64, String, String, bool, i64)
+    /// An advancement a plugin loads while the server runs, with its JSON if the world keeps it, and the
+    /// whole ID of one it no longer keeps (CAL-2839).
+    Load(Shared<Advancement>, String?)
+    Unkeep(String)
+    /// A packet a call in the server scope sends, its ID and body: the plugin's place, the connection it's
+    /// for and the bytes. It's among these so that it goes in order with them (D2930).
+    Packet(u32, u64, Shared<List<u8>>)
+    /// An interception such a call switches: the plugin's place, the subscription, the connection or 0 for
+    /// every one, and whether it's on.
+    Catch(u32, u64, u64, bool)
+    /// What such a call says to a player on a channel plugins share: the plugin's place, the player, the
+    /// channel and the payload. And how the plugin has a channel open from now on.
+    Message(u32, u64, String, Shared<List<u8>>)
+    Channel(u32, String, ChannelUse)
+    /// A payload for a connection on a channel of the plugin's own.
+    Payload(u64, String, Shared<List<u8>>)
+}
+
+/// What the server reads for such a call while it runs.
+pub interface LentMenus {
+    fn menu(self, player: u64) -> MenuView?
+    fn slots(self, bag: BagKey) -> List<Tag?>?
+    fn property(self, player: u64, which: i32) -> i32
+    /// A number that grows each time a plugin's container changes, for one somebody has open.
+    fn revision(self, container: (u32, u64, i64)) -> i64?
+    /// How many ticks are left of the cooldown of a group of items.
+    fn cooldown(self, player: u64, group: String) -> i32
+    fn recipes(self) -> Shared<Recipes>?
+    /// The recipes in a player's book, by their whole IDs, in the order they came.
+    fn book(self, player: u64) -> List<String>?
+    fn advancements(self) -> Shared<Advancements>?
+    /// The advancement in its place `at` among `all`, as `advancement_read` gives it.
+    fn advancement(self, all: Shared<Advancements>, at: usize) -> Tag
+    /// The advancement `id`, a whole ID, that `json` is, as a data pack's file would be read. None where it
+    /// isn't one.
+    fn read_advancement(self, id: String, json: String) -> Advancement?
+    /// Whether the world keeps the advancement `id` for a plugin, which `kept_well` holds of.
+    fn keeps_advancement(self, id: String) -> bool
+    /// How far a player is with it.
+    fn progress(self, player: u64, at: usize) -> Progress?
+}
+
+/// Whether the advancement `id`, a whole ID, can have a file by that name in a data pack on every system,
+/// which stays in the pack's folder.
+pub fn kept_well(id: String) -> bool {
+    let (namespace, path) = id.split_once(":") else return false
+    if path.is_empty() { return false }
+    var parts = path.split("/")
+    parts.push(namespace)
+    return parts.all(|p| not p.is_empty() and p.len() <= 200 and p != "." and p != ".." and portable_name(p))
+}
+
+/// The upper slots of a menu type that's opened over a plugin's own slots, or `none` for one that
+/// can't be.
+pub fn sized(menu: String, given: usize) -> usize? {
+    let rows = match menu {
+        "minecraft:generic_9x1" => 9usize,
+        "minecraft:generic_9x2" => 18usize,
+        "minecraft:generic_9x3" | "minecraft:shulker_box" => 27usize,
+        "minecraft:generic_9x4" => 36usize,
+        "minecraft:generic_9x5" => 45usize,
+        "minecraft:generic_9x6" => 54usize,
+        "minecraft:generic_3x3" | "minecraft:crafter_3x3" => 9usize,
+        "minecraft:hopper" | "minecraft:brewing_stand" => 5usize,
+        "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" | "minecraft:anvil" | "minecraft:grindstone" | "minecraft:cartography_table" | "minecraft:merchant" => 3usize,
+        "minecraft:crafting" => 10usize,
+        "minecraft:enchantment" | "minecraft:stonecutter" => 2usize,
+        "minecraft:smithing" | "minecraft:loom" => 4usize,
+        "minecraft:beacon" | "minecraft:lectern" | "minecraft:jukebox" => 1usize,
+        _ => return none,
+    }
+    return some(rows.max(given.min(rows)))
+}
+
+/// Whether a menu of this type does its own work with only a player at it.
+pub fn works_alone(menu: String) -> bool {
+    return ["minecraft:crafting", "minecraft:enchantment", "minecraft:anvil", "minecraft:grindstone", "minecraft:smithing", "minecraft:loom", "minecraft:cartography_table", "minecraft:stonecutter"].any(|m| menu == m)
+}
+
+fn last_id(view: MenuView?) -> i32 {
+    return if let v = view { v.last_id } else { 0 }
+}
+
+/// The menu a player has after `ops`, where they had `now` before them.
+pub fn after_ops(now: MenuView?, player: u64, ops: List<MenuOp>) -> MenuView? {
+    var view = now.copy()
+    for op in ops {
+        match op {
+            MenuOp.Open(o) => if o.player == player {
+                let size = sized(o.menu, o.items.len()) ?? 0
+                var next = last_id(view) % 100 + 1
+                if let MenuSource.Station(_, rules) = o.source { if rules.id != 0 { next = rules.id } }
+                var made = MenuView { number: o.number, id: next, last_id: next, menu: o.menu.copy(), title: o.title.copy(), size: i32.wrap(size), slots: i32.wrap(size) + 36 }
+                match o.source {
+                    MenuSource.Bag(BagKey.Container(plugin, epoch, id)) => made.container = some((plugin, epoch, id)),
+                    MenuSource.Merchant(offers, _, _) => made.offers = offers.copy(),
+                    MenuSource.Bag(BagKey.Block(world, x, y, z)) => {
+                        made.world = world
+                        made.block = some((x, y, z))
+                    },
+                    MenuSource.Bag(BagKey.Entity(entity)) => made.entity = entity,
+                    MenuSource.Station(at, _) => made.block = at,
+                    _ => {},
+                }
+                view = some(made)
+            },
+            MenuOp.Close(who) => if who == player { view = some(MenuView { last_id: last_id(view) }) },
+            MenuOp.Leave(who) => if who == player {
+                let shown = if let v = view { v.number != 0 or v.left } else { false }
+                view = some(MenuView { last_id: last_id(view), left: shown })
+            },
+            MenuOp.Sell(who, offers, _) => if who == player {
+                if let v = mut view { v.offers = offers.copy() }
+            },
+            MenuOp.Title(who, title) => if who == player {
+                if let v = mut view { v.title = some(title.copy()) }
+            },
+            _ => {},
+        }
+    }
+    return view
+}
+
+/// The slots of `bag` after `ops`, where they were `now` before them.
+pub fn slots_after(now: List<Tag?>?, bag: BagKey, ops: List<MenuOp>) -> List<Tag?>? {
+    var slots = now.copy()
+    for op in ops {
+        match op {
+            MenuOp.Put(to, at, stack) => if slots_of(to) == slots_of(bag) {
+                if let all = mut slots {
+                    if at >= 0 and usize.wrap(at) < all.len() { all[usize.wrap(at)] = stack.copy() }
+                }
+            },
+            MenuOp.Open(o) => {
+                // A container has what it's opened with if nobody had it open before.
+                if o.source == MenuSource.Bag(bag) and slots == none { slots = some(o.items.copy()) }
+                if slots_of(bag) == BagKey.Menu(o.player) {
+                    // What a station starts with is in its first slots. The player's own come after,
+                    // which the call can read as their inventory.
+                    var fresh = o.items.copy()
+                    let size = (sized(o.menu, o.items.len()) ?? 0) + 37
+                    while fresh.len() < size { fresh.push(none) }
+                    slots = some(fresh)
+                }
+            },
+            _ => {},
+        }
+    }
+    return slots
+}
+
+/// A menu as `menu_info` gives it.
+pub fn view_tag(v: MenuView) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("number"), Tag.Long(v.number))
+    fields.insert(String("id"), Tag.Int(v.id))
+    fields.insert(String("last_id"), Tag.Int(v.last_id))
+    fields.insert(String("menu"), Tag.Str(v.menu.copy()))
+    fields.insert(String("size"), Tag.Int(v.size))
+    fields.insert(String("slots"), Tag.Int(v.slots))
+    if let t = v.title { fields.insert(String("title"), t.to_nbt()) }
+    if let (_, _, id) = v.container { fields.insert(String("container"), Tag.Long(id)) }
+    if let (x, y, z) = v.block { fields.insert(String("pos"), Tag.IntArray([x, y, z])) }
+    if v.world != 0 { fields.insert(String("world"), Tag.Long(i64.wrap(v.world))) }
+    if v.entity != 0 { fields.insert(String("entity"), Tag.Long(i64.wrap(v.entity))) }
+    if not v.of.is_empty() { fields.insert(String("of"), Tag.Str(v.of.copy())) }
+    if let typed = v.name { fields.insert(String("name"), Tag.Str(typed.copy())) }
+    if not v.offers.is_empty() { fields.insert(String("offers"), Tag.List(v.offers.copy())) }
+    return Tag.Compound(fields)
+}
+
+/// The place `inventory_find` and `menu_open` name with a compound: one of `player`, `ender_chest`,
+/// `menu`, `quiet_menu`, `entity`, `equipment`, `quiet_equipment` and `container` with a number, or a
+/// `block` with its `world`.
+pub fn bag_named(t: Tag, owner: (u32, u64)) -> BagKey? {
+    let Tag.Compound(m) = t else return none
+    if let Tag.IntArray(at) = m.find("block")?.copy() ?? Tag.End {
+        let Tag.Long(world) = m.find("world")?.copy() ?? Tag.End else return none
+        return if at.len() == 3 { some(BagKey.Block(u64.wrap(world), at[0], at[1], at[2])) } else { none }
+    }
+    for name in ["player", "ender_chest", "menu", "entity", "equipment", "quiet_equipment", "quiet_menu", "container"] {
+        let Tag.Long(n) = m.find(name)?.copy() ?? Tag.End else continue
+        let raw = u64.wrap(n)
+        return some(match name {
+            "player" => BagKey.Player(raw),
+            "ender_chest" => BagKey.Ender(raw),
+            "menu" => BagKey.Menu(raw),
+            "entity" => BagKey.Entity(raw),
+            "equipment" => BagKey.Gear(raw),
+            "quiet_equipment" => BagKey.QuietGear(raw),
+            "quiet_menu" => BagKey.QuietMenu(raw),
+            _ => BagKey.Container(owner.0, owner.1, n),
+        })
+    }
+    return none
+}
+
+/// Slots as one list, with an empty compound for each that's empty, and back.
+pub fn slots_tag(slots: List<Tag?>) -> Tag {
+    var out = List<Tag>()
+    for s in slots { out.push(s.copy() ?? Tag.Compound(JavaHashMap<String, Tag>())) }
+    return Tag.List(out)
+}

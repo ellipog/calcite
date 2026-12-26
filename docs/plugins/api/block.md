@@ -30,7 +30,7 @@ Result: `u32`. The runtime block-state ID.
 
 ## block_set
 
-Sets the block state at a position, as vanilla's `setBlock` does with `flags`, when the step that made the call ends, and only if the call succeeds: one that returns an error, faults or runs out of time sets nothing. A step's calls set their blocks in the order they made them, so neither the call nor the handlers after it in the step read them back. Returns `out_of_region` for another world or a position outside the calling region, `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is.
+Sets the block state at a position, as vanilla's `setBlock` does with `flags`, when the step that made the call ends, and only if the call succeeds: one that returns an error, faults or runs out of time sets nothing. A step's calls set their blocks in the order they made them, so neither the call nor the handlers after it in the step read them back. Returns `out_of_region` for another world or a position outside the calling region, `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, or past 262,144 in the `server` scope, and `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -351,5 +351,106 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
 | `state` | `u32` | The expected runtime block-state ID. |
+
+Returns 0 on success.
+
+## block_look
+
+The biome, the light, the redstone signals and the climate of a block, and whether a state could stay there. It's as the world is while the call runs, so what the call did to blocks isn't in it. Returns what `block_get` does where it can't read the block, and above and below the world too.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.27 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `state` | `u32` | The state `stands` is about. |
+
+Result: [`layout:BlockLook`](types.md#blocklook). What it's like.
+
+## block_act
+
+Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something else than what's here. Without `console`, `data` returns `denied` for the blocks `block_entity_nbt_merge` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.27 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `act` | `bytes` | An NBT compound whose `act` says what. `break` breaks it with the item `tool`, which can be left out, and leaves the fluid it held: with what it drops for the tool if `drop` is 1, its particles and sound if `effect` is, and its experience if `experience` is. `meal` uses bone meal on its side `face`: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. `tick`, `random_tick` and `fluid_tick` tick it. `data` gives its block entity all of the data `data` in place of what it has. `event` shows the level event `event` there, with `data` for it, or with the song of the music disc `record`. `biome` gives it the biome whose registry entry is `biome`. `work` has it do what it's for, by `what`: `ring` rings a bell on its side `face`, `play` and `stop` start and stop the disc in a jukebox, `eject` pops it out, `bloom` has a sculk catalyst spread `charge` of sculk, 32000 at most, from the place `at`, an int array of x, y and z, `shriek` has a sculk shrieker warn the player `by`, and `wobble` has a decorated pot wobble as when something goes in, or with `face` 1 as when nothing does. `by` is an entity's handle, and can be left out for a bell. `lid` holds the lid of a chest, barrel or shulker box open if `open` is 1, as if one more player had it open, and lets it go if it's 0. `neighbor` has it hear that the block next to it that was in the state `state` has changed. `place` has it do what it does as it's put in place of the state `state`. `placed` has it do what it does once it's been placed from the item `item`, which can be left out: set the other half of a bed or a door, or have a repeater look at its input. |
+
+Returns 0 on success.
+
+## block_drops
+
+What a block would drop if it were broken, without breaking it. What's left to chance is drawn anew each time. Returns what `block_get` does where it can't read the block, `budget_exceeded` for more than fits, and `bad_argument` for a state that isn't one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.27 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `state` | `u32` | The block's state. |
+| `how` | `bytes` | An NBT compound: `tool`, the item it's broken with, `entity`, the handle of who breaks it, and `data`, the block entity's data. Each can be left out, and the data is what's there then if the block is. |
+
+Result: `bytes`. An NBT compound whose `items` are the items.
+
+## block_outline
+
+The outline of a block state, as a player who looks at it sees it. `block_facts` has what there is to bump into.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The state. |
+| `x` | `i32` | The block's X, which moves some plants. |
+| `z` | `i32` | The block's Z. |
+
+Result: `bytes`. The lowest and highest corner of each of its boxes within the block, six little-endian `f64`s each.
+
+## block_update
+
+Does what setting the block that's there with `flags` would do, without setting it, when the step that made the call ends: the neighbors hear of the change, players who have the chunk are sent the block, and without `known_shape` the blocks around take their shape anew. Right after `block_set` set that block, it's that one that takes the flags on, so the block is set once with all of them, but the block it replaced doesn't do what it does as it goes. Returns what `block_set` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.27 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | What's done. |
 
 Returns 0 on success.

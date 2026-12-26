@@ -1,0 +1,135 @@
+module jrt.exemptions
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_uuid, uuid_tag}
+import jrt.classes.{EXEMPTIONS, EXEMPTIONS_ITERATOR, EXEMPTIONS_STORE}
+import jrt.data.{Data}
+import jrt.entities.{here}
+import jrt.iterators.{KEYS, bad_state, elements, no_element, table_has_next, table_iterator, table_next}
+import jrt.outside.{Uuid}
+import jrt.sets
+import jrt.table.{Table}
+import jrt.traits.{set_state, state_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{new_uuid}
+import std.nbt.{Tag}
+
+// `LivingEntity.getCollidableExemptions()`: whom an entity's rule of colliding goes the other way for. The
+// server has them, so each change of the set is told it.
+
+/// The place of whose a set is, and of the set and what it held in an iterator.
+const WHOSE: usize = 0
+const HELD: usize = 1
+
+// The sets there are, one for each entity that has been asked for its own.
+fn known_sets(vm: mut Vm) -> List<Ref> {
+    let store = vm.single(EXEMPTIONS_STORE)
+    let all = vm.peek_r(store, 0)
+    if all == NULL { return [] }
+    return if let ok(xs) = elements(mut vm, all) { xs } else { [] }
+}
+
+//@ org/bukkit/entity/LivingEntity.getCollidableExemptions()Ljava/util/Set;
+pub fn exemptions(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var kept: List<Ref> = []
+    var set = NULL
+    for one in known_sets(mut vm) {
+        let whose = vm.peek_r(one, WHOSE)
+        if whose == this { set = one } else if (try here(mut vm, whose)) != none { kept.push(one) }
+    }
+    if set == NULL {
+        set = vm.new_with(EXEMPTIONS, Data.Table(Table.new(false, -1)))
+        vm.put_r(set, WHOSE, this)
+    }
+    kept.push(set)
+    let all = vm.new_list(kept)
+    let store = vm.single(EXEMPTIONS_STORE)
+    vm.put_r(store, 0, all)
+    // Another plugin may have changed them.
+    if let Tag.List(now) = (try state_of(mut vm, this, "exempt")) ?? Tag.End {
+        try sets.clear(mut vm, set)
+        for t in now {
+            if let id = tag_uuid(t) {
+                let o = new_uuid(mut vm, id)
+                _ = try sets.add(mut vm, set, o)
+            }
+        }
+    }
+    return set
+}
+
+fn held(vm: mut Vm, set: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    let it = table_iterator(mut vm, set, KEYS)
+    while table_has_next(vm, it) { out.push(try table_next(mut vm, it)) }
+    return out
+}
+
+// Tells the server whom the set has now.
+fn tell(vm: mut Vm, this: Ref) ! Thrown {
+    var all: List<Tag> = []
+    for o in try held(mut vm, this) { if o != NULL { all.push(uuid_tag(Uuid { most: try vm.get_l(o, 0), least: try vm.get_l(o, 1) })) } }
+    let whose = vm.peek_r(this, WHOSE)
+    try set_state(mut vm, whose, "exempt", Tag.List(all))
+}
+
+//@ calcite/Exemptions.add(Ljava/lang/Object;)Z
+pub fn add(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let is_new = try sets.add(mut vm, this, x)
+    if is_new { try tell(mut vm, this) }
+    return is_new
+}
+
+//@ calcite/Exemptions.remove(Ljava/lang/Object;)Z
+pub fn remove(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let was_there = try sets.remove(mut vm, this, x)
+    if was_there { try tell(mut vm, this) }
+    return was_there
+}
+
+//@ calcite/Exemptions.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try sets.clear(mut vm, this)
+    try tell(mut vm, this)
+}
+
+//@ calcite/Exemptions.iterator()Ljava/util/Iterator;
+pub fn iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let o = vm.new_object(EXEMPTIONS_ITERATOR)
+    let now = try held(mut vm, this)
+    let list = vm.new_list(now)
+    vm.put_r(o, WHOSE, this)
+    vm.put_r(o, HELD, list)
+    return o
+}
+
+//@ calcite/ExemptionsIterator.hasNext()Z
+pub fn has_next(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let had = try vm.get_r(this, HELD)
+    let all = try elements(mut vm, had)
+    return usize.wrap(vm.peek_i(this, 0)) < all.len()
+}
+
+//@ calcite/ExemptionsIterator.next()Ljava/lang/Object;
+pub fn next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, HELD)
+    let all = try elements(mut vm, had)
+    let at = vm.peek_i(this, 0)
+    if usize.wrap(at) >= all.len() { fail no_element(mut vm) }
+    vm.put_i(this, 0, at + 1)
+    vm.put_i(this, 1, 1)
+    return all[usize.wrap(at)]
+}
+
+//@ calcite/ExemptionsIterator.remove()V
+pub fn drop_last(vm: mut Vm, this: Ref) ! Thrown {
+    let had = try vm.get_r(this, HELD)
+    let all = try elements(mut vm, had)
+    if vm.peek_i(this, 1) == 0 { fail bad_state(mut vm) }
+    vm.put_i(this, 1, 0)
+    let set = vm.peek_r(this, WHOSE)
+    let last = all[usize.wrap(vm.peek_i(this, 0) - 1)]
+    _ = try remove(mut vm, set, last)
+}

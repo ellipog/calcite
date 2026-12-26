@@ -1,0 +1,82 @@
+module jrt.minecraft_block_packets
+
+import jrt.base.{Ref, Thrown}
+import jrt.boxes.{short_value}
+import jrt.classes.{MINECRAFT_BLOCK_STATE}
+import jrt.component.{each}
+import jrt.minecraft_blocks.{NUMBER, state_ref}
+import jrt.minecraft_packets.{Body, Reader, body_in, fill}
+import jrt.minecraft_places.{new_block_pos, pos_from_long, pos_long, pos_of}
+import jrt.packet_ids as packets
+import jrt.vm.{Vm}
+
+// The packets that tell a client of blocks: one alone, or those of a section that changed at once. Plugins
+// send them for blocks only some players are to see, and change what the server sends of those.
+
+/// The number a packet has for a state.
+fn number_of(vm: Vm, state: Ref) -> i32 ! Thrown {
+    try vm.not_null(state)
+    return vm.peek_i(try vm.cast(state, MINECRAFT_BLOCK_STATE), NUMBER)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundBlockUpdatePacket.<init>(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V
+pub fn new_block_update(vm: mut Vm, this: Ref, at: Ref, state: Ref) ! Thrown {
+    var body = Body {}
+    body.long(u64.wrap(try pos_long(vm, at)))
+    body.varint(try number_of(vm, state))
+    fill(mut vm, this, packets.CLIENTBOUND_BLOCK_UPDATE, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundBlockUpdatePacket.getPos()Lnet/minecraft/core/BlockPos;
+pub fn block_at(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    return pos_from_long(mut vm, i64.wrap(r.long()))
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundBlockUpdatePacket.getBlockState()Lnet/minecraft/world/level/block/state/BlockState;
+pub fn block_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    _ = r.long()
+    return state_ref(mut vm, r.varint())
+}
+
+// A section goes as one long, X in its 22 highest bits, then Z in as many, then Y.
+fn section_long(x: i32, y: i32, z: i32) -> u64 {
+    return u64.wrap((i64(x) & 0x3FFFFF) << 42 | (i64(z) & 0x3FFFFF) << 20 | (i64(y) & 0xFFFFF))
+}
+
+/// Those of `states` at `places` in the section, one for each in the set's order.
+//@ net/minecraft/network/protocol/game/ClientboundSectionBlocksUpdatePacket.<init>(Lnet/minecraft/core/SectionPos;Lit/unimi/dsi/fastutil/shorts/ShortSet;[Lnet/minecraft/world/level/block/state/BlockState;)V
+pub fn new_section_update(vm: mut Vm, this: Ref, section: Ref, places: Ref, states: Ref) ! Thrown {
+    try vm.not_null(section)
+    try vm.not_null(places)
+    let (x, y, z) = pos_of(vm, section)
+    let all = try each(mut vm, places)
+    var body = Body {}
+    body.long(section_long(x, y, z))
+    body.varint(i32.wrap(all.len()))
+    for (n, place) in all.enumerate() {
+        let at = u64.wrap(i64(try short_value(vm, place)) & 4095)
+        let number = try number_of(vm, try vm.load_r(states, i32.wrap(n)))
+        body.varlong(u64.wrap(i64(number)) << 12 | at)
+    }
+    fill(mut vm, this, packets.CLIENTBOUND_SECTION_BLOCKS_UPDATE, body)
+}
+
+/// Gives each block with its place in the world and its state.
+//@ net/minecraft/network/protocol/game/ClientboundSectionBlocksUpdatePacket.runUpdates(Ljava/util/function/BiConsumer;)V
+pub fn run_updates(vm: mut Vm, this: Ref, taker: Ref) ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    let section = i64.wrap(r.long())
+    let (x, y, z) = (i32.wrap(section >> 42), i32.wrap(section << 44 >> 44), i32.wrap(section << 22 >> 42))
+    for _ in 0..r.varint() {
+        let one = r.varlong()
+        if r.is_over {
+            return
+        }
+        let place = i32.wrap(one & 4095)
+        let at = new_block_pos(mut vm, x * 16 + (place >> 8), y * 16 + (place & 15), z * 16 + (place >> 4 & 15))
+        let state = state_ref(mut vm, i32.wrap(one >> 12))
+        try (vm.hooks.accept_two)(mut vm, taker, at, state)
+    }
+}

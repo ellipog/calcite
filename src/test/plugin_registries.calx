@@ -9,16 +9,17 @@ module test.plugin_registries
 
 import chat.component.{Component}
 import nbt.snbt.{parse, parse_compound}
-import nbt.tag.{Tag}
-import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, STATUS_BUDGET_EXCEEDED}
+import nbt.tag.{Accounter, Tag, read_any}
+import pack.data.{Data, Place}
+import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, SCOPE_GLOBAL, STATUS_BUDGET_EXCEEDED}
 import plugin.host.{Bindings, HostBox, collect_effects}
-import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MAP_DECORATION_TYPE, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, REGISTRY_MAP_DECORATION_TYPE}
 import plugin.registries.{Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
 import plugin.value_codec.{Codec}
 import protocol.wire.{Reader, Writer}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
-import registry.registry.{Registry}
+import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.chunk.{ChunkData, ChunkFormat}
@@ -347,6 +348,90 @@ fn vanilla_names(regs: Registries) {
     yes(effects.load!.custom.custom_count(REGISTRY_ENCHANTMENT) == 1, "only the new name is registered")
 }
 
+// What a plugin reads of the registries by their names (CAL-2835): the IDs in one and its tags, a
+// data pack's entry as its file has it, with what clients aren't sent, and a plugin's own.
+fn by_name() {
+    var regs = registries()
+    var kinds = Registry.new(Identifier { namespace: "minecraft", path: "enchantment" }, true)
+    kinds.add(Identifier { namespace: "pack", path: "keen" }, some(1))
+    kinds.contents.push(def("\{weight: 7, max_level: 3\}"))
+    kinds.add(Identifier { namespace: "pack", path: "dull" }, some(1))
+    kinds.contents.push(def("\{weight: 1\}"))
+    kinds.full.push(List<u8>())
+    kinds.full.push(def("\{weight: 1, hidden: 1b\}"))
+    kinds.tags.push(RegistryTag { name: Identifier { namespace: "pack", path: "sharp" }, values: [1, 0] })
+    regs.synced.push(kinds)
+    var towers = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/structure" }, true)
+    towers.add(Identifier { namespace: "pack", path: "tower" }, some(1))
+    towers.full.push(def("\{type: \"minecraft:stronghold\", terrain_adaptation: \"bury\"\}"))
+    regs.world.push(towers)
+    var noises = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/noise" }, true)
+    noises.add(Identifier { namespace: "pack", path: "hum" }, some(1))
+    regs.world.push(noises)
+    var trees = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/placed_feature" }, true)
+    trees.add(Identifier { namespace: "pack", path: "tall/oak" }, some(1))
+    regs.world.push(trees)
+    var custom = PluginRegistries.of(regs, STATE_COUNT)
+    let (its_status, _) = custom.register(7, "testmod", REGISTRY_ENCHANTMENT, "spin", def("\{weight: 2\}"))
+    yes(its_status == STATUS_OK, "a plugin's own: {custom.last_error}")
+    custom.freeze()
+    var bound = Bindings.empty(some(Shared(regs)))
+    bound.custom = Shared(custom)
+    bound.world_files = some(Shared(Data.new([], [
+        (String("data/pack/worldgen/noise/hum.json"), Place.Bytes("0.5".to_bytes())),
+        (String("data/pack/worldgen/placed_feature/tall/oak.json"), Place.Bytes("\{\"feature\": \"minecraft:oak\", \"placement\": []\}".to_bytes())),
+        (String("data/pack/worldgen/placed_feature/gone.json"), Place.Bytes("\{\}".to_bytes())),
+    ])))
+
+    var h = HostBox.new(String("demo"), 0u64, FEATURES_ALL)
+    let state = h.attach(bound)
+    let ctx = h.begin(SCOPE_GLOBAL, false, [])
+    var host = h.wasm_host()
+    var out = List<u8>()
+    yes(host.registry_names(ctx, "minecraft:enchantment", false, mut out) == STATUS_OK, "the enchantments")
+    check(told(out), "[\"pack:keen\",\"pack:dull\",\"testmod:spin\"]", "the enchantments")
+    yes(host.registry_names(ctx, "enchantment", true, mut out) == STATUS_OK, "their tags")
+    check(told(out), "[\"pack:sharp\"]", "their tags")
+    yes(host.registry_names(ctx, "fluid", false, mut out) == STATUS_OK and told(out).contains("\"minecraft:lava\""), "a registry of the game's own")
+    yes(host.registry_names(ctx, "minecraft:nothing", false, mut out) == STATUS_NOT_FOUND, "a registry there isn't")
+    yes(host.tag_entries(ctx, "minecraft:enchantment", "pack:sharp", mut out) == STATUS_OK, "a tag")
+    check(told(out), "[\"pack:dull\",\"pack:keen\"]", "a tag's entries")
+    yes(host.tag_entries(ctx, "minecraft:enchantment", "pack:blunt", mut out) == STATUS_NOT_FOUND, "a tag there isn't")
+    for (name, wanted) in [("pack:keen", "\{max_level: 3, weight: 7\}"), ("pack:dull", "\{hidden: 1b, weight: 1\}"), ("testmod:spin", "\{weight: 2\}")] {
+        yes(host.registry_read(ctx, "minecraft:enchantment", String(name), mut out) == STATUS_OK, "reading {name}")
+        check(told(out), wanted, name)
+    }
+    yes(host.registry_read(ctx, "minecraft:enchantment", "pack:gone", mut out) == STATUS_NOT_FOUND, "an entry there isn't")
+    yes(host.registry_read(ctx, "minecraft:item", "minecraft:stick", mut out) == STATUS_UNSUPPORTED, "an item, which no data pack defines")
+    yes(host.registry_read(ctx, "minecraft:mob_effect", "minecraft:strength", mut out) == STATUS_OK, "an effect")
+    let strength = told(out)
+    yes(strength.contains("minecraft:attack_damage") and strength.contains("add_value") and strength.contains("category: \"beneficial\""), "an effect: {strength}")
+    yes(host.registry_read(ctx, "mob_effect", "minecraft:nausea", mut out) == STATUS_OK and told(out).contains("attribute_modifiers: []"), "one that changes no attribute: {told(out)}")
+    yes(host.registry_read(ctx, "minecraft:worldgen/structure", "pack:tower", mut out) == STATUS_OK, "a structure")
+    check(told(out), "\{terrain_adaptation: \"bury\", type: \"minecraft:stronghold\"\}", "a structure")
+    // What the server has only the names of is read from the files the world generates from (CAL-2839).
+    yes(host.registry_read(ctx, "minecraft:worldgen/placed_feature", "pack:tall/oak", mut out) == STATUS_OK, "a placed feature")
+    check(told(out), "\{feature: \"minecraft:oak\", placement: []\}", "a placed feature")
+    yes(host.registry_read(ctx, "worldgen/placed_feature", "pack:gone", mut out) == STATUS_NOT_FOUND, "a file of an entry there isn't")
+    yes(host.registry_read(ctx, "minecraft:worldgen/noise", "pack:hum", mut out) == STATUS_UNSUPPORTED, "one whose file is a number")
+    _ = collect_effects(state, true)
+    h.end()
+}
+
+// The NBT `bytes` hold, its keys in order.
+fn told(bytes: List<u8>) -> String {
+    var at = 0usize
+    var limit = Accounter.unlimited()
+    let tag = read_any(bytes, mut at, mut limit)!
+    if let Tag.Compound(m) = tag {
+        var keys = List<String>()
+        for (k, v) in m { keys.push("{k}: {v.to_snbt()}") }
+        keys.sort()
+        return "\{{keys.join(", ")}\}"
+    }
+    return tag.to_snbt()
+}
+
 fn append_reload(regs: Registries) {
     let block: str = "\{template: \"minecraft:stone\"\}"
     let properties = def(String("\{properties: \{lit: [\"false\", \"true\"]\}\}"))
@@ -528,6 +613,7 @@ pub fn main() {
     vanilla_names(regs)
     vanilla_paths(regs)
     append_reload(regs)
+    by_name()
     append_item_registries(regs)
     item_default_components(regs)
     vanilla_item_components(regs)

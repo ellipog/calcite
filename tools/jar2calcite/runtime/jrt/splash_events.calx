@@ -1,0 +1,301 @@
+module jrt.splash_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{Unborn, merged, place_tags, tag_of}
+import jrt.boxes.{double_value}
+import jrt.classes.{HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, LINGERING_POTION_SPLASH_EVENT, LINKED_HASH_SET, POTION_SPLASH_EVENT, WATER_BOTTLE_SPLASH_EVENT}
+import jrt.entities.{info}
+import jrt.entity_events.{entity_in, put_struck}
+import jrt.entity_host.{raw_of, saved}
+import jrt.events.{is_heard, new_event}
+import jrt.falling.{add_entity}
+import jrt.game.{log_thrown}
+import jrt.happenings.{Happening, Reply}
+import jrt.ids.{random_uuid}
+import jrt.lists.{unmodifiable_collection}
+import jrt.maps.{key_set}
+import jrt.object.{box_double, new_table, table_entries, table_get, table_put, table_remove}
+import jrt.outside.{Place, Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, uuid_of}
+import jrt.vm.{Vm}
+import jrt.world_entities.{tell_coming}
+import std.nbt.{Tag}
+
+// Thrown potions that break.
+
+const AFFECTED: usize = 5
+const TO_REHYDRATE: usize = 6
+const TO_EXTINGUISH: usize = 7
+
+/// Paper has one of these for the water first, whatever the potion, which goes to those who listen to
+/// the other one too. Then there's the one for the effects, or for the cloud.
+//@on potion_splash org/bukkit/event/entity/PotionSplashEvent io/papermc/paper/event/entity/WaterBottleSplashEvent org/bukkit/event/entity/LingeringPotionSplashEvent
+pub fn splashed(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let potion = entity_in(mut vm, e, "entity")
+    let is_refused = reply.cancelled ?? e.is_cancelled
+    if potion == NULL {
+        return
+    }
+    let is_heard_at_all = is_heard(mut vm, POTION_SPLASH_EVENT)
+    if is_heard_at_all and not is_refused {
+        wet(mut vm, e, potion, mut reply)
+    }
+    let cloud = entity_in(mut vm, e, "cloud")
+    if cloud != NULL {
+        if not leaves_cloud(mut vm, e, potion, cloud) {
+            reply.cancel()
+        }
+        return
+    }
+    if is_refused {
+        return
+    }
+    if e.flag("lingering") {
+        if is_heard(mut vm, LINGERING_POTION_SPLASH_EVENT) {
+            leave_empty(mut vm, e, potion)
+        }
+        return
+    }
+    if not is_heard_at_all {
+        return
+    }
+    var strengths: List<f64> = []
+    if let List(all) = e.tag("strengths") ?? Tag.End {
+        for t in all {
+            strengths.push(if let Double(v) = t { v } else { 0.0 })
+        }
+    }
+    let whom = e.entities(vm, "targets")
+    var reached: List<(Ref, f64)> = []
+    for i in 0..whom.len().min(strengths.len()) {
+        let one = entity_ref(mut vm, whom[i])
+        if one != NULL {
+            reached.push((one, strengths[i]))
+        }
+    }
+    let event = splash(mut vm, e, POTION_SPLASH_EVENT, potion)
+    let table = strengths_of(mut vm, reached)
+    vm.put_r(event, AFFECTED, table)
+    let is_off = tell(mut vm, event)
+    let now = if is_off { List<(Ref, f64)>() } else { left_in(vm, event) }
+    // The map has an order of its own, which isn't a change.
+    if now.len() == reached.len() and now.all(|p| reached.contains(p)) {
+        return
+    }
+    var targets = List<Tag>()
+    var scales = List<Tag>()
+    for (one, scale) in now {
+        if let raw = handle(vm, one) {
+            targets.push(raw)
+            scales.push(Tag.Double(scale))
+        }
+    }
+    reply.set("targets", Tag.List(targets))
+    reply.set("strengths", Tag.List(scales))
+}
+
+// Tells of the cloud a lingering potion leaves. Whether it's to come: one without any effects does only
+// where a listener says so.
+fn leaves_cloud(vm: mut Vm, e: Happening, potion: Ref, cloud: Ref) -> bool {
+    let event = splash(mut vm, e, LINGERING_POTION_SPLASH_EVENT, potion)
+    vm.put_r(event, AFFECTED, cloud)
+    let is_stopped = if let ok(who) = uuid_of(vm, cloud) { tell_coming(mut vm, who, event) } else { tell(mut vm, event) }
+    return not is_stopped and (vm.peek_i(event, 2) != 0 or not is_empty(vm, cloud))
+}
+
+// The server makes no cloud of a potion without effects, such as water, but listeners hear of one.
+fn leave_empty(vm: mut Vm, e: Happening, potion: Ref) {
+    let ok(thrown) = uuid_of(vm, potion) else return
+    let ok(found) = info(mut vm, potion) else return
+    let there = found else return
+    let place = there.place.copy()
+    let id = random_uuid(mut vm)
+    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    let (pos, turn) = place_tags(Place { world: place.world.copy(), x: place.x, y: place.y, z: place.z, yaw: 0.0, pitch: 0.0 })
+    var tag = merged(tag_of("Pos", pos), tag_of("Rotation", turn))
+    for (key, value) in [("Radius", Tag.Float(3.0)), ("RadiusOnUse", Tag.Float(-0.5)), ("RadiusPerTick", Tag.Float(-0.005)), ("Duration", Tag.Int(600)), ("WaitTime", Tag.Int(10)), ("ReapplicationDelay", Tag.Int(20))] {
+        tag = merged(tag, tag_of(key, value.copy()))
+    }
+    if let contents = saved(vm.host, thrown, "Item.components.minecraft:potion_contents") {
+        tag = merged(tag, tag_of("potion_contents", contents))
+    }
+    if let owner = saved(vm.host, thrown, "Owner") {
+        tag = merged(tag, tag_of("Owner", owner))
+    }
+    vm.host.unborn.push(Unborn { id: who, kind: "minecraft:area_effect_cloud", world: place.world.copy(), tag: tag })
+    let cloud = entity_ref(mut vm, who)
+    if leaves_cloud(mut vm, e, potion, cloud) {
+        if let err(why) = add_entity(mut vm, NULL, cloud) {
+            log_thrown(mut vm, "ERROR", "Could not leave a cloud", why)
+        }
+        return
+    }
+    if let i = vm.host.unborn.position(|u| u.id == who) {
+        _ = vm.host.unborn.swap_remove(i)
+    }
+}
+
+// What water does: it hurts some, puts others out and gives axolotls air.
+fn wet(vm: mut Vm, e: Happening, potion: Ref, reply: mut Reply) {
+    let event = splash(mut vm, e, WATER_BOTTLE_SPLASH_EVENT, potion)
+    let hurt = refs(mut vm, e, "hurt")
+    let table = strengths_of(mut vm, hurt.map(|one| (one, 1.0)))
+    vm.put_r(event, AFFECTED, table)
+    let others = [("refreshed", TO_REHYDRATE), ("put_out", TO_EXTINGUISH)]
+    var before: List<List<Ref>> = []
+    for (name, at) in others {
+        let those = refs(mut vm, e, name)
+        let set = set_of(mut vm, those)
+        vm.put_r(event, at, set)
+        before.push(those)
+    }
+    let is_off = tell(mut vm, event)
+    let now = if is_off { List<Ref>() } else { left_in(vm, event).map(|p| p.0) }
+    if now.len() != hurt.len() or not now.all(|one| hurt.contains(one)) {
+        reply.set("hurt", handles(vm, now))
+    }
+    for i in 0..others.len() {
+        let (name, at) = others[i]
+        let left = if is_off { List<Ref>() } else if let ok(all) = table_entries(vm, vm.peek_r(event, at)) { all.map(|p| p.0) } else { List<Ref>() }
+        if left != before[i] {
+            reply.set(name, handles(vm, left))
+        }
+    }
+}
+
+// An event of `class` about the potion, with what it hit.
+fn splash(vm: mut Vm, e: Happening, class: i32, potion: Ref) -> Ref {
+    let event = new_event(mut vm, class, potion)
+    let hit = entity_in(mut vm, e, "hit")
+    put_struck(mut vm, e, event, hit)
+    return event
+}
+
+// Those a field names that are there.
+fn refs(vm: mut Vm, e: Happening, name: str) -> List<Ref> {
+    var out: List<Ref> = []
+    for who in e.entities(vm, name) {
+        let one = entity_ref(mut vm, who)
+        if one != NULL {
+            out.push(one)
+        }
+    }
+    return out
+}
+
+fn handle(vm: Vm, entity: Ref) -> Tag? {
+    if entity == NULL {
+        return none
+    }
+    let ok(who) = uuid_of(vm, entity) else return none
+    return if let raw = raw_of(vm.host, who) { some(Tag.Long(i64.wrap(raw))) } else { none }
+}
+
+fn handles(vm: Vm, those: List<Ref>) -> Tag {
+    var out = List<Tag>()
+    for one in those {
+        if let raw = handle(vm, one) {
+            out.push(raw)
+        }
+    }
+    return Tag.List(out)
+}
+
+fn set_of(vm: mut Vm, those: List<Ref>) -> Ref {
+    let set = new_table(mut vm, LINKED_HASH_SET, true)
+    for one in those {
+        if let err(_) = table_put(mut vm, set, one, NULL) {
+            break
+        }
+    }
+    return set
+}
+
+// A `HashMap`, as Paper has it, so whom a plugin finds in it first goes by their UUIDs.
+fn strengths_of(vm: mut Vm, reached: List<(Ref, f64)>) -> Ref {
+    let table = new_table(mut vm, HASH_MAP, false)
+    for (one, scale) in reached {
+        let strength = box_double(mut vm, scale)
+        if let err(_) = table_put(mut vm, table, one, strength) {
+            break
+        }
+    }
+    return table
+}
+
+// Whom the event has now, and how strongly. A plugin that made the event may have given a map of its own.
+fn left_in(vm: Vm, event: Ref) -> List<(Ref, f64)> {
+    let ok(all) = table_entries(vm, vm.peek_r(event, AFFECTED)) else return []
+    return all.map(|p| (p.0, if let ok(scale) = double_value(vm, p.1) { scale } else { 0.0 }))
+}
+
+// Whether the cloud has no effects, neither its potion's nor its own.
+fn is_empty(vm: Vm, cloud: Ref) -> bool {
+    let ok(who) = uuid_of(vm, cloud) else return true
+    let Compound(contents) = saved(vm.host, who, "potion_contents") ?? Tag.End else return true
+    if let own_ones = contents.find("custom_effects") {
+        if let List(all) = own_ones {
+            if not all.is_empty() {
+                return false
+            }
+        }
+    }
+    let potion = contents.find("potion") else return true
+    let String(name) = potion else return true
+    return name == "minecraft:water" or name == "minecraft:mundane" or name == "minecraft:thick" or name == "minecraft:awkward"
+}
+
+//@ org/bukkit/event/entity/PotionSplashEvent.getAffectedEntities()Ljava/util/Collection;
+pub fn affected(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try table_entries(vm, try vm.get_r(this, AFFECTED))
+    return vm.new_list(all.map(|p| p.0))
+}
+
+//@ io/papermc/paper/event/entity/WaterBottleSplashEvent.getToDamage()Ljava/util/Collection;
+pub fn to_damage(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let table = try vm.get_r(this, AFFECTED)
+    let keys = try key_set(mut vm, table)
+    return try unmodifiable_collection(mut vm, keys)
+}
+
+//@ org/bukkit/event/entity/PotionSplashEvent.getIntensity(Lorg/bukkit/entity/LivingEntity;)D
+pub fn intensity(vm: mut Vm, this: Ref, entity: Ref) -> f64 ! Thrown {
+    let table = try vm.get_r(this, AFFECTED)
+    let is = try table_get(mut vm, table, entity)
+    return if is == NULL { 0.0 } else { try double_value(vm, is) }
+}
+
+//@ org/bukkit/event/entity/PotionSplashEvent.setIntensity(Lorg/bukkit/entity/LivingEntity;D)V
+pub fn set_intensity(vm: mut Vm, this: Ref, entity: Ref, to: f64) ! Thrown {
+    let table = try vm.get_r(this, AFFECTED)
+    if entity == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "You must specify a valid entity.")
+    }
+    if to <= 0.0 {
+        _ = try table_remove(mut vm, table, entity)
+        return
+    }
+    let strength = box_double(mut vm, to.min(1.0))
+    _ = try table_put(mut vm, table, entity, strength)
+}
+
+//@ io/papermc/paper/event/entity/WaterBottleSplashEvent.damageAsWaterSensitive(Lorg/bukkit/entity/LivingEntity;)V
+pub fn damage_wet(vm: mut Vm, this: Ref, entity: Ref) ! Thrown {
+    let table = try vm.get_r(this, AFFECTED)
+    let strength = box_double(mut vm, 1.0)
+    _ = try table_put(mut vm, table, entity, strength)
+}
+
+//@ io/papermc/paper/event/entity/WaterBottleSplashEvent.doNotDamageAsWaterSensitive(Lorg/bukkit/entity/LivingEntity;)V
+pub fn spare_wet(vm: mut Vm, this: Ref, entity: Ref) ! Thrown {
+    let table = try vm.get_r(this, AFFECTED)
+    _ = try table_remove(mut vm, table, entity)
+}
+
+//@ io/papermc/paper/event/entity/WaterBottleSplashEvent.<init>(Lorg/bukkit/entity/ThrownPotion;Lorg/bukkit/entity/Entity;Lorg/bukkit/block/Block;Lorg/bukkit/block/BlockFace;Ljava/util/Map;Ljava/util/Set;Ljava/util/Set;)V
+pub fn new_water_splash(vm: mut Vm, this: Ref, potion: Ref, entity: Ref, block: Ref, face: Ref, affected_ones: Ref, rehydrate: Ref, extinguish: Ref) ! Thrown {
+    for (at, o) in [(1usize, potion), (2usize, entity), (3usize, block), (4usize, face), (AFFECTED, affected_ones), (TO_REHYDRATE, rehydrate), (TO_EXTINGUISH, extinguish)] {
+        try vm.set_r(this, at, o)
+    }
+}

@@ -1,0 +1,213 @@
+module jrt.number_streams
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, RANDOM_SOURCE}
+import jrt.lang.{next_down}
+import jrt.optionals.{has}
+import jrt.streams.{generate_doubles, generate_ints, generate_longs, limit, of_double_one, of_int_one, of_long_one, stream_of_ints}
+import jrt.vm.{Vm}
+
+// Streams of numbers that others than `jrt.streams` start: random ones, and the one in an `OptionalInt`.
+
+// `Random.ints` and the like. What they draw from is an object that's a supplier of all three kinds. refs: the
+// generator. prims: whether there are bounds, and the two, a double's as its bits. For `equiDoubles` the first is 2, and
+// then come the least step, how many there are, and the size of one.
+
+fn drawing(vm: mut Vm, random: Ref) -> Ref ! Thrown {
+    try vm.not_null(random)
+    let o = vm.new_object(RANDOM_SOURCE)
+    vm.put_r(o, 0, random)
+    return o
+}
+
+fn within(vm: mut Vm, random: Ref, low: i64, high: i64) -> Ref ! Thrown {
+    let o = try drawing(mut vm, random)
+    if low >= high {
+        fail out_of_order(mut vm)
+    }
+    vm.put_i(o, 0, 1)
+    vm.put_l(o, 1, low)
+    vm.put_l(o, 2, high)
+    return o
+}
+
+fn within_doubles(vm: mut Vm, random: Ref, low: f64, high: f64) -> Ref ! Thrown {
+    let o = try drawing(mut vm, random)
+    if not (low < high and high - low < f64.INFINITY) {
+        fail out_of_order(mut vm)
+    }
+    vm.put_i(o, 0, 1)
+    vm.put_d(o, 1, low)
+    vm.put_d(o, 2, high)
+    return o
+}
+
+fn out_of_order(vm: mut Vm) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be greater than origin")
+}
+
+fn check_size(vm: mut Vm, n: i64) ! Thrown {
+    if n < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "size must be non-negative")
+    }
+}
+
+//@ calcite/RandomSource.getAsInt()I
+pub fn draw_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let random = try vm.get_r(this, 0)
+    if vm.peek_i(this, 0) == 0 {
+        return try (vm.hooks.random_int)(mut vm, random)
+    }
+    let (low, high) = (vm.peek_i(this, 1), vm.peek_i(this, 2))
+    // What `Random` says of its streams would draw other numbers where there are 2, 4, 8 and so on to choose from. This
+    // is what it does.
+    return try (vm.hooks.random_int_in)(mut vm, random, low, high)
+}
+
+//@ calcite/RandomSource.getAsLong()J
+pub fn draw_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let random = try vm.get_r(this, 0)
+    if vm.peek_i(this, 0) == 0 {
+        return try (vm.hooks.random_long)(mut vm, random)
+    }
+    let (low, high) = (vm.peek_l(this, 1), vm.peek_l(this, 2))
+    return try (vm.hooks.random_long_in)(mut vm, random, low, high)
+}
+
+//@ calcite/RandomSource.getAsDouble()D
+pub fn draw_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let random = try vm.get_r(this, 0)
+    let kind = vm.peek_i(this, 0)
+    if kind == 0 {
+        return try (vm.hooks.random_double)(mut vm, random)
+    }
+    if kind == 2 {
+        let (first, many, size) = (vm.peek_l(this, 1), vm.peek_l(this, 2), vm.peek_d(this, 3))
+        return f64.nearest(first + try (vm.hooks.random_long_below)(mut vm, random, many)) * size
+    }
+    let (low, high) = (vm.peek_d(this, 1), vm.peek_d(this, 2))
+    return try (vm.hooks.random_double_in)(mut vm, random, low, high)
+}
+
+//@ java/util/random/RandomGenerator.equiDoubles(DDZZ)Ljava/util/stream/DoubleStream;
+pub fn even_doubles(vm: mut Vm, this: Ref, left: f64, right: f64, with_left: bool, with_right: bool) -> Ref ! Thrown {
+    let o = try drawing(mut vm, this)
+    let most = left.abs().max(right.abs())
+    // The distance from the double before the furthest one, which every double there is so many of.
+    let size = most - next_down(most)
+    let first = (left / size).ceil()
+    let last = (right / size).floor()
+    let from = if first * size == left and not with_left { first + 1.0 } else { first }
+    let to = if last * size == right and not with_right { last - 1.0 } else { last }
+    if not (left <= right and most.is_finite() and from <= to) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "the boundaries must be finite and the interval must not be empty")
+    }
+    vm.put_i(o, 0, 2)
+    vm.put_l(o, 1, i64.saturate(from))
+    vm.put_l(o, 2, i64.saturate(to - from) + 1)
+    vm.put_d(o, 3, size)
+    return try generate_doubles(mut vm, o)
+}
+
+//@ java/util/random/RandomGenerator.ints()Ljava/util/stream/IntStream;
+pub fn ints(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let from = try drawing(mut vm, this)
+    return try generate_ints(mut vm, from)
+}
+
+//@ java/util/random/RandomGenerator.ints(J)Ljava/util/stream/IntStream;
+pub fn some_ints(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    try check_size(mut vm, n)
+    let all = try ints(mut vm, this)
+    return try limit(mut vm, all, n)
+}
+
+//@ java/util/random/RandomGenerator.ints(II)Ljava/util/stream/IntStream;
+pub fn ints_within(vm: mut Vm, this: Ref, low: i32, high: i32) -> Ref ! Thrown {
+    let from = try within(mut vm, this, i64(low), i64(high))
+    return try generate_ints(mut vm, from)
+}
+
+//@ java/util/random/RandomGenerator.ints(JII)Ljava/util/stream/IntStream;
+pub fn some_ints_within(vm: mut Vm, this: Ref, n: i64, low: i32, high: i32) -> Ref ! Thrown {
+    try check_size(mut vm, n)
+    let all = try ints_within(mut vm, this, low, high)
+    return try limit(mut vm, all, n)
+}
+
+//@ java/util/random/RandomGenerator.longs()Ljava/util/stream/LongStream;
+pub fn longs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let from = try drawing(mut vm, this)
+    return try generate_longs(mut vm, from)
+}
+
+//@ java/util/random/RandomGenerator.longs(J)Ljava/util/stream/LongStream;
+pub fn some_longs(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    try check_size(mut vm, n)
+    let all = try longs(mut vm, this)
+    return try limit(mut vm, all, n)
+}
+
+//@ java/util/random/RandomGenerator.longs(JJ)Ljava/util/stream/LongStream;
+pub fn longs_within(vm: mut Vm, this: Ref, low: i64, high: i64) -> Ref ! Thrown {
+    let from = try within(mut vm, this, low, high)
+    return try generate_longs(mut vm, from)
+}
+
+//@ java/util/random/RandomGenerator.longs(JJJ)Ljava/util/stream/LongStream;
+pub fn some_longs_within(vm: mut Vm, this: Ref, n: i64, low: i64, high: i64) -> Ref ! Thrown {
+    try check_size(mut vm, n)
+    let all = try longs_within(mut vm, this, low, high)
+    return try limit(mut vm, all, n)
+}
+
+//@ java/util/random/RandomGenerator.doubles()Ljava/util/stream/DoubleStream;
+pub fn doubles(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let from = try drawing(mut vm, this)
+    return try generate_doubles(mut vm, from)
+}
+
+//@ java/util/random/RandomGenerator.doubles(J)Ljava/util/stream/DoubleStream;
+pub fn some_doubles(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    try check_size(mut vm, n)
+    let all = try doubles(mut vm, this)
+    return try limit(mut vm, all, n)
+}
+
+//@ java/util/random/RandomGenerator.doubles(DD)Ljava/util/stream/DoubleStream;
+pub fn doubles_within(vm: mut Vm, this: Ref, low: f64, high: f64) -> Ref ! Thrown {
+    let from = try within_doubles(mut vm, this, low, high)
+    return try generate_doubles(mut vm, from)
+}
+
+//@ java/util/random/RandomGenerator.doubles(JDD)Ljava/util/stream/DoubleStream;
+pub fn some_doubles_within(vm: mut Vm, this: Ref, n: i64, low: f64, high: f64) -> Ref ! Thrown {
+    try check_size(mut vm, n)
+    let all = try doubles_within(mut vm, this, low, high)
+    return try limit(mut vm, all, n)
+}
+
+//@ java/util/OptionalInt.stream()Ljava/util/stream/IntStream;
+pub fn optional_int(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not try has(vm, this) {
+        return stream_of_ints(mut vm, [])
+    }
+    let v = vm.peek_i(this, 1)
+    return of_int_one(mut vm, v)
+}
+
+//@ java/util/OptionalLong.stream()Ljava/util/stream/LongStream;
+pub fn optional_long(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let is_there = try has(vm, this)
+    let v = vm.peek_l(this, 1)
+    let one = of_long_one(mut vm, v)
+    return if is_there { one } else { try limit(mut vm, one, 0) }
+}
+
+//@ java/util/OptionalDouble.stream()Ljava/util/stream/DoubleStream;
+pub fn optional_double(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let is_there = try has(vm, this)
+    let v = vm.peek_d(this, 1)
+    let one = of_double_one(mut vm, v)
+    return if is_there { one } else { try limit(mut vm, one, 0) }
+}

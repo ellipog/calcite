@@ -1,0 +1,677 @@
+module jrt.http_server
+
+import jrt.addresses.{address_of, ip_text, new_socket}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{AUTH_FAILURE, AUTH_RETRY, AUTH_SUCCESS, BIND_EXCEPTION, BYTE_ARRAY, COPY_ON_WRITE_ARRAY_LIST, ERROR, HASH_MAP, FILTER_CHAIN, HTTP_CONNECTION, HTTP_CONTEXT_IMPL, HTTP_DISPATCHER, HTTP_SERVER_IMPL, HTTP_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NULL_POINTER_EXCEPTION, SERVER_SOCKET, THREAD}
+import jrt.copied.{init as new_copied}
+import jrt.data.{Data}
+import jrt.http_exchange.{ACTIVE, CHAIN, CONTEXT, DRAINS, HERE, IS_OVER, NOW, NUMBER, OUT, PEER, PRINCIPAL, Rest, SEEN, SERVER, SINCE, abort, drain, hang_up, has, new_exchange, pull, reason, send_headers, skip_bytes, waiting_bytes}
+import jrt.http_filters.{chain_init, chain_next}
+import jrt.http_head.{Head, read_head}
+import jrt.http_headers.{add as add_header, fix, get as get_header, header, new_headers, says}
+import jrt.iterators.{array_items, elements}
+import jrt.jobs.{NEVER, current, pause, uncaught, until}
+import jrt.live.{count as left_in}
+import jrt.net.{get_raw_path, new_uri}
+import jrt.server_sockets as ports
+import jrt.table.{Table}
+import jrt.threads.{thread_init_both, thread_start}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{CREATE_FRAME}
+
+// `com.sun.net.httpserver.HttpServer`: a port of the plugin's own (`jrt.server_sockets`) whose connections speak HTTP.
+//
+// `start` makes the thread `HTTP-Dispatcher`, as Java's does. It takes in what comes, reads each request's head, and gives
+// the exchange to the Executor, or handles it itself where there's none. Then one that waits, for a database say, holds up
+// all the others, as in Java. The limits are those Java's documentation gives as its defaults.
+
+// The server.
+const SOCKET: usize = 0
+const CONTEXTS: usize = 1
+const EXECUTOR: usize = 2
+const CONNECTIONS: usize = 3
+const RUNS: usize = 4
+const STATE: usize = 0
+
+const IS_BOUND: i32 = 1
+const IS_STARTED: i32 = 2
+const IS_STOPPING: i32 = 4
+const IS_STOPPED: i32 = 8
+const HAS_FAILED: i32 = 16
+
+// A context.
+const PATH: usize = 0
+const HANDLER: usize = 1
+const OF: usize = 2
+const ATTRIBUTES: usize = 3
+const FILTERS: usize = 4
+const AUTHENTICATOR: usize = 5
+
+/// How long a connection with nothing to do stays open, and how many of them do.
+const IDLE_NANOS: i64 = 30000000000
+const MOST_IDLE: usize = 200
+
+fn is(vm: Vm, server: Ref, bit: i32) -> bool {
+    return vm.peek_i(server, STATE) & bit != 0
+}
+
+fn becomes(vm: mut Vm, server: Ref, bit: i32) {
+    let was = vm.peek_i(server, STATE)
+    vm.put_i(server, STATE, was | bit)
+}
+
+fn wrong_state(vm: mut Vm, why: str) -> Thrown {
+    return vm.raise(ILLEGAL_STATE_EXCEPTION, why)
+}
+
+//@ com/sun/net/httpserver/HttpServer.<init>()V
+//@ com/sun/net/httpserver/HttpContext.<init>()V
+pub fn nothing(_this: Ref) {
+}
+
+fn new_server(vm: mut Vm) -> Ref {
+    let made = vm.new_object(HTTP_SERVER_IMPL)
+    let socket = vm.new_object(SERVER_SOCKET)
+    ports.init(mut vm, socket)
+    vm.put_r(made, SOCKET, socket)
+    let contexts = vm.new_list([])
+    vm.put_r(made, CONTEXTS, contexts)
+    let connections = vm.new_list([])
+    vm.put_r(made, CONNECTIONS, connections)
+    return made
+}
+
+//@ com/sun/net/httpserver/HttpServer.create()Lcom/sun/net/httpserver/HttpServer;
+pub fn create(vm: mut Vm) -> Ref {
+    return new_server(mut vm)
+}
+
+//@ com/sun/net/httpserver/HttpServer.create(Ljava/net/InetSocketAddress;I)Lcom/sun/net/httpserver/HttpServer;
+//~ pausable
+pub fn create_at(vm: mut Vm, address: Ref, backlog: i32) -> Ref ! Thrown {
+    return try create_with(mut vm, address, backlog, NULL, NULL, NULL)
+}
+
+// The one it's making is in its frame.
+//@ com/sun/net/httpserver/HttpServer.create(Ljava/net/InetSocketAddress;ILjava/lang/String;Lcom/sun/net/httpserver/HttpHandler;[Lcom/sun/net/httpserver/Filter;)Lcom/sun/net/httpserver/HttpServer;
+//~ pausable
+pub fn create_with(vm: mut Vm, address: Ref, backlog: i32, path: Ref, handler: Ref, filters: Ref) -> Ref ! Thrown {
+    var made = NULL
+    if let f = vm.back_to(CREATE_FRAME) {
+        made = f.refs[0]
+    } else {
+        made = new_server(mut vm)
+        if path != NULL or filters != NULL {
+            for filter in try array_items(vm, filters) {
+                try vm.not_null(filter)
+            }
+            let context = try create_context_with(mut vm, made, path, handler)
+            let list = vm.peek_r(context, FILTERS)
+            for filter in try array_items(vm, filters) {
+                _ = try (vm.hooks.add)(mut vm, list, filter)
+            }
+        }
+        if address == NULL {
+            return made
+        }
+    }
+    if let err(e) = bind(mut vm, made, address, backlog) {
+        fail vm.leave(e, CREATE_FRAME, [made], [])
+    }
+    return made
+}
+
+//@ sun/net/httpserver/HttpServerImpl.bind(Ljava/net/InetSocketAddress;I)V
+//~ pausable
+pub fn bind(vm: mut Vm, this: Ref, address: Ref, backlog: i32) ! Thrown {
+    if not vm.goes_on() {
+        try vm.not_null(this)
+        if is(vm, this, IS_BOUND) {
+            fail vm.raise(BIND_EXCEPTION, "HttpServer already bound")
+        }
+        if address == NULL {
+            fail vm.raise(NULL_POINTER_EXCEPTION, "null address")
+        }
+    }
+    let socket = vm.peek_r(this, SOCKET)
+    try ports.bind_with(mut vm, socket, address, backlog)
+    becomes(mut vm, this, IS_BOUND)
+}
+
+//@ sun/net/httpserver/HttpServerImpl.getAddress()Ljava/net/InetSocketAddress;
+pub fn get_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let socket = try vm.get_r(this, SOCKET)
+    let at = try ports.bound_to(mut vm, socket)
+    if at == NULL {
+        return NULL
+    }
+    // Every address there is, which a ServerSocket has in IPv4's words and this in IPv6's.
+    let address = vm.peek_r(at, 1)
+    if (try ip_text(vm, address)) == some(String("0.0.0.0")) {
+        let every = address_of(mut vm, "::")
+        vm.put_r(at, 1, every)
+    }
+    return at
+}
+
+//@ sun/net/httpserver/HttpServerImpl.setExecutor(Ljava/util/concurrent/Executor;)V
+pub fn set_executor(vm: mut Vm, this: Ref, executor: Ref) ! Thrown {
+    try vm.not_null(this)
+    if is(vm, this, IS_STARTED) {
+        fail wrong_state(mut vm, "server already started")
+    }
+    vm.put_r(this, EXECUTOR, executor)
+}
+
+//@ sun/net/httpserver/HttpServerImpl.getExecutor()Ljava/util/concurrent/Executor;
+pub fn get_executor(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, EXECUTOR)
+}
+
+//@ sun/net/httpserver/HttpServerImpl.start()V
+pub fn begin(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if not is(vm, this, IS_BOUND) or is(vm, this, IS_STARTED | IS_STOPPING) {
+        fail wrong_state(mut vm, "server in wrong state")
+    }
+    becomes(mut vm, this, IS_STARTED)
+    let work = vm.new_object(HTTP_DISPATCHER)
+    vm.put_r(work, 0, this)
+    let thread = vm.new_object(THREAD)
+    let name = vm.new_text("HTTP-Dispatcher")
+    try thread_init_both(mut vm, thread, work, name)
+    try thread_start(mut vm, thread)
+}
+
+fn is_quiet(vm: mut Vm, server: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(server, ACTIVE) <= 0
+}
+
+//@ sun/net/httpserver/HttpServerImpl.stop(I)V
+//~ pausable
+pub fn stop(vm: mut Vm, this: Ref, delay: i32) ! Thrown {
+    if not vm.goes_on() {
+        try vm.not_null(this)
+        if delay < 0 {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "negative delay parameter")
+        }
+        becomes(mut vm, this, IS_STOPPING)
+        let socket = vm.peek_r(this, SOCKET)
+        try ports.close(mut vm, socket)
+    }
+    if delay > 0 {
+        let ends = until(mut vm, i64(delay) * 1000000000)
+        _ = try pause(mut vm, Want { what: "a web server's last answers", check: is_quiet, on: this, until: ends, breaks: false })
+    }
+    becomes(mut vm, this, IS_STOPPED)
+    let all = vm.peek_r(this, CONNECTIONS)
+    for connection in try elements(mut vm, all) {
+        hang_up(mut vm, connection)
+    }
+    try (vm.hooks.clear)(mut vm, all)
+}
+
+// Contexts.
+
+//@ sun/net/httpserver/HttpServerImpl.createContext(Ljava/lang/String;)Lcom/sun/net/httpserver/HttpContext;
+pub fn create_context(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    return try new_context(mut vm, this, path, NULL)
+}
+
+//@ sun/net/httpserver/HttpServerImpl.createContext(Ljava/lang/String;Lcom/sun/net/httpserver/HttpHandler;)Lcom/sun/net/httpserver/HttpContext;
+pub fn create_context_with(vm: mut Vm, this: Ref, path: Ref, handler: Ref) -> Ref ! Thrown {
+    if handler == NULL or path == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null handler, or path parameter")
+    }
+    return try new_context(mut vm, this, path, handler)
+}
+
+fn new_context(vm: mut Vm, this: Ref, path: Ref, handler: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, CONTEXTS)
+    if path == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null path parameter")
+    }
+    let text = try vm.text(path)
+    if not text.starts_with("/") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal value for path or protocol")
+    }
+    if try context_at(mut vm, this, text) != NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "cannot add context to list")
+    }
+    let made = vm.new_object(HTTP_CONTEXT_IMPL)
+    vm.put_r(made, PATH, path)
+    vm.put_r(made, HANDLER, handler)
+    vm.put_r(made, OF, this)
+    let attributes = vm.new_with(HASH_MAP, Data.Table(Table.new(false, -1)))
+    vm.put_r(made, ATTRIBUTES, attributes)
+    let filters = vm.new_object(COPY_ON_WRITE_ARRAY_LIST)
+    new_copied(mut vm, filters)
+    vm.put_r(made, FILTERS, filters)
+    _ = try (vm.hooks.add)(mut vm, all, made)
+    return made
+}
+
+fn context_at(vm: mut Vm, this: Ref, path: String) -> Ref ! Thrown {
+    let all = vm.peek_r(this, CONTEXTS)
+    for context in try elements(mut vm, all) {
+        if (try vm.text(vm.peek_r(context, PATH))) == path {
+            return context
+        }
+    }
+    return NULL
+}
+
+//@ sun/net/httpserver/HttpServerImpl.removeContext(Ljava/lang/String;)V
+pub fn remove_path(vm: mut Vm, this: Ref, path: Ref) ! Thrown {
+    try vm.not_null(this)
+    if path == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null path parameter")
+    }
+    let text = try vm.text(path)
+    let context = try context_at(mut vm, this, text)
+    try remove_context(mut vm, this, context)
+}
+
+//@ sun/net/httpserver/HttpServerImpl.removeContext(Lcom/sun/net/httpserver/HttpContext;)V
+pub fn remove_given(vm: mut Vm, this: Ref, context: Ref) ! Thrown {
+    try vm.not_null(this)
+    if context == NULL or not vm.is_a(context, HTTP_CONTEXT_IMPL) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "wrong HttpContext type")
+    }
+    try remove_context(mut vm, this, context)
+}
+
+fn remove_context(vm: mut Vm, this: Ref, context: Ref) ! Thrown {
+    let all = vm.peek_r(this, CONTEXTS)
+    if context == NULL or (try (vm.hooks.remove)(mut vm, all, context)) == 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "cannot remove element from list")
+    }
+}
+
+//@ sun/net/httpserver/HttpContextImpl.getPath()Ljava/lang/String;
+pub fn context_path(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PATH)
+}
+
+//@ sun/net/httpserver/HttpContextImpl.getHandler()Lcom/sun/net/httpserver/HttpHandler;
+pub fn context_handler(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HANDLER)
+}
+
+//@ sun/net/httpserver/HttpContextImpl.setHandler(Lcom/sun/net/httpserver/HttpHandler;)V
+pub fn set_handler(vm: mut Vm, this: Ref, handler: Ref) ! Thrown {
+    let had = try vm.get_r(this, HANDLER)
+    if handler == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Null handler parameter")
+    }
+    if had != NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "handler already set")
+    }
+    vm.put_r(this, HANDLER, handler)
+}
+
+//@ sun/net/httpserver/HttpContextImpl.getServer()Lcom/sun/net/httpserver/HttpServer;
+pub fn context_server(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OF)
+}
+
+//@ sun/net/httpserver/HttpContextImpl.getAttributes()Ljava/util/Map;
+pub fn context_attributes(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ATTRIBUTES)
+}
+
+//@ sun/net/httpserver/HttpContextImpl.getFilters()Ljava/util/List;
+pub fn context_filters(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FILTERS)
+}
+
+//@ sun/net/httpserver/HttpContextImpl.getAuthenticator()Lcom/sun/net/httpserver/Authenticator;
+pub fn context_authenticator(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, AUTHENTICATOR)
+}
+
+//@ sun/net/httpserver/HttpContextImpl.setAuthenticator(Lcom/sun/net/httpserver/Authenticator;)Lcom/sun/net/httpserver/Authenticator;
+pub fn set_authenticator(vm: mut Vm, this: Ref, given: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, AUTHENTICATOR)
+    vm.put_r(this, AUTHENTICATOR, given)
+    return had
+}
+
+// The context for a path: the one whose own is the longest that it begins with.
+fn context_for(vm: mut Vm, server: Ref, path: String) -> Ref ! Thrown {
+    var best = NULL
+    var most = 0usize
+    let all = vm.peek_r(server, CONTEXTS)
+    for context in try elements(mut vm, all) {
+        let its = try vm.text(vm.peek_r(context, PATH))
+        if path.starts_with(its) and its.len() > most {
+            best = context
+            most = its.len()
+        }
+    }
+    return best
+}
+
+// The thread.
+
+fn port_number(vm: Vm, server: Ref) -> i64 {
+    return ports.number_of(vm, vm.peek_r(server, SOCKET))
+}
+
+fn all_connections(vm: mut Vm, server: Ref) -> List<Ref> {
+    let all = vm.peek_r(server, CONNECTIONS)
+    return match elements(mut vm, all) {
+        ok(xs) => xs,
+        err(_) => [],
+    }
+}
+
+// Whether something can be done for a connection: it has more of a request, or it's over.
+fn stirs(vm: mut Vm, connection: Ref) -> bool {
+    let ex = vm.peek_r(connection, NOW)
+    if ex != NULL and not has(vm, ex, DRAINS) {
+        return false
+    }
+    pull(mut vm, connection)
+    return vm.peek_i(connection, IS_OVER) != 0 or left_in(vm, connection) != vm.peek_l(connection, SEEN)
+}
+
+fn has_work(vm: mut Vm, server: Ref, _n: i64) -> bool {
+    if is(vm, server, IS_STOPPED) {
+        return true
+    }
+    let number = port_number(vm, server)
+    if number != 0 {
+        let state = vm.host.port_state(number)
+        if state.waiting > 0 or (not state.why.is_empty() and not is(vm, server, HAS_FAILED)) {
+            return true
+        }
+    }
+    for connection in all_connections(mut vm, server) {
+        if stirs(mut vm, connection) {
+            return true
+        }
+    }
+    return false
+}
+
+// When the connection that has had nothing to do for longest has been open for long enough.
+fn next_idle(vm: mut Vm, server: Ref) -> i64 {
+    var first = NEVER
+    for connection in all_connections(mut vm, server) {
+        if vm.peek_r(connection, NOW) == NULL {
+            first = first.min(vm.peek_l(connection, SINCE) + IDLE_NANOS)
+        }
+    }
+    return if first == NEVER { NEVER } else { (first - vm.now_nanos()).max(0) }
+}
+
+//@ sun/net/httpserver/ServerImpl$Dispatcher.run()V
+//~ pausable
+pub fn dispatch(vm: mut Vm, this: Ref) ! Thrown {
+    let server = try vm.get_r(this, 0)
+    let since = vm.began()
+    loop {
+        if vm.is_full() {
+            vm.clean(since, [])
+        }
+        if vm.peek_r(server, RUNS) == NULL {
+            let idle = if vm.goes_on() { NEVER } else { next_idle(mut vm, server) }
+            let ends = until(mut vm, idle)
+            _ = try pause(mut vm, Want { what: "requests to a web server", check: has_work, on: server, until: ends, breaks: false })
+            if is(vm, server, IS_STOPPED) {
+                return
+            }
+            let task = next_task(mut vm, server)
+            if task == NULL {
+                continue
+            }
+            vm.put_r(server, RUNS, task)
+        }
+        let task = vm.peek_r(server, RUNS)
+        let pool = vm.peek_r(server, EXECUTOR)
+        if pool == NULL {
+            if let err(e) = run_exchange(mut vm, task) {
+                if e.passes() {
+                    fail e
+                }
+                let me = current(mut vm)
+                uncaught(mut vm, me, e)
+            }
+        } else if let err(e) = (vm.hooks.execute)(mut vm, pool, task) {
+            if e.passes() {
+                fail e
+            }
+            // It takes no more, so there's nobody to answer.
+            _ = vm.caught(e)
+            let ex = vm.peek_r(task, 0)
+            abort(mut vm, ex)
+        }
+        vm.put_r(server, RUNS, NULL)
+    }
+}
+
+// Takes in who has come, throws away what nobody read, closes what's over, and gives the first request that's ready.
+fn next_task(vm: mut Vm, server: Ref) -> Ref {
+    let all = vm.peek_r(server, CONNECTIONS)
+    let number = port_number(vm, server)
+    if number != 0 {
+        let state = vm.host.port_state(number)
+        if not state.why.is_empty() and not is(vm, server, HAS_FAILED) {
+            becomes(mut vm, server, HAS_FAILED)
+            vm.host.log("ERROR", "The plugin's web server has no port: {state.why}")
+        }
+        while let caller = vm.host.port_take(number) {
+            let made = vm.new_with(HTTP_CONNECTION, Data.Bytes([]))
+            vm.put_r(made, SERVER, server)
+            let from = new_socket(mut vm, caller.address, caller.port)
+            vm.put_r(made, PEER, from)
+            let socket = vm.peek_r(server, SOCKET)
+            let here = ports.local_for(mut vm, socket, caller.address)
+            vm.put_r(made, HERE, here)
+            let out = vm.new_with(BYTE_ARRAY, Data.Bytes([]))
+            vm.put_r(made, OUT, out)
+            vm.put_l(made, NUMBER, caller.number)
+            let now = vm.now_nanos()
+            vm.put_l(made, SINCE, now)
+            if let err(_) = (vm.hooks.add)(mut vm, all, made) {}
+        }
+    }
+    var idle = 0usize
+    let now = vm.now_nanos()
+    for connection in all_connections(mut vm, server) {
+        let ex = vm.peek_r(connection, NOW)
+        if ex != NULL {
+            if not has(vm, ex, DRAINS) {
+                continue
+            }
+            pull(mut vm, connection)
+            let is_done = drain(mut vm, ex)
+            if is_done == Rest.More and vm.peek_i(connection, IS_OVER) == 0 {
+                looked(mut vm, connection)
+                continue
+            }
+            if is_done == Rest.TooMuch or is_done == Rest.Broken {
+                hang_up(mut vm, connection)
+            }
+            vm.put_r(connection, NOW, NULL)
+            vm.put_l(connection, SINCE, now)
+        }
+        pull(mut vm, connection)
+        let task = next_request(mut vm, server, connection)
+        if task != NULL {
+            return task
+        }
+        looked(mut vm, connection)
+        let is_idle = left_in(vm, connection) == 0
+        idle += if is_idle { 1 } else { 0 }
+        if vm.peek_i(connection, IS_OVER) == 0 and now - vm.peek_l(connection, SINCE) < IDLE_NANOS and idle <= MOST_IDLE {
+            continue
+        }
+        hang_up(mut vm, connection)
+        if let err(_) = (vm.hooks.remove)(mut vm, all, connection) {}
+    }
+    return NULL
+}
+
+// Notes how much of what came has been looked at, so that only more of it wakes the thread.
+fn looked(vm: mut Vm, connection: Ref) {
+    let there = left_in(vm, connection)
+    vm.put_l(connection, SEEN, there)
+}
+
+// The next request of a connection as a task, or null if it isn't all there.
+fn next_request(vm: mut Vm, server: Ref, connection: Ref) -> Ref {
+    let there = waiting_bytes(vm, connection)
+    if there.is_empty() or is(vm, server, IS_STOPPING) {
+        return NULL
+    }
+    match read_head(there) {
+        More => return NULL,
+        TooMuch => {
+            hang_up(mut vm, connection)
+            return NULL
+        },
+        Wrong(why) => {
+            refuse(mut vm, connection, 400, why)
+            return NULL
+        },
+        Whole(head) => {
+            skip_bytes(mut vm, connection, head.size)
+            return match request_of(mut vm, server, connection, head) {
+                ok(task) => task,
+                err(e) => {
+                    _ = vm.caught(e)
+                    refuse(mut vm, connection, 400, "Bad request")
+                    NULL
+                },
+            }
+        },
+    }
+}
+
+// Answers what isn't a request, or can't have a handler, and hangs up.
+fn refuse(vm: mut Vm, connection: Ref, code: i32, why: String) {
+    let body = "<h1>{code}{reason(code)}</h1>{why}"
+    let number = vm.peek_l(connection, NUMBER)
+    if number != 0 {
+        _ = vm.host.socket_send(number, "HTTP/1.1 {code}{reason(code)}\r\nContent-Length: {body.len()}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{body}".to_bytes())
+    }
+    hang_up(mut vm, connection)
+}
+
+fn request_of(vm: mut Vm, server: Ref, connection: Ref, head: Head) -> Ref ! Thrown {
+    let headers = new_headers(mut vm)
+    for line in head.lines {
+        let name = vm.new_text(line.name.copy())
+        let value = vm.new_text(line.value.copy())
+        try add_header(mut vm, headers, name, value)
+    }
+    try fix(mut vm, headers)
+    if head.protocol != "HTTP/1.0" and (try header(mut vm, headers, "Host")) == none {
+        refuse(mut vm, connection, 400, "Missing Host header")
+        return NULL
+    }
+    // How long the body is. Two answers to that would let somebody hide a request in another one's body.
+    let coding = try header(mut vm, headers, "Transfer-encoding")
+    let length = try header(mut vm, headers, "Content-length")
+    var size: i64 = 0
+    if let way = coding {
+        if way.to_lower_root() != "chunked" {
+            refuse(mut vm, connection, 501, "Unsupported Transfer-Encoding value")
+            return NULL
+        }
+        if length != none {
+            refuse(mut vm, connection, 400, "Conflicting or malformed headers detected")
+            return NULL
+        }
+    } else if let text = length {
+        let key = vm.new_text("Content-length")
+        let there = try get_header(mut vm, headers, key)
+        if (try elements(mut vm, there)).len() > 1 {
+            refuse(mut vm, connection, 400, "Conflicting or malformed headers detected")
+            return NULL
+        }
+        let digits = text.trim_prefix("-")
+        let given = if not digits.is_empty() and digits.to_bytes().all(|b| b >= b'0' and b <= b'9') { i64.parse(text) } else { none }
+        size = given ?? -1
+        if size < 0 {
+            refuse(mut vm, connection, 400, if given == none { "NumberFormatException thrown" } else { "Illegal Content-Length value" })
+            return NULL
+        }
+    }
+    var address = NULL
+    match new_uri(mut vm, head.target) {
+        ok(made) => address = made,
+        err(e) => {
+            _ = vm.caught(e)
+            refuse(mut vm, connection, 400, "Bad request URI")
+            return NULL
+        },
+    }
+    let raw = try get_raw_path(vm, address)
+    let path = if raw == NULL { String() } else { try vm.text(raw) }
+    let context = try context_for(mut vm, server, path)
+    if context == NULL {
+        refuse(mut vm, connection, 404, "No context found for request")
+        return NULL
+    }
+    let handler = vm.peek_r(context, HANDLER)
+    if handler == NULL {
+        refuse(mut vm, connection, 500, "No handler for context")
+        return NULL
+    }
+    let ex = new_exchange(mut vm, connection, head.method, address, head.protocol, headers, size, coding != none)
+    vm.put_r(ex, CONTEXT, context)
+    let filters = vm.peek_r(context, FILTERS)
+    let chain = vm.new_object(FILTER_CHAIN)
+    try chain_init(mut vm, chain, filters, handler)
+    vm.put_r(ex, CHAIN, chain)
+    vm.put_r(connection, NOW, ex)
+    let active = vm.peek_i(server, ACTIVE)
+    vm.put_i(server, ACTIVE, active + 1)
+    if try says(mut vm, headers, "Expect", "100-continue") {
+        let number = vm.peek_l(connection, NUMBER)
+        _ = vm.host.socket_send(number, "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n".to_bytes())
+    }
+    let task = vm.new_object(HTTP_TASK)
+    vm.put_r(task, 0, ex)
+    return task
+}
+
+//@ sun/net/httpserver/ServerImpl$Exchange.run()V
+//~ pausable
+pub fn run_exchange(vm: mut Vm, this: Ref) ! Thrown {
+    let ex = try vm.get_r(this, 0)
+    if let err(e) = handle(mut vm, ex) {
+        if e.passes() {
+            fail e
+        }
+        // Java hangs up and says nothing of an exception. An error ends its thread, which says so.
+        let thrown = vm.caught(e)
+        abort(mut vm, ex)
+        if vm.is_a(thrown, ERROR) {
+            fail Thrown.Ex(thrown)
+        }
+    }
+}
+
+//~ pausable
+fn handle(vm: mut Vm, ex: Ref) ! Thrown {
+    let context = vm.peek_r(ex, CONTEXT)
+    let guard = vm.peek_r(context, AUTHENTICATOR)
+    if guard != NULL and vm.peek_r(ex, PRINCIPAL) == NULL {
+        let result = try (vm.pausable.authenticate)(mut vm, guard, ex)
+        if vm.is_a(result, AUTH_SUCCESS) {
+            let who = vm.peek_r(result, 0)
+            vm.put_r(ex, PRINCIPAL, who)
+        } else if vm.is_a(result, AUTH_FAILURE) or vm.is_a(result, AUTH_RETRY) {
+            let code = vm.peek_i(result, 0)
+            try send_headers(mut vm, ex, code, -1)
+            return
+        }
+    }
+    let chain = vm.peek_r(ex, CHAIN)
+    try chain_next(mut vm, chain, ex)
+}

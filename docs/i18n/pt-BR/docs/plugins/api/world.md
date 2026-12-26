@@ -29,7 +29,7 @@ Resultado: [`handle:world`](README.md#handles). O mundo.
 
 ## world_name
 
-O ID de dimensão de um mundo.
+O ID de dimensão de um mundo. Um mundo fechado ainda o tem no seu `world_unload` e no `player_change_world` dos jogadores que tiveram de sair dele.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
-| `particle` | `bytes` | Um compound NBT binário sem nome: `type` e as opções do tipo, como em `/particle`. |
+| `particle` | `bytes` | Um compound NBT binário sem nome: `type` e as opções do tipo, como em `/particle`. Desde a 1.27 também `speeds`, três números de ponto flutuante para os eixos no lugar de `speed`, e `randomization`, que é `default`, `alternative` ou `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | O centro. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | A dispersão ao longo de cada eixo. |
 | `count` | `i32` | A quantidade de partículas. Com 0, uma única partícula que se move na direção de `spread` com a velocidade `speed`. |
@@ -703,7 +703,7 @@ Resultado: [`layout:WorldState`](types.md#worldstate). O estado do mundo.
 
 ## world_game_rule
 
-Lê uma regra do jogo em um mundo carregado. Os mundos compartilham as regras, mas `pvp` e `spawn_mobs` dão o que `world_set_pvp` e `world_set_spawning` definiram para este mundo. Dá `not_found` para uma regra que o servidor não tem, ou uma cujo experimento está desativado, `stale_handle` para um mundo que não está carregado, `pending` para um que ainda está abrindo, `io_error` para um que não pôde ser aberto, `bad_handle` para um handle que não é de um mundo e `wrong_phase` enquanto o plugin carrega.
+Lê uma regra do jogo em um mundo carregado. Os mundos compartilham as regras, mas `pvp` e `spawn_mobs` dão o que `world_set_pvp` e `world_set_spawning`, ou `/gamerule` em um mundo criado por um plugin, definiram para este mundo. Dá `not_found` para uma regra que o servidor não tem, ou uma cujo experimento está desativado, `stale_handle` para um mundo que não está carregado, `pending` para um que ainda está abrindo, `io_error` para um que não pôde ser aberto, `bad_handle` para um handle que não é de um mundo e `wrong_phase` enquanto o plugin carrega.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -719,3 +719,368 @@ int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* 
 | `rule` | `str` | O ID da regra, como `minecraft:keep_inventory`. `minecraft:` pode ser omitido. |
 
 Resultado: `str`. `true`, `false` ou um número inteiro, como `/gamerule` mostra.
+
+## world_look
+
+Lê uma parte de um mundo carregado, contando o que esta chamada e as anteriores fizeram com ele. `time` tem `clock`, o relógio que ele segue, se houver, `time`, os ticks desse relógio, ou 0 sem relógio, `paused` se está parado, `rate`, a velocidade dele, `game_time`, `fixed` onde o dia não avança, e `bright` onde o céu está claro demais para dormir. `weather` tem `raining`, `thundering` e quantos ticks ainda duram o tempo limpo, `clear`, a chuva, `rain`, e a trovoada, `thunder`. `rules` tem as regras de jogo do servidor, com as de sim ou não como byte. `settings` tem `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, que é 1 onde estruturas são geradas, `weather`, que é 1 onde pode chover, e `made` e `without` como `world_open` os recebeu, ou 0. `spawning` tem `monsters` e `animals`, 1 se eles surgem sozinhos, e `limits` e `every`, quantos pode haver por jogador e de quantos em quantos ticks vêm mais, para `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` e `water_ambient`, nessa ordem. `ticks` tem o `rate` de ticks do servidor, se ele está `frozen` ou `sprinting`, quantos `steps` e quanto de um `sprint` ainda faltam, quanto levaram os últimos ticks, `times`, e a média, `average`, em nanossegundos. `raids` tem `raids`, cada uma com seu número `raid`, `started`, seu `status`, que é `ongoing`, `victory`, `loss` ou `stopped`, `ticks`, `omen`, quantas das suas ondas, `waves`, já vieram, `spawned`, `pos`, os UUIDs dos `heroes`, os handles dos `raiders` e a vida deles somada, `health`. `battle` tem, em um mundo com uma luta contra o dragão, `killed`, `previously_killed`, o UUID do `dragon`, onde fica o portal de saída, `portal`, a fase da volta dele, `stage`, de 0 a 4, quantos `gateways` ainda faltam e os UUIDs dos `crystals` que o trazem de volta. Os dois têm `bar`, a barra de chefe na tela dos jogadores: seu `title`, sua `color` e seu `style`, cada um um número, `flags`, 1 para escurecer o céu, 2 para a música e 4 para a névoa, somados, `visible`, `progress` e os UUIDs dos `players` que a veem. `border` tem `damage` por bloco além de `buffer`, `warning_distance` e `warning_time` em ticks. `spawn` tem `pos`, `yaw` e `pitch`, ou só `height`, o Y em que o gerador o colocaria, se o mundo não recebeu nenhum. `spawn` também diz com `first` se os jogadores chegam primeiro a este mundo. `generator` tem `stem`, o `type` e o `generator` do mundo como uma dimensão em um pacote de dados os tem, `seed`, `structures` e `server`, que é 1 para um mundo que o servidor cria sozinho. `chunks` tem os chunks carregados, `loaded`, e os que são mantidos carregados, `forced`, empacotados como `x & 0xFFFFFFFF | z << 32`. Retorna `bad_argument` para outra parte.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 585 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `part` | `str` | Qual parte. |
+
+Resultado: `bytes`. A parte, como um compound NBT.
+
+## world_change
+
+Muda algo em um mundo carregado na barreira do tick, depois de uma chamada bem-sucedida. `world_look` mostra na hora. Retorna `not_found` para uma regra de jogo que não existe, `unsupported` para um relógio ou clima que o mundo não tem, e `bad_argument` para qualquer outra coisa impossível.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.27 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `rule` define a regra de jogo `rule` do servidor como `value`, 1 ou 0 para as de sim ou não, ou a do próprio mundo se for `pvp` ou `spawn_mobs` e um plugin o criou. `time` acerta o relógio do mundo em `time` ticks. `weather` define `raining`, `thundering` e quantos ticks ainda duram o tempo limpo, `clear`, a chuva, `rain`, e a trovoada, `thunder`. `spawn` define o ponto de surgimento: `pos`, `yaw` e `pitch`. Os jogadores só surgem ali no mundo superior. Com `first` em 1, os jogadores chegam primeiro a esse mundo a partir de agora. `border` define `damage`, `buffer`, `warning_distance` e `warning_time`. `clock` para o relógio do mundo com `paused` ou dá a ele outro `rate`. `autosave` diz se o mundo é salvo sozinho. `distances` define até onde os jogadores veem nele, `view`, e até que distância deles ele roda, `simulation`, de 2 a 32 chunks, ou -1 para a do servidor. `spawning` diz se `monsters` e `animals` surgem sozinhos, e define o `limit` e o `every` de uma `category`, como `minecraft:monster`, ou -1 para os do jogo. `ticks` define o `rate` de ticks do servidor, congela ele com `frozen`, e faz ele rodar `steps` enquanto está congelado ou um `sprint` de tantos ticks, 0 para parar qualquer um dos dois. `raid` define o `omen` e as `waves` da invasão com o número `raid`. `battle` define `previously_killed`, traz o dragão de volta com `respawn`, com os `crystals` desses UUIDs ou os que estão em volta do portal, leva isso a uma fase `stage`, de 0 a 4, ou termina com -1, põe de volta os cristais das torres com `reset`, cria um `gateway`, em `pos` se houver, e cria o `portal` de saída, aberto se for 1. `bar` muda a barra de chefe da invasão com o número `raid` ou, sem ele, a da luta contra o dragão: qualquer coisa que a barra tem, e para quem ela aparece com `add` e `remove`, listas de UUIDs de jogadores. `game_event` gera o evento de jogo `event`, como `minecraft:step`, nos três doubles de `at`, feito pela entidade com o identificador `by`, se houver, para o sculk ouvir. `force` mantém carregado o chunk `x`, `z` se `forced` for 1, e o solta se for 0. `ticket` faz isso pelo plugin, com `held`, até que seja solto ou o plugin pare. `load` carrega o chunk `x`, `z` em ticks seguintes e o solta pouco depois: `chunk_loaded` diz quando ele está lá. `inhabited` define quantos ticks, `ticks`, jogadores estiveram perto dele. `resend` o envia de novo aos jogadores que o têm. `save` salva os mundos. O que for omitido em `weather` e `border` fica como está. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## feature_look
+
+O que uma feature, como uma árvore, colocaria em um lugar, sem colocar. Sai diferente a cada vez. Os chunks em volta que não estão carregados contam como ar. Retorna o mesmo que `block_get` onde não pode ler o bloco, `not_found` para uma feature que não existe, e `budget_exceeded` para uma com mais blocos do que cabem. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição. |
+| `feature` | `str` | O ID da feature. |
+| `is_placed` | `bool` | Se é o ID de uma feature posicionada, que escolhe sozinha os lugares em volta da posição. |
+
+Resultado: `bytes`. Um compound NBT: `placed`, 1 se ela seria colocada ali, `blocks`, o X, o Y, o Z e o estado de cada bloco, um após o outro, `data`, uma lista das entidades de bloco, cada uma com `pos` e `data`, e `entities`, os dados das entidades.
+
+## chunk_look
+
+Lê uma parte de como um chunk está agora, sem carregá-lo. `state` tem `loaded`, `generated`, `forced`, `inhabited`, os ticks em que jogadores estiveram por perto, `ticking`, quanto dele executa ticks: 0 nada, 1 os blocos, 2 as entidades também, e `tickets`, os IDs dos plugins que o mantêm carregado. Os chunks de um mundo plano em que nada foi colocado não são salvos, então só contam como `generated` desde que o servidor iniciou. `contents` tem `block_entities`, X, Y e Z de cada entidade de bloco, uma após a outra. `viewers` tem `players`, os identificadores dos jogadores cujos clientes o têm. `structures` tem `structures`, uma lista das estruturas que chegam até ele, cada uma com o `id`, o chunk `x`, `z` em que começa e `pieces`, o canto mais baixo e o mais alto de cada peça, seis números cada. Retorna `bad_argument` para outra parte. Um plugin nativo recebe `unsupported` para o `state` de um chunk que não está carregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | O X do chunk. |
+| `chunk_z` | `i32` | O Z do chunk. |
+| `part` | `str` | Qual parte. |
+
+Resultado: `bytes`. A parte, como um compound NBT.
+
+## chunk_layer
+
+Os blocos, os biomas ou a luz de um chunk carregado inteiro em uma só chamada. Retorna `not_found` onde o chunk não está carregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | O X do chunk. |
+| `chunk_z` | `i32` | O Z do chunk. |
+| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Qual deles. |
+
+Resultado: `bytes`. As seções do chunk a partir da mais baixa. Cada uma começa com um byte: 1 onde segue um só valor para a seção inteira, 0 onde há um para cada bloco, no índice `(y * 16 + z) * 16 + x`. Um bloco é um `u32` little-endian, o estado dele, um bioma também, o número dele no registro, e um nível de luz é um byte.
+
+## world_open
+
+Abre um mundo enquanto a chamada espera e o cria se não houver nenhum com esse nome. Ele fica disponível pelo resto da chamada. Um mundo que já foi aberto antes mantém as configurações com que foi criado, sejam quais forem as passadas agora: as de `data/minecraft/world_gen_settings.dat`, então vale o que um plugin tiver mudado ali enquanto ele estava fechado. Um mundo novo recebe o spawn onde o vanilla colocaria o de um mundo novo, a menos que o plugin gere parte do terreno. Retorna `conflict` se um mundo com esse nome estiver aberto, `io_error` se não for possível criá-lo ou lê-lo, com o motivo no log, e `wrong_phase` no meio de outro trabalho com os mundos, como em um evento de um bloco que muda sozinho. Plugins nativos, gravações e reproduções recebem `unsupported`: para eles, `world_create` abre um mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID do mundo, em qualquer namespace. |
+| `settings` | `bytes` | Um composto NBT: string `dimension_type`, string `generator` (um ID de configurações de ruído, `minecraft:flat` ou `minecraft:debug`, o mundo com todos os estados de bloco), inteiro longo `seed`, composto `flat` com as configurações de um mundo plano, como `generator_settings` as tem em `server.properties`, string opcional `biome`, o único bioma de um mundo com configurações de ruído, e byte opcional `structures`, que é 0 para um mundo sem estruturas. A string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator`, `seed` e `flat`. O composto `stem` pode ficar no lugar de `dimension_type`, `generator` e `flat`, mas não junto com `like`: o `type` e o `generator` do mundo, como uma dimensão em um pacote de dados os tem. O byte `temporary` é 1 para um mundo que é apagado ao ser fechado, ou na próxima inicialização depois de uma queda do servidor: com ele, um mundo já salvo com esse nome dá `io_error`, e nem `world_load` nem `world_unload` avisam sobre ele. O inteiro `made` é o que o próprio plugin gera do mundo, `1 << stage` para as etapas `biomes`, `terrain` e `surface_and_carvers` de `WorldgenStage`: `terrain_wanted` avisa dos chunks que esperam por ele. O inteiro `without` é o que o vanilla não gera: 1 para o ruído, 2 para a superfície, 4 para as cavernas, 8 para as features e aquilo de que as estruturas são construídas, e 16 para os mobs com que um chunk vem. Nenhum deles é salvo com o mundo, que é o do vanilla quando é aberto sem eles. `rules` é um composto com um byte, 1 ou 0, para `pvp`, `spawn_mobs` ou ambas, que um mundo novo passa a ter como próprias. Um que já existe ou foi copiado de um mais antigo mantém o que tem. A string `older` é o nome de um mundo que um plugin criou em um servidor Bukkit anterior à 26.1, com a pasta ao lado do mundo do servidor. Se `name` ainda não tem pasta, o servidor copia essa, na estrutura atual e com a seed, o spawn, a hora, o clima, a dificuldade, a borda e os tickets de chunks que tinha, e abre a cópia. A pasta antiga nunca muda. Uma que não possa ser copiada dá `io_error`, assim como uma que leve mais de dez segundos com jogadores conectados. Exige `whole_world`, e sem ele a resposta é `denied`. |
+
+Resultado: [`handle:world`](README.md#handles). O mundo.
+
+## world_close
+
+Fecha um mundo que um plugin abriu enquanto a chamada espera. Com `whole_world`, fecha também o Nether ou o End do servidor, que voltam a abrir como estavam com `world_open` ou na próxima inicialização. Depois disso, o identificador dele deixa de existir. O que a chamada fez antes vem primeiro: os jogadores que ela mandou para outro mundo já saíram dele e, com `save`, o que ela mudou nele também é salvo. Os plugins recebem o `player_change_world` desses jogadores quando a chamada termina. Retorna `conflict` se houver um jogador nele, `denied` para o Overworld, e para o Nether ou o End sem essa capacidade, `io_error` se não for possível salvá-lo e, nos outros casos, o mesmo que `world_open`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `save` | `bool` | Indica se o que mudou nele deve ser salvo. Sem isso, ao ser aberto de novo ele estará como foi salvo pela última vez, e o servidor salva os mundos sozinho a cada poucos minutos. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## terrain_next
+
+O próximo chunk que espera por este plugin, de um mundo que ele abriu com `made`. Uma thread de chunks espera com ele até `terrain_make` dar a resposta. Retorna `not_found` quando nenhum espera. O evento `terrain_wanted` avisa quando há algum. `chunk_load` não pode esperar por um chunk assim e retorna 0: o plugin então gera o que espera e o carrega de novo. Plugins nativos recebem `unsupported`: para eles, um provedor `worldgen` gera o terreno.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.27 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT: inteiro longo `id`, string `name` com o ID do mundo, inteiros `x` e `z`, inteiro `stage`, um `WorldgenStage`, inteiros `min_y` e `height`, array de bytes `biomes` e, quando o vanilla já gerou algo dele, array de bytes `blocks`, ambos como `terrain_make` os recebe.
+
+## terrain_make
+
+Dá a um chunk de `terrain_next` seus blocos e biomas, e deixa a geração dele continuar. Retorna `not_found` quando o chunk não espera mais, e `bad_argument` para blocos ou biomas que não são os de um chunk deste mundo, e então ele continua esperando.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.27 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `id` | `u64` | O `id` do chunk. |
+| `blocks` | `bytes` | Os blocos do chunk, uma seção após a outra a partir da mais baixa, ou nada para deixá-los. Cada uma começa com um byte: 1 quando segue um só estado para a seção inteira, 0 quando segue um para cada bloco, no índice `(y * 16 + z) * 16 + x`. Um estado é um `u32` little-endian. |
+| `biomes` | `bytes` | Os biomas na mesma forma, com 64 por seção, um para cada 4 blocos em cada direção, no índice `(y * 4 + z) * 4 + x`, ou nada para deixá-los. |
+| `again` | `bool` | Se o plugin deve receber o pedido desta etapa para os outros chunks do mundo. Sem isso, eles ficam como estão daqui em diante. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## loot_look
+
+O que uma loot table dá, sorteado com um sorteio do próprio plugin, sem colocar em lugar nenhum. Retorna `not_found` para uma tabela que não existe. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo em que é sorteada. |
+| `roll` | `bytes` | Um compound NBT com o ID da `table`, e com `pos`, três doubles, o lugar onde é sorteada. Sem `pos` só volta o `type` da tabela. `random` é o estado do sorteio que ela usa, um long, `luck` um float, `this` o handle da entidade de quem é o loot e `killer` o do jogador que a matou. `filled` espalha o loot pelos espaços de um recipiente: um byte para cada um, 1 onde o espaço tem algo. |
+
+Resultado: `bytes`. Um compound NBT: `type`, o da tabela, `items`, os itens, `slots`, para que espaço cada um vai onde `filled` foi dado, e `over`, 1 onde eram mais do que cabem, e `random`, o estado em que fica o sorteio.
+
+## template_read
+
+Lê um modelo de estrutura como o arquivo dele o tem: um dos pacotes de dados ou da pasta `generated` do mundo. Retorna `not_found` para um que não existe. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID do modelo, como `minecraft:igloo/top`. |
+
+Resultado: `bytes`. O modelo, como um compound NBT.
+
+## template_look
+
+O que um modelo de estrutura colocaria em um lugar, sem colocar. Os chunks que não estão carregados contam como ar. Retorna `bad_argument` para um modelo que não faz sentido. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `template` | `bytes` | Um compound NBT com o modelo e como colocá-lo. `size` tem quantos blocos ele ocupa em X, Y e Z, no máximo 96 em cada um, e `states` os estados deles ao longo de X, depois Z, depois Y, -1 onde deixa o bloco como está. `data` lista as entidades de bloco, cada uma com `at`, o lugar dela em `states`, e `data`, e `entities` as entidades, cada uma com `pos`, três doubles, `block`, três inteiros, e `data`. `pos` diz onde fica o primeiro canto, `rotation` é `none`, `clockwise_90`, `180` ou `counterclockwise_90`, `mirror` é `none`, `left_right` ou `front_back`, `integrity` é a parte dos blocos que fica, de 0 a 1, escolhida com o long `seed`, e `with_entities` é 0 para deixar as entidades de fora. |
+
+Resultado: `bytes`. Um compound NBT: `placed`, 1 se ele seria colocado, `from` e `size`, a caixa que ele ocupa, `states`, o que cada bloco da caixa seria, na mesma ordem, -1 onde nada muda, `beside`, o X, o Y, o Z e o estado de cada bloco em volta que muda com ele, `data`, uma lista de entidades de bloco, cada uma com `pos` e `data`, `entities`, os dados das entidades com o `Pos` delas, e `random`, o estado em que fica o sorteio com que foi escolhido.
+
+## map_look
+
+Lê uma parte de um mapa. `view` tem o centro, `x` e `z`, `scale`, de 0 a 4, `dimension`, o ID do mundo de que ele é, `tracking` e `unlimited`, se mostra jogadores e também os que estão longe, `locked`, e `drawn`, o ID do plugin que o desenha, onde há um. `picture` tem `colors`, um byte para cada um dos seus 128 por 128 pixels, linha por linha, e `icons`, o que está nele, cada um com o seu `type`, um ID em `minecraft:map_decoration_type`, `x` e `y` de -128 a 127, `rotation`, de 0 a 15, e `name`, onde tem um. Retorna `not_found` para um mapa que não existe. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `map` | `i32` | O número do mapa, como um item o tem em `minecraft:map_id`. |
+| `part` | `str` | Qual parte. |
+
+Resultado: `bytes`. A parte, como um compound NBT.
+
+## map_change
+
+Faz um mapa ou muda um, na hora. Retorna `not_found` para um mapa que não existe. Só plugins WebAssembly podem: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.27 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `make` faz um mapa de `world`, um handle, em volta de `x`, `z`, com o seu `scale`, `tracking` e `unlimited`, como `map_look` os tem. `explore` cria um que mostra os contornos do terreno, como um mapa de explorador, de `world` em volta de `x`, `z` com `scale`. `set` dá ao `map` os de `x`, `z`, `scale`, `world`, `tracking`, `unlimited` e `locked` que estiverem lá. `draw` diz se o próprio plugin desenha o `map`, `drawn`. O servidor não envia um mapa assim a ninguém: `map_wanted` o pede ao plugin, que o mostra com `show_map` de `entity_act`. |
+
+Resultado: `bytes`. Um compound NBT com o número do `map`.
+
+## structure_look
+
+O que uma estrutura feita em um lugar colocaria em um chunk, sem colocar. É a estrutura que a semente do mundo dá àquele lugar, em qualquer bioma. Perguntando pelos chunks um após o outro dentro de um tick, ela é sempre a mesma, e as partes mantêm a altura que o primeiro chunk deu a elas. Os chunks que não estão carregados contam como ar. Retorna `not_found` para uma estrutura que não existe, `bad_argument` para um lugar fora do mundo, e `budget_exceeded` para um chunk com mais blocos do que cabem. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição. A estrutura começa no chunk da posição. |
+| `structure` | `str` | O ID da estrutura. |
+| `chunk_x` | `i32` | O X do chunk. A resposta tem `box` para qualquer chunk, também para um em que a estrutura não está. |
+| `chunk_z` | `i32` | O Z do chunk. |
+
+Resultado: `bytes`. Um compound NBT: `placed`, 1 se a estrutura pode estar ali, `box`, o canto mais baixo e o mais alto dela inteira, e o que ela colocaria no chunk: `blocks`, `data` e `entities` como `feature_look` os tem.
+
+## data_upgrade
+
+Uma parte de um mundo que uma versão mais antiga do Minecraft salvou, como esta a salva. `kind` é `block_state`, `block_entity`, `entity`, `chunk`, `player` ou `structure`, ou `item_name` ou `biome`, que têm o ID em `id`. Um chunk pode ter sua dimensão como `dimension` em `__context`, onde o Minecraft a coloca. Uma parte igualmente nova volta como está. Devolve `bad_argument` para um tipo que não existe e para uma parte que o Minecraft não consegue atualizar. `item_upgrade` faz isso para uma pilha de itens.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.27 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `kind` | `str` | O que é. |
+| `data` | `bytes` | A parte, um compound NBT na forma que aquela versão tinha. |
+| `version` | `i32` | A versão de dados daquela versão, como 3700 para 1.20.4. |
+
+Resultado: `bytes`. A parte, como um compound NBT.
+
+## chunks_load
+
+Carrega vários chunks antes de retornar, como `chunk_load` carrega um, e gera os novos em paralelo. Retorna `budget_exceeded` para mais de 4096.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.27 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunks` | `bytes` | O X e o Z de cada chunk como `i32` little-endian. |
+
+Resultado: `u32`. Quantos deles estão carregados agora. Menos do que o pedido quando o servidor não pode esperar, ou já esperou tudo o que pode neste tick.
+
+## world_remove
+
+Exclui a pasta de um mundo que não está aberto, enquanto a chamada espera. O nome pode ser usado de novo para um mundo novo. Primeiro ela é posta de lado em um só passo, então um servidor que pare nesse meio-tempo deixa o mundo inteiro ou excluído. Para uma pasta que o servidor não criou, como uma copiada à mão, o plugin também precisa de `whole_world`. Retorna `not_found` se não houver essa pasta, `denied` sem essa capacidade ou para o Overworld, `conflict` se o mundo estiver aberto ou a caminho, se um provedor de armazenamento o guardar ou se houver outro mundo ou um link na pasta, `io_error` se o disco falhar e, nos outros casos, o mesmo que `world_open`. `last_error` dá o motivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 682 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID do mundo, em qualquer namespace. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_clone
+
+Copia a pasta de um mundo para um nome novo, enquanto a chamada espera. Os chunks, as criaturas, os pontos de interesse e os dados vão junto, assim como as configurações com que ele foi criado, e `world_open` abre a cópia. Um mundo aberto é salvo antes. A cópia é feita ao lado do seu lugar e movida inteira, então um servidor que pare nesse meio-tempo não deixa nenhuma. Para uma pasta que o servidor não criou, o plugin também precisa de `whole_world`. Retorna `not_found` se não houver esse mundo, `conflict` se o nome novo estiver ocupado ou um provedor de armazenamento guardar o mundo, `io_error` se não for possível salvá-lo ou o disco falhar e, nos outros casos, o mesmo que `world_remove`. `last_error` dá o motivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 683 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `from` | `str` | O ID do mundo a copiar, aberto ou não. |
+| `to` | `str` | O ID da cópia, em qualquer namespace. |
+
+Retorna 0 se a operação for bem-sucedida.

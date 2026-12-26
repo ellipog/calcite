@@ -21,13 +21,13 @@ import plugin.abi_v1.{
     STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL,
     TASK_OWNER_PLAYER, dispatch,
 }
-import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, VanillaParsers, read_suggestions}
+import plugin.commands.{Call, CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, VanillaParsers, read_suggestions}
 import plugin.host.{Bindings, EFFECT_BYTES, HostBox, MobCall, MobView, collect_effects}
 import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.registries.{PluginRegistries}
-import plugin.service_host.{Departures, OwnWorld, ServerFacts, ServiceHost, Snapshot, World, field_fits}
+import plugin.service_host.{Departures, GivenLine, OwnWorld, ServerFacts, ServiceHost, Snapshot, TypedLine, World, field_fits}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked}
@@ -150,6 +150,134 @@ fn permissions() {
     check(region.asked == 4, String("a new tick asks again"))
     p.unregister(String("homes"))
     check(p.registered().is_empty() and p.version() > v, String("unloading drops a plugin's nodes"))
+}
+
+// The plugins that check who may play: which are gone, and which still do (CAL-2835).
+fn login_guards(dir: String) {
+    let root = path.join(dir, "guards")
+    var h = ServiceHost.new(root.copy(), "{root}/plugins", 1, false, TestWorld {})
+    for id in ["gate", "bundle"] { _ = h.add_plugin(String(id), "{root}/plugins/{id}", CAPS_GRANTED) }
+    let gate = h.begin("gate", SCOPE_GLOBAL, none, true, [])
+    same(h.guard_logins(gate, "", true), STATUS_OK, "one says so")
+    same(h.guard_logins(gate, "", true), STATUS_OK, "and once more")
+    same(h.guard_logins(gate, "a\nb", true), STATUS_BAD_ARGUMENT, "a name of two lines")
+    _ = h.end(gate)
+    let bundle = h.begin("bundle", SCOPE_GLOBAL, none, true, [])
+    same(h.guard_logins(bundle, "Login", true), STATUS_OK, "a part of a plugin")
+    same(h.guard_logins(bundle, "Other", false), STATUS_OK, "one that never said so")
+    _ = h.end(bundle)
+    var both = Set<String>()
+    both.insert(String("gate"))
+    both.insert(String("bundle"))
+    check(h.take_guards_gone(both) == ([], ["gate", "Login"]), "none is gone")
+    // As in one call: it says so, and takes it back.
+    let again = h.begin("bundle", SCOPE_GLOBAL, none, false, [])
+    same(h.guard_logins(again, "Login", false), STATUS_OK, "taken back")
+    _ = h.end(again)
+    check(h.take_guards_gone(both) == (["Login"], ["gate"]), "one is gone, and the other still checks")
+    check(h.take_guards_gone(both) == ([], ["gate"]), "it's told of once")
+    // A new version that says it again took over, one that doesn't is told of, and one that failed changes nothing.
+    for (says, takes_over, gone) in [(true, true, 0usize), (true, false, 0), (false, false, 0), (false, true, 1)] {
+        let aside = h.set_aside("gate")!
+        if says {
+            let new = h.begin("gate", SCOPE_GLOBAL, none, true, [])
+            same(h.guard_logins(new, "", true), STATUS_OK, "the new version")
+            _ = h.end(new)
+        }
+        if takes_over { h.let_go("gate", aside) } else { h.put_back("gate", aside) }
+        let (left, _) = h.take_guards_gone(both)
+        check(left.len() == gone, "says {says}, takes over {takes_over}: {left}")
+    }
+    let more = h.begin("gate", SCOPE_GLOBAL, none, false, [])
+    same(h.guard_logins(more, "", true), STATUS_OK, "it says so again")
+    _ = h.end(more)
+    check(h.take_guards_gone(Set<String>()) == (["gate"], []), "a plugin that's off")
+    h.stop()
+}
+
+// The plugin that answers for what it didn't say of a player, and what one is told to answer with (D2927).
+fn answers_for_players(dir: String) {
+    let root = path.join(dir, "answers")
+    var h = ServiceHost.new(root.copy(), "{root}/plugins", 1, false, TestWorld {})
+    for id in ["ranks", "homes", "more"] { _ = h.add_plugin(String(id), "{root}/plugins/{id}", CAPS_GRANTED) }
+    let steve = AbiHandle { raw: pl(1) }
+    let load = h.begin("homes", SCOPE_GLOBAL, none, true, [])
+    same(h.permission_register(load, "homes.use", PERMISSION_DEFAULT_EVERYONE), STATUS_OK, "a node")
+    var shop = AbiHandle { raw: 0 }
+    same(h.command_register(load, spec(["shop"], [], -1, "homes.shop", "global"), mut shop), STATUS_OK, "a command that needs one")
+    _ = h.end(load)
+    let asks = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    check(h.permission_answerer(asks, steve, "homes.shop") == none, "nobody answers yet")
+
+    let ranks = h.begin("ranks", SCOPE_GLOBAL, none, false, [])
+    h.answer_permissions(ranks, true)
+    _ = h.end(ranks)
+    check(h.permission_answerer(asks, steve, "homes.shop") == some(String("ranks")), "who answers")
+    check(h.permission_answerer(asks, AbiHandle { raw: pl(7) }, "homes.shop") == none, "of a player who isn't there")
+    h.permission_answered("more", steve, "homes.shop", Answer.Granted)
+    check(h.permission_answerer(asks, steve, "homes.shop") != none, "another's answer isn't kept")
+    h.permission_answered("ranks", steve, "homes.shop", Answer.Granted)
+    check(h.permission_answerer(asks, steve, "homes.shop") == none and h.permissions.settled(steve.raw, "homes.shop") == some(true), "it's asked once")
+    h.permission_answered("ranks", steve, "homes.use", Answer.Default)
+    check(h.permission_answerer(asks, steve, "homes.use") == none and h.permissions.settled(steve.raw, "homes.use") == none, "no opinion is an answer too")
+    // Before the provider, and after what's said of the player.
+    check(h.permission_vote_default(steve, "homes.shop", PERMISSION_DEFAULT_NOBODY, Answer.Denied) == 1, "before the provider")
+    let says = h.begin("more", SCOPE_GLOBAL, none, false, [])
+    same(h.player_set_permissions(says, steve, said_nodes([("homes.shop", false)])), STATUS_OK, "what another says")
+    _ = h.end(says)
+    check(h.permissions.settled(steve.raw, "homes.shop") == some(false), "what's said comes first")
+    // Whatever it says of the player next, it's asked again.
+    let again = h.begin("ranks", SCOPE_GLOBAL, none, false, [])
+    check(h.permission_answerer(again, steve, "homes.use") == none, "it isn't asked for itself")
+    same(h.player_set_permissions(again, steve, said_nodes([("minecraft.command.time", true), ("minecraft.command.time.set", true)])), STATUS_OK, "what it says")
+    _ = h.end(again)
+    check(h.permission_answerer(asks, steve, "homes.use") == some(String("ranks")), "asked again")
+    let of_game = h.permissions.said_of_commands(steve.raw) ?? Map<String, bool>()
+    check(of_game.len() == 1 and of_game.get("minecraft.command.time") == some(true), "Minecraft's commands: {of_game}")
+
+    // A call that fails changes nothing, and the last that says so is asked.
+    let failing = h.begin("more", SCOPE_GLOBAL, none, false, [])
+    h.answer_permissions(failing, true)
+    check(h.permissions.answerer() == some(String("more")), "the last to say so")
+    h.abort(failing)
+    check(h.permissions.answerer() == some(String("ranks")), "after a call that failed")
+
+    // What there is to answer for: each node with its default, and only a version for who knows them.
+    let (version, all) = h.registered_nodes(0)
+    let there = (all ?? panic("no nodes")).map(|n| "{n.0} {n.1}").join(", ")
+    check(there == "homes.shop {PERMISSION_DEFAULT_OP_LEVEL_4}, homes.use {PERMISSION_DEFAULT_EVERYONE}", "the nodes: {there}")
+    let (same_version, nothing) = h.registered_nodes(version)
+    check(same_version == version and nothing == none, "nothing's new")
+    same(h.command_remove(asks, shop), STATUS_OK, "without the command")
+    let (later, fewer) = h.registered_nodes(version)
+    check(later > version and (fewer ?? panic("no nodes")).len() == 1, "one is gone")
+    _ = h.end(asks)
+
+    // A node's default can change once the plugin has loaded, and a new one come. A call that fails takes that back.
+    for fails in [true, false] {
+        let runs = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+        same(h.permission_set_default(runs, "homes.use", PERMISSION_DEFAULT_OP_LEVEL_4), STATUS_OK, "for operators")
+        same(h.permission_set_default(runs, "homes.use", PERMISSION_DEFAULT_NOBODY), STATUS_OK, "for nobody")
+        same(h.permission_set_default(runs, "homes.late", PERMISSION_DEFAULT_EVERYONE), STATUS_OK, "a new one")
+        same(h.permission_set_default(runs, "homes late", PERMISSION_DEFAULT_EVERYONE), STATUS_BAD_ARGUMENT, "one that can't be")
+        check(h.permission_vote_default(steve, "homes.use", PERMISSION_DEFAULT_EVERYONE, Answer.Default) == 0, "it counts at once")
+        check(h.permission_vote_default(steve, "homes.late", PERMISSION_DEFAULT_NOBODY, Answer.Default) == 1, "and so does the new one")
+        if fails { h.abort(runs) } else { _ = h.end(runs) }
+        let (_, now) = h.registered_nodes(0)
+        let nodes = (now ?? panic("no nodes")).map(|n| "{n.0} {n.1}").join(", ")
+        let wanted = if fails { "homes.use {PERMISSION_DEFAULT_EVERYONE}" } else { "homes.late {PERMISSION_DEFAULT_EVERYONE}, homes.use {PERMISSION_DEFAULT_NOBODY}" }
+        check(nodes == wanted, "the call fails {fails}: {nodes}")
+    }
+    let other = h.begin("more", SCOPE_GLOBAL, none, false, [])
+    same(h.permission_set_default(other, "homes.use", PERMISSION_DEFAULT_EVERYONE), STATUS_CONFLICT, "another plugin's")
+    _ = h.end(other)
+
+    // Who left is forgotten, and so is a plugin that's gone.
+    h.permission_answered("ranks", steve, "homes.use", Answer.Granted)
+    h.permissions.forget_player(steve.raw)
+    check(h.permissions.settled(steve.raw, "homes.use") == none and h.permissions.said_of_commands(steve.raw) == none, "after they left")
+    h.permissions.unregister("ranks")
+    check(h.permissions.answerer() == none, "after the plugin's gone")
 }
 
 // --- config --------------------------------------------------------------------------------------
@@ -819,16 +947,151 @@ fn replaced_commands() {
     }
 }
 
+// The spec of the command `path` under `namespace`.
+fn under(words: List<str>, namespace: Tag) -> List<u8> {
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(spec(words, [("args", "greedy_string", true)], 0, "", "global"), mut at)! else panic("not a compound")
+    var out = m.copy()
+    out.insert(String("namespace"), namespace.copy())
+    return nbt(Tag.Compound(out))
+}
+
+// Registers a command of a plugin whose folders are Vault, Shop and My.Shop.
+fn add(reg: mut CommandRegistry, handle: u64, data: List<u8>) -> (i32, String?) {
+    return reg.register_with("bundle", handle, data, VanillaParsers {}, false, ["vault", "shop", "my.shop"])
+}
+
+// What a call says of the command it's for: the handle, the name it was registered under and the one
+// typed.
+fn told(call: Call?) -> String {
+    let c = call else return "nothing"
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(c.input, mut at)! else panic("a call's input isn't a compound")
+    var words = List<String>()
+    for key in ["command", "label"] {
+        if let Tag.String(s) = m[String(key)] { words.push(s.copy()) }
+    }
+    return "{c.plugin} {c.handle} {words.join(" ")}"
+}
+
+// Commands of several of Paper's plugins in one, each under its own plugin's name (CAL-2835).
+fn namespaced_commands() {
+    var reg = CommandRegistry.new()
+
+    for (bad, status) in [(Tag.String("other"), STATUS_DENIED), (Tag.String("Shop"), STATUS_DENIED), (Tag.String("minecraft"), STATUS_DENIED), (Tag.Int(1), STATUS_BAD_LAYOUT)] {
+        let (got, why) = add(mut reg, 1, under(["balance"], bad.copy()))
+        check(got == status and why != none and reg.len() == 0, "the namespace {bad}: {got} {why}")
+    }
+    same(reg.register("bundle", 1, under(["balance"], Tag.String("shop"))).0, STATUS_DENIED, "a namespace without its folder")
+    same(add(mut reg, 1, under(["balance"], Tag.String("shop"))).0, STATUS_OK, "shop's /balance")
+    same(add(mut reg, 2, under(["balance"], Tag.String("vault"))).0, STATUS_OK, "vault's /balance")
+    same(add(mut reg, 3, under(["balance"], Tag.String("shop"))).0, STATUS_CONFLICT, "shop's /balance again")
+    same(add(mut reg, 4, under(["pay"], Tag.String("my.shop"))).0, STATUS_OK, "a name with a dot")
+    // One path's literal and another's argument share a name, and not a command.
+    same(add(mut reg, 5, under(["balance", "args"], Tag.String("vault"))).0, STATUS_CONFLICT, "vault's literal by its argument's name")
+    same(add(mut reg, 5, under(["pay", "args"], Tag.String("vault"))).0, STATUS_OK, "vault's literal by another's argument's name")
+    // The plugin's own ID is what one without a namespace has.
+    same(add(mut reg, 6, under(["mine"], Tag.String("bundle"))).0, STATUS_OK, "its own ID")
+    same(add(mut reg, 7, spec(["mine"], [], -1, "", "global")).0, STATUS_CONFLICT, "the same without saying so")
+    same(reg.register("alpha", 8, spec(["pay"], [], -1, "", "global")).0, STATUS_OK, "another plugin's /pay")
+
+    // One with the whole world names what it likes, as Bukkit's plugins do, but not the server's or another plugin's.
+    for bad in ["minecraft", "calcite", "alpha", "theirs", "Queue", "que ue", "shop"] {
+        let (got, why) = reg.register_with("wide", 9, under(["queue"], Tag.String(String(bad))), VanillaParsers {}, true, [], ["theirs"])
+        check(got == STATUS_DENIED and why != none, "a plugin with the whole world took {bad}: {got} {why}")
+    }
+    same(reg.register_with("wide", 9, under(["queue"], Tag.String("queue")), VanillaParsers {}, true, [], ["theirs"]).0, STATUS_OK, "a name of its own choice")
+
+    let merged = reg.merge(Tree.vanilla())
+    let player = Source.Player(pl(1), Set<String>())
+    let names = root_names(merged.packet_for(0, Set<String>())).filter(|n| n.contains("queue") or n.contains("balance") or n.contains("pay") or n.contains("mine"))
+    check(names == [String("pay"), "alpha:pay", "balance", "shop:balance", "vault:balance", "my.shop:pay", "vault:pay", "mine", "bundle:mine", "queue", "queue:queue"], "the names: {names}")
+    for (line, want) in [
+        ("balance", "bundle 1 balance balance"), ("shop:balance Steve", "bundle 1 balance shop:balance"), ("vault:balance", "bundle 2 balance vault:balance"),
+        ("my.shop:pay x", "bundle 4 pay my.shop:pay"), ("vault:pay args", "bundle 5 pay vault:pay"), ("pay", "alpha 8 pay pay"), ("bundle:mine", "bundle 6 mine bundle:mine"),
+    ] {
+        for from in [player.copy(), Source.Console] {
+            let got = told(merged.call(parsed(merged.tree, line, 0), line, from, Names {}))
+            check(got == want, "/{line} is {got}, not {want}")
+        }
+    }
+    let node = parsed(merged.tree, "vault:balance St", 0).command ?? panic("/vault:balance doesn't run")
+    let asked = told(merged.suggest_call(node, "St", player))
+    check(asked == "bundle 2 balance vault:balance", "who completes /vault:balance: {asked}")
+}
+
+// Commands a plugin adds and takes back once it has loaded, which go or come back with a call that
+// fails, and those it runs as a player (CAL-2835).
+fn late_commands(dir: String) {
+    let root = path.join(dir, "late")
+    var h = ServiceHost.new(root.copy(), "{root}/plugins", 1, false, TestWorld {})
+    _ = h.add_plugin("homes", "{root}/plugins/homes", CAPS_GRANTED)
+    _ = h.add_plugin("other", "{root}/plugins/other", CAPS_GRANTED)
+    let home = spec(["home"], [], -1, "", "global")
+    let warp = spec(["warp"], [], -1, "", "global")
+    var first = AbiHandle { raw: 0 }
+    var second = AbiHandle { raw: 0 }
+    let one = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    same(h.command_add(one, home, mut first), STATUS_OK, "a command after the load")
+    same(h.command_add(one, home, mut second), STATUS_CONFLICT, "the same again")
+    _ = h.end(one)
+    let version = h.commands.version()
+    check(h.commands.len() == 1, "it's there once the call is over")
+    // A call that fails takes back what it added, and puts back what it took.
+    let failing = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    same(h.command_remove(failing, first), STATUS_OK, "taking one back")
+    same(h.command_remove(failing, first), STATUS_STALE_HANDLE, "twice")
+    same(h.command_add(failing, warp, mut second), STATUS_OK, "another")
+    check(h.commands.len() == 1 and h.commands.version() > version, "what the call sees")
+    h.abort(failing)
+    let kept = h.commands.merge(Tree.vanilla()).permissions().len()
+    let there = root_names(h.commands.merge(Tree.vanilla()).packet_for(0, Set<String>()))
+    check(kept == 0 and h.commands.len() == 1 and there.contains("home") and not there.contains("warp"), "after a call that failed: {there}")
+    // Nobody takes back another's, or something else.
+    let theirs = h.begin("other", SCOPE_GLOBAL, none, false, [])
+    same(h.command_remove(theirs, first), STATUS_STALE_HANDLE, "another plugin's")
+    same(h.command_remove(theirs, AbiHandle { raw: pl(1) }), STATUS_BAD_HANDLE, "a player")
+    same(h.player_run_command(theirs, AbiHandle { raw: pl(1) }, "home base"), STATUS_OK, "a command as a player")
+    same(h.player_run_command(theirs, AbiHandle { raw: pl(1) }, "home\nstop"), STATUS_BAD_ARGUMENT, "two lines")
+    same(h.player_run_command(theirs, first, "home"), STATUS_BAD_HANDLE, "a command as a command")
+    check(h.given_lines.is_empty() and h.lines_wait(), "not before the call is over")
+    _ = h.end(theirs)
+    let typed = typed_lines(h)
+    check(typed.len() == 1 and typed[0].player == pl(1) and typed[0].line == "home base" and typed[0].given.is_empty() and not typed[0].as_operator, "what's to run")
+    // It keeps what the plugin said of the player as it asked, which the same call takes back (D2592).
+    let lends = h.begin("other", SCOPE_GLOBAL, none, false, [])
+    same(h.player_set_permissions(lends, AbiHandle { raw: pl(1) }, said_nodes([("other.vip", true)])), STATUS_OK, "a permission")
+    same(h.player_run_command(lends, AbiHandle { raw: pl(1) }, "vip"), STATUS_OK, "a command with it")
+    h.last_typed_as_operator(lends)
+    same(h.player_set_permissions(lends, AbiHandle { raw: pl(1) }, said_nodes([])), STATUS_OK, "and it's taken back")
+    same(h.player_run_command(lends, AbiHandle { raw: pl(1) }, "plain"), STATUS_OK, "a command without it")
+    _ = h.end(lends)
+    let three = typed_lines(h)
+    check(three.len() == 3 and three[1].line == "vip" and three[1].given.get("other.vip") == some(true) and three[1].as_operator, "what the first has")
+    check(three[2].line == "plain" and three[2].given.is_empty() and not three[2].as_operator, "what the second has")
+    check(h.permissions.given_by("other", pl(1)).is_empty(), "nothing's left")
+    let last = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    same(h.command_remove(last, first), STATUS_OK, "taking it back for good")
+    _ = h.end(last)
+    check(h.commands.len() == 0, "none is left")
+}
+
+/// What `player_set_permissions` takes.
+fn said_nodes(all: List<(str, bool)>) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    for (name, has) in all { m.insert(String(name), Tag.Byte(if has { 1 } else { 0 })) }
+    return nbt(Tag.Compound(m))
+}
+
 fn commands() {
     // Specs that don't read.
     for (bad, why) in [
         (spec([], [], -1, "", "region"), "no words"),
         (spec(["Home"], [], -1, "", "region"), "a capital"),
-        (spec(["/"], [], -1, "", "region"), "a slash alone"),
-        (spec(["//set"], [], -1, "", "region"), "two slashes"),
-        (spec(["set/all"], [], -1, "", "region"), "a slash inside a word"),
-        (spec(["set/"], [], -1, "", "region"), "a slash after a word"),
-        (spec(["edit", "/set"], [], -1, "", "region"), "a slash before a later word"),
+        (spec([""], [], -1, "", "region"), "a word without a letter"),
+        (spec(["set all"], [], -1, "", "region"), "a space inside a word"),
+        (spec(["edit", "shop:set"], [], -1, "", "region"), "a colon inside a word"),
+        (spec(["set\u{7f}"], [], -1, "", "region"), "a control character"),
         (spec(["home"], [("/n", "word", false)], -1, "", "region"), "a slash before an argument's name"),
         (spec(["home"], [("n", "nonsense", false)], -1, "", "region"), "a parser there isn't"),
         (spec(["home"], [("n", "word", false), ("n", "word", false)], -1, "", "region"), "two arguments with one name"),
@@ -861,6 +1124,17 @@ fn commands() {
     match CommandSpec.read(bounds_spec("integer", some(Tag.Long(5)), some(Tag.Long(10)))) {
         ok(whole) => check(whole.args[0].properties == [3, 0, 0, 0, 5, 0, 0, 0, 10], "in-range long bounds for an integer: {whole.args[0].properties}"),
         err(e) => panic("in-range long bounds for an integer don't read: {e}"),
+    }
+    // Names of nothing but signs, as WorldEdit has.
+    var signs = CommandRegistry.new()
+    for (i, word) in ["/", "/!", "/,", "/;", "//set", "øl"].enumerate() {
+        check(signs.register(String("homes"), 200 + u64(i), spec([word], [], -1, "", "global")).0 == STATUS_OK, "/{word} was refused")
+    }
+    let signed_tree = signs.merge(Tree.vanilla())
+    for (i, word) in ["/", "/!", "/,", "/;", "//set", "øl"].enumerate() {
+        check(signed_tree.names(String(word)), "nobody finds /{word}")
+        let found = signed_tree.call(parsed(signed_tree.tree, String(word), 0), String(word), Source.Console, Names {}) ?? panic("/{word} isn't a plugin's")
+        check(found.handle == 200 + u64(i), "/{word} ran {found.handle}")
     }
     var reg = CommandRegistry.new()
     same(reg.register(String("homes"), 101, spec(["home"], [("name", "word", true), ("times", "integer", false)], 0, "homes.use", "region")).0, STATUS_OK, "register /home")
@@ -942,7 +1216,7 @@ fn commands() {
     check(call.plugin == "homes" and call.handle == 101 and not call.global, String("the call's plugin and command"))
     var at: usize = 0
     let sent = decode_any(call.input, mut at)!
-    check(sent.to_snbt() == #"{args:{name:"base",times:3},command:"home",path:["home"],player:72057598332895233L,raw:{name:"base",times:"3"},sender:"player"}"#, "the input: {sent.to_snbt()}")
+    check(sent.to_snbt() == #"{args:{name:"base",times:3},command:"home",label:"homes:home",path:["home"],player:72057598332895233L,raw:{name:"base",times:"3"},sender:"player"}"#, "the input: {sent.to_snbt()}")
     if let ok(_) = finish(parse(merged.tree, String("homes:home base 11"), 0, entity_types())) {
         panic("an integer past its max parses")
     }
@@ -958,15 +1232,15 @@ fn commands() {
     check(list_call.plugin == "homes" and list_call.handle == 103, String("bare /homes list runs homes"))
     // Each says its whole path, in a call and in a request for suggestions.
     for (line, handle, words) in [
-        ("homes list", 103u64, #"command:"homes",path:["homes","list"],"#), ("homes:homes delete", 111, #"command:"homes",path:["homes","delete"],"#),
-        ("homes", 112, #"command:"homes",path:["homes"],"#), ("/set stone", 114, #"command:"/set",path:["/set"],"#),
-        ("homes:/set stone", 114, #"command:"/set",path:["/set"],"#), ("set stone", 115, #"command:"set",path:["set"],"#),
+        ("homes list", 103u64, #"command:"homes",label:"homes",path:["homes","list"],"#), ("homes:homes delete", 111, #"command:"homes",label:"homes:homes",path:["homes","delete"],"#),
+        ("homes", 112, #"command:"homes",label:"homes",path:["homes"],"#), ("/set stone", 114, #"command:"/set",label:"/set",path:["/set"],"#),
+        ("homes:/set stone", 114, #"command:"/set",label:"homes:/set",path:["/set"],"#), ("set stone", 115, #"command:"set",label:"set",path:["set"],"#),
     ] {
         let direct = parsed(merged.tree, String(line), 0)
         let made = merged.call(direct, String(line), player, Names {}) ?? panic("{line} isn't a plugin's")
         var from: usize = 0
-        let told = decode_any(made.input, mut from)!.to_snbt()
-        check(made.handle == handle and told.contains(words), "{line} ran {made.handle} with {told}")
+        let whole = decode_any(made.input, mut from)!.to_snbt()
+        check(made.handle == handle and whole.contains(words), "{line} ran {made.handle} with {whole}")
         if handle == 114 {
             let asked = merged.suggest_call(direct.command!, String("st"), player) ?? panic("{line} has no suggestions")
             var start: usize = 0
@@ -1019,25 +1293,31 @@ fn commands() {
     let ask = merged.suggest_call(name_arg, String("ba"), player) ?? panic("no suggestion call")
     var at3: usize = 0
     check(decode_any(ask.input, mut at3)!.to_snbt().contains(#"suggest:{arg:"name",partial:"ba"}"#), String("the suggestion request"))
-    check(read_suggestions(nbt(Tag.List([Tag.String(String("base")), Tag.Int(1), Tag.String(String("bay"))]))) == (0, ["base", "bay"]), String("its answer"))
+    check(suggested(Tag.List([Tag.String(String("base")), Tag.Int(1), Tag.String(String("bay"))])) == (0, ["base", "bay"]), String("its answer"))
     // One that completes a later word of the argument says how much of it comes before (CAL-2839).
     var later = LinkedMap<String, Tag>()
     later.insert(String("from"), Tag.Int(4))
     later.insert(String("options"), Tag.List([Tag.String(String("home"))]))
-    check(read_suggestions(nbt(Tag.Compound(later))) == (4, ["home"]), String("its answer for the second word"))
+    check(suggested(Tag.Compound(later)) == (4, ["home"]), String("its answer for the second word"))
+    // One can say what its tooltip and its number are, and one without a text is left out.
+    var with_tips = List<u8>()
+    parse_compound(String(#"{options:[{text:"16",tooltip:{text:"a stack",color:"red"},number:16},"bare",{tooltip:"nothing"},{text:"odd",tooltip:[I;1],number:"2"}]}"#))!.write_any(mut with_tips)!
+    let (_, tipped) = read_suggestions(with_tips)
+    let tips = tipped.map(|s| "{s.text} {s.number ?? -1} {if let c = s.tooltip { c.to_json() } else { "none" }}").join("\n")
+    check(tips == "16 16 \{\"text\":\"a stack\",\"color\":\"red\"\}\nbare -1 none\nodd -1 none", "tooltips and numbers:\n{tips}")
     // The packet's limit is 32767 UTF-16 units, not UTF-8 bytes; a surrogate pair counts two, and
-    // what's too long still takes its place among the first 256 (CAL-1714).
+    // what's too long still takes its place among the first 1000 (CAL-1714).
     let a = "a"
     let fit: List<String> = ["é".repeat(32767), "中".repeat(21845), "{a.repeat(32765)}😀"]
     var long = List<Tag>()
     for s in fit { long.push(Tag.String(s.copy())) }
     for s in [a.repeat(32768), "é{a.repeat(32767)}", "{a.repeat(32766)}😀"] { long.push(Tag.String(s.copy())) }
-    check(read_suggestions(nbt(Tag.List(long))).1 == fit, String("suggestions up to 32767 UTF-16 units"))
+    check(suggested(Tag.List(long)).1 == fit, String("suggestions up to 32767 UTF-16 units"))
     var crowded = List<Tag>()
     crowded.push(Tag.String(a.repeat(32768)))
-    for i in 0..256 { crowded.push(Tag.String("s{i}")) }
-    let (_, first) = read_suggestions(nbt(Tag.List(crowded)))
-    check(first.len() == 255 and first[0] == "s0" and first[254] == "s254", String("an overlong suggestion counts toward 256"))
+    for i in 0..1000 { crowded.push(Tag.String("s{i}")) }
+    let (_, first) = suggested(Tag.List(crowded))
+    check(first.len() == 999 and first[0] == "s0" and first[998] == "s998", String("an overlong suggestion counts toward 1000"))
     // Resync: once, then again only when something changed.
     var r = Resync.new()
     check(r.last(9) == none, "nobody was sent any")
@@ -1048,6 +1328,12 @@ fn commands() {
     reg.unregister(String("alpha"))
     reg.unregister(String("zeta"))
     check(reg.version() > v and reg.len() == 11, String("unloading drops a plugin's commands"))
+}
+
+// Where the suggestions a plugin answers with start, and their texts.
+fn suggested(answer: Tag) -> (usize, List<String>) {
+    let (from, all) = read_suggestions(nbt(answer))
+    return (from, all.map(|s| s.text.copy()))
 }
 
 // --- random, clock, tasks, mail ------------------------------------------------------------------
@@ -2384,6 +2670,7 @@ pub fn main() {
     world_ids(dir)
     aborted(dir)
     permissions()
+    login_guards(dir)
     config(dir.copy())
     text()
     unrouted_fires(dir.copy())
@@ -2392,6 +2679,9 @@ pub fn main() {
     resource_arguments()
     commands()
     replaced_commands()
+    namespaced_commands()
+    late_commands(dir)
+    answers_for_players(dir)
     sibling_kinds()
     message_argument_names()
     deterministic()
@@ -2402,4 +2692,11 @@ pub fn main() {
     through_dispatch(dir.copy())
     remove_dir_all(dir)!
     println("ok")
+}
+
+// What's to run as players.
+fn typed_lines(h: ServiceHost) -> List<TypedLine> {
+    var all = List<TypedLine>()
+    for line in h.given_lines { if let GivenLine.Player(typed) = line { all.push(typed.copy()) } }
+    return all
 }

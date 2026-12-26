@@ -15,11 +15,11 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## status_ping
 
-クライアントがサーバー一覧から ping を送りました。フィールドを変更すると応答が変わります。
+クライアントがサーバー一覧から ping を送りました。フィールドを変更すると応答が変わり、1.27 以降はキャンセルすると応答せずに接続を閉じます。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 0 | 1.0 | net | いいえ | `core` |
+| 0 | 1.0 | net | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -29,6 +29,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `online` | `i32` | はい | 表示されるプレイヤー数。 |
 | `max_players` | `i32` | はい | 表示される最大人数。 |
 | `version_name` | `str` | はい | 表示するバージョン名。 |
+| `sample` | `list:str` | はい | プレイヤー数にカーソルを合わせたときにクライアントが表示する名前。先頭の 100 個が送られ、それぞれ最大 256 バイトです。 |
+| `hide_players` | `bool` | はい | 人数と名前を省いて、クライアントに `???` と表示させるかどうか。 |
+| `icon` | `str` | はい | サーバー自身のものの代わりに表示するアイコン。64×64 の PNG を base64 にしたものです。ハンドラーが指定するまでは省略されます。空ならアイコンを表示せず、base64 でないものや 64 KiB を超えるものでは何も変わりません。 省略できます。 |
+| `contact` | `str` | はい | サーバーの管理者への連絡先。`server.properties` の `status-contact-details` です。ない場合は空で、1 KiB を超えるものは何も変えません。Calcite 1.27 で追加。 |
 
 ## pre_auth
 
@@ -70,6 +74,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `text` | はい | 参加メッセージ。省略すると送信しません。 省略できます。 |
+| `to_player` | `bool` | はい | 送られてくることはありません。true にすると、メッセージは参加したプレイヤー本人にも送られます。それ以外はバニラと同じく、本人には送られません。1.27 から。 省略できます。 |
 
 ## player_quit
 
@@ -83,6 +88,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `text` | はい | 退出メッセージ。省略すると送信しません。 省略できます。 |
+| `kicked` | `bool` | いいえ | キックされて退出するかどうか。それ以外では省略されます。1.27 以降。 省略できます。 |
 
 ## player_kick
 
@@ -96,6 +102,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `reason` | `text` | はい | プレイヤーに表示する理由。 |
+| `by_plugin` | `bool` | いいえ | `/kick` ではなく、プラグインが `player_kick` で求めたかどうか。1.27 以降。 |
+| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。Paper に合わせるプラグインが動いている間は、Paper と同じく、名前にクリックできるものが付きません。省略すると誰にも知らせません。1.27 以降。 省略できます。 |
+| `cause` | `str` | いいえ | 理由。`/kick` なら `command`、プラグインなら `plugin`、`/ban` なら `ban`、`/ban-ip` なら `ip_ban`、強制されたホワイトリストに載っていなければ `whitelist`、長く何もしなければ `idle`、長く浮きすぎた人をサーバーがキックする場合は `flying`。最初の 2 つ以外は、`whole_world` を持つプラグインが読み込まれている間だけ届きます。1.27 以降。 省略できます。 |
 
 ## player_move_block
 
@@ -127,6 +136,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `to` | `vec3` | はい | プレイヤーの移動先の位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | いいえ | テレポートする理由。 |
+| `gateway` | `block_pos` | いいえ | プレイヤーを移動させるエンドゲートウェイ。今いるワールドの中の位置です。1.27 以降のホストが送ります。 省略できます。 |
+| `yaw` | `f32` | はい | 向くことになる方向（度）。`/tp` の `facing` では到着してから向きを変えるので、その前の方向です。1.27 以降のホストが送ります。 省略できます。 |
+| `pitch` | `f32` | はい | 上下にどれだけ向くか（度）。1.27 以降のホストが送ります。 省略できます。 |
 
 ## player_change_world
 
@@ -155,6 +167,12 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `world` | [`handle:world`](README.md#handles) | はい | プレイヤーがリスポーンするワールド。 |
 | `at` | `vec3` | はい | プレイヤーのリスポーン位置。 |
+| `yaw` | `f32` | はい | 向く方向。1.27 から。 |
+| `pitch` | `f32` | はい | 上下の向き。1.27 から。 |
+| `kind` | `str` | いいえ | どこにリスポーンするか。`bed`、`anchor`、コマンドやプラグインが決めた場所の `forced`、または `world`。1.27 から。 |
+| `missing` | `bool` | いいえ | ベッドやリスポーンアンカーがなくなっているかどうか。1.27 から。 |
+| `ends` | `bool` | いいえ | 死んだのではなく、エンドのエンドロールから来たかどうか。1.27 から。 |
+| `asked` | `bool` | いいえ | クライアントではなくプラグインがリスポーンさせるかどうか。1.27 から。 |
 
 ## player_chat
 
@@ -183,6 +201,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | コマンドを送ったプレイヤー。コンソールからの場合は省略されます。 省略できます。 |
 | `command` | `str` | はい | コマンド。プレイヤーが入力する先頭の `/` は含みません。`/` で始まるように変更したものは、`//set` のようにその名前のコマンドがプラグインにある場合だけ実行され、なければ破棄されます。 |
+| `rcon` | `bool` | いいえ | RCON 経由で届いたかどうか。そうでない場合は省略されます。 省略できます。 |
 
 ## player_interact_block
 
@@ -199,6 +218,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | クリックしたブロックの面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
 | `item` | `item` | いいえ | その手に持っているアイテム。素手の場合は省略されます。 省略できます。 |
+| `at` | `vec3` | いいえ | クリックしたブロック上の位置。ワールドの座標です。1.27 から。 |
 
 ## player_interact_entity
 
@@ -213,6 +233,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
+| `at` | `vec3` | いいえ | クリックしたエンティティ上の位置。足元からの相対位置です。1.27 から。 |
 
 ## block_break
 
@@ -245,6 +266,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 設置した位置。 |
 | `state` | `u32` | はい | そのブロック状態の実行時 ID。 |
 | `against` | `block_pos` | いいえ | 設置面になったブロック。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | ブロックを持っている手。1.27 から。 |
+| `data` | `nbt` | はい | ブロックエンティティが持つことになるデータ。アイテムが与えるとおりで、`block_entity_nbt_read` が示す形と同じです。ブロックエンティティのないブロックにはありません。ハンドラーが設定した内容は、ブロックが設置されたあとに渡されます。その `id`、`x`、`y`、`z` は変更できません。1.27 から。 省略できます。 |
 
 ## item_drop
 
@@ -258,6 +281,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `item` | `item` | はい | 捨てたアイテムスタック。 |
+| `uuid` | `str` | いいえ | アイテムエンティティが持つことになるUUID。まだワールドにはありません。 省略できます。 |
+| `entity_id` | `i32` | いいえ | クライアントがそのエンティティに使うことになる番号。 省略できます。 |
+| `nbt` | `nbt` | はい | そのエンティティが保存する内容。スタックを除いて`entity_nbt_read`が返すものと同じです。変更は出現するときに反映されます。`id`、`UUID`、`Pos`は変えられません。 省略できます。 |
+| `spawns` | `bool` | はい | falseにするとスタックが消えます。インベントリから出て、何も出現しません。キャンセルが優先されます。 省略できます。 |
 
 ## item_pickup
 
@@ -284,7 +311,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
-| `item` | `item` | いいえ | アイテムスタック。 |
+| `item` | `item` | はい | スタック。別のものにすると代わりにそれを食べ、残りが手に入ります。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | それを持っている手。 省略できます。 |
+| `replacement` | `item` | はい | いつもと違うものにする場合に、そのあとその手に残るもの。 省略できます。 |
 
 ## inventory_click
 
@@ -302,6 +331,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 |
 | `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
+| `menu` | `i64` | いいえ | メニューの番号。`menu_info`が返すものです。 省略できます。 |
+| `accepts` | `bool` | いいえ | クリックで置かれるものをスロットが受け取るか。置かれるのはカーソルのもの、入れ替えならもう一方のスロットのものです。ウィンドウの外では省かれます。 省略できます。 |
+| `gives` | `bool` | いいえ | プレイヤーがスロットの中身を取れるか。 省略できます。 |
+| `most` | `i32` | いいえ | クリックで置かれるものがスロットにいくつまで入るか。 省略できます。 |
 
 ## container_open
 
@@ -316,6 +349,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `pos` | `block_pos` | いいえ | コンテナのブロック。エンティティのコンテナなど、ブロックがない場合は省略されます。 省略できます。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。 |
+| `info` | `nbt` | いいえ | 開いたあと`menu_info`がメニューについて返すもの。仮想のメニューでは省かれます。 省略できます。 |
+| `title` | `text` | はい | プレイヤーに見えるタイトル。 省略できます。 |
 
 ## container_close
 
@@ -329,6 +364,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。 |
+| `info` | `nbt` | いいえ | `menu_info`がメニューについて返していたもの。 省略できます。 |
+| `reason` | `str` | いいえ | 閉じた理由: `player`、別のメニューを開いた`open_new`、`plugin`、`cant_use`、`death`、`teleport`、`disconnect`、`unknown`。 省略できます。 |
 
 ## craft_item
 
@@ -351,7 +388,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_spawn
 
-エンティティが出現する直前です。キャンセルすると出現しません。サーバーはまだこのイベントを発火しません。
+エンティティがワールドに入る直前です。キャンセルするか取り除くと、入りません。ハンドラーはハンドルを通して、ほかのエンティティと同じように読み書きできます。すべてのハンドラーが終わるまで、誰にも見えません。チャンクやプレイヤーと一緒に保存または生成されたもの、別のディメンションから来るもの、プラグインが自分の呼び出しの途中で出現させたものでは発火しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -361,10 +398,26 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | いいえ | エンティティが出現する理由。 |
+| `why` | `str` | いいえ | 出現する理由。`reason` より詳しく、`natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`、プラグインによる `custom`、どれでもない `default` などの語です。今後増えることがあります。1.27 以降のホストが送ります。 省略できます。 |
+| `kind` | `str` | いいえ | その種類（`minecraft:zombie` など）。1.27 以降のホストが送ります。 省略できます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。1.27 以降のホストが送ります。 省略できます。 |
+| `at` | `vec3` | いいえ | 出現する位置。1.27 以降のホストが送ります。 省略できます。 |
+| `placer` | [`handle:player`](README.md#handles) | いいえ | アイテムから置かれるもの（絵画、額縁、ボート、トロッコ、防具立て、エンドクリスタル、クッション）の場合、それを置くプレイヤー。1.27 以降のホストが送ります。 省略できます。 |
+| `on` | `block_pos` | いいえ | `placer` が置く先のブロック。1.27 以降のホストが送ります。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。1.27 以降のホストが送ります。 省略できます。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | `placer` が使う手。1.27 以降のホストが送ります。 省略できます。 |
+| `stack` | `item` | いいえ | `placer` が持つアイテム。1.27 以降のホストが送ります。 省略できます。 |
+| `made_of` | [`handle:entity`](README.md#handles) | いいえ | これに変わる元のエンティティ。どう変わるかは `why` が示します：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis`、`sheared`。まだそこにいて、キャンセルするとそのまま残ります。1.27 以降のホストが送ります。 省略できます。 |
+| `dropper` | [`handle:entity`](README.md#handles) | いいえ | アイテムの場合、それを落とすエンティティ。1.27 以降のホストが送ります。 省略できます。 |
+| `bolt` | [`handle:entity`](README.md#handles) | いいえ | `made_of` をこれに変える雷。1.27 以降のホストが送ります。 省略できます。 |
+| `spawner` | `block_pos` | いいえ | ブロックから出てくる場合、そのスポナーまたはトライアルスポナー。1.27 以降のホストが送ります。 省略できます。 |
+| `thrower` | [`handle:player`](README.md#handles) | いいえ | アイテムから投げられるもの（雪玉、卵、エンダーパール、ポーション、エンチャントの瓶、ウィンドチャージ、トライデント、ロケット花火）の場合、それを投げるプレイヤー。このとき `hand` と `stack` はそのプレイヤーのものです。1.27 以降のホストが送ります。 省略できます。 |
+| `spends` | `bool` | はい | 投げると `stack` が 1 つ減るかどうか。1.27 以降のホストが送ります。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.27 以降のホストが送ります。 省略できます。 |
 
 ## entity_remove
 
-エンティティが死亡、破棄、デスポーンのいずれかで削除されました。サーバーはまだこのイベントを発火しません。
+エンティティがワールドからいなくなりました。死んだか、破棄されたか、デスポーンしたか、アンロードされたか、別のワールドへ移ったかです。ティックの終わりに発火します。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -372,8 +425,12 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
-| `reason` | `str` | いいえ | バニラの削除理由。`killed` や `discarded` など。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。もういないため、何だったかは `body` でしかわかりません。 |
+| `reason` | `str` | いいえ | バニラの削除理由。`killed`、`discarded`、`unloaded_to_chunk`、`changed_dimension` のいずれかです。 |
+| `why` | `str` | いいえ | いなくなった理由。`reason` より詳しく、`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world`、`discard` のいずれかです。1.27 以降のホストが送ります。 省略できます。 |
+| `body` | `nbt` | いいえ | 何だったか。`id` と `UUID` を含む保存データです。1.27 以降のホストが送ります。 省略できます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | いたワールド。1.27 以降のホストが送ります。 省略できます。 |
+| `at` | `vec3` | いいえ | いた位置。1.27 以降のホストが送ります。 省略できます。 |
 
 ## entity_damage
 
@@ -390,14 +447,19 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `attacker` | [`handle:entity`](README.md#handles) | いいえ | 攻撃元のエンティティ（存在する場合）。 省略できます。 |
 | `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
 | `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.27 以降のホストが送ります。 省略できます。 |
+| `guards` | `nbt` | いいえ | それを守るもの。それぞれ double で、何もしないものは含まれません。これから `amount` から引かれるもの（この順）：構えた盾が防ぐ割合の `shield`、防具の値の `armor` と `toughness`、それぞれが引く割合の `resistance` と `enchantments`、衝撃吸収の値の `absorption`。`amount` にすでに含まれるもの：前回の攻撃が覆う分の `last`、寒さで増える倍率の `cold`、ヘルメットが引く割合の `hat`。Calcite 1.27 で追加。 省略できます。 |
+| `final` | `f32` | はい | 送られることはありません。設定すると、何に守られていてもちょうどその量が減ります。ただし、衝撃吸収は先にその分を引きます。0 以上の有限の値。Calcite 1.27 で追加。 省略できます。 |
+| `critical` | `bool` | いいえ | プレイヤーのクリティカルヒットかどうか。Calcite 1.27 で追加。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.27 以降のホストが送ります。 省略できます。 |
 
 ## entity_death
 
-モブが死亡しました。
+モブが死亡しようとしています。キャンセルすると `revive` の体力で生き残り、何もドロップしません（Calcite 1.27 で追加）。この時点で、倒した者の討伐記録はすでに付き、襲撃者は襲撃から外れています。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region | いいえ | `core` |
+| 26 | 1.0 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -409,6 +471,11 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | 判明している場合、死亡の原因となったダメージの種類。 省略できます。 |
 | `attacker` | [`handle:player`](README.md#handles) | いいえ | 判明している場合、致命傷の原因となった接続中のプレイヤー。討伐者と異なることがあります。 省略できます。 |
 | `direct` | `bool` | いいえ | 原因となったエンティティと直接ダメージを与えたエンティティが両方とも判明している場合、両者が同じかどうか。 省略できます。 |
+| `revive` | `f32` | はい | 死亡がキャンセルされたときに残る体力。0 より大きく、最大体力以下です。省略すると最大体力になります。Calcite 1.27 で追加。 省略できます。 |
+| `sound` | `str` | はい | 死亡時に鳴る音の ID。`minecraft:entity.zombie.death` など。省略すると何も聞こえません。Calcite 1.27 で追加。 省略できます。 |
+| `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`hostile` など。Calcite 1.27 で追加。 省略できます。 |
+| `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.27 で追加。 省略できます。 |
+| `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.27 で追加。 省略できます。 |
 
 ## entity_heal
 
@@ -462,10 +529,11 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `projectile` | [`handle:entity`](README.md#handles) | いいえ | 飛翔体。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 命中したエンティティ（存在する場合）。 省略できます。 |
 | `pos` | `block_pos` | いいえ | 命中したブロック（存在する場合）。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。Calcite 1.27 で追加。 省略できます。 |
 
 ## explosion
 
-爆発によってブロックが壊れ、エンティティがダメージを受ける直前です。キャンセルすると、音も含めてすべて止まります。ハンドラーは `blocks` からブロックを取り除けますが、追加したものは無視されます。`power` を変えるとブロックが計算し直され、`blocks` は無視されます。場所を爆発から守るだけなら、`world_guards_set` が呼び出しなしで行います。
+爆発によってブロックが壊れ、エンティティがダメージを受ける直前です。キャンセルすると、音も含めてすべて止まります。爆発をキャンセルされたクリーパーは、点火前の状態に戻って残ります。ハンドラーは `blocks` からブロックを取り除けますが、追加したものは無視されます。`power` を変えるとブロックが計算し直され、`blocks` は無視されます。場所を爆発から守るだけなら、`world_guards_set` が呼び出しなしで行います。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -481,10 +549,14 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `cause` | `i32` | いいえ | 爆発の種類。`world_guards_set` の原因番号で、4 は TNT、5 はクリーパー、6 は火の玉、7 はウィザー、8 はその他です。1.11 以降のホストが送ります。 省略できます。 |
 | `source` | `str` | いいえ | 爆発したエンティティの種類（`minecraft:tnt` など）。ベッドのようにエンティティがなければ空です。1.11 以降のホストが送ります。 省略できます。 |
 | `actor` | `nbt` | いいえ | 爆発を起こした者。サーバーが把握している場合に、`uuid` を4つの整数で持つコンパウンドです。1.11 以降のホストが送ります。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 爆発したエンティティ（まだワールドにいる場合）。着火した TNT とエンドクリスタルは、この時点ではもうありません。1.27 以降のホストが送ります。 省略できます。 |
+| `uuid` | `str` | いいえ | 爆発したエンティティの UUID。もういなくても、サーバーが把握していれば入ります。1.27 以降のホストが送ります。 省略できます。 |
+| `fire` | `bool` | はい | ブロックを壊した場所に火を残すかどうか。1.27 以降のホストが送ります。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.27 以降のホストが送ります。 省略できます。 |
 
 ## entity_target
 
-モブが新しいターゲットを選んでいます。サーバーはまだこのイベントを発火しません。
+モブがターゲットを決める直前か、今のターゲットをあきらめるときです。キャンセルすると元のままで、ハンドラーが別のターゲットを与えることもできます。ピグリンや村人のように記憶で動くモブは通知されません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -494,6 +566,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
 | `target` | [`handle:entity`](README.md#handles) | はい | 新しいターゲット。ない場合は省略されます。 省略できます。 |
+| `was` | [`handle:entity`](README.md#handles) | いいえ | 今のターゲット。ない場合は省略されます。1.27 以降のホストが送ります。 省略できます。 |
+| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`。あきらめるときは `forgot_target` か `target_died`。1.27 以降のホストが送ります。 省略できます。 |
 
 ## portal_use
 
@@ -507,7 +581,12 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `from` | [`handle:world`](README.md#handles) | いいえ | エンティティの移動元のワールド。 |
-| `to` | [`handle:world`](README.md#handles) | いいえ | 移動先のワールド。 |
+| `to` | [`handle:world`](README.md#handles) | はい | 移動先のワールド。ネザーポータルの場合と、プレイヤーがエンドポータルを通る場合に変更できます。それ以外では `denied` が返ります。今いるワールドの中で移動させられるのはプレイヤーだけで、ほかのエンティティはその場に残ります。 |
+| `kind` | `str` | いいえ | 種類。`nether`、`end`、`gateway`。1.27 以降のホストが送ります。 省略できます。 |
+| `at` | `vec3` | はい | 出口を探す前の行き先。ネザーポータルの場合と、プレイヤーがエンドポータルを通る場合に変更できます。エンドポータルはちょうどその位置に移動させます。1.27 以降のホストが送ります。 省略できます。 |
+| `search_radius` | `i32` | はい | 行き先でポータルを探す範囲。ブロック単位で最大 256。ネザーポータルの場合のみ、1.27 から。 省略できます。 |
+| `creates` | `bool` | はい | ポータルが見つからないときに作るかどうか。作らなければどこにも行きません。ネザーポータルの場合のみ、1.27 から。 省略できます。 |
+| `creation_radius` | `i32` | はい | ポータルを作る場所を探す範囲。最大 64。ネザーポータルの場合のみ、1.27 から。 省略できます。 |
 
 ## chunk_load
 
@@ -522,6 +601,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | いいえ | チャンク。 |
 | `generated` | `bool` | いいえ | 生成されたばかりかどうか。 |
+| `x` | `i32` | いいえ | チャンク単位の X。1.27 以降のホストが送ります。 省略できます。 |
+| `z` | `i32` | いいえ | チャンク単位の Z。1.27 以降のホストが送ります。 省略できます。 |
 
 ## chunk_unload
 
@@ -535,6 +616,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | いいえ | チャンク。 |
+| `x` | `i32` | いいえ | チャンク単位の X。1.27 以降のホストが送ります。 省略できます。 |
+| `z` | `i32` | いいえ | チャンク単位の Z。1.27 以降のホストが送ります。 省略できます。 |
 
 ## block_physics
 
@@ -596,6 +679,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `raining` | `bool` | はい | 雨が降るかどうか。 |
 | `thundering` | `bool` | はい | 雷が鳴るかどうか。 |
+| `was_raining` | `bool` | いいえ | それまで雨が降っていたかどうか。1.27 以降のホストが送ります。 省略できます。 |
+| `was_thundering` | `bool` | いいえ | それまで雷が鳴っていたかどうか。1.27 以降のホストが送ります。 省略できます。 |
+| `cause` | `i32` | いいえ | 何が変えるか。0 は天候そのもの、1 は眠って過ごした夜、2 はプラグイン、3 はコマンドです。1.27 以降のホストが送ります。 省略できます。 |
 
 ## tick_start
 
@@ -620,6 +706,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `tick` | `i64` | いいえ | ゲーム内時間。 |
+| `took` | `i64` | いいえ | このティックに今までかかった時間（ナノ秒）。Calcite 1.27 で追加。 |
+| `left` | `i64` | いいえ | 次のティックが始まる予定までの時間（ナノ秒）。遅れている場合は 0 未満。Calcite 1.27 で追加。 |
 
 ## datapack_reload
 
@@ -684,7 +772,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## player_login
 
-クライアントがログインし、サーバーが BAN、ホワイトリスト、空き枠を確認しました。サーバーが拒否すると、イベントはその理由を伴うキャンセル済みの状態で始まります。キャンセルすると理由を通知してログインを拒否します。キャンセルを解除すると拒否の原因となったチェックを通過しますが、他のチェックは引き続き適用されます。
+クライアントがログインし、サーバーが BAN、ホワイトリスト、空き枠を確認しました。サーバーが拒否すると、イベントはその理由を伴うキャンセル済みの状態で始まります。キャンセルすると理由を通知してログインを拒否します。キャンセルを解除すると拒否の原因となったチェックを通過しますが、他のチェックは引き続き適用されます。ハンドラーの実行中はサーバーが止まるため、データベースやウェブに問い合わせ、`async_wait` で応答を待てます。ログインのほかのイベントではできません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -724,6 +812,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `how` | [`enum:Adoption`](types.md#adoption) | いいえ | 引き継がれた方法。 |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 接続。 |
+| `address` | `str` | いいえ | クライアントのアドレス。プロキシ経由では転送されたアドレス。 |
+| `transferred` | `bool` | いいえ | 転送による接続かどうか。 |
 
 ## player_move
 
@@ -756,6 +847,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `command` | `str` | いいえ | プレイヤーが入力した内容。先頭のスラッシュは含みません。 |
 | `suggestions` | `list:str` | はい | 補完候補。どの候補もコマンドの同じ範囲を置き換えます。 |
+| `from` | `i32` | はい | その部分が `command` のどこから始まるか。UTF-16 の単位で数えます。コマンドの範囲内に収められます。Calcite 1.27 で追加。 |
+| `length` | `i32` | はい | その部分の長さ。UTF-16 の単位。Calcite 1.27 で追加。 |
+| `tooltips` | `list:nbt` | はい | ポインターを合わせた候補についてクライアントが表示するもの。候補の `text` とテキストコンポーネントの `tooltip` を持つ compound のリストです。ツールチップのない候補は入りません。Calcite 1.27 で追加。 |
 
 ## virtual_interact
 
@@ -776,11 +870,11 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## player_death
 
-プレイヤーが死亡しました。消滅の呪いのアイテムが消えた後、何もドロップする前です。`keepInventory` が有効（またはスペクテイター）のときは `drops` は空、`xp` は 0 です。別のルートテーブルは `drops` に含まれません。
+プレイヤーが死亡しようとしています。誰かに知らされる前、何かがドロップする前です。キャンセルすると `revive` の体力で生き残り、死亡に伴うことは何も起こりません（Calcite 1.27 で追加）。`keepInventory` が有効（またはスペクテイター）のときは `drops` は空、`xp` は 0 です。消滅の呪いのアイテムと別のルートテーブルは `drops` に含まれません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 53 | 1.0 | region | いいえ | `core` |
+| 53 | 1.0 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -793,6 +887,20 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `direct` | `bool` | いいえ | 原因となったエンティティと直接ダメージを与えたエンティティが両方とも判明している場合、両者が同じかどうか。 省略できます。 |
 | `killer` | [`handle:player`](README.md#handles) | いいえ | 討伐者として記録された接続中のプレイヤー（存在する場合）。 省略できます。 |
 | `weapon` | `item` | いいえ | 死亡時に討伐者が持っていた武器のスナップショット。 省略できます。 |
+| `message` | `text` | はい | 全員に知らされ、死亡画面に表示される内容。省略すると誰にも知らされず、画面に理由が出ません。Calcite 1.27 で追加。 省略できます。 |
+| `screen_message` | `text` | はい | `message` の代わりに死亡画面に表示される内容。Calcite 1.27 で追加。 省略できます。 |
+| `show_messages` | `bool` | はい | `message` を表示するかどうか。ハンドラーが変えなければ `showDeathMessages` に従います。Calcite 1.27 で追加。 省略できます。 |
+| `keep_inventory` | `bool` | はい | 持ち物を保持するかどうか。ハンドラーが変えなければ `keepInventory` に従います。`drops` はどちらの場合もドロップします。Calcite 1.27 で追加。 省略できます。 |
+| `keep_level` | `bool` | はい | 経験値を保持するかどうか。ハンドラーが変えなければ `keepInventory` に従います。`xp` はどちらの場合もドロップします。Calcite 1.27 で追加。 省略できます。 |
+| `keep_items` | `list:item` | はい | ほかを失うときに手元に残るアイテム。`drops` から取り除かないと二重になります。Calcite 1.27 で追加。 省略できます。 |
+| `respawn_xp` | `i32` | はい | リスポーン時に得る経験値ポイント。`keep_level` が有効なら使われません。Calcite 1.27 で追加。 省略できます。 |
+| `respawn_level` | `i32` | はい | `respawn_xp` を加える前の、リスポーン時のレベル。`keep_level` が有効なら使われません。Calcite 1.27 で追加。 省略できます。 |
+| `respawn_total_xp` | `i32` | はい | `respawn_xp` を加える前の、リスポーン時の合計経験値。`keep_level` が有効なら使われません。Calcite 1.27 で追加。 省略できます。 |
+| `revive` | `f32` | はい | 死亡がキャンセルされたときに残る体力。0 より大きく、最大体力以下です。省略すると最大体力になります。Calcite 1.27 で追加。 省略できます。 |
+| `sound` | `str` | はい | 死亡時にほかのプレイヤーに聞こえる音の ID。`minecraft:entity.player.death` など。省略すると何も聞こえません。Calcite 1.27 で追加。 省略できます。 |
+| `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`player` など。Calcite 1.27 で追加。 省略できます。 |
+| `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.27 で追加。 省略できます。 |
+| `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.27 で追加。 省略できます。 |
 
 ## player_swing
 
@@ -808,6 +916,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | メインハンド。 |
 | `item` | `item` | いいえ | メインハンドのスタック。空なら省略する。 省略できます。 |
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
+| `block` | `block_pos` | いいえ | 届く範囲にあり、手前にエンティティがない場合の、見ているブロック。1.27 から。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.27 から。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 手の届く範囲にあり、手前にブロックがない場合の、見ているエンティティ。1.27 から。 省略できます。 |
 
 ## player_slot_change
 
@@ -1003,6 +1114,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `recipes` | `nbt` | いいえ | 瓶のスロットをキーとする一致したレシピの ID。 |
 | `results` | `nbt` | はい | 瓶のスロットをキーとする出力スタック。同じキーのまま一括で置き換え、変更するスロットの個数は 1 にします。 |
 | `ticks` | `i32` | いいえ | 醸造にかかる合計ティック数。 |
+| `fuel` | `i32` | いいえ | 燃料であと何回醸造できるか。 |
 
 ## brew_start
 
@@ -1037,6 +1149,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
 | `handled` | `bool` | はい | 通常の使用を置き換えるには true にします。サーバーはアイテムを消費せず、指定されたクールダウンだけを適用します。 |
 | `cooldown_ticks` | `i32` | はい | 1～72000 なら、使用を置き換えるかどうかにかかわらず、アイテムの通常のグループでそのティック数のクールダウンが始まります。使用と同時に始まり、アイテム自身のクールダウンの代わりになります。0 なら何も始まらず、通常の使用ではアイテム自身のクールダウンのままです。 |
+| `block` | `block_pos` | いいえ | 手の届く範囲で見ているブロック。手前のエンティティは無視します。1.27 から。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.27 から。 省略できます。 |
+| `at` | `vec3` | いいえ | 見ているブロック上の位置。ワールドの座標です。1.27 から。 省略できます。 |
 
 ## player_crafted
 
@@ -1175,6 +1290,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。プレイヤーの場合もあります。 |
+| `aimed` | `bool` | いいえ | 攻撃そのものかどうか。範囲攻撃がほかのエンティティにも届いた場合は false です。槍の突きは、当たったエンティティごとに、傷つける直前に true で届きます。Calcite 1.27 で追加。 省略できます。 |
 
 ## player_boxes_changed
 
@@ -1248,3 +1364,3040 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `cause` | [`enum:StateCause`](types.md#statecause) | いいえ | 変えた原因。複数あれば最後のもの。 |
 | `before` | `str` | いいえ | 変更前の値。`true`、`false`、または整数。 |
 | `after` | `str` | いいえ | 現在の値。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのルールを独自に持つ、プラグインが作ったワールド。ほかのワールドが共有するサーバーのルールでは省かれます。1.27 以降のホストが送ります。 省略できます。 |
+
+## explosion_blocks
+
+爆発が届いたものにダメージを与えて押し出したあと、ブロックを壊す直前です。キャンセルするとブロックは残り、爆発は見えも聞こえもしません。爆発全体を止めるには、誰もダメージを受けないうちに来る `explosion` をキャンセルします。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `center` | `vec3` | いいえ | その中心。 |
+| `power` | `f32` | いいえ | その威力。 |
+| `blocks` | `list:block_pos` | はい | 壊れるブロック。空気は含みません。ハンドラーは取り除くことも、ほかのブロックを加えることもできます。 |
+| `effect` | `str` | いいえ | ブロックへの作用。`destroy`、ドロップの一部が失われる `destroy_with_decay`、ウィンドチャージがドアを開けるような `trigger` のどれかです。 |
+| `yield` | `f32` | はい | ブロックのドロップが残る割合。0 なら何も残らず、1 ならすべて残ります。`destroy_with_decay` では 1 を威力で割った値です。0 以上の有限の値。 |
+| `source` | `str` | いいえ | 爆発したエンティティの種類。エンティティがなければ空です。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 爆発したエンティティ（まだワールドにいる場合）。 省略できます。 |
+| `uuid` | `str` | いいえ | 爆発したエンティティの UUID。もういなくても、サーバーが把握していれば入ります。 省略できます。 |
+| `actor` | `nbt` | いいえ | 爆発を起こした者。サーバーが把握している場合に、`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## entity_change_block
+
+プレイヤー以外のエンティティがブロックを変える直前です。エンダーマンがブロックを取るか置く、落下中のブロックが着地する、羊が草を食べる、ゾンビがドアを壊す、モブが耕地を踏み荒らす、ラヴェジャーやウィザーが行く手のものを壊す、ボートがスイレンの葉を壊す、といった場合です。キャンセルするとブロックはそのままです。拒まれた落下中のブロックは消え、何もドロップしません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `from` | `u32` | いいえ | 今の状態。 |
+| `state` | `u32` | いいえ | これからなる状態。 |
+
+## entity_shoot
+
+プレイヤーかモブが弓かクロスボウを撃つ直前です。撃ち出されるものの `entity_spawn` より前に発火します。キャンセルすると飛翔体はワールドに入りません。矢弾はそれでも消費されます。ここでプラグインが取り除いた飛翔体については、`entity_spawn` は発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 84 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 撃つ者。 |
+| `projectile` | [`handle:entity`](README.md#handles) | いいえ | 撃ち出されるもの。ほかのエンティティと同じように読み書きできます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `weapon` | `item` | いいえ | 弓かクロスボウ。 |
+| `ammo` | `item` | いいえ | 撃つ矢弾。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 武器を持つ手。 |
+| `force` | `f32` | いいえ | 弓を引いた度合い（0 から 1）。クロスボウやモブでは、撃つ速さの3分の1です。 |
+
+## player_toggle
+
+プレイヤーがスニーク、ダッシュ、飛行、滑空、水泳を始めるか、やめる直前です。クライアントか動きがそう伝えています。キャンセルするとそのままの状態で、クライアントにも伝わります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 85 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `what` | `str` | いいえ | `sneak`、`sprint`、`fly`、`glide`、`swim` のどれか。 |
+| `on` | `bool` | いいえ | 始めるかどうか。 |
+
+## player_food
+
+食べる、空腹になる、満腹度回復の効果を受けることで、プレイヤーの満腹度が変わる直前です。キャンセルすると満腹度と隠し満腹度はそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 86 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `food` | `i32` | はい | 変わったあとの満腹度。変更した値は 0 から 20 に収められます。 |
+| `item` | `item` | いいえ | 食べるもの。 省略できます。 |
+| `why` | `str` | いいえ | `eat`、`hunger`、`effect` のどれか。 |
+| `whole` | `i32` | いいえ | 20 に抑えられなかった場合の `food` の値。 |
+
+## entity_combust
+
+モブ、プレイヤー、落ちているアイテム、経験値オーブのいずれかに火がつき、まだ燃えていないときです。キャンセルすると前の火の状態に戻ります。たいていは火のない状態です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 87 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 燃えるもの。 |
+| `seconds` | `f32` | はい | 燃える秒数。防具で短くなる前の値です。 |
+| `by` | [`handle:entity`](README.md#handles) | いいえ | 火をつけたエンティティ。燃えているゾンビ、矢、雷など。 省略できます。 |
+| `why` | `str` | いいえ | `entity`、`fire`、`lava`、`sun` のいずれか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## player_fish
+
+プレイヤーが釣り竿を投げるか、引き上げます。投げるのをキャンセルすると浮きはワールドに入らず、それ以外をキャンセルすると浮きはその場に残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 88 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `hook` | [`handle:entity`](README.md#handles) | いいえ | 浮き。 |
+| `state` | `str` | いいえ | 投げるときは `fishing`、ほかに `caught_fish`、`caught_entity`、`in_ground`、`reel_in`。 |
+| `caught` | [`handle:entity`](README.md#handles) | いいえ | 引き寄せるエンティティか、釣れたアイテム。アイテムはまだワールドになく、変更できます。 省略できます。 |
+| `xp` | `i32` | はい | 釣果で得られる経験値。0 未満にはできません。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 釣り竿を持つ手。 |
+
+## entity_shear
+
+プレイヤーがモブの毛などを刈る直前です。キャンセルすると、モブもハサミもそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 89 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `item` | `item` | いいえ | ハサミ。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | ハサミを持つ手。 |
+| `items` | `list:item` | はい | 刈り取られるもの。 |
+
+## player_bed
+
+プレイヤーがベッドに横になる直前か、使えないベッドに横になろうとしたとき、またはベッドから出るときです。キャンセルすると起きたままで、使えないベッドではメッセージと爆発もなくなります。ベッドから出ることはキャンセルできません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 90 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ベッド。 |
+| `what` | `str` | いいえ | `enter` か `leave`。 |
+| `result` | `str` | いいえ | 眠れるかどうか。`ok`、`not_possible_now`、`not_possible_here`、`not_safe`、`too_far_away`、`obstructed`、`explosion` のどれかです。 |
+| `allows` | `bool` | はい | 横になれるかどうか。ハンドラーが変えない限り、`ok` では true、ほかでは false です。 |
+| `explodes` | `bool` | はい | ベッドが爆発するか、わらのベッドが壊れるかどうか。そうならない場合はありません。 省略できます。 |
+| `message` | `text` | はい | 使えないベッドについてプレイヤーに伝える内容。 省略できます。 |
+
+## player_hide
+
+プラグインがプレイヤーやエンティティをあるプレイヤーから隠したか、再び表示しました。そのティックの終わりに通知されます。このイベントを聞いているプラグインがある間は、参加したプレイヤーは、プラグインが `player_join` を受け取るまで誰にも表示されず、誰もその人に表示されません。そのため、そこで隠されたプレイヤーは一度も見えません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 91 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 隠される相手のプレイヤー。 |
+| `uuid` | `str` | いいえ | 隠されるもののUUID。小文字でハイフン付き。 |
+| `hidden` | `bool` | いいえ | もう見えないかどうか。 |
+
+## entity_interact
+
+プレイヤー以外のエンティティが、上に乗る、中に入る、触れるなどしてブロックを動かす直前です。キャンセルするとブロックはそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 92 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `how` | `str` | いいえ | すること：感圧板を踏む `plate`、木のボタンを押す `button`、トリップワイヤーを引く `tripwire`、ドリップリーフを傾ける `dripleaf`、鉱石を光らせる `ore`、ドアを開ける `door`、耕地を踏み荒らす `trample`、卵を踏む `egg`。 |
+
+## entity_mount
+
+エンティティかプレイヤーが、ほかのエンティティに乗るか、降りるときです。`asked` が真ならキャンセルで止められます。そうでなければ、キャンセルしても起こるか、もう起こっています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 93 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 乗るもの。 |
+| `vehicle` | [`handle:entity`](README.md#handles) | いいえ | 乗られるもの。 |
+| `on` | `bool` | いいえ | 乗るときかどうか。 |
+| `asked` | `bool` | いいえ | キャンセルで止められるかどうか。 |
+
+## vehicle_damage
+
+ボートかトロッコが、攻撃、飛び道具、爆発でダメージを受ける直前です。それで壊れる場合は `breaks` を付けてもう一度発火し、そちらをキャンセルすると壊れません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 94 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ボートかトロッコ。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
+| `attacker` | [`handle:entity`](README.md#handles) | いいえ | ダメージを与えたもの。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。 省略できます。 |
+| `amount` | `f32` | はい | ダメージ。`breaks` が真のときは、変えても効果はありません。 |
+| `breaks` | `bool` | いいえ | 壊れる直前かどうか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## hanging_break
+
+絵画、額縁、リードの結び目、クッションが壊れる直前か、額縁のアイテムが落とされる直前です。キャンセルするとそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 95 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 掛かっているもの。 |
+| `cause` | `str` | いいえ | 支えがなくなった `physics`、その場所に何かがある `obstruction`、`entity`、`explosion`、`default` のいずれか。 |
+| `by` | [`handle:entity`](README.md#handles) | いいえ | 壊すもの。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `by` でない場合の、当たったもの。矢など。 省略できます。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージを受ける場合の、ダメージタイプ。 省略できます。 |
+| `item` | `bool` | いいえ | 額縁のアイテムだけが落とされ、額縁は残るかどうか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## entity_air
+
+プレイヤーかモブの空気が変わる直前です。水中では減り、水の外では増えます。キャンセルすると、そのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 96 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | プレイヤーまたはモブ。 |
+| `had` | `i32` | いいえ | 今の量（ティック）。 |
+| `air` | `i32` | はい | 変わったあとの量。-20 になるとダメージを受け、0 に戻ります。 |
+
+## entity_leash
+
+エンティティのリードが何かに結ばれる直前か、外れるときです。プレイヤーがする場合はキャンセルで止められます。そうでなければ、もう起こっています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 97 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | リードにつながれたエンティティ。 |
+| `holder` | [`handle:entity`](README.md#handles) | いいえ | 結ばれる先。プレイヤーか、フェンスの結び目です。リードが外れるときは省略されます。 省略できます。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | それをするプレイヤー。 省略できます。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使う手。 省略できます。 |
+| `why` | `str` | いいえ | `tie`。外れるときは `player`、`distance`、`holder_gone` のいずれか。 |
+
+## entity_tame
+
+プレイヤーがモブを手なずけました。キャンセルすると、失敗したときのように野生のままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 98 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `owner` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+
+## creeper_charge
+
+雷がクリーパーを帯電させる直前です。キャンセルするとそのままですが、ダメージは受けます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 99 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | クリーパー。 |
+| `bolt` | [`handle:entity`](README.md#handles) | いいえ | 雷。 省略できます。 |
+
+## entity_knockback
+
+攻撃か爆発が、モブかプレイヤーを押し飛ばす直前です。キャンセルすると動きは変わりません。耐性で防がれたときなど何も変わらない場合と、防具立ての場合は発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 100 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 押されるもの。 |
+| `by` | [`handle:entity`](README.md#handles) | いいえ | 原因となったもの。攻撃したものか、当たったものを撃ったもの。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `by` でない場合の、当たったもの。矢など。 省略できます。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | もとになった攻撃のダメージタイプ。 省略できます。 |
+| `why` | `str` | いいえ | どの攻撃でも起こる `hurt`、ダッシュやエンチャントで加わる `attack`、`sweep`、`shield`、矢そのものによる `projectile`、`explosion` のいずれか。 |
+| `strength` | `f64` | いいえ | 強さ。耐性で弱まる前の値です。 |
+| `push` | `vec3` | はい | 動きに加わる速度。1 tick あたりのブロック数です。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## client_payload
+
+プレイ中のクライアントが、プラグインが `channel_open` または `channel_open_quietly` で開いたチャンネルにカスタムペイロードを送りました。誰が開いたかにかかわらず、すべてのプラグインに届きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 101 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `channel` | `str` | いいえ | チャンネルの ID。 |
+| `payload` | `nbt` | いいえ | ペイロード。バイト配列です。 |
+
+## client_channels
+
+プレイ中のクライアントが、まだ持っていなかったカスタムペイロードチャンネルを知らせたか、いくつかを取り下げました。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 102 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `channels` | `list:str` | いいえ | チャンネルの ID。クライアントが挙げた順です。 |
+| `added` | `bool` | いいえ | 今それを持っているかどうか。 |
+
+## unknown_command
+
+プレイヤー、コンソール、RCON、コマンドブロック、またはコマンドブロック付きトロッコが、誰も知らないコマンドか、コマンドの途中までを送り、それを知らされるところです。メッセージを変更すると、サーバーのものの代わりに表示されます。省略すると何も表示されません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 103 | 1.27 | region, global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。それ以外では省略されます。 省略できます。 |
+| `command` | `str` | いいえ | `/` を除いたコマンド。 |
+| `message` | `text` | はい | 表示される内容。 省略できます。 |
+| `rcon` | `bool` | いいえ | RCON 経由で来たかどうか。それ以外では省略されます。 省略できます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | コマンドブロックまたはトロッコがあるワールド。それ以外では省略されます。 省略できます。 |
+| `pos` | `block_pos` | いいえ | コマンドブロック。 省略できます。 |
+| `minecart` | [`handle:entity`](README.md#handles) | いいえ | コマンドブロック付きトロッコ。 省略できます。 |
+| `name` | `str` | いいえ | 表示される名前。付けられた名前か、なければ `@`。 省略できます。 |
+
+## commands_sent
+
+プレイヤーのクライアントに、表示と補完に使うコマンドの一覧が送られるところです。一覧から外した名前は表示されませんが、許可のあるプレイヤーが入力すれば実行されます。元からなかった名前は追加されません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 104 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `commands` | `list:str` | はい | `/` を除いたコマンド名。 |
+| `trees` | `list:nbt` | はい | プラグイン自身のコマンドについて、登録時の引数の代わりにクライアントが表示する引数です。最初は空のリストで、ハンドルの `commands` と `nodes` を持つコンパウンドを追加します。ノードがなければ、クライアントにはそのコマンドが表示されません。`names` を持つノードは、誰のコマンドであっても、存在しなくても、その名前のコマンドとして表示されます。サーバーは引き続き登録されたとおりにコマンドを読み取ります。 |
+
+## client_options
+
+ゲーム中のプレイヤーがクライアントの設定を変更しました。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 105 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `options` | `nbt` | いいえ | 設定。`connection_info` と同じ形です。 |
+| `before` | `nbt` | いいえ | 変更前の設定。 |
+
+## bucket_use
+
+プレイヤーがブロックからバケツを満たすか、バケツを空けるところです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 106 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 空になるブロック、または注がれる場所。 |
+| `clicked` | `block_pos` | いいえ | クリックしたブロック。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | クリックした面。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 持っている手。 |
+| `fills` | `bool` | いいえ | 空けるのではなく、満たすのかどうか。 |
+| `item` | `item` | いいえ | バケツ。 |
+| `result` | `item` | はい | 代わりに受け取るもの。クリエイティブモードのプレイヤーは空けたバケツをそのまま持ちます。 |
+
+## player_hit_block
+
+プレイヤーがブロックを掘ろうとクリックしました。クリックごとに 1 回、ブロックに伝わる前、`player_break_check` の前に発火します。キャンセルするとブロックは残ります。スポーン保護の範囲など、掘れないブロックは通知されません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | クリックした面。 |
+| `item` | `item` | いいえ | メインハンドのアイテム。空なら省略されます。 省略できます。 |
+| `instant` | `bool` | はい | ブロックがすぐに壊れるかどうか。草や、クリエイティブモードのすべてのブロックが該当します。true にすると、すぐには壊れないブロックも壊れます。false は無視されます。 |
+
+## player_dig_abort
+
+プレイヤーが、手の届く範囲のブロックを壊す前に掘るのをやめました。掘ることを許されなかったブロックも含みます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `item` | `item` | いいえ | 利き手のアイテム。空の場合は省略されます。 省略できます。 |
+
+## player_release_item
+
+プレイヤーが、弓や盾のように使っていたアイテムを放しました。その効果が起きる前です。食べ物のように使い切るものは放したことになりません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 持っている手。 |
+| `item` | `item` | いいえ | アイテム。 |
+| `ticks` | `i32` | いいえ | 使っていた tick 数。 |
+
+## player_step
+
+プレイヤーが踏んで、感圧板を押す、耕地を荒らす、またはカメの卵を割るところです。キャンセルするとブロックはそのままで、感圧板の上にいる間は毎 tick もう一度発生します。トリップワイヤーでは発生しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 110 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+
+## restart_handoff
+
+ホットリスタートがワールドを保存し、プレイヤーを新しいプロセスへ引き渡すところです。`on_unload` は、最後のプラグインのハンドラーが終わったあとに呼ばれます。ハンドラーが変更した内容は保存され、引き継がれます。ハンドラーは最後に読み込まれたプラグインから順に実行されます。再起動に失敗するとこのプロセスが続行し、`whole_world` を許可されたプラグインは自分のバージョンで `on_reload` を受け取ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 112 | 1.27 | global | いいえ | `core` |
+
+## item_despawn
+
+アイテムが 5 分間そこに落ちていて、消える直前です。キャンセルすると、同じ時間だけまた残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 113 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | アイテム。 |
+| `at` | `vec3` | いいえ | アイテムの位置。 |
+
+## potion_splash
+
+投げられたポーションが割れ、まだ誰にも作用していないときです。キャンセルすると効果も水も作用せず、残留ポーションは雲を残しません。当たった場所の火はすでに消えています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 114 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ポーション。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ポーションのあるワールド。 |
+| `at` | `vec3` | いいえ | ポーションの位置。 |
+| `hit` | [`handle:entity`](README.md#handles) | いいえ | 当たったエンティティ。 省略できます。 |
+| `pos` | `block_pos` | いいえ | 当たったブロック。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。 省略できます。 |
+| `lingering` | `bool` | いいえ | 残留ポーションかどうか。 |
+| `targets` | [`list:handle:entity`](README.md#handles) | はい | 効果があれば、それを受けるもの。近くのモブとプレイヤーです。同じワールドのほかのものをハンドラーで加えられます。残留ポーションでは空です。 |
+| `strengths` | `list:f64` | はい | `targets` のそれぞれに 1 つずつ対応する小数のリスト。どれだけ強く届くかを 1 までで表します。0 のものには何も起こりません。 |
+| `hurt` | [`list:handle:entity`](README.md#handles) | はい | 水でダメージを受けるもの。ハンドラーで外したり、ほかのモブを加えたりできます。 省略できます。 |
+| `put_out` | [`list:handle:entity`](README.md#handles) | はい | 燃えていて、水で火が消えるもの。 省略できます。 |
+| `refreshed` | [`list:handle:entity`](README.md#handles) | はい | 水で空気が回復するウーパールーパー。 省略できます。 |
+| `cloud` | [`handle:entity`](README.md#handles) | いいえ | 残留ポーションが残す雲。まだワールドにはありません。ハンドラーで変更できます。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## entity_breed
+
+2 匹の動物か 2 人の村人に子どもが生まれる直前です。キャンセルすると生まれません。`entity_spawn` はこのあとに発火します。卵を産むカメ、カエル、スニッファーでは発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 115 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 子ども。まだワールドにはいません。ハンドラーで変更できます。 |
+| `mother` | [`handle:entity`](README.md#handles) | いいえ | 子どもを産む親。 |
+| `father` | [`handle:entity`](README.md#handles) | いいえ | もう一方の親。 |
+| `breeder` | [`handle:player`](README.md#handles) | いいえ | 餌を与えたプレイヤー。 省略できます。 |
+| `xp` | `i32` | はい | 得られる経験値。なければ 0 です。 |
+
+## player_totem
+
+不死のトーテムで助からなければ、プレイヤーが死ぬところです。トーテムを持っているかどうかにかかわらず発火しますが、奈落や `/kill` のようにトーテムでは決して助からないものでは発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 116 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | トーテムを持つ手。どちらの手にもなければ省略されます。 省略できます。 |
+| `saves` | `bool` | はい | 助かるかどうか。助かるとトーテムを消費します。トーテムがなくてもハンドラーで助けられます。 |
+
+## slime_split
+
+スライム、マグマキューブ、硫黄キューブのいずれかが死んで、小さなものに分裂する直前です。キャンセルすると何も残りません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 117 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `body` | `nbt` | いいえ | 分裂するものの元の姿。形は `entity_body` と同じで、身につけていたものやしていたことは含みません。もうワールドにはいません。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | それがいたワールド。 |
+| `count` | `i32` | はい | 分裂してできる数。1024 までです。 |
+
+## stand_swap
+
+プレイヤーが防具立てに何かを渡すか、何かを取るか、その両方をする直前です。キャンセルするとどちらもそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 118 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 防具立て。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使う手。 |
+| `slot` | `str` | いいえ | 防具立てのどこか：`mainhand`、`offhand`、`feet`、`legs`、`chest`、`head` のいずれか。 |
+| `held` | `item` | いいえ | プレイヤーが持つもの。 省略できます。 |
+| `has` | `item` | いいえ | 防具立てがそこに持つもの。 省略できます。 |
+
+## vehicle_move
+
+ボートかトロッコが動いたか、向きを変えました。ティックの終わりに 1 回発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 119 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ボートまたはトロッコ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。 |
+| `from` | `vec3` | いいえ | いた位置。 |
+| `to` | `vec3` | いいえ | 今いる位置。 |
+| `from_yaw` | `f32` | いいえ | 前に向いていた方向。 |
+| `from_pitch` | `f32` | いいえ | 前の上下の角度。 |
+| `yaw` | `f32` | いいえ | 向いている方向。 |
+| `pitch` | `f32` | いいえ | 上下の角度。 |
+
+## menu_drag
+
+プレイヤーがメニューのスロットの上でスタックをドラッグして放し、まだ置かれる前。スロットが1つだけでも発生します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 120 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `menu` | `i64` | いいえ | メニューの番号。`menu_info`が返すものです。 |
+| `kind` | `i32` | いいえ | 0は均等に分ける、1は1個ずつ、2はクリエイティブモードで満タンのスタックを1つずつ。 |
+| `slots` | `nbt` | いいえ | メニューでの番号ごとの、各スロットに入るもの。 |
+| `carried` | `item` | いいえ | カーソルのスタック。 省略できます。 |
+| `left` | `item` | はい | カーソルに残るもの。何もなければ省かれます。 省略できます。 |
+
+## creative_slot
+
+クリエイティブモードのプレイヤーが、クリエイティブメニューからインベントリにスタックを入れるか、落とします。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 121 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `slot` | `i32` | いいえ | インベントリのメニューのスロット。落とすときは-1。 |
+| `item` | `item` | はい | スタック。スロットを空にするときは省かれます。 省略できます。 |
+
+## inventory_close
+
+プレイヤーが自分のインベントリを閉じ、クラフトグリッドの中身が戻る前。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 122 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+
+## swap_hands
+
+プレイヤーが手に持っているものをオフハンドと入れ替えます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 123 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `main` | `item` | はい | 利き手に来るもの。何もなければ省かれます。 省略できます。 |
+| `off` | `item` | はい | オフハンドに来るもの。何もなければ省かれます。 省略できます。 |
+
+## item_damage
+
+プレイヤーが使っている、または身に着けているアイテムの耐久値が減る直前。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 124 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | いいえ | 減る前のスタック。 |
+| `slot` | `i32` | いいえ | プレイヤーのインベントリのスロット。カーソルなら-1。 |
+| `amount` | `i32` | はい | 減る量。 |
+| `asked` | `i32` | いいえ | エンチャントがなければ減る量。 |
+
+## item_break
+
+プレイヤーが使っている、または身に着けているアイテムが使い切られ、壊れる直前。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 125 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | いいえ | スタック。 |
+| `slot` | `i32` | いいえ | プレイヤーのインベントリのスロット。カーソルなら-1。 |
+
+## item_mend
+
+プレイヤーが持っている、または身に着けているアイテムを経験値が修繕する直前。キャンセルするとアイテムはそのままで、経験値はすべてプレイヤーが得ます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 126 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | いいえ | 修繕される前のスタック。 |
+| `slot` | `i32` | いいえ | プレイヤーのインベントリのスロット。 |
+| `orb` | [`handle:entity`](README.md#handles) | いいえ | 経験値オーブ。採掘の経験値では省かれます。 省略できます。 |
+| `points` | `i32` | いいえ | その経験値。 |
+| `amount` | `i32` | はい | 回復する耐久値。 |
+
+## menu_result
+
+クラフトグリッド、金床、鍛冶台、砥石、製図台、機織り機、石切台の中身、または金床の名前が変わり、結果が計算し直されます。1回のクリックで複数クラフトするときは、それぞれの前に来ます。`menu_info`とメニューのスロットは今の状態を示します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 127 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
+| `slot` | `i32` | いいえ | メニューの中の、結果のスロット。 |
+| `result` | `item` | はい | できるもの。何もできなければ省かれます。 省略できます。 |
+| `recipe` | `str` | いいえ | レシピのID。何かができるクラフトグリッドか鍛冶台の場合。 省略できます。 |
+
+## item_move
+
+ホッパー、ホッパー付きトロッコ、ドロッパー、クラフターが、ある容器から別の容器へアイテムを移そうとしています。キャンセルするとアイテムはそのまま残り、ホッパーは次に試すまで待ちます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 128 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `from` | `nbt` | いいえ | アイテムが出る容器。ブロックなら`pos`（ラージチェストなら最初の半分）、または`entity`。 |
+| `to` | `nbt` | いいえ | アイテムが入る容器。同じ形です。 |
+| `item` | `item` | はい | 移すもの。ここに別のものを入れると、代わりにそれが入り、元の容器の中身は減りません。 |
+| `pushes` | `bool` | いいえ | 入る側ではなく、出る側の容器が移しているかどうか。 |
+
+## hopper_pickup
+
+ホッパーかホッパー付きトロッコが、上にあるアイテムを取り込もうとしています。キャンセルするとアイテムは残り、ホッパーは次に試すときにまた尋ねます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 129 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ホッパー、またはトロッコがあるブロック。 |
+| `minecart` | [`handle:entity`](README.md#handles) | いいえ | ブロックでない場合の、ホッパー付きトロッコ。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | アイテムエンティティ。 |
+| `item` | `item` | いいえ | そのスタック。 |
+
+## furnace_burn
+
+かまど、溶鉱炉、燻製器が燃料を燃やそうとしています。キャンセルすると燃料は残り、かまどは次のティックでまた尋ねます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 130 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | かまど。 |
+| `item` | `item` | いいえ | 1つ使う前の燃料。 |
+| `burn_time` | `i32` | はい | 燃え続けるティック数。 |
+| `consume` | `bool` | はい | 燃料を1つ使うかどうか。 |
+
+## furnace_start
+
+かまど、溶鉱炉、燻製器がアイテムを焼き始めます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 131 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | かまど。 |
+| `item` | `item` | いいえ | 焼くもの。 |
+| `recipe` | `str` | いいえ | レシピのID。 |
+| `ticks` | `i32` | はい | かかるティック数。 |
+
+## furnace_smelt
+
+かまど、溶鉱炉、燻製器がアイテムを焼き終えました。キャンセルするとアイテムは残り、かまどは最初から焼き直します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 132 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | かまど。 |
+| `item` | `item` | いいえ | 1つ使う前の、焼いたもの。 |
+| `result` | `item` | はい | できるもの。かまどにすでにあるものと一緒に入らなければ、何もできません。 |
+| `recipe` | `str` | いいえ | レシピのID。 |
+
+## furnace_extract
+
+プレイヤーがかまどでできたものを取り出し、その経験値を受け取ります。使われたレシピごとに1回来ます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 133 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | かまど。 |
+| `recipe` | `str` | いいえ | レシピのID。 |
+| `item` | `item` | いいえ | 取り出したもの全部。 |
+| `amount` | `i32` | いいえ | 取り出した数。 |
+| `xp` | `i32` | はい | 経験値。 |
+
+## brew_fuel
+
+醸造台が燃料を取り込もうとしています。キャンセルすると燃料は残り、醸造台は次のティックでまた尋ねます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 134 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 醸造台。 |
+| `item` | `item` | いいえ | 1つ使う前の燃料。 |
+| `power` | `i32` | はい | 何回醸造できるか。 |
+| `consume` | `bool` | はい | 燃料を1つ使うかどうか。 |
+
+## enchant_offers
+
+エンチャントテーブルが、アイテムにできることをプレイヤーに見せようとしています。キャンセルすると何も提示しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 135 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
+| `item` | `item` | いいえ | テーブルのアイテム。 |
+| `offers` | `nbt` | はい | `offers`は3つの複合タグのリストで、それぞれIDの`enchantment`、`level`、必要な経験値レベルの`cost`を持ちます。空の複合タグは提示なしです。 |
+| `shelves` | `i32` | いいえ | テーブルにある本棚の数。 |
+
+## enchant_item
+
+プレイヤーがエンチャントテーブルでアイテムをエンチャントしています。キャンセルすると、アイテム、レベル、ラピスラズリはそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 136 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
+| `item` | `item` | いいえ | アイテム。 |
+| `cost` | `i32` | はい | 必要な経験値レベル。実際に使われるのはそれより少ないです。 |
+| `button` | `i32` | いいえ | 選んだ提示。0から2。 |
+| `enchantments` | `nbt` | はい | 付くエンチャントごとのレベル。IDで引きます。 |
+| `hint` | `str` | いいえ | 提示に表示されていたエンチャント。 省略できます。 |
+| `hint_level` | `i32` | いいえ | 表示されていたレベル。 省略できます。 |
+
+## trade_select
+
+プレイヤーが商人のメニューで取引を選んでいます。支払いがインベントリから移ります。キャンセルするとそのまま残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 137 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
+| `index` | `i32` | いいえ | 取引の位置。0から数えます。存在しないものの場合もあります。 |
+
+## entity_add
+
+エンティティがワールドに入りました。出現したか、チャンクとともに読み込まれたか、別のワールドから来たかです。ティックの終わりに、まだいるものについて発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 140 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。 |
+
+## merchant_offer
+
+村人か行商人の取引が 1 つ増える直前です。キャンセルすると、その取引は加わりません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 141 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 村人または行商人。 |
+| `offer` | `nbt` | はい | ゲームが保存する形の取引内容。`buy`、`buyB`、`sell` などです。 |
+
+## xp_bottle
+
+エンチャントの瓶が割れ、経験値を出す直前です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 142 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 瓶。 |
+| `hit` | [`handle:entity`](README.md#handles) | いいえ | 当たったエンティティ。 省略できます。 |
+| `pos` | `block_pos` | いいえ | 当たったブロック。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。 省略できます。 |
+| `xp` | `i32` | はい | 経験値。なければ 0。 |
+| `shows` | `bool` | はい | 飛び散る様子が見え、音が聞こえるかどうか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## item_merge
+
+落ちているアイテムが、同じ種類の別のアイテムとまとまる直前です。キャンセルすると別々のままで、近くにある間は繰り返し発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 143 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | もう一方にまとまるアイテム。 |
+| `target` | [`handle:entity`](README.md#handles) | いいえ | もう一方のアイテム。 |
+
+## cloud_apply
+
+残留ポーションなどの効果の雲が、中にいるものに効果を与える直前です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 144 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 雲。 |
+| `targets` | [`list:handle:entity`](README.md#handles) | はい | 効果を受けるもの。ハンドラーで一部を外したり、同じワールドのほかのものを加えたりできます。中にいるものがどれも受けないときは空です。 |
+
+## entity_moved
+
+プレイヤーではないエンティティが、一瞬で別の場所に移る直前です。`/teleport` によるものか、エンダーマン、シュルカー、ペットが自分でするものです。ポータルと、プラグインによるテレポートでは発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 145 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 今いるワールド。 |
+| `from` | `vec3` | いいえ | 今いる位置。 |
+| `to_world` | [`handle:world`](README.md#handles) | はい | 行き先のワールド。 |
+| `to` | `vec3` | はい | その中の位置。 |
+
+## portal_touch
+
+プレイヤーかほかのエンティティがポータルの中にいます。中にいる間、各ティックの終わりに、ポータルのブロックの 1 つとともに発火します。キャンセルすると、その時間は通り抜けるまでの時間に数えられません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 146 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | プレイヤーまたはエンティティ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。 |
+| `pos` | `block_pos` | いいえ | ポータルのブロック。 |
+| `kind` | `str` | いいえ | `nether`、`end`、`gateway` のいずれか。 |
+
+## arrow_pickup
+
+プレイヤーが矢かトライデントを拾う直前です。キャンセルすると、その場に残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 147 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 矢またはトライデント。 |
+| `item` | `item` | いいえ | 手に入るもの。 |
+
+## player_exhaustion
+
+プレイヤーがしたこと、またはプレイヤーに起きたことで、空腹が進む直前です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 148 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `why` | `str` | いいえ | `mined`、`hunger`、`hurt`、`attack`、`jump`、`sprint_jump`、`swim`、`under_water`、`on_water`、`sprint`、`sneak`、`walk`、`healing`、`enchantment`、`unknown` のいずれか。 |
+| `amount` | `f32` | はい | 進む量。4 になると、隠し満腹度か満腹度が 1 減ります。 |
+
+## orb_pickup
+
+プレイヤーが経験値オーブを取る直前です。キャンセルすると、その場に残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 149 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | オーブ。 |
+
+## block_ignite
+
+火のなかった場所に火がつこうとしています。プラグインやコマンドが置いた火では発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 150 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_burn
+
+火がブロックを焼き尽くそうとしています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 151 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_spread
+
+火、草、キノコのように、ブロックが別の場所へ広がろうとしています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 152 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_form
+
+ブロックができようとしています。寒さによる雪や氷、溶岩と水が出会ってできる石、コンクリート、古びた銅、スノーゴーレムや氷渡りが残すものです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 153 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_fade
+
+氷や雪、草、サンゴ、耕地、葉、火などのブロックが、溶ける、枯れる、乾く、または消えようとしています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 154 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_grow
+
+植物が1段階または1ブロック成長しようとしています。木など、一度に多くのブロックが育つものでは発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 155 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## fluid_flow
+
+水または溶岩が、あるブロックから次のブロックへ流れようとしています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 156 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## structure_grow
+
+木、巨大キノコや巨大菌類、骨粉で生えるものなど、一度に多くのブロックが育とうとしています。まだどれも置かれていません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 157 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 育つブロック。 |
+| `feature` | `str` | いいえ | その feature（`minecraft:fancy_oak` など）。なければ空です。 |
+| `meal` | `bool` | いいえ | 骨粉によるものかどうか。 |
+| `states` | `nbt` | はい | `blocks`。変わるブロックごとに4つの整数で、x、y、z と、変わった後の実行時ブロック状態IDです。ハンドラーが取り除いたものはそのまま残ります。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## block_dispense
+
+ディスペンサーまたはドロッパーがアイテムを使おうとしています。キャンセルすると、アイテムは中に残ります。ドロッパーがコンテナへ移すものでは、代わりに `item_move` が発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 158 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ディスペンサーまたはドロッパー。 |
+| `item` | `item` | はい | 選ばれたアイテム1個。同じ動作をする別のアイテムにすると、代わりにそれが使われ、選ばれたものが1個減ります。違う動作をするアイテムにすると、それ自体が使われます。そのアイテムについてイベントがもう一度発火し、何も減りません。 |
+| `slot` | `i32` | いいえ | 入っているスロット（0〜8）。 |
+| `count` | `i32` | いいえ | スロットにある個数。 |
+| `behavior` | `str` | いいえ | それをどう扱うか（`minecraft:shoot_projectile` や `minecraft:drop_item` など）。 |
+| `to` | `block_pos` | いいえ | その正面のブロック。 |
+| `dropper` | `bool` | いいえ | ドロッパーかどうか。 |
+| `velocity` | `vec3` | はい | アイテムが飛び出す速さ。落とされるときだけあります。 省略できます。 |
+| `wearer` | `nbt` | いいえ | それを身につける者（いる場合だけ）。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## sign_change
+
+プレイヤーが看板に書き込もうとしています。キャンセルすると、元の文字が残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 159 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 看板。 |
+| `front` | `bool` | いいえ | 看板の表面かどうか。 |
+| `lines` | `nbt` | はい | `lines`。上からの4行で、それぞれ NBT のテキストコンポーネントです。 |
+
+## portal_create
+
+ポータルができようとしています。枠の中で着火されたもの、別のポータルの行き先に建てられるもの、エンドの足場です。建てられなかったポータルを通るはずだった者は、その場に残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 160 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ネザーポータルの内側の一番低い角、または足場の中央。 |
+| `reason` | `str` | いいえ | `fire`、`nether_pair`、`end_platform` のいずれか。 |
+| `states` | `nbt` | はい | `blocks`。変わるブロックごとに4つの整数で、x、y、z と、変わった後の実行時ブロック状態IDです。ハンドラーが取り除いたものはそのまま残ります。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## sponge_absorb
+
+スポンジが周りの水を吸い込もうとしています。キャンセルすると水は残り、スポンジは乾いたままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 161 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | スポンジ。 |
+| `states` | `nbt` | はい | `blocks`。変わるブロックごとに4つの整数で、x、y、z と、変わった後の実行時ブロック状態IDです。ハンドラーが取り除いたものはそのまま残ります。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## cauldron_change
+
+大釜が満たされる、または空になろうとしています。キャンセルすると、大釜もそれに使ったアイテムもそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 162 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 大釜。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `reason` | `str` | いいえ | `bucket_fill`、`bucket_empty`、`bottle_fill`、`bottle_empty`、`banner_wash`、`armor_wash`、`shulker_wash`、中で燃えていた者の `extinguish`、`natural_fill` のいずれか。満たされる、または空になるのはバケツやガラス瓶で、大釜ではありません。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## tnt_prime
+
+TNT ブロックに着火しようとしています。キャンセルするとブロックは残ります。ブロックがいずれにせよなくなる場合は、着火だけが取り消されます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 163 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | TNT。 |
+| `reason` | `str` | いいえ | `fire`、`redstone`、`player`、`explosion`、`projectile`、`block_break`、`dispenser` のいずれか。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 着火したディスペンサー（ある場合）。 省略できます。 |
+
+## chunk_view
+
+プレイヤーにチャンクが送られたか、プレイヤーが離れてクライアントが忘れるチャンクがありました。ティックの最後に発火するため、そこでプラグインが独自に送るものはチャンクの後に届きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 164 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | チャンクのあるワールド。 |
+| `sent` | `bool` | いいえ | 送られたかどうか。偽なら離れたチャンクです。 |
+| `chunks` | `nbt` | いいえ | `chunks`。チャンクごとに2つの整数、チャンク単位の X と Z です。 |
+
+## game_event
+
+足音やブロックの設置など、スカルクセンサー、ウォーデン、アレイに聞こえることが起こりました。キャンセルするとどれにも聞こえなくなりますが、起こったことはそのままです。非常に頻繁に発火するため、処理は軽くしてください。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 165 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 起こった場所のブロック。 |
+| `at` | `vec3` | いいえ | 正確な位置。 |
+| `event` | `str` | いいえ | ゲームイベント（`minecraft:step` など）。 |
+| `radius` | `i32` | はい | 聞こえる距離（ブロック単位）。最大128です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## rule_change
+
+コマンド、プレイヤー、プラグインのいずれかがゲームルールを変えようとしています。キャンセルするとそのまま残ります。プラグインによる変更では、ティックの終了後に発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 166 | 1.27 | global | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 変更する者がいるワールド。ルールはすべてのワールドで変わりますが、プラグインが作ったワールドでは `pvp` と `spawn_mobs` はそのワールドだけで変わります。 |
+| `rule` | `str` | いいえ | ルール（`keep_inventory` など）。 |
+| `was` | `i32` | いいえ | 現在の値。オンとオフのルールは1か0です。 |
+| `value` | `i32` | はい | 新しい値。ルールが取れない値は、取れる最も近い値になります。 |
+| `reason` | `str` | いいえ | `command`、クライアントのルール画面からの `screen`、`plugin` のいずれか。 |
+| `actor` | `nbt` | いいえ | 変更するプレイヤーまたはエンティティ。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## time_skip
+
+コマンドやプラグイン、または全員が眠ったことで、ワールドの時計が飛ぼうとしています。キャンセルすると時計はそのままです。プラグインによる変更では、ティックの終了後に発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 167 | 1.27 | global | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | プレイヤーが眠ったワールド、プラグインが変えるワールド、またはコマンドを実行した者がいるワールド。 |
+| `clock` | `str` | いいえ | 時計（`minecraft:overworld` など）。 |
+| `reason` | `str` | いいえ | `command`、`sleep`、`plugin` のいずれか。 |
+| `time` | `i64` | いいえ | 時計の現在のティック数。 |
+| `amount` | `i64` | はい | 飛ぶティック数。0未満なら戻ります。 |
+
+## chunk_entities
+
+チャンクのエンティティがワールドに入ったか、保存されてチャンクとともに出ようとしています。`chunk_load` の数ティック後になることもあり、エンティティのないチャンクでも発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 168 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `x` | `i32` | いいえ | チャンク単位の X。 |
+| `z` | `i32` | いいえ | チャンク単位の Z。 |
+| `loaded` | `bool` | いいえ | 入ったかどうか。偽なら出るところです。 |
+| `entities` | [`list:handle:entity`](README.md#handles) | いいえ | その中のエンティティ。 |
+
+## fluid_change
+
+供給が途絶えた水や溶岩が、低くなるか乾こうとしています。キャンセルすると今の高さのまま残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 169 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 液体。 |
+| `was` | `u32` | いいえ | その実行時ブロック状態ID。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## world_load
+
+サーバーの稼働中にワールドが開かれました。開いた呼び出しが終わってから、開いたプラグイン自身にも発生します。その時点でワールドがすでに閉じられている場合は、このイベントも `world_unload` も発生しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 170 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `name` | `str` | いいえ | その ID。 |
+| `plugin` | `str` | いいえ | 開いたプラグインの ID。 |
+
+## world_unload
+
+サーバーの稼働中にワールドが閉じられ、なくなりました。閉じた呼び出しが終わってから、閉じたプラグイン自身にも発生します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 171 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのワールドのものだったハンドル。 |
+| `name` | `str` | いいえ | その ID。 |
+| `plugin` | `str` | いいえ | 閉じたプラグインの ID。 |
+
+## terrain_wanted
+
+プラグインが `made` を付けて開いたワールドのチャンクが、そのプラグインを待っています。プラグインは `terrain_next` でチャンクを受け取り、それぞれに `terrain_make` で答えます。ティックの間に発生し、チャンクがないとサーバーが先に進めないときはティックの途中でも発生します。チャンクを待たせたままのプラグインには、1 秒後にもう一度求められます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 172 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | いいえ | チャンクが待っているプラグインの ID。 |
+
+## map_ready
+
+地図が作られたか、サーバーの起動後に初めて読み込まれました。ティックの最後に発生します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 173 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `map` | `i32` | いいえ | 地図の番号。 |
+
+## map_wanted
+
+プラグインが描く地図を、プレイヤーがインベントリに持っているか、近くの額縁にあります。それぞれについて毎ティックの最後に、額縁のものは10ティックごとに発生します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 174 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `map` | `i32` | いいえ | 地図の番号。 |
+| `whole` | `bool` | いいえ | まだ一度も送られていないかどうか。 |
+| `due` | `bool` | いいえ | 地図の内容を送る番かどうか。5回に1回です。 |
+
+## loot_generate
+
+誰かが開けるか何かが中を見て、チェストなどのコンテナやチェスト付きの乗り物の中身がルートテーブルから引かれ、入れられようとしています。キャンセルすると空のままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 175 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | コンテナ、または乗り物のあるブロック。 |
+| `at` | `vec3` | いいえ | 中身を引く場所。コンテナの中心、または乗り物のある場所です。 |
+| `table` | `str` | いいえ | ルートテーブル。`minecraft:chests/simple_dungeon` など。 |
+| `items` | `list:item` | はい | 引いた結果。分けてスロットに振り分ける前のものです。 |
+| `luck` | `f32` | いいえ | 引いたときの幸運。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 乗り物の場合、その乗り物。 省略できます。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## crafter_craft
+
+自動作業台がクラフトしようとしています。キャンセルすると中身はそのまま残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 176 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 自動作業台。 |
+| `recipe` | `str` | いいえ | レシピ。 |
+| `result` | `item` | はい | 作るもの。 |
+
+## block_cook
+
+焚き火で食べ物を焼き始めるか焼き終わる、または醸造台が醸造を始めます。キャンセルすると、焼き終わった食べ物は焚き火に残り、次のティックにまた尋ねます。始まるものには影響しません。かまどには `furnace_start` と `furnace_smelt` があります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 177 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 焚き火または醸造台。 |
+| `what` | `str` | いいえ | `campfire_start`、焼き終わった食べ物の `campfire`、または `brewing_start`。 |
+| `item` | `item` | いいえ | 食べ物、または醸造の材料。 |
+| `result` | `item` | はい | 焼き終わった食べ物がなるもの。 省略できます。 |
+| `recipe` | `str` | いいえ | レシピ。醸造台では空です。 |
+| `slot` | `i32` | いいえ | 焚き火または醸造台のどのスロットか。 |
+| `ticks` | `i32` | はい | 始まるものについて、今から何ティックかかるか。 |
+| `total` | `i32` | はい | 醸造台の矢印が全体とみなすティック数。 |
+| `source` | `str` | いいえ | 焚き火に食べ物を置いたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 置いた者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## block_destroy
+
+誰も掘っていないのにブロックが壊れようとしています。壁を失った松明、水が届いた植物、コマンドで壊されるブロックなどです。キャンセルするとそのまま残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 178 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | そのブロック。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `state` | `u32` | いいえ | 壊れた後の実行時ブロック状態ID。空気、またはそこにあった水です。 |
+| `effect` | `u32` | はい | パーティクルと音を出すブロックの実行時ブロック状態ID。空気なら何も出ません。 |
+| `drops` | `bool` | はい | アイテムを落とすかどうか。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## block_ring
+
+音符ブロックが鳴ろうとしているか、鐘が鳴ろうとしているか、鳴った鐘が近くの襲撃者を示します。キャンセルすると前の2つは鳴りません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 179 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | そのブロック。 |
+| `what` | `str` | いいえ | `note`、`bell`、または襲撃者についての `resonate`。 |
+| `instrument` | `str` | はい | 音符ブロックの楽器。ブロック状態での名前で、`harp` などです。 省略できます。 |
+| `note` | `i32` | はい | 音の高さ。0 から 24 です。 省略できます。 |
+| `side` | [`enum:Face`](types.md#face) | いいえ | 鐘が打たれた面。 省略できます。 |
+| `entities` | [`list:handle:entity`](README.md#handles) | はい | 光る襲撃者。残せるのは、もとから含まれる者だけです。 省略できます。 |
+| `source` | `str` | いいえ | 鐘を鳴らすエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 鳴らす者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## lectern_take
+
+プレイヤーが書見台から本を取り出そうとしています。キャンセルすると本はそのまま残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 180 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | 書見台。 |
+| `item` | `item` | いいえ | 本。 |
+
+## book_edit
+
+プレイヤーが本に書き込んだか署名し、サーバーがそれを保存しようとしています。キャンセルすると本は元のままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 181 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `slot` | `i32` | いいえ | 本が入っているホットバーのスロット。0 から始まり、オフハンドは 40 です。 |
+| `before` | `item` | いいえ | 今の本。 |
+| `after` | `item` | はい | 保存後の本。 |
+| `signing` | `bool` | いいえ | 署名したかどうか。署名すると記入済みの本になります。 |
+
+## player_game_mode
+
+プレイヤーのゲームモードが変わろうとしています。キャンセルすると今のゲームモードのままになります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 182 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `from` | [`enum:GameMode`](types.md#gamemode) | いいえ | 今のゲームモード。 |
+| `to` | [`enum:GameMode`](types.md#gamemode) | いいえ | 次のゲームモード。 |
+| `cause` | `str` | いいえ | 理由。`command`、クライアント自身のメニューによる `switcher`、サーバーが全員に適用するゲームモードの `default`、ハードコアでの死亡による `hardcore`、または `plugin` です。 |
+| `message` | `text` | はい | キャンセルした場合にコマンドの実行者に伝える内容。省略すると何も伝えません。 省略できます。 |
+
+## player_jump
+
+プレイヤーがジャンプしました。同じ移動の `player_move` より前に発火します。キャンセルすると、元の場所と向きに戻されます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 183 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `from` | `vec3` | いいえ | プレイヤーの元の位置。 |
+| `to` | `vec3` | いいえ | プレイヤーの移動先の位置。 |
+| `from_yaw` | `f32` | いいえ | 変更前のヨー角。 |
+| `from_pitch` | `f32` | いいえ | 変更前のピッチ角。 |
+| `to_yaw` | `f32` | いいえ | 変更後のヨー角。 |
+| `to_pitch` | `f32` | いいえ | 変更後のピッチ角。 |
+
+## elytra_boost
+
+滑空中のプレイヤーが、ロケット花火で加速しようとしています。キャンセルすると、ロケットは手に残り、そのままの動きを続けます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 184 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | いいえ | ロケットを取り出すスタック。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | それを持っている手。 |
+| `uuid` | `str` | いいえ | ロケットがエンティティとして持つことになる UUID。まだワールドにはいません。 |
+| `entity_id` | `i32` | いいえ | クライアントがそのエンティティに使うことになる番号。 |
+| `nbt` | `nbt` | いいえ | ロケットが保存する内容。 |
+| `spends` | `bool` | はい | ロケットをスタックから減らすかどうか。 |
+
+## egg_throw
+
+プレイヤーが投げた卵が何かに当たりました。孵るかどうかには関係なく発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 185 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 投げたプレイヤー。 |
+| `uuid` | `str` | いいえ | エンティティとしての卵の UUID。 |
+| `entity_id` | `i32` | いいえ | クライアントがその卵に使っていた番号。 |
+| `nbt` | `nbt` | いいえ | 卵が保存する内容。 |
+| `hatches` | `bool` | はい | 何かが孵るかどうか。 |
+| `count` | `i32` | はい | 孵る数。最大 127。 |
+
+## sign_open
+
+プレイヤーが看板を編集しようとしていて、クライアントが編集画面を開くところです。キャンセルすると開きません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 186 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | 看板。 |
+| `front` | `bool` | いいえ | 書き込むのが表側かどうか。 |
+| `cause` | `str` | いいえ | 理由。置いたばかりの看板は `place`、クリックした看板は `use`、プラグインが開いた看板は `plugin`。 |
+
+## deep_sleep
+
+プレイヤーが、夜を明かす人数に数えられるだけ眠りました。キャンセルすると、起きてもう一度寝るまで数えられません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 187 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+
+## flower_pot
+
+プレイヤーが植木鉢に植物を入れるか、取り出そうとしています。キャンセルすると、植木鉢も手に持っている物もそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 188 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | 植木鉢。 |
+| `item` | `item` | いいえ | 植物。 |
+| `places` | `bool` | いいえ | 取り出すのではなく、入れるかどうか。 |
+
+## move_failed
+
+サーバーがプレイヤーの移動を拒否し、元の場所に戻そうとしています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 189 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `from` | `vec3` | いいえ | プレイヤーの元の位置。 |
+| `to` | `vec3` | いいえ | プレイヤーの移動先の位置。 |
+| `from_yaw` | `f32` | いいえ | 変更前のヨー角。 |
+| `from_pitch` | `f32` | いいえ | 変更前のピッチ角。 |
+| `to_yaw` | `f32` | いいえ | 変更後のヨー角。 |
+| `to_pitch` | `f32` | いいえ | 変更後のピッチ角。 |
+| `reason` | `str` | いいえ | 理由。`too_quickly`、サーバーの計算結果がクライアントと違う `wrongly`、または `into_block`。 |
+| `allowed` | `bool` | はい | true にすると、移動をそのまま受け入れます。 |
+| `logged` | `bool` | はい | サーバーが警告をログに残すかどうか。`into_block` には警告がありません。 |
+
+## player_velocity
+
+攻撃、爆発、プラグインによる押し出しなどの後、サーバーがプレイヤーのクライアントに動きを伝えようとしています。キャンセルするとクライアントには伝わらず、そのままの動きを続けます。サーバーは動きを保持し、キャンセルされなくなるまで、残りの動きで毎 tick 再び発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 190 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `velocity` | `vec3` | はい | プレイヤーの動き。1 tick あたりのブロック数です。 |
+| `before` | `vec3` | いいえ | この攻撃を受ける前の動き。それ以外では省略されます。 省略できます。 |
+
+## player_riptide
+
+プレイヤーが激流の付いたトライデントを放し、飛び出そうとしています。クライアントはすでに自分で動き始めているため、キャンセルしてもサーバー側で行われなくなるだけです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 191 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | いいえ | トライデント。 |
+| `velocity` | `vec3` | いいえ | 動きに加えられる分。1 tick あたりのブロック数です。 |
+
+## advancement_done
+
+プレイヤーが進捗を達成しました。このあと報酬を受け取り、それから全員に知らされます。レシピを与えるだけの進捗もここに届きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 192 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `advancement` | `str` | いいえ | 進捗の ID。 |
+| `message` | `text` | はい | 全員に知らせる内容。公表されない進捗では省略されます。ゲームルール `show_advancement_messages` がオフのときも入りますが、誰にも知らされません。 省略できます。 |
+
+## advancement_criterion
+
+プレイヤーが進捗の条件の 1 つを満たしたか、取り消されました。キャンセルすると、その条件で達成される進捗が達成される前に元へ戻ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 193 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `advancement` | `str` | いいえ | 進捗の ID。 |
+| `criterion` | `str` | いいえ | 条件の名前。 |
+| `granted` | `bool` | いいえ | 満たした場合は真。取り消された場合は偽。 |
+
+## block_harvest
+
+プレイヤーがスイートベリーの低木か洞窟のツタから実を摘もうとしています。植物は残ります。キャンセルすると実はそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 194 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | 低木またはツタの位置。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使う手。 |
+| `items` | `list:item` | はい | 摘み取られるもの。 |
+
+## bucket_entity
+
+プレイヤーが魚、ウーパールーパー、オタマジャクシ、硫黄キューブをバケツに入れようとしています。キャンセルするとモブはその場に残り、バケツも元のままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 195 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `item` | `item` | いいえ | 手に持っているバケツ。 |
+| `result` | `item` | いいえ | モブが入ったバケツ。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | バケツを持っている手。 |
+
+## recipe_discover
+
+プレイヤーがまだ持っていないレシピをレシピブックに得ようとしています。キャンセルすると追加されません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 196 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `recipe` | `str` | いいえ | レシピの ID。 |
+| `notify` | `bool` | はい | クライアントがプレイヤーに知らせるかどうか。 |
+
+## inventory_slot_change
+
+原因を問わず、プレイヤーのインベントリのスロットの中身が変わりました。サーバーはプレイヤーのクライアントを更新するときに気づくため、それまでに 2 回変わったスロットは 1 回だけ届きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 197 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `slot` | `i32` | いいえ | スロット。インベントリの呼び出しと同じ番号です。 |
+| `raw_slot` | `i32` | いいえ | 開いているメニュー、または自分のインベントリのメニューでのスロット番号。 |
+| `old` | `item` | いいえ | 変わる前の中身。空だった場合は省略されます。 省略できます。 |
+| `item` | `item` | いいえ | 現在の中身。空の場合は省略されます。 省略できます。 |
+| `triggers` | `bool` | はい | インベントリを見る進捗に伝えるかどうか。 |
+
+## container_closing
+
+プレイヤーが開いているメニューがこれから閉じます。スロットとカーソルのものはまだすべてそこにあります。ハンドラーが取り出したものは、プレイヤーに戻りません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 200 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `info` | `nbt` | いいえ | `menu_info`がメニューについて返すもの。 |
+| `reason` | `str` | いいえ | 閉じる理由。`container_close`と同じです。 |
+
+## player_op_change
+
+オンラインプレイヤーのオペレーターレベルが、原因を問わず変わりました。サーバーはそのプレイヤーの権限について得た回答を忘れています。ハンドラーが `player_set_permissions` で伝えた内容は、これから送られるコマンドの一覧と、変更したコマンドの通知を受け取るかどうかに反映されます。プラグインの呼び出しがそのコマンドを実行した場合は、呼び出しが終わってから届きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 215 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `old_level` | `i32` | いいえ | 以前のレベル。なければ 0。 |
+| `new_level` | `i32` | いいえ | 現在のレベル。なければ 0。 |
+
+## player_arriving
+
+参加中のプレイヤーに、最初のコマンドの一覧が送られるところです。すでにオンラインですが、ほかのプレイヤーにはまだ知らされておらず、`player_join` はこの後に発生します。ハンドラーが `player_set_permissions` で指定した内容は、一度だけ送られるこの一覧に反映されます。ホットリスタートで引き継がれたプレイヤーでも発生します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 216 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+
+## entity_act
+
+モブ、プレイヤー、そのほかのエンティティが何かをする直前か、始めたところです。何をするかは `act` に入り、一覧とほかのフィールドの意味はイベントのガイドにあります。キャンセルすると起きません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 220 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのエンティティがいるワールド。 |
+| `act` | `str` | いいえ | すること。例：`fall_in_love`、`cast_spell`。 |
+| `other` | [`handle:entity`](README.md#handles) | いいえ | 関わるもう一方のエンティティ。例：餌をやったプレイヤー。 省略できます。 |
+| `at` | `vec3` | いいえ | 場所（あるとき）。 省略できます。 |
+| `word` | `str` | はい | それに付く語。例：村人の新しい職業。ないときは空です。 |
+| `amount` | `f64` | はい | それに付く数。例：何ティック続くか。ないときは 0 です。 |
+| `was` | `f64` | いいえ | 数が変わるときの、前の数。例：ウォーデンの怒り。 省略できます。 |
+| `data` | `nbt` | はい | 対象のアイテム、取引、テキスト。保存される形です。 省略できます。 |
+
+## entity_go
+
+モブが移動しようとしています。方法は `act` に入ります。`find_path`、`jump`、またはスライムの `wander`、`swim`、`chase`、`turn` です。キャンセルすると移動しません。モブは絶えずこれをするので、必要なときだけ登録してください。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 221 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのモブがいるワールド。 |
+| `act` | `str` | いいえ | すること。 |
+| `other` | [`handle:entity`](README.md#handles) | いいえ | 経路やスライムが追っている相手。 省略できます。 |
+| `at` | `vec3` | いいえ | 経路の行き先。 省略できます。 |
+| `amount` | `f64` | はい | スライムが向く方向（度）。ほかでは 0 です。 |
+
+## player_statistic
+
+直前のティックで、プレイヤーの統計の 1 つが増えました。絶えず増える時間と距離では発火しません。キャンセルすると元に戻ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 222 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `kind` | `str` | いいえ | 統計の種類。例：`minecraft:mined`、`minecraft:custom`。 |
+| `value` | `str` | いいえ | 数えているもの。例：`minecraft:stone`、`minecraft:jump`。 |
+| `was` | `i32` | いいえ | 前の数。 |
+| `now` | `i32` | いいえ | 今の数。 |
+
+## piglin_barter
+
+ピグリンが、物々交換で渡すものを投げる直前です。キャンセルすると何も渡さず、受け取ったアイテムはなくなります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 223 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ピグリン。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのピグリンがいるワールド。 |
+| `item` | `item` | いいえ | 受け取ったもの。 |
+| `items` | `list:item` | はい | 代わりに渡すもの。 |
+
+## player_trade
+
+プレイヤーが、商人のメニューで取引の品を受け取る直前です。Shift を押しながらのクリックでは、取引 1 回ごとに 1 度発火します。キャンセルすると、取引も支払うものもそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 224 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `merchant` | [`handle:entity`](README.md#handles) | いいえ | 村人か行商人。プラグインが作った商人の場合はありません。 省略できます。 |
+| `offer` | `nbt` | はい | 取引。村人が保存する形です。変更すると、支払うものが変わり、受け取るものは変わりません。 |
+| `gives_xp` | `bool` | はい | 経験値を与えるかどうか。商人の経験値も含みます。 |
+| `counts` | `bool` | はい | 取引を使用済みとして数えるかどうか。 |
+
+## player_spawn_set
+
+ベッド、リスポーンアンカー、`/spawnpoint` によって、プレイヤーのリスポーン地点が設定される直前です。キャンセルすると、元のままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 225 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `why` | `str` | いいえ | 設定するもの。`bed`、`anchor`、`command` のどれか。 |
+| `world` | [`handle:world`](README.md#handles) | はい | その地点があるワールド。 |
+| `to` | `vec3` | はい | ブロック。 |
+| `yaw` | `f32` | はい | リスポーンするときの yaw。 |
+| `pitch` | `f32` | はい | リスポーンするときの pitch。 |
+| `forced` | `bool` | はい | ベッドもアンカーもなくてもそこにリスポーンするかどうか。 |
+| `tells` | `bool` | はい | プレイヤーに知らせるかどうか。 |
+| `message` | `text` | はい | 知らせる内容。 |
+
+## vehicle_meet
+
+直前のティックで、ボートかトロッコがエンティティかブロックにぶつかったか、エンティティがそれにぶつかりました。触れている間は毎ティック発火します。キャンセルすると、次のティックで互いに押し合わず、モブもトロッコに乗りません。乗り物がブロックを通り抜けることはありません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 226 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ボートかトロッコ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | それがあるワールド。 |
+| `other` | [`handle:entity`](README.md#handles) | いいえ | もう一方のエンティティ。プレイヤーの場合もあります。 省略できます。 |
+| `pos` | `block_pos` | いいえ | ブロック（ブロックの場合）。 省略できます。 |
+| `motion` | `vec3` | いいえ | ブロックにぶつかったときの動き。 省略できます。 |
+| `boards` | `bool` | いいえ | もう一方のエンティティが乗り込むところかどうか。 |
+
+## mob_move
+
+直前のティックで、モブか防具立てが動いたか、向きを変えました。キャンセルすると元の位置に戻ります。動くモブごとに毎ティック発火するので、必要なときだけ登録してください。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 227 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブか防具立て。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | それがいるワールド。 |
+| `from` | `vec3` | いいえ | 元の位置。 |
+| `to` | `vec3` | はい | 今の位置。 |
+| `from_yaw` | `f32` | いいえ | 前の yaw。 |
+| `from_pitch` | `f32` | いいえ | 前の pitch。 |
+| `yaw` | `f32` | はい | 今の yaw。 |
+| `pitch` | `f32` | はい | 今の pitch。 |
+
+## vehicle_tick
+
+動いたかどうかにかかわらず、ボートかトロッコのティックが済みました。1 つずつ毎ティック発火するので、必要なときだけ登録してください。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 228 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ボートかトロッコ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | それがあるワールド。 |
+
+## entity_track
+
+エンティティがプレイヤーに見える近さまで来たか、見えなくなりました。ティックの終わりに発火し、見えるようになるものはそのとき表示されます。前者をキャンセルすると、プレイヤーが一度そのエンティティから離れるまで隠されます。後者はキャンセルできません。そのように隠されたものや、ワールドからいなくなったものでも発火しますが、プレイヤー自身が退出するときには発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 229 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。プレイヤーの場合もあります。 |
+| `on` | `bool` | いいえ | 見えるようになる直前なら true、見えなくなったなら false。 |
+| `gone` | `nbt` | いいえ | ワールドからいなくなったエンティティが何だったか。`entity`、`world`、保存データの `body` を持つ compound ひとつのリスト。 省略できます。 |
+
+## equipment_change
+
+直前のティックで、モブ、防具立て、プレイヤーが持っているものか身に着けているものが変わったか、何かを持ってワールドに入りました。アイテムの耐久値が減ることも変化です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 230 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 持ち主。プレイヤーの場合もあります。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 持ち主がいるワールド。 |
+| `changes` | `nbt` | いいえ | 変わったものの一覧。それぞれに `slot`（例：`mainhand`、`chest`）、前のアイテム `from`、今のアイテム `to` があります。スロットが空だった、または空になった側のアイテムはありません。 |
+
+## player_input
+
+プレイヤーが移動キーを押したか、離しました。`player_state` は、まだ前に押していたキーを返します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 231 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `input` | `i32` | いいえ | 今押しているキー。1 つにつき 1 ビットです。1 前、2 後ろ、4 左、8 右、16 ジャンプ、32 スニーク、64 ダッシュ。 |
+
+## player_use_unknown
+
+プレイヤーが、サーバーにはないエンティティをクリックしました。プラグインがパケットだけで送ったものなどです。仮想オブジェクトでは、代わりに `virtual_interact` が発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 232 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity_id` | `i32` | いいえ | クライアントがそのエンティティに使っている番号。 |
+| `attack` | `bool` | いいえ | 使用ではなく攻撃かどうか。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使用した手。攻撃のときはありません。 省略できます。 |
+| `at` | `vec3` | いいえ | クリックした場所。エンティティからの相対位置です。攻撃のときはありません。 省略できます。 |
+
+## mob_totem
+
+モブが死亡しようとしています。不死のトーテムがあれば助かります。持っていてもいなくても発生しますが、奈落や `/kill` のようにトーテムでは決して助からないものでは発生しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 233 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | トーテムを持っている手。どちらの手にもなければ省略されます。 省略できます。 |
+| `saves` | `bool` | はい | 生き残るかどうか。生き残るとトーテムを消費します。ハンドラーはトーテムがなくても助けられます。 |
+
+## object_damage
+
+落ちているアイテム、経験値オーブ、エンドクリスタル、シュルカーの弾、防具立てなど、生きていないエンティティがダメージを受ける直前です。ボートとトロッコは `vehicle_damage`、掛けてあるものは `hanging_break`、モブとプレイヤーは `entity_damage` を発火します。防具立てでは、何も起こらないダメージでも発火しますが、`/kill` と奈落では発火しません。キャンセルするとダメージを受けません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 234 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ダメージを受けるもの。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
+| `attacker` | [`handle:entity`](README.md#handles) | いいえ | ダメージを与えたもの。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。 省略できます。 |
+| `amount` | `f32` | はい | ダメージ。エンドクリスタルとシュルカーの弾は、いくつであっても消えます。防具立てでは 0 かどうかだけが意味を持ち、0 なら何も起こりません。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## slime_pieces
+
+スライム、マグマキューブ、硫黄キューブが分裂してできる小さなものが作られ、ワールドに現れる直前です。`slime_split` の後に発火します。ハンドラーが加えた変更は、そのまま反映されて現れます。キャンセルすると何も残りません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 235 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `body` | `nbt` | いいえ | 分裂したものの元の姿。形は `entity_body` と同じで、身につけていたものやしていたことは含みません。もうワールドにはいません。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | それがいたワールド。 |
+| `pieces` | [`list:handle:entity`](README.md#handles) | いいえ | 小さなもの。 |
+
+## item_spill
+
+死亡したプレイヤーから、本人が捨てたわけではないアイテムが落ちようとしています。ワールドから取り除かれるときにカーソルやクラフトグリッドにあったもの、またはハンドラーが `player_death` の `drops` に加えたスタックです。キャンセルすると本人に戻ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 236 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | はい | アイテムスタック。 |
+| `uuid` | `str` | いいえ | アイテムエンティティが持つことになるUUID。まだワールドにはありません。 省略できます。 |
+| `entity_id` | `i32` | いいえ | クライアントがそのエンティティに使うことになる番号。 省略できます。 |
+| `nbt` | `nbt` | はい | そのエンティティが保存する内容。`item_drop` と同じです。 省略できます。 |
+| `spawns` | `bool` | はい | falseにするとスタックが消えます。キャンセルが優先されます。 省略できます。 |
+
+## armor_stand_death
+
+防具立てが壊れるか、キルされる直前です。身につけているものはまだそのままです。キャンセルすると元のまま残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 237 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | その防具立て。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
+| `attacker` | [`handle:entity`](README.md#handles) | いいえ | ダメージを与えたもの。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。 省略できます。 |
+| `drops` | `list:item` | はい | 落ちるもの。プレイヤーか矢が壊したときは防具立て自身、次に身につけているもの。キルされたときと、クリエイティブモードのプレイヤーが壊したときは空です。ルートテーブルの分は別に落ちます。 |
+| `xp` | `i32` | はい | 残す経験値。ハンドラーが設定しないかぎり 0 です。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## block_fall
+
+ブロックが落ちる直前です。砂、砂利、金床、足場、鍾乳石などです。そこから生まれる落下中のブロックはまだ存在せず、`entity_spawn` が知らせます。キャンセルすると、隣の何かが変わるまでブロックはそのままです。着地は `entity_change_block` が知らせます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 238 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `state` | `u32` | いいえ | 落ちる実行時ブロック状態ID。 |
+| `left` | `u32` | いいえ | 後に残る実行時ブロック状態ID。空気か水です。 |
+
+## player_respawned
+
+プレイヤーがリスポーンし、行き先にいます。ハードコアのワールドでは、この直後にスペクテイターモードになります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 239 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+
+## player_join_place
+
+参加中のプレイヤーがゲームに入る場所です。そこのチャンクが読み込まれる前に発生します。まだオンラインではありませんが、ハンドルから名前と UUID を取得できます。ホットリスタートで引き継がれたプレイヤーでは発生しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 240 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | そのプレイヤーの接続。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | はい | 入るワールド。 |
+| `at` | `vec3` | はい | その中の位置。ワールドの範囲外の位置を指定しても何も変わりません。 |
+| `yaw` | `f32` | はい | プレイヤーが向く方角。 |
+| `pitch` | `f32` | はい | 上下の向き。 |
+| `first` | `bool` | いいえ | ここに保存データがなく、ワールドのスポーン地点付近の場所かどうか。 |
+
+## login_profile
+
+クライアントが誰であるかが、セッションサーバー、認証プロバイダー、プロキシ、またはオフラインモードでは自身の名前によって決まり、ほかは何も確認されていない時点です。キャンセルすると理由とともに拒否します。プロフィールは変更でき、その後の BAN、ホワイトリスト、空き、オペレーターの一覧、プレイヤーのファイル、`player_login` は新しいプロフィールに従います。ハンドラーが失敗した場合や、プレイヤーには使えない名前または UUID を残した場合も拒否されます。データベースなどを待つ必要があるハンドラーは `hold` を設定します。プラグインが `connection_go_on` を呼ぶまで、このログインだけが待ちます。その後、同じハンドラーが最初に残した内容でもう一度イベントを受け取り、後のハンドラーが続きます。もう一度待たせることもできます。ログインは最長 30 秒で、それを過ぎた場合や、待たせているプラグインが無効化または再読み込みされた場合、クライアントは拒否されます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 241 | 1.27 | net | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 接続。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。ハンドルからは、来たときの名前と UUID を取得できます。 |
+| `address` | `str` | いいえ | クライアントのアドレス。プロキシ経由の場合は転送されたアドレス。 |
+| `transferred` | `bool` | いいえ | 転送によって来たかどうか。 |
+| `name` | `str` | はい | 名前。空白を除く印字可能な ASCII 文字 1～16 文字です。変更できるのは `auth` を持つプラグインだけです。 |
+| `uuid` | `str` | はい | テキスト形式の UUID。変更できるのは `auth` を持つプラグインだけです。 |
+| `properties` | `list:nbt` | はい | セッションサーバーが示すプレイヤーの情報。`name`、`value`、署名されていれば `signature` を持つコンパウンドのリストです。スキンは `textures` という名前のものに入っています。 |
+| `reason` | `text` | はい | キャンセルした場合に拒否する理由。 |
+| `hold` | `bool` | はい | このプラグインがログインを待たせるかどうか。呼び出しのたびに false から始まります。 |
+| `left` | `bool` | いいえ | プラグインがログインを待たせている間にクライアントがいなくなったかどうか。その場合もハンドラーは、ログイン開始から最長 1 分間、イベントを最後まで受け取りますが、残した内容は何にも影響しません。 |
+
+## sign_written
+
+プレイヤーが看板の編集画面に書いた内容を、クライアントが送ってきました。何も確認されていない時点で発火するため、クライアントに見せただけの看板のように、そこに看板がないこともあります。キャンセルすると、書いた内容はそれ以上扱われず、`sign_change` も発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 242 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | プレイヤーがいるワールド。 |
+| `pos` | `block_pos` | いいえ | クライアントが伝えた看板の位置。 |
+| `front` | `bool` | いいえ | 看板の表面かどうか。 |
+| `lines` | `nbt` | いいえ | `lines`。上からの4行で、それぞれ NBT のテキストコンポーネントです。 |
+
+## player_entering
+
+プレイヤーの設定が終わり、これから参加するところです。ログイン後に BAN されたり空きが埋まったりして、サーバーが今そのプレイヤーを拒否する場合、イベントはその理由を伴うキャンセル済みの状態で始まります。キャンセルすると理由を通知して拒否します。キャンセルを解除すると拒否の原因となったチェックを通過しますが、サーバーの他のチェックは引き続き適用されます。ハンドラーが実行されなかった場合も拒否されます。ホットリスタートで引き継がれたプレイヤーには発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 243 | 1.27 | net | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 接続。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `address` | `str` | いいえ | クライアントのアドレス。プロキシ経由では転送されたアドレス。 |
+| `transferred` | `bool` | いいえ | 転送による接続かどうか。 |
+| `reason` | `text` | はい | キャンセルした場合に拒否する理由。 |
+| `waived` | `text` | いいえ | プラグインが `player_login` でそのチェックを通していなければ、サーバーが拒否していた理由。 省略できます。 |
+
+## block_command
+
+コマンドブロック、またはコマンドブロック付きトロッコが、コマンドを実行するところです。キャンセルすると実行されず、成功回数は 0 になります。`command` を変更するには `console` が必要で、ない場合は `missing_capability` を返します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 244 | 1.27 | global | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | それがあるワールド。 |
+| `pos` | `block_pos` | いいえ | コマンドブロック。 省略できます。 |
+| `minecart` | [`handle:entity`](README.md#handles) | いいえ | コマンドブロック付きトロッコ。 省略できます。 |
+| `name` | `str` | いいえ | 表示される名前。付けられた名前か、なければ `@`。 |
+| `command` | `str` | はい | 書かれているとおりのコマンド。先頭に `/` がある場合もない場合もあります。 |
+
+## player_lunge
+
+プレイヤーが槍で突進する直前です。突きそのものの結果が出た後に発火します。キャンセルするとその場にとどまり、突進による耐久値の減少、疲労、音もありません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 247 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `power` | `i32` | はい | 突進の強さ。槍のエンチャントのレベルです。押す力と疲労はこの値に応じて大きくなります。どんな数でもかまいません。0 では押されず、0 より小さい数では後ろに押されます。 |
+
+## player_effect_end
+
+プレイヤーの効果がなくなりました。死亡による場合は、ワールドから取り除かれるときに、カーソルとクラフト枠の中身が落ちる前に届きます。それ以外は次のプラグインのバリアで届きます。装備によるボーナスは対象外です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 260 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | その効果。 |
+| `duration` | `i32` | いいえ | 残っていたティック数。無限の場合は -1 です。 |
+| `amplifier` | `i32` | いいえ | 効果の増幅値。最初のレベルは 0 です。 |
+| `flags` | `i32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を足した値。 |
+| `cause` | `str` | いいえ | なくなった理由。`expired`、`death`、`totem`、`consume`、`command`、`plugin`、`other` のいずれかです。 |
+| `all` | `bool` | いいえ | 牛乳を飲んだときのように、すべての効果が一度になくなったかどうか。 |
+
+## player_effect_give
+
+サーバーがプレイヤーに効果を与えようとしています。コマンド、ビーコン、コンジット、トーテム、モブによるものです。キャンセルすると、今の効果はそのままです。ポーション、食べ物、クラウド、効能付きの矢には代わりに `effect_apply` があり、プラグインが与える効果にはどちらもありません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 261 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | その効果。 |
+| `duration` | `i32` | いいえ | ティック数。無限の場合は -1 です。 |
+| `amplifier` | `i32` | いいえ | 効果の増幅値。最初のレベルは 0 です。 |
+| `flags` | `i32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を足した値。 |
+| `cause` | `str` | いいえ | 効果の出どころ。`command`、`beacon`、`conduit`、`totem`、`attack`、`arrow`（光の矢）、`axolotl`、`dolphin`、`illusioner`、`nautilus`、`turtle_helmet`、`warden`、`wither_rose`、`other` のいずれかです。 |
+| `replaces` | `bool` | いいえ | 今の効果が変わるかどうか。同じ種類の今の効果のほうが強いか長い場合は false です。 |
+| `source` | [`handle:entity`](README.md#handles) | いいえ | 効果の元のエンティティ。ある場合のみです。 省略できます。 |
+| `current_duration` | `i32` | いいえ | 同じ種類の今の効果の残りティック数。 省略できます。 |
+| `current_amplifier` | `i32` | いいえ | 同じ種類の今の効果の増幅値。 省略できます。 |
+| `current_flags` | `i32` | いいえ | 同じ種類の今の効果のフラグ。 省略できます。 |
+
+## player_effect_expire
+
+プレイヤーの効果の時間が切れ、なくなろうとしています。キャンセルすると残り 0 ティックのまま何もせずに残り、なくなるまで次のティックごとにこのイベントが届きます。同じ種類のより長い効果を隠している場合は、このイベントなしでそれに替わります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 262 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | その効果。 |
+| `duration` | `i32` | いいえ | 残りのティック数。通常は 0 で、使い切った衝撃吸収のように早く終わる場合はそれより多くなります。 |
+| `amplifier` | `i32` | いいえ | 効果の増幅値。最初のレベルは 0 です。 |
+| `flags` | `i32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を足した値。 |
+
+## block_shear
+
+プレイヤーがブロックにこれからハサミを使います。カボチャを彫る、巣からハニカムを取る、または植物の成長を止めるためです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 280 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `item` | `item` | いいえ | ハサミ。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | それを持つ手。 |
+| `items` | `list:item` | はい | 落ちるもの。 |
+
+## structure_locate
+
+サーバーが、コマンド、イルカ、エンダーアイのために、最も近い構造物をこれから探します。キャンセルすると何も見つかりません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 281 | 1.27 | global | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `from` | `block_pos` | いいえ | 探し始める場所。 |
+| `structures` | `list:str` | はい | 探す構造物。ID のリストです。 |
+| `radius` | `i32` | はい | どこまで探すか。構造物の配置のセル単位で、1つの幅は `spacing` です。変えなければ、コマンドはその先も探します。 |
+| `found` | `nbt` | はい | 探さずに使われる答え。`structure` と、3つの整数の `pos` です。 省略できます。 |
+
+## difficulty_change
+
+難易度が変わりました。ワールドごとに起こります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 282 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `difficulty` | `i32` | いいえ | 難易度。0はピース、1はイージー、2はノーマル、3はハード。 |
+| `reason` | `str` | いいえ | `command`、オペレーター自身のメニューによる `player`、または `plugin`。 |
+| `actor` | `nbt` | いいえ | 変えた者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## beacon_change
+
+プレイヤーがビーコンの効果のためにこれから支払います。キャンセルするとビーコンも支払うアイテムもそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 283 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ビーコン。 |
+| `primary` | `str` | はい | 1つめの効果（`minecraft:speed` など）。なしなら空です。 |
+| `secondary` | `str` | はい | 2つめの効果。なしなら空です。 |
+| `consume` | `bool` | はい | 支払いのアイテムを使い切るかどうか。 |
+
+## raid_change
+
+襲撃がこれから始まるか激しくなる、ウェーブを送った、または終わりました。キャンセルが効くのは最初の場合だけで、プレイヤーの襲撃の予感は消えます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 284 | 1.27 | global | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `what` | `str` | いいえ | プレイヤーの襲撃の予感による `trigger`、`wave`、勝敗がついた `finish`、終わって消える `stop`。 |
+| `raid` | `nbt` | いいえ | 襲撃。`world_look` の `raids` と同じ形です。 |
+| `reason` | `str` | いいえ | 終わる理由。`peace`、`timeout`、`finished`、`unspawnable`、`not_in_village`、またはゲームルールによる `rule`。ほかの場合は空です。 |
+| `actor` | `nbt` | いいえ | 予感を持つプレイヤー。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `raiders` | [`list:handle:entity`](README.md#handles) | いいえ | ウェーブの襲撃者たち。 省略できます。 |
+| `leader` | [`handle:entity`](README.md#handles) | いいえ | そのうち旗を持つ者。 省略できます。 |
+| `winners` | `nbt` | いいえ | 勝ったプレイヤーたち。それぞれ4つの整数の UUID のリストです。負けた襲撃では空です。 省略できます。 |
+
+## border_change
+
+コマンドかプラグインがワールドの境界をこれから変えるか、境界の拡大や縮小が終わりました。最初の2つはキャンセルするとそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 285 | 1.27 | global | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `what` | `str` | いいえ | `size`、`center`、または終わったときの `finish`。 |
+| `was` | `f64` | いいえ | 今の幅。動いたあとなら、その前の幅です。 |
+| `size` | `f64` | はい | これからの幅。1から59999968までに収められます。 |
+| `ticks` | `i64` | はい | 何ティックかけるか。すぐなら0です。 |
+| `from` | `vec3` | いいえ | 今の中心。`y` は0です。 |
+| `to` | `vec3` | はい | これからの中心。 |
+
+## beacon_effect
+
+ビーコンがこれからプレイヤーに効果を与えます。4秒ごとに起こります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 286 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ビーコン。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `effect` | `nbt` | はい | 効果。エンティティの保存データと同じ形で、`id`、`amplifier`、`duration`、`ambient`、`show_particles`、`show_icon` を持ちます。 |
+| `primary` | `bool` | いいえ | 2つめではなく、ビーコンの1つめの効果かどうか。 |
+
+## anvil_damage
+
+プレイヤーの作業で金床がこれから傷みます。キャンセルするとそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 287 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 金床。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `was` | `u32` | いいえ | 今のランタイムのブロック状態ID。 |
+| `state` | `u32` | はい | これからのランタイムのブロック状態ID。壊れるときは空気です。 |
+
+## target_hit
+
+投げられたか撃たれたものが的に当たり、的がこれから信号を出します。キャンセルすると信号は出ません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 288 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 的。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 当たったもの。 |
+| `side` | [`enum:Face`](types.md#face) | いいえ | 当たった面。 |
+| `signal` | `i32` | はい | 信号の強さ。0から15までです。 |
+
+## vault_change
+
+宝物庫がこれから状態を変えるか、別のアイテムを見せます。キャンセルするとそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 289 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 宝物庫。 |
+| `what` | `str` | いいえ | `state` または `display`。 |
+| `was` | `str` | いいえ | 今の状態（`inactive` など）。 |
+| `state` | `str` | いいえ | これからの状態。 |
+| `item` | `item` | はい | これから見せるアイテム。 省略できます。 |
+| `actor` | `nbt` | いいえ | 鍵を入れたプレイヤー。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## block_loot
+
+宝物庫かトライアルスポナーが出す戦利品が引かれ、これから出てきます。キャンセルすると何も出ません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 290 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `table` | `str` | いいえ | ルートテーブル（`minecraft:chests/trial_chambers/reward` など）。 |
+| `items` | `list:item` | はい | そこから出たもの。 |
+| `actor` | `nbt` | いいえ | 宝物庫を開けたプレイヤー。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## block_hears
+
+ゲームイベントが、ほかのイベントで手がふさがっていないスカルクセンサー、スカルクシュリーカー、ウォーデン、アレイに届きます。間に壁があるか調べる前に起こります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 291 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | センサーかシュリーカー。ウォーデンやアレイでは、目があるブロックです。 |
+| `event` | `str` | いいえ | ゲームイベント（`minecraft:step` など）。 |
+| `hears` | `bool` | はい | それが聞こえるかどうか。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+
+## lock_check
+
+プレイヤーが、チェスト、かまど、ビーコンなど、鍵をかけられるブロックをこれから開けます。鍵と手に持つアイテムを見る前に、大きなチェストでは半分ごとに1回起こります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 292 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | コンテナ。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | はい | 鍵がかかっている場合に、鍵として試すもの。 省略できます。 |
+| `result` | `i32` | はい | 開くかどうか。0は錠と鍵しだい、1は必ず開く、2は決して開かない。 |
+| `message` | `text` | はい | 開かないときに表示する文。なしにもできます。 省略できます。 |
+| `sound` | `str` | はい | そのとき聞こえる音。なしなら空です。 |
+
+## egg_form
+
+最初のドラゴンが倒れ、ドラゴンの卵がこれから現れます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 293 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 場所。 |
+| `was` | `u32` | いいえ | 今のランタイムのブロック状態ID。 |
+| `state` | `u32` | はい | これからのランタイムのブロック状態ID。 |
+
+## block_break_block
+
+流れ込む水かピストンがブロックを壊し、そのドロップがこれから出てきます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 294 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 壊れるブロック。 |
+| `state` | `u32` | いいえ | そのランタイムのブロック状態ID。 |
+| `from` | `block_pos` | いいえ | それを壊す水またはピストン。 |
+| `items` | `list:item` | はい | ドロップするもの。 |
+
+## block_act
+
+ほかのイベントが知らせないことを、ブロックが自分で行います。キャンセルできるのは `bloom` だけです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 296 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | そのブロック。`bloom` ではチャージが始まる場所です。 |
+| `what` | `str` | いいえ | ビーコンが動き始めると `beacon_on`、止まると `beacon_off`、中身のないディスペンサーやドロッパーは `dispense_fail`、チャージを取り込むスカルクカタリストは `bloom`。 |
+| `effect` | `bool` | はい | `dispense_fail` のカチッという音が鳴るか。 省略できます。 |
+| `from` | `block_pos` | いいえ | `bloom` のカタリスト。 省略できます。 |
+| `charge` | `i32` | はい | `bloom` のチャージ。最大 1000 です。 省略できます。 |
+
+## block_can_build
+
+プレイヤーがブロックを置こうとし、置けるかどうかをサーバーが調べ終えました。`block_place` より前に発火し、置けない場合にも発火します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 297 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | 置く場所。 |
+| `state` | `u32` | いいえ | 実行時のブロック状態 ID。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | ブロックを持っている手。 |
+| `allowed` | `bool` | はい | そこに置けるか。 |
+
+## block_crack
+
+採掘中のブロック、またはゾンビが壊しているドアのひびが変わります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 298 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | そのブロック。 |
+| `stage` | `i32` | いいえ | 進み具合。0 から 10 で、ひびが消えるときは -1 です。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 採掘しているプレイヤー。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 壊しているモブ。 省略できます。 |
+
+## spawn_change
+
+ワールドのスポーン地点が動いたか、プラグインが今と同じ場所に置き直しました。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 299 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 今あるワールド。 |
+| `was_world` | [`handle:world`](README.md#handles) | いいえ | 前にあったワールド。 |
+| `was` | `block_pos` | いいえ | 前の場所。 |
+| `was_yaw` | `f32` | いいえ | 前の向き。 |
+| `was_pitch` | `f32` | いいえ | 前の上下の向き。 |
+
+## brew_mix
+
+`brew_mix_add`が`calcite:asks`で受け取った調合について、醸造台の中のスタックを尋ねます。答えは、その醸造台の同じ種類のスタックに1秒間有効です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 300 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 醸造台。 |
+| `mix` | `str` | いいえ | 調合のID。ほかのプラグインのものには答えないでください。 |
+| `ingredient` | `bool` | いいえ | 瓶のスロットではなく、材料のスロットにあるかどうか。 |
+| `item` | `item` | いいえ | スタック。瓶のない場所については省かれます。調合が受け付ければ、醸造が終わるときにその場所も満たされます。 省略できます。 |
+| `takes` | `bool` | はい | 調合がそれを受け付けるかどうか。最初はfalse。 |
+
+## custom_click
+
+プレイ中のクライアントが、種類が `custom` のクリックを持つテキストまたはダイアログのボタンをクリックしました。ID とデータはクライアント自身が送るため、どちらもプレイヤーに何が表示されたかの証明にはなりません。仮想ダイアログでのクリックは通知されません。プレイヤーが参加する前、設定中のクライアントが送ったクリックも同様です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 310 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `id` | `str` | いいえ | クリックの ID。 |
+| `payload` | `nbt` | いいえ | クリックに付いているデータ。どの種類のタグもありえます。ダイアログの入力はコンパウンドで届きます。 省略できます。 |
+
+## whitelist_toggled
+
+`/whitelist`、管理サーバー、またはプラグインによって、ホワイトリストが有効または無効になる直前です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 311 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `on` | `bool` | いいえ | そのあと有効かどうか。 |
+
+## whitelist_change
+
+`/whitelist`、管理サーバー、またはプラグインによって、プレイヤーがホワイトリストに追加されるか外される直前です。キャンセルするとホワイトリストはそのままです。ファイルの読み直しやリスト全体の消去では発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 312 | 1.27 | global | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `name` | `str` | いいえ | その名前。不明な場合は空です。 |
+| `uuid` | `str` | いいえ | その UUID。小文字で、ハイフン付きです。 |
+| `add` | `bool` | いいえ | 追加される場合は true、外される場合は false。 |
+
+## query
+
+`enable-query` で有効になる GameSpy4 クエリーで、プログラムがサーバーの状態を求めました。フィールドを変えると応答が変わります。1 ティックに発火するのは最大 16 回で、それを超えた要求にはサーバー自身の応答が返ります。完全な状態は Minecraft と同じく 5 秒間保持され、その間は問い合わせずに再送されます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 313 | 1.27 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `address` | `str` | いいえ | 送信元のアドレス。 |
+| `full` | `bool` | いいえ | 完全な状態を求めたかどうか。基本の状態には `game_version`、`server_version`、`players`、`plugins` が入りません。 |
+| `motd` | `str` | はい | 今日のメッセージ。 |
+| `game_version` | `str` | はい | Minecraft のバージョン。 |
+| `map` | `str` | はい | ワールドの名前。 |
+| `online` | `i32` | はい | プレイヤー数。 |
+| `max_players` | `i32` | はい | 入れるプレイヤーの最大数。 |
+| `port` | `i32` | はい | サーバーのポート。 |
+| `host` | `str` | はい | サーバーのアドレス。 |
+| `server_version` | `str` | はい | サーバーソフトウェアとそのバージョン。`query-plugins` が無効か、プラグインがない場合は空です。 |
+| `players` | `list:str` | はい | プレイヤーの名前。 |
+| `plugins` | `list:str` | はい | プラグイン。それぞれ名前、空白、バージョンの順です。 |
+
+## connection_configured
+
+クライアントの設定が、次に準備されるワールド内のプレイヤーの位置を除いて終わりました。`hold` を設定したプラグインは、`connection_go_on` を呼ぶまでクライアントをここで待たせます。複数のプラグインが待たせている場合は、すべてが解放すると先へ進みます。無効化または再読み込みされたプラグインは、待たせていた接続をすべて解放します。サーバーはキープアライブを送り続け、応答しないクライアントを切断します。待っているクライアントはオンラインではなく、`max-players` にも数えられません。これはログイン時と、プレイヤーが参加するときにもう一度確認されます。5 分間待たせると、ログに一度だけ記録されます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 314 | 1.27 | net | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 設定中の接続。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | ログイン中のプレイヤー。まだオンラインではありません。 |
+| `hold` | `bool` | はい | このプラグインが接続を待たせるかどうか。どのプラグインにも最初は false が渡されます。 |
+
+## configuration_click
+
+設定中のクライアントが、種類が `custom` のクリックを持つダイアログのボタンをクリックしました。プレイ中は `custom_click` です。ID とデータはクライアント自身が送るため、どちらもプレイヤーに何が表示されたかの証明にはなりません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 315 | 1.27 | net | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 設定中の接続。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | ログイン中のプレイヤー。まだオンラインではありません。 |
+| `id` | `str` | いいえ | クリックの ID。 |
+| `payload` | `nbt` | いいえ | クリックに付いているデータ。どの種類のタグもありえます。ダイアログの入力はコンパウンドで届きます。 省略できます。 |
+
+## cookie_answer
+
+このプラグインが `connection_act` で求めた Cookie について、クライアントが応答しました。ほかのプラグインには通知されません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 316 | 1.27 | net | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 設定中またはプレイ中の接続。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | この接続のプレイヤー。設定中はまだオンラインではありません。 |
+| `key` | `str` | いいえ | Cookie のキー。 |
+| `value` | `nbt` | いいえ | Cookie の中身。バイト配列です。クライアントにその Cookie がない場合はありません。 省略できます。 |
+
+## code_of_conduct
+
+設定中のクライアントに、プレイヤーが参加するために同意する必要のある行動規範が送られる直前です。サーバーに行動規範がない場合も発火するので、ハンドラーから渡せます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 317 | 1.27 | net | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 設定中の接続。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | ログイン中のプレイヤー。まだオンラインではありません。 |
+| `text` | `str` | はい | 本文。サーバーにあればクライアントの言語のもの。サーバーにない場合はありません。空にすると何も求めず、32767 文字を超えるものは何も変えません。 省略できます。 |
+
+## player_loaded
+
+プレイヤーのクライアントが周りのワールドを読み込んだと伝えたか、参加またはリスポーンから60ティックの間に伝えませんでした。それまでサーバーは、プレイヤーの移動や行動を受け付けません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 318 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `timeout` | `bool` | いいえ | クライアントが伝えないまま60ティックが過ぎたかどうか。 |
+
+## bundle_select
+
+プレイヤーが、開いているメニューかインベントリにあるバンドルの中の別のアイテムに切り替えました。それが最初に出てきます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 320 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
+| `slot` | `i32` | いいえ | メニューでのバンドルのスロット。 |
+| `item` | `item` | いいえ | バンドル。 |
+| `from` | `i32` | いいえ | 前に選ばれていたアイテムの位置。0から数え、なければ-1。 |
+| `to` | `i32` | いいえ | 今選ばれたアイテムの位置。同じ数え方です。 |
+
+## trade_result
+
+支払いか選ばれた取引が変わり、商人がメニューの支払いに対して渡すものが計算し直されました。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 321 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 取引しているプレイヤー。 |
+| `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
+| `index` | `i32` | いいえ | 支払いで買える取引の位置。0から数え、なければ-1。 |
+| `result` | `item` | いいえ | 渡すもの。支払いで何も買えないときはありません。 省略できます。 |
+
+## hopper_transfer
+
+ホッパーかホッパー付きトロッコが、移すアイテムを容器の中から探そうとしています。`item_move`より前に、容器のすべてのスロットについて1回だけ来ます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 322 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ホッパー、またはトロッコがあるブロック。 |
+| `from` | `nbt` | いいえ | 探す容器。`item_move`と同じ形です。 |
+| `to` | `nbt` | いいえ | アイテムが入る容器。同じ形です。 |
+| `pushes` | `bool` | いいえ | 2つ目ではなく、1つ目の容器が移しているかどうか。 |
+| `blocked` | `list:i32` | はい | 1つ目の容器で、何も出してはいけないスロット。最初は空です。 |
+
+## hopper_search
+
+ホッパーかホッパー付きトロッコが、取り出す容器か入れる容器を探しています。試すたびに来るので、ここでの処理は少なくしてください。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 323 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ホッパー、またはトロッコがあるブロック。 |
+| `pushes` | `bool` | いいえ | 取り出す容器ではなく、入れる容器を探しているかどうか。 |
+| `search` | `block_pos` | いいえ | 探す場所。 |
+| `found` | `nbt` | はい | そこにある容器。`item_move`と同じ形で、なければ空のコンパウンドです。このワールドのブロックをここに入れると、代わりにそれが使われます。 |
+
+## item_cooldown
+
+プレイヤーのアイテムがクールダウンに入ろうとしています。キャンセルすると、そのまま使えます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 324 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `group` | `str` | いいえ | クールダウンするアイテムのグループ。アイテムが指定するID、またはアイテム自身のID。 |
+| `item` | `str` | いいえ | 使われたアイテム。グループだけが指定されたときはありません。 省略できます。 |
+| `ticks` | `i32` | はい | 何ティックの間か。 |
+
+## loom_select
+
+プレイヤーが機織り機で模様を選んでいます。キャンセルすると、前に選ばれたもののままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 325 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
+| `pattern` | `str` | はい | 模様のID。ここに別のものを入れると、代わりにそれが織られます。 |
+
+## stonecutter_select
+
+プレイヤーが石切台でレシピを選んでいます。キャンセルすると、前に選ばれたもののままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 326 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
+| `recipe` | `str` | はい | レシピのID。同じ材料の別のレシピをここに入れると、代わりにそれが選ばれます。 |
+
+## lectern_page
+
+プレイヤーが書見台の本のページをめくっています。キャンセルするとページはそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 327 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | 書見台。 |
+| `item` | `item` | いいえ | 本。 |
+| `from` | `i32` | いいえ | 開いているページ。0から数えます。 |
+| `to` | `i32` | はい | 次に開くページ。 |
+| `jump` | `bool` | いいえ | 次や前のページにめくったのではなく、プレイヤーがページを選んだかどうか。 |
+
+## lectern_insert
+
+プレイヤーが書見台に本を置こうとしています。キャンセルすると手に残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 328 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | 書見台。 |
+| `item` | `item` | はい | 本。ここに別のものを入れると、代わりにそれが書見台に置かれます。 |
+
+## map_fill
+
+プレイヤーが白紙の地図を使い、新しい地図が作られました。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 329 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | いいえ | 使う前の白紙の地図。 |
+| `map` | `item` | はい | 新しい地図。ここに別のアイテムを入れると、プレイヤーは代わりにそれを受け取ります。 |
+
+## item_pick
+
+プレイヤーがマウスの中ボタンでブロックかエンティティを選び、そのアイテムを取ろうとしています。キャンセルするとインベントリはそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 330 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 省略できます。 |
+| `item` | `item` | いいえ | 選ばれるアイテム。 |
+| `data` | `bool` | いいえ | ブロックの中身も求めたかどうか。 |
+| `to` | `i32` | はい | 入るホットバーのスロット。0から8。 |
+| `from` | `i32` | はい | 元のインベントリのスロット。プレイヤーが持っていなければ-1。 |
+
+## equipment_swap
+
+プレイヤーが手に持っているものを使って身に着けようとしています。キャンセルすると手に残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 331 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | いいえ | 手に持っているもの。 |
+| `slot` | `str` | いいえ | 着ける場所。`head`、`chest`、`legs`、`feet`、`body`、`saddle`、`offhand`のどれか。 |
+| `worn` | `item` | いいえ | そこに着けているもの。 省略できます。 |
+
+## recipe_place
+
+プレイヤーがレシピブックのレシピをクリックし、材料がグリッドに入ろうとしています。キャンセルするとグリッドはそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 332 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
+| `recipe` | `str` | はい | レシピのID。ここに別のものを入れると、代わりにそれが使われます。 |
+| `all` | `bool` | はい | それぞれ1つずつではなく、入るだけ入れるかどうか。 |
+
+## recipe_book_settings
+
+プレイヤーがレシピブックを開くか閉じるか、作れるものだけを表示するかどうかを変えました。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 333 | 1.27 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `book` | `str` | いいえ | どのブックか。`crafting`、`furnace`、`blast_furnace`、`smoker`のどれか。 |
+| `open` | `bool` | いいえ | 開いているかどうか。 |
+| `filtering` | `bool` | いいえ | 作れるものだけを表示しているかどうか。 |
+
+## compost
+
+プレイヤーまたはホッパーのアイテムがコンポスターに入ろうとしています。キャンセルすると、アイテムもコンポスターもそのままです。ホッパーからのものは、すでにホッパーを出ているのでキャンセルできません。農民が入れるものは通知されません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 334 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | コンポスター。 |
+| `item` | `item` | いいえ | アイテム。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 入れるプレイヤー。 省略できます。 |
+| `levels` | `i32` | はい | 増える層の数。0ならアイテムはなくなり、コンポスターはそのままです。 |
+
+## dispenser_shear
+
+ディスペンサーが目の前のモブの毛などを刈る直前です。キャンセルすると、モブもハサミもそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 335 | 1.27 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ディスペンサー。 |
+| `item` | `item` | いいえ | ハサミ。 |
+| `items` | `list:item` | はい | 刈り取られるもの。 |

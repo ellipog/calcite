@@ -1,0 +1,523 @@
+module jrt.minecraft_moving
+
+import jrt.aims
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{MINECRAFT_AMPHIBIOUS_NAVIGATION, MINECRAFT_FLYING_NAVIGATION, MINECRAFT_GROUND_NAVIGATION, MINECRAFT_LOOK_CONTROL, MINECRAFT_NODE, MINECRAFT_PATH, MINECRAFT_WATER_NAVIGATION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entities.{get_velocity, here, info}
+import jrt.entity_host.{act, set_velocity, walk}
+import jrt.entity_links as links
+import jrt.entity_values.{saved_flag, set_saved_flag}
+import jrt.game.{elements}
+import jrt.living
+import jrt.locations.{spot}
+import jrt.minecraft_handles.{LOOK_PART, MOVES_PART, NAVIGATION_PART, craft_of, handle_of}
+import jrt.minecraft_places.{new_block_pos, pos_of, vec_of}
+import jrt.mob_paths as paths
+import jrt.mob_rest as rest
+import jrt.traits.{set_state, set_state_flag, state_decimal, state_flag, state_of}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// How Minecraft's own classes have a mob move, look and jump, and whom it's after. The server has all of it.
+// What a mob gives for it is an object of the mob, made each time it's asked for, and what one has is asked
+// of the server.
+
+// A part of a mob. refs: Bukkit's object of it.
+fn part_of(vm: mut Vm, class: i32, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let made = vm.new_object(class)
+    vm.put_r(made, 0, craft)
+    return made
+}
+
+/// One that a plugin put in its place, or the mob's own.
+//@ net/minecraft/world/entity/Mob.getMoveControl()Lnet/minecraft/world/entity/ai/control/MoveControl; = #net/minecraft/world/entity/ai/control/MoveControl
+//@ net/minecraft/world/entity/Mob.moveControl:Lnet/minecraft/world/entity/ai/control/MoveControl; = #net/minecraft/world/entity/ai/control/MoveControl
+//@ net/minecraft/world/entity/Mob.getLookControl()Lnet/minecraft/world/entity/ai/control/LookControl; = #net/minecraft/world/entity/ai/control/LookControl
+//@ net/minecraft/world/entity/Mob.lookControl:Lnet/minecraft/world/entity/ai/control/LookControl; = #net/minecraft/world/entity/ai/control/LookControl
+pub fn control(vm: mut Vm, class: i32, this: Ref) -> Ref ! Thrown {
+    let made = try part_of(mut vm, class, this)
+    let had = vm.peek_r(this, if class == MINECRAFT_LOOK_CONTROL { LOOK_PART } else { MOVES_PART })
+    return if had == NULL { made } else { had }
+}
+
+//@ net/minecraft/world/entity/Mob.jumpControl:Lnet/minecraft/world/entity/ai/control/JumpControl; = #net/minecraft/world/entity/ai/control/JumpControl
+//@ net/minecraft/world/entity/Mob.getJumpControl()Lnet/minecraft/world/entity/ai/control/JumpControl; = #net/minecraft/world/entity/ai/control/JumpControl
+//@ net/minecraft/world/entity/Mob.getSensing()Lnet/minecraft/world/entity/ai/sensing/Sensing; = #net/minecraft/world/entity/ai/sensing/Sensing
+//@ net/minecraft/world/entity/LivingEntity.getBrain()Lnet/minecraft/world/entity/ai/Brain; = #net/minecraft/world/entity/ai/Brain
+pub fn part(vm: mut Vm, class: i32, this: Ref) -> Ref ! Thrown {
+    return try part_of(mut vm, class, this)
+}
+
+// Those that don't walk on the ground.
+const FLYING: [str; 5] = ["minecraft:allay", "minecraft:bee", "minecraft:happy_ghast", "minecraft:parrot", "minecraft:wither"]
+const SWIMMING: [str; 10] = ["minecraft:cod", "minecraft:dolphin", "minecraft:elder_guardian", "minecraft:guardian", "minecraft:nautilus", "minecraft:pufferfish", "minecraft:salmon", "minecraft:tadpole", "minecraft:tropical_fish", "minecraft:zombie_nautilus"]
+const BOTH: [str; 4] = ["minecraft:axolotl", "minecraft:drowned", "minecraft:frog", "minecraft:turtle"]
+
+//@ net/minecraft/world/entity/Mob.navigation:Lnet/minecraft/world/entity/ai/navigation/PathNavigation;
+//@ net/minecraft/world/entity/Mob.getNavigation()Lnet/minecraft/world/entity/ai/navigation/PathNavigation;
+pub fn navigation(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let had = vm.peek_r(this, NAVIGATION_PART)
+    if had != NULL { return had }
+    let kind = if let e = try info(mut vm, craft) { e.kind.copy() } else { String() }
+    let class = if FLYING.any(|k| kind == k) {
+        MINECRAFT_FLYING_NAVIGATION
+    } else if SWIMMING.any(|k| kind == k) {
+        MINECRAFT_WATER_NAVIGATION
+    } else if BOTH.any(|k| kind == k) {
+        MINECRAFT_AMPHIBIOUS_NAVIGATION
+    } else {
+        MINECRAFT_GROUND_NAVIGATION
+    }
+    return try part_of(mut vm, class, this)
+}
+
+/// The server does this in the mob's own turn, with what it was told.
+//@ net/minecraft/world/entity/ai/sensing/Sensing.tick()V
+pub fn in_its_turn(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+// A path.
+
+const X: usize = 0
+const Y: usize = 1
+const Z: usize = 2
+
+fn walks(vm: mut Vm, craft: Ref, x: f64, y: f64, z: f64, speed: f64) -> bool ! Thrown {
+    let who = (try here(mut vm, craft)) else return false
+    return walk(mut vm.host, who, some((x, y, z)), speed)
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo(DDDD)Z
+pub fn go_to(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, speed: f64) -> bool ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    return try walks(mut vm, craft, x, y, z, speed)
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo(Lnet/minecraft/world/entity/Entity;D)Z
+pub fn go_to_entity(vm: mut Vm, this: Ref, to: Ref, speed: f64) -> bool ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    let other = try craft_of(mut vm, to)
+    let e = (try info(mut vm, other)) else return false
+    return try walks(mut vm, craft, e.place.x, e.place.y, e.place.z, speed)
+}
+
+/// Null is no path to go on, and it stops.
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo(Lnet/minecraft/world/level/pathfinder/Path;D)Z
+pub fn go_along(vm: mut Vm, this: Ref, path: Ref, speed: f64) -> bool ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    if path == NULL {
+        try stop(mut vm, this)
+        return false
+    }
+    let all = try nodes_of(mut vm, path)
+    if all.is_empty() { return false }
+    let (x, y, z) = all[all.len() - 1]
+    return try walks(mut vm, craft, f64(x) + 0.5, f64(y), f64(z) + 0.5, speed)
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.stop()V
+pub fn stop(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    let who = (try here(mut vm, craft)) else return
+    _ = walk(mut vm.host, who, none, 1.0)
+}
+
+fn new_path_of(vm: mut Vm, found: Ref) -> Ref {
+    if found == NULL { return NULL }
+    let made = vm.new_object(MINECRAFT_PATH)
+    vm.put_r(made, 0, found)
+    return made
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.getPath()Lnet/minecraft/world/level/pathfinder/Path;
+pub fn get_path(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    let found = try paths.asked(mut vm, craft, none, 0)
+    let made = new_path_of(mut vm, found)
+    if made != NULL { vm.put_r(made, 1, craft) }
+    return made
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.createPath(DDDI)Lnet/minecraft/world/level/pathfinder/Path;
+pub fn path_to(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, reach: i32) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    let found = try paths.asked(mut vm, craft, some((x, y, z)), reach)
+    return new_path_of(mut vm, found)
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.createPath(Lnet/minecraft/core/BlockPos;I)Lnet/minecraft/world/level/pathfinder/Path;
+pub fn path_to_block(vm: mut Vm, this: Ref, to: Ref, reach: i32) -> Ref ! Thrown {
+    try vm.not_null(to)
+    let (x, y, z) = pos_of(vm, to)
+    return try path_to(mut vm, this, f64(x), f64(y), f64(z), reach)
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.createPath(Lnet/minecraft/world/entity/Entity;I)Lnet/minecraft/world/level/pathfinder/Path;
+pub fn path_to_entity(vm: mut Vm, this: Ref, to: Ref, reach: i32) -> Ref ! Thrown {
+    let other = try craft_of(mut vm, to)
+    let e = (try info(mut vm, other)) else return NULL
+    return try path_to(mut vm, this, e.place.x, e.place.y, e.place.z, reach)
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.isDone()Z
+pub fn is_done(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let path = try get_path(mut vm, this)
+    return path == NULL or (try path_done(mut vm, path))
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.isInProgress()Z
+pub fn is_going(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return not (try is_done(mut vm, this))
+}
+
+// The blocks a path goes through.
+fn nodes_of(vm: mut Vm, path: Ref) -> List<(i32, i32, i32)> ! Thrown {
+    let found = try vm.get_r(path, 0)
+    let points = try paths.points(vm, found)
+    var out: List<(i32, i32, i32)> = []
+    for p in try elements(mut vm, points) {
+        let (x, y, z) = try spot(vm, p)
+        out.push((i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor())))
+    }
+    return out
+}
+
+fn next_of(vm: Vm, path: Ref) -> i32 ! Thrown {
+    let found = try vm.get_r(path, 0)
+    return try paths.next_index(vm, found)
+}
+
+fn node_at(vm: mut Vm, path: Ref, at: i32) -> (i32, i32, i32) ! Thrown {
+    let all = try nodes_of(mut vm, path)
+    if at < 0 or usize.wrap(at) >= all.len() { fail Thrown.Bounds(at, i32.wrap(all.len())) }
+    return all[usize.wrap(at)]
+}
+
+fn new_node(vm: mut Vm, at: (i32, i32, i32)) -> Ref {
+    let made = vm.new_object(MINECRAFT_NODE)
+    vm.put_i(made, X, at.0)
+    vm.put_i(made, Y, at.1)
+    vm.put_i(made, Z, at.2)
+    return made
+}
+
+//@ net/minecraft/world/level/pathfinder/Path.getNodeCount()I
+pub fn node_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try nodes_of(mut vm, this)).len())
+}
+
+//@ net/minecraft/world/level/pathfinder/Path.getNode(I)Lnet/minecraft/world/level/pathfinder/Node;
+pub fn get_node(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let found = try node_at(mut vm, this, at)
+    return new_node(mut vm, found)
+}
+
+//@ net/minecraft/world/level/pathfinder/Path.getNodePos(I)Lnet/minecraft/core/BlockPos;
+pub fn node_pos(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (x, y, z) = try node_at(mut vm, this, at)
+    return new_block_pos(mut vm, x, y, z)
+}
+
+//@ net/minecraft/world/level/pathfinder/Path.getEndNode()Lnet/minecraft/world/level/pathfinder/Node;
+pub fn end_node(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try nodes_of(mut vm, this)
+    return if all.is_empty() { NULL } else { new_node(mut vm, all[all.len() - 1]) }
+}
+
+//@ net/minecraft/world/level/pathfinder/Path.getNextNodeIndex()I
+pub fn next_node_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try next_of(vm, this)
+}
+
+//@ net/minecraft/world/level/pathfinder/Path.getNextNode()Lnet/minecraft/world/level/pathfinder/Node;
+pub fn next_node(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try next_of(vm, this)
+    return try get_node(mut vm, this, at)
+}
+
+//@ net/minecraft/world/level/pathfinder/Path.getNextNodePos()Lnet/minecraft/core/BlockPos;
+pub fn next_node_pos(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try next_of(vm, this)
+    return try node_pos(mut vm, this, at)
+}
+
+/// Its next node is passed.
+//@ net/minecraft/world/level/pathfinder/Path.advance()V
+pub fn advance(vm: mut Vm, this: Ref) ! Thrown {
+    let at = try next_of(vm, this)
+    try set_next(mut vm, this, i32.wrap(i64(at) + 1))
+}
+
+/// The path its mob is on goes on there too. The server gives a path anew each time it's asked for one.
+//@ net/minecraft/world/level/pathfinder/Path.setNextNodeIndex(I)V
+pub fn set_next(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    let found = try vm.get_r(this, 0)
+    try paths.set_next(mut vm, found, to)
+    let craft = vm.peek_r(this, 1)
+    if craft != NULL { try set_state(mut vm, craft, String("path_next"), Tag.Int(to)) }
+}
+
+//@ net/minecraft/world/level/pathfinder/Path.isDone()Z
+pub fn path_done(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let count = try node_count(mut vm, this)
+    return (try next_of(vm, this)) >= count
+}
+
+//@ net/minecraft/world/level/pathfinder/Path.canReach()Z
+pub fn can_reach(vm: Vm, this: Ref) -> bool ! Thrown {
+    let found = try vm.get_r(this, 0)
+    return try paths.reaches(vm, found)
+}
+
+//@ net/minecraft/world/level/pathfinder/Node.x:I
+pub fn node_x(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, X)
+}
+
+//@ net/minecraft/world/level/pathfinder/Node.y:I
+pub fn node_y(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, Y)
+}
+
+//@ net/minecraft/world/level/pathfinder/Node.z:I
+pub fn node_z(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, Z)
+}
+
+//@ net/minecraft/world/level/pathfinder/Node.asBlockPos()Lnet/minecraft/core/BlockPos;
+pub fn node_block(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (x, y, z) = (try vm.get_i(this, X), vm.peek_i(this, Y), vm.peek_i(this, Z))
+    return new_block_pos(mut vm, x, y, z)
+}
+
+// Straight on, without a path.
+
+fn doubles(all: List<f64>) -> Tag {
+    return Tag.List(all.map(|x| Tag.Double(x)))
+}
+
+// One of the numbers of a list the server has of a mob.
+fn number_in(vm: mut Vm, craft: Ref, word: str, at: usize) -> f64 ! Thrown {
+    let said = (try state_of(mut vm, craft, String(word))) ?? Tag.End
+    let Tag.List(all) = said else return 0.0
+    return if at < all.len() { all[at].as_float() ?? 0.0 } else { 0.0 }
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.setWantedPosition(DDDD)V
+pub fn want_to_be(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, speed: f64) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    try set_state(mut vm, craft, String("moves_to"), doubles([x, y, z, speed]))
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.setWait()V
+pub fn wait(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    try set_state(mut vm, craft, String("moves_to"), Tag.List([]))
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.strafe(FF)V
+pub fn strafe(vm: mut Vm, this: Ref, forwards: f32, right: f32) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    try set_state(mut vm, craft, String("strafes"), Tag.List([Tag.Float(forwards), Tag.Float(right)]))
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.hasWanted()Z = moves
+//@ net/minecraft/world/entity/ai/control/LookControl.isLookingAtTarget()Z = looks
+pub fn has_wanted(vm: mut Vm, word: str, this: Ref) -> bool ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    return try state_flag(mut vm, word, craft)
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.getWantedX()D = moves_to
+//@ net/minecraft/world/entity/ai/control/LookControl.getWantedX()D = looks_to
+pub fn wanted_x(vm: mut Vm, word: str, this: Ref) -> f64 ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    return try number_in(mut vm, craft, word, 0)
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.getWantedY()D = moves_to
+//@ net/minecraft/world/entity/ai/control/LookControl.getWantedY()D = looks_to
+pub fn wanted_y(vm: mut Vm, word: str, this: Ref) -> f64 ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    return try number_in(mut vm, craft, word, 1)
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.getWantedZ()D = moves_to
+//@ net/minecraft/world/entity/ai/control/LookControl.getWantedZ()D = looks_to
+pub fn wanted_z(vm: mut Vm, word: str, this: Ref) -> f64 ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    return try number_in(mut vm, craft, word, 2)
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.getSpeedModifier()D
+pub fn wanted_speed(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    return try number_in(mut vm, craft, "moves_to", 3)
+}
+
+//@ net/minecraft/world/entity/ai/control/JumpControl.jump()V
+pub fn jump(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    try set_state_flag(mut vm, "jumps", craft, true)
+}
+
+// Where it looks.
+
+//@ net/minecraft/world/entity/ai/control/LookControl.setLookAt(DDD)V
+pub fn look_to(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    try aims.head_to(mut vm, craft, x, y, z)
+}
+
+//@ net/minecraft/world/entity/ai/control/LookControl.setLookAt(Lnet/minecraft/world/phys/Vec3;)V
+pub fn look_to_vec(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let (x, y, z) = try vec_of(vm, to)
+    try look_to(mut vm, this, x, y, z)
+}
+
+//@ net/minecraft/world/entity/ai/control/LookControl.setLookAt(DDDFF)V
+pub fn look_to_at(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, turn: f32, tilt: f32) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    try rest.head_to(mut vm, craft, x, y, z, turn, tilt)
+}
+
+//@ net/minecraft/world/entity/ai/control/LookControl.setLookAt(Lnet/minecraft/world/entity/Entity;FF)V
+pub fn look_to_entity_at(vm: mut Vm, this: Ref, to: Ref, turn: f32, tilt: f32) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    let other = try craft_of(mut vm, to)
+    try rest.head_to_entity(mut vm, craft, other, turn, tilt)
+}
+
+//@ net/minecraft/world/entity/ai/control/LookControl.setLookAt(Lnet/minecraft/world/entity/Entity;)V
+pub fn look_to_entity(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    let other = try craft_of(mut vm, to)
+    try aims.head_to_entity(mut vm, craft, other)
+}
+
+//@ net/minecraft/world/entity/ai/sensing/Sensing.hasLineOfSight(Lnet/minecraft/world/entity/Entity;)Z
+pub fn senses(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    let seen = try craft_of(mut vm, other)
+    return try links.has_line_of_sight(mut vm, craft, seen)
+}
+
+//@ net/minecraft/world/entity/LivingEntity.hasLineOfSight(Lnet/minecraft/world/entity/Entity;)Z
+pub fn sees(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let seen = try craft_of(mut vm, other)
+    return try links.has_line_of_sight(mut vm, craft, seen)
+}
+
+// The mob itself.
+
+//@ net/minecraft/world/entity/Mob.getTarget()Lnet/minecraft/world/entity/LivingEntity;
+pub fn get_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let found = try living.get_target(mut vm, craft)
+    return if found == NULL { NULL } else { try handle_of(mut vm, found) }
+}
+
+//@ net/minecraft/world/entity/Mob.setTarget(Lnet/minecraft/world/entity/LivingEntity;)V
+pub fn set_target(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let other = if to == NULL { NULL } else { try craft_of(mut vm, to) }
+    try links.set_target(mut vm, craft, other)
+}
+
+//@ net/minecraft/world/entity/Mob.isNoAi()Z = NoAI
+//@ net/minecraft/world/entity/Mob.isPersistenceRequired()Z = PersistenceRequired
+pub fn saved(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try saved_flag(mut vm, what, craft)
+}
+
+//@ net/minecraft/world/entity/Mob.setNoAi(Z)V
+pub fn set_no_ai(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try set_saved_flag(mut vm, "NoAI", craft, on)
+}
+
+//@ net/minecraft/world/entity/Mob.setPersistenceRequired()V
+pub fn keep_it(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try set_saved_flag(mut vm, "PersistenceRequired", craft, true)
+}
+
+//@ net/minecraft/world/entity/Mob.isAggressive()Z
+pub fn is_aggressive(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try state_flag(mut vm, "aggressive", craft)
+}
+
+//@ net/minecraft/world/entity/Mob.setAggressive(Z)V
+pub fn set_aggressive(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try set_state_flag(mut vm, "aggressive", craft, on)
+}
+
+/// How it steers.
+//@ net/minecraft/world/entity/LivingEntity.xxa:F = sideways
+//@ net/minecraft/world/entity/LivingEntity.yya:F = upwards
+//@ net/minecraft/world/entity/LivingEntity.zza:F = forwards
+pub fn steers(vm: mut Vm, word: str, this: Ref) -> f32 ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try state_decimal(mut vm, word, craft)
+}
+
+/// Where it is, with nothing left of its path and its speed.
+//@ net/minecraft/world/entity/Mob.stopInPlace()V
+pub fn stop_in_place(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let who = (try here(mut vm, craft)) else return
+    _ = walk(mut vm.host, who, none, 1.0)
+    try set_state(mut vm, craft, String("moves_to"), Tag.List([]))
+    _ = set_velocity(mut vm.host, who, (0.0, 0.0, 0.0))
+}
+
+// Any entity.
+
+//@ net/minecraft/world/entity/Entity.setDeltaMovement(DDD)V
+pub fn set_motion_to(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    // What isn't a number isn't taken, as in the game.
+    if not (x.is_finite() and y.is_finite() and z.is_finite()) { return }
+    let who = (try here(mut vm, craft)) else return
+    _ = set_velocity(mut vm.host, who, (x, y, z))
+}
+
+//@ net/minecraft/world/entity/Entity.setDeltaMovement(Lnet/minecraft/world/phys/Vec3;)V
+pub fn set_motion(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let (x, y, z) = try vec_of(vm, to)
+    try set_motion_to(mut vm, this, x, y, z)
+}
+
+//@ net/minecraft/world/entity/Entity.addDeltaMovement(Lnet/minecraft/world/phys/Vec3;)V
+pub fn add_motion(vm: mut Vm, this: Ref, more: Ref) ! Thrown {
+    try vm.not_null(more)
+    let (x, y, z) = try vec_of(vm, more)
+    try push(mut vm, this, x, y, z)
+}
+
+//@ net/minecraft/world/entity/Entity.push(DDD)V
+pub fn push(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let had = try get_velocity(mut vm, craft)
+    let (a, b, c) = (vm.peek_d(had, X), vm.peek_d(had, Y), vm.peek_d(had, Z))
+    try set_motion_to(mut vm, this, a + x, b + y, c + z)
+}
+
+/// Moves it at once by so much, as far as the blocks in its way let it: what `Entity.move` does.
+pub fn move(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let (x, y, z) = try vec_of(vm, to)
+    let who = (try here(mut vm, craft)) else return
+    if act(mut vm.host, who, "move", [("by", doubles([x, y, z]))]) == none {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Entity.move is only there for mobs")
+    }
+}

@@ -22,7 +22,9 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Child, Command, Stdio, current_exe}
-import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import test.plugin_block_break.{generated}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server, packet, stopped}
+import test.support.kept_players.{keep}
 import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes}
 
 const REACH: str = #"
@@ -31,13 +33,14 @@ import calcite.attrs.{command, every, on, plugin, task}
 import calcite.kit.{Event, Source, TaskOn, Text, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "reach", api: "1.20")
+@plugin(id: "reach", api: "1.27")
 pub struct Reach {
     locate: Locate
     go: Go
     jump: Jump
     dig: Dig
     herd: Herd
+    chart: Chart
     wilt: Wilt
     worlds: Worlds
     seen: Seen
@@ -188,6 +191,23 @@ pub fn herd(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
     let left = try pigs(ctx, there, away)
     let came = try pigs(ctx, here, home)
     return Text.plain("herd {none_yet} {spawned} {left} {came} found {found.raw == one.raw} kind {made.kind == kind.raw} moved {moved.raw == home.world} gone {gone.code == STATUS_STALE_HANDLE}.")
+}
+
+// Has a pig die by an act, and whether that waits for the call to end, as it does for a native plugin.
+@command("chart")
+pub fn chart(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let at = try ctx.player_location(me)
+    let kind = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")).raw
+    let x = i32.saturate(at.x.floor())
+    let z = i32.saturate(at.z.floor())
+    for s in try ctx.entities_in_box(World { raw: at.world }, BlockBox { min_x: x - 8, min_y: -64, min_z: z - 8, max_x: x + 8, max_y: 200, max_z: z + 8 }) {
+        if s.kind == kind {
+            let came = try ctx.entity_act(Entity { raw: s.entity }, "kill", to_bytes(Tag.Compound(LinkedMap<String, Tag>())))
+            return Text.plain("chart waits {came.len() > 4}.")
+        }
+    }
+    fail Text.plain("no pig")
 }
 
 @command("worlds")
@@ -532,7 +552,11 @@ fn copy_plugins(from: String, home: String, ids: List<str>) {
 }
 
 fn started(dir: String, runtime: String, ids: List<str>) -> Rig {
-    var vanilla = load_vanilla_data()
+    return started_in(load_vanilla_data(), dir, runtime, ids)
+}
+
+fn started_in(v: Vanilla, dir: String, runtime: String, ids: List<str>) -> Rig {
+    var vanilla = v.copy()
     vanilla.world.settings.command_spam_threshold_seconds = 0
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ids.map(|id| String(id)) }
     settings.budgets.tick_ms = 5000
@@ -874,6 +898,45 @@ fn waves(dir: String, runtime: String, log: mut List<String>) {
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
+// Pigs that leave an explorer map, whose loot has the generator look for a treasure, killed from a
+// plugin's call. The server goes on acting, ticking and saving players after it.
+fn charts(dir: String, runtime: String) {
+    var rig = started_in(generated(), dir, runtime, ["reach"])
+    keep(mut rig.server, dir)
+    let steve = rig.join("Steve")
+    rig.clients[steve].command_packets = some([])
+    rig.console("gamerule spawn_mobs false")
+    rig.console("fill -6 -62 -6 6 -55 6 minecraft:stone")
+    rig.console("fill -5 -60 -5 5 -56 5 minecraft:air")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    var log = List<String>()
+    for i in 0..2 {
+        // Out of Steve's reach, who'd pick up what the first one leaves before the second one dies.
+        rig.console("summon minecraft:pig 4 -60 4 \{NoAI:1b,DeathLootTable:\"minecraft:chests/shipwreck_map\"\}")
+        rig.tick()
+        must(said(mut rig, steve, "chart", mut log), "chart waits {runtime != "wasm"}.")
+        rig.tick_n(3)
+        unfaulted(mut rig)
+        let maps = answer(mut rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:buried_treasure_map\"\}\}]")
+        let left = answer(mut rig, "execute as @e[type=!player] run data get entity @s Item")
+        assert(maps.ends_with("{i + 1}"), "{runtime}: maps after pig {i + 1}: {maps}, but: {left}")
+        // A pig lies there dying for a second, and the command would find that one once more.
+        rig.tick_n(25)
+    }
+    let before = rig.game_time()
+    rig.tick_n(5)
+    assert(rig.game_time() == before + 5, "{runtime}: the server ticks on")
+    rig.console("tp Steve 3.5 -60 -2.5")
+    rig.accept_pending(steve)
+    closed(mut rig, steve)
+    rig.tick_n(5)
+    _ = rig.join("Steve")
+    let there = answer(mut rig, "data get entity Steve Pos")
+    assert(there.contains("3.5d") and there.contains("-2.5d"), "{runtime}: a player saved after the acts: {there}")
+    stopped(mut rig)
+}
+
 fn unfaulted(rig: mut Rig) {
     if let d = mut rig.server.driver.value {
         for n in d.host.take_notices() {
@@ -885,6 +948,11 @@ fn unfaulted(rig: mut Rig) {
 pub fn main() {
     if let dir = variable("CALCITE_WHOLE_WORLD_DIR") {
         let runtime = variable("CALCITE_WHOLE_WORLD_RUNTIME")!
+        // In a process of its own, as a native library binds once in each.
+        if variable("CALCITE_WHOLE_WORLD_CHARTS") != none {
+            charts(dir, runtime)
+            return
+        }
         set_workers(case_workers())
         var log = List<String>()
         exercise(dir, runtime, mut log)
@@ -902,7 +970,7 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
             let wasm = runtime == "wasm"
-            assert(build_plugin(dir.copy(), "reach", String(REACH), "\"commands\", \"events\", \"world_write\", \"virtual\", \"whole_world\"", wasm, "1.20"), "building reach needs calx")
+            assert(build_plugin(dir.copy(), "reach", String(REACH), "\"commands\", \"events\", \"world_write\", \"virtual\", \"whole_world\"", wasm, "1.27"), "building reach needs calx")
             assert(build_plugin(dir.copy(), "plain", String(PLAIN), "\"commands\"", wasm), "building plain needs calx")
             assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"commands\", \"events\", \"whole_world\", \"world_write\"", wasm, "1.20"), "building wide needs calx")
             assert(build_plugin(dir.copy(), "near", String(NEAR), "\"events\"", wasm), "building near needs calx")
@@ -920,6 +988,11 @@ pub fn main() {
                 let child = Command.new(current_exe()).arg("plugin_whole_world").env("CALCITE_WHOLE_WORLD_DIR", home.copy()).env("CALCITE_WHOLE_WORLD_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
                 running.push((workers, home, child))
             }
+            let charted = temp_dir()!
+            copy_plugins(plugins, charted, ["reach"])
+            let maps = Command.new(current_exe()).arg("plugin_whole_world").env("CALCITE_WHOLE_WORLD_DIR", charted.copy()).env("CALCITE_WHOLE_WORLD_RUNTIME", String(runtime)).env("CALCITE_WHOLE_WORLD_CHARTS", "1").output()!
+            assert(maps.status.success(), "{runtime} explorer maps: {maps.text()}{maps.error_text()}")
+            remove_dir_all(charted)!
             while let (workers, home, begun) = running.pop() {
                 var child = begun
                 let done = child.wait()

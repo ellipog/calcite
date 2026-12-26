@@ -1,0 +1,881 @@
+module jrt.minecraft_nbt
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{byte_box, short_box}
+import jrt.classes.{BYTE_ARRAY, HASH_MAP, INT_ARRAY, LINKED_HASH_SET, LONG_ARRAY, NBT_BYTE, NBT_BYTES, NBT_COMPOUND, NBT_DOUBLE, NBT_END, NBT_FLOAT, NBT_INT, NBT_INTS, NBT_KIND, NBT_LIST, NBT_LONG, NBT_LONGS, NBT_SHORT, NBT_STRING}
+import jrt.data.{Data, Items}
+import jrt.lists
+import jrt.nbt_order.{in_order}
+import jrt.object.{box_bool, box_double, box_float, box_int, box_long, hash_of, new_table, same, shared_box, table_entries, table_get, table_put, table_remove}
+import jrt.optionals.{of_nullable}
+import jrt.sets.{unmodifiable_set}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Minecraft's NBT, as a plugin builds it and takes it apart. A compound and a list hold the very objects
+// that were put in, so what's changed in one that came out of them is changed in them too. What goes to the
+// server and comes from it is a `Tag`, a copy.
+
+/// The place of a compound's table, and of what an array or a text holds.
+pub const HELD: usize = 0
+
+/// The number NBT has for the first of its kinds with a number in it.
+const BYTE: i32 = 1
+/// How many kinds there are.
+const KINDS: usize = 13
+
+fn class_for(kind: i32) -> i32 {
+    return [NBT_END, NBT_BYTE, NBT_SHORT, NBT_INT, NBT_LONG, NBT_FLOAT, NBT_DOUBLE, NBT_BYTES, NBT_STRING, NBT_LIST, NBT_COMPOUND, NBT_INTS, NBT_LONGS][usize.wrap(kind)]
+}
+
+fn kind_at(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let class = try vm.class_of(this)
+    for kind in 0i32..i32.wrap(KINDS) {
+        if class_for(kind) == class {
+            return kind
+        }
+    }
+    fail Thrown.BadCast(class, NBT_COMPOUND)
+}
+
+// From a `Tag` and to one.
+
+/// What Minecraft has for `tag`.
+pub fn new_tag(vm: mut Vm, tag: Tag) -> Ref ! Thrown {
+    let made = vm.new_object(class_for(i32(tag.id())))
+    match tag {
+        End => return end(mut vm),
+        Byte(v) => vm.put_i(made, 0, i32(v)),
+        Short(v) => vm.put_i(made, 0, i32(v)),
+        Int(v) => vm.put_i(made, 0, v),
+        Long(v) => vm.put_l(made, 0, v),
+        Float(v) => vm.put_f(made, 0, v),
+        Double(v) => vm.put_d(made, 0, v),
+        String(text) => {
+            let held = vm.new_text(text.copy())
+            vm.put_r(made, HELD, held)
+        },
+        ByteArray(all) => {
+            let held = vm.new_with(BYTE_ARRAY, Data.Bytes(all.copy()))
+            vm.put_r(made, HELD, held)
+        },
+        IntArray(all) => {
+            let held = vm.new_with(INT_ARRAY, Data.Ints(all.copy()))
+            vm.put_r(made, HELD, held)
+        },
+        LongArray(all) => {
+            let held = vm.new_with(LONG_ARRAY, Data.Longs(all.copy()))
+            vm.put_r(made, HELD, held)
+        },
+        List(all) => {
+            var list: List<Ref> = []
+            for one in all {
+                list.push(try new_tag(mut vm, one))
+            }
+            vm.set_data(made, Data.Items(Items { list: list }))
+        },
+        Compound(all) => {
+            new_compound(mut vm, made)
+            for (name, one) in all {
+                let value = try new_tag(mut vm, one)
+                try put_named(mut vm, made, name, value)
+            }
+        },
+    }
+    return made
+}
+
+/// A compound with `all` in it.
+pub fn compound_with(vm: mut Vm, all: LinkedMap<String, Tag>) -> Ref ! Thrown {
+    return try new_tag(mut vm, Tag.Compound(all.copy()))
+}
+
+fn put_named(vm: mut Vm, this: Ref, name: String, value: Ref) ! Thrown {
+    let key = vm.new_text(name.copy())
+    let held = vm.peek_r(this, HELD)
+    _ = try table_put(mut vm, held, key, value)
+}
+
+/// What one of Minecraft's holds.
+pub fn tag_in(vm: Vm, this: Ref) -> Tag ! Thrown {
+    match try vm.class_of(this) {
+        NBT_END => return Tag.End,
+        NBT_BYTE => return Tag.Byte(i8.wrap(vm.peek_i(this, 0))),
+        NBT_SHORT => return Tag.Short(i16.wrap(vm.peek_i(this, 0))),
+        NBT_INT => return Tag.Int(vm.peek_i(this, 0)),
+        NBT_LONG => return Tag.Long(vm.peek_l(this, 0)),
+        NBT_FLOAT => return Tag.Float(vm.peek_f(this, 0)),
+        NBT_DOUBLE => return Tag.Double(vm.peek_d(this, 0)),
+        NBT_STRING => return Tag.String(try vm.text(vm.peek_r(this, HELD))),
+        NBT_LIST => {
+            var all: List<Tag> = []
+            for one in try vm.items(this) {
+                all.push(try tag_in(vm, one))
+            }
+            return Tag.List(all)
+        },
+        NBT_COMPOUND => return Tag.Compound(try values_in(vm, this)),
+        NBT_BYTES | NBT_INTS | NBT_LONGS => {
+            let held = vm.peek_r(this, HELD)
+            try vm.not_null(held)
+            match vm.objects[held.page()].value[held.slot()].data {
+                Bytes(xs) => return Tag.ByteArray(xs.copy()),
+                Ints(xs) => return Tag.IntArray(xs.copy()),
+                Longs(xs) => return Tag.LongArray(xs.copy()),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    fail Thrown.BadCast(vm.class_at(this), NBT_COMPOUND)
+}
+
+/// What a compound of Minecraft's has, in the order Paper goes over it.
+pub fn values_in(vm: Vm, this: Ref) -> LinkedMap<String, Tag> ! Thrown {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    for (key, value) in try table_entries(vm, try vm.get_r(this, HELD)) {
+        out.insert(try vm.text(key), try tag_in(vm, value))
+    }
+    return in_order(out)
+}
+
+// Numbers, as Java has one kind for another.
+
+fn long_in(tag: Tag) -> i64? {
+    return match tag {
+        Float(v) => some(i64.saturate(v)),
+        Double(v) => some(i64.saturate(v.floor())),
+        other => other.as_int(),
+    }
+}
+
+fn int_in(tag: Tag) -> i32? {
+    return match tag {
+        Float(v) => some(i32.saturate(v.floor())),
+        Double(v) => some(i32.saturate(v.floor())),
+        other => if let v = other.as_int() { some(i32.wrap(v)) } else { none },
+    }
+}
+
+fn double_in(tag: Tag) -> f64? {
+    return tag.as_float()
+}
+
+fn float_in(tag: Tag) -> f32? {
+    return match tag {
+        Float(v) => some(v),
+        Long(v) => some(f32.nearest(v)),
+        other => if let v = other.as_float() { some(f32.nearest(v)) } else { none },
+    }
+}
+
+// The number in `tag`, an object or null.
+fn number_in(vm: Vm, tag: Ref) -> Tag? ! Thrown {
+    if tag == NULL {
+        return none
+    }
+    let kind = try kind_at(vm, tag)
+    return if kind >= BYTE and kind <= 6 { some(try tag_in(vm, tag)) } else { none }
+}
+
+// The kinds.
+
+//@ net/minecraft/nbt/EndTag.INSTANCE:Lnet/minecraft/nbt/EndTag;
+pub fn end(vm: mut Vm) -> Ref {
+    return vm.single(NBT_END)
+}
+
+//@ net/minecraft/nbt/ByteTag.valueOf(B)Lnet/minecraft/nbt/ByteTag;
+pub fn new_byte(vm: mut Vm, v: i8) -> Ref {
+    let made = vm.new_object(NBT_BYTE)
+    vm.put_i(made, 0, i32(v))
+    return made
+}
+
+//@ net/minecraft/nbt/ByteTag.valueOf(Z)Lnet/minecraft/nbt/ByteTag;
+pub fn new_yes_or_no(vm: mut Vm, v: bool) -> Ref {
+    return new_byte(mut vm, if v { 1 } else { 0 })
+}
+
+//@ net/minecraft/nbt/ShortTag.valueOf(S)Lnet/minecraft/nbt/ShortTag;
+pub fn new_short(vm: mut Vm, v: i16) -> Ref {
+    let made = vm.new_object(NBT_SHORT)
+    vm.put_i(made, 0, i32(v))
+    return made
+}
+
+//@ net/minecraft/nbt/IntTag.valueOf(I)Lnet/minecraft/nbt/IntTag;
+pub fn new_int(vm: mut Vm, v: i32) -> Ref {
+    let made = vm.new_object(NBT_INT)
+    vm.put_i(made, 0, v)
+    return made
+}
+
+//@ net/minecraft/nbt/LongTag.valueOf(J)Lnet/minecraft/nbt/LongTag;
+pub fn new_long(vm: mut Vm, v: i64) -> Ref {
+    let made = vm.new_object(NBT_LONG)
+    vm.put_l(made, 0, v)
+    return made
+}
+
+//@ net/minecraft/nbt/FloatTag.valueOf(F)Lnet/minecraft/nbt/FloatTag;
+pub fn new_float(vm: mut Vm, v: f32) -> Ref {
+    let made = vm.new_object(NBT_FLOAT)
+    vm.put_f(made, 0, v)
+    return made
+}
+
+//@ net/minecraft/nbt/DoubleTag.valueOf(D)Lnet/minecraft/nbt/DoubleTag;
+pub fn new_double(vm: mut Vm, v: f64) -> Ref {
+    let made = vm.new_object(NBT_DOUBLE)
+    vm.put_d(made, 0, v)
+    return made
+}
+
+//@ net/minecraft/nbt/StringTag.valueOf(Ljava/lang/String;)Lnet/minecraft/nbt/StringTag;
+pub fn new_string(vm: mut Vm, v: Ref) -> Ref ! Thrown {
+    try vm.not_null(v)
+    let made = vm.new_object(NBT_STRING)
+    vm.put_r(made, HELD, v)
+    return made
+}
+
+//@ net/minecraft/nbt/ByteArrayTag.<init>([B)V
+//@ net/minecraft/nbt/IntArrayTag.<init>([I)V
+//@ net/minecraft/nbt/LongArrayTag.<init>([J)V
+pub fn new_array(vm: mut Vm, this: Ref, all: Ref) {
+    vm.put_r(this, HELD, all)
+}
+
+//@ net/minecraft/nbt/StringTag.value()Ljava/lang/String;
+//@ net/minecraft/nbt/ByteArrayTag.getAsByteArray()[B
+//@ net/minecraft/nbt/IntArrayTag.getAsIntArray()[I
+//@ net/minecraft/nbt/LongArrayTag.getAsLongArray()[J
+pub fn what_it_holds(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HELD)
+}
+
+//@ net/minecraft/nbt/ByteTag.byteValue()B
+pub fn byte_value(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try vm.get_i(this, 0))
+}
+
+//@ net/minecraft/nbt/ShortTag.shortValue()S
+pub fn short_value(vm: Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try vm.get_i(this, 0))
+}
+
+//@ net/minecraft/nbt/IntTag.intValue()I
+pub fn int_value(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ net/minecraft/nbt/LongTag.longValue()J
+pub fn long_value(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+//@ net/minecraft/nbt/FloatTag.floatValue()F
+pub fn float_value(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, 0)
+}
+
+//@ net/minecraft/nbt/DoubleTag.doubleValue()D
+pub fn double_value(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return try vm.get_d(this, 0)
+}
+
+// What each of them can do.
+
+//@ net/minecraft/nbt/Tag.getId()B
+pub fn kind_number(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try kind_at(vm, this))
+}
+
+//@ net/minecraft/nbt/Tag.getType()Lnet/minecraft/nbt/TagType;
+pub fn kind_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try kind_at(vm, this)
+    return kind_object(mut vm, kind)
+}
+
+fn kind_object(vm: mut Vm, kind: i32) -> Ref {
+    return shared_box(mut vm, NBT_KIND, usize.wrap(kind), KINDS, i64(kind))
+}
+
+//@ net/minecraft/nbt/ByteTag.TYPE:Lnet/minecraft/nbt/TagType;
+pub fn byte_kind(vm: mut Vm) -> Ref {
+    return kind_object(mut vm, BYTE)
+}
+
+//@ net/minecraft/nbt/StringTag.TYPE:Lnet/minecraft/nbt/TagType;
+pub fn string_kind(vm: mut Vm) -> Ref {
+    return kind_object(mut vm, 8)
+}
+
+//@ net/minecraft/nbt/TagType.getName()Ljava/lang/String;
+pub fn kind_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let names = ["END", "BYTE", "SHORT", "INT", "LONG", "FLOAT", "DOUBLE", "BYTE[]", "STRING", "LIST", "COMPOUND", "INT[]", "LONG[]"]
+    return vm.new_text(String(names[usize.wrap(kind)]))
+}
+
+/// One with the same in it that nothing shares. A number and a text can't change, so they're their own.
+//@ net/minecraft/nbt/Tag.copy()Lnet/minecraft/nbt/Tag;
+//@ net/minecraft/nbt/CompoundTag.copy()Lnet/minecraft/nbt/CompoundTag;
+pub fn copy_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    return if [NBT_LIST, NBT_COMPOUND, NBT_BYTES, NBT_INTS, NBT_LONGS].contains(class) {
+        let all = try tag_in(vm, this)
+        try new_tag(mut vm, all)
+    } else {
+        this
+    }
+}
+
+//@ net/minecraft/nbt/EndTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/ByteTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/ShortTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/IntTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/LongTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/FloatTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/DoubleTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/StringTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/ByteArrayTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/IntArrayTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/LongArrayTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/ListTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/CompoundTag.toString()Ljava/lang/String;
+//@ net/minecraft/nbt/Tag.toString()Ljava/lang/String;
+pub fn written(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try tag_in(vm, this)
+    return vm.new_text(all.to_snbt())
+}
+
+//@ net/minecraft/nbt/ByteTag.equals(Ljava/lang/Object;)Z
+//@ net/minecraft/nbt/ShortTag.equals(Ljava/lang/Object;)Z
+//@ net/minecraft/nbt/IntTag.equals(Ljava/lang/Object;)Z
+//@ net/minecraft/nbt/LongTag.equals(Ljava/lang/Object;)Z
+//@ net/minecraft/nbt/FloatTag.equals(Ljava/lang/Object;)Z
+//@ net/minecraft/nbt/DoubleTag.equals(Ljava/lang/Object;)Z
+//@ net/minecraft/nbt/StringTag.equals(Ljava/lang/Object;)Z
+//@ net/minecraft/nbt/ByteArrayTag.equals(Ljava/lang/Object;)Z
+//@ net/minecraft/nbt/IntArrayTag.equals(Ljava/lang/Object;)Z
+//@ net/minecraft/nbt/LongArrayTag.equals(Ljava/lang/Object;)Z
+pub fn value_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if other == NULL or (try vm.class_of(this)) != vm.class_at(other) {
+        return false
+    }
+    return (try tag_in(vm, this)).to_snbt() == (try tag_in(vm, other)).to_snbt()
+}
+
+//@ net/minecraft/nbt/ByteTag.hashCode()I
+//@ net/minecraft/nbt/ShortTag.hashCode()I
+//@ net/minecraft/nbt/IntTag.hashCode()I
+//@ net/minecraft/nbt/LongTag.hashCode()I
+//@ net/minecraft/nbt/FloatTag.hashCode()I
+//@ net/minecraft/nbt/DoubleTag.hashCode()I
+//@ net/minecraft/nbt/StringTag.hashCode()I
+pub fn value_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let value = match try tag_in(vm, this) {
+        String(_) => vm.peek_r(this, HELD),
+        Long(v) => box_long(mut vm, v),
+        Float(v) => box_float(mut vm, v),
+        Double(v) => box_double(mut vm, v),
+        other => box_int(mut vm, int_in(other) ?? 0),
+    }
+    return try hash_of(mut vm, value)
+}
+
+//@ net/minecraft/nbt/ByteArrayTag.hashCode()I
+//@ net/minecraft/nbt/IntArrayTag.hashCode()I
+//@ net/minecraft/nbt/LongArrayTag.hashCode()I
+pub fn array_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    var all = 1i32
+    match try tag_in(vm, this) {
+        ByteArray(xs) => {
+            for x in xs {
+                all = all.wrapping_mul(31).wrapping_add(i32(x))
+            }
+        },
+        IntArray(xs) => {
+            for x in xs {
+                all = all.wrapping_mul(31).wrapping_add(x)
+            }
+        },
+        LongArray(xs) => {
+            for x in xs {
+                all = all.wrapping_mul(31).wrapping_add(i32.wrap(x ^ i64.wrap(u64.wrap(x) >> 32)))
+            }
+        },
+        _ => {},
+    }
+    return all
+}
+
+// Of an object that may be null, for those that give an `Optional` of one kind.
+
+fn text_or_null(vm: Vm, tag: Ref) -> Ref {
+    return if tag != NULL and vm.class_at(tag) == NBT_STRING { vm.peek_r(tag, HELD) } else { NULL }
+}
+
+fn of_class(vm: Vm, tag: Ref, class: i32) -> Ref {
+    return if tag != NULL and vm.class_at(tag) == class { tag } else { NULL }
+}
+
+//@ net/minecraft/nbt/Tag.asString()Ljava/util/Optional;
+pub fn as_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = text_or_null(vm, this)
+    return of_nullable(mut vm, text)
+}
+
+//@ net/minecraft/nbt/Tag.asCompound()Ljava/util/Optional;
+pub fn as_compound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let found = of_class(vm, this, NBT_COMPOUND)
+    return of_nullable(mut vm, found)
+}
+
+//@ net/minecraft/nbt/Tag.asByte()Ljava/util/Optional;
+pub fn as_byte(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try optional_number(mut vm, this, BYTE)
+}
+
+//@ net/minecraft/nbt/Tag.asBoolean()Ljava/util/Optional;
+pub fn as_boolean(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try optional_yes(mut vm, this)
+}
+
+fn optional_yes(vm: mut Vm, tag: Ref) -> Ref ! Thrown {
+    let number = (try number_in(vm, tag)) else return of_nullable(mut vm, NULL)
+    let yes = box_bool(mut vm, i8.wrap(int_in(number) ?? 0) != 0)
+    return of_nullable(mut vm, yes)
+}
+
+// The number in `tag` in the box of the kind `kind`, or nothing.
+fn optional_number(vm: mut Vm, tag: Ref, kind: i32) -> Ref ! Thrown {
+    let number = (try number_in(vm, tag)) else return of_nullable(mut vm, NULL)
+    let boxed = match kind {
+        BYTE => byte_box(mut vm, i8.wrap(int_in(number) ?? 0)),
+        2 => short_box(mut vm, i16.wrap(int_in(number) ?? 0)),
+        3 => box_int(mut vm, int_in(number) ?? 0),
+        4 => box_long(mut vm, long_in(number) ?? 0),
+        5 => box_float(mut vm, float_in(number) ?? 0.0),
+        _ => box_double(mut vm, double_in(number) ?? 0.0),
+    }
+    return of_nullable(mut vm, boxed)
+}
+
+// Compounds.
+
+//@ net/minecraft/nbt/CompoundTag.<init>()V
+pub fn new_compound(vm: mut Vm, this: Ref) {
+    let all = new_table(mut vm, HASH_MAP, true)
+    vm.put_r(this, HELD, all)
+}
+
+fn empty_compound(vm: mut Vm) -> Ref {
+    let made = vm.new_object(NBT_COMPOUND)
+    new_compound(mut vm, made)
+    return made
+}
+
+fn empty_list(vm: mut Vm) -> Ref {
+    let made = vm.new_object(NBT_LIST)
+    vm.set_data(made, Data.Items(Items { list: [] }))
+    return made
+}
+
+//@ net/minecraft/nbt/CompoundTag.get(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;
+pub fn child(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, HELD)
+    return try table_get(mut vm, all, key)
+}
+
+//@ net/minecraft/nbt/CompoundTag.put(Ljava/lang/String;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;
+pub fn put(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, HELD)
+    return try table_put(mut vm, all, key, value)
+}
+
+//@ net/minecraft/nbt/CompoundTag.remove(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;
+pub fn remove(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, HELD)
+    return try table_remove(mut vm, all, key)
+}
+
+//@ net/minecraft/nbt/CompoundTag.contains(Ljava/lang/String;)Z
+pub fn contains(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    return (try child(mut vm, this, key)) != NULL
+}
+
+fn count(vm: Vm, this: Ref) -> usize ! Thrown {
+    return (try table_entries(vm, try vm.get_r(this, HELD))).len()
+}
+
+//@ net/minecraft/nbt/CompoundTag.isEmpty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try count(vm, this)) == 0
+}
+
+/// Its names, in the order Paper goes over them.
+pub fn names_in(vm: Vm, this: Ref) -> List<String> ! Thrown {
+    var names: LinkedMap<String, Tag> = LinkedMap()
+    for (key, _) in try table_entries(vm, try vm.get_r(this, HELD)) {
+        names.insert(try vm.text(key), Tag.End)
+    }
+    var out: List<String> = []
+    for (name, _) in in_order(names) {
+        out.push(name.copy())
+    }
+    return out
+}
+
+/// Its keys as they are now. Taking one out of the set says that it can't be, instead of leaving the compound
+/// as it is.
+//@ net/minecraft/nbt/CompoundTag.keySet()Ljava/util/Set;
+pub fn key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let set = new_table(mut vm, LINKED_HASH_SET, true)
+    for name in try names_in(vm, this) {
+        let key = vm.new_text(name.copy())
+        _ = try table_put(mut vm, set, key, key)
+    }
+    return try unmodifiable_set(mut vm, set)
+}
+
+/// Puts in all of `other`. Where both have a compound, that of the other goes into the one that's there.
+//@ net/minecraft/nbt/CompoundTag.merge(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/nbt/CompoundTag;
+pub fn merge(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    for (key, value) in try table_entries(vm, try vm.get_r(other, HELD)) {
+        let mine = try child(mut vm, this, key)
+        if of_class(vm, mine, NBT_COMPOUND) != NULL and of_class(vm, value, NBT_COMPOUND) != NULL {
+            _ = try merge(mut vm, mine, value)
+        } else {
+            let copied = try copy_of(mut vm, value)
+            _ = try put(mut vm, this, key, copied)
+        }
+    }
+    return this
+}
+
+//@ net/minecraft/nbt/CompoundTag.equals(Ljava/lang/Object;)Z
+pub fn compound_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if of_class(vm, other, NBT_COMPOUND) == NULL or (try count(vm, this)) != (try count(vm, other)) {
+        return false
+    }
+    for (key, value) in try table_entries(vm, vm.peek_r(this, HELD)) {
+        let theirs = try child(mut vm, other, key)
+        if theirs == NULL or not (try same(mut vm, value, theirs)) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ net/minecraft/nbt/CompoundTag.hashCode()I
+pub fn compound_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var all = 0i32
+    for (key, value) in try table_entries(vm, try vm.get_r(this, HELD)) {
+        let of_key = try hash_of(mut vm, key)
+        let of_value = try hash_of(mut vm, value)
+        all = all.wrapping_add(of_key ^ of_value)
+    }
+    return all
+}
+
+// Putting a value in.
+
+fn put_new(vm: mut Vm, this: Ref, key: Ref, tag: Ref) ! Thrown {
+    _ = try put(mut vm, this, key, tag)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putBoolean(Ljava/lang/String;Z)V
+pub fn put_boolean(vm: mut Vm, this: Ref, key: Ref, v: bool) ! Thrown {
+    let tag = new_yes_or_no(mut vm, v)
+    try put_new(mut vm, this, key, tag)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putByte(Ljava/lang/String;B)V
+pub fn put_byte(vm: mut Vm, this: Ref, key: Ref, v: i8) ! Thrown {
+    let tag = new_byte(mut vm, v)
+    try put_new(mut vm, this, key, tag)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putShort(Ljava/lang/String;S)V
+pub fn put_short(vm: mut Vm, this: Ref, key: Ref, v: i16) ! Thrown {
+    let tag = new_short(mut vm, v)
+    try put_new(mut vm, this, key, tag)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putInt(Ljava/lang/String;I)V
+pub fn put_int(vm: mut Vm, this: Ref, key: Ref, v: i32) ! Thrown {
+    let tag = new_int(mut vm, v)
+    try put_new(mut vm, this, key, tag)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putLong(Ljava/lang/String;J)V
+pub fn put_long(vm: mut Vm, this: Ref, key: Ref, v: i64) ! Thrown {
+    let tag = new_long(mut vm, v)
+    try put_new(mut vm, this, key, tag)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putFloat(Ljava/lang/String;F)V
+pub fn put_float(vm: mut Vm, this: Ref, key: Ref, v: f32) ! Thrown {
+    let tag = new_float(mut vm, v)
+    try put_new(mut vm, this, key, tag)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putDouble(Ljava/lang/String;D)V
+pub fn put_double(vm: mut Vm, this: Ref, key: Ref, v: f64) ! Thrown {
+    let tag = new_double(mut vm, v)
+    try put_new(mut vm, this, key, tag)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putByteArray(Ljava/lang/String;[B)V
+pub fn put_bytes(vm: mut Vm, this: Ref, key: Ref, v: Ref) ! Thrown {
+    try put_array(mut vm, this, key, NBT_BYTES, v)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putLongArray(Ljava/lang/String;[J)V
+pub fn put_longs(vm: mut Vm, this: Ref, key: Ref, v: Ref) ! Thrown {
+    try put_array(mut vm, this, key, NBT_LONGS, v)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putString(Ljava/lang/String;Ljava/lang/String;)V
+pub fn put_string(vm: mut Vm, this: Ref, key: Ref, v: Ref) ! Thrown {
+    let tag = try new_string(mut vm, v)
+    try put_new(mut vm, this, key, tag)
+}
+
+fn put_array(vm: mut Vm, this: Ref, key: Ref, class: i32, v: Ref) ! Thrown {
+    let tag = vm.new_object(class)
+    vm.put_r(tag, HELD, v)
+    try put_new(mut vm, this, key, tag)
+}
+
+//@ net/minecraft/nbt/CompoundTag.putIntArray(Ljava/lang/String;[I)V
+pub fn put_ints(vm: mut Vm, this: Ref, key: Ref, v: Ref) ! Thrown {
+    try put_array(mut vm, this, key, NBT_INTS, v)
+}
+
+// Getting one out. Each gives nothing for a key that isn't there or has something of another kind. A number
+// of any kind does for one of another.
+
+//@ net/minecraft/nbt/CompoundTag.getBoolean(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_boolean(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let found = try child(mut vm, this, key)
+    return try optional_yes(mut vm, found)
+}
+
+fn get_number(vm: mut Vm, this: Ref, key: Ref, kind: i32) -> Ref ! Thrown {
+    let found = try child(mut vm, this, key)
+    return try optional_number(mut vm, found, kind)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getByte(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_byte(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_number(mut vm, this, key, BYTE)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getShort(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_short(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_number(mut vm, this, key, 2)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getInt(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_int(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_number(mut vm, this, key, 3)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getLong(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_long(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_number(mut vm, this, key, 4)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getDouble(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_double(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_number(mut vm, this, key, 6)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getIntArray(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_ints(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_class(mut vm, this, key, NBT_INTS)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getLongArray(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_longs(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_class(mut vm, this, key, NBT_LONGS)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getFloat(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_float(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_number(mut vm, this, key, 5)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getString(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_string(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let found = try child(mut vm, this, key)
+    let text = text_or_null(vm, found)
+    return of_nullable(mut vm, text)
+}
+
+// What's at `key` if it's of `class`, or what an array of that class holds.
+fn get_class(vm: mut Vm, this: Ref, key: Ref, class: i32) -> Ref ! Thrown {
+    let found = try child(mut vm, this, key)
+    let right = of_class(vm, found, class)
+    let part = if right != NULL and class != NBT_LIST and class != NBT_COMPOUND { vm.peek_r(right, HELD) } else { right }
+    return of_nullable(mut vm, part)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getByteArray(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_bytes(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_class(mut vm, this, key, NBT_BYTES)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getList(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_list(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_class(mut vm, this, key, NBT_LIST)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getCompound(Ljava/lang/String;)Ljava/util/Optional;
+pub fn get_compound(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_class(mut vm, this, key, NBT_COMPOUND)
+}
+
+/// The compound at `key`, or a new one that isn't in this one.
+//@ net/minecraft/nbt/CompoundTag.getCompoundOrEmpty(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;
+pub fn compound_or_empty(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let found = try child(mut vm, this, key)
+    let right = of_class(vm, found, NBT_COMPOUND)
+    return if right == NULL { empty_compound(mut vm) } else { right }
+}
+
+//@ net/minecraft/nbt/CompoundTag.getListOrEmpty(Ljava/lang/String;)Lnet/minecraft/nbt/ListTag;
+pub fn list_or_empty(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let found = try child(mut vm, this, key)
+    let right = of_class(vm, found, NBT_LIST)
+    return if right == NULL { empty_list(mut vm) } else { right }
+}
+
+// The number at `key`.
+fn number_at(vm: mut Vm, this: Ref, key: Ref) -> Tag? ! Thrown {
+    let found = try child(mut vm, this, key)
+    return try number_in(vm, found)
+}
+
+//@ net/minecraft/nbt/CompoundTag.getBooleanOr(Ljava/lang/String;Z)Z
+pub fn boolean_or(vm: mut Vm, this: Ref, key: Ref, otherwise: bool) -> bool ! Thrown {
+    return if let v = try number_at(mut vm, this, key) { i8.wrap(int_in(v) ?? 0) != 0 } else { otherwise }
+}
+
+//@ net/minecraft/nbt/CompoundTag.getByteOr(Ljava/lang/String;B)B
+pub fn byte_or(vm: mut Vm, this: Ref, key: Ref, otherwise: i8) -> i8 ! Thrown {
+    return if let v = try number_at(mut vm, this, key) { i8.wrap(int_in(v) ?? 0) } else { otherwise }
+}
+
+//@ net/minecraft/nbt/CompoundTag.getShortOr(Ljava/lang/String;S)S
+pub fn short_or(vm: mut Vm, this: Ref, key: Ref, otherwise: i16) -> i16 ! Thrown {
+    return if let v = try number_at(mut vm, this, key) { i16.wrap(int_in(v) ?? 0) } else { otherwise }
+}
+
+//@ net/minecraft/nbt/CompoundTag.getIntOr(Ljava/lang/String;I)I
+pub fn int_or(vm: mut Vm, this: Ref, key: Ref, otherwise: i32) -> i32 ! Thrown {
+    return if let v = try number_at(mut vm, this, key) { int_in(v) ?? 0 } else { otherwise }
+}
+
+//@ net/minecraft/nbt/CompoundTag.getLongOr(Ljava/lang/String;J)J
+pub fn long_or(vm: mut Vm, this: Ref, key: Ref, otherwise: i64) -> i64 ! Thrown {
+    return if let v = try number_at(mut vm, this, key) { long_in(v) ?? 0 } else { otherwise }
+}
+
+//@ net/minecraft/nbt/CompoundTag.getDoubleOr(Ljava/lang/String;D)D
+pub fn double_or(vm: mut Vm, this: Ref, key: Ref, otherwise: f64) -> f64 ! Thrown {
+    return if let v = try number_at(mut vm, this, key) { double_in(v) ?? 0.0 } else { otherwise }
+}
+
+//@ net/minecraft/nbt/CompoundTag.getFloatOr(Ljava/lang/String;F)F
+pub fn float_or(vm: mut Vm, this: Ref, key: Ref, otherwise: f32) -> f32 ! Thrown {
+    return if let v = try number_at(mut vm, this, key) { float_in(v) ?? 0.0 } else { otherwise }
+}
+
+//@ net/minecraft/nbt/CompoundTag.getStringOr(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn string_or(vm: mut Vm, this: Ref, key: Ref, otherwise: Ref) -> Ref ! Thrown {
+    let found = try child(mut vm, this, key)
+    let text = text_or_null(vm, found)
+    return if text == NULL { otherwise } else { text }
+}
+
+// Lists. They are the library's own, with these calls beside.
+
+//@ net/minecraft/nbt/ListTag.<init>()V
+pub fn new_list(vm: mut Vm, this: Ref) {
+    vm.set_data(this, Data.Items(Items { list: [] }))
+}
+
+//@ net/minecraft/nbt/ListTag.get(I)Lnet/minecraft/nbt/Tag;
+pub fn list_get(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    return try lists.get(mut vm, this, i)
+}
+
+//@ net/minecraft/nbt/ListTag.set(ILnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;
+pub fn list_set(vm: mut Vm, this: Ref, i: i32, tag: Ref) -> Ref ! Thrown {
+    return try lists.set(mut vm, this, i, tag)
+}
+
+/// Adds a tag at the end, or what's in it for a compound that only wraps one, under an empty name, as a list
+/// of several kinds is saved.
+//@ net/minecraft/nbt/ListTag.addAndUnwrap(Lnet/minecraft/nbt/Tag;)V
+pub fn add_unwrapped(vm: mut Vm, this: Ref, tag: Ref) ! Thrown {
+    try vm.not_null(tag)
+    var one = tag
+    if vm.class_at(tag) == NBT_COMPOUND and (try count(vm, tag)) == 1 {
+        let nameless = vm.new_text(String())
+        let inner = try child(mut vm, tag, nameless)
+        one = if inner == NULL { tag } else { inner }
+    }
+    _ = try (vm.hooks.add)(mut vm, this, one)
+}
+
+// What's at `i`, or null past either end.
+fn item(vm: Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if let Items(xs) = vm.objects[this.page()].value[this.slot()].data {
+        if i >= 0 and usize.wrap(i) < xs.list.len() {
+            return xs.list[usize.wrap(i)]
+        }
+    }
+    return NULL
+}
+
+//@ net/minecraft/nbt/ListTag.getCompoundOrEmpty(I)Lnet/minecraft/nbt/CompoundTag;
+pub fn compound_at_or_empty(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let right = of_class(vm, try item(vm, this, i), NBT_COMPOUND)
+    return if right == NULL { empty_compound(mut vm) } else { right }
+}
+
+//@ net/minecraft/nbt/ListTag.getString(I)Ljava/util/Optional;
+pub fn string_at(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let text = text_or_null(vm, try item(vm, this, i))
+    return of_nullable(mut vm, text)
+}
+
+//@ net/minecraft/nbt/ListTag.getStringOr(ILjava/lang/String;)Ljava/lang/String;
+pub fn string_at_or(vm: Vm, this: Ref, i: i32, otherwise: Ref) -> Ref ! Thrown {
+    let text = text_or_null(vm, try item(vm, this, i))
+    return if text == NULL { otherwise } else { text }
+}
+
+//@ net/minecraft/nbt/ListTag.getFloatOr(IF)F
+pub fn float_at_or(vm: Vm, this: Ref, i: i32, otherwise: f32) -> f32 ! Thrown {
+    return if let v = try number_in(vm, try item(vm, this, i)) { float_in(v) ?? 0.0 } else { otherwise }
+}
+
+//@ net/minecraft/nbt/ListTag.getDoubleOr(ID)D
+pub fn double_at_or(vm: Vm, this: Ref, i: i32, otherwise: f64) -> f64 ! Thrown {
+    return if let v = try number_in(vm, try item(vm, this, i)) { double_in(v) ?? 0.0 } else { otherwise }
+}

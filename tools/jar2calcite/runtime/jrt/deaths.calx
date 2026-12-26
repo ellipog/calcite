@@ -1,0 +1,306 @@
+module jrt.deaths
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_PLAYER, CRAFT_SOUND, ENTITY_DEATH_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, PLAYER_DEATH_EVENT, SOUND_CATEGORY}
+import jrt.damage.{new_source, type_ref}
+import jrt.entities.{uuid_of}
+import jrt.entity_events.{entity_in}
+import jrt.entity_host.{attribute}
+import jrt.enums_bukkit.{constant_or_new, find_constant, sound_key}
+import jrt.events.{new_event}
+import jrt.game.{component, json_of, listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.items.{stack_nbt, stack_ref}
+import jrt.kind_facts.{death_sound, sound_category}
+import jrt.player_events.{tell}
+import jrt.players.{for_everybody, for_one, player_ref}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{category_name}
+import std.nbt.{Tag}
+
+// Deaths, and what's left of one that's cancelled.
+
+// The numbers of the two events' objects: what they'd live on with, whether they're heard and how, then a
+// player's own.
+const REVIVES: usize = 3
+const SOUNDS: usize = 4
+const VOLUME: usize = 5
+const PITCH: usize = 6
+const SHOWS: usize = 7
+const DROPS_POINTS: usize = 11
+const KEEPS_LEVEL: usize = 12
+const KEEPS_ITEMS: usize = 13
+
+// What they drop, what's heard and as what.
+const DROPS: usize = 3
+const SOUND: usize = 4
+const CATEGORY: usize = 5
+
+// A player's message, the one their screen shows instead, and what they're left with.
+const MESSAGE: usize = 6
+const SCREEN: usize = 7
+const KEPT: usize = 8
+
+// What the listeners were given, to see what they changed.
+struct Given {
+    drops: Ref
+    sound: Ref
+    category: Ref
+}
+
+// The stacks in a field, as an ArrayList the plugin can change.
+fn drops_in(vm: mut Vm, e: Happening) -> Ref {
+    var all: List<Ref> = []
+    if let List(each) = e.tag("drops") ?? Tag.End {
+        for t in each {
+            let item = stack_ref(mut vm, t)
+            all.push(item)
+        }
+    }
+    return vm.new_list(all)
+}
+
+fn stacks_of(vm: Vm, list: Ref) -> List<Tag> {
+    var all: List<Tag> = []
+    for item in listed(vm, list) {
+        if let ok(t) = stack_nbt(vm, item) {
+            if let tag = t {
+                all.push(tag)
+            }
+        }
+    }
+    return all
+}
+
+// Tells the server what's dropped now, if that isn't what it had.
+fn say_drops(vm: Vm, list: Ref, e: Happening, reply: mut Reply) {
+    let now = stacks_of(vm, list)
+    let was = if let List(each) = e.tag("drops") ?? Tag.End { each } else { [] }
+    if now != was {
+        reply.set("drops", Tag.List(now))
+    }
+}
+
+// What a death was of.
+fn death_source(vm: mut Vm, e: Happening) -> Ref {
+    let kind = if let raw = e.long("source") { vm.host.entry_name(u64.wrap(raw)) } else { String("minecraft:generic") }
+    let by = if let who = e.player(vm, "attacker") { player_ref(mut vm, who) } else { NULL }
+    let of = type_ref(mut vm, kind)
+    return new_source(mut vm, of, by, if e.flag("direct") { by } else { NULL }, NULL)
+}
+
+fn most_health(vm: Vm, who: Ref) -> f64 {
+    let ok(id) = uuid_of(vm, who) else return 20.0
+    return if let most = attribute(vm.host, id, "minecraft:max_health") { most.value } else { 20.0 }
+}
+
+// What's heard of it, and as what: the entity's own where the server has none of it.
+fn sound_of(vm: mut Vm, who: Ref, e: Happening) -> (Ref, Ref) {
+    let sound = if let key = e.text("sound") {
+        constant_or_new(mut vm, CRAFT_SOUND, key)
+    } else if let ok(theirs) = death_sound(mut vm, who) {
+        theirs
+    } else {
+        NULL
+    }
+    let category = if let word = e.text("sound_category") {
+        let name: String = match word {
+            "record" => "RECORDS",
+            "block" => "BLOCKS",
+            "player" => "PLAYERS",
+            _ => word.to_upper_root(),
+        }
+        find_constant(mut vm, SOUND_CATEGORY, name)
+    } else if let ok(theirs) = sound_category(mut vm, who) {
+        theirs
+    } else {
+        NULL
+    }
+    return (sound, category)
+}
+
+fn fill_death(vm: mut Vm, event: Ref, who: Ref, e: Happening) -> Given {
+    let source = death_source(mut vm, e)
+    vm.put_r(event, 2, source)
+    let drops = drops_in(mut vm, e)
+    vm.put_r(event, DROPS, drops)
+    vm.put_i(event, 2, e.int("xp") ?? 0)
+    let most = most_health(vm, who)
+    vm.put_d(event, REVIVES, most)
+    let (sound, category) = sound_of(mut vm, who, e)
+    vm.put_r(event, SOUND, sound)
+    vm.put_r(event, CATEGORY, category)
+    vm.put_i(event, SOUNDS, int(e.text("sound") != none))
+    vm.put_f(event, VOLUME, f32.nearest(e.decimal("sound_volume") ?? 1.0))
+    vm.put_f(event, PITCH, f32.nearest(e.decimal("sound_pitch") ?? 1.0))
+    return Given { drops: drops, sound: sound, category: category }
+}
+
+// Tells the server what's heard of it now, if that isn't what it had.
+fn say_sound(vm: Vm, event: Ref, was: Given, e: Happening, reply: mut Reply) {
+    let had = e.text("sound") != none
+    let sound = vm.peek_r(event, SOUND)
+    if vm.peek_i(event, SOUNDS) == 0 or sound == NULL {
+        if had {
+            reply.set("sound", Tag.End)
+        }
+        return
+    }
+    if not had or sound != was.sound {
+        if let ok(key) = sound_key(vm, sound) {
+            reply.set("sound", Tag.String(key))
+        }
+    }
+    let category = vm.peek_r(event, CATEGORY)
+    if category != NULL and (not had or category != was.category) {
+        if let ok(word) = category_name(vm, category) {
+            reply.set("sound_category", Tag.String(word))
+        }
+    }
+    for (name, place) in [("sound_volume", VOLUME), ("sound_pitch", PITCH)] {
+        let much = vm.peek_f(event, place)
+        if f64(much) != (e.decimal(name) ?? 1.0) and much.is_finite() {
+            reply.set(name, Tag.Float(much.max(0.0)))
+        }
+    }
+}
+
+// Says that they live on, and with how much.
+fn revive(vm: Vm, event: Ref, who: Ref, reply: mut Reply) {
+    let back = vm.peek_d(event, REVIVES)
+    if back != most_health(vm, who) {
+        reply.set("revive", Tag.Float(f32.nearest(back)))
+    }
+    reply.cancel()
+}
+
+//@ org/bukkit/event/entity/EntityDeathEvent.setReviveHealth(D)V
+pub fn set_revive_health(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    let who = try vm.get_r(this, 1)
+    let most = most_health(vm, who)
+    if not (to > 0.0 and to <= most) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Health must be between 0 (exclusive) and {most} (inclusive), but was {to}")
+    }
+    vm.put_d(this, REVIVES, to)
+}
+
+/// A list the plugin can add to.
+//@ org/bukkit/event/entity/PlayerDeathEvent.getItemsToKeep()Ljava/util/List;
+pub fn items_to_keep(vm: mut Vm, this: Ref) -> Ref {
+    let there = vm.peek_r(this, KEPT)
+    if there != NULL {
+        return there
+    }
+    let made = vm.new_list([])
+    vm.put_r(this, KEPT, made)
+    return made
+}
+
+//@on entity_death org/bukkit/event/entity/EntityDeathEvent
+pub fn died(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL or vm.is_a(entity, CRAFT_PLAYER) {
+        return
+    }
+    let event = new_event(mut vm, ENTITY_DEATH_EVENT, entity)
+    let was = fill_death(mut vm, event, entity, e)
+    if tell(mut vm, event) {
+        revive(vm, event, entity, mut reply)
+        return
+    }
+    say_drops(vm, was.drops, e, mut reply)
+    say_sound(vm, event, was, e, mut reply)
+    let xp = vm.peek_i(event, 2)
+    if xp != (e.int("xp") ?? 0) {
+        reply.set("xp", Tag.Int(xp.max(0)))
+    }
+}
+
+/// An armor stand has everything still, and what it leaves is itself, unless nobody broke it by hand, and
+/// what it wears. How it sounds can't be changed.
+//@on armor_stand_death org/bukkit/event/entity/EntityDeathEvent
+pub fn stand_died(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    let event = new_event(mut vm, ENTITY_DEATH_EVENT, entity)
+    let was = fill_death(mut vm, event, entity, e)
+    let by = entity_in(mut vm, e, "attacker")
+    let direct = if e.tag("direct") != none { entity_in(mut vm, e, "direct") } else { by }
+    let kind = vm.host.entry_name(u64.wrap(e.long("source") ?? 0))
+    let of = type_ref(mut vm, kind)
+    let source = new_source(mut vm, of, by, if direct == NULL { by } else { direct }, NULL)
+    vm.put_r(event, 2, source)
+    let sound = constant_or_new(mut vm, CRAFT_SOUND, String("minecraft:entity.armor_stand.break"))
+    vm.put_r(event, SOUND, sound)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    say_drops(vm, was.drops, e, mut reply)
+    let xp = vm.peek_i(event, 2)
+    if xp != 0 {
+        reply.set("xp", Tag.Int(xp.max(0)))
+    }
+}
+
+/// Nobody's been told yet, and they have everything still. What they keep drops as well, unless a listener
+/// takes it out of the drops.
+//@on player_death org/bukkit/event/entity/PlayerDeathEvent org/bukkit/event/entity/EntityDeathEvent
+pub fn player_died(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_DEATH_EVENT, player)
+    let was = fill_death(mut vm, event, player, e)
+    let json = e.json("message")
+    let message = component(mut vm, json)
+    vm.put_r(event, MESSAGE, message)
+    vm.put_i(event, DROPS_POINTS, 1)
+    let flags = [("show_messages", SHOWS), ("keep_level", KEEPS_LEVEL), ("keep_inventory", KEEPS_ITEMS)]
+    for (name, place) in flags {
+        vm.put_i(event, place, int(e.flag(name)))
+    }
+    if tell(mut vm, event) {
+        revive(vm, event, player, mut reply)
+        return
+    }
+    say_drops(vm, was.drops, e, mut reply)
+    say_sound(vm, event, was, e, mut reply)
+    let xp = if vm.peek_i(event, DROPS_POINTS) != 0 { vm.peek_i(event, 2).max(0) } else { 0 }
+    if xp != (e.int("xp") ?? 0) {
+        reply.set("xp", Tag.Int(xp))
+    }
+    if vm.peek_r(event, MESSAGE) != message {
+        if let ok(now) = json_of(vm, vm.peek_r(event, MESSAGE)) {
+            // An empty text is as good as none: nobody's told.
+            let is_empty = if let text = now { text == "\"\"" } else { false }
+            let told: String? = if is_empty { none } else { for_everybody(mut vm, now) }
+            reply.set_json("message", told)
+        }
+    }
+    if vm.peek_r(event, SCREEN) != NULL {
+        if let ok(now) = json_of(vm, vm.peek_r(event, SCREEN)) {
+            let told = for_one(mut vm, who, now)
+            reply.set_json("screen_message", told)
+        }
+    }
+    for (name, place) in flags {
+        let is_on = vm.peek_i(event, place) != 0
+        if is_on != e.flag(name) {
+            reply.set(name, Tag.Byte(if is_on { 1 } else { 0 }))
+        }
+    }
+    for (name, place) in [("respawn_xp", 8usize), ("respawn_level", 9usize), ("respawn_total_xp", 10usize)] {
+        if vm.peek_i(event, place) != 0 {
+            reply.set(name, Tag.Int(vm.peek_i(event, place)))
+        }
+    }
+    let kept = vm.peek_r(event, KEPT)
+    if kept != NULL {
+        let items = stacks_of(vm, kept)
+        if not items.is_empty() {
+            reply.set("keep_items", Tag.List(items))
+        }
+    }
+}

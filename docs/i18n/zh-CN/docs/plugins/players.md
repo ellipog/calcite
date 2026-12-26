@@ -70,6 +70,9 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_abilities(player)` | 一个 `Abilities`：`flags`（1 无敌，2 正在飞行，4 可以飞行，8 创造模式：瞬间破坏方块，不消耗物品）、`fly_speed` 和 `walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_experience(player)` | 返回回调开始时已确认的 `ExperienceStatus`，包含等级 `level`、经验条比例 `progress` 和已保存的总值 `total`（`XpTotal`）。不包括 `player_give_experience` 尚未提交的更改。 | 无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | 玩家是否已完成 `minecraft:story/root` 等进度。仅当进度存在但尚未完成时返回 `false`。 | ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`。无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
+| `advancement_list()`、`advancement_read(id)` | 所有进度的 ID，以及其中一项的内容：名称、条件和达成要求、在进度树中的位置以及显示方式。需在服务器作用域中使用，并拥有 `whole_world`。 | 进度不存在时返回 `not_found`，在其他作用域中返回 `wrong_phase`。 |
+| `advancement_load(id, json, keep)`、`advancement_remove(id)` | 在服务器运行时添加一项进度，以及把它从世界保留的内容中移除。添加后立即可用，因此一次调用就能添加、授予并移除它，玩家会看到提示。除非用 `keep` 让世界保留，否则它会在 `/reload` 或重启后消失。需在服务器作用域中使用，并拥有 `whole_world` 和 `world_write`。 | ID 已被使用时返回 `conflict`，不是进度时返回 `bad_argument`，在其他作用域中返回 `wrong_phase`。 |
+| `player_advancement_read(player, id)`、`player_advancement_change(player, id, criterion, grant)` | 玩家在某项进度上的完成情况及达成每个条件的时间，以及给予或撤销一个条件。需在服务器作用域中使用，并拥有 `whole_world`。 | 进度不存在时返回 `not_found`。`stale_handle`。在其他作用域中返回 `wrong_phase`。 |
 | `player_entity(player)` | 玩家的 `Entity`，用于 `entity_snapshot`。重生、切换世界或离开会使其失效。 | 玩家的实体存在之前返回 `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | 玩家的物品栏，在本次调用内有效。见[物品栏](inventories.md)。 | `out_of_region`、`stale_handle`。 |
 | `player_selected_slot(player)` | 玩家当前选中的快捷栏槽位索引，范围为 `0` 到 `8`（与 `player_inventory` 的快捷栏槽位一致）。 | `out_of_region`、`stale_handle`。 |
@@ -92,7 +95,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_show_experience(player, level, progress)` | 仅在该玩家的客户端显示另一个等级和经验条，例如倒计时。其经验不变。显示会保留到下次发送真实经验为止。显示 `player_experience` 读取的值即可恢复。 | 等级为负或进度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_merchant_reset(player)` | 为玩家打开了交易界面的村民重新生成交易，方式与原版按职业和等级生成村民的首批交易相同，并连同价格显示给玩家。在调用返回时应用，前提是界面仍然打开。需要 `world_write`。哪些村民可以重置由插件决定：先读取 `player_merchant`。 | 没有打开交易界面时返回 `not_found`。流浪商人的返回 `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
-| `player_kick(player, reason)` | 以某个原因断开玩家的连接。 | `unsupported`。 |
+| `player_kick(player, reason)` | 像 `/kick` 一样以某个原因断开玩家的连接。调用结束后触发 `"player_kick"`，它可以更改原因或让玩家留下。 | 在该事件的处理函数中返回 `denied`。 |
 | `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。发送会排队：发起调用的处理器或回调返回后，`"player_transfer"` 会像 `/transfer` 时一样触发，被取消则不发送。调用方在自己的 `"player_transfer"` 处理器中看到结果。需要 `player_admin`。 | `server` 为空或超过 32767 字节，或端口不在 1 到 65535 之间时返回 `bad_argument`。在 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
 | `player_connection(player)` | 玩家的连接，用于[自定义负载和原始数据包](raw-packets.md)。在 `player_login` 和 `configuration_start` 处理器中，也适用于事件所涉及的、尚未在线的玩家。 | 玩家不在线或正在离开时返回 `stale_handle`。 |
 | `connection_player(connection)` | 反向查找，在网络线程上使用：返回当前调用所针对的连接上的玩家，例如自定义负载的发送者。 | 在网络调用之外，或连接进入游戏之前返回 `wrong_phase`。 |
@@ -101,7 +104,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 传送会触发 `"player_teleport"`，并带有其 `cause`：命令、末影珍珠、紫颂果、传送门或插件。
 
-宿主尚未实现：`player_kick`。它返回 `unsupported`。
 
 ## 玩家封禁 {#player-bans}
 
@@ -160,6 +162,33 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 | `player_clear_op_level(player)` | 移除插件设置的管理员等级，恢复为玩家保存的等级。需要 `session_op`。 | `stale_handle`。 |
 
 `session_op` 在清单申请后即授予，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，它需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
+
+## 记分板、名单与设置 {#the-scoreboard-the-lists-and-the-settings}
+
+这些调用需要 API 1.21 的清单。更改在调用结束后生效，在此之前读取不到。更改只能在全局实例中进行，`access_read` 和 `server_settings` 也可以在区域中使用。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `scoreboard_read()` | 以游戏保存的 NBT 返回世界的记分板：`Objectives`、`PlayerScores`、`DisplaySlots` 和 `Teams`。仅限拥有 `whole_world` 的插件。 | 其他插件返回 `wrong_phase`。 |
+| `scoreboard_change(changes)` | 按顺序执行一组更改，不在聊天中提示。每一项是带有下表中某个 `op` 的 compound。需要 `world_write`。 | 不是 compound 列表时返回 `bad_layout`。 |
+| `access_read(list)` | 按 `AccessList` 返回管理员、白名单、玩家封禁或 IP 封禁。需要 `moderation`。 | 其他名单返回 `bad_argument`。 |
+| `access_change(list, entry, add)` | 添加一项（已有则替换）或将其移除，并保存名单。`uuid` 或 `ip` 说明是谁的。不会通知或断开任何人。需要 `moderation`。 | 没有有效的 `uuid` 或 `ip` 时返回 `bad_argument`。 |
+| `server_settings()` | 服务器当前使用的设置，按 `server.properties` 中的名称。 | |
+| `server_set_setting(name, value)` | 更改一项设置并写入 `server.properties`。需要 `console`。 | 需要重启才能更改时返回 `not_found`。值不允许时返回 `bad_argument`。 |
+
+更改中没有写的内容保持不变，不存在的记分项或队伍会被创建。空 compound 会去掉 `format` 或分数的 `display_name`。
+
+| `op` | 字段 |
+| --- | --- |
+| `objective` | `name`、新建时的 `criteria`、`display_name`、`hearts`、`auto_update`、`format` |
+| `remove_objective` | `name` |
+| `display` | `slot`，例如 `sidebar`，以及 `objective`，为空则不显示 |
+| `score` | `holder`、`objective`、`value`、`display_name`、`format`，以及用 `locked` 0 解锁 trigger |
+| `reset` | `holder` 和 `objective`，为空则为全部 |
+| `team` | `name`、`display_name`、`prefix`、`suffix`、`color`（0 到 15，-1 表示无）、`friendly_fire`、`see_friendly_invisibles`，以及按游戏编号的 `name_tags`、`death_messages` 和 `collision`（0 为始终，1 为从不） |
+| `remove_team` | `name` |
+| `join` | `holder` 和队伍的 `name` |
+| `leave` | `holder` |
 
 ## 标题、饥饿值与成书 {#titles-food-and-books}
 

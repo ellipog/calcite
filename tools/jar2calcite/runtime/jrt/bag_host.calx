@@ -1,0 +1,789 @@
+module jrt.bag_host
+
+import jrt.bags.{Bag, Keeper, Made, MenuInfo, Station}
+import jrt.outside.{Uuid}
+import jrt.awaited_blocks.{Shown}
+import jrt.stack.{Stack}
+import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
+
+// The part of the host that has inventories, menus and items: the stand-in for tests, which keeps
+// them in memory. `real/bag_host.calx` has the same functions on Calcite's plugin SDK.
+
+pub struct BagHost {
+    /// How often it was asked what's in a bag or a registry. The server's own keeps what it has found there, so
+    /// asking changes it, and what builds with that one has to build with this one.
+    asked: i64 = 0
+    /// Which call of the plugin's it is, as in between the game can change what's in a slot. Tests count it up.
+    pub turn: i64 = 0
+    /// What the plugin did, a line each, for tests to compare.
+    pub done: List<String> = []
+    /// What each has in its slots, by `key_of`.
+    pub held: Map<String, List<Stack?>> = Map()
+    /// The menu each player has open, by their UUID as text. One that isn't there has their own.
+    pub menus: Map<String, MenuInfo> = Map()
+    /// Whether it says nothing of menus, as the server does in a call about a packet and of one who leaves.
+    pub hides_menus: bool = false
+    /// The hotbar slot each player holds.
+    pub hands: Map<String, i32> = Map()
+    /// The components items have of their own, by `minecraft:bread food`.
+    pub defaults: Map<String, Tag> = Map()
+    pub cooldowns: Map<String, i32> = Map()
+    /// What plugins keep on entities, worlds, chunks and blocks.
+    pub data: Map<String, LinkedMap<String, Tag>> = Map()
+    /// The skins players have: a texture's value and its signature.
+    pub skins: Map<String, (String, String?)> = Map()
+    /// The plugin's containers a click changed since the plugin last looked.
+    pub changed: Set<i64> = Set()
+    /// What's in tags, by `block minecraft:logs`.
+    pub tags: Map<String, List<String>> = Map()
+    pub tags_asked: i32 = 0
+    pub defaults_asked: i32 = 0
+    /// What data packs have in the server's registries, by `enchantment test:keen`, as `tell` puts it.
+    pub entries: LinkedMap<String, Tag> = LinkedMap()
+    pub data_asked: i32 = 0
+    /// Who's at a villager.
+    pub at_villager: Uuid? = none
+    /// The numbers menus have, by the player's UUID and the number's place.
+    pub numbers: Map<String, i32> = Map()
+    /// The server's recipes, by their whole IDs.
+    pub recipes: LinkedMap<String, Tag> = LinkedMap()
+    /// The potion mixes plugins added, by their whole IDs.
+    pub mixes: LinkedMap<String, Tag> = LinkedMap()
+    /// The names blocks were given, as JSON, by `minecraft:overworld 1 2 3`.
+    pub block_names: Map<String, String> = Map()
+    /// What the next grid makes, whatever is in it.
+    pub makes: Made? = none
+    /// The recipes in a player's book, by their UUID as text.
+    pub books: Map<String, List<String>> = Map()
+    /// The advancements by their whole IDs, each as `advancement_read` gives it, and when the players got
+    /// the criteria they have, by the player's UUID as text, the advancement and the criterion.
+    pub advancements: LinkedMap<String, Tag> = LinkedMap()
+    pub obtained: Map<(String, String, String), i64> = Map()
+    /// The advancements the world keeps for plugins.
+    pub kept_advancements: List<String> = []
+    /// The last number a client's menu had, and what the menus were that events say closed, by the
+    /// inventory's number there.
+    pub last_ids: Map<String, i32> = Map()
+    pub shut: Map<u64, List<Stack?>> = Map()
+    /// The blocks the plugin sees another way than the server has them, while an event goes on.
+    pub shown: List<Shown> = []
+    // The halves of double chests, by what either goes by: the one whose slots come first and the other.
+    pairs: Map<String, (String, String)> = Map()
+
+    menus_opened: i64 = 0
+}
+
+/// What a bag goes by in `held`.
+pub fn key_of(bag: Bag) -> String {
+    return match bag {
+        Player(who) => "player {who.text()}",
+        Ender(who) => "ender {who.text()}",
+        Menu(who) => "menu {who.text()}",
+        Block(world, x, y, z) => "block {world} {x} {y} {z}",
+        Entity(who) => "entity {who.text()}",
+        Gear(who) => "gear {who.text()}",
+        QuietGear(who) => "quiet gear {who.text()}",
+        QuietMenu(who) => "quiet menu {who.text()}",
+        Container(number) => "container {number}",
+    }
+}
+
+fn name_of(k: Keeper) -> String {
+    return match k {
+        Entity(who) => "entity {who.text()}",
+        World(id) => "world {id}",
+        Chunk(id, x, z) => "chunk {id} {x} {z}",
+        Block(id, x, y, z) => "block {id} {x} {y} {z}",
+        Coming(id, x, z) => "chunk to come {id} {x} {z}",
+        ComingCount(id) => "chunks to come {id}",
+    }
+}
+
+fn empty(size: usize) -> List<Stack?> {
+    var out: List<Stack?> = []
+    for _ in 0..size {
+        out.push(none)
+    }
+    return out
+}
+
+fn shown(stack: Stack?) -> String {
+    let s = stack.copy() ?? Stack()
+    return if s.is_empty() { "nothing" } else { "{s.written()}" }
+}
+
+impl BagHost {
+    /// Gives something `size` empty slots, for a test to set up.
+    pub fn make(mut self, bag: Bag, size: i32) {
+        self.held.insert(key_of(bag), empty(usize.wrap(size)))
+    }
+
+    /// Takes something's slots away, as a block that's gone.
+    pub fn lose(mut self, bag: Bag) {
+        _ = self.held.remove(key_of(bag))
+        self.part(bag)
+    }
+
+    /// Makes one of two chests, the first of which has the first slots.
+    pub fn pair(mut self, first: Bag, second: Bag) {
+        let both = (key_of(first), key_of(second))
+        self.pairs.insert(both.0.copy(), both.copy())
+        self.pairs.insert(both.1.copy(), both.copy())
+    }
+
+    /// Makes two chests of the one that this is half of.
+    pub fn part(mut self, bag: Bag) {
+        if let (a, b) = self.pairs.remove(key_of(bag)) {
+            _ = self.pairs.remove(a)
+            _ = self.pairs.remove(b)
+        }
+    }
+
+    /// The slots of a block alone, where it may be half of a chest.
+    pub fn own_slots(self, bag: Bag) -> List<Stack?>? {
+        return if let all = self.held.find(key_of(bag)) { some(all.copy()) } else { none }
+    }
+
+    /// Puts something in all of them at once.
+    pub fn fill(mut self, bag: Bag, all: List<Stack?>) {
+        self.held.insert(key_of(bag), all.copy())
+    }
+
+    fn halves_of(self, bag: Bag) -> (String, String)? {
+        return if let both = self.pairs.find(key_of(bag)) { some(both.copy()) } else { none }
+    }
+
+    // A player always has their own slots.
+    fn slots_of(self, bag: Bag) -> List<Stack?>? {
+        if let (a, b) = self.halves_of(bag) {
+            var all: List<Stack?> = []
+            for half in [a, b] {
+                if let there = self.held.find(half) {
+                    all.extend(there.copy())
+                }
+            }
+            return some(all)
+        }
+        if let all = self.held.find(key_of(bag)) {
+            return some(all.copy())
+        }
+        return match bag {
+            Player(_) => some(empty(41)),
+            Ender(_) => some(empty(27)),
+            Gear(_) => some(empty(8)),
+            QuietGear(who) => self.slots_of(Bag.Gear(who)),
+            QuietMenu(who) => self.slots_of(Bag.Menu(who)),
+            // The player's own menu: the crafting result and grid, what they wear, the rest, the
+            // hotbar, the off hand, and the cursor.
+            Menu(_) => some(empty(47)),
+            _ => none,
+        }
+    }
+
+    // Which of the blocks shown a bag is, or `none`.
+    fn shown_at(self, bag: Bag) -> usize? {
+        let Block(world, x, y, z) = bag else return none
+        return self.shown.position(|s| s.at == (x, y, z) and s.world == world)
+    }
+
+    /// The name a block with things in it was given, as JSON, or `none`.
+    pub fn block_name(self, world: String, x: i32, y: i32, z: i32) -> String? {
+        return if let name = self.block_names.find("{world} {x} {y} {z}") { some(name.copy()) } else { none }
+    }
+
+    pub fn size(self, bag: Bag) -> i32? {
+        if let i = self.shown_at(bag) { return self.shown[i].size() }
+        let all = self.slots_of(bag) else return none
+        return some(i32.wrap(all.len()))
+    }
+
+    pub fn slot(mut self, bag: Bag, at: i32) -> Stack? {
+        self.asked += 1
+        if let i = self.shown_at(bag) { return self.shown[i].slot(at) }
+        let all = self.slots_of(bag) else return none
+        return if usize.wrap(at) < all.len() { all[usize.wrap(at)].copy() } else { none }
+    }
+
+    pub fn slots(mut self, bag: Bag) -> List<Stack?> {
+        self.asked += 1
+        if let i = self.shown_at(bag) { return self.shown[i].slots() }
+        return self.slots_of(bag) ?? []
+    }
+
+    /// The player at a villager's menu.
+    pub fn customer(self, villager: Uuid) -> Uuid? {
+        for (_, info) in self.menus {
+            if info.entity == some(villager) and info.menu == "minecraft:merchant" {
+                return self.at_villager
+            }
+        }
+        return none
+    }
+
+    /// Opens a villager's menu for a player. Whether it did.
+    pub fn trade_with(mut self, who: Uuid, villager: Uuid) -> bool {
+        self.menus_opened += 1
+        self.at_villager = some(who)
+        self.menus.insert(who.text(), MenuInfo { number: self.menus_opened, menu: "minecraft:merchant", size: 3, entity: some(villager), offers: [] })
+        self.done.push("trade {who.text()} {villager.text()}")
+        return true
+    }
+
+    /// Changes what a plugin's merchant sells to a player at it, who only sees it if `show`.
+    pub fn sell(mut self, who: Uuid, offers: List<Tag>, show: bool) {
+        if let info = mut self.menus.find(who.text()) {
+            info.offers = offers.copy()
+        }
+        self.done.push("sell {who.text()} {offers.len()} {show}")
+    }
+
+    /// What the plugin put in a slot of a player's last in this call, where nothing can have changed it since:
+    /// the server is asked otherwise. A change to what's on an item in a slot looks whether it's still there,
+    /// and one with a hundred enchantments takes long to read. Here nothing is kept, as tests change slots too.
+    pub fn last_put(_self: BagHost, _bag: Bag, _at: i32) -> Shared<Stack>? {
+        return none
+    }
+
+    /// The same as `put`, with nothing for an empty one.
+    pub fn put_shared(mut self, bag: Bag, at: i32, stack: Shared<Stack>) {
+        self.put(bag, at, if stack.value.is_empty() { none } else { some(stack.value.copy()) })
+    }
+
+    pub fn put(mut self, bag: Bag, at: i32, stack: Stack?) {
+        if let i = self.shown_at(bag) {
+            self.shown[i].put(at, stack)
+            return
+        }
+        if let QuietMenu(who) = bag {
+            self.done.push("quietly")
+            self.put(Bag.Menu(who), at, stack)
+            return
+        }
+        if let QuietGear(who) = bag {
+            self.done.push("quietly")
+            self.put(Bag.Gear(who), at, stack)
+            return
+        }
+        let had = self.slots_of(bag) else return
+        var all = had
+        if usize.wrap(at) >= all.len() {
+            return
+        }
+        all[usize.wrap(at)] = stack.copy()
+        if let (a, b) = self.halves_of(bag) {
+            let middle = all.len() / 2
+            self.held.insert(a, all[..middle].copy())
+            self.held.insert(b, all[middle..].copy())
+        } else {
+            self.held.insert(key_of(bag), all)
+        }
+        self.done.push("{key_of(bag)} {at} {shown(stack)}")
+    }
+
+    /// The menu a player has open, or `none` for someone who isn't there.
+    pub fn menu(self, who: Uuid) -> MenuInfo? {
+        if self.hides_menus {
+            return none
+        }
+        let last = self.last_ids.get(who.text()) ?? 0
+        if let m = self.menus.find(who.text()) {
+            var there = m.copy()
+            there.last_id = last
+            return some(there)
+        }
+        return some(MenuInfo { number: 0, menu: "inventory", size: 5, last_id: last })
+    }
+
+    // The number a player's client gets for the next menu.
+    fn next_id(mut self, who: Uuid) -> i32 {
+        let next = (self.last_ids.get(who.text()) ?? 0) % 100 + 1
+        self.last_ids.insert(who.text(), next)
+        return next
+    }
+
+    /// What was in a menu as it closed, by the number its event has for it.
+    pub fn closed_with(self, inventory: u64) -> List<Stack?> {
+        return if let all = self.shut.find(inventory) { all.copy() } else { [] }
+    }
+
+    /// Opens a menu of the type `menu` over the slots of `bag`, and gives its number, or 0 if it can't.
+    /// A plugin's own container starts with `slots`, unless someone has it open already.
+    pub fn open(mut self, who: Uuid, bag: Bag, menu: String, title: String, slots: List<Stack?>) -> i64 {
+        self.menus_opened += 1
+        let id = self.next_id(who)
+        var info = MenuInfo { number: self.menus_opened, id, menu: menu.copy(), title: title.copy(), size: i32.wrap(slots.len()) }
+        if let Container(number) = bag {
+            info.container = number
+            if not self.held.contains(key_of(bag)) {
+                self.held.insert(key_of(bag), slots.copy())
+            }
+        }
+        self.menus.insert(who.text(), info)
+        self.done.push("open {who.text()} {menu} {title} {key_of(bag)}")
+        return self.menus_opened
+    }
+
+    /// Opens one of the server's own menus, and gives its number, or 0 if it can't.
+    pub fn open_station(mut self, who: Uuid, station: Station) -> i64 {
+        self.menus_opened += 1
+        let size = i32.wrap(station.slots.len().max(1))
+        if station.id != 0 {
+            self.last_ids.insert(who.text(), station.id - 1)
+        }
+        let id = self.next_id(who)
+        self.menus.insert(who.text(), MenuInfo { number: self.menus_opened, id, menu: station.menu.copy(), title: station.title.copy() ?? "\"\"", size, block: station.block.copy(), entity: station.entity, offers: station.offers.copy() ?? [] })
+        var slots = station.slots.copy()
+        slots.extend(empty(37))
+        self.held.insert("menu {who.text()}", slots)
+        let at = if let (_, x, y, z) = station.block.copy() { " at {x} {y} {z}" } else { String() }
+        self.done.push("station {who.text()} {station.menu}{at}{if station.strict { " near" } else { "" }}{if station.title == none { "" } else { " titled" }}{if station.keep { " kept" } else { "" }}")
+        return self.menus_opened
+    }
+
+    /// What's on a player's cursor.
+    pub fn cursor(mut self, who: Uuid) -> Stack? {
+        let all = self.slots(Bag.Menu(who))
+        return if all.is_empty() { none } else { all[all.len() - 1].copy() }
+    }
+
+    pub fn set_cursor(mut self, who: Uuid, stack: Stack?) {
+        let last = self.slots(Bag.Menu(who)).len()
+        if last > 0 {
+            self.put(Bag.Menu(who), i32.wrap(last - 1), stack)
+        }
+    }
+
+    /// Changes one of a menu's numbers, such as how far a furnace's arrow is.
+    pub fn set_property(mut self, who: Uuid, which: i32, value: i32) {
+        self.numbers.insert("{who.text()} {which}", value)
+        self.done.push("property {who.text()} {which} {value}")
+    }
+
+    pub fn property(self, who: Uuid, which: i32) -> i32 {
+        return self.numbers.get("{who.text()} {which}") ?? 0
+    }
+
+    /// Has a player drop an item that isn't in their inventory, and gives its entity.
+    pub fn toss(mut self, who: Uuid, stack: Stack, randomly: bool) -> Uuid? {
+        self.done.push("toss {who.text()} {shown(some(stack.copy()))} {randomly}")
+        return none
+    }
+
+    /// Closes the menu they have open, or their own inventory with none.
+    pub fn close(mut self, who: Uuid) {
+        _ = self.menus.remove(who.text())
+        self.done.push("close {who.text()}")
+    }
+
+    /// Closes it too, but their client isn't told, and shows it until another opens or `close`.
+    pub fn leave(mut self, who: Uuid) {
+        if self.menus.remove(who.text()) != none {
+            self.done.push("leave {who.text()}")
+        }
+    }
+
+    /// The title of the menu they have open.
+    pub fn retitle(mut self, who: Uuid, title: String) {
+        if let m = mut self.menus.find(who.text()) {
+            m.title = title.copy()
+        }
+        self.done.push("title {who.text()} {title}")
+    }
+
+    /// Sends a player their menu again.
+    pub fn resend(mut self, who: Uuid) {
+        self.done.push("resend {who.text()}")
+    }
+
+    /// What a plugin's container has now, if it changed since this was last asked, or `none`.
+    pub fn changes(mut self, number: i64) -> List<Stack?>? {
+        if not self.changed.contains(number) {
+            return none
+        }
+        self.changed.remove(number)
+        return self.slots_of(Bag.Container(number))
+    }
+
+    /// Who has a bag open.
+    pub fn viewers(self, bag: Bag) -> List<Uuid> {
+        let Container(number) = bag else return []
+        var out: List<Uuid> = []
+        for (who, m) in self.menus {
+            if m.container == number {
+                if let id = read_uuid(who) {
+                    out.push(id)
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn hand(self, who: Uuid) -> i32 {
+        return self.hands.get(who.text()) ?? 0
+    }
+
+    pub fn set_hand(mut self, who: Uuid, slot: i32) {
+        self.hands.insert(who.text(), slot)
+        self.done.push("hand {who.text()} {slot}")
+    }
+
+    /// What plugins keep on something, by each key's whole text.
+    pub fn kept(self, by: Keeper) -> LinkedMap<String, Tag> {
+        let all = self.data.find(name_of(by)) else return LinkedMap()
+        return all.copy()
+    }
+
+    pub fn keep(mut self, by: Keeper, values: LinkedMap<String, Tag>) {
+        self.data.insert(name_of(by), values.copy())
+        self.done.push("keep {name_of(by)} {Tag.Compound(values.copy())}")
+    }
+
+    /// The skin a player who's online is seen with: the texture's value and its signature.
+    pub fn skin(self, who: Uuid) -> (String, String?)? {
+        let s = self.skins.find(who.text()) else return none
+        return some(s.copy())
+    }
+
+    pub fn set_skin(mut self, who: Uuid, to: (String, String?)?) {
+        if let (value, signature) = to {
+            self.skins.insert(who.text(), (value.copy(), signature.copy()))
+            self.done.push("skin {who.text()} {value}")
+        } else {
+            _ = self.skins.remove(who.text())
+            self.done.push("skin {who.text()} none")
+        }
+    }
+
+    /// A stack as a packet to a client has it, or `none` where the server can't write it. The stand-in has
+    /// a stack's count and then its NBT, not what the protocol says.
+    pub fn packed(_self: BagHost, stack: Stack) -> List<u8>? {
+        var out: List<u8> = []
+        let Compound(m) = stack.to_nbt() ?? Tag.End else return some([0])
+        out.push(u8.wrap(stack.count))
+        encode_any(Tag.Compound(m.copy()), mut out)
+        return some(out)
+    }
+
+    /// The stack that a packet has where the bytes begin, `none` for no item, and how many of them it took.
+    /// `none` for both where there's none to be read.
+    pub fn unpacked(_self: BagHost, bytes: List<u8>) -> (Stack?, usize)? {
+        if bytes.is_empty() {
+            return none
+        }
+        if bytes[0] == 0 {
+            return some((none, 1))
+        }
+        var at: usize = 1
+        let ok(tag) = decode_any(bytes, mut at) else return none
+        return some((some(Stack.from_nbt(tag)), at))
+    }
+
+    /// An item as an older version of Minecraft wrote it, as this one has it, or `none` where the
+    /// server can't tell. The stand-in only takes the count's new name.
+    pub fn upgrade(_self: BagHost, item: Tag, _from: i32) -> Tag? {
+        let Compound(old) = item else return none
+        var m = old.copy()
+        if let n = m.remove("Count") {
+            m.insert("count", Tag.Int(i32.wrap(n.as_int() ?? 1)))
+        }
+        return some(Tag.Compound(m))
+    }
+
+    /// A piece of an older world as this version has it, or `none` where the server can't tell. The
+    /// stand-in only writes beside it what was asked.
+    pub fn upgrade_piece(_self: BagHost, kind: String, piece: Tag, from: i32) -> Tag? {
+        let Compound(old) = piece else return none
+        var m = old.copy()
+        if let String(id) = old.find("id") {
+            m.insert("id", Tag.String("{id}_now"))
+        } else if kind == "item_name" or kind == "biome" {
+            return none
+        }
+        m.insert("was", Tag.String("{kind} {from}"))
+        return some(Tag.Compound(m))
+    }
+
+    /// The IDs in a tag of a registry, `block` for one, or `none` if there's no such tag.
+    pub fn tagged(self, registry: String, tag: String) -> List<String>? {
+        let all = self.tags.find("{registry} {tag}") else return none
+        return some(all.copy())
+    }
+
+    /// The whole IDs of what's in a registry, or of its tags, in the server's order. None for one the
+    /// server doesn't have.
+    pub fn registry_names(mut self, registry: String, tags: bool) -> List<String> {
+        self.data_asked += 1
+        var out: List<String> = []
+        if tags {
+            for (key, _) in self.tags {
+                if let (of, tag) = key.split_once(" ") {
+                    if of == registry {
+                        out.push(tag)
+                    }
+                }
+            }
+            out.sort()
+            return out
+        }
+        for (key, _) in self.entries {
+            if let (of, id) = key.split_once(" ") {
+                if of == registry {
+                    out.push(id)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Whether a registry has something with an ID.
+    pub fn has_name(mut self, registry: String, id: String) -> bool {
+        self.asked += 1
+        return self.entries.contains("{registry} {id}")
+    }
+
+    /// An entry as its data pack's file has it, or `none`.
+    pub fn entry(self, registry: String, id: String) -> Tag? {
+        let found = self.entries.find("{registry} {id}") else return none
+        return some(found.copy())
+    }
+
+    /// A field of an entry, or `none`.
+    pub fn entry_field(mut self, registry: String, id: String, name: str) -> Tag? {
+        self.data_asked += 1
+        let all = self.entry(registry, id) else return none
+        return all.get(name)
+    }
+
+    /// Puts an entry in a registry, for a test to set up.
+    pub fn tell(mut self, registry: str, id: str, snbt: str) {
+        self.entries.insert("{registry} {id}", parse_snbt(snbt)!)
+    }
+
+    pub fn is_tagged(mut self, registry: String, tag: String, id: String) -> bool {
+        self.tags_asked += 1
+        let all = self.tagged(registry, tag) else return false
+        return all.contains(id)
+    }
+
+    /// Adds a recipe. Why it can't, or `none`: `there` where there's one with its ID.
+    pub fn add_recipe(mut self, name: String, recipe: Tag) -> String? {
+        if self.recipes.contains(name) or self.mixes.contains(name) {
+            return some("there")
+        }
+        self.recipes.insert(name.copy(), recipe.copy())
+        self.done.push("recipe {name} {recipe}")
+        return none
+    }
+
+    /// Adds a mix for brewing stands, a compound with `input`, `ingredient` and `result`. Why it can't, or
+    /// `none`: `there` where there's one with its ID.
+    pub fn add_mix(mut self, name: String, mix: Tag) -> String? {
+        if self.mixes.contains(name) or self.recipes.contains(name) {
+            return some("there")
+        }
+        self.mixes.insert(name.copy(), mix.copy())
+        self.done.push("mix {name} {mix}")
+        return none
+    }
+
+    pub fn remove_mix(mut self, name: String) -> bool {
+        if self.mixes.remove(name) == none {
+            return false
+        }
+        self.done.push("no mix {name}")
+        return true
+    }
+
+    pub fn reset_mixes(mut self) {
+        self.mixes.clear()
+        self.done.push("reset mixes")
+    }
+
+    /// Takes a recipe away, one of the server's own too. Whether there was one.
+    pub fn remove_recipe(mut self, name: String) -> bool {
+        if self.recipes.remove(name) == none {
+            // A mix has its ID among the recipes'.
+            return self.remove_mix(name)
+        }
+        self.done.push("no recipe {name}")
+        return true
+    }
+
+    /// Takes every recipe away, or puts the server's own back.
+    pub fn reset_recipes(mut self, empty_all: bool) {
+        self.recipes.clear()
+        self.done.push(if empty_all { "clear recipes" } else { "reset recipes" })
+    }
+
+    /// The recipes' whole IDs, in the order the server tries them.
+    pub fn recipe_names(self) -> List<String> {
+        var out: List<String> = []
+        for (name, _) in self.recipes {
+            out.push(name.copy())
+        }
+        return out
+    }
+
+    pub fn recipe(self, name: String) -> Tag? {
+        if let t = self.recipes.find(name) { return some(t.copy()) }
+        let mix = self.mixes.find(name) else return none
+        let Compound(m) = mix else return none
+        var recipe: LinkedMap<String, Tag> = LinkedMap()
+        recipe.insert("type", Tag.String("minecraft:brewing"))
+        for (place, given) in [("input", "input"), ("reagent", "ingredient")] {
+            var held: LinkedMap<String, Tag> = LinkedMap()
+            held.insert("item", if let t = m.find(given) { t.copy() } else { Tag.End })
+            recipe.insert(String(place), Tag.Compound(held))
+        }
+        recipe.insert("output", if let t = m.find("result") { t.copy() } else { Tag.End })
+        return some(Tag.Compound(recipe))
+    }
+
+    /// What a grid of 9 would make, or `none` for nothing.
+    pub fn match_grid(self, _grid: List<Stack?>) -> Made? {
+        return self.makes.copy()
+    }
+
+    /// The recipes in a player's book, by their whole IDs.
+    pub fn known_recipes(self, who: Uuid) -> List<String> {
+        let all = self.books.find(who.text()) else return []
+        return all.copy()
+    }
+
+    /// Puts recipes in a player's book, or takes them out, and gives how many that changed.
+    pub fn learn_recipes(mut self, who: Uuid, names: List<String>, put_in: bool) -> i32 {
+        var known = self.known_recipes(who)
+        var changed: i32 = 0
+        for name in names {
+            if not self.recipes.contains(name) or known.contains(name) == put_in {
+                continue
+            }
+            changed += 1
+            if put_in {
+                known.push(name.copy())
+            } else {
+                known.retain(|n| n != name)
+            }
+        }
+        self.books.insert(who.text(), known)
+        return changed
+    }
+
+    /// The advancements' whole IDs, in the order the server has them.
+    pub fn advancement_names(self) -> List<String> {
+        var out: List<String> = []
+        for (name, _) in self.advancements {
+            out.push(name.copy())
+        }
+        return out
+    }
+
+    /// What an advancement is, or `none` where there's none with this ID.
+    pub fn advancement(self, id: String) -> Tag? {
+        let t = self.advancements.find(id) else return none
+        return some(t.copy())
+    }
+
+    /// Adds an advancement, which the world keeps with `keep`, from its JSON. Why it can't, or `none`: `there`
+    /// where there's one with its ID.
+    pub fn load_advancement(mut self, id: String, json: String, keep: bool) -> String? {
+        if self.advancements.contains(id) { return some("there") }
+        // JSON is SNBT too, all but `null`.
+        let ok(Compound(given)) = parse_snbt(json) else return some("it isn't an advancement")
+        let Compound(criteria) = given.find("criteria") else return some("it isn't an advancement")
+        var names: List<Tag> = []
+        for (name, _) in criteria { names.push(Tag.String(name.copy())) }
+        if names.is_empty() { return some("it isn't an advancement") }
+        var made: LinkedMap<String, Tag> = LinkedMap()
+        made.insert("name", Tag.String(id.copy()))
+        made.insert("requirements", Tag.List(names.map(|n| Tag.List([n.copy()]))))
+        made.insert("criteria", Tag.List(names))
+        made.insert("root", Tag.String(id.copy()))
+        made.insert("children", Tag.List([]))
+        self.advancements.insert(id.copy(), Tag.Compound(made))
+        if keep { self.kept_advancements.push(id.copy()) }
+        self.done.push("advancement {id} {if keep { "kept " } else { "" }}{json}")
+        return none
+    }
+
+    /// Takes an advancement out of what the world keeps, and gives whether it was there.
+    pub fn unkeep_advancement(mut self, id: String) -> bool {
+        let at = self.kept_advancements.position(|k| k == id) else return false
+        _ = self.kept_advancements.remove(at)
+        return true
+    }
+
+    /// How far a player is with an advancement.
+    pub fn progress(self, who: Uuid, id: String) -> Tag? {
+        let what = self.advancement(id) else return none
+        var had: LinkedMap<String, Tag> = LinkedMap()
+        for name in named_in(what, "criteria") {
+            if let when = self.obtained.find((who.text(), id.copy(), name.copy())) {
+                had.insert(name.copy(), Tag.Long(when))
+            }
+        }
+        var is_done = true
+        if let Compound(parts) = what {
+            if let List(sets) = parts.find("requirements") {
+                for set in sets {
+                    is_done = is_done and names_of(set).any(|n| had.contains(n))
+                }
+            }
+        }
+        var made: LinkedMap<String, Tag> = LinkedMap()
+        made.insert("done", Tag.Byte(if is_done { 1 } else { 0 }))
+        made.insert("criteria", Tag.Compound(had))
+        return some(Tag.Compound(made))
+    }
+
+    /// Grants a player a criterion or takes it back, and gives whether that changed anything.
+    pub fn change_criterion(mut self, who: Uuid, id: String, criterion: String, grant: bool) -> bool {
+        let what = self.advancement(id) else return false
+        let key = (who.text(), id.copy(), criterion.copy())
+        if not named_in(what, "criteria").contains(criterion) or self.obtained.contains(key) == grant {
+            return false
+        }
+        if grant {
+            self.obtained.insert(key, 1766534400000)
+        } else {
+            _ = self.obtained.remove(key)
+        }
+        return true
+    }
+
+    /// A component an item has of its own.
+    pub fn default(mut self, id: String, component: String) -> Tag? {
+        self.defaults_asked += 1
+        let t = self.defaults.find("{id} {component.trim_prefix("minecraft:")}") else return none
+        return some(t.copy())
+    }
+
+    pub fn cooldown(self, who: Uuid, group: String) -> i32 {
+        return self.cooldowns.get("{who.text()} {group}") ?? 0
+    }
+
+    pub fn set_cooldown(mut self, who: Uuid, group: String, ticks: i32) {
+        self.cooldowns.insert("{who.text()} {group}", ticks)
+        self.done.push("cooldown {who.text()} {group} {ticks}")
+    }
+}
+
+fn read_uuid(text: String) -> Uuid? {
+    let hex = text.replace("-", "")
+    if hex.len() != 32 {
+        return none
+    }
+    let high = u64.parse_radix(hex[..16].copy(), 16) else return none
+    let low = u64.parse_radix(hex[16..].copy(), 16) else return none
+    return some(Uuid { most: i64.wrap(high), least: i64.wrap(low) })
+}
+
+fn names_of(t: Tag) -> List<String> {
+    let List(all) = t else return []
+    return all.map(|n| n.as_str() ?? "")
+}
+
+fn named_in(what: Tag, part: str) -> List<String> {
+    let Compound(parts) = what else return []
+    return if let t = parts.find(part) { names_of(t) } else { [] }
+}

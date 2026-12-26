@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `spec` | `bytes` | An NBT compound: `path`, the literal words, the first of which may start with a `/` of its own; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players, `global` for the console too, or `live` for both, run by the plugin's live instance; and `replace`, a bool, to take a name vanilla has, which needs `whole_world`. |
+| `spec` | `bytes` | An NBT compound: `path`, the literal words, the first of which may start with a `/` of its own; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players, `global` for the console too, or `live` for both, run by the plugin's live instance; `replace`, a bool, to take a name vanilla has, and `replace_calcite`, to take one of Calcite's own, which both need `whole_world`; and `namespace`, one of the plugin's data folders in small letters, to go before the name in place of the plugin's ID. |
 
 Result: [`handle:command`](README.md#handles). The command.
 
@@ -63,3 +63,165 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 | `line` | `str` | The command, without the `/`. |
 
 Returns 0 on success.
+
+## command_add
+
+Registers a command, as `command_register` does, once the plugin has loaded. Players have it in the commands they're sent next, by the next tick. If the call faults, it isn't registered. A plugin can have 4096 commands.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.27 | global, server, live | `commands` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `spec` | `bytes` | The command's spec, as `command_register` takes it. |
+
+Result: [`handle:command`](README.md#handles). The command.
+
+## command_remove
+
+Takes back a command the plugin registered. Returns `stale_handle` for one it hasn't got.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.27 | global, server, live | `commands` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `command` | [`handle:command`](README.md#handles) | The command. |
+
+Returns 0 on success.
+
+## player_run_command
+
+Runs a command as a player, with what they may do, at the barrier. It's as if they had typed it, but `command_preprocess` isn't fired. One that signs its message, such as `/msg`, isn't run on a server that enforces signatures. The player has what `player_set_permissions` and the operators' list gave them when it was asked for, also if the same call takes that back.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.27 | region, global, server, live | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `line` | `str` | The command, without the `/`. |
+
+Returns 0 on success.
+
+## command_names
+
+The names of every command there is, the server's own and the plugins', each of a plugin's also after its namespace, as `shop:balance`. A command this call has added is among them.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.27 | region, global, net, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT list of strings, without a `/`.
+
+## command_run_now
+
+Runs a command as the console, an entity or a command block before it returns, after everything the call has done so far, so the next call reads what came of it. It stays done if the call then fails. `command_preprocess` isn't fired. While a command runs, as within a plugin's own or an event it set off, this one goes into that one's queue, as in the game: it runs once the call and what was given before it are over, `later` is `command`, and `known` says whether it's a command they have. With `hears` it doesn't wait for that. If it can't run yet for another reason, it's queued as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to something the command can set off, and the server calls no plugin while another's call is under way; `before`, a command given before it still waits; `packets`, a plugin intercepts what clients are sent; `busy`, the server is in the middle of something; `plugin`, it's another plugin's command; or `native`, the caller is a native plugin. A line that can't be read isn't run, nobody is told, and `fault` says what's wrong with it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.27 | server | `console` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `from` | `bytes` | Who runs it, an NBT compound. Empty is the console. `entity`, a handle, is an entity, and a command block minecart runs it as one. `block`, a position, and `world`, a handle, are a command block. `at`, three doubles, `yaw`, `pitch`, `world` and `level`, 0 to 4, change where the console or an entity runs it and what it may do. With `hears` 1 what it says comes back in `said`, and nobody else is told. |
+| `line` | `str` | The command, without the `/`. |
+
+Result: `bytes`. An NBT compound. `fault` if the line can't be read, the game's own words in English and where in the line, with `known` 1. `later` if it's queued, and with it `known` if that's `command`. Otherwise `known`, whether it's a command they have, `success` and `result`, what came of it, and with `hears` also `said`, a list of text components.
+
+## player_run_command_now
+
+Runs a command as a player, with what they may do, before it returns, as `command_run_now` does for the console. If it can't run yet, it's queued as `player_run_command` queues it, and `later` says why.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.27 | server | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `line` | `str` | The command, without the `/`. |
+
+Result: `bytes`. As for `command_run_now`, without `said`.
+
+## argument_look
+
+Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place it means for whoever asks, and `test` whether a predicate holds for a block or an item. It changes nothing. Whether selectors may be used is the caller's word, `selectors` under `by`: the server doesn't check a permission. The commands guide lists what to ask and what comes back. Returns `bad_argument` for a question or a type there isn't, `stale_handle` for an entity or a world that's gone, `budget_exceeded` for a text of more than 32,767 UTF-16 units or a selector that picks more than 65,536 entities, and `wrong_phase` where the server is in the middle of something and can't look around. A native plugin gets `unsupported` for `find` of a `game_profile`, which may have to wait for Mojang's answer.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.27 | server | `whole_world` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `ask` | `bytes` | What to look at, an NBT compound. |
+
+Result: `bytes`. What it is, an NBT compound.
+
+## command_turn
+
+While a command runs, has its queue call the plugin back once it comes to that, after what was given before: a call for a command whose input has `turn`, the number, and an empty `command`. So a plugin that runs a command of its own keeps to the game's order. False if no command runs, and nothing's done then.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 660 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `number` | `i64` | What the call gets, for the plugin to know it by. |
+
+Result: `bool`. Whether a command runs and has it now.
+
+## command_check
+
+Whether a line could be run: whether whoever would run it has the command its first word names, and what's wrong with the rest, as `command_run_now` would see it. Nothing's run and nobody's told.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 661 | 1.27 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `from` | `bytes` | Who would run it, as for `command_run_now`, or `player`, a handle, for a player. |
+| `line` | `str` | The command, without the `/`. |
+
+Result: `bytes`. An NBT compound: `known`, whether they have it, and `fault`, what's wrong with the line, if it can't be read.

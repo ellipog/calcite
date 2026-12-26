@@ -1,0 +1,705 @@
+/// Checks the ports plugins listen on (CAL-2839, D2950), `async_tcp_listen` in `plugin.async_io` and
+/// `plugin.tcp_listen`: what the operator's `listen` allows, and that an empty one allows nothing;
+/// connections that come, what they send and get, and how they and the port close; a port that's
+/// taken; the limits; a live reload that keeps the port open; and what the log says of it all.
+module test.plugin_ports
+
+import plugin.abi_v1.{
+    AbiHandle, CAP_FILES, CAP_TCP_LISTEN, CtxToken, FN_ASYNC_TCP_LISTEN, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE,
+    STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, check_call,
+}
+import plugin.async_io.{Completion}
+import plugin.capabilities.{Budgets, Policy}
+import plugin.loader.{Notice}
+import plugin.notices.{entries}
+import plugin.service_host.{ServiceHost, World}
+import plugin.tcp_listen.{Came, ListenOn, MAX_CALLERS, MAX_PLUGIN_PORTS, MAX_WAITING, PortNote, Ports, Waiting}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Level}
+import std.env.{os}
+import std.fs.{temp_dir}
+import std.nbt.{Tag, decode_any}
+import std.net.{Conn, Event, Net}
+import java.uuid.{Uuid}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+fn same(got: i32, want: i32, what: str) {
+    if got != want { panic("{what}: got {got}, want {want}") }
+}
+
+struct OneWorld {}
+
+impl World for OneWorld {
+    fn player_uuid(self, handle: u64) -> Uuid? { return none }
+    fn op_level(self, handle: u64) -> i32 { return 0 }
+    fn entity_uuid(self, handle: u64) -> Uuid? { return none }
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? { return none }
+    fn world_name(self, handle: u64) -> String? { return none }
+}
+
+// A port's or a connection's result.
+struct Result {
+    ok: bool = false
+    address: String = String()
+    port: i32 = 0
+    connection: u64 = 0
+    data: List<u8>? = none
+    error: String = String()
+}
+
+fn result_of(bytes: List<u8>) -> Result {
+    var at = 0usize
+    let ok(Tag.Compound(m)) = decode_any(bytes, mut at) else panic("a result is a compound")
+    var r = Result {}
+    for (key, value) in m {
+        match value {
+            Tag.Byte(n) => r.ok = n == 1,
+            Tag.String(s) => if key == "address" { r.address = s.copy() } else { r.error = s.copy() },
+            Tag.Int(n) => r.port = n,
+            Tag.Long(n) => r.connection = u64.wrap(n),
+            Tag.ByteArray(b) => {
+                var data = List<u8>()
+                for x in b { data.push(u8.wrap(x)) }
+                r.data = some(data)
+            },
+            _ => panic("what's {key}?"),
+        }
+    }
+    return r
+}
+
+// A server's plugins with one that listens, and clients on this machine.
+struct Rig {
+    host: ServiceHost
+    tape: Link
+    net: Net
+    ctx: CtxToken
+    events: List<Event> = []
+    // What each client has heard that nobody has asked for yet, and which of them were closed.
+    heard: Map<u32, List<u8>> = Map<u32, List<u8>>()
+    ended: Set<u32> = Set<u32>()
+}
+
+const MASK: u64 = 1u64 << CAP_TCP_LISTEN
+
+fn rig(dir: String) -> Rig {
+    var host = ServiceHost.new(dir.copy(), dir.copy(), 1, false, OneWorld {}, live_services: true)
+    _ = host.add_plugin("web", "{dir}/web", MASK)
+    _ = host.add_plugin("other", "{dir}/other", MASK)
+    let ctx = host.begin("web", SCOPE_GLOBAL, none, false, [])
+    return Rig { host: host, tape: Link.live(Net.new()!), net: Net.new()!, ctx: ctx }
+}
+
+impl Rig {
+    fn listen(mut self, address: String) -> u64 {
+        var op = AbiHandle { raw: 0 }
+        same(self.host.async_tcp_listen(self.ctx, address, 7, mut op), STATUS_OK, "listen")
+        return op.raw
+    }
+
+    fn refused(mut self, address: String, want: i32) {
+        var op = AbiHandle { raw: 0 }
+        same(self.host.async_tcp_listen(self.ctx, address, 7, mut op), want, "listen where it can't")
+    }
+
+    // Takes in what came to the clients.
+    fn look(mut self, millis: i64) {
+        self.net.poll(millis, mut self.events)
+        for e in self.events {
+            let (client, is_end) = match e {
+                Event.Received(c) => (c, false),
+                Event.Closed(c) => (c, true),
+                _ => continue,
+            }
+            var bytes = self.heard.remove(client.id()) ?? List<u8>()
+            _ = self.net.read(client, mut bytes)
+            self.heard.insert(client.id(), bytes)
+            if is_end { self.ended.insert(client.id()) }
+        }
+    }
+
+    fn cut(mut self) -> List<Completion> {
+        self.look(0)
+        let came = self.host.cut(mut self.tape)
+        for c in came {
+            assert(c.callback == 7 and c.plugin == "web")
+            self.host.deliver(c)
+        }
+        return came
+    }
+
+    // The next results, once there are any.
+    fn next(mut self, what: str) -> List<Completion> {
+        for _ in 0..3000 {
+            let came = self.cut()
+            if not came.is_empty() { return came }
+            unsafe { sleep(1000000) }
+        }
+        panic("nothing came: {what}")
+    }
+
+    // The next result of `op`, whichever plugin's it is, as a tick collects.
+    fn ticked(mut self, op: u64, what: str) -> Result {
+        for _ in 0..3000 {
+            self.look(1)
+            for c in self.host.cut(mut self.tape) {
+                assert(c.op == op, "{what}: something else came")
+                return result_of(c.result)
+            }
+        }
+        panic("nothing came: {what}")
+    }
+
+    // What `web` gets in its turn between two ticks, once the server's loop would be woken for it.
+    fn turn(mut self, what: str) -> List<Completion> {
+        for _ in 0..3000 {
+            self.look(1)
+            let whose = self.host.between_news()
+            if whose.is_empty() { continue }
+            assert(whose == ["web"], "{what}: {whose}")
+            let came = self.host.cut(mut self.tape, some("web"))
+            for c in came {
+                assert(c.callback == 7 and c.plugin == "web")
+                self.host.deliver(c)
+            }
+            return came
+        }
+        panic("nothing came: {what}")
+    }
+
+    // The only next result, of `op`.
+    fn one(mut self, op: u64, what: str) -> Result {
+        let came = self.next(what)
+        assert(came.len() == 1 and came[0].op == op, "{what}: {came.len()} results")
+        return result_of(came[0].result)
+    }
+
+    fn opened(mut self, address: String) -> (u64, u16) {
+        let op = self.listen(address)
+        let r = self.one(op, "the port opens")
+        assert(r.ok and r.connection == 0 and r.port > 0, "the port opens: {r.error}")
+        return (op, u16.wrap(r.port))
+    }
+
+    // A client's connection to `port`, taken in: the client's end and the plugin's.
+    fn joined(mut self, listener: u64, port: u16) -> (Conn, u64) {
+        let client = self.net.connect("127.0.0.1", port)!
+        let r = self.one(listener, "a connection comes")
+        assert(r.ok and r.address == "127.0.0.1" and r.port > 0 and r.connection != 0 and r.data == none)
+        return (client, r.connection)
+    }
+
+    // What `client` gets until it has `n` bytes or its connection closes, and whether it did.
+    fn got(mut self, client: Conn, n: usize) -> (List<u8>, bool) {
+        var out = List<u8>()
+        for _ in 0..3000 {
+            self.look(1)
+            if let bytes = self.heard.remove(client.id()) { out.extend(bytes) }
+            if self.ended.contains(client.id()) { return (out, true) }
+            if n > 0 and out.len() >= n { return (out, false) }
+        }
+        return (out, false)
+    }
+
+    fn send(self, client: Conn, data: List<u8>) {
+        self.net.write(client, data)
+        self.net.flush()
+    }
+
+    fn cancel(mut self, op: u64) {
+        same(self.host.async_cancel(self.ctx, AbiHandle { raw: op }), STATUS_OK, "cancel")
+    }
+
+    fn answer(mut self, op: u64, data: List<u8>) -> i32 {
+        return self.host.async_send(self.ctx, AbiHandle { raw: op }, data)
+    }
+
+    fn notes(mut self) -> List<PortNote> {
+        let notes = self.host.io.port_notes.copy()
+        self.host.io.port_notes.clear()
+        return notes
+    }
+}
+
+fn on(text: str) -> ListenOn {
+    return ListenOn.parse(String(text)) ?? panic("{text} names nothing")
+}
+
+fn rules() {
+    for (text, plain) in [("127.0.0.1:8080", "127.0.0.1:8080"), ("localhost:0", "127.0.0.1:0"), ("*:65535", "*:65535"), ("[::1]:80", "[::1]:80"), ("[::]:80", "*:80"), ("0.0.0.0:80", "0.0.0.0:80")] {
+        assert(on(text).to_string() == plain, "{text} is {on(text).to_string()}")
+    }
+    for text in ["", ":8080", "8080", "*", "*:", "*:65536", "*:-1", "*:+80", "example.com:80", "::1:80", "[127.0.0.1]:80", "[*]:80", "127.0.0.1:80 ", "127.0.0:80"] {
+        assert(ListenOn.parse(String(text)) == none, "{text} names nothing")
+    }
+    assert(on("127.0.0.1:1").is_local() and on("127.9.9.9:1").is_local() and on("[::1]:1").is_local())
+    assert(not on("*:1").is_local() and not on("0.0.0.0:1").is_local() and not on("192.168.0.9:1").is_local() and not on("[::2]:1").is_local())
+
+    // Without a rule everything but the ports below 1024, and with an empty one nothing.
+    assert(on("*:1024").is_allowed(none) and on("*:0").is_allowed(none) and not on("*:1023").is_allowed(none) and not on("127.0.0.1:80").is_allowed(none))
+    for text in ["127.0.0.1:8080", "*:8080", "*:0", "[::1]:65535"] { assert(not on(text).is_allowed(some([])), "an empty listen allows {text}") }
+    let some_of: List<ListenOn>? = some([on("127.0.0.1:8080"), on("0.0.0.0:80"), on("*:9000")])
+    for (text, may) in [("127.0.0.1:8080", true), ("*:8080", false), ("0.0.0.0:8080", false), ("127.0.0.1:8081", false), ("127.0.0.1:80", true), ("0.0.0.0:80", true), ("[::1]:80", false), ("*:80", false), ("*:9000", true), ("[::1]:9000", true), ("*:0", false)] {
+        assert(on(text).is_allowed(some_of) == may, "{text}")
+    }
+
+    // The operator's file. `listen = []` is a rule, and no `listen` is none.
+    let file = "[plugins.web]\nlisten = [\"localhost:8080\", \"*:80\"]\n[plugins.shut]\ngrant = [\"tcp_listen\"]\nlisten = []\n[plugins.free]\ngrant = [\"tcp_listen\"]"
+    let policy = Policy.parse(file, ["web"], Budgets {}, true)!
+    assert(policy.listen("web") == some([on("127.0.0.1:8080"), on("*:80")]))
+    assert(policy.listen("shut") == some(List<ListenOn>()), "an empty listen is a rule")
+    assert(policy.listen("free") == none and policy.listen("another") == none)
+    // In strict mode only a grant by name gives it, not `listen`, and not being trusted.
+    assert(policy.decide("web", ["tcp_listen"]).granted == 0 and policy.decide("another", ["tcp_listen"]).granted == 0)
+    assert(policy.decide("free", ["tcp_listen"]).granted == MASK)
+    let lax = Policy.parse("[plugins.no]\ndeny = [\"tcp_listen\"]", [], Budgets {})!
+    assert(lax.decide("web", ["tcp_listen"]).granted == MASK and lax.decide("web", ["tcp_listen"]).auto_elevated == ["tcp_listen"] and lax.decide("no", ["tcp_listen"]).granted == 0)
+    for bad in ["listen = \"*:80\"", "listen = [80]", "listen = [\"example.com:80\"]", "listen = [\"\"]", "listen = true"] {
+        if let ok(_) = Policy.parse("[plugins.web]\n{bad}", [], Budgets {}) { panic("{bad} reads") }
+    }
+}
+
+fn who_may(dir: String) {
+    // Nothing comes from outside while the server records what does, or replays it.
+    for replay in [false, true] {
+        var host = ServiceHost.new(dir.copy(), dir.copy(), 1, replay, OneWorld {}, live_services: replay)
+        _ = host.add_plugin("web", "{dir}/web", MASK)
+        let ctx = host.begin("web", SCOPE_GLOBAL, none, false, [])
+        var op = AbiHandle { raw: 0 }
+        same(host.async_tcp_listen(ctx, "127.0.0.1:0", 7, mut op), STATUS_DENIED, "listen in a recording or replay")
+        assert(host.io.in_flight() == 0 and host.io.port_notes.is_empty())
+        _ = host.end(ctx)
+        host.stop()
+    }
+    var r = rig(dir)
+    let without = r.host.add_plugin("files", "{dir}/files", 1u64 << CAP_FILES)
+    assert(without == none)
+    let ctx = r.host.begin("files", SCOPE_GLOBAL, none, false, [])
+    same(check_call(FN_ASYNC_TCP_LISTEN, ctx, r.host.invocation(ctx)!), STATUS_MISSING_CAPABILITY, "without the capability")
+    same(check_call(FN_ASYNC_TCP_LISTEN, r.ctx, r.host.invocation(r.ctx)!), STATUS_OK, "with it")
+    _ = r.host.end(ctx)
+    for bad in ["", "127.0.0.1", "example.com:8080", "127.0.0.1:65536"] { r.refused(String(bad), STATUS_BAD_ARGUMENT) }
+    assert(r.notes().is_empty())
+
+    // A port below 1024 needs the operator, who is told once.
+    r.refused("127.0.0.1:443", STATUS_DENIED)
+    r.refused("localhost:443", STATUS_DENIED)
+    let notes = r.notes()
+    assert(notes.len() == 1)
+    if let PortNote.Refused(plugin, what) = notes[0] { assert(plugin == "web" and what == on("127.0.0.1:443")) } else { panic("not a refusal") }
+
+    // An empty `listen` is none at all, and without one it's any again.
+    r.host.io.set_listen("web", some([]))
+    r.refused("127.0.0.1:0", STATUS_DENIED)
+    r.refused("*:0", STATUS_DENIED)
+    r.refused("127.0.0.1:18080", STATUS_DENIED)
+    assert(r.host.io.in_flight() == 0 and r.notes().len() == 3)
+    r.host.io.set_listen("web", some([on("127.0.0.1:0")]))
+    r.refused("*:0", STATUS_DENIED)
+    let (first, _) = r.opened("127.0.0.1:0")
+    r.host.io.set_listen("web", none)
+    let (second, port) = r.opened("*:0")
+    r.cancel(first)
+    r.cancel(second)
+    var told = List<String>()
+    for note in r.notes() {
+        if let PortNote.Opened(plugin, what, got, listed) = note {
+            assert(plugin == "web" and (listed or got == port))
+            told.push("{what.to_string()} {listed}")
+        }
+    }
+    assert(told == ["127.0.0.1:0 true", "*:0 false"], "{told}")
+    assert(r.host.io.in_flight() == 0)
+    r.host.stop()
+}
+
+fn connections(dir: String) {
+    var r = rig(dir)
+    let (listener, port) = r.opened("127.0.0.1:0")
+    // A port is no socket to send on, and none of another plugin's.
+    same(r.answer(listener, [1]), STATUS_BAD_HANDLE, "send on a port")
+    let other = r.host.begin("other", SCOPE_GLOBAL, none, false, [])
+    same(r.host.async_cancel(other, AbiHandle { raw: listener }), STATUS_NOT_FOUND, "another plugin's port")
+
+    // What a client sends at once comes in the same cut as the connection, after it.
+    let quick = r.net.connect("127.0.0.1", port)!
+    r.send(quick, "GET /".to_bytes())
+    unsafe { sleep(30000000) }
+    let came = r.next("a connection that has sent something")
+    assert(came.len() == 2 and came[0].op == listener, "{came.len()} results")
+    let first = result_of(came[0].result).connection
+    assert(came[1].op == first and result_of(came[1].result).data == some("GET /".to_bytes()))
+    same(r.host.async_send(other, AbiHandle { raw: first }, [1]), STATUS_NOT_FOUND, "another plugin's connection")
+    _ = r.host.end(other)
+
+    // Both ways, with a second one beside it.
+    let (second, there) = r.joined(listener, port)
+    r.send(second, [1, 2, 3])
+    assert(r.one(there, "bytes").data == some([1u8, 2, 3]))
+    same(r.answer(there, [4, 5]), STATUS_OK, "answer")
+    assert(r.got(second, 2) == ([4u8, 5], false))
+    same(r.answer(first, "HTTP/1.1 200 OK".to_bytes()), STATUS_OK, "answer the first")
+    // Closed at once, and the client still gets all of it.
+    r.cancel(first)
+    assert(r.got(quick, 0) == ("HTTP/1.1 200 OK".to_bytes(), true), "an answer goes before the end")
+    same(r.answer(first, [1]), STATUS_STALE_HANDLE, "a closed connection")
+
+    // The client closes: what it sent, then the end.
+    r.send(second, [9])
+    r.net.close(second)
+    var ended = false
+    var last = List<u8>()
+    while not ended {
+        for c in r.next("the end") {
+            let got = result_of(c.result)
+            assert(c.op == there and not ended)
+            if let d = got.data { last.extend(d) } else {
+                assert(not got.ok and got.error == "closed")
+                ended = true
+            }
+        }
+    }
+    assert(last == [9u8])
+    _ = r.cut()
+    same(r.answer(there, [1]), STATUS_STALE_HANDLE, "one that ended")
+
+    // One that comes as the plugin closes its port, and that the plugin so never hears of, closes with it.
+    let (brief, brief_port) = r.opened("127.0.0.1:0")
+    let unheard = r.net.connect("127.0.0.1", brief_port)!
+    var none_heard = false
+    for _ in 0..3000 {
+        r.look(0)
+        if not r.host.cut(mut r.tape).is_empty() {
+            none_heard = true
+            break
+        }
+        unsafe { sleep(1000000) }
+    }
+    assert(none_heard)
+    r.cancel(brief)
+    assert(r.got(unheard, 0).1, "nobody else could close it")
+    assert(r.host.io.in_flight() == 1, "only the first port is left")
+
+    // Something big, in pieces, both ways.
+    let (big, big_there) = r.joined(listener, port)
+    var data = List<u8>()
+    for i in 0..9000000usize { data.push(u8.wrap(i * 7 + i / 251)) }
+    r.send(big, data)
+    var arrived = List<u8>()
+    while arrived.len() < data.len() {
+        for c in r.next("a piece of something big") {
+            assert(c.op == big_there)
+            arrived.extend(result_of(c.result).data ?? panic("it ended early"))
+        }
+    }
+    assert(arrived == data)
+    // One that sends faster than the client reads is told to wait.
+    var sent = 0usize
+    var waited = 0
+    var back = List<u8>()
+    while sent < data.len() {
+        let end = data.len().min(sent + 1048576)
+        let status = r.answer(big_there, data[sent..end].copy())
+        if status == STATUS_OK {
+            sent = end
+        } else {
+            same(status, STATUS_DENIED, "too much at once")
+            same(r.answer(big_there, []), STATUS_DENIED, "even nothing")
+            waited += 1
+            r.look(1)
+            if let bytes = r.heard.remove(big.id()) { back.extend(bytes) }
+            assert(r.cut().is_empty())
+        }
+    }
+    if back.len() < data.len() {
+        let (rest, _) = r.got(big, data.len() - back.len())
+        back.extend(rest)
+    }
+    assert(back == data and waited > 0, "{waited} waits")
+
+    // The port closes, and the connection that's open stays, as in Java. The port is free at once.
+    r.cancel(listener)
+    r.send(big, [42])
+    assert(r.one(big_there, "after the port closed").data == some([42u8]))
+    let gone = r.net.connect("127.0.0.1", port)!
+    assert(r.got(gone, 0) == (List<u8>(), true), "nobody listens there now")
+    let (again, same_port) = r.opened("127.0.0.1:{port}")
+    assert(same_port == port and again != listener)
+    let (late, late_there) = r.joined(again, port)
+
+    // Someone else's port.
+    let taken = r.listen("127.0.0.1:{port}")
+    let why = r.one(taken, "a port that's taken")
+    assert(not why.ok and why.error == "Address already in use", "{why.error}")
+    _ = r.cut()
+
+    // With its plugin goes everything.
+    _ = r.host.end(r.ctx)
+    r.host.remove_plugin("web")
+    assert(r.host.io.in_flight() == 0)
+    assert(r.got(late, 0).1 and late_there != 0, "the connection closes")
+    let after = r.net.connect("127.0.0.1", port)!
+    assert(r.got(after, 0).1, "and the port")
+    r.host.stop()
+}
+
+fn limits(dir: String) {
+    var r = rig(dir)
+    let (listener, port) = r.opened("127.0.0.1:0")
+    for _ in 1..MAX_PLUGIN_PORTS { _ = r.opened("127.0.0.1:0") }
+    let over = r.listen("127.0.0.1:0")
+    let why = r.one(over, "a port too many")
+    assert(not why.ok and why.error == "a plugin can listen on {MAX_PLUGIN_PORTS} ports at most", "{why.error}")
+
+    // Connections past the most wait, with what they sent, until one closes. They don't use up what the
+    // plugin may start itself.
+    var clients = List<Conn>()
+    for i in 0..MAX_CALLERS + 3 {
+        let c = r.net.connect("127.0.0.1", port)!
+        r.send(c, [u8.wrap(i)])
+        clients.push(c)
+        r.look(0)
+    }
+    var open = List<u64>()
+    var bytes = 0usize
+    while open.len() < MAX_CALLERS or bytes < MAX_CALLERS {
+        for c in r.next("the connections") {
+            let got = result_of(c.result)
+            if c.op == listener { open.push(got.connection) } else { bytes += 1 }
+        }
+    }
+    for _ in 0..20 {
+        assert(r.cut().is_empty(), "no more than {MAX_CALLERS}")
+        unsafe { sleep(2000000) }
+    }
+    r.cancel(open[0])
+    let next = r.next("one that waited")
+    assert(next.len() == 2 and next[0].op == listener and result_of(next[1].result).data != none)
+
+    // A call that waits gets the next as soon as there's room, though nobody new has come.
+    r.cancel(open[1])
+    let began = unsafe { Instant.now() }
+    let (at, came, _) = r.host.io.await_one("web", 60000000000) ?? panic("nobody, though there's room")
+    r.host.io.take_awaited("web", at, came, false)
+    let took = unsafe { Instant.now() }.secs_since(began)
+    assert(at == listener and result_of(came).connection != 0 and took < 20.0, "after {took} s")
+    r.host.stop()
+}
+
+// A live reload: the new version asks for the same port while the old one still has it.
+fn reloads(dir: String) {
+    var r = rig(dir)
+    let (listener, port) = r.opened("127.0.0.1:0")
+    r.cancel(listener)
+    let address = "127.0.0.1:{port}"
+    let (old, _) = r.opened(address)
+    let (client, there) = r.joined(old, port)
+    _ = r.notes()
+
+    // The new one fails to load: the old one's port and connection go on.
+    let failed = r.host.set_aside("web")!
+    r.ctx = r.host.begin("web", SCOPE_GLOBAL, none, true, [])
+    _ = r.listen(address)
+    r.host.put_back("web", failed)
+    r.ctx = r.host.begin("web", SCOPE_GLOBAL, none, false, [])
+    r.send(client, [1])
+    assert(r.one(there, "after a reload that failed").data == some([1u8]))
+    let (second, _) = r.joined(old, port)
+
+    // The new one takes over: the port was never closed, what waited there is its own, and the old
+    // one's connections close.
+    let aside = r.host.set_aside("web")!
+    r.ctx = r.host.begin("web", SCOPE_GLOBAL, none, true, [])
+    let new = r.listen(address)
+    let waiting = r.net.connect("127.0.0.1", port)!
+    r.send(waiting, [2])
+    assert(r.cut().is_empty())
+    r.host.let_go("web", aside)
+    r.ctx = r.host.begin("web", SCOPE_GLOBAL, none, false, [])
+    var taken = 0u64
+    var ready = false
+    var data = List<u8>()
+    while data.is_empty() {
+        for c in r.next("the new version's port") {
+            let got = result_of(c.result)
+            if c.op != new {
+                assert(c.op == taken)
+                data.extend(got.data ?? panic("it ended"))
+            } else if got.connection != 0 {
+                assert(ready)
+                taken = got.connection
+            } else {
+                assert(got.ok and got.port == i32(port), "{got.error}")
+                ready = true
+            }
+        }
+    }
+    assert(data == [2u8])
+    assert(r.got(client, 0).1 and r.got(second, 0).1, "the old version's connections close")
+    assert(r.notes().is_empty(), "the port was open before")
+    same(r.answer(taken, [3]), STATUS_OK, "the new version answers")
+    assert(r.got(waiting, 1) == ([3u8], false))
+    r.host.stop()
+}
+
+// A call that waits, `async_wait`, gets a port's results too.
+fn waits(dir: String) {
+    var r = rig(dir)
+    let listener = r.listen("127.0.0.1:0")
+    let (op, bound, ends) = r.host.io.await_one("web", 3000000000) ?? panic("no port")
+    r.host.io.take_awaited("web", op, bound, ends)
+    assert(op == listener and not ends)
+    let client = r.net.connect("127.0.0.1", u16.wrap(result_of(bound).port))!
+    r.send(client, [5])
+    let (at, came, _) = r.host.io.await_one("web", 3000000000) ?? panic("no connection")
+    r.host.io.take_awaited("web", at, came, false)
+    let there = result_of(came).connection
+    assert(at == listener and there != 0)
+    // The client's bytes go once it has seen that it's connected.
+    for _ in 0..20 { r.look(5) }
+    let (from, sent, _) = r.host.io.await_one("web", 3000000000) ?? panic("no bytes")
+    r.host.io.take_awaited("web", from, sent, false)
+    assert(from == there and result_of(sent).data == some([5u8]))
+    r.cancel(listener)
+    r.host.stop()
+}
+
+// A plugin called between two ticks (D2960) gets there what comes to its port while that has a connection: whoever
+// else comes, their bytes and their end. A port of a plugin that isn't tells nobody.
+fn between(dir: String) {
+    var r = rig(dir)
+    r.host.call_between("web")
+    r.host.wake_on(r.net.waker()!)
+    let (listener, port) = r.opened("127.0.0.1:0")
+    // A port with nobody connected is looked at as a tick collects.
+    let (first, there) = r.joined(listener, port)
+    let second = r.net.connect("127.0.0.1", port)!
+    let came = r.turn("somebody else comes")
+    let end = result_of(came[0].result).connection
+    assert(came.len() == 1 and came[0].op == listener and end != 0 and end != there)
+    r.send(second, [5])
+    let sent = r.turn("their bytes")
+    assert(sent.len() == 1 and sent[0].op == end and result_of(sent[0].result).data == some([5u8]))
+
+    let ctx = r.host.begin("other", SCOPE_GLOBAL, none, false, [])
+    var op = AbiHandle { raw: 0 }
+    same(r.host.async_tcp_listen(ctx, "127.0.0.1:0", 7, mut op), STATUS_OK, "the other listens")
+    let at = u16.wrap(r.ticked(op.raw, "the other's port opens").port)
+    _ = r.net.connect("127.0.0.1", at)!
+    let third = r.ticked(op.raw, "somebody comes to it").connection
+    _ = r.net.connect("127.0.0.1", at)!
+    for _ in 0..200 {
+        r.look(1)
+        assert(r.host.between_news().is_empty(), "the other's port tells nobody")
+    }
+    // Whoever came there is taken in with this turn, and stays for the tick.
+    r.send(first, [6])
+    let more = r.turn("more bytes")
+    assert(more.len() == 1 and more[0].op == there and result_of(more[0].result).data == some([6u8]))
+    let fourth = r.ticked(op.raw, "somebody else at the other's port").connection
+    assert(third != 0 and fourth != 0 and third != fourth)
+
+    r.net.close(second)
+    let gone = r.turn("their end")
+    assert(gone.len() == 1 and gone[0].op == end)
+    r.host.stop()
+}
+
+// What the IO thread goes by. One that waits for want of room isn't news a second time.
+fn news() {
+    var ports = Ports {}
+    var came = List<Came>()
+    assert(not ports.is_open() and not ports.is_busy() and not ports.has_news)
+    let port = ports.open(1, on("127.0.0.1:0"))!
+    assert(ports.is_open() and not ports.is_busy() and not ports.has_news)
+    let net = Net.new()!
+    let client = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    for _ in 0..3000 {
+        net.poll(1, mut events)
+        ports.poll(mut came)
+        if ports.has_news { break }
+    }
+    var watched = Set<u64>()
+    watched.insert(1)
+    assert(ports.has_news and ports.is_busy() and came.is_empty() and ports.has_news_of(watched) and not ports.has_news_of(Set<u64>()))
+    let first = ports.waiting()
+    assert(first.len() == 1 and first[0].listener == 1 and not ports.has_news)
+    ports.poll(mut came)
+    assert(ports.waiting().len() == 1 and not ports.has_news and not ports.has_news_of(watched), "it still waits, and nobody new has come")
+    ports.admit(first[0].key, 2, mut came)
+    assert(ports.waiting().is_empty() and ports.unsent() == [(2u64, 0usize)] and ports.send(2, [1]) and not ports.send(3, [1]))
+    ports.close(1)
+    assert(not ports.is_open() and ports.is_busy(), "the connection is still there")
+    ports.stop()
+    assert(not ports.is_busy())
+    net.close(client)
+}
+
+// With enough waiting, whoever comes after them waits with the system and isn't turned away, and is taken in
+// as soon as there's room.
+fn backlog() {
+    var ports = Ports {}
+    var came = List<Came>()
+    let port = ports.open(1, on("127.0.0.1:0"))!
+    let net = Net.new()!
+    var events = List<Event>()
+    var ended = 0usize
+    let late = 8usize
+    for _ in 0..MAX_WAITING { _ = net.connect("127.0.0.1", port)! }
+    var first = List<Waiting>()
+    // Both sides go on until as many wait as should, or for a while to see that no more do.
+    for step in 0..3 {
+        let want = if step == 1 and os() == "windows" { MAX_WAITING + late } else { MAX_WAITING }
+        for i in 0..5000 {
+            net.poll(1, mut events)
+            for e in events {
+                if let Event.Closed(_) = e { ended += 1 }
+            }
+            ports.poll(mut came)
+            first = ports.waiting()
+            if first.len() >= want and (step != 1 or i > 100) { break }
+        }
+        assert(first.len() == want, "step {step}: {first.len()} wait")
+        if step == 0 {
+            for _ in 0..late { _ = net.connect("127.0.0.1", port)! }
+        } else if step == 1 {
+            for i in 0..late { ports.admit(first[i].key, 100 + u64(i), mut came) }
+        }
+    }
+    assert(ended == 0 and came.is_empty(), "{ended} were turned away")
+    ports.stop()
+}
+
+fn said() {
+    let every = entries(Notice.Port(PortNote.Opened("web", on("*:8080"), 8080, false)), Locale.En, 60)
+    assert(every.len() == 1 and every[0].level == Level.Warn)
+    for part in ["web", "8080", "every address", "reachable from other machines", "listen = [\"*:8080\"]", "listen = []", "[plugins.web]", "plugins/capabilities.toml"] {
+        assert(every[0].message.contains(part), "{part} in {every[0].message}")
+    }
+    let listed = entries(Notice.Port(PortNote.Opened("web", on("*:8080"), 8080, true)), Locale.En, 60)
+    assert(listed[0].level == Level.Info and listed[0].message.contains("reachable from other machines") and not listed[0].message.contains("capabilities.toml"))
+    let local = entries(Notice.Port(PortNote.Opened("web", on("127.0.0.1:0"), 51234, false)), Locale.En, 60)
+    for part in ["51234", "127.0.0.1", "only this machine", "listen = [\"127.0.0.1:0\"]"] { assert(local[0].message.contains(part), "{part} in {local[0].message}") }
+    assert(local[0].level == Level.Info)
+    let refused = entries(Notice.Port(PortNote.Refused("web", on("0.0.0.0:80"))), Locale.En, 60)
+    assert(refused[0].level == Level.Warn and refused[0].message.contains("may not listen on 0.0.0.0:80") and refused[0].message.contains("capabilities.toml"))
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    rules()
+    news()
+    backlog()
+    said()
+    who_may(dir)
+    connections(dir)
+    limits(dir)
+    reloads(dir)
+    waits(dir)
+    between(dir)
+    println("plugins' ports: rules, notes, connections, limits, reloads, waits and turns between two ticks checked")
+    println("ok")
+}

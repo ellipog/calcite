@@ -15,6 +15,7 @@ import nbt.tag.{Tag}
 import world.block_level.{BlockLevel, update_output_signal}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
+import world.plugin_asks.{WorkAsk, who_tag}
 import world.vibrations.{Carried, EVENT_FREQ_BY_IDX, EVENT_RADIUS_BY_IDX, EntityListener, GE_TAG_ALLAY, GE_TAG_IGNORE_SNEAKING, GE_TAG_SHRIEKER, GE_TAG_VIBRATIONS, GE_TAG_WARDEN, Hearing, LISTENER_CALIBRATED, LISTENER_CATALYST, LISTENER_SENSOR, LISTENER_SHRIEKER, ListenerEntry, MASK_CALIBRATED, MASK_CATALYST, MASK_SENSOR, MASK_SHRIEKER, Vibration, builtin_game_event_index, frequency, notification_radius, redstone_strength}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{Facts, opposite, step_x, step_y, step_z}
@@ -31,7 +32,9 @@ import worldgen.survive.{facing_of}
 /// first where two are as near.
 pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, x: f64, y: f64, z: f64, source: EventSource, state: u32?) ! Thrown {
     let ev_idx = builtin_game_event_index(event)
-    let radius = if ev_idx >= 0 { EVENT_RADIUS_BY_IDX[usize.wrap(ev_idx)] } else { notification_radius(event.copy()) }
+    let usual = if ev_idx >= 0 { EVENT_RADIUS_BY_IDX[usize.wrap(ev_idx)] } else { notification_radius(event.copy()) }
+    let let_go = if level.asks_work(WorkAsk.GameEvent) { level.let_event(event, x, y, z, usual, source) } else { some(usual) }
+    let radius = let_go else return
     let freq = if ev_idx >= 0 { EVENT_FREQ_BY_IDX[usize.wrap(ev_idx)] } else { frequency(event.copy()) }
     let (cx, cy, cz) = (floor(x), floor(y), floor(z))
     let min_cx = (cx - radius) >> 4
@@ -55,6 +58,9 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
     let tag_flags = if not spectator { level.game_event_tag_flags(event, ev_idx) } else { 0u8 }
     let sneaking_ignored = not spectator and source.id >= 0 and source.careful and (tag_flags & GE_TAG_IGNORE_SNEAKING) != 0u8
     let avoids_player = sneaking_ignored and source.player
+    // Whether plugins have a say in what hears it (CAL-2839), who are asked of a shrieker with no
+    // player behind it too.
+    let asks = level.asks_work(WorkAsk.BlockHears)
 
     var wanted_mask = 0u8
     if is_death {
@@ -64,7 +70,7 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
         if (tag_flags & GE_TAG_VIBRATIONS) != 0u8 and (avoids_player or (not dampened and not sneaking_ignored and freq != 0)) {
             wanted_mask = wanted_mask | MASK_SENSOR | MASK_CALIBRATED
         }
-        if not dampened and not sneaking_ignored and source.responsible != none and (tag_flags & GE_TAG_SHRIEKER) != 0u8 {
+        if not dampened and not sneaking_ignored and (source.responsible != none or asks) and (tag_flags & GE_TAG_SHRIEKER) != 0u8 {
             wanted_mask = wanted_mask | MASK_SHRIEKER
         }
     }
@@ -111,7 +117,8 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                         continue
                     }
                     let shrieker = kind == LISTENER_SHRIEKER
-                    if not shrieker and is_place_or_destroy and cx == p.x and cy == p.y and cz == p.z {
+                    let itself = not shrieker and is_place_or_destroy and cx == p.x and cy == p.y and cz == p.z
+                    if itself and not asks {
                         continue
                     }
                     if level.vibration_has_current_at(entry.packed, p.x, p.y, p.z) {
@@ -125,20 +132,28 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                     } else {
                         try level.state(f, p.x, p.y, p.z)
                     }
+                    var hears = not itself
                     if shrieker {
-                        if f.get_bool(sensor, "shrieking") {
-                            continue
+                        if source.responsible == none or f.get_bool(sensor, "shrieking") {
+                            hears = false
                         }
                     } else {
                         if f.sculk_phase_id(sensor) != 0u8 {
-                            continue
+                            hears = false
                         }
                     }
-                    if kind == LISTENER_CALIBRATED {
+                    if hears and kind == LISTENER_CALIBRATED {
                         has_last = false
                         if try calibrated_refuses(f, level, p, sensor, freq) {
-                            continue
+                            hears = false
                         }
+                    }
+                    if asks {
+                        hears = hears_it(mut level, p.x, p.y, p.z, event, source, hears)
+                        has_last = false
+                    }
+                    if not hears {
+                        continue
                     }
                     let (tx, ty, tz) = (f64(p.x) + 0.5, f64(p.y) + 0.5, f64(p.z) + 0.5)
                     if not region_occludes_known {
@@ -200,13 +215,17 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                         if avoids_player and l.warden {
                             level.avoided_vibration(source.id)
                         }
-                    } else if not dampened and not l.deaf and not (l.warden and source.untargetable) {
+                    } else if not dampened and (asks or (not l.deaf and not (l.warden and source.untargetable))) {
                         // `Warden.canTargetEntity` rejects a dying source or an armor stand, also
                         // once it has left the level. A dying player who steps carefully is told
                         // they avoided it first, `isValidVibration`.
-                        var takes = true
+                        var takes = not l.deaf and not (l.warden and source.untargetable)
                         if let liked = l.liked {
-                            takes = liked == (cx, cy, cz)
+                            takes = takes and liked == (cx, cy, cz)
+                        }
+                        if asks {
+                            takes = hears_it(mut level, floor(l.x), floor(l.y), floor(l.z), event, source, takes)
+                            has_last = false
                         }
                         if takes {
                             let (lx, ly, lz) = (floor(l.x), floor(l.y), floor(l.z))
@@ -245,6 +264,16 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
     if applicable and debug_on {
         level.game_event_posted(event, x, y, z)
     }
+}
+
+// Whether plugins have the listener at `x`, `y`, `z` hear the game event `event` of `source`, where it
+// would, or wouldn't, by itself (CAL-2839).
+fn hears_it<L: BlockAccess + BlockLevel>(level: mut L, x: i32, y: i32, z: i32, event: String, source: EventSource, hears: bool) -> bool {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("event"), Tag.Str(event.copy()))
+    fields.insert(String("hears"), Tag.Byte(if hears { 1i8 } else { 0i8 }))
+    if let who = source.uuid { fields.insert(String("actor"), who_tag(who)) }
+    return level.ask_aside(WorkAsk.BlockHears, x, y, z, fields, false).flag("hears", hears)
 }
 
 /// `level.gameEvent(event, pos, Context.of(state))`, or `gameEvent(null, event, pos)` where
@@ -477,9 +506,10 @@ pub fn vibration_data_changed<L: BlockAccess + BlockLevel>(f: Facts, level: mut 
 
 /// `SculkSensorBlockEntity.VibrationUser.onReceiveVibration`'s power for the vibration `v` that
 /// came to the sensor at x, y, z: by the blocks between where it came from and the sensor,
-/// `distanceBetweenInBlocks`, of its radius, 8, or a calibrated sensor's 16.
-pub fn received_power(v: Vibration, x: i32, y: i32, z: i32, calibrated: bool) -> i32 {
+/// `distanceBetweenInBlocks`, of its radius, 8, or a calibrated sensor's 16, or the `reach` a
+/// plugin gave it, over 0 (D2970).
+pub fn received_power(v: Vibration, x: i32, y: i32, z: i32, calibrated: bool, reach: i32) -> i32 {
     let (dx, dy, dz) = (f64(floor(v.x) - x), f64(floor(v.y) - y), f64(floor(v.z) - z))
     let blocks = f32.nearest((dx * dx + dy * dy + dz * dz).sqrt())
-    return redstone_strength(blocks, if calibrated { 16 } else { 8 })
+    return redstone_strength(blocks, if reach > 0 { reach } else if calibrated { 16 } else { 8 })
 }

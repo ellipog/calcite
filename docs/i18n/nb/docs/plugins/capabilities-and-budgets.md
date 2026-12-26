@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) gis alle kjente rettigheter som står i `plugin.toml`, med mindre de står under `deny` i `plugins/capabilities.toml`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 32 rettigheter på forespørsel, mens de andre 23 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 34 rettigheter på forespørsel, mens de andre 25 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,36 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
+I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
 
 En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
+
+### Hvilke porter en plugin kan åpne {#which-ports-a-plugin-may-open}
+
+En plugin med `tcp_listen` kan åpne TCP-porter fra 1024 og oppover, til en egen nettside eller et eget API. Konsollen viser hver port den åpner, på hvilken adresse, og om andre maskiner kan nå den. Med `listen` i `plugins/capabilities.toml` får pluginen bare åpne portene du oppgir:
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+Hver oppføring er en adresse og en port. `127.0.0.1:8100` lar bare programmer på samme maskin koble til. `*:8100` åpner porten på alle adresser, og da kan andre maskiner nå den hvis ikke en brannmur stopper dem. `listen = []` tillater ingen porter. En port under 1024 må alltid stå i listen.
+
+`listen` gir ikke selve rettigheten: Med `require-trusted-plugins=true` trenger pluginen også `tcp_listen` under `grant`. Ber en plugin om en port den ikke får åpne, feiler kallet med `denied`, og konsollen sier hva du må legge til for å tillate den.
+
+### En server med et sertifikat ingen har signert {#a-server-whose-certificate-nobody-signed}
+
+Calcite sjekker sertifikatet til hver server en plugin kobler til med TLS. En database lager ofte sitt eget sertifikat når den installeres, og det har ingen man stoler på signert. På samme maskin eller i et privat nettverk kan en plugin klare seg uten sjekken. For en server et annet sted tillater `certificates` ett sertifikat ved hjelp av SHA-256-summen:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+Du kan la Calcite finne SHA-256-summen for deg. Skriv bare verten, slik pluginen har den i innstillingene sine, og porten: `certificates = ["db.example.net:3306"]`. Da feiler tilkoblingen, og feilmeldingen har hele linjen du kan kopiere. Kontroller først at sertifikatet er serverens eget. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` viser SHA-256-summen på selve serveren.
+
+Etter det godtar pluginen dette sertifikatet fra den verten og porten, og ingen andre. Viser serveren et annet sertifikat en dag, feiler tilkoblingen, og feilmeldingen sier at det er endret. Det kan være et angrep. Tillat det nye først når du har sett på selve serveren at SHA-256-summen stemmer. En plugin kan ikke endre noe av dette selv.
 
 ## Budsjetter {#budgets}
 
@@ -45,18 +72,20 @@ En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsoll
 | En annen plugin kaller en av [tjenestene](services.md#time), eller pluginen håndterer en [hendelse fra en annen plugin](events.md#a-plugins-own-events) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
 | Alle kall til en plugin med en [live-instans](live-instance.md#limits), unntatt kallene i de to radene over, verdensgenerering, rå pakkerammer, `on_load` og `on_unload` | 60 s for hvert kall, utenom tick-budsjettet |
-| `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"` og `"server_stopping"` | 5 s |
+| `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"`, `"server_stopping"` og `"restart_handoff"` | 5 s, eller pluginens `load-budget-ms` |
+| De samme kallene for en plugin med [`hold_tick`](#plugins-that-may-be-slow) | 60 s når serveren starter og stopper, for hver Java-plugin i filen, og høyst 5 minutter. Ved omlasting deler de 15 s, eller mindre, mens spillere er på. |
 
 Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
 
 Serverens tick-frist er uavhengig av pluginens budsjett. Den gjelder ikke for en kommando gitt i konsollen eller over RCON, som kjører selv i en forsinket tick. Hvis fristen stanser et kall før pluginen har brukt opp budsjettet, forkaster verten virkningene som kallet ennå ikke har tatt i bruk. Stansen teller ikke som en feil og deaktiverer ikke pluginen. Ved avspilling stoppes kallet på det registrerte stedet.
 
-Operatøren setter standardverdiene med `plugin-tick-budget-ms` (1 til 1 000) og `plugin-worldgen-budget-ms` (1 til 60 000) i `calcite.properties`. For hver plugin kan du overstyre dem i `plugins/capabilities.toml`, der `tick-budget-ms` kan være opptil 60 000 og `worldgen-budget-ms` opptil 600 000.
+Operatøren setter standardverdiene med `plugin-tick-budget-ms` (1 til 1 000) og `plugin-worldgen-budget-ms` (1 til 60 000) i `calcite.properties`. For hver plugin kan du overstyre dem i `plugins/capabilities.toml`, der `tick-budget-ms` kan være opptil 60 000, og `worldgen-budget-ms` og `load-budget-ms` opptil 600 000.
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -67,6 +96,12 @@ For en protokolloversetter setter `frame-budget-ms` en egen grense for hver innk
 Kode skrevet for Paper holder serveren igjen mens den jobber, og ingenting stopper den. En plugin som er konvertert fra Java, ber derfor om `hold_tick`. Serveren venter da opptil 5 sekunder på kallene dens i en tick, i stedet for å stoppe et kall etter 10 ms, og tickfristen stopper dem heller ikke. En `tick-budget-ms` du gir pluginen ved navn, gjelder i stedet for de 5 sekundene. Alle andre plugins beholder budsjettet de hadde.
 
 Når en slik plugin holder serveren igjen i 50 ms eller mer i én tick, sier loggen hvor lenge og i hvilken håndterer, høyst én gang per 10 sekunder. Et kall som aldri blir ferdig, stoppes etter de 5 sekundene, lenge før `crash-hang-seconds` starter serveren på nytt. Når disse pluginene har holdt en tick igjen i ett sekund til sammen, hoppes de senere kallene deres i den ticken over, som når et budsjett er brukt opp.
+
+En slik plugin har ett minutt på å lastes inn når serveren starter, og ett minutt på å lagre når den stopper. En fil med flere Java-plugins har ett minutt for hver av dem, men høyst 5 minutter. Etter 5 sekunder sier loggen hvilken plugin serveren venter på, og så hvert 15. sekund. Laster du en på nytt mens spillere er på, står alle stille. Derfor deler `on_unload`, `on_load` og `on_reload` 15 sekunder, eller tre femdeler av `crash-hang-seconds` eller `max-tick-time` hvis det er mindre. Er ingen på, deler de ett minutt, eller tre femdeler av `max-tick-time`. En `load-budget-ms` du gir pluginen, gjelder i stedet for minuttet, men gir ikke en omlasting mer enn tiden den deler.
+
+Plugins stopper før verdenene lagres. Hvis containeren eller panelet ditt dreper serveren en stund etter at den ble bedt om å stoppe, slik Docker gjør etter `--stop-timeout`, må du sette den tiden høyere enn det den tregeste pluginen trenger. Ved en [hot restart](../hosting.md) må pluginene i den nye prosessen lastes inn innen `restart-timeout`, ellers fortsetter den gamle serveren.
+
+En slik plugin kan også vente på nettet, en database eller en annen server midt i et kall, med [`async_wait`](async-io.md#the-calls), slik hovedtråden til Paper gjør. Hele serveren står stille imens. Den tiden går ikke av pluginens budsjett. I en tick kan hver plugin vente like lenge som kallene dens kan ta, 5 sekunder, og alle plugins til sammen 15 sekunder med filene og chunkene de venter på, mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. Mens serveren starter, før den første ticken, har hver av dem ett minutt.
 
 Med `require-trusted-plugins=true` må du gi `hold_tick`, eller pluginen må være klarert. Uten den lastes pluginen likevel inn, med de vanlige 10 ms, og konsollen advarer om at den kan slutte å virke.
 
@@ -79,7 +114,11 @@ Et kall til en lagringsplugin om verdenen den har, får minst 10 sekunder i fakt
 ### Slik stoppes et kall {#how-a-call-is-stopped}
 
 - **Native.** Kode bygd med `--plugin` teller ned en kvote ved hvert hopp tilbake i en løkke og hver gang en funksjon starter. Kvoten er 1 000 000 per millisekund i budsjettet. Når kvoten er brukt opp, stopper kallet med en gang. Bruker det for lang tid uten å tømme kvoten, for eksempel hos hosten eller i dvale, stopper det ved neste host-funksjon det kaller, eller kjører ferdig hvis det ikke kaller noen. Begge deler regnes som feil.
-- **WebAssembly.** Kvoten teller instruksjoner, 2 000 000 per millisekund i budsjettet. Dermed stopper en løkke som løper løpsk, ved samme instruksjon på alle maskiner. Motoren sjekker også tiden hvert millisekund og stopper kallet omtrent 1 ms etter at hele budsjettet eller grensen for faktisk tid er overskredet (16 ms på Windows). Bruker kallet mer enn det som var igjen i ticken, gir det feil når det returnerer.
+- **WebAssembly.** Kvoten teller instruksjoner, 2 000 000 per millisekund i budsjettet. Dermed stopper en løkke som løper løpsk, ved samme instruksjon på alle maskiner. Motoren sjekker også tiden hvert millisekund og stopper kallet omtrent 1 ms etter at hele budsjettet eller grensen for faktisk tid er overskredet (16 ms på Windows). Bruker kallet mer enn det som var igjen i ticken, gir det feil når det returnerer. En plugin med [`hold_tick`](#plugins-that-may-be-slow) bruker ingen kvote, for tellingen tar fra en tredel til halvparten av tiden dens. Da er det bare tiden som stopper den, og `sense`-kallene dens i `mob_ai` kjører når det er deres tur, ikke på forhånd i en arbeidstråd. Kvoten gjelder likevel når serveren tar opp inndataene sine (`record-inputs`) eller spiller av en logg.
+
+En plugin som er satt sammen av flere, for eksempel en pakke med konverterte plugins, kan si med `part_running(name)` hvilken av dem som kjører fra det punktet i kallet. Hvis kallet stoppes eller feiler, navngir loggen og rapporten den delen, og delen som brukte mest av tiden til kallet hvis det er en annen.
+
+En plugin som sjekker hvem som får spille, for eksempel en som ber spillerne om et passord, sier fra om det med `guards_logins(name, on)`. Går den av, på grunn av feilene sine eller fordi den sier det selv, får loggen og operatørene vite at ingens innlogging sjekkes, eller hvilken annen plugin som fortsatt gjør det. Uten en proxy som videresender spillere, slipper en server i frakoblet modus da inn hvem som helst under et hvilket som helst navn, og det sier linjen også.
 
 ## Minne {#memory}
 

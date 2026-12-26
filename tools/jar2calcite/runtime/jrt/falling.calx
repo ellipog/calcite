@@ -1,0 +1,109 @@
+module jrt.falling
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, material_state, state_of}
+import jrt.bodies.{AttributeChange, Unborn, merged, place_tags, saved_attribute, tag_of, uuid_tag}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.entities.{info, uuid_of}
+import jrt.entity_host.{change_attribute, kind_attributes}
+import jrt.entity_kinds.{kind_of_class}
+import jrt.enums_bukkit.{constant_name}
+import jrt.game.{need}
+import jrt.ids.{random_uuid}
+import jrt.old_kinds.{from_legacy}
+import jrt.outside.{Place, Uuid}
+import jrt.players.{entity_ref}
+import jrt.traits.{born_with}
+import jrt.vm.{Vm}
+import jrt.world_entities.{facing, place_at, spawn_one}
+import std.nbt.{Tag}
+
+// Blocks that a plugin lets fall, and entities it makes that aren't in the world until it adds them.
+
+// It has fallen for a tick, so it doesn't take the block it's in along.
+fn fall(vm: mut Vm, at: Place, state: i32) -> Ref ! Thrown {
+    let block = block_table(mut vm).value.tag(state)
+    let tag = merged(tag_of("BlockState", block), tag_of("Time", Tag.Int(1)))
+    return try spawn_one(mut vm, "minecraft:falling_block", at, tag, NULL, NULL)
+}
+
+//@ org/bukkit/World.spawnFallingBlock(Lorg/bukkit/Location;Lorg/bukkit/block/data/BlockData;)Lorg/bukkit/entity/FallingBlock;
+pub fn let_fall(vm: mut Vm, this: Ref, at: Ref, data: Ref) -> Ref ! Thrown {
+    let place = try place_at(mut vm, this, at)
+    try need(mut vm, data, "BlockData cannot be null")
+    let state = try state_of(vm, data)
+    return try fall(mut vm, place, state)
+}
+
+/// The number said which kind of a block it was before 1.13. Paper goes by the material alone now.
+//@ org/bukkit/World.spawnFallingBlock(Lorg/bukkit/Location;Lorg/bukkit/Material;B)Lorg/bukkit/entity/FallingBlock;
+pub fn let_material_fall(vm: mut Vm, this: Ref, at: Ref, material: Ref, _data: i8) -> Ref ! Thrown {
+    let place = try place_at(mut vm, this, at)
+    try need(mut vm, material, "Material cannot be null")
+    let now = from_legacy(vm, NULL, material)
+    let state = (try material_state(mut vm, now)) else {
+        let name = try constant_name(vm, material)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Material.{name} must be a block")
+    }
+    return try fall(mut vm, place, state)
+}
+
+//@ org/bukkit/RegionAccessor.createEntity(Lorg/bukkit/Location;Ljava/lang/Class;)Lorg/bukkit/entity/Entity;
+pub fn create_entity(vm: mut Vm, this: Ref, at: Ref, class: Ref) -> Ref ! Thrown {
+    let place = try place_at(mut vm, this, at)
+    try need(mut vm, class, "Entity class cannot be null")
+    let number = vm.peek_i(class, 0)
+    // A hook is only ever thrown.
+    let kind = kind_of_class(number) ?? ""
+    if kind.is_empty() or kind == "minecraft:fishing_bobber" {
+        let name = vm.class_name(number)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot spawn an entity for {name}")
+    }
+    let id = random_uuid(mut vm)
+    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    let (pos, turn) = place_tags(facing(kind, place))
+    let tag = with_health(vm, kind, merged(tag_of("Pos", pos), tag_of("Rotation", turn)))
+    vm.host.unborn.push(Unborn { id: who, kind: kind, world: place.world.copy(), tag: tag })
+    return entity_ref(mut vm, who)
+}
+
+/// What one saves, with the health it has from the start. A plugin that has it take more later on doesn't heal it.
+pub fn with_health(vm: Vm, kind: String, tag: Tag) -> Tag {
+    if tag.get("Health") != none { return tag.copy() }
+    let all = kind_attributes(vm.host, kind)
+    let usual = all.find("minecraft:max_health") else return tag.copy()
+    let most = saved_attribute(tag, "minecraft:max_health", some(usual)) else return tag.copy()
+    return merged(tag, tag_of("Health", Tag.Float(f32.nearest(most.value))))
+}
+
+//@ org/bukkit/RegionAccessor.addEntity(Lorg/bukkit/entity/Entity;)Lorg/bukkit/entity/Entity;
+pub fn add_entity(vm: mut Vm, _this: Ref, entity: Ref) -> Ref ! Thrown {
+    try need(mut vm, entity, "Cannot add null entity")
+    let e = (try info(mut vm, entity)) else return entity
+    let who = try uuid_of(vm, entity)
+    let i = vm.host.unborn.position(|u| u.id == who) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Entity has already been added to a world")
+    let now = vm.host.unborn.swap_remove(i)
+    let tag = merged(now.tag, tag_of("UUID", uuid_tag(who)))
+    let made = try spawn_one(mut vm, now.kind.copy(), e.place, tag, NULL, NULL)
+    born_with(mut vm, who, now.state)
+    give_attributes(mut vm, who, now)
+    return made
+}
+
+// The attributes its kind hasn't, which aren't read from what's saved, given to it once more.
+fn give_attributes(vm: mut Vm, who: Uuid, now: Unborn) {
+    let List(all) = now.tag.get("attributes") ?? Tag.End else return
+    let usual = kind_attributes(vm.host, now.kind)
+    for a in all {
+        let Tag.String(key) = a.get("id") ?? Tag.End else continue
+        if usual.contains(key) {
+            continue
+        }
+        let state = saved_attribute(now.tag, key, none) else continue
+        _ = change_attribute(mut vm.host, who, key, AttributeChange.Register(state.base))
+        _ = change_attribute(mut vm.host, who, key, AttributeChange.Base(state.base))
+        for m in state.modifiers {
+            _ = change_attribute(mut vm.host, who, key, AttributeChange.Add(m.copy(), true))
+        }
+    }
+}

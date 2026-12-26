@@ -1,0 +1,350 @@
+// Minecraft's values of an item's components, and what saves whole stacks, against the stand-in host. What makes
+// the results of Mojang's serialization library is this file's own.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_BUF, DECODER_EXCEPTION, ENCODER_EXCEPTION, ERROR_WORDS, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MATERIAL, MINECRAFT_CUSTOM_DATA, MINECRAFT_DYED_COLOR, MINECRAFT_ENCHANTMENTS, MINECRAFT_LORE, MINECRAFT_POTION_CONTENTS, MINECRAFT_RARITY, MINECRAFT_TOOLTIP, MINECRAFT_UNIT, ENCHANTMENTS_BUILDER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.component.{each}
+import jrt.enchants.{enchantment_key, enchantment_ref}
+import jrt.enums_bukkit.{find_constant}
+import jrt.lists
+import jrt.minecraft_codecs as texts_of
+import jrt.minecraft_item_codecs as codecs
+import jrt.minecraft_item_values as values
+import jrt.minecraft_items as items
+import jrt.minecraft_nbt as nbt
+import jrt.minecraft_nbt_ops as ops
+import jrt.minecraft_registries.{POTIONS, holder_of, thing_in}
+import jrt.minecraft_text as texts
+import jrt.netty.{buffer_with, readable}
+import jrt.object.{box_int, new_table, table_put}
+import jrt.optionals
+import jrt.potions.{effect_ref, potion_key, potion_ref, tag_effect}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag, parse_snbt}
+
+fn main() {
+    var failed: usize = 0
+    // One run tells of all that's wrong in any of them.
+    let parts: List<(str, fn(mut List<String>))> = [
+        ("plain_ones", plain_ones),
+        ("data_of_plugins", data_of_plugins),
+        ("a_lore", a_lore),
+        ("a_tooltip", a_tooltip),
+        ("enchanting", enchanting),
+        ("a_potion", a_potion),
+        ("between_the_two", between_the_two),
+        ("saved_stacks", saved_stacks),
+        ("stacks_in_packets", stacks_in_packets),
+    ]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            failed += 1
+            println("{name}: {f}")
+        }
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("minecraft_item_values: all passed")
+}
+
+fn want(faults: mut List<String>, is: bool, what: String) {
+    if not is {
+        faults.push(what.copy())
+    }
+}
+
+fn raised(vm: Vm, e: Thrown, class: i32) -> bool {
+    return match e {
+        Ex(o) => vm.class_at(o) == class,
+        _ => false,
+    }
+}
+
+fn stack(vm: mut Vm, id: str) -> Ref {
+    return items.around(mut vm, Stack { id: String(id), count: 1 })
+}
+
+fn kind(vm: mut Vm, name: str) -> Ref {
+    return items.component_constant(mut vm, String(name))!
+}
+
+fn saved(vm: Vm, item: Ref, id: str) -> String {
+    let its = items.item_in(vm, item)!
+    return if let tag = its.parts.find("minecraft:{id}") { tag.to_snbt() } else { "nothing" }
+}
+
+fn text(vm: mut Vm, line: str) -> Ref {
+    let it = vm.new_text(String(line))
+    return texts.literal(mut vm, it)!
+}
+
+// A value set and got again, and what the server has of it in between.
+fn put(vm: mut Vm, item: Ref, name: str, value: Ref) -> Ref {
+    let which = kind(mut vm, name)
+    _ = items.set_component(mut vm, item, which, value)!
+    return items.get_component(mut vm, item, which)!
+}
+
+fn plain_ones(faults: mut List<String>) {
+    var vm = start()
+    let sword = stack(mut vm, "minecraft:diamond_sword")
+    let unit = find_constant(mut vm, MINECRAFT_UNIT, "INSTANCE")
+    let held = put(mut vm, sword, "UNBREAKABLE", unit)
+    want(mut faults, held == unit and saved(vm, sword, "unbreakable") == "\{\}", "unbreakable is {saved(vm, sword, "unbreakable")}")
+    let epic = find_constant(mut vm, MINECRAFT_RARITY, "EPIC")
+    want(mut faults, put(mut vm, sword, "RARITY", epic) == epic and saved(vm, sword, "rarity") == "\"epic\"", "its rarity is {saved(vm, sword, "rarity")}")
+    let color = vm.new_object(MINECRAFT_DYED_COLOR)
+    values.new_dyed(mut vm, color, 0x123456)!
+    let dyed = put(mut vm, sword, "DYED_COLOR", color)
+    want(mut faults, values.dye_rgb(vm, dyed)! == 0x123456 and values.is_same_value(vm, dyed, color)! and values.value_hash(vm, dyed)! == values.value_hash(vm, color)!, "its colour is {saved(vm, sword, "dyed_color")}")
+    let which = kind(mut vm, "UNBREAKABLE")
+    let before = items.remove_component(mut vm, sword, which)!
+    want(mut faults, before == unit and not items.has_component(mut vm, sword, which)!, "it's taken off")
+    // Paper's class for it isn't Minecraft's, and the library has none.
+    let food = kind(mut vm, "FOOD")
+    match items.set_component(mut vm, sword, food, unit) {
+        ok(_) => want(mut faults, false, "food has no value yet"),
+        err(e) => want(mut faults, raised(vm, e, UNSUPPORTED_OPERATION_EXCEPTION), "food fails as something else"),
+    }
+}
+
+fn data_of_plugins(faults: mut List<String>) {
+    var vm = start()
+    let tag = nbt.new_tag(mut vm, parse_snbt("\{a:1,b:\{c:\"x\"\}\}")!)!
+    let data = values.data_of(mut vm, tag)!
+    let key = vm.new_text("a")
+    // What a plugin does to its own afterwards isn't in it.
+    nbt.put_int(mut vm, tag, key, 5)!
+    let stone = stack(mut vm, "minecraft:stone")
+    let held = put(mut vm, stone, "CUSTOM_DATA", data)
+    let copied = values.copy_data(mut vm, held)!
+    want(mut faults, nbt.int_or(mut vm, copied, key, 0)! == 1, "it has {saved(vm, stone, "custom_data")}")
+    let none_of_it = values.no_data(mut vm)
+    want(mut faults, values.has_no_data(vm, none_of_it)! and not values.has_no_data(vm, held)! and vm.class_at(held) == MINECRAFT_CUSTOM_DATA, "one of them is empty")
+    want(mut faults, not values.is_same_value(vm, held, none_of_it)!, "they aren't the same")
+}
+
+fn a_lore(faults: mut List<String>) {
+    var vm = start()
+    let one = text(mut vm, "one")
+    let two = text(mut vm, "two")
+    let lines = vm.new_list([one, two])
+    let lore = vm.new_object(MINECRAFT_LORE)
+    values.new_lore(mut vm, lore, lines)!
+    let stone = stack(mut vm, "minecraft:stone")
+    let held = put(mut vm, stone, "LORE", lore)
+    let had = values.lore_lines(mut vm, held)!
+    let all = each(mut vm, had)!
+    want(mut faults, all.len() == 2, "it has {all.len()} lines")
+    let said = texts.get_string(mut vm, all[1])!
+    want(mut faults, vm.text(said)! == "two", "the second says {vm.text(said)!}")
+    let looks = values.styled_lines(mut vm, held)!
+    let styled = each(mut vm, looks)!
+    let first = texts.text_tag(vm, styled[0])!.to_snbt()
+    want(mut faults, first.contains("dark_purple") and first.contains("italic") and first.contains("one"), "a line looks like {first}")
+    let given = vm.new_object(MINECRAFT_LORE)
+    values.new_styled_lore(mut vm, given, lines, had)!
+    want(mut faults, values.styled_lines(mut vm, given)! == had, "the plugin's own looks are kept")
+    var many: List<Ref> = []
+    for _ in 0..257 {
+        many.push(one)
+    }
+    let long = vm.new_list(many)
+    match values.new_lore(mut vm, given, long) {
+        ok => want(mut faults, false, "257 lines are too many"),
+        err(e) => want(mut faults, raised(vm, e, ILLEGAL_ARGUMENT_EXCEPTION), "too many lines fail as something else"),
+    }
+    let empty = values.no_lore(mut vm)
+    let nothing = values.lore_lines(mut vm, empty)!
+    want(mut faults, each(mut vm, nothing)!.is_empty(), "the empty one has none")
+}
+
+fn a_tooltip(faults: mut List<String>) {
+    var vm = start()
+    let lore = kind(mut vm, "LORE")
+    let hidden = new_table(mut vm, LINKED_HASH_SET, true)
+    _ = table_put(mut vm, hidden, lore, NULL)!
+    let made = vm.new_object(MINECRAFT_TOOLTIP)
+    values.new_tooltip(mut vm, made, false, true, hidden)!
+    let stone = stack(mut vm, "minecraft:stone")
+    let held = put(mut vm, stone, "TOOLTIP_DISPLAY", made)
+    want(mut faults, values.hides_tooltip(vm, held)! and not values.splits_lines(vm, held)!, "it is {saved(vm, stone, "tooltip_display")}")
+    let set = values.hidden_components(mut vm, held)!
+    let all = each(mut vm, set)!
+    want(mut faults, all.len() == 1 and all[0] == lore, "it hides {all.len()}")
+    let usual = vm.new_object(MINECRAFT_TOOLTIP)
+    let none_hidden = new_table(mut vm, LINKED_HASH_SET, true)
+    values.new_tooltip(mut vm, usual, true, false, none_hidden)!
+    want(mut faults, values.splits_lines(vm, usual)! and not values.hides_tooltip(vm, usual)!, "the usual one hides nothing")
+}
+
+fn enchanting(faults: mut List<String>) {
+    var vm = start()
+    let sharp = enchantment_ref(mut vm, "minecraft:sharpness")
+    let holder = values.holder_of_enchantment(mut vm, sharp)!
+    let back = values.enchantment_of(mut vm, holder)!
+    want(mut faults, enchantment_key(vm, back)! == "minecraft:sharpness" and back == sharp, "it's {enchantment_key(vm, back)!}")
+    let none_yet = values.no_enchantments(mut vm)
+    let builder = vm.new_object(ENCHANTMENTS_BUILDER)
+    values.new_enchanting(mut vm, builder, none_yet)!
+    values.set_level(mut vm, builder, holder, 300)!
+    want(mut faults, values.level_of(vm, builder, holder)! == 255, "255 is the most")
+    values.set_level(mut vm, builder, holder, 3)!
+    values.raise_level(mut vm, builder, holder, 2)!
+    let made = values.enchanted(mut vm, builder)!
+    want(mut faults, values.level_of(vm, made, holder)! == 3 and values.how_many(vm, made)! == 1 and values.is_plain(vm, none_yet)!, "its level is {values.level_of(vm, made, holder)!}")
+    let sword = stack(mut vm, "minecraft:diamond_sword")
+    let held = put(mut vm, sword, "ENCHANTMENTS", made)
+    want(mut faults, vm.class_at(held) == MINECRAFT_ENCHANTMENTS, "it has another class")
+    let set = values.enchantment_entries(mut vm, held)!
+    let all = each(mut vm, set)!
+    want(mut faults, all.len() == 1, "it has {all.len()} enchantments")
+    let key = values.level_key(vm, all[0])!
+    let same = values.enchantment_of(mut vm, key)!
+    want(mut faults, same == sharp and values.level_number(vm, all[0])! == 3, "an entry has the enchantment and its level")
+    let set_again = values.enchantment_entries(mut vm, held)!
+    let again = each(mut vm, set_again)![0]
+    want(mut faults, again != all[0] and values.is_same_level(mut vm, all[0], again)! and values.level_hash(mut vm, all[0])! == values.level_hash(mut vm, again)!, "a second entry of the same is equal")
+    want(mut faults, not values.is_same_level(mut vm, all[0], holder)!, "a holder isn't")
+    if let ok(_) = values.set_level_value(mut vm, all[0], 4) { faults.push("an entry changes the item") }
+    values.set_level(mut vm, builder, holder, 0)!
+    want(mut faults, values.how_many(vm, builder)! == 0, "0 takes it off")
+}
+
+fn a_potion(faults: mut List<String>) {
+    var vm = start()
+    let bukkit = potion_ref(mut vm, "minecraft:swiftness")
+    let holder = values.holder_of_potion(mut vm, bukkit)!
+    let same = values.potion_of(mut vm, holder)!
+    want(mut faults, same == bukkit, "it's {potion_key(vm, same)!}")
+    let effect = effect_ref(mut vm, tag_effect(parse_snbt("\{id:\"minecraft:haste\",duration:40,amplifier:2b\}")!))
+    let instance = values.from_bukkit_effect(mut vm, effect)
+    let effects = vm.new_list([instance])
+    let red = box_int(mut vm, 0xFF0000)
+    let odd = vm.new_text("odd")
+    let potion = optionals.of(mut vm, holder)!
+    let color = optionals.of(mut vm, red)!
+    let name = optionals.of(mut vm, odd)!
+    let made = vm.new_object(MINECRAFT_POTION_CONTENTS)
+    values.new_potion(mut vm, made, potion, color, effects, name)!
+    let bottle = stack(mut vm, "minecraft:potion")
+    let held = put(mut vm, bottle, "POTION_CONTENTS", made)
+    let its = values.potion_in(mut vm, held)!
+    let its_holder = optionals.get(mut vm, its)!
+    want(mut faults, values.potion_of(mut vm, its_holder)! == bukkit, "it has {saved(vm, bottle, "potion_contents")}")
+    let shade = values.potion_color(mut vm, held)!
+    let rgb = optionals.get(mut vm, shade)!
+    want(mut faults, vm.get_i(rgb, 0)! == 0xFF0000, "it's red")
+    let further = values.potion_effects(mut vm, held)!
+    let first = vm.items(further)![0]
+    want(mut faults, values.effect_ticks(vm, first)! == 40 and values.effect_strength(vm, first)! == 2, "haste for {values.effect_ticks(vm, first)!}")
+    let called = values.potion_name(mut vm, held)!
+    let said = optionals.get(mut vm, called)!
+    want(mut faults, vm.text(said)! == "odd", "it's called {vm.text(said)!}")
+    let empty = values.no_potion(mut vm)
+    let nothing = values.potion_in(mut vm, empty)!
+    want(mut faults, optionals.is_empty(vm, nothing)!, "the empty one has no potion")
+}
+
+fn between_the_two(faults: mut List<String>) {
+    var (vm, _) = library()
+    let material = find_constant(mut vm, MATERIAL, "STONE")
+    let item = values.item_of_material(mut vm, material)!
+    want(mut faults, item != NULL and values.material_of_item(mut vm, item)! == material, "stone is stone")
+    let fire = find_constant(mut vm, MATERIAL, "FIRE")
+    want(mut faults, values.item_of_material(mut vm, fire)! == NULL, "fire is no item")
+    let stone = stack(mut vm, "minecraft:stone")
+    let meta = values.meta_of(mut vm, stone)!
+    want(mut faults, meta != NULL and values.set_meta_of(mut vm, stone, meta)!, "its meta goes back on")
+    let entry = thing_in(mut vm, POTIONS, "minecraft:water")
+    let first = holder_of(mut vm, entry)
+    let again = holder_of(mut vm, entry)
+    want(mut faults, first == again, "a potion has one holder")
+}
+
+// Results are as they are here, and a pair is a list.
+
+fn as_it_is(vm: mut Vm, value: Ref) -> Ref ! Thrown {
+    let held = vm.new_list([value])
+    return try lists.get(mut vm, held, 0)
+}
+
+fn pair_of(vm: mut Vm, first: Ref, second: Ref) -> Ref ! Thrown {
+    return vm.new_list([first, second])
+}
+
+fn library() -> (Vm, Ref) {
+    var vm = start()
+    vm.hooks.data_success = as_it_is
+    vm.hooks.data_error = as_it_is
+    vm.hooks.new_pair = pair_of
+    vm.hooks.parse_json = as_it_is
+    for id in ["minecraft:air", "minecraft:stone", "minecraft:dirt"] {
+        vm.host.bags.tell("item", id, "\{\}")
+    }
+    vm.host.bags.tell("data_component_type", "minecraft:max_stack_size", "\{\}")
+    let it = ops.instance(mut vm)
+    return (vm, it)
+}
+
+fn read(vm: mut Vm, codec: Ref, it: Ref, snbt: str) -> Ref {
+    let tag = nbt.new_tag(mut vm, parse_snbt(snbt)!)!
+    let made = codecs.decode_item(mut vm, codec, it, tag)!
+    return if vm.class_at(made) == ERROR_WORDS { made } else { lists.get(mut vm, made, 0)! }
+}
+
+fn words(vm: Vm, o: Ref) -> String {
+    return if vm.class_at(o) == ERROR_WORDS { vm.text(texts_of.error_words(vm, o)!)! } else { "no fault" }
+}
+
+fn saved_stacks(faults: mut List<String>) {
+    let (made_vm, it) = library()
+    var vm = made_vm
+    let codec = codecs.stack_codec(mut vm)
+    let got = read(mut vm, codec, it, "\{id:\"minecraft:stone\",count:3,components:\{\"minecraft:max_stack_size\":16\}\}")
+    let its = items.item_in(vm, got)!
+    want(mut faults, its.id == "minecraft:stone" and its.count == 3 and its.parts.contains("minecraft:max_stack_size"), "it's {its.count} {its.id}")
+    let tree = codecs.encode_item(mut vm, codec, got, it, NULL)!
+    let back = nbt.tag_in(vm, tree)!
+    want(mut faults, Stack.from_nbt(back).is_like(its), "it's written as {back.to_snbt()}")
+    for (snbt, said) in [("\{count:1\}", "No key id"), ("\{id:\"minecraft:nothing\"\}", "Unknown registry key"), ("\{id:\"minecraft:air\"\}", "minecraft:air"), ("\{id:\"minecraft:stone\",count:100\}", "within range"), ("\{id:\"minecraft:stone\",components:\{odd:1\}\}", "No component"), ("5", "Not a map")] {
+        let wrong = read(mut vm, codec, it, snbt)
+        want(mut faults, words(vm, wrong).contains(said), "{snbt} says {words(vm, wrong)}")
+    }
+    let nothing = stack(mut vm, "minecraft:air")
+    let refused = codecs.encode_item(mut vm, codec, nothing, it, NULL)!
+    want(mut faults, vm.class_at(refused) == ERROR_WORDS, "an empty stack isn't saved by it")
+    let any = codecs.any_stack_codec(mut vm)
+    let nothing_saved = codecs.encode_item(mut vm, any, nothing, it, NULL)!
+    want(mut faults, nbt.tag_in(vm, nothing_saved)! == Tag.Compound(LinkedMap()), "nothing is an empty compound")
+    let empty = read(mut vm, any, it, "\{\}")
+    want(mut faults, items.item_in(vm, empty)!.is_empty(), "an empty compound is nothing")
+    let template = codecs.template_codec(mut vm)
+    let made = read(mut vm, template, it, "\{id:\"minecraft:dirt\"\}")
+    let whole = vm.get_r(made, 0)!
+    want(mut faults, items.item_in(vm, whole)!.id == "minecraft:dirt", "what makes dirt")
+}
+
+fn stacks_in_packets(faults: mut List<String>) {
+    var vm = start()
+    let codec = codecs.full_stream_codec(mut vm)
+    let stone = stack(mut vm, "minecraft:stone")
+    let buffer = buffer_with(mut vm, [])!
+    codecs.encode_full(mut vm, codec, buffer, stone)!
+    want(mut faults, readable(vm, buffer)! > 0 and vm.is_a(buffer, BYTE_BUF), "nothing was written")
+    let got = codecs.decode_full(mut vm, codec, buffer)!
+    want(mut faults, items.item_in(vm, got)!.id == "minecraft:stone" and readable(vm, buffer)! == 0, "it's {items.item_in(vm, got)!.id}")
+    let nothing = stack(mut vm, "minecraft:air")
+    match codecs.encode_full(mut vm, codec, buffer, nothing) {
+        ok => want(mut faults, false, "an empty one isn't written"),
+        err(e) => want(mut faults, raised(vm, e, ENCODER_EXCEPTION), "writing an empty one fails as something else"),
+    }
+    let any = items.slot_codec(mut vm)
+    items.encode_stack(mut vm, any, buffer, nothing)!
+    match codecs.decode_full(mut vm, codec, buffer) {
+        ok(_) => want(mut faults, false, "an empty one isn't read"),
+        err(e) => want(mut faults, raised(vm, e, DECODER_EXCEPTION), "an empty one fails as something else"),
+    }
+}

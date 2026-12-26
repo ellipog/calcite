@@ -1,0 +1,138 @@
+module jrt.minecraft_codecs
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{COMPONENT_CODEC, ERROR_WORDS, NBT_OPS, REGISTRY_OPS, SERVER_REGISTRIES, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.component.{component_from_json}
+import jrt.game.{json_of}
+import jrt.minecraft_text.{adventure_text, minecraft_text}
+import jrt.object.{text_of}
+import jrt.text_tags.{json_tag, tag_json}
+import jrt.vm.{MESSAGE, Vm}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+// Minecraft's codec for texts, as libraries use it to turn JSON or NBT into one of its components and back.
+// The interfaces and the results are those of Mojang's serialization library, which comes from its jar.
+
+/// The place of what the ops with the registries are around.
+pub const AROUND: usize = 0
+
+/// The server's registries. A text needs nothing of them here.
+//@ org/bukkit/craftbukkit/CraftRegistry.getMinecraftRegistry()Lnet/minecraft/core/RegistryAccess;
+pub fn registry_access(vm: mut Vm) -> Ref {
+    return vm.single(SERVER_REGISTRIES)
+}
+
+//@ net/minecraft/core/HolderLookup$Provider.createSerializationContext(Lcom/mojang/serialization/DynamicOps;)Lnet/minecraft/resources/RegistryOps;
+pub fn create_context(vm: mut Vm, _this: Ref, ops: Ref) -> Ref ! Thrown {
+    try vm.not_null(ops)
+    let made = vm.new_object(REGISTRY_OPS)
+    vm.put_r(made, AROUND, ops)
+    return made
+}
+
+/// The same, given the registries they're for, which are the server's.
+//@ net/minecraft/resources/RegistryOps.create(Lcom/mojang/serialization/DynamicOps;Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/resources/RegistryOps;
+pub fn ops_with(vm: mut Vm, ops: Ref, registries: Ref) -> Ref ! Thrown {
+    try vm.not_null(registries)
+    return try create_context(mut vm, NULL, ops)
+}
+
+//@ net/minecraft/network/chat/ComponentSerialization.CODEC:Lcom/mojang/serialization/Codec;
+pub fn text_codec(vm: mut Vm) -> Ref {
+    return vm.single(COMPONENT_CODEC)
+}
+
+/// Whether `ops` is for NBT. Fails for all others but JSON's.
+pub fn is_for_nbt(vm: mut Vm, ops: Ref) -> bool ! Thrown {
+    try vm.not_null(ops)
+    let inner = if vm.class_at(ops) == REGISTRY_OPS { vm.peek_r(ops, AROUND) } else { ops }
+    if vm.class_at(inner) == NBT_OPS {
+        return true
+    }
+    let name = vm.class_name(vm.class_at(inner))
+    if name != "com.mojang.serialization.JsonOps" {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a text is only read from JSON or NBT and written to them here, not with {name}")
+    }
+    return false
+}
+
+// What `text` is in JSON as a tree of Gson's or Minecraft's tags.
+fn tree_of(vm: mut Vm, nbt: bool, text: String) -> Ref ! Thrown {
+    if let (_, make) = vm.nbt_and_back {
+        if nbt {
+            return try make(mut vm, if text == "null" { Tag.End } else { json_tag(text) })
+        }
+    }
+    let json = vm.new_text(text.copy())
+    return try (vm.hooks.parse_json)(mut vm, json)
+}
+
+/// The library's result for something that couldn't be read or written.
+pub fn fault(vm: mut Vm, said: own String) -> Ref ! Thrown {
+    let words = vm.new_object(ERROR_WORDS)
+    let text = vm.new_text(said)
+    vm.put_r(words, 0, text)
+    return try (vm.hooks.data_error)(mut vm, words)
+}
+
+// What says why a text couldn't be read, once somebody asks.
+//@ calcite/ErrorWords.get()Ljava/lang/Object;
+pub fn error_words(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// The text in `input`, a tree of JSON or NBT, with nothing left over.
+//@ calcite/ComponentCodec.decode(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn decode_text(vm: mut Vm, _this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    var json = String()
+    if let (read, _) = vm.nbt_and_back {
+        if nbt {
+            json = tag_json(try read(vm, input)) ?? "null"
+        }
+    }
+    if not nbt {
+        json = try text_of(mut vm, input)
+    }
+    if let ok(tree) = parse(json) {
+        if has_bare_value(tree) {
+            return try fault(mut vm, "Not a string")
+        }
+    }
+    match component_from_json(mut vm, json) {
+        ok(held) => {
+            let made = minecraft_text(mut vm, held)
+            let rest = try tree_of(mut vm, nbt, "null")
+            let pair = try (vm.hooks.new_pair)(mut vm, made, rest)
+            return try (vm.hooks.data_success)(mut vm, pair)
+        },
+        err(e) => {
+            let why = try vm.landed(e)
+            let said = vm.peek_r(why, MESSAGE)
+            let words = if said == NULL { String() } else { try vm.text(said) }
+            return try fault(mut vm, words)
+        },
+    }
+}
+
+// Whether a number or a yes or no stands where a text belongs. Adventure takes those for their words, and
+// Minecraft doesn't.
+fn has_bare_value(tree: Json) -> bool {
+    return match tree {
+        Str(_) | Null => false,
+        Array(all) => all.any(|one| has_bare_value(one)),
+        Object(all) => if let extra = all.find("extra") { has_bare_value(extra) } else { false },
+        _ => true,
+    }
+}
+
+/// A text as a tree of JSON or NBT. Nothing can be before it but nothing.
+//@ calcite/ComponentCodec.encode(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn encode_text(vm: mut Vm, _this: Ref, text: Ref, ops: Ref, _before: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    let held = try adventure_text(vm, text)
+    let said = (try json_of(vm, held)) ?? "\"\""
+    let tree = try tree_of(mut vm, nbt, said)
+    return try (vm.hooks.data_success)(mut vm, tree)
+}

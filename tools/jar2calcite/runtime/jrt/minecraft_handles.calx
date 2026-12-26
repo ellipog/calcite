@@ -1,0 +1,204 @@
+module jrt.minecraft_handles
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_LIVING_ENTITY, CRAFT_PLAYER, HANDLES, HASH_MAP, SERVER_GAME_PACKET_LISTENER_IMPL, SERVER_PLAYER}
+import jrt.entities.{GONE, kind_of}
+import jrt.minecraft_kinds.{class_of_kind}
+import jrt.minecraft_packets.{send_to}
+import jrt.object.{new_table}
+import jrt.players.{uuid_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{uuid_hash}
+
+// What Bukkit's objects are of, as Minecraft has it: `CraftEntity.getHandle()` and what a plugin finds
+// there. The server is Calcite, so these are the same entity and the same player once more, with the
+// names Minecraft gives what they have.
+
+/// The place of Bukkit's object in every one of them.
+pub const OF: usize = 0
+/// The place of what its clients are told of it, once a plugin has asked for that.
+pub const ENTITY_DATA: usize = 1
+/// The places of what a plugin put in a mob in place of its own, or null: how it finds its way, and what moves it,
+/// turns its head and turns its body.
+pub const NAVIGATION_PART: usize = 2
+pub const MOVES_PART: usize = 3
+pub const LOOK_PART: usize = 4
+pub const BODY_PART: usize = 5
+/// The places of a `ServerPlayer`'s own.
+const CONNECTION: usize = 2
+pub const OPEN_MENU: usize = 3
+/// The last menu a plugin made for them, or null.
+pub const MADE_MENU: usize = 4
+
+// One that a plugin made with `new` is only the plugin's: the server has nothing of it, and most stay so,
+// since they're made to be sent to players in packets. What such a one is, and where, is held by its
+// `SynchedEntityData`, at `OWN_STATE`, and it has no object of Bukkit's before something asks for that.
+// refs: its type, its level, its UUID and what it holds and wears, eight stacks, or null for none of them.
+// prims: its number, where it is, its yaw and pitch, and the yaws of its head and its body.
+pub const OWN_STATE: usize = 2
+pub const OWN_TYPE: usize = 0
+pub const OWN_LEVEL: usize = 1
+pub const OWN_ID: usize = 2
+pub const OWN_WORN: usize = 3
+pub const OWN_NUMBER: usize = 0
+pub const OWN_X: usize = 1
+pub const OWN_YAW: usize = 4
+pub const OWN_PITCH: usize = 5
+pub const OWN_HEAD: usize = 6
+pub const OWN_BODY: usize = 7
+
+/// What one that's only the plugin's has itself, or null for one that Bukkit has too.
+pub fn own_state(vm: Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, OF)) != NULL {
+        return NULL
+    }
+    let data = vm.peek_r(this, ENTITY_DATA)
+    return if data == NULL { NULL } else { vm.peek_r(data, OWN_STATE) }
+}
+
+/// Where such a one is.
+pub fn own_place(vm: Vm, own_one: Ref) -> (f64, f64, f64) {
+    return (vm.peek_d(own_one, OWN_X), vm.peek_d(own_one, OWN_X + 1), vm.peek_d(own_one, OWN_X + 2))
+}
+
+pub fn put_own(vm: mut Vm, own_one: Ref, x: f64, y: f64, z: f64) {
+    vm.put_d(own_one, OWN_X, x)
+    vm.put_d(own_one, OWN_X + 1, y)
+    vm.put_d(own_one, OWN_X + 2, z)
+}
+
+/// Bukkit's object of an entity, a player or a world of Minecraft's. One that's only the plugin's gets it
+/// here, and is from then on like one that a plugin made with `EntityType.create`.
+pub fn craft_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    if craft != NULL {
+        return craft
+    }
+    if let bring = vm.brings_entity {
+        return try bring(mut vm, this)
+    }
+    return NULL
+}
+
+/// Has `handle` be the one object for `craft` from now on.
+pub fn enter(vm: mut Vm, craft: Ref, handle: Ref) ! Thrown {
+    let who = try uuid_of(vm, craft)
+    let all = handles(mut vm)
+    if let Table(t) = mut vm.objects[all.page()].value[all.slot()].data {
+        _ = t.insert(uuid_hash(who.most, who.least), craft, handle, false)
+    }
+}
+
+/// How many there can be before it looks for those whose entity is gone.
+const MANY: i32 = 64
+
+fn handles(vm: mut Vm) -> Ref {
+    let one = vm.single(HANDLES)
+    let had = vm.peek_r(one, 0)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, HASH_MAP, true)
+    vm.put_r(one, 0, made)
+    return made
+}
+
+/// The one object of Minecraft's for `craft`, an entity of Bukkit's.
+pub fn handle_of(vm: mut Vm, craft: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, craft)
+    let all = handles(mut vm)
+    let hash = uuid_hash(who.most, who.least)
+    if let Table(t) = vm.objects[all.page()].value[all.slot()].data {
+        var node = t.first(hash)
+        while node >= 0 {
+            if t.key(node) == craft {
+                return t.value(node)
+            }
+            node = t.next_same(node)
+        }
+    }
+    drop_gone(mut vm, all)
+    let class = try class_for(mut vm, craft)
+    let made = vm.new_object(class)
+    vm.put_r(made, OF, craft)
+    try enter(mut vm, craft, made)
+    return made
+}
+
+fn class_for(vm: mut Vm, craft: Ref) -> i32 ! Thrown {
+    if vm.is_a(craft, CRAFT_PLAYER) {
+        return SERVER_PLAYER
+    }
+    let kind = try kind_of(mut vm, craft)
+    return class_of_kind(kind, vm.is_a(craft, CRAFT_LIVING_ENTITY))
+}
+
+// Lets go of those whose entity is gone for good. A plugin that still holds one keeps it.
+fn drop_gone(vm: mut Vm, all: Ref) {
+    var gone: List<i32> = []
+    if let Table(t) = vm.objects[all.page()].value[all.slot()].data {
+        if t.len() < MANY or t.len() & (t.len() - 1) != 0 {
+            return
+        }
+        for node in t.all() {
+            if vm.peek_i(t.key(node), GONE) != 0 {
+                gone.push(node)
+            }
+        }
+    }
+    if let Table(t) = mut vm.objects[all.page()].value[all.slot()].data {
+        for node in gone {
+            t.remove(node)
+        }
+    }
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEntity.getHandle()Lnet/minecraft/world/entity/Entity;
+//@ org/bukkit/craftbukkit/entity/CraftLivingEntity.getHandle()Lnet/minecraft/world/entity/LivingEntity;
+//@ org/bukkit/craftbukkit/entity/CraftMob.getHandle()Lnet/minecraft/world/entity/Mob;
+//@ org/bukkit/craftbukkit/entity/CraftCreature.getHandle()Lnet/minecraft/world/entity/PathfinderMob;
+//@ org/bukkit/craftbukkit/entity/CraftHumanEntity.getHandle()Lnet/minecraft/world/entity/player/Player;
+//@ org/bukkit/craftbukkit/entity/CraftPlayer.getHandle()Lnet/minecraft/server/level/ServerPlayer;
+//@ org/bukkit/craftbukkit/entity/CraftPlayer.getHandleRaw()Lnet/minecraft/world/entity/Entity;
+//@ org/bukkit/craftbukkit/entity/CraftArmorStand.getHandle()Lnet/minecraft/world/entity/decoration/ArmorStand;
+//@ org/bukkit/craftbukkit/entity/CraftTextDisplay.getHandle()Lnet/minecraft/world/entity/Display$TextDisplay;
+//@ org/bukkit/craftbukkit/entity/CraftVillager.getHandle()Lnet/minecraft/world/entity/npc/villager/Villager;
+//@ org/bukkit/craftbukkit/entity/CraftMinecartCommand.getHandle()Lnet/minecraft/world/entity/vehicle/minecart/MinecartCommandBlock;
+pub fn get_handle(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try handle_of(mut vm, this)
+}
+
+// A player's connection.
+
+//@ net/minecraft/server/level/ServerPlayer.connection:Lnet/minecraft/server/network/ServerGamePacketListenerImpl;
+pub fn connection(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, CONNECTION)
+    if had != NULL {
+        return had
+    }
+    let player = vm.peek_r(this, OF)
+    let made = vm.new_object(SERVER_GAME_PACKET_LISTENER_IMPL)
+    vm.put_r(made, OF, player)
+    vm.put_r(this, CONNECTION, made)
+    return made
+}
+
+//@ net/minecraft/server/network/ServerPlayerConnection.send(Lnet/minecraft/network/protocol/Packet;)V
+//@ net/minecraft/server/network/ServerCommonPacketListenerImpl.send(Lnet/minecraft/network/protocol/Packet;)V
+pub fn send(vm: mut Vm, this: Ref, packet: Ref) ! Thrown {
+    let player = try vm.get_r(this, OF)
+    try vm.not_null(packet)
+    if let shows = vm.shows_menu {
+        if try shows(mut vm, player, packet) {
+            return
+        }
+    }
+    if let through = vm.send_through {
+        if try through(mut vm, player, packet) {
+            return
+        }
+    }
+    let who = try uuid_of(vm, player)
+    try send_to(mut vm, who, packet)
+}

@@ -1,0 +1,153 @@
+module jrt.minecraft_own
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{Unborn, merged, place_tags, tag_of}
+import jrt.classes.{MINECRAFT_ARMORSTAND, MINECRAFT_DISPLAY, MINECRAFT_DISPLAY_BLOCKDISPLAY, MINECRAFT_DISPLAY_ITEMDISPLAY, MINECRAFT_DISPLAY_TEXTDISPLAY, MINECRAFT_INTERACTION, MINECRAFT_LIVING_ENTITY, OWN_ENTITY}
+import jrt.entries.{entry_key}
+import jrt.falling.{with_health}
+import jrt.ids.{random_uuid}
+import jrt.minecraft_alive.{look_after}
+import jrt.minecraft_handles.{ENTITY_DATA, OF, OWN_BODY, OWN_HEAD, OWN_ID, OWN_LEVEL, OWN_NUMBER, OWN_PITCH, OWN_STATE, OWN_TYPE, OWN_WORN, OWN_YAW, enter, own_place, own_state}
+import jrt.minecraft_kinds.{class_of_kind}
+import jrt.minecraft_packets.{Body}
+import jrt.minecraft_syncher.{accessor, entity_data, first_items, give_over, item_of_bytes, new_data, set, with_defined}
+import jrt.minecraft_values.{BLOCK_STATE, BOOLEAN, BYTE, COMPONENT, FLOAT, INT, ITEM_STACK, OPTIONAL_BLOCK_POS, PARTICLES, QUATERNION, ROTATION, VECTOR3}
+import jrt.object.{box_float}
+import jrt.outside.{Place, Uuid}
+import jrt.player_items.{get_equipment, set_gear_at}
+import jrt.players.{entity_ref}
+import jrt.traits.{set_state}
+import jrt.unsafe_values.{next_entity_id}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of}
+import std.nbt.{Tag}
+
+// Entities that a plugin makes with `new`: holograms and models of displays and armor stands that it only
+// ever sends to players in packets, often hundreds of them, each moved every tick. So the server and Bukkit
+// hear nothing of one before the plugin puts it into a world or asks for Bukkit's object of it.
+
+//@ net/minecraft/world/entity/Display$BlockDisplay.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/Display$ItemDisplay.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/Display$TextDisplay.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/Interaction.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/decoration/ArmorStand.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+pub fn init_own(vm: mut Vm, this: Ref, kind: Ref, level: Ref) ! Thrown {
+    try vm.not_null(kind)
+    let world = try vm.get_r(level, OF)
+    vm.brings_entity = some(bring)
+    let state = vm.new_object(OWN_ENTITY)
+    vm.put_r(state, OWN_TYPE, kind)
+    vm.put_r(state, OWN_LEVEL, level)
+    let id = random_uuid(mut vm)
+    vm.put_r(state, OWN_ID, id)
+    let number = try next_entity_id(mut vm, NULL, world)
+    vm.put_i(state, OWN_NUMBER, number)
+    var items: List<Ref> = []
+    for (n, one) in values_of(vm, this).enumerate() {
+        let (of_kind, bytes) = one
+        items.push(item_of_bytes(mut vm, i32.wrap(n), of_kind, bytes))
+    }
+    if (try (vm.hooks.has_own_data)(mut vm, this)) != 0 { items = try with_defined(mut vm, this, items) }
+    let data = new_data(mut vm, this, items, false)
+    vm.put_r(data, OWN_STATE, state)
+    vm.put_r(this, ENTITY_DATA, data)
+    if vm.is_a(this, MINECRAFT_LIVING_ENTITY) {
+        // It has all of its health, which isn't what that value starts as.
+        let all_of_it = box_float(mut vm, 20.0f32)
+        let health = accessor(mut vm, 9, FLOAT)
+        try set(mut vm, data, health, all_of_it)
+    }
+}
+
+/// One of a kind that's made this way, or null for any other.
+pub fn new_own(vm: mut Vm, kind: Ref, level: Ref) -> Ref ! Thrown {
+    let class = class_of_kind(try entry_key(vm, kind), false)
+    if class != MINECRAFT_ARMORSTAND and class != MINECRAFT_INTERACTION and class != MINECRAFT_DISPLAY_BLOCKDISPLAY and class != MINECRAFT_DISPLAY_ITEMDISPLAY and class != MINECRAFT_DISPLAY_TEXTDISPLAY {
+        return NULL
+    }
+    let made = vm.new_object(class)
+    try init_own(mut vm, made, kind, level)
+    return made
+}
+
+fn whole(n: i32) -> List<u8> {
+    var body = Body {}
+    body.varint(n)
+    return body.so_far()
+}
+
+fn floats(all: List<f32>) -> List<u8> {
+    var body = Body {}
+    for v in all {
+        body.float(v)
+    }
+    return body.so_far()
+}
+
+/// The values one has from the start, in the order of their numbers, each with its kind.
+fn values_of(vm: Vm, this: Ref) -> List<(i32, List<u8>)> {
+    var all: List<(i32, List<u8>)> = first_items().map(|v| (v.1, v.2.copy()))
+    let still = floats([0.0, 0.0, 0.0, 1.0])
+    if vm.is_a(this, MINECRAFT_DISPLAY) {
+        // How its moves are drawn out, where, how large and how turned it is, which way it faces, its light,
+        // how far it's seen, its shadow, its size and the colour it glows in.
+        all.extend([(INT, [0]), (INT, [0]), (INT, [0]), (VECTOR3, floats([0.0, 0.0, 0.0])), (VECTOR3, floats([1.0, 1.0, 1.0])), (QUATERNION, still.copy()), (QUATERNION, still)])
+        all.extend([(BYTE, [0]), (INT, whole(-1)), (FLOAT, floats([1.0])), (FLOAT, floats([0.0])), (FLOAT, floats([1.0])), (FLOAT, floats([0.0])), (FLOAT, floats([0.0])), (INT, whole(-1))])
+        if vm.is_a(this, MINECRAFT_DISPLAY_BLOCKDISPLAY) {
+            all.push((BLOCK_STATE, [0]))
+        } else if vm.is_a(this, MINECRAFT_DISPLAY_ITEMDISPLAY) {
+            all.extend([(ITEM_STACK, [0]), (BYTE, [0])])
+        } else {
+            // An empty text, how wide its lines are, what's behind it, how much of it shows and its looks.
+            all.extend([(COMPONENT, [8, 0, 0]), (INT, whole(200)), (INT, whole(1073741824)), (BYTE, [255]), (BYTE, [0])])
+        }
+    } else if vm.is_a(this, MINECRAFT_INTERACTION) {
+        all.extend([(FLOAT, floats([1.0])), (FLOAT, floats([1.0])), (BOOLEAN, [0])])
+    } else if vm.is_a(this, MINECRAFT_ARMORSTAND) {
+        // What it does with a hand, its health, its effects, the arrows and stingers in it and where it
+        // sleeps, then its looks and how its head, body, arms and legs are turned.
+        all.extend([(BYTE, [0]), (FLOAT, floats([1.0])), (PARTICLES, [0]), (BOOLEAN, [0]), (INT, [0]), (INT, [0]), (OPTIONAL_BLOCK_POS, [0]), (BYTE, [0])])
+        for turned in [[0.0f32, 0.0, 0.0], [0.0f32, 0.0, 0.0], [-10.0f32, 0.0, -10.0], [-15.0f32, 0.0, 10.0], [-1.0f32, 0.0, -1.0], [1.0f32, 0.0, 1.0]] {
+            all.push((ROTATION, floats(turned.to_list())))
+        }
+    }
+    return all
+}
+
+/// Gives such an entity its object of Bukkit's, and from there on Bukkit has what it is, as it has it for
+/// one that `EntityType.create` made.
+fn bring(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try own_state(vm, this)
+    if state == NULL {
+        return NULL
+    }
+    let kind = try entry_key(vm, vm.peek_r(state, OWN_TYPE))
+    let world = try id_of(vm, try vm.get_r(vm.peek_r(state, OWN_LEVEL), OF))
+    let id = vm.peek_r(state, OWN_ID)
+    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    let (x, y, z) = own_place(vm, state)
+    let (pos, turn) = place_tags(Place { world: "", x: x, y: y, z: z, yaw: vm.peek_f(state, OWN_YAW), pitch: vm.peek_f(state, OWN_PITCH) })
+    let tag = with_health(vm, kind, merged(tag_of("Pos", pos), tag_of("Rotation", turn)))
+    vm.host.unborn.push(Unborn { id: who, kind: kind, world: world, tag: tag, number: vm.peek_i(state, OWN_NUMBER) })
+    let craft = entity_ref(mut vm, who)
+    vm.put_r(this, OF, craft)
+    try enter(mut vm, craft, this)
+    try look_after(mut vm, this, craft)
+    let data = try entity_data(mut vm, this)
+    vm.put_r(data, OWN_STATE, NULL)
+    try give_over(mut vm, data)
+    if vm.is_a(this, MINECRAFT_LIVING_ENTITY) {
+        let (head, body) = (vm.peek_f(state, OWN_HEAD), vm.peek_f(state, OWN_BODY))
+        try set_state(mut vm, craft, "body_yaw", Tag.Float(body))
+        try set_state(mut vm, craft, "head_yaw", Tag.Float(head))
+        let worn = try get_equipment(mut vm, craft)
+        for place in 0usize..8 {
+            let stack = vm.peek_r(state, OWN_WORN + place)
+            if stack != NULL {
+                let item = try vm.get_r(stack, 0)
+                try set_gear_at(mut vm, worn, i32.wrap(place), item, false)
+            }
+        }
+    }
+    return craft
+}

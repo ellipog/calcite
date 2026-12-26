@@ -150,7 +150,7 @@ int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.20 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 292 | 1.20 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ int32_t calcite_v1_server_online_mode(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.20 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 293 | 1.20 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,10 +178,159 @@ int32_t calcite_v1_server_max_players(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.20 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 294 | 1.20 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 结果： `str`. 名称，例如 `world`。
+
+## scoreboard_read
+
+世界记分板的当前状态，不含本次调用请求的更改：即游戏保存它所用的 NBT 复合标签，包含 `Objectives`、`PlayerScores`、`DisplaySlots` 和 `Teams`，为空的会省略。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 记分板。
+
+## scoreboard_change
+
+在调用结束后按给定顺序更改世界的记分板，与 `/scoreboard` 和 `/team` 相同，但不通知任何人。无法进行的更改（例如不存在的目标的分数）会被跳过。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.27 | global, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `changes` | `bytes` | 由复合标签组成的 NBT 列表，每个都有 `op`，形式见玩家指南。 |
+
+成功时返回 0。
+
+## access_read
+
+决定谁可以加入以及可以做什么的列表之一，不含本次调用请求的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.27 | region, global, net, server, live | `moderation` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | 列表。 |
+
+结果： `bytes`. 由复合标签组成的 NBT 列表。管理员有 `uuid`、`name`、`level` 和 `bypass`；白名单中的玩家有 `uuid` 和 `name`；封禁有 `uuid` 和 `name`，或者 `ip`，以及 `created` 和 `source`，如有还包括 `expires` 和 `reason`。时间为自 1970 年起的毫秒数。
+
+## access_change
+
+在调用结束后更改其中一个列表并保存。不会通知任何人，也不会断开在线玩家：那由 `player_kick` 完成。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.27 | global, server, live | `moderation` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | 列表。 |
+| `entry` | `bytes` | 与 `access_read` 给出的形式相同的 NBT 复合标签。`uuid` 或 `ip` 表示属于谁，其余可以省略。 |
+| `add` | `bool` | 是添加（覆盖已有的），还是移除。 |
+
+成功时返回 0。
+
+## server_settings
+
+服务器当前使用的设置，以 `server.properties` 中的名称表示。服务器启动后，命令或管理 API 可能已更改其中某项。包含原版的所有设置，但不包括密码、密钥等内容。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.27 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 复合标签：开关类设置为 byte，数值为 int，其余为字符串。在服务器开始监听之前，`server-port` 为 0。
+
+## server_set_setting
+
+在调用结束后更改一项设置及其效果，并像管理 API 一样写入 `server.properties`。对于服务器运行时无法更改的设置返回 `not_found`，对于不允许的值返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 513 | 1.27 | global, server, live | `console` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 它在 `server.properties` 中的名称，例如 `max-players` 或 `white-list`。 |
+| `value` | `bytes` | 值，形式与 `server_settings` 给出的相同。 |
+
+成功时返回 0。
+
+## server_data_version
+
+游戏为其存档数据格式所用的编号，随版本递增：26.4.1 为 5141。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.27 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+```
+
+结果： `i32`. 编号。
+
+## server_data_packs
+
+服务器找到的数据包，以及其中哪些已启用，与 `/datapack list` 所列相同。一个含两个列表的 NBT compound。`packs` 按 ID 顺序为每个包提供一个 compound：`id`，作为文本组件的 `title` 和 `description`，该命令显示它时用的文本 `shown`，`source`（`built_in`、`feature`、`world` 或 `plugin`），`compatibility`（`compatible`、`too_old`、`too_new` 或 `unknown`），以及它需要的功能标志 `features`。`enabled` 按加载顺序列出已启用的包的 ID。要启用或禁用某个包，请用 `command_run_console` 运行 `datapack`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.27 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `refresh` | `bool` | 是否先像 `/datapack list` 那样重新查找数据包。只有服务器作用域可以这样做，其他作用域返回 `wrong_scope`。已不存在的包随之变为禁用，其余在下次重新加载之前不变。 |
+
+结果： `bytes`. 数据包，一个 NBT compound。
+
+## server_time_zone
+
+服务器所在机器的时区在 tz 数据库中的名称，例如 `Europe/Oslo`。供显示时刻或等待某一时刻的插件使用。时区与 UTC 的差值在一年中会变化，因此请按所需的时间点查询。机器未提供时为 `UTC`。它在服务器启动时读取并记入输入日志，因此 `--replay` 得到相同的名称。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 670 | 1.27 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `str`. 名称，例如 `Europe/Oslo`。

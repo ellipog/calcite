@@ -195,7 +195,7 @@ int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t 
 
 ## player_kick
 
-断开玩家连接并告知原因。宿主尚未实现：返回 `unsupported`。
+像 `/kick` 一样断开玩家连接并告知原因。调用结束后会触发 `player_kick`，其处理函数可以更改原因或让玩家留下。在该事件的处理函数中返回 `denied`。在网络作用域中可用于任何在线玩家。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | 无 | `core` | 不绑定协议版本 |
+| 282 | 1.20 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 296 | 1.20 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1234,3 +1234,153 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | 沿每个轴移动的距离。 |
 
 成功时返回 0。
+
+## players_known
+
+在此服务器上有存档数据的所有人，不论是否在线。它会读取文件名，因此适合有人请求的列表，而不是每个 tick 都调用。第一次来的玩家在保存之前不会出现。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. NBT 列表，每项为带有 `uuid` 和 `seen` 的 compound；`seen` 是最后一次保存的时间，以 1970 年起的毫秒计。
+
+## player_advancement_read
+
+玩家在某项进度上的完成情况，包含本次调用已给予和撤销的部分。没有此 ID 的进度时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bytes`. 一个 NBT 复合标签，包含 `done` 和 `criteria`。`criteria` 是按名称列出已达成条件的复合标签，值为达成时间，以自 1970 年起的毫秒数表示。
+
+## player_advancement_change
+
+给予玩家某项进度的一个条件，或将其撤销。给予所需的最后一个条件会完成该进度，并附带奖励和消息。没有此 ID 的进度时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+| `criterion` | `str` | 条件的名称。 |
+| `grant` | `bool` | 是否给予。 |
+
+结果： `bool`. 是否有所改变：进度没有该条件、玩家已达成该条件，或撤销时玩家并未达成该条件，均为假。
+
+## player_select_slot
+
+让玩家手持快捷栏的另一个栏位。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `slot` | `i32` | 栏位，0 到 8。 |
+
+成功时返回 0。
+
+## player_cooldown
+
+玩家要等多久才能再次使用一组物品。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `group` | `str` | 组：物品的 ID，或其 `use_cooldown` 中的组。 |
+
+返回数量。 游戏刻数，无需等待则为 0。
+
+## player_set_cooldown
+
+设置玩家要等多久才能再次使用一组物品。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `group` | `str` | 组：物品的 ID，或其 `use_cooldown` 中的组。 |
+| `ticks` | `i32` | 游戏刻数，0 表示结束等待。 |
+
+成功时返回 0。
+
+## recipe_book_read
+
+玩家配方书中的配方。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.27 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+结果： `bytes`. 一个 NBT 列表，按加入的顺序列出每个配方的 ID。
+
+## recipe_book_change
+
+将配方加入玩家的配方书，或从中移除。不属于任何配方的 ID 会被跳过。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.27 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `recipes` | `bytes` | 一个 NBT 列表，包含各配方的 ID。 |
+| `learn` | `bool` | 是否加入。 |
+
+结果： `i32`. 有多少个配方发生了变化。

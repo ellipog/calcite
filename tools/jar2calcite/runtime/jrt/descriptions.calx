@@ -1,0 +1,426 @@
+module jrt.descriptions
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{bool_value}
+import jrt.classes.{BOOLEAN, ILLEGAL_ARGUMENT_EXCEPTION, INVALID_DESCRIPTION_EXCEPTION, ITERABLE, LINKED_HASH_MAP, LIST, MAP, NULL_POINTER_EXCEPTION, PERMISSION_DEFAULT, PLUGIN_AWARENESS, PLUGIN_AWARENESS_FLAGS, PLUGIN_LOAD_ORDER, STRING}
+import jrt.config.{objects_in, pairs_of}
+import jrt.enums_bukkit.{default_named, known}
+import jrt.format.{string_format}
+import jrt.game.{array_of, elements, log_thrown, need}
+import jrt.lists.{fixed_list_with_nulls}
+import jrt.object.{new_table, table_put, text_of}
+import jrt.permissions.{new_permission}
+import jrt.plugins.{ABOUT, API_VERSION, AUTHORS, AWARE_OF, CONTRIBUTORS, DEPENDS, LIBRARIES, LOADS_AT, LOADS_BEFORE, MADE_PERMISSIONS, MAIN, NAME, OWN_COMMANDS, PREFIX, PROVIDES, RAW_NAME, SOFT_DEPENDS, USUAL_DEFAULT, VERSION, WEBSITE, fixed_texts}
+import jrt.sets.{fixed_set}
+import jrt.streams_io.{drain, read_text}
+import jrt.throwable.{init_both}
+import jrt.vm.{Vm}
+import jrt.yaml_read.{text_of_file}
+
+// Descriptions a plugin reads itself, such as another jar's `plugin.yml`, what `PluginDescriptionFile` tells
+// besides, and permissions read from a map as `plugin.yml` has them. The plugin's own is read by `jrt.plugins`.
+// What's wrong with one is in Paper's words, from a running 26.4.1.
+
+fn wrong(vm: mut Vm, what: String, cause: Ref) -> Thrown {
+    let e = vm.new_object(INVALID_DESCRIPTION_EXCEPTION)
+    let message = vm.new_text(what.copy())
+    init_both(mut vm, e, message, cause)
+    return Thrown.Ex(e)
+}
+
+fn value_at(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str) -> Ref ! Thrown {
+    for (name, value) in pairs {
+        if name != NULL and (try text_of(mut vm, name)) == key {
+            return value
+        }
+    }
+    return NULL
+}
+
+// The text of a value that's there.
+fn text_in(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str) -> String? ! Thrown {
+    let value = try value_at(mut vm, pairs, key)
+    return if value == NULL { none } else { some(try text_of(mut vm, value)) }
+}
+
+fn put_text(vm: mut Vm, this: Ref, at: usize, text: String?) {
+    if let t = text {
+        let held = vm.new_text(t.copy())
+        vm.put_r(this, at, held)
+    }
+}
+
+// What's in a list, or nothing for a key that isn't there. `told` is what's said of anything else.
+fn listed_at(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str, told: String) -> List<Ref> ! Thrown {
+    let value = try value_at(mut vm, pairs, key)
+    if value == NULL {
+        return []
+    }
+    if let err(e) = vm.cast(value, ITERABLE) {
+        let cause = vm.caught(e)
+        fail wrong(mut vm, told, cause)
+    }
+    return try elements(mut vm, value)
+}
+
+// The texts of a list. What's said of a null in it is `empty`, or only that it's null where that's none, which
+// Paper calls `called` then.
+fn texts_in(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str, told: String, empty: String?, called: str) -> List<String> ! Thrown {
+    var out: List<String> = []
+    for o in try listed_at(mut vm, pairs, key, told) {
+        if o == NULL {
+            let cause = vm.new_throwable(NULL_POINTER_EXCEPTION, "Cannot invoke \"Object.toString()\" because \"{called}\" is null")
+            if let message = empty {
+                fail wrong(mut vm, message, cause)
+            }
+            fail Thrown.Ex(cause)
+        }
+        out.push(try text_of(mut vm, o))
+    }
+    return out
+}
+
+// Bukkit's letters for a plugin's name.
+fn is_name(name: String) -> bool {
+    for r in name.runes() {
+        let is_letter = (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9')
+        if not (is_letter or r == ' ' or r == '_' or r == '.' or r == '-') {
+            return false
+        }
+    }
+    return not name.is_empty()
+}
+
+fn required(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str) -> String ! Thrown {
+    let value = try text_in(mut vm, pairs, key)
+    let text = value else {
+        let cause = vm.new_throwable(NULL_POINTER_EXCEPTION, "Cannot invoke \"Object.toString()\" because the return value of \"java.util.Map.get(Object)\" is null")
+        fail wrong(mut vm, "{key} is not defined", cause)
+    }
+    return text
+}
+
+// What `!@UTF8` stands for in a list of what a plugin's aware of.
+fn awareness_of(vm: mut Vm, tag: String) -> Ref? {
+    return if tag.starts_with("!@UTF8") { some(known(mut vm, PLUGIN_AWARENESS_FLAGS, "UTF8")) } else { none }
+}
+
+// What a plugin's aware of. Anything but a list is as good as none.
+fn awareness_in(vm: mut Vm, pairs: List<(Ref, Ref)>) -> List<String> ! Thrown {
+    let value = try value_at(mut vm, pairs, "awareness")
+    if not vm.is_a(value, ITERABLE) {
+        return []
+    }
+    var out: List<String> = []
+    for o in try elements(mut vm, value) {
+        try vm.not_null(o)
+        if let err(e) = vm.cast(o, PLUGIN_AWARENESS) {
+            let cause = vm.caught(e)
+            fail wrong(mut vm, "awareness has wrong type", cause)
+        }
+        out.push(try text_of(mut vm, o))
+    }
+    return out
+}
+
+/// Fills in a description from `text`, the YAML of it.
+pub fn fill(vm: mut Vm, this: Ref, text: String) ! Thrown {
+    let made = try objects_in(mut vm, text, awareness_of)
+    if not vm.is_a(made, MAP) {
+        let is = if made == NULL { String("null") } else { try text_of(mut vm, made) }
+        fail wrong(mut vm, "Plugin description file is empty or not properly structured. Is {is}but should be a map.", NULL)
+    }
+    let all = try pairs_of(mut vm, made)
+    let name = try required(mut vm, all, "name")
+    if not is_name(name) {
+        fail wrong(mut vm, "name '{name}' contains invalid characters.", NULL)
+    }
+    put_text(mut vm, this, NAME, some(name.replace(" ", "_")))
+    put_text(mut vm, this, RAW_NAME, some(name.copy()))
+    let version = try required(mut vm, all, "version")
+    put_text(mut vm, this, VERSION, some(version.copy()))
+    let main = try required(mut vm, all, "main")
+    if main.starts_with("org.bukkit.") {
+        fail wrong(mut vm, "main may not be within the org.bukkit namespace", NULL)
+    }
+    put_text(mut vm, this, MAIN, some(main))
+    try fill_commands(mut vm, this, all)
+    for (at, key) in [(DEPENDS, "depend"), (SOFT_DEPENDS, "softdepend"), (LOADS_BEFORE, "loadbefore"), (PROVIDES, "provides")] {
+        let names = try texts_in(mut vm, all, key, "{key} is of wrong type", some("invalid {key} format"), "entry")
+        let held = fixed_texts(mut vm, names.map(|n| n.replace(" ", "_")))
+        vm.put_r(this, at, held)
+    }
+    for (at, key) in [(ABOUT, "description"), (WEBSITE, "website"), (PREFIX, "prefix"), (API_VERSION, "api-version")] {
+        let given = try text_in(mut vm, all, key)
+        put_text(mut vm, this, at, given)
+    }
+    let load = try value_at(mut vm, all, "load")
+    if let err(e) = vm.cast(load, STRING) {
+        let cause = vm.caught(e)
+        fail wrong(mut vm, "load is of wrong type", cause)
+    }
+    if load != NULL {
+        // Whatever isn't a letter, a digit or `_` doesn't count.
+        var word = String()
+        for r in (try vm.text(load)).to_upper_root().runes() {
+            if r == '_' or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9') {
+                word.push(r)
+            }
+        }
+        if word != "STARTUP" and word != "POSTWORLD" {
+            let cause = vm.new_throwable(ILLEGAL_ARGUMENT_EXCEPTION, "No enum constant org.bukkit.plugin.PluginLoadOrder.{word}")
+            fail wrong(mut vm, "load is not a valid choice", cause)
+        }
+        put_text(mut vm, this, LOADS_AT, some(word))
+    }
+    var authors: List<String> = []
+    if let one = try text_in(mut vm, all, "author") {
+        authors.push(one)
+    }
+    authors.extend(try texts_in(mut vm, all, "authors", "authors are of wrong type", some(String("authors are improperly defined")), "o"))
+    let who = fixed_texts(mut vm, authors)
+    vm.put_r(this, AUTHORS, who)
+    for (at, key) in [(CONTRIBUTORS, "contributors"), (LIBRARIES, "libraries")] {
+        let texts = try texts_in(mut vm, all, key, "{key} are of wrong type", none, "o")
+        let held = fixed_texts(mut vm, texts)
+        vm.put_r(this, at, held)
+    }
+    let aware = try awareness_in(mut vm, all)
+    let flags = fixed_texts(mut vm, aware)
+    vm.put_r(this, AWARE_OF, flags)
+    var usual = known(mut vm, PERMISSION_DEFAULT, "OP")
+    if let word = try text_in(mut vm, all, "default-permission") {
+        put_text(mut vm, this, USUAL_DEFAULT, some(word.copy()))
+        usual = default_named(mut vm, word)
+    }
+    let permissions = try value_at(mut vm, all, "permissions")
+    if let err(e) = vm.cast(permissions, MAP) {
+        let cause = vm.caught(e)
+        fail wrong(mut vm, "permissions are of the wrong type", cause)
+    }
+    var ones: List<Ref> = []
+    if permissions != NULL {
+        ones = try load_all(mut vm, permissions, "Permission node '%s' in plugin description file for {name.replace(" ", "_")} v{version} is invalid", usual)
+    }
+    let list = fixed_list_with_nulls(mut vm, ones)
+    vm.put_r(this, MADE_PERMISSIONS, list)
+}
+
+fn new_text_of(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    let text = try text_of(mut vm, o)
+    return vm.new_text(text)
+}
+
+fn fill_commands(vm: mut Vm, this: Ref, all: List<(Ref, Ref)>) ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(this, OWN_COMMANDS, out)
+    let given = try value_at(mut vm, all, "commands")
+    if given == NULL {
+        return
+    }
+    if let err(e) = vm.cast(given, MAP) {
+        let cause = vm.caught(e)
+        fail wrong(mut vm, "commands are of wrong type", cause)
+    }
+    for (name, about) in try pairs_of(mut vm, given) {
+        let settings = new_table(mut vm, LINKED_HASH_MAP, true)
+        if let err(e) = vm.cast(about, MAP) {
+            let cause = vm.caught(e)
+            fail wrong(mut vm, "commands are of wrong type", cause)
+        }
+        if about != NULL {
+            // A setting without a value isn't there, nor is a null in a list of them (which is a guess).
+            for (key, value) in try pairs_of(mut vm, about) {
+                if value == NULL {
+                    continue
+                }
+                let word = try new_text_of(mut vm, key)
+                let held = if vm.is_a(value, LIST) {
+                    let all_of_them = (try elements(mut vm, value)).filter(|o| o != NULL)
+                    fixed_list_with_nulls(mut vm, all_of_them)
+                } else {
+                    value
+                }
+                _ = try table_put(mut vm, settings, word, held)
+            }
+        }
+        let called = try new_text_of(mut vm, name)
+        _ = try table_put(mut vm, out, called, settings)
+    }
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.<init>(Ljava/io/InputStream;)V
+pub fn init_from_stream(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(stream)
+    let bytes = (try drain(mut vm, stream)).map(|b| u8.wrap(b))
+    try fill(mut vm, this, text_of_file(bytes))
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.<init>(Ljava/io/Reader;)V
+pub fn init_from_reader(vm: mut Vm, this: Ref, reader: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(reader)
+    let text = try read_text(mut vm, reader)
+    try fill(mut vm, this, text)
+}
+
+/// Nobody has written or helped with one made so: both lists are null, as on Paper.
+//@ org/bukkit/plugin/PluginDescriptionFile.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn init_of_three(vm: mut Vm, this: Ref, name: Ref, version: Ref, main: Ref) ! Thrown {
+    try vm.not_null(this)
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.lang.CharSequence.length()\" because \"this.text\" is null")
+    }
+    let given = try vm.text(name)
+    if not is_name(given) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "name '{given}' contains invalid characters.")
+    }
+    let called = vm.new_text(given.replace(" ", "_"))
+    vm.put_r(this, NAME, called)
+    vm.put_r(this, RAW_NAME, name)
+    vm.put_r(this, VERSION, version)
+    vm.put_r(this, MAIN, main)
+    let none_of_it = fixed_texts(mut vm, [])
+    for at in [DEPENDS, SOFT_DEPENDS, LOADS_BEFORE, PROVIDES, LIBRARIES, MADE_PERMISSIONS, AWARE_OF] {
+        vm.put_r(this, at, none_of_it)
+    }
+    let commands = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(this, OWN_COMMANDS, commands)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getLoad()Lorg/bukkit/plugin/PluginLoadOrder;
+//@ org/bukkit/plugin/PluginDescriptionFile.getLoadOrder()Lorg/bukkit/plugin/PluginLoadOrder;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getLoadOrder()Lorg/bukkit/plugin/PluginLoadOrder;
+pub fn load_order(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try vm.get_r(this, LOADS_AT)
+    let first = held != NULL and (try vm.text(held)).to_upper_root() == "STARTUP"
+    return known(mut vm, PLUGIN_LOAD_ORDER, if first { "STARTUP" } else { "POSTWORLD" })
+}
+
+/// What a permission in it that says nothing is given by, or null if the file names nothing Bukkit knows.
+//@ org/bukkit/plugin/PluginDescriptionFile.getPermissionDefault()Lorg/bukkit/permissions/PermissionDefault;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getPermissionDefault()Lorg/bukkit/permissions/PermissionDefault;
+pub fn permission_default(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try vm.get_r(this, USUAL_DEFAULT)
+    if held == NULL {
+        return known(mut vm, PERMISSION_DEFAULT, "OP")
+    }
+    let word = try vm.text(held)
+    return default_named(mut vm, word)
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getLibraries()Ljava/util/List;
+pub fn get_libraries(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LIBRARIES)
+}
+
+/// The jar has none of its own, as with Paper's own reading of a `plugin.yml`.
+//@ org/bukkit/plugin/PluginDescriptionFile.getPaperPluginLoader()Ljava/lang/String;
+//@ org/bukkit/plugin/PluginDescriptionFile.getClassLoaderOf()Ljava/lang/String;
+pub fn no_loader(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ org/bukkit/plugin/PluginDescriptionFile.getAwareness()Ljava/util/Set;
+pub fn get_awareness(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try vm.get_r(this, AWARE_OF)
+    var out: List<Ref> = []
+    for o in try elements(mut vm, held) {
+        if (try vm.text(o)).starts_with("UTF8") {
+            out.push(known(mut vm, PLUGIN_AWARENESS_FLAGS, "UTF8"))
+        }
+    }
+    return try fixed_set(mut vm, out, true)
+}
+
+// Permissions as a file has them.
+
+//@ org/bukkit/permissions/Permission.DEFAULT_PERMISSION:Lorg/bukkit/permissions/PermissionDefault;
+pub fn default_permission(vm: mut Vm) -> Ref {
+    return known(mut vm, PERMISSION_DEFAULT, "OP")
+}
+
+/// Every permission in a map of them by name, those written out under another's children too. One that's wrong
+/// is logged with `error`, which has a `%s` for its name, and left out.
+//@ org/bukkit/permissions/Permission.loadPermissions(Ljava/util/Map;Ljava/lang/String;Lorg/bukkit/permissions/PermissionDefault;)Ljava/util/List;
+pub fn load_permissions(vm: mut Vm, data: Ref, error: Ref, usual: Ref) -> Ref ! Thrown {
+    try vm.not_null(data)
+    let told = try vm.text(error)
+    let all = try load_all(mut vm, data, told, usual)
+    return vm.new_list(all)
+}
+
+fn load_all(vm: mut Vm, data: Ref, error: String, usual: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for (key, about) in try pairs_of(mut vm, data) {
+        let name = try text_of(mut vm, key)
+        if let err(e) = load_one(mut vm, name, about, usual, mut out) {
+            let pattern = vm.new_text(error.copy())
+            let args = array_of(mut vm, "java/lang/Object", [key])
+            let told = try vm.text(try string_format(mut vm, pattern, args))
+            log_thrown(mut vm, "ERROR", told, e)
+        }
+    }
+    return out
+}
+
+// Puts one into `out` after those under it.
+fn load_one(vm: mut Vm, name: String, data: Ref, usual: Ref, out: mut List<Ref>) ! Thrown {
+    try need(mut vm, data, "Data cannot be null")
+    let map = try vm.cast(data, MAP)
+    let all = try pairs_of(mut vm, map)
+    var fallback = usual
+    if let word = try text_in(mut vm, all, "default") {
+        fallback = default_named(mut vm, word)
+        if fallback == NULL {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'default' key contained unknown value")
+        }
+    }
+    var children: List<(String, bool)> = []
+    let given = try value_at(mut vm, all, "children")
+    if vm.is_a(given, MAP) {
+        for (key, held) in try pairs_of(mut vm, given) {
+            let child = try text_of(mut vm, key)
+            if vm.is_a(held, BOOLEAN) {
+                children.push((child, try bool_value(vm, held)))
+            } else if vm.is_a(held, MAP) {
+                try load_one(mut vm, child, held, usual, mut out)
+                children.push((child, true))
+            } else {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Child '{child}' contains invalid value")
+            }
+        }
+    } else if vm.is_a(given, ITERABLE) {
+        for o in try elements(mut vm, given) {
+            children.push((try text_of(mut vm, o), true))
+        }
+    } else if given != NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'children' key is of wrong type")
+    }
+    let about = (try text_in(mut vm, all, "description")) ?? ""
+    out.push(try new_permission(mut vm, name, about, fallback, children))
+}
+
+//@ org/bukkit/permissions/Permission.loadPermission(Ljava/lang/String;Ljava/util/Map;)Lorg/bukkit/permissions/Permission;
+pub fn load_permission(vm: mut Vm, name: Ref, data: Ref) -> Ref ! Thrown {
+    let usual = known(mut vm, PERMISSION_DEFAULT, "OP")
+    return try load_permission_into(mut vm, name, data, usual, NULL)
+}
+
+/// `out` gets those written out under its children, and can be null.
+//@ org/bukkit/permissions/Permission.loadPermission(Ljava/lang/String;Ljava/util/Map;Lorg/bukkit/permissions/PermissionDefault;Ljava/util/List;)Lorg/bukkit/permissions/Permission;
+pub fn load_permission_into(vm: mut Vm, name: Ref, data: Ref, usual: Ref, out: Ref) -> Ref ! Thrown {
+    try need(mut vm, name, "Name cannot be null")
+    let called = try vm.text(name)
+    var made: List<Ref> = []
+    try load_one(mut vm, called, data, usual, mut made)
+    let whole = made.pop() ?? NULL
+    if out != NULL {
+        for p in made {
+            _ = try (vm.hooks.add)(mut vm, out, p)
+        }
+    }
+    return whole
+}

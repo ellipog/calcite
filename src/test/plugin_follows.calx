@@ -1,0 +1,161 @@
+/// A plugin that `follows` Paper (D2996): while one runs, and only then, the server does some things as Paper does.
+/// Here that's what others are told of a kick, where the name has nothing to click. An ordinary plugin with the same
+/// capabilities leaves everything as in the game. It's right after a reload to or from the mark, once the plugin is
+/// disabled, and with `follow-paper` off. One converted from Java without the mark is to be converted again.
+module test.plugin_follows
+
+import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
+import plugin.manifest.{Manifest}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ClientboundSystemChat}
+import protocol.wire.{Reader}
+import std.crypto.{RsaKey}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, stopped}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+
+const CODE: str = #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "@ID@")
+pub struct Follower {
+    say_name: SayName
+    fail_now: FailNow
+}
+
+@command("@ID@-name")
+pub fn say_name(ctx: GlobalCtx) -> Text {
+    _ = ctx
+    return Text.plain("@NAME@")
+}
+
+@command("@ID@-fail")
+pub fn fail_now(ctx: GlobalCtx) -> Text {
+    _ = ctx
+    panic("asked to")
+}
+"#
+
+const CAPABILITIES: str = "\"commands\", \"whole_world\", \"hold_tick\""
+
+fn manifests() {
+    let first = "id = \"homes\"\nversion = \"1.0.0\"\napi_version = \"1.27\"\n"
+    assert(not Manifest.parse(String(first))!.follows_paper, "a plugin without the mark")
+    assert(Manifest.parse("{first}follows = \"paper\"\n")!.follows_paper, "one with it")
+    for other in ["\"Paper\"", "\"\"", "true", "[\"paper\"]"] {
+        if let err(why) = Manifest.parse("{first}follows = {other}\n") {
+            assert(why == "plugin.toml: `follows` must be \"paper\"", why)
+        } else {
+            panic("`follows = {other}` was taken")
+        }
+    }
+}
+
+fn started(dir: String, world: str, follow_paper: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), fault_limit: 1, follow_paper: follow_paper }
+    settings.budgets.tick_ms = 5000
+    settings.wasm = some(WasmConfig { allow_download: true })
+    let host = PluginHost.start(settings, [])
+    assert(host.load_order.len() == 2 and host.whole_world(), "both are loaded, with the whole world: {host.load_order}")
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, String(world)), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// The plugins that are to be converted again, as the host has said since it was last asked.
+fn again(rig: mut Rig) -> List<String> {
+    var out: List<String> = []
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.ConvertAgain(id) = n { out.push(id.copy()) }
+        }
+    }
+    return out
+}
+
+fn follows(rig: Rig) -> bool {
+    return rig.server.driver.value!.host.follows_paper
+}
+
+// Whether the name can be clicked in what Ann is told as Bob is kicked.
+fn clickable(rig: mut Rig, ann: usize) -> bool {
+    _ = rig.join("Bob")
+    rig.tick_n(2)
+    rig.clients[ann].command_packets = some([])
+    _ = answer(mut rig, "kick Bob")
+    rig.tick_n(3)
+    let packets: List<(String, List<u8>)> = rig.clients[ann].command_packets.take() ?? []
+    for (packet_name, body) in packets {
+        if packet_name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        let line = ClientboundSystemChat.read(mut r)!.content.to_json()
+        if line.contains("multiplayer.player.left") { return line.contains("click_event") }
+    }
+    panic("Ann wasn't told that Bob left")
+}
+
+// Has the plugin made from Java take `manifest` with a reload while Ann is on.
+fn reload(rig: mut Rig, dir: String, manifest: String) {
+    write_text(join(dir, "plugins/madeover.toml"), manifest)!
+    if let d = mut rig.server.driver.value {
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some([String("madeover")]), false) else panic("it isn't readied")
+    }
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+}
+
+pub fn main() {
+    manifests()
+    if test_calx() == none or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    for (id, name) in [("madeover", "java/lang/Object"), ("ordinary", "nothing")] {
+        assert(build_plugin(dir.copy(), id, String(CODE).replace("@ID@", id).replace("@NAME@", name), CAPABILITIES, true, "1.27"), "{id}: building it needs calx")
+    }
+    let plain = (read_text(join(dir.copy(), "plugins/madeover.toml"))!)!
+    let marked = "{plain}follows = \"paper\"\n"
+
+    var rig = started(dir.copy(), "world", true)
+    let ann = rig.join("Ann")
+    assert(again(mut rig) == ["madeover"], "only the one made from Java is to be converted again")
+    assert(answer(mut rig, "madeover-name") == "java/lang/Object" and answer(mut rig, "ordinary-name") == "nothing")
+    assert(not follows(rig) and clickable(mut rig, ann), "without the mark, a kick is told as in the game")
+
+    reload(mut rig, dir.copy(), marked.copy())
+    assert(follows(rig) and again(mut rig).is_empty(), "marked, it needs no other conversion")
+    assert(not clickable(mut rig, ann), "with the mark, a kick is told as on Paper")
+
+    reload(mut rig, dir.copy(), plain.copy())
+    assert(not follows(rig) and again(mut rig) == ["madeover"] and clickable(mut rig, ann), "the mark went with a reload")
+
+    reload(mut rig, dir.copy(), marked.copy())
+    assert(follows(rig), "the mark is back")
+    _ = answer(mut rig, "madeover-fail")
+    rig.tick_n(2)
+    assert(not rig.server.driver.value!.host.plugins[0].enabled, "its fault disables it")
+    assert(not follows(rig) and clickable(mut rig, ann), "disabled, it changes nothing")
+    stopped(mut rig)
+
+    // The operator won't have it.
+    var off = started(dir.copy(), "other", false)
+    let other_ann = off.join("Ann")
+    assert(not follows(off) and again(mut off).is_empty() and clickable(mut off, other_ann), "with `follow-paper` off")
+    stopped(mut off)
+    remove_dir_all(dir)!
+    println("ok")
+}

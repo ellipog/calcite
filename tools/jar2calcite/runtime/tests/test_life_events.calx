@@ -1,0 +1,332 @@
+// Potions that break, births, totems, slimes that split, items that go and armor stands: the server's events
+// against the stand-in host, with the fields the server gives.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ENTITY, ENTITY_BREED_EVENT, ENTITY_RESURRECT_EVENT, ENTITY_TRANSFORM_EVENT, EVENT_PRIORITY, ITEM_DESPAWN_EVENT, JAVA_PLUGIN, LINGERING_POTION_SPLASH_EVENT, OBJECT, PLAYER_ARMOR_STAND_MANIPULATE_EVENT, POTION_SPLASH_EVENT, SLIME_SPLIT_EVENT, WATER_BOTTLE_SPLASH_EVENT}
+import jrt.entities
+import jrt.entity_host.{body, spawn}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.game.{listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.life_events
+import jrt.leavings
+import jrt.lists
+import jrt.object.{text_of}
+import jrt.outside.{Place}
+import jrt.plugins
+import jrt.splash_events
+import jrt.vm.{Vm}
+import std.nbt.{Tag, parse_snbt}
+
+const PLUGIN_YML: str = ##"
+    name: Lives
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    splashes()
+    splash_order()
+    gone_splash()
+    changed_splashes()
+    lives()
+    stands()
+    println("life events: all passed")
+}
+
+/// A machine with a plugin that's enabled, a world, Ann, and a pig, so that nothing else has Ann's number.
+fn server(classes: List<i32>, does: fn(mut Vm, Ref, Ref, Ref) ! Thrown) -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    for class in classes {
+        let kind = vm.class_object(class)
+        let listener = vm.new_object(OBJECT)
+        let executor = vm.new_object(OBJECT)
+        let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+        let name = vm.new_text("Lives")
+        let plugin = plugins.plugin_named(mut vm, NULL, name)!
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+    vm.hooks.execute_event = does
+    _ = born(mut vm, "pig")
+    return vm
+}
+
+/// The handle of a new entity.
+fn born(vm: mut Vm, kind: str) -> i32 {
+    let at = Place { world: "minecraft:overworld", x: 4.5, y: 65.0, z: 4.5, yaw: 0.0, pitch: 0.0 }
+    let who = spawn(mut vm.host, "minecraft:{kind}", at, Tag.Compound(LinkedMap())) else panic("not there")
+    vm.host.done.clear()
+    let has = body(vm.host, who) else panic("no body")
+    return has.number
+}
+
+/// What an event with these fields, written as SNBT, is told back.
+fn ask(vm: mut Vm, run: fn(mut Vm, Happening, mut Reply), fields: String) -> String {
+    let Tag.Compound(all) = parse_snbt(fields)! else panic("no fields")
+    var reply = Reply()
+    let e = Happening { fields: all }
+    let gone = leavings.recall(mut vm, e)
+    run(mut vm, e, mut reply)
+    leavings.forget(mut vm, gone)
+    let changes = reply.changes.map(|c| "{c.0}={c.1}").join(" ")
+    return if reply.cancelled ?? false { "cancelled {changes}" } else { changes }
+}
+
+fn saw(vm: mut Vm) -> String {
+    let all = vm.host.done.join("\n")
+    vm.host.done.clear()
+    return all
+}
+
+fn same(is: String, should: String) {
+    assert(is == should, "\nis:     {is}\nshould: {should}")
+}
+
+fn say(vm: mut Vm, o: Ref) -> String {
+    if o == NULL {
+        return "null"
+    }
+    if vm.is_a(o, ENTITY) {
+        let name = vm.class_name(vm.class_of(o)!)
+        return if let at = name.find_last(".") { name[at + 1..].copy() } else { name }
+    }
+    return text_of(mut vm, o)!
+}
+
+// The elements of what a getter gives, by the names of their classes.
+fn named(vm: mut Vm, collection: Ref) -> String {
+    let as_list = lists.copy_of(mut vm, collection)!
+    var out: List<String> = []
+    for o in listed(vm, as_list) {
+        out.push(say(mut vm, o))
+    }
+    return "[{out.join(" ")}]"
+}
+
+fn seen(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, ENTITY_TRANSFORM_EVENT) {
+        let (old, all, why) = (vm.peek_r(event, 1), vm.peek_r(event, 2), vm.peek_r(event, 3))
+        let line = "EntityTransformEvent {say(mut vm, old)} {say(mut vm, why)} {entities.is_dead(mut vm, old)!} {named(mut vm, all)}"
+        vm.host.done.push(line)
+        return
+    }
+    let class = vm.class_name(vm.class_of(event)!)
+    var line: List<String> = [if let at = class.find_last(".") { class[at + 1..].copy() } else { class }]
+    let last: usize = if vm.is_a(event, ENTITY_BREED_EVENT) or vm.is_a(event, LINGERING_POTION_SPLASH_EVENT) { 5 } else if vm.is_a(event, PLAYER_ARMOR_STAND_MANIPULATE_EVENT) { 6 } else if vm.is_a(event, POTION_SPLASH_EVENT) { 4 } else if vm.is_a(event, SLIME_SPLIT_EVENT) { 1 } else { 2 }
+    for at in 1..=last {
+        let o = vm.peek_r(event, at)
+        line.push(if vm.is_a(event, ITEM_DESPAWN_EVENT) and at == 2 { String(if o == NULL { "nowhere" } else { "there" }) } else { say(mut vm, o) })
+    }
+    if vm.is_a(event, POTION_SPLASH_EVENT) {
+        let affected = splash_events.affected(mut vm, event)!
+        line.push(named(mut vm, affected))
+        for one in listed(vm, affected) {
+            line.push("{splash_events.intensity(mut vm, event, one)!}")
+        }
+    }
+    if vm.is_a(event, WATER_BOTTLE_SPLASH_EVENT) {
+        let hurt = splash_events.to_damage(mut vm, event)!
+        line.push(named(mut vm, hurt))
+        for at in [6usize, 7usize] {
+            let some_of = vm.peek_r(event, at)
+            line.push(named(mut vm, some_of))
+        }
+    }
+    if vm.is_a(event, ENTITY_BREED_EVENT) or vm.is_a(event, SLIME_SPLIT_EVENT) {
+        line.push("{vm.peek_i(event, 2)}")
+    }
+    if vm.is_a(event, ENTITY_BREED_EVENT) {
+        let baby = vm.peek_r(event, 1)
+        line.push(if entities.is_valid(mut vm, baby)! { "there" } else { "coming" })
+    }
+    if vm.is_a(event, SLIME_SPLIT_EVENT) or vm.is_a(event, ENTITY_RESURRECT_EVENT) {
+        let who = vm.peek_r(event, 1)
+        line.push("{entities.is_dead(mut vm, who)!} {entities.is_valid(mut vm, who)!} {events.is_cancelled(vm, event)!}")
+    }
+    vm.host.done.push(line.join(" "))
+}
+
+fn cancels(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try events.set_cancelled(mut vm, event, true)
+}
+
+// Paper's answers: a water bottle hurts a blaze and puts out a cow, and both events come whatever the
+// potion is.
+fn splashes() {
+    var vm = server([POTION_SPLASH_EVENT, LINGERING_POTION_SPLASH_EVENT], seen)
+    let potion = born(mut vm, "splash_potion")
+    let blaze = born(mut vm, "blaze")
+    let cow = born(mut vm, "cow")
+    let cloud = born(mut vm, "area_effect_cloud")
+    let plain = "\{entity:{potion}L,world:2000001L,at:[4.5d,65.0d,4.5d],hit:{cow}L,lingering:0b,targets:[L;{cow}L,1000001L],strengths:[1.0d,0.25d],hurt:[],put_out:[],refreshed:[]\}"
+    same(ask(mut vm, splash_events.splashed, list_form(plain)), "")
+    same(saw(mut vm), "WaterBottleSplashEvent CraftThrownSplashPotion CraftCow null null [] [] [] []\nPotionSplashEvent CraftThrownSplashPotion CraftCow null null [CraftCow CraftPlayer] 1.0 0.25")
+    let water = "\{entity:{potion}L,world:2000001L,at:[4.5d,65.0d,4.5d],pos:[I;4,64,4],face:1,lingering:0b,targets:[L;{blaze}L,{cow}L],strengths:[0.5d,1.0d],hurt:[L;{blaze}L],put_out:[L;{cow}L],refreshed:[]\}"
+    same(ask(mut vm, splash_events.splashed, list_form(water)), "")
+    let told = saw(mut vm)
+    let lines = told.lines()
+    assert(lines[0].starts_with("WaterBottleSplashEvent CraftThrownSplashPotion null CraftBlock\{") and lines[0].ends_with(" UP [CraftBlaze] 1.0 [CraftBlaze] [] [CraftCow]"), lines[0])
+    assert(lines[1].ends_with(" UP [CraftBlaze CraftCow] 0.5 1.0"), lines[1])
+    // A cloud without any effects is made only where a listener says so.
+    let lingers = "\{entity:{potion}L,world:2000001L,at:[4.5d,65.0d,4.5d],hit:{cow}L,lingering:1b,targets:[],strengths:[],cloud:{cloud}L\}"
+    same(ask(mut vm, splash_events.splashed, lingers), "cancelled ")
+    same(saw(mut vm), "WaterBottleSplashEvent CraftThrownSplashPotion CraftCow null null [] [] [] []\nLingeringPotionSplashEvent CraftThrownSplashPotion CraftCow null null CraftAreaEffectCloud")
+    let at = Place { world: "minecraft:overworld", x: 4.5, y: 65.0, z: 4.5, yaw: 0.0, pitch: 0.0 }
+    let who = spawn(mut vm.host, "minecraft:area_effect_cloud", at, parse_snbt("\{potion_contents:\{potion:\"minecraft:swiftness\"\}\}")!) else panic("not there")
+    vm.host.done.clear()
+    let full = body(vm.host, who)!.number
+    same(ask(mut vm, splash_events.splashed, lingers.replace("cloud:{cloud}L", "cloud:{full}L")), "")
+    // Listeners hear of the cloud of a potion without effects too, which the server doesn't make.
+    let bare = "\{entity:{potion}L,world:1L,at:[4.5d,65.0d,4.5d],hit:{cow}L,lingering:1b,targets:[],strengths:[]\}"
+    same(ask(mut vm, splash_events.splashed, bare), "")
+    assert(saw(mut vm).ends_with("\nLingeringPotionSplashEvent CraftThrownSplashPotion CraftCow null null CraftAreaEffectCloud") and vm.host.unborn.is_empty(), "nothing's left of it")
+    let clouds = vm.host.bodies.all.len()
+    vm.hooks.execute_event = lets_empty
+    same(ask(mut vm, splash_events.splashed, bare), "")
+    assert(vm.host.bodies.all.len() == clouds + 1 and vm.host.unborn.is_empty(), "it's there where one says so")
+    // Both stop where a listener says so: the water, and the effects.
+    vm.hooks.execute_event = cancels
+    same(ask(mut vm, splash_events.splashed, list_form(water)), "hurt=[] put_out=[] targets=[] strengths=[]")
+    same(ask(mut vm, splash_events.splashed, lingers), "cancelled ")
+}
+
+fn lets_empty(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, LINGERING_POTION_SPLASH_EVENT) {
+        vm.put_i(event, 2, 1)
+    }
+}
+
+// The potion has gone by then, and who hears of it finds it as it was, but not a call later.
+// Whom a splash reached, in the order a plugin found them in on Paper, by the same UUIDs.
+fn splash_order() {
+    var vm = server([POTION_SPLASH_EVENT], seen)
+    let potion = born(mut vm, "splash_potion")
+    let at = Place { world: "minecraft:overworld", x: 4.5, y: 65.0, z: 4.5, yaw: 0.0, pitch: 0.0 }
+    var numbers: List<i32> = []
+    for (kind, id) in [("cow", "918733725,-963884799,-1276490068,1971335515"), ("blaze", "288812110,821510466,-1911133979,-223268627"), ("zombie", "1,2,3,4")] {
+        let who = spawn(mut vm.host, "minecraft:{kind}", at, parse_snbt("\{UUID:[I;{id}]\}")!) else panic("not there")
+        numbers.push(body(vm.host, who)!.number)
+    }
+    vm.host.done.clear()
+    let targets = numbers.map(|n| "{n}L").join(",")
+    let fields = "\{entity:{potion}L,world:1L,at:[4.5d,65.0d,4.5d],lingering:0b,targets:[{targets}],strengths:[1.0d,0.5d,0.5d],hurt:[],put_out:[],refreshed:[]\}"
+    same(ask(mut vm, splash_events.splashed, fields), "")
+    let told = saw(mut vm)
+    assert(told.contains("PotionSplashEvent CraftThrownSplashPotion null null null [CraftBlaze CraftZombie CraftCow] 0.5 0.5 1.0"), told)
+}
+
+fn gone_splash() {
+    var vm = server([POTION_SPLASH_EVENT], seen)
+    let cow = born(mut vm, "cow")
+    let fields = "\{entity:4000L,world:2000001L,at:[4.5d,65.0d,4.5d],hit:{cow}L,lingering:0b,targets:[{cow}L],strengths:[1.0d],hurt:[],put_out:[],refreshed:[],gone:[\{entity:4000L,world:2000001L,body:\{id:\"minecraft:splash_potion\",UUID:[I;1,2,3,4],Pos:[4.5d,65.0d,4.5d]\}\}]\}"
+    same(ask(mut vm, splash_events.splashed, fields), "")
+    same(saw(mut vm), "WaterBottleSplashEvent CraftThrownSplashPotion CraftCow null null [] [] [] []\nPotionSplashEvent CraftThrownSplashPotion CraftCow null null [CraftCow] 1.0")
+    assert(vm.host.unborn.is_empty() and vm.host.uuid_of_entity(4000) == none, "it's still here")
+}
+
+// Lists of handles are lists, not arrays, as the server gives them.
+fn list_form(fields: String) -> String {
+    return fields.replace("[L;", "[")
+}
+
+// The first who's reached gets half, the others nothing, and the pig, whom it didn't reach, all of it.
+fn changes_splash(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, WATER_BOTTLE_SPLASH_EVENT) {
+        let hurt = try splash_events.affected(mut vm, event)
+        for one in listed(vm, hurt) {
+            try splash_events.spare_wet(mut vm, event, one)
+        }
+        let hit = vm.peek_r(event, 2)
+        try splash_events.damage_wet(mut vm, event, hit)
+        return
+    }
+    let all = listed(vm, try splash_events.affected(mut vm, event))
+    for i in 0..all.len() {
+        try splash_events.set_intensity(mut vm, event, all[i], if i == 0 { 0.5 } else { 0.0 })
+    }
+    let hit = vm.peek_r(event, 2)
+    try splash_events.set_intensity(mut vm, event, hit, 7.0)
+}
+
+fn changed_splashes() {
+    var vm = server([POTION_SPLASH_EVENT], changes_splash)
+    let potion = born(mut vm, "splash_potion")
+    let blaze = born(mut vm, "blaze")
+    let zombie = born(mut vm, "zombie")
+    let cow = born(mut vm, "cow")
+    let fields = "\{entity:{potion}L,world:2000001L,at:[4.5d,65.0d,4.5d],hit:{cow}L,lingering:0b,targets:[{blaze}L,{zombie}L],strengths:[0.75d,0.25d],hurt:[{blaze}L],put_out:[],refreshed:[]\}"
+    same(ask(mut vm, splash_events.splashed, fields), "hurt=[{cow}L] targets=[{blaze}L,{cow}L] strengths=[0.5d,1.0d]")
+    // Nobody can be made more or less of nobody.
+    let event = events.new_event(mut vm, POTION_SPLASH_EVENT, NULL)
+    if let ok = splash_events.set_intensity(mut vm, event, NULL, 1.0) {
+        panic("an entity is needed")
+    }
+}
+
+fn three(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.put_i(event, 2, 3)
+}
+
+fn takes_back(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try events.set_cancelled(mut vm, event, false)
+}
+
+fn lives() {
+    var vm = server([ENTITY_BREED_EVENT, ENTITY_RESURRECT_EVENT, SLIME_SPLIT_EVENT, ENTITY_TRANSFORM_EVENT, ITEM_DESPAWN_EVENT], seen)
+    let cow = born(mut vm, "cow")
+    let horse = born(mut vm, "horse")
+    let donkey = born(mut vm, "donkey")
+    let item = born(mut vm, "item")
+    let birth = "\{entity:{cow}L,mother:{horse}L,father:{donkey}L,breeder:1L,xp:5\}"
+    same(ask(mut vm, life_events.bred, birth), "")
+    same(ask(mut vm, life_events.bred, "\{entity:{cow}L,mother:{horse}L,father:{donkey}L,xp:0\}"), "")
+    same(saw(mut vm), "EntityBreedEvent CraftCow CraftHorse CraftDonkey CraftPlayer null 5 coming\nEntityBreedEvent CraftCow CraftHorse CraftDonkey null null 0 coming")
+    let held = "\{player:1L,hand:1,saves:1b\}"
+    let without = "\{player:1L,saves:0b\}"
+    same(ask(mut vm, life_events.may_live, held), "")
+    same(ask(mut vm, life_events.may_live, without), "")
+    same(saw(mut vm), "EntityResurrectEvent CraftPlayer OFF_HAND false true false\nEntityResurrectEvent CraftPlayer null false true true")
+    let slime: String = "\{body:\{id:\"minecraft:slime\",UUID:[I;1,2,3,4],Pos:[1.0d,2.0d,3.0d],Size:3\},world:2000001L,count:2\}"
+    same(ask(mut vm, life_events.split, slime), "")
+    same(saw(mut vm), "SlimeSplitEvent CraftSlime 2 true false false")
+    assert(vm.host.unborn.is_empty(), "the slime isn't kept")
+    let (first, second) = (born(mut vm, "slime"), born(mut vm, "slime"))
+    let pieces = slime.replace("count:2", "pieces:[{first}L,{second}L]")
+    same(ask(mut vm, life_events.pieces, pieces), "")
+    same(saw(mut vm), "EntityTransformEvent CraftSlime SPLIT true [CraftSlime CraftSlime]")
+    assert(vm.host.unborn.is_empty(), "nor is it after they're made")
+    let old: String = "\{entity:{item}L,at:[4.5d,65.0d,4.5d]\}"
+    same(ask(mut vm, life_events.despawned, old), "")
+    same(saw(mut vm), "ItemDespawnEvent CraftItem there")
+    vm.hooks.execute_event = three
+    same(ask(mut vm, life_events.bred, birth), "xp=3")
+    same(ask(mut vm, life_events.split, slime), "count=3")
+    vm.hooks.execute_event = takes_back
+    same(ask(mut vm, life_events.may_live, without), "saves=1b")
+    vm.hooks.execute_event = cancels
+    same(ask(mut vm, life_events.may_live, held), "saves=0b")
+    for (run, fields) in [(life_events.bred, birth), (life_events.split, slime), (life_events.pieces, pieces), (life_events.despawned, old)] {
+        same(ask(mut vm, run, fields), "cancelled ")
+    }
+    // Nobody hears of those who are gone.
+    same(ask(mut vm, life_events.bred, "\{entity:77L,mother:{horse}L,father:{donkey}L,xp:5\}"), "")
+}
+
+fn stands() {
+    var vm = server([PLAYER_ARMOR_STAND_MANIPULATE_EVENT], seen)
+    let stand = born(mut vm, "armor_stand")
+    let gives = "\{player:1L,entity:{stand}L,hand:0,slot:\"head\",held:\{id:\"minecraft:stone\",count:1\}\}"
+    same(ask(mut vm, life_events.swapped, gives), "")
+    same(ask(mut vm, life_events.swapped, "\{player:1L,entity:{stand}L,hand:1,slot:\"feet\",has:\{id:\"minecraft:iron_boots\",count:1\}\}"), "")
+    same(saw(mut vm), "PlayerArmorStandManipulateEvent CraftPlayer CraftArmorStand HAND ItemStack\{STONE x 1\} ItemStack\{AIR x 0\} HEAD\nPlayerArmorStandManipulateEvent CraftPlayer CraftArmorStand OFF_HAND ItemStack\{AIR x 0\} ItemStack\{IRON_BOOTS x 1\} FEET")
+    vm.hooks.execute_event = cancels
+    same(ask(mut vm, life_events.swapped, gives), "cancelled ")
+}

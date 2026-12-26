@@ -33,7 +33,7 @@ import plugin.abi_v1.{
     FN_TAKE_RESULT, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_STALE_CONTEXT,
 }
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_UDP_LISTEN, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_TCP_LISTEN, CAP_WORLD_FILES, CAP_UDP_LISTEN, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, FN_EVENT_SUBSCRIBE, FN_TRY_BREAK_AS_PLAYER, PRIORITY_NORMAL, PRIORITY_OBSERVE}
 import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, CAP_WHOLE_WORLD, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
@@ -52,7 +52,7 @@ import world.chunk.{BlockStates, Chunk}
 import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_MOVE_BY, FN_PLAYER_TELEPORT, Vec3}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
-import plugin.host.{Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
+import plugin.host.{Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, WHOLE_LOG_LINES, collect_effects, route}
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{CLIENTBOUND_PLAY_PACKETS, Declarations, MAX_PAYLOAD, packet_bytes}
@@ -218,7 +218,7 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 32, "the session and management RPC capability bits")
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 34, "the session and management RPC capability bits")
     check(capability_bit(String("moderation")) == some(CAP_MODERATION), "the moderation capability bit")
     let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {}, true)!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
@@ -229,6 +229,8 @@ fn capabilities() {
     check(mining.decide("dig", asked_mining).granted == 1u64 << u64(CAP_MINE_AS_PLAYER), "mining does not grant veto authority")
     check(mining.decide("watch", asked_mining).granted == 1u64 << u64(CAP_PROTECT_MINING), "protection cannot mine")
     check(capability_bit(String("udp_listen")) == some(CAP_UDP_LISTEN), "UDP listener capability bit")
+    check(capability_bit(String("tcp_listen")) == some(CAP_TCP_LISTEN), "TCP listener capability bit")
+    check(capability_bit(String("world_files")) == some(CAP_WORLD_FILES), "the capability bit for worlds' files")
     let listen = Policy.parse("[plugins.allow]\ngrant = [\"udp_listen\"]\n[plugins.block]\ngrant = [\"udp_listen\"]\ndeny = [\"udp_listen\"]", ["trusted", "block"], Budgets {}, true)!
     check(listen.decide("trusted", ["udp_listen"]).granted == 0, "a trusted plugin still needs a listener grant")
     check(listen.decide("block", ["udp_listen"]).granted == 0, "denial overrides the listener grant")
@@ -1930,6 +1932,16 @@ fn log_budget() {
     check(h.dispatch(FN_LOG, last, [u64(LOG_LEVEL_INFO), ptr, 1024]) == STATUS_OK, "fresh budget with undrained lines")
     h.end()
     check(h.take_logs().len() == LOG_LINES + 1, "no extra log on overflow")
+
+    // One that's granted the whole server can write a whole server's start.
+    var whole = HostBox.new(String("whole"), 1u64 << u64(CAP_WHOLE_WORLD), 1)
+    let much = whole.begin_load()
+    for _ in 0usize..WHOLE_LOG_LINES {
+        check(whole.dispatch(FN_LOG, much, [u64(LOG_LEVEL_INFO), ptr, 100]) == STATUS_OK, "within its line budget")
+    }
+    check(whole.dispatch(FN_LOG, much, [u64(LOG_LEVEL_INFO), ptr, 100]) == STATUS_BUDGET_EXCEEDED, "and no more")
+    whole.end()
+    check(whole.take_logs().len() == WHOLE_LOG_LINES, "none of it is lost")
 }
 
 fn core_host() {
@@ -1997,6 +2009,8 @@ fn notice_texts() {
     let all = [
         Notice.Loaded(String("demo"), String("0.1.0"), String("native"), 1200),
         Notice.Slow(String("demo"), 400000),
+        Notice.LoginsUnchecked(String("demo"), [], true),
+        Notice.LoginsUnchecked(String("demo"), [String("gate"), String("door")], true),
         Notice.Summary(2, 1, 5000),
         Notice.Compiled(String("demo"), true, 3),
         Notice.Compiled(String("demo"), false, 3000),
@@ -2013,7 +2027,7 @@ fn notice_texts() {
         Problem.LoadFailed(String("e")), Problem.OnLoad(-7), Problem.OnLoadFault(String("e")), Problem.Quarantined,
         Problem.Policy(String("e")), Problem.Protocol([1i64]), Problem.BundleChanged(String("a.calcite")),
         Problem.BundleTooLarge(String("a.calcite"), 536870912), Problem.DuplicateEntry(String("a.calcite"), String("plugin.toml")),
-        Problem.FolderTaken(String("Homes"), String("other")), Problem.FolderBuilt(String("Homes")),
+        Problem.FolderTaken(String("Homes"), String("other")), Problem.FolderBuilt(String("Homes")), Problem.InTwoBundles(String("Homes"), String("other")),
     ]
     var counted = f.copy()
     counted.limit = 0
@@ -2035,6 +2049,13 @@ fn notice_texts() {
         for part in ["demo", "mining-origin-radius", "64", "16"] {
             check(radius[0].message.contains(part), "{loc.code()}: a bad mining radius: {radius[0].message}")
         }
+        let open = ops_chat(Notice.LoginsUnchecked(String("Gate"), [], true), loc, 60)!
+        let named = ops_chat(Notice.LoginsUnchecked(String("Gate"), [], false), loc, 60)!
+        check(named.contains("Gate") and open.starts_with(named) and open.len() > named.len(), "{loc.code()}: nobody checks logins: {open}")
+        let left = ops_chat(Notice.LoginsUnchecked(String("Gate"), [String("Door")], true), loc, 60)!
+        check(left.contains("Gate") and left.contains("Door") and not left.contains(named), "{loc.code()}: another still does: {left}")
+        let unchecked = entries(Notice.LoginsUnchecked(String("Gate"), [], true), loc, 60)
+        check(unchecked.len() == 1 and unchecked[0].level == Level.Error, "{loc.code()}: an error in the log")
         let blocked = Notice.MiningBlocked(String("guard"))
         let warning = ops_chat(blocked.copy(), loc, 60)!
         check(warning.contains("guard") and warning.contains("player_break_check"), "{loc.code()}: missing protection alert: {warning}")
@@ -2389,10 +2410,17 @@ fn policy_fail_closed(scratch: String) {
         },
         err(e) => check(os() == "windows", "making the policy link: {e}"),
     }
-    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.a]\ngrant = [\"flying\"]\n"))!
     write(join(dir.copy(), "wasmy.wasm"), [0u8, 97, 115, 109])!
     write_text(join(dir.copy(), "src_p/plugin.toml"), String("id = \"src_p\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
     write_text(join(dir.copy(), "src_p/calx.toml"), String("[package]\nname = \"src_p\"\nversion = \"1.0.0\"\n"))!
+    refuses_all(scratch, dir, "grant = [\"flying\"]", "flying")
+    // One of a server's certificate that can't be read is no different: it never comes to mean any certificate.
+    refuses_all(scratch, dir, "certificates = [\"db.example:3306 12ab\"]", "`db.example:3306 12ab` isn't a host and port with the SHA-256 of a certificate")
+}
+
+// Whether a start with a `capabilities.toml` that has this line loads nothing and says the reason for each plugin.
+fn refuses_all(scratch: String, dir: String, line: str, reason: str) {
+    write_text(join(dir.copy(), "capabilities.toml"), "[plugins.a]\n{line}\n")!
     var rx = Receiver<String>()
     var s = Settings {}
     s.dir = dir.copy()
@@ -2404,12 +2432,12 @@ fn policy_fail_closed(scratch: String) {
     var src_policy = false
     if let p = refusal(ns.copy(), "wasmy") {
         if let Problem.Policy(msg) = p {
-            wasmy_policy = msg.contains("flying")
+            wasmy_policy = msg.contains(reason)
         }
     }
     if let p = refusal(ns.copy(), "src_p") {
         if let Problem.Policy(msg) = p {
-            src_policy = msg.contains("flying")
+            src_policy = msg.contains(reason)
         }
     }
     check(wasmy_policy and src_policy, "every plugin is refused with Problem.Policy")

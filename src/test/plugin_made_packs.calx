@@ -1,0 +1,277 @@
+/// Checks the data pack a plugin makes as it loads (D2980, CAL-2835): `data_pack_read` gives it Minecraft's files
+/// and the world's, and from what it gives `data_pack_file` the server has an enchantment, a tag of items and a tag
+/// of enchantments, which a client is sent, through `/reload` and another start, where a file it no longer gives is
+/// gone and the others aren't written again. What can run commands takes `console`, and a path out of the pack or JSON
+/// that doesn't read is refused. And a whole server, which starts without the plugin where what it gave can't be read,
+/// and says why.
+module test.plugin_made_packs
+
+import calcite.{main as server_main}
+import pack.resources.{KnownPack}
+import plugin.load_packs.{MadePack, is_folder, path_problem, runs_commands}
+import protocol.common.{ClientInformation, ServerboundClientInformation}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, is_file, make_dir_all, metadata, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit}
+import test.plugin_data_pack.{pack_server}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{fixture_dir, published, run_child}
+import test.support.server_console.{give_vanilla}
+
+const ID: str = "zapper"
+
+const ZAPPER: str = #"
+import calcite.{GlobalCtx, LOG_LEVEL_ERROR, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import std.nbt.{Tag, decode_any}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    return match make(ctx) {
+        ok => 0,
+        err(why) => {
+            ctx.log(LOG_LEVEL_ERROR, why.copy())!
+            -1
+        },
+    }
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_token: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
+    return 0
+}
+
+// What each pack has for `id` in `folder`, the lowest pack's first.
+fn texts(ctx: GlobalCtx, folder: str, id: str) -> List<String> ! String {
+    let bytes = match ctx.data_pack_read(String(folder)) { ok(b) => b, err(e) => fail "{folder}: {e.name()}" }
+    var at: usize = 0
+    let Tag.Compound(all) = decode_any(bytes, mut at)! else fail "{folder} isn't a compound"
+    var out = List<String>()
+    if let found = all.find(String(id)) {
+        let Tag.List(files) = found else fail "{id} isn't a list"
+        for f in files {
+            if let Tag.ByteArray(b) = f { out.push(String.from_utf8(b.map(|x| u8.wrap(x))) ?? "") }
+        }
+    }
+    return out
+}
+
+fn put(ctx: GlobalCtx, path: str, text: str) -> i32 {
+    return match ctx.data_pack_file(String(path), text.to_bytes()) { ok => 0, err(e) => e.code }
+}
+
+fn put_broken(ctx: GlobalCtx, path: str, text: str) -> i32 {
+    let broken = text.replace("\"weight\":1000", "\"weight\":\"heavy\"")
+    return match ctx.data_pack_file(String(path), broken.to_bytes()) { ok => 0, err(e) => e.code }
+}
+
+fn make(ctx: GlobalCtx) ! String {
+    let swords = try texts(ctx, "tags/item", "minecraft:swords")
+    if swords.len() != 2 or not swords[0].contains("\"values\"") or not swords[1].contains("minecraft:stick") { fail "the swords: {swords}" }
+    let nested = try texts(ctx, "tags/item", "minecraft:enchantable/sharp_weapon")
+    if nested.len() != 1 { fail "a tag in a folder: {nested}" }
+    let sharpness = try texts(ctx, "enchantment", "minecraft:sharpness")
+    if sharpness.len() != 1 or not sharpness[0].contains("\"max_level\"") { fail "sharpness: {sharpness}" }
+    if let ok(_) = ctx.data_pack_read(String("../enchantment")) { fail "it read a folder that's no pack's" }
+    let refused = [
+        ("data/zapper/../../x.json", "\{\}", STATUS_BAD_ARGUMENT),
+        ("/data/zapper/enchantment/x.json", "\{\}", STATUS_BAD_ARGUMENT),
+        ("data/zapper/enchantment/x.txt", "\{\}", STATUS_BAD_ARGUMENT),
+        ("data/zapper/enchantment/x.json", "\{", STATUS_BAD_ARGUMENT),
+        ("data/zapper/function/x.mcfunction", "op Steve", STATUS_DENIED),
+        ("data/minecraft/tags/function/load.json", "\{\"values\":[]\}", STATUS_DENIED),
+        ("data/zapper/structure/x.nbt", "", STATUS_DENIED),
+    ]
+    for (path, text, want) in refused {
+        let got = put(ctx, path, text)
+        if got != want { fail "{path}: {got}" }
+    }
+    let files = [
+        ("data/zapper/enchantment/zap.json", "\{\"anvil_cost\":1,\"description\":\"Zap\",\"max_cost\":\{\"base\":50,\"per_level_above_first\":8\},\"max_level\":3,\"min_cost\":\{\"base\":1,\"per_level_above_first\":10\},\"slots\":[\"mainhand\"],\"supported_items\":\"\u{23}zapper:zapped\",\"weight\":1000\}"),
+        ("data/zapper/tags/item/zapped.json", "\{\"values\":[\"\u{23}minecraft:swords\",\"minecraft:blaze_rod\"]\}"),
+        ("data/minecraft/tags/enchantment/in_enchanting_table.json", "\{\"replace\":true,\"values\":[\"zapper:zap\"]\}"),
+    ]
+    // The world's pack can ask for one that doesn't read.
+    let breaks = not (try texts(ctx, "tags/item", "mine:break")).is_empty()
+    for (path, text) in files {
+        let got = if breaks { put_broken(ctx, path, text) } else { put(ctx, path, text) }
+        if got != 0 { fail "{path}: {got}" }
+    }
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+// The files of a pack by themselves: which paths can be in one, and what's written.
+fn files() {
+    for fine in ["pack.mcmeta", "data/a/b/c.json", "data/a.b-c_1/tags/item/x/y.json", "newer/data/a/loot_table/c.json", "data/a/structure/c.nbt"] {
+        check(path_problem(String(fine)) == none, "{fine}: {path_problem(String(fine)) ?? ""}")
+    }
+    for wrong in ["", "data", "data/a/b", "data/a/c.json", "data//b/c.json", "data/a/../b/c.json", "data/a/b/C.json", "data/a/b./c.json", "data/a/b\\c/d.json", "a/b/data/c/d/e.json", "data/a/b/c", "x/pack.mcmeta", "C:/data/a/b/c.json"] {
+        check(path_problem(String(wrong)) != none, "{wrong} is let through")
+    }
+    for fine in ["enchantment", "tags/item", "tags/worldgen/biome"] { check(is_folder(String(fine)), "{fine} is a folder") }
+    for wrong in ["", "..", ".", "../enchantment", "tags/../../x", "tags/..", "/tags", "tags/", "tags//item", "Tags", "tags\\item", "c:/x"] {
+        check(not is_folder(String(wrong)), "{wrong} is no folder of a pack")
+    }
+    for (path, runs) in [("data/a/function/x.mcfunction", true), ("o/data/a/structure/x.nbt", true), ("data/a/tags/function/x.json", true), ("data/a/worldgen/feature/x.json", true), ("data/a/trial_spawner/x.json", true), ("data/a/enchantment/function/x.json", false), ("data/a/tags/item/x.json", false)] {
+        check(runs_commands(String(path)) == runs, "{path} runs commands: {runs_commands(String(path))}")
+    }
+    let dir = temp_dir()!
+    let root = join(dir.copy(), "made/one")
+    var first = MadePack {}
+    check(first.is_empty() and first.hash().is_empty(), "an empty pack")
+    first.put("data/a/recipe/x.json", "\{\}".to_bytes())!
+    first.put("data/a/recipe/deep/y.json", "\{\}".to_bytes())!
+    first.put("data/a/recipe/x.json", "\{\"a\":1\}".to_bytes())!
+    first.write_in(root)!
+    let x = join(root.copy(), "data/a/recipe/x.json")
+    let y = join(root.copy(), "data/a/recipe/deep/y.json")
+    check(read_text(x)! == some("\{\"a\":1\}") and is_file(y), "two files")
+    let written = metadata(x)!.modified
+    write_text(join(root.copy(), "data/a/stray.json"), "\{\}")!
+    var second = MadePack {}
+    second.put("data/a/recipe/x.json", "\{\"a\":1\}".to_bytes())!
+    check(second.hash() != first.hash(), "two packs with one hash")
+    second.write_in(root)!
+    check(metadata(x)!.modified == written, "the same file was written again")
+    check(not is_file(y) and not is_file(join(root.copy(), "data/a/stray.json")) and not exists(join(root, "data/a/recipe/deep")), "what isn't given any more is there")
+    remove_dir_all(dir)!
+}
+
+// Steve, new in the world, and whether his client was sent the enchantment and its tag with nothing else in it.
+fn joins(rig: mut Rig) -> usize {
+    let at = rig.begin_configuration(String("Steve"))
+    rig.clients[at].tag_packets = some([])
+    rig.clients[at].configuration_entries = some([])
+    rig.send(at, packet(ServerboundClientInformation { information: ClientInformation.default() }, State.Configuration))
+    rig.send(at, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
+    rig.until_finished(at)
+    rig.finish_join(at)
+    rig.tick_n(2)
+    let entries = rig.clients[at].configuration_entries.copy()!
+    check(entries.contains("zapper:zap") and entries.contains("minecraft:sharpness"), "the enchantments he was sent")
+    check(table(rig, at) == 1, "he was told the table has {table(rig, at)} enchantments")
+    return at
+}
+
+// How many enchantments the table has, by the last tags the client was sent.
+fn table(rig: Rig, at: usize) -> usize {
+    let kept = rig.clients[at].tag_packets.copy()!
+    for each in kept[kept.len() - 1].registries {
+        if each.registry.to_string() != "minecraft:enchantment" { continue }
+        for t in each.tags {
+            if t.name.to_string() == "minecraft:in_enchanting_table" { return t.ids.len() }
+        }
+    }
+    return 0
+}
+
+fn enchants(rig: mut Rig, item: str) {
+    rig.console(String("clear Steve"))
+    rig.console("give Steve {item}")
+    let told = answer(mut rig, "enchant Steve zapper:zap 3")
+    check(told.contains("Applied enchantment Zap III"), "{item}: {told}")
+}
+
+fn starts(dir: String) {
+    let made = join(dir.copy(), "cache/made-packs/{ID}")
+    let zap = join(made.copy(), "data/zapper/enchantment/zap.json")
+    let again = is_file(zap)
+    let before = if again { some(metadata(zap)!.modified) } else { none }
+    if again { write_text(join(made.copy(), "data/zapper/enchantment/old.json"), "\{\}")! }
+    let (opened, said) = pack_server(dir, [String(ID)])
+    check(said.is_empty(), "loading said: {said.join("\n")}")
+    check(is_file(zap) and not is_file(join(made, "data/zapper/enchantment/old.json")), "the pack isn't what the plugin gave")
+    if let time = before { check(metadata(zap)!.modified == time, "the same file was written again") }
+    var rig = opened
+    rig.server.server_started()
+    let steve = joins(mut rig)
+    let packs = answer(mut rig, "datapack list enabled")
+    check(packs.contains("plugin/{ID}/made"), "the packs: {packs}")
+    for item in ["diamond_sword", "stick", "blaze_rod"] { enchants(mut rig, item) }
+    rig.console(String("reload"))
+    rig.tick_n(5)
+    check(rig.clients[steve].tag_packets!.len() == 2 and table(rig, steve) == 1, "after /reload the table has {table(rig, steve)} enchantments")
+    enchants(mut rig, "blaze_rod")
+    stopped(mut rig)
+}
+
+/// The longest a server may take to its next line, or to stop.
+const SERVER_MS: u64 = 120000
+
+// What a whole server says from its start to its stop, with the packs it had on, and whether it stopped well.
+fn whole_server(dir: String) -> (bool, String) {
+    let server = Command.new(variable("CALCITE_TEST_SERVER") ?? current_exe()).dir(dir.copy()).env("CALCITE_CI_ROLE", "server")
+    var child = server.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var lines = List<String>()
+    var stops = false
+    while let line = child.read_line(SERVER_MS) {
+        lines.push(line.copy())
+        if line.contains("Done (") {
+            if let err(_) = child.write_text("datapack list enabled\nstop\n") { child.kill() }
+            stops = true
+        }
+    }
+    if not stops or child.wait_timeout(SERVER_MS) == none { child.kill() }
+    let result = child.wait()
+    lines.push(result.text())
+    return (result.status.success(), lines.join("\n"))
+}
+
+// Three starts of one: with the plugin's pack, with the same again, and with one that doesn't read.
+fn whole_servers(built: String) {
+    let dir = temp_dir()!
+    give_vanilla(dir)
+    copy_dir_all(join(built.copy(), "plugins"), join(dir.copy(), "plugins"))!
+    copy_dir_all(join(built, "datapacks"), join(dir.copy(), "world/datapacks"))!
+    write_text(join(dir.copy(), "eula.txt"), "eula=true\n")!
+    write_text(join(dir.copy(), "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\ngenerator-settings=\{\"biome\":\"minecraft:plains\",\"layers\":[\{\"block\":\"minecraft:stone\",\"height\":1\}]\}\n")!
+    write_text(join(dir.copy(), "calcite.properties"), "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins={ID}\n")!
+    for start in ["the first", "the second"] {
+        let (well, log) = whole_server(dir)
+        check(well and log.contains("Done (") and log.contains("plugin/{ID}/made") and not log.contains("ERROR"), "{start} start:\n{log}")
+    }
+    let tags = join(dir.copy(), "world/datapacks/mine/data/mine/tags/item")
+    make_dir_all(tags.copy())!
+    write_text(join(tags, "break.json"), "\{\"values\":[\"minecraft:stick\"]\}")!
+    let (well, log) = whole_server(dir)
+    let on = log.lines().filter(|l| l.contains("data pack(s) enabled: ")).join("\n")
+    check(well and log.contains("Done (") and on.contains("file/mine") and not on.contains("plugin/{ID}/made"), "with a pack that doesn't read:\n{log}")
+    check(not log.contains("can't proceed with server load"), "it said it gave up:\n{log}")
+    check(log.contains("the data pack it made as it loaded can't be read: ") and log.contains("Errors in element {ID}:zap"), "why it's off:\n{log}")
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    // As in the suite, for a run of this file alone.
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    if let dir = variable("CALCITE_MADE_PACK") {
+        starts(dir)
+        println("ok")
+        return
+    }
+    let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, ZAPPER, "\"registries\"")
+    if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
+    files()
+    // The world's own pack, which has a sword of its own.
+    let mine = join(built.copy(), "datapacks/mine")
+    make_dir_all(join(mine.copy(), "data/minecraft/tags/item"))!
+    write_text(join(mine.copy(), "pack.mcmeta"), "\{\"pack\":\{\"description\":\"mine\",\"min_format\":107,\"max_format\":107\}\}")!
+    write_text(join(mine, "data/minecraft/tags/item/swords.json"), "\{\"values\":[\"minecraft:stick\"]\}")!
+    whole_servers(built)
+    run_child("plugin_made_packs", "CALCITE_MADE_PACK", built.copy(), keep: true)
+    run_child("plugin_made_packs", "CALCITE_MADE_PACK", built)
+    println("ok")
+}

@@ -1,0 +1,522 @@
+module jrt.mysql_parts
+
+import jrt.mysql_binary.{Given, run_packet, text_row}
+import jrt.mysql_talk.{Answer, Column, LONG_LONG, NO_TEXT, Outcome, Rows, STRING, Served, Talk, UNSIGNED, VAR_STRING, Ways, cells}
+import std.text.utf8.{decode_lossy}
+
+// What the objects of MySQL's driver have besides their fields, and what of it needs no machine: a
+// statement's text with its parameters, and a result with the row it's at.
+
+/// What one of the driver's objects has.
+pub enum Part {
+    /// A connection.
+    Line(Talk)
+    /// A statement.
+    Asks(Asks)
+    /// A result, or what its metadata says.
+    Found(Found)
+}
+
+impl Part {
+    /// About how many bytes of memory it takes, for the garbage collector.
+    pub fn size(self) -> usize {
+        return match self {
+            Line(_) => 4096,
+            Asks(a) => 512 + 256 * (a.batch.len() + a.values.len()),
+            Found(f) => 512 + 128 * f.columns.len() + f.size,
+        }
+    }
+}
+
+pub struct Asks {
+    /// The statement's text between its parameters, and what each of those is set to, once it is.
+    pub pieces: List<String> = []
+    pub values: List<Given?> = []
+    pub batch: List<String> = []
+    /// What the server knows it by, if that prepares it, and its batch then.
+    pub served: Served? = none
+    pub runs: List<List<Given>> = []
+    /// What the last question came to, and which of the answers the statement is at.
+    pub answers: List<Answer> = []
+    pub at: usize = 0
+    /// Whether it changed the rows that were there already, which gives one ID however many it counts.
+    pub keys: Keys = Keys.Counted
+    /// What's known of a routine's parameters, if the statement calls one.
+    pub call: Call? = none
+}
+
+/// What a statement that's prepared at the server asks.
+pub struct Run {
+    pub served: Served
+    pub pieces: List<String>
+    pub all: List<List<Given>>
+}
+
+impl Run {
+    /// Asks it. The numbers of what was prepared end with their connection, and on another one it goes as text.
+    pub fn go(self, t: mut Talk, plain_backslashes: bool) {
+        if t.id == self.served.line {
+            t.run_all(self.all.map(|values| run_packet(self.served.id, values)))
+        } else {
+            t.ask_all(self.all.map(|values| written(self.pieces, values, plain_backslashes)))
+        }
+    }
+}
+
+/// What `jrt.mysql_calls` knows of each `?` of a call, and first of what a function gives.
+pub struct Call {
+    pub is_function: bool = false
+    pub names: List<String> = []
+    /// Whether it goes in, out or both ways. 0 is what the server says nothing of.
+    pub modes: List<u8> = []
+    /// What each is registered as, by the numbers of `java.sql.Types`.
+    pub kinds: List<i32> = []
+}
+
+pub struct Found {
+    pub columns: List<Column>
+    rows: List<List<u8>>
+    /// The row it's at: 0 before the first, and one more than there are after the last.
+    pub at: usize = 0
+    cells: List<(usize, usize)?> = []
+    size: usize = 0
+    /// How its connection wants the values read.
+    pub ways: Ways = Ways {}
+}
+
+impl Found {
+    pub fn new(from: own Rows) -> Found {
+        let rows = if from.is_binary { from.rows.map(|r| text_row(r, from.columns)) } else { from.rows }
+        var size: usize = 0
+        for row in rows {
+            size += row.len() + 32
+        }
+        return Found { columns: from.columns, rows: rows, size: size, ways: from.ways }
+    }
+
+    pub fn nothing() -> Found {
+        return Found { columns: [], rows: [] }
+    }
+
+    /// Only the columns, for what its metadata says.
+    pub fn head(self) -> Found {
+        return Found.of_columns(self.columns)
+    }
+
+    pub fn of_columns(columns: List<Column>) -> Found {
+        return Found { columns: columns.copy(), rows: [] }
+    }
+
+    pub fn count(self) -> usize {
+        return self.rows.len()
+    }
+
+    pub fn has_row(self) -> bool {
+        return self.at > 0 and self.at <= self.rows.len()
+    }
+
+    /// Goes to a row, by its number from 1 on, and says whether there's one.
+    pub fn go_to(mut self, at: i64) -> bool {
+        self.at = usize.wrap(at.max(0).min(i64.wrap(self.rows.len()) + 1))
+        if not self.has_row() {
+            return false
+        }
+        self.cells = cells(self.rows[self.at - 1], self.columns.len())
+        return true
+    }
+
+    /// Puts another row where the one it's at is.
+    pub fn replace_row(mut self, row: own List<u8>) {
+        let at = self.at
+        self.rows[at - 1] = row
+        _ = self.go_to(i64.wrap(at))
+    }
+
+    /// Takes the row it's at out, and goes to the one before it.
+    pub fn remove_row(mut self) {
+        let at = self.at
+        _ = self.rows.remove(at - 1)
+        _ = self.go_to(i64.wrap(at) - 1)
+    }
+
+    pub fn add_row(mut self, row: own List<u8>) {
+        self.size += row.len() + 32
+        self.rows.push(row)
+    }
+
+    /// Another column, for a result without rows.
+    pub fn add_column(mut self, name: String, kind: u8) {
+        self.columns.push(column_of(name, kind))
+    }
+
+    pub fn value(self, column: usize) -> List<u8>? {
+        let (from, len) = self.cells[column] else return none
+        return some(self.rows[self.at - 1][from..from + len].copy())
+    }
+
+    pub fn text(self, column: usize) -> String? {
+        let (from, len) = self.cells[column] else return none
+        return some(decode_lossy(self.rows[self.at - 1], from, from + len))
+    }
+
+    /// The first column of this name in any case, by what the statement calls it or then by its own.
+    pub fn position(self, name: String) -> usize? {
+        let low = name.to_lower_root()
+        let named = self.columns.position(|c| c.name.to_lower_root() == low) ?? self.columns.position(|c| c.real_name.to_lower_root() == low)
+        return named ?? self.columns.position(|c| "{c.table}.{c.name}".to_lower_root() == low)
+    }
+}
+
+/// A result nobody asked the server for.
+pub fn made(columns: List<(str, u8)>, values: List<List<String?>>) -> Found {
+    var rows: List<List<u8>> = []
+    for each in values {
+        var row: List<u8> = []
+        for value in each {
+            if let text = value {
+                // Numbers and names: none is long.
+                row.push(u8.wrap(text.len().min(250)))
+                row.extend(text.to_bytes()[..text.len().min(250)].copy())
+            } else {
+                row.push(0xFB)
+            }
+        }
+        rows.push(row)
+    }
+    return Found { columns: columns.map(|c| column_of(String(c.0), c.1)), rows: rows }
+}
+
+/// A column that isn't a table's.
+pub fn column_of(name: String, kind: u8) -> Column {
+    return Column { database: "", table: "", real_table: "", name: name.copy(), real_name: name.copy(), charset: if kind == VAR_STRING or kind == STRING { 45 } else { NO_TEXT }, length: 255, kind: kind, flags: if kind == LONG_LONG { UNSIGNED } else { 0 }, decimals: 0 }
+}
+
+// A statement's text.
+
+/// The text with its values in it.
+pub fn written(pieces: List<String>, values: List<Given>, plain_backslashes: bool) -> String {
+    var out = String()
+    for (i, piece) in pieces.enumerate() {
+        out.push_str(piece)
+        if i < values.len() {
+            out.push_str(values[i].sql(plain_backslashes))
+        }
+    }
+    return out
+}
+
+/// The text between a statement's `?`s. One in a text, a quoted name or a remark isn't a parameter.
+pub fn split(sql: String, plain_backslashes: bool) -> List<String> {
+    var out: List<String> = []
+    var from: usize = 0
+    for (i, b) in blanked(sql, plain_backslashes).enumerate() {
+        if b == 0x3F {
+            out.push(sql[from..i].copy())
+            from = i + 1
+        }
+    }
+    out.push(sql[from..].copy())
+    return out
+}
+
+/// A routine that a statement calls.
+pub struct Routine {
+    pub database: String = ""
+    pub name: String = ""
+    pub is_function: bool = false
+    /// What the server gets for it, with the `?`s it had.
+    pub text: String
+    /// The place of each `?` among the routine's parameters, from 1. It's 0 for one that's part of an expression.
+    pub places: List<usize> = []
+}
+
+/// Reads `{call name(?, ...)}`, `{? = call name(?, ...)}` and the same without brackets. Any other statement is none.
+pub fn routine_in(sql: String, plain_backslashes: bool) -> Routine? {
+    var rest = sql.trim().copy()
+    if rest.starts_with("\{") and rest.ends_with("\}") {
+        rest = rest[1..rest.len() - 1].trim().copy()
+    }
+    var out = Routine { text: "" }
+    if rest.starts_with("?") {
+        rest = rest[1..].trim().copy()
+        if not rest.starts_with("=") {
+            return none
+        }
+        rest = rest[1..].trim().copy()
+        out.is_function = true
+    }
+    if first_word(rest) != "CALL" or not rest.to_lower_root().starts_with("call") {
+        return none
+    }
+    rest = rest[4..].trim().trim_suffix(";").trim().copy()
+    let bytes = blanked(rest, plain_backslashes)
+    let open = bytes.position(|b| b == b'(') ?? bytes.len()
+    let path = rest[..open].replace("`", "").trim().copy()
+    let dot = path.find_last(".")
+    out.database = if let at = dot { path[..at].trim().copy() } else { String() }
+    out.name = if let at = dot { path[at + 1..].trim().copy() } else { path }
+    var place: usize = 1
+    var depth = 0
+    var from = open + 1
+    for i in from.min(bytes.len())..bytes.len() {
+        let b = bytes[i]
+        if b == b'(' {
+            depth += 1
+        } else if depth == 0 and (b == b',' or b == b')') {
+            let is_whole = rest[from..i].trim() == "?"
+            for inside in bytes[from..i] {
+                if inside == b'?' {
+                    out.places.push(if is_whole { place } else { 0 })
+                }
+            }
+            place += 1
+            from = i + 1
+            if b == b')' {
+                break
+            }
+        } else if b == b')' {
+            depth -= 1
+        }
+    }
+    let its_values: String = if open < bytes.len() { rest[open..].copy() } else { String("()") }
+    out.text = "{if out.is_function { "SELECT" } else { "CALL" }} {rest[..open].trim()}{its_values}"
+    return some(out)
+}
+
+const BLANK: u8 = 1
+
+// A statement's bytes, with `BLANK` for each of its texts, quoted names and remarks.
+fn blanked(sql: String, plain_backslashes: bool) -> List<u8> {
+    var bytes = sql.to_bytes()
+    let len = bytes.len()
+    var i: usize = 0
+    while i < len {
+        let b = bytes[i]
+        let from = i
+        match b {
+            // ' " `
+            0x27 | 0x22 | 0x60 => {
+                i += 1
+                while i < len and bytes[i] != b {
+                    i += if bytes[i] == 0x5C and b != 0x60 and not plain_backslashes { 2 } else { 1 }
+                }
+                i += 1
+            },
+            0x23 => i = line_end(bytes, i),
+            0x2D if i + 2 < len and bytes[i + 1] == 0x2D and bytes[i + 2] <= 0x20 => i = line_end(bytes, i),
+            0x2F if i + 1 < len and bytes[i + 1] == 0x2A => {
+                i += 2
+                while i + 1 < len and not (bytes[i] == 0x2A and bytes[i + 1] == 0x2F) {
+                    i += 1
+                }
+                i += 2
+            },
+            _ => {
+                i += 1
+                continue
+            },
+        }
+        for at in from..i.min(len) {
+            bytes[at] = BLANK
+        }
+    }
+    return bytes
+}
+
+/// About how long a statement gets that's made of several.
+const MOST_JOINED: usize = 1048576
+
+/// The statements of a batch as fewer ones with several rows each, and how many rows each of those has, or none
+/// where that can't be done. `pieces` is the statement they all come from: an INSERT or a REPLACE with VALUES,
+/// and with its parameters only in those.
+pub fn joined_rows(pieces: List<String>, all: List<String>, plain_backslashes: bool) -> List<(String, usize)>? {
+    let sql = pieces.join("?")
+    let word = first_word(sql)
+    if word != "INSERT" and word != "REPLACE" {
+        return none
+    }
+    let (from, to) = rows_in(blanked(sql.to_lower_root(), plain_backslashes)) else return none
+    let head = sql[..from].copy()
+    let tail = sql[to..].copy()
+    let after = tail.trim().trim_suffix(";").trim().to_lower_root()
+    let is_known = after.is_empty() or after.starts_with("on duplicate key update") or after.starts_with("as ")
+    if not is_known or after.contains("last_insert_id") or after.contains("returning") or split(head, plain_backslashes).len() > 1 or split(tail, plain_backslashes).len() > 1 {
+        return none
+    }
+    let ending: String = if after.is_empty() { "" } else { " {tail.trim().trim_suffix(";")}" }
+    var out: List<(String, usize)> = []
+    var text = String()
+    var count: usize = 0
+    for each in all {
+        if not each.starts_with(head) or not each.ends_with(tail) or each.len() < head.len() + tail.len() {
+            return none
+        }
+        let row = each[head.len()..each.len() - tail.len()].copy()
+        if count > 0 and text.len() + row.len() + ending.len() > MOST_JOINED {
+            out.push(("{text}{ending}", count))
+            count = 0
+        }
+        text = if count == 0 { "{head}{row}" } else { text }
+        if count > 0 {
+            text.push(',')
+            text.push_str(row)
+        }
+        count += 1
+    }
+    if count > 0 {
+        out.push(("{text}{ending}", count))
+    }
+    return some(out)
+}
+
+// Where the rows of `VALUES (...), (...)` begin and end, in a statement in small letters without its texts.
+fn rows_in(bytes: List<u8>) -> (usize, usize)? {
+    var depth = 0
+    var at: usize = 0
+    var from: usize? = none
+    while at < bytes.len() and from == none {
+        let b = bytes[at]
+        if b == b'(' {
+            depth += 1
+        } else if b == b')' {
+            depth -= 1
+        } else if depth == 0 and is_letter(b) {
+            var end = at
+            while end < bytes.len() and is_letter(bytes[end]) {
+                end += 1
+            }
+            let word = String.from_utf8(bytes[at..end].copy()) ?? String()
+            if word == "values" or word == "value" {
+                from = some(end)
+            }
+            at = end
+            continue
+        }
+        at += 1
+    }
+    let start = from else return none
+    // Past the last row's bracket, with only commas between them.
+    var end: usize? = none
+    at = start
+    loop {
+        at = past_spaces(bytes, at)
+        if at >= bytes.len() or bytes[at] != b'(' {
+            return none
+        }
+        depth = 0
+        loop {
+            depth += if bytes[at] == b'(' { 1 } else if bytes[at] == b')' { -1 } else { 0 }
+            at += 1
+            if depth == 0 {
+                break
+            }
+            if at >= bytes.len() {
+                return none
+            }
+        }
+        end = some(at)
+        at = past_spaces(bytes, at)
+        if at >= bytes.len() or bytes[at] != b',' {
+            break
+        }
+        at += 1
+    }
+    let stop = end else return none
+    return some((start, stop))
+}
+
+fn is_letter(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'$' or b >= 0x80
+}
+
+fn past_spaces(bytes: List<u8>, from: usize) -> usize {
+    var at = from
+    while at < bytes.len() and bytes[at] <= 0x20 and bytes[at] != BLANK {
+        at += 1
+    }
+    return at
+}
+
+fn line_end(bytes: List<u8>, from: usize) -> usize {
+    var i = from
+    while i < bytes.len() and bytes[i] != 0x0A {
+        i += 1
+    }
+    return i
+}
+
+/// The first word of a statement, in capitals, past remarks and brackets.
+pub fn first_word(sql: String) -> String {
+    var rest = sql.trim().copy()
+    loop {
+        if rest.starts_with("/*") {
+            rest = if let end = rest.find("*/") { rest[end + 2..].trim().copy() } else { String() }
+        } else if rest.starts_with("--") or rest.starts_with("#") {
+            rest = rest[rest.find("\n") ?? rest.len()..].trim().copy()
+        } else if rest.starts_with("(") {
+            rest = rest[1..].trim().copy()
+        } else {
+            break
+        }
+    }
+    var out = String()
+    for c in rest.runes() {
+        let n = u32(c) | 0x20
+        if n < 0x61 or n > 0x7A {
+            break
+        }
+        out.push(c)
+    }
+    return out.to_upper_root()
+}
+
+/// Whether a statement with this first word gives rows.
+pub fn gives_rows(word: String) -> bool {
+    return ["SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "WITH", "TABLE", "VALUES", "CHECKSUM"].any(|w| w == word)
+}
+
+/// Whether one with it can't.
+pub fn gives_no_rows(word: String) -> bool {
+    return ["INSERT", "UPDATE", "DELETE", "DROP", "CREATE", "ALTER", "TRUNCATE", "RENAME", "REPLACE", "SET", "GRANT", "REVOKE", "COMMIT", "ROLLBACK", "BEGIN", "START", "LOCK", "UNLOCK", "USE"].any(|w| w == word)
+}
+
+/// Whether a row that's there already is changed instead of a new one put in.
+fn changes_too(sql: String) -> bool {
+    return first_word(sql) == "INSERT" and sql.to_lower_root().contains("on duplicate key")
+}
+
+/// How many IDs a statement gives out: one for each row it says it changed, though MySQL counts a row that was
+/// changed or replaced twice. That's what the driver on Paper does, and a plugin only reads the first.
+pub enum Keys {
+    Counted
+    /// One each, for the statements of a batch that change rows which are there.
+    One
+    /// Of several rows only those that were new.
+    New
+}
+
+pub fn keys_of(sql: String, in_batch: bool) -> Keys {
+    return if in_batch and changes_too(sql) { Keys.One } else if first_word(sql) == "REPLACE" { Keys.New } else { Keys.Counted }
+}
+
+/// How many IDs a change gave out.
+pub fn keys_given(o: Outcome, keys: Keys) -> i64 {
+    if o.id <= 0 {
+        return 0
+    }
+    return match keys {
+        One => 1,
+        Counted => o.count,
+        New => {
+            let rows = said_in(o.info, "Records: ") else return o.count
+            rows - (said_in(o.info, "Duplicates: ") ?? 0)
+        },
+    }
+}
+
+// A number of what the server says of several rows, as in `Records: 3  Duplicates: 0  Warnings: 0`.
+fn said_in(info: String, name: str) -> i64? {
+    let (_, rest) = info.split_once(name) else return none
+    let words = rest.split_whitespace()
+    return if words.is_empty() { none } else { i64.parse(words[0]) }
+}

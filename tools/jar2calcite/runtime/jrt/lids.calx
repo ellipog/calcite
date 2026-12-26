@@ -1,0 +1,139 @@
+module jrt.lids
+
+import jrt.base.{Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.block_states.{placed_in}
+import jrt.blocks.{do_to}
+import jrt.bounds.{new_box}
+import jrt.tile_data.{field}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of, loaded, new_block, position, state_in}
+import std.nbt.{Tag}
+
+// What blocks are doing that isn't in their data: which lids a plugin holds open, conduits at work, and
+// jukeboxes that play.
+
+/// What's added to how many players have a container open while a plugin holds its lid.
+const HELD: i32 = 0x10000
+
+/// What the server says the block of a placed state is doing, as `BlockLook.working` has it.
+pub fn working(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let world = try placed_in(mut vm, this)
+    let (x, y, z) = try position(vm, this)
+    let id = try id_of(vm, world)
+    try loaded(mut vm, id, x >> 4, z >> 4)
+    return if let l = vm.host.look(id, x, y, z, 0) { l.working } else { 0 }
+}
+
+// Has the server hold the lid or let it go, which it does as the plugin's turn ends.
+fn hold(vm: mut Vm, this: Ref, open: bool) ! Thrown {
+    let world = try placed_in(mut vm, this)
+    let (x, y, z) = try position(vm, this)
+    let block = new_block(mut vm, world, x, y, z)
+    try do_to(mut vm, block, [("act", Tag.String("lid")), ("open", Tag.Byte(if open { 1 } else { 0 }))])
+}
+
+/// Opens the lid with its sound, as if someone looked into it, until `close` or until the block is gone.
+//@ org/bukkit/block/Lidded.open()V
+pub fn open_lid(vm: mut Vm, this: Ref) ! Thrown {
+    try hold(mut vm, this, true)
+}
+
+//@ org/bukkit/block/Lidded.close()V
+pub fn close_lid(vm: mut Vm, this: Ref) ! Thrown {
+    try hold(mut vm, this, false)
+}
+
+/// Whether a plugin holds it open. Players who look into it don't count.
+//@ org/bukkit/block/Lidded.isOpen()Z
+pub fn is_lid_open(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try working(mut vm, this)) >= HELD
+}
+
+// Conduits.
+
+// The blocks a conduit's frame can be of.
+const FRAME: [str; 4] = ["minecraft:prismarine", "minecraft:prismarine_bricks", "minecraft:sea_lantern", "minecraft:dark_prismarine"]
+
+fn frame_of(vm: mut Vm, this: Ref) -> List<(i32, i32, i32)> ! Thrown {
+    let world = try placed_in(mut vm, this)
+    let (x, y, z) = try position(vm, this)
+    let table = block_table(mut vm)
+    var out: List<(i32, i32, i32)> = []
+    for dx in -2..=2 {
+        for dy in -2..=2 {
+            for dz in -2..=2 {
+                let (ax, ay, az) = (dx.abs(), dy.abs(), dz.abs())
+                // The three rings around it, one along each two axes.
+                if (ax > 1 or ay > 1 or az > 1) and ((dx == 0 and (ay == 2 or az == 2)) or (dy == 0 and (ax == 2 or az == 2)) or (dz == 0 and (ax == 2 or ay == 2))) {
+                    let state = try state_in(mut vm, world, (x + dx, y + dy, z + dz))
+                    let name = table.value.name_of(state)
+                    if FRAME.any(|n| n == name) {
+                        out.push((x + dx, y + dy, z + dz))
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/block/Conduit.isActive()Z
+pub fn is_active(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try working(mut vm, this)) & 1 != 0
+}
+
+/// Whether it has all of its frame, so it hurts monsters.
+//@ org/bukkit/block/Conduit.isHunting()Z
+pub fn is_hunting(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try is_active(mut vm, this)) and (try frame_of(mut vm, this)).len() >= 42
+}
+
+//@ org/bukkit/block/Conduit.getFrameBlocks()Ljava/util/Collection;
+pub fn frame_blocks(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try placed_in(mut vm, this)
+    var out: List<Ref> = []
+    if try is_active(mut vm, this) {
+        for (x, y, z) in try frame_of(mut vm, this) {
+            out.push(new_block(mut vm, world, x, y, z))
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/block/Conduit.getFrameBlockCount()I
+pub fn frame_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return if try is_active(mut vm, this) { i32.wrap((try frame_of(mut vm, this)).len()) } else { 0 }
+}
+
+/// How many blocks away it gives its effect.
+//@ org/bukkit/block/Conduit.getRange()I
+pub fn conduit_range(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try frame_count(mut vm, this)) / 7 * 16
+}
+
+/// The box its prey is in.
+//@ org/bukkit/block/Conduit.getHuntingArea()Lorg/bukkit/util/BoundingBox;
+pub fn hunting_area(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try placed_in(mut vm, this)
+    let (x, y, z) = try position(vm, this)
+    return new_box(mut vm, (f64(x) - 8.0, f64(y) - 8.0, f64(z) - 8.0, f64(x) + 9.0, f64(y) + 9.0, f64(z) + 9.0))
+}
+
+//@ org/bukkit/block/Conduit.hasTarget()Z
+pub fn has_target(vm: Vm, this: Ref) -> bool ! Thrown {
+    return if let IntArray(id) = try field(vm, this, "Target") { id.len() == 4 } else { false }
+}
+
+// Jukeboxes.
+
+/// Whether it plays its record now, which the server counts the ticks of.
+//@ org/bukkit/block/Jukebox.isPlaying()Z
+pub fn is_playing(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let world = try placed_in(mut vm, this)
+    let (x, y, z) = try position(vm, this)
+    let id = try id_of(vm, world)
+    try loaded(mut vm, id, x >> 4, z >> 4)
+    let Compound(data) = vm.host.tile(id, x, y, z) ?? Tag.End else return false
+    return data.contains("ticks_since_song_started")
+}

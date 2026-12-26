@@ -1,0 +1,622 @@
+module jrt.times
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARITHMETIC_EXCEPTION, CHRONO_UNIT, DATE_TIME_EXCEPTION, DATE_TIME_PARSE_EXCEPTION, DURATION, ILLEGAL_ARGUMENT_EXCEPTION, NULL_POINTER_EXCEPTION, TIME_UNIT, TIME_UNIT_ARRAY, UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION}
+import jrt.lang.{library_enum}
+import jrt.object.{text_of}
+import jrt.vm.{Vm, absent, compare_longs}
+import std.bigint.{BigInt}
+
+// `TimeUnit` and `Duration`. `jrt.moments` has the rest of `java.time`.
+//
+// A moment, a length of time and a date with a time are each whole seconds and the nanoseconds past
+// them, in an object's two numbers.
+
+const BILLION: i64 = 1000000000
+const DAY: i64 = 86400
+
+// `TimeUnit`.
+
+const UNITS: [str; 7] = ["NANOSECONDS", "MICROSECONDS", "MILLISECONDS", "SECONDS", "MINUTES", "HOURS", "DAYS"]
+const UNIT_NANOS: [i64; 7] = [1, 1000, 1000000, 1000000000, 60000000000, 3600000000000, 86400000000000]
+
+//@ java/util/concurrent/TimeUnit.*:Ljava/util/concurrent/TimeUnit;
+pub fn time_unit(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let at = UNITS.position(|u| name == u) else return try absent<Ref>(mut vm, "that java/util/concurrent/TimeUnit")
+    return library_enum(mut vm, TIME_UNIT, i32.wrap(at), name)
+}
+
+//@ java/util/concurrent/TimeUnit.values()[Ljava/util/concurrent/TimeUnit;
+pub fn time_units(vm: mut Vm) -> Ref {
+    var all: List<Ref> = []
+    for (i, name) in UNITS.enumerate() {
+        all.push(library_enum(mut vm, TIME_UNIT, i32.wrap(i), String(name)))
+    }
+    return vm.new_array_of(TIME_UNIT_ARRAY, all)
+}
+
+//@ java/util/concurrent/TimeUnit.valueOf(Ljava/lang/String;)Ljava/util/concurrent/TimeUnit;
+pub fn time_unit_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Name is null")
+    }
+    let text = try vm.text(name)
+    if not UNITS.any(|u| text == u) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No enum constant java.util.concurrent.TimeUnit.{text}")
+    }
+    return try time_unit(mut vm, text)
+}
+
+// `n` of one unit in another, rounded toward 0, or the nearest `long` there is.
+fn convert(n: i64, from: i64, to: i64) -> i64 {
+    if from <= to {
+        return n / (to / from)
+    }
+    return n.checked_mul(from / to) ?? (if n < 0 { i64.MIN } else { i64.MAX })
+}
+
+pub fn scale_of(vm: Vm, unit: Ref) -> i64 ! Thrown {
+    return UNIT_NANOS[usize.wrap(try vm.get_i(unit, 0)) % UNIT_NANOS.len()]
+}
+
+/// `n` of the `TimeUnit` `unit` in nanoseconds.
+//@ java/util/concurrent/TimeUnit.toNanos(J)J
+pub fn unit_nanos(vm: Vm, unit: Ref, n: i64) -> i64 ! Thrown {
+    return convert(n, try scale_of(vm, unit), 1)
+}
+
+//@ java/util/concurrent/TimeUnit.toMicros(J)J
+pub fn unit_micros(vm: Vm, unit: Ref, n: i64) -> i64 ! Thrown {
+    return convert(n, try scale_of(vm, unit), 1000)
+}
+
+//@ java/util/concurrent/TimeUnit.toMillis(J)J
+pub fn unit_millis(vm: Vm, unit: Ref, n: i64) -> i64 ! Thrown {
+    return convert(n, try scale_of(vm, unit), 1000000)
+}
+
+//@ java/util/concurrent/TimeUnit.toSeconds(J)J
+pub fn unit_seconds(vm: Vm, unit: Ref, n: i64) -> i64 ! Thrown {
+    return convert(n, try scale_of(vm, unit), BILLION)
+}
+
+//@ java/util/concurrent/TimeUnit.toMinutes(J)J
+pub fn unit_minutes(vm: Vm, unit: Ref, n: i64) -> i64 ! Thrown {
+    return convert(n, try scale_of(vm, unit), 60 * BILLION)
+}
+
+//@ java/util/concurrent/TimeUnit.toHours(J)J
+pub fn unit_hours(vm: Vm, unit: Ref, n: i64) -> i64 ! Thrown {
+    return convert(n, try scale_of(vm, unit), 3600 * BILLION)
+}
+
+//@ java/util/concurrent/TimeUnit.toDays(J)J
+pub fn unit_days(vm: Vm, unit: Ref, n: i64) -> i64 ! Thrown {
+    return convert(n, try scale_of(vm, unit), DAY * BILLION)
+}
+
+//@ java/util/concurrent/TimeUnit.convert(JLjava/util/concurrent/TimeUnit;)J
+pub fn unit_convert(vm: Vm, unit: Ref, n: i64, from: Ref) -> i64 ! Thrown {
+    let to = try scale_of(vm, unit)
+    return convert(n, try scale_of(vm, from), to)
+}
+
+// Seconds with nanoseconds.
+
+pub fn pair(vm: mut Vm, class: i32, seconds: i64, nanos: i64) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_l(o, 0, seconds)
+    vm.put_l(o, 1, nanos)
+    return o
+}
+
+pub fn read_pair(vm: Vm, o: Ref) -> (i64, i64) ! Thrown {
+    return (try vm.get_l(o, 0), vm.peek_l(o, 1))
+}
+
+fn overflow(vm: mut Vm) -> Thrown {
+    return vm.raise(ARITHMETIC_EXCEPTION, "long overflow")
+}
+
+// A new `class` that's `seconds` and `nanos`, any number of them, after `o`.
+pub fn moved(vm: mut Vm, class: i32, o: Ref, seconds: i64, nanos: i64) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, o)
+    let whole = n + nanos.floor_mod(BILLION)
+    let carry = nanos.floor_div(BILLION) + whole / BILLION
+    let more = seconds.checked_add(carry) else fail overflow(mut vm)
+    let total = s.checked_add(more) else fail overflow(mut vm)
+    return pair(mut vm, class, total, whole % BILLION)
+}
+
+fn times(vm: mut Vm, n: i64, by: i64) -> i64 ! Thrown {
+    let v = n.checked_mul(by) else fail overflow(mut vm)
+    return v
+}
+
+//@ java/time/Duration.equals(Ljava/lang/Object;)Z
+pub fn pair_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let class = try vm.class_of(this)
+    return vm.is_a(other, class) and vm.peek_l(this, 0) == vm.peek_l(other, 0) and vm.peek_l(this, 1) == vm.peek_l(other, 1)
+}
+
+//@ java/time/Duration.hashCode()I
+pub fn pair_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    return i32.wrap(s ^ (s >>> 32)) + 51 * i32.wrap(n)
+}
+
+//@ java/time/Duration.compareTo(Ljava/time/Duration;)I
+//@ java/time/Duration.compareTo(Ljava/lang/Object;)I
+pub fn pair_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    _ = try vm.cast(other, try vm.class_of(this))
+    let (a, an) = try read_pair(vm, this)
+    let (b, bn) = try read_pair(vm, other)
+    return if a != b { compare_longs(a, b) } else { i32.wrap(an - bn) }
+}
+
+// `Duration`.
+
+pub fn new_duration(vm: mut Vm, seconds: i64, nanos: i64) -> Ref {
+    return pair(mut vm, DURATION, seconds, nanos)
+}
+
+//@ java/time/Duration.ZERO:Ljava/time/Duration;
+pub fn duration_zero(vm: mut Vm) -> Ref {
+    return vm.single(DURATION)
+}
+
+// Java gives `ZERO` itself for a length of nothing.
+fn duration(vm: mut Vm, seconds: i64, nanos: i64) -> Ref {
+    return if seconds == 0 and nanos == 0 { duration_zero(mut vm) } else { new_duration(mut vm, seconds, nanos) }
+}
+
+//@ java/time/Duration.ofSeconds(J)Ljava/time/Duration;
+pub fn duration_seconds(vm: mut Vm, n: i64) -> Ref {
+    return duration(mut vm, n, 0)
+}
+
+//@ java/time/Duration.ofSeconds(JJ)Ljava/time/Duration;
+pub fn duration_seconds_nanos(vm: mut Vm, n: i64, nanos: i64) -> Ref ! Thrown {
+    let total = n.checked_add(nanos.floor_div(BILLION)) else fail overflow(mut vm)
+    return duration(mut vm, total, nanos.floor_mod(BILLION))
+}
+
+//@ java/time/Duration.ofMinutes(J)Ljava/time/Duration;
+pub fn duration_minutes(vm: mut Vm, n: i64) -> Ref ! Thrown {
+    let s = try times(mut vm, n, 60)
+    return duration(mut vm, s, 0)
+}
+
+//@ java/time/Duration.ofHours(J)Ljava/time/Duration;
+pub fn duration_hours(vm: mut Vm, n: i64) -> Ref ! Thrown {
+    let s = try times(mut vm, n, 3600)
+    return duration(mut vm, s, 0)
+}
+
+//@ java/time/Duration.ofDays(J)Ljava/time/Duration;
+pub fn duration_days(vm: mut Vm, n: i64) -> Ref ! Thrown {
+    let s = try times(mut vm, n, DAY)
+    return duration(mut vm, s, 0)
+}
+
+//@ java/time/Duration.ofMillis(J)Ljava/time/Duration;
+pub fn duration_millis(vm: mut Vm, n: i64) -> Ref {
+    return duration(mut vm, n.floor_div(1000), n.floor_mod(1000) * 1000000)
+}
+
+//@ java/time/Duration.ofNanos(J)Ljava/time/Duration;
+pub fn duration_nanos(vm: mut Vm, n: i64) -> Ref {
+    return duration(mut vm, n.floor_div(BILLION), n.floor_mod(BILLION))
+}
+
+//@ java/time/Duration.getSeconds()J
+//@ java/time/Duration.toSeconds()J
+pub fn seconds_of(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+//@ java/time/Duration.getNano()I
+//@ java/time/Duration.toNanosPart()I
+pub fn nanos_of(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+// The whole of it in a unit with `per` to the second.
+fn whole_units(vm: mut Vm, this: Ref, per: i64) -> i64 ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    // A negative one is counted back up from its nanoseconds, so the lowest fits.
+    let borrow: i64 = if s < 0 { 1 } else { 0 }
+    let whole = try times(mut vm, s + borrow, per)
+    let v = whole.checked_add((n - borrow * BILLION) / (BILLION / per)) else fail overflow(mut vm)
+    return v
+}
+
+//@ java/time/Duration.toMillis()J
+pub fn millis_of(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try whole_units(mut vm, this, 1000)
+}
+
+//@ java/time/Duration.toNanos()J
+pub fn duration_to_nanos(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try whole_units(mut vm, this, BILLION)
+}
+
+//@ java/time/Duration.toMinutes()J
+pub fn duration_to_minutes(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return (try vm.get_l(this, 0)) / 60
+}
+
+//@ java/time/Duration.toHours()J
+pub fn duration_to_hours(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return (try vm.get_l(this, 0)) / 3600
+}
+
+//@ java/time/Duration.toDays()J
+//@ java/time/Duration.toDaysPart()J
+pub fn duration_to_days(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return (try vm.get_l(this, 0)) / DAY
+}
+
+//@ java/time/Duration.toHoursPart()I
+pub fn duration_hours_part(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try vm.get_l(this, 0)) / 3600 % 24)
+}
+
+//@ java/time/Duration.toMinutesPart()I
+pub fn duration_minutes_part(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try vm.get_l(this, 0)) / 60 % 60)
+}
+
+//@ java/time/Duration.toSecondsPart()I
+pub fn duration_seconds_part(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try vm.get_l(this, 0)) % 60)
+}
+
+//@ java/time/Duration.toMillisPart()I
+pub fn duration_millis_part(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, 1)) / 1000000
+}
+
+//@ java/time/Duration.isZero()Z
+pub fn duration_is_zero(vm: Vm, this: Ref) -> bool ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    return s == 0 and n == 0
+}
+
+//@ java/time/Duration.isNegative()Z
+pub fn duration_is_negative(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_l(this, 0)) < 0
+}
+
+//@ java/time/Duration.isPositive()Z
+pub fn duration_is_positive(vm: Vm, this: Ref) -> bool ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    return s > 0 or (s == 0 and n > 0)
+}
+
+//@ java/time/Duration.plus(Ljava/time/Duration;)Ljava/time/Duration;
+pub fn duration_plus(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, other)
+    return try moved(mut vm, DURATION, this, s, n)
+}
+
+//@ java/time/Duration.minus(Ljava/time/Duration;)Ljava/time/Duration;
+pub fn duration_minus(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, other)
+    return try moved(mut vm, DURATION, this, -s, -n)
+}
+
+//@ java/time/Duration.plusSeconds(J)Ljava/time/Duration;
+pub fn duration_plus_seconds(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try moved(mut vm, DURATION, this, n, 0)
+}
+
+//@ java/time/Duration.minusSeconds(J)Ljava/time/Duration;
+pub fn duration_minus_seconds(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try moved(mut vm, DURATION, this, -n, 0)
+}
+
+//@ java/time/Duration.plusMillis(J)Ljava/time/Duration;
+pub fn duration_plus_millis(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try moved(mut vm, DURATION, this, n / 1000, n % 1000 * 1000000)
+}
+
+//@ java/time/Duration.minusMillis(J)Ljava/time/Duration;
+pub fn duration_minus_millis(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try moved(mut vm, DURATION, this, -(n / 1000), -(n % 1000 * 1000000))
+}
+
+//@ java/time/Duration.plusMinutes(J)Ljava/time/Duration;
+pub fn duration_plus_minutes(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let s = try times(mut vm, n, 60)
+    return try moved(mut vm, DURATION, this, s, 0)
+}
+
+//@ java/time/Duration.plusHours(J)Ljava/time/Duration;
+pub fn duration_plus_hours(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let s = try times(mut vm, n, 3600)
+    return try moved(mut vm, DURATION, this, s, 0)
+}
+
+//@ java/time/Duration.plusDays(J)Ljava/time/Duration;
+pub fn duration_plus_days(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let s = try times(mut vm, n, DAY)
+    return try moved(mut vm, DURATION, this, s, 0)
+}
+
+//@ java/time/Duration.multipliedBy(J)Ljava/time/Duration;
+pub fn duration_times(vm: mut Vm, this: Ref, by: i64) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    let seconds = try times(mut vm, s, by)
+    // The nanoseconds times `by` can pass a `long`, so they go through its whole seconds first.
+    let part = n * (by % BILLION)
+    let carry = n * (by / BILLION) + part.floor_div(BILLION)
+    let all = seconds.checked_add(carry) else fail overflow(mut vm)
+    return duration(mut vm, all, part.floor_mod(BILLION))
+}
+
+//@ java/time/Duration.negated()Ljava/time/Duration;
+pub fn duration_negated(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try duration_times(mut vm, this, -1)
+}
+
+//@ java/time/Duration.abs()Ljava/time/Duration;
+pub fn duration_abs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return if try duration_is_negative(vm, this) { try duration_negated(mut vm, this) } else { this }
+}
+
+//@ java/time/Duration.toString()Ljava/lang/String;
+pub fn describe_duration(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    if s == 0 and n == 0 {
+        return vm.new_text("PT0S")
+    }
+    let is_back = s < 0 and n > 0
+    let shown = if is_back { s + 1 } else { s }
+    var out = String("PT")
+    if shown / 3600 != 0 {
+        out.push_str("{shown / 3600}H")
+    }
+    if shown % 3600 / 60 != 0 {
+        out.push_str("{shown % 3600 / 60}M")
+    }
+    let left = shown % 60
+    if left != 0 or n != 0 or out.len() == 2 {
+        out.push_str(if is_back and left == 0 { String("-0") } else { "{left}" })
+        if n > 0 {
+            out.push_str(".{trim_zeros("{if is_back { BILLION - n } else { n }:09}")}")
+        }
+        out.push('S')
+    }
+    return vm.new_text(out)
+}
+
+fn trim_zeros(digits: String) -> String {
+    var n = digits.len()
+    while n > 1 and digits.byte_at(n - 1) == b'0' {
+        n -= 1
+    }
+    return digits[..n].copy()
+}
+
+fn unit_length(vm: mut Vm, unit: Ref) -> (i64, i64) ! Thrown {
+    try vm.not_null(unit)
+    if not vm.is_a(unit, CHRONO_UNIT) {
+        if (try (vm.hooks.unit_is_estimated)(mut vm, unit)) != 0 {
+            fail vm.raise(UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, "Unit must not have an estimated duration")
+        }
+        let its = try (vm.hooks.unit_length)(mut vm, unit)
+        return try read_pair(vm, its)
+    }
+    // A `ChronoUnit`, by its place in the enum.
+    let at = try vm.get_i(unit, 0)
+    if at > 7 {
+        fail vm.raise(UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, "Unit must not have an estimated duration")
+    }
+    let nanos: [i64; 8] = [1, 1000, 1000000, 0, 0, 0, 0, 0]
+    let seconds: [i64; 8] = [0, 0, 0, 1, 60, 3600, 43200, 86400]
+    return (seconds[usize.wrap(at)], nanos[usize.wrap(at)])
+}
+
+// `n` of a unit, as seconds and nanoseconds past them.
+fn of_unit(vm: mut Vm, n: i64, unit: Ref) -> (i64, i64) ! Thrown {
+    let (seconds, nanos) = try unit_length(mut vm, unit)
+    if not vm.is_a(unit, CHRONO_UNIT) {
+        let one = new_duration(mut vm, seconds, nanos)
+        let all = try duration_times(mut vm, one, n)
+        return try read_pair(vm, all)
+    }
+    if seconds == 0 {
+        let per = BILLION / nanos
+        return (n.floor_div(per), n.floor_mod(per) * nanos)
+    }
+    return (try times(mut vm, n, seconds), 0)
+}
+
+//@ java/time/Duration.of(JLjava/time/temporal/TemporalUnit;)Ljava/time/Duration;
+pub fn duration_of(vm: mut Vm, n: i64, unit: Ref) -> Ref ! Thrown {
+    let (s, nanos) = try of_unit(mut vm, n, unit)
+    return duration(mut vm, s, nanos)
+}
+
+//@ java/time/Duration.plus(JLjava/time/temporal/TemporalUnit;)Ljava/time/Duration;
+pub fn duration_plus_unit(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let (s, nanos) = try of_unit(mut vm, n, unit)
+    return try moved(mut vm, DURATION, this, s, nanos)
+}
+
+//@ java/time/Duration.minus(JLjava/time/temporal/TemporalUnit;)Ljava/time/Duration;
+pub fn duration_minus_unit(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let (s, nanos) = try of_unit(mut vm, n, unit)
+    return try moved(mut vm, DURATION, this, -s, -nanos)
+}
+
+//@ java/time/Duration.get(Ljava/time/temporal/TemporalUnit;)J
+pub fn duration_get(vm: mut Vm, this: Ref, unit: Ref) -> i64 ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    try vm.not_null(unit)
+    return match if vm.is_a(unit, CHRONO_UNIT) { vm.peek_i(unit, 0) } else { -1 } {
+        0 => n,
+        3 => s,
+        _ => {
+            let shown = try vm.text(try (vm.hooks.to_string)(mut vm, unit))
+            fail vm.raise(UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, "Unsupported unit: {shown}")
+        },
+    }
+}
+
+//@ java/time/Duration.plusNanos(J)Ljava/time/Duration;
+pub fn duration_plus_nanos(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try moved(mut vm, DURATION, this, 0, n)
+}
+
+//@ java/time/Duration.minusNanos(J)Ljava/time/Duration;
+pub fn duration_minus_nanos(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try moved(mut vm, DURATION, this, -(n / BILLION), -(n % BILLION))
+}
+
+//@ java/time/Duration.minusMinutes(J)Ljava/time/Duration;
+pub fn duration_minus_minutes(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let s = try times(mut vm, n, -60)
+    return try moved(mut vm, DURATION, this, s, 0)
+}
+
+//@ java/time/Duration.minusHours(J)Ljava/time/Duration;
+pub fn duration_minus_hours(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let s = try times(mut vm, n, -3600)
+    return try moved(mut vm, DURATION, this, s, 0)
+}
+
+//@ java/time/Duration.minusDays(J)Ljava/time/Duration;
+pub fn duration_minus_days(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let s = try times(mut vm, n, -DAY)
+    return try moved(mut vm, DURATION, this, s, 0)
+}
+
+//@ java/time/Duration.withSeconds(J)Ljava/time/Duration;
+pub fn duration_with_seconds(vm: mut Vm, this: Ref, s: i64) -> Ref ! Thrown {
+    let nanos = try vm.get_l(this, 1)
+    return duration(mut vm, s, nanos)
+}
+
+//@ java/time/Duration.withNanos(I)Ljava/time/Duration;
+pub fn duration_with_nanos(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    let s = try vm.get_l(this, 0)
+    if n < 0 or n > 999999999 {
+        fail vm.raise(DATE_TIME_EXCEPTION, "Invalid value for NanoOfSecond (valid values 0 - 999999999): {n}")
+    }
+    return duration(mut vm, s, i64(n))
+}
+
+// The whole of it in nanoseconds, for dividing, which a number of any size holds.
+fn all_nanos(vm: Vm, o: Ref) -> BigInt ! Thrown {
+    let (s, n) = try read_pair(vm, o)
+    return BigInt.from(s) * BILLION + n
+}
+
+fn by_zero(vm: mut Vm) -> Thrown {
+    return vm.raise(ARITHMETIC_EXCEPTION, "Cannot divide by zero")
+}
+
+//@ java/time/Duration.dividedBy(J)Ljava/time/Duration;
+pub fn duration_divided(vm: mut Vm, this: Ref, by: i64) -> Ref ! Thrown {
+    let all = try all_nanos(vm, this)
+    if by == 0 {
+        fail by_zero(mut vm)
+    }
+    let q = all / by
+    let whole = q.floor_div(BigInt.from(BILLION)).to_i64() else fail overflow(mut vm)
+    let rest = q.floor_mod(BigInt.from(BILLION)).to_i64() ?? 0
+    return duration(mut vm, whole, rest)
+}
+
+//@ java/time/Duration.dividedBy(Ljava/time/Duration;)J
+pub fn duration_ratio(vm: mut Vm, this: Ref, by: Ref) -> i64 ! Thrown {
+    let below = try all_nanos(vm, by)
+    let above = try all_nanos(vm, this)
+    if below.is_zero() {
+        fail by_zero(mut vm)
+    }
+    let v = (above / below).to_i64() else fail overflow(mut vm)
+    return v
+}
+
+//@ java/time/Duration.truncatedTo(Ljava/time/temporal/TemporalUnit;)Ljava/time/Duration;
+pub fn duration_truncated(vm: mut Vm, this: Ref, unit: Ref) -> Ref ! Thrown {
+    try vm.not_null(unit)
+    let is_own = not vm.is_a(unit, CHRONO_UNIT)
+    if not is_own and vm.peek_i(unit, 0) > 7 {
+        fail vm.raise(UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, "Unit is too large to be used for truncation")
+    }
+    let (seconds, nanos) = try unit_length(mut vm, unit)
+    if is_own and seconds > DAY {
+        fail vm.raise(UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, "Unit is too large to be used for truncation")
+    }
+    if is_own and (seconds < 0 or (seconds == 0 and nanos == 0) or DAY * BILLION % (seconds * BILLION + nanos) != 0) {
+        fail vm.raise(UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, "Unit must divide into a standard day without remainder")
+    }
+    let each = BigInt.from(seconds) * BILLION + nanos
+    let all = try all_nanos(vm, this)
+    let cut = all / each.copy() * each
+    let whole = cut.floor_div(BigInt.from(BILLION)).to_i64() ?? 0
+    let rest = cut.floor_mod(BigInt.from(BILLION)).to_i64() ?? 0
+    return duration(mut vm, whole, rest)
+}
+
+fn unreadable(vm: mut Vm) -> Thrown {
+    return vm.raise(DATE_TIME_PARSE_EXCEPTION, "Text cannot be parsed to a Duration")
+}
+
+// `P1DT2H3M4.5S`, in either case, with a sign on the whole and on each number.
+//@ java/time/Duration.parse(Ljava/lang/CharSequence;)Ljava/time/Duration;
+pub fn duration_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let whole = (try text_of(mut vm, s)).to_upper_root()
+    let sign: i64 = if whole.starts_with("-") { -1 } else { 1 }
+    let left = (if whole.starts_with("-") or whole.starts_with("+") { whole[1..].copy() } else { whole.copy() })
+    if not left.starts_with("P") or left.len() < 3 or left.ends_with("T") {
+        fail unreadable(mut vm)
+    }
+    var all = BigInt.zero()
+    var at: usize = 1
+    var in_time = false
+    var last = -1
+    while at < left.len() {
+        if left.byte_at(at) == b'T' and not in_time {
+            in_time = true
+            at += 1
+            continue
+        }
+        let start = at
+        if left.byte_at(at) == b'-' or left.byte_at(at) == b'+' {
+            at += 1
+        }
+        while at < left.len() and ((left.byte_at(at) >= b'0' and left.byte_at(at) <= b'9') or left.byte_at(at) == b'.' or left.byte_at(at) == b',') {
+            at += 1
+        }
+        let number = left[start..at].replace(",", ".")
+        let letter = if at < left.len() { left.byte_at(at) } else { 0u8 }
+        at += 1
+        let (each, place) = match letter {
+            b'D' => (DAY, 0),
+            b'H' => (3600i64, 1),
+            b'M' => (60i64, 2),
+            b'S' => (1i64, 3),
+            _ => fail unreadable(mut vm),
+        }
+        let (digits, fraction) = number.split_once(".") ?? (number.copy(), String())
+        if (letter == b'D') == in_time or place <= last or (number.contains(".") and letter != b'S') or fraction.len() > 9 {
+            fail unreadable(mut vm)
+        }
+        last = place
+        let n = BigInt.parse(digits) else fail unreadable(mut vm)
+        all += n * each * BILLION
+        if not fraction.is_empty() {
+            let part = i64.parse(fraction.pad_end(9, '0')) else fail unreadable(mut vm)
+            all += if digits.starts_with("-") { -part } else { part }
+        }
+    }
+    all = all * sign
+    let seconds = all.floor_div(BigInt.from(BILLION)).to_i64() else fail unreadable(mut vm)
+    let nanos = all.floor_mod(BigInt.from(BILLION)).to_i64() ?? 0
+    return duration(mut vm, seconds, nanos)
+}

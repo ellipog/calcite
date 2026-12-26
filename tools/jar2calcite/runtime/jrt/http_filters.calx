@@ -1,0 +1,398 @@
+module jrt.http_filters
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{charset_of, decode, new_byte_array}
+import jrt.classes.{ADAPT_FILTER, AFTER_FILTER, AUTH_FAILURE, AUTH_RETRY, AUTH_SUCCESS, BEFORE_FILTER, HTTP_EXCHANGE_IMPL, HTTP_PRINCIPAL, ILLEGAL_ARGUMENT_EXCEPTION, NULL_POINTER_EXCEPTION, OTHER_REQUEST, READY_HANDLER, UTF_8}
+import jrt.http_exchange.{ADDRESS, ASKED, METHOD, OUTPUT, close as close_exchange, response_headers, send_headers}
+import jrt.http_headers.{contains, fix, header, init_from, new_headers, put as put_header, put_all, set_header}
+import jrt.iterators.{elements}
+import jrt.vm.{Vm}
+import jrt.waits.{CHAIN_FRAME}
+import std.bytes.{from_base64}
+
+// What stands between a web server and its handler: filters, authentication, and the handlers Java has ready.
+
+// Filters.
+
+const FILTERS: usize = 0
+const HANDLER: usize = 1
+const NEXT: usize = 0
+
+//@ com/sun/net/httpserver/Filter.<init>()V
+//@ com/sun/net/httpserver/Authenticator.<init>()V
+//@ com/sun/net/httpserver/Authenticator$Result.<init>()V
+pub fn nothing(_this: Ref) {
+}
+
+//@ com/sun/net/httpserver/Filter$Chain.<init>(Ljava/util/List;Lcom/sun/net/httpserver/HttpHandler;)V
+pub fn chain_init(vm: mut Vm, this: Ref, filters: Ref, handler: Ref) ! Thrown {
+    try vm.not_null(filters)
+    vm.put_r(this, FILTERS, filters)
+    vm.put_r(this, HANDLER, handler)
+}
+
+//@ com/sun/net/httpserver/Filter$Chain.doFilter(Lcom/sun/net/httpserver/HttpExchange;)V
+//~ pausable
+pub fn chain_next(vm: mut Vm, this: Ref, exchange: Ref) ! Thrown {
+    var at: i32 = 0
+    if let f = vm.back_to(CHAIN_FRAME) {
+        at = i32.wrap(f.prims[0])
+    } else {
+        at = try vm.get_i(this, NEXT)
+        vm.put_i(this, NEXT, at + 1)
+    }
+    let filters = vm.peek_r(this, FILTERS)
+    let all = try elements(mut vm, filters)
+    if usize.wrap(at) < all.len() {
+        if let err(e) = (vm.pausable.filter_exchange)(mut vm, all[usize.wrap(at)], exchange, this) {
+            fail vm.leave(e, CHAIN_FRAME, [], [i64(at)])
+        }
+        return
+    }
+    let handler = vm.peek_r(this, HANDLER)
+    if let err(e) = (vm.pausable.handle_exchange)(mut vm, handler, exchange) {
+        fail vm.leave(e, CHAIN_FRAME, [], [i64(at)])
+    }
+}
+
+fn new_filter(vm: mut Vm, class: i32, says: Ref, does: Ref) -> Ref ! Thrown {
+    try vm.not_null(says)
+    try vm.not_null(does)
+    let made = vm.new_object(class)
+    vm.put_r(made, 0, says)
+    vm.put_r(made, 1, does)
+    return made
+}
+
+//@ com/sun/net/httpserver/Filter.beforeHandler(Ljava/lang/String;Ljava/util/function/Consumer;)Lcom/sun/net/httpserver/Filter;
+pub fn before(vm: mut Vm, says: Ref, does: Ref) -> Ref ! Thrown {
+    return try new_filter(mut vm, BEFORE_FILTER, says, does)
+}
+
+//@ com/sun/net/httpserver/Filter.afterHandler(Ljava/lang/String;Ljava/util/function/Consumer;)Lcom/sun/net/httpserver/Filter;
+pub fn after(vm: mut Vm, says: Ref, does: Ref) -> Ref ! Thrown {
+    return try new_filter(mut vm, AFTER_FILTER, says, does)
+}
+
+//@ com/sun/net/httpserver/Filter.adaptRequest(Ljava/lang/String;Ljava/util/function/UnaryOperator;)Lcom/sun/net/httpserver/Filter;
+pub fn adapt(vm: mut Vm, says: Ref, does: Ref) -> Ref ! Thrown {
+    return try new_filter(mut vm, ADAPT_FILTER, says, does)
+}
+
+//@ com/sun/net/httpserver/Filter$1.description()Ljava/lang/String;
+//@ com/sun/net/httpserver/Filter$2.description()Ljava/lang/String;
+//@ com/sun/net/httpserver/Filter$3.description()Ljava/lang/String;
+pub fn description(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ com/sun/net/httpserver/Filter$1.doFilter(Lcom/sun/net/httpserver/HttpExchange;Lcom/sun/net/httpserver/Filter$Chain;)V
+//~ pausable
+pub fn filter_before(vm: mut Vm, this: Ref, exchange: Ref, chain: Ref) ! Thrown {
+    if not vm.goes_on() {
+        let does = try vm.get_r(this, 1)
+        try (vm.hooks.accept)(mut vm, does, exchange)
+    }
+    try chain_next(mut vm, chain, exchange)
+}
+
+//@ com/sun/net/httpserver/Filter$2.doFilter(Lcom/sun/net/httpserver/HttpExchange;Lcom/sun/net/httpserver/Filter$Chain;)V
+//~ pausable
+pub fn filter_after(vm: mut Vm, this: Ref, exchange: Ref, chain: Ref) ! Thrown {
+    try chain_next(mut vm, chain, exchange)
+    let does = try vm.get_r(this, 1)
+    try (vm.hooks.accept)(mut vm, does, exchange)
+}
+
+// The exchange itself takes the request as the filter made it. Java gives the rest another exchange that has it, with the
+// same streams and the same answer.
+//@ com/sun/net/httpserver/Filter$3.doFilter(Lcom/sun/net/httpserver/HttpExchange;Lcom/sun/net/httpserver/Filter$Chain;)V
+//~ pausable
+pub fn filter_adapted(vm: mut Vm, this: Ref, exchange: Ref, chain: Ref) ! Thrown {
+    if not vm.goes_on() {
+        let does = try vm.get_r(this, 1)
+        let made = try (vm.hooks.apply)(mut vm, does, exchange)
+        try vm.not_null(made)
+        if vm.is_a(exchange, HTTP_EXCHANGE_IMPL) and made != exchange {
+            let method = try (vm.hooks.request_method)(mut vm, made)
+            vm.put_r(exchange, METHOD, method)
+            let address = try (vm.hooks.request_uri)(mut vm, made)
+            vm.put_r(exchange, ADDRESS, address)
+            let headers = try (vm.hooks.request_headers)(mut vm, made)
+            vm.put_r(exchange, ASKED, headers)
+        }
+    }
+    try chain_next(mut vm, chain, exchange)
+}
+
+// `Request`.
+
+//@ com/sun/net/httpserver/Request.with(Ljava/lang/String;Ljava/util/List;)Lcom/sun/net/httpserver/Request;
+pub fn request_with(vm: mut Vm, this: Ref, name: Ref, values: Ref) -> Ref ! Thrown {
+    try vm.not_null(name)
+    for value in try elements(mut vm, values) {
+        try vm.not_null(value)
+    }
+    let had = try (vm.hooks.request_headers)(mut vm, this)
+    let headers = new_headers(mut vm)
+    try init_from(mut vm, headers, had)
+    if not try contains(mut vm, headers, name) {
+        _ = try put_header(mut vm, headers, name, values)
+    }
+    try fix(mut vm, headers)
+    let method = try (vm.hooks.request_method)(mut vm, this)
+    let address = try (vm.hooks.request_uri)(mut vm, this)
+    let made = vm.new_object(OTHER_REQUEST)
+    vm.put_r(made, 0, method)
+    vm.put_r(made, 1, address)
+    vm.put_r(made, 2, headers)
+    return made
+}
+
+//@ sun/net/httpserver/DelegatingRequest.getRequestMethod()Ljava/lang/String;
+pub fn other_method(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ sun/net/httpserver/DelegatingRequest.getRequestURI()Ljava/net/URI;
+pub fn other_address(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ sun/net/httpserver/DelegatingRequest.getRequestHeaders()Lcom/sun/net/httpserver/Headers;
+pub fn other_headers(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 2)
+}
+
+// Authentication.
+
+//@ com/sun/net/httpserver/Authenticator$Success.<init>(Lcom/sun/net/httpserver/HttpPrincipal;)V
+pub fn success_init(vm: mut Vm, this: Ref, who: Ref) {
+    vm.put_r(this, 0, who)
+}
+
+//@ com/sun/net/httpserver/Authenticator$Success.getPrincipal()Lcom/sun/net/httpserver/HttpPrincipal;
+pub fn principal_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ com/sun/net/httpserver/Authenticator$Failure.<init>(I)V
+//@ com/sun/net/httpserver/Authenticator$Retry.<init>(I)V
+pub fn refusal_init(vm: mut Vm, this: Ref, code: i32) {
+    vm.put_i(this, 0, code)
+}
+
+//@ com/sun/net/httpserver/Authenticator$Failure.getResponseCode()I
+//@ com/sun/net/httpserver/Authenticator$Retry.getResponseCode()I
+pub fn refusal_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+const REALM: usize = 0
+const CHARSET_OF: usize = 1
+
+// Whether a text can stand between quotes: a `"` in it, or a `\` that quotes nothing, can't.
+fn is_quoted_well(text: String) -> bool {
+    var is_after = false
+    for b in text.to_bytes() {
+        if is_after {
+            is_after = false
+        } else if b == b'\\' {
+            is_after = true
+        } else if b == b'"' or b == 13 or b == 10 {
+            return false
+        }
+    }
+    return not is_after
+}
+
+//@ com/sun/net/httpserver/BasicAuthenticator.<init>(Ljava/lang/String;)V
+pub fn basic_init(vm: mut Vm, this: Ref, realm: Ref) ! Thrown {
+    try basic_init_with(mut vm, this, realm, NULL)
+}
+
+//@ com/sun/net/httpserver/BasicAuthenticator.<init>(Ljava/lang/String;Ljava/nio/charset/Charset;)V
+pub fn basic_with(vm: mut Vm, this: Ref, realm: Ref, charset: Ref) ! Thrown {
+    if charset == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "charset must not be null")
+    }
+    try basic_init_with(mut vm, this, realm, charset)
+}
+
+fn basic_init_with(vm: mut Vm, this: Ref, realm: Ref, charset: Ref) ! Thrown {
+    if realm == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "realm must not be null")
+    }
+    let text = try vm.text(realm)
+    if text.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "realm must not be empty")
+    }
+    if not is_quoted_well(text) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "realm invalid: {text}")
+    }
+    vm.put_r(this, REALM, realm)
+    vm.put_r(this, CHARSET_OF, charset)
+}
+
+//@ com/sun/net/httpserver/BasicAuthenticator.getRealm()Ljava/lang/String;
+pub fn realm_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, REALM)
+}
+
+// Asks the client for a name and a password.
+fn ask_again(vm: mut Vm, this: Ref, exchange: Ref) ! Thrown {
+    let realm = try vm.text(vm.peek_r(this, REALM))
+    let charset = vm.peek_r(this, CHARSET_OF)
+    // UTF-8 is what it takes without one too.
+    let more = if charset == NULL or vm.is_a(charset, UTF_8) { ", charset=\"UTF-8\"" } else { "" }
+    let headers = try response_headers(vm, exchange)
+    try set_header(mut vm, headers, "Www-authenticate", "Basic realm=\"{realm}\"{more}")
+}
+
+fn refused(vm: mut Vm, class: i32) -> Ref {
+    let made = vm.new_object(class)
+    vm.put_i(made, 0, 401)
+    return made
+}
+
+//@ com/sun/net/httpserver/BasicAuthenticator.authenticate(Lcom/sun/net/httpserver/HttpExchange;)Lcom/sun/net/httpserver/Authenticator$Result;
+pub fn basic(vm: mut Vm, this: Ref, exchange: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let headers = try (vm.hooks.request_headers)(mut vm, exchange)
+    let given = (try header(mut vm, headers, "Authorization")) else {
+        try ask_again(mut vm, this, exchange)
+        return refused(mut vm, AUTH_RETRY)
+    }
+    let (scheme, coded) = given.split_once(" ") else return refused(mut vm, AUTH_FAILURE)
+    if scheme.to_lower_root() != "basic" {
+        return refused(mut vm, AUTH_FAILURE)
+    }
+    // Java's decoder throws here, which ends the connection without an answer.
+    let bytes = from_base64(coded.trim()) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal base64 character")
+    var charset = vm.peek_r(this, CHARSET_OF)
+    if charset == NULL {
+        charset = charset_of(mut vm, UTF_8)
+    }
+    let pair = try decode(vm, bytes, charset)
+    let (name, password) = pair.split_once(":") else return refused(mut vm, AUTH_FAILURE)
+    let who = vm.new_text(name.copy())
+    let secret = vm.new_text(password)
+    if (try (vm.hooks.check_credentials)(mut vm, this, who, secret)) == 0 {
+        try ask_again(mut vm, this, exchange)
+        return refused(mut vm, AUTH_FAILURE)
+    }
+    let let_in = vm.new_object(HTTP_PRINCIPAL)
+    vm.put_r(let_in, 0, who)
+    let realm = vm.peek_r(this, REALM)
+    vm.put_r(let_in, 1, realm)
+    let made = vm.new_object(AUTH_SUCCESS)
+    vm.put_r(made, 0, let_in)
+    return made
+}
+
+// `HttpPrincipal`.
+
+//@ com/sun/net/httpserver/HttpPrincipal.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn principal_init(vm: mut Vm, this: Ref, name: Ref, realm: Ref) ! Thrown {
+    try vm.not_null(name)
+    try vm.not_null(realm)
+    vm.put_r(this, 0, name)
+    vm.put_r(this, 1, realm)
+}
+
+//@ com/sun/net/httpserver/HttpPrincipal.getUsername()Ljava/lang/String;
+pub fn principal_user(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ com/sun/net/httpserver/HttpPrincipal.getRealm()Ljava/lang/String;
+pub fn principal_realm(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ com/sun/net/httpserver/HttpPrincipal.getName()Ljava/lang/String;
+//@ com/sun/net/httpserver/HttpPrincipal.toString()Ljava/lang/String;
+pub fn principal_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let realm = try vm.text(try vm.get_r(this, 1))
+    let name = try vm.text(try vm.get_r(this, 0))
+    return vm.new_text("{realm}:{name}")
+}
+
+//@ com/sun/net/httpserver/HttpPrincipal.hashCode()I
+pub fn principal_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return "{try vm.text(try vm.get_r(this, 0))}{try vm.text(try vm.get_r(this, 1))}".java_hash()
+}
+
+//@ com/sun/net/httpserver/HttpPrincipal.equals(Ljava/lang/Object;)Z
+pub fn principal_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, HTTP_PRINCIPAL) {
+        return false
+    }
+    return (try vm.text(try vm.get_r(this, 0))) == (try vm.text(try vm.get_r(other, 0))) and (try vm.text(try vm.get_r(this, 1))) == (try vm.text(try vm.get_r(other, 1)))
+}
+
+// `HttpHandlers`.
+
+//@ com/sun/net/httpserver/HttpHandlers.of(ILcom/sun/net/httpserver/Headers;Ljava/lang/String;)Lcom/sun/net/httpserver/HttpHandler;
+pub fn ready(vm: mut Vm, code: i32, headers: Ref, body: Ref) -> Ref ! Thrown {
+    if code < 100 or code > 999 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "statusCode must be 3-digit: {code}")
+    }
+    try vm.not_null(headers)
+    try vm.not_null(body)
+    let made = vm.new_object(READY_HANDLER)
+    let kept = new_headers(mut vm)
+    try init_from(mut vm, kept, headers)
+    vm.put_r(made, 1, kept)
+    vm.put_r(made, 2, body)
+    vm.put_i(made, 0, code)
+    return made
+}
+
+//@ com/sun/net/httpserver/HttpHandlers.handleOrElse(Ljava/util/function/Predicate;Lcom/sun/net/httpserver/HttpHandler;Lcom/sun/net/httpserver/HttpHandler;)Lcom/sun/net/httpserver/HttpHandler;
+pub fn either(vm: mut Vm, test: Ref, first: Ref, other: Ref) -> Ref ! Thrown {
+    try vm.not_null(test)
+    try vm.not_null(first)
+    try vm.not_null(other)
+    let made = vm.new_object(READY_HANDLER)
+    vm.put_r(made, 0, test)
+    vm.put_r(made, 1, first)
+    vm.put_r(made, 2, other)
+    return made
+}
+
+//@ com/sun/net/httpserver/HttpHandlers$1.handle(Lcom/sun/net/httpserver/HttpExchange;)V
+//~ pausable
+pub fn handle_ready(vm: mut Vm, this: Ref, exchange: Ref) ! Thrown {
+    let test = try vm.get_r(this, 0)
+    if test != NULL {
+        var at: i32 = 0
+        if let f = vm.back_to(CHAIN_FRAME) {
+            at = i32.wrap(f.prims[0])
+        } else {
+            at = if (try (vm.hooks.test_one)(mut vm, test, exchange)) != 0 { 1 } else { 2 }
+        }
+        let handler = vm.peek_r(this, usize.wrap(at))
+        if let err(e) = (vm.pausable.handle_exchange)(mut vm, handler, exchange) {
+            fail vm.leave(e, CHAIN_FRAME, [], [i64(at)])
+        }
+        return
+    }
+    try answer_ready(mut vm, exchange, this)
+}
+
+fn answer_ready(vm: mut Vm, exchange: Ref, this: Ref) ! Thrown {
+    let headers = try response_headers(vm, exchange)
+    let kept = vm.peek_r(this, 1)
+    try put_all(mut vm, headers, kept)
+    let bytes = (try vm.text(vm.peek_r(this, 2))).to_bytes()
+    let code = vm.peek_i(this, 0)
+    try send_headers(mut vm, exchange, code, if bytes.is_empty() { -1 } else { i64.wrap(bytes.len()) })
+    if not bytes.is_empty() {
+        let array = new_byte_array(mut vm, bytes)
+        let output = vm.peek_r(exchange, OUTPUT)
+        try (vm.hooks.write_bytes)(mut vm, output, array, 0, i32.wrap(bytes.len()))
+    }
+    try close_exchange(mut vm, exchange)
+}

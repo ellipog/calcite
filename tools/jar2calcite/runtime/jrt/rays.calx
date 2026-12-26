@@ -1,0 +1,504 @@
+module jrt.rays
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bounds.{face_ref, new_box, new_ray_hit, ray_trace}
+import jrt.block_data.{block_table}
+import jrt.classes.{BLOCK_ITERATOR, ILLEGAL_ARGUMENT_EXCEPTION, LOCATION, NO_SUCH_ELEMENT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entity_host.{entities_in, ray}
+import jrt.enums_bukkit.{constant_name, is_air}
+import jrt.game.{need}
+import jrt.locations.{get_direction, new_vector, spot, world_of}
+import jrt.outside.{Uuid}
+import jrt.players.{get_eye_location, uuid_of}
+import jrt.positions.{x_of, y_of, z_of}
+import jrt.vm.{Vm}
+import jrt.world_entities.{ref_seen}
+import jrt.worlds.{block_type, id_of, new_block, state_in}
+
+// Lines through a world: what someone looks at, and what's in the way. The server says which block a
+// line meets, by the shape of each, and which entities are near it. `getTargetBlock` and
+// `BlockIterator` don't look at shapes: they go by whole blocks.
+
+/// How far `getTargetBlock` goes at most.
+const FARTHEST: i32 = 120
+
+/// How fluids count, by `FluidCollisionMode`: 0 for none, 1 for sources and 2 for any.
+fn fluids_of(vm: mut Vm, mode: Ref) -> i32 ! Thrown {
+    try need(mut vm, mode, "FluidCollisionMode cannot be null")
+    let name = try constant_name(vm, mode)
+    return match name {
+        "SOURCE_ONLY" => 1,
+        "ALWAYS" => 2,
+        _ => 0,
+    }
+}
+
+// A line's start, its world and its direction, one block long.
+struct Line {
+    world: Ref
+    id: String
+    from: (f64, f64, f64)
+    toward: (f64, f64, f64)
+}
+
+fn line_of(vm: mut Vm, world: Ref, start: Ref, direction: Ref) -> Line ! Thrown {
+    try vm.not_null(world)
+    try need(mut vm, start, "Location start cannot be null")
+    let is_place = vm.is_a(start, LOCATION)
+    if is_place and vm.peek_r(start, 0) != world {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Location start cannot be in a different world")
+    }
+    try need(mut vm, direction, "Vector direction cannot be null")
+    let from = if is_place { try spot(vm, start) } else { (try x_of(vm, start), try y_of(vm, start), try z_of(vm, start)) }
+    let d = try spot(vm, direction)
+    let squared = d.0 * d.0 + d.1 * d.1 + d.2 * d.2
+    if squared <= 0.0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Direction's magnitude ({squared}) need to be greater than 0")
+    }
+    let long = squared.sqrt()
+    return Line { world: world, id: try id_of(vm, world), from: from, toward: (d.0 / long, d.1 / long, d.2 / long) }
+}
+
+fn far_from(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    let (x, y, z) = (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+    return (x * x + y * y + z * z).sqrt()
+}
+
+// The block a line meets, as a result.
+fn block_hit(vm: mut Vm, l: Line, far: f64, solid: bool, fluids: i32) -> Ref {
+    if far < 0.0 {
+        return NULL
+    }
+    let hit = ray(vm.host, l.id, l.from, l.toward, far, solid, fluids) else return NULL
+    let at = new_vector(mut vm, hit.at)
+    let block = new_block(mut vm, l.world, hit.block.0, hit.block.1, hit.block.2)
+    let face = face_ref(mut vm, hit.face)
+    return new_ray_hit(mut vm, at, block, face, NULL)
+}
+
+/// What a line is to meet, how far it goes and how wide it is for entities.
+pub struct Sight {
+    pub far: f64
+    pub wider: f64 = 0.0
+    /// A `FluidCollisionMode`.
+    pub mode: Ref
+    /// A `BlockCollisionMode`'s name: `OUTLINE`, `COLLIDER` or `VISUAL`.
+    pub shape: String = "OUTLINE"
+    pub blocks: bool = true
+    pub entities: bool = true
+    /// Which of either count, or null for all of them.
+    pub keeps_block: Ref = NULL
+    pub keeps_entity: Ref = NULL
+}
+
+// How far past the end of a block a line goes on to be in the next.
+const PAST: f64 = 1.0e-7
+
+// Whether one sees through a whole block, as its visual shape has it.
+fn is_clear(name: String) -> bool {
+    return ["glass", "glass_pane", "_bars", "copper_grate"].any(|end| name.ends_with(end))
+}
+
+// The first block a line meets that counts. Past one that doesn't, it goes on from where it leaves that
+// block's place.
+fn block_kept(vm: mut Vm, l: Line, s: Sight, fluids: i32) -> Ref ! Thrown {
+    if s.far < 0.0 {
+        return NULL
+    }
+    if s.keeps_block == NULL and s.shape != "VISUAL" {
+        return block_hit(mut vm, l, s.far, s.shape != "OUTLINE", fluids)
+    }
+    var from = l.from
+    var left = s.far
+    while left > 0.0 {
+        let hit = ray(vm.host, l.id, from, l.toward, left, s.shape != "OUTLINE", fluids) else return NULL
+        let block = new_block(mut vm, l.world, hit.block.0, hit.block.1, hit.block.2)
+        var counts = true
+        if s.shape == "VISUAL" {
+            let state = try state_in(mut vm, l.world, hit.block)
+            counts = not is_clear(block_table(mut vm).value.name_of(state).copy())
+        }
+        if counts and s.keeps_block != NULL {
+            counts = (try (vm.hooks.test_one)(mut vm, s.keeps_block, block)) != 0
+        }
+        if counts {
+            let at = new_vector(mut vm, hit.at)
+            let face = face_ref(mut vm, hit.face)
+            return new_ray_hit(mut vm, at, block, face, NULL)
+        }
+        let there = (hit.at.0 + l.toward.0 * PAST, hit.at.1 + l.toward.1 * PAST, hit.at.2 + l.toward.2 * PAST)
+        let more = far_from(there, from) + way_out(there, l.toward) + PAST
+        from = (from.0 + l.toward.0 * more, from.1 + l.toward.1 * more, from.2 + l.toward.2 * more)
+        left -= more
+    }
+    return NULL
+}
+
+// How far it is from a place to where a line leaves the block it's in.
+fn way_out(at: (f64, f64, f64), toward: (f64, f64, f64)) -> f64 {
+    var least = 2.0
+    for (p, d) in [(at.0, toward.0), (at.1, toward.1), (at.2, toward.2)] {
+        if d.abs() < 1.0e-12 {
+            continue
+        }
+        let edge = if d > 0.0 { p.floor() + 1.0 } else { p.floor() }
+        least = least.min(((edge - p) / d).max(0.0))
+    }
+    return least
+}
+
+/// What a line through a world meets first of what it's to meet. `start` can be a location or a position.
+pub fn trace(vm: mut Vm, world: Ref, start: Ref, direction: Ref, s: Sight) -> Ref ! Thrown {
+    let l = try line_of(mut vm, world, start, direction)
+    let fluids = try fluids_of(mut vm, s.mode)
+    let block = if s.blocks { try block_kept(mut vm, l, s, fluids) } else { NULL }
+    if not s.entities {
+        return block
+    }
+    // An entity behind the block isn't met.
+    var left = s.far
+    if block != NULL {
+        let at = vm.peek_r(block, 0)
+        left = far_from(try spot(vm, at), l.from)
+    }
+    let entity = try entity_hit(mut vm, l, left, s.wider, s.keeps_entity, none)
+    return if entity == NULL { block } else { entity }
+}
+
+// The entity a line meets first whose box is `wider` to each side than it is, and that `keep` takes if
+// it isn't null. Not `but`.
+fn entity_hit(vm: mut Vm, l: Line, far: f64, wider: f64, keep: Ref, but: Uuid?) -> Ref ! Thrown {
+    if far < 0.0 {
+        return NULL
+    }
+    let to = (l.from.0 + l.toward.0 * far, l.from.1 + l.toward.1 * far, l.from.2 + l.toward.2 * far)
+    let more = wider.max(0.0)
+    let around = (l.from.0.min(to.0) - more, l.from.1.min(to.1) - more, l.from.2.min(to.2) - more, l.from.0.max(to.0) + more, l.from.1.max(to.1) + more, l.from.2.max(to.2) + more)
+    let start = new_vector(mut vm, l.from)
+    let way = new_vector(mut vm, l.toward)
+    var best = NULL
+    var nearest = f64.INFINITY
+    for s in entities_in(vm.host, l.id, some(around)) {
+        if some(s.id) == but {
+            continue
+        }
+        let o = ref_seen(mut vm, s)
+        if o == NULL {
+            continue
+        }
+        if keep != NULL and (try (vm.hooks.test_one)(mut vm, keep, o)) == 0 {
+            continue
+        }
+        let box = new_box(mut vm, (s.box.0 - wider, s.box.1 - wider, s.box.2 - wider, s.box.3 + wider, s.box.4 + wider, s.box.5 + wider))
+        let hit = try ray_trace(mut vm, box, start, way, far)
+        if hit == NULL {
+            continue
+        }
+        let at = vm.peek_r(hit, 0)
+        let away = far_from(try spot(vm, at), l.from)
+        if away < nearest {
+            nearest = away
+            let face = vm.peek_r(hit, 2)
+            best = new_ray_hit(mut vm, at, NULL, face, o)
+        }
+    }
+    return best
+}
+
+// Of a world.
+
+//@ org/bukkit/World.rayTraceBlocks(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;D)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_blocks(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64) -> Ref ! Thrown {
+    let l = try line_of(mut vm, this, start, direction)
+    return block_hit(mut vm, l, far, false, 0)
+}
+
+//@ org/bukkit/World.rayTraceBlocks(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;DLorg/bukkit/FluidCollisionMode;)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_blocks_mode(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, mode: Ref) -> Ref ! Thrown {
+    return try trace_blocks_solid(mut vm, this, start, direction, far, mode, false)
+}
+
+//@ org/bukkit/World.rayTraceBlocks(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;DLorg/bukkit/FluidCollisionMode;Z)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_blocks_solid(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, mode: Ref, solid: bool) -> Ref ! Thrown {
+    let l = try line_of(mut vm, this, start, direction)
+    let fluids = try fluids_of(mut vm, mode)
+    return block_hit(mut vm, l, far, solid, fluids)
+}
+
+//@ org/bukkit/World.rayTraceEntities(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;D)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_entities(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64) -> Ref ! Thrown {
+    return try trace_entities_kept(mut vm, this, start, direction, far, 0.0, NULL)
+}
+
+//@ org/bukkit/World.rayTraceEntities(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;DD)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_entities_wide(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, wider: f64) -> Ref ! Thrown {
+    return try trace_entities_kept(mut vm, this, start, direction, far, wider, NULL)
+}
+
+//@ org/bukkit/World.rayTraceEntities(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;DLjava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_entities_if(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, keep: Ref) -> Ref ! Thrown {
+    return try trace_entities_kept(mut vm, this, start, direction, far, 0.0, keep)
+}
+
+//@ org/bukkit/World.rayTraceBlocks(Lio/papermc/paper/math/Position;Lorg/bukkit/util/Vector;DLorg/bukkit/FluidCollisionMode;ZLjava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_blocks_kept(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, mode: Ref, solid: bool, keep: Ref) -> Ref ! Thrown {
+    return try trace(mut vm, this, start, direction, Sight { far: far, mode: mode, shape: String(if solid { "COLLIDER" } else { "OUTLINE" }), entities: false, keeps_block: keep })
+}
+
+//@ org/bukkit/World.rayTrace(Lio/papermc/paper/math/Position;Lorg/bukkit/util/Vector;DLorg/bukkit/FluidCollisionMode;ZDLjava/util/function/Predicate;Ljava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_both_kept(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, mode: Ref, solid: bool, wider: f64, keep: Ref, keep_block: Ref) -> Ref ! Thrown {
+    return try trace(mut vm, this, start, direction, Sight { far: far, wider: wider, mode: mode, shape: String(if solid { "COLLIDER" } else { "OUTLINE" }), keeps_block: keep_block, keeps_entity: keep })
+}
+
+//@ org/bukkit/World.rayTraceEntities(Lio/papermc/paper/math/Position;Lorg/bukkit/util/Vector;DDLjava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
+//@ org/bukkit/World.rayTraceEntities(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;DDLjava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_entities_kept(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, wider: f64, keep: Ref) -> Ref ! Thrown {
+    let l = try line_of(mut vm, this, start, direction)
+    return try entity_hit(mut vm, l, far, wider, keep, none)
+}
+
+//@ org/bukkit/World.rayTrace(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;DLorg/bukkit/FluidCollisionMode;ZDLjava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_both(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, mode: Ref, solid: bool, wider: f64, keep: Ref) -> Ref ! Thrown {
+    return try trace_both_kept(mut vm, this, start, direction, far, mode, solid, wider, keep, NULL)
+}
+
+// Of someone's eyes.
+
+fn eyes(vm: mut Vm, this: Ref) -> Line ! Thrown {
+    let at = try get_eye_location(mut vm, this)
+    let way = try get_direction(mut vm, at)
+    let world = try world_of(mut vm, at)
+    return try line_of(mut vm, world, at, way)
+}
+
+//@ org/bukkit/entity/LivingEntity.rayTraceBlocks(D)Lorg/bukkit/util/RayTraceResult;
+pub fn eyes_blocks(vm: mut Vm, this: Ref, far: f64) -> Ref ! Thrown {
+    let l = try eyes(mut vm, this)
+    return block_hit(mut vm, l, far, false, 0)
+}
+
+//@ org/bukkit/entity/LivingEntity.rayTraceBlocks(DLorg/bukkit/FluidCollisionMode;)Lorg/bukkit/util/RayTraceResult;
+pub fn eyes_blocks_mode(vm: mut Vm, this: Ref, far: f64, mode: Ref) -> Ref ! Thrown {
+    let l = try eyes(mut vm, this)
+    let fluids = try fluids_of(mut vm, mode)
+    return block_hit(mut vm, l, far, false, fluids)
+}
+
+//@ org/bukkit/entity/LivingEntity.getTargetBlockExact(I)Lorg/bukkit/block/Block; = block
+//@ org/bukkit/entity/LivingEntity.getTargetBlockFace(I)Lorg/bukkit/block/BlockFace; = face
+pub fn exact_target(vm: mut Vm, what: str, this: Ref, far: i32) -> Ref ! Thrown {
+    let hit = try eyes_blocks(mut vm, this, f64(far))
+    return if hit == NULL { NULL } else { vm.peek_r(hit, if what == "face" { 2 } else { 1 }) }
+}
+
+//@ org/bukkit/entity/LivingEntity.getTargetBlockExact(ILorg/bukkit/FluidCollisionMode;)Lorg/bukkit/block/Block; = block
+//@ org/bukkit/entity/LivingEntity.getTargetBlockFace(ILorg/bukkit/FluidCollisionMode;)Lorg/bukkit/block/BlockFace; = face
+pub fn exact_target_mode(vm: mut Vm, what: str, this: Ref, far: i32, mode: Ref) -> Ref ! Thrown {
+    let hit = try eyes_blocks_mode(mut vm, this, f64(far), mode)
+    return if hit == NULL { NULL } else { vm.peek_r(hit, if what == "face" { 2 } else { 1 }) }
+}
+
+fn eyes_entity(vm: mut Vm, this: Ref, far: i32, ignores_blocks: bool) -> Ref ! Thrown {
+    if far < 1 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "maxDistance must be greater than 0")
+    }
+    let l = try eyes(mut vm, this)
+    var left = f64(far)
+    if not ignores_blocks {
+        if let hit = ray(vm.host, l.id, l.from, l.toward, left, false, 0) {
+            left = far_from(hit.at, l.from)
+        }
+    }
+    let who = try uuid_of(vm, this)
+    let hit = try entity_hit(mut vm, l, left, 0.0, NULL, some(who))
+    // Paper says no face here, as it does for a world's.
+    if hit != NULL {
+        vm.put_r(hit, 2, NULL)
+    }
+    return hit
+}
+
+//@ org/bukkit/entity/LivingEntity.rayTraceEntities(I)Lorg/bukkit/util/RayTraceResult;
+pub fn eyes_entities(vm: mut Vm, this: Ref, far: i32) -> Ref ! Thrown {
+    return try eyes_entity(mut vm, this, far, false)
+}
+
+//@ org/bukkit/entity/LivingEntity.rayTraceEntities(IZ)Lorg/bukkit/util/RayTraceResult;
+pub fn eyes_entities_through(vm: mut Vm, this: Ref, far: i32, ignores_blocks: bool) -> Ref ! Thrown {
+    return try eyes_entity(mut vm, this, far, ignores_blocks)
+}
+
+//@ org/bukkit/entity/LivingEntity.getTargetEntity(I)Lorg/bukkit/entity/Entity;
+pub fn target_entity(vm: mut Vm, this: Ref, far: i32) -> Ref ! Thrown {
+    return try target_entity_through(mut vm, this, far, false)
+}
+
+//@ org/bukkit/entity/LivingEntity.getTargetEntity(IZ)Lorg/bukkit/entity/Entity;
+pub fn target_entity_through(vm: mut Vm, this: Ref, far: i32, ignores_blocks: bool) -> Ref ! Thrown {
+    let hit = try eyes_entity(mut vm, this, far, ignores_blocks)
+    return if hit == NULL { NULL } else { vm.peek_r(hit, 3) }
+}
+
+// By whole blocks, one after another as the line goes through them. How far is counted in blocks along
+// the axis the line goes along most, so it ends where it leaves the last of those.
+
+// A `BlockIterator`'s world and its numbers.
+const WORLD: usize = 0
+const NEXT: usize = 0
+const START: usize = 3
+const WAY: usize = 6
+const MOST: usize = 9
+const LEFT: usize = 10
+const OVER: usize = 11
+
+fn set_walk(vm: mut Vm, this: Ref, world: Ref, from: (f64, f64, f64), way: (f64, f64, f64), far: i32) ! Thrown {
+    try need(mut vm, world, "world must not be null")
+    let start = [from.0, from.1, from.2]
+    let d = [way.0, way.1, way.2]
+    var most: usize = 0
+    for i in 0usize..3 {
+        vm.put_i(this, NEXT + i, i32.saturate(start[i].floor()))
+        vm.put_d(this, START + i, start[i])
+        vm.put_d(this, WAY + i, d[i])
+        if d[i].abs() > d[most].abs() {
+            most = i
+        }
+    }
+    if not (d[most].abs() > 0.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "direction must have at least one non-zero component")
+    }
+    let long = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+    let left = if far == 0 { -1 } else { i32.saturate((f64(far) * d[most].abs() / long + 0.5).floor()).max(0) }
+    vm.put_r(this, WORLD, world)
+    vm.put_i(this, MOST, i32.wrap(most))
+    vm.put_i(this, LEFT, left)
+}
+
+//@ org/bukkit/util/BlockIterator.<init>(Lorg/bukkit/World;Lorg/bukkit/util/Vector;Lorg/bukkit/util/Vector;DI)V
+pub fn walk_init(vm: mut Vm, this: Ref, world: Ref, start: Ref, direction: Ref, up: f64, far: i32) ! Thrown {
+    let (x, y, z) = try spot(vm, start)
+    let way = try spot(vm, direction)
+    try set_walk(mut vm, this, world, (x, y + up, z), way, far)
+}
+
+//@ org/bukkit/util/BlockIterator.<init>(Lorg/bukkit/Location;DI)V
+pub fn walk_from_far(vm: mut Vm, this: Ref, at: Ref, up: f64, far: i32) ! Thrown {
+    let (x, y, z) = try spot(vm, at)
+    let world = try world_of(mut vm, at)
+    let direction = try get_direction(mut vm, at)
+    let way = try spot(vm, direction)
+    try set_walk(mut vm, this, world, (x, y + up, z), way, far)
+}
+
+//@ org/bukkit/util/BlockIterator.<init>(Lorg/bukkit/Location;D)V
+pub fn walk_from_up(vm: mut Vm, this: Ref, at: Ref, up: f64) ! Thrown {
+    try walk_from_far(mut vm, this, at, up, 0)
+}
+
+//@ org/bukkit/util/BlockIterator.<init>(Lorg/bukkit/Location;)V
+pub fn walk_from(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    try walk_from_far(mut vm, this, at, 0.0, 0)
+}
+
+//@ org/bukkit/util/BlockIterator.<init>(Lorg/bukkit/entity/LivingEntity;I)V
+pub fn walk_eyes_far(vm: mut Vm, this: Ref, who: Ref, far: i32) ! Thrown {
+    let at = try get_eye_location(mut vm, who)
+    try walk_from_far(mut vm, this, at, 0.0, far)
+}
+
+//@ org/bukkit/util/BlockIterator.<init>(Lorg/bukkit/entity/LivingEntity;)V
+pub fn walk_eyes(vm: mut Vm, this: Ref, who: Ref) ! Thrown {
+    try walk_eyes_far(mut vm, this, who, 0)
+}
+
+//@ org/bukkit/util/BlockIterator.hasNext()Z
+pub fn walk_has_next(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, OVER)) == 0
+}
+
+// The next block, and then the one after it is the one on the other side of the nearest side.
+fn walk_on(vm: mut Vm, this: Ref) -> (i32, i32, i32) {
+    let at = (vm.peek_i(this, NEXT), vm.peek_i(this, NEXT + 1), vm.peek_i(this, NEXT + 2))
+    let blocks = [at.0, at.1, at.2]
+    var nearest = f64.INFINITY
+    var along: usize = 0
+    for i in 0usize..3 {
+        let d = vm.peek_d(this, WAY + i)
+        if d == 0.0 {
+            continue
+        }
+        let side = f64(blocks[i]) + (if d > 0.0 { 1.0 } else { 0.0 })
+        let away = (side - vm.peek_d(this, START + i)) / d
+        // Of two at once, the one later in the alphabet comes first.
+        if away <= nearest {
+            nearest = away
+            along = i
+        }
+    }
+    if along == usize.wrap(vm.peek_i(this, MOST)) {
+        let left = vm.peek_i(this, LEFT)
+        if left == 0 {
+            vm.put_i(this, OVER, 1)
+            return at
+        }
+        if left > 0 {
+            vm.put_i(this, LEFT, left - 1)
+        }
+    }
+    let step = if vm.peek_d(this, WAY + along) > 0.0 { 1 } else { -1 }
+    vm.put_i(this, NEXT + along, blocks[along].saturating_add(step))
+    return at
+}
+
+//@ org/bukkit/util/BlockIterator.next()Lorg/bukkit/block/Block;
+//@ org/bukkit/util/BlockIterator.next()Ljava/lang/Object;
+pub fn walk_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, OVER)) != 0 {
+        fail vm.raise_plain(NO_SUCH_ELEMENT_EXCEPTION)
+    }
+    let world = vm.peek_r(this, WORLD)
+    let (x, y, z) = walk_on(mut vm, this)
+    return new_block(mut vm, world, x, y, z)
+}
+
+//@ org/bukkit/util/BlockIterator.remove()V
+pub fn walk_remove(vm: mut Vm, _this: Ref) ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "[BlockIterator] doesn't support block removal")
+}
+
+// The blocks someone looks along, up to the first that isn't one of `through`, or isn't air where
+// that's null.
+fn looked_along(vm: mut Vm, this: Ref, through: Ref, far: i32) -> List<Ref> ! Thrown {
+    let walk = vm.new_object(BLOCK_ITERATOR)
+    try walk_eyes_far(mut vm, walk, this, if far < 1 { FARTHEST } else { far.min(FARTHEST) })
+    var out: List<Ref> = []
+    while try walk_has_next(vm, walk) {
+        let block = try walk_next(mut vm, walk)
+        out.push(block)
+        let kind = try block_type(mut vm, block)
+        let goes_on = if through == NULL { try is_air(vm, kind) } else { (try (vm.hooks.contains)(mut vm, through, kind)) != 0 }
+        if not goes_on {
+            break
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/entity/LivingEntity.getLineOfSight(Ljava/util/Set;I)Ljava/util/List;
+pub fn line_of_sight(vm: mut Vm, this: Ref, through: Ref, far: i32) -> Ref ! Thrown {
+    let all = try looked_along(mut vm, this, through, far)
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/entity/LivingEntity.getTargetBlock(Ljava/util/Set;I)Lorg/bukkit/block/Block;
+pub fn target_block(vm: mut Vm, this: Ref, through: Ref, far: i32) -> Ref ! Thrown {
+    let all = try looked_along(mut vm, this, through, far)
+    return all[all.len() - 1]
+}
+
+//@ org/bukkit/entity/LivingEntity.getLastTwoTargetBlocks(Ljava/util/Set;I)Ljava/util/List;
+pub fn last_two_blocks(vm: mut Vm, this: Ref, through: Ref, far: i32) -> Ref ! Thrown {
+    let all = try looked_along(mut vm, this, through, far)
+    let last = all[all.len().saturating_sub(2)..]
+    return vm.new_list(last)
+}

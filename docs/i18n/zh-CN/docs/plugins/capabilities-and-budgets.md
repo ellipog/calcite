@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下（`require-trusted-plugins=false`），`plugin.toml` 中列出的所有已知能力都会自动授予，除非在 `plugins/capabilities.toml` 的 `deny` 中被拒绝。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，32 项能力中有 9 项申请即授予，其余 23 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，34 项能力中有 9 项申请即授予，其余 25 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,36 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
+严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
 
 申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
+
+### 插件可以打开哪些端口 {#which-ports-a-plugin-may-open}
+
+拥有 `tcp_listen` 的插件可以打开 1024 及以上的 TCP 端口，用于自己的网页或 API。控制台会列出它打开的每个端口、所在地址，以及其他机器能否访问。`plugins/capabilities.toml` 中的 `listen` 可以把插件限制在你指定的端口上：
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+每一项是一个地址和一个端口。`127.0.0.1:8100` 只允许同一台机器上的程序连接。`*:8100` 在所有地址上打开该端口，除非被防火墙阻止，否则其他机器也可以访问。`listen = []` 不允许任何端口。低于 1024 的端口必须列出。
+
+`listen` 并不授予能力本身：设为 `require-trusted-plugins=true` 时，插件还需要 `grant` 中的 `tcp_listen`。插件请求不允许打开的端口时，调用以 `denied` 失败，控制台会说明添加什么才能允许。
+
+### 证书无人签名的服务器 {#a-server-whose-certificate-nobody-signed}
+
+插件通过 TLS 连接的每台服务器，Calcite 都会检查其证书。数据库在安装时往往会自己生成证书，而这种证书没有受信任的签名。在同一台机器上或专用网络中，插件可以不做这项检查。对于其他位置的服务器，`certificates` 可以通过 SHA-256 允许一个证书：
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+可以让 Calcite 查出 SHA-256。只写主机（与插件设置中的写法一致）和端口：`certificates = ["db.example.net:3306"]`。此时连接会失败，错误信息中有可以直接复制的整行内容。使用之前，请先确认该证书属于你的服务器。在服务器上运行 `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` 可以看到它的 SHA-256。
+
+此后，插件只接受来自该主机和端口的这个证书，不接受其他证书。如果服务器有一天出示了另一个证书，连接会失败，错误信息会说明证书已更改。这可能是攻击。请先在服务器上确认新证书的 SHA-256 正确，再允许它。插件自己无法更改这些设置。
 
 ## 预算 {#budgets}
 
@@ -45,18 +72,20 @@ deny = ["files"]
 | 其他插件对它的[服务](services.md#time)的调用，或它对[其他插件的事件](events.md#a-plugins-own-events)的处理函数 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
 | 上一层把调用交给它的 `"mob_ai"` [层](providers.md#wraps) | 插件 tick 预算的剩余部分，与它在该 tick 中的其他调用一样，且不超过调用方剩余量减去 1 ms。它的时间不计入调用方。 |
 | 带有 [live 实例](live-instance.md#limits)的插件的每次调用，上面两行的调用、世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 每次调用 60 秒，与 tick 预算分开计算 |
-| `on_load`、`on_unload`、`on_reload`，以及 `"server_started"` 和 `"server_stopping"` 处理函数 | 5 秒 |
+| `on_load`、`on_unload`、`on_reload`，以及 `"server_started"`、`"server_stopping"` 和 `"restart_handoff"` 处理函数 | 5 秒，或该插件的 `load-budget-ms` |
+| 拥有 [`hold_tick`](#plugins-that-may-be-slow) 的插件的上述调用 | 服务器启动和停止时，文件中每个 Java 插件 60 秒，最多 5 分钟。重载时，若有玩家在线，它们合计 15 秒或更短 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
 
 服务器的 tick 截止时间与插件预算是两回事。它不适用于在控制台输入或通过 RCON 发送的命令，这些命令即使在延迟的 tick 中也会执行。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。
 
-管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`worldgen-budget-ms` 最高为 600000：
+管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`worldgen-budget-ms` 和 `load-budget-ms` 最高为 600000：
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -67,6 +96,12 @@ heap-mb = 512
 为 Paper 编写的代码在运行时会让服务器等待，没有什么会终止它。因此，从 Java 转换来的插件会请求 `hold_tick`。这样服务器在一刻内最多等待它的调用 5 秒，而不是在 10 毫秒时终止，刻的截止时间也不会终止它们。如果按名称为该插件设置了 `tick-budget-ms`，则以它代替 5 秒。其他插件的预算保持不变。
 
 当这类插件在一刻内让服务器停顿 50 毫秒或更久时，日志会说明停顿了多久、发生在哪个处理函数中，每 10 秒最多一次。永不结束的调用会在 5 秒后被终止，远早于 `crash-hang-seconds` 重启服务器。这些插件在一刻内总共停顿满一秒后，它们在该刻的后续调用会被跳过，与预算用尽时相同。
+
+服务器启动时，这类插件有一分钟用于加载；停止时，有一分钟用于保存。包含多个 Java 插件的文件，每个插件各有一分钟，最多 5 分钟。5 秒后，日志会说明服务器在等待哪个插件，之后每 15 秒再说一次。有玩家在线时重载插件，所有人都会停住，因此它的 `on_unload`、`on_load` 和 `on_reload` 合计只有 15 秒；若 `crash-hang-seconds` 或 `max-tick-time` 的五分之三更短，则以它为准。没有人在线时，它们合计有一分钟，或 `max-tick-time` 的五分之三。你为插件设置的 `load-budget-ms` 会代替那一分钟，但不会延长重载时共用的时间。
+
+插件会在保存世界之前停止。如果你的容器或面板在要求服务器停止一段时间后会强制结束它，例如 Docker 在 `--stop-timeout` 之后，请把这段时间设得比最慢的插件所需的更长。[热重启](../hosting.md)时，新进程的插件必须在 `restart-timeout` 之内加载完，否则旧服务器会继续运行。
+
+这类插件还可以像 Paper 的主线程那样，在一次调用中途用 [`async_wait`](async-io.md#the-calls) 等待网络、数据库或另一台服务器。在此期间整个服务器停住不动。这段时间不计入插件的预算。在一刻内，每个插件能等待的时间与其调用可用的时间相同，即 5 秒；所有插件连同它们等待的文件和区块合计 15 秒，`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时更短。服务器启动期间、第一刻之前，每个插件各有一分钟。
 
 `require-trusted-plugins=true` 时，`hold_tick` 需要你授予，或该插件受信任。没有它，插件仍会加载，但使用通常的 10 毫秒，控制台会警告它可能停止工作。
 
@@ -79,7 +114,11 @@ heap-mb = 512
 ### 调用如何被停止 {#how-a-call-is-stopped}
 
 - **原生。** 用 `--plugin` 构建的代码在循环回边和函数入口处计算燃料，每毫秒预算 1,000,000，燃料用完的调用会在当前位置停止。超出预算但燃料没有用完的调用，例如把时间花在主机中或在休眠的调用，会在它调用的下一个宿主函数处停止，如果不再调用宿主函数则运行到结束，两种情况都算作故障。
-- **WebAssembly。** 燃料计算的是指令数，每毫秒预算 2,000,000，因此失控的循环在每台机器上都停在同一条指令。引擎还会每毫秒检查一次时间，在调用超过整个预算或实际耗时上限约 1 ms 后停止它（Windows 上为 16 ms）。结束时超出该 tick 剩余预算的调用，会在返回时算作故障。
+- **WebAssembly。** 燃料计算的是指令数，每毫秒预算 2,000,000，因此失控的循环在每台机器上都停在同一条指令。引擎还会每毫秒检查一次时间，在调用超过整个预算或实际耗时上限约 1 ms 后停止它（Windows 上为 16 ms）。结束时超出该 tick 剩余预算的调用，会在返回时算作故障。拥有 [`hold_tick`](#plugins-that-may-be-slow) 的插件不计燃料，因为计数会占用它三分之一到一半的运行时间。此时只有时间会让调用停止，它的 `mob_ai` `sense` 调用也都按顺序执行，不会提前在工作线程上运行。服务器记录输入（`record-inputs`）或回放日志时，它仍会计燃料。
+
+由多个插件组成的插件（例如一组转换来的插件）可以用 `part_running(name)` 说明调用中从这一刻起运行的是哪一个。如果调用被停止或失败，日志和报告会写出这一部分的名称；如果占用调用时间最多的是另一部分，也会写出它的名称。
+
+检查谁可以进入游戏的插件（例如要求玩家输入密码的插件）用 `guards_logins(name, on)` 说明这一点。如果它因故障或自己声明而停止，日志和管理员会得知没有人的登录受到检查，或者还有哪个插件仍在检查。如果没有转发玩家的代理，处于离线模式的服务端此时会让任何人用任何名称进入，这一行也会写明。
 
 ## 内存 {#memory}
 

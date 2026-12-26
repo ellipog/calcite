@@ -1,0 +1,194 @@
+module jrt.minecraft_offers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_MERCHANT_RECIPE, MERCHANT_OFFER, MERCHANT_OFFERS}
+import jrt.component.{each}
+import jrt.data.{Data, Items}
+import jrt.merchants.{TAKES, adjusted, asked_of, get_multiplier, get_number, gives_experience, init_all, init_copy}
+import jrt.minecraft_items.{OF, around, from_bukkit, item_bytes, item_of}
+import jrt.minecraft_packets.{Body, Reader, fill}
+import jrt.minecraft_trades.{cost_from_stack, stack_from_cost}
+import jrt.packet_ids as packets
+import jrt.slots.{stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+
+// What a villager offers, as Minecraft's classes and packets have it. An offer and its recipe for Bukkit are
+// two sides of one trade that know each other: the recipe keeps what's in it.
+//
+// refs of an offer: its recipe. refs of the recipe past those of a `MerchantRecipe`: its offer, once asked for.
+
+const RECIPE: usize = 0
+const OFFER: usize = 2
+
+//@ net/minecraft/world/item/trading/MerchantOffers.<init>()V
+pub fn init_offers(vm: mut Vm, this: Ref) {
+    vm.set_data(this, Data.Items(Items { list: [] }))
+}
+
+//@ net/minecraft/world/item/trading/MerchantOffer.asBukkit()Lorg/bukkit/craftbukkit/inventory/CraftMerchantRecipe;
+pub fn as_bukkit(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECIPE)
+}
+
+//@ org/bukkit/craftbukkit/inventory/CraftMerchantRecipe.toMinecraft()Lnet/minecraft/world/item/trading/MerchantOffer;
+pub fn to_minecraft(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, OFFER)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(MERCHANT_OFFER)
+    vm.put_r(made, RECIPE, this)
+    vm.put_r(this, OFFER, made)
+    return made
+}
+
+/// The recipe itself if it's of the server's own class, or one of that with the same in it.
+//@ org/bukkit/craftbukkit/inventory/CraftMerchantRecipe.fromBukkit(Lorg/bukkit/inventory/MerchantRecipe;)Lorg/bukkit/craftbukkit/inventory/CraftMerchantRecipe;
+pub fn from_recipe(vm: mut Vm, recipe: Ref) -> Ref ! Thrown {
+    try vm.not_null(recipe)
+    if vm.class_at(recipe) == CRAFT_MERCHANT_RECIPE {
+        return recipe
+    }
+    let made = vm.new_object(CRAFT_MERCHANT_RECIPE)
+    try init_copy(mut vm, made, recipe)
+    return made
+}
+
+//@ net/minecraft/world/item/trading/MerchantOffer.getUses()I = uses
+//@ net/minecraft/world/item/trading/MerchantOffer.getMaxUses()I = most
+//@ net/minecraft/world/item/trading/MerchantOffer.getXp()I = villager
+//@ net/minecraft/world/item/trading/MerchantOffer.getDemand()I = demand
+//@ net/minecraft/world/item/trading/MerchantOffer.getSpecialPriceDiff()I = special
+pub fn offer_number(vm: Vm, which: str, this: Ref) -> i32 ! Thrown {
+    return try get_number(vm, which, try vm.get_r(this, RECIPE))
+}
+
+//@ net/minecraft/world/item/trading/MerchantOffer.getPriceMultiplier()F
+pub fn offer_multiplier(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try get_multiplier(vm, try vm.get_r(this, RECIPE))
+}
+
+//@ net/minecraft/world/item/trading/MerchantOffer.shouldRewardExp()Z
+pub fn offer_gives_experience(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try gives_experience(vm, try vm.get_r(this, RECIPE))
+}
+
+//@ net/minecraft/world/item/trading/MerchantOffer.isOutOfStock()Z
+pub fn is_out(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try offer_number(vm, "uses", this)) >= (try offer_number(vm, "most", this))
+}
+
+// The first or second thing it takes, or an empty stack.
+fn taken(vm: Vm, this: Ref, at: usize) -> Stack ! Thrown {
+    let held = try vm.get_r(try vm.get_r(this, RECIPE), TAKES)
+    let all = try vm.items(held)
+    return if at < all.len() { try stack_of(vm, all[at]) } else { Stack() }
+}
+
+/// What it takes, as many as it costs now.
+//@ net/minecraft/world/item/trading/MerchantOffer.getCostA()Lnet/minecraft/world/item/ItemStack;
+pub fn first_cost(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let recipe = try vm.get_r(this, RECIPE)
+    let item = try adjusted(mut vm, recipe)
+    return try from_bukkit(mut vm, item)
+}
+
+//@ net/minecraft/world/item/trading/MerchantOffer.getCostB()Lnet/minecraft/world/item/ItemStack;
+pub fn second_cost(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try vm.get_r(try vm.get_r(this, RECIPE), TAKES)
+    let all = try vm.items(held)
+    return try from_bukkit(mut vm, if all.len() > 1 { all[1] } else { NULL })
+}
+
+// In packets: what it takes first, what it gives, whether it takes more and that, whether it's sold out, and its
+// numbers.
+
+fn next_cost(vm: mut Vm, r: mut Reader) -> Ref ! Thrown {
+    let (usual, head, before) = stack_from_cost(r.bytes[r.at..])
+    let (item, took) = try item_of(mut vm, usual)
+    r.skip(before + took - head)
+    return vm.peek_r(item, OF)
+}
+
+fn next_int(r: mut Reader) -> i32 {
+    var n = 0
+    for _ in 0..4 {
+        n = n << 8 | i32(r.byte())
+    }
+    return n
+}
+
+/// The offers of a packet.
+pub fn read_offers(vm: mut Vm, r: mut Reader) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    for _ in 0..r.varint() {
+        if r.is_over {
+            break
+        }
+        var takes: List<Ref> = [try next_cost(mut vm, mut r)]
+        let (gives, took) = try item_of(mut vm, r.bytes[r.at..].copy())
+        r.skip(took)
+        if r.byte() != 0 {
+            takes.push(try next_cost(mut vm, mut r))
+        }
+        let is_sold_out = r.byte() != 0
+        let uses = next_int(mut r)
+        let most = next_int(mut r)
+        let xp = next_int(mut r)
+        let special = next_int(mut r)
+        let multiplier = r.float()
+        let demand = next_int(mut r)
+        let recipe = vm.new_object(CRAFT_MERCHANT_RECIPE)
+        let result = vm.peek_r(gives, OF)
+        // A client isn't told whether it gives the player experience.
+        try init_all(mut vm, recipe, result, if is_sold_out { most } else { uses }, most, true, xp, multiplier, demand, special, false)
+        let list = vm.new_list(takes)
+        vm.put_r(recipe, TAKES, list)
+        all.push(try to_minecraft(mut vm, recipe))
+    }
+    return vm.new_with(MERCHANT_OFFERS, Data.Items(Items { list: all }))
+}
+
+fn put_cost(vm: mut Vm, out: mut Body, cost: Stack) ! Thrown {
+    let item = around(mut vm, asked_of(cost))
+    out.plain(cost_from_stack(try item_bytes(mut vm, item)))
+}
+
+pub fn write_offers(vm: mut Vm, out: mut Body, offers: Ref) ! Thrown {
+    try vm.not_null(offers)
+    let all = try each(mut vm, offers)
+    out.varint(i32.wrap(all.len()))
+    for given in all {
+        let offer = try vm.cast(given, MERCHANT_OFFER)
+        let recipe = try vm.get_r(offer, RECIPE)
+        let first = try taken(vm, offer, 0)
+        try put_cost(mut vm, mut out, first)
+        let result = vm.peek_r(recipe, 0)
+        let gives = try from_bukkit(mut vm, result)
+        out.plain(try item_bytes(mut vm, gives))
+        let second = try taken(vm, offer, 1)
+        out.boolean(not second.is_empty())
+        if not second.is_empty() {
+            try put_cost(mut vm, mut out, second)
+        }
+        out.boolean(try is_out(vm, offer))
+        for which in ["uses", "most", "villager", "special"] {
+            out.int(try offer_number(vm, which, offer))
+        }
+        out.float(try offer_multiplier(vm, offer))
+        out.int(try offer_number(vm, "demand", offer))
+    }
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundMerchantOffersPacket.<init>(ILnet/minecraft/world/item/trading/MerchantOffers;IIZZ)V
+pub fn new_offers(vm: mut Vm, this: Ref, menu: i32, offers: Ref, level: i32, xp: i32, shows_progress: bool, can_restock: bool) ! Thrown {
+    var body = Body {}
+    body.varint(menu)
+    try write_offers(mut vm, mut body, offers)
+    body.varint(level)
+    body.varint(xp)
+    body.boolean(shows_progress)
+    body.boolean(can_restock)
+    fill(mut vm, this, packets.CLIENTBOUND_MERCHANT_OFFERS, body)
+}

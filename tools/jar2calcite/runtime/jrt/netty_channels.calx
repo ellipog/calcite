@@ -1,0 +1,2012 @@
+module jrt.netty_channels
+
+import jrt.addresses.{new_socket}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{quoted}
+import jrt.classes.{BYTE_BUF, CHANNEL_INBOUND_HANDLER, CHANNEL_OUTBOUND_HANDLER, CHANNEL_PIPELINE_EXCEPTION, CHANNEL_UNSAFE, CLIENTBOUND_BUNDLE_PACKET, HANDLER_CONTEXT, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, NETTY_LOOP, NO_SUCH_ELEMENT_EXCEPTION, OPEN_CHANNELS, PACKET, PACKET_DECODER, PACKET_ENCODER, PLAYER_ATTRIBUTE, PLAYER_CHANNEL, PLAYER_CHANNEL_ID, PLAYER_PIPELINE, SERVER_HANDLER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.game.{add_to, listed, log_thrown, set_listed}
+import jrt.iterators.{ENTRIES, table_iterator}
+import jrt.jobs.{step_in, step_out}
+import jrt.minecraft_packets.{Reader, bundled, bytes_at, packet_buffer, packet_from, packet_in, raw_in}
+import jrt.mirrors.{number_of}
+import jrt.netty.{allocator, release}
+import jrt.netty_futures.{channel_promise, done, is_in_loop, loop_thread, run_loop, settled_promise, went_wrong, why_failed}
+import jrt.object.{new_table, table_put, text_of}
+import jrt.outside.{Passing, Uuid}
+import jrt.packet_ids.{CLIENTBOUND_ADD_ENTITY, CLIENTBOUND_MERCHANT_OFFERS, CLIENTBOUND_PLAYER_CHAT, CLIENTBOUND_PLAYER_INFO_UPDATE}
+import jrt.players.{uuid_of}
+import jrt.reflection.{is_instance}
+import jrt.throwable.{caused_by}
+import jrt.vm.{MESSAGE, Vm}
+import std.nbt.{Tag}
+
+// A player's channel and its pipeline, as Netty has them. The server is Calcite, so nothing of it is in
+// there: its own handlers are only places with Minecraft's names, for a plugin's to go before or after.
+// What the server sends a player, and what they send, comes here as bytes, and goes through the plugin's
+// handlers in the pipeline's order. Between the encoder and the decoder on one side and the server's
+// end on the other it's a packet object there, and nearer the network a `ByteBuf` with the packet's ID and
+// what's in it, without its length and never compressed.
+//
+// What comes out at the other end is what the server goes on with. Once nothing of the plugin's is in a
+// pipeline, the server doesn't show it that player's packets any more.
+//
+// A channel is told apart by the server's number for its connection, its line, since there can be one before
+// there's a player: `jrt.server_channels`.
+
+// A channel's places.
+const PLAYER: usize = 0
+const PIPELINE: usize = 1
+const FIRST: usize = 2
+const LAST: usize = 3
+const CHANNEL_ID: usize = 4
+const CLOSED_FUTURE: usize = 5
+const ATTRIBUTES: usize = 6
+/// While a packet of the server's or the player's is on its way: what has come out, and the promise that
+/// each was written with. Null else, and then what comes out is sent.
+const CAME: usize = 7
+const PROMISES: usize = 8
+/// The other end's address, once it's been asked for, and the server's channel that the connection came in at.
+const REMOTE: usize = 9
+const PARENT: usize = 10
+/// The channel of the plugin's own that the server writes to in place of this one, as it has been put into
+/// Minecraft's `Connection`. What that one passes on comes here.
+const INSTEAD: usize = 11
+const IS_CLOSED: usize = 0
+const HANDLERS: usize = 1
+const IS_INWARD: usize = 2
+const IS_BROKEN: usize = 3
+/// The server's number for the connection, what it's at, and whether the server's channel has taken it in.
+const LINE: usize = 4
+const STATE: usize = 5
+const IS_TAKEN: usize = 6
+
+/// What a connection is at, as the server numbers it.
+pub const LOGIN: i32 = 2
+pub const PLAY: i32 = 4
+
+// A context's.
+const CHANNEL: usize = 0
+const NAME: usize = 1
+const HANDLER: usize = 2
+const NEXT: usize = 3
+const BEFORE: usize = 4
+const PART: usize = 0
+const IS_OUT: usize = 1
+
+// Which of the server's own a context is. A plugin's is 0.
+const HEAD: i32 = 1
+const PASSES: i32 = 2
+const DECODER: i32 = 3
+const ENCODER: i32 = 4
+const RECEIVER: i32 = 5
+const TAIL: i32 = 6
+const UNBUNDLER: i32 = 7
+/// What takes new connections in, in the server's own channel.
+const ACCEPTOR: i32 = 8
+
+/// The server's handlers, from the network to the server, with the names they have on Paper.
+const SERVERS: [(str, i32); 12] = [
+    ("FlushConsolidationHandler#0", PASSES),
+    ("timeout", PASSES),
+    ("splitter", PASSES),
+    ("decompress", PASSES),
+    ("FlowControlHandler#0", PASSES),
+    ("decoder", DECODER),
+    ("prepender", PASSES),
+    ("compress", PASSES),
+    ("encoder", ENCODER),
+    ("unbundler", UNBUNDLER),
+    ("hackfix", PASSES),
+    ("packet_handler", RECEIVER),
+]
+
+/// Those that are only there once the login has turned compression on, each with the one before it.
+const COMPRESSION: [(str, str); 2] = [("splitter", "decompress"), ("prepender", "compress")]
+
+/// The only one in the server's own channel.
+const ACCEPTORS: str = "ServerBootstrap$ServerBootstrapAcceptor#0"
+
+/// What Netty calls the end of a pipeline.
+const TAIL_NAME: str = "DefaultChannelPipeline$TailContext#0"
+
+fn new_context(vm: mut Vm, channel: Ref, name: Ref, handler: Ref, part: i32) -> Ref {
+    let c = vm.new_object(HANDLER_CONTEXT)
+    vm.put_r(c, CHANNEL, channel)
+    vm.put_r(c, NAME, name)
+    vm.put_r(c, HANDLER, handler)
+    vm.put_i(c, PART, part)
+    return c
+}
+
+fn join(vm: mut Vm, a: Ref, b: Ref) {
+    vm.put_r(a, NEXT, b)
+    vm.put_r(b, BEFORE, a)
+}
+
+/// A new channel for a player. `receiver` is Minecraft's `Connection`, which is the last handler in it.
+pub fn new_channel(vm: mut Vm, player: Ref, receiver: Ref) -> Ref {
+    var line: u64 = 0
+    var compresses = true
+    if let ok(who) = uuid_of(vm, player) {
+        line = vm.host.packets.line_of(who)
+        if let f = vm.host.packets.facts(line) {
+            compresses = f.threshold >= 0
+        }
+    }
+    let ch = open_channel(mut vm, line, PLAY, SERVERS.filter(|s| compresses or not COMPRESSION.any(|c| c.1 == s.0)), receiver)
+    vm.put_r(ch, PLAYER, player)
+    return ch
+}
+
+/// One for a connection that has just come in at the channel `listening`, which nobody plays through yet.
+pub fn new_early(vm: mut Vm, line: u64, listening: Ref, receiver: Ref) -> Ref {
+    let ch = open_channel(mut vm, line, 0, SERVERS.filter(|s| not COMPRESSION.any(|c| c.1 == s.0)), receiver)
+    vm.put_r(ch, PARENT, listening)
+    return ch
+}
+
+/// The channel the server listens on, where new connections come in.
+pub fn new_listening(vm: mut Vm) -> Ref {
+    return open_channel(mut vm, 0, 0, [(ACCEPTORS, ACCEPTOR)], NULL)
+}
+
+fn open_channel(vm: mut Vm, line: u64, state: i32, servers: List<(str, i32)>, receiver: Ref) -> Ref {
+    let ch = vm.new_object(PLAYER_CHANNEL)
+    vm.put_l(ch, LINE, i64.wrap(line))
+    vm.put_i(ch, STATE, state)
+    let pipeline = vm.new_object(PLAYER_PIPELINE)
+    vm.put_r(pipeline, 0, ch)
+    vm.put_r(ch, PIPELINE, pipeline)
+    let closed = channel_promise(mut vm, ch)
+    vm.put_r(ch, CLOSED_FUTURE, closed)
+    let first = new_context(mut vm, ch, NULL, NULL, HEAD)
+    vm.put_r(ch, FIRST, first)
+    var at = first
+    for (name, part) in servers {
+        let c = new_server_context(mut vm, ch, name, part, receiver)
+        join(mut vm, at, c)
+        at = c
+    }
+    let name = vm.new_text(String(TAIL_NAME))
+    let last = new_context(mut vm, ch, name, NULL, TAIL)
+    join(mut vm, at, last)
+    vm.put_r(ch, LAST, last)
+    return ch
+}
+
+// The place of one of the server's own.
+fn new_server_context(vm: mut Vm, channel: Ref, name: str, part: i32, receiver: Ref) -> Ref {
+    let text = vm.new_text(String(name))
+    var handler = receiver
+    if part == DECODER or part == ENCODER {
+        handler = vm.new_object(if part == DECODER { PACKET_DECODER } else { PACKET_ENCODER })
+        vm.put_r(handler, 0, text)
+        vm.put_r(handler, 1, channel)
+    } else if part != RECEIVER {
+        handler = vm.new_object(SERVER_HANDLER)
+        vm.put_r(handler, 0, text)
+    }
+    return new_context(mut vm, channel, text, handler, part)
+}
+
+/// What the connection of a `PacketDecoder` or a `PacketEncoder` is at, as the server numbers it.
+pub fn state_at(vm: Vm, handler: Ref) -> i32 ! Thrown {
+    return try vm.get_i(try vm.get_r(handler, 1), STATE)
+}
+
+/// Puts what the login brings into a channel once it has turned compression on.
+pub fn compress(vm: mut Vm, channel: Ref) {
+    for (before, name) in COMPRESSION {
+        let at = find_name(vm, channel, before)
+        if at == NULL or find_name(vm, channel, name) != NULL {
+            continue
+        }
+        let next = vm.peek_r(at, NEXT)
+        let c = new_server_context(mut vm, channel, name, PASSES, NULL)
+        join(mut vm, at, c)
+        join(mut vm, c, next)
+    }
+}
+
+/// The server's number for a channel's connection, or 0 while it doesn't know the player.
+pub fn line_of(vm: mut Vm, channel: Ref) -> u64 {
+    var line = u64.wrap(vm.peek_l(channel, LINE))
+    if line == 0 {
+        if let who = who_of(vm, channel) {
+            line = vm.host.packets.line_of(who)
+            vm.put_l(channel, LINE, i64.wrap(line))
+        }
+    }
+    return line
+}
+
+// Who plays through a channel, once somebody does.
+fn who_of(vm: Vm, channel: Ref) -> Uuid? {
+    let player = vm.peek_r(channel, PLAYER)
+    if player == NULL {
+        return none
+    }
+    return if let ok(who) = uuid_of(vm, player) { some(who) } else { none }
+}
+
+/// The server's number for a channel's connection, as far as it has been asked for.
+pub fn its_line(vm: Vm, channel: Ref) -> u64 {
+    return u64.wrap(vm.peek_l(channel, LINE))
+}
+
+/// Has the packets the server shows go to `f`, which gives them on to `take`.
+pub fn take_with(vm: mut Vm, f: fn(mut Vm, Passing)) {
+    _ = open_channels(mut vm)
+    vm.take_packet = some(f)
+}
+
+/// What a channel's connection is at, as far as its handlers know.
+pub fn state_of(vm: Vm, channel: Ref) -> i32 {
+    return vm.peek_i(channel, STATE)
+}
+
+/// A connection goes on to another state with a new decoder and encoder in the old ones' places, so a plugin that
+/// keeps what it knows of one for as long as it's there asks again.
+pub fn set_state(vm: mut Vm, channel: Ref, state: i32) {
+    if vm.peek_i(channel, STATE) == state {
+        return
+    }
+    vm.put_i(channel, STATE, state)
+    for (name, part) in [("decoder", DECODER), ("encoder", ENCODER)] {
+        let old = find_name(vm, channel, name)
+        if old == NULL or vm.peek_i(old, PART) != part {
+            continue
+        }
+        let before = vm.peek_r(old, BEFORE)
+        let next = vm.peek_r(old, NEXT)
+        let c = new_server_context(mut vm, channel, name, part, NULL)
+        unlink(mut vm, old)
+        join(mut vm, before, c)
+        join(mut vm, c, next)
+    }
+}
+
+/// Somebody plays through a channel from here on.
+pub fn set_player(vm: mut Vm, channel: Ref, player: Ref) {
+    vm.put_r(channel, PLAYER, player)
+    if let who = who_of(vm, channel) {
+        vm.host.keep_place(who)
+    }
+}
+
+/// Minecraft's `Connection` in a channel.
+pub fn receiver_in(vm: Vm, channel: Ref) -> Ref {
+    for c in contexts(vm, channel) {
+        if vm.peek_i(c, PART) == RECEIVER {
+            return vm.peek_r(c, HANDLER)
+        }
+    }
+    return NULL
+}
+
+/// Whether a plugin's handler is in a channel.
+pub fn has_handler(vm: Vm, channel: Ref) -> bool {
+    return vm.peek_i(channel, HANDLERS) != 0
+}
+
+/// Has the plugin's handlers in the server's own channel take in a new one, and `meet` do what's to be done once the
+/// server's handlers are in there. False if one of them kept it.
+pub fn take_in(vm: mut Vm, listening: Ref, channel: Ref, meet: fn(mut Vm, Ref)) -> bool {
+    let before = enter(mut vm)
+    let first = vm.peek_r(listening, FIRST)
+    read_on(mut vm, first, channel)
+    tell_on(mut vm, first, "read done", NULL)
+    let is_in = vm.peek_i(channel, IS_TAKEN) != 0
+    if is_in {
+        meet(mut vm, channel)
+        let start = vm.peek_r(channel, FIRST)
+        tell_on(mut vm, start, "registered", NULL)
+        tell_on(mut vm, start, "active", NULL)
+    }
+    step_out(mut vm, before)
+    return is_in
+}
+
+/// Whether a channel is closed for good.
+pub fn is_shut(vm: Vm, channel: Ref) -> bool {
+    return vm.peek_i(channel, IS_CLOSED) != 0
+}
+
+// The contexts between the first and the last.
+fn contexts(vm: Vm, channel: Ref) -> List<Ref> {
+    var out: List<Ref> = []
+    let last = vm.peek_r(channel, LAST)
+    var at = vm.peek_r(vm.peek_r(channel, FIRST), NEXT)
+    while at != last {
+        out.push(at)
+        at = vm.peek_r(at, NEXT)
+    }
+    return out
+}
+
+// Whether a context's handler takes what goes `inward`, from the network to the server, or outward.
+fn takes(vm: Vm, context: Ref, inward: bool) -> bool {
+    if vm.peek_i(context, PART) != 0 {
+        return true
+    }
+    return vm.is_a(vm.peek_r(context, HANDLER), if inward { CHANNEL_INBOUND_HANDLER } else { CHANNEL_OUTBOUND_HANDLER })
+}
+
+// The next context after one that takes what goes that way.
+fn follows(vm: Vm, context: Ref, inward: bool) -> Ref {
+    let way = if inward { NEXT } else { BEFORE }
+    var at = vm.peek_r(context, way)
+    while not takes(vm, at, inward) {
+        at = vm.peek_r(at, way)
+    }
+    return at
+}
+
+// The next of the plugin's handlers after a context that takes what goes that way, or null.
+fn next_plugins(vm: Vm, context: Ref, inward: bool) -> Ref {
+    let way = if inward { NEXT } else { BEFORE }
+    var at = vm.peek_r(context, way)
+    while at != NULL and (vm.peek_i(at, PART) != 0 or not takes(vm, at, inward)) {
+        at = vm.peek_r(at, way)
+    }
+    return at
+}
+
+// Has the loop's thread be the one that runs, after what it still had to do.
+fn enter(vm: mut Vm) -> Ref {
+    if not is_in_loop(mut vm) {
+        run_loop(mut vm)
+    }
+    let thread = loop_thread(mut vm)
+    return step_in(mut vm, thread)
+}
+
+// Inward.
+
+// Gives a packet to the next handler inward from a context.
+fn read_on(vm: mut Vm, context: Ref, msg: Ref) {
+    var what = msg
+    var at = context
+    while vm.peek_i(at, PART) != TAIL {
+        at = follows(vm, at, true)
+        match vm.peek_i(at, PART) {
+            0 => {
+                let handler = vm.peek_r(at, HANDLER)
+                if let err(e) = (vm.hooks.handler_read)(mut vm, handler, at, what) {
+                    let error = vm.caught(e)
+                    fail_at(mut vm, at, error)
+                }
+                return
+            },
+            DECODER => if vm.is_a(what, BYTE_BUF) {
+                let state = vm.peek_i(vm.peek_r(at, CHANNEL), STATE)
+                match packet_in(mut vm, what, true, state) {
+                    ok(p) => what = p,
+                    err(e) => {
+                        let error = vm.caught(e)
+                        fail_on(mut vm, at, error)
+                        return
+                    },
+                }
+            },
+            RECEIVER => {
+                let channel = vm.peek_r(at, CHANNEL)
+                came_out(mut vm, channel, what, NULL, true)
+                return
+            },
+            ACCEPTOR => {
+                if vm.is_a(what, PLAYER_CHANNEL) {
+                    vm.put_i(what, IS_TAKEN, 1)
+                }
+                return
+            },
+            _ => {},
+        }
+    }
+}
+
+// Something a handler threw goes to its own `exceptionCaught`, which passes it on or not.
+fn fail_at(vm: mut Vm, context: Ref, error: Ref) {
+    let handler = vm.peek_r(context, HANDLER)
+    if let err(e) = (vm.hooks.channel_caught)(mut vm, handler, context, error) {
+        let whose = vm.class_name(vm.class_at(handler)).replace("/", ".")
+        log_thrown(mut vm, "WARN", "An exception was thrown by {whose}'s exceptionCaught() method while handling an exception", e)
+    }
+}
+
+// Gives an exception to the next handler inward. The last is the server's, which disconnects the player.
+fn fail_on(vm: mut Vm, context: Ref, error: Ref) {
+    var at = vm.peek_r(context, NEXT)
+    while at != NULL {
+        if vm.peek_i(at, PART) == 0 {
+            fail_at(mut vm, at, error)
+            return
+        }
+        if vm.peek_i(at, PART) == RECEIVER {
+            break
+        }
+        at = vm.peek_r(at, NEXT)
+    }
+    let channel = vm.peek_r(context, CHANNEL)
+    let name = name_of(vm, channel)
+    log_thrown(mut vm, "ERROR", "A handler in {name}'s Netty pipeline failed", Thrown.Ex(error))
+    if vm.peek_i(channel, IS_CLOSED) != 0 or vm.peek_i(channel, IS_BROKEN) != 0 {
+        return
+    }
+    vm.put_i(channel, IS_BROKEN, 1)
+    let text = match text_of(mut vm, error) {
+        ok(t) => t,
+        // The plugin's own `toString` threw.
+        err(_) => vm.class_name(vm.class_at(error)).replace("/", "."),
+    }
+    hang_up(mut vm, channel, "\{\"translate\":\"disconnect.genericReason\",\"with\":[{quoted("Internal Exception: {text}")}]\}")
+}
+
+// Has the server end a connection, with why as a component's JSON.
+fn hang_up(vm: mut Vm, channel: Ref, json: String) {
+    if let who = who_of(vm, channel) {
+        vm.host.kick(who, json)
+        return
+    }
+    let line = line_of(mut vm, channel)
+    if line != 0 {
+        vm.host.packets.end(line, json)
+    }
+}
+
+// Something the server wrote didn't get to the network.
+fn look_for_failure(vm: mut Vm, channel: Ref, promise: Ref) {
+    let error = why_failed(vm, promise)
+    if error != NULL {
+        let first = vm.peek_r(channel, FIRST)
+        fail_on(mut vm, first, error)
+    }
+}
+
+fn name_of(vm: Vm, channel: Ref) -> String {
+    if let who = who_of(vm, channel) {
+        return vm.host.player_name(who) ?? "a player"
+    }
+    if u64.wrap(vm.peek_l(channel, LINE)) == 0 {
+        return "the server"
+    }
+    return "a new connection"
+}
+
+fn tell(vm: mut Vm, handler: Ref, context: Ref, what: str, about: Ref) ! Thrown {
+    match what {
+        "registered" => try (vm.hooks.channel_registered)(mut vm, handler, context),
+        "unregistered" => try (vm.hooks.channel_unregistered)(mut vm, handler, context),
+        "active" => try (vm.hooks.channel_active)(mut vm, handler, context),
+        "inactive" => try (vm.hooks.channel_inactive)(mut vm, handler, context),
+        "read done" => try (vm.hooks.channel_read_done)(mut vm, handler, context),
+        "writable" => try (vm.hooks.channel_writable)(mut vm, handler, context),
+        _ => try (vm.hooks.channel_event)(mut vm, handler, context, about),
+    }
+}
+
+// Tells the plugin's handlers inward from a context of something about the channel.
+fn tell_on(vm: mut Vm, context: Ref, what: str, about: Ref) {
+    let at = next_plugins(vm, context, true)
+    if at == NULL {
+        return
+    }
+    let handler = vm.peek_r(at, HANDLER)
+    if let err(e) = tell(mut vm, handler, at, what, about) {
+        let error = vm.caught(e)
+        fail_at(mut vm, at, error)
+    }
+}
+
+// Outward.
+
+// Fails what something was written with, or says it in the log if nobody could hear of it.
+fn fail_write(vm: mut Vm, channel: Ref, promise: Ref, error: Ref) {
+    if not went_wrong(mut vm, promise, error) {
+        let name = name_of(vm, channel)
+        log_thrown(mut vm, "WARN", "A packet to {name} failed, and what it was written with is over already", Thrown.Ex(error))
+    }
+}
+
+// Gives something to the next handler outward from a context.
+fn write_on(vm: mut Vm, context: Ref, msg: Ref, promise: Ref) {
+    let channel = vm.peek_r(context, CHANNEL)
+    var what = msg
+    var at = context
+    loop {
+        at = follows(vm, at, false)
+        match vm.peek_i(at, PART) {
+            0 => {
+                let handler = vm.peek_r(at, HANDLER)
+                if let err(e) = (vm.hooks.handler_write)(mut vm, handler, at, what, promise) {
+                    let error = vm.caught(e)
+                    fail_write(mut vm, channel, promise, error)
+                }
+                return
+            },
+            ENCODER => if vm.is_a(what, PACKET) and next_plugins(vm, at, false) != NULL {
+                let state = vm.peek_i(channel, STATE)
+                match packet_buffer(mut vm, what, state) {
+                    ok(b) => what = b,
+                    err(e) => {
+                        let error = vm.caught(e)
+                        fail_write(mut vm, channel, promise, error)
+                        return
+                    },
+                }
+            },
+            UNBUNDLER => if what != NULL and vm.class_at(what) == CLIENTBOUND_BUNDLE_PACKET {
+                write_each(mut vm, at, what, promise)
+                return
+            },
+            HEAD => {
+                came_out(mut vm, channel, what, promise, false)
+                return
+            },
+            _ => {},
+        }
+    }
+}
+
+// Gives each packet of a bundle on from a context. What the bundle was written with goes with the last.
+fn write_each(vm: mut Vm, context: Ref, bundle: Ref, promise: Ref) {
+    let channel = vm.peek_r(context, CHANNEL)
+    match bundled(mut vm, bundle) {
+        ok(all) => {
+            for (n, one) in all.enumerate() {
+                let with = if n + 1 == all.len() { promise } else { channel_promise(mut vm, channel) }
+                write_on(mut vm, context, one, with)
+            }
+            if all.is_empty() {
+                done(mut vm, promise)
+            }
+        },
+        err(e) => {
+            let error = vm.caught(e)
+            fail_write(mut vm, channel, promise, error)
+        },
+    }
+}
+
+fn ask_one(vm: mut Vm, handler: Ref, context: Ref, what: str, promise: Ref) ! Thrown {
+    match what {
+        "flush" => try (vm.hooks.channel_flush)(mut vm, handler, context),
+        "read" => try (vm.hooks.channel_ask)(mut vm, handler, context),
+        "close" => try (vm.hooks.channel_close)(mut vm, handler, context, promise),
+        _ => try (vm.hooks.channel_disconnect)(mut vm, handler, context, promise),
+    }
+}
+
+// Has the plugin's handlers outward from a context do something, and then the network itself.
+fn ask_on(vm: mut Vm, context: Ref, what: str, promise: Ref) {
+    let channel = vm.peek_r(context, CHANNEL)
+    let at = next_plugins(vm, context, false)
+    if at != NULL {
+        let handler = vm.peek_r(at, HANDLER)
+        if let err(e) = ask_one(mut vm, handler, at, what, promise) {
+            let error = vm.caught(e)
+            if promise == NULL {
+                fail_at(mut vm, at, error)
+            } else {
+                fail_write(mut vm, channel, promise, error)
+            }
+        }
+        return
+    }
+    if what == "close" or what == "disconnect" {
+        if vm.peek_i(channel, IS_CLOSED) == 0 {
+            hang_up(mut vm, channel, "\{\"translate\":\"multiplayer.disconnect.generic\"\}")
+            close(mut vm, channel)
+        }
+        done(mut vm, promise)
+    }
+}
+
+// What comes out at an end: the server's if it goes `inward`, else the network's.
+fn came_out(vm: mut Vm, channel: Ref, msg: Ref, promise: Ref, inward: bool) {
+    let came = vm.peek_r(channel, CAME)
+    if came != NULL and (vm.peek_i(channel, IS_INWARD) != 0) == inward {
+        add_to(mut vm, came, msg)
+        let promises = vm.peek_r(channel, PROMISES)
+        add_to(mut vm, promises, promise)
+        return
+    }
+    if inward {
+        vm.host.packets.cannot("A plugin gave the server a packet as if a player had sent it. That only works for one in the place of a packet they did send, so this one is left out")
+        return
+    }
+    // The server says what such a connection is at only as its own packets come, and takes nothing for it in
+    // between, nor anything in the middle of the login.
+    let state = vm.peek_i(channel, STATE)
+    match raw_of(mut vm, msg, state) {
+        ok(p) => {
+            let (id, body) = p
+            if state == PLAY or (state != LOGIN and came != NULL) {
+                let line = line_of(mut vm, channel)
+                vm.host.packets.send_on(line, id, body)
+            } else {
+                vm.host.packets.cannot("A plugin sent a packet to somebody who isn't in the game yet. That only works while its handler has one of theirs, after the login, so this one is left out")
+            }
+            done(mut vm, promise)
+        },
+        err(e) => {
+            let error = vm.caught(e)
+            fail_write(mut vm, channel, promise, error)
+        },
+    }
+}
+
+// The ID and what's in something that goes to the network: a packet, or a `ByteBuf` with both.
+fn raw_of(vm: mut Vm, msg: Ref, state: i32) -> (i32, List<u8>) ! Thrown {
+    if vm.is_a(msg, PACKET) {
+        return try bytes_at(mut vm, msg, state)
+    }
+    if msg != NULL and vm.is_a(msg, BYTE_BUF) {
+        let had = try raw_in(mut vm, msg)
+        _ = try release(mut vm, msg)
+        return had
+    }
+    let class = if msg == NULL { String("null") } else { vm.class_name(vm.class_at(msg)).replace("/", ".") }
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "unsupported message type: {class[class.find_last(".").map(|at| at + 1) ?? 0..]} (expected: ByteBuf, FileRegion)")
+}
+
+// A packet on its way.
+
+/// Takes a packet to the plugin's handlers in a connection's pipeline, and has the server go on with what
+/// comes out of it.
+pub fn take(vm: mut Vm, p: Passing) {
+    let channel = channel_at(mut vm, p.line)
+    if channel != NULL {
+        set_state(mut vm, channel, p.state)
+        pass(mut vm, channel, p, "")
+    }
+}
+
+/// Shows the handlers in a pipeline a packet that has gone already, since the server keeps it to itself till then.
+/// `name` is Minecraft's for it, for the log where a plugin wants something else of it.
+pub fn show(vm: mut Vm, channel: Ref, p: Passing, name: str) {
+    set_state(mut vm, channel, p.state)
+    pass(mut vm, channel, p, name)
+}
+
+fn pass(vm: mut Vm, channel: Ref, p: Passing, gone: str) {
+    let is_theirs = p.is_theirs
+    let before = enter(mut vm)
+    let msg = packet_from(mut vm, is_theirs, p.state, p.id, p.body)
+    let came = vm.new_list([])
+    let promises = vm.new_list([])
+    vm.put_r(channel, CAME, came)
+    vm.put_r(channel, PROMISES, promises)
+    vm.put_i(channel, IS_INWARD, if is_theirs { 1 } else { 0 })
+    let written = channel_promise(mut vm, channel)
+    if is_theirs {
+        let first = vm.peek_r(channel, FIRST)
+        let nearest = next_plugins(vm, first, true)
+        var what = msg
+        if nearest != NULL and is_before(vm, nearest, DECODER) {
+            if let ok(b) = packet_buffer(mut vm, msg, p.state) {
+                what = b
+            }
+        }
+        read_on(mut vm, first, what)
+        tell_on(mut vm, first, "read done", NULL)
+    } else {
+        write_in(mut vm, channel, msg, written, before)
+    }
+    vm.put_r(channel, CAME, NULL)
+    vm.put_r(channel, PROMISES, NULL)
+    go_on(mut vm, channel, p, msg, came, promises, gone)
+    look_for_failure(mut vm, channel, written)
+    step_out(mut vm, before)
+}
+
+// Whether a context comes before the server's `part`, from the network.
+fn is_before(vm: Vm, context: Ref, part: i32) -> bool {
+    var at = vm.peek_r(context, NEXT)
+    while at != NULL {
+        if vm.peek_i(at, PART) == part {
+            return true
+        }
+        at = vm.peek_r(at, NEXT)
+    }
+    return false
+}
+
+// Has the server send or take what came of the packet `msg` in place of it: the packet as it was, with
+// something else in it, or nothing. What came besides goes out in its order. One that's gone already, and has a
+// name for that, can't change any more.
+fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Ref, gone: str) {
+    let (id, inward) = (p.id, p.is_theirs)
+    let with = listed(vm, promises)
+    var out: List<(i32, List<u8>, Ref)> = []
+    var itself: usize? = none
+    for (i, m) in listed(vm, came).enumerate() {
+        match raw_of(mut vm, m, p.state) {
+            ok(raw) => {
+                let (got, bytes) = raw
+                if m == msg {
+                    itself = some(out.len())
+                }
+                out.push((got, bytes, with[i]))
+            },
+            err(e) => {
+                let error = vm.caught(e)
+                if inward {
+                    let first = vm.peek_r(channel, FIRST)
+                    fail_on(mut vm, first, error)
+                } else {
+                    fail_write(mut vm, channel, with[i], error)
+                }
+            },
+        }
+    }
+    // It went through the encoder, or the plugin has another of its kind go in its place.
+    let at = itself ?? out.position(|o| o.0 == id)
+    var sent: usize = 0
+    if not gone.is_empty() {
+        if let k = at {
+            if out[k].1 != p.body {
+                vm.host.packets.cannot("A plugin changed {gone}. The server shows it only once it's sent, so that changed nothing")
+            }
+            sent = k + 1
+        } else {
+            vm.host.packets.cannot("A plugin held back {gone}. The server shows it only once it's sent, so that changed nothing")
+        }
+    } else if let k = at {
+        // The client and the server both count its chat, so a message only goes in the place it has. What a
+        // plugin sends before one comes after it.
+        let is_counted = p.state == PLAY and id == CLIENTBOUND_PLAYER_CHAT
+        // What the server holds a change to back, it lets a plugin drop and send anew. That goes in its place.
+        let goes_anew = not inward and p.state == PLAY and is_bound(id, p.body, out[k].1)
+        if ((k == 0 or inward or is_counted) and not goes_anew) or not vm.host.packets.cancel() {
+            if out[k].1 != p.body and not vm.host.packets.replace(out[k].1) {
+                vm.host.packets.cannot("A plugin changed the packet {id}, which the server doesn't allow, so it's as it was")
+            }
+            sent = k + 1
+        }
+    } else if not vm.host.packets.cancel() {
+        // The server has the tab list's packet go out always, but not with what it says: one with no entries does
+        // nothing where it arrives, as if it had been held back.
+        let is_list = p.state == PLAY and id == CLIENTBOUND_PLAYER_INFO_UPDATE and not p.body.is_empty()
+        if not is_list or not vm.host.packets.replace([p.body[0], 0]) {
+            vm.host.packets.cannot("A plugin held back the packet {id}, which the server doesn't allow, so it went on")
+        }
+    }
+    for (i, (other, bytes, promise)) in out.enumerate() {
+        let is_it = sent > 0 and i + 1 == sent
+        if not is_it and inward {
+            vm.host.packets.cannot("A plugin gave the server the packet {other} beside or in the place of the packet {id}, and the server only takes that one, so it's left out")
+        } else if not is_it and p.state == LOGIN {
+            vm.host.packets.cannot("A plugin sent a packet in the middle of somebody's login, which the server doesn't allow, so it's left out")
+        } else if not is_it {
+            vm.host.packets.send_on(p.line, other, bytes)
+        }
+        done(mut vm, promise)
+    }
+}
+
+// Whether a packet that was `had` can't become `now` for the server: another trade, or an entity with another
+// number, ID or type than it has.
+fn is_bound(id: i32, had: List<u8>, now: List<u8>) -> bool {
+    if had == now {
+        return false
+    }
+    if id == CLIENTBOUND_MERCHANT_OFFERS {
+        return true
+    }
+    if id != CLIENTBOUND_ADD_ENTITY {
+        return false
+    }
+    var r = Reader { bytes: had.copy() }
+    _ = r.varint()
+    r.skip(16)
+    _ = r.varint()
+    return now.len() < r.at or now[..r.at] != had[..r.at]
+}
+
+/// Sends a player a packet of the plugin's through the plugin's own handlers in their pipeline. False if
+/// there are none.
+fn send_through(vm: mut Vm, player: Ref, packet: Ref) -> bool ! Thrown {
+    let who = try uuid_of(vm, player)
+    let line = vm.host.packets.line_of(who)
+    let channel = channel_at(mut vm, line)
+    if channel == NULL {
+        return false
+    }
+    write_packet(mut vm, channel, packet)
+    return true
+}
+
+/// Writes a packet of the plugin's from the server's end of a channel, as Minecraft's `Connection` does.
+pub fn write_packet(vm: mut Vm, channel: Ref, packet: Ref) {
+    let before = enter(mut vm)
+    let promise = channel_promise(mut vm, channel)
+    write_in(mut vm, channel, packet, promise, before)
+    look_for_failure(mut vm, channel, promise)
+    step_out(mut vm, before)
+}
+
+// The server's end of a channel, or the one a plugin has put in its place. In play Minecraft gives a packet to a
+// channel on the thread it's sent from, `sender`, which is the server's own for nearly all of them: ProtocolLib
+// asks for its listeners' sake, and puts off to that thread what comes on another.
+fn write_in(vm: mut Vm, channel: Ref, msg: Ref, promise: Ref, sender: Ref) {
+    let instead = vm.peek_r(channel, INSTEAD)
+    if instead == NULL {
+        let last = vm.peek_r(channel, LAST)
+        write_on(mut vm, last, msg, promise)
+        ask_on(mut vm, last, "flush", NULL)
+        return
+    }
+    let its_thread = if vm.peek_i(channel, STATE) == PLAY { sender } else { loop_thread(mut vm) }
+    let its_own = step_in(mut vm, its_thread)
+    // Netty logs what a write from the server throws. The packet goes no further.
+    if let err(e) = (vm.hooks.write_and_flush)(mut vm, instead, msg, promise) {
+        let name = name_of(vm, channel)
+        log_thrown(mut vm, "WARN", "A packet to {name} failed in the channel a plugin put in place of its own", e)
+    }
+    step_out(mut vm, its_own)
+}
+
+/// What a connection's `channel` is, for its own `channel`.
+pub fn outer(vm: Vm, channel: Ref) -> Ref {
+    let instead = vm.peek_r(channel, INSTEAD)
+    return if instead == NULL { channel } else { instead }
+}
+
+/// Has the server write to `to` in place of a connection's `channel`, or to that one again.
+pub fn put_instead(vm: mut Vm, channel: Ref, to: Ref) {
+    let had = vm.peek_r(channel, INSTEAD)
+    let now = if to == channel { NULL } else { to }
+    vm.put_r(channel, INSTEAD, now)
+    if (had == NULL) != (now == NULL) {
+        count(mut vm, channel, if now == NULL { -1 } else { 1 })
+    }
+}
+
+// Which channels have a plugin's handler.
+
+fn open_channels(vm: mut Vm) -> Ref {
+    let one = vm.single(OPEN_CHANNELS)
+    let had = vm.peek_r(one, 0)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_list([])
+    vm.put_r(one, 0, made)
+    vm.take_packet = some(take)
+    vm.send_through = some(send_through)
+    vm.tickers.push(look_after)
+    return made
+}
+
+/// The channel of a connection whose pipeline has a plugin's handler, or null.
+pub fn channel_at(vm: mut Vm, line: u64) -> Ref {
+    let all = open_channels(mut vm)
+    for ch in listed(vm, all) {
+        if u64.wrap(vm.peek_l(ch, LINE)) == line {
+            return ch
+        }
+    }
+    return NULL
+}
+
+// Has the server show the plugin a player's packets while something of its own is in their pipeline.
+fn count(vm: mut Vm, channel: Ref, by: i32) {
+    let had = vm.peek_i(channel, HANDLERS)
+    vm.put_i(channel, HANDLERS, had + by)
+    let line = line_of(mut vm, channel)
+    if line == 0 or (had == 0) == (had + by == 0) {
+        return
+    }
+    let all = open_channels(mut vm)
+    if had == 0 {
+        add_to(mut vm, all, channel)
+    } else {
+        let left = listed(vm, all).filter(|c| c != channel)
+        set_listed(mut vm, all, left)
+    }
+    vm.host.packets.watch(line, had == 0)
+    if let who = who_of(vm, channel) {
+        if had == 0 {
+            vm.host.keep_place(who)
+        } else {
+            vm.host.drop_place(who)
+        }
+    }
+}
+
+// Once a tick: whoever left has their channel closed, and where the others are is kept for the handlers,
+// who get packets while the server doesn't say.
+fn look_after(vm: mut Vm) {
+    let all = open_channels(mut vm)
+    for ch in listed(vm, all) {
+        if not is_there(vm, ch) {
+            close(mut vm, ch)
+        } else if let who = who_of(vm, ch) {
+            vm.host.keep_place(who)
+        }
+    }
+}
+
+// Whether the server still has a channel's connection.
+fn is_there(vm: Vm, channel: Ref) -> bool {
+    let line = u64.wrap(vm.peek_l(channel, LINE))
+    if let who = who_of(vm, channel) {
+        // Their first packets come before the server says they're here.
+        return vm.host.is_online(who) or (line != 0 and vm.host.packets.facts(line) != none)
+    }
+    // The server's own channel is there as long as the server.
+    return line == 0 or vm.host.packets.facts(line) != none
+}
+
+// The channel is closed, which its handlers hear of before they're taken out, the last first.
+fn close(vm: mut Vm, channel: Ref) {
+    if vm.peek_i(channel, IS_CLOSED) != 0 {
+        return
+    }
+    vm.put_i(channel, IS_CLOSED, 1)
+    let before = enter(mut vm)
+    let closed = vm.peek_r(channel, CLOSED_FUTURE)
+    done(mut vm, closed)
+    let first = vm.peek_r(channel, FIRST)
+    tell_on(mut vm, first, "inactive", NULL)
+    tell_on(mut vm, first, "unregistered", NULL)
+    var all = contexts(vm, channel)
+    while let c = all.pop() {
+        if vm.peek_i(c, PART) == 0 and vm.peek_i(c, IS_OUT) == 0 {
+            take_out(mut vm, c)
+        }
+    }
+    step_out(mut vm, before)
+}
+
+// Putting handlers in and taking them out.
+
+fn unlink(vm: mut Vm, context: Ref) {
+    let a = vm.peek_r(context, BEFORE)
+    let b = vm.peek_r(context, NEXT)
+    vm.put_r(a, NEXT, b)
+    vm.put_r(b, BEFORE, a)
+    vm.put_i(context, IS_OUT, 1)
+}
+
+// Takes one of the plugin's handlers out and tells it.
+fn take_out(vm: mut Vm, context: Ref) {
+    let channel = vm.peek_r(context, CHANNEL)
+    unlink(mut vm, context)
+    count(mut vm, channel, -1)
+    let handler = vm.peek_r(context, HANDLER)
+    let before = enter(mut vm)
+    if let err(e) = (vm.hooks.handler_removed)(mut vm, handler, context) {
+        let why = said_of(mut vm, handler, "handlerRemoved() has thrown an exception.", e)
+        let first = vm.peek_r(channel, FIRST)
+        fail_on(mut vm, first, why)
+    }
+    step_out(mut vm, before)
+}
+
+fn said_of(vm: mut Vm, handler: Ref, what: str, e: Thrown) -> Ref {
+    let error = vm.caught(e)
+    let class = vm.class_name(vm.class_at(handler)).replace("/", ".")
+    if let ok(why) = caused_by(mut vm, CHANNEL_PIPELINE_EXCEPTION, error) {
+        let text = vm.new_text("{class}.{what}")
+        vm.put_r(why, MESSAGE, text)
+        return why
+    }
+    return error
+}
+
+fn find_name(vm: Vm, channel: Ref, name: String) -> Ref {
+    for c in contexts(vm, channel) {
+        if let ok(n) = vm.text(vm.peek_r(c, NAME)) {
+            if n == name {
+                return c
+            }
+        }
+    }
+    return NULL
+}
+
+fn find_handler(vm: Vm, channel: Ref, handler: Ref) -> Ref {
+    for c in contexts(vm, channel) {
+        if vm.peek_r(c, HANDLER) == handler {
+            return c
+        }
+    }
+    return NULL
+}
+
+fn find_class(vm: Vm, channel: Ref, class: Ref) -> Ref ! Thrown {
+    for c in contexts(vm, channel) {
+        if try is_instance(vm, class, vm.peek_r(c, HANDLER)) {
+            return c
+        }
+    }
+    return NULL
+}
+
+fn channel_in(vm: Vm, pipeline: Ref) -> Ref ! Thrown {
+    return try vm.get_r(pipeline, 0)
+}
+
+// The context by its name, or the exception with the name in it.
+fn need_name(vm: mut Vm, channel: Ref, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    let c = find_name(vm, channel, text)
+    if c == NULL {
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, text)
+    }
+    return c
+}
+
+fn need_handler(vm: mut Vm, channel: Ref, handler: Ref) -> Ref ! Thrown {
+    try vm.not_null(handler)
+    let c = find_handler(vm, channel, handler)
+    if c == NULL {
+        let class = vm.class_name(vm.class_at(handler)).replace("/", ".")
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, class)
+    }
+    return c
+}
+
+fn need_class(vm: mut Vm, channel: Ref, class: Ref) -> Ref ! Thrown {
+    try vm.not_null(class)
+    let c = try find_class(vm, channel, class)
+    if c == NULL {
+        let name = vm.class_name(try number_of(vm, class)).replace("/", ".")
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, name)
+    }
+    return c
+}
+
+// The name a handler gets, which nothing else in the pipeline may have. `besides` is on its way out.
+fn new_name(vm: mut Vm, channel: Ref, name: Ref, handler: Ref, besides: Ref) -> Ref ! Thrown {
+    if name != NULL {
+        let text = try vm.text(name)
+        let had = find_name(vm, channel, text)
+        if (had != NULL and had != besides) or text == TAIL_NAME {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Duplicate handler name: {text}")
+        }
+        return name
+    }
+    let whole = vm.class_name(vm.class_at(handler))
+    let simple = whole[whole.find_last("/").map(|at| at + 1) ?? 0..].copy()
+    var n = 0
+    while find_name(vm, channel, "{simple}#{n}") != NULL {
+        n += 1
+    }
+    return vm.new_text("{simple}#{n}")
+}
+
+/// Puts a plugin's handler in after a context.
+pub fn add_handler(vm: mut Vm, after: Ref, name: Ref, handler: Ref) ! Thrown {
+    try vm.not_null(handler)
+    let channel = vm.peek_r(after, CHANNEL)
+    let named = try new_name(mut vm, channel, name, handler, NULL)
+    put_in(mut vm, after, named, handler)
+}
+
+fn put_in(vm: mut Vm, after: Ref, name: Ref, handler: Ref) {
+    let channel = vm.peek_r(after, CHANNEL)
+    let c = new_context(mut vm, channel, name, handler, 0)
+    let next = vm.peek_r(after, NEXT)
+    join(mut vm, after, c)
+    join(mut vm, c, next)
+    count(mut vm, channel, 1)
+    let before = enter(mut vm)
+    if let err(e) = (vm.hooks.handler_added)(mut vm, handler, c) {
+        if vm.peek_i(c, IS_OUT) == 0 {
+            take_out(mut vm, c)
+        }
+        let why = said_of(mut vm, handler, "handlerAdded() has thrown an exception; removed.", e)
+        let first = vm.peek_r(channel, FIRST)
+        fail_on(mut vm, first, why)
+    }
+    step_out(mut vm, before)
+}
+
+//@ calcite/PlayerPipeline.addFirst(Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_first(vm: mut Vm, this: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let first = vm.peek_r(channel, FIRST)
+    try add_handler(mut vm, first, name, handler)
+    return this
+}
+
+//@ calcite/PlayerPipeline.addLast(Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_last(vm: mut Vm, this: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let at = vm.peek_r(vm.peek_r(channel, LAST), BEFORE)
+    try add_handler(mut vm, at, name, handler)
+    return this
+}
+
+//@ calcite/PlayerPipeline.addBefore(Ljava/lang/String;Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_before(vm: mut Vm, this: Ref, base: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    try vm.not_null(handler)
+    let named = try new_name(mut vm, channel, name, handler, NULL)
+    let at = try need_name(mut vm, channel, base)
+    let after = vm.peek_r(at, BEFORE)
+    put_in(mut vm, after, named, handler)
+    return this
+}
+
+//@ calcite/PlayerPipeline.addAfter(Ljava/lang/String;Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_after(vm: mut Vm, this: Ref, base: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    try vm.not_null(handler)
+    let named = try new_name(mut vm, channel, name, handler, NULL)
+    let at = try need_name(mut vm, channel, base)
+    put_in(mut vm, at, named, handler)
+    return this
+}
+
+// With a group of threads for the handler to run on. All of a plugin's code runs on one here, one piece
+// after the other, so the group only says which thread it's told it is.
+//@ calcite/PlayerPipeline.addFirst(Lio/netty/util/concurrent/EventExecutorGroup;Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_first_on(vm: mut Vm, this: Ref, _group: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    return try add_first(mut vm, this, name, handler)
+}
+
+//@ calcite/PlayerPipeline.addLast(Lio/netty/util/concurrent/EventExecutorGroup;Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_last_on(vm: mut Vm, this: Ref, _group: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    return try add_last(mut vm, this, name, handler)
+}
+
+//@ calcite/PlayerPipeline.addBefore(Lio/netty/util/concurrent/EventExecutorGroup;Ljava/lang/String;Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_before_on(vm: mut Vm, this: Ref, _group: Ref, base: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    return try add_before(mut vm, this, base, name, handler)
+}
+
+//@ calcite/PlayerPipeline.addAfter(Lio/netty/util/concurrent/EventExecutorGroup;Ljava/lang/String;Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_after_on(vm: mut Vm, this: Ref, _group: Ref, base: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    return try add_after(mut vm, this, base, name, handler)
+}
+
+// Several without names. The first in the array ends up nearest the network.
+//@ calcite/PlayerPipeline.addFirst([Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_all_first(vm: mut Vm, this: Ref, handlers: Ref) -> Ref ! Thrown {
+    var n = try some_of(vm, handlers)
+    while n > 0 {
+        n -= 1
+        let one = try vm.load_r(handlers, n)
+        _ = try add_first(mut vm, this, NULL, one)
+    }
+    return this
+}
+
+//@ calcite/PlayerPipeline.addFirst(Lio/netty/util/concurrent/EventExecutorGroup;[Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_all_first_on(vm: mut Vm, this: Ref, _group: Ref, handlers: Ref) -> Ref ! Thrown {
+    return try add_all_first(mut vm, this, handlers)
+}
+
+//@ calcite/PlayerPipeline.addLast([Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_all_last(vm: mut Vm, this: Ref, handlers: Ref) -> Ref ! Thrown {
+    for i in 0..try some_of(vm, handlers) {
+        let one = try vm.load_r(handlers, i)
+        _ = try add_last(mut vm, this, NULL, one)
+    }
+    return this
+}
+
+//@ calcite/PlayerPipeline.addLast(Lio/netty/util/concurrent/EventExecutorGroup;[Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn add_all_last_on(vm: mut Vm, this: Ref, _group: Ref, handlers: Ref) -> Ref ! Thrown {
+    return try add_all_last(mut vm, this, handlers)
+}
+
+// How many there are up to the first that's null.
+fn some_of(vm: Vm, handlers: Ref) -> i32 ! Thrown {
+    let n = try vm.array_length(handlers)
+    for i in 0..n {
+        if (try vm.load_r(handlers, i)) == NULL {
+            return i
+        }
+    }
+    return n
+}
+
+// Takes the handler at a context out, which has to be a plugin's.
+fn remove_at(vm: mut Vm, context: Ref) -> Ref ! Thrown {
+    try need_plugins(mut vm, context, "removed from")
+    let handler = vm.peek_r(context, HANDLER)
+    take_out(mut vm, context)
+    return handler
+}
+
+// The server's own places can't be taken away: what they do isn't Netty's here.
+fn need_plugins(vm: mut Vm, context: Ref, what: str) ! Thrown {
+    if vm.peek_i(context, PART) != 0 {
+        let name = try vm.text(vm.peek_r(context, NAME))
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "{name}: the server's own handlers can't be {what} a player's pipeline on Calcite")
+    }
+}
+
+//@ calcite/PlayerPipeline.remove(Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn remove(vm: mut Vm, this: Ref, handler: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let at = try need_handler(mut vm, channel, handler)
+    _ = try remove_at(mut vm, at)
+    return this
+}
+
+//@ calcite/PlayerPipeline.remove(Ljava/lang/String;)Lio/netty/channel/ChannelHandler;
+pub fn remove_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let at = try need_name(mut vm, channel, name)
+    return try remove_at(mut vm, at)
+}
+
+//@ calcite/PlayerPipeline.remove(Ljava/lang/Class;)Lio/netty/channel/ChannelHandler;
+pub fn remove_class(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let at = try need_class(mut vm, channel, class)
+    return try remove_at(mut vm, at)
+}
+
+//@ calcite/PlayerPipeline.removeFirst()Lio/netty/channel/ChannelHandler; = first
+//@ calcite/PlayerPipeline.removeLast()Lio/netty/channel/ChannelHandler; = last
+pub fn remove_end(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let at = if which == "first" { vm.peek_r(vm.peek_r(channel, FIRST), NEXT) } else { vm.peek_r(vm.peek_r(channel, LAST), BEFORE) }
+    return try remove_at(mut vm, at)
+}
+
+// Puts another handler in the place of one, which hears of it after the new one.
+fn replace_at(vm: mut Vm, context: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    try need_plugins(mut vm, context, "replaced in")
+    try vm.not_null(handler)
+    let channel = vm.peek_r(context, CHANNEL)
+    let named = try new_name(mut vm, channel, name, handler, context)
+    let old = vm.peek_r(context, HANDLER)
+    put_in(mut vm, context, named, handler)
+    take_out(mut vm, context)
+    return old
+}
+
+//@ calcite/PlayerPipeline.replace(Lio/netty/channel/ChannelHandler;Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelPipeline;
+pub fn replace(vm: mut Vm, this: Ref, old: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let at = try need_handler(mut vm, channel, old)
+    _ = try replace_at(mut vm, at, name, handler)
+    return this
+}
+
+//@ calcite/PlayerPipeline.replace(Ljava/lang/String;Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelHandler;
+pub fn replace_named(vm: mut Vm, this: Ref, old: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let at = try need_name(mut vm, channel, old)
+    return try replace_at(mut vm, at, name, handler)
+}
+
+//@ calcite/PlayerPipeline.replace(Ljava/lang/Class;Ljava/lang/String;Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelHandler;
+pub fn replace_class(vm: mut Vm, this: Ref, old: Ref, name: Ref, handler: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let at = try need_class(mut vm, channel, old)
+    return try replace_at(mut vm, at, name, handler)
+}
+
+// What's in a pipeline.
+
+fn at_end(vm: Vm, this: Ref, which: str) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    return if which == "first" { vm.peek_r(vm.peek_r(channel, FIRST), NEXT) } else { vm.peek_r(vm.peek_r(channel, LAST), BEFORE) }
+}
+
+//@ calcite/PlayerPipeline.firstContext()Lio/netty/channel/ChannelHandlerContext; = first
+//@ calcite/PlayerPipeline.lastContext()Lio/netty/channel/ChannelHandlerContext; = last
+pub fn end_context(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try at_end(vm, this, which)
+}
+
+//@ calcite/PlayerPipeline.first()Lio/netty/channel/ChannelHandler; = first
+//@ calcite/PlayerPipeline.last()Lio/netty/channel/ChannelHandler; = last
+pub fn end_handler(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try at_end(vm, this, which), HANDLER)
+}
+
+fn handler_at(vm: Vm, context: Ref) -> Ref {
+    return if context == NULL { NULL } else { vm.peek_r(context, HANDLER) }
+}
+
+//@ calcite/PlayerPipeline.context(Ljava/lang/String;)Lio/netty/channel/ChannelHandlerContext;
+pub fn context_named(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    return find_name(vm, try channel_in(vm, this), try vm.text(name))
+}
+
+//@ calcite/PlayerPipeline.context(Lio/netty/channel/ChannelHandler;)Lio/netty/channel/ChannelHandlerContext;
+pub fn context_of(vm: Vm, this: Ref, handler: Ref) -> Ref ! Thrown {
+    try vm.not_null(handler)
+    return find_handler(vm, try channel_in(vm, this), handler)
+}
+
+//@ calcite/PlayerPipeline.context(Ljava/lang/Class;)Lio/netty/channel/ChannelHandlerContext;
+pub fn context_with(vm: Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    try vm.not_null(class)
+    return try find_class(vm, try channel_in(vm, this), class)
+}
+
+//@ calcite/PlayerPipeline.get(Ljava/lang/String;)Lio/netty/channel/ChannelHandler;
+pub fn get_named(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    return handler_at(vm, try context_named(vm, this, name))
+}
+
+//@ calcite/PlayerPipeline.get(Ljava/lang/Class;)Lio/netty/channel/ChannelHandler;
+pub fn get_with(vm: Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    return handler_at(vm, try context_with(vm, this, class))
+}
+
+// The end of the pipeline has a name too.
+//@ calcite/PlayerPipeline.names()Ljava/util/List;
+pub fn names(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    var all = contexts(vm, channel).map(|c| vm.peek_r(c, NAME))
+    all.push(vm.peek_r(vm.peek_r(channel, LAST), NAME))
+    return vm.new_list(all)
+}
+
+//@ calcite/PlayerPipeline.toMap()Ljava/util/Map;
+pub fn to_map(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let channel = try channel_in(vm, this)
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    for c in contexts(vm, channel) {
+        let name = vm.peek_r(c, NAME)
+        let handler = vm.peek_r(c, HANDLER)
+        _ = try table_put(mut vm, map, name, handler)
+    }
+    return map
+}
+
+//@ calcite/PlayerPipeline.iterator()Ljava/util/Iterator;
+pub fn iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let map = try to_map(mut vm, this)
+    return table_iterator(mut vm, map, ENTRIES)
+}
+
+//@ calcite/PlayerPipeline.toString()Ljava/lang/String;
+pub fn pipeline_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var parts: List<String> = []
+    for c in contexts(vm, try channel_in(vm, this)) {
+        let class = vm.class_name(vm.class_at(vm.peek_r(c, HANDLER))).replace("/", ".")
+        parts.push("({try vm.text(vm.peek_r(c, NAME))} = {class})")
+    }
+    return vm.new_text("DefaultChannelPipeline\{{parts.join(", ")}\}")
+}
+
+// What a plugin starts itself, at either end of a pipeline or at a context in it.
+
+fn from_first(vm: Vm, pipeline: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try channel_in(vm, pipeline), FIRST)
+}
+
+fn from_last(vm: Vm, pipeline: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try channel_in(vm, pipeline), LAST)
+}
+
+//@ calcite/HandlerContext.fireChannelRegistered()Lio/netty/channel/ChannelHandlerContext; = registered
+//@ calcite/HandlerContext.fireChannelUnregistered()Lio/netty/channel/ChannelHandlerContext; = unregistered
+//@ calcite/HandlerContext.fireChannelActive()Lio/netty/channel/ChannelHandlerContext; = active
+//@ calcite/HandlerContext.fireChannelInactive()Lio/netty/channel/ChannelHandlerContext; = inactive
+//@ calcite/HandlerContext.fireChannelReadComplete()Lio/netty/channel/ChannelHandlerContext; = read done
+//@ calcite/HandlerContext.fireChannelWritabilityChanged()Lio/netty/channel/ChannelHandlerContext; = writable
+pub fn fire(vm: mut Vm, what: str, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let before = enter(mut vm)
+    tell_on(mut vm, this, what, NULL)
+    step_out(mut vm, before)
+    return this
+}
+
+//@ calcite/PlayerPipeline.fireChannelRegistered()Lio/netty/channel/ChannelPipeline; = registered
+//@ calcite/PlayerPipeline.fireChannelUnregistered()Lio/netty/channel/ChannelPipeline; = unregistered
+//@ calcite/PlayerPipeline.fireChannelActive()Lio/netty/channel/ChannelPipeline; = active
+//@ calcite/PlayerPipeline.fireChannelInactive()Lio/netty/channel/ChannelPipeline; = inactive
+//@ calcite/PlayerPipeline.fireChannelReadComplete()Lio/netty/channel/ChannelPipeline; = read done
+//@ calcite/PlayerPipeline.fireChannelWritabilityChanged()Lio/netty/channel/ChannelPipeline; = writable
+pub fn fire_all(vm: mut Vm, what: str, this: Ref) -> Ref ! Thrown {
+    let first = try from_first(vm, this)
+    _ = try fire(mut vm, what, first)
+    return this
+}
+
+//@ calcite/HandlerContext.fireUserEventTriggered(Ljava/lang/Object;)Lio/netty/channel/ChannelHandlerContext;
+pub fn fire_event(vm: mut Vm, this: Ref, event: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(event)
+    let before = enter(mut vm)
+    tell_on(mut vm, this, "event", event)
+    step_out(mut vm, before)
+    return this
+}
+
+//@ calcite/PlayerPipeline.fireUserEventTriggered(Ljava/lang/Object;)Lio/netty/channel/ChannelPipeline;
+pub fn fire_event_all(vm: mut Vm, this: Ref, event: Ref) -> Ref ! Thrown {
+    let first = try from_first(vm, this)
+    _ = try fire_event(mut vm, first, event)
+    return this
+}
+
+//@ calcite/HandlerContext.fireExceptionCaught(Ljava/lang/Throwable;)Lio/netty/channel/ChannelHandlerContext;
+pub fn fire_error(vm: mut Vm, this: Ref, error: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(error)
+    let before = enter(mut vm)
+    fail_on(mut vm, this, error)
+    step_out(mut vm, before)
+    return this
+}
+
+//@ calcite/PlayerPipeline.fireExceptionCaught(Ljava/lang/Throwable;)Lio/netty/channel/ChannelPipeline;
+pub fn fire_error_all(vm: mut Vm, this: Ref, error: Ref) -> Ref ! Thrown {
+    let first = try from_first(vm, this)
+    _ = try fire_error(mut vm, first, error)
+    return this
+}
+
+//@ calcite/HandlerContext.fireChannelRead(Ljava/lang/Object;)Lio/netty/channel/ChannelHandlerContext;
+pub fn fire_read(vm: mut Vm, this: Ref, msg: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(msg)
+    let before = enter(mut vm)
+    read_on(mut vm, this, msg)
+    step_out(mut vm, before)
+    return this
+}
+
+//@ calcite/PlayerPipeline.fireChannelRead(Ljava/lang/Object;)Lio/netty/channel/ChannelPipeline;
+pub fn fire_read_all(vm: mut Vm, this: Ref, msg: Ref) -> Ref ! Thrown {
+    let first = try from_first(vm, this)
+    _ = try fire_read(mut vm, first, msg)
+    return this
+}
+
+// Writes from a context on, with a promise.
+fn write_from(vm: mut Vm, context: Ref, msg: Ref, promise: Ref, flushes: bool) -> Ref ! Thrown {
+    try vm.not_null(msg)
+    try vm.not_null(promise)
+    let before = enter(mut vm)
+    write_on(mut vm, context, msg, promise)
+    if flushes {
+        ask_on(mut vm, context, "flush", NULL)
+    }
+    step_out(mut vm, before)
+    return promise
+}
+
+//@ calcite/HandlerContext.write(Ljava/lang/Object;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+pub fn write(vm: mut Vm, this: Ref, msg: Ref, promise: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try write_from(mut vm, this, msg, promise, false)
+}
+
+//@ calcite/HandlerContext.writeAndFlush(Ljava/lang/Object;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+pub fn write_out(vm: mut Vm, this: Ref, msg: Ref, promise: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try write_from(mut vm, this, msg, promise, true)
+}
+
+//@ calcite/PlayerPipeline.write(Ljava/lang/Object;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+pub fn write_all(vm: mut Vm, this: Ref, msg: Ref, promise: Ref) -> Ref ! Thrown {
+    let last = try from_last(vm, this)
+    return try write_from(mut vm, last, msg, promise, false)
+}
+
+//@ calcite/PlayerPipeline.writeAndFlush(Ljava/lang/Object;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+pub fn write_all_out(vm: mut Vm, this: Ref, msg: Ref, promise: Ref) -> Ref ! Thrown {
+    let last = try from_last(vm, this)
+    return try write_from(mut vm, last, msg, promise, true)
+}
+
+//@ calcite/HandlerContext.flush()Lio/netty/channel/ChannelHandlerContext; = flush
+//@ calcite/HandlerContext.read()Lio/netty/channel/ChannelHandlerContext; = read
+pub fn ask(vm: mut Vm, what: str, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let before = enter(mut vm)
+    ask_on(mut vm, this, what, NULL)
+    step_out(mut vm, before)
+    return this
+}
+
+//@ calcite/PlayerPipeline.flush()Lio/netty/channel/ChannelPipeline; = flush
+//@ calcite/PlayerPipeline.read()Lio/netty/channel/ChannelOutboundInvoker; = read
+pub fn ask_all(vm: mut Vm, what: str, this: Ref) -> Ref ! Thrown {
+    let last = try from_last(vm, this)
+    _ = try ask(mut vm, what, last)
+    return this
+}
+
+//@ calcite/HandlerContext.close(Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture; = close
+//@ calcite/HandlerContext.disconnect(Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture; = disconnect
+pub fn end(vm: mut Vm, what: str, this: Ref, promise: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(promise)
+    let before = enter(mut vm)
+    ask_on(mut vm, this, what, promise)
+    step_out(mut vm, before)
+    return promise
+}
+
+//@ calcite/PlayerPipeline.close(Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture; = close
+//@ calcite/PlayerPipeline.disconnect(Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture; = disconnect
+pub fn end_all(vm: mut Vm, what: str, this: Ref, promise: Ref) -> Ref ! Thrown {
+    let last = try from_last(vm, this)
+    return try end(mut vm, what, last, promise)
+}
+
+//@ calcite/HandlerContext.deregister(Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+//@ calcite/PlayerPipeline.deregister(Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+pub fn no_deregister(vm: mut Vm, _this: Ref, _promise: Ref) -> Ref ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "deregister: a player's channel stays on its event loop on Calcite, whose network isn't Netty's")
+}
+
+// Nor can it listen or connect anywhere.
+//@ calcite/HandlerContext.bind(Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture; = bind
+//@ calcite/PlayerPipeline.bind(Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture; = bind
+//@ calcite/HandlerContext.connect(Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture; = connect
+//@ calcite/PlayerPipeline.connect(Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture; = connect
+pub fn no_other_end(vm: mut Vm, what: str, _this: Ref, _there: Ref, _promise: Ref) -> Ref ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "{what}: a channel of the server's is one the server has made on Calcite, whose network isn't Netty's")
+}
+
+//@ calcite/HandlerContext.connect(Ljava/net/SocketAddress;Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+//@ calcite/PlayerPipeline.connect(Ljava/net/SocketAddress;Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)Lio/netty/channel/ChannelFuture;
+pub fn no_connection(vm: mut Vm, this: Ref, there: Ref, _here: Ref, promise: Ref) -> Ref ! Thrown {
+    return try no_other_end(mut vm, "connect", this, there, promise)
+}
+
+//@ calcite/HandlerContext.newPromise()Lio/netty/channel/ChannelPromise;
+//@ calcite/HandlerContext.voidPromise()Lio/netty/channel/ChannelPromise;
+//@ calcite/PlayerPipeline.newPromise()Lio/netty/channel/ChannelPromise;
+//@ calcite/PlayerPipeline.voidPromise()Lio/netty/channel/ChannelPromise;
+pub fn new_promise(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let channel = try vm.get_r(this, 0)
+    return channel_promise(mut vm, channel)
+}
+
+//@ calcite/HandlerContext.newSucceededFuture()Lio/netty/channel/ChannelFuture;
+//@ calcite/PlayerPipeline.newSucceededFuture()Lio/netty/channel/ChannelFuture;
+pub fn new_success(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let channel = try vm.get_r(this, 0)
+    return settled_promise(mut vm, channel, NULL)
+}
+
+//@ calcite/HandlerContext.newFailedFuture(Ljava/lang/Throwable;)Lio/netty/channel/ChannelFuture;
+//@ calcite/PlayerPipeline.newFailedFuture(Ljava/lang/Throwable;)Lio/netty/channel/ChannelFuture;
+pub fn new_failure(vm: mut Vm, this: Ref, why: Ref) -> Ref ! Thrown {
+    let channel = try vm.get_r(this, 0)
+    try vm.not_null(why)
+    return settled_promise(mut vm, channel, why)
+}
+
+// A context.
+
+//@ calcite/HandlerContext.channel()Lio/netty/channel/Channel;
+//@ calcite/PlayerPipeline.channel()Lio/netty/channel/Channel;
+pub fn its_channel(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ calcite/HandlerContext.pipeline()Lio/netty/channel/ChannelPipeline;
+pub fn context_pipeline(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try vm.get_r(this, CHANNEL), PIPELINE)
+}
+
+//@ calcite/HandlerContext.executor()Lio/netty/util/concurrent/EventExecutor;
+//@ calcite/PlayerChannel.eventLoop()Lio/netty/channel/EventLoop;
+pub fn event_loop(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(NETTY_LOOP)
+}
+
+//@ calcite/HandlerContext.name()Ljava/lang/String;
+pub fn context_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ calcite/HandlerContext.handler()Lio/netty/channel/ChannelHandler;
+pub fn context_handler(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HANDLER)
+}
+
+//@ calcite/HandlerContext.toString()Ljava/lang/String;
+pub fn context_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let channel = try vm.get_r(this, CHANNEL)
+    let name = try vm.text(vm.peek_r(this, NAME))
+    let shown = try channel_text(mut vm, channel)
+    let whose = try vm.text(shown)
+    return vm.new_text("ChannelHandlerContext({name}, {whose})")
+}
+
+//@ calcite/HandlerContext.isRemoved()Z
+pub fn is_removed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_OUT)) != 0
+}
+
+//@ calcite/HandlerContext.alloc()Lio/netty/buffer/ByteBufAllocator;
+//@ calcite/PlayerChannel.alloc()Lio/netty/buffer/ByteBufAllocator;
+pub fn allocates(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return allocator(mut vm)
+}
+
+// A channel.
+
+//@ calcite/PlayerChannel.pipeline()Lio/netty/channel/ChannelPipeline;
+pub fn its_pipeline(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PIPELINE)
+}
+
+//@ calcite/PlayerChannel.isOpen()Z
+//@ calcite/PlayerChannel.isActive()Z
+//@ calcite/PlayerChannel.isRegistered()Z
+//@ calcite/PlayerChannel.isWritable()Z
+pub fn is_open(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_CLOSED)) == 0 and is_there(vm, this)
+}
+
+//@ calcite/PlayerChannel.closeFuture()Lio/netty/channel/ChannelFuture;
+pub fn close_future(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CLOSED_FUTURE)
+}
+
+//@ calcite/PlayerChannel.parent()Lio/netty/channel/Channel;
+pub fn parent(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PARENT)
+}
+
+/// Where the connection comes from: a proxy's address for one through a proxy. The server's own channel has none.
+//@ calcite/PlayerChannel.remoteAddress()Ljava/net/SocketAddress;
+pub fn remote_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, REMOTE)
+    if had != NULL {
+        return had
+    }
+    let line = line_of(mut vm, this)
+    let f = vm.host.packets.facts(line) else return NULL
+    let made = new_socket(mut vm, f.peer, f.peer_port)
+    vm.put_r(this, REMOTE, made)
+    return made
+}
+
+/// The server's own end. Its channel listens on every address, or on the one `server-ip` says, and a connection is
+/// to one of those: which, the server only says where that's set.
+//@ calcite/PlayerChannel.localAddress()Ljava/net/SocketAddress;
+pub fn local_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let set = vm.host.settings()
+    let port = setting(set, "server-port").as_int() ?? 25565
+    var ip = setting(set, "server-ip").as_str() ?? ""
+    if ip.is_empty() {
+        ip = String(if line_of(mut vm, this) == 0 { "0.0.0.0" } else { "127.0.0.1" })
+    }
+    return new_socket(mut vm, ip, i32.wrap(port))
+}
+
+fn setting(all: Tag, name: str) -> Tag {
+    if let Compound(m) = all {
+        if let t = m.find(name) {
+            return t.copy()
+        }
+    }
+    return Tag.End
+}
+
+//@ calcite/PlayerChannel.unsafe()Lio/netty/channel/Channel$Unsafe;
+pub fn unsafe_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(CHANNEL_UNSAFE)
+    vm.put_r(made, 0, this)
+    return made
+}
+
+//@ calcite/ChannelUnsafe.closeForcibly()V
+pub fn close_forcibly(vm: mut Vm, this: Ref) ! Thrown {
+    let channel = try vm.get_r(this, 0)
+    end_channel(mut vm, channel)
+}
+
+/// Ends a connection, unless it's over already.
+pub fn end_channel(vm: mut Vm, channel: Ref) {
+    if vm.peek_i(channel, IS_CLOSED) == 0 {
+        hang_up(mut vm, channel, "\{\"translate\":\"multiplayer.disconnect.generic\"\}")
+        close(mut vm, channel)
+    }
+}
+
+//@ calcite/ChannelUnsafe.localAddress()Ljava/net/SocketAddress; = local
+//@ calcite/ChannelUnsafe.remoteAddress()Ljava/net/SocketAddress; = remote
+pub fn unsafe_address(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    let channel = try vm.get_r(this, 0)
+    return if which == "local" { try local_address(mut vm, channel) } else { try remote_address(mut vm, channel) }
+}
+
+//@ calcite/ChannelUnsafe.voidPromise()Lio/netty/channel/ChannelPromise;
+pub fn unsafe_promise(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let channel = try vm.get_r(this, 0)
+    return channel_promise(mut vm, channel)
+}
+
+//@ calcite/ChannelUnsafe.close(Lio/netty/channel/ChannelPromise;)V
+//@ calcite/ChannelUnsafe.disconnect(Lio/netty/channel/ChannelPromise;)V
+pub fn unsafe_close(vm: mut Vm, this: Ref, promise: Ref) ! Thrown {
+    try close_forcibly(mut vm, this)
+    done(mut vm, promise)
+}
+
+// What only a network of Netty's has.
+//@ calcite/ChannelUnsafe.beginRead()V = beginRead
+//@ calcite/ChannelUnsafe.flush()V = flush
+pub fn no_unsafe(vm: mut Vm, what: str, _this: Ref) ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Channel.Unsafe.{what}: Calcite's network isn't Netty's, so a player's channel has none of it")
+}
+
+//@ calcite/ChannelUnsafe.deregister(Lio/netty/channel/ChannelPromise;)V
+pub fn no_unsafe_deregister(vm: mut Vm, this: Ref, _promise: Ref) ! Thrown {
+    try no_unsafe(mut vm, "deregister", this)
+}
+
+//@ calcite/ChannelUnsafe.bind(Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)V = bind
+//@ calcite/ChannelUnsafe.register(Lio/netty/channel/EventLoop;Lio/netty/channel/ChannelPromise;)V = register
+//@ calcite/ChannelUnsafe.write(Ljava/lang/Object;Lio/netty/channel/ChannelPromise;)V = write
+pub fn no_unsafe_with(vm: mut Vm, what: str, this: Ref, _what: Ref, _promise: Ref) ! Thrown {
+    try no_unsafe(mut vm, what, this)
+}
+
+//@ calcite/ChannelUnsafe.connect(Ljava/net/SocketAddress;Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)V
+pub fn no_unsafe_connect(vm: mut Vm, this: Ref, _there: Ref, _here: Ref, _promise: Ref) ! Thrown {
+    try no_unsafe(mut vm, "connect", this)
+}
+
+//@ calcite/ChannelUnsafe.outboundBuffer()Lio/netty/channel/ChannelOutboundBuffer; = outboundBuffer
+//@ calcite/ChannelUnsafe.recvBufAllocHandle()Lio/netty/channel/RecvByteBufAllocator$Handle; = recvBufAllocHandle
+pub fn no_unsafe_part(vm: mut Vm, what: str, this: Ref) -> Ref ! Thrown {
+    try no_unsafe(mut vm, what, this)
+    return NULL
+}
+
+// The server's own handlers, for a plugin that calls one by itself: each passes on what it's told, from the context
+// it's given.
+
+//@ calcite/ServerHandler.handlerAdded(Lio/netty/channel/ChannelHandlerContext;)V
+//@ calcite/ServerHandler.handlerRemoved(Lio/netty/channel/ChannelHandlerContext;)V
+//@ net/minecraft/network/Connection.handlerAdded(Lio/netty/channel/ChannelHandlerContext;)V
+//@ net/minecraft/network/Connection.handlerRemoved(Lio/netty/channel/ChannelHandlerContext;)V
+pub fn is_told(vm: Vm, this: Ref, _context: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ calcite/ServerHandler.channelRegistered(Lio/netty/channel/ChannelHandlerContext;)V = registered
+//@ calcite/ServerHandler.channelUnregistered(Lio/netty/channel/ChannelHandlerContext;)V = unregistered
+//@ calcite/ServerHandler.channelActive(Lio/netty/channel/ChannelHandlerContext;)V = active
+//@ calcite/ServerHandler.channelInactive(Lio/netty/channel/ChannelHandlerContext;)V = inactive
+//@ calcite/ServerHandler.channelReadComplete(Lio/netty/channel/ChannelHandlerContext;)V = read done
+//@ calcite/ServerHandler.channelWritabilityChanged(Lio/netty/channel/ChannelHandlerContext;)V = writable
+//@ net/minecraft/network/Connection.channelRegistered(Lio/netty/channel/ChannelHandlerContext;)V = registered
+//@ net/minecraft/network/Connection.channelUnregistered(Lio/netty/channel/ChannelHandlerContext;)V = unregistered
+//@ net/minecraft/network/Connection.channelActive(Lio/netty/channel/ChannelHandlerContext;)V = active
+//@ net/minecraft/network/Connection.channelInactive(Lio/netty/channel/ChannelHandlerContext;)V = inactive
+//@ net/minecraft/network/Connection.channelReadComplete(Lio/netty/channel/ChannelHandlerContext;)V = read done
+//@ net/minecraft/network/Connection.channelWritabilityChanged(Lio/netty/channel/ChannelHandlerContext;)V = writable
+pub fn passes(vm: mut Vm, what: str, this: Ref, context: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try fire(mut vm, what, context)
+}
+
+//@ calcite/ServerHandler.userEventTriggered(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Object;)V
+//@ net/minecraft/network/Connection.userEventTriggered(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Object;)V
+pub fn passes_event(vm: mut Vm, this: Ref, context: Ref, event: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try fire_event(mut vm, context, event)
+}
+
+//@ calcite/ServerHandler.exceptionCaught(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Throwable;)V
+//@ net/minecraft/network/Connection.exceptionCaught(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Throwable;)V
+pub fn passes_error(vm: mut Vm, this: Ref, context: Ref, error: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try fire_error(mut vm, context, error)
+}
+
+//@ calcite/ServerHandler.channelRead(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Object;)V
+pub fn passes_read(vm: mut Vm, this: Ref, context: Ref, msg: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try fire_read(mut vm, context, msg)
+}
+
+/// The end of the way in: what a plugin gives Minecraft's `Connection` itself is what the player sent.
+//@ net/minecraft/network/Connection.channelRead(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Object;)V
+pub fn server_reads(vm: mut Vm, this: Ref, context: Ref, msg: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(msg)
+    let channel = try vm.get_r(context, CHANNEL)
+    came_out(mut vm, channel, msg, NULL, true)
+}
+
+//@ calcite/ServerHandler.write(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Object;Lio/netty/channel/ChannelPromise;)V
+pub fn passes_write(vm: mut Vm, this: Ref, context: Ref, msg: Ref, promise: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try write(mut vm, context, msg, promise)
+}
+
+//@ calcite/ServerHandler.flush(Lio/netty/channel/ChannelHandlerContext;)V = flush
+//@ calcite/ServerHandler.read(Lio/netty/channel/ChannelHandlerContext;)V = read
+pub fn passes_ask(vm: mut Vm, what: str, this: Ref, context: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try ask(mut vm, what, context)
+}
+
+//@ calcite/ServerHandler.bind(Lio/netty/channel/ChannelHandlerContext;Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)V
+pub fn passes_bind(vm: mut Vm, this: Ref, context: Ref, here: Ref, promise: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try no_other_end(mut vm, "bind", context, here, promise)
+}
+
+//@ calcite/ServerHandler.connect(Lio/netty/channel/ChannelHandlerContext;Ljava/net/SocketAddress;Ljava/net/SocketAddress;Lio/netty/channel/ChannelPromise;)V
+pub fn passes_connect(vm: mut Vm, this: Ref, context: Ref, there: Ref, _here: Ref, promise: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try no_other_end(mut vm, "connect", context, there, promise)
+}
+
+//@ calcite/ServerHandler.deregister(Lio/netty/channel/ChannelHandlerContext;Lio/netty/channel/ChannelPromise;)V
+pub fn passes_deregister(vm: mut Vm, this: Ref, context: Ref, promise: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try no_deregister(mut vm, context, promise)
+}
+
+//@ calcite/ServerHandler.close(Lio/netty/channel/ChannelHandlerContext;Lio/netty/channel/ChannelPromise;)V = close
+//@ calcite/ServerHandler.disconnect(Lio/netty/channel/ChannelHandlerContext;Lio/netty/channel/ChannelPromise;)V = disconnect
+pub fn passes_end(vm: mut Vm, what: str, this: Ref, context: Ref, promise: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try end(mut vm, what, context, promise)
+}
+
+//@ calcite/PlayerChannel.config()Lio/netty/channel/ChannelConfig; = config
+//@ calcite/PlayerChannel.metadata()Lio/netty/channel/ChannelMetadata; = metadata
+pub fn not_nettys(vm: mut Vm, what: str, _this: Ref) -> Ref ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Channel.{what}: Calcite's network isn't Netty's, so a player's channel has none of it")
+}
+
+//@ calcite/PlayerChannel.compareTo(Lio/netty/channel/Channel;)I
+//@ calcite/PlayerChannel.compareTo(Ljava/lang/Object;)I
+pub fn compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let a = try id_text(vm, this)
+    let theirs = if vm.is_a(other, PLAYER_CHANNEL) { try id_text(vm, other) } else { String() }
+    try vm.not_null(other)
+    return if a < theirs { -1 } else if a == theirs { 0 } else { 1 }
+}
+
+// Its ID, which is the connection's number, mixed so that the short one tells two of them apart too.
+
+fn id_text(vm: Vm, channel: Ref) -> String ! Thrown {
+    let line = u64.wrap(try vm.get_l(channel, LINE))
+    let mixed = (line ^ line >> 29).wrapping_mul(0x9e3779b97f4a7c15)
+    return "{mixed ^ mixed >> 32:016x}{line:016x}"
+}
+
+//@ calcite/PlayerChannel.id()Lio/netty/channel/ChannelId;
+pub fn channel_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, CHANNEL_ID)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(PLAYER_CHANNEL_ID)
+    vm.put_r(made, 0, this)
+    vm.put_r(this, CHANNEL_ID, made)
+    return made
+}
+
+//@ calcite/PlayerChannelId.asShortText()Ljava/lang/String; = short
+//@ calcite/PlayerChannelId.toString()Ljava/lang/String; = short
+//@ calcite/PlayerChannelId.asLongText()Ljava/lang/String; = long
+pub fn id_as(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    let text = try id_text(vm, try vm.get_r(this, 0))
+    return vm.new_text(if which == "short" { text[..8].copy() } else { text })
+}
+
+//@ calcite/PlayerChannelId.compareTo(Lio/netty/channel/ChannelId;)I
+//@ calcite/PlayerChannelId.compareTo(Ljava/lang/Object;)I
+pub fn compare_ids(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let theirs = if vm.is_a(other, PLAYER_CHANNEL_ID) { vm.peek_r(other, 0) } else { NULL }
+    let own_channel = try vm.get_r(this, 0)
+    return try compare(vm, own_channel, theirs)
+}
+
+//@ calcite/PlayerChannel.toString()Ljava/lang/String;
+pub fn channel_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = (try id_text(vm, this))[..8].copy()
+    let there = try remote_address(mut vm, this)
+    let from = try text_of(mut vm, there)
+    return vm.new_text("[id: 0x{id}, R:{from}]")
+}
+
+// Attributes, by the plugin's `AttributeKey`s.
+
+//@ calcite/PlayerChannel.attr(Lio/netty/util/AttributeKey;)Lio/netty/util/Attribute;
+pub fn attribute(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(key)
+    if vm.peek_r(this, ATTRIBUTES) == NULL {
+        let made = vm.new_list([])
+        vm.put_r(this, ATTRIBUTES, made)
+    }
+    let all = vm.peek_r(this, ATTRIBUTES)
+    for a in listed(vm, all) {
+        if vm.peek_r(a, 0) == key {
+            return a
+        }
+    }
+    let a = vm.new_object(PLAYER_ATTRIBUTE)
+    vm.put_r(a, 0, key)
+    vm.put_r(a, 2, this)
+    add_to(mut vm, all, a)
+    return a
+}
+
+//@ calcite/PlayerChannel.hasAttr(Lio/netty/util/AttributeKey;)Z
+pub fn has_attribute(vm: Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    let all = try vm.get_r(this, ATTRIBUTES)
+    return all != NULL and listed(vm, all).any(|a| vm.peek_r(a, 0) == key)
+}
+
+//@ calcite/HandlerContext.attr(Lio/netty/util/AttributeKey;)Lio/netty/util/Attribute;
+pub fn context_attribute(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let channel = try vm.get_r(this, CHANNEL)
+    return try attribute(mut vm, channel, key)
+}
+
+//@ calcite/HandlerContext.hasAttr(Lio/netty/util/AttributeKey;)Z
+pub fn context_has_attribute(vm: Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    return try has_attribute(vm, try vm.get_r(this, CHANNEL), key)
+}
+
+//@ calcite/PlayerAttribute.key()Lio/netty/util/AttributeKey; = 0
+//@ calcite/PlayerAttribute.get()Ljava/lang/Object; = 1
+pub fn attribute_part(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, if which == "0" { 0 } else { 1 })
+}
+
+//@ calcite/PlayerAttribute.set(Ljava/lang/Object;)V
+pub fn set_attribute(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 1, to)
+}
+
+//@ calcite/PlayerAttribute.getAndSet(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn swap_attribute(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 1)
+    vm.put_r(this, 1, to)
+    return had
+}
+
+//@ calcite/PlayerAttribute.setIfAbsent(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn set_attribute_once(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 1)
+    if had == NULL {
+        vm.put_r(this, 1, to)
+    }
+    return had
+}
+
+//@ calcite/PlayerAttribute.compareAndSet(Ljava/lang/Object;Ljava/lang/Object;)Z
+pub fn set_attribute_if(vm: mut Vm, this: Ref, old: Ref, to: Ref) -> bool ! Thrown {
+    if (try vm.get_r(this, 1)) != old {
+        return false
+    }
+    vm.put_r(this, 1, to)
+    return true
+}
+
+// Takes it off its channel, so the key gets a new one the next time.
+//@ calcite/PlayerAttribute.getAndRemove()Ljava/lang/Object;
+pub fn take_attribute(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 1)
+    vm.put_r(this, 1, NULL)
+    let all = vm.peek_r(vm.peek_r(this, 2), ATTRIBUTES)
+    let left = listed(vm, all).filter(|a| a != this)
+    set_listed(mut vm, all, left)
+    return had
+}
+
+//@ calcite/PlayerAttribute.remove()V
+pub fn drop_attribute(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try take_attribute(mut vm, this)
+}

@@ -1,0 +1,961 @@
+/// The libraries a Java plugin uses without having them in its jar, as `tools/jar2calcite.calx` gives
+/// them (CAL-2839): Paper's own, those `libraries` in `plugin.yml` names, with what they need, and
+/// those a Paper loader asks for. The converter translates their bytecode as it does the plugin's.
+///
+/// It looks for a class where Java does: Paper's libraries come before a plugin's own copy, and two
+/// plugins with two versions of a library each get their own. A library that's in Calx in part comes
+/// from its jar as a whole once a plugin needs more, but for what goes beside the Calx part, whatever
+/// the jar's own code is short of that the plugin doesn't call. Their licences go along, a file with
+/// another checksum is refused, and what's downloaded once is used without a network.
+///
+/// The libraries are written here, in a folder that stands in for Maven Central, and so are Paper's.
+module test.plugin_java_libraries
+
+import std.fs.{is_file, read_text, remove_dir_all, rename, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, output_all}
+import test.support.java_class.{jar_of}
+import test.support.java_libraries.{DRIVER, World, library, plugin, said}
+import test.support.java_probes.{build_converter, read_plugins, run_plugins}
+import test.support.plugin_compiler.{test_calx}
+
+/// A class with one method, `what`, that says what it's given.
+fn says(class: str, text: str) -> String {
+    return "class {class}\nmethod what ()Ljava/lang/String; static public\nldc text \"{text}\nareturn\nend\nendclass\n"
+}
+
+/// The loggers, which are in Calx whichever library they're from, and a filter as AuthMe puts one on.
+const LOGGERS: str = #"
+plugin loggers
+class probe/Quiet extends org/apache/logging/log4j/core/filter/AbstractFilter
+method <init> ()V public
+aload_0
+invokespecial org/apache/logging/log4j/core/filter/AbstractFilter.<init> ()V
+return
+end
+method filter (Lorg/apache/logging/log4j/core/LogEvent;)Lorg/apache/logging/log4j/core/Filter$Result; public
+aload_1
+invokeinterface org/apache/logging/log4j/core/LogEvent.getMessage ()Lorg/apache/logging/log4j/message/Message;
+invokeinterface org/apache/logging/log4j/message/Message.getFormattedMessage ()Ljava/lang/String;
+ldc text "secret
+invokevirtual java/lang/String.contains (Ljava/lang/CharSequence;)Z
+ifeq fine
+getstatic org/apache/logging/log4j/core/Filter$Result.DENY Lorg/apache/logging/log4j/core/Filter$Result;
+areturn
+label fine
+aload_0
+aload_1
+invokespecial org/apache/logging/log4j/core/filter/AbstractFilter.filter (Lorg/apache/logging/log4j/core/LogEvent;)Lorg/apache/logging/log4j/core/Filter$Result;
+areturn
+end
+endclass
+probe slf4j
+ldc text "Probe
+invokestatic org/slf4j/LoggerFactory.getLogger (Ljava/lang/String;)Lorg/slf4j/Logger;
+ldc text "{} of {}
+iconst_2
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+ldc text "3
+invokeinterface org/slf4j/Logger.info (Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+want 2 of 3
+probe its_own_logger
+getstatic probe/Main.me Lprobe/Main;
+invokevirtual probe/Main.getSLF4JLogger ()Lorg/slf4j/Logger;
+ldc text "from the plugin
+invokeinterface org/slf4j/Logger.info (Ljava/lang/String;)V
+want from the plugin
+probe filtered
+ldc text "a secret
+say
+invokestatic org/apache/logging/log4j/LogManager.getRootLogger ()Lorg/apache/logging/log4j/Logger;
+checkcast org/apache/logging/log4j/core/Logger
+new probe/Quiet
+dup
+invokespecial probe/Quiet.<init> ()V
+invokevirtual org/apache/logging/log4j/core/Logger.addFilter (Lorg/apache/logging/log4j/core/Filter;)V
+ldc text "another secret
+say
+ldc text "not one
+say
+want a secret
+want not one
+"#
+
+/// A library that starts threads of its own, and lets one in at a time in two ways.
+const POOL: str = #"
+class worker/Pool
+field LOCK Ljava/util/concurrent/locks/ReentrantLock; static final
+method <clinit> ()V static
+new java/util/concurrent/locks/ReentrantLock
+dup
+invokespecial java/util/concurrent/locks/ReentrantLock.<init> ()V
+putstatic worker/Pool.LOCK Ljava/util/concurrent/locks/ReentrantLock;
+return
+end
+method start (Ljava/lang/Runnable;Ljava/lang/String;)V static public
+new java/lang/Thread
+dup
+aload_0
+aload_1
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;Ljava/lang/String;)V
+invokevirtual java/lang/Thread.start ()V
+return
+end
+method alone ()V static public
+getstatic worker/Pool.LOCK Ljava/util/concurrent/locks/ReentrantLock;
+invokevirtual java/util/concurrent/locks/ReentrantLock.lock ()V
+ldc2_w long 100
+invokestatic java/lang/Thread.sleep (J)V
+getstatic worker/Pool.LOCK Ljava/util/concurrent/locks/ReentrantLock;
+invokevirtual java/util/concurrent/locks/ReentrantLock.unlock ()V
+return
+end
+method also_alone ()V static public synchronized
+ldc2_w long 100
+invokestatic java/lang/Thread.sleep (J)V
+return
+end
+endclass
+"#
+
+const WAITER: str = #"
+file plugin.yml
+name: W
+version: 1
+main: w.Main
+api-version: '1.21'
+libraries: ['org.free:worker:1']
+endfile
+class w/Main extends org/bukkit/plugin/java/JavaPlugin
+field me Lw/Main; static
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+aload_0
+putstatic w/Main.me Lw/Main;
+return
+end
+method say (Ljava/lang/String;)V static
+getstatic w/Main.me Lw/Main;
+invokevirtual w/Main.getLogger ()Ljava/util/logging/Logger;
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+invokevirtual java/lang/Thread.getName ()Ljava/lang/String;
+aload_0
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+method work ()V static
+invokestatic worker/Pool.alone ()V
+ldc text " was alone
+invokestatic w/Main.say (Ljava/lang/String;)V
+invokestatic worker/Pool.also_alone ()V
+ldc text " is done
+invokestatic w/Main.say (Ljava/lang/String;)V
+return
+end
+method onEnable ()V public
+lambda java/lang/Runnable.run () ()V static w/Main.work ()V ()V
+ldc text "x
+invokestatic worker/Pool.start (Ljava/lang/Runnable;Ljava/lang/String;)V
+lambda java/lang/Runnable.run () ()V static w/Main.work ()V ()V
+ldc text "y
+invokestatic worker/Pool.start (Ljava/lang/Runnable;Ljava/lang/String;)V
+return
+end
+endclass
+"#
+
+/// Runs the server for eight ticks, and prints what's logged in each.
+const TICKS: str = #"
+import code.{make_plugin, start}
+import jrt.plugins
+
+fn main() {
+    var vm = start()
+    let p = make_plugin(mut vm)!
+    plugins.load(mut vm, p)
+    _ = plugins.enable(mut vm, p)
+    for n in 1..=8 {
+        vm.host.done.clear()
+        vm.host.clock += 50
+        plugins.tick(mut vm)
+        for line in vm.host.done {
+            println("{n}: {line}")
+        }
+    }
+}
+"#
+
+/// A Gson whose own code is short of more than the one in Calx is, all of it in places no plugin gets to.
+/// It writes an object as the constructor its class has, which the real one looks for too.
+const BUILDER: str = #"
+class com/google/gson/Gson
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method toJson (Ljava/lang/Object;)Ljava/lang/String; public
+aload_1
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+iconst_0
+anewarray java/lang/Class
+invokevirtual java/lang/Class.getDeclaredConstructor ([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;
+invokevirtual java/lang/reflect/Constructor.toString ()Ljava/lang/String;
+areturn
+end
+endclass
+class com/google/gson/TypeAdapterFactory flags public interface abstract
+method create (Lcom/google/gson/Gson;Lcom/google/gson/reflect/TypeToken;)Lcom/google/gson/TypeAdapter; public abstract
+end
+endclass
+class com/google/gson/GsonBuilder
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method registerTypeAdapterFactory (Lcom/google/gson/TypeAdapterFactory;)Lcom/google/gson/GsonBuilder; public
+aload_1
+ifnonnull given
+invokestatic java/lang/System.nowhere ()V
+invokestatic java/lang/System.nothing ()V
+invokestatic java/lang/System.nobody ()V
+invokestatic java/lang/System.never ()V
+label given
+aload_1
+aconst_null
+aconst_null
+invokeinterface com/google/gson/TypeAdapterFactory.create (Lcom/google/gson/Gson;Lcom/google/gson/reflect/TypeToken;)Lcom/google/gson/TypeAdapter;
+pop
+aload_0
+areturn
+end
+endclass
+"#
+
+/// A plugin's own factory of adapters, which it gives to a builder. Only a Gson that asks it gets to what the
+/// factory itself is short of.
+const MAKER: str = #"
+class e/Note
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+endclass
+class e/Maker implements com/google/gson/TypeAdapterFactory
+field said Ljava/lang/String; static public
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method create (Lcom/google/gson/Gson;Lcom/google/gson/reflect/TypeToken;)Lcom/google/gson/TypeAdapter; public
+ldc text "the plugin's factory was asked
+putstatic e/Maker.said Ljava/lang/String;
+aload_1
+ifnull fine
+invokestatic java/lang/System.elsewhere ()V
+invokestatic java/lang/System.elsewhen ()V
+label fine
+aconst_null
+areturn
+end
+method what ()Ljava/lang/String; static public
+new com/google/gson/GsonBuilder
+dup
+invokespecial com/google/gson/GsonBuilder.<init> ()V
+new e/Maker
+dup
+invokespecial e/Maker.<init> ()V
+invokevirtual com/google/gson/GsonBuilder.registerTypeAdapterFactory (Lcom/google/gson/TypeAdapterFactory;)Lcom/google/gson/GsonBuilder;
+pop
+getstatic e/Maker.said Ljava/lang/String;
+ldc text " and finds%20
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+new com/google/gson/Gson
+dup
+invokespecial com/google/gson/Gson.<init> ()V
+new e/Note
+dup
+invokespecial e/Note.<init> ()V
+invokevirtual com/google/gson/Gson.toJson (Ljava/lang/Object;)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
+/// Runs one plugin, and prints what it logs with `factory` in it.
+const ONCE: str = #"
+import code.{make_plugin, start}
+import jrt.plugins
+
+fn main() {
+    var vm = start()
+    let p = make_plugin(mut vm)!
+    plugins.load(mut vm, p)
+    _ = plugins.enable(mut vm, p)
+    for line in vm.host.done {
+        if ["factory", "copy", "Calx has"].any(|t| line.contains(t)) {
+            println(line)
+        }
+    }
+}
+"#
+
+// As argon2-jvm, whose methods that call the C library through JNA are written anew: here they'd fail, and so would the
+// numbers its kinds have for the C library.
+const HASHER: str = #"
+class own/argon2/Argon2Factory$Argon2Types extends java/lang/Enum flags public final
+field ARGON2i Lown/argon2/Argon2Factory$Argon2Types; public static final
+field ARGON2d Lown/argon2/Argon2Factory$Argon2Types; public static final
+field ARGON2id Lown/argon2/Argon2Factory$Argon2Types; public static final
+method <init> (Ljava/lang/String;II)V private
+aload_0
+aload_1
+iload_2
+invokespecial java/lang/Enum.<init> (Ljava/lang/String;I)V
+new java/lang/IllegalStateException
+dup
+ldc text "no JNA for a kind
+invokespecial java/lang/IllegalStateException.<init> (Ljava/lang/String;)V
+athrow
+end
+method <clinit> ()V static
+new own/argon2/Argon2Factory$Argon2Types
+dup
+ldc text "ARGON2i
+iconst_0
+iconst_1
+invokespecial own/argon2/Argon2Factory$Argon2Types.<init> (Ljava/lang/String;II)V
+putstatic own/argon2/Argon2Factory$Argon2Types.ARGON2i Lown/argon2/Argon2Factory$Argon2Types;
+new own/argon2/Argon2Factory$Argon2Types
+dup
+ldc text "ARGON2id
+iconst_2
+iconst_2
+invokespecial own/argon2/Argon2Factory$Argon2Types.<init> (Ljava/lang/String;II)V
+putstatic own/argon2/Argon2Factory$Argon2Types.ARGON2id Lown/argon2/Argon2Factory$Argon2Types;
+return
+end
+endclass
+class own/argon2/BaseArgon2 flags public abstract
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method getType ()Lown/argon2/Argon2Factory$Argon2Types; public abstract
+end
+method getDefaultHashLength ()I public
+bipush 32
+ireturn
+end
+method hashBytes (III[B[B)Ljava/lang/String; private
+aconst_null
+areturn
+end
+method rawHashBytes (III[B[BI)[B private
+aconst_null
+areturn
+end
+method verifyBytes (Ljava/lang/String;[B)Z private
+iconst_0
+ireturn
+end
+method hash (III[B[B)Ljava/lang/String; public
+aload_0
+iload_1
+iload_2
+iload_3
+aload 4
+aload 5
+invokespecial own/argon2/BaseArgon2.hashBytes (III[B[B)Ljava/lang/String;
+areturn
+end
+method bytes (III[B[B)Ljava/lang/String; public
+aload_0
+iload_1
+iload_2
+iload_3
+aload 4
+aload 5
+iconst_4
+invokespecial own/argon2/BaseArgon2.rawHashBytes (III[B[BI)[B
+invokestatic java/util/Arrays.toString ([B)Ljava/lang/String;
+areturn
+end
+method verify (Ljava/lang/String;[B)Z public
+aload_0
+aload_1
+aload_2
+invokespecial own/argon2/BaseArgon2.verifyBytes (Ljava/lang/String;[B)Z
+ireturn
+end
+endclass
+class own/argon2/Argon2i extends own/argon2/BaseArgon2 flags public
+method <init> ()V public
+aload_0
+invokespecial own/argon2/BaseArgon2.<init> ()V
+return
+end
+method getType ()Lown/argon2/Argon2Factory$Argon2Types; public
+getstatic own/argon2/Argon2Factory$Argon2Types.ARGON2i Lown/argon2/Argon2Factory$Argon2Types;
+areturn
+end
+endclass
+class h/Hash
+method utf (Ljava/lang/String;)[B static public
+aload_0
+getstatic java/nio/charset/StandardCharsets.UTF_8 Ljava/nio/charset/Charset;
+invokevirtual java/lang/String.getBytes (Ljava/nio/charset/Charset;)[B
+areturn
+end
+method kept ()Ljava/lang/String; static public
+new own/argon2/Argon2i
+dup
+invokespecial own/argon2/Argon2i.<init> ()V
+iconst_2
+sipush 256
+iconst_1
+ldc text "password
+invokestatic h/Hash.utf (Ljava/lang/String;)[B
+ldc text "somesalt
+invokestatic h/Hash.utf (Ljava/lang/String;)[B
+invokevirtual own/argon2/BaseArgon2.hash (III[B[B)Ljava/lang/String;
+areturn
+end
+method raw ()Ljava/lang/String; static public
+new own/argon2/Argon2i
+dup
+invokespecial own/argon2/Argon2i.<init> ()V
+iconst_2
+sipush 256
+iconst_1
+ldc text "password
+invokestatic h/Hash.utf (Ljava/lang/String;)[B
+ldc text "somesalt
+invokestatic h/Hash.utf (Ljava/lang/String;)[B
+invokevirtual own/argon2/BaseArgon2.bytes (III[B[B)Ljava/lang/String;
+areturn
+end
+method is (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; static public
+new own/argon2/Argon2i
+dup
+invokespecial own/argon2/Argon2i.<init> ()V
+aload_0
+aload_1
+invokestatic h/Hash.utf (Ljava/lang/String;)[B
+invokevirtual own/argon2/BaseArgon2.verify (Ljava/lang/String;[B)Z
+invokestatic java/lang/String.valueOf (Z)Ljava/lang/String;
+areturn
+end
+method right ()Ljava/lang/String; static public
+ldc text "$argon2i$v=19$m=256,t=2,p=1$c29tZXNhbHQ$iekCn0Y3spW+sCcFanM2xBT63UP2sghkUoHLIUpWRS8
+ldc text "password
+invokestatic h/Hash.is (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+method wrong ()Ljava/lang/String; static public
+ldc text "$argon2i$v=19$m=256,t=2,p=1$c29tZXNhbHQ$iekCn0Y3spW+sCcFanM2xBT63UP2sghkUoHLIUpWRS8
+ldc text "passwore
+invokestatic h/Hash.is (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+method other ()Ljava/lang/String; static public
+ldc text "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4
+ldc text "password
+invokestatic h/Hash.is (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+method there ()Ljava/lang/String; static public
+ldc text "argon2
+invokestatic java/lang/System.loadLibrary (Ljava/lang/String;)V
+ldc text "found
+areturn
+end
+method gone ()Ljava/lang/String; static public
+label top
+ldc text "argon3
+invokestatic java/lang/System.loadLibrary (Ljava/lang/String;)V
+ldc text "found
+areturn
+label caught
+pop
+ldc text "not found
+areturn
+catch top caught caught java/lang/UnsatisfiedLinkError
+end
+endclass
+"#
+
+// As Bouncy Castle's, whose own code for it here would leave the array empty. It has what RFC 9106's example of argon2id
+// has.
+const GENERATOR: str = #"
+class own/crypto/params/Argon2Parameters
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method getType ()I public
+iconst_2
+ireturn
+end
+method getVersion ()I public
+bipush 19
+ireturn
+end
+method getMemory ()I public
+bipush 32
+ireturn
+end
+method getIterations ()I public
+iconst_3
+ireturn
+end
+method getLanes ()I public
+iconst_4
+ireturn
+end
+method getSalt ()[B public
+bipush 16
+iconst_2
+invokestatic g/Gen.filled (II)[B
+areturn
+end
+method getSecret ()[B public
+bipush 8
+iconst_3
+invokestatic g/Gen.filled (II)[B
+areturn
+end
+method getAdditional ()[B public
+bipush 12
+iconst_4
+invokestatic g/Gen.filled (II)[B
+areturn
+end
+endclass
+class own/crypto/generators/Argon2BytesGenerator
+field parameters Lown/crypto/params/Argon2Parameters; private
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method init (Lown/crypto/params/Argon2Parameters;)V public
+aload_0
+aload_1
+putfield own/crypto/generators/Argon2BytesGenerator.parameters Lown/crypto/params/Argon2Parameters;
+return
+end
+method generateBytes ([B[BII)I public
+iconst_0
+ireturn
+end
+endclass
+class g/Gen
+method filled (II)[B static public
+ldc text "x
+invokevirtual java/lang/String.getBytes ()[B
+iload_0
+invokestatic java/util/Arrays.copyOf ([BI)[B
+dup
+iload_1
+i2b
+invokestatic java/util/Arrays.fill ([BB)V
+areturn
+end
+method made ()Ljava/lang/String; static public
+new own/crypto/generators/Argon2BytesGenerator
+dup
+invokespecial own/crypto/generators/Argon2BytesGenerator.<init> ()V
+astore_0
+aload_0
+new own/crypto/params/Argon2Parameters
+dup
+invokespecial own/crypto/params/Argon2Parameters.<init> ()V
+invokevirtual own/crypto/generators/Argon2BytesGenerator.init (Lown/crypto/params/Argon2Parameters;)V
+bipush 34
+iconst_0
+invokestatic g/Gen.filled (II)[B
+astore_1
+aload_0
+bipush 32
+iconst_1
+invokestatic g/Gen.filled (II)[B
+aload_1
+iconst_1
+bipush 32
+invokevirtual own/crypto/generators/Argon2BytesGenerator.generateBytes ([B[BII)I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+aload_1
+invokestatic java/util/Arrays.toString ([B)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
+// As the three that have BCrypt in Java, each with a method that would give nothing.
+const BLOWFISH: str = #"
+class own/crypto/bcrypt/BCryptOpenBSDProtocol
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method cryptRaw (J[B[B)[B public
+aconst_null
+areturn
+end
+endclass
+class own/crypto/generators/BCrypt
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method deriveRawKey (I[B[B)[B public
+aconst_null
+areturn
+end
+endclass
+class own/jbcrypt/BCrypt
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method crypt_raw ([B[BI)[B public
+aconst_null
+areturn
+end
+endclass
+class b/All
+method made ()Ljava/lang/String; static public
+ldc text "0123456789abcdef
+invokevirtual java/lang/String.getBytes ()[B
+astore_0
+ldc text "word
+invokevirtual java/lang/String.getBytes ()[B
+iconst_5
+invokestatic java/util/Arrays.copyOf ([BI)[B
+astore_1
+new own/crypto/bcrypt/BCryptOpenBSDProtocol
+dup
+invokespecial own/crypto/bcrypt/BCryptOpenBSDProtocol.<init> ()V
+ldc2_w long 16
+aload_0
+aload_1
+invokevirtual own/crypto/bcrypt/BCryptOpenBSDProtocol.cryptRaw (J[B[B)[B
+invokestatic java/util/Arrays.toString ([B)Ljava/lang/String;
+new own/crypto/generators/BCrypt
+dup
+invokespecial own/crypto/generators/BCrypt.<init> ()V
+iconst_4
+aload_0
+aload_1
+invokevirtual own/crypto/generators/BCrypt.deriveRawKey (I[B[B)[B
+invokestatic java/util/Arrays.toString ([B)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+new own/jbcrypt/BCrypt
+dup
+invokespecial own/jbcrypt/BCrypt.<init> ()V
+aload_1
+aload_0
+iconst_4
+invokevirtual own/jbcrypt/BCrypt.crypt_raw ([B[BI)[B
+invokestatic java/util/Arrays.toString ([B)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
+// A PBKDF2 whose hash is known, and one whose hash isn't, which is left with what it had.
+const STRETCHER: str = #"
+class own/crypto/Mac flags public interface abstract
+method getAlgorithmName ()Ljava/lang/String; public abstract
+end
+endclass
+class own/crypto/Named implements own/crypto/Mac
+field name Ljava/lang/String;
+method <init> (Ljava/lang/String;)V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+aload_0
+aload_1
+putfield own/crypto/Named.name Ljava/lang/String;
+return
+end
+method getAlgorithmName ()Ljava/lang/String; public
+aload_0
+getfield own/crypto/Named.name Ljava/lang/String;
+areturn
+end
+endclass
+class own/crypto/PBEParametersGenerator
+field password [B
+field salt [B
+field iterationCount I
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+endclass
+class own/crypto/generators/PKCS5S2ParametersGenerator extends own/crypto/PBEParametersGenerator
+field hMac Lown/crypto/Mac;
+method <init> (Ljava/lang/String;)V public
+aload_0
+invokespecial own/crypto/PBEParametersGenerator.<init> ()V
+aload_0
+new own/crypto/Named
+dup
+aload_1
+invokespecial own/crypto/Named.<init> (Ljava/lang/String;)V
+putfield own/crypto/generators/PKCS5S2ParametersGenerator.hMac Lown/crypto/Mac;
+aload_0
+ldc text "word
+invokevirtual java/lang/String.getBytes ()[B
+putfield own/crypto/generators/PKCS5S2ParametersGenerator.password [B
+aload_0
+ldc text "0123456789abcdef
+invokevirtual java/lang/String.getBytes ()[B
+putfield own/crypto/generators/PKCS5S2ParametersGenerator.salt [B
+aload_0
+bipush 7
+putfield own/crypto/generators/PKCS5S2ParametersGenerator.iterationCount I
+return
+end
+method generateDerivedKey (I)[B public
+iload_1
+iconst_5
+isub
+newarray 8
+areturn
+end
+endclass
+class s/Keys
+method made ()Ljava/lang/String; static public
+ldc text "SHA-256/HMAC
+invokestatic s/Keys.of (Ljava/lang/String;)Ljava/lang/String;
+ldc text "Whirlpool/HMAC
+invokestatic s/Keys.of (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+method of (Ljava/lang/String;)Ljava/lang/String; static public
+new own/crypto/generators/PKCS5S2ParametersGenerator
+dup
+aload_0
+invokespecial own/crypto/generators/PKCS5S2ParametersGenerator.<init> (Ljava/lang/String;)V
+bipush 8
+invokevirtual own/crypto/generators/PKCS5S2ParametersGenerator.generateDerivedKey (I)[B
+invokestatic java/util/Arrays.toString ([B)Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
+// What the plugin calls itself decides which of the two it gets.
+fn counts_the_plugins_calls_first(calx: String, w: World) {
+    let out = w.at("own_calls")
+    let e = w.jar("e", plugin("E", "", "{MAKER}\n", ["e/Maker.what"]))
+    let done = w.run(["--calx", e, out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("6 missing calls"), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), ONCE)!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    assert(ran.text() == "log INFO [E] the plugin's factory was asked and finds public e.Note()\n", "it printed\n{said(ran)}")
+}
+
+// A plugin's own copy of a library that Paper has isn't mixed with the Calx classes of it.
+fn takes_papers_before_a_copy(calx: String, w: World) {
+    let out = w.at("copy")
+    let done = w.run(["--calx", w.jar("f", plugin("F", "", says("com/google/gson/Extra", "the plugin's own copy"), ["com/google/gson/Extra.what"])), out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), ONCE)!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    assert(ran.text() == "log INFO [F] more than Calx has\n", "it printed\n{said(ran)}")
+}
+
+// A package marked `beside` goes with the Calx classes of its library: the jar has no `JsonPrimitive`.
+fn goes_beside(calx: String, w: World) {
+    let out = w.at("beside")
+    let own_class = "class f/Both\nmethod what ()Ljava/lang/String; static public\nnew com/google/gson/JsonPrimitive\ndup\nldc text \"from Calx and%20\ninvokespecial com/google/gson/JsonPrimitive.<init> (Ljava/lang/String;)V\ninvokevirtual com/google/gson/JsonPrimitive.getAsString ()Ljava/lang/String;\ninvokestatic com/google/gson/near/Tool.what ()Ljava/lang/String;\ninvokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;\nareturn\nend\nendclass\n"
+    let f = w.jar("f", plugin("F", "", own_class, ["f/Both.what"]))
+    let done = w.run(["--calx", f, out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), ONCE.replace("factory", "beside"))!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    assert(ran.text() == "log INFO [F] from Calx and beside it\n", "it printed\n{said(ran)}")
+}
+
+// Passwords are hashed and checked by the Argon2 in the library, by the kind the plugin asks for and what the saved hash
+// says of the rest.
+fn hashes_without_jna(calx: String, w: World) {
+    let out = w.at("hashes")
+    let shows: List<String> = ["there", "gone", "kept", "raw", "right", "wrong", "other"].to_list().map(|m| "h/Hash.{m}")
+    let done = w.run(["--calx", w.jar("h", plugin("H", "", "{HASHER}\n", shows)), out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), ONCE.replace("factory", "[H] "))!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    let text = ran.text()
+    let lines = text.lines().filter(|l| not l.contains(" H v1"))
+    let wanted = ["found", "not found", "$argon2i$v=19$m=256,t=2,p=1$c29tZXNhbHQ$iekCn0Y3spW+sCcFanM2xBT63UP2sghkUoHLIUpWRS8", "[87, 104, -117, -3]", "true", "false", "false"]
+    for (i, want) in wanted.enumerate() {
+        assert(i < lines.len() and lines[i].starts_with("log INFO [H] {want}"), "line {i} should be {want}\n{said(ran)}")
+    }
+}
+
+// Bouncy Castle's generator asks the same one, with all it was given.
+fn generates_in_calx(calx: String, w: World) {
+    let out = w.at("generates")
+    let done = w.run(["--calx", w.jar("g", plugin("G", "", "{GENERATOR}\n", ["g/Gen.made"])), out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), ONCE.replace("factory", "[G] "))!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    let wanted = "log INFO [G] 32[0, 13, 100, 13, -11, -115, 120, 118, 108, 8, -64, 55, -93, 74, -117, 83, -55, -48, 30, -16, 69, 45, 117, -74, 94, -75, 37, 32, -23, 107, 1, -26, 89, 0]"
+    assert(ran.text().contains(wanted), "it should be RFC 9106's\n{said(ran)}")
+}
+
+// So do the three with BCrypt, each of which has the password, the salt and the count in places of its own.
+fn has_one_bcrypt(calx: String, w: World) {
+    let out = w.at("blowfish")
+    let done = w.run(["--calx", w.jar("blowfish", plugin("B", "", "{BLOWFISH}\n", ["b/All.made"])), out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), ONCE.replace("factory", "[B] "))!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    // The 23 bytes a saved hash keeps of the 24.
+    let one = "[105, 49, -21, 117, -43, 69, 124, 90, 56, -20, 22, 51, -7, 54, -113, 44, -95, -113, -86, -1, 8, 36, 79, "
+    assert(ran.text().split(one).len() == 4, "all three should make {one}\n{said(ran)}")
+}
+
+// PBKDF2 goes to the library's by its hash's name, and to the class's own code where the library hasn't got the hash.
+fn stretches_in_calx(calx: String, w: World) {
+    let out = w.at("stretches")
+    let done = w.run(["--calx", w.jar("s", plugin("S", "", "{STRETCHER}\n", ["s/Keys.made"])), out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), ONCE.replace("factory", "[S] "))!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    assert(ran.text().contains("log INFO [S] [93, -69, -34, 88, -111, 94, 7, -3][0, 0, 0]"), "OpenSSL makes the first\n{said(ran)}")
+}
+
+// The threads and locks a library has of its own stop and go on as a plugin's do.
+fn waits_in_a_library(calx: String, w: World) {
+    _ = library(w.dir, "org.free:worker:1", String(POOL))
+    let out = w.at("waits")
+    let done = w.run(["--calx", w.jar("w", jar_of(WAITER)), out.copy()]).output()!
+    assert(done.status.success(), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), TICKS)!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    let want = "2: log INFO [W] x was alone\n4: log INFO [W] x is done\n4: log INFO [W] y was alone\n6: log INFO [W] y is done\n"
+    assert(ran.text() == want, "it printed\n{said(ran)}and should print\n{want}")
+}
+
+// A library under the GPL is in the plugin, which says so, but for a bundle that's passed on.
+fn says_how_it_can_be_passed_on(w: World) {
+    _ = library(w.dir.copy(), "org.gnu:tool:1", says("gnu/Tool", "under the GPL"), licence: "GPL-3.0-or-later")
+    let pom = "<project><licenses><license><name>GNU Lesser General Public License v2.1</name></license></licenses></project>"
+    let g = w.jar("gnu", plugin("G", "libraries: ['org.gnu:tool:1']", "", ["gnu/Tool.what"], helper: "file META-INF/maven/org.near/packed/pom.xml\n{pom}\nendfile\n"))
+    let at = w.at("gnu-sdk")
+    let taken = w.run(["--sdk", g.copy(), at.copy()]).output()!
+    let how = "The converted plugin can be used by whoever made it. It can only be passed on as a whole under GPL-3.0, with its source."
+    assert(taken.status.success() and said(taken).contains("tool-1 in it is under GPL-3.0. {how} --to-share leaves") and said(taken).contains("its own jar has org.near:packed in it, which is under LGPL-2.1. "), "{said(taken)}")
+    for (file, text) in [("tool-1/ABOUT.txt", how), ("tool-1/ABOUT.txt", "tool-1-sources.jar"), ("tool-1/LICENSE.txt", "GNU GENERAL PUBLIC LICENSE"), ("IN-ITS-JAR.txt", "org.near:packed, under LGPL-2.1. ")] {
+        let there = read_text(join(at.copy(), "licenses/{file}"))! ?? ""
+        assert(there.contains(text), "{file} doesn't say `{text}`: {there}")
+    }
+    let shared = w.run(["--to-share", "--inspect", g.copy()]).output()!
+    assert(said(shared).contains("it uses org.gnu:tool:1, which has GPL-3.0") and said(shared).contains("listed as missing") and said(shared).contains("gnu/Tool.what()Ljava/lang/String;"), "{said(shared)}")
+    assert(said(shared).contains("1 things it calls are in org.gnu:tool:1, which is left out for its licence") and said(shared).contains("everything else it calls is there") and not said(shared).contains("such as those of other plugins"), "{said(shared)}")
+    let counted = w.run(["--to-share", "--calx", g, w.at("gnu-out")]).output()!
+    assert(said(counted).contains("1 missing calls"), "{said(counted)}")
+}
+
+// The classes of a library that couldn't be got can't be told from another plugin's, and the report says so.
+fn says_what_may_be_missing(w: World) {
+    let calls = ["gone/Tool.what", "other/Plugin.what"]
+    for (libraries, is_short) in [("libraries: ['org.gone:tool:1']", true), ("", false)] {
+        let told = said(w.run(["--inspect", w.jar("gone", plugin("H", String(libraries), "", calls.to_list().map(|c| String(c))))]).output()!)
+        assert(told.contains("    gone.Tool, which h/Main.onEnable needs") and told.contains("    other.Plugin, which h/Main.onEnable needs"), told)
+        assert(told.contains("Some of them may be of org.gone:tool:1 instead, which couldn't be got") == is_short and told.contains("everything else it calls is there") == is_short, told)
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let w = World { dir: dir.copy(), converter: build_converter(calx, dir) }
+
+    let logged = run_plugins(calx, w.converter, dir, read_plugins(LOGGERS), false)
+    assert(logged.wrong.is_empty(), "{logged.wrong.join("\n")}")
+
+    // Paper's.
+    let things = library(dir, "org.paper:things:1", "{says("things/Tool", "Paper's")}{says("things/deep/Tool", "never")}", licence: "Apache-2.0", files: "file META-INF/NOTICE.txt\nThings by Ann\nendfile\n")
+    let deep = library(dir, "org.paper:deep:1+build.2", says("things/deep/Tool", "Paper's deep"))
+    let json = library(dir, "org.paper:json:1", "{says("com/google/gson/JsonParser", "the jar's own parser")}{says("com/google/gson/Extra", "more than Calx has")}{says("com/google/gson/near/Tool", "beside it")}{BUILDER}")
+    _ = library(dir, "org.paper:changed:1", says("changed/Tool", "somebody else's"))
+    write_text(w.at("libraries.txt"), "library org.paper:things:1 central Apache-2.0 {things} things/\nlibrary org.paper:deep:1+build.2 central MIT {deep} things/deep/\nlibrary org.paper:json:1 central MIT {json} com/google/gson/\nlibrary org.paper:changed:1 central MIT {things} changed/\nwhole org.paper:json\nbeside org.paper:json com/google/gson/near/\nwithout secret/ nobody may pass it on\n")!
+    // The plugins' own.
+    _ = library(dir, "org.free:tool:1", "class tool/Tool\nmethod what ()Ljava/lang/String; static public\nldc text \"version 1 with%20\ninvokestatic base/Base.what ()Ljava/lang/String;\ninvokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;\nareturn\nend\nendclass\n", needs: "org.free:base:5")
+    _ = library(dir, "org.free:base:5", says("base/Base", "base 5"), licence: "Mozilla Public License 2.0")
+    _ = library(dir, "org.free:tool:2+build.7", says("tool/Tool", "version 2"))
+    _ = library(dir, "org.free:asked:3", says("asked/Tool", "what the loader asked for"), licence: "Public Domain.")
+
+    let loader = "class a/Loader\nmethod classloader (La/B;)V public\nnew org/eclipse/aether/artifact/DefaultArtifact\ndup\nldc text \"org.free:asked:3\ninvokespecial org/eclipse/aether/artifact/DefaultArtifact.<init> (Ljava/lang/String;)V\npop\nreturn\nend\nendclass\n"
+    let a = w.jar("a", plugin("A", "libraries: ['org.free:tool:1']\npaper-plugin-loader: a.Loader", "{says("things/Tool", "the plugin's")}{says("things/Extra", "only the plugin has it")}", ["things/Tool.what", "things/Extra.what", "things/deep/Tool.what", "tool/Tool.what", "asked/Tool.what", "com/google/gson/JsonParser.what", "com/google/gson/Extra.what"], helper: loader))
+    let b = w.jar("b", plugin("B", "libraries: ['org.free:tool:2+build.7']", "", ["tool/Tool.what", "things/Tool.what"]))
+    let out = w.at("out")
+    let done = w.run(["--calx", a.copy(), b.copy(), out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), DRIVER)!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    assert(ran.status.success(), "it doesn't run: {said(ran)}")
+    let want = "[A] Paper's\n[A] only the plugin has it\n[A] Paper's deep\n[A] version 1 with base 5\n[A] what the loader asked for\n[A] the jar's own parser\n[A] more than Calx has\n[B] version 2\n[B] Paper's\n"
+    assert(ran.text() == want, "it printed\n{ran.text()}and should print\n{want}")
+
+    says_how_it_can_be_passed_on(w)
+    says_what_may_be_missing(w)
+    waits_in_a_library(calx, w)
+    hashes_without_jna(calx, w)
+    generates_in_calx(calx, w)
+    has_one_bcrypt(calx, w)
+    stretches_in_calx(calx, w)
+    counts_the_plugins_calls_first(calx, w)
+    takes_papers_before_a_copy(calx, w)
+    goes_beside(calx, w)
+
+    // With what's there to download gone, what was downloaded is used, and the licences go along.
+    rename(w.at("repository"), w.at("gone"))!
+    let sdk = w.at("sdk")
+    let changed = w.jar("changed", plugin("C", "", "", ["changed/Tool.what"]))
+    let refused = w.jar("refused", plugin("D", "", "", ["secret/Tool.what"]))
+    let outs = output_all([
+        w.run(["--sdk", a.copy(), b.copy(), sdk.copy()]),
+        w.run(["--inspect", changed.copy()], repository: "gone"),
+        w.run(["--inspect", changed]),
+        w.run(["--inspect", refused]),
+        w.run(["--inspect", a, b]),
+    ], 4)!
+    assert(outs[0].status.success(), "without a network: {said(outs[0])}")
+    for (file, text) in [("things-1/NOTICE.txt", "Things by Ann"), ("things-1/LICENSE.txt", "Apache License"), ("tool-1/LICENSE.txt", "Copyright of tool-1's authors: by Ann Author, https://example.org/tool"), ("tool-2_build.7/ABOUT.txt", "tool-2+build.7, under MIT"), ("base-5/ABOUT.txt", "https://repo1.maven.org/maven2/org/free/base/5/base-5-sources.jar"), ("json-1/ABOUT.txt", "translated for this plugin"), ("asked-3/ABOUT.txt", "asked-3, in the public domain")] {
+        let at = join(sdk.copy(), "licenses/{file}")
+        assert(is_file(at), "the licences have no {file}")
+        assert((read_text(at)!)!.contains(text), "{file} doesn't say `{text}`: {read_text(at)!}")
+    }
+    assert(outs[1].status.code == some(1) and said(outs[1]).contains("has another file than the one Paper has"), "another file than Paper's: {said(outs[1])}")
+    assert(outs[2].status.code == some(1) and said(outs[2]).contains("org.paper:changed:1") and said(outs[2]).contains("it isn't there"), "one that can't be got: {said(outs[2])}")
+    assert(outs[3].status.success() and said(outs[3]).contains("nobody may pass it on") and said(outs[3]).contains("secret/Tool.what()Ljava/lang/String;"), "one nobody may pass on: {said(outs[3])}")
+    assert(said(outs[4]).contains("it has code of") and said(outs[4]).contains("things-1"), "{said(outs[4])}")
+    remove_dir_all(dir)!
+    println("ok")
+}

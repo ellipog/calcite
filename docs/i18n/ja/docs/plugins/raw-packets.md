@@ -77,7 +77,7 @@ net の呼び出しは、クライアントが送るパケットごとに実行�
 | 呼び出し | 権限 | 機能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` に権限は必要ありません。プロトコル変換プラグインが使う接続とフレームの各呼び出しに必要な権限は、[リファレンス](../../../../../docs/plugins/api/net.md)（英語）にあります。
 
@@ -135,7 +135,7 @@ protocol = [779]
 
 傍受が実行される時点ですでにクライアント側の ID になっている例外が 3 つあります。`explode` のパーティクルとサウンド、落下ブロックの `add_entity` にあるブロック状態、`container_set_data` のエンチャントとビーコン効果です。これらのフィールドを置き換えるときはクライアント側の ID を使います。
 
-サーバーが送るパケットの傍受は、どれもすべての接続についてオンの状態で始まります。`packet_intercept_for` はそれをすべての接続について、または 1 つの接続についてオフまたはオンにするので、プラグインは必要な接続だけを傍受できます。net の呼び出しからの変更は、呼び出しが戻った後に送られるパケットから、リージョンやグローバルインスタンスからの変更は、次のティックの始めから適用されます。リロードすると、各傍受は新しいバージョンの読み込みが設定したとおりに、すべての接続についてやり直しになります。
+サーバーが送るパケットの傍受は、どれもすべての接続についてオンの状態で始まります。`packet_intercept_for` はそれをすべての接続について、または 1 つの接続についてオフまたはオンにするので、プラグインは必要な接続だけを傍受できます。net の呼び出しからの変更は、呼び出しが戻った後に送られるパケットから、[サーバースコープ](calling-the-host.md)からの変更は、呼び出しの順番でその後に送られるものから、リージョンやグローバルインスタンスからの変更は、次のティックの始めから適用されます。リロードすると、各傍受は新しいバージョンの読み込みが設定したとおりに、すべての接続についてやり直しになります。
 
 Calcite はチャンクを前もってほかのスレッドで準備しますが、`level_chunk_with_light` の傍受がオンになっている接続では、チャンクは送られるときにネットワークスレッドで準備されるため、送るコストが高くなります。
 
@@ -146,8 +146,10 @@ Calcite はチャンクを前もってほかのスレッドで準備しますが
 | パケット | 傍受 |
 | --- | --- |
 | プレイの `bundle_delimiter`、`start_configuration`、`chunk_batch_start`、`chunk_batch_finished` と、コンフィグレーションの `finish_configuration` | `packet_intercept` は `denied` で失敗します。これらは前後のパケットを区切るか、クライアントを別の状態に移します。 |
-| ステータスの `pong_response`。コンフィグレーションの `keep_alive`、`ping`、`registry_data`、`update_tags`、`update_enabled_features`。プレイの `keep_alive`、`ping`、`pong_response`、`login`、`respawn`、`player_position`、`set_chunk_cache_center`、`set_chunk_cache_radius`、`forget_level_chunk`、`block_changed_ack`、`set_held_slot`、`player_abilities`、`set_camera`、`commands`、`update_tags`、`game_event`、`player_chat`、`mount_screen_open`、`container_close`、`open_sign_editor`、`set_passengers`、`move_vehicle` | `PRIORITY_OBSERVE` でだけ使えます。ほかの優先度では `packet_intercept` は `denied` で失敗します。サーバーはこれらで接続の時間を計るか、クライアントの応答を待つか、これらがクライアントに伝える内容のコピーを保持していて、キャンセルや変更はそのコピーとクライアントをずらしてしまいます：ワールドとディメンション、プレイヤーの位置、視界、選択中のスロット、能力、カメラ、ブロックの確認応答、コマンドツリー、Calcite 自身の画面、乗り物です。レジストリ、タグ、機能は、その後に送られるすべてのレジストリ ID をクライアントがどう読むかを決め、変更は `player_chat` の署名チェーンを壊します。 |
+| ステータスの `pong_response`。コンフィグレーションの `keep_alive`、`ping`、`registry_data`、`update_tags`、`update_enabled_features`。プレイの `keep_alive`、`ping`、`pong_response`、`respawn`、`player_position`、`set_chunk_cache_center`、`set_chunk_cache_radius`、`forget_level_chunk`、`block_changed_ack`、`set_held_slot`、`player_abilities`、`set_camera`、`commands`、`update_tags`、`game_event`、`mount_screen_open`、`container_close`、`open_sign_editor`、`set_passengers`、`move_vehicle` | `PRIORITY_OBSERVE` でだけ使えます。ほかの優先度では `packet_intercept` は `denied` で失敗します。サーバーはこれらで接続の時間を計るか、クライアントの応答を待つか、これらがクライアントに伝える内容のコピーを保持していて、キャンセルや変更はそのコピーとクライアントをずらしてしまいます：ワールドとディメンション、プレイヤーの位置、視界、選択中のスロット、能力、カメラ、ブロックの確認応答、コマンドツリー、Calcite 自身の画面、乗り物です。レジストリ、タグ、機能は、その後に送られるすべてのレジストリ ID をクライアントがどう読むかを決めます。 |
 | コンフィグレーションの `select_known_packs` と `code_of_conduct`。プレイの `set_cursor_item`、`player_info_update`、`set_time`、`map_item_data`、`set_health`、`set_experience`、`container_set_data`、`player_rotation`、`player_look_at` | `packet_cancel` は `denied` で失敗します。サーバーはクライアントの応答を待つか、これらが伝える内容を保持しています。 |
+| プレイの `login` | キャンセルはできず、置き換えはプレイヤーのエンティティ ID、ワールドの一覧（順序は問いません）、いるワールドの種類と ID、現在と直前のゲームモードを保ちます。 |
+| プレイの `player_chat` | キャンセルしたメッセージは、そのクライアントに送られなかったものとして数えます。置き換えは、署名され数えられるもの（メッセージの位置、送信者、署名、本文、時刻、ソルト、最後に見た署名）を保ちます。本文の代わりに表示する内容、フィルターのマスク、チャットの種類は変えられます。 |
 | プレイの `level_chunk_with_light` | キャンセルはできず、置き換えはチャンクの座標を保ちます。サーバーはその座標のチャンクを送信済みとして記録します。 |
 | コンフィグレーションの `resource_pack_push` | キャンセルはできず、置き換えはリソースパックの UUID を保ちます。クライアントはその UUID で応答します。 |
 | プレイの `open_screen` と `container_set_content` | キャンセルはできず、置き換えは最初の 2 つのフィールドを保ちます：コンテナ ID、次にメニューの種類または状態 ID です。クライアントはクリックのたびにそれらを送り返します。 |
@@ -168,7 +170,7 @@ Calcite はチャンクを前もってほかのスレッドで準備しますが
 
 `packet_send(connection, state, packet, data)` は、プラグインが組み立てたパケットをクライアントに送ります。`packet` はこのプロトコルバージョンの `state` でのその ID、`data` は長さと ID を除いたその本体です。Calcite は本体を読まないので、クライアントが読めない本体は、ほかの不正なパケットと同じようにそのクライアントを切断します。送り方は Calcite 自身のパケットと同じで、それらと一緒に圧縮・暗号化され、接続のレジストリのリマップもかかります。ただし、`explode` のパーティクルとサウンド、落下するブロックの `add_entity` のブロック状態、`container_set_data` の値の 3 つは、書かれたままクライアントに届きます。
 
-net の呼び出しからの場合、呼び出し自身の接続に、接続の現在の状態で、呼び出しが戻った後に、その呼び出しのカスタムペイロードと順番どおりに送られます。リージョンやグローバルインスタンスからの場合、`player_connection` が返す有効なハンドルで、プレイ中の接続に送られます。成功はキューに入ったことを意味します：ネットワークは次のティックの始めにそれを送るか、その時点で接続がなくなっている、またはプレイを離れている場合は破棄します。
+net の呼び出しからの場合、呼び出し自身の接続に、接続の現在の状態で、呼び出しが戻った後に、その呼び出しのカスタムペイロードと順番どおりに送られます。リージョンやグローバルインスタンスからの場合、`player_connection` が返す有効なハンドルで、プレイ中の接続に送られます。成功はキューに入ったことを意味します：ネットワークは次のティックの始めにそれを送るか、その時点で接続がなくなっている、またはプレイを離れている場合は破棄します。[サーバースコープ](calling-the-host.md)からの場合は、次のティックを待ちません。そのような呼び出しがプレイヤーに送るメッセージ、タイトル、メニュー、パケット、ペイロードは、呼び出しが終わるときに、呼び出しが求めた順番で送られます。
 
 | 失敗するステータス | 条件 |
 | --- | --- |
@@ -194,6 +196,10 @@ net の呼び出しからの場合、呼び出し自身の接続に、接続の�
 | `custom_payload_channel()` | 受信したペイロードの完全なチャンネル名を取得します。数値の宛先とバイト列は変わりません。 | 自分のチャンネルのネットワークメッセージ以外では `wrong_phase`。 |
 | `custom_payload_send(connection, channel, payload)` | プラグインのチャンネルの 1 つでペイロードを送ります。net の呼び出しでは、呼び出しが戻った後に送られます。 | 1 MiB を超えると `bad_argument`。どのプラグインも登録していないチャンネルは `not_found`。ほかのプラグインのチャンネルは `denied`。net の呼び出しでは、接続の状態で開いていないチャンネルは `wrong_phase`、ほかの接続は `stale_handle`。 |
 | `connection_player(connection)` | プレイ中の現在の接続のプレイヤー（ペイロードを送ったプレイヤーなど）を返します。 | プレイ以外では `wrong_phase`。別の接続には `stale_handle`。 |
+| `channel_open(channel)` | Bukkit のプラグインメッセージのように、プレイ中のチャンネルをいつでも開きます。同じチャンネルをいくつのプラグインでも開けます。クライアントに知らせ、クライアントが送ったものはプレイヤーのリージョンで `"client_payload"` を発火します。無効化または再読み込みされたプラグインはチャンネルを手放します。 | ID ではない名前では `bad_argument`。読み込み時にプラグインが登録したチャンネル、`minecraft:register`、`minecraft:unregister`、`velocity:player_info` では `conflict`。 |
+| `channel_close(channel)` | プラグインが開いたチャンネルを手放します。誰も開いていなくなると、クライアントに知らせます。`channel_open_quietly` で開いたものは、誰にも知らせずに閉じます。 | `channel_open` と同じ。 |
+| `channel_open_quietly(channel, at_join)` | `channel_open` と同じようにチャンネルを開きますが、クライアントへの知らせ方は Paper と同じです。Paper に従うプラグイン向けです。開いたときも閉じたときも、誰にも知らせません。`at_join` を付けると、各クライアントに参加時に知らせます。設定中はブランドの直後、プレイ中はログインの直後に、それぞれ `minecraft:register` を 1 つ送り、各 ID のあとに NUL バイトを付けます。付けなければ、どのクライアントにも知らせません。 | `channel_open` と同じ。 |
+| `player_send_payload(player, channel, payload)` | プラグインが開いたチャンネルで、呼び出しが終わったあとにプレイヤーへペイロードを送ります。クライアントがチャンネルを知らせていなければ破棄されます。 | 1 MiB を超えると `bad_argument`。退出したプレイヤーでは `stale_handle`。 |
 
 リージョンやグローバルインスタンスからの場合、成功はペイロードがキューに入ったことを意味します。ネットワークは呼び出しの後にそれを送るか、接続がなくなっている、接続の状態でチャンネルが開いていない、またはプレイ中にクライアントがチャンネルを通知していない場合は破棄します。これらの呼び出しには接続の有効なハンドルが必要で、オンラインのプレイヤーについては `player_connection` がそれを返します。現在の接続を表すハンドルはそこでは `stale_handle` で失敗します。
 
@@ -245,7 +251,7 @@ Mod は、バニラのバイオームやエンチャントのように、サー�
 - ログイン成功の応答を保留するには `TRANSLATE_FLAG_OWN_LOGIN` と `TRANSLATE_FLAG_NOTIFY_ACCEPTED` を併用します。`connection_login_complete` の後、すべての検査と以前の接続の終了待ちが済むと、ログイン状態でパケット ID 0 の `FRAME_DIRECTION_ACCEPTED` が一度呼ばれます。`packet_read()` で確定したプロフィール（`name`、4 整数の `uuid`、任意の `properties` を含む無名 NBT）を読み、構成または確認待ちに入る前に `clientbound` の `frame_emit` で応答します。通知に対応するパケットはなく（`serverbound` の `frame_emit`、`packet_cancel`、`packet_replace`、`frame_replace` は `wrong_phase`）、拒否や途中切断の際は通知されません。
 - 1.8 から 26.3 までの正式版では、変換プラグインはログイン時のハンドシェイクで `TRANSLATE_FLAG_LEGACY_LOGIN` を指定できます。プロトコル番号はクライアントが最初に送った値と一致する必要があります。オンラインモードでは Calcite が鍵交換、暗号化、セッションの確認を行います。双方向の `key` パケットは変更せずに通してください。1.19 から 1.19.2 では、Calcite が `hello` の変換前に認証情報を読み取り、署名付きチャレンジと証明書を検証します。圧縮の切り替えとログイン成功応答の変換は引き続きプラグインが担当します。`own_login` とは併用できません。`velocity-forwarding=true` の場合、鍵交換は行われません。Calcite はネイティブのクライアントと同じように `velocity:player_info` の `custom_query` でプロキシにプレイヤーを問い合わせるので、このパケットと応答は変更せずに通してください。1.13 より前のクライアントにはこのパケットがないため、ハンドシェイクの時点で拒否されます。
 - `TRANSLATE_FLAG_RESUME` を指定すると、ホットリスタートの間もプレイヤーは接続したままになります（マイナーバージョン 21）。旧プロセスのプラグインは、`on_unload` の後も新しいプロセスが引き継ぐまで変換を続けます。その後、新しいプロセスがクライアントの元のハンドシェイクを自分のプラグインに渡し、このフラグで接続を取得したプラグインが引き継ぎます。最初に届くのは、クライアントのボスバー（`boss_event`）とプレイヤーリスト（`player_info_remove`）を消す `play` のクライアント向けフレームで、その後に `start_configuration` が続きます。それ以前のことでわかるのは、同じ ID のプラグインが旧プロセスで `connection_state_write` により最後に保存した内容だけで、`handshake` の呼び出しから `connection_state_read` で読み取れます。別のバージョンのプラグインが保存したものである場合もあります。続いて、参加するプレイヤーと同じように設定、`login`、ワールドが届きます。設定段階のない 1.20.2 より前のクライアントでは、`start_configuration` とその後のパケットにプラグイン自身が応答し、新しい `login` でクライアントを最初からやり直させる必要があります。接続を取得するプラグインがなければ、接続は閉じられます。このフラグがない場合、サーバーが停止した時点でプレイヤーに再参加を案内します。フラグの有無にかかわらず、サーバーがクラッシュすると取得済みの接続は閉じられ、プレイヤーは再参加できます。
-- `connection_state_read` と `connection_state_write` は接続ごとに最大 256 KiB のプラグイン専用状態を保持し（切断時に解放）、`connection_info` は接続とサーバーのプロトコルメタデータ（接続のライブハンドルを含む）を返し、`connection_disconnect` は状態に応じた切断パケット（ハンドシェイク時の独自拒否を含む）を送り、`config_read` は net スコープで動作し、`status_ping` は `protocol` フィールドを書き換えられます。
+- `connection_state_read` と `connection_state_write` は接続ごとに最大 256 KiB のプラグイン専用状態を保持し（切断時に解放）、`connection_info` は接続とサーバーのプロトコルメタデータ（接続のライブハンドルを含む）を返し、`connection_mods` はクライアントが入れていると言う mod を返し、`connection_disconnect` は状態に応じた切断パケット（ハンドシェイク時の独自拒否を含む）を送り、`config_read` は net スコープで動作し、`status_ping` は `protocol` フィールドを書き換えられます。
 - 1.8 などの古いクライアントの一部は、乗っているものの移動をサーバーに任せます。現在のクライアントは自分で動かして `move_vehicle` を送信します。`connection_server_steers(connection, true)` を呼ぶと、引き受けた接続について Calcite がその移動を行います。プレイヤーが操縦するウマ、ラクダ、ブタ、ストライダー、オウムガイ、ハッピーガスト、ボート、いかだは、最後の `player_input` のキー、視線、騎乗ジャンプ（`player_command`）に従って、現在のクライアントが動かすのと同じように動きます。動きは、それが見えるほかの全員と同じようにそのプレイヤーにも送られ、それに対する `move_vehicle` は無視されます。play 中に、たとえば clientbound の `login` のフレームから呼び出してください。設定するまでは無効で、再設定するか接続が閉じるまで保たれます。ほかの接続には影響しません。
 - `connection_clicks_by_item(connection, true)` は、アイテムのコンポーネントをサーバーと同じ形で伝えられない、引き受けたクライアント向けです。`container_click` は変更した各スロットにクライアントが持つ内容を伝え、Calcite は異なるスロットをすべて再送します。これを有効にすると、設定も削除もされたコンポーネントがないクリック内のスタックは、アイテムと個数だけで比較されます。そのため、エンチャントされたスタックや名前付きのスタックがクリックのたびに再送されることはありません。正しいハッシュを渡せるスタックはそのまま渡し、渡せないスタックではすべて省いてください。一つでもあるスタックは、これまでどおり完全に比較されます。どちらの場合もサーバーは自身のスタックを動かし、古い状態 ID のクリックにはメニュー全体が返されます。play 中に呼び出してください。設定するまでは無効で、再設定するか接続が閉じるまで保たれます。
 - `connection_use_once(connection, true)` は、知らないブロックやアイテムの代わりに別のものを見せられている、引き受けたクライアント向けです。1 回のクリックは最大 4 回の使用からなります。ブロックまたはエンティティへのメインハンド、メインハンド単独、続いてもう一方の手で同じ順です。サーバーと同じバージョンのクライアントは、最初に受け付けられた使用で止まります。何も起きなかったと考える古いクライアントは続けるため、飾り壺にエンダーパールを入れた直後にもう 1 つ投げたり、ハニカムで銅に錆止めをした直後にもう一方の手の松明を置いたりします。これを有効にすると、受け付けられた使用より後の使用は何もせず、クライアントにはインベントリとクリックしたブロックが再送されます。メニューが開いている間、もう一方の手のスロットは `set_player_inventory` で送られます。何も受け付けられなければ、次の使用の番になります。移動やティック終了も含め、クライアントが送るものはすべてそのまま渡してください。腕振りとサーバーへの応答以外のもの、または 1 ティックを超える経過でクリックは終わります。例外は、1.17 から 1.20.6 のクライアントが `use_item` の直前に送る、位置を繰り返すだけの移動（何かに乗っている間はどの位置でもよい）です。play 中に呼び出してください。設定するまでは無効で、再設定するか接続が閉じるまで保たれます。

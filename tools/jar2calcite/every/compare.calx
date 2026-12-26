@@ -1,0 +1,445 @@
+// Puts beside each other what the same calls gave on two servers, and what differs in order, by what's behind it: the
+// cause that most methods share comes first.
+module tools.jar2calcite.every.compare
+
+import std.fs.{read_text, write}
+import std.regex.{Regex}
+
+const KINDS: [(str, str); 8] = [
+    ("throws", "one throws where the other doesn't"),
+    ("another", "both throw, but not the same class"),
+    ("value", "what came back"),
+    ("after", "what the call did to what it's on"),
+    ("told", "what the plugin's own functions were given"),
+    ("order", "only the order of what came back"),
+    ("class", "only the class of what came back"),
+    ("text", "only the text of what was thrown"),
+]
+
+/// How many methods a cause names, and of how many it shows what each side said.
+const NAMED: usize = 12
+const SHOWN: usize = 3
+/// How much of a line is shown around where it differs.
+const AROUND: usize = 160
+
+struct Call {
+    group: String
+    key: String
+}
+
+/// What a server said to one call.
+struct Answer {
+    gave: String
+    after: String
+    told: String
+}
+
+struct Cause {
+    kind: String
+    what: String
+    methods: List<String>
+    calls: i64
+    shown: List<String>
+    plugins: Set<String> = Set()
+}
+
+struct Tally {
+    calls: i64
+    same: i64
+    differ: i64
+    expected: i64
+    /// Paper couldn't make what the call takes, or Java refused the plugin's own code for it, so there's nothing to
+    /// compare.
+    without: i64
+    /// One of them has no answer.
+    missing: i64
+}
+
+struct Expected {
+    kind: String
+    start: String
+    times: i64
+}
+
+struct Comparison {
+    plain: Plain
+    /// The number and the name of the call that's being compared.
+    call: String = ""
+    causes: List<Cause> = []
+    places: Map<String, usize> = Map()
+    expected: List<Expected> = []
+    /// Which plugins use a method, if that's known.
+    uses: Map<String, String> = Map()
+}
+
+/// Compares the answers in the files `theirs` and `ours` to the calls in `plan`. `known` has a line for each
+/// difference that's right: the kind, how the method's name or the cause begins, and why, with tabs between.
+/// `uses` has the plugins that use each method, or is empty.
+pub fn compare(plan: String, theirs: String, ours: String, known: String, out: String, uses: String) -> String ! Error {
+    var c = Comparison { plain: try Plain.new() }
+    for line in uses.lines() {
+        if let (key, who) = line.split_once("\t") { c.uses.insert(key.copy(), who.copy()) }
+    }
+    for line in known.lines() {
+        let p = line.split("\t")
+        if p.len() >= 3 and not line.starts_with("#") { c.expected.push(Expected { kind: p[0].copy(), start: p[1].copy(), times: 0 }) }
+    }
+    var calls: List<Call> = []
+    for line in (try read(plan)).lines() {
+        let p = line.split("\t")
+        if p.len() >= 3 { calls.push(Call { group: p[1].copy(), key: p[2].copy() }) }
+    }
+    let (paper, calcite) = (answers(try read(theirs), calls.len()), answers(try read(ours), calls.len()))
+    var groups: List<(String, Tally)> = []
+    for (i, call) in calls.enumerate() {
+        if groups.is_empty() or groups[groups.len() - 1].0 != call.group {
+            groups.push((call.group.copy(), Tally { calls: 0, same: 0, differ: 0, expected: 0, without: 0, missing: 0 }))
+        }
+        let at = groups.len() - 1
+        groups[at].1.calls += 1
+        if paper[i].is_empty() or calcite[i].is_empty() {
+            groups[at].1.missing += 1
+            continue
+        }
+        let (a, b) = (c.plain.line(paper[i]), c.plain.line(calcite[i]))
+        if a.starts_with("no value: ") {
+            groups[at].1.without += 1
+        } else if a == b {
+            groups[at].1.same += 1
+        } else {
+            c.call = "{i} {call.key}"
+            let has_parts = a.starts_with("\t") and b.starts_with("\t")
+            let was = if not has_parts { c.one(call.key, a, b) } else if call.key.contains(" then ") { c.pair(call.key, a, b) } else { c.constant(call.key, a, b) }
+            if was { groups[at].1.differ += 1 } else { groups[at].1.expected += 1 }
+        }
+    }
+    return try c.report(groups, out)
+}
+
+fn read(file: String) -> String ! Error {
+    let text = (try read_text(file)) else fail "{file} isn't UTF-8"
+    return text
+}
+
+// Each call's answer, by its number. One without an answer is empty.
+fn answers(text: String, many: usize) -> List<String> {
+    var out: List<String> = []
+    for _ in 0..many { out.push(String()) }
+    for line in text.split("\n") {
+        let (number, rest) = line.split_once(" ") ?? (String(), String())
+        let n = usize.parse(number) ?? many
+        if n < many and out[n].is_empty() { out[n] = rest.trim_suffix(" |").copy() }
+    }
+    return out
+}
+
+// What's another each time or in each process: a UUID made by chance, the name of a lambda's class, and which class
+// loader of Paper's has a class.
+struct Plain {
+    uuid: Regex
+    lambda: Regex
+    loader: Regex
+    word: Regex
+    class: Regex
+    number: Regex
+    quoted: Regex
+    constant: Regex
+}
+
+impl Plain {
+    fn new() -> Plain ! Error {
+        return Plain {
+            uuid: try Regex.new(#"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"#),
+            lambda: try Regex.new(#"\$\$Lambda[\w/@]*"#),
+            loader: try Regex.new(#" \([^()]* in (?:unnamed )?module[^()]*\)"#),
+            word: try Regex.new(#"[\w.$/:-]+|."#),
+            class: try Regex.new(#"(?:[a-z]\w*[./])*[A-Z]\w*[a-z]\w*(?:\$\w+)*"#),
+            number: try Regex.new(#"-?\d[\d.]*"#),
+            quoted: try Regex.new(#""[^"]*"|'[^']*'"#),
+            constant: try Regex.new(#"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\b[A-Z]{3,}\b"#),
+        }
+    }
+
+    fn line(mut self, text: String) -> String {
+        var out = text.copy()
+        if out.contains("-4") { out = self.uuid.replace_all(out, "SOME-UUID") }
+        if out.contains("$$Lambda") { out = self.lambda.replace_all(out, "$$$$Lambda") }
+        if out.contains(" of loader ") { out = self.loader.replace_all(out, "") }
+        return out
+    }
+
+    /// The text of an exception without the values in it.
+    fn message(mut self, text: String) -> String {
+        let without = self.constant.replace_all(self.quoted.replace_all(text, "'..'"), "CONSTANT")
+        return self.number.replace_all(without, "N")
+    }
+
+    /// Where two texts differ first, but for the order of what's in a map, and how they do.
+    fn apart(mut self, a: String, b: String) -> (String, Apart) {
+        let (x, y) = (arranged(a, false), arranged(b, false))
+        if x == y or arranged(x, true) == arranged(y, true) {
+            // Nobody can tell a list from a set here, so a list that has the order of the alphabet counts as a set.
+            if a == x and a == arranged(a, true) { return (String(), Apart.Not) }
+            return (self.difference(a, b).0, Apart.Order)
+        }
+        let (what, only_classes) = self.difference(x, y)
+        return (what, if only_classes { Apart.Classes } else { Apart.Values })
+    }
+
+    /// Where two texts differ first, as `KEY: THEIRS, not OURS`, and whether they do in the names of classes only.
+    fn difference(mut self, a: String, b: String) -> (String, bool) {
+        let (x, y) = (self.word.find_all(a), self.word.find_all(b))
+        var first = String()
+        var only_classes = x.len() == y.len()
+        for i in 0..x.len().max(y.len()) {
+            let one = if i < x.len() { x[i].text.copy() } else { String("the end") }
+            let two = if i < y.len() { y[i].text.copy() } else { String("the end") }
+            if one == two { continue }
+            only_classes = only_classes and self.class.full_match(one) != none and self.class.full_match(two) != none
+            if first.is_empty() {
+                // What it's a value of: the last word before a `=` or a `:`.
+                var key = String()
+                var k = i.min(x.len())
+                while k > 1 and i - k < 60 {
+                    k -= 1
+                    if x[k].text != "=" { continue }
+                    while k > 0 and (x[k].text == "=" or x[k].text == "\"") { k -= 1 }
+                    key = "{x[k].text}: "
+                    break
+                }
+                first = "{key}{one}, not {two}"
+            }
+            if not only_classes { break }
+        }
+        return (first, only_classes)
+    }
+}
+
+// How two texts differ.
+enum Apart {
+    /// Only in the order of what has none on Paper, which the plugin tells by the alphabet.
+    Not
+    Order
+    /// Only in the names of classes.
+    Classes
+    Values
+}
+
+// The text with what's in each `map [..]` by the alphabet, and with `lists` what's in any list too.
+fn arranged(text: String, lists: bool) -> String {
+    let b = text.to_bytes()
+    var out = List<u8>()
+    var i: usize = 0
+    while i < b.len() {
+        let is_map = i >= 4 and b[i - 4] == b'm' and b[i - 3] == b'a' and b[i - 2] == b'p' and b[i - 1] == b' '
+        if b[i] == b'[' and (is_map or (lists and (i == 0 or b[i - 1] == b' ' or b[i - 1] == b'=' or b[i - 1] == b'['))) {
+            if let end = closing(b, i) {
+                var held: List<String> = []
+                var from = i + 1
+                var depth = 0
+                for at in i + 1..end + 1 {
+                    if b[at] == b'[' or b[at] == b'{' or b[at] == b'(' { depth += 1 }
+                    if at < end and (b[at] == b']' or b[at] == b'}' or b[at] == b')') { depth -= 1 }
+                    if at == end or (depth == 0 and b[at] == b',' and b[at + 1] == b' ') {
+                        held.push(arranged(String.from_utf8(b[from..at].copy()) ?? "", lists))
+                        from = at + 2
+                    }
+                }
+                held.sort()
+                out.extend("[{held.join(", ")}]".to_bytes())
+                i = end + 1
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    return String.from_utf8(out) ?? text.copy()
+}
+
+// Where the bracket at `from` closes.
+fn closing(b: List<u8>, from: usize) -> usize? {
+    var depth = 0
+    for at in from..b.len() {
+        match b[at] {
+            b'[' | b'{' | b'(' => depth += 1,
+            b']' | b'}' | b')' => {
+                depth -= 1
+                if depth == 0 { return if b[at] == b']' { some(at) } else { none } }
+            },
+            _ => {},
+        }
+    }
+    return none
+}
+
+// `ANSWER => WHAT IT'S ON NOW <= [WHAT THE PLUGIN'S FUNCTIONS WERE GIVEN]`.
+fn parts(line: String) -> Answer {
+    let cut = line.find_last(" <= [") ?? line.len()
+    let (front, told) = (line[..cut].copy(), line[(cut + 4).min(line.len())..].copy())
+    let (gave, after) = front.split_once(" => ") ?? (front.copy(), String())
+    return Answer { gave: gave.copy(), after: after.copy(), told: told }
+}
+
+// The class and the text of what was thrown.
+fn thrown(gave: String) -> (String, String)? {
+    for word in ["threw ", "no value: ", "can't be made: "] {
+        if gave.starts_with(word) {
+            let rest = gave[word.len()..].copy()
+            let (class, text) = rest.split_once(": ") ?? (rest.copy(), String())
+            return some((class.copy(), text.copy()))
+        }
+    }
+    return none
+}
+
+// The part of a line around where it differs from another.
+fn around(line: String, other: String) -> String {
+    let (a, b) = (line.to_bytes(), other.to_bytes())
+    var at: usize = 0
+    while at < a.len() and at < b.len() and a[at] == b[at] { at += 1 }
+    var from = if at > AROUND / 2 { at - AROUND / 2 } else { 0 }
+    var to = (at + AROUND).min(a.len())
+    while from > 0 and a[from] & 0xC0 == 0x80 { from -= 1 }
+    while to < a.len() and a[to] & 0xC0 == 0x80 { to += 1 }
+    return "{if from > 0 { "..." } else { "" }}{line[from..to].replace("\t", "  ")}{if to < a.len() { "..." } else { "" }}"
+}
+
+impl Comparison {
+    // The plugins that use a method.
+    fn users(self, method: String) -> List<String> {
+        let who = self.uses.find(method) else return []
+        return who.split(" ")
+    }
+
+    // Whether the difference isn't one of those that are right.
+    fn found(mut self, method: String, kind: str, what: String, a: String, b: String) -> bool {
+        for e in mut self.expected {
+            if e.kind == kind and (method.starts_with(e.start) or what.starts_with(e.start)) {
+                e.times += 1
+                return false
+            }
+        }
+        let name = "{kind} {what}"
+        let at = self.places.get(name) ?? self.causes.len()
+        if at == self.causes.len() {
+            self.places.insert(name, at)
+            self.causes.push(Cause { kind: String(kind), what: what.copy(), methods: [], calls: 0, shown: [] })
+        }
+        let is_new = not self.causes[at].methods.contains(method)
+        self.causes[at].calls += 1
+        if is_new { self.causes[at].methods.push(method.copy()) }
+        if is_new {
+            for plugin in self.users(method) { self.causes[at].plugins.insert(plugin.copy()) }
+        }
+        if is_new and self.causes[at].shown.len() < SHOWN {
+            self.causes[at].shown.push("    {self.call}\n      Paper: {around(a, b)}\n      ours:  {around(b, a)}")
+        }
+        return true
+    }
+
+    // One call's answers. `what_of` is what a value's difference is put down to, or empty for the difference itself.
+    fn gave(mut self, method: String, a: String, b: String, what_of: String) -> bool {
+        let (one, two) = (thrown(a), thrown(b))
+        if let theirs = one {
+            let message = self.plain.message(theirs.1)
+
+            let ours = two else return self.found(method, "throws", "Paper throws {theirs.0}: {message}", a, b)
+            if theirs.0 != ours.0 { return self.found(method, "another", "{theirs.0}, not {ours.0}", a, b) }
+            let its_message = self.plain.message(ours.1)
+            return self.found(method, "text", "{theirs.0}: {message}, not {its_message}", a, b)
+        }
+        if let ours = two {
+            let message = self.plain.message(ours.1)
+            return self.found(method, "throws", "ours throws {ours.0}: {message}", a, b)
+        }
+        return self.differs(method, "value", a, b, what_of)
+    }
+
+    // Two texts that differ, as a `kind`, unless it's only in the order or in the names of classes.
+    fn differs(mut self, method: String, kind: str, a: String, b: String, what_of: String) -> bool {
+        let (what, how) = self.plain.apart(a, b)
+        return match how {
+            Not => false,
+            Order => self.found(method, "order", what, a, b),
+            Classes => self.found(method, "class", what, a, b),
+            Values => self.found(method, kind, if what_of.is_empty() { what } else { what_of.copy() }, a, b),
+        }
+    }
+
+    // Whether any of a call's differences isn't one of those that are right.
+    fn one(mut self, key: String, a: String, b: String) -> bool {
+        let (paper, ours) = (parts(a), parts(b))
+        var was = false
+        if paper.gave != ours.gave { was = self.gave(key, paper.gave, ours.gave, "") or was }
+        if paper.after != ours.after {
+            was = self.differs(key, "after", paper.after, ours.after, "") or was
+        }
+        if paper.told != ours.told {
+            was = self.differs(key, "told", paper.told, ours.told, "") or was
+        }
+        return was
+    }
+
+    // The same for what was set and asked for in more than one way. Once one of them is another, so are often those
+    // after it, for the same cause.
+    fn pair(mut self, key: String, a: String, b: String) -> bool {
+        let (paper, ours) = (a.split("\t"), b.split("\t"))
+        for (i, one) in paper.enumerate() {
+            let two = if i < ours.len() { ours[i].copy() } else { String() }
+            if one == two { continue }
+            let (part, value) = one.split_once("=") ?? (one.copy(), String())
+            let (_, its_value) = two.split_once("=") ?? (two.copy(), String())
+            let what = "{part}: {self.plain.difference(value, its_value).0}"
+            return self.gave(key, value, its_value, what)
+        }
+        return false
+    }
+
+    // The same for a constant and all it says of itself. What many constants answer differently is one method's.
+    fn constant(mut self, key: String, a: String, b: String) -> bool {
+        let desc = key.split_once(" ") ?? (key.copy(), String())
+        let class = desc.1.trim_prefix("L").trim_suffix(";")
+        let (paper, ours) = (a.split("\t"), b.split("\t"))
+        var was = false
+        for (i, one) in paper.enumerate() {
+            let two = if i < ours.len() { ours[i].copy() } else { String() }
+            if one == two { continue }
+            let (getter, value) = one.split_once("=") ?? (one.copy(), String())
+            let (_, its_value) = two.split_once("=") ?? (two.copy(), String())
+            let method = if getter.is_empty() { "{class} itself" } else { "{class}.{getter}" }
+            was = self.gave(method, value, its_value, method) or was
+        }
+        return was
+    }
+
+    fn report(mut self, groups: List<(String, Tally)>, out: String) -> String ! Error {
+        var lines: List<String> = ["  calls    same  differ   right  no value  no answer"]
+        for (name, t) in groups {
+            lines.push("{t.calls:>7} {t.same:>7} {t.differ:>7} {t.expected:>7} {t.without:>9} {t.missing:>10}  {name}")
+        }
+        for (kind, name) in KINDS {
+            var (causes, methods, calls): (i64, usize, i64) = (0, 0, 0)
+            for c in self.causes {
+                if c.kind == kind {
+                    causes += 1
+                    methods += c.methods.len()
+                    calls += c.calls
+                }
+            }
+            if causes > 0 { lines.push("{causes} causes in {methods} methods, {calls} times: {name}") }
+        }
+        for e in self.expected {
+            if e.times == 0 { lines.push("{e.kind} {e.start} no longer differs, so it can leave every/differs.txt") }
+        }
+        let summary = lines.join("\n")
+        self.causes.sort_by(|x, y| (y.plugins.len(), y.methods.len(), y.calls).cmp((x.plugins.len(), x.methods.len(), x.calls)))
+        for c in self.causes {
+            lines.push("\n{if self.uses.is_empty() { String() } else { "{c.plugins.len()} plugins, " }}{c.methods.len()} methods, {c.calls} times, {c.kind}: {c.what}")
+            lines.extend(c.shown)
+            if c.methods.len() > SHOWN { lines.push("    also {c.methods[SHOWN..NAMED.min(c.methods.len())].join(", ")}{if c.methods.len() > NAMED { " and {c.methods.len() - NAMED} more" } else { "" }}") }
+        }
+        try write(out, "{lines.join("\n")}\n".to_bytes())
+        return summary
+    }
+}

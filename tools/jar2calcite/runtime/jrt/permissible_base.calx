@@ -1,0 +1,171 @@
+module jrt.permissible_base
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{bool_value}
+import jrt.classes.{HASH_MAP, HASH_SET, PERMISSIBLE, PERMISSION_SUBSCRIPTIONS, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.game.{need}
+import jrt.game_permissions.{assume}
+import jrt.object.{box_bool, new_table, table_entries, table_get, table_put, table_remove}
+import jrt.permissions.{CLEARED, OPERATOR, PARENT, is_set}
+import jrt.players.{console, everyone, is_op}
+import jrt.small_enums.{state_by, state_by_boxed}
+import jrt.vm.{Vm}
+
+// `PermissibleBase`, which holds permissions for whatever a plugin makes that can have some, the rest of
+// `Permissible`, and those a plugin has put down for a permission by hand.
+
+//@ org/bukkit/permissions/PermissibleBase.<init>(Lorg/bukkit/permissions/ServerOperator;)V
+pub fn init(vm: mut Vm, this: Ref, operator: Ref) ! Thrown {
+    try vm.set_r(this, OPERATOR, operator)
+    let parent = if vm.is_a(operator, PERMISSIBLE) { operator } else { this }
+    vm.put_r(this, PARENT, parent)
+    if not vm.has_bases {
+        vm.has_bases = true
+        assume(mut vm)
+    }
+}
+
+//@ org/bukkit/permissions/PermissibleBase.isOp()Z
+pub fn is_operator(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let operator = try vm.get_r(this, OPERATOR)
+    return operator != NULL and (try (vm.hooks.is_operator)(mut vm, operator)) != 0
+}
+
+//@ org/bukkit/permissions/PermissibleBase.setOp(Z)V
+pub fn set_operator(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    let operator = try vm.get_r(this, OPERATOR)
+    if operator == NULL {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Cannot change op value as no ServerOperator is set")
+    }
+    try (vm.hooks.set_operator)(mut vm, operator, if to { 1 } else { 0 })
+}
+
+/// What was worked out is gone until it's worked out again: what's left is each permission's default.
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, CLEARED, 1)
+}
+
+//@ org/bukkit/permissions/Permissible.permissionValue(Ljava/lang/String;)Lnet/kyori/adventure/util/TriState;
+pub fn value_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    if (try (vm.hooks.permission_set)(mut vm, this, name)) == 0 {
+        return try state_by_boxed(mut vm, NULL)
+    }
+    let has = try (vm.hooks.has_permission)(mut vm, this, name)
+    return state_by(mut vm, has != 0)
+}
+
+//@ org/bukkit/permissions/Permissible.permissionValue(Lorg/bukkit/permissions/Permission;)Lnet/kyori/adventure/util/TriState;
+pub fn value_of(vm: mut Vm, this: Ref, permission: Ref) -> Ref ! Thrown {
+    if (try (vm.hooks.permission_object_set)(mut vm, this, permission)) == 0 {
+        return try state_by_boxed(mut vm, NULL)
+    }
+    let has = try (vm.hooks.has_permission_object)(mut vm, this, permission)
+    return state_by(mut vm, has != 0)
+}
+
+// Who hears of a permission: those it's set for, and whoever a plugin puts down or takes off by hand.
+
+// The names that what everybody has goes by here, which no permission can have.
+const FOR_OPS: str = "\0op"
+const FOR_OTHERS: str = "\0not op"
+
+// Whether each was put down or taken off under a name, by hand.
+fn by_hand(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let o = vm.single(PERMISSION_SUBSCRIPTIONS)
+    if vm.peek_r(o, 0) == NULL {
+        let all = new_table(mut vm, HASH_MAP, false)
+        vm.put_r(o, 0, all)
+    }
+    let all = vm.peek_r(o, 0)
+    let key = vm.new_text(name.copy())
+    let had = try table_get(mut vm, all, key)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, HASH_MAP, false)
+    _ = try table_put(mut vm, all, key, made)
+    return made
+}
+
+fn put_down(vm: mut Vm, name: String, who: Ref, on: bool) ! Thrown {
+    try need(mut vm, who, "Permissible cannot be null")
+    let table = try by_hand(mut vm, name)
+    let value = box_bool(mut vm, on)
+    _ = try table_put(mut vm, table, who, value)
+}
+
+fn with_those_by_hand(vm: mut Vm, name: String, all: Ref) -> Ref ! Thrown {
+    let table = try by_hand(mut vm, name)
+    for (who, on) in try table_entries(vm, table) {
+        if try bool_value(vm, on) {
+            _ = try table_put(mut vm, all, who, NULL)
+        } else {
+            _ = try table_remove(mut vm, all, who)
+        }
+    }
+    return all
+}
+
+fn node_of(vm: mut Vm, name: Ref) -> String ! Thrown {
+    try need(mut vm, name, "Permission name cannot be null")
+    return (try vm.text(name)).to_lower_root()
+}
+
+//@ io/papermc/paper/plugin/PermissionManager.subscribeToPermission(Ljava/lang/String;Lorg/bukkit/permissions/Permissible;)V
+pub fn subscribe(vm: mut Vm, _this: Ref, name: Ref, who: Ref) ! Thrown {
+    let node = try node_of(mut vm, name)
+    try put_down(mut vm, node, who, true)
+}
+
+//@ io/papermc/paper/plugin/PermissionManager.unsubscribeFromPermission(Ljava/lang/String;Lorg/bukkit/permissions/Permissible;)V
+pub fn unsubscribe(vm: mut Vm, _this: Ref, name: Ref, who: Ref) ! Thrown {
+    let node = try node_of(mut vm, name)
+    try put_down(mut vm, node, who, false)
+}
+
+/// Those here who have a permission set to something, and those put down for it.
+//@ io/papermc/paper/plugin/PermissionManager.getPermissionSubscriptions(Ljava/lang/String;)Ljava/util/Set;
+pub fn subscriptions(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
+    let node = try node_of(mut vm, name)
+    let out = new_table(mut vm, HASH_SET, false)
+    for p in everyone(mut vm) {
+        if try is_set(mut vm, p, node) {
+            _ = try table_put(mut vm, out, p, NULL)
+        }
+    }
+    return try with_those_by_hand(mut vm, node, out)
+}
+
+//@ org/bukkit/permissions/Permission.getPermissibles()Ljava/util/Set;
+pub fn permissibles(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.get_r(this, 0)
+    return try subscriptions(mut vm, NULL, name)
+}
+
+fn default_node(op: bool) -> String {
+    return String(if op { FOR_OPS } else { FOR_OTHERS })
+}
+
+//@ io/papermc/paper/plugin/PermissionManager.subscribeToDefaultPerms(ZLorg/bukkit/permissions/Permissible;)V
+pub fn subscribe_to_defaults(vm: mut Vm, _this: Ref, op: bool, who: Ref) ! Thrown {
+    try put_down(mut vm, default_node(op), who, true)
+}
+
+//@ io/papermc/paper/plugin/PermissionManager.unsubscribeFromDefaultPerms(ZLorg/bukkit/permissions/Permissible;)V
+pub fn unsubscribe_from_defaults(vm: mut Vm, _this: Ref, op: bool, who: Ref) ! Thrown {
+    try put_down(mut vm, default_node(op), who, false)
+}
+
+/// The operators here with the console, or everybody else.
+//@ io/papermc/paper/plugin/PermissionManager.getDefaultPermSubscriptions(Z)Ljava/util/Set;
+pub fn default_subscriptions(vm: mut Vm, _this: Ref, op: bool) -> Ref ! Thrown {
+    let out = new_table(mut vm, HASH_SET, false)
+    var all = everyone(mut vm)
+    all.push(console(mut vm))
+    for who in all {
+        if (try is_op(vm, who)) == op {
+            _ = try table_put(mut vm, out, who, NULL)
+        }
+    }
+    return try with_those_by_hand(mut vm, default_node(op), out)
+}

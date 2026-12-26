@@ -338,4 +338,37 @@ Servern behåller varje svar och frågar bara igen för ett annat rutnät, efter
 
 Block och entiteter som håller sitt tillstånd i minnet och gör något varje tick finns i [Liveinstanser](live-instance.md).
 
+## Ett eget datapaket {#a-data-pack-of-its-own}
+
+En plugin kan också göra ett datapaket medan den laddas, med allt som ett datapaket kan ha: förtrollningar, skadetyper, taggar, recept, bytestabeller och resten, i alla namnrymder. Det läses efter världens paket och pluginens mapp `data`. `/datapack list` visar det som `plugin/<id>/made`. Det görs på nytt varje gång pluginen laddas, så det kan följa pluginens inställningar.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_file(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_file(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+I en tagg står det som andra paket har kvar, om inte filen har `"replace": true`.
+
+| Anrop | Vad det gör | Misslyckas med |
+| --- | --- | --- |
+| `data_pack_file(path, contents)` | Lägger en fil i paketet, eller ersätter den som pluginen gav för samma sökväg. JSON måste vara JSON. Innehållet kontrolleras när servern läser sina paket. | `missing_capability` utan `registries`. `denied` utan `console` för funktioner, strukturer, världsgenerering, trial spawners och taggar för funktioner, som kan köra kommandon. `wrong_phase` efter laddning. `bad_argument` för en sökväg som ett paket inte kan ha, text som inte är JSON, eller ett paket som är för stort, med orsaken i `last_error`. |
+| `data_pack_read(folder)` | Ger JSON-filerna i en mapp som `tags/item`, med mapparna i den: en NBT-compound med en lista för varje fils ID, av filen så som varje paket har den, det lägsta paketets först. Den har Minecrafts paket, världens och de från pluginer som laddats före den här. | `missing_capability` utan `registries`. `wrong_phase` efter laddning. `bad_argument` för en mapp som ett paket inte kan ha. |
+
+Om paketet inte går att läsa när servern startar loggar servern varför, stänger av pluginen och startar utan den. Medan servern kör kan pluginen bara laddas om ifall den ger samma filer. Annars krävs en omstart.
+
 Referens: [registry](api/registry.md).

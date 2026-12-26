@@ -195,7 +195,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_kick
 
-Kobler fra en spiller med en begrunnelse. Finnes ikke i hosten ennå, så kallet gir `unsupported`.
+Kobler fra en spiller med en begrunnelse, slik `/kick` gjør. Når kallet er over, utløses `player_kick`, og behandlerne kan endre begrunnelsen eller la spilleren bli. `denied` i en behandler for den hendelsen. I nettomfanget tar den en hvilken som helst spiller som er pålogget.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ Om en spiller har vært på denne serveren før, pålogget eller ikke: Spilleren
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | ingen | `core` | versjonsuavhengig |
+| 282 | 1.20 | net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ Operatørnivået til en spiller, pålogget eller ikke.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 296 | 1.20 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1234,3 +1234,153 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | Hvor langt langs hver akse. |
 
 Returnerer 0 når kallet lykkes.
+
+## players_known
+
+Alle med lagrede data på denne serveren, pålogget eller ikke. Kallet leser navnene på filene, så det er for en liste noen har bedt om, og ikke for hvert tick. En spiller som er her for første gang, er ikke med før vedkommende er lagret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.27 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-liste med samlinger som har `uuid` og `seen`, når de sist ble lagret, i millisekunder siden 1970.
+
+## player_advancement_read
+
+Hvor langt en spiller har kommet med en advancement, etter det dette kallet har gitt og tatt tilbake. `not_found` hvis ingen har denne ID-en.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.27 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `id` | `str` | ID-en til advancementen. Standard navnerom er `minecraft`. |
+
+Resultat: `bytes`. En NBT-sammensetning med `done` og `criteria`, en sammensetning av kriteriene spilleren har, etter navn, hvert med når det ble oppnådd, i millisekunder siden 1970.
+
+## player_advancement_change
+
+Gir en spiller ett kriterium i en advancement, eller tar det tilbake. Det siste en advancement trenger, fullfører den, med belønninger og melding. `not_found` hvis ingen advancement har denne ID-en.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `id` | `str` | ID-en til advancementen. Standard navnerom er `minecraft`. |
+| `criterion` | `str` | Navnet på kriteriet. |
+| `grant` | `bool` | Om det skal gis. |
+
+Resultat: `bool`. Om det endrer noe: usann for et kriterium advancementen ikke har, et spilleren alt har, eller et spilleren ikke har når det skal tas tilbake.
+
+## player_select_slot
+
+Får en spiller til å holde en annen plass på hurtiglinjen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `slot` | `i32` | Plassen, 0 til 8. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_cooldown
+
+Hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igjen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.27 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `group` | `str` | Gruppen: ID-en til en gjenstand, eller den i `use_cooldown`. |
+
+Returnerer antallet. Tick, 0 hvis spilleren ikke må vente.
+
+## player_set_cooldown
+
+Setter hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igjen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `group` | `str` | Gruppen: ID-en til en gjenstand, eller den i `use_cooldown`. |
+| `ticks` | `i32` | Tick, eller 0 for å avslutte ventetiden. |
+
+Returnerer 0 når kallet lykkes.
+
+## recipe_book_read
+
+Oppskriftene i oppskriftsboka til en spiller.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.27 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+
+Resultat: `bytes`. En NBT-liste med ID-en til hver, i rekkefølgen de kom.
+
+## recipe_book_change
+
+Legger oppskrifter i oppskriftsboka til en spiller, eller tar dem ut av den. ID-er som ikke hører til noen oppskrift, hoppes over.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.27 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `recipes` | `bytes` | En NBT-liste med ID-ene til oppskriftene. |
+| `learn` | `bool` | Om de skal legges i boka. |
+
+Resultat: `i32`. Hvor mange oppskrifter det endret.

@@ -338,4 +338,37 @@ El servidor guarda cada respuesta y solo vuelve a preguntar por otra cuadrícula
 
 Los bloques y entidades que guardan su estado en memoria y actúan en cada tick están en [Instancias live](live-instance.md).
 
+## Un paquete de datos propio {#a-data-pack-of-its-own}
+
+Un plugin también puede crear un paquete de datos mientras se carga, con todo lo que puede tener uno: encantamientos, tipos de daño, etiquetas, recetas, tablas de botín y lo demás, en cualquier espacio de nombres. Se lee después de los paquetes del mundo y de la carpeta `data` del plugin. `/datapack list` lo muestra como `plugin/<id>/made`. Se crea de nuevo cada vez que se carga el plugin, así que puede seguir los ajustes del plugin.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_file(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_file(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+En una etiqueta se conserva lo que tienen otros paquetes, salvo que el archivo tenga `"replace": true`.
+
+| Llamada | Qué hace | Falla con |
+| --- | --- | --- |
+| `data_pack_file(path, contents)` | Pone un archivo en el paquete, o reemplaza el que dio para esa ruta. El JSON tiene que ser JSON. Su contenido se comprueba cuando el servidor lee sus paquetes. | `missing_capability` sin `registries`. `denied` sin `console` para funciones, estructuras, generación de mundos, generadores de pruebas y etiquetas de funciones, que pueden ejecutar comandos. `wrong_phase` después de la carga. `bad_argument` para una ruta que un paquete no puede tener, un texto que no es JSON o un paquete demasiado grande, con el motivo en `last_error`. |
+| `data_pack_read(folder)` | Da los archivos JSON de una carpeta como `tags/item`, con las carpetas que contiene: un compuesto NBT con una lista para el ID de cada archivo, con el archivo tal como lo tiene cada paquete, primero el del más bajo. Incluye los paquetes de Minecraft, los del mundo y los de los plugins cargados antes que este. | `missing_capability` sin `registries`. `wrong_phase` después de la carga. `bad_argument` para una carpeta que un paquete no puede tener. |
+
+Si el paquete no se puede leer al iniciar el servidor, este registra el motivo, desactiva el plugin y se inicia sin él. Con el servidor en marcha, el plugin solo se puede recargar si da los mismos archivos. De lo contrario hace falta reiniciar.
+
 Referencia (en inglés): [registro](../../../../../docs/plugins/api/registry.md).

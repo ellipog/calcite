@@ -1,0 +1,230 @@
+module jrt.mariadb_values
+
+import jrt.base.{Ref, Thrown}
+import jrt.big_decimal
+import jrt.classes.{BIG_DECIMAL, BIG_INTEGER, BOOLEAN, BYTE, BYTE_ARRAY, DATE as UTIL_DATE, DOUBLE as DOUBLE_CLASS, FLOAT as FLOAT_CLASS, INSTANT, INTEGER, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG as LONG_CLASS, OFFSET_DATE_TIME, SHORT as SHORT_CLASS, SQLDATA_EXCEPTION, SQLEXCEPTION, SQL_DATE, STRING as STRING_CLASS, TIME as TIME_CLASS, TIMESTAMP as TIMESTAMP_CLASS, UUID, ZONED_DATE_TIME}
+import jrt.mysql_cell.{Cell}
+import jrt.mysql_talk.{BIT, BLOB, DATE, DATE_TIME, DECIMAL, DOUBLE, ENUM, FLOAT, GEOMETRY, JSON, LONG, LONG_BLOB, LONG_LONG, MEDIUM, MEDIUM_BLOB, NULL_KIND, OLD_DECIMAL, SET, SHORT, STRING, TIME, TIMESTAMP, TINY, TINY_BLOB, YEAR}
+import jrt.mysql_values.{parts_of}
+import jrt.sql.{sql_error}
+import jrt.vm.{Vm}
+
+// How MariaDB's driver reads a value into Java's types, and what it says of one it can't: what Paper's own
+// said of the same values. A date of zeros is NULL to it.
+
+/// A value's text for `getString`.
+pub fn string(cell: Cell) -> String {
+    let text = cell.text()
+    match cell.kind {
+        BIT => {
+            return if cell.is_bool { "{cell.bits() != 0}" } else { "b'{cell.bits():b}'" }
+        },
+        DATE_TIME | TIMESTAMP => {
+            // The parts of a second are always millionths.
+            let (before, parts) = text.split_once(".") else return text
+            return "{before}.{"{parts}000000"[..6]}"
+        },
+        // What came as text stays as the server wrote it.
+        DOUBLE => return if cell.is_binary { "{cell.double()}" } else { text },
+        FLOAT => return if cell.is_binary { "{f32.parse(text) ?? 0.0}" } else { text },
+        _ => return text,
+    }
+}
+
+/// A value as a whole number for one of Java's types, `java.lang.Integer` or the like.
+pub fn whole(vm: mut Vm, cell: Cell, low: i64, high: i64, java_name: str) -> i64 ! Thrown {
+    let name = java_name.trim_prefix("java.lang.")
+    if cell.is_moment() or (is_blob(cell.kind) and cell.is_bytes and name != "Byte") {
+        fail not_from(mut vm, cell, name)
+    }
+    if name == "Byte" and cell.is_bytes and not cell.is_number() {
+        return if cell.bytes.is_empty() { 0 } else { i64(i8.wrap(cell.bytes[0])) }
+    }
+    let text = cell.text()
+    let is_exact = cell.is_number() and not cell.is_float() and cell.kind != DECIMAL and cell.kind != OLD_DECIMAL
+    let found = i64.parse(text)
+    if found == none and name == "Long" and not cell.is_number() {
+        // Only a long minds what's after a text's point.
+        fail data_error(mut vm, "value '{text}' cannot be decoded as Long")
+    }
+    let n = found ?? if let d = f64.parse(text) { if f64.nearest(i64.MIN) <= d and d < f64.nearest(i64.MAX) { some(i64.saturate(d)) } else { none } } else { none }
+    if let v = n {
+        if v >= low and v <= high {
+            return v
+        }
+    }
+    if name == "Byte" and not is_exact {
+        fail not_so(mut vm, cell, name)
+    }
+    if name == "Long" or f64.parse(text) == none or (found == none and is_exact and cell.is_binary) {
+        fail data_error(mut vm, "value '{text}' cannot be decoded as {name}")
+    }
+    fail data_error(mut vm, if name == "Integer" { "integer overflow" } else if name == "Byte" { "byte overflow" } else { "{name} overflow" })
+}
+
+/// A value as a floating number.
+pub fn number(vm: mut Vm, cell: Cell, name: str) -> f64 ! Thrown {
+    if cell.is_moment() or cell.kind == BIT or (is_blob(cell.kind) and cell.is_bytes) {
+        fail not_from(mut vm, cell, name)
+    }
+    if cell.is_float() {
+        return cell.double()
+    }
+    let text = cell.text()
+    let d = f64.parse(text) else fail data_error(mut vm, "value '{text}' cannot be decoded as {name}")
+    return d
+}
+
+pub fn decimal(vm: mut Vm, cell: Cell, name: str) -> Ref ! Thrown {
+    if cell.is_moment() or (is_blob(cell.kind) and cell.is_bytes) {
+        fail not_from(mut vm, cell, name)
+    }
+    if cell.is_float() and cell.is_binary {
+        return try big_decimal.value_of_double(mut vm, cell.double())
+    }
+    let text = cell.text()
+    if f64.parse(text) == none {
+        fail data_error(mut vm, "value '{text}' cannot be decoded as {name}")
+    }
+    let s = vm.new_text(text)
+    let d = vm.new_object(BIG_DECIMAL)
+    try big_decimal.init(mut vm, d, s)
+    return d
+}
+
+/// A number is true if it isn't 0, and a text if it isn't the text `0`.
+pub fn boolean(vm: mut Vm, cell: Cell) -> bool ! Thrown {
+    if cell.is_moment() or (is_blob(cell.kind) and cell.is_bytes) {
+        fail not_from(mut vm, cell, "Boolean")
+    }
+    if cell.is_number() {
+        let d = if cell.kind == BIT { f64.nearest(cell.bits()) } else { cell.double() }
+        // As it is, only what's before the point counts.
+        return if cell.is_binary and cell.is_float() { i64.saturate(d) != 0 } else { d != 0.0 }
+    }
+    // GUESSED: what Paper was asked for is true, `` and `abc` too, and nobody asked for a `0`.
+    return cell.text() != "0"
+}
+
+/// Refuses a value whose bytes aren't there to be had, as `name`.
+pub fn has_bytes(vm: mut Vm, cell: Cell, name: str) ! Thrown {
+    if cell.is_moment() or (cell.is_number() and cell.kind != BIT) {
+        fail not_from(mut vm, cell, name)
+    }
+}
+
+/// Refuses a value that's no text.
+pub fn has_text(vm: mut Vm, cell: Cell, name: str) ! Thrown {
+    if cell.is_moment() or cell.is_number() or (is_blob(cell.kind) and cell.is_bytes) {
+        fail not_from(mut vm, cell, name)
+    }
+}
+
+/// A value's date and time as text, where either can be missing, or none for a date of zeros. `java_name` is the class
+/// that's asked for.
+pub fn moment(vm: mut Vm, cell: Cell, java_name: str) -> (String, String)? ! Thrown {
+    let name = match java_name {
+        "java.time.LocalDate" => "Date",
+        "java.time.LocalDateTime" | "java.time.Instant" | "java.time.ZonedDateTime" => "ZoneDateTime",
+        _ => java_name[(java_name.find_last(".") ?? 0) + 1..],
+    }
+    let text = cell.text().trim().copy()
+    if text.starts_with("0000-00-00") and cell.is_moment() {
+        return none
+    }
+    let is_time = java_name == "java.sql.Time"
+    let is_day = name == "Date"
+    if name == "OffsetDateTime" and (cell.kind == DATE or cell.kind == TIME or is_blob(cell.kind)) {
+        fail data_error(mut vm, "value of type {type_name(cell.kind)} cannot be decoded as {name}")
+    }
+    let is_there = match cell.kind {
+        YEAR => not is_time,
+        TIME => not is_day,
+        DATE => not is_time,
+        DATE_TIME | TIMESTAMP => true,
+        _ => not cell.is_number() and not (is_blob(cell.kind) and cell.is_bytes),
+    }
+    if not is_there {
+        fail not_from(mut vm, cell, name)
+    }
+    if cell.kind == YEAR {
+        return some(("{text}-01-01", String()))
+    }
+    let (date, time) = parts_of(text) ?? (String(), String())
+    if not cell.is_moment() {
+        if is_time and (not date.is_empty() or time.is_empty()) {
+            fail data_error(mut vm, "{type_name(cell.kind)} value '{cell.text()}' cannot be decoded as Time")
+        }
+        if not is_time and (if name == "LocalTime" { time.is_empty() } else { date.is_empty() }) {
+            fail not_so(mut vm, cell, name)
+        }
+    }
+    return some((date, time))
+}
+
+/// Refuses to read a value as a class that nothing of its kind becomes. `c` is one of ours.
+pub fn takes(vm: mut Vm, cell: Cell, c: i32) ! Thrown {
+    let is_text = not cell.is_number() and not cell.is_moment()
+    let can = match c {
+        INTEGER | LONG_CLASS | SHORT_CLASS | BYTE | BOOLEAN | BIG_DECIMAL | BIG_INTEGER => not cell.is_moment(),
+        DOUBLE_CLASS | FLOAT_CLASS => not cell.is_moment() and cell.kind != BIT,
+        BYTE_ARRAY => is_text or cell.kind == BIT,
+        LOCAL_DATE => is_text or [DATE, DATE_TIME, TIMESTAMP, YEAR].contains(cell.kind),
+        LOCAL_TIME | TIME_CLASS => is_text or [TIME, DATE_TIME, TIMESTAMP].contains(cell.kind),
+        LOCAL_DATE_TIME | OFFSET_DATE_TIME | ZONED_DATE_TIME | INSTANT | TIMESTAMP_CLASS | SQL_DATE | UTIL_DATE => is_text or cell.is_moment() or cell.kind == YEAR,
+        UUID => is_text and not is_blob(cell.kind),
+        STRING_CLASS => true,
+        _ => false,
+    }
+    if not can {
+        let shown = vm.class_name(c)
+        fail sql_error(mut vm, SQLEXCEPTION, "Type class {shown} not supported type for {type_name(cell.kind)} type", "")
+    }
+}
+
+pub fn not_from(vm: mut Vm, cell: Cell, name: str) -> Thrown {
+    return data_error(mut vm, "Data type {type_name(cell.kind)} cannot be decoded as {name}")
+}
+
+fn not_so(vm: mut Vm, cell: Cell, name: str) -> Thrown {
+    return data_error(mut vm, "value '{cell.text()}' ({type_name(cell.kind)}) cannot be decoded as {name}")
+}
+
+fn data_error(vm: mut Vm, words: String) -> Thrown {
+    return sql_error(mut vm, SQLDATA_EXCEPTION, words, "")
+}
+
+fn is_blob(kind: u8) -> bool {
+    return [TINY_BLOB, BLOB, MEDIUM_BLOB, LONG_BLOB, GEOMETRY].contains(kind)
+}
+
+// What it calls a column's type in its errors.
+fn type_name(kind: u8) -> str {
+    return match kind {
+        TINY => "TINYINT",
+        SHORT => "SMALLINT",
+        MEDIUM => "MEDIUMINT",
+        LONG => "INTEGER",
+        LONG_LONG => "BIGINT",
+        FLOAT => "FLOAT",
+        DOUBLE => "DOUBLE",
+        DECIMAL | OLD_DECIMAL => "DECIMAL",
+        BIT => "BIT",
+        YEAR => "YEAR",
+        DATE => "DATE",
+        TIME => "TIME",
+        DATE_TIME => "DATETIME",
+        TIMESTAMP => "TIMESTAMP",
+        NULL_KIND => "NULL",
+        JSON => "JSON",
+        ENUM => "ENUM",
+        SET => "SET",
+        TINY_BLOB => "TINYBLOB",
+        BLOB => "BLOB",
+        MEDIUM_BLOB => "MEDIUMBLOB",
+        LONG_BLOB => "LONGBLOB",
+        GEOMETRY => "GEOMETRY",
+        STRING => "STRING",
+        _ => "VARSTRING",
+    }
+}

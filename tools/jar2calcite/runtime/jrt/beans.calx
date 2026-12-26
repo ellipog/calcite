@@ -1,0 +1,173 @@
+module jrt.beans
+
+import jrt.annotations.{note_on}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{GENERIC_BEAN_INFO, PROPERTY_DESCRIPTOR, PROPERTY_DESCRIPTOR_ARRAY}
+import jrt.members.{method_info}
+import jrt.meta.{NoteValue, types_of}
+import jrt.mirrors.{STATIC, class_object_of, member_name, number_of}
+import jrt.object.{box_bool}
+import jrt.reflection.{public_methods}
+import jrt.vm.{Vm}
+
+// `java.beans`: the properties a class has by the names of its public methods, as `getName`, `isOpen`
+// and `setName` say them. The converter keeps those methods of the classes that get here.
+
+/// The places of a `PropertyDescriptor`.
+const NAME: usize = 0
+const TYPE: usize = 1
+const READ: usize = 2
+const WRITE: usize = 3
+
+/// `ACC_BRIDGE`, for a method the compiler adds for the type of the one it overrides.
+const BRIDGE: i32 = 0x40
+const TRANSIENT: str = "Ljava/beans/Transient;"
+
+struct Property {
+    name: String
+    desc: String = ""
+    read: Ref = NULL
+    /// Every setter with the type it takes.
+    writes: List<(String, Ref)> = []
+}
+
+/// A property's name from what's after `get`: its first letter is small, unless the second is a
+/// capital too, as in `getURL`.
+pub fn decapitalized(name: String) -> String {
+    var start = String()
+    for r in name.runes() {
+        if start.is_empty() {
+            start.push(r)
+            continue
+        }
+        if is_capital(start) and is_capital("{r}") {
+            return name.copy()
+        }
+        break
+    }
+    return "{start.to_lower_root()}{name[start.len()..]}"
+}
+
+fn is_capital(letter: String) -> bool {
+    return letter.to_lower_root() != letter
+}
+
+//@ java/beans/Introspector.decapitalize(Ljava/lang/String;)Ljava/lang/String;
+pub fn decapitalize(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        return NULL
+    }
+    let text = decapitalized(try vm.text(name))
+    return vm.new_text(text)
+}
+
+//@ java/beans/Introspector.getBeanInfo(Ljava/lang/Class;)Ljava/beans/BeanInfo;
+pub fn bean_info(vm: mut Vm, of: Ref) -> Ref ! Thrown {
+    try vm.not_null(of)
+    let made = vm.new_object(GENERIC_BEAN_INFO)
+    vm.put_r(made, 0, of)
+    return made
+}
+
+fn add(all: mut List<Property>, name: String) -> usize {
+    if let at = all.position(|p| p.name == name) {
+        return at
+    }
+    all.push(Property { name: name.copy() })
+    return all.len() - 1
+}
+
+// The properties of a class in the order of their names.
+fn properties(vm: mut Vm, class: i32) -> List<Property> ! Thrown {
+    var all: List<Property> = []
+    for m in try public_methods(mut vm, class) {
+        let info = try method_info(mut vm, m)
+        if info.flags & (STATIC | BRIDGE) != 0 {
+            continue
+        }
+        let name = try member_name(vm, m)
+        let (takes, gives) = types_of(info.desc)
+        let is_is = name.starts_with("is") and name.len() > 2 and gives == "Z"
+        if takes.is_empty() and gives != "V" and (is_is or (name.starts_with("get") and name.len() > 3)) {
+            let at = add(mut all, decapitalized(name[if is_is { 2 } else { 3 }..].copy()))
+            // `isOpen` goes before `getOpen`, and a class's own before one it inherits.
+            if all[at].read == NULL or (is_is and all[at].desc == "Z" and (try member_name(vm, all[at].read)).starts_with("get")) {
+                all[at].read = m
+                all[at].desc = gives
+            }
+        } else if takes.len() == 1 and gives == "V" and name.starts_with("set") and name.len() > 3 {
+            let at = add(mut all, decapitalized(name[3..].copy()))
+            all[at].writes.push((takes[0].copy(), m))
+        }
+    }
+    all.sort_by(|a, b| a.name.cmp(b.name))
+    return all
+}
+
+//@ java/beans/BeanInfo.getPropertyDescriptors()[Ljava/beans/PropertyDescriptor;
+pub fn property_descriptors(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(this, 0)
+    let class = try number_of(vm, of)
+    var out: List<Ref> = []
+    for p in try properties(mut vm, class) {
+        // The setter for what the getter gives, or any if there's no getter.
+        var desc = p.desc.copy()
+        var write = NULL
+        for (takes, m) in p.writes {
+            if desc.is_empty() {
+                desc = takes.copy()
+            }
+            if takes == desc and write == NULL {
+                write = m
+            }
+        }
+        let made = vm.new_object(PROPERTY_DESCRIPTOR)
+        let name = vm.new_text(p.name.copy())
+        vm.put_r(made, NAME, name)
+        let holder = class_object_of(mut vm, desc)
+        vm.put_r(made, TYPE, holder)
+        vm.put_r(made, READ, p.read)
+        vm.put_r(made, WRITE, write)
+        out.push(made)
+    }
+    return vm.new_array_of(PROPERTY_DESCRIPTOR_ARRAY, out)
+}
+
+//@ java/beans/PropertyDescriptor.getName()Ljava/lang/String;
+//@ java/beans/FeatureDescriptor.getName()Ljava/lang/String;
+//@ java/beans/FeatureDescriptor.getDisplayName()Ljava/lang/String;
+pub fn property_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ java/beans/PropertyDescriptor.getPropertyType()Ljava/lang/Class;
+pub fn property_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TYPE)
+}
+
+//@ java/beans/PropertyDescriptor.getReadMethod()Ljava/lang/reflect/Method;
+pub fn read_method(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, READ)
+}
+
+//@ java/beans/PropertyDescriptor.getWriteMethod()Ljava/lang/reflect/Method;
+pub fn write_method(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, WRITE)
+}
+
+/// Only `transient`, which `@Transient` on one of its methods sets, is ever there.
+//@ java/beans/FeatureDescriptor.getValue(Ljava/lang/String;)Ljava/lang/Object;
+pub fn feature_value(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let wanted = try vm.text(name)
+    for at in [READ, WRITE] {
+        let m = try vm.get_r(this, at)
+        if wanted != "transient" or m == NULL {
+            continue
+        }
+        let info = try method_info(mut vm, m)
+        if let note = note_on(info.annotations, TRANSIENT) {
+            return box_bool(mut vm, not note.values.any(|v| v.1 == NoteValue.Number(b'Z', 0)))
+        }
+    }
+    return NULL
+}

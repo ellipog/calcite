@@ -1,0 +1,140 @@
+module jrt.saved_states
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, new_data, state_material, state_of}
+import jrt.bodies.{tag_at}
+import jrt.block_states.{from_data, number_of, tile_parts}
+import jrt.block_table.{BlockTable}
+import jrt.classes.{CRAFT_BLOCK_ENTITY_STATE}
+import jrt.data.{Data}
+import jrt.entities.{kind_of, set_value, value}
+import jrt.game.{need}
+import jrt.stack.{Stack, text_in}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Blocks that entities have: what falls, what an enderman carries, what a minecart and a block display
+// show and what lit TNT looks like. Each saves a block's state by its name, or as `{id, properties}`.
+
+/// The state a tag has, or `none` for what's no block's.
+pub fn read_state(table: BlockTable, tag: Tag) -> i32? {
+    return match tag {
+        String(name) => table.parse(name.copy()),
+        Compound(all) => {
+            let id = text_in(all, "id") else return none
+            var state = table.parse(id) else return none
+            for s in table.spots(table.block_of(state)) {
+                let given = (tag_at(tag, "properties.{table.properties[s.property].name}") ?? Tag.End).as_str() else continue
+                let place = table.find_value(s, given) else continue
+                state = table.with(state, s, place)
+            }
+            some(state)
+        },
+        _ => none,
+    }
+}
+
+// What a minecart shows when nobody gave it anything else.
+fn usual_in(kind: String) -> str {
+    return match kind {
+        "minecraft:chest_minecart" => "minecraft:chest[facing=north]",
+        "minecraft:furnace_minecart" => "minecraft:furnace[facing=north]",
+        "minecraft:hopper_minecart" => "minecraft:hopper",
+        "minecraft:tnt_minecart" => "minecraft:tnt",
+        "minecraft:spawner_minecart" => "minecraft:spawner",
+        "minecraft:command_block_minecart" => "minecraft:command_block",
+        _ => "minecraft:air",
+    }
+}
+
+// The state under a key, or what there is without one. `none` where that's nothing.
+fn state_under(vm: mut Vm, key: str, this: Ref) -> i32? ! Thrown {
+    let there = (try value(mut vm, this, String(key))) ?? Tag.End
+    let table = block_table(mut vm)
+    if let state = read_state(table.value, there) {
+        return some(state)
+    }
+    return match key {
+        "carriedBlockState" => none,
+        "BlockState" => table.value.parse("minecraft:sand"),
+        "block_state" => table.value.parse(if (try kind_of(mut vm, this)) == "minecraft:tnt" { "minecraft:tnt" } else { "minecraft:air" }),
+        _ => table.value.parse(usual_in(try kind_of(mut vm, this))),
+    }
+}
+
+//@ org/bukkit/entity/BlockDisplay.getBlock()Lorg/bukkit/block/data/BlockData; = block_state
+//@ org/bukkit/entity/TNTPrimed.getBlockData()Lorg/bukkit/block/data/BlockData; = block_state
+//@ org/bukkit/entity/FallingBlock.getBlockData()Lorg/bukkit/block/data/BlockData; = BlockState
+//@ org/bukkit/entity/Minecart.getDisplayBlockData()Lorg/bukkit/block/data/BlockData; = DisplayState
+//@ org/bukkit/entity/Enderman.getCarriedBlock()Lorg/bukkit/block/data/BlockData; = carriedBlockState
+pub fn saved_block(vm: mut Vm, key: str, this: Ref) -> Ref ! Thrown {
+    let state = (try state_under(mut vm, key, this)) else return NULL
+    return new_data(mut vm, state)
+}
+
+// Puts a state under a key, the way the server saves one.
+fn put_state(vm: mut Vm, key: str, this: Ref, state: i32) ! Thrown {
+    let tag = block_table(mut vm).value.tag(state)
+    _ = try set_value(mut vm, this, String(key), tag)
+}
+
+//@ org/bukkit/entity/BlockDisplay.setBlock(Lorg/bukkit/block/data/BlockData;)V = block_state
+//@ org/bukkit/entity/TNTPrimed.setBlockData(Lorg/bukkit/block/data/BlockData;)V = block_state
+//@ org/bukkit/entity/FallingBlock.setBlockData(Lorg/bukkit/block/data/BlockData;)V = BlockState
+pub fn set_saved_block(vm: mut Vm, key: str, this: Ref, data: Ref) ! Thrown {
+    let why = if key == "BlockState" {
+        "blockData"
+    } else if data == NULL and (try kind_of(mut vm, this)) == "minecraft:tnt" {
+        "The visual block data of this tnt cannot be null. To reset it just set to the TNT default block data"
+    } else {
+        "Block cannot be null"
+    }
+    try need(mut vm, data, why)
+    let state = try state_of(vm, data)
+    try put_state(mut vm, key, this, state)
+}
+
+/// Null takes it away.
+//@ org/bukkit/entity/Minecart.setDisplayBlockData(Lorg/bukkit/block/data/BlockData;)V = DisplayState
+//@ org/bukkit/entity/Enderman.setCarriedBlock(Lorg/bukkit/block/data/BlockData;)V = carriedBlockState
+pub fn set_or_take_block(vm: mut Vm, key: str, this: Ref, data: Ref) ! Thrown {
+    if data == NULL {
+        _ = try set_value(mut vm, this, String(key), Tag.End)
+        return
+    }
+    let state = try state_of(vm, data)
+    try put_state(mut vm, key, this, state)
+}
+
+//@ org/bukkit/entity/FallingBlock.getMaterial()Lorg/bukkit/Material;
+pub fn falling_material(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = (try state_under(mut vm, "BlockState", this)) ?? 0
+    return state_material(mut vm, state)
+}
+
+/// With what its block entity had, for a chest or so that falls.
+//@ org/bukkit/entity/FallingBlock.getBlockState()Lorg/bukkit/block/BlockState;
+pub fn falling_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let data = try saved_block(mut vm, "BlockState", this)
+    let state = try from_data(mut vm, data)
+    if vm.is_a(state, CRAFT_BLOCK_ENTITY_STATE) {
+        if let Compound(parts) = (try value(mut vm, this, "TileEntityData")) ?? Tag.End {
+            vm.set_data(state, Data.Item(Shared(Stack { id: text_in(parts, "id") ?? "", parts: parts.copy() })))
+        }
+    }
+    return state
+}
+
+//@ org/bukkit/entity/FallingBlock.setBlockState(Lorg/bukkit/block/BlockState;)V
+pub fn set_falling_state(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try need(mut vm, to, "BlockState cannot be null")
+    let state = try number_of(vm, to)
+    try put_state(mut vm, "BlockState", this, state)
+    // What was there goes first, as a compound that's set would only add to it.
+    if (try value(mut vm, this, "TileEntityData")) != none {
+        _ = try set_value(mut vm, this, "TileEntityData", Tag.End)
+    }
+    if let parts = try tile_parts(mut vm, to) {
+        _ = try set_value(mut vm, this, "TileEntityData", Tag.Compound(parts))
+    }
+}

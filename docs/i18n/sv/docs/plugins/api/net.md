@@ -78,7 +78,7 @@ Returnerar 0 vid framgång.
 
 ## packet_send
 
-Skickar ett paket som pluginen byggt till en anslutning.
+Skickar ett paket som pluginen byggt till en anslutning. I serveromfånget går det ut i ordning med meddelandena, titlarna och menyerna från samma anrop, och från en region eller den globala instansen när nästa tick startar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ Returnerar 0 vid framgång.
 
 ## packet_intercept_for
 
-Slår på eller av en av pluginens uppfångningar av paket till klienten för en anslutning, eller för varje anslutning, även de som ansluter senare, vilket också rensar det som satts för enskilda anslutningar. En uppfångning av paket till klienten börjar påslagen för varje anslutning. Anropat under laddningen, bara för varje anslutning, anger det hur uppfångningen börjar. I ett nätanrop gäller det paketen som skickas efter att anropet returnerat, och på andra ställen från början av nästa tick. Returnerar `bad_handle` för en prenumeration som inte är en av pluginens uppfångningar av paket till klienten eller en nyckel som inte är ett anslutningshandtag, och `stale_handle` för en anslutning som har försvunnit.
+Slår på eller av en av pluginens uppfångningar av paket till klienten för en anslutning, eller för varje anslutning, även de som ansluter senare, vilket också rensar det som satts för enskilda anslutningar. En uppfångning av paket till klienten börjar påslagen för varje anslutning. Anropat under laddningen, bara för varje anslutning, anger det hur uppfångningen börjar. I ett nätanrop gäller det paketen som skickas efter att anropet returnerat, i serveromfånget det som skickas efter det i anropets ordning, och på andra ställen från början av nästa tick. Returnerar `bad_handle` för en prenumeration som inte är en av pluginens uppfångningar av paket till klienten eller en nyckel som inte är ett anslutningshandtag, och `stale_handle` för en anslutning som har försvunnit.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ Returnerar 0 vid framgång.
 
 ## connection_info
 
-Returnerar metadata för `connection` som en namnlös binär NBT-compound med `handle` (Long, den levande anslutningens handtag), `protocol` (Int, klientens protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverns konfigurerade gräns, -1 om avstängd), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, dit klienten anslöt), `typed_host` (String, det spelaren skrev in, som är något annat än `host` när en SRV-post skickade dem vidare; bara klienter från och med 26.4 anger det, och annars är det `host`), `port` (Int), `peer_ip` (String) och `peer_port` (Int).
+Returnerar metadata för `connection` som en namnlös binär NBT-compound med `handle` (Long, den levande anslutningens handtag), `protocol` (Int, klientens protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverns konfigurerade gräns, -1 om avstängd), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, dit klienten anslöt), `typed_host` (String, det spelaren skrev in, som är något annat än `host` när en SRV-post skickade dem vidare; bara klienter från och med 26.4 anger det, och annars är det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) och, sedan 1.27, `transferred` (Byte), om en annan server skickade hit klienten, `brand` (String), vad klienten kallar sig, utelämnat tills den säger det, `channels` (List av String), kanalerna för egna datapaket som klienten har anmält, och `options` (Compound), klientens egna inställningar: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -623,5 +623,136 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
 | `chunk_x` | `i32` | Chunkens X-koordinat, blockets X delat med 16 och avrundat nedåt. |
 | `chunk_z` | `i32` | Chunkens Z-koordinat. |
+
+Returnerar 0 vid framgång.
+
+## channel_open
+
+Öppnar en kanal för egna datapaket i spel, när som helst, när anropet är över. Till skillnad från en från `channel_register` kan hur många plugins som helst ha den öppen. Klienterna får veta om den i `minecraft:register`, både de som är i spelet nu och de som ansluter senare, och det de skickar på den utlöser `client_payload`. En plugin som inaktiveras eller laddas om släpper sina kanaler. `conflict` för en kanal som en plugin registrerade vid inläsningen, `minecraft:register`, `minecraft:unregister` och Velocitys.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.27 | global, server, live | `modded_clients` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `channel` | `str` | Kanalens ID. |
+
+Returnerar 0 vid framgång.
+
+## channel_close
+
+Släpper en kanal som pluginen öppnade med `channel_open`. Klienterna får veta det när ingen plugin har den öppen längre, om inte någon plugin har den öppen med `channel_open_quietly` och `at_join`. Anropet släpper också en kanal från `channel_open_quietly`, och då får ingen klient veta det. En kanal den inte har öppen ändrar ingenting.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.27 | global, server, live | `modded_clients` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `channel` | `str` | Kanalens ID. |
+
+Returnerar 0 vid framgång.
+
+## player_send_payload
+
+Skickar en spelare ett eget datapaket på en kanal som pluginen öppnade med `channel_open`, när anropet är över. Det kastas om klienten inte har anmält kanalen, som `connection_info` säger, eller om pluginen inte har den öppen då.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.27 | region, global, server, live | `modded_clients` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `channel` | `str` | Kanalens ID. |
+| `payload` | `bytes` | Innehållet, upp till 1 MiB. |
+
+Returnerar 0 vid framgång.
+
+## connection_go_on
+
+Släpper en anslutning som den här pluginen håller kvar sedan `connection_configured` eller `login_profile`, när nästa tick startar. Klienten går vidare när ingen annan plugin håller kvar den, och efter `login_profile` får hanteraren som höll kvar den händelsen igen. Gör inget med en anslutning som den här pluginen inte håller kvar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.27 | region, global, net, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Anslutningen. |
+
+Returnerar 0 vid framgång.
+
+## connection_act
+
+Gör något med en anslutning under konfigurationen eller i spel när nästa tick startar, i samma ordning som anropen. `show_dialog` tar `dialog`, ID:t för en som servern har eller en hel dialog, och stänger den öppna utan den. `store_cookie` tar `key` och `value`, en rad på upp till 5120 byte. `ask_cookie` tar `key`, och svaret kommer som `cookie_answer`. `show_links` tar `links`, var och en med en `type` från 0 till 9 eller ett `name`, och en `url`. `report_details` tar `details`, upp till 32 texter efter titel, till klientens kraschrapporter. `transfer` tar `host` och `port`, och utlöser inte `player_transfer`. `disconnect` tar `reason`, en textkomponent, och utlöser inte `player_kick`. `payload` tar `channel`, som pluginen har öppnat med `channel_open`, och `payload`, en rad byte, och kastas om klienten inte har anmält kanalen. `reset_chat` får en klient under konfigurationen att glömma sin signerade chatt. `add_pack` tar `id` för ett resurspaket, ett UUID som fyra heltal, en `url` och eventuellt `hash`, `required` och `prompt`, och vad klienten gör med det kommer som `resource_pack_status`. `remove_pack` tar ett `id`, och tar bort alla paket utan det. `transfer` och `disconnect` behöver också `player_admin`, och `payload` behöver `modded_clients`. Går det ändå inte, till exempel med en dialog som servern inte har, står det i loggen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.27 | region, global, net, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Anslutningen. |
+| `act` | `str` | Vad som ska göras. Ett annat ord är `bad_argument`. |
+| `with` | `bytes` | Det som handlingen tar, en NBT-compound. |
+
+Returnerar 0 vid framgång.
+
+## connection_mods
+
+Ger de moddar som klienten på `connection` säger att den har, som en namnlös binär NBT-lista av compounds med `id` (String) och `properties` (Compound), var och en en String efter ID. Klienter sedan 26.4 skickar dem när konfigurationen börjar. Listan är tom för en klient som inte har skickat några, vilket inte betyder att den inte har några.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.27 | net, region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Anslutningen. |
+
+Resultat: `bytes`. En namnlös binär NBT-lista av compounds.
+
+## channel_open_quietly
+
+Öppnar en kanal som `channel_open`, men klienterna får bara veta om den så som Paper gör det. Ingen får veta när den öppnas eller stängs. Med `at_join` får varje klient veta om den när den ansluter: i en `minecraft:register` direkt efter märkesnamnet i konfigurationen och en direkt efter inloggningen i spel. Det gör Paper för kanalerna som pluginerna där lyssnar på. Utan den får ingen klient veta om den, som för en kanal som en plugin bara skickar på. Ett anrop för en kanal som pluginen redan har öppen, med den ena eller den andra funktionen, ändrar hur klienterna får veta om den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `channel` | `str` | Kanalens ID. |
+| `at_join` | `bool` | Om klienterna får veta om den när de ansluter. |
 
 Returnerar 0 vid framgång.

@@ -48,7 +48,7 @@ Resultat: `str`. Id:t.
 
 ## id_in_tag
 
-Om en registerpost finns i en tagg, så som datapaket definierar den nu. Än så länge bara för block i ett anrop från leverantören `feature`: `unsupported` för allt annat. I ett liveanrop har `live_tag` det som finns i en tagg.
+Om en registerpost är i en tagg, så som datapaketen definierar den nu. Ingen post är i en tagg som inte finns. I ett liveanrop har `live_tag` det som finns i en tagg.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,3 +100,88 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | Blocktillståndets id vid körning. |
 
 Resultat: `str`. Tillståndet, som `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## registry_names
+
+ID:na i ett register, även de från datapaket och plugins, eller ID:na för dess taggar så som datapaketen definierar dem nu. `not_found` om servern inte har registret. Recept har `recipe_names`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 524 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `registry` | `str` | Registret, till exempel `minecraft:enchantment` eller `minecraft:worldgen/biome`. |
+| `tags` | `bool` | Om den ska ge taggarna i stället, utan `#`. |
+
+Resultat: `bytes`. En NBT-lista med strängar, i registrets ordning.
+
+## tag_entries
+
+Posterna i en tagg, så som datapaketen definierar den nu. `not_found` om registret eller taggen inte finns.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `registry` | `str` | Registret den är en tagg i, till exempel `minecraft:item`. |
+| `tag` | `str` | Taggen, till exempel `minecraft:logs`, utan `#`. |
+
+Resultat: `bytes`. En NBT-lista med ID:t för varje, i taggens ordning.
+
+## registry_read
+
+En post i ett register som datapaket definierar, till exempel en förtrollning, en låt eller en målning. Den är densamma tills servern startar om. `not_found` om registret eller posten inte finns, och `unsupported` för en som servern bara har ID:t för: de som spelet definierar i kod, som föremål, och det mesta som världsgenereringen använder. Effekter finns med: `category`, `color` och `instant`, och `attribute_modifiers` på första nivån, så som ett föremål har dem.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `registry` | `str` | Registret, till exempel `minecraft:enchantment`. |
+| `name` | `str` | Postens ID, till exempel `minecraft:sharpness`. |
+
+Resultat: `bytes`. En NBT-sammansättning med fälten som dess fil i ett datapaket har.
+
+## block_table
+
+Alla block med sina tillstånd och egenskaper, att läsa en gång: med dem kan ett tillägg räkna med tillståndsnummer självt. Ett tillstånds nummer är blockets första plus, för varje egenskap, värdets plats gånger hur många tillstånd egenskaperna efter den ger.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 580 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling. Per block, i ID-ordning: `blocks` har namnen, heltalslistorna `first` och `default` det första tillståndet och standardtillståndet, `class` platsen i `classes` för den Java-klass vanilla har för dem, och `starts`, som har en till, var deras egenskaper börjar i heltalslistan `of`. Den har platser i `properties`, en lista med samlingar med `name` och `values`. `states` är hur många tillstånd det finns.
+
+## block_facts
+
+Hur varje blocktillstånd är, var det än står, att läsa en gång.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 581 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling. Per tillstånd: bytelistorna `light`, `map_color` och `sound`, en plats i `sounds`, heltalslistan `shape`, en plats i `shapes`, och heltalslistan `flags`. Per block: `hardness`, `resistance`, `push_reaction` (0 vanligt, 1 förstörs, 2 blockerar, 3 ignoreras, 4 kan bara knuffas), `redstone` (1 ger signal, 2 läses av komparatorer, 3 båda), `reacts` (1 gör något när ett block intill ändras, 2 när det placeras, 3 båda) och `item`. En form är en lista med det lägsta och högsta hörnet för varje låda, sex tal per låda. Flaggorna är 1 fast, 2 kan ersättas, 4 inget att kollidera med, 8 en hel kub att kollidera med, 16 vätska, 32 lava sätter eld på det, 64 leder redstone, 128 slumpmässiga uppdateringar, 256 kan dölja sidor intill sig, 512 har en vätska, 1024 har en blockentitet, 2048 släpper inget utan rätt verktyg, 4096 säger självt om det kväver, och 8192 att det gör det. Från bit 14, sex bitar var: sidorna, ner, upp, norr, söder, väster och öster, som håller uppe något helt, något på mitten, och något styvt.

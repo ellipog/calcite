@@ -78,7 +78,7 @@ int32_t calcite_v1_packet_cancel(uint64_t ctx);
 
 ## packet_send
 
-向连接发送由插件构建的数据包。
+向连接发送由插件构建的数据包。在服务器作用域中，它与同一调用中的消息、标题和菜单按先后顺序发出；在区域或全局实例中，则在下一刻开始时发出。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 ## packet_intercept_for
 
-为单条连接或所有连接启用或禁用插件的一项发往客户端的数据包拦截。为所有连接设置时，也适用于以后建立的连接，并清除逐连接设置。默认对所有连接启用。加载时只能设置所有连接，以指定初始状态。在网络调用中，设置对该调用返回后发送的包生效；其他上下文中从下一刻开始生效。若订阅不是此插件的出站拦截，或键不是连接句柄，返回 `bad_handle`；连接已失效时返回 `stale_handle`。
+为单条连接或所有连接启用或禁用插件的一项发往客户端的数据包拦截。为所有连接设置时，也适用于以后建立的连接，并清除逐连接设置。默认对所有连接启用。加载时只能设置所有连接，以指定初始状态。在网络调用中，设置对该调用返回后发送的包生效；在服务器作用域中，对该调用顺序中在它之后发送的内容生效；其他上下文中从下一刻开始生效。若订阅不是此插件的出站拦截，或键不是连接句柄，返回 `bad_handle`；连接已失效时返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String) 和 `peer_port` (Int)。
+以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)，以及自 1.27 起的 `transferred`（Byte，是否由另一台服务器将客户端转移过来）、`brand`（String，客户端的自称，在其告知之前没有）、`channels`（String 的 List，即客户端声明的自定义数据通道）和 `options`（Compound，即客户端自己的选项：`locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)）。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -623,5 +623,136 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
 | `chunk_x` | `i32` | 区块的 X 坐标，即方块 X 除以 16 并向下取整。 |
 | `chunk_z` | `i32` | 区块的 Z 坐标。 |
+
+成功时返回 0。
+
+## channel_open
+
+随时打开一个游戏阶段的自定义数据通道，在调用结束后生效。与 `channel_register` 的通道不同，任意数量的插件都可以打开它。当前在游戏中的客户端和之后加入的客户端都会通过 `minecraft:register` 得知，它们在该通道上发送的内容会触发 `client_payload`。插件被禁用或重新加载时会释放其通道。对于某个插件在加载时注册的通道、`minecraft:register`、`minecraft:unregister` 以及 Velocity 的通道，返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.27 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `channel` | `str` | 通道的 ID。 |
+
+成功时返回 0。
+
+## channel_close
+
+释放插件用 `channel_open` 打开的通道。没有插件再打开它时会通知客户端，除非有插件用 `channel_open_quietly` 和 `at_join` 打开着它。它也会释放用 `channel_open_quietly` 打开的通道，此时不会通知任何客户端。对于未打开的通道，不作任何更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.27 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `channel` | `str` | 通道的 ID。 |
+
+成功时返回 0。
+
+## player_send_payload
+
+在调用结束后，通过插件用 `channel_open` 打开的通道向玩家发送自定义数据。如果客户端未声明该通道（见 `connection_info`），或届时插件未打开它，则会丢弃。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.27 | region, global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `channel` | `str` | 通道的 ID。 |
+| `payload` | `bytes` | 数据，最大 1 MiB。 |
+
+成功时返回 0。
+
+## connection_go_on
+
+在下一刻开始时，放行此插件自 `connection_configured` 或 `login_profile` 起保持的连接。没有其他插件保持它时，客户端继续；在 `login_profile` 之后，保持它的处理器会再次收到该事件。对此插件未保持的连接不做任何事。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.27 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 连接。 |
+
+成功时返回 0。
+
+## connection_act
+
+在下一刻开始时，按调用顺序对处于配置阶段或游戏阶段的连接执行某个操作。`show_dialog` 接受 `dialog`，即服务器已有对话框的 ID 或完整的对话框；不给出时关闭已打开的对话框。`store_cookie` 接受 `key` 和 `value`，后者是最多 5120 字节的字节数组。`ask_cookie` 接受 `key`，应答以 `cookie_answer` 传来。`show_links` 接受 `links`，每个包含 0 到 9 的 `type` 或 `name`，以及 `url`。`report_details` 接受 `details`，即按标题给出的最多 32 段文本，用于客户端的崩溃报告。`transfer` 接受 `host` 和 `port`，不触发 `player_transfer`。`disconnect` 接受文本组件 `reason`，不触发 `player_kick`。`payload` 接受插件用 `channel_open` 打开的 `channel` 和字节数组 `payload`，客户端未声明该通道时丢弃。`reset_chat` 让处于配置阶段的客户端忘记其签名聊天。`add_pack` 接受资源包的 `id`（用四个整数表示的 UUID）、`url`，以及可选的 `hash`、`required` 和 `prompt`，客户端如何处理它会以 `resource_pack_status` 传来。`remove_pack` 接受 `id`，不给出时移除所有资源包。`transfer` 和 `disconnect` 还需要 `player_admin`，`payload` 需要 `modded_clients`。最终无法完成的操作，例如使用服务器没有的对话框，会记入日志。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.27 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 连接。 |
+| `act` | `str` | 要做什么。其他词返回 `bad_argument`。 |
+| `with` | `bytes` | 该操作接受的内容，一个 NBT compound。 |
+
+成功时返回 0。
+
+## connection_mods
+
+返回 `connection` 的客户端声称安装的模组，格式为无名二进制 NBT 列表，每项是含 `id` (String) 和 `properties`（Compound，按 ID 给出的 String）的 compound。26.4 起的客户端在配置开始时发送。客户端没有发送时列表为空，但这不代表它没有模组。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.27 | net, region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 连接。 |
+
+结果： `bytes`. 由 compound 组成的无名二进制 NBT 列表。
+
+## channel_open_quietly
+
+与 `channel_open` 一样打开通道，但只按 Paper 的方式通知客户端。打开或关闭时不通知任何人。使用 `at_join` 时，每个客户端在加入时会得知该通道：配置阶段紧跟在品牌之后发送一个 `minecraft:register`，游戏阶段紧跟在登录之后再发送一个。Paper 对其插件监听的通道就是这样做的。不使用时不通知任何客户端，与插件只用来发送的通道一样。对插件已用任一函数打开的通道调用时，会更改通知客户端的方式。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `channel` | `str` | 通道的 ID。 |
+| `at_join` | `bool` | 客户端加入时是否得知该通道。 |
 
 成功时返回 0。

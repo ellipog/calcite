@@ -1,0 +1,345 @@
+module jrt.unsafe_data
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.arrivals.{why}
+import jrt.classes.{ENCHANTMENT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NO_SUCH_ELEMENT_EXCEPTION, NULL_POINTER_EXCEPTION, NUMBER_FORMAT_EXCEPTION, RUNTIME_EXCEPTION}
+import jrt.codec_words.{WHOLE_NUMBERS, unknown_in}
+import jrt.component_events.{hover_item}
+import jrt.component_names.{component_ids}
+import jrt.enchants.{OLD_NAMES, new_name}
+import jrt.entities.{is_valid, kind_of, uuid_of}
+import jrt.entity_links.{riders}
+import jrt.enums_bukkit.{constant_name}
+import jrt.game.{need_there}
+import jrt.item_data.{DATA_VERSION, bytes_in, fields_of, is_item, of_fields, packed_array, unpacked_nbt, updated, whole_item}
+import jrt.object.{text_of}
+import jrt.players.{entity_ref}
+import jrt.registries.{access_registry, registry_get}
+import jrt.slots.{new_server_item, stack_of}
+import jrt.snapshots.{unborn_as, whole}
+import jrt.stack.{Stack, compound, whole as whole_key}
+import jrt.text_tags.{is_free, json_of, part_tag}
+import jrt.throwable.{caused_by}
+import jrt.traits.{is_persistent}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+// Entities and items as data through `Bukkit.getUnsafe()`, as recorded from Paper 26.4.1. Bytes are packed
+// NBT with the version of Minecraft's data in it, and one from an older version is brought up to this one's.
+
+/// What Minecraft never saves by itself, beside players.
+const UNSAVED: [str; 3] = ["minecraft:fishing_bobber", "minecraft:leash_knot", "minecraft:lightning_bolt"]
+const PLAYER: str = "minecraft:player"
+/// How many of an item there can be in one.
+const MOST: i32 = 99
+
+// Entities.
+
+// What's to be saved though it wouldn't be, by the flags' names.
+struct Also {
+    force: bool = false
+    misc: bool = false
+    passengers: bool = false
+    player: bool = false
+}
+
+//@ org/bukkit/UnsafeValues.serializeEntity(Lorg/bukkit/entity/Entity;)[B
+pub fn serialize_entity(vm: mut Vm, _this: Ref, entity: Ref) -> Ref ! Thrown {
+    return try packed_entity(mut vm, entity, Also())
+}
+
+//@ org/bukkit/UnsafeValues.serializeEntity(Lorg/bukkit/entity/Entity;[Lio/papermc/paper/entity/EntitySerializationFlag;)[B
+pub fn serialize_entity_as(vm: mut Vm, _this: Ref, entity: Ref, flags: Ref) -> Ref ! Thrown {
+    try need_there(mut vm, flags, "Cannot read the array length because \"elements\" is null")
+    var also = Also()
+    for i in 0..try vm.array_length(flags) {
+        let flag = try vm.load_r(flags, i)
+        match if flag == NULL { String() } else { try constant_name(vm, flag) } {
+            "FORCE" => also.force = true,
+            "MISC" => also.misc = true,
+            "PASSENGERS" => also.passengers = true,
+            "PLAYER" => also.player = true,
+            _ => {},
+        }
+    }
+    return try packed_entity(mut vm, entity, also)
+}
+
+fn packed_entity(vm: mut Vm, entity: Ref, also: Also) -> Ref ! Thrown {
+    try need_there(mut vm, entity, "null cannot be serialized")
+    if let refused = try refusal(mut vm, entity, also) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, refused)
+    }
+    let all = try saved(mut vm, entity, also)
+    return packed_array(mut vm, all)
+}
+
+// Why an entity isn't saved, if it isn't.
+fn refusal(vm: mut Vm, entity: Ref, also: Also) -> String? ! Thrown {
+    let kind = try kind_of(mut vm, entity)
+    let id = try uuid_of(vm, entity)
+    let named = "{kind.trim_prefix("minecraft:")}({id.text()})"
+    if not also.force and not ((try is_valid(mut vm, entity)) and (try is_persistent(mut vm, entity))) {
+        return some("Cannot serialize invalid or non-persistent entity {named} without the FORCE flag")
+    }
+    if kind == PLAYER and not also.player {
+        return some("Cannot serialize {named} without the PLAYER flag")
+    }
+    if UNSAVED.any(|k| k == kind) and not also.misc {
+        return some("Cannot serialize misc non-saveable entity {named} without the MISC flag")
+    }
+    return none
+}
+
+// All it saves, and with it those who ride it, but for those who aren't to be saved.
+fn saved(vm: mut Vm, entity: Ref, also: Also) -> Tag ! Thrown {
+    var all = compound(some(try whole(mut vm, entity)))
+    _ = all.remove("Passengers")
+    let word = try why(mut vm, entity)
+    all.insert("Paper.SpawnReason", Tag.String(word.to_upper_root()))
+    if also.passengers {
+        var on: List<Tag> = []
+        for rider in try riders(mut vm, entity) {
+            if (try refusal(mut vm, rider, also)) == none {
+                on.push(try saved(mut vm, rider, also))
+            }
+        }
+        if not on.is_empty() {
+            all.insert("Passengers", Tag.List(on))
+        }
+    }
+    return Tag.Compound(all)
+}
+
+//@ org/bukkit/UnsafeValues.deserializeEntity([BLorg/bukkit/World;)Lorg/bukkit/entity/Entity;
+pub fn deserialize_entity(vm: mut Vm, this: Ref, bytes: Ref, world: Ref) -> Ref ! Thrown {
+    return try deserialize_entity_as(mut vm, this, bytes, world, false, false)
+}
+
+//@ org/bukkit/UnsafeValues.deserializeEntity([BLorg/bukkit/World;Z)Lorg/bukkit/entity/Entity;
+pub fn deserialize_entity_named(vm: mut Vm, this: Ref, bytes: Ref, world: Ref, keeps_id: bool) -> Ref ! Thrown {
+    return try deserialize_entity_as(mut vm, this, bytes, world, keeps_id, false)
+}
+
+/// One that's in no world until `spawnAt`.
+//@ org/bukkit/UnsafeValues.deserializeEntity([BLorg/bukkit/World;ZZ)Lorg/bukkit/entity/Entity;
+pub fn deserialize_entity_as(vm: mut Vm, _this: Ref, bytes: Ref, world: Ref, keeps_id: bool, with_riders: bool) -> Ref ! Thrown {
+    try need_there(mut vm, bytes, "null cannot be deserialized")
+    if (try bytes_in(vm, bytes)).is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot deserialize empty data")
+    }
+    var root = match unpacked_nbt(mut vm, bytes) {
+        ok(m) => m,
+        err(thrown) => {
+            if thrown.passes() {
+                fail thrown
+            }
+            let cause = vm.caught(thrown)
+            fail Thrown.Ex(try caused_by(mut vm, RUNTIME_EXCEPTION, cause))
+        },
+    }
+    try need_there(mut vm, world, "Cannot invoke \"org.bukkit.craftbukkit.CraftWorld.getHandle()\" because \"world\" is null")
+    let name = try id_of(vm, world)
+    var tag = Tag.Compound(root.copy())
+    if let Int(version) = root.remove("DataVersion") ?? Tag.End {
+        tag = Tag.Compound(root.copy())
+        if version < DATA_VERSION {
+            tag = vm.host.bags.upgrade_piece("entity", tag, version) ?? tag
+        }
+    }
+    let kind = (tag.get("id") ?? Tag.End).as_str() ?? ""
+    if kind != PLAYER {
+        if let id = unborn_as(mut vm, name, tag, keeps_id, with_riders) {
+            return entity_ref(mut vm, id)
+        }
+    }
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "An ID was not found for the data. Did you downgrade?")
+}
+
+// Items.
+
+//@ org/bukkit/UnsafeValues.serializeItemAsJson(Lorg/bukkit/inventory/ItemStack;)Lcom/google/gson/JsonObject;
+pub fn item_as_json(vm: mut Vm, _this: Ref, item: Ref) -> Ref ! Thrown {
+    try need_there(mut vm, item, "Cannot serialize empty ItemStack")
+    let s = try stack_of(vm, item)
+    if s.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot serialize empty ItemStack")
+    }
+    if s.count > MOST {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Value must be within range [1;{MOST}]: {s.count}")
+    }
+    var out: LinkedMap<String, Json> = LinkedMap()
+    out.insert("id", Json.Str(s.id.copy()))
+    out.insert("count", Json.Int(i64(s.count)))
+    if not s.parts.is_empty() {
+        var parts: LinkedMap<String, Json> = LinkedMap()
+        for (name, part) in s.parts {
+            parts.insert(name.copy(), if is_free(name) { Json.Str("{part}") } else { json_of(part, name) })
+        }
+        out.insert("components", Json.Object(parts))
+    }
+    out.insert("DataVersion", Json.Int(i64(DATA_VERSION)))
+    let text = vm.new_text("{Json.Object(out)}")
+    return try (vm.hooks.parse_json)(mut vm, text)
+}
+
+//@ org/bukkit/UnsafeValues.deserializeItemFromJson(Lcom/google/gson/JsonObject;)Lorg/bukkit/inventory/ItemStack;
+pub fn item_from_json(vm: mut Vm, _this: Ref, json: Ref) -> Ref ! Thrown {
+    try need_there(mut vm, json, "null cannot be deserialized")
+    let words = try text_of(mut vm, json)
+    let ok(Object(fields)) = parse(words) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not a map")
+    let version = try version_in(mut vm, fields)
+    if version >= DATA_VERSION {
+        if let Str(text) = fields.find("count") {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not a number: \"{text}\"")
+        }
+        if not fields.contains("id") {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No key id in MapLike[{words}]")
+        }
+    }
+    var parts: LinkedMap<String, Tag> = LinkedMap()
+    var root: LinkedMap<String, Tag> = LinkedMap()
+    for (key, held) in fields {
+        if let Object(all) = held {
+            if key == "components" {
+                if version >= DATA_VERSION {
+                    try know_all(mut vm, all)
+                }
+                for (name, value) in all {
+                    parts.insert(full(name), part_tag(full(name), "{value}"))
+                }
+                continue
+            }
+        }
+        root.insert(key.copy(), part_tag(key, "{held}"))
+    }
+    if not parts.is_empty() {
+        root.insert("components", Tag.Compound(parts))
+    }
+    root.insert("DataVersion", Tag.Int(version))
+    return try item_of_tags(mut vm, root, ILLEGAL_ARGUMENT_EXCEPTION)
+}
+
+/// The item in this data, which is brought to today's version first. What's wrong with it fails as `class`.
+pub fn item_of_tags(vm: mut Vm, root: LinkedMap<String, Tag>, class: i32) -> Ref ! Thrown {
+    let s = updated(vm, root)
+    if s.is_air() {
+        fail vm.raise(class, "Item must not be minecraft:air")
+    }
+    if not is_item(mut vm, s.id) {
+        fail vm.raise(class, unknown_in("item", s.id))
+    }
+    if s.count < 1 or s.count > MOST {
+        fail vm.raise(class, "Value must be within range [1;{MOST}]: {s.count}")
+    }
+    return whole_item(mut vm, s)
+}
+
+// The version an item in JSON is of, which may be written as text.
+fn version_in(vm: mut Vm, fields: LinkedMap<String, Json>) -> i32 ! Thrown {
+    if let Int(n) = fields.find("DataVersion") {
+        return i32.wrap(n)
+    }
+    if let Str(text) = fields.find("DataVersion") {
+        let n = i32.parse(text) else fail vm.raise(NUMBER_FORMAT_EXCEPTION, "For input string: \"{text}\"")
+        return n
+    }
+    fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"com.google.gson.JsonElement.getAsInt()\" because the return value of \"com.google.gson.JsonObject.get(String)\" is null")
+}
+
+// A component's name with `minecraft:` where it has no other, after the `!` of one that's gone.
+fn full(name: String) -> String {
+    return if name.starts_with("!") { "!{whole_key(name[1..])}" } else { whole_key(name) }
+}
+
+// Refuses components there's no such thing as, and text where a number has to be.
+fn know_all(vm: mut Vm, all: LinkedMap<String, Json>) ! Thrown {
+    let known = component_ids()
+    var wrong: LinkedMap<String, Json> = LinkedMap()
+    var first = String()
+    for (name, value) in all {
+        if not known.contains(full(name).trim_prefix("!")) {
+            if wrong.is_empty() {
+                first = "No component with type: '{full(name)}'"
+            }
+            wrong.insert(name.copy(), value.copy())
+        } else if let Str(text) = value {
+            if WHOLE_NUMBERS[..].any(|n| full(name) == "minecraft:{n}") {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not a number: \"{text}\" missed input: \{{Json.Str(name.copy())}:{value}\}")
+            }
+        }
+    }
+    if not wrong.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{first}; {first} missed input: {Json.Object(wrong)}")
+    }
+}
+
+/// The item a hover shows.
+//@ org/bukkit/UnsafeValues.deserializeItemHover(Lnet/kyori/adventure/text/event/HoverEvent$ShowItem;)Lorg/bukkit/inventory/ItemStack;
+pub fn item_of_hover(vm: mut Vm, _this: Ref, shown: Ref) -> Ref ! Thrown {
+    try need_there(mut vm, shown, "value")
+    let its = try hover_item(mut vm, shown)
+    if not is_item(mut vm, its.id) {
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "No value present")
+    }
+    var s = Stack.new(its.id, its.count)
+    if s.is_empty() {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Item must be non-empty")
+    }
+    if s.count > MOST {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Value must be within range [1;{MOST}]: {s.count}")
+    }
+    for (name, json) in its.components {
+        s.parts.insert(full(name), part_tag(full(name), json))
+    }
+    return whole_item(mut vm, s)
+}
+
+const FIELDS: [str; 5] = ["DataVersion", "id", "count", "components", "schema_version"]
+
+/// The item of a map that `ItemStack.serialize` made, and of none from before that.
+//@ org/bukkit/UnsafeValues.deserializeStack(Ljava/util/Map;)Lorg/bukkit/inventory/ItemStack;
+pub fn item_of_map(vm: mut Vm, _this: Ref, map: Ref) -> Ref ! Thrown {
+    try need_there(mut vm, map, "Cannot invoke \"java.util.Map.getOrDefault(Object, Object)\" because \"args\" is null")
+    let fields = try fields_of(mut vm, map)
+    for (name, _) in fields {
+        if not FIELDS[..].any(|known| name == known) {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Unexpected value: {name}")
+        }
+    }
+    return if fields.contains("id") { try of_fields(mut vm, fields) } else { new_server_item(mut vm, Stack()) }
+}
+
+// Things by their names.
+
+/// The name a constant of a class has today, an enchantment's in capitals: only theirs was another once.
+//@ org/bukkit/UnsafeValues.get(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/String;
+pub fn todays_name(vm: mut Vm, _this: Ref, class: Ref, name: Ref) -> Ref ! Thrown {
+    if name == NULL or class == NULL or vm.peek_i(class, 0) != ENCHANTMENT {
+        return name
+    }
+    let now = new_name(OLD_NAMES, (try vm.text(name)).to_upper_root())
+    return vm.new_text(now)
+}
+
+/// What a registry has by a key, or null.
+//@ org/bukkit/UnsafeValues.get(Lio/papermc/paper/registry/RegistryKey;Lorg/bukkit/NamespacedKey;)Lorg/bukkit/Keyed;
+pub fn registered(vm: mut Vm, _this: Ref, registry: Ref, key: Ref) -> Ref ! Thrown {
+    let all = try access_registry(mut vm, NULL, registry)
+    return try registry_get(mut vm, all, key)
+}
+
+/// A class of a plugin's as it's to be loaded. Here it's converted by then, so it stays as it is.
+//@ org/bukkit/UnsafeValues.processClass(Lorg/bukkit/plugin/PluginDescriptionFile;Ljava/lang/String;[B)[B
+pub fn processed(_this: Ref, _plugin: Ref, _path: Ref, class: Ref) -> Ref {
+    return class
+}
+
+/// Whether a plugin is from before 1.13, which Paper no longer tells apart.
+//@ org/bukkit/UnsafeValues.isLegacyPlugin(Lorg/bukkit/plugin/Plugin;)Z
+pub fn is_legacy(vm: mut Vm, plugin: Ref) -> bool ! Thrown {
+    try need_there(mut vm, plugin, "Cannot invoke \"org.bukkit.plugin.Plugin.getDescription()\" because \"plugin\" is null")
+    return false
+}

@@ -1,0 +1,1136 @@
+/// Every instruction of Java's, converted by `tools/jar2calcite.calx` and run natively and as
+/// WebAssembly (CAL-2839). What each has to print is what Java's specification says, worked out by
+/// hand where it's more than a sum. It's one plugin, so it takes one build of each kind, and the test
+/// checks that no instruction is left out.
+module test.plugin_java_instructions
+
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.java_class.{instruction_names}
+import test.support.java_probes.{build_converter, read_plugins, run_plugins}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const CONSTANTS: str = #"
+probe constants
+aconst_null
+show Ljava/lang/Object;
+iconst_m1
+show I
+iconst_0
+show I
+iconst_1
+show I
+iconst_2
+show I
+iconst_3
+show I
+iconst_4
+show I
+iconst_5
+show I
+lconst_0
+show J
+lconst_1
+show J
+fconst_0
+show F
+fconst_1
+show F
+fconst_2
+show F
+dconst_0
+show D
+dconst_1
+show D
+bipush -128
+show I
+sipush -32768
+show I
+nop
+want null
+want -1
+want 0
+want 1
+want 2
+want 3
+want 4
+want 5
+want 0
+want 1
+want 0.0
+want 1.0
+want 2.0
+want 0.0
+want 1.0
+want -128
+want -32768
+
+probe pool
+ldc int 2147483647
+show I
+ldc_w int -2147483648
+show I
+ldc_w float 0.1
+show F
+ldc_w float 3.4028235E38
+show F
+ldc_w float-bits 2143289344
+show F
+ldc2_w long -9223372036854775808
+show J
+ldc2_w double 4.9E-324
+show D
+ldc2_w double-bits 9218868437227405312
+show D
+ldc_w text "a "quoted" {word}, æ, 日本 and a \ line%0Abreak
+say
+ldc_w class java/lang/String
+show Ljava/lang/Object;
+ldc_w class java/util/List
+show Ljava/lang/Object;
+want 2147483647
+want -2147483648
+want 0.1
+want 3.4028235E38
+want NaN
+want -9223372036854775808
+want 4.9E-324
+want Infinity
+want a "quoted" {word}, æ, 日本 and a \ line
+want class java.lang.String
+want interface java.util.List
+"#
+
+const ARRAYS: str = #"
+probe array_kinds
+iconst_2
+newarray boolean
+dup
+iconst_1
+iconst_1
+bastore
+iconst_1
+baload
+show Z
+iconst_2
+newarray byte
+dup
+iconst_0
+sipush 300
+bastore
+iconst_0
+baload
+show I
+iconst_2
+newarray char
+dup
+iconst_0
+iconst_m1
+castore
+iconst_0
+caload
+show I
+iconst_2
+newarray short
+dup
+iconst_0
+ldc_w int 70000
+sastore
+iconst_0
+saload
+show I
+iconst_2
+newarray int
+dup
+iconst_0
+bipush 7
+iastore
+iconst_0
+iaload
+show I
+iconst_2
+newarray long
+dup
+iconst_0
+ldc2_w long 5000000000
+lastore
+iconst_0
+laload
+show J
+iconst_2
+newarray float
+dup
+iconst_0
+ldc_w float 1.5
+fastore
+iconst_0
+faload
+show F
+iconst_2
+newarray double
+dup
+iconst_0
+ldc2_w double 2.5
+dastore
+iconst_0
+daload
+show D
+iconst_2
+anewarray java/lang/String
+dup
+iconst_1
+ldc_w text "last
+aastore
+dup
+iconst_1
+aaload
+say
+dup
+iconst_0
+aaload
+show Ljava/lang/Object;
+arraylength
+show I
+want true
+want 44
+want 65535
+want 4464
+want 7
+want 5000000000
+want 1.5
+want 2.5
+want last
+want null
+want 2
+
+probe nested_arrays
+iconst_2
+iconst_3
+multianewarray [[I 2
+dup
+arraylength
+show I
+dup
+iconst_1
+aaload
+arraylength
+show I
+iconst_1
+aaload
+iconst_2
+bipush 9
+iastore
+iconst_2
+iconst_3
+multianewarray [[[J 2
+iconst_0
+aaload
+iconst_0
+aaload
+show Ljava/lang/Object;
+want 2
+want 3
+want null
+
+probe array_past_its_end
+iconst_2
+newarray int
+iconst_5
+iaload
+show I
+want java.lang.ArrayIndexOutOfBoundsException: Index 5 out of bounds for length 2
+
+probe array_below_zero
+iconst_2
+newarray int
+iconst_m1
+iconst_0
+iastore
+want java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds for length 2
+
+probe array_of_less_than_nothing
+iconst_m1
+newarray int
+pop
+want java.lang.NegativeArraySizeException: -1
+"#
+
+// What's left on the stack is shown from the top.
+const STACK: str = #"
+probe stack_one_place
+iconst_1
+iconst_2
+pop
+show I
+iconst_1
+iconst_2
+iconst_3
+pop2
+show I
+iconst_1
+lconst_1
+pop2
+show I
+iconst_4
+dup
+show I
+show I
+iconst_1
+iconst_2
+swap
+show I
+show I
+want 1
+want 1
+want 1
+want 4
+want 4
+want 1
+want 2
+
+probe stack_dup_x1
+iconst_1
+iconst_2
+dup_x1
+show I
+show I
+show I
+want 2
+want 1
+want 2
+
+probe stack_dup_x2
+iconst_1
+iconst_2
+iconst_3
+dup_x2
+show I
+show I
+show I
+show I
+ldc2_w long 7
+iconst_3
+dup_x2
+show I
+show J
+show I
+want 3
+want 2
+want 1
+want 3
+want 3
+want 7
+want 3
+
+probe stack_dup2
+iconst_1
+iconst_2
+dup2
+show I
+show I
+show I
+show I
+ldc2_w double 7.5
+dup2
+show D
+show D
+want 2
+want 1
+want 2
+want 1
+want 7.5
+want 7.5
+
+probe stack_dup2_x1
+iconst_1
+iconst_2
+iconst_3
+dup2_x1
+show I
+show I
+show I
+show I
+show I
+iconst_1
+ldc2_w long 7
+dup2_x1
+show J
+show I
+show J
+want 3
+want 2
+want 1
+want 3
+want 2
+want 7
+want 1
+want 7
+
+probe stack_dup2_x2
+iconst_1
+iconst_2
+iconst_3
+iconst_4
+dup2_x2
+show I
+show I
+show I
+show I
+show I
+show I
+iconst_1
+iconst_2
+ldc2_w long 7
+dup2_x2
+show J
+show I
+show I
+show J
+ldc2_w long 7
+iconst_1
+iconst_2
+dup2_x2
+show I
+show I
+show J
+show I
+show I
+ldc2_w long 7
+ldc2_w long 8
+dup2_x2
+show J
+show J
+show J
+want 4
+want 3
+want 2
+want 1
+want 4
+want 3
+want 7
+want 2
+want 1
+want 7
+want 2
+want 1
+want 7
+want 2
+want 1
+want 8
+want 7
+want 8
+
+probe stack_keeps_a_local_as_it_was
+iconst_5
+istore_0
+iload_0
+iinc 0 1
+iload_0
+show I
+show I
+want 6
+want 5
+"#
+
+const SWITCHES: str = #"
+probe table_switch
+iconst_0
+istore_0
+label again
+iload_0
+tableswitch 1 other one two one
+label one
+ldc_w text "one or three
+say
+goto next
+label two
+ldc_w text "two
+say
+goto next
+label other
+ldc_w text "other
+say
+label next
+iinc 0 1
+iload_0
+iconst_5
+if_icmplt again
+want other
+want one or three
+want two
+want one or three
+want other
+
+probe lookup_switch
+iconst_m1
+istore_0
+label start
+iload_0
+lookupswitch other -2147483648:low -1:minus 2147483647:high
+label minus
+ldc_w text "minus
+say
+ldc_w int 2147483647
+istore_0
+goto start
+label high
+ldc_w text "high
+say
+ldc_w int -2147483648
+istore_0
+goto start
+label low
+ldc_w text "low
+say
+iconst_4
+istore_0
+goto_w start
+label other
+ldc_w text "other
+say
+want minus
+want high
+want low
+want other
+"#
+
+const OBJECTS: str = #"
+probe fields
+getstatic probe/Main.count I
+show I
+bipush 6
+putstatic probe/Main.count I
+getstatic probe/Main.count I
+show I
+getstatic probe/Main.BIG J
+show J
+getstatic probe/Main.HALF D
+show D
+getstatic probe/Main.THIRD F
+show F
+getstatic probe/Main.WORD Ljava/lang/String;
+say
+new probe/Child
+dup
+invokespecial probe/Child.<init> ()V
+astore_0
+aload_0
+getfield probe/Child.name Ljava/lang/String;
+say
+aload_0
+ldc2_w long 9000000000
+putfield probe/Child.size J
+aload_0
+getfield probe/Child.size J
+show J
+aload_0
+getfield probe/Child.on Z
+show Z
+aload_0
+getfield probe/Child.ratio D
+show D
+want 0
+want 6
+want 5000000000
+want 0.5
+want 0.25
+want constant
+want parent's
+want 9000000000
+want false
+want 0.0
+
+probe field_of_null
+aconst_null
+checkcast probe/Child
+getfield probe/Child.size J
+show J
+want thrown NullPointerException
+
+probe calls
+iconst_2
+ldc2_w long 40
+ldc2_w double 0.5
+ldc_w text "s
+invokestatic probe/Main.mixed (IJDLjava/lang/String;)Ljava/lang/String;
+say
+new probe/Child
+dup
+invokespecial probe/Child.<init> ()V
+astore_0
+aload_0
+invokevirtual probe/Parent.greet ()Ljava/lang/String;
+say
+aload_0
+invokevirtual probe/Child.above ()Ljava/lang/String;
+say
+aload_0
+invokeinterface probe/Named.name ()Ljava/lang/String;
+say
+aload_0
+invokeinterface probe/Named.shout ()Ljava/lang/String;
+say
+invokestatic probe/Named.of ()Ljava/lang/String; interface
+say
+aload_0
+invokevirtual probe/Child.secret ()Ljava/lang/String;
+say
+want 42.5s
+want child
+want parent
+want a child
+want a child!
+want from an interface
+want private
+
+probe call_on_null
+aconst_null
+checkcast probe/Parent
+invokevirtual probe/Parent.greet ()Ljava/lang/String;
+say
+want thrown NullPointerException
+
+probe casts
+ldc_w text "text
+astore_0
+aload_0
+instanceof java/lang/String
+show I
+aload_0
+instanceof java/lang/CharSequence
+show I
+aload_0
+instanceof java/lang/Integer
+show I
+aconst_null
+instanceof java/lang/String
+show I
+aload_0
+checkcast java/lang/CharSequence
+show Ljava/lang/Object;
+aconst_null
+checkcast java/lang/Integer
+show Ljava/lang/Object;
+label from
+aload_0
+checkcast java/lang/Integer
+pop
+label to
+ldc_w text "went through
+say
+goto done
+label failed
+pop
+ldc_w text "a string isn't a number
+say
+label done
+catch from to failed java/lang/ClassCastException
+want 1
+want 1
+want 0
+want 0
+want text
+want null
+want a string isn't a number
+
+probe locks
+ldc_w text "x
+dup
+monitorenter
+monitorexit
+ldc_w text "unlocked
+say
+aconst_null
+monitorenter
+want unlocked
+want thrown NullPointerException
+"#
+
+const EXCEPTIONS: str = #"
+probe throwing
+label from
+new java/lang/IllegalStateException
+dup
+ldc_w text "why
+invokespecial java/lang/IllegalStateException.<init> (Ljava/lang/String;)V
+athrow
+label to
+label number
+pop
+ldc_w text "the wrong handler
+say
+goto done
+label state
+invokevirtual java/lang/IllegalStateException.getMessage ()Ljava/lang/String;
+say
+label done
+aconst_null
+athrow
+catch from to number java/lang/ArithmeticException
+catch from to state java/lang/RuntimeException
+catch from to number java/lang/Exception
+want why
+want thrown NullPointerException
+
+probe finally_runs
+label from
+iconst_1
+iconst_0
+idiv
+show I
+label to
+goto done
+label caught
+invokevirtual java/lang/ArithmeticException.getMessage ()Ljava/lang/String;
+say
+label caught_to
+goto done
+label finally
+astore_0
+ldc_w text "finally
+say
+aload_0
+athrow
+label done
+label again
+ldc2_w long 1
+lconst_0
+lrem
+show J
+label again_to
+goto end
+label last
+astore_0
+ldc_w text "finally again
+say
+aload_0
+athrow
+label end
+catch from to caught java/lang/ArithmeticException
+catch from caught_to finally any
+catch again again_to last any
+want / by zero
+want finally again
+want java.lang.ArithmeticException: / by zero
+
+probe thrown_in_a_handler
+label from
+aconst_null
+athrow
+label to
+label handler
+pop
+new java/lang/IllegalArgumentException
+dup
+ldc_w text "from the handler
+invokespecial java/lang/IllegalArgumentException.<init> (Ljava/lang/String;)V
+athrow
+label handler_to
+label outer
+invokevirtual java/lang/IllegalArgumentException.getMessage ()Ljava/lang/String;
+say
+catch from to handler java/lang/NullPointerException
+catch from handler_to outer java/lang/IllegalArgumentException
+want from the handler
+
+probe thrown_through_a_call
+label from
+iconst_3
+invokestatic probe/Main.falls (I)V
+label to
+goto done
+label caught
+invokevirtual java/lang/IllegalStateException.getMessage ()Ljava/lang/String;
+say
+label done
+catch from to caught java/lang/IllegalStateException
+want fell
+"#
+
+const DYNAMIC: str = #"
+probe lambdas
+bipush 10
+ldc_w text "-
+lambda java/util/function/IntFunction.apply (ILjava/lang/String;) (I)Ljava/lang/Object; static probe/Main.joined (ILjava/lang/String;I)Ljava/lang/String; (I)Ljava/lang/String;
+iconst_5
+invokeinterface java/util/function/IntFunction.apply (I)Ljava/lang/Object;
+show Ljava/lang/Object;
+lambda java/util/function/Function.apply () (Ljava/lang/Object;)Ljava/lang/Object; virtual java/lang/String.length ()I (Ljava/lang/String;)Ljava/lang/Integer;
+ldc_w text "four
+invokeinterface java/util/function/Function.apply (Ljava/lang/Object;)Ljava/lang/Object;
+show Ljava/lang/Object;
+ldc_w text "bound
+lambda java/util/function/Supplier.get (Ljava/lang/String;) ()Ljava/lang/Object; virtual java/lang/String.toUpperCase ()Ljava/lang/String; ()Ljava/lang/String;
+invokeinterface java/util/function/Supplier.get ()Ljava/lang/Object;
+show Ljava/lang/Object;
+lambda java/util/function/Supplier.get () ()Ljava/lang/Object; new probe/Child.<init> ()V ()Lprobe/Child;
+invokeinterface java/util/function/Supplier.get ()Ljava/lang/Object;
+checkcast probe/Named
+lambda java/util/function/Supplier.get (Lprobe/Named;) ()Ljava/lang/Object; interface probe/Named.name ()Ljava/lang/String; ()Ljava/lang/String;
+invokeinterface java/util/function/Supplier.get ()Ljava/lang/Object;
+show Ljava/lang/Object;
+getstatic probe/Main.me Lprobe/Main;
+lambda java/lang/Runnable.run (Lprobe/Main;) ()V special probe/Main.hidden ()V ()V
+invokeinterface java/lang/Runnable.run ()V
+want 15-
+want 4
+want BOUND
+want a child
+want hidden
+
+probe string_joins
+iconst_1
+iconst_1
+bipush 65
+bipush 7
+ldc2_w long 8
+ldc_w float 1.5
+ldc2_w double 2.0
+ldc_w text "s
+aconst_null
+concat (ZICBJFDLjava/lang/String;Ljava/lang/Object;)Ljava/lang/String; "@,@,@,@,@,@,@,@,@ {braces} "quotes"
+say
+iconst_3
+concat (I)Ljava/lang/String; text:first int:9 "^-@-^
+say
+invokedynamic makeConcat ()Ljava/lang/String; static java/lang/invoke/StringConcatFactory.makeConcat (Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+invokevirtual java/lang/String.length ()I
+show I
+want true,1,A,7,8,1.5,2.0,s,null {braces} "quotes"
+want first-3-9
+want 0
+"#
+
+const CLASSES: str = #"
+class probe/Named flags public interface abstract
+method name ()Ljava/lang/String; public abstract
+end
+method shout ()Ljava/lang/String; public
+aload_0
+invokeinterface probe/Named.name ()Ljava/lang/String;
+ldc text "!
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+method of ()Ljava/lang/String; public static
+ldc text "from an interface
+areturn
+end
+endclass
+class probe/Parent
+field name Ljava/lang/String; protected
+field size J
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+aload_0
+ldc text "parent's
+putfield probe/Parent.name Ljava/lang/String;
+return
+end
+method greet ()Ljava/lang/String; public
+ldc text "parent
+areturn
+end
+endclass
+class probe/Child extends probe/Parent implements probe/Named
+field on Z
+field ratio D
+method <init> ()V public
+aload_0
+invokespecial probe/Parent.<init> ()V
+return
+end
+method greet ()Ljava/lang/String; public
+ldc text "child
+areturn
+end
+method above ()Ljava/lang/String; public
+aload_0
+invokespecial probe/Parent.greet ()Ljava/lang/String;
+areturn
+end
+method name ()Ljava/lang/String; public
+ldc text "a child
+areturn
+end
+method secret ()Ljava/lang/String; private
+ldc text "private
+areturn
+end
+endclass
+main
+field count I static
+field BIG J static final = long 5000000000
+field HALF D static final = double 0.5
+field THIRD F static final = float 0.25
+field WORD Ljava/lang/String; static final = text "constant
+method hidden ()V private
+ldc text "hidden
+invokestatic probe/Main.say (Ljava/lang/String;)V
+return
+end
+method joined (ILjava/lang/String;I)Ljava/lang/String; static
+iload_0
+iload_2
+iadd
+aload_1
+concat (ILjava/lang/String;)Ljava/lang/String; "@@
+areturn
+end
+method mixed (IJDLjava/lang/String;)Ljava/lang/String; static
+iload_0
+i2l
+lload_1
+ladd
+l2d
+dload_3
+dadd
+aload 5
+concat (DLjava/lang/String;)Ljava/lang/String; "@@
+areturn
+end
+method falls (I)V static
+iload_0
+ifne deeper
+new java/lang/IllegalStateException
+dup
+ldc text "fell
+invokespecial java/lang/IllegalStateException.<init> (Ljava/lang/String;)V
+athrow
+label deeper
+iload_0
+iconst_1
+isub
+invokestatic probe/Main.falls (I)V
+return
+end
+method give_long ()J static
+ldc2_w long 12
+lreturn
+end
+method give_float ()F static
+fconst_2
+freturn
+end
+method give_double ()D static
+dconst_1
+dreturn
+end
+method give_int ()I static
+iconst_3
+ireturn
+end
+endmain
+probe results
+invokestatic probe/Main.give_int ()I
+show I
+invokestatic probe/Main.give_long ()J
+show J
+invokestatic probe/Main.give_float ()F
+show F
+invokestatic probe/Main.give_double ()D
+show D
+want 3
+want 12
+want 2.0
+want 1.0
+"#
+
+/// Values put in a local first, so that they're worked out as the plugin runs and not before.
+fn one_table() -> List<(str, str, str, str)> {
+    return [
+        ("ineg", "int 5", "I", "-5"),
+        ("ineg", "int -2147483648", "I", "-2147483648"),
+        ("lneg", "long -9223372036854775808", "J", "-9223372036854775808"),
+        ("fneg", "float 0.0", "F", "-0.0"),
+        ("dneg", "double 1.5", "D", "-1.5"),
+        ("i2l", "int -1", "J", "-1"),
+        ("i2f", "int 16777217", "F", "1.6777216E7"),
+        ("i2d", "int -3", "D", "-3.0"),
+        ("i2b", "int 200", "I", "-56"),
+        ("i2c", "int -1", "I", "65535"),
+        ("i2s", "int 40000", "I", "-25536"),
+        ("l2i", "long 4294967297", "I", "1"),
+        ("l2f", "long 9223372036854775807", "F", "9.223372E18"),
+        ("l2d", "long 9223372036854775807", "D", "9.223372036854776E18"),
+        ("f2i", "float-bits 2143289344", "I", "0"),
+        ("f2i", "float 1.0E10", "I", "2147483647"),
+        ("f2l", "float -1.5", "J", "-1"),
+        ("f2d", "float 0.1", "D", "0.10000000149011612"),
+        ("d2i", "double -1.0E300", "I", "-2147483648"),
+        ("d2l", "double 1.0E300", "J", "9223372036854775807"),
+        ("d2f", "double 1.0E300", "F", "Infinity"),
+    ]
+}
+
+fn two_table() -> List<(str, str, str, str, str)> {
+    return [
+        ("iadd", "int 2147483647", "int 1", "I", "-2147483648"),
+        ("isub", "int -2147483648", "int 1", "I", "2147483647"),
+        ("imul", "int 65535", "int 65537", "I", "-1"),
+        ("idiv", "int -7", "int 2", "I", "-3"),
+        ("idiv", "int -2147483648", "int -1", "I", "-2147483648"),
+        ("irem", "int -7", "int 2", "I", "-1"),
+        ("ishl", "int 1", "int 33", "I", "2"),
+        ("ishr", "int -8", "int 1", "I", "-4"),
+        ("iushr", "int -8", "int 1", "I", "2147483644"),
+        ("iand", "int 12", "int 10", "I", "8"),
+        ("ior", "int 12", "int 10", "I", "14"),
+        ("ixor", "int 12", "int 10", "I", "6"),
+        ("ladd", "long 9223372036854775807", "long 1", "J", "-9223372036854775808"),
+        ("lsub", "long -9223372036854775808", "long 1", "J", "9223372036854775807"),
+        ("lmul", "long 4294967296", "long 4294967296", "J", "0"),
+        ("ldiv", "long -7", "long 2", "J", "-3"),
+        ("lrem", "long -7", "long 2", "J", "-1"),
+        ("lshl", "long 1", "int 65", "J", "2"),
+        ("lshr", "long -8", "int 1", "J", "-4"),
+        ("lushr", "long -1", "int 1", "J", "9223372036854775807"),
+        ("land", "long 12", "long 10", "J", "8"),
+        ("lor", "long 12", "long 10", "J", "14"),
+        ("lxor", "long 12", "long 10", "J", "6"),
+        ("fadd", "float 1.5", "float 2.25", "F", "3.75"),
+        ("fsub", "float 1.5", "float 2.25", "F", "-0.75"),
+        ("fmul", "float 1.5", "float 2.0", "F", "3.0"),
+        ("fdiv", "float 1.0", "float 0.0", "F", "Infinity"),
+        ("frem", "float 5.5", "float 2.0", "F", "1.5"),
+        ("dadd", "double 0.1", "double 0.2", "D", "0.30000000000000004"),
+        ("dsub", "double 1.0", "double 0.9", "D", "0.09999999999999998"),
+        ("dmul", "double 1.0E200", "double 1.0E200", "D", "Infinity"),
+        ("ddiv", "double 0.0", "double 0.0", "D", "NaN"),
+        ("drem", "double -5.5", "double 2.0", "D", "-1.5"),
+        ("lcmp", "long 1", "long 2", "I", "-1"),
+        ("lcmp", "long 2", "long 2", "I", "0"),
+        ("fcmpl", "float 2.0", "float 1.0", "I", "1"),
+        ("fcmpl", "float-bits 2143289344", "float 1.0", "I", "-1"),
+        ("fcmpg", "float-bits 2143289344", "float 1.0", "I", "1"),
+        ("dcmpl", "double 1.0", "double-bits 9221120237041090560", "I", "-1"),
+        ("dcmpg", "double 1.0", "double-bits 9221120237041090560", "I", "1"),
+        ("dcmpg", "double 1.0", "double 2.0", "I", "-1"),
+    ]
+}
+
+/// A jump, what it looks at, and whether it's taken.
+fn jumps_table() -> List<(str, List<str>, bool)> {
+    return [
+        ("ifeq", ["iconst_0"], true),
+        ("ifeq", ["iconst_1"], false),
+        ("ifne", ["iconst_1"], true),
+        ("ifne", ["iconst_0"], false),
+        ("iflt", ["iconst_m1"], true),
+        ("iflt", ["iconst_0"], false),
+        ("ifge", ["iconst_0"], true),
+        ("ifge", ["iconst_m1"], false),
+        ("ifgt", ["iconst_1"], true),
+        ("ifgt", ["iconst_0"], false),
+        ("ifle", ["iconst_0"], true),
+        ("ifle", ["iconst_1"], false),
+        ("if_icmpeq", ["iconst_2", "iconst_2"], true),
+        ("if_icmpeq", ["iconst_2", "iconst_3"], false),
+        ("if_icmpne", ["iconst_2", "iconst_3"], true),
+        ("if_icmpne", ["iconst_2", "iconst_2"], false),
+        ("if_icmplt", ["iconst_2", "iconst_3"], true),
+        ("if_icmplt", ["iconst_3", "iconst_3"], false),
+        ("if_icmpge", ["iconst_3", "iconst_3"], true),
+        ("if_icmpge", ["iconst_2", "iconst_3"], false),
+        ("if_icmpgt", ["iconst_3", "iconst_2"], true),
+        ("if_icmpgt", ["iconst_3", "iconst_3"], false),
+        ("if_icmple", ["iconst_3", "iconst_3"], true),
+        ("if_icmple", ["iconst_3", "iconst_2"], false),
+        ("if_acmpeq", ["aconst_null", "aconst_null"], true),
+        ("if_acmpeq", ["aconst_null", "ldc_w text \"a"], false),
+        ("if_acmpne", ["aconst_null", "ldc_w text \"a"], true),
+        ("if_acmpne", ["aconst_null", "aconst_null"], false),
+        ("ifnull", ["aconst_null"], true),
+        ("ifnull", ["ldc_w text \"a"], false),
+        ("ifnonnull", ["ldc_w text \"a"], true),
+        ("ifnonnull", ["aconst_null"], false),
+    ]
+}
+
+/// Each kind of local: its letter, a constant, its type and what it shows.
+fn locals_table() -> List<(str, str, str, str)> {
+    return [
+        ("i", "ldc_w int 11", "I", "11"),
+        ("l", "ldc2_w long 12", "J", "12"),
+        ("f", "ldc_w float 1.25", "F", "1.25"),
+        ("d", "ldc2_w double 1.75", "D", "1.75"),
+        ("a", "ldc_w text \"kept", "Ljava/lang/Object;", "kept"),
+    ]
+}
+
+// How a value is put on the stack: `ldc_w` or `ldc2_w` with the constant's kind.
+fn push(constant: str) -> String {
+    let wide = constant.starts_with("long") or constant.starts_with("double")
+    return "{if wide { "ldc2_w" } else { "ldc_w" }} {constant}"
+}
+
+fn letter_of(constant: str) -> str {
+    return if constant.starts_with("long") { "l" } else if constant.starts_with("double") { "d" } else if constant.starts_with("float") { "f" } else { "i" }
+}
+
+// The probes that are the same few lines over and over.
+fn made() -> String {
+    var out = String()
+    out.push_str("probe one_value\n")
+    var wants = String()
+    for (op, value, gives, want) in one_table() {
+        let k = letter_of(value)
+        out.push_str("{push(value)}\n{k}store_0\n{k}load_0\n{op}\nshow {gives}\n")
+        wants.push_str("want {want}\n")
+    }
+    out.push_str("{wants}probe two_values\n")
+    wants = String()
+    for (op, a, b, gives, want) in two_table() {
+        let (ka, kb) = (letter_of(a), letter_of(b))
+        out.push_str("{push(a)}\n{ka}store_0\n{push(b)}\n{kb}store_2\n{ka}load_0\n{kb}load_2\n{op}\nshow {gives}\n")
+        wants.push_str("want {want}\n")
+    }
+    out.push_str("{wants}probe jumps\n")
+    wants = String()
+    for (i, jump) in jumps_table().enumerate() {
+        let (op, values, taken) = jump
+        out.push_str("{values.join("\n")}\n{op} taken{i}\nldc_w text \"{i} {op} goes on\nsay\ngoto next{i}\nlabel taken{i}\nldc_w text \"{i} {op} jumps\nsay\nlabel next{i}\n")
+        wants.push_str("want {i} {op} {if taken { "jumps" } else { "goes on" }}\n")
+    }
+    out.push_str(wants)
+    // Each kind in the four short forms, the long one and the wide one.
+    for (k, value, kind, want) in locals_table() {
+        out.push_str("probe locals_{k}\nstack 10 400\n")
+        for form in ["_0", "_1", "_2", "_3", " 9"] {
+            out.push_str("{value}\n{k}store{form}\n{k}load{form}\nshow {kind}\n")
+        }
+        out.push_str("{value}\nwide {k}store 300\nwide {k}load 300\nshow {kind}\n{"want {want}\n".repeat(6)}")
+    }
+    out.push_str("probe adding_to_a_local\nstack 10 400\niconst_5\nistore 4\niinc 4 -3\niload 4\nshow I\niconst_5\nwide istore 300\nwide iinc 300 1000\nwide iload 300\nshow I\nldc_w int 2147483647\nistore_0\niinc 0 1\niload_0\nshow I\nwant 2\nwant 1005\nwant -2147483648\n")
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let written = ["plugin instructions\nwasm", CLASSES, CONSTANTS, ARRAYS, STACK, SWITCHES, OBJECTS, EXCEPTIONS, DYNAMIC].join("\n")
+    let text = "{written}\n{made()}"
+    var unused: List<String> = []
+    let words = text.lines().map(|l| l.trim().split_whitespace())
+    for name in instruction_names() {
+        // Java 7 stopped using these three, and the converter refuses them.
+        if ["jsr", "jsr_w", "ret"].any(|n| n == name) {
+            continue
+        }
+        if not words.any(|w| not w.is_empty() and (w[0] == name or (w[0] == "wide" and w[1] == name))) {
+            unused.push(name.copy())
+        }
+    }
+    assert(unused.is_empty(), "no probe has {unused.join(", ")}")
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let report = run_plugins(calx, converter, dir, read_plugins(text), has_wasm_ld())
+    for w in report.waiting {
+        println(w)
+    }
+    assert(report.wrong.is_empty(), "{report.wrong.len()} wrong:\n{report.wrong.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

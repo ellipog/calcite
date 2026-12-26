@@ -78,7 +78,7 @@ Returns 0 on success.
 
 ## packet_send
 
-Sends a packet the plugin built to a connection.
+Sends a packet the plugin built to a connection. In the server scope it goes out in order with the messages, titles and menus of the same call, and from a region or the global instance as the next tick starts.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ Returns 0 on success.
 
 ## packet_intercept_for
 
-Turns one of the plugin's clientbound interceptions on or off for one connection, or for every connection, those that connect later too, which also clears what was set for single connections. A clientbound interception starts on for every connection. Called while loading, only for every connection, it sets how the interception starts. In a net call it applies to the packets sent after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a connection handle, and `stale_handle` for a connection that has gone.
+Turns one of the plugin's clientbound interceptions on or off for one connection, or for every connection, those that connect later too, which also clears what was set for single connections. A clientbound interception starts on for every connection. Called while loading, only for every connection, it sets how the interception starts. In a net call it applies to the packets sent after the call returns, in the server scope to what's sent after it in the call's order, and elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a connection handle, and `stale_handle` for a connection that has gone.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ Returns 0 on success.
 
 ## connection_info
 
-Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.27, `transferred` (Byte), whether another server sent the client here, `brand` (String), what the client calls itself, missing until it says so, `channels` (List of String), the custom payload channels the client announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` or `hidden`), `chat_colors` (Byte), `skin_parts` (Int, a bit each), `main_hand` (String: `left` or `right`), `text_filtering` (Byte), `server_listing` (Byte) and `particles` (String: `all`, `decreased` or `minimal`).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -623,5 +623,136 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
 | `chunk_x` | `i32` | The chunk's X coordinate, the block X divided by 16 and rounded down. |
 | `chunk_z` | `i32` | The chunk's Z coordinate. |
+
+Returns 0 on success.
+
+## channel_open
+
+Opens a custom payload channel in play, at any time, once the call is over. Unlike one from `channel_register`, any number of plugins can have it open. Clients are told of it in `minecraft:register`, those in the game now and those who join, and what they send on it fires `client_payload`. A plugin that's disabled or reloaded lets go of its channels. `conflict` for a channel some plugin registered at load, `minecraft:register`, `minecraft:unregister` and Velocity's.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.27 | global, server, live | `modded_clients` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `channel` | `str` | The channel's ID. |
+
+Returns 0 on success.
+
+## channel_close
+
+Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin has it open, unless some plugin has it open with `channel_open_quietly` and `at_join`. It also lets go of a channel from `channel_open_quietly`, and then no client is told. One it hasn't open changes nothing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.27 | global, server, live | `modded_clients` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `channel` | `str` | The channel's ID. |
+
+Returns 0 on success.
+
+## player_send_payload
+
+Sends a player a custom payload on a channel the plugin opened with `channel_open`, once the call is over. It's dropped if the client hasn't announced the channel, as `connection_info` says, or the plugin hasn't it open by then.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.27 | region, global, server, live | `modded_clients` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `channel` | `str` | The channel's ID. |
+| `payload` | `bytes` | The payload, up to 1 MiB. |
+
+Returns 0 on success.
+
+## connection_go_on
+
+Lets go of a connection this plugin holds since `connection_configured` or `login_profile`, as the next tick starts. The client goes on once no other plugin holds it, and after `login_profile` the handler that held it gets the event again. Does nothing to a connection this plugin doesn't hold.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.27 | region, global, net, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The connection. |
+
+Returns 0 on success.
+
+## connection_act
+
+Does something to a connection in configuration or play, as the next tick starts, in the order of the calls. `show_dialog` takes `dialog`, the ID of one the server has or a whole one, and closes the open one without it. `store_cookie` takes `key` and `value`, a byte array of up to 5120. `ask_cookie` takes `key`, and the answer comes as `cookie_answer`. `show_links` takes `links`, each with a `type` from 0 to 9 or a `name`, and a `url`. `report_details` takes `details`, up to 32 texts by their titles, for the client's crash reports. `transfer` takes `host` and `port`, and fires no `player_transfer`. `disconnect` takes `reason`, a text component, and fires no `player_kick`. `payload` takes `channel`, which the plugin has opened with `channel_open`, and `payload`, a byte array, and is dropped if the client hasn't announced the channel. `reset_chat` makes a client in configuration forget its signed chat. `add_pack` takes a resource pack's `id`, a UUID as four integers, its `url`, and optionally its `hash`, `required` and a `prompt`, and what the client does with it comes as `resource_pack_status`. `remove_pack` takes an `id`, and takes every pack away without it. `transfer` and `disconnect` also need `player_admin`, and `payload` needs `modded_clients`. An act that can't be done after all, such as with a dialog the server doesn't have, is logged.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.27 | region, global, net, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The connection. |
+| `act` | `str` | What to do. Another word is `bad_argument`. |
+| `with` | `bytes` | What the act takes, an NBT compound. |
+
+Returns 0 on success.
+
+## connection_mods
+
+Returns the mods the client on `connection` says it has, as an unnamed binary NBT list of compounds with `id` (String) and `properties` (Compound), each a String by its ID. Clients since 26.4 send them as configuration starts. The list is empty for a client that sent none, which doesn't mean it has none.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.27 | net, region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The connection. |
+
+Result: `bytes`. An unnamed binary NBT list of compounds.
+
+## channel_open_quietly
+
+Opens a channel as `channel_open` does, but tells clients of it only as Paper does. Nobody is told as it's opened or closed. With `at_join`, each client is told as it joins, in one `minecraft:register` right after the brand in configuration and one right after the login in play. Paper does that for the channels its plugins listen on. Without it no client is told, as for a channel a plugin only sends on. A call for a channel the plugin has open already, by either function, changes how clients are told.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `channel` | `str` | The channel's ID. |
+| `at_join` | `bool` | Whether clients are told of it as they join. |
 
 Returns 0 on success.

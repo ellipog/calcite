@@ -1,0 +1,232 @@
+/// Books for a converted plugin on a live server (CAL-2835): one a player writes in, one they sign, and one
+/// they take from a lectern. The plugin sees each before it happens, changes one and refuses others. And one
+/// that's opened, which stays as it is only while the server follows Paper (D2996).
+module test.plugin_java_books
+
+import protocol.play.{ServerboundContainerButtonClick, ServerboundContainerClose, ServerboundEditBook, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+on PlayerEditBookEvent
+  BookMeta meta = e.getNewBookMeta()
+  log "edits", e.getSlot(), e.isSigning(), e.getPreviousBookMeta().getPageCount(), meta.getPage(1)
+  if meta.getPage(1).equals("secret")
+    e.setCancelled(true)
+  end
+  if meta.getPage(1).equals("change")
+    meta.setPage(1, "changed")
+    e.setNewBookMeta(meta)
+  end
+  if meta.getPage(1).equals("not yet")
+    e.setSigning(false)
+  end
+  if meta.getPage(1).equals("signed anyway")
+    e.setSigning(true)
+  end
+  if meta.getPage(1).equals("none")
+    e.setNewBookMeta(null)
+  end
+on PlayerTakeLecternBookEvent
+  log "takes", e.getPlayer().getName(), e.getBook().getType(), e.getLectern().getType()
+  if e.getBook().getType().equals(Material.WRITABLE_BOOK)
+    e.setCancelled(true)
+  end
+command lay
+  Player p = sender as Player
+  Block b = p.getWorld().getBlockAt(2, 101, 0)
+  Lectern now = b.getState() as Lectern
+  now.getInventory().setItem(0, new ItemStack(Material.STONE, 5))
+  log b.getBlockData().getAsString(), now.getInventory().getItem(0)
+  now.getInventory().setItem(0, p.getInventory().getItem(0))
+  log b.getBlockData().getAsString(), now.getInventory().getItem(0).getType()
+  Lectern read = b.getState() as Lectern
+  read.setPage(1)
+  read.update()
+  Lectern turned = b.getState() as Lectern
+  log b.getBlockData().getAsString(), turned.getPage()
+  now.getInventory().setItem(0, null)
+  Lectern bare = b.getState() as Lectern
+  log b.getBlockData().getAsString(), bare.getPage(), now.getInventory().getItem(0)
+"#
+
+/// The plugin logged exactly these lines since.
+fn logged(s: mut Server, want: List<str>, what: String) {
+    s.rig.tick_n(3)
+    s.listen()
+    let fine_1 = s.faults.is_empty()
+    let said_1: String = "{what}: faults: {s.faults}"
+    s.want(fine_1, said_1)
+    let got = s.log.map(|l| l.trim_prefix("[books] ").copy())
+    let fine_2 = got == want.map(|w| String(w))
+    let said_2: String = "{what}: {got}"
+    s.want(fine_2, said_2)
+    s.log.clear()
+}
+
+/// Ann's client says what's in the book in her hand now, and what she calls it if she signs it.
+fn writes(s: mut Server, at: usize, page: str, title: String? = none) {
+    s.rig.send(at, packet(ServerboundEditBook { slot: 0, pages: [String(page)], title: title.copy() }, State.Play))
+}
+
+/// What she holds, as the game shows it.
+fn held(s: mut Server) -> String {
+    return answer_fast(mut s.rig, "data get entity Ann SelectedItem")
+}
+
+/// Ann opens a book with a name to fill in, and puts one like it on a lectern. The server fills in both and marks
+/// them, as the game does. While it follows Paper both stay as they are, as on Paper 26.4.1, so that a
+/// plugin still knows its book. She's an operator, as the game fills in no selector for anybody else.
+fn opens_a_book(s: mut Server, ann: usize, keeps: bool) {
+    _ = answer_fast(mut s.rig, "op Ann")
+    let book = "written_book[written_book_content=\{title:\"T\",author:\"A\",pages:[\{selector:\"@a\"\}]\}]"
+    _ = answer_fast(mut s.rig, "setblock 2 101 0 air")
+    _ = answer_fast(mut s.rig, "setblock 2 101 0 lectern[facing=west]")
+    _ = answer_fast(mut s.rig, "item replace entity Ann hotbar.0 with {book}")
+    s.rig.tick_n(2)
+    _ = s.sent(ann)
+    s.rig.send(ann, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: -90.0f32, x_rot: -80.0f32 }, State.Play))
+    s.rig.tick_n(2)
+    let opens = s.sent(ann).any(|p| p.0 == "open_book")
+    s.want(opens, "it opens")
+    let after = held(mut s)
+    s.want(after.contains("selector") == keeps and after.contains("resolved") != keeps, "opened, plugin {keeps}: {after}")
+    _ = answer_fast(mut s.rig, "item replace entity Ann hotbar.0 with {book}")
+    s.rig.tick_n(2)
+    s.rig.send(ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: 101, z: 0 }, direction: 4, cursor_x: 0.0f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 2 }, State.Play))
+    s.rig.tick_n(2)
+    let there = answer_fast(mut s.rig, "data get block 2 101 0 Book")
+    s.want(there.contains("written_book") and there.contains("selector") == keeps and there.contains("resolved") != keeps, "on a lectern, plugin {keeps}: {there}")
+}
+
+fn ready(s: mut Server) -> usize {
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "fill -3 99 -3 3 99 3 stone", "fill -3 100 -3 3 104 3 air", "tp Ann 0.5 100 0.5 -90 0", "item replace entity Ann hotbar.0 with writable_book"] {
+        s.rig.console(line)
+    }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    return ann
+}
+
+/// The same server with `plugins` that leave it as the game is: none, or the converted one with `follow-paper` off.
+fn as_the_game(dir: String, plugins: usize) {
+    var s = Server.start(dir, plugins: plugins, follow_paper: false)
+    let ann = ready(mut s)
+    opens_a_book(mut s, ann, false)
+    s.stop()
+    s.all_well()
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Books.jar")
+    write(jar, plugin_jar("Books", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "books.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = ready(mut s)
+
+    writes(mut s, ann, "hello")
+    logged(mut s, ["edits 0 false 0 hello"], "a page")
+    let fine_3 = held(mut s).contains("hello")
+    let said_3: String = "it's in the book: {held(mut s)}"
+    s.want(fine_3, said_3)
+    writes(mut s, ann, "secret")
+    logged(mut s, ["edits 0 false 1 secret"], "one it refuses")
+    let fine_4 = held(mut s).contains("hello") and not held(mut s).contains("secret")
+    let said_4: String = "the book is as it was: {held(mut s)}"
+    s.want(fine_4, said_4)
+    writes(mut s, ann, "change")
+    logged(mut s, ["edits 0 false 1 change"], "one it changes")
+    let fine_5 = held(mut s).contains("changed")
+    let said_5: String = "what the plugin made of it: {held(mut s)}"
+    s.want(fine_5, said_5)
+    // As recorded on Paper 26.4.1: what isn't signed after all is lost, and what's signed after all is a written
+    // book of the pages before.
+    writes(mut s, ann, "not yet", title: some("Tale"))
+    logged(mut s, ["edits 0 true 1 not yet"], "one that isn't signed after all")
+    let unsigned = held(mut s)
+    s.want(unsigned.contains("minecraft:writable_book") and unsigned.contains("changed") and not unsigned.contains("not yet"), "the book is as it was: {unsigned}")
+    writes(mut s, ann, "none")
+    logged(mut s, ["edits 0 false 1 none", "threw java.lang.IllegalArgumentException: New book meta must not be null"], "no meta at all")
+    writes(mut s, ann, "signed anyway")
+    logged(mut s, ["edits 0 false 1 signed anyway"], "one that's signed after all")
+    let anyway = held(mut s)
+    s.want(anyway.contains("id: \"minecraft:written_book\"") and anyway.contains("minecraft:writable_book_content") and anyway.contains("none") and not anyway.contains("signed anyway"), "a written book of the old pages: {anyway}")
+    s.rig.console("item replace entity Ann hotbar.0 with writable_book[writable_book_content=\{pages:[\"old\"]\}]")
+    s.rig.tick_n(2)
+    writes(mut s, ann, "the end", title: some("Tale"))
+    logged(mut s, ["edits 0 true 1 the end"], "signing it")
+    let fine_6 = held(mut s).contains("minecraft:written_book") and held(mut s).contains("Tale") and held(mut s).contains("the end")
+    let said_6: String = "it's signed: {held(mut s)}"
+    s.want(fine_6, said_6)
+
+    // A lectern's menu only stays open for a book with something in it.
+    let written = "\"minecraft:written_book_content\":\{title:\"Tale\",author:\"Ann\",pages:[\"a\"]\}"
+    let writable = "\"minecraft:writable_book_content\":\{pages:[\"a\"]\}"
+    for (book, inside, stays) in [("written_book", written, false), ("writable_book", writable, true)] {
+        _ = answer_fast(mut s.rig, "clear Ann")
+        _ = answer_fast(mut s.rig, "setblock 2 101 0 air")
+        _ = answer_fast(mut s.rig, "setblock 2 101 0 lectern[facing=west,has_book=true]\{Book:\{id:\"minecraft:{book}\",count:1,components:\{{inside}\}\}\}")
+        s.rig.tick_n(2)
+        s.rig.send(ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: 101, z: 0 }, direction: 4, cursor_x: 0.0f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        let window = s.rig.clients[ann].container
+        let fine_7 = window != 0
+        let said_7: String = "{book}: the lectern opens"
+        s.want(fine_7, said_7)
+        s.rig.send(ann, packet(ServerboundContainerButtonClick { container_id: window, button_id: 3 }, State.Play))
+        s.rig.tick_n(2)
+        let there = answer_fast(mut s.rig, "execute if block 2 101 0 lectern[has_book=true]")
+        let hers = answer_fast(mut s.rig, "clear Ann {book} 0")
+        logged(mut s, [if stays { "takes Ann WRITABLE_BOOK LECTERN" } else { "takes Ann WRITTEN_BOOK LECTERN" }], "{book}, window {window}: {there} {hers}")
+        let fine_8 = there.contains("passed") == stays and hers.contains("Found 1 matching") != stays
+        let said_8: String = "{book}: {there} {hers}"
+        s.want(fine_8, said_8)
+        s.rig.send(ann, packet(ServerboundContainerClose { container_id: window }, State.Play))
+        s.rig.tick_n(2)
+    }
+
+    // A plugin lays things on a lectern, as recorded on Paper 26.4.1: only a book shows as one.
+    for line in ["setblock 2 101 0 air", "setblock 2 101 0 lectern[facing=west]", "item replace entity Ann hotbar.0 with writable_book[writable_book_content=\{pages:[\"a\",\"b\"]\}]"] {
+        _ = answer_fast(mut s.rig, line)
+    }
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    _ = s.run(ann, "lay")
+    logged(mut s, [
+        "minecraft:lectern[facing=west,has_book=false,powered=false] ItemStack\{STONE x 5\}",
+        "minecraft:lectern[facing=west,has_book=true,powered=false] WRITABLE_BOOK",
+        "minecraft:lectern[facing=west,has_book=true,powered=true] 1",
+        "minecraft:lectern[facing=west,has_book=false,powered=false] 0 null",
+    ], "what a plugin lays there")
+    opens_a_book(mut s, ann, true)
+    s.stop()
+    s.all_well()
+    as_the_game(dir.copy(), 1)
+    remove_dir_all(dir)!
+    let empty = temp_dir()!
+    as_the_game(empty.copy(), 0)
+    remove_dir_all(empty)!
+    println("ok")
+}

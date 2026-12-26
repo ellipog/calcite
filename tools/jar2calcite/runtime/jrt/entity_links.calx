@@ -1,0 +1,312 @@
+module jrt.entity_links
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{bool_box}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, LATE_TELEPORT, TELEPORT_CAUSE, TELEPORT_RELATIVE}
+import jrt.component.{each}
+import jrt.entities.{body_of, here, info, show}
+import jrt.entity_host.{attribute, ray, set_target as aim_at, set_velocity}
+import jrt.enums_bukkit.{known}
+import jrt.futures.{complete, complete_with_error, new_future}
+import jrt.game.{need, need_there}
+import jrt.jobs.{after_ticks, room}
+import jrt.lang.{enum_ordinal}
+import jrt.locations.{clone_location, spot, world_of}
+import jrt.outside.{Uuid}
+import jrt.players.{entity_ref, eye_height, player_ref, teleport_for, uuid_of}
+import jrt.pushes.{push_told}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of}
+
+// What entities are to each other: who rides whom, whom a mob is after, who sees whom, and the push a
+// hit gives. `jrt.entities` has what gets one on and off without asking who it is.
+
+//@ org/bukkit/entity/Entity.getVehicle()Lorg/bukkit/entity/Entity;
+pub fn get_vehicle(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = (try body_of(mut vm, this)) else return NULL
+    let on = b.vehicle else return NULL
+    return entity_ref(mut vm, on)
+}
+
+/// Those who ride an entity.
+pub fn riders(vm: mut Vm, this: Ref) -> List<Ref> ! Thrown {
+    let b = (try body_of(mut vm, this)) else return []
+    var out: List<Ref> = []
+    for who in b.passengers {
+        let o = entity_ref(mut vm, who)
+        if o != NULL {
+            out.push(o)
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/entity/Entity.getPassengers()Ljava/util/List;
+pub fn get_passengers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try riders(mut vm, this)
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/entity/Entity.getPassenger()Lorg/bukkit/entity/Entity;
+pub fn get_passenger(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try riders(mut vm, this)
+    return if all.is_empty() { NULL } else { all[0] }
+}
+
+//@ org/bukkit/entity/Mob.setTarget(Lorg/bukkit/entity/LivingEntity;)V
+//@ org/bukkit/entity/Creature.setTarget(Lorg/bukkit/entity/LivingEntity;)V
+pub fn set_target(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    if to == NULL {
+        _ = aim_at(mut vm.host, who, none)
+        return
+    }
+    let other = (try here(mut vm, to)) else return
+    _ = aim_at(mut vm.host, who, some(other))
+}
+
+//@ org/bukkit/Bukkit.getEntity(Ljava/util/UUID;)Lorg/bukkit/entity/Entity;
+pub fn entity_with(vm: mut Vm, id: Ref) -> Ref ! Thrown {
+    try need(mut vm, id, "UUID id cannot be null")
+    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    if vm.host.is_online(who) {
+        return player_ref(mut vm, who)
+    }
+    // One that's about to be dropped or to spawn isn't in the world yet.
+    let is_unborn = vm.host.unborn.any(|u| u.id == who and not u.is_leaving)
+    return if is_unborn or vm.host.entity(who) == none { NULL } else { entity_ref(mut vm, who) }
+}
+
+//@ org/bukkit/Server.getEntity(Ljava/util/UUID;)Lorg/bukkit/entity/Entity;
+pub fn server_entity_with(vm: mut Vm, _this: Ref, id: Ref) -> Ref ! Thrown {
+    return try entity_with(mut vm, id)
+}
+
+// Going elsewhere later. Even where the chunk is loaded already, Paper gives the future before anyone
+// has moved, so what the plugin does right after comes first here too. The server loads the chunk as
+// part of the teleport.
+
+// A `LateTeleport`'s references. The last is what to complete it with.
+const WHO: usize = 0
+const TO: usize = 1
+const CAUSE: usize = 2
+const DONE: usize = 3
+const ANSWER: usize = 4
+const FLAGS: usize = 5
+// And its number.
+const FAILED: usize = 0
+
+//@ org/bukkit/entity/Entity.teleportAsync(Lorg/bukkit/Location;)Ljava/util/concurrent/CompletableFuture;
+pub fn teleport_async(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let cause = known(mut vm, TELEPORT_CAUSE, "PLUGIN")
+    return try teleport_async_for(mut vm, this, to, cause)
+}
+
+//@ org/bukkit/entity/Entity.teleportAsync(Lorg/bukkit/Location;Lorg/bukkit/event/player/PlayerTeleportEvent$TeleportCause;)Ljava/util/concurrent/CompletableFuture;
+pub fn teleport_async_for(vm: mut Vm, this: Ref, to: Ref, cause: Ref) -> Ref ! Thrown {
+    return try later_teleport(mut vm, this, to, cause, NULL)
+}
+
+fn later_teleport(vm: mut Vm, this: Ref, to: Ref, cause: Ref, flags: Ref) -> Ref ! Thrown {
+    try need(mut vm, to, "location")
+    _ = try world_of(mut vm, to)
+    try room(mut vm)
+    let later = vm.new_object(LATE_TELEPORT)
+    let aim = try clone_location(mut vm, to)
+    let done = new_future(mut vm)
+    vm.put_r(later, WHO, this)
+    vm.put_r(later, TO, aim)
+    vm.put_r(later, CAUSE, cause)
+    vm.put_r(later, DONE, done)
+    vm.put_r(later, FLAGS, flags)
+    _ = after_ticks(mut vm, later, NULL, 0, 0)
+    return done
+}
+
+//@ calcite/LateTeleport.run()V
+//~ pausable
+pub fn late_teleport(vm: mut Vm, this: Ref) ! Thrown {
+    let done = vm.peek_r(this, DONE)
+    // What waits for the future can wait for something else, and then this comes here again.
+    if not vm.goes_on() {
+        let (who, to, cause) = (vm.peek_r(this, WHO), vm.peek_r(this, TO), vm.peek_r(this, CAUSE))
+        let flags = vm.peek_r(this, FLAGS)
+        match teleport_flagged(mut vm, who, to, cause, flags) {
+            ok(is_there) => {
+                let boxed = bool_box(mut vm, is_there)
+                vm.put_r(this, ANSWER, boxed)
+            },
+            err(e) => {
+                let thrown = try vm.landed(e)
+                vm.put_r(this, ANSWER, thrown)
+                vm.put_i(this, FAILED, 1)
+            },
+        }
+    }
+    let answer = vm.peek_r(this, ANSWER)
+    if vm.peek_i(this, FAILED) != 0 {
+        _ = try complete_with_error(mut vm, done, answer)
+    } else {
+        _ = try complete(mut vm, done, answer)
+    }
+}
+
+// Teleports that keep something. One takes away how fast somebody was going, unless a flag says which way
+// they go on. Riders stay on in any case, and what they're all on is left behind.
+
+// Which of its speeds go on: x, y and z.
+fn kept(vm: mut Vm, flags: Ref) -> (bool, bool, bool) ! Thrown {
+    var (x, y, z) = (false, false, false)
+    if flags == NULL {
+        return (x, y, z)
+    }
+    for f in try each(mut vm, flags) {
+        if vm.class_at(f) == TELEPORT_RELATIVE {
+            // `VELOCITY_X`, `VELOCITY_Y` and `VELOCITY_Z` come first.
+            match vm.peek_i(f, 0) {
+                0 => x = true,
+                1 => y = true,
+                2 => z = true,
+                _ => {},
+            }
+        }
+    }
+    return (x, y, z)
+}
+
+//@ org/bukkit/entity/Entity.teleport(Lorg/bukkit/Location;Lorg/bukkit/event/player/PlayerTeleportEvent$TeleportCause;[Lio/papermc/paper/entity/TeleportFlag;)Z
+pub fn teleport_flagged(vm: mut Vm, this: Ref, to: Ref, cause: Ref, flags: Ref) -> bool ! Thrown {
+    let (x, y, z) = try kept(mut vm, flags)
+    let before = try info(mut vm, this)
+    if not (try teleport_for(mut vm, this, to, cause)) {
+        return false
+    }
+    let e = before else return true
+    if x or y or z {
+        if let who = try here(mut vm, this) {
+            let v = e.velocity
+            _ = set_velocity(mut vm.host, who, (if x { v.0 } else { 0.0 }, if y { v.1 } else { 0.0 }, if z { v.2 } else { 0.0 }))
+        }
+    }
+    return true
+}
+
+//@ org/bukkit/entity/Entity.teleport(Lorg/bukkit/Location;[Lio/papermc/paper/entity/TeleportFlag;)Z
+pub fn teleport_flagged_usual(vm: mut Vm, this: Ref, to: Ref, flags: Ref) -> bool ! Thrown {
+    let cause = known(mut vm, TELEPORT_CAUSE, "PLUGIN")
+    return try teleport_flagged(mut vm, this, to, cause, flags)
+}
+
+//@ org/bukkit/entity/Entity.teleportAsync(Lorg/bukkit/Location;Lorg/bukkit/event/player/PlayerTeleportEvent$TeleportCause;[Lio/papermc/paper/entity/TeleportFlag;)Ljava/util/concurrent/CompletableFuture;
+pub fn teleport_flagged_later(vm: mut Vm, this: Ref, to: Ref, cause: Ref, flags: Ref) -> Ref ! Thrown {
+    try vm.not_null(flags)
+    return try later_teleport(mut vm, this, to, cause, flags)
+}
+
+//@ org/bukkit/entity/Entity.teleportAsync(Lorg/bukkit/Location;[Lio/papermc/paper/entity/TeleportFlag;)Ljava/util/concurrent/CompletableFuture;
+pub fn teleport_flagged_later_usual(vm: mut Vm, this: Ref, to: Ref, flags: Ref) -> Ref ! Thrown {
+    let cause = known(mut vm, TELEPORT_CAUSE, "PLUGIN")
+    return try teleport_flagged_later(mut vm, this, to, cause, flags)
+}
+
+// A push.
+
+//@ org/bukkit/entity/LivingEntity.knockback(DDD)V
+pub fn knockback(vm: mut Vm, this: Ref, strength: f64, x: f64, z: f64) ! Thrown {
+    if strength <= 0.0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Knockback strength must be > 0")
+    }
+    let e = (try info(mut vm, this)) else return
+    let who = try uuid_of(vm, this)
+    let resistance = if let a = attribute(vm.host, who, "minecraft:knockback_resistance") { a.value } else { 0.0 }
+    let left = strength * (1.0 - resistance)
+    if left <= 0.0 {
+        return
+    }
+    let long = (x * x + z * z).sqrt()
+    // One that comes from nowhere goes anywhere, as in the game.
+    let (dx, dz) = if long * long < 1.0e-5 { (1.0, 0.0) } else { (x / long, z / long) }
+    let up = if e.on_ground { (e.velocity.1 / 2.0 + left).min(0.4) } else { e.velocity.1 }
+    let (vx, vy, vz) = e.velocity
+    let push = (vx / 2.0 - dx * left - vx, up - vy, vz / 2.0 - dz * left - vz)
+    // The plugin's own listeners hear of it too.
+    let (px, py, pz) = push_told(mut vm, this, (NULL, NULL), "UNKNOWN", strength, push, false) else return
+    _ = set_velocity(mut vm.host, who, (vx + px, vy + py, vz + pz))
+}
+
+// Who sees whom, which is a line from one's eyes that no block a body can't go through is on.
+
+fn sees(vm: mut Vm, this: Ref, world: String, to: (f64, f64, f64)) -> bool ! Thrown {
+    let e = (try info(mut vm, this)) else return false
+    if e.place.world != world {
+        return false
+    }
+    let from = (e.place.x, e.place.y + (try eye_height(mut vm, this)), e.place.z)
+    let (x, y, z) = (to.0 - from.0, to.1 - from.1, to.2 - from.2)
+    let far = (x * x + y * y + z * z).sqrt()
+    if far > 128.0 {
+        return false
+    }
+    return far == 0.0 or ray(vm.host, world, from, (x / far, y / far, z / far), far, true, 0) == none
+}
+
+//@ org/bukkit/entity/LivingEntity.hasLineOfSight(Lorg/bukkit/entity/Entity;)Z
+pub fn has_line_of_sight(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try need_there(mut vm, other, "Cannot invoke \"org.bukkit.craftbukkit.entity.CraftEntity.getHandle()\" because \"other\" is null")
+    let e = (try info(mut vm, other)) else return false
+    let up = if let b = try body_of(mut vm, other) { b.eye_height } else { 0.0 }
+    return try sees(mut vm, this, e.place.world, (e.place.x, e.place.y + up, e.place.z))
+}
+
+//@ org/bukkit/entity/LivingEntity.hasLineOfSight(Lorg/bukkit/Location;)Z
+pub fn has_line_to(vm: mut Vm, this: Ref, at: Ref) -> bool ! Thrown {
+    try vm.not_null(at)
+    let to = try spot(vm, at)
+    let world = try world_of(mut vm, at)
+    let id = try id_of(vm, world)
+    return try sees(mut vm, this, id, to)
+}
+
+//@ org/bukkit/entity/Entity.isUnderWater()Z
+//@ org/bukkit/entity/LivingEntity.isUnderWater()Z
+pub fn is_under_water(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let e = (try info(mut vm, this)) else return false
+    let b = (try body_of(mut vm, this)) else return false
+    if not b.in_water {
+        return false
+    }
+    let y = e.place.y + b.eye_height
+    let (bx, by, bz) = (i32.saturate(e.place.x.floor()), i32.saturate(y.floor()), i32.saturate(e.place.z.floor()))
+    let state = vm.host.block(e.place.world, bx, by, bz) else return false
+    return holds_water(state)
+}
+
+// Whether a block's state has water in it, all of its height or nearly.
+fn holds_water(state: String) -> bool {
+    let name = state[..state.find("[") ?? state.len()]
+    return ["minecraft:water", "minecraft:bubble_column", "minecraft:seagrass", "minecraft:tall_seagrass", "minecraft:kelp", "minecraft:kelp_plant"].any(|w| name == w) or state.contains("waterlogged=true")
+}
+
+// Effects anyone near sees. `EntityEffect` is one of Minecraft's numbered entity events, or an animation.
+
+//@ org/bukkit/entity/Entity.playEffect(Lorg/bukkit/EntityEffect;)V
+pub fn play_effect(vm: mut Vm, this: Ref, effect: Ref) ! Thrown {
+    try need(mut vm, effect, "Entity effect cannot be null")
+    let event = try effect_number(vm, effect)
+    try show(mut vm, this, i32(event))
+}
+
+/// Minecraft's number for each of `EntityEffect`, in its order.
+const EVENTS: [i8; 81] = [
+    0, 1, 1, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 6, 7, 6,
+    7, 8, 10, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 29, 30, 32, 33, 34,
+    35, 35, 36, 37, 38, 39, 40, 41, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+    52, 53, 54, 55, 56, 58, 59, 60, 61, 62, 63, 64, 65, 65, 66, 67, 68, 69, 70, 71,
+    72,
+]
+
+//@ org/bukkit/EntityEffect.getData()B
+pub fn effect_number(vm: Vm, this: Ref) -> i8 ! Thrown {
+    let at = usize.wrap(try enum_ordinal(vm, this))
+    return if at < EVENTS.len() { EVENTS[at] } else { 0 }
+}

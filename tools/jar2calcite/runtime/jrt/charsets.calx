@@ -1,0 +1,442 @@
+module jrt.charsets
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY, CHARSET, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_CHARSET_NAME_EXCEPTION, ISO_8859_1, MALFORMED_INPUT_EXCEPTION, UNSUPPORTED_CHARSET_EXCEPTION, US_ASCII, UTF_16, UTF_16BE, UTF_16LE, UTF_32, UTF_32BE, UTF_32LE, UTF_8}
+import jrt.data.{Data}
+import jrt.object.{new_table, table_put}
+import jrt.sets.{unmodifiable_set}
+import jrt.vm.{Vm}
+import std.text.utf8.{decode_lossy}
+
+// `java.nio.charset`, and text to bytes and back as Java does it. The rest of the library uses
+// `decode` and `encode`, `byte_array` and `new_byte_array`, and `units_of` and `text_of_units`.
+
+pub enum Coding { Utf8, Latin1, Ascii, Utf16, Utf16Big, Utf16Little, Utf32, Utf32Big, Utf32Little }
+
+const REPLACEMENT: u16 = 0xFFFD
+
+/// How a `Charset` writes text. Throws for null.
+pub fn coding(vm: Vm, charset: Ref) -> Coding ! Thrown {
+    let class = try vm.class_of(charset)
+    return if class == ISO_8859_1 {
+        Coding.Latin1
+    } else if class == US_ASCII {
+        Coding.Ascii
+    } else if class == UTF_16 {
+        Coding.Utf16
+    } else if class == UTF_16BE {
+        Coding.Utf16Big
+    } else if class == UTF_16LE {
+        Coding.Utf16Little
+    } else if class == UTF_32 {
+        Coding.Utf32
+    } else if class == UTF_32BE {
+        Coding.Utf32Big
+    } else if class == UTF_32LE {
+        Coding.Utf32Little
+    } else {
+        Coding.Utf8
+    }
+}
+
+/// `new String(bytes, charset)` as Calx text.
+pub fn decode(vm: Vm, bytes: List<u8>, charset: Ref) -> String ! Thrown {
+    return decode_as(bytes, try coding(vm, charset))
+}
+
+/// `text.getBytes(charset)`.
+pub fn encode(vm: Vm, text: String, charset: Ref) -> List<u8> ! Thrown {
+    return encode_as(text, try coding(vm, charset))
+}
+
+/// The bytes as text, with U+FFFD for each piece that isn't any.
+pub fn decode_as(bytes: List<u8>, how: Coding) -> String {
+    match how {
+        Utf8 => return decode_lossy(bytes, 0, bytes.len()),
+        Latin1 | Ascii => {
+            var out = String()
+            out.reserve(bytes.len())
+            for b in bytes {
+                out.push(if b >= 0x80 and how == Coding.Ascii { '\u{FFFD}' } else { rune(b) })
+            }
+            return out
+        },
+        Utf16 | Utf16Big | Utf16Little => return text_of_units(decode_utf16(bytes, how).0),
+        Utf32 | Utf32Big | Utf32Little => return decode_utf32(bytes, how).0,
+    }
+}
+
+/// The text, and whether any piece was bad.
+pub fn decode_utf32(bytes: List<u8>, how: Coding) -> (String, bool) {
+    var little = how == Coding.Utf32Little
+    var at: usize = 0
+    // Only plain UTF-32 looks for a byte order mark. Without one it's big-endian.
+    if how == Coding.Utf32 {
+        let mark = code_at(bytes, 0, false)
+        if mark == 0xFEFF or mark == 0xFFFE0000 {
+            little = mark == 0xFFFE0000
+            at = 4
+        }
+    }
+    var out = String()
+    var bad = false
+    while at < bytes.len() {
+        if let r = rune.try_from(code_at(bytes, at, little)) {
+            out.push(r)
+        } else {
+            bad = true
+            out.push('\u{FFFD}')
+        }
+        at += 4
+    }
+    return (out, bad)
+}
+
+/// The code four bytes of UTF-32 make. Where they end, it's one no character has.
+pub fn code_at(bytes: List<u8>, at: usize, little: bool) -> u32 {
+    if at + 4 > bytes.len() {
+        return 0xFFFFFFFF
+    }
+    let first = u32(unit_at(bytes, at, little))
+    let second = u32(unit_at(bytes, at + 2, little))
+    return if little { second << 16 | first } else { first << 16 | second }
+}
+
+// The units, and whether any piece was bad.
+fn decode_utf16(bytes: List<u8>, how: Coding) -> (List<u16>, bool) {
+    var little = how == Coding.Utf16Little
+    var at: usize = 0
+    // Only plain UTF-16 looks for a byte order mark. Without one it's big-endian.
+    if how == Coding.Utf16 and bytes.len() >= 2 {
+        let mark = unit_at(bytes, 0, false)
+        if mark == 0xFEFF or mark == 0xFFFE {
+            little = mark == 0xFFFE
+            at = 2
+        }
+    }
+    var out: List<u16> = []
+    var bad = false
+    while at < bytes.len() {
+        let u = if at + 1 < bytes.len() { unit_at(bytes, at, little) } else { 0xFFFEu16 }
+        at += 2
+        if not is_high(u) and not is_low(u) and u != 0xFFFE {
+            out.push(u)
+            continue
+        }
+        // A pair is one character, and so is a half with the wrong unit or too little after it.
+        if is_high(u) {
+            let next = if at + 1 < bytes.len() { unit_at(bytes, at, little) } else { 0u16 }
+            at += 2
+            if is_low(next) {
+                out.push(u)
+                out.push(next)
+                continue
+            }
+        }
+        bad = true
+        out.push(REPLACEMENT)
+    }
+    return (out, bad)
+}
+
+fn unit_at(bytes: List<u8>, at: usize, little: bool) -> u16 {
+    let a = u32(bytes[at])
+    let b = u32(bytes[at + 1])
+    return u16.wrap(if little { (b << 8) | a } else { (a << 8) | b })
+}
+
+pub fn is_high(u: u16) -> bool {
+    return u >= 0xD800 and u < 0xDC00
+}
+
+pub fn is_low(u: u16) -> bool {
+    return u >= 0xDC00 and u < 0xE000
+}
+
+/// The text's bytes, with `?` for each character the charset doesn't have.
+pub fn encode_as(text: String, how: Coding) -> List<u8> {
+    match how {
+        Utf8 => return text.to_bytes(),
+        Latin1 | Ascii => {
+            let most = if how == Coding.Ascii { 0x7Fu32 } else { 0xFFu32 }
+            var out: List<u8> = []
+            out.reserve(text.len())
+            for r in text.runes() {
+                out.push(if u32(r) <= most { u8.wrap(u32(r)) } else { b'?' })
+            }
+            return out
+        },
+        Utf16 | Utf16Big | Utf16Little => {
+            var out: List<u8> = []
+            if how == Coding.Utf16 and not text.is_empty() {
+                out.extend([0xFE, 0xFF])
+            }
+            for c in text.chars() {
+                let u = u32(c)
+                if how == Coding.Utf16Little {
+                    out.push(u8.wrap(u))
+                    out.push(u8.wrap(u >> 8))
+                } else {
+                    out.push(u8.wrap(u >> 8))
+                    out.push(u8.wrap(u))
+                }
+            }
+            return out
+        },
+        Utf32 | Utf32Big | Utf32Little => return encode_utf32(text, how),
+    }
+}
+
+/// Java writes no byte order mark here, also not for plain UTF-32.
+pub fn encode_utf32(text: String, how: Coding) -> List<u8> {
+    var out: List<u8> = []
+    for r in text.runes() {
+        let c = u32(r)
+        let four = [u8.wrap(c >> 24), u8.wrap(c >> 16), u8.wrap(c >> 8), u8.wrap(c)]
+        for i in 0..4usize {
+            out.push(four[if how == Coding.Utf32Little { 3 - i } else { i }])
+        }
+    }
+    return out
+}
+
+/// The bytes as text, or a `MalformedInputException` if they aren't, as `Files.readString` has it.
+pub fn decode_strict(vm: mut Vm, bytes: List<u8>, charset: Ref) -> String ! Thrown {
+    let how = try coding(vm, charset)
+    let text = decode_as(bytes, how)
+    let bad = match how {
+        Utf8 => String.from_utf8(bytes.copy()) == none,
+        Latin1 => false,
+        Ascii => bytes.any(|b| b >= 0x80),
+        Utf16 | Utf16Big | Utf16Little => decode_utf16(bytes, how).1,
+        Utf32 | Utf32Big | Utf32Little => decode_utf32(bytes, how).1,
+    }
+    if bad {
+        fail vm.raise(MALFORMED_INPUT_EXCEPTION, "Input length = 1")
+    }
+    return text
+}
+
+// Java's bytes are signed and Calx's files aren't.
+
+pub fn signed(bytes: List<u8>) -> List<i8> {
+    return bytes.map(|b| i8.wrap(b))
+}
+
+pub fn unsigned(bytes: List<i8>) -> List<u8> {
+    return bytes.map(|b| u8.wrap(b))
+}
+
+pub fn new_byte_array(vm: mut Vm, bytes: List<u8>) -> Ref {
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(signed(bytes)))
+}
+
+/// What a `byte[]` holds.
+pub fn byte_array(vm: Vm, o: Ref) -> List<u8> ! Thrown {
+    try vm.not_null(o)
+    if let Bytes(xs) = vm.objects[o.page()].value[o.slot()].data {
+        return unsigned(xs)
+    }
+    fail Thrown.BadCast(try vm.class_of(o), BYTE_ARRAY)
+}
+
+/// The text's UTF-16 units, as a `char[]` has them.
+pub fn units_of(text: String) -> List<u16> {
+    var out: List<u16> = []
+    out.reserve(text.len())
+    for c in text.chars() {
+        out.push(u16(c))
+    }
+    return out
+}
+
+/// UTF-16 units as text. Half a pair is `?`, as Java writes one out.
+pub fn text_of_units(units: List<u16>) -> String {
+    var out = String()
+    out.reserve(units.len())
+    var i: usize = 0
+    while i < units.len() {
+        let u = units[i]
+        i += 1
+        if is_high(u) and i < units.len() and is_low(units[i]) {
+            let code = 0x10000 + ((u32(u) - 0xD800) << 10) + (u32(units[i]) - 0xDC00)
+            out.push(rune.try_from(code) ?? '?')
+            i += 1
+        } else {
+            out.push(rune.try_from(u) ?? '?')
+        }
+    }
+    return out
+}
+
+// The Java side.
+
+/// The one `Charset` object of a class, such as `UTF_8`.
+pub fn charset_of(vm: mut Vm, class: i32) -> Ref {
+    let c = vm.single(class)
+    if vm.peek_r(c, 0) == NULL {
+        let name = vm.new_text(String(name_of(class)))
+        vm.put_r(c, 0, name)
+    }
+    return c
+}
+
+pub fn name_of(class: i32) -> str {
+    return if class == ISO_8859_1 {
+        "ISO-8859-1"
+    } else if class == US_ASCII {
+        "US-ASCII"
+    } else if class == UTF_16 {
+        "UTF-16"
+    } else if class == UTF_16BE {
+        "UTF-16BE"
+    } else if class == UTF_16LE {
+        "UTF-16LE"
+    } else if class == UTF_32 {
+        "UTF-32"
+    } else if class == UTF_32BE {
+        "UTF-32BE"
+    } else if class == UTF_32LE {
+        "UTF-32LE"
+    } else {
+        "UTF-8"
+    }
+}
+
+//@ java/nio/charset/StandardCharsets.*:Ljava/nio/charset/Charset;
+pub fn standard(vm: mut Vm, name: String) -> Ref {
+    return charset_of(mut vm, match name {
+        "ISO_8859_1" => ISO_8859_1,
+        "US_ASCII" => US_ASCII,
+        "UTF_16" => UTF_16,
+        "UTF_16BE" => UTF_16BE,
+        "UTF_16LE" => UTF_16LE,
+        "UTF_32" => UTF_32,
+        "UTF_32BE" => UTF_32BE,
+        "UTF_32LE" => UTF_32LE,
+        _ => UTF_8,
+    })
+}
+
+// Each charset's class, its name in small letters, and the other names Java knows it by.
+pub const OTHER_NAMES: [(i32, str, str); 9] = [
+    (UTF_8, "utf-8", "UTF8 unicode-1-1-utf-8"),
+    (ISO_8859_1, "iso-8859-1", "ISO8859_1 latin1 l1 iso-ir-100 ISO_8859-1 ISO_8859-1:1987 ISO_8859_1 ISO8859-1 8859_1 819 cp819 IBM819 IBM-819 csISOLatin1"),
+    (US_ASCII, "us-ascii", "ASCII ascii7 ISO646-US 646 us default cp367 IBM367 csASCII iso-ir-6 ANSI_X3.4-1968 ANSI_X3.4-1986 iso_646.irv:1983 ISO_646.irv:1991"),
+    (UTF_16, "utf-16", "UTF_16 utf16 unicode UnicodeBig"),
+    (UTF_16BE, "utf-16be", "UTF_16BE ISO-10646-UCS-2 X-UTF-16BE UnicodeBigUnmarked"),
+    (UTF_16LE, "utf-16le", "UTF_16LE X-UTF-16LE UnicodeLittleUnmarked"),
+    (UTF_32, "utf-32", "UTF_32 UTF32 ISO-10646-UCS-4 ISO-10646-UCS-4/UTF-32"),
+    (UTF_32BE, "utf-32be", "UTF_32BE X-UTF-32BE"),
+    (UTF_32LE, "utf-32le", "UTF_32LE X-UTF-32LE"),
+]
+
+/// The class of the charset called `name`, by any of the names Java knows it by.
+pub fn find_charset(name: String) -> i32? {
+    let small = name.to_lower_root()
+    for (class, own_name, _) in OTHER_NAMES {
+        if small == own_name {
+            return some(class)
+        }
+    }
+    for (class, _, others) in OTHER_NAMES {
+        if others.to_lower_root().split(" ").contains(small) {
+            return some(class)
+        }
+    }
+    return none
+}
+
+//@ java/nio/charset/Charset.aliases()Ljava/util/Set;
+pub fn aliases(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let its = try vm.class_of(this)
+    let out = new_table(mut vm, HASH_SET, false)
+    for (class, _, others) in OTHER_NAMES {
+        if class == its {
+            for name in others.split(" ") {
+                let text = vm.new_text(name.copy())
+                _ = try table_put(mut vm, out, text, NULL)
+            }
+        }
+    }
+    return try unmodifiable_set(mut vm, out)
+}
+
+fn is_legal(name: String) -> bool {
+    var first = true
+    for r in name.runes() {
+        let plain = (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9')
+        if not plain and (first or not (r == '-' or r == '+' or r == '.' or r == ':' or r == '_')) {
+            return false
+        }
+        first = false
+    }
+    return not first
+}
+
+//@ java/nio/charset/Charset.forName(Ljava/lang/String;)Ljava/nio/charset/Charset;
+pub fn for_name(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Null charset name")
+    }
+    let text = try vm.text(name)
+    if not is_legal(text) {
+        fail vm.raise(ILLEGAL_CHARSET_NAME_EXCEPTION, text)
+    }
+    let class = find_charset(text) else fail vm.raise(UNSUPPORTED_CHARSET_EXCEPTION, text)
+    return charset_of(mut vm, class)
+}
+
+//@ java/nio/charset/Charset.isSupported(Ljava/lang/String;)Z
+pub fn is_supported(vm: mut Vm, name: Ref) -> bool ! Thrown {
+    if name == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Null charset name")
+    }
+    let text = try vm.text(name)
+    if not is_legal(text) {
+        fail vm.raise(ILLEGAL_CHARSET_NAME_EXCEPTION, text)
+    }
+    return find_charset(text) != none
+}
+
+//@ java/nio/charset/Charset.defaultCharset()Ljava/nio/charset/Charset;
+pub fn default_charset(vm: mut Vm) -> Ref {
+    return charset_of(mut vm, UTF_8)
+}
+
+//@ java/nio/charset/Charset.name()Ljava/lang/String;
+//@ java/nio/charset/Charset.displayName()Ljava/lang/String;
+//@ java/nio/charset/Charset.toString()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/nio/charset/Charset.hashCode()I
+pub fn hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, 0))).java_hash()
+}
+
+//@ java/nio/charset/Charset.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, CHARSET) and (try vm.text(try vm.get_r(this, 0))) == (try vm.text(vm.peek_r(other, 0)))
+}
+
+//@ java/nio/charset/Charset.compareTo(Ljava/nio/charset/Charset;)I
+//@ java/nio/charset/Charset.compareTo(Ljava/lang/Object;)I
+pub fn compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let a = (try vm.text(try vm.get_r(this, 0))).to_lower_root()
+    let b = (try vm.text(try vm.get_r(other, 0))).to_lower_root()
+    return compare_texts(a, b)
+}
+
+/// `a.compareTo(b)` as Java has it: the first units that differ, or else the lengths.
+pub fn compare_texts(a: String, b: String) -> i32 {
+    let xs = units_of(a)
+    let ys = units_of(b)
+    for (x, y) in xs.zip(ys) {
+        if x != y {
+            return i32(x) - i32(y)
+        }
+    }
+    return i32.wrap(xs.len()) - i32.wrap(ys.len())
+}

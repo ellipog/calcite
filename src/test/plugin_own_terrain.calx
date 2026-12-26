@@ -1,0 +1,369 @@
+/// Checks the terrain a plugin makes where it runs (CAL-2839) on a live server: a world of its own blocks
+/// and biomes alone, whose chunks the call that opens it makes and loads, for longer than a call may take,
+/// and which goes on round a player; a flat one without its layers; and one of vanilla's ground that the
+/// plugin adds to, until it wants no more. While it doesn't answer, the server goes on, and the chunk comes
+/// once it does. A native plugin can't, and is told so.
+module test.plugin_own_terrain
+
+import plugin.abi_v1.{STATUS_UNSUPPORTED}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.time.{Instant}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+const MAKER: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, ServerCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Text}
+import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
+
+const SLOW: i32 = 40
+
+@plugin(id: "maker", api: "1.27")
+pub struct Maker {
+    wanted: Wanted
+    act: Act
+}
+
+fn put_value(out: mut List<u8>, value: u32) {
+    for shift in [0u32, 8, 16, 24] { out.push(u8.wrap(value >> shift)) }
+}
+
+fn put_one(out: mut List<u8>, value: u32) {
+    out.push(1)
+    put_value(mut out, value)
+}
+
+fn number(all: Tag, name: str) -> i64 ! AbiError {
+    let Tag.Compound(m) = all else fail AbiError { code: -1 }
+    let one = m.find(name) else fail AbiError { code: -1 }
+    return one.as_int() ?? 0
+}
+
+fn said_bytes(all: Tag, name: str) -> List<u8> {
+    let Tag.Compound(m) = all else return []
+    let one = m.find(name) else return []
+    let Tag.ByteArray(given) = one else return []
+    return given.map(|b| u8.wrap(b))
+}
+
+// A floor of stone at 0 with gold on its diagonal, and nothing else.
+fn floor(ctx: GlobalCtx, low: i32, sections: i32) -> List<u8> ! AbiError {
+    let stone = try ctx.block_state_resolve("minecraft:stone")
+    let gold = try ctx.block_state_resolve("minecraft:gold_block")
+    var out: List<u8> = []
+    for i in 0..sections {
+        if low + i * 16 != 0 {
+            put_one(mut out, 0)
+            continue
+        }
+        out.push(0)
+        for at in 0..4096 { put_value(mut out, if at >= 256 { 0 } else if (at & 15) == at >> 4 { gold } else { stone }) }
+    }
+    return out
+}
+
+// Works for `rounds`, and gives what came of it, or it would be left out.
+fn work(rounds: i64) -> u32 {
+    var x = 2463534242u32
+    for _ in 0..rounds {
+        x ^= x << 13
+        x ^= x >> 17
+        x ^= x << 5
+    }
+    return x
+}
+
+// Answers for the next chunk that waits, after `rounds` of work, and says whether there was one.
+fn answered(ctx: GlobalCtx, rounds: i64 = 0) -> bool ! AbiError {
+    let ok(bytes) = ctx.terrain_next() else return false
+    if work(rounds) == 0 { return false }
+    var at = 0usize
+    let ok(ask) = decode_any(bytes, mut at) else fail AbiError { code: -1 }
+    let Tag.Compound(m) = ask else fail AbiError { code: -1 }
+    let Tag.String(world) = m.find("name") else fail AbiError { code: -1 }
+    let id = u64.wrap(try number(ask, "id"))
+    let stage = try number(ask, "stage")
+    let sections = i32.wrap(try number(ask, "height")) / 16
+    if stage == 1 {
+        let desert = u32.wrap((try ctx.id_resolve(REGISTRY_BIOME, "minecraft:desert")).raw)
+        var biomes: List<u8> = []
+        for _ in 0..sections { put_one(mut biomes, desert) }
+        try ctx.terrain_make(id, [], biomes, true)
+        return true
+    }
+    if stage == 2 {
+        try ctx.terrain_make(id, try floor(ctx, i32.wrap(try number(ask, "min_y")), sections), [], true)
+        return true
+    }
+    // Vanilla's blocks, with lapis over its grass, the first time it's asked.
+    try ctx.log(LOG_LEVEL_INFO, "asked for {world}")
+    var blocks = said_bytes(ask, "blocks")
+    let grass = try ctx.block_state_resolve("minecraft:grass_block")
+    let lapis = try ctx.block_state_resolve("minecraft:lapis_block")
+    let ground = 1 + ((3 * 16 + 3) * 16 + 3) * 4
+    let above = 1 + ((14 * 16 + 3) * 16 + 3) * 4
+    var there = 0u32
+    for i in 0..4 { there |= u32(blocks[usize.wrap(ground + i)]) << u32.wrap(i * 8) }
+    if there != grass { fail AbiError { code: -2 } }
+    for i in 0..4 { blocks[usize.wrap(above + i)] = u8.wrap(lapis >> u32.wrap(i * 8)) }
+    try ctx.terrain_make(id, blocks, [], false)
+    return true
+}
+
+// It doesn't answer while the Overworld's border is 5000 wide.
+fn is_busy(ctx: GlobalCtx) -> bool ! AbiError {
+    let border = try ctx.world_border(try ctx.world_by_name("minecraft:overworld"))
+    return border.diameter == 5000.0
+}
+
+@on("terrain_wanted")
+pub fn wanted(ctx: GlobalCtx, _e: Event) ! AbiError {
+    if try is_busy(ctx) { return }
+    for _ in 0..4 {
+        if not try answered(ctx) { return }
+    }
+}
+
+// Loads a chunk, and makes what it waits for, `rounds` of work for each of the first `SLOW`.
+fn bring(ctx: ServerCtx, world: World, x: i32, z: i32, rounds: i64 = 0) -> i32 ! AbiError {
+    var made = 0
+    for _ in 0..2000 {
+        if try ctx.chunk_load(world, x, z) {
+            if rounds > 0 and made < SLOW { fail AbiError { code: -4 } }
+            return made
+        }
+        while try answered(GlobalCtx { token: ctx.token }, if made < SLOW { rounds } else { 0 }) { made += 1 }
+    }
+    fail AbiError { code: -3 }
+}
+
+fn done(ctx: ServerCtx, what: Tag) -> String ! AbiError {
+    let bad = AbiError { code: -100 }
+    let Tag.Compound(m) = what else fail bad
+    let Tag.String(name) = m.find("name") else fail bad
+    let rounds = if let given = m.find("rounds") { given.as_int() ?? 0 } else { 0 }
+    var made = 0
+    if let settings = m.find("settings") {
+        var given: List<u8> = []
+        encode_any(settings, mut given)
+        made += try bring(ctx, try ctx.world_open(name.copy(), given), 0, 0, rounds)
+    } else if rounds > 0 {
+        return "worked {work(rounds)}."
+    }
+    let world = try ctx.world_by_name(name.copy())
+    var found: List<String> = []
+    if m.contains("asks") {
+        var at = 0usize
+        let ok(Tag.Compound(told)) = decode_any(try ctx.world_look(world, "settings"), mut at) else fail bad
+        let Tag.Int(makes) = told.find("made") else fail bad
+        let Tag.Int(lacks) = told.find("without") else fail bad
+        return "makes {makes}, without {lacks}."
+    }
+    if let Tag.IntArray(places) = m.find("at") {
+        for i in 0..places.len() / 3 {
+            let at = BlockPos { x: places[i * 3], y: places[i * 3 + 1], z: places[i * 3 + 2] }
+            made += try bring(ctx, world, at.x >> 4, at.z >> 4)
+            found.push((try ctx.block_state_name(try ctx.block_get(world, at))).trim_prefix("minecraft:"))
+        }
+    }
+    return "{if made > 0 { "made" } else { "had" }} {found.join(" ")}."
+}
+
+@command("act")
+pub fn act(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let ok(tag) = parse_snbt(how.text) else fail Text.plain("that isn't SNBT.")
+    match done(ctx, tag) {
+        ok(said) => { return Text.plain(said) },
+        err(e) => { fail Text.plain("refused {e.code}.") },
+    }
+}
+"#
+
+// The stages the plugin makes: biomes 2, terrain 4, the surface with the carvers 8.
+const OWN: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:9L,structures:0b,made:6,without:31\}"
+const LAYERS: str = "generator:'minecraft:flat',seed:5L,structures:0b,flat:\{layers:[\{block:'minecraft:bedrock',height:1\},\{block:'minecraft:dirt',height:2\},\{block:'minecraft:grass_block',height:1\}],biome:'minecraft:plains'\}"
+
+// What a call may take, in milliseconds, and how long the plugin takes over each of the first `SLOW` chunks
+// it makes for the first world: 8 seconds in all.
+const CALL_MS: i32 = 5000
+const CHUNK_MS: i64 = 200
+
+// What the server's process says of each thing that's wrong, all of which it tells at once.
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("maker")] }
+    settings.budgets.tick_ms = CALL_MS
+    settings.configure_dynamic_worlds()
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    let world = join(dir, "world")
+    var server = open_server(v, net, RsaKey.generate(1024), world.copy(), true)
+    // Worlds are made in the folder it's saved in.
+    make_dir_all("{world}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    server.server_started()
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// How often the plugin was asked for a chunk of vanilla's ground since the last time.
+fn asked(rig: mut Rig) -> i32 {
+    var n = 0
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for notice in d.host.take_notices() {
+        match notice {
+            Notice.Log(_, _, text) => if text == "asked for maker:over" { n += 1 },
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return n
+}
+
+fn act(rig: mut Rig, name: str, how: String, reply: String) {
+    let said = answer(mut rig, "maker:act \{name:'{name}',{how}\}")
+    check(said.contains(reply), "{name} {how} says {said} and not {reply}")
+}
+
+fn holds(rig: mut Rig, question: String) -> bool {
+    return answer(mut rig, question).contains("Test passed")
+}
+
+// Whether what `question` asks after comes to be so in ten seconds.
+fn comes(rig: mut Rig, question: String) -> bool {
+    let began = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(began) < 10000000000 {
+        rig.tick()
+        if holds(mut rig, question.copy()) { return true }
+    }
+    return false
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    var rig = started(dir, wasm)
+    if wasm { worlds(mut rig) } else {
+        act(mut rig, "maker:own", "settings:{OWN}", "refused {STATUS_UNSUPPORTED}.")
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: worlds of a plugin's own terrain, made as they're opened, round a player, late, and over vanilla's")
+}
+
+fn time_of(rig: mut Rig, rounds: i64) -> i64 {
+    let began = unsafe { Instant.now() }
+    act(mut rig, "maker:own", "rounds:{rounds}L", String("worked "))
+    return i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000)
+}
+
+// How many rounds of the plugin's work take `CHUNK_MS`, going by a quarter of that, as a call on Wasmtime
+// may only run so many instructions, however fast it goes.
+fn rounds_of_work(rig: mut Rig) -> i64 {
+    let idle = time_of(mut rig, 1)
+    var rounds = 1000000i64
+    loop {
+        let took = time_of(mut rig, rounds) - idle
+        if took >= CHUNK_MS / 4 { return rounds * CHUNK_MS / took }
+        rounds *= 2
+    }
+}
+
+fn worlds(rig: mut Rig) {
+    // Its own blocks and biomes, made and loaded by the call that opens it, which takes longer over them
+    // than a call may.
+    let rounds = rounds_of_work(mut rig)
+    let opens = unsafe { Instant.now() }
+    act(mut rig, "maker:own", "rounds:{rounds}L,settings:{OWN},at:[I;3,0,3,4,0,3,3,1,3,3,-60,3,3,60,3]", String("made gold_block stone air air air."))
+    println("the first world took {unsafe { Instant.now() }.nanos_since(opens) / 1000000} ms, where a call may take {CALL_MS}")
+    check(holds(mut rig, String("execute in maker:own if biome 3 60 3 minecraft:desert")), String("the biome isn't the plugin's"))
+    act(mut rig, "maker:own", String("at:[I;-400,0,400,-399,0,400]"), String("made gold_block stone."))
+    act(mut rig, "maker:own", String("at:[I;3,0,3]"), String("had gold_block."))
+    act(mut rig, "maker:own", String("asks:1b"), String("makes 6, without 31."))
+    act(mut rig, "minecraft:overworld", String("asks:1b"), String("makes 0, without 0."))
+
+    // A flat one's layers aren't there.
+    act(mut rig, "maker:flat", "settings:\{dimension_type:'minecraft:overworld',{LAYERS},made:4,without:31\},at:[I;5,0,5,5,-64,5,5,-61,5]", String("made gold_block air air."))
+    check(holds(mut rig, String("execute in maker:flat if biome 3 0 3 minecraft:plains")), String("the flat world's biome isn't its own"))
+
+    // Vanilla's ground, with what the plugin adds to it, until it wants to be asked no more.
+    _ = asked(mut rig)
+    act(mut rig, "maker:over", "settings:\{dimension_type:'minecraft:overworld',{LAYERS},made:8\},at:[I;5,-64,5,5,-61,5]", String("made bedrock grass_block[snowy=false]."))
+    let first = asked(mut rig)
+    check(first >= 1, String("the plugin wasn't asked for the surface"))
+    act(mut rig, "maker:over", String("at:[I;643,-61,643,643,-50,643]"), String("had grass_block[snowy=false] air."))
+    check(asked(mut rig) == 0, String("the plugin was asked for the surface again"))
+
+    // It goes on round a player.
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.console(String("gamemode creative Steve"))
+    rig.console(String("execute in maker:own run tp Steve 1000.5 5 1000.5"))
+    rig.accept_pending(steve)
+    check(comes(mut rig, String("execute in maker:own if block 1003 0 1003 minecraft:gold_block")), String("no chunk came to the player"))
+    rig.console(String("execute in minecraft:overworld run tp Steve 0.5 -60 0.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+
+    // The server doesn't wait for a plugin that doesn't answer, and asks it again.
+    rig.console(String("worldborder set 5000"))
+    rig.console(String("execute in maker:own run forceload add 3200 3200"))
+    let began = unsafe { Instant.now() }
+    rig.tick_n(40)
+    let took = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    check(took < 8000, "40 ticks beside a plugin that doesn't answer took {took} ms")
+    check(not holds(mut rig, String("execute in maker:own if loaded 3200 0 3200")), String("a chunk came without the plugin"))
+    rig.console(String("worldborder set 6000"))
+    check(comes(mut rig, String("execute in maker:own if block 3203 0 3203 minecraft:gold_block")), String("the late chunk didn't come"))
+    _ = asked(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_OWN_TERRAIN_DIR") {
+        exercise(dir, variable("CALCITE_OWN_TERRAIN_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_OWN_TERRAIN_FIXTURES")
+    let publish = "CALCITE_BUILD_OWN_TERRAIN_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["maker"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "maker", String(MAKER), "\"events\", \"commands\", \"world_write\", \"whole_world\", \"dynamic_worlds\"", runtime == "wasm", "1.27"), "building maker needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_own_terrain").env("CALCITE_OWN_TERRAIN_DIR", dir.copy()).env("CALCITE_OWN_TERRAIN_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

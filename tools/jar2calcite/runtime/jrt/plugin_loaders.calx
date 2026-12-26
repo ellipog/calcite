@@ -1,0 +1,306 @@
+module jrt.plugin_loaders
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ABSTRACT_METHOD_ERROR, CLASS_NOT_FOUND_EXCEPTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_DESCRIPTION_EXCEPTION, INVALID_PLUGIN_EXCEPTION, JAVA_PLUGIN, JAVA_PLUGIN_LOADER, NULL_POINTER_EXCEPTION, PLUGIN_DESCRIPTION_FILE, RUNTIME_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, ZIP_EXCEPTION}
+import jrt.descriptions.{fill}
+import jrt.events.{made_listeners}
+import jrt.files.{file_path, info, list_files, read_file, read_path}
+import jrt.game.{array_of, log_thrown, need}
+import jrt.loaders.{loaders_plugin}
+import jrt.object.{new_table, table_get, table_put}
+import jrt.plugins.{description_in, disable, enable, get_description, made_before}
+import jrt.reflection.{class_called}
+import jrt.regex.{compile}
+import jrt.sources.{SERVERS, loader_number, number_of_loader}
+import jrt.throwable.{init_both, init_cause_only}
+import jrt.vm.{Vm}
+import jrt.yaml_read.{text_of_file}
+import jrt.zip_format.{content, directory}
+
+// What Paper has around loading a plugin: the class loader of one, and the older `PluginLoader`. The plugins there
+// are were converted, so none can be loaded from a jar as another runs: that ends as it does on Paper for a jar
+// it finds nothing to run in, and the log says why. The rest is as recorded from Paper 26.4.1.
+
+// Whether it's the loader a plugin made itself, and not the one Paper gives for each.
+fn is_old(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(this, JAVA_PLUGIN_LOADER)
+}
+
+//@ org/bukkit/plugin/java/JavaPluginLoader.<init>(Lorg/bukkit/Server;)V
+pub fn init_loader(vm: mut Vm, this: Ref, server: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, server, "Server cannot be null")
+}
+
+//@ org/bukkit/plugin/PluginLoader.getPluginFileFilters()[Ljava/util/regex/Pattern;
+pub fn filters(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    if try is_old(vm, this) {
+        let words = vm.new_text("\\.jar$")
+        all.push(try compile(mut vm, words))
+    }
+    return array_of(mut vm, "java/util/regex/Pattern", all)
+}
+
+/// The listener's methods for events, by event, as listeners that aren't registered yet.
+//@ org/bukkit/plugin/PluginLoader.createRegisteredListeners(Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)Ljava/util/Map;
+pub fn listeners_of(vm: mut Vm, this: Ref, listener: Ref, plugin: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin can not be null")
+    try need(mut vm, listener, "Listener can not be null")
+    let all = new_table(mut vm, HASH_MAP, false)
+    for (event, one) in try made_listeners(mut vm, listener, plugin) {
+        let class = vm.class_object(event)
+        var held = try table_get(mut vm, all, class)
+        if held == NULL {
+            held = new_table(mut vm, HASH_SET, false)
+            _ = try table_put(mut vm, all, class, held)
+        }
+        _ = try table_put(mut vm, held, one, NULL)
+    }
+    return all
+}
+
+// What's wrong with a jar's description, in the words of Paper's own loader or of the older one.
+fn invalid(vm: mut Vm, cause: Ref) -> Thrown {
+    let e = vm.new_object(INVALID_DESCRIPTION_EXCEPTION)
+    let words = vm.new_text("Invalid plugin.yml")
+    init_both(mut vm, e, words, cause)
+    return Thrown.Ex(e)
+}
+
+// The description in a jar, or `none` for one that has none.
+fn text_in(vm: mut Vm, path: String) -> String? ! Thrown {
+    let bytes = match info(vm, path) {
+        some(i) => if i.is_folder { try read_path(mut vm, path) } else { try read_file(mut vm, path) },
+        none => try read_file(mut vm, path),
+    }
+    let entries = match directory(bytes) {
+        ok(all) => all.0,
+        err(why) => fail vm.raise(ZIP_EXCEPTION, why),
+    }
+    for name in ["paper-plugin.yml", "plugin.yml"] {
+        let i = entries.position(|e| e.name == name) else continue
+        match content(bytes, entries[i]) {
+            ok(text) => return some(text_of_file(text)),
+            err(why) => fail vm.raise(ZIP_EXCEPTION, why),
+        }
+    }
+    return none
+}
+
+fn described(vm: mut Vm, path: String) -> Ref ! Thrown {
+    let text = (try text_in(mut vm, path)) else return NULL
+    let made = vm.new_object(PLUGIN_DESCRIPTION_FILE)
+    try fill(mut vm, made, text)
+    return made
+}
+
+//@ org/bukkit/plugin/PluginLoader.getPluginDescription(Ljava/io/File;)Lorg/bukkit/plugin/PluginDescriptionFile;
+pub fn description_of(vm: mut Vm, this: Ref, file: Ref) -> Ref ! Thrown {
+    let old = try is_old(vm, this)
+    if file == NULL {
+        if old {
+            try need(mut vm, NULL, "File cannot be null")
+        }
+        let cause = vm.new_throwable(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.io.File.getPath()\" because \"file\" is null")
+        fail invalid(mut vm, cause)
+    }
+    let path = try file_path(vm, file)
+    match described(mut vm, path) {
+        ok(made) => {
+            if made != NULL {
+                return made
+            }
+            let cause = if old { vm.new_throwable(FILE_NOT_FOUND_EXCEPTION, "Jar does not contain plugin.yml") } else { vm.new_throwable(INVALID_DESCRIPTION_EXCEPTION, "Invalid plugin.yml") }
+            fail invalid(mut vm, cause)
+        },
+        err(why) => {
+            if why.passes() {
+                fail why
+            }
+            let e = vm.caught(why)
+            if old and vm.is_a(e, INVALID_DESCRIPTION_EXCEPTION) {
+                fail Thrown.Ex(e)
+            }
+            fail invalid(mut vm, e)
+        },
+    }
+}
+
+// Why a plugin's jar can't be loaded, in what Paper throws.
+fn not_loaded(vm: mut Vm, cause: Ref) -> Thrown ! Thrown {
+    let e = vm.new_object(INVALID_PLUGIN_EXCEPTION)
+    try init_cause_only(mut vm, e, cause)
+    return Thrown.Ex(e)
+}
+
+// What comes of a jar: null for what's no jar at all, and otherwise one of Paper's exceptions.
+fn load_from(vm: mut Vm, file: Ref) -> Ref ! Thrown {
+    let path = try file_path(vm, file)
+    match described(mut vm, path) {
+        ok(made) => {
+            if made == NULL {
+                let inner = vm.new_throwable(ILLEGAL_ARGUMENT_EXCEPTION, "File '{path}' does not contain a paper-plugin.yml or plugin.yml! Could not determine plugin type, cannot load a plugin from it!")
+                let outer = vm.new_object(RUNTIME_EXCEPTION)
+                try init_cause_only(mut vm, outer, inner)
+                fail try not_loaded(mut vm, outer)
+            }
+        },
+        err(why) => {
+            if why.passes() {
+                fail why
+            }
+            let e = vm.caught(why)
+            if not vm.is_a(e, INVALID_DESCRIPTION_EXCEPTION) {
+                return NULL
+            }
+            fail try not_loaded(mut vm, e)
+        },
+    }
+    vm.host.log("ERROR", "Could not load plugin '{path}': plugins run converted here, so none can be loaded from a jar while the server runs. Convert it with jar2calcite, put what that makes into the plugins folder and start the server again.")
+    fail vm.raise(INVALID_PLUGIN_EXCEPTION, "Plugin didn't load any plugin providers?")
+}
+
+//@ org/bukkit/plugin/PluginLoader.loadPlugin(Ljava/io/File;)Lorg/bukkit/plugin/Plugin;
+pub fn load(vm: mut Vm, this: Ref, file: Ref) -> Ref ! Thrown {
+    if try is_old(vm, this) {
+        fail vm.raise_plain(UNSUPPORTED_OPERATION_EXCEPTION)
+    }
+    if file == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.io.File.toPath()\" because \"file\" is null")
+    }
+    return try load_from(mut vm, file)
+}
+
+//@ org/bukkit/plugin/PluginManager.loadPlugin(Ljava/io/File;)Lorg/bukkit/plugin/Plugin;
+pub fn manager_load(vm: mut Vm, this: Ref, file: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, file, "File cannot be null")
+    return try load_from(mut vm, file)
+}
+
+/// Each jar of a folder, one after another. One that can't be loaded is logged, and here that's every one.
+//@ org/bukkit/plugin/PluginManager.loadPlugins(Ljava/io/File;)[Lorg/bukkit/plugin/Plugin;
+pub fn load_all(vm: mut Vm, this: Ref, folder: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, folder, "Directory cannot be null")
+    let path = try file_path(vm, folder)
+    let is_folder = if let i = info(vm, path) { i.is_folder } else { false }
+    if not is_folder {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Directory must be a directory")
+    }
+    let inside = try list_files(mut vm, folder)
+    return try load_some(mut vm, this, inside)
+}
+
+//@ org/bukkit/plugin/PluginManager.loadPlugins([Ljava/io/File;)[Lorg/bukkit/plugin/Plugin;
+pub fn load_some(vm: mut Vm, this: Ref, files: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    for i in 0..try vm.array_length(files) {
+        let file = try vm.load_r(files, i)
+        let name = try file_path(vm, file)
+        if not name.ends_with(".jar") {
+            continue
+        }
+        if let err(why) = load_from(mut vm, file) {
+            if why.passes() {
+                fail why
+            }
+            log_thrown(mut vm, "ERROR", "Could not load '{name}'", why)
+        }
+    }
+    return array_of(mut vm, "org/bukkit/plugin/Plugin", [])
+}
+
+/// Paper has no timings left, so it says no also after they were turned on.
+//@ org/bukkit/plugin/PluginManager.useTimings()Z
+pub fn uses_timings(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ org/bukkit/plugin/PluginLoader.enablePlugin(Lorg/bukkit/plugin/Plugin;)V
+pub fn loader_enable(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
+    if plugin == NULL {
+        if try is_old(vm, this) {
+            try need(mut vm, NULL, NOT_ITS)
+        }
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.plugin.Plugin.isEnabled()\" because \"plugin\" is null")
+    }
+    _ = enable(mut vm, plugin)
+}
+
+const NOT_ITS: str = "Plugin is not associated with this PluginLoader"
+
+//@ org/bukkit/plugin/PluginLoader.disablePlugin(Lorg/bukkit/plugin/Plugin;)V
+pub fn loader_disable(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
+    if not vm.is_a(plugin, JAVA_PLUGIN) {
+        let why = if try is_old(vm, this) { NOT_ITS } else { "Only expects java plugins." }
+        try need(mut vm, NULL, why)
+    }
+    disable(mut vm, plugin)
+}
+
+/// What a plugin's tests make one with. A server never lets one be made so.
+//@ org/bukkit/plugin/java/JavaPlugin.<init>(Lorg/bukkit/plugin/java/JavaPluginLoader;Lorg/bukkit/plugin/PluginDescriptionFile;Ljava/io/File;Ljava/io/File;)V
+pub fn init_for_tests(vm: mut Vm, this: Ref, _loader: Ref, _about: Ref, _folder: Ref, _file: Ref) ! Thrown {
+    try vm.not_null(this)
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Cannot use initialization constructor at runtime")
+}
+
+// `ConfiguredPluginClassLoader`, which the loader of a plugin's own classes is.
+
+/// Null while the plugin's constructor hasn't run.
+//@ io/papermc/paper/plugin/provider/classloader/ConfiguredPluginClassLoader.getPlugin()Lorg/bukkit/plugin/java/JavaPlugin;
+pub fn plugin_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return loaders_plugin(mut vm, this)
+}
+
+//@ io/papermc/paper/plugin/provider/classloader/ConfiguredPluginClassLoader.getConfiguration()Lio/papermc/paper/plugin/configuration/PluginMeta;
+pub fn configuration(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let plugin = try plugin_of(mut vm, this)
+    if plugin == NULL {
+        let number = number_of_loader(vm, this)
+        return try description_in(mut vm, number / 2)
+    }
+    return try get_description(vm, plugin)
+}
+
+/// The plugin says so itself as it's made, and nobody else may.
+//@ io/papermc/paper/plugin/provider/classloader/ConfiguredPluginClassLoader.init(Lorg/bukkit/plugin/java/JavaPlugin;)V
+pub fn init_again(vm: mut Vm, this: Ref, _plugin: Ref) ! Thrown {
+    try vm.not_null(this)
+    fail made_before(mut vm)
+}
+
+/// A class of the plugin's own jar, and if they're asked for of its libraries and of other plugins. The server's
+/// aren't here, though the loader's other `loadClass` has them.
+//@ io/papermc/paper/plugin/provider/classloader/ConfiguredPluginClassLoader.loadClass(Ljava/lang/String;ZZZ)Ljava/lang/Class;
+pub fn load_class(vm: mut Vm, this: Ref, name: Ref, _resolve: bool, others: bool, libraries: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(name)
+    let number = number_of_loader(vm, this)
+    if not text.starts_with("[") {
+        if let class = class_called(mut vm, number, text) {
+            let from = loader_number(vm, class)
+            let is_library = from == number + 1
+            if from != SERVERS and (from == number or (if is_library { libraries } else { others })) {
+                return vm.class_object(class)
+            }
+        }
+    }
+    fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, text)
+}
+
+// `ProxiedCommandSender`. Nobody on Paper 26.4.1 is one, whoever `/execute` runs a command as: only a class of a
+// plugin's own can be, and it has these itself.
+
+//@ org/bukkit/command/ProxiedCommandSender.getCaller()Lorg/bukkit/command/CommandSender;
+//@ org/bukkit/command/ProxiedCommandSender.getCallee()Lorg/bukkit/command/CommandSender;
+pub fn nobody_behind(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = vm.class_name(try vm.class_of(this))
+    fail vm.raise(ABSTRACT_METHOD_ERROR, "{class} has no caller and no callee")
+}

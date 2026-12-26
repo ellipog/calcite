@@ -1,0 +1,133 @@
+// What few ask of `java.io` and `java.nio`: buffers compared and copied in place, streams made in seldom ways, and what
+// files' and charsets' exceptions say.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers
+import jrt.buffers_more
+import jrt.classes.{ACCESS_DENIED_EXCEPTION, BYTE_ARRAY, CHAR_ARRAY, DOUBLE_ARRAY, INVALID_PATH_EXCEPTION, NO_SUCH_FILE_EXCEPTION, PRINT_STREAM, UNSUPPORTED_CHARSET_EXCEPTION}
+import jrt.data.{Data}
+import jrt.files
+import jrt.io_more
+import jrt.object.{text_of}
+import jrt.seldom
+import jrt.streams_io
+import jrt.throwable
+import jrt.vm.{MESSAGE, Vm}
+
+fn main() {
+    var vm = start()
+    buffers_compared(mut vm)!
+    buffers_in_place(mut vm)!
+    streams(mut vm)!
+    file_problems(mut vm)!
+    charsets(mut vm)!
+    println("rare_io: all passed")
+}
+
+fn is(vm: mut Vm, o: Ref, want: str, why: str) ! Thrown {
+    let got = if o == NULL { String("null") } else { try text_of(mut vm, o) }
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+fn bytes(vm: mut Vm, all: own List<i8>) -> Ref ! Thrown {
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(all))
+    return try buffers.wrap(mut vm, array)
+}
+
+fn doubles(vm: mut Vm, all: own List<f64>) -> Ref ! Thrown {
+    let array = vm.new_with(DOUBLE_ARRAY, Data.Doubles(all))
+    return try buffers.wrap(mut vm, array)
+}
+
+fn buffers_compared(vm: mut Vm) ! Thrown {
+    let a = try bytes(mut vm, [9, 1, 2, 3])
+    let b = try bytes(mut vm, [1, 2, 4])
+    let c = try bytes(mut vm, [1, 2])
+    assert((try buffers_more.mismatch(vm, a, b)) == 0, "they differ at once")
+    _ = try buffers.set_position(mut vm, a, 1)
+    assert((try buffers_more.mismatch(vm, a, b)) == 2 and (try buffers_more.mismatch(vm, a, c)) == 2 and (try buffers_more.mismatch(vm, b, b)) == -1, "from where each is")
+    let x = try doubles(mut vm, [0.0, f64.NAN, 1.0])
+    let y = try doubles(mut vm, [-0.0, f64.NAN, 2.0])
+    assert((try buffers_more.mismatch(vm, x, y)) == 2, "0 is -0, and what's no number equals itself")
+}
+
+fn buffers_in_place(vm: mut Vm) ! Thrown {
+    let a = try bytes(mut vm, [1, 2, 3, 4])
+    let b = try bytes(mut vm, [7, 8, 9])
+    _ = try buffers_more.put_at(mut vm, a, 1, b, 1, 2)
+    assert((try buffers.position(vm, a)) == 0 and (try buffers.position(vm, b)) == 0, "neither has moved")
+    assert((try buffers.take_bytes(mut vm, a, 9)) == [1, 8, 9, 4], "ByteBuffer.put of a part of another")
+    if let err(e) = buffers_more.put_at(mut vm, b, 2, b, 0, 2) { _ = vm.caught(e) } else { panic("more than there's room for") }
+
+    let text = t(mut vm, "hello world")
+    let part = try buffers_more.wrap_text_part(mut vm, text, 6, 9)
+    try is(mut vm, part, "wor", "CharBuffer.wrap of a part")
+    let out = vm.new_with(CHAR_ARRAY, Data.Chars([0, 0, 0]))
+    try buffers_more.get_chars(mut vm, part, 1, 3, out, 1)
+    assert(if let Chars(cs) = vm.objects[out.page()].value[out.slot()].data { cs == [0, 111, 114] } else { false }, "CharBuffer.getChars")
+
+    let bits = try bytes(mut vm, [5, -128])
+    let set = try buffers_more.bits_of_bytes(mut vm, bits)
+    try is(mut vm, set, "\{0, 2, 15\}", "BitSet.valueOf a ByteBuffer")
+    assert((try buffers.remaining(vm, bits)) == 2, "which stays as it was")
+}
+
+fn streams(vm: mut Vm) ! Thrown {
+    let path = t(mut vm, "seldom.txt")
+    let latin = t(mut vm, "ISO-8859-1")
+    let out = vm.new_object(PRINT_STREAM)
+    try io_more.print_path_named(mut vm, out, path, latin)
+    let word = t(mut vm, "Bodø\nTromsø")
+    try streams_io.print_object(mut vm, out, word)
+    try (vm.hooks.close)(mut vm, out)
+    let written = try files.read_file(mut vm, "seldom.txt")
+    assert(written.len() == 11 and written[3] == 0xF8, "PrintStream in Latin-1: {written}")
+
+    let from = t(mut vm, "one\r\ntwo\n\nfour")
+    let reader = try io_more.reader_of(mut vm, from)
+    let lines = try io_more.read_all_lines(mut vm, reader)
+    try is(mut vm, lines, "[one, two, , four]", "Reader.of and readAllLines")
+}
+
+fn message(vm: Vm, o: Ref) -> Ref {
+    return vm.peek_r(o, MESSAGE)
+}
+
+fn file_problems(vm: mut Vm) ! Thrown {
+    let (a, b, why) = (t(mut vm, "a.txt"), t(mut vm, "b.txt"), t(mut vm, "it's in use"))
+    let gone = vm.new_object(NO_SUCH_FILE_EXCEPTION)
+    try io_more.failure_init(mut vm, gone, a)
+    let said = message(vm, gone)
+    try is(mut vm, said, "a.txt", "NoSuchFileException of a file")
+    assert((try files.failure_file(vm, gone)) == a and (try files.failure_reason(vm, gone)) == NULL, "its parts")
+    let held = vm.new_object(ACCESS_DENIED_EXCEPTION)
+    try io_more.failure_init_why(mut vm, held, a, b, why)
+    let all = message(vm, held)
+    try is(mut vm, all, "a.txt -> b.txt: it's in use", "AccessDeniedException of two")
+
+    let bad = vm.new_object(INVALID_PATH_EXCEPTION)
+    let path = t(mut vm, "a\u{0}b")
+    let nul = t(mut vm, "Nul character not allowed")
+    try seldom.bad_path_init_at(mut vm, bad, path, nul, 1)
+    assert((try seldom.bad_path_input(vm, bad)) == path and (try seldom.bad_path_reason(vm, bad)) == nul and (try seldom.bad_path_at(vm, bad)) == 1, "InvalidPathException's parts")
+}
+
+fn charsets(vm: mut Vm) ! Thrown {
+    let all = try io_more.available(mut vm)
+    let keys = try (vm.hooks.key_set)(mut vm, all)
+    try is(mut vm, keys, "[ISO-8859-1, US-ASCII, UTF-16, UTF-16BE, UTF-16LE, UTF-32, UTF-32BE, UTF-32LE, UTF-8]", "Charset.availableCharsets")
+    let small = t(mut vm, "utf-8")
+    let utf = try (vm.hooks.map_get)(mut vm, all, small)
+    let latin_name = t(mut vm, "iso-8859-1")
+    let latin = try (vm.hooks.map_get)(mut vm, all, latin_name)
+    assert((try io_more.contains(vm, utf, latin)) and not try io_more.contains(vm, latin, utf), "Charset.contains")
+    let none_such = t(mut vm, "Klingon")
+    assert((try io_more.for_name_or(mut vm, none_such, latin)) == latin, "Charset.forName with another to fall back on")
+    let e = vm.new_object(UNSUPPORTED_CHARSET_EXCEPTION)
+    throwable.init_message(mut vm, e, none_such)
+    assert((try io_more.bad_charset(vm, e)) == none_such, "UnsupportedCharsetException.getCharsetName")
+}

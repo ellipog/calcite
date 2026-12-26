@@ -72,7 +72,7 @@ Si un jugador tiene un nodo de permiso, como responde `permission_check`, pero c
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.20 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 299 | 1.20 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
@@ -85,3 +85,77 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quién lo tiene cuando ningún plugin lo registró. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## player_set_permissions
+
+Da permisos a un jugador o se los quita, digan lo que digan su nivel, los valores por defecto y el proveedor de permisos, como hacen los adjuntos de Bukkit. Los permisos indicados son todo lo que el plugin dice de ese jugador desde ahora: un compuesto vacío retira lo que dijo antes. Si varios plugins dicen algo del mismo permiso, decide el último que llamó. Vale hasta que el jugador se va o el plugin se desactiva o se recarga. También cuenta para los comandos de Minecraft, con los nombres que tienen en Paper: `minecraft.command.op` permite que alguien que no es operador ejecute `/op` y se haga operador. Con `require-trusted-plugins=true`, dar los comandos de Minecraft requiere además `session_op`, y quitarlos no.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.27 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `nodes` | `bytes` | Un compuesto NBT con un byte por permiso, hasta 4096: 1 si el jugador lo tiene, 0 si no. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## permission_answers
+
+Hace que el servidor pregunte al plugin si un jugador tiene un nodo de permiso del que no dijo nada con `player_set_permissions`, o que deje de preguntar. Se le pregunta en una llamada de tipo `provider` con el destino vacío: la entrada es la operación, 0, como `u32`, el identificador del jugador como `u64` y el nodo, y la salida un byte, 1 si lo tiene, 0 si no y 2 si no opina. Solo espera la respuesta la comprobación de otro plugin en el ámbito global o server, nunca una en una región. La respuesta se guarda hasta que el plugin llama a `player_set_permissions` para ese jugador o a esta función. Si responden varios plugins, se pregunta al último que la llamó.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.27 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `on` | `bool` | Si hay que preguntarle. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## permission_nodes
+
+Los nodos de permiso que registraron los plugins y los que necesitan sus comandos, para un plugin que dice quién los tiene. Un compuesto NBT: `version`, un long que cambia cuando se añade o se retira uno, y, salvo que sea `seen`, `nodes`, un compuesto con un byte por nodo, su `PermissionDefault`. Uno que ningún plugin registró tiene `op_level_4`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.27 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `seen` | `u64` | La versión que el plugin ya tiene, o 0. |
+
+Resultado: `bytes`. Los nodos, un compuesto NBT.
+
+## permission_set_default
+
+Registra un nodo de permiso cuando el plugin ya se ha cargado, o cambia el valor predeterminado de uno que registró. Cuenta de inmediato, también para los comandos que ven los jugadores, y se deshace si la llamada falla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.27 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `node` | `str` | El nodo de permiso, por ejemplo `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quién tiene el permiso de forma predeterminada. |
+
+Devuelve 0 si la operación se completa correctamente.

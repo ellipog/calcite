@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 By default (`require-trusted-plugins=false`), any known capability listed in `plugin.toml` is granted unless listed under `deny` in `plugins/capabilities.toml`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
 
-Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 32 capabilities are granted on request, and the other 23 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 34 capabilities are granted on request, and the other 25 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,36 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
+In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
+
+### Which ports a plugin may open
+
+A plugin with `tcp_listen` can open TCP ports from 1024 up, for a web page or an API of its own. The console names each port it opens, at which address, and whether other machines can reach it. `listen` in `plugins/capabilities.toml` holds the plugin to the ports you name:
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+Each entry is an address and a port. `127.0.0.1:8100` lets only programs on the same machine connect. `*:8100` opens the port at every address, and other machines can then reach it unless a firewall stops them. `listen = []` allows no port at all. A port below 1024 always has to be listed.
+
+`listen` doesn't grant the capability: with `require-trusted-plugins=true` the plugin needs `tcp_listen` under `grant` too. When a plugin asks for a port it may not open, the call fails with `denied`, and the console says what to add to allow it.
+
+### A server whose certificate nobody signed
+
+Calcite checks the certificate of every server a plugin connects to with TLS. A database often makes its own certificate when it's installed, and nobody who's trusted has signed that one. On the same machine or in a private network, a plugin can do without the check. For a server anywhere else, `certificates` allows one certificate by its SHA-256:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+You can have Calcite find the SHA-256 for you. Write only the host, as the plugin has it in its settings, and the port: `certificates = ["db.example.net:3306"]`. The connection then fails, and the error has the whole line to copy. First make sure that the certificate is your server's. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` shows its SHA-256 on the server itself.
+
+From then on the plugin takes this certificate from that host and port and no other one. If the server shows another certificate one day, the connection fails, and the error says that it has changed. That can be an attack. Only allow the new one once you've seen on the server itself that its SHA-256 is right. A plugin can't change any of this itself.
 
 ## Budgets
 
@@ -45,18 +72,20 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | Another plugin's call of one of its [services](services.md#time), or its handler of [another plugin's event](events.md#a-plugins-own-events) | The tick budget for each call, apart from its own calls in the tick, and no more than its caller has left less 1 ms |
 | A `"mob_ai"` [layer](providers.md#wraps) that the layer before it hands a call on to | What the plugin's tick budget has left, as for its other calls in the tick, and no more than its caller has left less 1 ms. Its time isn't charged to its caller. |
 | Every call of a plugin with a [live instance](live-instance.md#limits), but for the calls in the two rows above, worldgen, raw packet frames, `on_load` and `on_unload` | 5 s for each call, or a fifth of `crash-hang-seconds` or `max-tick-time` where that's less, apart from the tick budget. Twice that for the instance's `start`. |
-| `on_load`, `on_unload`, `on_reload`, and the `"server_started"` and `"server_stopping"` handlers | 5 s |
+| `on_load`, `on_unload`, `on_reload`, and the `"server_started"`, `"server_stopping"` and `"restart_handoff"` handlers | 5 s, or the plugin's `load-budget-ms` |
+| The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow) | 60 s as the server starts and stops, for each Java plugin in the file, and 5 minutes at most. In a reload they share 15 s, or less, while players are on. |
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
 
 The server's tick deadline is separate from a plugin's budget. A command given to the console or over RCON isn't held to it, and runs even in a late tick. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
 
-The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000 and `worldgen-budget-ms` up to 600000:
+The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000, and `worldgen-budget-ms` and `load-budget-ms` up to 600000:
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -67,6 +96,12 @@ For a protocol translator, `frame-budget-ms` sets a separate limit for each inco
 Code written for Paper holds the server up while it works, and nothing stops it. A plugin converted from Java therefore asks for `hold_tick`. The server then waits up to 5 seconds for its calls in a tick instead of stopping one at 10 ms, and its tick deadline doesn't stop them either. A `tick-budget-ms` you give the plugin by name counts in place of the 5 seconds. Every other plugin keeps the budget it had.
 
 When such a plugin holds the server up for 50 ms or more in a tick, the log says for how long and in which handler, at most once in 10 seconds. A call that never ends is stopped after the 5 seconds, which is well before `crash-hang-seconds` restarts the server. Once these plugins have held a tick up for a second in all, their later calls in it are skipped, as after a spent budget.
+
+Such a plugin has a minute to load when the server starts, and a minute to save when it stops. A file with several Java plugins in it has a minute for each of them, and 5 minutes at most. After 5 seconds the log says which plugin the server is waiting for, and again every 15 seconds. When you reload one while players are on, everybody stands still, so its `on_unload`, `on_load` and `on_reload` share 15 seconds, or three fifths of `crash-hang-seconds` or `max-tick-time` where that's less. With nobody on they share a minute, or three fifths of `max-tick-time`. A `load-budget-ms` you give the plugin counts in place of the minute, but doesn't give a reload more than what it shares.
+
+Plugins stop before the worlds are saved. If your container or panel kills the server a while after telling it to stop, as Docker does after `--stop-timeout`, set that higher than your slowest plugin needs. In a [hot restart](../hosting.md) the new process's plugins have to load within `restart-timeout`, or the old server runs on.
+
+Such a plugin can also wait for the web, a database or another server in the middle of a call, with [`async_wait`](async-io.md#the-calls), as Paper's main thread does. The whole server stands still meanwhile. That time isn't on the plugin's budget. In a tick each plugin can wait as long as its calls may take, 5 seconds, and all plugins together 15 seconds with the files and chunks they wait for, less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts, before the first tick, each has a minute.
 
 With `require-trusted-plugins=true`, `hold_tick` needs your grant or a trusted plugin. Without it the plugin still loads, on the usual 10 ms, and the console warns that it may stop working.
 
@@ -79,7 +114,11 @@ A storage plugin's call for the world it keeps has at least 10 seconds of real t
 ### How a call is stopped
 
 - **Native.** Code built with `--plugin` counts fuel at loop back-edges and function entries, 1,000,000 for each millisecond of budget, and a call that runs out stops where it is. A call that runs past its budget without running out, such as one that spends its time in the host or sleeping, stops at the next host function it calls, or runs to its end if it calls none, and is a fault either way.
-- **WebAssembly.** Fuel counts instructions, 2,000,000 for each millisecond of budget, so a runaway loop stops at the same instruction on every machine. The engine also checks the time each millisecond and stops a call about 1 ms after it passes its whole budget or its real-time limit (16 ms on Windows). A call that ends over what its tick had left faults as it returns.
+- **WebAssembly.** Fuel counts instructions, 2,000,000 for each millisecond of budget, so a runaway loop stops at the same instruction on every machine. The engine also checks the time each millisecond and stops a call about 1 ms after it passes its whole budget or its real-time limit (16 ms on Windows). A call that ends over what its tick had left faults as it returns. A plugin with [`hold_tick`](#plugins-that-may-be-slow) counts no fuel, since counting takes from a third to half of its time. Only its time stops it, and its `mob_ai` `sense` calls all run in their turns, not ahead on a worker. It does count fuel while the server records its inputs (`record-inputs`) or replays a log.
+
+A plugin made of several, such as a bundle of converted ones, can say with `part_running(name)` which of them runs from there on in the call. If the call is stopped or fails, the log and the report name that part, and the one that took the most of the call's time if that's another.
+
+A plugin that checks who may play, such as one that asks players for a password, says so with `guards_logins(name, on)`. If it goes off, for its faults or by saying so itself, the log and the operators are told that nobody's login is checked, or which other plugin still does. Without a proxy that forwards players, a server in offline mode then lets anybody in under any name, and the line says that too.
 
 ## Memory
 

@@ -1,0 +1,967 @@
+module jrt.chat
+
+import jrt.base.{Ref}
+import std.json.{Json}
+import std.nbt.{Tag, parse_snbt}
+
+// A piece of text as Adventure has it, for `jrt.component`. It knows nothing of the machine, so an
+// object's payload can be one. A style, a click event, a hover event and a builder are kept as a
+// piece of text too, with only the part they stand for. `jrt.chat_read` makes one from JSON.
+
+pub struct Node {
+    pub contents: Contents
+    pub style: Style = Style()
+    /// The pieces after it, which take its style where theirs doesn't say.
+    pub extra: List<Node> = []
+}
+
+pub enum Contents {
+    Text(String)
+    /// The empty text MiniMessage puts around what it colored one letter at a time. Compacting leaves
+    /// it as it is.
+    Virtual(Origin)
+    /// A text that a plugin's own `VirtualComponentRenderer` stands for.
+    Rendered(Rendering)
+    Translatable(Translation)
+    Keybind(String)
+    /// A name or a selector, the objective, and the value to show whatever the score is.
+    Score(String, String, String?)
+    /// A selector, and what goes between the names it finds.
+    Selector(String, Box<Node>?)
+    Nbt(NbtText)
+    Object(ObjectText)
+    /// A number or a yes or no, which a translation can take as it is.
+    Literal(Json)
+}
+
+/// The tag some text came from, and what was in it before the tag colored it.
+pub struct Origin {
+    pub tag: String
+    pub args: List<String>
+    pub inside: Box<Node>
+}
+
+/// The objects are kept for good, as a component can be anywhere in another.
+pub struct Rendering {
+    /// The class of what the renderer is given.
+    pub context: Ref
+    pub renderer: Ref
+    /// What it said the text is for one who can't have it rendered.
+    pub said: String
+}
+
+pub struct Translation {
+    pub key: String
+    pub fallback: String? = none
+    pub args: List<Node> = []
+}
+
+pub struct NbtText {
+    pub path: String
+    /// `block`, `entity` or `storage`.
+    pub source: String
+    pub from: String
+    pub interpret: bool = false
+    pub plain: bool = false
+    pub separator: Box<Node>? = none
+}
+
+/// A picture in the text, and what one who can't see it reads instead.
+pub struct ObjectText {
+    pub shows: Picture
+    pub fallback: Box<Node>? = none
+}
+
+pub enum Picture {
+    /// The atlas and the sprite in it.
+    Sprite(String, String)
+    Head(PlayerHead)
+}
+
+/// The atlas a sprite is in if nothing says so.
+pub const BLOCK_ATLAS: str = "minecraft:blocks"
+
+/// Whose head: each part that isn't given is empty.
+pub struct PlayerHead {
+    pub name: String = ""
+    pub uuid: String = ""
+    /// Each property's name, value and signature.
+    pub properties: List<(String, String, String?)> = []
+    pub texture: String = ""
+    pub hat: bool = true
+}
+
+// The places of the decorations in `Style.marks`, in the order of `TextDecoration`.
+pub const OBFUSCATED: usize = 0
+pub const BOLD: usize = 1
+pub const STRIKETHROUGH: usize = 2
+pub const UNDERLINED: usize = 3
+pub const ITALIC: usize = 4
+
+pub const MARKS: [str; 5] = ["obfuscated", "bold", "strikethrough", "underlined", "italic"]
+
+pub const COLOR_NAMES: [str; 16] = [
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray",
+    "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white",
+]
+pub const COLOR_VALUES: [i32; 16] = [
+    0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xFFAA00, 0xAAAAAA,
+    0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
+]
+
+/// How text looks and what clicking or pointing at it does. What's `none` is the text's around it.
+pub struct Style {
+    /// Red, green and blue. One with a named color's value is that color, as in Adventure.
+    pub color: i32? = none
+    /// Alpha, red, green and blue.
+    pub shadow: i32? = none
+    pub marks: [bool?; 5] = [none; 5]
+    pub click: Click? = none
+    pub hover: Hover? = none
+    pub insertion: String? = none
+    pub font: String? = none
+}
+
+pub struct Click {
+    /// As Minecraft names it, such as `run_command`.
+    pub action: String
+    /// A dialog is in JSON.
+    pub value: String
+    /// What a `custom` one sends back, as SNBT.
+    pub payload: String? = none
+}
+
+pub enum Hover {
+    Text(Box<Node>)
+    Item(HoverItem)
+    Entity(HoverEntity)
+    /// An achievement's name, which is only in JSON from before 1.12.
+    Achievement(String)
+}
+
+pub struct HoverItem {
+    pub id: String
+    pub count: i32
+    /// Each component's name and its value as JSON. One that's taken away has a `!` before its name.
+    pub components: List<(String, String)> = []
+    /// An item's tag from before 1.20.5, as SNBT.
+    pub tag: String? = none
+}
+
+pub struct HoverEntity {
+    pub kind: String
+    pub uuid: String
+    pub name: Box<Node>? = none
+}
+
+/// The name of the color with this value.
+pub fn color_name(rgb: i32) -> str? {
+    let at = COLOR_VALUES.position(|v| v == rgb) else return none
+    return some(COLOR_NAMES[at])
+}
+
+/// A color's name, or `#` and its six digits.
+pub fn color_text(rgb: i32) -> String {
+    if let name = color_name(rgb) {
+        return String(name)
+    }
+    return "#{rgb & 0xFFFFFF:06X}"
+}
+
+/// The color with this name.
+pub fn named_color(name: String) -> i32? {
+    let at = COLOR_NAMES.position(|n| n == name) else return none
+    return some(COLOR_VALUES[at])
+}
+
+/// `#` and a number in hex, as `TextColor.fromHexString` reads it: any number of digits.
+pub fn hex_color(text: String) -> i32? {
+    if not text.starts_with("#") {
+        return none
+    }
+    let v = i32.parse_radix(text[1..], 16) else return none
+    return some(v & 0xFFFFFF)
+}
+
+impl Style {
+    pub fn is_empty(self) -> bool {
+        return self == Style()
+    }
+
+    /// This style, with what it leaves open taken from `under`.
+    pub fn over(self, under: Style) -> Style {
+        var out = self.copy()
+        out.color = self.color ?? under.color
+        out.shadow = self.shadow ?? under.shadow
+        for i in 0usize..5 {
+            out.marks[i] = self.marks[i] ?? under.marks[i]
+        }
+        if self.click == none {
+            out.click = under.click.copy()
+        }
+        if self.hover == none {
+            out.hover = under.hover.copy()
+        }
+        if self.insertion == none {
+            out.insertion = under.insertion.copy()
+        }
+        if self.font == none {
+            out.font = under.font.copy()
+        }
+        return out
+    }
+
+    /// This style without what `around` says already.
+    pub fn without(self, around: Style) -> Style {
+        var out = self.copy()
+        if self.color == around.color {
+            out.color = none
+        }
+        if self.shadow == around.shadow {
+            out.shadow = none
+        }
+        for i in 0usize..5 {
+            if self.marks[i] == around.marks[i] {
+                out.marks[i] = none
+            }
+        }
+        if self.click == around.click {
+            out.click = none
+        }
+        if self.hover == around.hover {
+            out.hover = none
+        }
+        if self.insertion == around.insertion {
+            out.insertion = none
+        }
+        if self.font == around.font {
+            out.font = none
+        }
+        return out
+    }
+}
+
+impl Node {
+    pub fn text(text: String) -> Node {
+        return Node { contents: Contents.Text(text.copy()) }
+    }
+
+    pub fn styled(style: Style) -> Node {
+        return Node { contents: Contents.Text(""), style: style.copy() }
+    }
+
+    /// Whether it's `Component.empty()`, which Adventure leaves out wherever it's added.
+    pub fn is_nothing(self) -> bool {
+        return self.extra.is_empty() and self.has_no_text() and self.style.is_empty()
+    }
+
+    fn has_no_text(self) -> bool {
+        if let Text(t) = self.contents {
+            return t.is_empty()
+        }
+        return false
+    }
+
+    /// Adds what it has of the plugin's: the renderers of its virtual components and what those are given.
+    pub fn renderers(self, out: mut List<Ref>) {
+        match self.contents {
+            Rendered(r) => {
+                out.push(r.context)
+                out.push(r.renderer)
+            },
+            Virtual(o) => o.inside.value.renderers(mut out),
+            Translatable(t) => {
+                for a in t.args {
+                    a.renderers(mut out)
+                }
+            },
+            Selector(_, separator) => renderers_of(separator, mut out),
+            Nbt(t) => renderers_of(t.separator, mut out),
+            Object(o) => renderers_of(o.fallback, mut out),
+            Text(_) | Keybind(_) | Score(_, _, _) | Literal(_) => {},
+        }
+        if let hover = self.style.hover {
+            match hover {
+                Text(n) => n.value.renderers(mut out),
+                Entity(e) => renderers_of(e.name, mut out),
+                Item(_) | Achievement(_) => {},
+            }
+        }
+        for e in self.extra {
+            e.renderers(mut out)
+        }
+    }
+
+    /// Adds a piece after it.
+    pub fn add(mut self, more: own Node) {
+        if not more.is_nothing() {
+            self.extra.push(more)
+        }
+    }
+
+    /// `Component.compact()`: the same text in the fewest pieces. `around` is the style of what it
+    /// goes in, whose parts it needn't repeat.
+    pub fn compact(self, around: Style?) -> Node {
+        var out = self.copy()
+        out.shrink(around.copy() ?? Style())
+        return out
+    }
+
+    // This one calls itself for each piece in a piece, and the stack a plugin has is small. So what
+    // takes much of that is in functions of its own.
+    fn shrink(mut self, around: Style) {
+        let whole = self.unwrap(around)
+        for i in 0..self.extra.len() {
+            self.extra[i].shrink(whole)
+        }
+        self.join_up(whole)
+    }
+
+    // Takes off what's around it already. Gives the style that its pieces have around them.
+    @noinline
+    fn unwrap(mut self, around: Style) -> Style {
+        self.style = self.style.without(around)
+        if self.extra.len() != 1 or not self.has_no_text() {
+            return self.style.over(around)
+        }
+        // Only a wrapper, so its one child takes its place, and what's around that is in it now.
+        while self.extra.len() == 1 and self.has_no_text() {
+            var child = self.extra.remove(0)
+            child.style = child.style.over(self.style)
+            self = child
+        }
+        return self.style.copy()
+    }
+
+    // Leaves out the pieces with nothing in them, and puts text that looks the same together.
+    @noinline
+    fn join_up(mut self, whole: Style) {
+        self.extra.retain(|e| not (e.extra.is_empty() and e.has_no_text()))
+        while self.takes_first(whole) {
+            var first = self.extra.remove(0)
+            if let Text(own_text) = mut self.contents {
+                own_text.push_str(first.text_of())
+            }
+            while let e = first.extra.pop() {
+                self.extra.insert(0, e)
+            }
+        }
+        var done: List<Node> = []
+        self.extra.reverse()
+        while let next = self.extra.pop() {
+            let at = done.len()
+            if at > 0 and goes_on(done[at - 1], next, whole) {
+                if let Text(before) = mut done[at - 1].contents {
+                    before.push_str(next.text_of())
+                }
+                done[at - 1].extra = next.extra
+            } else {
+                done.push(next)
+            }
+        }
+        self.extra = done
+    }
+
+    // Whether the first piece is text that looks like this one's own, and can go in that.
+    fn takes_first(self, whole: Style) -> bool {
+        if self.extra.is_empty() or not self.is_text() or not self.extra[0].is_text() {
+            return false
+        }
+        return self.extra[0].style.over(whole) == whole
+    }
+
+    fn is_text(self) -> bool {
+        return if let Text(_) = self.contents { true } else { false }
+    }
+
+    fn text_of(self) -> String {
+        return if let Text(t) = self.contents { t.copy() } else { String() }
+    }
+
+    /// The text with nothing about how it looks, as `PlainTextComponentSerializer` has it. A
+    /// translation is its fallback or its key, since the client has the words.
+    pub fn plain(self) -> String {
+        var out = String()
+        self.add_plain(mut out)
+        return out
+    }
+
+    fn add_plain(self, out: mut String) {
+        out.push_str(self.own_text())
+        for e in self.extra {
+            e.add_plain(mut out)
+        }
+    }
+
+    /// The text of its own, without its children's.
+    pub fn own_text(self) -> String {
+        return match self.contents {
+            Text(t) => t.copy(),
+            Translatable(t) => t.fallback.copy() ?? t.key.copy(),
+            Keybind(k) => k.copy(),
+            Selector(s, _) => s.copy(),
+            Rendered(r) => r.said.copy(),
+            Literal(v) => "{v}",
+            Object(o) => match o.shows {
+                Sprite(atlas, sprite) => if atlas == BLOCK_ATLAS { "[{short_key(sprite)}]" } else { "[{short_key(sprite)}@{short_key(atlas)}]" },
+                Head(h) => if h.name.is_empty() { "[unknown player head]" } else { "[{h.name} head]" },
+            },
+            Virtual(_) | Score(_, _, _) | Nbt(_) => "",
+        }
+    }
+
+    /// Each piece of its text with the style it's shown in.
+    pub fn runs(self, around: Style, out: mut List<(String, Style)>) {
+        let whole = self.style.over(around)
+        let t = self.own_text()
+        if not t.is_empty() {
+            out.push((t, whole.copy()))
+        }
+        for e in self.extra {
+            e.runs(whole, mut out)
+        }
+    }
+}
+
+fn renderers_of(n: Box<Node>?, out: mut List<Ref>) {
+    if let node = n {
+        node.value.renderers(mut out)
+    }
+}
+
+/// A key without `minecraft:`.
+pub fn short_key(key: String) -> String {
+    return key.trim_prefix("minecraft:").copy()
+}
+
+// Two pieces beside each other in text that looks like `whole`, as one, if they look the same.
+fn goes_on(a: Node, b: Node, whole: Style) -> bool {
+    return a.is_text() and b.is_text() and a.extra.is_empty() and a.style.over(whole) == b.style.over(whole)
+}
+
+// Writing Minecraft's JSON, in the order Adventure's Gson serializer writes it. It follows
+// adventure-text-serializer-gson 5.2.0 (MIT, see licences/kyori.txt).
+
+/// How the JSON is written: what `JSONOptions` has, with the newest version's values.
+pub struct Form {
+    /// It's for the server and not for a plugin to see. What says nothing new is left out, as Minecraft
+    /// leaves it out, and what a click sends back is JSON of what it is.
+    pub is_sent: bool = false
+    pub has_all_colors: bool = true
+    /// `hover_event` and `click_event`, with each action's fields beside `action`.
+    pub has_snake_hover: bool = true
+    pub has_snake_click: bool = true
+    /// `hoverEvent` with `contents`, and `clickEvent` with `value`, from before 1.21.5.
+    pub has_camel_hover: bool = false
+    pub has_camel_click: bool = false
+    /// `hoverEvent` with `value`, from before 1.16.
+    pub has_value_hover: bool = false
+    /// Text that has nothing else is only that text.
+    pub is_compact: bool = true
+    pub has_id_as_ints: bool = true
+    /// An entity's type is in `type` and its UUID in `id`.
+    pub has_entity_type: bool = false
+    /// Reading refuses an event without a value.
+    pub is_strict: bool = true
+    pub has_count_of_one: bool = true
+    pub has_item_components: bool = true
+    pub has_item_tag: bool = false
+    pub has_shadow: bool = true
+    pub has_shadow_as_list: bool = false
+    pub has_page_as_text: bool = false
+    pub has_link_scheme: bool = true
+    /// What writes an item and an entity in `value`: there's none for them to be null.
+    pub writes_old_hover: bool = true
+}
+
+/// What goes to the server.
+pub const SENT: Form = Form { is_sent: true }
+
+/// What a client from before 1.16 reads, which has no colors but the named ones.
+pub const BEFORE_1_16: Form = Form {
+    has_all_colors: false,
+    has_snake_hover: false,
+    has_snake_click: false,
+    has_camel_click: true,
+    has_value_hover: true,
+    has_id_as_ints: false,
+    has_entity_type: true,
+    is_strict: false,
+    has_count_of_one: false,
+    has_item_components: false,
+    has_item_tag: true,
+    has_shadow: false,
+    has_page_as_text: true,
+    has_link_scheme: false,
+}
+
+/// Text as a JSON string.
+pub fn quoted(text: String) -> String {
+    var out = String()
+    push_quoted(mut out, text)
+    return out
+}
+
+fn push_quoted(out: mut String, text: String) {
+    out.push('"')
+    for r in text.runes() {
+        match r {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            _ => {
+                let u = u32(r)
+                if u < 32 or u == 0x2028 or u == 0x2029 {
+                    out.push_str("\\u{u:04x}")
+                } else {
+                    out.push(r)
+                }
+            },
+        }
+    }
+    out.push('"')
+}
+
+// An object being written.
+struct Fields {
+    out: String = "\{"
+}
+
+impl Fields {
+    fn name(mut self, name: str) {
+        if self.out.len() > 1 {
+            self.out.push(',')
+        }
+        push_quoted(mut self.out, name)
+        self.out.push(':')
+    }
+
+    fn text(mut self, name: str, value: String) {
+        self.name(name)
+        push_quoted(mut self.out, value)
+    }
+
+    /// A value that's JSON already.
+    fn raw(mut self, name: str, value: String) {
+        self.name(name)
+        self.out.push_str(value)
+    }
+
+    fn node(mut self, name: str, value: Box<Node>?, form: Form) {
+        if let n = value {
+            self.raw(name, n.value.json_in(form))
+        }
+    }
+
+    fn end(own self) -> String {
+        var out = self.out
+        out.push('\}')
+        return out
+    }
+}
+
+impl Node {
+    /// The component as Minecraft's JSON, for the server.
+    pub fn json(self) -> String {
+        return self.json_in(SENT)
+    }
+
+    /// The component as JSON of that form.
+    pub fn json_in(self, form: Form) -> String {
+        if let Literal(v) = self.contents {
+            return "{v}"
+        }
+        if form.is_compact and self.extra.is_empty() and self.style.is_empty() {
+            match self.contents {
+                Text(_) | Rendered(_) | Virtual(_) => return quoted(self.own_text()),
+                _ => {},
+            }
+        }
+        var f = Fields()
+        self.style.write(mut f, form)
+        if not self.extra.is_empty() {
+            f.raw("extra", list_json(self.extra, form))
+        }
+        match self.contents {
+            Text(_) | Rendered(_) | Virtual(_) | Literal(_) => f.text("text", self.own_text()),
+            Translatable(t) => {
+                f.text("translate", t.key)
+                if let fallback = t.fallback {
+                    f.text("fallback", fallback)
+                }
+                if not t.args.is_empty() {
+                    f.raw("with", list_json(t.args, form))
+                }
+            },
+            Keybind(k) => f.text("keybind", k),
+            Score(name, objective, value) => {
+                var score = Fields()
+                score.text("name", name)
+                score.text("objective", objective)
+                if let v = value {
+                    score.text("value", v)
+                }
+                f.raw("score", score.end())
+            },
+            Selector(pattern, separator) => {
+                f.text("selector", pattern)
+                f.node("separator", separator, form)
+            },
+            Nbt(n) => {
+                f.text("nbt", n.path)
+                if n.interpret or not form.is_sent {
+                    f.raw("interpret", "{n.interpret}")
+                }
+                if n.plain or not form.is_sent {
+                    f.raw("plain", "{n.plain}")
+                }
+                f.node("separator", n.separator, form)
+                f.name(source_name(n.source))
+                push_quoted(mut f.out, n.from)
+            },
+            Object(o) => {
+                f.node("fallback", o.fallback, form)
+                match o.shows {
+                    Sprite(atlas, sprite) => {
+                        if atlas != BLOCK_ATLAS {
+                            f.text("atlas", atlas)
+                        }
+                        f.text("sprite", sprite)
+                    },
+                    Head(h) => h.write(mut f, form),
+                }
+            },
+        }
+        return f.end()
+    }
+}
+
+impl PlayerHead {
+    fn write(self, f: mut Fields, form: Form) {
+        if not self.hat or not form.is_sent {
+            f.raw("hat", "{self.hat}")
+        }
+        if not self.name.is_empty() and self.uuid.is_empty() and self.properties.is_empty() and self.texture.is_empty() and not form.is_sent {
+            f.text("player", self.name)
+            return
+        }
+        var player = Fields()
+        if not self.name.is_empty() {
+            player.text("name", self.name)
+        }
+        if not self.uuid.is_empty() {
+            player.raw("id", if form.has_id_as_ints { uuid_ints(self.uuid) } else { quoted(self.uuid) })
+        }
+        if not self.properties.is_empty() {
+            var all: List<String> = []
+            for (name, value, signature) in self.properties {
+                var one = Fields()
+                one.text("name", name)
+                one.text("value", value)
+                if let s = signature {
+                    one.text("signature", s)
+                }
+                all.push(one.end())
+            }
+            player.raw("properties", "[{all.join(",")}]")
+        }
+        if not self.texture.is_empty() {
+            player.text("texture", self.texture)
+        }
+        f.raw("player", player.end())
+    }
+}
+
+fn source_name(source: String) -> str {
+    return match source {
+        "block" => "block",
+        "entity" => "entity",
+        _ => "storage",
+    }
+}
+
+fn list_json(nodes: List<Node>, form: Form) -> String {
+    return "[{nodes.map(|n| n.json_in(form)).join(",")}]"
+}
+
+/// What a click sends back as JSON of it, from its SNBT.
+fn payload_json(snbt: String) -> String {
+    let ok(tag) = parse_snbt(snbt) else return quoted(snbt)
+    return "{tag_tree(tag)}"
+}
+
+/// NBT as a tree of JSON.
+pub fn tag_tree(tag: Tag) -> Json {
+    return match tag {
+        End => Json.Null,
+        Byte(n) => Json.Int(i64(n)),
+        Short(n) => Json.Int(i64(n)),
+        Int(n) => Json.Int(i64(n)),
+        Long(n) => Json.Int(n),
+        Float(n) => Json.Float(f64(n)),
+        Double(n) => Json.Float(n),
+        String(s) => Json.Str(s.copy()),
+        List(all) => Json.Array(all.map(|t| tag_tree(t))),
+        Compound(m) => {
+            var out = LinkedMap<String, Json>()
+            for (name, t) in m {
+                out.insert(name.copy(), tag_tree(t))
+            }
+            Json.Object(out)
+        },
+        ByteArray(xs) => Json.Array(xs.map(|x| Json.Int(i64(x)))),
+        IntArray(xs) => Json.Array(xs.map(|x| Json.Int(i64(x)))),
+        LongArray(xs) => Json.Array(xs.map(|x| Json.Int(x))),
+    }
+}
+
+// A UUID as the four numbers a profile's ID is in.
+fn uuid_ints(uuid: String) -> String {
+    let digits = uuid.replace("-", "")
+    var parts: List<String> = []
+    for i in 0usize..4 {
+        let part = if digits.len() == 32 { u32.parse_radix(digits[i * 8..i * 8 + 8], 16) ?? 0 } else { 0u32 }
+        parts.push("{i32.wrap(part)}")
+    }
+    return "[{parts.join(",")}]"
+}
+
+impl Style {
+    fn write(self, f: mut Fields, form: Form) {
+        for i in [BOLD, ITALIC, UNDERLINED, STRIKETHROUGH, OBFUSCATED] {
+            if let on = self.marks[i] {
+                f.raw(MARKS[i], "{on}")
+            }
+        }
+        if let c = self.color {
+            f.text("color", color_text(if form.has_all_colors { c } else { nearest_color(c) }))
+        }
+        if let s = self.shadow {
+            if form.has_shadow_as_list {
+                f.raw("shadow_color", "[{[16, 8, 0, 24].map(|shift| "{f32.nearest(s >>> shift & 255) / 255.0f32}").join(",")}]")
+            } else if form.has_shadow {
+                f.raw("shadow_color", "{s}")
+            }
+        }
+        if let i = self.insertion {
+            f.text("insertion", i)
+        }
+        if let c = self.click {
+            if form.has_snake_click {
+                f.raw("click_event", c.json(form, false))
+            }
+            if form.has_camel_click {
+                f.raw("clickEvent", c.json(form, true))
+            }
+        }
+        if let h = self.hover {
+            h.write(mut f, form)
+        }
+        if let font = self.font {
+            f.text("font", font)
+        }
+    }
+}
+
+impl Click {
+    // `is_old` has every action's value in `value`.
+    fn json(self, form: Form, is_old: bool) -> String {
+        var f = Fields()
+        f.text("action", self.action)
+        match self.action {
+            "open_url" => {
+                let is_whole = self.value.starts_with("http://") or self.value.starts_with("https://")
+                let url = if form.has_link_scheme and not is_whole { "https://{self.value}" } else { self.value.copy() }
+                f.text(if is_old { "value" } else { "url" }, url)
+            },
+            "run_command" | "suggest_command" => f.text(if is_old { "value" } else { "command" }, self.value),
+            "change_page" => {
+                let name = if is_old { "value" } else { "page" }
+                if form.has_page_as_text {
+                    f.text(name, self.value)
+                } else {
+                    f.raw(name, self.value)
+                }
+            },
+            // Adventure doesn't say what these two do.
+            "open_file" => {
+                if form.is_sent {
+                    f.text("path", self.value)
+                }
+            },
+            "show_dialog" => {
+                if form.is_sent {
+                    f.raw("dialog", self.value)
+                }
+            },
+            "custom" => {
+                f.text("id", self.value)
+                if let p = self.payload {
+                    if form.is_sent {
+                        f.raw("payload", payload_json(p))
+                    } else {
+                        f.text("payload", p)
+                    }
+                }
+            },
+            _ => f.text("value", self.value),
+        }
+        return f.end()
+    }
+}
+
+impl Hover {
+    pub fn action(self) -> str {
+        return match self {
+            Text(_) => "show_text",
+            Item(_) => "show_item",
+            Entity(_) => "show_entity",
+            Achievement(_) => "show_achievement",
+        }
+    }
+
+    fn write(self, f: mut Fields, form: Form) {
+        let is_achievement = if let Achievement(_) = self { true } else { false }
+        if form.has_snake_hover and not is_achievement {
+            var event = Fields()
+            event.text("action", self.action())
+            if let Text(n) = self {
+                event.raw("value", n.value.json_in(form))
+            } else {
+                self.write_fields(mut event, form)
+            }
+            f.raw("hover_event", event.end())
+        }
+        if not (form.has_camel_hover and not is_achievement) and not form.has_value_hover {
+            return
+        }
+        var event = Fields()
+        event.text("action", self.action())
+        if form.has_camel_hover and not is_achievement {
+            if let Text(n) = self {
+                event.raw("contents", n.value.json_in(form))
+            } else {
+                var fields = Fields()
+                self.write_fields(mut fields, form)
+                event.raw("contents", fields.end())
+            }
+        }
+        if form.has_value_hover {
+            event.raw("value", self.old_json(form))
+        }
+        f.raw("hoverEvent", event.end())
+    }
+
+    // What an item or an entity has.
+    fn write_fields(self, f: mut Fields, form: Form) {
+        match self {
+            Item(item) => {
+                f.text("id", item.id)
+                if item.count != 1 or (form.has_count_of_one and not form.is_sent) {
+                    f.raw("count", "{item.count}")
+                }
+                if not item.components.is_empty() and form.has_item_components {
+                    f.raw("components", "\{{item.components.map(|c| "{quoted(c.0)}:{c.1}").join(",")}\}")
+                } else if let tag = item.tag {
+                    if form.has_item_tag {
+                        f.text("tag", tag)
+                    }
+                }
+            },
+            Entity(e) => {
+                f.text(if form.has_entity_type { "type" } else { "id" }, e.kind)
+                let uuid = if form.has_id_as_ints { uuid_ints(e.uuid) } else { quoted(e.uuid) }
+                f.raw(if form.has_entity_type { "id" } else { "uuid" }, uuid)
+                f.node("name", e.name, form)
+            },
+            Text(_) | Achievement(_) => {},
+        }
+    }
+
+    // What a hover event had in `value` before 1.16: an item and an entity as text with their SNBT.
+    fn old_json(self, form: Form) -> String {
+        match self {
+            Text(n) => return n.value.json_in(form),
+            Achievement(name) => return quoted(name),
+            _ => {},
+        }
+        return if form.writes_old_hover { Node.text(self.old_text(form)).json_in(form) } else { "null" }
+    }
+
+    /// The SNBT of an item or an entity, as it was before 1.16.
+    pub fn old_text(self, form: Form) -> String {
+        var out: LinkedMap<String, Tag> = LinkedMap()
+        match self {
+            Item(item) => {
+                out.insert("id", Tag.String(item.id.copy()))
+                out.insert("Count", Tag.Byte(i8.wrap(item.count)))
+                if let snbt = item.tag {
+                    if let ok(tag) = parse_snbt(snbt) {
+                        out.insert("tag", tag)
+                    }
+                }
+            },
+            Entity(e) => {
+                if let name = e.name {
+                    out.insert("name", Tag.String(name.value.json_in(form)))
+                }
+                out.insert("type", Tag.String(e.kind.copy()))
+                out.insert("id", Tag.String(e.uuid.copy()))
+            },
+            _ => {},
+        }
+        return "{Tag.Compound(out)}"
+    }
+}
+
+// Colors that look alike.
+
+/// The value of the named color that looks most like this one, by hue first.
+pub fn nearest_color(rgb: i32) -> i32 {
+    if color_name(rgb) != none {
+        return rgb
+    }
+    return nearest_of(rgb, COLOR_VALUES[..])
+}
+
+/// The one of `among` that looks most like `rgb`, the first if two do.
+pub fn nearest_of(rgb: i32, among: List<i32>) -> i32 {
+    let (h, s, v) = hsv(rgb)
+    var best = among[0]
+    var least = f32.MAX
+    for c in among {
+        let (h2, s2, v2) = hsv(c)
+        let apart = (h - h2).abs()
+        let hue = 3.0f32 * apart.min(1.0f32 - apart)
+        let far = hue * hue + (s - s2) * (s - s2) + (v - v2) * (v - v2)
+        if far < least {
+            best = c
+            least = far
+        }
+    }
+    return best
+}
+
+/// Hue, saturation and value, each from 0 to 1.
+pub fn hsv(rgb: i32) -> (f32, f32, f32) {
+    let r = f32.nearest(rgb >> 16 & 255) / 255.0
+    let g = f32.nearest(rgb >> 8 & 255) / 255.0
+    let b = f32.nearest(rgb & 255) / 255.0
+    let most = r.max(g.max(b))
+    let least = r.min(g.min(b))
+    let spread = most - least
+    let s = if most == 0.0 { 0.0f32 } else { spread / most }
+    if s == 0.0 {
+        return (0.0f32, s, most)
+    }
+    var h = if r == most { (g - b) / spread } else if g == most { 2.0f32 + (b - r) / spread } else { 4.0f32 + (r - g) / spread }
+    h *= 60.0
+    if h < 0.0 {
+        h += 360.0
+    }
+    return (h / 360.0, s, most)
+}

@@ -1,0 +1,468 @@
+module jrt.minecraft_entity_packets
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CHANGE_GAME_MODE_EVENT, CLIENTBOUND_MOVE_VEHICLE_PACKET, POSITION_PATH, DEFAULT_SWING, INT_ARRAY, MINECRAFT_INTERACTION_HAND, MINECRAFT_RELATIVE}
+import jrt.component.{each}
+import jrt.data.{Data}
+import jrt.entities.{get_entity_id}
+import jrt.entity_links.{riders}
+import jrt.ids.{new_uuid}
+import jrt.minecraft_entities.{get_x_rot, get_y_rot, position}
+import jrt.minecraft_handles.{craft_of, own_state}
+import jrt.minecraft_packets.{Body, Reader, body_in, fill, refill}
+import jrt.minecraft_places.{new_vec, vec_of}
+import jrt.minecraft_registries.{number_in_packets, type_numbered}
+import jrt.minecraft_syncher.{get_id}
+import jrt.packet_ids as packets
+import jrt.vm.{Vm}
+
+// The packets that a client has an entity by: there, somewhere else, turned, ridden and gone. A plugin
+// sends them for one that only some clients know, such as a hologram or an NPC, by a number of its own.
+
+/// An angle in degrees as a byte has it.
+fn turned(angle: f32) -> i32 {
+    return i32(i8.wrap(i32.saturate((angle * 256.0f32 / 360.0f32).floor())))
+}
+
+/// The most one axis of a motion may be, and what's less than the least is none.
+const MOST_MOTION: f64 = 1.7179869183e10
+const LEAST_MOTION: f64 = 3.051944088384301e-5
+
+fn kept_in(v: f64) -> f64 {
+    return if v.is_nan() { 0.0 } else { v.max(-MOST_MOTION).min(MOST_MOTION) }
+}
+
+// Each axis as its share of the largest, rounded up, in 15 bits.
+fn share(v: f64, scale: u64) -> u64 {
+    return u64.wrap(i64.saturate((((v / f64.nearest(scale)) * 0.5 + 0.5) * 32766.0 + 0.5).floor()))
+}
+
+/// Writes a motion as the game packs one: a byte if there's none, else six and what's left of the scale.
+pub fn write_motion(body: mut Body, x: f64, y: f64, z: f64) {
+    let (a, b, c) = (kept_in(x), kept_in(y), kept_in(z))
+    let most = a.abs().max(b.abs()).max(c.abs())
+    if most < LEAST_MOTION {
+        body.byte(0)
+        return
+    }
+    let scale = u64.wrap(i64.saturate(most.ceil()))
+    let goes_on = scale > 3
+    let bits = (scale & 3) | (if goes_on { 4 } else { 0 }) | share(a, scale) << 3 | share(b, scale) << 18 | share(c, scale) << 33
+    body.byte(i32.wrap(bits & 255))
+    body.byte(i32.wrap(bits >> 8 & 255))
+    body.int(i32.wrap(bits >> 16))
+    if goes_on {
+        body.varint(i32.wrap(scale >> 2))
+    }
+}
+
+/// The motion that's packed where the reader is.
+pub fn motion_in(r: mut Reader) -> (f64, f64, f64) {
+    let first = u64(r.byte())
+    if first == 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    var bits = first | u64(r.byte()) << 8
+    var above: u64 = 0
+    for _ in 0..4 {
+        above = above << 8 | u64(r.byte())
+    }
+    bits |= above << 16
+    var scale = first & 3
+    if first & 4 != 0 {
+        scale |= u64(u32.wrap(r.varint())) << 2
+    }
+    let whole = f64.nearest(scale)
+    return (unshared(bits >> 3, whole), unshared(bits >> 18, whole), unshared(bits >> 33, whole))
+}
+
+// An axis for its share of the largest, whose 15 bits are the lowest here.
+fn unshared(bits: u64, scale: f64) -> f64 {
+    return (f64.nearest((bits & 32767).min(32766)) * 2.0 / 32766.0 - 1.0) * scale
+}
+
+/// An entity a client is to have, with its angles in degrees.
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.<init>(ILjava/util/UUID;DDDFFLnet/minecraft/world/entity/EntityType;ILnet/minecraft/world/phys/Vec3;D)V
+pub fn new_add_entity(vm: mut Vm, this: Ref, entity: i32, id: Ref, x: f64, y: f64, z: f64, pitch: f32, yaw: f32, of_type: Ref, data: i32, motion: Ref, head_yaw: f64) ! Thrown {
+    var body = Body {}
+    body.varint(entity)
+    for half in 0usize..2 {
+        body.long(u64.wrap(try vm.get_l(id, half)))
+    }
+    try vm.not_null(of_type)
+    body.varint(try number_in_packets(mut vm, of_type))
+    for v in [x, y, z] {
+        body.double(v)
+    }
+    let (a, b, c) = try vec_of(vm, motion)
+    write_motion(mut body, a, b, c)
+    body.byte(turned(pitch))
+    body.byte(turned(yaw))
+    body.byte(turned(f32.nearest(head_yaw)))
+    body.varint(data)
+    fill(mut vm, this, packets.CLIENTBOUND_ADD_ENTITY, body)
+}
+
+// What's in one. Its type is what a plugin can set, as SimplePets does by reflection.
+
+struct Added {
+    entity: i32 = 0
+    id: (u64, u64) = (0, 0)
+    kind: i32 = 0
+    at: [f64; 3] = [0.0, 0.0, 0.0]
+    motion: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    pitch: i8 = 0
+    yaw: i8 = 0
+    head: i8 = 0
+    data: i32 = 0
+}
+
+fn added(vm: Vm, this: Ref) -> Added ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    var a = Added { entity: r.varint() }
+    let high = r.long()
+    a.id = (high, r.long())
+    a.kind = r.varint()
+    for i in 0usize..3 { a.at[i] = f64.from_bits(r.long()) }
+    a.motion = motion_in(mut r)
+    a.pitch = i8.wrap(r.byte())
+    a.yaw = i8.wrap(r.byte())
+    a.head = i8.wrap(r.byte())
+    a.data = r.varint()
+    return a
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getUUID()Ljava/util/UUID;
+pub fn added_uuid(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (high, low) = (try added(vm, this)).id
+    return new_uuid(mut vm, i64.wrap(high), i64.wrap(low))
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.type:Lnet/minecraft/world/entity/EntityType;
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getType()Lnet/minecraft/world/entity/EntityType;
+pub fn shown_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let number = (try added(vm, this)).kind
+    return type_numbered(mut vm, number)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.type=:Lnet/minecraft/world/entity/EntityType;
+pub fn set_shown_type(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let number = try number_in_packets(mut vm, to)
+    let had = try body_in(vm, this)
+    var r = Reader { bytes: had.copy() }
+    _ = r.varint()
+    r.skip(16)
+    let from = r.at
+    _ = r.varint()
+    var body = Body {}
+    for b in had[..from] { body.byte(i32(b)) }
+    body.varint(number)
+    for b in had[r.at..] { body.byte(i32(b)) }
+    refill(mut vm, this, packets.CLIENTBOUND_ADD_ENTITY, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getX()D = 0
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getY()D = 1
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getZ()D = 2
+pub fn added_at(vm: Vm, axis: str, this: Ref) -> f64 ! Thrown {
+    return (try added(vm, this)).at[usize.parse(axis) ?? 0]
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getMovement()Lnet/minecraft/world/phys/Vec3;
+pub fn added_motion(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (x, y, z) = (try added(vm, this)).motion
+    return new_vec(mut vm, x, y, z)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getXRot()F = pitch
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getYRot()F = yaw
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getYHeadRot()F = head
+pub fn added_angle(vm: Vm, which: str, this: Ref) -> f32 ! Thrown {
+    let a = try added(vm, this)
+    let byte = match which { "pitch" => a.pitch, "yaw" => a.yaw, _ => a.head }
+    return f32(byte) * 360.0f32 / 256.0f32
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getData()I
+pub fn added_data(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try added(vm, this)).data
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundRemoveEntitiesPacket.<init>([I)V
+pub fn new_remove_entities(vm: mut Vm, this: Ref, entities: Ref) ! Thrown {
+    var body = Body {}
+    try write_numbers(vm, mut body, entities)
+    fill(mut vm, this, packets.CLIENTBOUND_REMOVE_ENTITIES, body)
+}
+
+fn write_numbers(vm: Vm, body: mut Body, array: Ref) ! Thrown {
+    let n = try vm.array_length(array)
+    body.varint(n)
+    for i in 0..n {
+        body.varint(try vm.load_i(array, i))
+    }
+}
+
+/// An entity somewhere else, at once. What `relative` holds is added to what the client has.
+//@ net/minecraft/network/protocol/game/ClientboundTeleportEntityPacket.<init>(ILnet/minecraft/world/entity/PositionMoveRotation;Ljava/util/Set;Z)V
+pub fn new_teleport(vm: mut Vm, this: Ref, entity: i32, to: Ref, relative: Ref, on_ground: bool) ! Thrown {
+    var body = Body {}
+    body.varint(entity)
+    for point in 0usize..2 {
+        let (x, y, z) = try vec_of(vm, try vm.get_r(to, point))
+        for v in [x, y, z] {
+            body.double(v)
+        }
+    }
+    body.float(vm.peek_f(to, 0))
+    body.float(vm.peek_f(to, 1))
+    try vm.not_null(relative)
+    var bits = 0
+    for one in try each(mut vm, relative) {
+        bits |= 1i32 << u32.wrap(vm.peek_i(try vm.cast(one, MINECRAFT_RELATIVE), 0))
+    }
+    body.int(bits)
+    body.boolean(on_ground)
+    fill(mut vm, this, packets.CLIENTBOUND_TELEPORT_ENTITY, body)
+}
+
+// Where an entity is now, at once or on its way there. refs: where.
+
+//@ net/minecraft/world/entity/PositionPath.of(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/entity/PositionPath;
+pub fn path_to(vm: mut Vm, at: Ref) -> Ref {
+    let made = vm.new_object(POSITION_PATH)
+    vm.put_r(made, 0, at)
+    return made
+}
+
+/// The number packets have for a path of a single place.
+const AT_ONCE: i32 = 0
+
+//@ net/minecraft/network/protocol/game/ClientboundEntityPositionSyncPacket.<init>(ILnet/minecraft/world/entity/PositionPath;FFFZ)V
+pub fn new_position_sync(vm: mut Vm, this: Ref, entity: i32, to: Ref, yaw: f32, pitch: f32, head_yaw: f32, on_ground: bool) ! Thrown {
+    let (x, y, z) = try vec_of(vm, try vm.get_r(to, 0))
+    var body = Body {}
+    body.varint(entity)
+    body.varint(AT_ONCE)
+    for v in [x, y, z] {
+        body.double(v)
+    }
+    for angle in [yaw, pitch, head_yaw] {
+        body.float(angle)
+    }
+    body.boolean(on_ground)
+    fill(mut vm, this, packets.CLIENTBOUND_ENTITY_POSITION_SYNC, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket.<init>(ILnet/minecraft/world/phys/Vec3;)V
+pub fn new_motion(vm: mut Vm, this: Ref, entity: i32, motion: Ref) ! Thrown {
+    let (x, y, z) = try vec_of(vm, motion)
+    var body = Body {}
+    body.varint(entity)
+    write_motion(mut body, x, y, z)
+    fill(mut vm, this, packets.CLIENTBOUND_SET_ENTITY_MOTION, body)
+}
+
+/// Puts what a player steers where it is on the server.
+//@ net/minecraft/network/protocol/game/ClientboundMoveVehiclePacket.fromEntity(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/network/protocol/game/ClientboundMoveVehiclePacket;
+pub fn vehicle_moved(vm: mut Vm, vehicle: Ref) -> Ref ! Thrown {
+    let at = try position(mut vm, vehicle)
+    let (x, y, z) = try vec_of(vm, at)
+    var body = Body {}
+    for v in [x, y, z] {
+        body.double(v)
+    }
+    body.float(try get_y_rot(mut vm, vehicle))
+    body.float(try get_x_rot(mut vm, vehicle))
+    let made = vm.new_object(CLIENTBOUND_MOVE_VEHICLE_PACKET)
+    fill(mut vm, made, packets.CLIENTBOUND_MOVE_VEHICLE, body)
+    return made
+}
+
+/// An entity turned, its angles as bytes already.
+//@ net/minecraft/network/protocol/game/ClientboundMoveEntityPacket$Rot.<init>(IBBZ)V
+pub fn new_turned(vm: mut Vm, this: Ref, entity: i32, yaw: i8, pitch: i8, on_ground: bool) {
+    var body = Body {}
+    body.varint(entity)
+    body.boolean(on_ground)
+    body.byte(i32(yaw))
+    body.byte(i32(pitch))
+    fill(mut vm, this, packets.CLIENTBOUND_MOVE_ENTITY_ROT, body)
+}
+
+// Which way an entity's head looks. Libraries make it without its constructor, which only takes an entity,
+// and set its two fields.
+
+//@ net/minecraft/network/protocol/game/ClientboundRotateHeadPacket.<init>(Lnet/minecraft/world/entity/Entity;B)V
+pub fn new_head(vm: mut Vm, this: Ref, of: Ref, yaw: i8) ! Thrown {
+    let entity = try get_id(mut vm, of)
+    fill_head(mut vm, this, entity, yaw)
+}
+
+fn fill_head(vm: mut Vm, this: Ref, entity: i32, yaw: i8) {
+    var body = Body {}
+    body.varint(entity)
+    body.byte(i32(yaw))
+    fill(mut vm, this, packets.CLIENTBOUND_ROTATE_HEAD, body)
+}
+
+fn head_in(vm: Vm, this: Ref) -> (i32, i8) ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    let entity = r.varint()
+    return (entity, i8.wrap(r.byte()))
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundRotateHeadPacket.entityId:I
+pub fn head_entity(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try head_in(vm, this)).0
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundRotateHeadPacket.entityId=:I
+pub fn set_head_entity(vm: mut Vm, this: Ref, entity: i32) ! Thrown {
+    let (_, yaw) = try head_in(vm, this)
+    fill_head(mut vm, this, entity, yaw)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundRotateHeadPacket.yHeadRot:B
+pub fn head_yaw_in(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return (try head_in(vm, this)).1
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundRotateHeadPacket.yHeadRot=:B
+pub fn set_head_yaw(vm: mut Vm, this: Ref, yaw: i8) ! Thrown {
+    let (entity, _) = try head_in(vm, this)
+    fill_head(mut vm, this, entity, yaw)
+}
+
+// Who rides an entity, whose two fields libraries set as well.
+
+/// Those who ride it now.
+//@ net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.<init>(Lnet/minecraft/world/entity/Entity;)V
+pub fn new_passengers(vm: mut Vm, this: Ref, vehicle: Ref) ! Thrown {
+    let id = try get_id(mut vm, vehicle)
+    var all: List<i32> = []
+    if (try own_state(vm, vehicle)) == NULL {
+        let craft = try craft_of(mut vm, vehicle)
+        for one in try riders(mut vm, craft) {
+            all.push(try get_entity_id(mut vm, one))
+        }
+    }
+    fill_passengers(mut vm, this, id, all)
+}
+
+fn fill_passengers(vm: mut Vm, this: Ref, vehicle: i32, all: List<i32>) {
+    var body = Body {}
+    body.varint(vehicle)
+    body.varint(i32.wrap(all.len()))
+    for one in all {
+        body.varint(one)
+    }
+    refill(mut vm, this, packets.CLIENTBOUND_SET_PASSENGERS, body)
+}
+
+fn passengers_in(vm: Vm, this: Ref) -> (i32, List<i32>) ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    let vehicle = r.varint()
+    var all: List<i32> = []
+    for _ in 0..r.varint() {
+        all.push(r.varint())
+    }
+    return (vehicle, all)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.vehicle:I
+//@ net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.getVehicle()I
+pub fn vehicle_in(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try passengers_in(vm, this)).0
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.vehicle=:I
+pub fn set_vehicle(vm: mut Vm, this: Ref, vehicle: i32) ! Thrown {
+    let (_, all) = try passengers_in(vm, this)
+    fill_passengers(mut vm, this, vehicle, all)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.passengers:[I
+//@ net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.getPassengers()[I
+pub fn passengers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (_, all) = try passengers_in(vm, this)
+    let made = try vm.new_ints(INT_ARRAY, i32.wrap(all.len()))
+    vm.set_data(made, Data.Ints(all))
+    return made
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.passengers=:[I
+pub fn set_passengers(vm: mut Vm, this: Ref, array: Ref) ! Thrown {
+    let (vehicle, _) = try passengers_in(vm, this)
+    var all: List<i32> = []
+    for i in 0..try vm.array_length(array) {
+        all.push(try vm.load_i(array, i))
+    }
+    fill_passengers(mut vm, this, vehicle, all)
+}
+
+// What an entity is seen to do.
+
+//@ net/minecraft/network/protocol/game/ClientboundHurtAnimationPacket.<init>(IF)V
+pub fn new_hurt(vm: mut Vm, this: Ref, entity: i32, yaw: f32) {
+    var body = Body {}
+    body.varint(entity)
+    body.float(yaw)
+    fill(mut vm, this, packets.CLIENTBOUND_HURT_ANIMATION, body)
+}
+
+/// How an arm swings when an item says nothing of it. prims: its kind, a blow, and its ticks.
+//@ net/minecraft/world/item/component/SwingAnimation.DEFAULT:Lnet/minecraft/world/item/component/SwingAnimation;
+pub fn default_swing(vm: mut Vm) -> Ref {
+    let one = vm.single(DEFAULT_SWING)
+    vm.put_i(one, 0, 1)
+    vm.put_i(one, 1, 6)
+    return one
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSwingAnimationPacket.<init>(ILnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/component/SwingAnimation;)V
+pub fn new_swing(vm: mut Vm, this: Ref, entity: i32, hand: Ref, how: Ref) ! Thrown {
+    var body = Body {}
+    body.varint(entity)
+    body.varint(try vm.get_i(try vm.cast(hand, MINECRAFT_INTERACTION_HAND), 0))
+    body.varint(try vm.get_i(how, 0))
+    body.varint(vm.peek_i(how, 1))
+    fill(mut vm, this, packets.CLIENTBOUND_SWING_ANIMATION, body)
+}
+
+// What a player's own client shows.
+
+//@ net/minecraft/network/protocol/game/ClientboundContainerClosePacket.<init>(I)V
+pub fn new_container_close(vm: mut Vm, this: Ref, id: i32) {
+    var body = Body {}
+    body.varint(id)
+    fill(mut vm, this, packets.CLIENTBOUND_CONTAINER_CLOSE, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetExperiencePacket.<init>(FII)V
+pub fn new_experience(vm: mut Vm, this: Ref, progress: f32, total: i32, level: i32) {
+    var body = Body {}
+    body.float(progress)
+    body.varint(level)
+    body.varint(total)
+    fill(mut vm, this, packets.CLIENTBOUND_SET_EXPERIENCE, body)
+}
+
+/// The number the game has for a change of the game mode the client shows.
+const CHANGE_GAME_MODE: i32 = 3
+
+//@ net/minecraft/network/protocol/game/ClientboundGameEventPacket.CHANGE_GAME_MODE:Lnet/minecraft/network/protocol/game/ClientboundGameEventPacket$Type;
+pub fn change_game_mode(vm: mut Vm) -> Ref {
+    let one = vm.single(CHANGE_GAME_MODE_EVENT)
+    vm.put_i(one, 0, CHANGE_GAME_MODE)
+    return one
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundGameEventPacket.<init>(Lnet/minecraft/network/protocol/game/ClientboundGameEventPacket$Type;F)V
+pub fn new_game_event(vm: mut Vm, this: Ref, event: Ref, about: f32) ! Thrown {
+    var body = Body {}
+    body.byte(try vm.get_i(event, 0))
+    body.float(about)
+    fill(mut vm, this, packets.CLIENTBOUND_GAME_EVENT, body)
+}

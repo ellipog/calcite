@@ -277,3 +277,302 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 | `take` | `u64` | Las ranuras de las que los jugadores pueden sacar objetos. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## item_parse
+
+Lee un objeto escrito como en un comando, por ejemplo `minecraft:stick[max_stack_size=5]`. Lo que viene después no se lee.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.27 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `text` | `str` | El texto. |
+
+Resultado: `bytes`. Un compuesto NBT: `item`, una pila de uno, y `read`, cuántas unidades UTF-16 del texto ocupa, o si no `error`, qué tiene de malo, en inglés, como lo dice un comando.
+
+## menu_info
+
+El menú que un jugador tiene abierto, con lo que esta llamada haya cambiado en él. Su propio inventario también es uno, con el número 0.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+
+Resultado: `bytes`. Un compuesto NBT: `number`, otro en cada apertura, `id`, el ID de contenedor que llevan los paquetes, 0 para el suyo propio, `last_id`, el último que tuvo un menú suyo, al que sigue el próximo, de 1 a 100, `menu`, el ID del tipo de menú, `inventory` para el suyo propio o `mount` para el de un animal, `size`, las ranuras por encima de las suyas, `slots`, todas, y `title`. Las que tenga: `container`, el del propio plugin, `world` y `pos` de su bloque, `entity`, `of`, el ID del bloque o del tipo de entidad, `name`, lo escrito en un yunque, y `offers`, lo que vende un comerciante.
+
+## inventory_find
+
+El inventario de cualquier cosa que tenga uno. Lo que se pone en él se aplica cuando termina la llamada. `not_found` si no hay ninguno.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `holder` | `bytes` | Un compuesto NBT con uno de estos, un identificador: `player`, `ender_chest` de un jugador, `menu` de un jugador, que tiene todas las ranuras de lo que tiene abierto y su cursor al final, o `quiet_menu`, las mismas ranuras, donde una mesa no hace nada con lo que se pone, `entity`, `equipment` de una entidad, 8 ranuras desde la mano principal hasta la silla, o `quiet_equipment`, las mismas ranuras, donde nadie oye lo que se pone. O bien `container`, el número de uno de este plugin que alguien tenga abierto, o `block`, su posición, con su `world`. |
+
+Resultado: [`handle:inventory`](README.md#handles). El inventario, para esta llamada.
+
+## inventory_read
+
+Todas las ranuras de un inventario a la vez.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | El inventario. |
+
+Resultado: `bytes`. Una lista NBT con una pila de objetos por ranura, y un compuesto vacío para la que esté vacía.
+
+## menu_open
+
+Abre un menú a un jugador cuando termina la llamada, salvo que un controlador de `container_open` lo cancele. Los clics mueven objetos en él como en cualquier otro. Los jugadores que abren el mismo contenedor lo comparten, y desaparece cuando el último lo cierra.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `menu` | `str` | El ID del tipo de menú, o vacío para guiarse por el bloque o la entidad. |
+| `title` | `bytes` | El título como componente de texto NBT, o vacío para el suyo propio. |
+| `over` | `bytes` | Lo que muestra, como en `inventory_find`: `player`, `ender_chest`, `entity`, `block` o `container`, con cualquier número que elija el plugin para uno nuevo. Vacío para un menú que funciona por sí mismo, como el de un yunque. `station`, una posición en el mundo del jugador, es lo mismo en ese bloque, y se cierra al alejarse de él salvo que `stay` sea 1. Con `keep` a 1, lo que hay en sus propias ranuras sigue siendo del plugin, y el jugador no lo recupera al cerrarse. `id`, de 1 a 100, es el ID de contenedor que recibe en lugar del siguiente. `offers`, una lista como la que recibe `menu_set_offers`, es el menú de un comerciante que las vende. |
+| `items` | `bytes` | Con qué empieza un contenedor nuevo o un menú que funciona por sí mismo, como lo da `inventory_read`, o vacío para nada. |
+
+Resultado: `i64`. El número del menú, que `menu_info` tiene cuando está abierto.
+
+## menu_close
+
+Cierra el menú que un jugador tiene abierto cuando termina la llamada. Si no tiene ninguno abierto, cierra su propio inventario, si es lo que ve en pantalla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## menu_set_title
+
+Cambia el título del menú que un jugador tiene abierto, que se le envía de nuevo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `title` | `bytes` | El título, como componente de texto NBT. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## menu_refresh
+
+Envía de nuevo a un jugador todo lo de su inventario y del menú que tiene abierto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## menu_property
+
+Uno de los números que un menú muestra además de sus objetos, como el avance de la flecha de un horno.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `property` | `i32` | Su lugar, como en el protocolo. Un yunque tiene tres más: 1 es cuántos objetos gasta la reparación, 2 el menor coste que ya es demasiado y 3 si los encantamientos pueden superar su nivel máximo. |
+
+Resultado: `i32`. El número, 0 si el menú no tiene ninguno ahí.
+
+## menu_set_property
+
+Cambia uno de esos números. En un menú que lo conserva, como el coste de un yunque, la página de un atril, los efectos de un faro o las ranuras de un fabricador, cuenta. En otro solo lo ve el jugador, hasta que el servidor envíe el suyo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `property` | `i32` | Su lugar, como en `menu_property`. |
+| `value` | `i32` | El número. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## container_revision
+
+Dice si uno de los contenedores de este plugin cambió, sin leerlo. `not_found` si nadie lo tiene abierto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `container` | `i64` | Su número. |
+
+Resultado: `i64`. Un número que crece con cada cambio.
+
+## item_upgrade
+
+Una pila de objetos que guardó una versión anterior de Minecraft, tal como la guarda esta. `bad_argument` para una que no se puede leer.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.27 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `item` | `bytes` | La pila de objetos como NBT, con la forma que tenía en esa versión. |
+| `version` | `i32` | La versión de datos de esa versión, como 3700 para 1.20.4. |
+
+Resultado: `bytes`. La pila de objetos como NBT.
+
+## menu_set_offers
+
+Cambia lo que vende el menú de un comerciante, si el plugin lo abrió con `offers`. `unsupported` para cualquier otro.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `offers` | `bytes` | Una lista NBT de ofertas, cada una como se guardan las de un aldeano. |
+| `show` | `bool` | Si el jugador las ve ahora. Lo que paga se comprueba con ellas en cualquier caso. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## item_to_packet
+
+Una pila de objetos tal como la lleva un paquete a un cliente, para un paquete que escribe un plugin: cuántos son y, si no es 0, el número del objeto y lo que tiene además. `bad_argument` para una que no se puede leer.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.27 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `item` | `bytes` | La pila de objetos como NBT, o ningún byte para ninguna. |
+
+Resultado: `bytes`. Sus bytes en el paquete.
+
+## item_from_packet
+
+La pila de objetos que un paquete a un cliente lleva en un punto. `bad_argument` donde no hay ninguna.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.27 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `data` | `bytes` | Los bytes del paquete a partir de la pila de objetos. Puede haber más después. |
+
+Resultado: `bytes`. Un compound NBT: `item`, la pila de objetos como NBT, omitida para ninguna, y `size`, cuántos de los bytes ocupó.
+
+## menu_leave
+
+Cierra el menú que un jugador tiene abierto cuando termina la llamada, sin avisar a su cliente. Este sigue mostrando el menú hasta que se abre otro en su lugar, así que el puntero del ratón se queda donde está, o hasta `menu_close`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.27 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+
+Devuelve 0 si la operación se completa correctamente.

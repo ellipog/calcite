@@ -1,0 +1,256 @@
+module jrt.block_keys
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, MATERIAL, NAMESPACED_KEY, NAMESPACED_TAG}
+import jrt.enums_bukkit.{find_constant, is_block, key_text, new_key, set_tag, whole_key}
+import jrt.game.{elements, need}
+import jrt.ids.{random_uuid}
+import jrt.item_meta.{has_part, put_part}
+import jrt.materials.{material_ref}
+import jrt.object.{new_table, same, table_put, text_of}
+import jrt.slots.{stack_of}
+import jrt.stack.{compound, listed_tags}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The blocks an adventurer may break with an item and those they may put it on: Bukkit's old sets of
+// materials, and Paper's keys, where a `NamespacedTag` is all blocks of a tag. A meta says of each block
+// or tag a predicate of its own. One that was given none says it has some all the same, till it's an item's.
+
+// The names in the predicates, `minecraft:stone` or `#minecraft:logs`.
+fn names_in(vm: Vm, this: Ref, part: str) -> List<String> ! Thrown {
+    let held = (try stack_of(vm, this)).part(part)
+    var out: List<String> = []
+    // One predicate is there without a list around it.
+    var all = listed_tags(held.copy())
+    if all.is_empty() {
+        if let one = held {
+            all.push(one)
+        }
+    }
+    for p in all {
+        let m = compound(some(p.copy()))
+        match m.find("blocks")?.copy() ?? Tag.End {
+            String(s) => out.push(s),
+            List(names) => out.extend(names.map(|n| n.as_str() ?? "")),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn put_names(vm: mut Vm, this: Ref, part: str, names: List<String>) ! Thrown {
+    var all: List<Tag> = []
+    for n in names {
+        var m = LinkedMap<String, Tag>()
+        m.insert("blocks", Tag.String(n.copy()))
+        all.push(Tag.Compound(m))
+    }
+    try put_part(mut vm, this, part, some(if all.len() == 1 { all[0].copy() } else { Tag.List(all) }))
+}
+
+// The materials of the blocks, with those in the tags.
+fn materials(vm: mut Vm, this: Ref, part: str) -> Ref ! Thrown {
+    let names = try names_in(vm, this, part)
+    let out = new_table(mut vm, HASH_SET, true)
+    for name in names {
+        var blocks: List<String> = [name.copy()]
+        if name.starts_with("#") {
+            blocks = vm.host.bags.tagged("block", name[1..].copy()) ?? []
+        }
+        for id in blocks {
+            let m = material_ref(mut vm, id)
+            _ = try table_put(mut vm, out, m, NULL)
+        }
+    }
+    return out
+}
+
+fn put_materials(vm: mut Vm, this: Ref, part: str, all: Ref) ! Thrown {
+    try need(mut vm, all, "Cannot replace with null set!")
+    var names: List<String> = []
+    for m in try elements(mut vm, all) {
+        if not (try is_block(vm, m)) {
+            fail Thrown.NullPointer
+        }
+        names.push(try key_text(vm, m))
+    }
+    try put_names(mut vm, this, part, names)
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.getCanDestroy()Ljava/util/Set;
+pub fn get_can_destroy(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try materials(mut vm, this, "can_break")
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.setCanDestroy(Ljava/util/Set;)V
+pub fn set_can_destroy(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try put_materials(mut vm, this, "can_break", all)
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.getCanPlaceOn()Ljava/util/Set;
+pub fn get_can_place_on(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try materials(mut vm, this, "can_place_on")
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.setCanPlaceOn(Ljava/util/Set;)V
+pub fn set_can_place_on(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try put_materials(mut vm, this, "can_place_on", all)
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.hasDestroyableKeys()Z
+pub fn has_destroyable(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "can_break")
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.hasPlaceableKeys()Z
+pub fn has_placeable(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "can_place_on")
+}
+
+fn keys_of(vm: mut Vm, this: Ref, part: str) -> Ref ! Thrown {
+    let names = try names_in(vm, this, part)
+    // In the order of Java's own hash table, which goes by the keys' texts.
+    let out = new_table(mut vm, HASH_SET, false)
+    for name in names {
+        let id = name.trim_prefix("#")
+        let (namespace, key) = id.split_once(":") ?? (String("minecraft"), id.copy())
+        let one = if name.starts_with("#") { new_tag(mut vm, namespace, key) } else { new_key(mut vm, namespace, key) }
+        _ = try table_put(mut vm, out, one, NULL)
+    }
+    return out
+}
+
+fn put_keys(vm: mut Vm, this: Ref, part: str, all: Ref) ! Thrown {
+    try need(mut vm, all, "Cannot replace with null collection!")
+    let given = try elements(mut vm, all)
+    for one in given {
+        if not vm.is_a(one, NAMESPACED_KEY) and not vm.is_a(one, NAMESPACED_TAG) {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Can only use NamespacedKey or NamespacedTag objects!")
+        }
+    }
+    var names: List<String> = []
+    for one in given {
+        let id = try whole_key(vm, one)
+        if vm.is_a(one, NAMESPACED_TAG) {
+            if vm.host.bags.tagged("block", id.copy()) == none {
+                fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Missing tag TagKey[minecraft:block / {id}]")
+            }
+            names.push("#{id}")
+            continue
+        }
+        let material = if id.starts_with("minecraft:") { find_constant(mut vm, MATERIAL, id.trim_prefix("minecraft:").to_upper_root()) } else { NULL }
+        if material == NULL or not (try is_block(vm, material)) {
+            fail Thrown.NullPointer
+        }
+        names.push(id)
+    }
+    try put_names(mut vm, this, part, names)
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.getDestroyableKeys()Ljava/util/Set;
+pub fn get_destroyable(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try keys_of(mut vm, this, "can_break")
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.setDestroyableKeys(Ljava/util/Collection;)V
+pub fn set_destroyable(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try put_keys(mut vm, this, "can_break", all)
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.getPlaceableKeys()Ljava/util/Set;
+pub fn get_placeable(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try keys_of(mut vm, this, "can_place_on")
+}
+
+//@ org/bukkit/inventory/meta/ItemMeta.setPlaceableKeys(Ljava/util/Collection;)V
+pub fn set_placeable(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try put_keys(mut vm, this, "can_place_on", all)
+}
+
+// `NamespacedTag`.
+
+fn new_tag(vm: mut Vm, namespace: String, key: String) -> Ref {
+    let o = vm.new_object(NAMESPACED_TAG)
+    let first = vm.new_text(namespace.copy())
+    vm.put_r(o, 0, first)
+    let second = vm.new_text(key.copy())
+    vm.put_r(o, 1, second)
+    return o
+}
+
+//@ com/destroystokyo/paper/NamespacedTag.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn init_tag(vm: mut Vm, this: Ref, namespace: Ref, key: Ref) ! Thrown {
+    if namespace == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid namespace. Must be [a-z0-9._-]: null")
+    }
+    if key == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid key. Must be [a-z0-9/._-]: null")
+    }
+    let first = try vm.text(namespace)
+    let second = try vm.text(key)
+    try set_tag(mut vm, this, first, second)
+}
+
+//@ com/destroystokyo/paper/NamespacedTag.<init>(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;)V
+pub fn init_plugin_tag(vm: mut Vm, this: Ref, plugin: Ref, key: Ref) ! Thrown {
+    try need(mut vm, plugin, "Plugin cannot be null")
+    try need(mut vm, key, "Key cannot be null")
+    // A plugin's first reference is its name.
+    let first = try vm.text(try vm.get_r(plugin, 0))
+    let second = try vm.text(key)
+    try set_tag(mut vm, this, first.to_lower_root(), second.to_lower_root())
+}
+
+//@ com/destroystokyo/paper/NamespacedTag.minecraft(Ljava/lang/String;)Lcom/destroystokyo/paper/NamespacedTag;
+pub fn minecraft_tag(vm: mut Vm, key: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(NAMESPACED_TAG)
+    let first = vm.new_text("minecraft")
+    try init_tag(mut vm, o, first, key)
+    return o
+}
+
+//@ com/destroystokyo/paper/NamespacedTag.randomKey()Lcom/destroystokyo/paper/NamespacedTag;
+pub fn random_tag(vm: mut Vm) -> Ref ! Thrown {
+    let id = random_uuid(mut vm)
+    let text = try text_of(mut vm, id)
+    return new_tag(mut vm, "bukkit", text)
+}
+
+//@ com/destroystokyo/paper/NamespacedTag.getNamespace()Ljava/lang/String;
+pub fn tag_namespace(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ com/destroystokyo/paper/NamespacedTag.getKey()Ljava/lang/String;
+pub fn tag_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ com/destroystokyo/paper/NamespacedTag.toString()Ljava/lang/String;
+pub fn tag_as_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try whole_key(vm, this)
+    return vm.new_text("#{text}")
+}
+
+//@ com/destroystokyo/paper/NamespacedTag.hashCode()I
+pub fn tag_hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let first = (try vm.text(try vm.get_r(this, 0))).java_hash()
+    let second = (try vm.text(try vm.get_r(this, 1))).java_hash()
+    return 47 * (47 * 7 + first) + second
+}
+
+//@ com/destroystokyo/paper/NamespacedTag.equals(Ljava/lang/Object;)Z
+pub fn tag_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if not vm.is_a(other, NAMESPACED_TAG) {
+        return false
+    }
+    for at in 0usize..2 {
+        let a = try vm.get_r(this, at)
+        let b = vm.peek_r(other, at)
+        if not (try same(mut vm, a, b)) {
+            return false
+        }
+    }
+    return true
+}

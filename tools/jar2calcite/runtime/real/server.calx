@@ -1,0 +1,716 @@
+module jrt.server
+
+import calcite.{BlockPos, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_TASK, CAP_WHOLE_WORLD, COMMAND_ANSWER_DONE, COMMAND_ANSWER_THREW, COMMAND_ANSWER_UNKNOWN, EVENT_DATAPACK_RELOAD, EVENT_LEVEL_MONITOR, EVENT_LEVEL_NORMAL, EVENT_LOGIN_PROFILE, EVENT_PLAYER_CHAT, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, LOG_LEVEL_ERROR, PRIORITY_NORMAL, Player, PluginLimits, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL, CALL_KIND_BETWEEN, STATUS_WRONG_PHASE}
+import calcite.abi
+import calcite.kit.{CommandBlock, CommandInput, Event, Source, input_of, to_bytes, u64_le}
+import jrt.block_senders.{run_by_block, run_by_minecart}
+import jrt.base.{Ref, Thrown}
+import jrt.completions.{completion_answer}
+import jrt.events.{levels_of}
+import jrt.happenings.{Happening, Reply}
+import jrt.host.{HTTP_CALLBACK, SOCKET_CALLBACK}
+import jrt.jobs.{has_more, run_between}
+import jrt.leavings
+import jrt.outside.{Comeback, LineRan, Place, Uuid}
+import jrt.players.{Who, forget, player_ref}
+import jrt.player_events.{pass_on}
+import jrt.plugin_events.{tell_reloaded}
+import jrt.rounds
+import jrt.plugins.{Moved, enable_again, enable_all, shut_down}
+import jrt.plugins
+import jrt.vm.{ALL_LEVELS, SPARE_BYTES, Vm}
+import jrt.wire.{component_bytes, component_json}
+import std.memory.{Global}
+import std.nbt.{Tag}
+
+// What the server calls in a converted plugin, for the main module the converter writes. The machine
+// stays in memory from one call to the next. A call takes it out, and puts it back once no Java code
+// runs any more.
+//
+// The plugin's constructor and `onLoad` run as Calcite loads it, when the server takes its commands
+// but has no worlds yet. `onEnable` waits for `server_started`, before anyone can join, and
+// `onDisable` runs in `server_stopping`, or in `restart_handoff` where a new process takes over. Each has
+// the five seconds a load has.
+
+/// The callback of the task that runs every tick.
+const TICK_CALLBACK: u32 = 2
+
+struct Machine {
+    vm: Vm
+    /// Whether it's been enabled since it was loaded, however that went.
+    begun: bool = false
+    /// Whether a reload or a hot restart put it away. If the new version then won't load, or the restart
+    /// fails, the server goes on with it.
+    put_away: bool = false
+    /// Whether that was a hot restart.
+    handed: bool = false
+    /// Whether the players who are here come in, as on Paper after a stop and a start: a hot restart
+    /// carried them over before the server had started here, or failed.
+    welcomes: bool = false
+    stopping: bool = false
+    /// How they do, in a plugin that hears of it.
+    back: (fn(mut Vm))? = none
+    /// How many ticks it has had.
+    ticks: i64 = 0
+    /// The server's events it can come to listen to, each with the levels the server was last told of.
+    levels: List<Leveled> = []
+    /// Those levels by the event's number, for the calls.
+    sets: List<u32> = []
+}
+
+const NOT_TOLD: u32 = 1 << 31
+
+struct Leveled {
+    event: u32
+    /// Whether the library itself needs it, also where nobody listens.
+    is_always: bool
+    /// The classes of Bukkit's events that come of it.
+    classes: List<i32>
+    /// The levels the server was last told, or `NOT_TOLD`.
+    set: u32 = NOT_TOLD
+}
+
+impl Machine {
+    fn levels_at(self, event: u32) -> u32 {
+        let at = usize(event)
+        return if at < self.sets.len() { self.sets[at] } else { 0 }
+    }
+
+    // Tells the server at which levels somebody listens, where that's changed. On Paper too, each priority goes
+    // over all plugins (CAL-2835).
+    fn say_levels(mut self, token: u64) {
+        self.vm.listeners_changed = false
+        for i in 0..self.levels.len() {
+            let event = self.levels[i].event
+            var set = 0u32
+            for class in self.levels[i].classes.copy() { set = set | levels_of(mut self.vm, class) }
+            if set == 0 and self.levels[i].is_always { set = EVENT_LEVEL_NORMAL }
+            // A line that looks otherwise is shown once everybody has had their say.
+            if event == EVENT_PLAYER_CHAT and set != 0 { set = set | EVENT_LEVEL_MONITOR }
+            if set == self.levels[i].set { continue }
+            if abi.event_levels(token, event, set) == STATUS_OK {
+                self.levels[i].set = set
+                while self.sets.len() <= usize(event) { self.sets.push(0) }
+                self.sets[usize(event)] = set
+            } else {
+                // Not in this call, but in the next.
+                self.vm.listeners_changed = true
+            }
+        }
+    }
+}
+
+/// Loads the plugins that `makers` make, whose folders in `plugins/` are `folders`, in the same order,
+/// and that listen to `events`. `back` has everybody who's here come in again, where they'd hear of that.
+/// Without `whole_world`, which a server in strict mode only gives a plugin its operator trusts, no player
+/// or world is there to their Java code, so they aren't loaded at all.
+pub fn load(token: u64, start: fn() -> Vm, makers: List<fn(mut Vm) -> Ref ! Thrown>, folders: List<str>, events: List<u32>, back: (fn(mut Vm))?, levels: List<(u32, bool, List<i32>)>) -> i32 {
+    if abi.has_capability(token, CAP_WHOLE_WORLD) != 1 {
+        _ = abi.log(token, LOG_LEVEL_ERROR, "{folders.join(", ")} {if folders.len() == 1 { "was" } else { "were" }} made for Paper and can't run without whole_world. If you trust {if folders.len() == 1 { "it, grant it" } else { "them, grant them" }} that and the rest asked for in plugins/capabilities.toml")
+        return STATUS_MISSING_CAPABILITY
+    }
+    var vm = start()
+    vm.host.folders = folders.map(|f| String(f))
+    vm.host.begin(token, true)
+    limit(mut vm, token)
+    // What went wrong with one that isn't made is in the log.
+    if plugins.make_all(mut vm, makers, folders) == 0 {
+        return STATUS_INTERNAL
+    }
+    plugins.load_all(mut vm)
+    var handle: u64 = 0
+    var wanted: List<u32> = [EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_RESTART_HANDOFF, EVENT_DATAPACK_RELOAD]
+    wanted.extend(events)
+    for event in wanted {
+        let status = abi.event_subscribe(token, event, PRIORITY_NORMAL, mut handle)
+        if status < 0 {
+            return status
+        }
+    }
+    let status = abi.task_schedule(token, TASK_OWNER_GLOBAL, 0, 1, 1, TICK_CALLBACK, [], mut handle)
+    if status < 0 {
+        return status
+    }
+    var m = Machine { vm: vm, back: back, levels: levels.map(|l| Leveled { event: l.0, is_always: l.1, classes: l.2.copy() }) }
+    m.say_levels(token)
+    unsafe { Global.put(m) }
+    return STATUS_OK
+}
+
+// Has the machine throw Java's `OutOfMemoryError` and `StackOverflowError` short of where the server
+// stops the plugin for good, whatever its operator lets it have.
+fn limit(vm: mut Vm, token: u64) {
+    var data: List<u8> = []
+    if abi.plugin_limits(token, mut data) < 0 {
+        return
+    }
+    let has = PluginLimits.read(data, 0)
+    let memory = usize.wrap(has.memory_bytes)
+    vm.memory_limit = if memory > SPARE_BYTES * 2 { memory - SPARE_BYTES } else { memory / 2 }
+    // What it counts for a method is a guess, and the host works on the same stack.
+    if has.stack_bytes > 0 {
+        vm.stack_limit = u32.wrap(has.stack_bytes / 4 * 3)
+    }
+}
+
+/// The plugin is being taken out: a reload puts another version in, or the server has stopped.
+pub fn unload(token: u64) -> i32 {
+    var m = take(token) else return STATUS_OK
+    if m.begun and not m.stopping and not m.put_away {
+        shut_down(mut m.vm)
+        m.put_away = true
+    }
+    put(token, m)
+    return STATUS_OK
+}
+
+// The machine, ready for the call `token`, or `none` if the plugin never loaded.
+fn take(token: u64) -> Machine? {
+    var m = unsafe { Global<Machine>.take() } else return none
+    m.vm.host.begin(token, false)
+    if let hand_on = m.vm.host.packets.hands_on { hand_on(mut m.vm.host.packets) }
+    m.vm.host.show_waiting()
+    // Whatever an exception left it at.
+    m.vm.back(0)
+    return some(m)
+}
+
+fn put(token: u64, m: own Machine) {
+    var last = m
+    for i in 0..last.vm.enders.len() {
+        let end = last.vm.enders[i]
+        end(mut last.vm)
+    }
+    // Its other threads needn't wait for the next tick with what they can do now (D2960).
+    if last.vm.listeners_changed { last.say_levels(token) }
+    if last.begun and not last.welcomes and not last.put_away and not last.stopping and has_more(mut last.vm) {
+        // A packet's call can't ask, but the next one can.
+        last.vm.waits.has_more = abi.between_ask(token) == STATUS_WRONG_PHASE
+    }
+    unsafe { Global.put(last) }
+}
+
+/// Lends the machine to a part of the library that only some plugins have, for a call of its own while
+/// the plugin loads.
+pub fn lend(token: u64, part: fn(mut Vm, u64), n: u64) -> i32 {
+    var m = take(token) else return STATUS_OK
+    part(mut m.vm, n)
+    put(token, m)
+    return STATUS_OK
+}
+
+/// The same for a call about a packet, once the plugin is enabled.
+pub fn lend_for_packet(token: u64, part: fn(mut Vm, u64), n: u64) -> i32 {
+    var m = unsafe { Global<Machine>.take() } else return STATUS_OK
+    m.vm.host.begin_packet(token)
+    m.vm.back(0)
+    if m.begun and not m.put_away and not m.stopping {
+        part(mut m.vm, n)
+    }
+    m.vm.tidy()
+    put(token, m)
+    return STATUS_OK
+}
+
+// `again` if the server was running before, so it isn't its start the plugin hears of.
+fn begin_plugin(m: mut Machine, again: bool) {
+    m.begun = true
+    m.put_away = false
+    m.handed = false
+    if again { enable_again(mut m.vm) } else { enable_all(mut m.vm) }
+}
+
+// Whoever a hot restart carried over comes in.
+fn welcome(m: mut Machine) {
+    if m.welcomes {
+        m.welcomes = false
+        if let all_in = m.back {
+            all_in(mut m.vm)
+        }
+    }
+}
+
+/// The server started, is stopping or hands over to a new process.
+pub fn lifecycle(token: u64, event: u32) -> i32 {
+    var m = take(token) else return STATUS_OK
+    if event == EVENT_DATAPACK_RELOAD {
+        m.vm.host.bags.forget()
+        if m.begun and not m.stopping and not m.put_away {
+            tell_reloaded(mut m.vm)
+        }
+    }
+    if event == EVENT_SERVER_STARTED and not m.begun {
+        begin_plugin(mut m, false)
+        // The server takes those a hot restart carries over in first, and nobody else is here yet.
+        m.welcomes = true
+    }
+    // To the plugins a hot restart is a stop. Should it fail, they begin again.
+    if event == EVENT_RESTART_HANDOFF and m.begun and not m.stopping and not m.put_away {
+        m.put_away = true
+        m.handed = true
+        m.welcomes = true
+        m.vm.host.stopping = true
+        shut_down(mut m.vm)
+        m.vm.host.stopping = false
+    }
+    if event == EVENT_SERVER_STOPPING and not m.stopping {
+        m.stopping = true
+        m.vm.host.stopping = true
+        if not m.put_away {
+            shut_down(mut m.vm)
+        }
+    }
+    put(token, m)
+    return STATUS_OK
+}
+
+/// Any call that isn't an event's.
+pub fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return match kind {
+        CALL_KIND_COMMAND => command(token),
+        CALL_KIND_TASK => if target == u64(TICK_CALLBACK) { tick(token) } else { STATUS_OK },
+        CALL_KIND_ASYNC => if (target == u64(HTTP_CALLBACK) or target == u64(SOCKET_CALLBACK)) and input_len >= 8 { answered(token, target) } else { STATUS_OK },
+        CALL_KIND_RELOAD => reloaded(token),
+        CALL_KIND_PROVIDER => permission_asked(token),
+        CALL_KIND_BETWEEN => between(token),
+        _ => STATUS_OK,
+    }
+}
+
+fn reloaded(token: u64) -> i32 {
+    var m = take(token) else return STATUS_OK
+    if not m.begun or m.put_away {
+        begin_plugin(mut m, true)
+    }
+    put(token, m)
+    return STATUS_OK
+}
+
+fn tick(token: u64) -> i32 {
+    var m = take(token) else return STATUS_OK
+    m.ticks += 1
+    if m.stopping {
+        put(token, m)
+        return STATUS_OK
+    }
+    // The server started before this plugin was there, or goes on with it after a reload failed.
+    if m.put_away or (not m.begun and m.ticks > 1) {
+        begin_plugin(mut m, true)
+    }
+    welcome(mut m)
+    m.vm.host.send_on()
+    if m.begun {
+        plugins.tick(mut m.vm)
+    }
+    m.vm.tidy()
+    put(token, m)
+    return STATUS_OK
+}
+
+// The server has time before the next tick, and something came for the plugin or it asked for this.
+fn between(token: u64) -> i32 {
+    var m = take(token) else return STATUS_OK
+    if m.begun and not m.welcomes and not m.put_away and not m.stopping {
+        run_between(mut m.vm)
+    }
+    m.vm.tidy()
+    put(token, m)
+    return STATUS_OK
+}
+
+fn answered(token: u64, target: u64) -> i32 {
+    let ok(op) = input_of(token) else return STATUS_BAD_LAYOUT
+    var m = take(token) else return STATUS_OK
+    if target == u64(HTTP_CALLBACK) {
+        m.vm.host.take_answer(u64_le(op))
+    } else {
+        m.vm.host.take_news(u64_le(op))
+    }
+    put(token, m)
+    return STATUS_OK
+}
+
+// Commands.
+
+// Another plugin asks whether a player has a permission, which this one has an object of its own for. While
+// it's in the middle of something it has no opinion.
+fn permission_asked(token: u64) -> i32 {
+    let ok(data) = input_of(token) else return STATUS_BAD_LAYOUT
+    if data.len() < 13 {
+        return STATUS_BAD_LAYOUT
+    }
+    let node = String.from_utf8(data[12..]) else return STATUS_BAD_LAYOUT
+    var m = take(token) else return STATUS_OK
+    var said: bool? = none
+    if let who = m.vm.host.uuid_of(Player { raw: u64_le(data[4..12]) }) {
+        if let answers = m.vm.answers {
+            said = answers(mut m.vm, who, node)
+        }
+    }
+    put(token, m)
+    let answer: u8 = match said {
+        some(true) => 1,
+        some(false) => 0,
+        none => 2,
+    }
+    return abi.invocation_output(token, [answer])
+}
+
+fn command(token: u64) -> i32 {
+    let ok(data) = input_of(token) else return STATUS_BAD_LAYOUT
+    let ok(cmd) = CommandInput.read(data) else return STATUS_BAD_LAYOUT
+    var m = take(token) else return STATUS_OK
+    if m.handed {
+        // A hot restart failed, and this comes before the first tick after it.
+        begin_plugin(mut m, true)
+        welcome(mut m)
+    }
+    var who = Who.Console
+    if let p = cmd.sender.player() {
+        if let id = m.vm.host.uuid_of(p) {
+            who = Who.Player(id)
+        } else {
+            put(token, m)
+            return STATUS_OK
+        }
+    } else if let Source.Rcon = cmd.sender {
+        who = Who.Rcon
+    }
+    let label = m.vm.host.label(cmd.label)
+    if let (_, partial) = cmd.suggest {
+        let texts = plugins.complete_command(mut m.vm, who, "{label} {partial}")
+        let answer = completion_answer(mut m.vm, texts, partial)
+        put(token, m)
+        return abi.invocation_output(token, to_bytes(answer))
+    }
+    var words = String()
+    if let tag = cmd.args.find("args") {
+        if let String(s) = tag {
+            words = " {s}"
+        }
+    }
+    // One they may not run isn't there for them, and the server says so in its own words. It tells whoever gave
+    // the outermost command of an exception too.
+    let line = "{label}{words}"
+    let outer = cmd.outer ?? line.copy()
+    let ran = if let number = cmd.turn {
+        plugins.run_turn(mut m.vm, number, outer)
+    } else if let b = cmd.block {
+        by_block(mut m, b, line, outer)
+    } else {
+        plugins.run_command(mut m.vm, who, line, outer)
+    }
+    put(token, m)
+    match ran {
+        LineRan.Done => return i32.wrap(COMMAND_ANSWER_DONE),
+        LineRan.Unknown => return i32.wrap(COMMAND_ANSWER_UNKNOWN),
+        LineRan.Threw(why) => {
+            _ = abi.invocation_output(token, why.to_bytes())
+            return i32.wrap(COMMAND_ANSWER_THREW)
+        },
+    }
+}
+
+fn by_block(m: mut Machine, from: CommandBlock, line: String, outer: String) -> LineRan {
+    let world = m.vm.host.world_of(from.world.raw) else return LineRan.Unknown
+    if let at = from.pos {
+        return run_by_block(mut m.vm, world, (at.x, at.y, at.z), from.name.copy() ?? "@", line, outer)
+    }
+    let cart = from.minecart else return LineRan.Unknown
+    let who = m.vm.host.uuid_of_entity(cart.raw) else return LineRan.Unknown
+    return run_by_minecart(mut m.vm, who, line, outer)
+}
+
+// Events. Each reads what the server says, tells the plugin, and gives the server what it changed.
+
+fn cancel(token: u64) -> i32 {
+    return abi.event_cancel(token, true)
+}
+
+fn change(token: u64, field: str, to: Tag) -> i32 {
+    return abi.event_set_field(token, field, to_bytes(to))
+}
+
+// The event's fields, and the machine if the plugin is enabled.
+fn heard(token: u64, id: u32) -> (Machine, Event)? {
+    let ok(data) = input_of(token) else return none
+    let ok(e) = Event.read(id, data) else return none
+    let m = take(token) else return none
+    if not m.begun or m.put_away or m.stopping {
+        put(token, m)
+        return none
+    }
+    return some((m, e))
+}
+
+/// Something the library brings the plugin with functions that have a `//@on` line: `ask` those that
+/// say something back, and `tell` those that don't, who see what the others made of it.
+/// Those `after` do something of the library's own with it, once the bundle has had its whole say.
+pub fn happened(token: u64, target: u64, ask: List<fn(mut Vm, Happening, mut Reply)>, tell: List<fn(mut Vm, Happening)>, after: List<fn(mut Vm, Happening)> = []) -> i32 {
+    let id = u32.wrap(target)
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    m.vm.host.in_event = true
+    var what = Happening { fields: e.fields.copy(), is_cancelled: abi.event_cancelled(token) == 1 }
+    var reply = Reply()
+    let mask = m.levels_at(id)
+    rounds.begin(mut m.vm, id, u32.wrap(target >> 40), mask, what.fields, what.is_cancelled, waits: id == EVENT_LOGIN_PROFILE)
+    let gone = leavings.recall(mut m.vm, what)
+    for (i, f) in ask.enumerate() {
+        pass_on(mut m.vm, f, what, mut reply, i)
+    }
+    if let to = reply.cancelled {
+        what.is_cancelled = to
+    }
+    for (i, f) in tell.enumerate() {
+        if rounds.asks(mut m.vm, ask.len() + i) { f(mut m.vm, what) }
+    }
+    if m.vm.is_last {
+        for f in after { f(mut m.vm, what) }
+    }
+    leavings.forget(mut m.vm, gone)
+    rounds.end(mut m.vm, reply.changes, what.is_cancelled)
+    put(token, m)
+    for (field, to) in reply.changes {
+        // No bytes leave a field out.
+        let status = abi.event_set_field(token, field, if let End = to { [] } else { to_bytes(to) })
+        if status < 0 {
+            return status
+        }
+    }
+    return match reply.cancelled {
+        some(true) => cancel(token),
+        some(false) => let_go(token),
+        none => STATUS_OK,
+    }
+}
+
+// Takes back that it's refused. Where the server lets nobody do that, it stays so.
+fn let_go(token: u64) -> i32 {
+    let status = abi.event_cancel(token, false)
+    return if status == STATUS_DENIED { STATUS_OK } else { status }
+}
+
+// `pass_on` for an event the functions below pass on themselves: the first half before the plugin hears of it, and
+// the second with what's told the server.
+fn begin_answer(m: mut Machine, token: u64, target: u64, e: Event) {
+    m.vm.refused = abi.event_cancelled(token) == 1
+    m.vm.takes_back = false
+    let id = u32.wrap(target)
+    let mask = m.levels_at(id)
+    let is_refused = m.vm.refused
+    rounds.begin(mut m.vm, id, u32.wrap(target >> 40), mask, e.fields, is_refused)
+}
+
+fn end_answer(m: mut Machine, token: u64, status: i32) -> i32 {
+    let goes_on = m.vm.takes_back
+    m.vm.refused = false
+    m.vm.takes_back = false
+    let now = if goes_on and status >= 0 { let_go(token) } else { status }
+    let is_refused = m.vm.only != ALL_LEVELS and abi.event_cancelled(token) == 1
+    rounds.end(mut m.vm, [], is_refused)
+    return now
+}
+
+fn player_in(m: Machine, e: Event, name: str) -> Uuid? {
+    let p = e.player(name) else return none
+    return m.vm.host.uuid_of(p)
+}
+
+fn message_of(e: Event) -> String? {
+    return if let tag = e.fields.find("message") { component_json(tag) } else { none }
+}
+
+fn set_message(token: u64, had: String?, now: String?) -> i32 {
+    if now == had {
+        return STATUS_OK
+    }
+    // No bytes leave the message out.
+    let bytes = if let json = now { component_bytes(json) } else { [] }
+    return abi.event_set_field(token, "message", bytes)
+}
+
+fn numbers(tag: Tag) -> (f64, f64, f64)? {
+    if let List(all) = tag {
+        if all.len() == 3 {
+            return some((all[0].as_float() ?? 0.0, all[1].as_float() ?? 0.0, all[2].as_float() ?? 0.0))
+        }
+    }
+    return none
+}
+
+fn three(at: Place) -> Tag {
+    return Tag.List([Tag.Double(at.x), Tag.Double(at.y), Tag.Double(at.z)])
+}
+
+fn turn(e: Event, name: str) -> f32 {
+    return e.get<f32>(name) ?? 0.0
+}
+
+pub fn player_join(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
+    var m = kept
+    let who = player_in(m, e, "player") else {
+        put(token, m)
+        return STATUS_OK
+    }
+    let had = message_of(e)
+    begin_answer(mut m, token, target, e)
+    let (now, is_set) = plugins.player_join(mut m.vm, who, had)
+    _ = end_answer(mut m, token, STATUS_OK)
+    put(token, m)
+    // The one who joined has it too on Paper. Without a plugin that sets it that's left as Minecraft has it (D2929).
+    if is_set and now != none {
+        let status = abi.event_set_field(token, "to_player", to_bytes(Tag.Byte(1)))
+        if status < 0 { return status }
+    }
+    return set_message(token, had, now)
+}
+
+pub fn player_quit(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
+    var m = kept
+    let who = player_in(m, e, "player") else {
+        put(token, m)
+        return STATUS_OK
+    }
+    m.vm.host.see_off(who)
+    if let at = m.vm.turned_away.position(|t| t == who) {
+        // The plugins didn't let them in as a hot restart carried them over, so nobody of theirs left.
+        _ = m.vm.turned_away.remove(at)
+        let player = player_ref(mut m.vm, who)
+        forget(mut m.vm, player, none, 0)
+        put(token, m)
+        return STATUS_OK
+    }
+    let had = message_of(e)
+    begin_answer(mut m, token, target, e)
+    // Calcite says only of a kick why they left.
+    let now = plugins.player_quit(mut m.vm, who, had, if e.get<bool>("kicked") ?? false { "KICKED" } else { "DISCONNECTED" })
+    _ = end_answer(mut m, token, STATUS_OK)
+    put(token, m)
+    return set_message(token, had, now)
+}
+
+pub fn player_move(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        if let here = m.vm.host.place_of(who) {
+            let a = numbers(e.fields.find("from")?.copy() ?? Tag.End) ?? (here.x, here.y, here.z)
+            let b = numbers(e.fields.find("to")?.copy() ?? Tag.End) ?? a
+            let from = Place { world: here.world.copy(), x: a.0, y: a.1, z: a.2, yaw: turn(e, "from_yaw"), pitch: turn(e, "from_pitch") }
+            let to = Place { world: here.world.copy(), x: b.0, y: b.1, z: b.2, yaw: turn(e, "to_yaw"), pitch: turn(e, "to_pitch") }
+            begin_answer(mut m, token, target, e)
+            let now = plugins.player_move(mut m.vm, who, from, to)
+            if now.is_cancelled {
+                status = cancel(token)
+            } else if now.to != to and m.vm.is_last {
+                // The server can't change where a move ends, so it's stopped and they go there.
+                status = cancel(token)
+                m.vm.takes_back = false
+                _ = m.vm.host.teleport(who, now.to)
+            }
+            status = end_answer(mut m, token, status)
+        }
+    }
+    put(token, m)
+    return status
+}
+
+// Out of the End it's none Bukkit has a name for, as recorded on Paper 26.4.1.
+fn cause_name(cause: i32, from: String, to: String) -> str {
+    return match u32.wrap(cause) {
+        TELEPORT_CAUSE_COMMAND => "COMMAND",
+        TELEPORT_CAUSE_PLUGIN => "PLUGIN",
+        TELEPORT_CAUSE_PORTAL => if to == "minecraft:the_end" { "END_PORTAL" } else if from == "minecraft:the_end" { "UNKNOWN" } else { "NETHER_PORTAL" },
+        TELEPORT_CAUSE_ENDER_PEARL => "ENDER_PEARL",
+        TELEPORT_CAUSE_CHORUS_FRUIT => "CONSUMABLE_EFFECT",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn player_teleport(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        if let from = m.vm.host.place_of(who) {
+            let world = m.vm.host.world_of(e.get<u64>("to_world") ?? 0) ?? from.world.copy()
+            let at = numbers(e.fields.find("to")?.copy() ?? Tag.End) ?? (from.x, from.y, from.z)
+            let to = Place { world: world, x: at.0, y: at.1, z: at.2, yaw: e.get<f32>("yaw") ?? from.yaw, pitch: e.get<f32>("pitch") ?? from.pitch }
+            let cause = e.get<i32>("cause") ?? -1
+            // The plugin's own have told its listeners already, as it asked for them.
+            begin_answer(mut m, token, target, e)
+            let is_own = not rounds.asks(mut m.vm, 0) or (u32.wrap(cause) == TELEPORT_CAUSE_PLUGIN and m.vm.host.is_own_teleport(who, to))
+            if is_own {
+                rounds.is_over(mut m.vm)
+                status = end_answer(mut m, token, status)
+            } else {
+                var gate: (i32, i32, i32)? = none
+                if let at_gate = e.get<BlockPos>("gateway") {
+                    gate = some((at_gate.x, at_gate.y, at_gate.z))
+                }
+                let now = plugins.player_teleport(mut m.vm, who, from, to, if gate != none { "END_GATEWAY" } else { cause_name(cause, from.world, to.world) }, gate)
+                status = moved(token, m, now, to, "to", "to_world")
+                if status >= 0 and not now.is_cancelled { status = turned(token, now.to, to) }
+                status = end_answer(mut m, token, status)
+            }
+        }
+    }
+    put(token, m)
+    return status
+}
+
+// Tells the server where a player goes instead, if the plugin changed it.
+fn moved(token: u64, m: Machine, now: Moved, to: Place, at: str, world: str) -> i32 {
+    if now.is_cancelled {
+        return cancel(token)
+    }
+    if now.to.x != to.x or now.to.y != to.y or now.to.z != to.z {
+        let status = change(token, at, three(now.to))
+        if status < 0 {
+            return status
+        }
+    }
+    if now.to.world != to.world {
+        if let raw = m.vm.host.handle_of(now.to.world) {
+            return change(token, world, Tag.Long(i64.wrap(raw)))
+        }
+    }
+    return STATUS_OK
+}
+
+// The same for how they look there.
+fn turned(token: u64, now: Place, to: Place) -> i32 {
+    for (field, was, looks) in [("yaw", to.yaw, now.yaw), ("pitch", to.pitch, now.pitch)] {
+        if looks != was {
+            let status = change(token, field, Tag.Float(looks))
+            if status < 0 {
+                return status
+            }
+        }
+    }
+    return STATUS_OK
+}
+
+pub fn player_respawn(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        let world = m.vm.host.world_of(e.get<u64>("world") ?? 0) ?? "minecraft:overworld"
+        let at = numbers(e.fields.find("at")?.copy() ?? Tag.End) ?? (0.0, 0.0, 0.0)
+        let to = Place { world: world, x: at.0, y: at.1, z: at.2, yaw: e.get<f32>("yaw") ?? 0.0, pitch: e.get<f32>("pitch") ?? 0.0 }
+        let kind = e.fields.find("kind")?.as_str() ?? ""
+        let how = Comeback { is_bed: kind == "bed", is_anchor: kind == "anchor", is_missing: e.get<bool>("missing") ?? false, ends: e.get<bool>("ends") ?? false, is_asked: e.get<bool>("asked") ?? false }
+        begin_answer(mut m, token, target, e)
+        let now = plugins.player_respawn(mut m.vm, who, to, how)
+        status = moved(token, m, Moved { is_cancelled: false, to: now.copy() }, to, "at", "world")
+        if status >= 0 { status = turned(token, now, to) }
+        status = end_answer(mut m, token, status)
+    }
+    put(token, m)
+    return status
+}

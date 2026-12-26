@@ -1,0 +1,724 @@
+module tools.jar2calcite.pack
+
+import std.fs.{list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, write}
+import std.path
+import std.process.{Command}
+import std.toml.{Toml, parse as parse_toml}
+import std.zip.{Writer, Zip}
+import tools.jar2calcite.jar.{PluginInfo, names as listed}
+import tools.jar2calcite.library.{Bringer, REAL}
+import tools.jar2calcite.licences.{plain_path}
+import tools.jar2calcite.maven.{GAME}
+import tools.jar2calcite.program.{Program}
+import tools.repo.{find_calx, root}
+
+// Builds a program for a Calcite server and packs it: the main module and the host on Calcite's plugin
+// SDK, `calx build` for wasm32, `plugin.toml`, and the bundle.
+
+/// The version of the `calcite_v1` interface the host in `runtime/real` is written for.
+const API: str = "1.27"
+const ABI: str = "plugins/api/v1/calcite_v1.toml"
+/// The capability to send and change the game's packets.
+pub const PACKETS: str = "raw_packets"
+/// The protocol whose packets `runtime/jrt/minecraft_packets.calx` knows.
+const PROTOCOL: i32 = 779
+
+/// The plugin as it's packed, which can have several of Paper's in it.
+pub struct Plan {
+    pub id: String
+    pub name: String
+    pub version: String
+    /// The folder in `plugins/` each of Paper's has, in the order they load.
+    pub folders: List<String>
+    /// What it starts after if it's there.
+    pub likes: List<String>
+}
+
+/// What came of packing.
+pub struct Packed {
+    pub capabilities: List<String>
+    pub module_size: usize
+    pub bundle_size: usize
+}
+
+/// Bukkit's events by class, each with the name of the server's that brings it, which is also the
+/// function in `real/server.calx` that takes it. New ones have a `//@on` line instead, as
+/// `library.calx` says.
+fn event_names() -> List<(str, List<str>)> {
+    return [
+        ("org/bukkit/event/player/PlayerJoinEvent", ["player_join"]),
+        ("org/bukkit/event/player/PlayerQuitEvent", ["player_quit"]),
+        ("com/destroystokyo/paper/event/entity/EntityAddToWorldEvent", ["player_join", "player_respawn"]),
+        ("com/destroystokyo/paper/event/entity/EntityRemoveFromWorldEvent", ["player_quit", "player_respawn"]),
+        ("com/destroystokyo/paper/event/player/PlayerConnectionCloseEvent", ["player_quit"]),
+        ("org/bukkit/event/player/PlayerMoveEvent", ["player_move"]),
+        ("org/bukkit/event/player/PlayerTeleportEvent", ["player_teleport"]),
+        ("com/destroystokyo/paper/event/player/PlayerTeleportEndGatewayEvent", ["player_teleport"]),
+        ("org/bukkit/event/player/PlayerRespawnEvent", ["player_respawn"]),
+        ("com/destroystokyo/paper/event/player/PlayerPostRespawnEvent", ["player_respawn"]),
+    ]
+}
+
+/// The server's events the program listens to.
+fn heard(p: Program) -> List<String> {
+    let all = p.listens_to()
+    var out: List<String> = []
+    for (class, names) in event_names() {
+        if p.registers_any or all.any(|e| p.classes[usize.wrap(e)].name == class) {
+            for n in names {
+                if not out.any(|had| had == n) {
+                    out.push(String(n))
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// The library's functions that bring the program the events it listens to, by the server's event.
+fn brought(p: Program) -> SortedMap<String, List<Bringer>> {
+    var out: SortedMap<String, List<Bringer>> = SortedMap()
+    for b in p.lib.bringers {
+        if b.event.is_empty() or not p.hears(b) {
+            continue
+        }
+        if let all = mut out.find(b.event) {
+            all.push(b.copy())
+        } else {
+            out.insert(b.event.copy(), [b.copy()])
+        }
+    }
+    return out
+}
+
+/// A capability the program needs besides those of the server's functions it calls, and what for.
+pub struct Ask {
+    pub capability: String
+    pub why: String
+}
+
+/// Those capabilities. Only a plugin with `console` may change a command of the console's, or write the data
+/// of a sign, a spawner, a lectern or a command block, which vanilla takes from operators only. Only one with
+/// `auth` may say that a player who's logging in is somebody else (D2904). What's done to a connection
+/// that's still being configured takes what it takes in the game. One that gives permissions gives those of
+/// `/op` and `/ban` too, which takes `session_op` where the server keeps to its trusted plugins (D2927).
+pub fn asks_for(p: Program) -> List<Ask> {
+    var why: List<str> = []
+    if p.registers_any or p.listens_to().any(|e| p.is_related(e, "org/bukkit/event/server/ServerCommandEvent")) {
+        why.push("can change what the console runs")
+    }
+    if writes_guarded(p) {
+        why.push("can write signs, spawners, lecterns and command blocks, as only an operator may")
+    }
+    var out: List<Ask> = []
+    if not why.is_empty() {
+        out.push(Ask { capability: "console", why: why.join(" and ") })
+    }
+    if gives_identities(p) {
+        out.push(Ask { capability: "auth", why: "can let a player in under another name or UUID" })
+    }
+    if p.uses("configuring.disconnect") or p.uses("configuring.transfer") {
+        out.push(Ask { capability: "player_admin", why: "can disconnect or transfer somebody who hasn't joined yet" })
+    }
+    if p.uses("configuring.send_message") {
+        out.push(Ask { capability: "modded_clients", why: "can send plugin messages to a client that hasn't joined yet" })
+    }
+    if gives_permissions(p) {
+        out.push(Ask { capability: "session_op", why: "can give players permissions, those of commands such as /op and /ban too" })
+    }
+    if goes_to_worlds(p) {
+        out.push(Ask { capability: "world_files", why: "asks where the files of worlds are. With it the plugin can read every world, and so every player's inventory, ender chest and position" })
+    }
+    return out
+}
+
+/// Whether a plugin asks where the files of worlds are, as one that backs them up does (D3000).
+pub fn goes_to_worlds(p: Program) -> bool {
+    return ["world_terms.world_folder", "world_terms.world_path", "settings.world_container"].any(|f| p.uses(f))
+}
+
+// With an attachment, or with an object of its own in the player's place, as LuckPerms has.
+fn gives_permissions(p: Program) -> bool {
+    for call in p.calls {
+        if call.ends_with(".addAttachment") {
+            return true
+        }
+    }
+    return p.files.any(|f| f.super_name == "org/bukkit/permissions/PermissibleBase")
+}
+
+// A profile the event gave counts as the plugin leaves it, so it needn't set it again to change it.
+fn gives_identities(p: Program) -> bool {
+    if ["AsyncPlayerPreLoginEvent.setPlayerProfile", "PlayerHandshakeEvent.setUniqueId", "PlayerHandshakeEvent.setPropertiesJson"].any(|c| p.calls.contains(c)) {
+        return true
+    }
+    return p.calls.contains("AsyncPlayerPreLoginEvent.getPlayerProfile") and ["PlayerProfile.setName", "PlayerProfile.setId"].any(|c| p.calls.contains(c))
+}
+
+// Any block can be a sign where the plugin only knows it's a `BlockState`.
+fn writes_guarded(p: Program) -> bool {
+    for call in p.calls {
+        if call.ends_with(".update") or ["Sign.", "SignSide.", "CreatureSpawner.", "CommandBlock.", "Lectern."].any(|k| call.starts_with(k)) {
+            return true
+        }
+    }
+    return false
+}
+
+// The registries a bootstrapper can't add to here: those of `RegistryEvents` that aren't in `WITH_BUILDERS` of
+// `jrt/registry_entries.calx`.
+const WITHOUT_BUILDERS: str = "game_event trim_material trim_pattern wolf_variant jukebox_song banner_pattern decorated_pot_pattern painting_variant instrument cat_variant frog_variant chicken_variant cow_variant pig_variant zombie_nautilus_variant sulfur_cube_archetype dialog world_clock timeline"
+
+/// Bukkit's events the program listens to that nothing brings it.
+pub fn unheard(p: Program) -> List<String> {
+    var out: List<String> = []
+    for event in p.listens_to() {
+        let name = p.classes[usize.wrap(event)].name.copy()
+        let is_theirs = p.files.any(|f| f.name == name)
+        let is_papers = ["org/bukkit/", "io/papermc/", "com/destroystokyo/", "org/spigotmc/"].any(|s| name.starts_with(s))
+        let comes = event_names().any(|e| e.0 == name) or p.lib.bringers.any(|b| b.classes.any(|c| p.is_told(event, c)))
+        if is_papers and not is_theirs and not comes and not out.contains(name) {
+            out.push(name)
+        }
+    }
+    // Those a bootstrapper registers for, which come while Paper reads its registries and data packs. Of the registries
+    // it's those without a builder in the library, by the constant they're asked for with.
+    if p.uses("bootstrap.datapack_type") {
+        out.push("io/papermc/paper/plugin/lifecycle/event/types/LifecycleEvents.DATAPACK_DISCOVERY")
+    }
+    if p.uses("bootstrap.compose") or p.uses("bootstrap.entry_add") {
+        for registry in WITHOUT_BUILDERS.split(" ") {
+            if p.uses("bootstrap.{registry}_events") {
+                out.push("io/papermc/paper/registry/event/RegistryEvents.{registry.to_upper_root()}")
+            }
+        }
+    }
+    return out
+}
+
+/// Events that Paper has and never calls. As recorded on Paper 26.4.1.
+const SILENT: [str; 3] = ["com/destroystokyo/paper/event/block/TNTPrimeEvent", "com/destroystokyo/paper/event/brigadier/CommandRegisteredEvent", "io/papermc/paper/event/player/AsyncChatCommandDecorateEvent"]
+
+/// What to say of an event that `unheard` gives.
+pub fn why_unheard(name: String) -> String {
+    let shown_name = name.replace("/", ".")
+    return if SILENT.any(|s| name == s) { "It listens for {shown_name}, which Paper {GAME} never calls either" } else { "Calcite never tells it of {shown_name}, so what it does then never happens" }
+}
+
+/// Netty's own handlers that do nothing with a packet but pass it on.
+const PASSING: [str; 3] = ["io/netty/channel/ChannelDuplexHandler", "io/netty/channel/ChannelInboundHandlerAdapter", "io/netty/channel/ChannelOutboundHandlerAdapter"]
+
+/// Whether the handlers that the program puts in players' pipelines take what the server sends, and what
+/// players send. The server only has it look at those. And whether it also goes for who isn't a player yet, which
+/// takes the server's own channel, where new connections come in.
+fn packet_ways(p: Program) -> (bool, bool, bool) {
+    // Whichever way a handler gets into a pipeline, or a channel of the plugin's in a connection's place.
+    if not p.uses("netty_channels.put_in") and not p.uses("netty_channels.put_instead") {
+        return (false, false, false)
+    }
+    return (
+        takes(p, "io/netty/channel/ChannelOutboundHandler", "write", "(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Object;Lio/netty/channel/ChannelPromise;)V"),
+        takes(p, "io/netty/channel/ChannelInboundHandler", "channelRead", "(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Object;)V"),
+        p.uses("server_channels.take"),
+    )
+}
+
+fn takes(p: Program, owner: str, name: str, desc: str) -> bool {
+    let v = p.virtual_number(owner, name, desc) else return false
+    return p.virtuals[v].functions.any(|f| not PASSING.any(|n| p.files[p.functions[f].class].name == n))
+}
+
+// Those that come once for everybody, whatever their listeners' priorities are: a hot restart has many of Bukkit's
+// events at once, and what a player may type is put together by parts of the library that listen to nothing.
+const WHOLE: [str; 2] = ["hot_restart_adopt", "commands_sent"]
+
+// For each of the server's events, whether the library itself needs it, and the classes of Bukkit's events that come of
+// it, by which the bundle says at which levels it listens.
+fn levels(p: Program, events: List<String>) -> List<String> {
+    let all = brought(p)
+    var out: List<String> = []
+    for e in events {
+        if WHOLE.any(|w| e == w) { continue }
+        var classes: List<String> = []
+        var is_always = false
+        for (class, names) in event_names() {
+            if names.any(|n| e == n) and not classes.contains(class) { classes.push(String(class)) }
+        }
+        if let bringers = all.find(e) {
+            for b in bringers {
+                if p.needs(b) { is_always = true }
+                for c in b.classes { if not classes.contains(c) { classes.push(c.copy()) } }
+            }
+        }
+        // Join and quit are how the library knows who's here.
+        if e == "player_join" or e == "player_quit" or e == "player_respawn" { is_always = true }
+        let ids = classes.map(|c| p.class_ids.get(c)).filter(|i| i != none).map(|i| "{i!}")
+        out.push("(EVENT_{e.to_upper_root()}, {is_always}, [{ids.join(", ")}])")
+    }
+    return out
+}
+
+// The module with the plugin's exports.
+fn main_module(p: Program, folders: List<String>) -> String {
+    var events = heard(p)
+    var names: List<String> = ["CALL_KIND_EVENT"]
+    let (sent, received, early) = packet_ways(p)
+    let has_packets = sent or received or early
+    if has_packets {
+        names.push("CALL_KIND_PACKET")
+    }
+    var arms = String()
+    for e in events {
+        names.push("EVENT_{e.to_upper_root()}")
+        arms.push_str("            EVENT_{e.to_upper_root()} => server.{e}(token, target),\n")
+    }
+    var modules = Set<String>()
+    // Those who're here after a hot restart that failed come in as the ones it carried over do.
+    var back = String()
+    for (e, all) in brought(p) {
+        assert(not events.contains(e), "{e} is brought by both a `//@on` line and `event_names`")
+        events.push(e.copy())
+        names.push("EVENT_{e.to_upper_root()}")
+        for b in all {
+            modules.insert(b.module_name.copy())
+        }
+        if e == "hot_restart_adopt" {
+            back = "\nfn all_back(vm: mut Vm) \{\n    carried.all_back(mut vm, [{all.map(|b| "{b.module_name}.{b.name}").join(", ")}])\n\}\n"
+        }
+        arms.push_str("            EVENT_{e.to_upper_root()} => server.happened(token, target, [{all.filter(|b| b.replies).map(|b| "{b.module_name}.{b.name}").join(", ")}], [{all.filter(|b| not b.replies and not b.classes.is_empty()).map(|b| "{b.module_name}.{b.name}").join(", ")}], [{all.filter(|b| not b.replies and b.classes.is_empty()).map(|b| "{b.module_name}.{b.name}").join(", ")}]),\n")
+    }
+    var imports: List<String> = []
+    for m in modules {
+        imports.push("import jrt.{m}\n")
+    }
+    if has_packets {
+        imports.push("import jrt.packet_calls\n")
+    }
+    if not back.is_empty() {
+        imports.push("import jrt.vm.\{Vm\}\n")
+    }
+    imports.sort()
+    let backs = if back.is_empty() { "none" } else { "some(all_back)" }
+    let load = "server.load(token, start, plugin_makers(), [{folders.map(|f| "\"{f}\"").join(", ")}], [{events.map(|e| "EVENT_{e.to_upper_root()}").join(", ")}], {backs}, [{levels(p, events).join(", ")}])"
+    let loads = if has_packets { "let status = {load}\n    return if status < 0 \{ status \} else \{ packet_calls.load(token, {sent}, {received}, {early}) \}" } else { "return {load}" }
+    let packets = if has_packets { "    if kind == CALL_KIND_PACKET \{\n        return packet_calls.call(token, target)\n    \}\n" } else { "" }
+    return #"
+        // Generated by tools/jar2calcite.calx. Do not edit.
+        import calcite.{#{names.join(", ")}}
+        import code.{plugin_makers, start}
+        import jrt.server
+        #{imports.join("")}
+        @export_c("calcite_v1_on_load")
+        fn calcite_v1_on_load(token: u64) -> i32 {
+            #{loads}
+        }
+        #{back}
+        @export_c("calcite_v1_on_unload")
+        fn calcite_v1_on_unload(token: u64) -> i32 {
+            return server.unload(token)
+        }
+
+        @export_c("calcite_v1_on_call")
+        fn calcite_v1_on_call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        #{packets}    if kind != CALL_KIND_EVENT {
+                return server.call(token, kind, target, input_len)
+            }
+            let event = u32.wrap(target)
+            return match event {
+        #{arms}        _ => server.lifecycle(token, event),
+            }
+        }
+        "#
+}
+
+/// The files that make the program one for a server, over or beside the ones for the stand-in.
+pub fn server_files(p: Program, folders: List<String>) -> List<(String, String)> ! Error {
+    var out: List<(String, String)> = []
+    // These take the stand-in's place, so they come after it.
+    let folder = path.join(root(), REAL)
+    var names = try list(folder).context("reading {folder}")
+    names.sort()
+    for name in names {
+        let file = path.join(folder, name)
+        let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
+        out.push(("jrt/{name}", text))
+    }
+    let sdk = path.join(root(), "plugins/sdk").replace("\\", "/")
+    out.push(("main.calx", main_module(p, folders)))
+    out.push(("calx.toml", "[package]\nname = \"converted\"\nversion = \"1.0.0\"\n\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n"))
+    return out
+}
+
+/// What the plugins `all` are called on the server as one bundle, or why they can't be. `called` is the
+/// bundle's own name, which only several need. `likes` is the plugins they start after that aren't in it.
+pub fn plan(all: List<PluginInfo>, called: String, likes: List<String>) -> Plan ! String {
+    var folders: List<String> = []
+    for info in all {
+        folders.push(try folder_of(info))
+    }
+    if all.len() == 1 {
+        return Plan { id: plugin_id(folders[0]), name: all[0].name.copy(), version: plugin_version(all[0].version), folders: folders, likes: likes.copy() }
+    }
+    return Plan { id: plugin_id(called), name: listed(all.map(|i| i.name.copy())), version: "1.0.0", folders: folders, likes: likes.copy() }
+}
+
+// The folder a plugin has in `plugins/`.
+fn folder_of(info: PluginInfo) -> String ! String {
+    // Bukkit makes a space in a name a `_` too.
+    let folder = info.name.replace(" ", "_")
+    // What `data_folder_problem` and `id_problem` in src/plugin/manifest.calx refuse, but for names
+    // Bukkit refuses too.
+    let fine = folder.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' or b == b'.')
+    if not fine or folder.is_empty() or folder.len() > 62 or folder.starts_with(".") or folder.ends_with(".") {
+        fail "Calcite can't give the plugin {info.name} a folder: its name is up to 62 letters, digits, spaces, `_`, `-` and `.`"
+    }
+    return folder
+}
+
+/// A plugin's ID from its name: in small letters, with `_` for what an ID can't have.
+pub fn plugin_id(name: String) -> String {
+    var out = String()
+    for b in name.to_lower_root().to_bytes() {
+        let fine = (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-'
+        out.push_str(if fine { "{rune(b)}" } else { "_" })
+    }
+    if out.is_empty() or out.byte_at(0) < b'a' or out.byte_at(0) > b'z' {
+        out = "p_{out}"
+    }
+    return if out == "minecraft" or out == "calcite" { "{out}_plugin" } else { out }
+}
+
+// Whether `Version.parse` in src/plugin/manifest.calx takes `text`: one to three numbers with no zero
+// before them, and then `-` or `+` and words.
+fn is_version(text: String) -> bool {
+    let (rest, build) = text.split_once("+") ?? (text.copy(), String("x"))
+    let (numbers, pre) = rest.split_once("-") ?? (rest.copy(), String("x"))
+    let parts = numbers.split(".")
+    let is_number = |n: String| not n.is_empty() and n.len() < 19 and n.to_bytes().all(|b| b >= b'0' and b <= b'9')
+    let starts_with_zero = |n: String| n.len() > 1 and n.starts_with("0")
+    if parts.len() > 3 or not parts.all(|n| is_number(n) and not starts_with_zero(n)) {
+        return false
+    }
+    for (words, is_pre) in [(pre, true), (build, false)] {
+        for w in words.split(".") {
+            let fine = not w.is_empty() and w.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'-')
+            if not fine or (is_pre and is_number(w) and starts_with_zero(w)) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// The plugin's own version as Calcite can read it: the version itself, or its first numbers with the
+/// rest of it after a `+`, so `20260625-0111` is `20260625.0.0+0111`.
+pub fn plugin_version(version: String) -> String {
+    let given = version.trim()
+    if is_version(given) {
+        return given.copy()
+    }
+    var numbers: List<String> = []
+    var rest = given.trim_prefix("v").copy()
+    while numbers.len() < 3 {
+        var n: usize = 0
+        while n < rest.len() and rest.byte_at(n) >= b'0' and rest.byte_at(n) <= b'9' {
+            n += 1
+        }
+        if n == 0 {
+            break
+        }
+        var digits = rest[..n].copy()
+        while digits.len() > 1 and digits.starts_with("0") {
+            digits = digits[1..].copy()
+        }
+        numbers.push(digits)
+        rest = rest[n..].copy()
+        if not rest.starts_with(".") {
+            break
+        }
+        rest = rest[1..].copy()
+    }
+    while numbers.len() < 3 {
+        numbers.push("0")
+    }
+    var parts: List<String> = []
+    var word = String()
+    for b in rest.to_bytes() {
+        let fine = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9')
+        if fine or (b == b'-' and not word.is_empty()) {
+            word.push_str("{rune(b)}")
+        } else if not word.is_empty() {
+            parts.push(word)
+            word = String()
+        }
+    }
+    if not word.is_empty() {
+        parts.push(word)
+    }
+    let whole = "{numbers.join(".")}{if parts.is_empty() { "" } else { "+" }}{parts.join(".")}"
+    // A number too big for a version, or something else no version has.
+    return if is_version(whole) { whole } else { "1.0.0" }
+}
+
+/// Builds the program in `files` in a folder of its own in the system's temporary folder, which is
+/// gone after, however that went, and packs it as `out`, with the `notices` of the libraries in it.
+pub fn pack(files: List<(String, String)>, notices: List<(String, String)>, as_plugin: Plan, asks: List<String>, out: String) -> Packed ! Error {
+    if let above = path.parent_dir(out) {
+        if not above.is_empty() {
+            try make_dir_all(above)
+        }
+    }
+    let dir = try temp_dir()
+    match pack_in(dir, files, notices, as_plugin, asks, out) {
+        ok(made) => {
+            try remove_dir_all(dir)
+            return made
+        },
+        err(e) => {
+            if let err(left) = remove_dir_all(dir) {
+                fail "{e}\nand its temporary folder {dir} is still there: {left}"
+            }
+            fail e
+        },
+    }
+}
+
+/// Writes `files` in the folder `dir`.
+pub fn write_all(dir: String, files: List<(String, String)>) ! Error {
+    for (name, text) in files {
+        let file = path.join(dir, name)
+        try make_dir_all(path.parent_dir(file) ?? dir.copy())
+        try write(file, text.to_bytes())
+    }
+}
+
+/// Files by names a bundle can have. The server refuses a whole bundle for one it can't, or for two that
+/// are the same where case doesn't count, such as a jar's `LICENSE` and its `META-INF/license`.
+pub fn bundle_names(files: List<(String, String)>) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    var taken = Map<String, String>()
+    for (name, text) in files {
+        let plain = plain_path(name)
+        var to = plain.copy()
+        var n = 1
+        while let there = taken.find(to.to_lower_root()) {
+            if there == text {
+                break
+            }
+            n += 1
+            to = "{plain}-{n}"
+        }
+        if not taken.contains(to.to_lower_root()) {
+            taken.insert(to.to_lower_root(), text.copy())
+            out.push((to, text.copy()))
+        }
+    }
+    return out
+}
+
+@test
+fn files_get_names_a_bundle_can_have() {
+    let named = bundle_names([("licenses/a-1+b/LICENSE", "one"), ("licenses/a-1_b/license", "one"), ("licenses/a-1+b/License", "two"), ("licenses/ü/.x", "three")])
+    assert(named == [("licenses/a-1_b/LICENSE", "one"), ("licenses/a-1_b/License-2", "two"), ("licenses/__/x", "three")], "{named}")
+}
+
+// `out` is there whole or not at all.
+fn pack_in(dir: String, files: List<(String, String)>, notices: List<(String, String)>, as_plugin: Plan, asks: List<String>, out: String) -> Packed ! Error {
+    try write_all(dir, files)
+    let built = try Command.new(find_calx()).args(["build", "--release", "--target", "wasm32", "main.calx", "-o", "plugin.wasm"]).dir(dir).output()
+    if not built.status.success() {
+        let said = "{built.text()}{built.error_text()}"
+        // A public function value that can fail, which the runtime's hooks are.
+        if said.contains("`Result` isn't `pub`") {
+            fail "this calx, {find_calx()}, is too old to build a converted plugin: it needs the first nightly after 2026-12-22, or a later one. Run `calx update`"
+        }
+        fail "calx couldn't build the plugin:\n{said}"
+    }
+    let module_bytes = try read(path.join(dir, "plugin.wasm"))
+    var also = asks.copy()
+    // Several have a folder each, whose names their commands and their lines in the log go by too.
+    if as_plugin.folders.len() > 1 {
+        also.push("data_folder")
+    }
+    let capabilities = try needed(module_bytes, also)
+    let manifest = manifest_text(as_plugin, capabilities)
+    var w = Writer.new()
+    w.add("plugin.toml", manifest.to_bytes())
+    w.add("plugin.wasm", module_bytes)
+    for (name, text) in bundle_names(notices) {
+        w.add(name, text.to_bytes())
+    }
+    let bundle = w.finish()
+    let part = "{out}.part"
+    if let err(e) = write(part, bundle) {
+        if let err(_) = remove_file(part) {
+            // There was no room even to start it.
+        }
+        fail "{part}: {e}"
+    }
+    try rename(part, out)
+    return Packed { capabilities: capabilities, module_size: module_bytes.len(), bundle_size: bundle.len() }
+}
+
+/// How many times a module's size a server takes in memory as it compiles it, `COMPILE_COST` in the server's
+/// `load_watch.calx`, where the log says it when that's more than there is.
+const COMPILE_COST: usize = 50
+/// What's left for that on a server with 4 GB, in bytes: the system and the server itself take the rest.
+const LEFT_OF_FOUR: usize = 3758096384
+
+/// What to say of a module of `size` bytes that a server with 4 GB can't start with, or nothing for a smaller one.
+pub fn first_start(size: usize) -> String? {
+    let bytes = size * COMPILE_COST
+    if bytes <= LEFT_OF_FOUR { return none }
+    return some("its first start takes about {f64.nearest(bytes) / 1000000000.0:.1} GB of memory, as the server compiles it then, so a server with 4 GB can't start with it. Later starts don't need that much")
+}
+
+fn manifest_text(as_plugin: Plan, capabilities: List<String>) -> String {
+    var t = "id = {Toml.Str(as_plugin.id.copy())}\nname = {Toml.Str(as_plugin.name.copy())}\nversion = {Toml.Str(as_plugin.version.copy())}\napi_version = \"{API}\"\n"
+    t.push_str("capabilities = [{capabilities.map(|c| "\"{c}\"").join(", ")}]\n")
+    // Packets and their numbers are of one version of the game's.
+    if capabilities.contains(PACKETS) {
+        t.push_str("protocol = [{PROTOCOL}]\n")
+    }
+    // The two go together.
+    if capabilities.any(|c| c == "data_folder") {
+        let folders = as_plugin.folders.map(|f| "{Toml.Str(f.copy())}")
+        t.push_str("data_folder = {if folders.len() == 1 { folders[0].copy() } else { "[{folders.join(", ")}]" }}\n")
+    }
+    // Paper runs a plugin's other threads at any time, so none counts on a tick beginning first (D2960).
+    t.push_str("between_ticks = true\n")
+    // The server does some things Paper's way while it runs, which only what was made for Paper asks (D2996).
+    t.push_str("follows = \"paper\"\n")
+    var lines: List<String> = []
+    for n in as_plugin.likes {
+        let line = "{plugin_id(n.replace(" ", "_"))} = \"*\""
+        if not n.is_empty() and not lines.contains(line) and plugin_id(n) != as_plugin.id {
+            lines.push(line)
+        }
+    }
+    if not lines.is_empty() {
+        t.push_str("\n[soft-dependencies]\n{lines.join("\n")}\n")
+    }
+    return t
+}
+
+/// The plugins of Paper's in a bundle that this made, by their folders, or its ID if it says none.
+pub fn plugins_in(file: String) -> List<String> ! Error {
+    let z = try Zip.open(try read(file))
+    let at = z.entries().position(|e| e.name == "plugin.toml") else fail "{file} has no plugin.toml"
+    let text = String.from_utf8(try z.read(at)) else fail "the plugin.toml in {file} isn't UTF-8"
+    let doc = try parse_toml(text)
+    return match doc.get("data_folder") {
+        some(Array(all)) => all.map(|f| f.as_str() ?? ""),
+        some(Str(folder)) => [folder.copy()],
+        _ => [doc.get("id")?.as_str() ?? ""],
+    }
+}
+
+/// The capabilities a module needs: those of the server's functions it can reach, which are all it
+/// imports, and those it needs `also`, in the order the server lists them.
+fn needed(module_bytes: List<u8>, also: List<String>) -> List<String> ! Error {
+    let text = (try read_text(path.join(root(), ABI))) else fail "{ABI} isn't UTF-8"
+    let abi = try parse_toml(text)
+    let imports = try import_names(module_bytes)
+    // One made for Paper reaches the whole server from any call, and may take longer over one than a
+    // Calcite plugin does.
+    var wanted: List<String> = ["whole_world", "hold_tick"]
+    wanted.extend(also)
+    for f in tables(abi, "function") {
+        let name = f.get("name")?.as_str() ?? ""
+        if let c = f.get("capability") {
+            if imports.contains(name) {
+                wanted.push(c.as_str() ?? "")
+            }
+        }
+    }
+    var out: List<String> = []
+    for c in tables(abi, "capability") {
+        let name = c.get("name")?.as_str() ?? ""
+        if wanted.contains(name) {
+            out.push(name)
+        }
+    }
+    return out
+}
+
+fn tables(doc: Toml, key: str) -> List<Toml> {
+    return match doc.get(key) {
+        some(Array(all)) => all.copy(),
+        _ => [],
+    }
+}
+
+/// The names a WebAssembly module imports from the server.
+fn import_names(b: List<u8>) -> Set<String> ! String {
+    var out: Set<String> = Set()
+    if b.len() < 8 or b[..4] != [0, 0x61, 0x73, 0x6D] {
+        fail "calx didn't build a WebAssembly module"
+    }
+    var at: usize = 8
+    while at < b.len() {
+        let section = b[at]
+        at += 1
+        let size = try number(b, mut at)
+        let end = at + size
+        if section != 2 {
+            at = end
+            continue
+        }
+        let count = try number(b, mut at)
+        for _ in 0..count {
+            let from = try import_text(b, mut at)
+            let name = try import_text(b, mut at)
+            let kind = b[at]
+            at += 1
+            match kind {
+                0 => _ = try number(b, mut at),
+                1 | 2 => {
+                    if kind == 1 {
+                        at += 1
+                    }
+                    let flags = try number(b, mut at)
+                    _ = try number(b, mut at)
+                    if flags & 1 != 0 {
+                        _ = try number(b, mut at)
+                    }
+                },
+                _ => at += 2,
+            }
+            if from == "calcite_v1" {
+                out.insert(name)
+            }
+        }
+        return out
+    }
+    return out
+}
+
+// An unsigned LEB128 number.
+fn number(b: List<u8>, at: mut usize) -> usize ! String {
+    var n: u64 = 0
+    var shift: u32 = 0
+    loop {
+        if at >= b.len() or shift > 35 {
+            fail "the module calx built ends too soon"
+        }
+        let byte = b[at]
+        at += 1
+        n |= u64(byte & 0x7F) << shift
+        if byte & 0x80 == 0 {
+            return usize.wrap(n)
+        }
+        shift += 7
+    }
+}
+
+fn import_text(b: List<u8>, at: mut usize) -> String ! String {
+    let n = try number(b, mut at)
+    if at + n > b.len() {
+        fail "the module calx built ends too soon"
+    }
+    let text = String.from_utf8(b[at..at + n].copy()) else fail "an import's name isn't UTF-8"
+    at += n
+    return text
+}

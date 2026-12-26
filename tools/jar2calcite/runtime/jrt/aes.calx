@@ -1,0 +1,341 @@
+module jrt.aes
+
+// AES as FIPS 197 has it, and the ways of using it on more than a block from NIST SP 800-38A and, for GCM,
+// 800-38D. `std.crypto` has these too, but not for WebAssembly.
+//
+// Like any AES with tables, how long it takes can depend on the key.
+
+const SBOX: [u8; 256] = [
+    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76, 0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59,
+    0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0, 0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1,
+    0x71, 0xD8, 0x31, 0x15, 0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75, 0x09, 0x83,
+    0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84, 0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B,
+    0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF, 0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C,
+    0x9F, 0xA8, 0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2, 0xCD, 0x0C, 0x13, 0xEC,
+    0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73, 0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE,
+    0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB, 0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08, 0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6,
+    0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A, 0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9,
+    0x86, 0xC1, 0x1D, 0x9E, 0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF, 0x8C, 0xA1,
+    0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+]
+
+/// A key made ready.
+pub struct Aes {
+    words: List<u32>
+    rounds: usize
+    /// `SBOX` the other way round, for decrypting.
+    back: List<u8>
+}
+
+fn double(b: u32) -> u32 {
+    return ((b << 1) ^ (if b & 0x80 != 0 { 0x1B } else { 0 })) & 0xFF
+}
+
+fn substituted(w: u32) -> u32 {
+    return u32(SBOX[usize(w >> 24)]) << 24 | u32(SBOX[usize((w >> 16) & 0xFF)]) << 16 | u32(SBOX[usize((w >> 8) & 0xFF)]) << 8 | u32(SBOX[usize(w & 0xFF)])
+}
+
+// The column times a fixed one, in AES's field.
+fn mixed(w: u32) -> u32 {
+    let a = w >> 24
+    let b = (w >> 16) & 0xFF
+    let c = (w >> 8) & 0xFF
+    let d = w & 0xFF
+    let all = a ^ b ^ c ^ d
+    return (a ^ all ^ double(a ^ b)) << 24 | (b ^ all ^ double(b ^ c)) << 16 | (c ^ all ^ double(c ^ d)) << 8 | (d ^ all ^ double(d ^ a))
+}
+
+fn unmixed(w: u32) -> u32 {
+    let a = w >> 24
+    let b = (w >> 16) & 0xFF
+    let c = (w >> 8) & 0xFF
+    let d = w & 0xFF
+    let u = double(double(a ^ c))
+    let v = double(double(b ^ d))
+    return mixed((a ^ u) << 24 | (b ^ v) << 16 | (c ^ u) << 8 | (d ^ v))
+}
+
+impl Aes {
+    /// A key of 16, 24 or 32 bytes, or none for another length.
+    pub fn new(key: List<u8>) -> Aes? {
+        if key.len() != 16 and key.len() != 24 and key.len() != 32 {
+            return none
+        }
+        let n = key.len() / 4
+        let rounds = n + 6
+        var words: List<u32> = []
+        for i in 0..n {
+            words.push(u32(key[i * 4]) << 24 | u32(key[i * 4 + 1]) << 16 | u32(key[i * 4 + 2]) << 8 | u32(key[i * 4 + 3]))
+        }
+        var constant: u32 = 1
+        for i in n..(rounds + 1) * 4 {
+            var w = words[i - 1]
+            if i % n == 0 {
+                w = substituted(w << 8 | w >> 24) ^ (constant << 24)
+                constant = double(constant)
+            } else if n > 6 and i % n == 4 {
+                w = substituted(w)
+            }
+            words.push(words[i - n] ^ w)
+        }
+        var back: List<u8> = [0; 256]
+        for (i, s) in SBOX.enumerate() {
+            back[usize(s)] = u8.wrap(i)
+        }
+        return some(Aes { words: words, rounds: rounds, back: back })
+    }
+
+    pub fn encrypt(self, block: List<u8>) -> List<u8> {
+        var s: [u32; 4] = [0; 4]
+        for i in 0..4usize {
+            s[i] = word(block, i * 4) ^ self.words[i]
+        }
+        for r in 1..self.rounds + 1 {
+            var t: [u32; 4] = [0; 4]
+            for i in 0..4usize {
+                let w = (s[i] & 0xFF000000) | (s[(i + 1) % 4] & 0xFF0000) | (s[(i + 2) % 4] & 0xFF00) | (s[(i + 3) % 4] & 0xFF)
+                let sub = substituted(w)
+                t[i] = (if r < self.rounds { mixed(sub) } else { sub }) ^ self.words[r * 4 + i]
+            }
+            s = t
+        }
+        return bytes_of(s)
+    }
+
+    pub fn decrypt(self, block: List<u8>) -> List<u8> {
+        var s: [u32; 4] = [0; 4]
+        for i in 0..4usize {
+            s[i] = word(block, i * 4) ^ self.words[self.rounds * 4 + i]
+        }
+        for k in 0..self.rounds {
+            let r = self.rounds - 1 - k
+            var t: [u32; 4] = [0; 4]
+            for i in 0..4usize {
+                let w = (s[i] & 0xFF000000) | (s[(i + 3) % 4] & 0xFF0000) | (s[(i + 2) % 4] & 0xFF00) | (s[(i + 1) % 4] & 0xFF)
+                let sub = u32(self.back[usize(w >> 24)]) << 24 | u32(self.back[usize((w >> 16) & 0xFF)]) << 16 | u32(self.back[usize((w >> 8) & 0xFF)]) << 8 | u32(self.back[usize(w & 0xFF)])
+                let plain = sub ^ self.words[r * 4 + i]
+                t[i] = if r > 0 { unmixed(plain) } else { plain }
+            }
+            s = t
+        }
+        return bytes_of(s)
+    }
+}
+
+fn word(bytes: List<u8>, at: usize) -> u32 {
+    return u32(bytes[at]) << 24 | u32(bytes[at + 1]) << 16 | u32(bytes[at + 2]) << 8 | u32(bytes[at + 3])
+}
+
+fn bytes_of(s: [u32; 4]) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(16)
+    for w in s {
+        out.push(u8.wrap(w >> 24))
+        out.push(u8.wrap(w >> 16))
+        out.push(u8.wrap(w >> 8))
+        out.push(u8.wrap(w))
+    }
+    return out
+}
+
+pub enum Mode { Ecb, Cbc, Ctr, Cfb, Cfb8, Ofb }
+
+fn mixed_with(a: List<u8>, b: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(a.len())
+    for (x, y) in a.zip(b) {
+        out.push(x ^ y)
+    }
+    return out
+}
+
+/// Adds one to a block as a number.
+fn count_up(block: mut List<u8>, from: usize) {
+    var i = block.len()
+    while i > from {
+        i -= 1
+        block[i] = u8.wrap(u32(block[i]) + 1)
+        if block[i] != 0 {
+            return
+        }
+    }
+}
+
+/// Goes over whole blocks, or any length for a mode that makes a stream. `iv` is left as what the next piece
+/// goes on from, so a stream's pieces have to be whole blocks but for the last.
+pub fn run(key: Aes, mode: Mode, encrypting: bool, iv: mut List<u8>, data: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(data.len())
+    if mode == Mode.Cfb8 {
+        for b in data {
+            let c = b ^ key.encrypt(iv)[0]
+            out.push(c)
+            _ = iv.remove(0)
+            iv.push(if encrypting { c } else { b })
+        }
+        return out
+    }
+    var at: usize = 0
+    while at < data.len() {
+        let block = data[at..(at + 16).min(data.len())].copy()
+        at += 16
+        match mode {
+            Ecb => out.extend(if encrypting { key.encrypt(block) } else { key.decrypt(block) }),
+            Cbc => {
+                if encrypting {
+                    iv = key.encrypt(mixed_with(block, iv))
+                    out.extend(iv)
+                } else {
+                    out.extend(mixed_with(key.decrypt(block), iv))
+                    iv = block
+                }
+            },
+            Ctr => {
+                out.extend(mixed_with(block, key.encrypt(iv)))
+                count_up(mut iv, 0)
+            },
+            Cfb => {
+                let c = mixed_with(block, key.encrypt(iv))
+                out.extend(c)
+                iv = if encrypting { c } else { block }
+            },
+            _ => {
+                iv = key.encrypt(iv)
+                out.extend(mixed_with(block, iv))
+            },
+        }
+    }
+    return out
+}
+
+// GCM: counter mode, and a tag over what's encrypted and what's only signed.
+
+// A number of 128 bits, whose highest bit is a polynomial's lowest term.
+struct Field {
+    high: u64
+    low: u64
+}
+
+fn field(block: List<u8>) -> Field {
+    var f = Field { high: 0, low: 0 }
+    for i in 0..16usize {
+        let b = if i < block.len() { u64(block[i]) } else { 0u64 }
+        if i < 8 {
+            f.high = f.high << 8 | b
+        } else {
+            f.low = f.low << 8 | b
+        }
+    }
+    return f
+}
+
+// The multiples of a number by each half byte, which is how many the product takes at once.
+fn multiples(h: Field) -> List<Field> {
+    var out: List<Field> = [Field { high: 0, low: 0 }; 16]
+    var v = h
+    var i: usize = 8
+    while i > 0 {
+        out[i] = v
+        let carry = v.low & 1
+        v = Field { high: v.high >> 1 ^ (if carry == 1 { 0xE100000000000000u64 } else { 0 }), low: v.high << 63 | v.low >> 1 }
+        i /= 2
+    }
+    for k in [2usize, 4, 8] {
+        for j in 1..k {
+            out[k + j] = Field { high: out[k].high ^ out[j].high, low: out[k].low ^ out[j].low }
+        }
+    }
+    return out
+}
+
+// What the four bits that fall off are worth at the other end.
+const FALLEN: [u64; 16] = [0x0000, 0x1C20, 0x3840, 0x2460, 0x7080, 0x6CA0, 0x48C0, 0x54E0, 0xE100, 0xFD20, 0xD940, 0xC560, 0x9180, 0x8DA0, 0xA9C0, 0xB5E0]
+
+fn times(x: Field, table: List<Field>) -> Field {
+    var z = Field { high: 0, low: 0 }
+    for i in 0..32 {
+        let shift = u32.wrap((i % 16) * 4)
+        let half = usize.wrap(((if i < 16 { x.low } else { x.high }) >> shift) & 15)
+        if i > 0 {
+            let fell = usize.wrap(z.low & 15)
+            z = Field { high: z.high >> 4 ^ FALLEN[fell] << 48, low: z.high << 60 | z.low >> 4 }
+        }
+        z = Field { high: z.high ^ table[half].high, low: z.low ^ table[half].low }
+    }
+    return z
+}
+
+fn hash_into(y: mut Field, data: List<u8>, table: List<Field>) {
+    var at: usize = 0
+    while at < data.len() {
+        let block = field(data[at..(at + 16).min(data.len())])
+        y = times(Field { high: y.high ^ block.high, low: y.low ^ block.low }, table)
+        at += 16
+    }
+}
+
+fn field_bytes(f: Field) -> List<u8> {
+    var out: List<u8> = []
+    for w in [f.high, f.low] {
+        for i in 0..8 {
+            out.push(u8.wrap(w >> u32.wrap(56 - i * 8)))
+        }
+    }
+    return out
+}
+
+// The text, and the tag of what's encrypted.
+fn gcm(key: Aes, iv: List<u8>, aad: List<u8>, data: List<u8>, encrypting: bool) -> (List<u8>, List<u8>) {
+    let table = multiples(field(key.encrypt([0; 16])))
+    var start: List<u8> = []
+    if iv.len() == 12 {
+        start = iv.copy()
+        start.extend([0, 0, 0, 1])
+    } else {
+        var y = Field { high: 0, low: 0 }
+        hash_into(mut y, iv, table)
+        y = times(Field { high: y.high, low: y.low ^ u64(iv.len()) * 8 }, table)
+        start = field_bytes(y)
+    }
+    var counter = start.copy()
+    var out: List<u8> = []
+    out.reserve(data.len())
+    var at: usize = 0
+    while at < data.len() {
+        count_up(mut counter, 12)
+        out.extend(mixed_with(data[at..(at + 16).min(data.len())], key.encrypt(counter)))
+        at += 16
+    }
+    var y = Field { high: 0, low: 0 }
+    hash_into(mut y, aad, table)
+    if encrypting {
+        hash_into(mut y, out, table)
+    } else {
+        hash_into(mut y, data, table)
+    }
+    y = times(Field { high: y.high ^ u64(aad.len()) * 8, low: y.low ^ u64(data.len()) * 8 }, table)
+    return (out, mixed_with(field_bytes(y), key.encrypt(start)))
+}
+
+/// `data` encrypted, with a tag of `tag_len` bytes after it.
+pub fn seal(key: Aes, iv: List<u8>, aad: List<u8>, data: List<u8>, tag_len: usize) -> List<u8> {
+    let (made, tag) = gcm(key, iv, aad, data, true)
+    var out = made.copy()
+    out.extend(tag[..tag_len.min(16)])
+    return out
+}
+
+/// What `seal` was given, or none if the tag isn't the one for it.
+pub fn open(key: Aes, iv: List<u8>, aad: List<u8>, sealed: List<u8>, tag_len: usize) -> List<u8>? {
+    if sealed.len() < tag_len or tag_len > 16 {
+        return none
+    }
+    let end = sealed.len() - tag_len
+    let (made, tag) = gcm(key, iv, aad, sealed[..end], false)
+    var differs: u8 = 0
+    for i in 0..tag_len {
+        differs |= tag[i] ^ sealed[end + i]
+    }
+    return if differs == 0 { some(made) } else { none }
+}

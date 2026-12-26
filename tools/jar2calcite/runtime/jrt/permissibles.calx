@@ -1,0 +1,724 @@
+module jrt.permissibles
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{COMMAND, CRAFT_PLAYER, HASH_MAP, LINKED_HASH_MAP, LINKED_HASH_SET, PERMISSIBLES, PERMISSIBLE_BASE}
+import jrt.command_map.{PERMISSION, known_commands}
+import jrt.worlds.{uuid_hash}
+import jrt.enums_bukkit.{default_for}
+import jrt.game.{PERMISSIONS, list_in, listed, log_thrown, set_listed}
+import jrt.game_permissions.{assume, below, for_server, of_command}
+import jrt.happenings.{Happening}
+import jrt.maps.{pairs_of}
+import jrt.object.{box_bool, new_table, table_entries, table_put}
+import jrt.outside.{Uuid}
+import jrt.paper_permissions.{all_there, effective_itself, papers}
+import jrt.permissible_base.{clear as forget, init}
+import jrt.permissions.{OPERATOR, attach_for_itself, attach_itself, attach_one_for_itself, attach_one_itself, attachments_on, detach_itself, has_itself, has_object_itself, is_object_set_itself, is_set_itself, put_attachment, recalculate_itself, remove_it}
+import jrt.players.{everyone, player_ref, uuid_of}
+import jrt.vm.{PermissionAsk, Vm}
+
+// What plugins get to by reflection, or by a class of their own that extends `PermissibleBase`. A player's
+// permissions are in one of those on Paper. A permission plugin puts one of its own in its place, and from then
+// on whatever asks about the player asks that. The same plugins put their own maps in the plugin manager's place
+// for permissions, to hear of new ones.
+//
+// The server asks too, for the commands it lets a player see and run, Minecraft's own among them. It's told what
+// the plugin's permissible says of each permission it could ask about, as soon as that's there and whenever the
+// plugin has the player's commands updated, which one does once something changed. What it says can also change
+// with the time, with where somebody is or with whether they're an operator, so it's told again as the last two
+// change, what a typed command needs is looked at right before it runs, and one player is looked at again each second.
+// Other plugins are told the same, and what they ask besides comes to `answer_for` (D2927).
+
+/// The list a plugin that asked for the field `attachments` has, and what was in it then.
+const LIST: usize = 2
+const HANDED: usize = 3
+/// The map a plugin that asked for the field `permissions` has.
+const SAID: usize = 4
+/// Its second number: whether it's a player's own, which says what the player has.
+const IS_PLAYERS: usize = 1
+
+/// How many ticks go between looking at one player and the next.
+const TICKS: i64 = 20
+
+/// The most permissions the server takes of one player, and how many others ask about are remembered.
+const MOST_TOLD: usize = 4096
+const MOST_ASKED: usize = 1024
+
+// Whom the library asks about: the player whose own it is, or itself.
+fn whose(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return if (try vm.get_i(this, IS_PLAYERS)) != 0 { vm.peek_r(this, OPERATOR) } else { this }
+}
+
+fn put_in_map(vm: mut Vm, map: Ref, key: Ref, value: Ref) ! Thrown {
+    _ = try (vm.hooks.map_put)(mut vm, map, key, value)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.hasPermission(Ljava/lang/String;)Z
+pub fn has_named(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    let who = try whose(vm, this)
+    return try has_itself(mut vm, who, name)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.hasPermission(Lorg/bukkit/permissions/Permission;)Z
+pub fn has_object(vm: mut Vm, this: Ref, permission: Ref) -> bool ! Thrown {
+    let who = try whose(vm, this)
+    return try has_object_itself(mut vm, who, permission)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.isPermissionSet(Ljava/lang/String;)Z
+pub fn is_set(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    let who = try whose(vm, this)
+    return try is_set_itself(mut vm, who, name)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.isPermissionSet(Lorg/bukkit/permissions/Permission;)Z
+pub fn is_object_set(vm: mut Vm, this: Ref, permission: Ref) -> bool ! Thrown {
+    let who = try whose(vm, this)
+    return try is_object_set_itself(mut vm, who, permission)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.addAttachment(Lorg/bukkit/plugin/Plugin;)Lorg/bukkit/permissions/PermissionAttachment;
+pub fn attach(vm: mut Vm, this: Ref, plugin: Ref) -> Ref ! Thrown {
+    let who = try whose(vm, this)
+    return try attach_itself(mut vm, who, plugin)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.addAttachment(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;Z)Lorg/bukkit/permissions/PermissionAttachment;
+pub fn attach_one(vm: mut Vm, this: Ref, plugin: Ref, name: Ref, has: bool) -> Ref ! Thrown {
+    let who = try whose(vm, this)
+    return try attach_one_itself(mut vm, who, plugin, name, has)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.addAttachment(Lorg/bukkit/plugin/Plugin;I)Lorg/bukkit/permissions/PermissionAttachment;
+pub fn attach_for(vm: mut Vm, this: Ref, plugin: Ref, ticks: i32) -> Ref ! Thrown {
+    let who = try whose(vm, this)
+    return try attach_for_itself(mut vm, who, plugin, ticks)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.addAttachment(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;ZI)Lorg/bukkit/permissions/PermissionAttachment;
+pub fn attach_one_for(vm: mut Vm, this: Ref, plugin: Ref, name: Ref, has: bool, ticks: i32) -> Ref ! Thrown {
+    let who = try whose(vm, this)
+    return try attach_one_for_itself(mut vm, who, plugin, name, has, ticks)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.removeAttachment(Lorg/bukkit/permissions/PermissionAttachment;)V
+pub fn detach(vm: mut Vm, this: Ref, a: Ref) ! Thrown {
+    let who = try whose(vm, this)
+    try detach_itself(mut vm, who, a)
+}
+
+//@ org/bukkit/permissions/PermissibleBase.recalculatePermissions()V
+pub fn recalculate(vm: mut Vm, this: Ref) ! Thrown {
+    let who = try whose(vm, this)
+    try take_list(mut vm, this, who)
+    try recalculate_itself(mut vm, who)
+}
+
+/// What a player's own says is worked out as it's asked, so there's nothing to clear there but what a plugin took
+/// out of its list by hand.
+//@ org/bukkit/permissions/PermissibleBase.clearPermissions()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    let who = try whose(vm, this)
+    try take_list(mut vm, this, who)
+    if who == this {
+        try forget(mut vm, this)
+    }
+}
+
+//@ org/bukkit/permissions/PermissibleBase.getEffectivePermissions()Ljava/util/Set;
+pub fn effective(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try whose(vm, this)
+    return try effective_itself(mut vm, who)
+}
+
+// Its fields, which plugins read and set by reflection.
+
+/// The list of its attachments. What a plugin takes out of it or puts in counts once the permissions are worked
+/// out again, as on Paper.
+//@ org/bukkit/permissions/PermissibleBase.attachments:Ljava/util/List;
+pub fn list(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, LIST)
+    if had != NULL and vm.peek_r(this, HANDED) == NULL {
+        return had
+    }
+    let who = try whose(vm, this)
+    let all = attachments_on(mut vm, who)
+    let handed = vm.new_list(all.copy())
+    vm.put_r(this, HANDED, handed)
+    if had == NULL {
+        let made = vm.new_list(all)
+        vm.put_r(this, LIST, made)
+        return made
+    }
+    set_listed(mut vm, had, all)
+    return had
+}
+
+/// Puts another list there. What's in it is a plugin's own business: only a permissible that takes no
+/// attachments has one.
+//@ org/bukkit/permissions/PermissibleBase.attachments=:Ljava/util/List;
+pub fn set_list(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, LIST, to)
+    vm.put_r(this, HANDED, NULL)
+}
+
+// Takes over what a plugin changed in the list it was given.
+fn take_list(vm: mut Vm, this: Ref, who: Ref) ! Thrown {
+    let handed = vm.peek_r(this, HANDED)
+    if handed == NULL {
+        return
+    }
+    let was = listed(vm, handed)
+    let list_now = vm.peek_r(this, LIST)
+    let now = listed(vm, list_now)
+    for a in was {
+        if not now.contains(a) {
+            _ = remove_it(mut vm, a)
+        }
+    }
+    let there = attachments_on(mut vm, who)
+    for a in now {
+        if not was.contains(a) and not there.contains(a) {
+            put_attachment(mut vm, a)
+        }
+    }
+    set_listed(mut vm, handed, now)
+}
+
+/// What it says of each permission, by name.
+//@ org/bukkit/permissions/PermissibleBase.permissions:Ljava/util/Map;
+pub fn said(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, SAID)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, HASH_MAP, false)
+    let who = try whose(vm, this)
+    let all = try effective_itself(mut vm, who)
+    let it = try (vm.hooks.iterator)(mut vm, all)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let info = try (vm.hooks.next)(mut vm, it)
+        let name = vm.peek_r(info, 1)
+        _ = try table_put(mut vm, made, name, info)
+    }
+    return made
+}
+
+//@ org/bukkit/permissions/PermissibleBase.permissions=:Ljava/util/Map;
+pub fn set_said(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, SAID, to)
+}
+
+/// What an attachment gives and takes, by name.
+//@ org/bukkit/permissions/PermissionAttachment.permissions:Ljava/util/Map;
+pub fn attachment_map(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/permissions/PermissionAttachment.permissions=:Ljava/util/Map;
+pub fn set_attachment_map(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    vm.read_map = some(pairs_of)
+    vm.put_map = some(put_in_map)
+    try vm.set_r(this, 0, to)
+}
+
+//@ org/bukkit/permissions/Permission.children:Ljava/util/Map;
+pub fn children(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 3)
+}
+
+//@ org/bukkit/permissions/Permission.children=:Ljava/util/Map;
+pub fn set_children(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    vm.read_map = some(pairs_of)
+    vm.put_map = some(put_in_map)
+    try vm.set_r(this, 3, to)
+}
+
+// Each player's.
+
+// Two tables of the players who are here, by player: whatever has their permissions, and a text with what the
+// server was told of them. A player who comes back is another object.
+const PLACE_OF: usize = 0
+const TOLD_OF: usize = 1
+/// A table of the permissions other plugins asked about.
+const ASKED: usize = 6
+
+fn table_of(vm: mut Vm, which: usize) -> Ref {
+    let o = vm.single(PERMISSIBLES)
+    if vm.peek_r(o, which) == NULL {
+        let all = new_table(mut vm, HASH_MAP, false)
+        vm.put_r(o, which, all)
+    }
+    return vm.peek_r(o, which)
+}
+
+fn found(vm: mut Vm, which: usize, player: Ref) -> Ref {
+    let hash = uuid_hash(vm.peek_l(player, 0), vm.peek_l(player, 1))
+    let all = table_of(mut vm, which)
+    if let Table(t) = vm.objects[all.page()].value[all.slot()].data {
+        var node = t.first(hash)
+        while node >= 0 {
+            if t.key(node) == player {
+                return t.value(node)
+            }
+            node = t.next_same(node)
+        }
+    }
+    return NULL
+}
+
+fn put(vm: mut Vm, which: usize, player: Ref, to: Ref) {
+    let all = table_of(mut vm, which)
+    let here = everyone(mut vm)
+    let hash = uuid_hash(vm.peek_l(player, 0), vm.peek_l(player, 1))
+    if let Table(t) = mut vm.objects[all.page()].value[all.slot()].data {
+        // Those who left take theirs along.
+        var gone: List<i32> = []
+        for node in t.all() {
+            let whose_it_is = t.key(node)
+            if whose_it_is == player or not here.contains(whose_it_is) {
+                gone.push(node)
+            }
+        }
+        for node in gone {
+            t.remove(node)
+        }
+        _ = t.insert(hash, player, to, false)
+    }
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftHumanEntity.perm:Lorg/bukkit/permissions/PermissibleBase;
+pub fn perm(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let had = found(mut vm, PLACE_OF, this)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(PERMISSIBLE_BASE)
+    try init(mut vm, made, this)
+    vm.put_i(made, IS_PLAYERS, 1)
+    put(mut vm, PLACE_OF, this, made)
+    return made
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftHumanEntity.perm=:Lorg/bukkit/permissions/PermissibleBase;
+pub fn set_perm(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    put(mut vm, PLACE_OF, this, to)
+    if vm.stand_in == none {
+        vm.stand_in = some(answer)
+        vm.answers = some(answer_for)
+        vm.papers = some(papers)
+        vm.known_below = some(below)
+        vm.tickers.push(look_again)
+        assume(mut vm)
+        vm.host.answer_permissions()
+    }
+    try tell(mut vm, this)
+}
+
+// The plugin's own object that has a player's permissions, or null for one who still has the server's.
+fn stands_in(vm: mut Vm, who: Ref) -> Ref {
+    let it = found(mut vm, PLACE_OF, who)
+    return if it == NULL or vm.class_at(it) == PERMISSIBLE_BASE { NULL } else { it }
+}
+
+// What the plugin's own permissible says of a player, or `none` for one who still has the server's.
+fn answer(vm: mut Vm, who: Ref, what: PermissionAsk) -> Ref? ! Thrown {
+    if vm.class_at(who) != CRAFT_PLAYER {
+        return none
+    }
+    let it = stands_in(mut vm, who)
+    if it == NULL {
+        return none
+    }
+    match what {
+        Has(name) => {
+            let has_it = try (vm.hooks.perm_has)(mut vm, it, name)
+            return some(box_bool(mut vm, has_it != 0))
+        },
+        HasObject(p) => {
+            let has_it = try (vm.hooks.perm_has_object)(mut vm, it, p)
+            return some(box_bool(mut vm, has_it != 0))
+        },
+        IsSet(name) => {
+            let is_it = try (vm.hooks.perm_is_set)(mut vm, it, name)
+            return some(box_bool(mut vm, is_it != 0))
+        },
+        IsObjectSet(p) => {
+            let is_it = try (vm.hooks.perm_is_object_set)(mut vm, it, p)
+            return some(box_bool(mut vm, is_it != 0))
+        },
+        Attach(plugin) => return some(try (vm.hooks.perm_attach)(mut vm, it, plugin)),
+        AttachOne(plugin, name, has_it) => return some(try (vm.hooks.perm_attach_one)(mut vm, it, plugin, name, if has_it { 1 } else { 0 })),
+        AttachFor(plugin, ticks) => return some(try (vm.hooks.perm_attach_for)(mut vm, it, plugin, ticks)),
+        AttachOneFor(plugin, name, has_it, ticks) => return some(try (vm.hooks.perm_attach_one_for)(mut vm, it, plugin, name, if has_it { 1 } else { 0 }, ticks)),
+        Detach(a) => {
+            try (vm.hooks.perm_detach)(mut vm, it, a)
+            return some(NULL)
+        },
+        Recalculate => {
+            try (vm.hooks.perm_recalculate)(mut vm, it)
+            try tell(mut vm, who)
+            return some(NULL)
+        },
+        Effective => return some(try (vm.hooks.perm_effective)(mut vm, it)),
+        Tell => {
+            try tell(mut vm, who)
+            return some(NULL)
+        },
+    }
+}
+
+// Tells the server what a player's own permissible says of all it can ask about.
+fn tell(vm: mut Vm, player: Ref) ! Thrown {
+    let it = stands_in(mut vm, player)
+    let id = try uuid_of(vm, player)
+    if it == NULL {
+        if found(mut vm, TOLD_OF, player) != NULL {
+            put(mut vm, TOLD_OF, player, NULL)
+            vm.host.set_permissions(id, [])
+        }
+        try recalculate_itself(mut vm, player)
+        return
+    }
+    var nodes: List<(String, bool)> = []
+    var names = Set<String>()
+    for name in try all_names(mut vm) {
+        if nodes.len() < MOST_TOLD and not names.contains(name.copy()) {
+            names.insert(name.copy())
+            let node = vm.new_text(name.copy())
+            let has_it = try (vm.hooks.perm_has)(mut vm, it, node)
+            nodes.push((name.copy(), has_it != 0))
+        }
+    }
+    // Who has one of another plugin's by default is that plugin's business, so only what's set of those counts.
+    for name in try others(mut vm) {
+        if nodes.len() < MOST_TOLD and not names.contains(name.copy()) {
+            if let has_it = try opinion(mut vm, it, name) {
+                names.insert(name.copy())
+                nodes.push((name.copy(), has_it))
+            }
+        }
+    }
+    let said_now = nodes.map(|n| "{if n.1 { "+" } else { "-" }}{n.0}").join(" ")
+    let said_before = found(mut vm, TOLD_OF, player)
+    if said_before != NULL and (try vm.text(said_before)) == said_now {
+        return
+    }
+    let text = vm.new_text(said_now)
+    put(mut vm, TOLD_OF, player, text)
+    vm.host.set_permissions(id, nodes)
+}
+
+// What a plugin's own object says of a permission that's set there, or `none`.
+fn opinion(vm: mut Vm, it: Ref, name: String) -> bool? ! Thrown {
+    let node = vm.new_text(name.copy())
+    if (try (vm.hooks.perm_is_set)(mut vm, it, node)) == 0 {
+        return none
+    }
+    return some((try (vm.hooks.perm_has)(mut vm, it, node)) != 0)
+}
+
+// The permissions of other plugins: those the server has of them, and what they asked about.
+fn others(vm: mut Vm) -> List<String> ! Thrown {
+    var out = vm.host.other_permissions()
+    let kept = vm.peek_r(vm.single(PERMISSIBLES), ASKED)
+    if kept != NULL {
+        for (name, _) in try table_entries(vm, kept) {
+            out.push(try vm.text(name))
+        }
+    }
+    return out
+}
+
+// Another plugin asks whether a player has a permission the server wasn't told of. The server keeps the answer
+// until it's told of the player again, so from now on this one is looked at as the others are.
+fn answer_for(vm: mut Vm, who: Uuid, name: String) -> bool? {
+    let player = player_ref(mut vm, who)
+    let it = stands_in(mut vm, player)
+    if it == NULL {
+        return none
+    }
+    match remembered(mut vm, it, name) {
+        ok(has) => return has,
+        err(e) => {
+            log_thrown(mut vm, "ERROR", "Could not say whether a player has the permission {name}", e)
+            return none
+        },
+    }
+}
+
+fn remembered(vm: mut Vm, it: Ref, name: String) -> bool? ! Thrown {
+    let holder = vm.single(PERMISSIBLES)
+    var kept = vm.peek_r(holder, ASKED)
+    if kept == NULL or (try table_entries(vm, kept)).len() >= MOST_ASKED {
+        // It starts anew, and so does what the server kept.
+        if kept != NULL {
+            vm.host.answer_permissions()
+        }
+        kept = new_table(mut vm, HASH_MAP, false)
+        let keeper = vm.single(PERMISSIBLES)
+        vm.put_r(keeper, ASKED, kept)
+    }
+    let key = vm.new_text(name.copy())
+    _ = try table_put(mut vm, kept, key, NULL)
+    return try opinion(mut vm, it, name)
+}
+
+/// A player's command is checked by what the server was told. Where a plugin's own object says something else by
+/// now of what the command needs, the server hears it first.
+//@on command_preprocess +org/bukkit/permissions/PermissibleBase
+pub fn before_command(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let line = e.text("command") ?? ""
+    match is_old(mut vm, player, line) {
+        ok(false) => {},
+        ok(true) => tell_safely(mut vm, player),
+        err(why) => log_thrown(mut vm, "ERROR", "Could not look at what permissions a command needs", why),
+    }
+}
+
+/// Permissions can go by the world.
+//@on player_change_world +org/bukkit/permissions/PermissibleBase
+pub fn elsewhere(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    if stands_in(mut vm, player) != NULL {
+        tell_safely(mut vm, player)
+    }
+}
+
+/// And by whether they're an operator. The server hears it before it sends them their commands and says who did it.
+//@on player_op_change +org/bukkit/permissions/PermissibleBase
+pub fn other_level(vm: mut Vm, e: Happening) {
+    elsewhere(mut vm, e)
+}
+
+fn tell_safely(vm: mut Vm, player: Ref) {
+    if let err(e) = tell(mut vm, player) {
+        log_thrown(mut vm, "ERROR", "Could not tell the server what permissions a player has", e)
+    }
+}
+
+// Whether what the server was told of the permissions a line needs isn't so any more. A command that's nobody's
+// here can need any.
+fn is_old(vm: mut Vm, player: Ref, line: String) -> bool ! Thrown {
+    let it = stands_in(mut vm, player)
+    if it == NULL {
+        return false
+    }
+    let text = found(mut vm, TOLD_OF, player)
+    if text == NULL {
+        return true
+    }
+    let told = " {try vm.text(text)} "
+    var needs: List<String> = []
+    let words = line.split(" ")
+    for word in words {
+        if let node = of_command(word) {
+            needs.push(node)
+        }
+    }
+    if line.contains("@") {
+        needs.push("minecraft.command.selector")
+    }
+    let known = known_commands(mut vm)
+    let word = vm.new_text(words[0].copy())
+    let command = try (vm.hooks.map_get)(mut vm, known, word)
+    if command != NULL {
+        needs.extend(try needed_by(vm, command))
+    } else if of_command(words[0]) == none {
+        return true
+    }
+    for name in needs {
+        let node = vm.new_text(name.copy())
+        let has_it = (try (vm.hooks.perm_has)(mut vm, it, node)) != 0
+        if not told.contains(" {if has_it { "+" } else { "-" }}{name} ") {
+            return true
+        }
+    }
+    return false
+}
+
+// The permissions a command of a plugin here asks for, in lower case.
+fn needed_by(vm: Vm, command: Ref) -> List<String> ! Thrown {
+    let needs = if vm.is_a(command, COMMAND) { vm.peek_r(command, PERMISSION) } else { NULL }
+    var out: List<String> = []
+    for name in (if needs == NULL { String() } else { try vm.text(needs) }).split(";") {
+        if not name.trim().is_empty() {
+            out.push(name.trim().to_lower_root())
+        }
+    }
+    return out
+}
+
+// The permissions of which the server is told whether a player has them: those the server's commands go by, those of
+// the plugins' here and those the plugins made.
+fn all_names(vm: mut Vm) -> List<String> ! Thrown {
+    var out = SortedMap<String, bool>()
+    let list_there = list_in(mut vm, PERMISSIONS)
+    for p in listed(vm, list_there) {
+        out.insert((try vm.text(vm.peek_r(p, 0))).to_lower_root(), true)
+    }
+    let known = known_commands(mut vm)
+    var names = for_server()
+    for (_, command) in try pairs_of(mut vm, known) {
+        for name in try needed_by(vm, command) {
+            _ = out.remove(name.copy())
+            if not names.contains(name) {
+                names.push(name.copy())
+            }
+        }
+    }
+    for (name, _) in out {
+        names.push(name.copy())
+    }
+    return names
+}
+
+// The plugin manager's maps, which a permission plugin replaces to hear of new permissions. The library's list
+// of them stays what counts, and what's added to it or taken from it goes to these too.
+const BY_NAME: usize = 2
+const BY_DEFAULT: usize = 3
+const BY_NODE: usize = 4
+
+fn kept_map(vm: mut Vm, which: usize) -> Ref {
+    let o = vm.single(PERMISSIBLES)
+    vm.permission_changed = some(changed)
+    return vm.peek_r(o, which)
+}
+
+fn keep_map(vm: mut Vm, which: usize, map: Ref) {
+    let o = vm.single(PERMISSIBLES)
+    vm.put_r(o, which, map)
+    vm.permission_changed = some(changed)
+}
+
+//@ org/bukkit/plugin/SimplePluginManager.permissions:Ljava/util/Map;
+pub fn by_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let had = kept_map(mut vm, BY_NAME)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, HASH_MAP, false)
+    for p in try all_there(mut vm) {
+        try add_by_name(mut vm, made, p)
+    }
+    keep_map(mut vm, BY_NAME, made)
+    return made
+}
+
+fn add_by_name(vm: mut Vm, map: Ref, permission: Ref) ! Thrown {
+    let name = (try vm.text(vm.peek_r(permission, 0))).to_lower_root()
+    let key = vm.new_text(name)
+    try put_in_map(mut vm, map, key, permission)
+}
+
+//@ org/bukkit/plugin/SimplePluginManager.permissions=:Ljava/util/Map;
+pub fn set_by_name(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    keep_map(mut vm, BY_NAME, to)
+}
+
+/// Who has each permission without being given it: a set for operators and one for the others.
+//@ org/bukkit/plugin/SimplePluginManager.defaultPerms:Ljava/util/Map;
+pub fn by_default(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let had = kept_map(mut vm, BY_DEFAULT)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, LINKED_HASH_MAP, true)
+    for op in [true, false] {
+        let set = new_table(mut vm, LINKED_HASH_SET, true)
+        for p in try all_there(mut vm) {
+            if try default_for(vm, vm.peek_r(p, 2), op) {
+                _ = try table_put(mut vm, set, p, NULL)
+            }
+        }
+        let key = box_bool(mut vm, op)
+        _ = try table_put(mut vm, made, key, set)
+    }
+    keep_map(mut vm, BY_DEFAULT, made)
+    return made
+}
+
+//@ org/bukkit/plugin/SimplePluginManager.defaultPerms=:Ljava/util/Map;
+pub fn set_by_default(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    keep_map(mut vm, BY_DEFAULT, to)
+}
+
+/// Those who are subscribed to a permission. Nobody has to: `getPermissionSubscriptions` asks each player.
+//@ org/bukkit/plugin/SimplePluginManager.permSubs:Ljava/util/Map;
+pub fn by_node(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let had = kept_map(mut vm, BY_NODE)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, HASH_MAP, false)
+    keep_map(mut vm, BY_NODE, made)
+    return made
+}
+
+//@ org/bukkit/plugin/SimplePluginManager.permSubs=:Ljava/util/Map;
+pub fn set_by_node(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    keep_map(mut vm, BY_NODE, to)
+}
+
+// A permission is new, or gone.
+fn changed(vm: mut Vm, permission: Ref, is_new: bool) ! Thrown {
+    let holder = vm.single(PERMISSIBLES)
+    let names = vm.peek_r(holder, BY_NAME)
+    if names != NULL {
+        if is_new {
+            try add_by_name(mut vm, names, permission)
+        } else {
+            let name = (try vm.text(vm.peek_r(permission, 0))).to_lower_root()
+            let key = vm.new_text(name)
+            _ = try (vm.hooks.map_remove)(mut vm, names, key)
+        }
+    }
+    let sets = vm.peek_r(holder, BY_DEFAULT)
+    if sets == NULL {
+        return
+    }
+    for op in [true, false] {
+        let key = box_bool(mut vm, op)
+        let set = try (vm.hooks.map_get)(mut vm, sets, key)
+        if set == NULL {
+            continue
+        }
+        if is_new and (try default_for(vm, vm.peek_r(permission, 2), op)) {
+            _ = try (vm.hooks.add)(mut vm, set, permission)
+        } else if not is_new {
+            _ = try (vm.hooks.remove)(mut vm, set, permission)
+        }
+    }
+}
+
+fn look_again(vm: mut Vm) {
+    // What a login couldn't say yet.
+    vm.host.tell_owed()
+    let holder = vm.single(PERMISSIBLES)
+    let tick = vm.peek_l(holder, 0) + 1
+    vm.put_l(holder, 0, tick)
+    if tick % TICKS != 0 {
+        return
+    }
+    let here = everyone(mut vm)
+    if here.is_empty() {
+        return
+    }
+    let player = here[usize.wrap(tick / TICKS) % here.len()]
+    if found(mut vm, PLACE_OF, player) != NULL {
+        tell_safely(mut vm, player)
+    }
+}

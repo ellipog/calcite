@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por defecto (`require-trusted-plugins=false`), cualquier capacidad conocida indicada en `plugin.toml` se concede salvo que aparezca en `deny` en `plugins/capabilities.toml`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
 
-Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 32 capacidades se conceden solo con pedirlas, y las otras 23 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 34 capacidades se conceden solo con pedirlas, y las otras 25 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,36 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre.
+En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre.
 
 Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar.
+
+### Qué puertos puede abrir un plugin {#which-ports-a-plugin-may-open}
+
+Un plugin con `tcp_listen` puede abrir puertos TCP a partir del 1024, para una página web o una API propia. La consola nombra cada puerto que abre, en qué dirección, y si otras máquinas pueden acceder a él. `listen` en `plugins/capabilities.toml` limita el plugin a los puertos que indiques:
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+Cada entrada es una dirección y un puerto. `127.0.0.1:8100` solo deja conectarse a programas de la misma máquina. `*:8100` abre el puerto en todas las direcciones, y entonces otras máquinas pueden acceder a él si no lo impide un cortafuegos. `listen = []` no permite ningún puerto. Un puerto por debajo de 1024 siempre tiene que figurar en la lista.
+
+`listen` no concede la capacidad: con `require-trusted-plugins=true` el plugin también necesita `tcp_listen` en `grant`. Si un plugin pide un puerto que no puede abrir, la llamada falla con `denied` y la consola dice qué añadir para permitirlo.
+
+### Un servidor con un certificado que nadie ha firmado {#a-server-whose-certificate-nobody-signed}
+
+Calcite comprueba el certificado de cada servidor al que un plugin se conecta con TLS. Una base de datos suele crear su propio certificado al instalarse, y nadie de confianza lo ha firmado. En la misma máquina o en una red privada, un plugin puede prescindir de la comprobación. Para un servidor en cualquier otro lugar, `certificates` permite un certificado por su SHA-256:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+Calcite puede averiguar el SHA-256 por ti. Escribe solo el host, tal como el plugin lo tiene en su configuración, y el puerto: `certificates = ["db.example.net:3306"]`. La conexión falla entonces, y el error incluye la línea completa para copiarla. Antes, asegúrate de que el certificado es el de tu servidor. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` muestra su SHA-256 en el propio servidor.
+
+A partir de ahí, el plugin acepta este certificado de ese host y puerto, y ningún otro. Si un día el servidor muestra otro certificado, la conexión falla y el error dice que ha cambiado. Puede ser un ataque. Permite el nuevo solo cuando hayas visto en el propio servidor que su SHA-256 es correcto. Un plugin no puede cambiar nada de esto por sí mismo.
 
 ## Presupuestos {#budgets}
 
@@ -45,18 +72,20 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 | La llamada de otro plugin a uno de sus [servicios](services.md#time), o su manejador de un [evento de otro plugin](events.md#a-plugins-own-events) | El presupuesto de tick para cada llamada, aparte de sus propias llamadas en el tick, y nunca más de lo que le queda a quien llama menos 1 ms |
 | Una [capa](providers.md#wraps) de `"mob_ai"` a la que la capa anterior le pasa una llamada | Lo que le queda al presupuesto de tick del plugin, como en sus otras llamadas del tick, y nunca más de lo que le queda a quien llama menos 1 ms. Su tiempo no se cobra a quien llama. |
 | Cada llamada de un plugin con una [instancia live](live-instance.md#limits), salvo las de las dos filas anteriores, las de generación de mundos, las tramas de paquetes sin procesar, `on_load` y `on_unload` | 60 s para cada llamada, aparte del presupuesto de tick |
-| `on_load`, `on_unload`, `on_reload` y los manejadores de `"server_started"` y `"server_stopping"` | 5 s |
+| `on_load`, `on_unload`, `on_reload` y los manejadores de `"server_started"`, `"server_stopping"` y `"restart_handoff"` | 5 s, o el `load-budget-ms` del plugin |
+| Las mismas llamadas de un plugin con [`hold_tick`](#plugins-that-may-be-slow) | 60 s al arrancar y al detener el servidor, por cada plugin de Java del archivo, y 5 minutos como máximo. En una recarga comparten 15 s, o menos, mientras haya jugadores conectados. |
 
 Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
 El plazo del tick del servidor es independiente del presupuesto del plugin. No se aplica a un comando dado en la consola o por RCON, que se ejecuta incluso en un tick retrasado. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado.
 
-El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000 y `worldgen-budget-ms` hasta 600000:
+El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000, y `worldgen-budget-ms` y `load-budget-ms` hasta 600000:
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -67,6 +96,12 @@ En un traductor de protocolos, `frame-budget-ms` limita cada trama entrante o sa
 El código escrito para Paper detiene el servidor mientras trabaja, y nada lo interrumpe. Por eso un plugin convertido de Java pide `hold_tick`. El servidor espera entonces hasta 5 segundos a sus llamadas de un tick, en vez de detener una a los 10 ms, y el límite del tick tampoco las detiene. Un `tick-budget-ms` que le des al plugin por su nombre cuenta en lugar de los 5 segundos. Los demás plugins conservan el presupuesto que tenían.
 
 Cuando un plugin así detiene el servidor 50 ms o más en un tick, el registro dice cuánto y en qué manejador, como mucho una vez cada 10 segundos. Una llamada que no termina nunca se detiene tras esos 5 segundos, mucho antes de que `crash-hang-seconds` reinicie el servidor. Cuando estos plugins han detenido un tick un segundo en total, sus llamadas posteriores en él se omiten, como al agotar un presupuesto.
+
+Un plugin así tiene un minuto para cargar cuando arranca el servidor y un minuto para guardar cuando se detiene. Un archivo con varios plugins de Java tiene un minuto por cada uno, y 5 minutos como máximo. A los 5 segundos el registro dice a qué plugin espera el servidor, y lo repite cada 15 segundos. Si recargas uno con jugadores conectados, todos se quedan parados, así que sus `on_unload`, `on_load` y `on_reload` comparten 15 segundos, o tres quintas partes de `crash-hang-seconds` o de `max-tick-time` si es menos. Sin nadie conectado comparten un minuto, o tres quintas partes de `max-tick-time`. El `load-budget-ms` que le des al plugin cuenta en lugar del minuto, pero no da a una recarga más que el tiempo que comparte.
+
+Los plugins se detienen antes de que se guarden los mundos. Si tu contenedor o panel mata el servidor un rato después de pedirle que se detenga, como hace Docker tras `--stop-timeout`, pon ese tiempo por encima de lo que necesite tu plugin más lento. En un [reinicio en caliente](../hosting.md), los plugins del proceso nuevo tienen que cargar dentro de `restart-timeout`; si no, sigue el servidor antiguo.
+
+Un plugin así también puede esperar a la web, a una base de datos o a otro servidor en medio de una llamada, con [`async_wait`](async-io.md#the-calls), como hace el hilo principal de Paper. Mientras tanto, todo el servidor está parado. Ese tiempo no sale del presupuesto del plugin. En un tick, cada plugin puede esperar tanto como pueden durar sus llamadas, 5 segundos, y todos los plugins juntos 15 segundos con los archivos y chunks que esperan, menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. Mientras el servidor arranca, antes del primer tick, cada uno tiene un minuto.
 
 Con `require-trusted-plugins=true`, `hold_tick` necesita tu concesión o un plugin de confianza. Sin él, el plugin se carga igualmente, con los 10 ms de siempre, y la consola avisa de que puede dejar de funcionar.
 
@@ -79,7 +114,11 @@ La llamada a un plugin de almacenamiento por el mundo que guarda tiene al menos 
 ### Cómo se detiene una llamada {#how-a-call-is-stopped}
 
 - **Nativo.** El código compilado con `--plugin` cuenta combustible en los saltos hacia atrás de los bucles y en la entrada de cada función, 1.000.000 por cada milisegundo de presupuesto, y una llamada que se queda sin él se detiene donde está. Una llamada que supera su presupuesto sin quedarse sin combustible, como una que pasa su tiempo en el host o durmiendo, se detiene en la siguiente función del host a la que llama, o se ejecuta hasta el final si no llama a ninguna, y en ambos casos cuenta como fallo.
-- **WebAssembly.** El combustible cuenta instrucciones, 2.000.000 por cada milisegundo de presupuesto, así que un bucle sin fin se detiene en la misma instrucción en cualquier máquina. El motor también comprueba el tiempo cada milisegundo y detiene una llamada aproximadamente 1 ms después de que supere todo su presupuesto o su límite en tiempo real (16 ms en Windows). Una llamada que termina por encima de lo que le quedaba a su tick falla al volver.
+- **WebAssembly.** El combustible cuenta instrucciones, 2.000.000 por cada milisegundo de presupuesto, así que un bucle sin fin se detiene en la misma instrucción en cualquier máquina. El motor también comprueba el tiempo cada milisegundo y detiene una llamada aproximadamente 1 ms después de que supere todo su presupuesto o su límite en tiempo real (16 ms en Windows). Una llamada que termina por encima de lo que le quedaba a su tick falla al volver. Un plugin con [`hold_tick`](#plugins-that-may-be-slow) no cuenta combustible, porque contarlo se lleva entre un tercio y la mitad de su tiempo. Solo lo detiene su tiempo, y sus llamadas `sense` de `mob_ai` se ejecutan cuando les toca, no por adelantado en un worker. Sí lo cuenta mientras el servidor graba sus entradas (`record-inputs`) o reproduce un registro.
+
+Un plugin formado por varios, como un paquete de plugins convertidos, puede indicar con `part_running(name)` cuál de ellos se ejecuta a partir de ese punto de la llamada. Si la llamada se detiene o falla, el registro y el informe nombran esa parte, y también la que ocupó la mayor parte del tiempo de la llamada si es otra.
+
+Un plugin que comprueba quién puede jugar, como uno que pide una contraseña a los jugadores, lo indica con `guards_logins(name, on)`. Si deja de funcionar, por sus fallos o porque lo indica él mismo, el registro y los operadores reciben el aviso de que no se comprueba el inicio de sesión de nadie, o de qué otro plugin sigue haciéndolo. Sin un proxy que reenvíe a los jugadores, un servidor en modo sin conexión deja entrar entonces a cualquiera con cualquier nombre, y la línea también lo dice.
 
 ## Memoria {#memory}
 

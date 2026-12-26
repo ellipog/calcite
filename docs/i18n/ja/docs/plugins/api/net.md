@@ -78,7 +78,7 @@ int32_t calcite_v1_packet_cancel(uint64_t ctx);
 
 ## packet_send
 
-プラグインが組み立てたパケットを接続に送信します。
+プラグインが組み立てたパケットを接続に送信します。サーバースコープでは、同じ呼び出しのメッセージ、タイトル、メニューと順番どおりに送られ、リージョンやグローバルインスタンスからは次のティックの開始時に送られます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 ## packet_intercept_for
 
-プラグインのクライアント向けパケット捕捉を 1 接続または全接続で切り替えます。全接続では今後の接続にも適用し、個別設定を消去します。初期状態では全接続で有効です。ロード中は全接続についてのみ呼び出せ、初期状態を設定します。ネットワーク呼び出しでは戻った後に送信するパケットに、それ以外では次のティックの開始時に適用します。このプラグインのクライアント向け捕捉でない購読や接続ハンドルでないキーは `bad_handle`、切断済みの接続は `stale_handle` を返します。
+プラグインのクライアント向けパケット捕捉を 1 接続または全接続で切り替えます。全接続では今後の接続にも適用し、個別設定を消去します。初期状態では全接続で有効です。ロード中は全接続についてのみ呼び出せ、初期状態を設定します。ネットワーク呼び出しでは戻った後に送信するパケットに、サーバースコープでは呼び出しの順番でその後に送信するものに、それ以外では次のティックの開始時に適用します。このプラグインのクライアント向け捕捉でない購読や接続ハンドルでないキーは `bad_handle`、切断済みの接続は `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int) を含みます。
+`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.27 以降は `transferred` (Byte、別のサーバーがクライアントをここへ送ったかどうか)、`brand` (String、クライアントが名乗る名前。名乗るまではありません)、`channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -623,5 +623,136 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `connection` | [`handle:connection`](README.md#handles) | このプラグインが取得した現在の接続。 |
 | `chunk_x` | `i32` | チャンクの X 座標。ブロックの X を 16 で割って切り下げた値です。 |
 | `chunk_z` | `i32` | チャンクの Z 座標。 |
+
+成功時は 0 を返します。
+
+## channel_open
+
+プレイ中のカスタムペイロードチャンネルを、呼び出しが終わったあとにいつでも開きます。`channel_register` のものと違い、いくつのプラグインでも同時に開けます。今ゲームにいるクライアントにも、あとから参加するクライアントにも `minecraft:register` で知らせ、クライアントがそこに送ったものは `client_payload` を発火します。無効化または再読み込みされたプラグインのチャンネルは手放されます。読み込み時にプラグインが登録したチャンネル、`minecraft:register`、`minecraft:unregister`、Velocity のものは `conflict` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.27 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `channel` | `str` | チャンネルの ID。 |
+
+成功時は 0 を返します。
+
+## channel_close
+
+プラグインが `channel_open` で開いたチャンネルを手放します。どのプラグインも開いていなくなると、クライアントに知らせます。ただし、`channel_open_quietly` と `at_join` で開いているプラグインがあれば知らせません。`channel_open_quietly` で開いたチャンネルも手放し、その場合はどのクライアントにも知らせません。開いていないチャンネルでは何も変わりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.27 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `channel` | `str` | チャンネルの ID。 |
+
+成功時は 0 を返します。
+
+## player_send_payload
+
+プラグインが `channel_open` で開いたチャンネルで、呼び出しが終わったあとにプレイヤーへカスタムペイロードを送ります。`connection_info` が示すとおりクライアントがそのチャンネルを知らせていない場合や、その時点でプラグインが開いていない場合は破棄されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.27 | region, global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `channel` | `str` | チャンネルの ID。 |
+| `payload` | `bytes` | ペイロード。最大 1 MiB。 |
+
+成功時は 0 を返します。
+
+## connection_go_on
+
+このプラグインが `connection_configured` または `login_profile` から待たせている接続を、次のティックの始まりに解放します。ほかに待たせているプラグインがなければ、クライアントは先へ進みます。`login_profile` の後は、待たせたハンドラーがもう一度イベントを受け取ります。このプラグインが待たせていない接続には何もしません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.27 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+
+成功時は 0 を返します。
+
+## connection_act
+
+設定中またはプレイ中の接続に対して、次のティックの始まりに、呼び出した順で何かをします。`show_dialog` は `dialog`（サーバーにあるものの ID か、ダイアログ全体）を取り、なければ開いているものを閉じます。`store_cookie` は `key` と、最大 5120 のバイト配列の `value` を取ります。`ask_cookie` は `key` を取り、応答は `cookie_answer` で届きます。`show_links` は `links` を取り、それぞれに 0 から 9 の `type` か `name` と、`url` があります。`report_details` は `details`、つまりクライアントのクラッシュレポートに載せる、見出しごとの最大 32 個のテキストを取ります。`transfer` は `host` と `port` を取り、`player_transfer` は発火しません。`disconnect` はテキストコンポーネントの `reason` を取り、`player_kick` は発火しません。`payload` は、プラグインが `channel_open` で開いた `channel` とバイト配列の `payload` を取り、クライアントがそのチャンネルを知らせていなければ破棄されます。`reset_chat` は、設定中のクライアントに署名付きチャットを忘れさせます。`add_pack` は、リソースパックの `id`（4 つの整数で表した UUID）と `url`、必要なら `hash`、`required`、`prompt` を取り、クライアントがそれをどうしたかは `resource_pack_status` で届きます。`remove_pack` は `id` を取り、なければすべてのパックを外します。`transfer` と `disconnect` には `player_admin` も、`payload` には `modded_clients` も必要です。サーバーにないダイアログなど、結局できなかったことはログに記録されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.27 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+| `act` | `str` | すること。ほかの語は `bad_argument` です。 |
+| `with` | `bytes` | その操作が取るもの。NBT compound。 |
+
+成功時は 0 を返します。
+
+## connection_mods
+
+`connection` のクライアントが入れていると言う mod を、`id` (String) と `properties` (Compound、ID ごとの String) を持つ compound の無名バイナリ NBT リストで返します。26.4 以降のクライアントは設定の始まりに送ります。何も送らなかったクライアントではリストは空ですが、mod がないという意味ではありません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.27 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+
+結果: `bytes`. compound の無名バイナリ NBT リスト。
+
+## channel_open_quietly
+
+`channel_open` と同じようにチャンネルを開きますが、クライアントへの知らせ方は Paper と同じです。開いたときも閉じたときも、誰にも知らせません。`at_join` を付けると、各クライアントに参加時に知らせます。設定中はブランドの直後、プレイ中はログインの直後に、それぞれ `minecraft:register` を 1 つ送ります。Paper は、プラグインが受信するチャンネルについてこうします。付けなければ、プラグインが送信だけに使うチャンネルと同じく、どのクライアントにも知らせません。どちらの関数で開いたものでも、プラグインがすでに開いているチャンネルに対して呼び出すと、クライアントへの知らせ方が変わります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `channel` | `str` | チャンネルの ID。 |
+| `at_join` | `bool` | 参加するクライアントに知らせるかどうか。 |
 
 成功時は 0 を返します。

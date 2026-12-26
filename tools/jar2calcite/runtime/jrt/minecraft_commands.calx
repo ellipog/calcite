@@ -1,0 +1,208 @@
+module jrt.minecraft_commands
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.brigadier.{EXECUTOR, SENDER, WHERE, add_node, dispatcher, own_nodes, put_node}
+import jrt.classes.{BRIGADIER_COMMAND, BUILD_CONTEXT, LINKED_HASH_MAP, MINECRAFT_COMMANDS, MINECRAFT_FEATURE_FLAGS, MINECRAFT_VEC2, PAPER_COMMANDS, PRIMARY_LEVEL_DATA}
+import jrt.command_checks.{NODE}
+import jrt.command_map.{known_commands}
+import jrt.game.{add_to, all_plugins, listed, log_thrown, plugin_of}
+import jrt.iterators.{changes_of}
+import jrt.locations.{PITCH, YAW, spot}
+import jrt.minecraft_handles.{handle_of}
+import jrt.minecraft_levels.{level_of}
+import jrt.minecraft_places.{new_vec}
+import jrt.object.{new_table, table_entries, table_get, table_put, table_remove}
+import jrt.vm.{Vm}
+
+// What Minecraft has of commands past Paper's own, which CommandAPI and the like reach: who gives one and
+// where, the tree of the commands, and what arguments are made with.
+
+// Who gives one. Paper's `CommandSourceStack` is the same object.
+
+//@ net/minecraft/commands/CommandSourceStack.getBukkitSender()Lorg/bukkit/command/CommandSender;
+pub fn bukkit_sender(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SENDER)
+}
+
+/// Who it's run as, or null for the console.
+//@ net/minecraft/commands/CommandSourceStack.getEntity()Lnet/minecraft/world/entity/Entity;
+pub fn source_entity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try vm.get_r(this, EXECUTOR)
+    return if who == NULL { NULL } else { try handle_of(mut vm, who) }
+}
+
+//@ net/minecraft/commands/CommandSourceStack.getLevel()Lnet/minecraft/server/level/ServerLevel;
+pub fn source_level(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try vm.get_r(try vm.get_r(this, WHERE), 0)
+    return try level_of(mut vm, world)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.getPosition()Lnet/minecraft/world/phys/Vec3;
+pub fn source_position(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (x, y, z) = try spot(vm, try vm.get_r(this, WHERE))
+    return new_vec(mut vm, x, y, z)
+}
+
+/// The pitch and then the yaw.
+//@ net/minecraft/commands/CommandSourceStack.getRotation()Lnet/minecraft/world/phys/Vec2;
+pub fn source_rotation(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_r(this, WHERE)
+    let (pitch, yaw) = (vm.peek_f(at, PITCH), vm.peek_f(at, YAW))
+    let made = vm.new_object(MINECRAFT_VEC2)
+    init_vec2(mut vm, made, pitch, yaw)
+    return made
+}
+
+//@ net/minecraft/world/phys/Vec2.<init>(FF)V
+pub fn init_vec2(vm: mut Vm, this: Ref, x: f32, y: f32) {
+    vm.put_f(this, 0, x)
+    vm.put_f(this, 1, y)
+}
+
+//@ net/minecraft/world/phys/Vec2.x:F = 0
+//@ net/minecraft/world/phys/Vec2.y:F = 1
+pub fn vec2_part(vm: Vm, which: str, this: Ref) -> f32 ! Thrown {
+    try vm.not_null(this)
+    return vm.peek_f(this, usize.parse(which) ?? 0)
+}
+
+// The tree, which is the one Paper's own `Commands` has. It has the commands of this plugin that are
+// Brigadier's, under every name the server's command map has for them. Plugins put commands into its root and
+// take them out, by its own maps too, so the two are made alike again whenever somebody asks for it and before
+// the server's told of the commands, which is at least once a tick.
+
+/// The place of a map from each name in its root to the command that's there for.
+const SHOWN: usize = 0
+/// The places of how often the root's names and the command map had changed when they were last alike.
+const NODE_CHANGES: usize = 0
+const MAP_CHANGES: usize = 1
+
+//@ net/minecraft/server/MinecraftServer.getCommands()Lnet/minecraft/commands/Commands;
+pub fn commands_of_server(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(MINECRAFT_COMMANDS)
+}
+
+//@ net/minecraft/commands/Commands.getDispatcher()Lcom/mojang/brigadier/CommandDispatcher;
+pub fn server_dispatcher(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, SHOWN)) == NULL {
+        let shown = new_table(mut vm, LINKED_HASH_MAP, true)
+        vm.put_r(this, SHOWN, shown)
+        vm.tends_commands = some(look_after)
+    }
+    try settle(mut vm, this)
+    return try tree(mut vm)
+}
+
+fn tree(vm: mut Vm) -> Ref ! Thrown {
+    let commands = vm.single(PAPER_COMMANDS)
+    return try dispatcher(mut vm, commands)
+}
+
+fn look_after(vm: mut Vm) {
+    let one = vm.single(MINECRAFT_COMMANDS)
+    if let err(e) = settle_if_changed(mut vm, one) {
+        log_thrown(mut vm, "ERROR", "Could not take in what a plugin did to Minecraft's tree of commands", e)
+    }
+}
+
+fn settle_if_changed(vm: mut Vm, this: Ref) ! Thrown {
+    let root = try root_of(mut vm)
+    let names = try (vm.hooks.nodes_by_name)(mut vm, root)
+    let known = known_commands(mut vm)
+    if vm.peek_i(this, NODE_CHANGES) != changes_of(vm, names) or vm.peek_i(this, MAP_CHANGES) != changes_of(vm, known) {
+        try settle(mut vm, this)
+    }
+}
+
+fn root_of(vm: mut Vm) -> Ref ! Thrown {
+    let there = try tree(mut vm)
+    return try (vm.hooks.dispatcher_root)(mut vm, there)
+}
+
+// Takes over what was done to the tree since the last time, and then puts into it what the command map has.
+fn settle(vm: mut Vm, this: Ref) ! Thrown {
+    let root = try root_of(mut vm)
+    let nodes = try (vm.hooks.nodes_by_name)(mut vm, root)
+    let literals = try (vm.hooks.literals_by_name)(mut vm, root)
+    let known = known_commands(mut vm)
+    let shown = vm.peek_r(this, SHOWN)
+    for (name, command) in try table_entries(vm, shown) {
+        if (try table_get(mut vm, nodes, name)) == NULL {
+            _ = try table_remove(mut vm, shown, name)
+            if (try table_get(mut vm, known, name)) == command {
+                _ = try table_remove(mut vm, known, name)
+            }
+        }
+    }
+    let papers = vm.single(PAPER_COMMANDS)
+    let own_ones = own_nodes(mut vm, papers)
+    for (_, node) in try table_entries(vm, nodes) {
+        if not listed(vm, own_ones).contains(node) {
+            // Whose it is can't be told where nobody asks just now. One that needs others comes last.
+            let caller = plugin_of(mut vm)
+            let all = all_plugins(mut vm)
+            let plugin = if caller != NULL { caller } else { all[all.len() - 1] }
+            add_to(mut vm, own_ones, node)
+            _ = try add_node(mut vm, plugin, node, NULL, [])
+        }
+    }
+    for (name, _) in try table_entries(vm, nodes) {
+        // One of Bukkit's has the name now.
+        let command = try table_get(mut vm, known, name)
+        if not is_brigadiers(vm, command) {
+            for of in [nodes, literals, shown] {
+                _ = try table_remove(mut vm, of, name)
+            }
+        }
+    }
+    for (name, command) in try table_entries(vm, known) {
+        if not is_brigadiers(vm, command) {
+            continue
+        }
+        if (try table_get(mut vm, nodes, name)) == NULL {
+            let node = vm.peek_r(command, NODE)
+            let text = try vm.text(name)
+            try put_node(mut vm, node, text)
+        }
+        _ = try table_put(mut vm, shown, name, command)
+    }
+    let (of_nodes, of_map) = (changes_of(vm, nodes), changes_of(vm, known))
+    vm.put_i(this, NODE_CHANGES, of_nodes)
+    vm.put_i(this, MAP_CHANGES, of_map)
+}
+
+fn is_brigadiers(vm: Vm, command: Ref) -> bool {
+    return command != NULL and vm.class_at(command) == BRIGADIER_COMMAND
+}
+
+// What arguments are made with: the server's registries, and what its data packs turn on. A plugin only
+// hands these on, so there's nothing in them to ask for.
+
+//@ net/minecraft/server/dedicated/DedicatedServer.getWorldData()Lnet/minecraft/world/level/storage/WorldData;
+//@ net/minecraft/server/MinecraftServer.getWorldData()Lnet/minecraft/world/level/storage/WorldData;
+pub fn world_data(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(PRIMARY_LEVEL_DATA)
+}
+
+//@ net/minecraft/world/level/storage/PrimaryLevelData.isDebugWorld()Z
+pub fn is_debug_world(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ net/minecraft/world/level/storage/WorldData.enabledFeatures()Lnet/minecraft/world/flag/FeatureFlagSet;
+pub fn enabled_features(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(MINECRAFT_FEATURE_FLAGS)
+}
+
+//@ net/minecraft/commands/CommandBuildContext.simple(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/world/flag/FeatureFlagSet;)Lnet/minecraft/commands/CommandBuildContext;
+pub fn build_context(vm: mut Vm, _registries: Ref, _features: Ref) -> Ref {
+    return vm.new_object(BUILD_CONTEXT)
+}
+
+// Fields that CommandAPI finds by their names as it starts. No object here has them.
+
+//@ net/minecraft/commands/arguments/blocks/BlockInput.tag:Lnet/minecraft/nbt/CompoundTag;
+pub fn block_input_tag(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}

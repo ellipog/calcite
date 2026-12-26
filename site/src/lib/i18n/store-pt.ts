@@ -135,6 +135,8 @@ export const STORE_PT: StoreDict = {
 		data_folder: 'Lê e grava uma pasta em plugins, como a que usava em Java',
 		hold_tick: 'Pode segurar o servidor por até 5 segundos de cada vez',
 		live: 'Lê e altera na hora o mundo, suas entidades e os jogadores, com memória própria',
+		tcp_listen: 'Abre portas de rede próprias, para uma página web ou para outros programas se conectarem',
+		world_files: 'Lê os arquivos de todos os mundos e, com eles, o inventário, o baú do fim e a posição de cada jogador',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

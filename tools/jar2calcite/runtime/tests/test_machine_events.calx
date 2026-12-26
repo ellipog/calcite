@@ -1,0 +1,512 @@
+// The events of beacons, anvils, targets, vaults, trial spawners, sculk, locks, shears and the dragon egg,
+// brought with the fields the server gives them: what plugins see of each, and what the server's told back.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, new_data}
+import jrt.classes.{ANVIL_DAMAGED_EVENT, ANVIL_DAMAGE_STATE, BEACON_EFFECT_EVENT, BLOCK_DISPENSE_LOOT_EVENT, BLOCK_LOCK_CHECK_EVENT, BLOCK_RECEIVE_GAME_EVENT, DRAGON_EGG_FORM_EVENT, EVENT_PRIORITY, EVENT_RESULT, JAVA_PLUGIN, MATERIAL, OBJECT, PLAYER_CHANGE_BEACON_EFFECT_EVENT, PLAYER_SHEAR_BLOCK_EVENT, PROJECTILE_HIT_EVENT, TARGET_HIT_EVENT, VAULT_CHANGE_STATE_EVENT, VAULT_DISPLAY_ITEM_EVENT}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.game.{component, elements}
+import jrt.happenings.{Happening, Reply}
+import jrt.lists.{add}
+import jrt.machine_events
+import jrt.object.{text_of}
+import jrt.plugins
+import jrt.potions.{effect_ref, effect_type_key, effect_type_ref}
+import jrt.slots.{new_item}
+import jrt.stack.{Effect, Stack}
+import jrt.vm.{MESSAGE, Vm}
+import jrt.worlds.{position}
+import std.nbt.{Tag}
+
+const PLUGIN_YML: str = ##"
+    name: Machines
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    beacons()
+    beacon_powers()
+    anvils()
+    anvil_states()
+    targets()
+    vaults()
+    loot()
+    hearing()
+    eggs()
+    shears()
+    locks()
+    println("machine events: all passed")
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    return vm
+}
+
+/// Listens to each of `classes` with `run`, which is every listener's from then on.
+fn listen(vm: mut Vm, classes: List<i32>, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
+    vm.hooks.execute_event = run
+    let name = vm.new_text("Machines")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    for class in classes {
+        let kind = vm.class_object(class)
+        let listener = vm.new_object(OBJECT)
+        let executor = vm.new_object(OBJECT)
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.map(|l| l.replace("CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\}", "Ann"))
+    vm.host.done.clear()
+    return all
+}
+
+/// Asks about the block at 3, 70, -4, which Ann has to do with.
+fn ask(vm: mut Vm, run: fn(mut Vm, Happening, mut Reply), fields: List<(str, Tag)>) -> Reply {
+    var all = LinkedMap<String, Tag>()
+    all.insert("world", Tag.Long(2000001))
+    all.insert("pos", Tag.IntArray([3, 70, -4]))
+    all.insert("player", Tag.Long(1))
+    for (name, to) in fields {
+        all.insert(String(name), to.copy())
+    }
+    var reply = Reply()
+    run(mut vm, Happening { fields: all }, mut reply)
+    return reply
+}
+
+fn word(text: str) -> Tag {
+    return Tag.String(String(text))
+}
+
+fn ann(vm: Vm) -> Tag {
+    let id = vm.host.players[0].id
+    var who = LinkedMap<String, Tag>()
+    who.insert("uuid", Tag.IntArray([i32.wrap(id.most >> 32), i32.wrap(id.most), i32.wrap(id.least >> 32), i32.wrap(id.least)]))
+    return Tag.Compound(who)
+}
+
+fn item(name: str, count: i32) -> Tag {
+    return Stack.new(name, count).to_nbt() ?? panic("no item")
+}
+
+fn state(vm: mut Vm, name: str) -> i32 {
+    return block_table(mut vm).value.parse(name) ?? panic("no {name}")
+}
+
+fn said(vm: mut Vm, o: Ref) -> String {
+    return text_of(mut vm, o)!
+}
+
+fn spot(vm: Vm, block: Ref) -> String {
+    let (x, y, z) = position(vm, block)!
+    return "{x} {y} {z}"
+}
+
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let message = vm.peek_r(o, MESSAGE)
+    return vm.text(message)!
+}
+
+fn check(got: List<String>, want: List<str>) {
+    for i in 0..got.len().max(want.len()) {
+        let a = if i < got.len() { got[i].copy() } else { "nothing" }
+        let b = if i < want.len() { want[i] } else { "nothing" }
+        assert(a == b, "line {i} is {a} and not {b}")
+    }
+}
+
+fn on_cancel(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try events.set_cancelled(mut vm, event, true)
+}
+
+/// Leaves the event as it is.
+fn on_nothing(vm: mut Vm, _executor: Ref, _listener: Ref, _event: Ref) ! Thrown {
+    vm.host.done.push("told")
+}
+
+// Beacons.
+
+fn on_beacon(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (effect, player) = (vm.peek_r(event, 2), vm.peek_r(event, 3))
+    vm.host.done.push("{spot(vm, vm.peek_r(event, 1))} {said(mut vm, effect)} {said(mut vm, player)} {vm.peek_i(event, 2)}")
+}
+
+fn on_beacon_other(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let effect = effect_ref(mut vm, Effect { key: "minecraft:haste", duration: 100, amplifier: 2, ambient: true, particles: true, icon: true })
+    vm.put_r(event, 2, effect)
+}
+
+fn beacons() {
+    var vm = server()
+    listen(mut vm, [BEACON_EFFECT_EVENT], on_beacon)
+    var gives = LinkedMap<String, Tag>()
+    for (name, to) in [("id", word("minecraft:speed")), ("amplifier", Tag.Int(1)), ("duration", Tag.Int(340)), ("ambient", Tag.Byte(1)), ("show_particles", Tag.Byte(1)), ("show_icon", Tag.Byte(1))] {
+        gives.insert(String(name), to.copy())
+    }
+    let asks: List<(str, Tag)> = [("effect", Tag.Compound(gives)), ("primary", Tag.Byte(1))]
+    let left = ask(mut vm, machine_events.beacon_gives, asks)
+    assert(left.cancelled == none and left.changes.is_empty(), "an effect left alone: {left.changes}")
+    let line = done(mut vm)
+    assert(line.len() == 1 and line[0].starts_with("3 70 -4 PotionEffect\{amplifier=1, duration=340, ") and line[0].ends_with(" Ann 1"), "{line}")
+    vm.hooks.execute_event = on_beacon_other
+    let other = ask(mut vm, machine_events.beacon_gives, asks)
+    assert(other.changes.len() == 1 and other.changes[0].0 == "effect" and other.changes[0].1.to_snbt().contains("minecraft:haste"), "another effect: {other.changes}")
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, machine_events.beacon_gives, asks).cancelled == some(true), "no effect")
+}
+
+fn on_beacon_change(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (first, second, block) = (vm.peek_r(event, 2), vm.peek_r(event, 3), vm.peek_r(event, 4))
+    let has_second = second != NULL
+    vm.host.done.push("{spot(vm, block)} {try effect_type_key(vm, first)} {has_second} {vm.peek_i(event, 2)}")
+}
+
+fn on_beacon_change_other(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let kind = effect_type_ref(mut vm, "minecraft:regeneration")
+    vm.put_r(event, 2, NULL)
+    vm.put_r(event, 3, kind)
+    vm.put_i(event, 2, 0)
+}
+
+fn beacon_powers() {
+    var vm = server()
+    listen(mut vm, [PLAYER_CHANGE_BEACON_EFFECT_EVENT], on_beacon_change)
+    let pays: List<(str, Tag)> = [("primary", word("minecraft:speed")), ("secondary", word("")), ("consume", Tag.Byte(1))]
+    let left = ask(mut vm, machine_events.beacon_changes, pays)
+    assert(left.cancelled == none and left.changes.is_empty(), "a beacon left alone: {left.changes}")
+    check(done(mut vm), ["3 70 -4 minecraft:speed false 1"])
+    vm.hooks.execute_event = on_beacon_change_other
+    let other = ask(mut vm, machine_events.beacon_changes, pays)
+    assert(other.changes == [("primary", word("")), ("secondary", word("minecraft:regeneration")), ("consume", Tag.Byte(0))], "other effects: {other.changes}")
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, machine_events.beacon_changes, pays).cancelled == some(true), "nothing's paid")
+}
+
+// Anvils.
+
+fn on_anvil(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let now = vm.peek_r(event, 2)
+    vm.host.done.push("{said(mut vm, now)} {try machine_events.is_breaking(mut vm, event)}")
+}
+
+fn on_anvil_breaks(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try machine_events.set_breaking(mut vm, event, true)
+}
+
+fn on_anvil_mends(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let full = known(mut vm, ANVIL_DAMAGE_STATE, "FULL")
+    vm.put_r(event, 2, full)
+}
+
+fn anvils() {
+    var vm = server()
+    listen(mut vm, [ANVIL_DAMAGED_EVENT], on_anvil)
+    let (whole, chipped, air) = (state(mut vm, "minecraft:anvil[facing=east]"), state(mut vm, "minecraft:chipped_anvil[facing=east]"), state(mut vm, "minecraft:air"))
+    let asks: List<(str, Tag)> = [("was", Tag.Int(whole)), ("state", Tag.Int(chipped))]
+    let left = ask(mut vm, machine_events.anvil_wears, asks)
+    assert(left.cancelled == none and left.changes.is_empty(), "an anvil left alone: {left.changes}")
+    _ = ask(mut vm, machine_events.anvil_wears, [("was", Tag.Int(whole)), ("state", Tag.Int(air))])
+    check(done(mut vm), ["CHIPPED false", "BROKEN true"])
+    vm.hooks.execute_event = on_anvil_breaks
+    assert(ask(mut vm, machine_events.anvil_wears, asks).changes == [("state", Tag.Int(air))], "one that breaks")
+    vm.hooks.execute_event = on_anvil_mends
+    assert(ask(mut vm, machine_events.anvil_wears, asks).changes == [("state", Tag.Int(whole))], "one that's as new, as it stood")
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, machine_events.anvil_wears, asks).cancelled == some(true), "one that isn't worn")
+}
+
+fn anvil_states() {
+    var vm = server()
+    for (name, material) in [("FULL", "ANVIL"), ("CHIPPED", "CHIPPED_ANVIL"), ("DAMAGED", "DAMAGED_ANVIL"), ("BROKEN", "AIR")] {
+        let one = known(mut vm, ANVIL_DAMAGE_STATE, name)
+        let of = known(mut vm, MATERIAL, material)
+        assert(machine_events.state_material(mut vm, one)! == of, "what {name} is")
+        assert(machine_events.state_of_material(mut vm, of)! == one, "how worn {material} is")
+    }
+    let stone = state(mut vm, "minecraft:stone")
+    let data = new_data(mut vm, stone)
+    let err(no) = machine_events.state_of_data(mut vm, data) else panic("stone isn't an anvil")
+    assert(why(mut vm, no) == "Material is not an anvil state", "what it says")
+    let event = vm.new_object(ANVIL_DAMAGED_EVENT)
+    let damaged = state(mut vm, "minecraft:damaged_anvil[facing=west]")
+    let worn = new_data(mut vm, damaged)
+    machine_events.init_wear(mut vm, event, NULL, worn)!
+    machine_events.set_breaking(mut vm, event, true)!
+    machine_events.set_breaking(mut vm, event, false)!
+    let left = vm.peek_r(event, 2)
+    assert(said(mut vm, left) == "DAMAGED", "it holds")
+}
+
+// Targets.
+
+fn on_target(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (struck, face) = (vm.peek_r(event, 2), vm.peek_r(event, 4))
+    vm.host.done.push("{spot(vm, vm.peek_r(event, 3))} {said(mut vm, struck)} {said(mut vm, face)} {vm.peek_i(event, 2)}")
+    try machine_events.set_signal(mut vm, event, 3)
+}
+
+fn targets() {
+    var vm = server()
+    // The event it's a kind of has a list of its own.
+    listen(mut vm, [TARGET_HIT_EVENT, PROJECTILE_HIT_EVENT], on_target)
+    let hits: List<(str, Tag)> = [("entity", Tag.Long(1000001)), ("side", Tag.Int(2)), ("signal", Tag.Int(12))]
+    let told = ask(mut vm, machine_events.target_is_hit, hits)
+    check(done(mut vm), ["3 70 -4 null NORTH 12"])
+    assert(told.changes == [("signal", Tag.Int(3))], "a weaker signal: {told.changes}")
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, machine_events.target_is_hit, hits).cancelled == some(true), "no signal")
+    let event = vm.new_object(TARGET_HIT_EVENT)
+    for wrong in [-1, 16] {
+        let err(no) = machine_events.set_signal(mut vm, event, wrong) else panic("{wrong} is no signal")
+        assert(why(mut vm, no).contains("{wrong}"), "what it says")
+    }
+}
+
+// Vaults.
+
+fn on_vault(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, VAULT_DISPLAY_ITEM_EVENT) {
+        let shown = vm.peek_r(event, 2)
+        vm.host.done.push("shows {said(mut vm, shown)}")
+        return
+    }
+    let (who, was, now) = (vm.peek_r(event, 2), vm.peek_r(event, 3), vm.peek_r(event, 4))
+    vm.host.done.push("{said(mut vm, was)} to {said(mut vm, now)} by {said(mut vm, who)}")
+}
+
+fn on_vault_other(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let gem = new_item(mut vm, Stack.new("diamond", 2))
+    vm.put_r(event, 2, gem)
+}
+
+fn on_vault_empty(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.put_r(event, 2, NULL)
+}
+
+fn vaults() {
+    var vm = server()
+    listen(mut vm, [VAULT_CHANGE_STATE_EVENT, VAULT_DISPLAY_ITEM_EVENT], on_vault)
+    let who = ann(vm)
+    let opens: List<(str, Tag)> = [("what", word("state")), ("was", word("active")), ("state", word("unlocking")), ("actor", who)]
+    let shows: List<(str, Tag)> = [("what", word("display")), ("was", word("active")), ("state", word("active")), ("item", item("stick", 1))]
+    assert(ask(mut vm, machine_events.vault_changes, opens).cancelled == none, "it opens")
+    _ = ask(mut vm, machine_events.vault_changes, [("what", word("state")), ("was", word("inactive")), ("state", word("active"))])
+    let left = ask(mut vm, machine_events.vault_changes, shows)
+    assert(left.cancelled == none and left.changes.is_empty(), "it shows that: {left.changes}")
+    check(done(mut vm), ["ACTIVE to UNLOCKING by Ann", "INACTIVE to ACTIVE by null", "shows ItemStack\{STICK x 1\}"])
+    vm.hooks.execute_event = on_vault_other
+    assert(ask(mut vm, machine_events.vault_changes, shows).changes == [("item", item("diamond", 2))], "it shows another")
+    vm.hooks.execute_event = on_vault_empty
+    assert(ask(mut vm, machine_events.vault_changes, shows).changes == [("item", Tag.End)], "it shows nothing")
+    vm.hooks.execute_event = on_cancel
+    for asks in [opens, shows] {
+        assert(ask(mut vm, machine_events.vault_changes, asks).cancelled == some(true), "it stays as it is")
+    }
+}
+
+// Loot.
+
+fn on_loot(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (who, list, table) = (vm.peek_r(event, 2), vm.peek_r(event, 3), vm.peek_r(event, 4))
+    var out: List<String> = [said(mut vm, who), said(mut vm, table)]
+    for one in try elements(mut vm, list) {
+        out.push(said(mut vm, one))
+    }
+    vm.host.done.push(out.join(" "))
+}
+
+fn on_loot_other(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let gem = new_item(mut vm, Stack.new("diamond", 2))
+    let list = vm.new_list([gem])
+    try machine_events.set_dispensed(mut vm, event, list)
+}
+
+fn on_loot_none(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try machine_events.set_dispensed(mut vm, event, NULL)
+}
+
+fn loot() {
+    var vm = server()
+    listen(mut vm, [BLOCK_DISPENSE_LOOT_EVENT], on_loot)
+    let gives: List<(str, Tag)> = [("table", word("minecraft:chests/trial_chambers/reward")), ("items", Tag.List([item("stick", 1), item("stone", 5)])), ("actor", ann(vm))]
+    let left = ask(mut vm, machine_events.block_gives, gives)
+    assert(left.cancelled == none and left.changes.is_empty(), "loot left alone: {left.changes}")
+    let line = done(mut vm)
+    assert(line.len() == 1 and line[0].starts_with("Ann minecraft:chests/trial_chambers/reward ItemStack\{STICK x 1\} ItemStack\{STONE x 5\}"), "{line}")
+    vm.hooks.execute_event = on_loot_other
+    let other = ask(mut vm, machine_events.block_gives, gives)
+    assert(other.changes == [("items", Tag.List([item("diamond", 2)]))], "other loot: {other.changes}")
+    vm.hooks.execute_event = on_loot_none
+    assert(ask(mut vm, machine_events.block_gives, gives).changes == [("items", Tag.List([]))], "no loot")
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, machine_events.block_gives, gives).cancelled == some(true), "none of it")
+}
+
+// Sculk.
+
+fn on_heard(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (what, who) = (vm.peek_r(event, 2), vm.peek_r(event, 3))
+    let is_off = try events.is_cancelled(vm, event)
+    vm.host.done.push("{said(mut vm, what)} {said(mut vm, who)} {is_off}")
+}
+
+fn on_heard_other(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let is_off = try events.is_cancelled(vm, event)
+    try events.set_cancelled(mut vm, event, not is_off)
+}
+
+fn hearing() {
+    var vm = server()
+    listen(mut vm, [BLOCK_RECEIVE_GAME_EVENT], on_heard)
+    let who = ann(vm)
+    let near: List<(str, Tag)> = [("event", word("minecraft:step")), ("hears", Tag.Byte(1)), ("actor", who)]
+    let far: List<(str, Tag)> = [("event", word("minecraft:block_place")), ("hears", Tag.Byte(0))]
+    for asks in [near.copy(), far.copy()] {
+        let left = ask(mut vm, machine_events.block_hears, asks)
+        assert(left.cancelled == none and left.changes.is_empty(), "one left alone: {left.changes}")
+    }
+    let lines = done(mut vm)
+    assert(lines.len() == 2 and lines[0].ends_with(" Ann false") and lines[1].ends_with(" null true"), "{lines}")
+    vm.hooks.execute_event = on_heard_other
+    assert(ask(mut vm, machine_events.block_hears, near).changes == [("hears", Tag.Byte(0))], "deaf to it")
+    assert(ask(mut vm, machine_events.block_hears, far).changes == [("hears", Tag.Byte(1))], "it hears it after all")
+}
+
+// The dragon egg.
+
+fn on_egg(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let battle = vm.peek_r(event, 3)
+    vm.host.done.push("{spot(vm, vm.peek_r(event, 1))} {battle == NULL}")
+}
+
+fn eggs() {
+    var vm = server()
+    listen(mut vm, [DRAGON_EGG_FORM_EVENT], on_egg)
+    let (air, egg) = (state(mut vm, "minecraft:air"), state(mut vm, "minecraft:dragon_egg"))
+    let forms: List<(str, Tag)> = [("was", Tag.Int(air)), ("state", Tag.Int(egg))]
+    let left = ask(mut vm, machine_events.egg_forms, forms)
+    assert(left.cancelled == none and left.changes.is_empty(), "an egg left alone: {left.changes}")
+    check(done(mut vm), ["3 70 -4 true"])
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, machine_events.egg_forms, forms).cancelled == some(true), "no egg")
+}
+
+// Shears.
+
+fn on_shears(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (tool, hand, drops) = (vm.peek_r(event, 3), vm.peek_r(event, 4), vm.peek_r(event, 5))
+    var out: List<String> = [spot(vm, vm.peek_r(event, 2)), said(mut vm, tool), said(mut vm, hand)]
+    for one in try elements(mut vm, drops) {
+        out.push(said(mut vm, one))
+    }
+    vm.host.done.push(out.join(" "))
+}
+
+/// Puts one more in the list the event has.
+fn on_shears_other(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let drops = vm.peek_r(event, 5)
+    let gem = new_item(mut vm, Stack.new("diamond", 1))
+    _ = try add(mut vm, drops, gem)
+}
+
+fn shears() {
+    var vm = server()
+    listen(mut vm, [PLAYER_SHEAR_BLOCK_EVENT], on_shears)
+    let cuts: List<(str, Tag)> = [("item", item("shears", 1)), ("hand", Tag.Int(1)), ("items", Tag.List([item("honeycomb", 3)]))]
+    let left = ask(mut vm, machine_events.block_is_shorn, cuts)
+    assert(left.cancelled == none and left.changes.is_empty(), "shears left alone: {left.changes}")
+    check(done(mut vm), ["3 70 -4 ItemStack\{SHEARS x 1\} OFF_HAND ItemStack\{HONEYCOMB x 3\}"])
+    vm.hooks.execute_event = on_shears_other
+    let other = ask(mut vm, machine_events.block_is_shorn, cuts)
+    assert(other.changes == [("items", Tag.List([item("honeycomb", 3), item("diamond", 1)]))], "one more: {other.changes}")
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, machine_events.block_is_shorn, cuts).cancelled == some(true), "nothing's cut")
+}
+
+// Locks.
+
+fn on_lock(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (who, message, result) = (vm.peek_r(event, 2), vm.peek_r(event, 3), vm.peek_r(event, 6))
+    let held = try machine_events.get_key(mut vm, event)
+    vm.host.done.push("{said(mut vm, who)} {said(mut vm, message)} {said(mut vm, result)} {said(mut vm, held)}")
+}
+
+fn on_lock_allows(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let yes = known(mut vm, EVENT_RESULT, "ALLOW")
+    vm.put_r(event, 6, yes)
+}
+
+fn on_lock_denies(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let no = component(mut vm, some("\"no\""))
+    try machine_events.deny_with(mut vm, event, no, NULL)
+}
+
+fn on_lock_key(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let gem = new_item(mut vm, Stack.new("diamond", 1))
+    try machine_events.set_key(mut vm, event, gem)
+    let held = try machine_events.get_key(mut vm, event)
+    assert(held != NULL, "the key's a plugin's")
+}
+
+fn on_lock_key_back(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    try on_lock_key(mut vm, executor, listener, event)
+    try machine_events.reset_key(mut vm, event)
+}
+
+fn locks() {
+    var vm = server()
+    listen(mut vm, [BLOCK_LOCK_CHECK_EVENT], on_lock)
+    let opens: List<(str, Tag)> = [("result", Tag.Int(0)), ("message", word("shut")), ("sound", word("minecraft:block.chest.locked"))]
+    let left = ask(mut vm, machine_events.lock_is_tried, opens)
+    assert(left.cancelled == none and left.changes.is_empty(), "a lock left alone: {left.changes}")
+    let line = done(mut vm)
+    assert(line.len() == 1 and line[0].starts_with("Ann ") and line[0].contains("shut") and line[0].contains(" DEFAULT "), "{line}")
+    vm.hooks.execute_event = on_lock_allows
+    assert(ask(mut vm, machine_events.lock_is_tried, opens).changes == [("result", Tag.Int(1))], "it opens")
+    vm.hooks.execute_event = on_lock_denies
+    let shut = ask(mut vm, machine_events.lock_is_tried, opens)
+    assert(shut.changes == [("result", Tag.Int(2)), ("message", word("no")), ("sound", word(""))], "it's shut: {shut.changes}")
+    vm.hooks.execute_event = on_lock_key
+    assert(ask(mut vm, machine_events.lock_is_tried, opens).changes == [("item", item("diamond", 1))], "another key")
+    vm.hooks.execute_event = on_lock_key_back
+    assert(ask(mut vm, machine_events.lock_is_tried, opens).changes.is_empty(), "their own key")
+    vm.hooks.execute_event = on_nothing
+    _ = ask(mut vm, machine_events.lock_is_tried, opens)
+    check(done(mut vm), ["told"])
+    // Adventure's jar isn't here, so a sound is its key and a source its name.
+    vm.hooks.source_named = as_is
+    vm.hooks.make_sound = as_key
+    vm.hooks.execute_event = on_lock_sound
+    _ = ask(mut vm, machine_events.lock_is_tried, opens)
+    check(done(mut vm), ["minecraft:block.chest.locked"])
+}
+
+fn as_is(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    vm.ticks += 0
+    return o
+}
+
+fn as_key(vm: mut Vm, key: Ref, source: Ref, volume: f32, pitch: f32) -> Ref ! Thrown {
+    assert(said(mut vm, source) == "BLOCK" and volume == 1.0 and pitch == 1.0, "as it's heard")
+    return key
+}
+
+fn on_lock_sound(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let sound = try machine_events.locked_sound(mut vm, event)
+    vm.host.done.push(said(mut vm, sound))
+    assert(try machine_events.locked_sound(mut vm, event) == sound, "it's made once")
+}

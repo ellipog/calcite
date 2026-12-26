@@ -8,6 +8,12 @@
 ///   the rules of `async_io.valid_relative`, and nothing on the way may be a link, a device or a
 ///   pipe. `plugin.toml` right in the folder is refused, as Calcite takes a folder in `plugins/` that
 ///   has one for a plugin, which the next start would build and run.
+/// - **Several.** A plugin that names a list of folders has each by those rules, and its paths start
+///   with the folder's name, `Vault/config.yml` (D2590). A rename may go from one to another, and
+///   what's held is written for all of them as one.
+/// - **Others' folders.** None is ever in reach. A plugin made of one of Paper's has a folder of its own
+///   for each it asks for, in `.plugins` in its data folder (D2925). It finds nothing there of what the real
+///   one has, so where that has something, the log says once why, and what the server's owner can do.
 /// - **Writing.** A file is replaced by one written beside it, as `.calcite-tmp`, and renamed over it,
 ///   so a server that stops part way leaves the old file or the new one. It isn't synced, as
 ///   Java's `Files.write` isn't, so a power cut can lose the last writes. No plugin sees what a stop
@@ -16,9 +22,16 @@
 ///   saved player files plugins read are (`link.PLUGIN_DATA_FOLDER`). A replay takes them from there
 ///   and touches no disk. A call it makes that the recording didn't is a difference, as is a write of
 ///   other bytes.
+/// - **The world's folder.** Two calls say which files and folders are in the server's world folder and how large
+///   each file is, for the plugins of Bukkit's that look there for worlds. They never give what's in a file, and go
+///   by the same rules for links, limits, recordings and replays. `WorldView` says what's left out.
 /// - **Reloads and hot restarts.** While a new version loads in a live reload, or a new process is on
 ///   probation, changes are kept in memory, where its own calls see them. They're written once it has
 ///   taken over, and dropped if it doesn't, as async I/O is held.
+/// - **Databases.** A plugin can have SQLite databases there, by calls that answer at once
+///   (`plugin.sql_engine`, D2597), under the same rules for paths. SQLite reads and writes the files
+///   itself, so their changes aren't held for a reload or a hot restart, but go to the file at once
+///   (D2598). A version's databases are closed as the next one takes over.
 /// - **Time and limits.** Time spent in here is kept off the plugin's budgets (`off_budget`), so
 ///   a slow disk holds the tick up, as on Paper, and faults nothing. What a plugin may ask for in a
 ///   tick, or in a load or unload, is limited by calls and bytes instead, and how long a tick may
@@ -28,16 +41,21 @@
 module plugin.data_folder
 
 import plugin.abi_v1.{
-    DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, DataFolderStat, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND,
-    STATUS_OK, STATUS_UNSUPPORTED,
+    DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, DataFolderSpace, DataFolderStat, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED,
+    STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED,
 }
 import plugin.async_io.{valid_relative}
 import plugin.escape.{escaped}
+import plugin.db_copy.{CopyAsk, CopyEnd, EngineCopier, Wanted}
+import plugin.sql_engine.{Engine, SqlAsk, Trouble}
+import plugin.world_reads.{Source, WorldReads, WorldWriters, kept_beside}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.link.{PlayerFileInput, PlayerFileTape}
-import std.fs.{FsError, Kind, append, create_new, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename}
+import std.fs.{FsError, Kind, append, create_new, disk_usage, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename, set_modified}
+import std.env.{os}
 import std.lz4.{xxh32}
-import std.path.{join}
+import std.net.{Waker}
+import std.path.{join, parent_dir}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 
@@ -53,6 +71,22 @@ pub const LOAD_BYTES: u64 = 1073741824
 /// together, where the hang restart leaves room for it (`isolation.tick_wait_ns`). Once it has, the
 /// next such call isn't waited for.
 pub const TICK_WAIT_NS: u64 = 15000000000
+/// The longest one call to a database may take where nobody waits for a tick. Before the first one it can
+/// rebuild a big database, but not keep the server from ever starting. As the server stops it can write what's
+/// left, but not outlast the patience of whatever stops the server, which is 90 seconds with systemd.
+pub const LOAD_SQL_NS: u64 = 600000000000
+pub const STOP_SQL_NS: u64 = 60000000000
+/// How long databases may hold a tick up with calls that could go on off it, all plugins' together.
+pub const TICK_LATER_NS: u64 = 5000000
+/// How long one of those may of a plugin that's called between two ticks, in a tick or between them (D2960).
+/// Most are done by then. What takes longer waits for the disk, and the plugin hears of it soon after.
+pub const BETWEEN_LATER_NS: u64 = 500000
+/// How long a call to a database that holds nobody up may take once the tick has waited all it may. A plugin
+/// can still close what it has open then, and look for what goes on off the tick.
+const MOMENT_NS: u64 = 100000000
+/// How long a plugin may hold the server up for what it asked outside, `async_wait`, while the server
+/// starts: nobody can have joined, and Paper's watchdog doesn't look then either.
+pub const START_WAIT_NS: u64 = 60000000000
 /// The most bytes of changes a plugin may have waiting for it to take over.
 pub const MAX_HELD: usize = 67108864
 
@@ -60,12 +94,18 @@ pub const MAX_HELD: usize = 67108864
 const TEMP: str = ".calcite-tmp"
 /// What's put after the name of a file that couldn't be written and may be nowhere else.
 const KEPT: str = ".calcite-kept"
+/// Where a plugin made of one of Paper's has a folder of its own for each other in `plugins/` it asks for.
+const OTHERS: str = ".plugins"
+/// What SQLite keeps beside a database, after its name.
+const BESIDE: [str; 3] = ["-journal", "-wal", "-shm"]
 /// The mode a new file gets, as Java's has under the usual umask.
 const NEW_FILE: u32 = 0o644
 
 extern "C" fn calcite_deadline_clock_load(at: u64) -> u64
 extern "C" fn calcite_deadline_clock_store(at: u64, ns: u64)
 extern "C" fn calcite_deadline_hold(ns: u64)
+extern "C" fn cx_clock_ns() -> u64
+extern "C" fn cx_in_plugin() -> i32
 
 /// Keeps `wall_ns` of the clock and `cpu_ns` of the thread's CPU time, just spent in a data folder
 /// call, off the budgets of every plugin call under way, as if the clocks had stood still. `clocks`
@@ -81,6 +121,13 @@ pub fn off_budget(clocks: List<u64>, wall_ns: u64, cpu_ns: u64) {
     unsafe { calcite_deadline_hold(wall_ns) }
 }
 
+/// What the service clock at `at` holds by now of what `off_budget` kept off: wall time and the thread's
+/// CPU time.
+pub fn off_so_far(at: u64) -> (u64, u64) {
+    if at == 0 { return (0, 0) }
+    return unsafe { (calcite_deadline_clock_load(at), calcite_deadline_clock_load(at + 32)) }
+}
+
 /// What a plugin asks of its data folder, each path relative to it.
 pub enum Ask {
     Read(String)
@@ -91,9 +138,31 @@ pub enum Ask {
     Make(String)
     Remove(String)
     Rename(String, String)
+    /// How much room there is on the disk it's on.
+    Space(String)
+    /// When it was last changed, in milliseconds since 1970.
+    SetModified(String, i64)
+    /// Something of its databases.
+    Sql(SqlAsk)
+    /// What's at a path in the server's world folder, and what's in a folder there.
+    WorldStat(String)
+    WorldList(String)
+    /// A file there opened to be read, so many bytes of an open one from a place on, waiting till it's there or not, and
+    /// one closed (D3000).
+    WorldOpen(String)
+    WorldRead(u32, u64, u32, bool)
+    WorldClose(u32)
 }
 
 impl Ask {
+    /// Whether it's about the server's world folder.
+    pub fn is_of_world(self) -> bool {
+        return match self {
+            Ask.WorldStat(_) | Ask.WorldList(_) | Ask.WorldOpen(_) | Ask.WorldRead(_, _, _, _) | Ask.WorldClose(_) => true,
+            _ => false,
+        }
+    }
+
     // What it's kept as in a recording, but for what it writes.
     fn key(self, plugin: String) -> String {
         return match self {
@@ -105,6 +174,32 @@ impl Ask {
             Ask.Make(p) => "{plugin} make {p}",
             Ask.Remove(p) => "{plugin} remove {p}",
             Ask.Rename(from, to) => "{plugin} rename {from}\n{to}",
+            Ask.Space(p) => "{plugin} space {p}",
+            Ask.SetModified(p, _) => "{plugin} set_modified {p}",
+            Ask.Sql(ask) => "{plugin} sql {ask.key()}",
+            Ask.WorldStat(p) => "{plugin} world_stat {p}",
+            Ask.WorldList(p) => "{plugin} world_list {p}",
+            Ask.WorldOpen(p) => "{plugin} world_open {p}",
+            Ask.WorldRead(file, from, length, waits) => "{plugin} world_read {file} {from} {length} {waits}",
+            Ask.WorldClose(file) => "{plugin} world_close {file}",
+        }
+    }
+
+    // The path it's about, or the one something is moved to.
+    fn about(self) -> String? {
+        return match self {
+            Ask.Read(p) => some(p.copy()),
+            Ask.Write(p, _) => some(p.copy()),
+            Ask.Append(p, _) => some(p.copy()),
+            Ask.Stat(p) => some(p.copy()),
+            Ask.List(p) => some(p.copy()),
+            Ask.Make(p) => some(p.copy()),
+            Ask.Remove(p) => some(p.copy()),
+            Ask.Rename(_, to) => some(to.copy()),
+            Ask.Space(p) => some(p.copy()),
+            Ask.SetModified(p, _) => some(p.copy()),
+            Ask.Sql(ask) => ask.path(),
+            _ => none,
         }
     }
 
@@ -113,6 +208,9 @@ impl Ask {
         return match self {
             Ask.Write(_, data) => xxh32(data, 0),
             Ask.Append(_, data) => xxh32(data, 0),
+            // So a replay that sets another time is told apart from the recording.
+            Ask.SetModified(_, ms) => xxh32("{ms}".to_bytes(), 0),
+            Ask.Sql(ask) => if let data = ask.brings() { xxh32(data, 0) } else { 0 },
             _ => 0,
         }
     }
@@ -121,23 +219,77 @@ impl Ask {
         return match self {
             Ask.Write(_, data) => data.len(),
             Ask.Append(_, data) => data.len(),
+            Ask.Sql(ask) => if let data = ask.brings() { data.len() } else { 0 },
             _ => 0,
         }
     }
 
     // Why it's refused whatever is on the disk, so a replay refuses it too, or none.
-    fn refused(self) -> Failure? {
+    fn refused(self, of: Folders) -> Failure? {
         return match self {
-            Ask.Read(p) => path_problem(p),
-            Ask.Write(p, _) => path_problem(p),
-            Ask.Append(p, _) => path_problem(p),
-            Ask.Stat(p) => if p.is_empty() { none } else { path_problem(p) },
-            Ask.List(p) => if p.is_empty() { none } else { path_problem(p) },
-            Ask.Make(p) => if p.is_empty() { none } else { path_problem(p) },
-            Ask.Remove(p) => path_problem(p),
-            Ask.Rename(from, to) => path_problem(from) ?? path_problem(to),
+            Ask.Read(p) => of.problem(p, false),
+            Ask.Write(p, _) => of.problem(p, false),
+            Ask.Append(p, _) => of.problem(p, false),
+            Ask.Stat(p) => of.problem(p, true),
+            Ask.List(p) => of.problem(p, true),
+            Ask.Make(p) => of.problem(p, true),
+            Ask.Remove(p) => of.problem(p, false),
+            Ask.Rename(from, to) => of.problem(from, false) ?? of.problem(to, false),
+            Ask.Space(p) => of.problem(p, true),
+            Ask.SetModified(p, _) => of.problem(p, false),
+            Ask.Sql(ask) => if let p = ask.path() { of.problem(p, false) ?? of.problem("{p}{BESIDE[0]}", false) } else { none },
+            Ask.WorldStat(p) => world_problem(p),
+            Ask.WorldList(p) => world_problem(p),
+            Ask.WorldOpen(p) => world_problem(p),
+            Ask.WorldRead(_, _, _, _) | Ask.WorldClose(_) => none,
         }
     }
+
+    // Whether it's one of the calls a tick has only so many of. A database's rows each take one, and
+    // what they cost is the time they take.
+    fn counted(self) -> bool { return if let Ask.Sql(_) = self { false } else { true } }
+}
+
+// Why a call failed, in words that start with the path.
+fn said_of(ask: Ask, of: Folders, f: Failure) -> String {
+    if not ask.is_of_world() { return of.said(f) }
+    return if f.path.is_empty() { "the world's folder: {f.why}" } else { "the world's {f.path}: {f.why}" }
+}
+
+// The folders a plugin has, and whether each path says which it's in.
+struct Folders {
+    names: List<String>
+    named: bool
+}
+
+impl Folders {
+    // Why `path` can't be used, or none. `itself` says whether a folder of the plugin's will do.
+    fn problem(self, path: String, itself: bool) -> Failure? {
+        if not self.named { return if itself and path.is_empty() { none } else { path_problem(path, 0) } }
+        if let f = path_problem(path, 1) { return some(f) }
+        let (folder, inside) = path.split_once("/") ?? (path.copy(), String())
+        if not self.names.contains(folder) { return some(denied(path, String("not in a folder the plugin has"))) }
+        if inside.is_empty() and not itself { return some(denied(path, String("not a path in the data folder"))) }
+        return none
+    }
+
+    // Where its paths start, given `plugins/`.
+    fn root(self, plugins: String) -> String { return if self.named { plugins.copy() } else { join(plugins, self.names[0]) } }
+
+    // Why a call failed, in words that start with the path from the server's folder.
+    fn said(self, f: Failure) -> String {
+        let at = if self.named { String("plugins") } else { "plugins/{self.names[0]}" }
+        return if f.path.is_empty() { "{at}: {f.why}" } else { "{at}/{f.path}: {f.why}" }
+    }
+}
+
+/// What `Space` found, from its answer's `data`, or none of one that failed.
+pub fn space_of(data: List<u8>) -> DataFolderSpace {
+    var r = Reader.new(data.copy())
+    let ok(total) = r.i64() else return DataFolderSpace {}
+    let ok(free) = r.i64() else return DataFolderSpace {}
+    let ok(usable) = r.i64() else return DataFolderSpace {}
+    return DataFolderSpace { total: u64.wrap(total), free: u64.wrap(free), usable: u64.wrap(usable) }
 }
 
 /// What a call came to.
@@ -146,10 +298,18 @@ pub struct Answer {
     pub status: i32 = STATUS_OK
     /// Why it failed, in words.
     pub why: String = String()
-    /// What `Read` read, or the names `List` found with a zero byte between them.
+    /// What `Read` read, the names `List` found with a zero byte between them, or what `Space` found, for
+    /// `space_of`.
     pub data: List<u8> = []
     /// What `Stat` found.
     pub stat: DataFolderStat? = none
+}
+
+impl Answer {
+    // It with only how many bytes there were, for a recording.
+    fn without_data(self) -> Answer {
+        return Answer { status: self.status, why: self.why.copy(), data: if self.data.is_empty() { [] } else { "{self.data.len()}".to_bytes() }, stat: self.stat }
+    }
 }
 
 struct Failure {
@@ -189,15 +349,23 @@ fn is_temp(name: String) -> bool {
     return rest.is_empty() or (rest.len() > 1 and rest.starts_with("-") and rest[1..].to_bytes().all(|b| b >= b'0' and b <= b'9'))
 }
 
-fn path_problem(path: String) -> Failure? {
+// Why `path` can't be used, or none. What's right in a data folder is the path's part `top`.
+fn path_problem(path: String, top: usize) -> Failure? {
     // A long one isn't said back, as it's only cut off by the plugin's memory.
     if path.len() > 512 { return some(denied(String(), String("the path is over 512 bytes"))) }
     // Nor is one with a control character, which could write lines of its own in the log.
     if not valid_relative(path) or path.to_bytes().any(|b| b < 32 or b == 127) { return some(denied(path, String("not a path in the data folder"))) }
     for (i, part) in path.split("/").enumerate() {
-        if is_temp(part) or (i == 0 and plain(part) == "plugin.toml") { return some(denied(path, String("a name Calcite keeps for itself"))) }
+        if is_temp(part) or (i == top and plain(part) == "plugin.toml") { return some(denied(path, String("a name Calcite keeps for itself"))) }
     }
     return none
+}
+
+// Why `path` can't be used in the world's folder, or none.
+fn world_problem(path: String) -> Failure? {
+    if path.len() > 512 { return some(denied(String(), String("the path is over 512 bytes"))) }
+    if path.is_empty() or (valid_relative(path) and not path.to_bytes().any(|b| b < 32 or b == 127)) { return none }
+    return some(denied(path, String("not a path in the world's folder")))
 }
 
 fn parent_of(path: String) -> String {
@@ -238,6 +406,9 @@ struct Held {
     bytes: usize = 0
     // The files whose contents were moved to where they are, and from what path on the disk.
     moved: Map<String, String> = Map<String, String>()
+    // When what's at these paths was last changed, by what the plugin set, in milliseconds since 1970. A
+    // folder's comes before those of what's in it, so they're set from the last on.
+    times: SortedMap<String, i64> = SortedMap<String, i64>()
 }
 
 // A file that's on the disk beside its place.
@@ -277,13 +448,33 @@ impl Held {
         self.bytes -= before
         if let Change.File(new, _) = change { self.bytes += new.len() }
         _ = self.moved.remove(path)
+        // Its own time is a new one, and so is its folder's, as on a disk.
+        _ = self.times.remove(path)
+        _ = self.times.remove(parent_of(path))
         self.changes.insert(path.copy(), change)
+    }
+
+    fn take(mut self, path: String) -> Change? {
+        let change = self.changes.remove(path)
+        if let Change.File(old, _) = change { self.bytes -= old.len() }
+        _ = self.moved.remove(path)
+        return change
     }
 }
 
-// A data folder as its plugin sees it: what's on the disk under `root`, and over it what's held.
+fn stat_of(path: String, found: Look) -> DataFolderStat ! Failure {
+    return match found {
+        Look.Missing => fail missing(path),
+        Look.File(size, changed, _) => DataFolderStat { size: size, modified: changed, kind: DATA_FOLDER_KIND_FILE, reserved: 0 },
+        Look.Folder(changed) => DataFolderStat { size: 0, modified: changed, kind: DATA_FOLDER_KIND_FOLDER, reserved: 0 },
+    }
+}
+
+// A data folder as its plugin sees it: what's on the disk under `root`, and over it what's held. For
+// several folders `root` is `plugins/`, which is the operator's to make a link.
 struct View {
     root: String
+    named: bool = false
     held: Held? = none
 }
 
@@ -297,6 +488,7 @@ impl View {
         var way = way_to(path)
         way.push(path.copy())
         for step in way {
+            if self.named and step.is_empty() { continue }
             match kind(self.at(step)) {
                 ok(some(Kind.Dir)) => {},
                 ok(some(Kind.File)) => if step != path { return Look.Missing },
@@ -319,6 +511,17 @@ impl View {
     }
 
     fn look(self, path: String) -> Look ! Failure {
+        let found = try self.look_without_times(path)
+        let held = self.held else return found
+        let set = held.times.get(path) else return found
+        return match found {
+            Look.File(size, _, writable) => Look.File(size, set, writable),
+            Look.Folder(_) => Look.Folder(set),
+            Look.Missing => found,
+        }
+    }
+
+    fn look_without_times(self, path: String) -> Look ! Failure {
         if let held = self.held {
             if let change = held.changes.find(path) {
                 return match change {
@@ -443,11 +646,56 @@ impl View {
     }
 
     fn stat(self, path: String) -> DataFolderStat ! Failure {
-        return match try self.look(path) {
-            Look.Missing => fail missing(path),
-            Look.File(size, changed, _) => DataFolderStat { size: size, modified: changed, kind: DATA_FOLDER_KIND_FILE, reserved: 0 },
-            Look.Folder(changed) => DataFolderStat { size: 0, modified: changed, kind: DATA_FOLDER_KIND_FOLDER, reserved: 0 },
+        return try stat_of(path, try self.look(path))
+    }
+
+    // The room on the disk that what's at `path` is on, for `space_of`. What's only held isn't on a disk yet, but
+    // it's to be on the one its folder is on.
+    fn space(self, path: String) -> List<u8> ! Failure {
+        // A plugin's folder is made when it's first needed, and has an answer before that.
+        let itself = if self.named { not path.contains("/") } else { path.is_empty() }
+        if let Look.Missing = try self.look(path) {
+            if not itself { fail missing(path) }
         }
+        var at = path.copy()
+        var place = self.at(at)
+        while let Look.Missing = try self.on_disk(at) {
+            if at.is_empty() or (self.named and not at.contains("/")) {
+                // The one it's to be made in, `plugins/`.
+                place = if self.named { self.root.copy() } else { parent_dir(self.root) ?? String(".") }
+                break
+            }
+            at = parent_of(at)
+            place = self.at(at)
+        }
+        let found = match unsafe { disk_usage(place) } {
+            ok(u) => u,
+            err(e) => fail failed(path, e),
+        }
+        // What the system keeps back is neither used nor there to fill.
+        var w = Writer.new()
+        for bytes in [found.total, found.total.saturating_sub(found.used), found.available] { w.i64(i64.wrap(bytes)) }
+        return w.into_bytes()
+    }
+
+    // Sets when what's at `path` was last changed. `look` has passed no link on the way, so what's changed is in
+    // the folder.
+    fn set_modified(mut self, path: String, ms: i64) ! Failure {
+        match try self.look(path) {
+            Look.Missing => fail missing(path),
+            Look.File(_, _, writable) => if not writable { fail denied(path, String("the file is read-only")) },
+            Look.Folder(_) => {},
+        }
+        if let held = mut self.held {
+            held.times.insert(path.copy(), ms)
+            return
+        }
+        try self.put_time(path, ms)
+    }
+
+    fn put_time(self, path: String, ms: i64) ! Failure {
+        if let Look.Missing = try self.on_disk(path) { fail missing(path) }
+        if let err(e) = set_modified(self.at(path), Timestamp { unix_ms: ms }) { fail failed(path, e) }
     }
 
     fn names(self, path: String) -> List<String> ! Failure {
@@ -567,6 +815,9 @@ impl View {
 
     // Moves what's at `from` to `to` in memory, everything in it too.
     fn carry(mut self, from: String, to: String) ! Failure {
+        // A time the plugin set goes along.
+        var set: i64? = none
+        if let held = self.held { set = held.times.get(from) }
         match try self.look(from) {
             Look.Missing => return,
             Look.File(_, changed, _) => {
@@ -581,6 +832,8 @@ impl View {
             },
         }
         try self.hold(from, Change.Gone)
+        let ms = set else return
+        if let held = mut self.held { held.times.insert(to.copy(), ms) }
     }
 
     // Where on the disk what the file at `path` holds is, if it was there before.
@@ -604,6 +857,86 @@ impl View {
         held.put(path, change)
     }
 
+    // Where the database at `path` is, for SQLite to open by itself: a file or nothing, as is what it
+    // keeps beside it, in a folder that's there. What's held of those is put there first, as SQLite
+    // only sees the disk.
+    fn database(mut self, path: String) -> String ! Failure {
+        try self.needs_parent(path)
+        try self.put_through(path)
+        for end in BESIDE { try self.put_through("{path}{end}") }
+        if let Look.Folder(_) = try self.on_disk(path) { fail broken(path, String("is a directory")) }
+        for end in BESIDE {
+            if let Look.Folder(_) = try self.on_disk("{path}{end}") { fail broken("{path}{end}", String("is a directory")) }
+        }
+        return try self.for_sqlite(path)
+    }
+
+    // The path SQLite gets for `path`: it refuses a link anywhere on the way, and the way to `plugins/`
+    // may well have one.
+    fn for_sqlite(self, path: String) -> String ! Failure {
+        let parent = parent_of(path)
+        return match real_path(self.at(parent)) {
+            ok(real) => join(real, if parent.is_empty() { path.copy() } else { path[parent.len() + 1..].copy() }),
+            err(e) => fail failed(parent, e),
+        }
+    }
+
+    // The files `database` changes on the disk before SQLite opens the one at `path`: those held of it,
+    // and where what was there has been moved to.
+    fn put_first(self, path: String) -> List<String> {
+        var out = List<String>()
+        let held = self.held else return out
+        var next = [path.copy()].to_list()
+        for end in BESIDE { next.push("{path}{end}") }
+        while let at = next.pop() {
+            if out.contains(at) or not held.changes.contains(at) { continue }
+            for (to, from) in held.moved {
+                if from == at { next.push(to.copy()) }
+            }
+            out.push(at)
+        }
+        return out
+    }
+
+    // Does to the disk what's held for `path` and for the folders it's in, which stays done if the
+    // version is given up.
+    fn put_through(mut self, path: String) ! Failure {
+        var change: Change? = none
+        var moved = List<String>()
+        var set: i64? = none
+        if let held = mut self.held {
+            change = held.take(path)
+            if change != none { set = held.times.remove(path) }
+            for (to, from) in held.moved {
+                if from == path { moved.push(to.copy()) }
+            }
+        }
+        let mine = change else return
+        if let err(e) = self.put_there(path, mine, moved) {
+            if let held = mut self.held {
+                held.put(path, mine)
+                if let ms = set { held.times.insert(path.copy(), ms) }
+            }
+            fail e
+        }
+        if let ms = set { try self.put_time(path, ms) }
+    }
+
+    fn put_there(mut self, path: String, change: Change, moved: List<String>) ! Failure {
+        // What was moved from there is on the disk in its new place first, so it's never nowhere.
+        for to in moved { try self.put_through(to) }
+        for step in way_to(path) {
+            if let held = self.held {
+                if let Change.Folder(_) = held.changes.find(step) { try self.settle_folder(step) }
+            }
+        }
+        match change {
+            Change.Folder(_) => try self.settle_folder(path),
+            Change.File(bytes, _) => try self.replace(path, bytes),
+            Change.Gone => try self.clear(path),
+        }
+    }
+
     // Writes what was held to the disk, now that its plugin has taken over: what couldn't be.
     //
     // A file that was moved is held as its new place and a removal of the old one. So nothing's
@@ -616,6 +949,20 @@ impl View {
     // each goes over what's there once that is where it was moved to.
     fn settle(mut self) -> List<Failure> {
         let held = self.held.take() else return []
+        var problems = self.settle_changes(held)
+        // Last, as writing in a folder changes when that was changed. One that isn't there is told of already.
+        var times = List<(String, i64)>()
+        for (path, ms) in held.times { times.push((path.copy(), ms)) }
+        times.reverse()
+        for (path, ms) in times {
+            if let err(e) = self.put_time(path, ms) {
+                if problems.is_empty() or e.status != STATUS_NOT_FOUND { problems.push(e) }
+            }
+        }
+        return problems
+    }
+
+    fn settle_changes(self, held: Held) -> List<Failure> {
         var run = Settling {}
         for (to, from) in held.moved { run.takers.insert(from.copy(), to.copy()) }
         var gone = List<String>()
@@ -839,11 +1186,112 @@ fn spent(path: String) -> Failure {
 
 // --- every plugin's folder --------------------------------------------------------------------------
 
+// What an open world has in its folder, whether anything's been saved there yet or not.
+const WORLD_FOLDERS: [str; 4] = ["data", "entities", "poi", "region"]
+// Where the server keeps what a world that was opened while it runs was made with.
+const KEPT_WORLD: str = "calcite-world.dat"
+
+// The secret of `seed-protection` (D2491), which whoever has can work out the ores from. No plugin gets it (D3000).
+const SECRET_FOLDER: str = "data/calcite"
+const SECRET_FILE: str = "worldgen_secret.dat"
+const SECRET_KEPT: str = "whoever has it can work out where the world's ores and structures are, and without it new chunks of a restored world don't fit the old ones"
+
+fn is_secret(path: String) -> bool { return path.ends_with("{SECRET_FOLDER}/{SECRET_FILE}") }
+
+// Whether plugins hear of `path` in the world's folder at all, or one that may read worlds' files where `whole`.
+fn is_shown(path: String, whole: bool) -> bool {
+    let parts = path.split("/")
+    if parts.len() > 1 and parts[0] != "dimensions" and not whole { return false }
+    if is_secret(path) { return false }
+    return not parts.any(|p| p.starts_with("calcite-world") or p.starts_with(".calcite") or p.starts_with("~calcite") or is_temp(p))
+}
+
+// The server's world folder as plugins see it: `level.dat` and the other names right in it, and all that's in
+// `dimensions/`. What's in the others, such as the players' files, isn't told, nor are Calcite's own files. A
+// world has its folders as soon as it's open, or was once.
+struct WorldView {
+    // None where the server saves nothing.
+    root: String?
+    // The open worlds' folders, each as `dimensions/minecraft/overworld`.
+    open: List<String>
+    // Whether it's for a plugin that may read worlds' files. It's told of all that's in the folder but Calcite's own files
+    // that are only there for a moment, and the secret.
+    whole: bool = false
+}
+
+impl WorldView {
+    fn on_disk(self, path: String) -> Look ! Failure {
+        let root = self.root else return Look.Missing
+        return try View { root: root.copy() }.on_disk(path)
+    }
+
+    fn is_on_disk(self, path: String) -> bool { return if let ok(Look.File(_, _, _)) = self.on_disk(path) { true } else { false } }
+
+    // Whether a world is or was at `path`.
+    fn is_world(self, path: String) -> bool {
+        if self.open.contains(path) { return true }
+        if not path.starts_with("dimensions/") { return false }
+        return if let ok(Look.File(_, _, _)) = self.on_disk("{path}/{KEPT_WORLD}") { true } else { false }
+    }
+
+    // Whether there's a folder at `path` as there's a world in it, or it's one of a world's.
+    fn is_worlds(self, path: String) -> bool {
+        if path.is_empty() or self.open.any(|o| o == path or o.starts_with("{path}/")) { return true }
+        let above = parent_of(path)
+        let name = path[above.len()..].trim_prefix("/")
+        return WORLD_FOLDERS.any(|n| name == n) and self.is_world(above)
+    }
+
+    fn look(self, path: String) -> Look ! Failure {
+        if not is_shown(path, self.whole) { return Look.Missing }
+        let found = try self.on_disk(path)
+        if let Look.Missing = found {
+            if self.is_worlds(path) { return Look.Folder(now_ms()) }
+            if let beside = kept_beside(path) { return try self.on_disk(beside) }
+        }
+        return found
+    }
+
+    fn stat(self, path: String) -> DataFolderStat ! Failure { return try stat_of(path, try self.look(path)) }
+
+    fn names(self, path: String) -> List<String> ! Failure {
+        match try self.look(path) {
+            Look.Missing => fail missing(path),
+            Look.File(_, _, _) => fail broken(path, String("not a directory")),
+            Look.Folder(_) => {},
+        }
+        let before = if path.is_empty() { String() } else { "{path}/" }
+        var out = List<String>()
+        if let Look.Folder(_) = try self.on_disk(path) {
+            match list(join(self.root!, path)) {
+                ok(names) => out = names,
+                err(e) => fail failed(path, e),
+            }
+            out.retain(|n| is_shown("{before}{n}", self.whole))
+            // One that a save is putting in its place now.
+            for n in out.copy() {
+                let name = n.trim_suffix("_old").copy()
+                if name.len() < n.len() and not out.contains(name) and kept_beside("{before}{name}") != none { out.push(name) }
+            }
+        }
+        var more = List<String>()
+        if self.is_world(path) { more.extend(WORLD_FOLDERS.map(|n| String(n))) }
+        for o in self.open {
+            if o.starts_with(before) and o.len() > before.len() { more.push(o[before.len()..].split("/")[0].copy()) }
+        }
+        for n in more { if not out.contains(n) { out.push(n.copy()) } }
+        out.sort()
+        return out
+    }
+}
+
 // What a plugin has used of its limits in this tick, or in this load or unload.
 struct Used {
     loading: bool = false
-    // Whether nobody waits for a tick meanwhile, as before the server's first and after its last.
+    // Whether nobody waits for a tick meanwhile, as before the server's first and after its last, and which of
+    // the two it is.
     untimed: bool = false
+    stops: bool = false
     calls: usize = 0
     bytes: u64 = 0
 }
@@ -854,45 +1302,208 @@ pub struct DataFolders {
     plugins: String
     // Whether this is a replay, which touches no disk even where the log has no calls to take.
     replays: bool
-    // Each plugin's folder, by its ID.
-    folders: Map<String, String> = Map<String, String>()
+    // Each plugin's folders, by its ID.
+    folders: Map<String, Folders> = Map<String, Folders>()
     used: Map<String, Used> = Map<String, Used>()
+    /// The server's world folder, none where it saves nothing, and the IDs of the worlds that are open.
+    pub world: String? = none
+    pub open_worlds: List<String> = []
+    /// The threads that write the open worlds' region files, which copy one for a plugin that reads it (D3000).
+    pub writers: List<WorldWriters> = []
+    // What plugins read of worlds' files, those that may, and those whose owner was told of the secret.
+    reads: WorldReads? = none
+    readers: Set<String> = Set<String>()
+    secret_told: Set<String> = Set<String>()
     /// How long a tick may wait for all plugins' files and chunks, `isolation.tick_wait_ns`, and how
     /// long this one has, with what was waited between it and the last one the hang guard heard of.
     pub wait_limit_ns: u64 = TICK_WAIT_NS
     waited_ns: u64 = 0
     heard_ns: u64? = none
+    // How long each plugin has waited for what it asked outside, in this tick, or in all before the
+    // first.
+    outside: Map<String, u64> = Map<String, u64>()
     ticking: bool = false
     holding: bool = false
     held: SortedMap<String, Held> = SortedMap<String, Held>()
+    // The databases each plugin has open, and those of versions that are being replaced.
+    databases: Map<String, Engine> = Map<String, Engine>()
+    replaced: Map<String, Engine> = Map<String, Engine>()
+    // The others' folders each plugin has asked for, as `id/name`, and what the log is to say of that, by the
+    // plugin's ID.
+    asked_for: Set<String> = Set<String>()
+    notes: List<(String, String)> = []
+    // The copies of them that a backup waits for, and the files opened since it asked which are open.
+    copies: EngineCopier = EngineCopier {}
+    opened: List<String>? = none
+    // The plugins that are called between two ticks, and what wakes the server's loop for them (D2960).
+    between: Set<String> = Set<String>()
+    wakes: Waker? = none
+    // The plugins that may hold a tick up, with `hold_tick`: each has a load's calls and bytes in a tick too.
+    holders: Set<String> = Set<String>()
+    /// When the call between two ticks that's under way began, and how long it may go on.
+    pub span: (Instant, u64)? = none
+    /// Whether the system moves, replaces and removes no file that SQLite has open, as Windows doesn't.
+    pub locks_open: bool = false
     /// What the calls came to: kept in a recording, and taken from in a replay.
     pub tape: PlayerFileTape = PlayerFileTape {}
     /// Tests only: how long the disk takes over each call, in nanoseconds.
     pub slow_ns: u64 = 0
     /// Tests only: what each call is taken to have waited, in place of what the clock says, or 0.
     pub counted_ns: u64 = 0
+    /// Tests only: the longest one call to a database may take where nobody waits for a tick, or 0.
+    pub untimed_ns: u64 = 0
 }
 
 impl DataFolders {
     pub fn new(plugins: String, replays: bool) -> DataFolders {
-        return DataFolders { plugins: plugins.copy(), replays: replays }
+        return DataFolders { plugins: plugins.copy(), replays: replays, locks_open: os() == "windows" }
     }
 
-    /// Gives plugin `id` the folder `folder`, which `manifest.data_folder_problem` found nothing
-    /// wrong with and no other plugin has.
-    pub fn open(mut self, id: String, folder: String) { self.folders.insert(id.copy(), folder.copy()) }
+    /// Gives plugin `id` the folders `names`, which `manifest.data_folder_problem` found nothing
+    /// wrong with and no other plugin has. Where they're `named`, each path starts with one's name,
+    /// and otherwise there's one.
+    pub fn open(mut self, id: String, names: List<String>, named: bool = false) {
+        self.folders.insert(id.copy(), Folders { names: names.copy(), named: named })
+    }
+
+    /// The names of plugin `id`'s folders in small letters.
+    pub fn folded(self, id: String) -> List<String> {
+        let of = self.folders.find(id) else return []
+        return of.names.map(|n| n.to_lower_root())
+    }
+
+    /// The names of all other plugins' folders in small letters.
+    pub fn of_others(self, id: String) -> List<String> {
+        var out: List<String> = []
+        for (whose, of) in self.folders {
+            if whose != id { out.extend(of.names.map(|n| n.to_lower_root())) }
+        }
+        return out
+    }
 
     pub fn drop_plugin(mut self, id: String) {
         _ = self.folders.remove(id.copy())
         _ = self.used.remove(id.copy())
+        _ = self.outside.remove(id.copy())
         _ = self.held.remove(id.copy())
+        self.between.remove(id)
+        self.holders.remove(id)
+        self.readers.remove(id)
+        self.secret_told.remove(id)
+        if let reads = mut self.reads { reads.drop_plugin(id) }
+        if let engine = self.databases.remove(id.copy()) { engine.close_all() }
+        if let engine = self.replaced.remove(id.copy()) { engine.close_all() }
     }
+
+    /// Has plugin `id` told of between two ticks, `between_news`, when a call to one of its databases that
+    /// went on off the tick is done, or the copy of a world's file it waits for is there (D2960).
+    pub fn call_between(mut self, id: String) { self.between.insert(id.copy()) }
+
+    /// What wakes the server's loop for that.
+    pub fn wake_on(mut self, waker: Waker) {
+        self.wakes = some(waker)
+        if let reads = mut self.reads { reads.wakes = some(waker) }
+    }
+
+    /// The plugins called between two ticks that such a call is done for since this was last asked.
+    pub fn between_news(mut self) -> List<String> {
+        var out = List<String>()
+        for id in self.between {
+            var came = if let engine = self.databases.find(id) { engine.takes_news() } else { false }
+            if let reads = mut self.reads { if reads.takes_news(id) { came = true } }
+            if came { out.push(id.copy()) }
+        }
+        return out
+    }
+
+    /// Plugin `id` may hold a tick up, with `hold_tick`. What code made for Paper does in one go it does here in one tick,
+    /// so its time is its only limit, as it is while it loads.
+    pub fn may_hold(mut self, id: String) { self.holders.insert(id.copy()) }
+
+    /// Closes every plugin's databases, as the services stop.
+    pub fn close_all(mut self) {
+        for (_, engine) in self.databases { engine.close_all() }
+        for (_, engine) in self.replaced { engine.close_all() }
+        if let reads = mut self.reads { reads.close_all() }
+        // Their files are closed now, and the backup can remove them. Windows removes no open file.
+        self.copies.stop()
+        self.databases.clear()
+        self.replaced.clear()
+    }
+
+    /// Plugin `id`'s new version loads: it opens databases of its own, and the old version's wait.
+    pub fn replace_databases(mut self, id: String) {
+        // The new version doesn't know the numbers of the files the old one read.
+        if let reads = mut self.reads { reads.drop_plugin(id) }
+        if let old = self.databases.remove(id.copy()) { self.replaced.insert(id.copy(), old) }
+    }
+
+    /// Closes the old version's databases, as the new one `took_over`, or else the new version's.
+    pub fn end_replacing(mut self, id: String, took_over: bool) {
+        let old = self.replaced.remove(id.copy())
+        if took_over {
+            if let engine = old { engine.close_all() }
+            return
+        }
+        if let engine = self.databases.remove(id.copy()) { engine.close_all() }
+        if let engine = old { self.databases.insert(id.copy(), engine) }
+    }
+
+    fn engines(self) -> List<Engine> {
+        var out = List<Engine>()
+        for (_, engine) in self.databases { out.push(engine.copy()) }
+        for (_, engine) in self.replaced { out.push(engine.copy()) }
+        return out
+    }
+
+    /// Does what a backup asks of the databases that plugins have open here, or gives `ask` back, as that's
+    /// not one of them.
+    pub fn copy_database(mut self, ask: own CopyAsk) -> CopyAsk? {
+        // Another folder's plugins aren't here, and a replay has none open.
+        let ok(plugins) = real_path(self.plugins) else return some(ask)
+        if self.replays or ask.plugins != self.plugins { return some(ask) }
+        match ask.what.copy() {
+            Wanted.Copy(name, to) => {
+                // As `for_sqlite` names it.
+                let ok(real) = real_path(join(plugins, parent_of(name))) else return some(ask)
+                let file = join(real, name[parent_of(name).len() + 1..].copy())
+                if not self.engines().any(|e| e.has_open(file)) { return some(ask) }
+                self.copies.add(file, to, ask)
+            },
+            Wanted.Opened(since) => {
+                var files = List<String>()
+                if since {
+                    files = self.opened.take() ?? []
+                } else {
+                    for e in self.engines() { files.extend(e.files()) }
+                    self.opened = some([])
+                }
+                var names = List<String>()
+                for f in files {
+                    if let name = name_in(plugins, f) { names.push(name) }
+                }
+                var back = ask.back
+                back.send(CopyEnd.Opened(names))
+            },
+        }
+        return none
+    }
+
+    /// Goes on with the copies of databases for a backup, which the server's loop asks for each time round.
+    /// It gives one that takes a connection of its own.
+    pub fn copy_on(mut self) -> CopyAsk? {
+        if self.copies.idle() { return none }
+        return self.copies.turn(self.engines())
+    }
+
+    /// Whether a copy of a database goes on.
+    pub fn is_copying(self) -> bool { return not self.copies.idle() }
 
     /// Starts plugin `id`'s limits again for its load or unload, which has more calls and bytes than a
     /// tick. On a server that's ticking it's in a tick, with players waiting, and has what's left of
     /// the tick's time. Before the first tick, and as the server `stops`, it has all it takes.
     pub fn begin_load(mut self, id: String, stops: bool = false) {
-        if self.folders.contains(id.copy()) { self.used.insert(id.copy(), Used { loading: true, untimed: stops or not self.ticking }) }
+        if self.folders.contains(id.copy()) { self.used.insert(id.copy(), Used { loading: true, untimed: stops or not self.ticking, stops: stops }) }
     }
 
     /// Starts every plugin's limits again, for a tick.
@@ -900,17 +1511,81 @@ impl DataFolders {
         self.ticking = true
         self.waited_ns = if let before = self.heard_ns.take() { self.waited_ns.saturating_sub(before) } else { 0 }
         if not self.used.is_empty() { self.used.clear() }
+        if not self.outside.is_empty() { self.outside.clear() }
+        if let reads = mut self.reads {
+            reads.hand_over()
+            reads.clear_late()
+        }
+    }
+
+    /// Has plugins wait as before the first tick, till the next one begins: the server is about to tell them it has
+    /// started. It ticks before that too, as it waits for its first chunks, but nobody plays yet.
+    pub fn begin_start(mut self) {
+        self.ticking = false
+        self.used.clear()
+        self.outside.clear()
+    }
+
+    /// How long plugin `id` may still wait for what it asked outside, where it may hold a tick up for
+    /// `hold_ns` (CAL-2839).
+    pub fn outside_left_ns(self, id: String, hold_ns: u64) -> u64 {
+        let used = self.outside.get(id) ?? 0
+        return if self.ticking { hold_ns.saturating_sub(used).min(self.wait_left_ns()) } else { START_WAIT_NS.saturating_sub(used) }
+    }
+
+    /// Counts `ns` it waited for that.
+    pub fn waited_outside(mut self, id: String, ns: u64) {
+        self.outside.insert(id.copy(), (self.outside.get(id) ?? 0) + ns)
+        if self.ticking { self.waited(ns) }
+    }
+
+    /// Recording, keeps what a call that isn't one of these, but is made in between, came to.
+    pub fn record(mut self, key: String, data: List<u8>) {
+        if self.tape.recording { self.tape.kept.push(PlayerFileInput { key: key.copy(), data: data.copy() }) }
+    }
+
+    /// Replaying, what the recording's next call came to, which is to be `key`.
+    pub fn recorded(mut self, key: String) -> List<u8>? {
+        let next = self.tape.next
+        let input = if let replay = self.tape.replay { if next < replay.len() and replay[next].key == key { some(replay[next].data.copy()) } else { none } } else { none }
+        if let data = input {
+            self.tape.next += 1
+            return some(data)
+        }
+        self.differ("the replay made the call {key} out of order")
+        return none
     }
 
     /// The hang guard hears from the server now, `PluginHost.tick_heard`: what's waited from here on
     /// counts in the next tick.
     pub fn heard(mut self) { self.heard_ns = some(self.waited_ns) }
 
+    /// How much longer the call between two ticks may go on, or 0 if this is none.
+    pub fn span_left_ns(self) -> u64 {
+        let (began, most) = self.span else return 0
+        return most.saturating_sub(unsafe { Instant.now() }.nanos_since(began))
+    }
+
+    // How long a call to a database that could go on off the tick may hold the server up.
+    fn later_ns(self, plugin: String) -> u64 {
+        let left = if self.span != none { self.span_left_ns() } else { TICK_LATER_NS.saturating_sub(self.waited_ns) }
+        return if self.between.contains(plugin) { left.min(BETWEEN_LATER_NS) } else { left }
+    }
+
     /// How long this tick may still wait for plugins' files and chunks.
     pub fn wait_left_ns(self) -> u64 { return self.wait_limit_ns.saturating_sub(self.waited_ns) }
 
     /// Counts `ns` a plugin's call waited in this tick.
     pub fn waited(mut self, ns: u64) { self.waited_ns += ns }
+
+    /// How long a plugin's call may wait for a chunk or a new world now: what's left of the tick's time. Before
+    /// the first tick nobody waits for one, so each may take as long as a call to a database can (CAL-2839).
+    pub fn chunk_wait_ns(self) -> u64 { return if self.ticking { self.wait_left_ns() } else { LOAD_SQL_NS } }
+
+    /// Counts `ns` it waited for that.
+    pub fn waited_for_chunk(mut self, ns: u64) {
+        if self.ticking { self.waited(ns) }
+    }
 
     /// Keeps changes in memory from now on, till `release` or `forget`.
     pub fn hold(mut self) { self.holding = true }
@@ -921,11 +1596,12 @@ impl DataFolders {
         self.holding = false
         var problems = List<(String, String)>()
         while let (id, held) = self.held.pop_first() {
-            let folder = self.folders.find(id) else continue
+            if not self.folders.contains(id) { continue }
+            let of = self.folders[id].copy()
             // A replay's changes were never anywhere but in the recording.
             if self.replays { continue }
-            var view = View { root: join(self.plugins, folder), held: some(held) }
-            for f in view.settle() { problems.push((id.copy(), "a change to the data folder was lost: {escaped(said(folder, f))}")) }
+            var view = View { root: of.root(self.plugins), named: of.named, held: some(held) }
+            for f in view.settle() { problems.push((id.copy(), "a change to the data folder was lost: {escaped(of.said(f))}")) }
         }
         return problems
     }
@@ -940,38 +1616,228 @@ impl DataFolders {
     /// to.
     pub fn run(mut self, plugin: String, ask: Ask) -> Answer {
         if not self.folders.contains(plugin) { return Answer { status: STATUS_UNSUPPORTED } }
-        let folder = self.folders[plugin].copy()
-        if let f = ask.refused() { return Answer { status: f.status, why: said(folder, f) } }
-        if self.tape.replay != none { return self.replayed(ask.key(plugin), ask.digest()) }
+        let of = self.folders[plugin].copy()
+        if let f = ask.refused(of) { return Answer { status: f.status, why: said_of(ask, of, f) } }
+        if self.tape.replay != none {
+            if let Ask.WorldRead(_, _, _, _) = ask { return self.read_again(ask.key(plugin)) }
+            return self.replayed(ask.key(plugin), ask.digest())
+        }
         if self.replays { return Answer { status: STATUS_IO_ERROR, why: String("the recording has no data folder calls") } }
-        let answer = self.live(plugin, folder, ask)
-        if self.tape.recording { self.tape.kept.push(PlayerFileInput { key: ask.key(plugin), data: encode(answer, ask.digest()) }) }
+        if let path = ask.about() { self.note_other(plugin, of, path) }
+        let answer = self.live(plugin, of, ask)
+        if self.tape.recording {
+            // What's in a world's files isn't for whoever gets the recording, and would make it as large as the world.
+            let kept = if let Ask.WorldRead(_, _, _, _) = ask { encode(answer.without_data(), xxh32(answer.data, 0)) } else { encode(answer, ask.digest()) }
+            self.tape.kept.push(PlayerFileInput { key: ask.key(plugin), data: kept })
+        }
         return answer
     }
 
-    fn live(mut self, plugin: String, folder: String, ask: Ask) -> Answer {
+    // On a replay, a read of a world's file: what it came to where that was no bytes. A recording has only how many there
+    // were and their checksum.
+    fn read_again(mut self, key: String) -> Answer {
+        let data = self.recorded(key) else return Answer { status: STATUS_IO_ERROR, why: String("the recording has no such call") }
+        let ok((answer, sum)) = decode(data) else return Answer { status: STATUS_IO_ERROR, why: String("the recording's call can't be read") }
+        if answer.status != STATUS_OK or answer.data.is_empty() { return answer }
+        let why = "a plugin read {String.from_utf8(answer.data) ?? "?"} bytes of a world's file here, checksum {sum:08x}, and a recording doesn't keep what's in worlds' files. So this replay can't go on as the server did"
+        self.differ(why.copy())
+        return Answer { status: STATUS_IO_ERROR, why: why }
+    }
+
+    /// Has the copies of worlds' files that plugins read in `folder`.
+    pub fn keep_copies_in(mut self, folder: String) {
+        var reads = WorldReads.new(folder)
+        reads.wakes = self.wakes
+        self.reads = some(reads)
+    }
+
+    /// Whether plugin `id` may read worlds' files.
+    pub fn may_read_worlds(mut self, id: String, on: bool) {
+        if on { self.readers.insert(id.copy()) } else { self.readers.remove(id) }
+    }
+
+    /// Whether any plugin may.
+    pub fn has_world_readers(self) -> bool { return not self.readers.is_empty() }
+
+    // Opens the file `path` of the server's world folder for `plugin`, and gives its number.
+    fn open_world_file(mut self, plugin: String, path: String) -> Answer ! Failure {
+        if not self.readers.contains(plugin) { fail denied(path, String("the plugin doesn't have world_files")) }
+        let view = self.world_view(plugin)
+        match try view.look(path) {
+            Look.File(_, _, _) => {},
+            Look.Folder(_) => fail broken(path, String("a folder")),
+            Look.Missing => {
+                if is_secret(path) and view.is_on_disk(path) { fail denied(path, String(SECRET_KEPT)) }
+                fail missing(path)
+            },
+        }
+        let root = self.world.copy() else fail missing(path)
+        var source = Source.Free
+        for w in self.writers { if let its = w.source_of(path) { source = its } }
+        let reads = mut self.reads else fail Failure { status: STATUS_UNSUPPORTED, path: path.copy(), why: String("this server copies no files for plugins") }
+        return match reads.open_file(plugin, path, join(root, path), source, unsafe { cx_in_plugin() } != 0) {
+            ok(number) => Answer { status: i32.wrap(number) },
+            err(e) => fail Failure { status: e.status, path: path.copy(), why: e.why.copy() },
+        }
+    }
+
+    fn read_world_file(mut self, plugin: String, file: u32, from: u64, length: u32, room: u64, wait_ns: u64) -> Answer ! Failure {
+        if usize(length) > MAX_FILE { fail Failure { status: STATUS_BAD_ARGUMENT, path: String(), why: "at most {MAX_FILE / 1048576} MiB at a time" } }
+        if u64(length) > room { fail spent(String()) }
+        let reads = mut self.reads else fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such file is open") }
+        return match reads.read(plugin, file, from, usize(length), wait_ns, unsafe { cx_in_plugin() } != 0) {
+            ok(bytes) => Answer { data: bytes },
+            err(e) => fail Failure { status: e.status, path: String(), why: e.why.copy() },
+        }
+    }
+
+    /// What there is to say in the log since this last asked, by the plugin's ID.
+    pub fn take_notes(mut self) -> List<(String, String)> {
+        if self.notes.is_empty() { return [] }
+        let all = self.notes.copy()
+        self.notes.clear()
+        return all
+    }
+
+    // Notes once that `plugin` asks for another's folder, if that has something in it and the plugin's own
+    // in its place has nothing (D2925). It doesn't say what.
+    fn note_other(mut self, plugin: String, of: Folders, path: String) {
+        // Which of its folders it's in, and where there.
+        let (home, below) = if of.named { path.split_once("/") ?? (path.copy(), String()) } else { (of.names[0].copy(), path.copy()) }
+        let rest = below.trim_prefix("{OTHERS}/")
+        if rest.is_empty() or rest.len() == below.len() { return }
+        let name = rest[..rest.find("/") ?? rest.len()].copy()
+        let key = "{plugin}/{name}"
+        if self.asked_for.contains(key) { return }
+        self.asked_for.insert(key)
+        let has_some = |at: String| if let ok(names) = list(at) { not names.is_empty() } else { false }
+        let place = "{home}/{OTHERS}/{name}"
+        if not has_some(join(self.plugins, name)) or has_some(join(self.plugins, place)) { return }
+        self.notes.push((plugin.copy(), escaped("looked for plugins/{name}, which is out of its reach. It has plugins/{place} in place of that folder, so copy there what it should find")))
+    }
+
+    fn live(mut self, plugin: String, of: Folders, ask: Ask) -> Answer {
         var used = self.used.get(plugin) ?? Used {}
-        let calls = if used.loading { LOAD_CALLS } else { TICK_CALLS }
-        let bytes = if used.loading { LOAD_BYTES } else { TICK_BYTES }
+        let has_more = used.loading or self.holders.contains(plugin)
+        let calls = if has_more { LOAD_CALLS } else { TICK_CALLS }
+        let bytes = if has_more { LOAD_BYTES } else { TICK_BYTES }
         let room = bytes.saturating_sub(used.bytes)
-        if used.calls >= calls or u64(ask.written()) > room or (not used.untimed and self.wait_left_ns() == 0) {
-            return Answer { status: STATUS_BUDGET_EXCEEDED, why: said(folder, spent(String())) }
+        // Before the first tick and after the last nobody waits, and as a version loads it's all in its way.
+        // In a native plugin's call Calx starts no thread and takes no queue made outside it, so there it's all done here.
+        let here = used.untimed or used.loading or self.holding or unsafe { cx_in_plugin() } != 0
+        let is_late = not used.untimed and self.wait_left_ns() == 0
+        if (used.calls >= calls and ask.counted()) or u64(ask.written()) > room or (is_late and not self.is_moment(plugin, ask, not here)) {
+            return Answer { status: STATUS_BUDGET_EXCEEDED, why: of.said(spent(String())) }
         }
         let began = unsafe { Instant.now() }
-        var view = View { root: join(self.plugins, folder) }
+        var view = View { root: of.root(self.plugins), named: of.named }
         if self.holding { view.held = some(self.held.remove(plugin.copy()) ?? Held {}) }
         if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
-        let answer = match act(mut view, ask, room) {
+        let most = if self.untimed_ns != 0 { self.untimed_ns } else if used.stops { STOP_SQL_NS } else { LOAD_SQL_NS }
+        let time = if used.untimed { most } else if is_late { MOMENT_NS } else { self.wait_left_ns() }
+        let holds: u64? = if here { none } else { some(self.later_ns(plugin)) }
+        let answer = match self.act(plugin, mut view, ask, room, time, holds) {
             ok(a) => a,
-            err(f) => Answer { status: f.status, why: said(folder, f) },
+            err(f) => Answer { status: f.status, why: said_of(ask, of, f) },
         }
         if let held = view.held.take() { self.held.insert(plugin.copy(), held) }
-        used.calls += 1
+        if ask.counted() { used.calls += 1 }
         used.bytes += u64(ask.written() + answer.data.len())
         let took = if self.counted_ns != 0 { self.counted_ns } else { unsafe { Instant.now() }.nanos_since(began) }
         if not used.untimed { self.waited(took) }
         self.used.insert(plugin.copy(), used)
         return answer
+    }
+
+    fn world_view(self, plugin: String) -> WorldView {
+        return WorldView { root: self.world.copy(), open: self.open_worlds.map(|id| "dimensions/{id.replace(":", "/")}"), whole: self.readers.contains(plugin) }
+    }
+
+    // Says once to the server's owner that the world's secret is left out of what `plugin` sees.
+    fn note_secret(mut self, plugin: String, folder: String) {
+        if not self.readers.contains(plugin) or not folder.ends_with(SECRET_FOLDER) or self.secret_told.contains(plugin) { return }
+        if not self.world_view(plugin).is_on_disk("{folder}/{SECRET_FILE}") { return }
+        self.secret_told.insert(plugin.copy())
+        self.notes.push((plugin.copy(), "reads the files of worlds, but isn't shown {folder}/{SECRET_FILE}: {SECRET_KEPT}. Keep a copy of it yourself with any backup this plugin makes"))
+    }
+
+    fn is_moment(self, plugin: String, ask: Ask, may: bool) -> bool {
+        if let Ask.Sql(sql) = ask {
+            if let engine = self.databases.find(plugin) { return engine.is_moment(sql, may) }
+        }
+        return false
+    }
+
+    fn act(mut self, plugin: String, view: mut View, ask: Ask, room: u64, time_ns: u64, holds_ns: u64?) -> Answer ! Failure {
+        match ask {
+            Ask.Read(path) => return Answer { data: try view.read(path, room) },
+            Ask.Write(path, data) => try view.write(path, data),
+            Ask.Append(path, data) => try view.append(path, data),
+            Ask.Stat(path) => return Answer { stat: some(try view.stat(path)) },
+            Ask.List(path) => return Answer { data: (try view.names(path)).join("\u{0}").to_bytes() },
+            Ask.Make(path) => return Answer { status: if try view.make(path) { 1 } else { 0 } },
+            Ask.Remove(path) => try view.remove(path),
+            Ask.Rename(from, to) => try view.rename(from, to),
+            Ask.Space(path) => return Answer { data: try view.space(path) },
+            Ask.SetModified(path, ms) => try view.set_modified(path, ms),
+            Ask.WorldStat(path) => return Answer { stat: some(try self.world_view(plugin).stat(path)) },
+            Ask.WorldList(path) => {
+                self.note_secret(plugin, path)
+                return Answer { data: (try self.world_view(plugin).names(path)).join("\u{0}").to_bytes() }
+            },
+            Ask.WorldOpen(path) => return try self.open_world_file(plugin, path),
+            Ask.WorldRead(file, from, length, waits) => return try self.read_world_file(plugin, file, from, length, room, if waits { time_ns } else { 0 }),
+            Ask.WorldClose(file) => return Answer { status: if let reads = mut self.reads { reads.close(plugin, file) } else { STATUS_BAD_HANDLE } },
+            Ask.Sql(sql) => return try self.sql(plugin, mut view, sql, unsafe { cx_clock_ns() } + time_ns, holds_ns),
+        }
+        return Answer {}
+    }
+
+    fn sql(mut self, plugin: String, view: mut View, ask: SqlAsk, deadline: u64, holds_ns: u64?) -> Answer ! Failure {
+        var file: String? = none
+        if let path = ask.path() {
+            if let used = self.kept_open(plugin, view, path) { fail broken(used, String("the version that's running has it open")) }
+            file = some(try view.database(path))
+        }
+        if not self.databases.contains(plugin) { self.databases.insert(plugin.copy(), Engine {}) }
+        // Before it's open, as a backup may ask right after.
+        if let since = mut self.opened {
+            if let f = file {
+                if not since.contains(f) { since.push(f.copy()) }
+            }
+        }
+        let engine = mut self.databases.find(plugin) else return Answer { status: STATUS_BAD_HANDLE }
+        if let w = self.wakes {
+            if self.between.contains(plugin) { engine.wake_on(w) }
+        }
+        return match engine.answer(ask, file, os() != "windows", deadline, holds_ns) {
+            ok(reply) => Answer { data: reply },
+            err(Trouble.NoDatabase) => fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such database is open") },
+            err(Trouble.NoStatement) => fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such statement") },
+            err(Trouble.NoCall) => fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such call goes on off the tick") },
+            err(Trouble.TooMany(why)) => fail Failure { status: STATUS_BUDGET_EXCEEDED, path: String(), why: why.copy() },
+            err(Trouble.Malformed) => fail Failure { status: STATUS_BAD_ARGUMENT, path: String(), why: String("the values of a statement don't read") },
+        }
+    }
+
+    // The file that has to change before SQLite opens the one at `path`, and can't as the version that's
+    // being replaced has it open. Nothing's changed yet, so that version goes on as it was if this one's
+    // given up.
+    fn kept_open(self, plugin: String, view: View, path: String) -> String? {
+        if not self.locks_open { return none }
+        let old = self.replaced.find(plugin) else return none
+        for at in view.put_first(path) {
+            var of = at.copy()
+            for end in BESIDE {
+                if at.ends_with(end) { of = at[..at.len() - end.len()].copy() }
+            }
+            for name in [at.copy(), of] {
+                if let ok(file) = view.for_sqlite(name) {
+                    if old.has_open(file) { return some(at.copy()) }
+                }
+            }
+        }
+        return none
     }
 
     // The next call of the recording, which is to be this one.
@@ -1003,22 +1869,12 @@ impl DataFolders {
     }
 }
 
-fn said(folder: String, f: Failure) -> String {
-    return if f.path.is_empty() { "plugins/{folder}: {f.why}" } else { "plugins/{folder}/{f.path}: {f.why}" }
-}
-
-fn act(view: mut View, ask: Ask, room: u64) -> Answer ! Failure {
-    match ask {
-        Ask.Read(path) => return Answer { data: try view.read(path, room) },
-        Ask.Write(path, data) => try view.write(path, data),
-        Ask.Append(path, data) => try view.append(path, data),
-        Ask.Stat(path) => return Answer { stat: some(try view.stat(path)) },
-        Ask.List(path) => return Answer { data: (try view.names(path)).join("\u{0}").to_bytes() },
-        Ask.Make(path) => return Answer { status: if try view.make(path) { 1 } else { 0 } },
-        Ask.Remove(path) => try view.remove(path),
-        Ask.Rename(from, to) => try view.rename(from, to),
-    }
-    return Answer {}
+// The path of `file` in the folder `plugins`, with `/` between its names. None for one that's elsewhere.
+fn name_in(plugins: String, file: String) -> String? {
+    let rest = file.trim_prefix(plugins)
+    if rest.len() == file.len() or rest.len() < 2 { return none }
+    let path = if os() == "windows" { rest.replace("\\", "/") } else { rest.copy() }
+    return if path.starts_with("/") { some(path[1..].copy()) } else { none }
 }
 
 // --- the recording ----------------------------------------------------------------------------------
