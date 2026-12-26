@@ -461,7 +461,7 @@ Ge `progression.Track` en stabil nyckel och stigande kumulativa trösklar för s
 
 `"projectile_launch"` utlöses innan en spelare skjuter en pil, avfyrar en raket med armborst, kastar en dryck, en enderpärla, en snöboll, en isboll, ett ägg, en erfarenhetsflaska eller en vindladdning, eller kastar ut en fiskekrok. Du kan avbryta varje skott för sig. Då skapas ingen projektil i världen och förtrollningseffekterna som annars skulle aktiveras då uteblir. Användningen räknas fortfarande, inklusive förbrukning av föremålet och slitage på vapnet.
 
-`shooter` är spelarens entitetshandtag. Handtaget `projectile` har ingen ögonblicksbild förrän entiteten kommer in i världen. En fiskekrok har inget `item`. Endast `velocity` kan ändras, i block per tick. Kastade treuddar, skott från varelser, automater, raketer som används för hand, frammaning, överföring och inläsning av entiteter utlöser inte händelsen.
+`shooter` är spelarens entitetshandtag. Handtaget `projectile` har ingen ögonblicksbild förrän entiteten kommer in i världen. En fiskekrok har inget `item`. Endast `velocity` kan ändras, i block per tick, varje del från -10 till 10. Kastade treuddar, enderögon, skott från varelser, automater, raketer som används för hand, frammaning, överföring och inläsning av entiteter utlöser inte händelsen.
 
 De vanliga tidsbudgetarna för klienter gäller. Om en budget tar slut och en hanterare som kunde ha avbrutit skottet hoppas över kan servern stoppa skottet. Användningen av föremålet räknas fortfarande. Under den här händelsen returnerar `inventory_set` värdet `STATUS_CONFLICT` för inventariet som tillhör spelaren i händelsen. Schemalägg ändringar i inventariet till efter att åtgärden har slutförts.
 

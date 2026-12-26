@@ -461,7 +461,7 @@ For a saved player track, give `progression.Track` a stable key and increasing c
 
 `"projectile_launch"` fires before a player launches an arrow, crossbow rocket, thrown potion, ender pearl, snowball, ice ball, egg, experience bottle, wind charge or fishing hook. You can cancel each shot separately. Cancelling prevents the projectile from spawning and skips enchantment effects that run on spawn. The item use still counts, including item consumption and weapon wear.
 
-`shooter` is the player’s entity handle. The `projectile` handle has no snapshot until the entity enters the world. A fishing hook has no `item`. Only `velocity` can change, in blocks per tick. Thrown tridents, mob shots, dispensers, rockets used by hand, summons, transfers and loads do not fire this event.
+`shooter` is the player’s entity handle. The `projectile` handle has no snapshot until the entity enters the world. A fishing hook has no `item`. Only `velocity` can change, in blocks per tick, each part from -10 to 10. Thrown tridents, eyes of ender, mob shots, dispensers, rockets used by hand, summons, transfers and loads do not fire this event.
 
 The usual client budgets apply. If a budget runs out and a handler that could cancel the shot is skipped, the server can block the launch. The item use still counts. During this event, `inventory_set` on the event player’s inventory returns `STATUS_CONFLICT`. Schedule inventory changes for after the action.
 

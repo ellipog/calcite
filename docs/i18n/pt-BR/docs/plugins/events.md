@@ -461,7 +461,7 @@ Para salvar o progresso, configure `progression.Track` com uma chave estável e 
 
 `"projectile_launch"` é disparado antes de um jogador lançar uma flecha, um foguete com uma besta, uma poção arremessável, uma pérola do End, uma bola de neve, uma bola de gelo, um ovo, um frasco de experiência, uma carga de vento ou um anzol. Você pode cancelar cada disparo separadamente. O cancelamento impede que o projétil apareça e evita os efeitos de encantamentos ativados nesse momento. O uso do item ainda conta, inclusive o consumo do item e o desgaste da arma.
 
-`shooter` é o handle do jogador como entidade. O handle `projectile` só tem um instantâneo quando a entidade entra no mundo. O anzol não tem `item`. Só é possível alterar `velocity`, em blocos por tick. Tridentes arremessados, disparos de criaturas, ejetores, foguetes usados à mão, invocações, transferências e carregamentos de entidades não disparam o evento.
+`shooter` é o handle do jogador como entidade. O handle `projectile` só tem um instantâneo quando a entidade entra no mundo. O anzol não tem `item`. Só é possível alterar `velocity`, em blocos por tick, com cada componente de -10 a 10. Tridentes arremessados, olhos de ender, disparos de criaturas, ejetores, foguetes usados à mão, invocações, transferências e carregamentos de entidades não disparam o evento.
 
 Valem os limites de tempo habituais por cliente. Se o tempo se esgotar e um manipulador que poderia cancelar o disparo for ignorado, o servidor pode impedir o lançamento. O uso do item ainda conta. Durante este evento, `inventory_set` retorna `STATUS_CONFLICT` para o inventário do jogador do evento. Agende as alterações no inventário para depois da ação.
 

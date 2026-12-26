@@ -461,7 +461,7 @@ Bruk `progression.Track` med en stabil nøkkel og stigende kumulative grenser fo
 
 `"projectile_launch"` utløses før en spiller skyter en pil, avfyrer en rakett med armbrøst, kaster en trylledrikk, en enderperle, en snøball, en iskule, et egg, en erfaringsflaske eller en vindkule, eller kaster ut en fiskekrok. Du kan avbryte hvert skudd for seg. Da dukker ikke prosjektilet opp, og fortryllelsene som ellers ville virket i det øyeblikket, aktiveres ikke. Bruken av gjenstanden teller fortsatt, inkludert forbruk av gjenstanden og slitasje på våpenet.
 
-`shooter` er spillerens entitetshåndtak. Håndtaket `projectile` har ikke noe øyeblikksbilde før entiteten kommer inn i verdenen. En fiskekrok har ikke `item`. Bare `velocity` kan endres, målt i blokker per tick. Kastede treforker, skudd fra skapninger, dispensere, raketter brukt for hånd, tilkalling, overføring og innlasting av entiteter utløser ikke hendelsen.
+`shooter` er spillerens entitetshåndtak. Håndtaket `projectile` har ikke noe øyeblikksbilde før entiteten kommer inn i verdenen. En fiskekrok har ikke `item`. Bare `velocity` kan endres, målt i blokker per tick, hver del fra -10 til 10. Kastede treforker, enderøyne, skudd fra skapninger, dispensere, raketter brukt for hånd, tilkalling, overføring og innlasting av entiteter utløser ikke hendelsen.
 
 De vanlige tidsbudsjettene for klienter gjelder. Hvis et budsjett er brukt opp og en behandler som kunne avbrutt skuddet, blir hoppet over, kan serveren stoppe skuddet. Bruken av gjenstanden teller fortsatt. Under denne hendelsen returnerer `inventory_set` verdien `STATUS_CONFLICT` for inventaret til spilleren i hendelsen. Planlegg endringer i inventaret til etter at handlingen er fullført.
 
