@@ -274,6 +274,24 @@ Calcite keeps a copy of each pack that the game's port serves, in `cache/plugins
 - **Restarts:** With `crash-keep-players` on, a download goes on through a hot restart. Without it the download is cut, and the player has to start it again.
 - **Access:** The game's port sends packs over plain HTTP, and anyone who has a pack's address can download it.
 
+### Plugin web pages
+
+Plugins with the `web` capability can have web pages, such as a map, at the address players join by: `http://play.example.com:25565`. The pages are on the game's own port, so there's no other port to open. For plugin authors, see [Web pages](../plugins/web-pages.md).
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `plugin-web` | `true` | Whether plugins can have web pages |
+| `plugin-web-url` | empty | Where browsers find the pages, for when they can't use the address players join by. The links plugins give start with it. If it has a path, whatever passes the requests on has to take the path off |
+| `plugin-web-bind` | empty | An address and port of its own for the pages, such as `0.0.0.0:8100`. While this is empty, they're on the game's port. If only this machine reaches the address, set `plugin-web-url` too |
+| `plugin-web-connections-per-address` | `32` | How many connections one public IP address can have to the pages at once. `0` means no limit |
+
+- **HTTPS:** The pages come over plain HTTP, so anyone on the way can read them, sign-ins included. For HTTPS, put a web server such as Caddy or nginx in front. Have it pass requests on to the game's port or to `plugin-web-bind`, with the `Host` header unchanged, and set `plugin-web-url` to its `https://` address. All visitors then seem to come from the web server.
+- **Velocity:** Browsers can't reach the pages through the proxy. Set `plugin-web-url` to an address that reaches this server directly, or a web server that passes requests on to it.
+- **Safety:** A plugin with `web` picks a program on this machine that visitors can then reach. With `require-trusted-plugins=true`, only plugins in `trusted-plugins` and those you grant it to get it.
+- **Load:** The pages have a thread of their own, so visitors don't slow the game down, but they share the server's bandwidth. All pages together have at most 1,000 connections and 64 MiB of memory for what waits to be sent. On Linux and macOS each connection takes two file descriptors. Calcite raises its own limit for them, but there's room for fewer connections where `ulimit -Hn` is below 2,512.
+- **Restarts:** With `crash-keep-players` on, the pages stay up through a crash and a hot restart, on Linux and macOS. Without it, open pages are cut, and browsers have to connect again.
+- **Windows:** Pages on the game's port can be held up by a tick that takes long. With `plugin-web-bind` they aren't.
+
 ### The plugin directory
 
 `update --plugins` fetches a signed key list and index from a plugin directory. It updates installed `.calcite` bundles known to that index to newer approved releases, even if the server binary is current. It verifies the exact approved ID, version, and SHA-256 before installing. `--force` does not bypass approval. An installed release the directory has withdrawn since is reported, and left in place. A plugin that's running is reloaded live where it can be, and otherwise its old version runs until the next restart. The server restarts by itself only when Calcite is updated too. Scheduled updates never install plugins. [`/plugin`](installing-plugins.md) installs only from the official directory.

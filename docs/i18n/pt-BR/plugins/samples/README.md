@@ -42,6 +42,12 @@ O Pack links publica pacotes de recursos e dá aos jogadores links para baixá-l
 
 Compile [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) em `packlink/` com `calx build --plugin packlink.calx` ou `calx build --target wasm32 packlink.calx`. Instale o binário ao lado de [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Coloque zips prontos, ou pastas com um `pack.mcmeta`, em `plugins/packlink/files/`, e escreva os nomes em `plugins/packlink/config.toml`, por exemplo `packs = ["blocks.zip", "sounds"]`. Os jogadores baixam pela própria porta do jogo. Veja [Pacotes de recursos](../../docs/plugins/resource-packs.md).
 
+## Web link {#web-link}
+
+O Web link coloca as páginas de um programa desta máquina no endereço pelo qual os jogadores entram e dá a eles um link. `/web` mostra o link, e um clique o abre no navegador. O comando usa `weblink.use`.
+
+Compile [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) em `weblink/` com `calx build --plugin weblink.calx` ou `calx build --target wasm32 weblink.calx`. Instale o binário ao lado de [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). Em `plugins/weblink/config.toml`, defina `path`, por exemplo `"/"`, e o endereço do programa em `address`, por exemplo `"127.0.0.1:8000"`. Com `require-trusted-plugins=true`, é preciso conceder `web` a ele. Veja [Páginas web](../../docs/plugins/web-pages.md).
+
 ## Demonstração para clientes com mods {#modded-client-showcase}
 
 Compile [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) em `modded_showcase/` com `calx build --plugin modded_showcase.calx` ou `calx build --target wasm32 modded_showcase.calx`. Instale o binário ao lado de [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Ele precisa de concessões para `registries` e `modded_clients`, em `[plugins.modded_showcase]` no arquivo `plugins/capabilities.toml`.

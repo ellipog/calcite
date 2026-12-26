@@ -274,6 +274,24 @@ O Calcite guarda em `cache/plugins/packs/` uma cópia de cada pacote servido pel
 - **Reinícios:** Com `crash-keep-players` ativado, um download continua durante um reinício sem queda. Sem ele, o download é cortado e o jogador precisa começar de novo.
 - **Acesso:** A porta do jogo envia os pacotes por HTTP sem criptografia, e quem tiver o endereço de um pacote pode baixá-lo.
 
+### Páginas web de plugins {#plugin-web-pages}
+
+Plugins com a capacidade `web` podem ter páginas web, como um mapa, no endereço pelo qual os jogadores entram: `http://play.example.com:25565`. As páginas ficam na própria porta do jogo, então não é preciso abrir outra. Se você cria plugins, veja [Páginas web](../plugins/web-pages.md).
+
+| Configuração | Padrão | O que define |
+| --- | --- | --- |
+| `plugin-web` | `true` | Se os plugins podem ter páginas web |
+| `plugin-web-url` | vazio | Onde os navegadores encontram as páginas, para quando não podem usar o endereço pelo qual os jogadores entram. Os links que os plugins dão começam com ele. Se tiver um caminho, quem repassa as solicitações precisa retirá-lo |
+| `plugin-web-bind` | vazio | Endereço e porta próprios para as páginas, como `0.0.0.0:8100`. Se estiver vazio, elas ficam na porta do jogo. Se só esta máquina alcança o endereço, configure também `plugin-web-url` |
+| `plugin-web-connections-per-address` | `32` | Quantas conexões às páginas um mesmo IP público pode ter ao mesmo tempo. `0` significa sem limite |
+
+- **HTTPS:** As páginas são enviadas por HTTP sem criptografia, então qualquer um no caminho pode lê-las, inclusive os logins. Para ter HTTPS, coloque na frente um servidor web como Caddy ou nginx. Faça com que ele repasse as solicitações à porta do jogo ou a `plugin-web-bind` sem mudar o cabeçalho `Host`, e coloque o endereço `https://` dele em `plugin-web-url`. Todos os visitantes passam então a parecer vir do servidor web.
+- **Velocity:** Os navegadores não alcançam as páginas pelo proxy. Defina em `plugin-web-url` um endereço que chegue direto a este servidor, ou um servidor web que repasse as solicitações a ele.
+- **Segurança:** Um plugin com `web` escolhe um programa desta máquina que os visitantes passam a alcançar. Com `require-trusted-plugins=true`, só a recebem os plugins em `trusted-plugins` e os que você autorizar.
+- **Carga:** As páginas têm uma thread própria, então os visitantes não deixam o jogo lento, mas dividem a banda do servidor. Todas juntas têm no máximo 1.000 conexões e 64 MiB de memória para o que espera envio. No Linux e no macOS, cada conexão usa dois descritores de arquivo. O Calcite aumenta o próprio limite para eles, mas cabem menos conexões se `ulimit -Hn` for menor que 2.512.
+- **Reinícios:** Com `crash-keep-players` ativado, as páginas continuam no ar durante uma falha e um reinício a quente no Linux e no macOS. Sem ele, as páginas abertas são cortadas, e os navegadores precisam se conectar de novo.
+- **Windows:** As páginas na porta do jogo podem ter de esperar um tick demorado. Com `plugin-web-bind`, não.
+
 ### O diretório de plugins {#the-plugin-directory}
 
 `update --plugins` baixa uma lista de chaves e um índice assinados de um diretório de plugins. Ele atualiza os pacotes `.calcite` instalados que constam nesse índice para versões posteriores aprovadas, mesmo quando o binário do servidor já está atualizado. Antes de instalar, verifica o ID, a versão e o SHA-256 exatos que foram aprovados. `--force` não pula a aprovação. Se o diretório retirou depois uma versão instalada, ele avisa e a deixa como está. Um plugin em execução é recarregado na hora quando dá; senão, a versão antiga continua até o próximo reinício. O servidor só reinicia sozinho quando o Calcite também é atualizado. Atualizações agendadas não instalam plugins. [`/plugin`](installing-plugins.md) só instala do diretório oficial.

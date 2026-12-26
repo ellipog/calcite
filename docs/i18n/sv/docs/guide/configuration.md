@@ -274,6 +274,24 @@ Calcite har en kopia av varje paket som delas från spelets port, i `cache/plugi
 - **Omstarter:** När `crash-keep-players` är på fortsätter en nedladdning genom en hot restart. Annars bryts den, och spelaren måste börja om.
 - **Åtkomst:** Spelets port skickar paketen över HTTP utan kryptering, och alla som har adressen till ett paket kan ladda ner det.
 
+### Webbsidor från pluginer {#plugin-web-pages}
+
+Pluginer med behörigheten `web` kan ha webbsidor, till exempel en karta, på adressen som spelarna ansluter till: `http://play.example.com:25565`. Sidorna finns på spelets egen port, så du behöver inte öppna någon annan. Gör du pluginer, se [Webbsidor](../plugins/web-pages.md).
+
+| Inställning | Standard | Vad den styr |
+| --- | --- | --- |
+| `plugin-web` | `true` | Om pluginer får ha webbsidor |
+| `plugin-web-url` | tom | Var webbläsare hittar sidorna. Använd den när de inte kan använda adressen som spelarna ansluter till. Länkarna som pluginer ger börjar med den. Har den en sökväg måste det som skickar vidare förfrågningarna ta bort sökvägen |
+| `plugin-web-bind` | tom | En egen adress och port för sidorna, till exempel `0.0.0.0:8100`. Är den tom finns sidorna på spelets port. Om bara den här maskinen når adressen måste du också sätta `plugin-web-url` |
+| `plugin-web-connections-per-address` | `32` | Hur många anslutningar en offentlig IP-adress får ha till sidorna samtidigt. `0` betyder ingen gräns |
+
+- **HTTPS:** Sidorna skickas över HTTP utan kryptering, så alla på vägen kan läsa dem, även inloggningar. Vill du ha HTTPS ställer du en webbserver som Caddy eller nginx framför. Låt den skicka vidare förfrågningarna till spelets port eller till `plugin-web-bind`, med `Host`-headern oförändrad, och sätt `plugin-web-url` till dess `https://`-adress. Då ser alla besökare ut att komma från webbservern.
+- **Velocity:** Webbläsare når inte sidorna genom proxyn. Sätt `plugin-web-url` till en adress som går direkt till den här servern, eller till en webbserver som skickar vidare förfrågningarna till den.
+- **Säkerhet:** En plugin med `web` väljer ett program på den här maskinen som besökare då kan nå. Med `require-trusted-plugins=true` får bara pluginer i `trusted-plugins`, och de som du ger behörigheten, göra det.
+- **Belastning:** Sidorna har en egen tråd, så besökare gör inte spelet långsammare, men de delar serverns bandbredd. Alla sidor har tillsammans högst 1000 anslutningar och 64 MiB minne för det som väntar på att skickas. På Linux och macOS använder varje anslutning två filbeskrivare. Calcite höjer sin egen gräns för dem, men det får plats färre anslutningar där `ulimit -Hn` är under 2512.
+- **Omstart:** När `crash-keep-players` är på är sidorna uppe genom en krasch och en hot restart på Linux och macOS. Annars bryts öppna sidor, och webbläsarna måste ansluta igen.
+- **Windows:** Sidor på spelets port kan få vänta på ett tick som tar lång tid. Med `plugin-web-bind` slipper de det.
+
 ### Pluginkatalogen {#the-plugin-directory}
 
 `update --plugins` hämtar en signerad nyckellista och ett index från en pluginkatalog. Den uppdaterar installerade `.calcite`-paket som indexet känner till till nyare godkända versioner, även om serverns körbara fil är aktuell. Den kontrollerar exakt godkänt id, version och SHA-256 innan den installerar. `--force` går inte förbi godkännandet. En installerad version som katalogen har dragit tillbaka sedan dess rapporteras och lämnas kvar. En plugin som körs läses in på nytt direkt där det går, annars körs den gamla versionen till nästa omstart. Servern startar bara om av sig själv när Calcite också uppdateras. Schemalagda uppdateringar installerar aldrig pluginer. [`/plugin`](installing-plugins.md) installerar bara från den officiella katalogen.
