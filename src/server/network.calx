@@ -33,7 +33,7 @@ import nbt.snbt.{from_units, parse as parse_snbt, parse_compound, units_of}
 import java.character.{is_blank}
 import nbt.path.{NbtPath, PathFailure, compare_nbt, parse as parse_path, too_deep}
 import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
-import nbt.tag.{Accounter, Tag, flight_duration, merge_compound, read_any}
+import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
 import protocol.codec.{Decoder, Encoder, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
@@ -114663,7 +114663,7 @@ impl Network {
         var sets = List<(i32, Tag?)>()
         for s in asked {
             if let want = s.expect {
-                let wanted = tag_of(want)
+                let wanted = tag_of(want, s.slot)
                 if not want.is_empty() and wanted == none {
                     self.levels[d].edits.jobs[i].failed += 1
                     continue
@@ -114673,12 +114673,15 @@ impl Network {
                     continue
                 }
             }
-            let given = tag_of(s.stack)
+            let given = tag_of(s.stack, s.slot)
             // What undoes it holds both stacks.
-            let long = self.levels[d].edits.jobs[i].keep and s.stack.len() + tag_bytes(slot_stack(before, s.slot)).len() > MAX_UNDO_ROW - 4096
+            let old = slot_stack(before, s.slot)
+            let bytes = tag_bytes(old)
+            let lost = old != none and bytes.is_empty()
+            let long = self.levels[d].edits.jobs[i].keep and s.stack.len() + bytes.len() > MAX_UNDO_ROW - 4096
             // Loot is rolled as the container is next opened, and takes the place of all it holds.
             let fills = if let Tag.Compound(fields) = given.copy() ?? Tag.End { s.slot < 0 and fields.contains("LootTable") } else { false }
-            if long or fills or (given == none and not s.stack.is_empty()) {
+            if lost or long or fills or (given == none and not s.stack.is_empty()) {
                 self.levels[d].edits.jobs[i].failed += 1
             } else {
                 sets.push((s.slot, if s.slot < 0 { slot_stack(slots_held(given ?? Tag.End), -1) } else { given.copy() }))
@@ -114703,6 +114706,14 @@ impl Network {
                     _ = rest.remove("components")
                     bare = slot < 0 and rest.is_empty()
                 }
+                if let value = after.find(slot) {
+                    if let codecs = items {
+                        if slot >= 0 and not codecs.value.fits_in_save(value, CONTAINER_STACK_DEPTH) {
+                            self.levels[d].edits.jobs[i].failed += 1
+                            continue
+                        }
+                    }
+                }
                 if stack != none and not bare and not after.contains(slot) { self.levels[d].edits.jobs[i].failed += 1 } else { kept.push((slot, stack.copy())) }
             }
             sets = kept
@@ -114723,6 +114734,8 @@ impl Network {
             if let ok(shown) = state_with(f, state, kind, sets, now) {
                 if shown != state {
                     _ = self.levels[d].set_block_limited(r.x, r.y, r.z, shown, i32.wrap(BLOCK_UPDATE_CLIENTS), UPDATE_LIMIT)
+                    // The first comparator update still saw the old has_book.
+                    self.block_entity_set_changed(d, f, r.x, r.y, r.z, shown)
                     if expect != EDIT_ANY { expect = shown }
                 }
             }
@@ -171033,10 +171046,13 @@ fn entity_row(list: mut Entities, id: i32, same: bool) -> EditRow? {
 }
 
 // The compound `bytes` hold, none for anything else.
-fn tag_of(bytes: List<u8>) -> Tag? {
+fn tag_of(bytes: List<u8>, slot: i32) -> Tag? {
+    // Slot -1 is the block entity itself. Numbered slots are inside its Items list.
+    let outer = if slot < 0 { BLOCK_ITEM_DEPTH - 1 } else { CONTAINER_STACK_DEPTH }
     var at: usize = 0
-    var limit = Accounter.new(ROW_NBT_BYTES, 510)
+    var limit = Accounter.new(DEFAULT_QUOTA, MAX_DEPTH - outer)
     let ok(tag) = read_any(bytes, mut at, mut limit) else return none
+    if at != bytes.len() { return none }
     if let Tag.Compound(_) = tag { return some(tag) }
     return none
 }

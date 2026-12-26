@@ -488,15 +488,39 @@ pub fn clip(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text {
 fn item(word: String) -> List<u8> {
     if word == "none" { return [] }
     if word == "junk" { return [1, 2, 3] }
-    let (name, count) = word.split_once(".") ?? (word.copy(), String("1"))
+    if word == "deep" {
+        // The stack, components and 507 compounds of custom data make 509.
+        var parts = LinkedMap<String, Tag>()
+        parts.insert(String("minecraft:custom_data"), Tag.Compound(LinkedMap<String, Tag>()))
+        var stack = LinkedMap<String, Tag>()
+        stack.insert(String("id"), Tag.String("minecraft:stone"))
+        stack.insert(String("components"), Tag.Compound(parts))
+        var data = to_bytes(Tag.Compound(stack))
+        for _ in 0..3 { _ = data.pop() }
+        for _ in 0..506 { data.extend([10, 0, 1, 97]) }
+        for _ in 0..509 { data.push(0) }
+        return data
+    }
+    if word == "lectern" {
+        var data = LinkedMap<String, Tag>()
+        data.insert(String("Book"), book(1, 6))
+        return to_bytes(Tag.Compound(data))
+    }
+    let (name, count) = if word == "extra" { (String("coal"), String("3")) } else { word.split_once(".") ?? (word.copy(), String("1")) }
     var fields = LinkedMap<String, Tag>()
     fields.insert(String("id"), Tag.String("minecraft:{name}"))
     fields.insert(String("count"), Tag.Int(i32.parse(count) ?? 1))
-    return to_bytes(Tag.Compound(fields))
+    var bytes = to_bytes(Tag.Compound(fields))
+    if word == "extra" { bytes.push(0) }
+    return bytes
 }
 
 fn slotted(ctx: GlobalCtx, pos: BlockPos, n: i32, stack: String, wanted: String) -> String ! AbiError {
     var e = Edit.new()
+    if stack == "all" {
+        for slot in -1..256 { try e.set_slot(pos, slot, [], none) }
+        return "slot edit {(try e.queue(ctx, try overworld(ctx), rate: 1))[0]}."
+    }
     let there: List<u8>? = if wanted == "any" { none } else { some(item(wanted)) }
     try e.set_slot(pos, n, item(stack), there)
     return "slot edit {(try e.queue(ctx, try overworld(ctx)))[0]}."
@@ -887,6 +911,38 @@ fn has(rig: mut Rig, command: String, want: str) {
     assert(got.contains(want), "{command}: {got}, not {want}")
 }
 
+// A lectern reads as full with a single page. A bookshelf still reads the slot last used by a player.
+fn book_slots(rig: mut Rig) {
+    rig.console("setblock 0 -60 44 lectern")
+    rig.console("setblock 4 -60 44 chiseled_bookshelf\{last_interacted_slot:3\}")
+    for x in [0, 4] { rig.console("setblock {x} -60 43 comparator[facing=south]") }
+    rig.tick_n(4)
+    for full in [true, false] {
+        let lectern = if full { "lectern" } else { "none" }
+        let shelf = if full { "book" } else { "none" }
+        has(mut rig, "slot 0 44 -1 {lectern} any", "changed 1 conflicts 0 refused 0 failed 0")
+        has(mut rig, "slot 4 44 2 {shelf} any", "changed 1 conflicts 0 refused 0 failed 0")
+        rig.tick_n(4)
+        assert(test_passes(mut rig, "execute if block 0 -60 44 lectern[has_book={full}]"), "lectern full: {full}")
+        assert(test_passes(mut rig, "execute if block 4 -60 44 chiseled_bookshelf[slot_2_occupied={full}]"), "shelf full: {full}")
+        let signal = if full { 15 } else { 0 }
+        _ = says(mut rig, "data get block 0 -60 43 OutputSignal", "data: {signal}")
+        _ = says(mut rig, "data get block 4 -60 43 OutputSignal", "data: 4")
+    }
+}
+
+// The edit runs at the start of the tick, before the hopper takes one from the new stack.
+fn hopper_slot(rig: mut Rig) {
+    rig.console("setblock 8 -60 44 chest")
+    rig.console("setblock 8 -61 44 hopper")
+    let edit = number_after(says(mut rig, "slot 8 44 0 coal.3 none", "slot edit "), "edit")
+    rig.tick()
+    _ = says(mut rig, "how {edit}", "changed 1 conflicts 0 refused 0 failed 0")
+    _ = says(mut rig, "data get block 8 -60 44 Items[0].count", "data: 2")
+    _ = says(mut rig, "data get block 8 -61 44 Items[0].id", "minecraft:coal")
+    assert(put_back(mut rig, edit).contains("changed 0 conflicts 1"), "the hopper changed the stack before undo")
+}
+
 // Slots of containers set one by one, each only where what's expected is in it.
 fn slots(rig: mut Rig) {
     for line in [
@@ -938,12 +994,27 @@ fn slots(rig: mut Rig) {
     has(mut rig, "slot 5 40 4 no_such_item.2 coal.3", "changed 0 conflicts 0 refused 0 failed 1")
     has(mut rig, "slot 5 40 4 junk any", "failed 1")
     has(mut rig, "slot 5 40 4 none junk", "failed 1")
+    has(mut rig, "slot 5 40 4 extra any", "failed 1")
+    has(mut rig, "slot 5 40 4 none extra", "failed 1")
     assert(items_at(mut rig, 5, 40).contains("coal"), "a refused item took the place of another")
     has(mut rig, "slot 5 40 4 none coal.3", "changed 1 conflicts 0")
     // Nothing goes into a container whose loot isn't rolled yet, or where there's none.
     has(mut rig, "slot 10 40 0 coal any", "changed 0 conflicts 1")
     has(mut rig, "slot 12 40 0 coal any", "changed 0 conflicts 1")
     for bad in [-2, 256] { _ = says(mut rig, "slot 5 40 {bad} coal any", "failed {STATUS_BAD_ARGUMENT}.") }
+    // At rate one a whole row runs per tick. No container here, so every slot is a conflict.
+    let all = number_after(says(mut rig, "slot 12 40 -1 all any", "slot edit "), "edit")
+    rig.tick()
+    _ = says(mut rig, "how {all}", "done 256 of 257 changed 0 conflicts 256")
+    assert(until_ended(mut rig, all).contains("done 257 of 257 changed 0 conflicts 257"), "the last slot")
+    let long = "x".repeat(65536)
+    rig.console("setblock 12 -60 44 chest\{CustomName:'{long}'\}")
+    has(mut rig, "slot 12 44 -1 none any", "changed 0 conflicts 0 refused 0 failed 1")
+    assert(test_passes(mut rig, "execute if data block 12 -60 44 CustomName"), "the name was lost")
+    rig.console("setblock 12 -60 44 air")
+    book_slots(mut rig)
+    hopper_slot(mut rig)
+
     // Another plugin's box.
     _ = says(mut rig, "guardhere 1", "guarded.")
     rig.console("setblock 1 -60 33 barrel")
@@ -1179,6 +1250,9 @@ fn saved_server(dir: String) -> Rig {
 // ticks where that isn't 0.
 fn serve(dir: String, way: i32, stop: i32) {
     var rig = saved_server(dir.copy())
+    rig.console("setblock 0 -60 49 chest")
+    has(mut rig, "slot 0 49 0 diamond none", "changed 1 conflicts 0")
+    has(mut rig, "slot 0 49 0 deep any", "changed 0 conflicts 0 refused 0 failed 1")
     let lay = number_after(says(mut rig, "carve lay 1 65536 3", "in 1."), "edit")
     _ = until_ended(mut rig, lay)
     rig.console("save-all")
@@ -1215,6 +1289,7 @@ fn mend(dir: String) {
         _ => panic("not recovered: {lines.map(|e| e.message.copy())}"),
     }
     var rig = saved_server(dir.copy())
+    _ = says(mut rig, "data get block 0 -60 49 Items[0].id", "minecraft:diamond")
     let before = read(join(dir, "before"))!
     let cut = blocks_apart(before, states(rig))
     assert(cut > 0, "nothing was changed when it ended")
