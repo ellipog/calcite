@@ -297,4 +297,4 @@ Mulige feil fra `service_call`
 | `bad_argument` | `input` er større enn 1 MiB. |
 | Tjenestens egen status | Tjenesten ga en negativ status, og den som kalte, får den uendret. Alle endringene forkastes. |
 
-Se [tjenester](../../../../../docs/plugins/api/service.md) og [RPC](../../../../../docs/plugins/api/rpc.md).
+Se [tjenester](api/service.md) og [RPC](api/rpc.md).
