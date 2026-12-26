@@ -790,6 +790,18 @@ pub interface LentPlayers {
     fn stack(self, player: u64, slot: u32) -> (bool, Tag?)
 }
 
+/// The players an event's directory leaves out, and everyone's connections, made as a call asks for
+/// them: making them all for each move of each player costs the square of the players.
+pub interface LentDirectory {
+    /// How many players the whole directory has.
+    fn total(self) -> usize
+    /// The whole directory as it was when the event began, but for the players of `known`, who are as
+    /// they are there.
+    fn everyone(self, known: Shared<List<OnlinePlayer>>) -> Shared<List<OnlinePlayer>>
+    /// The connection whose handle is `raw`, none where it's gone or going.
+    fn connection(self, raw: u64) -> ConnSnapshot?
+}
+
 /// What a call in the server scope reads in an event that a level fires in the middle of its own work,
 /// where a region's reads the blocks of that level alone (CAL-3040): every world's blocks and entities,
 /// and the inventories that calls before it changed.
@@ -1972,6 +1984,9 @@ pub struct Bindings {
     /// The address of the `Site` a call that places a feature has, 0 for any other call.
     pub feature_site: u64 = 0
     pub online: Shared<List<OnlinePlayer>>? = none
+    /// Where `online` may have only some of the players, what has the rest: it lacks some while it's
+    /// shorter than `LentDirectory.total`.
+    pub everyone: dyn LentDirectory? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: Shared<List<(u64, String)>>? = none
     pub owners: Shared<Owners>? = none
@@ -2124,6 +2139,7 @@ pub struct CallAside {
     watching: List<u64>
     secondary_break: bool
     online: Shared<List<OnlinePlayer>>?
+    everyone: dyn LentDirectory?
     profiles: Shared<Profiles>?
     worlds: Shared<List<(u64, String)>>?
     owners: Shared<Owners>?
@@ -2162,10 +2178,12 @@ impl Bindings {
     /// Puts aside what's the running call's alone, so another plugin can be called in the middle of
     /// it, which loads no chunk (CAL-2676).
     pub fn put_aside(mut self) -> CallAside {
+        // What's called meanwhile may change the players, whom this call goes on seeing as they were.
+        self.fill_online()
         let held = CallAside {
             menu_owner: self.menu_owner.take(), menu_serial: self.menu_serial, mining: self.mining.take(), batch_mining: self.batch_mining.take(),
             restoring: self.restoring.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
-            secondary_break: self.secondary_break, online: self.online.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
+            secondary_break: self.secondary_break, online: self.online.take(), everyone: self.everyone.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
             region: self.region, region_world: self.region_world, region_player: self.region_player, unrouted: self.unrouted, service_clock: self.service_clock,
             whole: self.whole, placed: self.placed.take(), ordered: self.ordered.take(), in_level: self.in_level, midway: self.midway, plugin: self.plugin,
             conn_snapshots: self.conn_snapshots.take(), event: self.event.take(), inventories: self.inventories.take(), players: self.players.take(),
@@ -2205,6 +2223,7 @@ impl Bindings {
         self.watching = held.watching
         self.secondary_break = held.secondary_break
         self.online = held.online
+        self.everyone = held.everyone
         self.profiles = held.profiles
         self.worlds = held.worlds
         self.owners = held.owners
@@ -2250,6 +2269,31 @@ impl Bindings {
         return none
     }
 
+    // Whether `online` lacks players that `everyone` has.
+    fn lacks_players(self) -> bool {
+        let lent = self.everyone else return false
+        let known = self.online else return false
+        return known.value.len() < lent.total()
+    }
+
+    /// Has everyone in `online`, where it had only some.
+    pub fn fill_online(mut self) {
+        if not self.lacks_players() { return }
+        self.online = some(self.everyone!.everyone(self.online!))
+    }
+
+    /// The online player whose handle is `raw`.
+    pub fn online_player(mut self, raw: u64) -> OnlinePlayer? {
+        if let known = self.online {
+            for p in known.value {
+                if p.info.player == raw { return some(p.copy()) }
+            }
+        }
+        if not self.lacks_players() { return none }
+        self.fill_online()
+        return self.online_player(raw)
+    }
+
     // An invocation owns its bindings, not the shared directory. Publish the same
     // change to subsequent callbacks only once the loader accepts its effects. A call in the
     // server scope sees the moves to other regions and worlds and the experience it sets as well
@@ -2267,6 +2311,7 @@ impl Bindings {
             PlayerChange.Food(id, _) => id,
             _ => return,
         }
+        if self.lacks_players() and not self.online!.value.any(|p| p.info.player == raw) { self.fill_online() }
         let directory = self.online.copy() else return
         var players = directory.value.copy()
         for p in mut players {
@@ -3281,7 +3326,7 @@ impl CoreHost {
     // instance reaches a connection (CAL-2069): `stale_handle` for the current-connection handle
     // and a player who has left or is leaving.
     fn connection_online(self, connection: AbiHandle) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         if connection.generation() == 0 { return STATUS_STALE_HANDLE }
         let p = self.lookup(AbiHandle.make(HANDLE_PLAYER, connection.index(), connection.generation())) else return STATUS_STALE_HANDLE
         if p.departing { return STATUS_STALE_HANDLE }
@@ -3371,6 +3416,12 @@ impl CoreHost {
                     live = connection.raw
                 } else {
                     status = STATUS_STALE_HANDLE
+                }
+            } else if let lent = b.everyone {
+                snap = lent.connection(connection.raw)
+                if snap == none { status = STATUS_STALE_HANDLE } else {
+                    status = STATUS_OK
+                    live = connection.raw
                 }
             } else {
                 status = STATUS_STALE_HANDLE
@@ -3556,7 +3607,39 @@ impl CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    // Everyone online, none in a call that may not see them.
     fn directory(self) -> Shared<List<OnlinePlayer>>? {
+        self.fill_directory()
+        return self.known_players()
+    }
+
+    // Binds whoever the event's directory left out. That's the server's work, so its time is kept off
+    // the plugin's budgets, as when it was done ahead of the call.
+    fn fill_directory(self) {
+        var s = unsafe { state_at(self.state) }
+        let net = (CtxToken { raw: s.value.live }).scope() == SCOPE_NET
+        var clocks = List<u64>()
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        if let b = mut s.value.bindings {
+            if not net and b.subject == none and b.lacks_players() {
+                b.fill_online()
+                // On a set clock no time passes in the host, so there's none to give back.
+                if b.folder_clock != 0 {
+                    clocks.push(b.folder_clock)
+                    if b.service_clock != 0 { clocks.push(b.service_clock) }
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        if not clocks.is_empty() {
+            off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+        }
+    }
+
+    // The players bound so far, which may be only some of those online: enough to tell whether the
+    // call may see any, or to find one of them.
+    fn known_players(self) -> Shared<List<OnlinePlayer>>? {
         let s = unsafe { state_at(self.state) }
         var online: Shared<List<OnlinePlayer>>? = none
         if let b = s.value.bindings {
@@ -3602,11 +3685,23 @@ impl CoreHost {
     }
 
     fn lookup(self, player: AbiHandle) -> OnlinePlayer? {
+        let known = self.known_players() else return none
+        for p in known.value {
+            if p.info.player == player.raw { return some(p.copy()) }
+        }
         let online = self.directory() else return none
+        if online.value.len() == known.value.len() { return none }
         for p in online.value {
             if p.info.player == player.raw { return some(p.copy()) }
         }
         return none
+    }
+
+    // Players among whom is the one whose entity's handle is `entity`, if anyone online is.
+    fn players_with(self, entity: u64) -> Shared<List<OnlinePlayer>>? {
+        let known = self.known_players() else return none
+        if entity != 0 and known.value.any(|p| p.snapshot.entity == entity) { return some(known) }
+        return self.directory()
     }
 
     // The online player named `name`, ignoring case, as vanilla's names are matched.
@@ -3631,7 +3726,7 @@ impl CoreHost {
                     _ => return STATUS_STALE_HANDLE,
                 }
             }
-        } else if self.directory() == none { return STATUS_WRONG_PHASE }
+        } else if self.known_players() == none { return STATUS_WRONG_PHASE }
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
         var e = s.value.changes()
@@ -4046,7 +4141,7 @@ impl CoreHost {
             if attacker and v.owned { fail STATUS_BAD_ARGUMENT }
             return (v.world, v.region, 0)
         }
-        let players = self.directory() else fail STATUS_STALE_HANDLE
+        let players = self.players_with(entity.raw) else fail STATUS_STALE_HANDLE
         for p in players.value {
             if p.snapshot.entity == 0 or p.snapshot.entity != entity.raw { continue }
             if p.removed or p.departing { fail STATUS_STALE_HANDLE }
@@ -4096,7 +4191,7 @@ impl CoreHost {
             }
             unsafe { _ = s.into_ptr() }
             if staged and not attacker { return (world, region, 0) }
-        } else if let players = self.directory() {
+        } else if let players = self.players_with(entity.raw) {
             for p in players.value {
                 if p.snapshot.entity != entity.raw { continue }
                 if p.removed or p.departing { fail STATUS_STALE_HANDLE }
@@ -4117,7 +4212,7 @@ impl CoreHost {
         let h = AbiHandle { raw: key }
         if owner != entity or not h.is(HANDLE_ENTITY) { return (owner, key, none) }
         if h.generation() != MOB_HANDLE_GENERATION {
-            let online = self.directory() else fail STATUS_UNSUPPORTED
+            let online = self.players_with(key) else fail STATUS_UNSUPPORTED
             for p in online.value {
                 if p.entity == key or p.snapshot.entity == key { return (player, p.info.player, none) }
             }
@@ -4336,7 +4431,7 @@ impl CoreHost {
             return i32.wrap(other.index())
         }
         if attacker { fail STATUS_BAD_ARGUMENT }
-        let online = self.directory() else fail STATUS_STALE_HANDLE
+        let online = self.players_with(other.raw) else fail STATUS_STALE_HANDLE
         for p in online.value {
             if p.snapshot.entity == 0 or p.snapshot.entity != other.raw { continue }
             if p.removed or p.entity_id < 0 { fail STATUS_STALE_HANDLE }
@@ -5459,7 +5554,7 @@ impl HostV1 for CoreHost {
     // Live sessions win. The upper half of the index space names cached profiles
     // only; those handles never pass lookup or queue a change to a session.
     fn player_by_name(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         if let p = self.named(name) {
             out = AbiHandle { raw: p.info.player }
             return STATUS_OK
@@ -5487,7 +5582,7 @@ impl HostV1 for CoreHost {
 
     // A handle from an earlier session, or for a player who left, is offline, not an error.
     fn player_online(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         return if self.lookup(player) == none { 0 } else { 1 }
     }
 
@@ -5496,7 +5591,7 @@ impl HostV1 for CoreHost {
             out = n.name.copy()
             return STATUS_OK
         }
-        if player.index() >= 0x80000000 and player.generation() == 1 and self.directory() != none {
+        if player.index() >= 0x80000000 and player.generation() == 1 and self.known_players() != none {
             let profiles = self.profiles() else return STATUS_STALE_HANDLE
             let profile = profiles.value.entries.find(player.index()) else return STATUS_STALE_HANDLE
             out = profile.name.copy()
@@ -5517,7 +5612,7 @@ impl HostV1 for CoreHost {
             out = n.uuid
             return STATUS_OK
         }
-        if player.index() >= 0x80000000 and player.generation() == 1 and self.directory() != none {
+        if player.index() >= 0x80000000 and player.generation() == 1 and self.known_players() != none {
             let profiles = self.profiles() else return STATUS_STALE_HANDLE
             let profile = profiles.value.entries.find(player.index()) else return STATUS_STALE_HANDLE
             out = Uuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
@@ -5529,7 +5624,7 @@ impl HostV1 for CoreHost {
     }
 
     fn player_locale(mut self, ctx: CtxToken, player: AbiHandle, out: mut String) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         if ctx.scope() == SCOPE_NET {
             let p = self.lookup(player) else return STATUS_STALE_HANDLE
             out = p.locale
@@ -6182,7 +6277,7 @@ impl HostV1 for CoreHost {
     }
 
     fn player_prefix(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         let prefix = p.prefix ?? Tag.Str(String())
         if let err(_) = prefix.write_any(mut out) { return STATUS_INTERNAL }
@@ -6190,7 +6285,7 @@ impl HostV1 for CoreHost {
     }
 
     fn player_skin(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         var fields = JavaHashMap<String, Tag>()
         if let skin = p.skin {
@@ -6752,7 +6847,7 @@ impl HostV1 for CoreHost {
             out = subject.location
             return STATUS_OK
         }
-        if self.directory() == none { return STATUS_UNSUPPORTED }
+        if self.known_players() == none { return STATUS_UNSUPPORTED }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         out = Location { world: p.info.world, x: p.info.x, y: p.info.y, z: p.info.z, yaw: p.yaw, pitch: p.pitch }
         return STATUS_OK
@@ -6764,21 +6859,21 @@ impl HostV1 for CoreHost {
             out = subject.mode
             return STATUS_OK
         }
-        if self.directory() == none { return STATUS_UNSUPPORTED }
+        if self.known_players() == none { return STATUS_UNSUPPORTED }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         out = p.info.game_mode
         return STATUS_OK
     }
 
     fn player_selected_slot(mut self, ctx: CtxToken, player: AbiHandle, out: mut u32) -> i32 {
-        if self.directory() == none { return STATUS_UNSUPPORTED }
+        if self.known_players() == none { return STATUS_UNSUPPORTED }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         out = p.selected_slot
         return STATUS_OK
     }
 
     fn player_entity(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
-        if self.directory() == none { return STATUS_UNSUPPORTED }
+        if self.known_players() == none { return STATUS_UNSUPPORTED }
         let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
         if p.snapshot.entity == 0 { return STATUS_UNSUPPORTED }
         out = AbiHandle { raw: p.snapshot.entity }
@@ -6814,7 +6909,7 @@ impl HostV1 for CoreHost {
             out = target.snapshot
             return STATUS_OK
         }
-        let online = self.directory() else return STATUS_UNSUPPORTED
+        let online = self.players_with(entity.raw) else return STATUS_UNSUPPORTED
         for p in online.value {
             if p.snapshot.entity == 0 or p.snapshot.entity != entity.raw { continue }
             let local = match self.local_player(AbiHandle { raw: p.info.player }, true) { ok(v) => v, err(e) => return e }
@@ -8507,7 +8602,7 @@ impl HostV1 for CoreHost {
     // come from the connection's (CAL-2069). A net call's own player, logging in, is found too.
     fn player_connection(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
         if self.net_subject(player) == none {
-            if self.directory() == none { return STATUS_WRONG_PHASE }
+            if self.known_players() == none { return STATUS_WRONG_PHASE }
             let p = self.lookup(player) else return STATUS_STALE_HANDLE
             if p.departing { return STATUS_STALE_HANDLE }
         }
