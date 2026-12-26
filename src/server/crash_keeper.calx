@@ -20,6 +20,11 @@
 /// The server thread tells the keeper what it needs through its queue as the server runs: the
 /// details a report gives, the levels and functions its frames name by place, and how to ask each
 /// saving thread to finish.
+///
+/// The hook is there before the first plugin loads, and does nothing till the server runs,
+/// `CrashKeeper.runs`. Wasmtime handles SIGILL and SIGFPE too, for what plugins do, and hands on
+/// those that aren't theirs. The hook takes both over from whoever had them, so after Wasmtime it
+/// would take a plugin's fault for the server's own (D2717).
 module server.crash_keeper
 
 import server.chunk_jobs.{ChunkFlush}
@@ -187,37 +192,61 @@ impl Task for Notes {
     }
 }
 
-/// Starts the keeper: the thread that holds what the server thread tells it, and the hook,
-/// `on_panic`'s, with the server's details that don't change, `before_players` and
-/// `after_players`, as the watchdog has them, and this process's ID, `pid`, 0 where it isn't
-/// known. Gives where the server thread tells it how things are. Once a program, as `on_panic`
-/// is.
-pub unsafe fn start_keeper(out: own Log, before_players: own List<(String, String)>, after_players: own List<(String, String)>, processors: u32, pid: u64) -> Sender<Keep> {
-    let notes = Receiver<Keep>()
-    let to = notes.sender()
-    let asks = notes.sender()
-    unsafe {
-        _ = Thread.spawn(Notes { notes: notes })
-        on_panic(CrashKeeper { notes: asks, out: out, before_players: before_players, after_players: after_players, processors: processors, pid: pid }, KEEPER_DEADLINE_MS)
+/// What a report says of the server that doesn't change as it runs, and where to log it.
+pub struct Running {
+    pub out: Log
+    /// The details before and after the players', as the watchdog has them.
+    pub before_players: List<(String, String)> = List<(String, String)>()
+    pub after_players: List<(String, String)> = List<(String, String)>()
+    pub processors: u32 = 1
+    /// This process's ID, 0 where it isn't known.
+    pub pid: u64 = 0
+}
+
+/// The crash keeper of a server that doesn't run yet: a panic ends the program as without it, and so does a crash by a
+/// signal, with a trace and a panic's exit status.
+pub struct CrashKeeper {
+    notes: Sender<Keep>
+    running: Sender<Running>
+}
+
+impl CrashKeeper {
+    /// Starts the thread that holds what the server thread tells the keeper, and the hook,
+    /// `on_panic`'s. Once a program, as `on_panic` is, and before Wasmtime's first engine.
+    pub unsafe fn start() -> CrashKeeper {
+        let notes = Receiver<Keep>()
+        let to = notes.sender()
+        let asks = notes.sender()
+        let running = Receiver<Running>()
+        let runs = running.sender()
+        unsafe {
+            _ = Thread.spawn(Notes { notes: notes })
+            on_panic(Hook { notes: asks, running: running }, KEEPER_DEADLINE_MS)
+        }
+        return CrashKeeper { notes: to, running: runs }
     }
-    return to
+
+    /// The server is about to run, so from now on a panic is the keeper's to report. Gives where
+    /// the server thread tells it how things are.
+    pub fn runs(own self, server: own Running) -> Sender<Keep> {
+        var to = self.running
+        to.send(server)
+        return self.notes
+    }
 }
 
 // The hook, moved to its own thread by `on_panic`.
-struct CrashKeeper {
+struct Hook {
     notes: Sender<Keep>
-    out: Log
-    before_players: List<(String, String)>
-    after_players: List<(String, String)>
-    processors: u32
-    // This process's ID, 0 where it isn't known.
-    pid: u64
+    running: Receiver<Running>
 }
 
-impl PanicHook for CrashKeeper {
+impl PanicHook for Hook {
     fn run(own self, p: Panic) {
+        var told = self.running
+        let Running { out: to, before_players, after_players, processors, pid } = told.next() else return
         var notes = self.notes
-        var out = self.out
+        var out = to
         // What the server thread told the keeper last; nothing where its thread doesn't answer
         // within a second, as where it panicked itself.
         let answer = Receiver<Kept>()
@@ -226,15 +255,15 @@ impl PanicHook for CrashKeeper {
         let kept = unsafe { waiting.wait_for(1000000000) } ?? Kept()
         let Kept { server, levels, functions, flushers, .. } = kept
         let thread = String("Server thread")
-        var report = panic_report(p, levels, functions, self.processors)
+        var report = panic_report(p, levels, functions, processors)
         let loc = out.locale()
         out.write(thread.copy(), Level.Error, "Encountered an unexpected exception\n{report.exception}", Look.Words(log_crash_keeper_crashed(loc, p.message.copy())))
         let now = unsafe { Timestamp.now() }
-        for (k, v) in system_details(self.before_players, self.after_players, server, server.suppressed.dump(now.unix_ms)) {
+        for (k, v) in system_details(before_players, after_players, server, server.suppressed.dump(now.unix_ms)) {
             report.system_detail(k.copy(), v.copy())
         }
         // The process, as the supervisor's report has it (CAL-1038).
-        report.add_category(String("Server process"), [(String("Process ID"), "{self.pid}"), (String("Panic location"), p.location.copy())])
+        report.add_category(String("Server process"), [(String("Process ID"), "{pid}"), (String("Panic location"), p.location.copy())])
         report.add_category(String("Performance stats"), [(String("Random tick rate"), server.tick_speed.copy())])
         let time = now.date_time(unsafe { now.local_offset() })
         let nanos = u64.wrap(now.unix_ms) * 1000000
