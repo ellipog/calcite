@@ -8,7 +8,7 @@ import plugin.directory_handover.{Owner}
 import plugin.directory_mcp.{Result, Tool, projects}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{DirectoryStore, Withdrawn}
-import server.i18n.{Locale, directory_not_found, directory_release_approved, directory_release_decided, directory_release_withdrawn}
+import server.i18n.{Locale, directory_not_found, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn}
 import std.fs.{exists, list, remove_dir_all, temp_dir, write}
 import std.http
 import std.http.{Header}
@@ -373,6 +373,60 @@ fn left_counted() {
     remove_dir_all(dir)!
 }
 
+// The pending upload `digest` as the admins' queue shows it, as the body of a decision on it.
+fn seen(port: u16, boss: List<Header>, digest: String, decision: str) -> String {
+    let Json.Array(pending) = json_of(send("GET", port, String("/api/v1/admin/pending"), boss.copy(), [])).get(String("pending"))! else panic("no queue")
+    for p in pending {
+        if p.get(String("sha256")) == some(Json.Str(digest.copy())) {
+            return #"{"decision":"#{decision}","publisher":#{p.get(String("publisher"))!},"staged_at":#{p.get(String("staged_at"))!}}"#
+        }
+    }
+    panic("{digest} isn't in the queue")
+}
+
+// An admin decides on the upload they saw. When its publisher withdrew it and another sent the same
+// bytes, nothing is decided and the other doesn't become the ID's owner (CAL-3356).
+fn changed_hands() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (alice_session, alice_form) = signed_in(port, "100")
+    let (bob_session, bob_form) = signed_in(port, "200")
+    let boss = write_headers(admin_session, admin_form)
+    let alice = write_headers(alice_session, alice_form)
+    let bob = write_headers(bob_session, bob_form)
+    let bytes = upload("teacup", "1.0.0", "same bytes")
+    let digest = sent(port, alice, bytes)
+    let at = "/api/v1/admin/reviews/{digest}"
+    let approve = seen(port, boss, digest, "approve").to_bytes()
+    let reject = seen(port, boss, digest, "reject").to_bytes()
+    check(send("DELETE", port, "/api/v1/uploads/{digest}", alice.copy(), []).status == 200, "withdrawn")
+    check(send("POST", port, at.copy(), boss.copy(), approve.copy()).status == 404, "nothing to decide")
+    check(sent(port, bob, bytes) == digest, "another sends the same bytes")
+    let refusal = send("POST", port, at.copy(), boss.copy(), approve)
+    check(refusal.status == 409 and json_of(refusal).get(String("error")) == some(Json.Str(String("changed"))) and message(refusal) == directory_release_restaged(Locale.En), "an approval of what alice sent: {json_of(refusal)}")
+    refused(send("POST", port, at.copy(), boss.copy(), reject), 409, "changed", "a rejection of it")
+    check(count(port, "/api/v1/admin/pending", boss, "pending") == 1 and send("GET", port, "/blobs/{digest}.calcite", [], []).status == 404, "it's still in review")
+
+    // The same publisher, and another time.
+    let now_seen = seen(port, boss, digest, "approve")
+    let doc = parse(now_seen)!
+    let Json.Int(staged_then) = doc.get(String("staged_at"))! else panic("no time")
+    refused(send("POST", port, at.copy(), boss.copy(), now_seen.replace("\"staged_at\":{staged_then}", "\"staged_at\":{staged_then - 1}").to_bytes()), 409, "changed", "sent again since")
+    for bad in [#"{"decision":"approve","staged_at":1}"#, #"{"decision":"approve","publisher":{"provider":"github","account_id":"200"}}"#, #"{"decision":"approve","publisher":"200","staged_at":1}"#, #"{"decision":"approve","publisher":{"provider":"github","account_id":"200"},"staged_at":"1"}"#] {
+        refused(send("POST", port, at.copy(), boss.copy(), String(bad).to_bytes()), 400, "bad_request", bad)
+    }
+    check(send("POST", port, at.copy(), boss.copy(), now_seen.to_bytes()).status == 200, "approved as it's shown")
+    check(send("GET", port, "/blobs/{digest}.calcite", [], []).status == 200, "and published")
+    // Decided already, it's that they hear.
+    refused(send("POST", port, at, boss.copy(), now_seen.to_bytes()), 409, "unchanged", "decided twice")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     withdrawals()
     stops()
@@ -380,5 +434,6 @@ pub fn main() {
     routes()
     storage()
     left_counted()
+    changed_hands()
     println("ok")
 }
