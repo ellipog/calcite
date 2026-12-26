@@ -1,15 +1,17 @@
 module jrt.minecraft_network
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CONFIGURATION_LISTENER, MINECRAFT_CONNECTION, PAPER_PLAYER_GAME_CONNECTION}
+import jrt.classes.{CONFIGURATION_LISTENER, MINECRAFT_CONNECTION, PAPER_PLAYER_GAME_CONNECTION, PLAYER_CHANNEL, SERVER_PLAYER, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.component.{json_of}
 import jrt.configuring.{number_with}
+import jrt.entity_host.{act}
 import jrt.game_connections.{get_player}
 import jrt.minecraft_handles as handles
-import jrt.minecraft_handles.{OF, handle_of, send}
+import jrt.minecraft_handles.{IS_MADE, OF, handle_of, send}
 import jrt.minecraft_text.{as_adventure}
 import jrt.netty_channels.{channel_at, end_channel, end_saying, is_configured, is_shut, new_channel, new_configured, outer, put_instead, receiver_in, write_packet}
 import jrt.netty_futures.{add_listener, settled_promise}
+import jrt.outside.{Uuid}
 import jrt.player_admin.{kick_because, kick_with}
 import jrt.players.{uuid_of}
 import jrt.vm.{Vm}
@@ -18,10 +20,12 @@ import jrt.vm.{Vm}
 // last handler in its pipeline.
 
 /// The places of a listener's connection, and of a connection's channel.
-const NETWORK: usize = 1
+pub const NETWORK: usize = 1
 const CHANNEL: usize = 1
 /// The place of what hears a connection's packets in the configuration, once a plugin has asked for it.
 const EARLY: usize = 2
+/// The place of where one that a plugin made says it comes from, or null.
+pub const ADDRESS: usize = 3
 /// The place of the listener in Paper's connection of somebody who's being configured.
 const BEHIND: usize = 5
 
@@ -70,13 +74,26 @@ pub fn channel_in(vm: Vm, connection: Ref) -> Ref {
 /// The channel of a connection, or the one that a plugin has put in its place.
 //@ net/minecraft/network/Connection.channel:Lio/netty/channel/Channel;
 pub fn its_channel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, CHANNEL)
+    if is_plugins(vm, had) { return had }
     let own_one = try real_channel(mut vm, this)
     return outer(vm, own_one)
+}
+
+// Whether a channel is of a plugin's own class. A connection that a plugin made has it as it is, and nothing the
+// server does goes through it.
+fn is_plugins(vm: Vm, channel: Ref) -> bool {
+    return channel != NULL and not vm.is_a(channel, PLAYER_CHANNEL)
 }
 
 /// ProtocolLib puts one of its own there, and all that the server writes goes through it from then on.
 //@ net/minecraft/network/Connection.channel=:Lio/netty/channel/Channel;
 pub fn replace_channel(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let had = try vm.get_r(this, CHANNEL)
+    if is_plugins(vm, had) or (had == NULL and vm.peek_r(this, OF) == NULL) {
+        vm.put_r(this, CHANNEL, to)
+        return
+    }
     let own_one = try real_channel(mut vm, this)
     put_instead(mut vm, own_one, to)
 }
@@ -160,6 +177,11 @@ pub fn listener_behind(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 /// Hangs up. The client isn't told why, only the listener's own `disconnect` does that.
 //@ net/minecraft/network/Connection.disconnect(Lnet/minecraft/network/chat/Component;)V
 pub fn hang_up(vm: mut Vm, this: Ref, _why: Ref) ! Thrown {
+    let player = try vm.get_r(this, OF)
+    if let who = try made_behind(mut vm, player) {
+        _ = act(mut vm.host, who, "leave", [])
+        return
+    }
     let channel = try real_channel(mut vm, this)
     end_channel(mut vm, channel)
 }
@@ -187,6 +209,13 @@ pub fn disconnect_because(vm: mut Vm, this: Ref, why: Ref, cause: Ref) ! Thrown 
     try kick_because(mut vm, player, said, cause)
 }
 
+// Who that is, where it's a player that a plugin made: they've no channel to close, and just leave.
+fn made_behind(vm: mut Vm, player: Ref) -> Uuid? ! Thrown {
+    if player == NULL { return none }
+    let theirs = try handle_of(mut vm, player)
+    return if vm.is_a(theirs, SERVER_PLAYER) and vm.peek_i(theirs, IS_MADE) != 0 { some(try uuid_of(vm, player)) } else { none }
+}
+
 // Somebody who isn't in the game has no event of being kicked.
 fn end_early(vm: mut Vm, this: Ref, said: Ref) ! Thrown {
     let channel = vm.peek_r(vm.peek_r(this, NETWORK), CHANNEL)
@@ -199,6 +228,7 @@ pub fn send_on(vm: mut Vm, this: Ref, packet: Ref) ! Thrown {
     if (try vm.get_r(this, OF)) == NULL {
         try vm.not_null(packet)
         let channel = vm.peek_r(this, CHANNEL)
+        if channel == NULL or is_plugins(vm, channel) { fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a connection that a plugin made has nobody to send to") }
         write_packet(mut vm, channel, packet)
         return
     }
