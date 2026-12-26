@@ -17,7 +17,7 @@ Vad varje inställning gör:
 
 | Inställning | Vad den gör |
 | --- | --- |
-| `server-ip`, `server-port` | Var servern lyssnar. 25565 som standard |
+| `server-ip`, `server-port` | Var servern lyssnar. Lämna `server-ip` tomt för alla IPv4- och IPv6-adresser. Porten är 25565 som standard |
 | `online-mode` | Kontrollerar spelarnas konton hos Mojang. På som standard |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | Vad serverlistan visar |
 | `enable-legacy-status`, `status-contact-details` | Om servern svarar serverlistan i klienter från före 1.7, på som standard, och kontaktuppgifter som skickas med statusen |
@@ -95,7 +95,7 @@ En adress kan också ha högst 32 öppna anslutningar där spelaren inte har gå
 
 En x-ray-klient ritar världen utan sten, så den visar varje malm och nedgrävd kista som servern skickar. Calcites anti-xray slutar skicka det som ingen spelare kan se. Det är av som standard och finns i lager, som var och ett slås på i `calcite.properties`. De övriga kräver `hide-ores=true`.
 
-- `hide-ores=true` skickar varje block som är värt att hitta, en malm, en kista eller annan behållare, en spawner och liknande, som är inmurat på alla sex sidor av hela, ogenomskinliga block, som stenen runt det: en malm i granit som granit, en i djupskiffer som djupskiffer. Det som inte är inmurat skickas som det är. När ett block bredvid ett dolt block bryts, bränns, sprängs eller knuffas bort, skickas det dolda blocket som det är i samma tick, så spelarna ser aldrig något fel. En dold kistas blockentitet skickas inte heller, och en sektions palett nämner aldrig en dold sort.
+- `hide-ores=true` skickar varje block som är värt att hitta, en malm, en kista eller annan behållare, en spawner och liknande, som är inmurat på alla sex sidor av hela, ogenomskinliga block, som dimensionens egen sten: en malm i granit som sten, en under y 0 i Övervärlden som djupskiffer. Det som inte är inmurat skickas som det är. När ett block bredvid ett dolt block bryts, bränns, sprängs eller knuffas bort, skickas det dolda blocket som det är i samma tick, så spelarna ser aldrig något fel. En dold kistas blockentitet skickas inte heller, och en sektions palett nämner aldrig en dold sort.
 - `hide-ores-decoys=veins` lägger till små ådror av falsk malm här och där djupt i berget, av de sorter som genereras på den höjden; `full` skickar varje block av tillräckligt djupt berg som malm, de riktiga bland dem, så en x-ray-klient ser en vägg av malm. Ingenting inom 5 block från luft, en vätska eller ett block som en spelare kan se igenom är någonsin falskt, och de falska malmer som en grävning närmar sig skickas som det de är innan spelaren når dem, så gruvdrift visar aldrig någon.
 - `hide-ores-raycast=true` döljer samma sorters block på grottväggar också, där inget dagsljus når dem. Varje spelare får de block som ligger inom 3 sektioner (48 block) från spelarens egen bara medan en linje från spelarens ögon når dem, och bortom det, ut till renderingsavståndet, de i grottorna som hänger ihop med spelarens. Det körs för varje spelare varje tick, på två bakgrundstrådar, så det är det dyra lagret.
 - `hide-ores-extra-blocks` anger fler block att dölja, efter id, åtskilda med kommatecken.
@@ -136,6 +136,14 @@ När tusentals TNT exploderar samtidigt räknar vanilla ut varje explosion i den
 
 Den är av som standard och gör ingenting medan servern spelar in det den tar emot.
 
+## Flera trådar {#multithreading}
+
+Chunkar genereras, ljussätts, laddas och sparas på egna trådar, och det gäller även kodning och komprimering av paket. Med minst tre processorer fördelar servern också en del av varje tick på flera trådar i dimensioner där spelarna är långt ifrån varandra, ungefär 30 chunkar eller mer. Det gäller naturlig spawning, slumpmässiga tick som grödor som växer, regn och snö. Entiteterna körs alltid på en tråd, så inget ändras så länge alla är på samma ställe.
+
+Då spawnar mobs och växer grödor enligt vanillas regler och lika ofta som i vanilla, men inte på exakt de platser vanilla skulle ha valt.
+
+Vill du stänga av det sätter du `parallel-regions=false` i `calcite.properties` och startar om servern. Standardvärdet `auto` går efter hur många processorer servern får använda, och `true` slår på det även med en eller två. När servern startar loggar den `Parallella regioner: på` eller `Parallella regioner: av`.
+
 ## Språk {#language}
 
 Calcites egna kommandon, meddelanden i spelet (meddelanden i snabbfältet om omstart och krasch, orsaker till återanslutning och uppgradering, besked om förgenerering), och Calcites konsolgränssnitt och serverloggar finns på engelska (`en`), förenklad kinesiska (`zh`), japanska (`ja`), spanska (`es`), brasiliansk portugisiska (`pt`), norskt bokmål (`nb`) och svenska (`sv`).
@@ -164,7 +172,8 @@ Heartbeat körs på en bakgrundstråd med korta tidsgränser, misslyckas tyst ut
 
 Calcite skiljer uppdateringar inom samma version från uppgraderingar till en annan Minecraft-version:
 
-- `update` laddar ner den senaste versionen för din nuvarande Minecraft-version, kontrollerar dess SHA-256-kontrollsumma direkt mot `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, sparar den nuvarande körbara filen och Wasmtime-biblioteket bredvid den som `calcite.prev` och `libwasmtime.so.prev` (på Windows `wasmtime.dll.prev` och `calcite.pdb.prev`, på macOS `libwasmtime.dylib.prev`), byter in de nya tillsammans och gör en hot restart utan att sparka ut spelare (på Linux och macOS; Windows byter namn på den körande `.exe`-filen och startar om rent). En version utan Wasmtime-bibliotek, som 26.3-versionerna, lämnar biblioteket bredvid servern som det är. Använd `update check` för en provkörning, `update <tag>` för en viss version och `update rollback` för att lägga tillbaka den tidigare körbara filen och biblioteket. Efter en uppdatering som avbröts och ångrades är den körbara fil och det bibliotek som körs redan de från före uppdateringen, så `update rollback` säger att det inte finns någon uppdatering att återställa och låter dem vara. Om den senaste ändringen omfattade pluginer lägger `update rollback` också tillbaka `plugins/` och `plugins-data/` vid omstarten, och om den bara gällde pluginer låter den den körbara filen vara (se [Pluginer vid uppgraderingar och återställningar](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` uppdaterar också de installerade pluginerna. Den kontrollerar först den pluginkatalog som `calcite.properties` väljer (se [Pluginkatalogen](#the-plugin-directory)) och stoppar uppdateringen om den kontrollen misslyckas.
+- `update` laddar ner den senaste nightlyn för din nuvarande Minecraft-version, eller den senaste stabila versionen om servern följer dem, kontrollerar dess SHA-256-kontrollsumma direkt mot `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, sparar den nuvarande körbara filen och Wasmtime-biblioteket bredvid den som `calcite.prev` och `libwasmtime.so.prev` (på Windows `wasmtime.dll.prev` och `calcite.pdb.prev`, på macOS `libwasmtime.dylib.prev`), byter in de nya tillsammans och gör en hot restart utan att sparka ut spelare (på Linux och macOS; Windows byter namn på den körande `.exe`-filen och startar om rent). En version utan Wasmtime-bibliotek, som 26.3-versionerna, lämnar biblioteket bredvid servern som det är. Använd `update check` för en provkörning, `update <tag>` för en viss version, till exempel `update 1.0.0`, och `update rollback` för att lägga tillbaka den tidigare körbara filen och biblioteket. Efter en uppdatering som avbröts och ångrades är den körbara fil och det bibliotek som körs redan de från före uppdateringen, så `update rollback` säger att det inte finns någon uppdatering att återställa och låter dem vara. Om den senaste ändringen omfattade pluginer lägger `update rollback` också tillbaka `plugins/` och `plugins-data/` vid omstarten, och om den bara gällde pluginer låter den den körbara filen vara (se [Pluginer vid uppgraderingar och återställningar](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` uppdaterar också de installerade pluginerna. Den kontrollerar först den pluginkatalog som `calcite.properties` väljer (se [Pluginkatalogen](#the-plugin-directory)) och stoppar uppdateringen om den kontrollen misslyckas.
+- `update channel` säger om servern följer nightlyer eller stabila versioner, och `update channel release` och `update channel nightly` byter. Det de ändrar är `update-channel` i `calcite.properties`, som är `auto` som standard: nightlyer på en nightly och stabila versioner på en stabil version. Bytet installerar ingenting i sig. Om servern kör en nightly med ändringar som den senaste stabila versionen inte har säger `update` det och installerar ingenting, om du inte lägger till `--force` ([Nightlyer och stabila versioner](start.md#nightlies-and-stable-releases)).
 - `upgrade` (eller `upgrade <version>`) uppgraderar till en nyare Minecraft-version (nedgraderingar avvisas). Innan den säkerhetskopierar eller laddar ner något kontrollerar den varje plugin i `plugins/` mot målet: plugin-API:ts huvudversion i `api_version`, en fastlåst `mc_version` och fastlåsta `protocol`-nummer. Den listar varje plugin som inte passar och varför, och, på en egen rad, varje plugin den inte kan kontrollera eftersom målets plugin-API-version eller protokoll inte är känt, och stoppar sedan. Versioner från innan `releases.json` angav protokollet har inget, så mot en av dem stoppar en plugin som låser `protocol` den alltid. `upgrade <version> --force` fortsätter ändå; `--no-plugins` hoppar inte över kontrollen. Där pluginer körs som WASM laddar den sedan ner den nya versionen och kontrollerar att var och en fortfarande går att kompilera med den versionens Wasmtime-bibliotek. Om det inte går för någon av dem stoppar uppgraderingen, och `--force` hoppar inte över det. Som standard tar den sedan en ögonblicksbild av världsmappen till `backups/pre-upgrade-<from>-<timestamp>/` och, där det finns pluginer, av `plugins/` och `plugins-data/` till `backups/pre-upgrade-<from>-<timestamp>-plugins/` (`--no-backup` hoppar över båda), kopplar bort spelarna med meddelandet om den nya versionen och startar den uppgraderade körbara filen. Pluginuppdateringar är inte en del av en uppgradering ännu. Använd `upgrade check` för att lista nyare Minecraft-versioner.
 
 En Legacy-version för x86-64-v2 (se [Ladda ner en nightly](start.md#download-a-nightly)) uppdaterar och uppgraderar bara till Legacy-versioner. När versionen den skulle installera saknar Legacy-arkiv stoppar `update` och `upgrade` med ett meddelande innan de säkerhetskopierar eller laddar ner något, och installerar aldrig standardversionen för x86-64-v3, som kräver AVX2.
@@ -176,7 +185,7 @@ Bara `upgrade` går över till en nyare Minecraft-version. `update` kan köras a
 - `auto-update` är `check` som standard, vilket säger till i konsolen när det finns en nyare version. `apply` installerar den, och `off` gör ingetdera. Den söker 15 sekunder efter starten och sedan var 6:e timme. Där miljövariabeln `CI` eller `GITHUB_ACTIONS` är satt är den av.
 - `auto-update-when` är `anytime` som standard. Med `empty` väntar `apply` tills ingen är inloggad.
 
-Från RCON kräver `update` och `upgrade` `restart-into-from-rcon=true`, men inte `update check` och `upgrade check`.
+Från RCON kräver `update` och `upgrade` `restart-into-from-rcon=true`, men inte `update check`, `upgrade check` och `update channel` utan något efter.
 
 ## Pluginer {#plugins}
 
@@ -264,6 +273,24 @@ Calcite har en kopia av varje paket som delas från spelets port, i `cache/plugi
 - **Bandbredd:** Nedladdningarna delar serverns anslutning med spelet. Tillsammans får de högst 80 MiB per sekund, och högst 256 kan pågå samtidigt. Det är den gränsen som skyddar servern. Gränsen per adress hindrar bara en enskild klient från att ta alla platser.
 - **Omstarter:** När `crash-keep-players` är på fortsätter en nedladdning genom en hot restart. Annars bryts den, och spelaren måste börja om.
 - **Åtkomst:** Spelets port skickar paketen över HTTP utan kryptering, och alla som har adressen till ett paket kan ladda ner det.
+
+### Webbsidor från pluginer {#plugin-web-pages}
+
+Pluginer med behörigheten `web` kan ha webbsidor, till exempel en karta, på adressen som spelarna ansluter till: `http://play.example.com:25565`. Sidorna finns på spelets egen port, så du behöver inte öppna någon annan. Gör du pluginer, se [Webbsidor](../plugins/web-pages.md).
+
+| Inställning | Standard | Vad den styr |
+| --- | --- | --- |
+| `plugin-web` | `true` | Om pluginer får ha webbsidor |
+| `plugin-web-url` | tom | Var webbläsare hittar sidorna. Använd den när de inte kan använda adressen som spelarna ansluter till. Länkarna som pluginer ger börjar med den. Har den en sökväg måste det som skickar vidare förfrågningarna ta bort sökvägen |
+| `plugin-web-bind` | tom | En egen adress och port för sidorna, till exempel `0.0.0.0:8100`. Är den tom finns sidorna på spelets port. Om bara den här maskinen når adressen måste du också sätta `plugin-web-url` |
+| `plugin-web-connections-per-address` | `32` | Hur många anslutningar en offentlig IP-adress får ha till sidorna samtidigt. `0` betyder ingen gräns |
+
+- **HTTPS:** Sidorna skickas över HTTP utan kryptering, så alla på vägen kan läsa dem, även inloggningar. Vill du ha HTTPS ställer du en webbserver som Caddy eller nginx framför. Låt den skicka vidare förfrågningarna till spelets port eller till `plugin-web-bind`, med `Host`-headern oförändrad, och sätt `plugin-web-url` till dess `https://`-adress. Då ser alla besökare ut att komma från webbservern.
+- **Velocity:** Webbläsare når inte sidorna genom proxyn. Sätt `plugin-web-url` till en adress som går direkt till den här servern, eller till en webbserver som skickar vidare förfrågningarna till den.
+- **Säkerhet:** En plugin med `web` väljer ett program på den här maskinen som besökare då kan nå. Med `require-trusted-plugins=true` får bara pluginer i `trusted-plugins`, och de som du ger behörigheten, göra det.
+- **Belastning:** Sidorna har en egen tråd, så besökare gör inte spelet långsammare, men de delar serverns bandbredd. Alla sidor har tillsammans högst 1000 anslutningar och 64 MiB minne för det som väntar på att skickas. På Linux och macOS använder varje anslutning två filbeskrivare. Calcite höjer sin egen gräns för dem, men det får plats färre anslutningar där `ulimit -Hn` är under 2512.
+- **Omstart:** När `crash-keep-players` är på är sidorna uppe genom en krasch och en hot restart på Linux och macOS. Annars bryts öppna sidor, och webbläsarna måste ansluta igen.
+- **Windows:** Sidor på spelets port kan få vänta på ett tick som tar lång tid. Med `plugin-web-bind` slipper de det.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

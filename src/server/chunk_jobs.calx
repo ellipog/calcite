@@ -49,8 +49,10 @@ import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.cpu_room.{CpuRoom, Rush}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
-import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine}
+import server.holding.{HELD_ENTRY, Holding, PASSED, REFUSED, Retry}
+import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher}
 import server.log.{Entry, Look}
+import server.search_wait.{SearchLog}
 import server.threads.{here, readers_at_once, savers_at_once}
 import server.unstored.{GoneBack, Unstored}
 import std.c.{CLibrary}
@@ -366,13 +368,63 @@ impl PendingWrites {
         }
     }
 
-    /// Gated by the rescue journal from its first batch, at `now` (CAL-1040, CAL-1054).
+    /// Gated by the rescue journal from its first batch, at `now` (CAL-1040, CAL-1054). What was handed
+    /// over before that has no record there to wait for.
     pub fn gate(mut self, now: u64) {
         self.is_gated = true
         self.closing = false
         self.durable = 0
         self.stop_durable = none
+        self.need.clear()
         self.recount(now)
+    }
+
+    /// Puts back `bytes`, which the disk refused at `pos`, to wait till `retry` (CAL-2984).
+    pub fn refuse(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, now: u64) {
+        self.need_at_least(chunk_key(pos.x, pos.z), REFUSED)
+        _ = self.put_gen(pos, bytes, gen, now)
+    }
+
+    /// How many the disk refused wait to be tried again.
+    pub fn refused(self) -> usize {
+        var n: usize = 0
+        for (_, t) in self.need { if t == REFUSED { n += 1 } }
+        return n
+    }
+
+    /// Has what the disk refused go again, at `now`.
+    pub fn retry(mut self, now: u64) {
+        for i in 0..self.list.len() {
+            let key = chunk_key(self.list[i].0.x, self.list[i].0.z)
+            if self.need.get(key) != some(REFUSED) { continue }
+            _ = self.need.remove(key)
+            let bytes = byte_count(self.list[i].1)
+            if self.may_go(key) { self.mark_ready(key, bytes, now) }
+        }
+    }
+
+    /// Takes the first held of those that may not go, till they have `bytes` with `HELD_ENTRY` for each,
+    /// and the save generation of each.
+    pub fn take_waiting(mut self, bytes: u64, now: u64) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
+        var out = List<(ChunkPos, List<u8>?)>()
+        var gens = List<u64>()
+        var kept = List<(ChunkPos, List<u8>?)>()
+        var taken: u64 = 0
+        self.list.reverse()
+        while let w = self.list.pop() {
+            let key = chunk_key(w.0.x, w.0.z)
+            if taken >= bytes or self.ready.contains(key) {
+                kept.push(w)
+                continue
+            }
+            taken += u64(byte_count(w.1)) + HELD_ENTRY
+            _ = self.need.remove(key)
+            gens.push(self.gens.remove(key) ?? 0)
+            out.push(w)
+        }
+        self.list = kept
+        self.recount(now)
+        return (out, gens)
     }
 
     /// Marks the pending writes as closing during a clean stop, promoting any held chunk whose
@@ -993,6 +1045,9 @@ pub struct Whole {
     pub chunk: Shared<Chunk>
     pub rest: PackedRest
     pub last_update: i64 = 0
+    /// When this was taken of the chunk, where that's known: a storage provider's store saves it over no
+    /// newer one (CAL-3281).
+    pub taken: Instant? = none
     pub inhabited: i64 = 0
     pub spawn_due: bool = false
     /// What its upgrade from before 1.13 has still to do, when it hasn't started to tick (CAL-74).
@@ -1181,6 +1236,8 @@ pub enum Done {
     /// The region, by region coordinates, which of its chunks its file has, a bit each by
     /// `x + z * 32` in 16 words, and what the IO thread logged finding them.
     Region(ChunkPos, List<Entry>, List<u64>)
+    /// The chunks whose saves the IO thread let go of unwritten, as it had no room for more (CAL-2984).
+    LetGo(List<ChunkPos>)
     /// The chunk, what the IO thread logged reading it and what it read, then what the workers
     /// logged making it, and what they made.
     Chunk(ChunkPos, List<Entry>, ChunkRead, List<Entry>, Loaded)
@@ -2217,6 +2274,8 @@ pub enum Ask {
     Stored(u64, List<ChunkPos>)
     /// Gives back some of those the store didn't take, where it's time to, for a later batch (CAL-3187).
     Again(Sender<List<(i64, Whole)>>)
+    /// For a test: how many of those the store didn't take are kept (CAL-3083).
+    KeepLost(usize)
     // A save encoded, with the place it was asked in among saves, its save generation, and its
     // bytes (none if encoding failed).
     Saved(ChunkPos, u64, u64, List<u8>?)
@@ -2233,6 +2292,12 @@ pub enum Ask {
     /// Every chunk already permitted by `ChunkGate` written once encoding finishes, leaving
     /// uncommitted gated chunks untouched, for crash-keeper flushes (CAL-1044, CAL-1761).
     FlushReady(Sender<bool>)
+    /// Asks how much it holds to write (CAL-2984).
+    Held(Sender<Holding>)
+    /// Has it let go of so many bytes of what waits, the longest held first: there's no room for more.
+    LetGo(u64)
+    /// The world is saved past the rescue journal: from which second on a chunk's time has to be.
+    PastFrom(i32)
     /// Waits until `ChunkGate` durability reaches at least the given tick (or fails if a gate
     /// failure covers it), then writes only ready chunks without bypassing `ChunkGate` (CAL-1761).
     FlushAt(u64, Sender<bool>)
@@ -2785,12 +2850,26 @@ pub struct IoState {
     syncing_for: List<Sender<bool>> = List<Sender<bool>>()
     past_sync: usize = 0
     gate_failed_from: u64 = 0
+    // Whether the world is saved past the rescue journal, so what the disk refuses is kept, and when it's
+    // tried again (CAL-2984).
+    past: bool = false
+    // Whether what the disk refuses is kept: past the journal, till the files are closed, as then each
+    // save is written or has failed.
+    keeps: bool = false
+    // The second that journal was marked: a chunk saved since has no earlier time, or it would count as
+    // older than what the journal has, should the clock be set back. A stop's saves among them.
+    past_from: i32 = 0
+    retry: Retry = Retry {}
     // Monotonic write generation across `Ask.Write` and encoded saves, the generation of each
     // currently held write, the generation and journal tick of each in-flight encode `n`, and the highest
     // unresolved failed generation per chunk key (cleared only when a write at >= failed_gen
     // succeeds), plus whether the last region sync failed (CAL-1761).
     write_seq: u64 = 0
     save_seq: Map<u64, (u64, u64)> = Map<u64, (u64, u64)>()
+    // When each save out to be encoded was taken, by its number, and each held to be written, for a store
+    // that is told (CAL-3281).
+    save_times: Map<u64, Instant> = Map<u64, Instant>()
+    write_times: Map<i64, Instant> = Map<i64, Instant>()
     latest_save: Map<i64, u64> = Map<i64, u64>()
     write_gens: Map<i64, u64> = Map<i64, u64>()
     failed_writes: Map<i64, u64> = Map<i64, u64>()
@@ -2840,7 +2919,7 @@ fn is_read_ask(ask: Ask) -> bool {
 
 fn is_barrier_ask(ask: Ask) -> bool {
     return match ask {
-        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Stopping | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) => true,
+        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Stopping | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.LetGo(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) => true,
         _ => false,
     }
 }
@@ -2906,6 +2985,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
     var got: Ask? = none
     if not s.sealed {
         s.drain_asks(mut asks)
+        if s.retry.take_due(s.now_ns()) { s.writes.retry(s.now_ns()) }
         if let until = s.save_point {
             let now = s.now_ns()
             if s.encoding.is_empty() or now >= until {
@@ -3006,7 +3086,16 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         if not wait_for_ask {
             return false
         }
-        if got == none { got = asks.wait() }
+        if got == none {
+            let due: u64? = if s.sealed { none } else { s.retry.left(s.now_ns()) }
+            if let left = due {
+                got = unsafe { asks.wait_for(left) }
+                // None before then: nobody is left to ask.
+                if got == none { return (s.retry.left(s.now_ns()) ?? 0) == 0 }
+            } else {
+                got = asks.wait()
+            }
+        }
     }
     let ask = got else return false
     if s.asks_due > 0 and not is_saved_ask(ask) { s.asks_due -= 1 }
@@ -3078,6 +3167,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Unstored(pos, save, gone, ready) => s.keep_unstored(pos, save, gone, ready),
         Ask.Batched(batch) => s.unstored.batched(batch),
+        Ask.KeepLost(most) => s.unstored.keep(most),
         Ask.Again(to) => {
             var reply = to
             reply.send(s.saves_again())
@@ -3101,7 +3191,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
         },
         Ask.Save(pos, whole, light) => {
-            if not s.closed {
+            // The level hands its own saves of finished chunks over as `Ask.Unstored` where those are
+            // kept, so this is one the generator made and nobody took, which is older (CAL-2944).
+            let older = not whole.half_made() and s.newest_finished(chunk_key(pos.x, pos.z))
+            if not s.closed and not older {
                 let deflate_level: u32? = if (s.bulk or s.save_pressured) and not s.deterministic_saves { some(3u32) } else { none }
                 let key = chunk_key(pos.x, pos.z)
                 s.drop_late(key)
@@ -3191,6 +3284,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         }
                         // Written once the journal has a batch after its game time (CAL-1040).
                         let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
+                        s.note_save_time(save_n, whole.taken)
                         s.saves.send(Work.Save(pos, save_n, whole, shared_light, deflate_level))
                         return true
                     } else {
@@ -3199,6 +3293,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 }
                 // Written once the journal has a batch after its game time (CAL-1040).
                 let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
+                s.note_save_time(save_n, whole.taken)
                 let shared_light_out: Shared<LightData>? = match light {
                     some(l) => some(Shared(l)),
                     none => none,
@@ -3288,6 +3383,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         Ask.Saved(pos, n, gen, bytes) => {
             let key = chunk_key(pos.x, pos.z)
             let save = s.save_seq.remove(n)
+            let taken = s.save_times.remove(n)
             // A save its starts' pieces were put in isn't a save of its own, nor its failure a
             // save's: one they couldn't be put in is still as it was (CAL-2554).
             let patched = s.patch_seqs.remove(n)
@@ -3305,7 +3401,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         }
                         saved_gen
                     } else { s.next_gen() }
-                    s.write_gen_io(pos, some(b), gen, ig)
+                    s.write_gen_io(pos, some(b), gen, ig, taken)
                     s.written.insert(key, n)
                     s.written_gen.insert(key, gen)
                     if gen == 0 {
@@ -3421,6 +3517,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Stopping => s.stopping = true,
         Ask.Close => {
+            s.keeps = false
             s.recent.clear()
             s.recent_order.clear()
             s.recent_proto.clear()
@@ -3480,12 +3577,24 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         Ask.Gate => {
             s.writes.gate(s.now_ns())
             s.gate_failed_from = 0
+            s.past = false
+            s.keeps = false
         },
+        Ask.Held(to) => {
+            var reply = to
+            reply.send(Holding { bytes: u64(s.writes.bytes()) + u64(s.writes.len()) * HELD_ENTRY, refused: s.writes.refused(), why: s.retry.why.copy() })
+        },
+        Ask.LetGo(bytes) => s.let_go(bytes),
+        Ask.PastFrom(second) => s.past_from = s.past_from.max(second),
         // What waited for the journal may go, written with the rest that may by the
         // IO thread's loop (CAL-1750, CAL-1796). Batches that failed before are in it too
         // (CAL-2891).
         Ask.Durable(t) => {
             s.gate_failed_from = 0
+            if t == PASSED {
+                s.past = true
+                s.keeps = not s.close_asked
+            }
             s.writes.advance(t, s.now_ns())
             if not s.waiting_flushes.is_empty() and s.all_saved() {
                 s.drain_waiting_flushes()
@@ -3890,6 +3999,12 @@ impl IoState {
         return self.asked_saves
     }
 
+    // The save numbered `n` was taken at `taken`. A region file's only saves are this thread's, in order.
+    fn note_save_time(mut self, n: u64, taken: Instant?) {
+        let when = taken else return
+        if not self.storage.is_anvil() { self.save_times.insert(n, when) }
+    }
+
     fn record_failed(mut self, key: i64, gen: u64) {
         let g = if gen == 0 { 1u64 } else { gen }
         if (self.failed_writes.get(key) ?? 0) < g {
@@ -3910,7 +4025,7 @@ impl IoState {
         self.write_gen_io(pos, bytes, gen, io_gen)
     }
 
-    fn write_gen_io(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, io_gen: u64) {
+    fn write_gen_io(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, io_gen: u64, taken: Instant? = none) {
         if self.closed {
             return
         }
@@ -3925,6 +4040,7 @@ impl IoState {
         }
         let prev_gen = self.writes.gen_of(key)
         _ = self.writes.put_gen(pos, bytes, gen, self.now_ns())
+        if let when = taken { self.write_times.insert(key, when) } else { _ = self.write_times.remove(key) }
         self.write_gens.insert(key, io_gen)
         if gen == 0 and prev_gen > 0 and prev_gen != PATCH_GEN {
             if let (_, pgen) = self.latest_park.get(key) {
@@ -3975,7 +4091,7 @@ impl IoState {
     // (CAL-1914). The rescue journal has it meanwhile. Without one it's written as it comes, as while the
     // server runs, and so is what's past `WRITE_HELD_BYTES`.
     fn waits_for_stop(self) -> bool {
-        return self.stopping and not self.close_asked and not self.deterministic_saves and self.storage.is_anvil() and self.writes.gated() and self.writes.ready_bytes() < WRITE_HELD_BYTES
+        return self.stopping and not self.close_asked and not self.past and not self.deterministic_saves and self.storage.is_anvil() and self.writes.gated() and self.writes.ready_bytes() < WRITE_HELD_BYTES
     }
 
     // Whether what may go is written before the next ask, by `writes_first_due` (CAL-1750,
@@ -4062,6 +4178,7 @@ impl IoState {
         if self.writes.has(key) {
             self.writes.remove(key, self.now_ns())
             _ = self.write_gens.remove(key)
+            _ = self.write_times.remove(key)
         }
         if let a = self.away.remove(key) {
             for gen in a.gens { self.gen.send(GenIn.Superseded(key, gen, false)) }
@@ -4075,6 +4192,11 @@ impl IoState {
     // have yet.
     fn newest_unstored(self, key: i64) -> bool {
         return self.unstored.saves.contains(key) and not self.writes.has(key) and not self.away.contains(key) and not self.parking.contains(key)
+    }
+
+    // The same, and it's of a finished chunk.
+    fn newest_finished(self, key: i64) -> bool {
+        return self.newest_unstored(key) and not self.unstored.saves[key].what.whole.half_made()
     }
 
     // Some of the finished chunks' saves that the store didn't take, where it's time to hand them over
@@ -4242,6 +4364,7 @@ impl IoState {
         self.kept.insert(key)
         _ = self.failed_writes.remove(key)
         _ = self.write_gens.remove(key)
+        _ = self.write_times.remove(key)
         self.parking.remove(key)
         self.recent_full_keys.remove(key)
         _ = self.recent_proto.remove(key)
@@ -4542,19 +4665,97 @@ impl IoState {
             self.hand_over(outgoing, ordered_gens)
             return
         }
+        if self.keeps {
+            self.write_past(outgoing, ordered_gens)
+            return
+        }
         var batch_io_gens = List<u64>()
+        var times = List<(ChunkPos, Instant)>()
         for (pos, _) in outgoing {
             let key = chunk_key(pos.x, pos.z)
             batch_io_gens.push(self.write_gens.remove(key) ?? 0)
+            if let when = self.write_times.remove(key) { times.push((pos, when)) }
             // What's parked and not being saved again is on the disk after this (CAL-114).
             if not self.encoding.contains(key) {
                 self.parking.remove(key)
             }
         }
         var logged = List<Entry>()
-        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves)
+        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, self.past_from, times)
         self.tell(logged)
         self.note_written(ok_keys, failed_keys)
+    }
+
+    // `flush_batch` once the world is saved past the rescue journal, which then has nothing of what's
+    // written: what the disk refuses goes on being held, and is tried again (CAL-2984).
+    fn write_past(mut self, batch: own List<(ChunkPos, List<u8>?)>, gens: List<u64>) {
+        let now = if self.deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(self.past_from) }
+        var logged = List<Entry>()
+        // One that's refused keeps its time, till it's written or a newer one takes its place.
+        var times = List<(ChunkPos, Instant)>()
+        for (pos, _) in batch {
+            if let when = self.write_times.get(chunk_key(pos.x, pos.z)) { times.push((pos, when)) }
+        }
+        let result = self.storage.write(batch, now, mut logged, times)
+        var refused = Set<i64>()
+        for (pos, why) in result.failed {
+            refused.insert(chunk_key(pos.x, pos.z))
+            self.retry.refused(self.now_ns(), "{why}")
+        }
+        // Another chunk that's written says nothing of those that were refused.
+        if refused.is_empty() and batch.any(|w| self.failed_writes.contains(chunk_key(w.0.x, w.0.z))) { self.retry.worked() }
+        var places = List<ChunkPos>()
+        var ok_gens = List<u64>()
+        var io_gens = List<u64>()
+        var i: usize = 0
+        var left = batch
+        left.reverse()
+        while let (pos, bytes) = left.pop() {
+            let key = chunk_key(pos.x, pos.z)
+            let io_gen = self.write_gens.remove(key) ?? 0
+            let gen = gens[i]
+            i += 1
+            if refused.contains(key) {
+                self.record_failed(key, io_gen)
+                self.write_gens.insert(key, io_gen)
+                self.writes.refuse(pos, bytes, gen, self.now_ns())
+                continue
+            }
+            _ = self.write_times.remove(key)
+            if not self.encoding.contains(key) { self.parking.remove(key) }
+            places.push(pos)
+            ok_gens.push(gen)
+            io_gens.push(io_gen)
+        }
+        if not places.is_empty() {
+            let (ok_keys, failed) = tell_written(mut self.storage, places, ok_gens, io_gens, WriteFailures(), mut self.gen, self.report, mut self.failed_writes, mut logged, false)
+            self.note_written(ok_keys, failed)
+        }
+        self.tell(logged)
+    }
+
+    // Lets go of so many `bytes` of what waits, the longest held first, as there's no room for more: each
+    // is a save that failed, and the server hears which, as a chunk still loaded may be saved again.
+    fn let_go(mut self, bytes: u64) {
+        let (gone, gens) = self.writes.take_waiting(bytes, self.now_ns())
+        if gone.is_empty() { return }
+        let why = if self.retry.why.is_empty() { String("the rescue journal can't be written") } else { self.retry.why.copy() }
+        var result = WriteFailures()
+        var places = List<ChunkPos>()
+        var io_gens = List<u64>()
+        for (pos, _) in gone {
+            let key = chunk_key(pos.x, pos.z)
+            _ = self.write_times.remove(key)
+            if not self.encoding.contains(key) { self.parking.remove(key) }
+            places.push(pos)
+            io_gens.push(self.write_gens.remove(key) ?? 0)
+            result.failed.push((pos, why.copy()))
+        }
+        var logged = List<Entry>()
+        let (ok_keys, failed) = tell_written(mut self.storage, places, gens, io_gens, result, mut self.gen, self.report, mut self.failed_writes, mut logged, false)
+        self.note_written(ok_keys, failed)
+        self.done.send(Done.LetGo(places))
+        self.tell(logged)
     }
 
     // What came of saves noted: `failed`'s aren't as they were kept in memory, and the last part-way
@@ -4590,6 +4791,7 @@ impl IoState {
             let bytes = Shared(held ?? List<u8>())
             var answers_for = if let before = self.away.remove(key) { before.gens } else { List<u64>() }
             answers_for.push(gens[i])
+            _ = self.write_times.remove(key)
             i += 1
             self.handed += 1
             self.away.insert(key, AwaySave { pos: pos, bytes: bytes.copy(), number: self.handed, gens: answers_for, io_gen: self.write_gens.remove(key) ?? 0 })
@@ -4856,6 +5058,11 @@ impl IoState {
             self.gen.send(GenIn.Written([(key, HELD_GEN)], []))
             return
         }
+        // Nothing's decorated into a finished one, and its store has yet to get it (CAL-2944).
+        if self.newest_finished(key) {
+            self.gen.send(GenIn.Superseded(key, gen, false))
+            return
+        }
         var read = ChunkRead.Absent
         if let mem = self.pending_stored(pos) {
             read = mem
@@ -4904,10 +5111,13 @@ impl IoState {
             let now = self.now_ns()
             self.writes.need_at_least(key, need)
             _ = self.writes.put_gen(pos, some(bytes), gen, now)
+            // It has more than the save it's made of, so it's saved whatever the store has.
+            _ = self.write_times.remove(key)
         } else {
             let now = self.now_ns()
             self.writes.need_at_least(key, need)
             _ = self.writes.put_gen(pos, some(bytes), PATCH_GEN, now)
+            _ = self.write_times.remove(key)
             self.write_gens.insert(key, io_gen)
         }
         self.written.insert(key, n)
@@ -5061,6 +5271,7 @@ impl IoState {
     // says so: a hot restart's new process has the files from here (CAL-1054). Saves being
     // encoded come back to wait with the rest, so their reads are still held for them.
     fn seal(mut self, to: own Sender<bool>) {
+        self.keeps = false
         if not self.writes.is_empty() {
             self.write_out()
         }
@@ -5089,7 +5300,10 @@ impl IoState {
         match ask {
             Ask.Diag(to) => self.reply_diag(to),
             Ask.ChunkWait(keys) => self.replace_urgent_reads(keys),
-            Ask.Unseal => self.sealed = false,
+            Ask.Unseal => {
+                self.sealed = false
+                self.keeps = self.past
+            },
             Ask.FenceWorkers(_, _, _, _) | Ask.WorkerFenced(_) | Ask.ProbeRegistry(_, _) => {},
             Ask.ReadDone => {
                 self.readers_out -= 1
@@ -5280,14 +5494,14 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // Each entry carries its save generation so the generator never lets an older flush acknowledge a
 // newer parked save (CAL-1879), and its monotonic IO write generation so an older held write never
 // clears a newer unresolved write failure (CAL-1761).
-fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false) -> (List<(i64, u64)>, List<i64>) {
-    let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
+fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, from: i32 = 0, times: List<(ChunkPos, Instant)> = []) -> (List<(i64, u64)>, List<i64>) {
+    let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(from) }
     var places = List<ChunkPos>()
     places.reserve(writes.len())
     for i in 0..writes.len() {
         places.push(writes[i].0)
     }
-    let result = storage.write_owned(writes, now, mut logged)
+    let result = storage.write_owned(writes, now, mut logged, times)
     return tell_written(mut storage, places, gens, io_gens, result, mut gen, report, mut failed_writes, mut logged, false)
 }
 
@@ -7143,7 +7357,8 @@ struct GenThread {
     cpus: usize = 0
     stage_file: String?
     record_looks: bool
-    late_left: bool
+    // `ChunkJobs.tell_decorated_for_test`.
+    tell_decorated: Sender<ChunkPos>?
     // The server's one templates' service, which every level's generator asks, or none for one
     // of its own (CAL-1000).
     templates: Sender<TemplateAsk>?
@@ -7594,9 +7809,7 @@ struct GenState {
     // Whether the server records its input, so each chunk's first look is handed back for it,
     // and the chunks looked at (CAL-114).
     record_looks: bool = false
-    // Whether what's decorated later than the server saved it is left out of its save,
-    // `ChunkJobs.leave_late`.
-    late_left: bool = false
+    tell_decorated: Sender<ChunkPos>? = none
     looked: Map<i64, bool> = Map<i64, bool>()
     terrain: PendingTerrain = PendingTerrain {}
     record_terrain: bool = false
@@ -8095,10 +8308,10 @@ impl Task for GenThread {
     fn run(own self) {
         thread_name("Worldgen main")
         pin_coordinator_pcore()
-        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, late_left: late_left, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold, room: room } = self
+        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, tell_decorated: tell_decorated, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold, room: room } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
-        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), cpus: cpus, init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, late_left: late_left, context: some(context) }
+        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), cpus: cpus, init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, tell_decorated: tell_decorated, context: some(context) }
         s.room = room
         s.live_terrain = setup.value.terrain_hook != none
         if let hook = setup.value.terrain_hook { s.worker_cache = hook.value.worker_cache() }
@@ -9154,7 +9367,7 @@ impl GenOut {
         while let k = sched.changed_chunks.pop() {
             if s.init_held.contains(k) {
                 s.unhanded.insert(k)
-            } else if not s.late_left and (s.init_saved.contains(k) or sched.saved_decorated(i32.wrap(k), i32.wrap(k >> 32))) {
+            } else if s.init_saved.contains(k) or sched.saved_decorated(i32.wrap(k), i32.wrap(k >> 32)) {
                 s.late.insert(k)
             }
         }
@@ -9191,6 +9404,7 @@ impl GenOut {
             sched.decoration_data.reverse()
             var woke = false
             while let (dx, dz, kept) = sched.decorations.pop() {
+                if let tell = mut s.tell_decorated { tell.send(ChunkPos { x: dx, z: dz }) }
                 let changes = sched.decoration_pois.pop() ?? List<PoiChange>()
                 // And the blocks it set in full chunks (CAL-1185).
                 let sets = sched.decoration_sets.pop() ?? List<(i32, i32, i32, u32)>()
@@ -10118,7 +10332,7 @@ impl GenOut {
         _ = s.init_held.remove(key)
         s.init_saved.insert(key, true)
         if let last = s.handed.remove(key) {
-            if not s.late_left and (last != handed or s.unhanded.contains(key)) {
+            if last != handed or s.unhanded.contains(key) {
                 s.late.insert(key)
             }
         } else if late_pending(s, key) {
@@ -11393,6 +11607,12 @@ pub struct GenSeqDiag {
     pub next_seq: u64 = 1
     pub pending_seq: usize = 0
     pub done_seq: usize = 0
+    /// Whether it has settled with nothing to do, how many workers it has, the tasks out with them,
+    /// and the searches for a structure that wait for one (CAL-2919).
+    pub settled: bool = false
+    pub workers: usize = 0
+    pub tasks_out: usize = 0
+    pub searches: usize = 0
 }
 
 pub struct IoDiag {
@@ -11409,7 +11629,10 @@ pub struct IoDiag {
 
 fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     let now = unsafe { Instant.now() }.nanos_since(s.began)
-    var out = GenSeqDiag { next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len() }
+    var out = GenSeqDiag {
+        next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len(),
+        settled: s.settled, workers: s.workers_spawned, tasks_out: s.tasks_out + s.auxiliary_out, searches: s.locates.len(),
+    }
     var found = false
     var best_ns: u64 = 0
     for (_, works) in s.asked {
@@ -11433,6 +11656,10 @@ fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     }
     return out
 }
+
+// How long the tick waits for the generator to say what it's doing as it logs a slow search
+// (CAL-2919).
+const SEARCH_STATE_NS: u64 = 250000000
 
 /// A way to ask a dimension's generator thread what it's working on (CAL-1958), which the
 /// watchdog and the hang guard's responder hold, off the server thread. Asking changes nothing of
@@ -11566,20 +11793,46 @@ impl ChunkGate {
         self.to.send(Ask.StopDurable(tick))
     }
 
+    /// Asks the IO thread to write what the journal lets it, saying once it has: none where it hasn't
+    /// started, with nothing to write.
+    pub fn write_allowed(mut self) -> Receiver<bool>? {
+        if not self.has_started() { return none }
+        let reply = Receiver<bool>()
+        self.to.send(Ask.FlushReady(reply.sender()))
+        return some(reply)
+    }
+
+    /// Asks the IO thread how much it holds to write: none where it hasn't started.
+    pub fn holding(mut self) -> Receiver<Holding>? {
+        if not self.has_started() { return none }
+        let reply = Receiver<Holding>()
+        self.to.send(Ask.Held(reply.sender()))
+        return some(reply)
+    }
+
+    /// The world is saved past the journal, and no chunk saved from now on may have a time before `second`.
+    pub fn past_from(mut self, second: i32) {
+        self.to.send(Ask.PastFrom(second))
+    }
+
+    /// Has the IO thread let go of `bytes` of the saves that wait, the longest held first.
+    pub fn let_go(mut self, bytes: u64) {
+        self.to.send(Ask.LetGo(bytes))
+    }
+
+    fn has_started(mut self) -> bool {
+        if self.is_started { return true }
+        if let rx = self.started.take() {
+            var r = rx
+            if r.next() != none { self.is_started = true } else { self.started = some(r) }
+        }
+        return self.is_started
+    }
+
     /// Asks the IO thread to flush held chunks with `need <= limit` after a frozen-tick atomic
     /// snapshot has durably synced, without advancing `ChunkGate.durable` (CAL-1761, CAL-1945).
     pub fn flush_up_to(mut self, limit: u64, to: own Sender<bool>) {
-        if not self.is_started {
-            if let rx = self.started.take() {
-                var r = rx
-                if r.next() != none {
-                    self.is_started = true
-                } else {
-                    self.started = some(r)
-                }
-            }
-        }
-        if not self.is_started {
+        if not self.has_started() {
             var reply = to
             reply.send(true)
             return
@@ -11685,6 +11938,8 @@ impl TerrainTurn {
 @handle
 pub struct ChunkJobs {
     release_on_close: bool = false
+    // What a search the tick waits long for is logged with, none in a test (CAL-2919).
+    search_log: SearchLog? = none
     saver_tie: SaverTie? = none
     deterministic_saves: bool = false
     sealed_before_start: bool = false
@@ -11735,7 +11990,7 @@ pub struct ChunkJobs {
     stage_file: String? = none
     // Whether the generator hands back each chunk's first look, for the input log (CAL-114).
     record_looks: bool = false
-    late_left: bool = false
+    tell_decorated: Sender<ChunkPos>? = none
     // Whether the IO thread keeps the saves the rescue journal takes to the store, `keep_unstored`, and
     // those of them that come back.
     keeps_unstored: bool = false
@@ -12020,16 +12275,18 @@ impl ChunkJobs {
     /// The nearest of the structures `sought` is for about the block x, y, z, as far as `reach`
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// `locate_later`'s, waited for, as vanilla's tick waits. Nothing's found where nothing
-    /// generates.
-    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Nearest {
+    /// generates. `by` is who asked, for the log where it takes long (CAL-2919).
+    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts, by: Searcher = Searcher.Command) -> Nearest {
         let more = reads_after(sought, reach)
+        // Only the log needs it once it's sent.
+        let asked: Wanted? = if self.search_log != none { some(sought.copy()) } else { none }
         var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
         let _rush = self.rush()
-        var found = back.wait() ?? Nearest.nothing()
+        var found = self.await_search(mut back, by, asked, (x, y, z)) ?? Nearest.nothing()
         // With the chunks vanilla's `locate` reads, which come after the answer (CAL-831), and
         // what it read of their saved starts (CAL-1190).
         if more {
-            if let after = back.wait() {
+            if let after = self.await_search(mut back, by, asked, (x, y, z)) {
                 found.reads = after.reads
                 for s in after.scans {
                     found.scans.push(s.copy())
@@ -12037,6 +12294,52 @@ impl ChunkJobs {
             }
         }
         return found
+    }
+
+    // What comes to `back`, waited for without a limit, none once nothing can come. Once it's taken
+    // as long as the log says, and each time it's taken twice as long as then, the log tells who
+    // waits for what, and what the generator says it's doing (CAL-2919).
+    fn await_search(mut self, back: mut Receiver<Nearest>, by: Searcher, asked: Wanted?, from: (i32, i32, i32)) -> Nearest? {
+        let sought = asked else return back.wait()
+        var log = self.search_log.take() else return back.wait()
+        let began = unsafe { Instant.now() }
+        var due = log.after_ns
+        var found: Nearest? = none
+        loop {
+            let left = due.saturating_sub(unsafe { Instant.now() }.nanos_since(began))
+            found = unsafe { back.wait_for(left) }
+            let waited = unsafe { Instant.now() }.nanos_since(began)
+            if found != none {
+                break
+            }
+            // Nothing well before the time's up: whoever was to answer has gone, which `wait` says
+            // for sure.
+            if waited < due - due / 8 {
+                found = back.wait()
+                break
+            }
+            var state: SearchState? = none
+            if let probe = self.gen_diag() {
+                var reply = probe.ask()
+                if let d = unsafe { reply.wait_for(SEARCH_STATE_NS) } {
+                    state = some(SearchState { idle: d.settled, workers: d.workers, tasks: d.tasks_out, searches: d.searches })
+                }
+            }
+            log.say(waited, by, sought, from, state)
+            due = waited * 2
+        }
+        self.search_log = some(log)
+        return found
+    }
+
+    /// Has a search the tick waits long for logged with `log` (CAL-2919).
+    pub fn log_searches(mut self, log: own SearchLog) {
+        self.search_log = some(log)
+    }
+
+    /// Has those logged in the language `loc` from now on.
+    pub fn log_searches_in(mut self, loc: Locale) {
+        if let log = mut self.search_log { log.set_locale(loc) }
     }
 
     /// Asks for the nearest of the structures `sought` is for, as `locate`, without waiting
@@ -12557,12 +12860,10 @@ impl ChunkJobs {
         self.record_looks = true
     }
 
-    /// Has what a decoration puts in a chunk after the server saved it and let it go left out of
-    /// its save, as before CAL-2884, where the rescue journal writes the world's chunks, each over
-    /// the save it knows, and the IO thread's write would come between (CAL-2890). It takes effect
-    /// when the generator starts.
-    pub fn leave_late(mut self) {
-        self.late_left = true
+    /// For a test: `to` is sent each chunk the generator decorates, in the order they're done. It
+    /// takes effect when the generator starts (CAL-3345).
+    pub fn tell_decorated_for_test(mut self, to: own Sender<ChunkPos>) {
+        self.tell_decorated = some(to)
     }
 
     /// What the rescue journal's saver tells the IO thread what came of the chunks it's handed with.
@@ -12689,7 +12990,7 @@ impl ChunkJobs {
                 Done.RefsDropped(_) => {},
                 Done.Terrain(_, _) => {},
                 Done.Logged(_) => {},
-                Done.Wrote(_) | Done.DrainLogs(_) => {},
+                Done.Wrote(_) | Done.DrainLogs(_) | Done.LetGo(_) => {},
                 Done.NotSaved(_) => {},
                 Done.SavePressure(_) => {},
                 Done.Blended(_, _) => {},
@@ -12888,6 +13189,12 @@ impl ChunkJobs {
         return unsafe { reply.wait_for(5000000000) } ?? List<Entry>()
     }
 
+    /// The world was saved past the rescue journal before this was opened, and no chunk may have a time
+    /// before `second` (CAL-2984).
+    pub fn past_from(mut self, second: i32) {
+        self.to_asks.send(Ask.PastFrom(second))
+    }
+
     /// Has the IO thread, once it starts, write no chunk ahead of the rescue journal, and
     /// what the journal's saver tells it with (CAL-1040).
     pub fn gate(mut self) -> ChunkGate {
@@ -13028,6 +13335,9 @@ impl ChunkJobs {
         self.to_asks.send(Ask.Stall(held))
         return some(release)
     }
+
+    /// For a test: the IO thread keeps `most` of the saves that their store didn't take (CAL-3083).
+    pub fn keep_lost_for_test(mut self, most: usize) { self.to_asks.send(Ask.KeepLost(most)) }
 
     /// For a test: what the IO thread holds, if it's started (CAL-2891).
     pub fn io_for_test(mut self) -> IoDiag? {
@@ -13170,7 +13480,7 @@ impl ChunkJobs {
             var g = to_gen.share()
             g.send(GenIn.Time(pending))
         }
-        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, late_left: self.late_left, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take(), room: if let r = self.room { some(r.share()) } else { none } }) }
+        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, tell_decorated: self.tell_decorated.take(), templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take(), room: if let r = self.room { some(r.share()) } else { none } }) }
     }
 
     // The context the threads started from here share, made once, and again after a registry
@@ -14971,6 +15281,26 @@ pub fn check_late_parks(region_dir: String, context: ChunkContext, made: List<Re
     other.x = full.x
     to_io.send(Ask.ParkLate(full, 7, Shared(other)))
     assert(late_encoded(mut io, mut asks, mut saves_rx, mut to_io, context) == 1 and late_found(mut io, context, full) == before and before.0 == 1, "a full save was changed")
+
+    // The level's save of a finished one, kept till its store has it, is newer than one the generator
+    // made that nobody took, and nothing goes over it (CAL-2944).
+    let kept_at = ChunkPos { x: 11, z: 5 }
+    let (chunk_kept, rest_kept) = decorated_chunk(context.table, parked[2].value.copy())
+    let finished = Whole { chunk: chunk_kept.into_shared(), rest: PackedRest.of(rest_kept), light_on: false }
+    let (chunk_old, rest_old) = decorated_chunk(context.table, parked[0].value.copy())
+    let untaken = Whole { chunk: chunk_old.into_shared(), rest: PackedRest.of(rest_old), light_on: false }
+    to_io.send(Ask.Unstored(kept_at, HeldSave { whole: finished, context: Shared(context.copy()) }, true, true))
+    while step_io(mut io, mut asks, false) {}
+    while let _ = gen_rx.next() {}
+    let was = late_found(mut io, context, kept_at)
+    var beside = parked[1].value.copy()
+    beside.x = kept_at.x
+    to_io.send(Ask.Save(kept_at, untaken, none))
+    to_io.send(Ask.ParkLate(kept_at, 9, Shared(beside)))
+    while step_io(mut io, mut asks, false) {}
+    assert(saves_rx.next() == none, "an older save of a finished chunk was encoded over the one its store has yet to get")
+    assert(was.0 == 3 and late_found(mut io, context, kept_at) == was, "the finished chunk's newest save isn't what's read")
+    assert(late_told(mut gen_rx, chunk_key(kept_at.x, kept_at.z)) == [9u64], "the generator wasn't told that the finished chunk's save took the later one's place")
 
     while let _ = gen_rx.next() {}
     to_io.send(Ask.Close)

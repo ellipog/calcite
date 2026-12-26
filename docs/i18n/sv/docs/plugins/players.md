@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Pluginen begär `events`, `player_admin` och `world_write` i `plugin.toml`, som beviljas på begäran.
 
-Ändringar ställs i kö och tillämpas i ordning när hanteraren returnerar. Senare läsningar i samma anrop ser redan de flesta av dem, så `player_game_mode` returnerar det nya läget direkt efter `player_set_game_mode`. Undantagen, som erfarenhet, prefix och skins, anges nedan.
+Ändringar ställs i kö och tillämpas i ordning när hanteraren returnerar. Senare läsningar i samma anrop ser redan de flesta av dem, så `player_game_mode` returnerar det nya läget direkt efter `player_set_game_mode`. Undantagen, som erfarenhet, prefix, suffix och skins, anges nedan.
 
 ## Regioner {#regions}
 
@@ -156,10 +156,55 @@ Dessa fungerar i en region eller den globala instansen, på alla inloggade spela
 | `player_set_prefix(player, prefix)` | Visar markering före spelarens namn i chatten, i tab-listan och i en etikett ovanför hens huvud, tills den rensas med `""`. Den ändrar varken lag eller signerad chatt. Kräver `virtual`. | `bad_argument` över 256 byte. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | Detsamma för ett tillfälligt prefix som `[AFK]`, hållet skilt från grundprefixet. Det nyaste lagret hamnar före äldre lager och grundprefixet. Att uppdatera ett lager behåller dess plats, och `""` rensar bara den här pluginens. Lager försvinner när spelaren kopplar från eller pluginen laddas ur eller laddas om. Kräver `virtual`. | `bad_argument` över 256 byte. `stale_handle`. |
 | `player_prefix(player)` | Prefixet som pluginer ger spelaren, lager inräknade, som en NBT-textkomponent. Lag och ändringar som fortfarande står i kö är inte med. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Visar markering efter spelarens namn i chatten och i tab-listan, efter det som spelarens lag lägger till. Etiketten ovanför huvudet är en egen rad över namnet, så där står det efter prefixet. Den ändrar varken lag eller signerad chatt. Bara en plugins suffix visas åt gången: den sista som sätter ett ersätter en annan plugins, och `""` rensar bara den här pluginens. Kräver `virtual`. | `bad_argument` över 256 byte, eller med ett kontrolltecken som en radbrytning. `stale_handle`. |
+| `player_suffix(player)` | Suffixet som pluginer har gett spelaren, som en NBT-textkomponent. Lag och ändringar som fortfarande är i kö ingår inte. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Ger spelaren en operatörsnivå från 0 till 4 tills den rensas, hen kopplar från eller pluginen laddas ur. `ops.json` ändras inte. Kräver `session_op`. | `bad_argument` utanför 0 till 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Tar bort pluginens operatörsnivå, tillbaka till spelarens sparade. Kräver `session_op`. | `stale_handle`. |
 
 `session_op` beviljas när manifestet ber om den, såvida inte operatören nekar den. Med `require-trusted-plugins=true` behöver den en `grant` i `plugins/capabilities.toml`, även för en plugin i `trusted-plugins`. Se [behörigheter](capabilities-and-budgets.md#capabilities).
+
+Ett prefix och ett suffix finns kvar tills de rensas, spelaren lämnar eller pluginen stängs av, och de överlever en omladdning av pluginen. En hot restart tar också bort dem, och `"player_join"` utlöses inte efter en. Sätt därför båda när en spelare ansluter, vid `"hot_restart_adopt"` och varje gång spelarens rang ändras. Att sätta det som redan finns skickar inget.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 ## Titlar, mat och böcker {#titles-food-and-books}
 

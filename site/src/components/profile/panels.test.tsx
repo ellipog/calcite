@@ -11,7 +11,7 @@ import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
 import { ChunkHeatmap } from './chunk-heatmap';
 import { FlamegraphView } from './flamegraph';
-import { Compare, EntitiesPanel, Findings, Overview, ProfileHeader, SpikesPanel, StepsPanel, SystemPanel } from './panels';
+import { Compare, EntitiesPanel, Findings, Landing, Overview, ProfileHeader, SpikesPanel, StepsPanel, SystemPanel } from './panels';
 import { phaseFills } from './parts';
 import { TickTimeline } from './tick-timeline';
 
@@ -31,6 +31,17 @@ test('a Bokmål sample profile shows localized measurements, findings and contro
 	);
 	for (const text of ['12,5 TPS', 'Tregeste tick', 'Funn', 'Sammenlign', 'Entiteter', 'Kjøremiljø']) assert.ok(html.includes(text), text);
 	assert.doesNotMatch(html, /Slowest tick|tick work|tick budget|Block entities|Worldgen workers|\{\w+\}/);
+});
+
+test('the Bokmål landing page explains profile sharing and preserves copyable commands', () => {
+	const html = renderToStaticMarkup(
+		<LocaleProvider locale="nb" dict={getClientDict('nb')}>
+			<Landing onFile={() => {}} onSample={() => {}} />
+		</LocaleProvider>,
+	);
+	for (const text of ['Dra en profil hit', 'Åpne eksempelprofil', 'Profilen slettes når du lukker fanen.', 'gyldig i 24 timer', 'nylige lag spikes', '/profile stop --share', '/profile spikes']) {
+		assert.ok(html.includes(text), text);
+	}
 });
 
 const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
@@ -231,6 +242,9 @@ test('the system panel shows what the server ran with, in every language', () =>
 				<SystemPanel profile={p} />
 			</LocaleProvider>,
 		);
+		if (locale === 'nb') {
+			for (const label of ['Datapacks', 'Gamerules', 'Gamerule', 'Maks. antall tråder']) assert.ok(html.includes(`>${label}<`), label);
+		}
 		const packs = `vanilla, trade_rebalance, ${text.otherPacks.replace('{count}', '2')}`;
 		for (const shown of [text.build, `${text.release} · `, text.localChanges.replace('{branch}', 'my-branch'), '0.1.0 (fedcba9)', 'AMD EPYC 7763', `>${text.yes}<`, packs, text.threads, poolLabel(locale, 'generators'), text.perDimension.replace('{count}', '7'), 'made_later', 'max-tick-time', 'lz4', '>true<', text.rules, 'random_tick_speed']) {
 			assert.ok(html.includes(shown), `${locale} ${shown}`);

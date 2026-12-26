@@ -25,7 +25,7 @@ import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
@@ -660,6 +660,8 @@ pub struct BlockWrite {
     pub biomes: List<u32>? = none
     /// The plugin whose call it was.
     pub plugin: String = ""
+    /// How long the chain of `entity_spawn` handlers is that it's the end of, as `EntityOrder.chain`.
+    pub chain: u32 = 0
 }
 
 pub const DEFAULT_TERRAIN_TICKETS: usize = 16
@@ -875,6 +877,7 @@ pub enum PlayerChange {
     Format(String, i32, String, String)
     Membership(u64, String)
     Prefix(u64, String)
+    Suffix(u64, String)
     PrefixLayer(u64, String)
     Skin(u64, ProfileProperty?)
     Level(u64, i32?)
@@ -1230,6 +1233,9 @@ pub struct EntityOrder {
     pub plugin: String = ""
     /// Whether a call in the server scope gave it, so it's done wherever its target is by then.
     pub whole: bool = false
+    /// How long the chain of `entity_spawn` handlers is that it's the end of: 0 where none gave it, 1
+    /// where the one that did heard of an entity no such handler brought about, and so on (CAL-2896).
+    pub chain: u32 = 0
     pub action: EntityAction
 }
 
@@ -1625,6 +1631,15 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
             fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
         } else {
             if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
+            // Reject invalid edits before later handlers can observe them. The initial
+            // velocity comes from the server and is never clamped.
+            if call.event == EVENT_PROJECTILE_LAUNCH and name == "velocity" {
+                let Tag.List(v) = tag else fail STATUS_BAD_ARGUMENT
+                for component in v {
+                    let Tag.Double(speed) = component else fail STATUS_BAD_ARGUMENT
+                    if not speed.is_finite() or speed.abs() > MAX_MOB_SPEED { fail STATUS_BAD_ARGUMENT }
+                }
+            }
             if call.event == EVENT_PLAYER_USE_ITEM {
                 if name == "cooldown_ticks" {
                     let Tag.Int(n) = tag else fail STATUS_BAD_ARGUMENT
@@ -1754,6 +1769,7 @@ pub struct OnlinePlayer {
     pub name: String
     pub locale: String = String()
     pub prefix: Tag? = none
+    pub suffix: Tag? = none
     pub skin: Shared<ProfileProperty>? = none
     pub skin_full: bool = false
     // A removed player can still be connected while awaiting respawn.
@@ -4072,8 +4088,27 @@ impl CoreHost {
         return view
     }
 
+    // The world and region of `entity` where the call hears of it as it's about to spawn: it can be changed,
+    // which waits till it's there (CAL-2896).
+    fn coming_entity(self, entity: AbiHandle) -> (u64, u32, u64)? {
+        let s = unsafe { state_at(self.state) }
+        var found: (u64, u32, u64)? = none
+        if let b = s.value.bindings {
+            if let e = b.event {
+                if let target = e.entity {
+                    let heard = e.event == EVENT_ENTITY_SPAWN and target.snapshot.entity == entity.raw
+                    let here = b.region != 0 and b.region == target.region and b.region_world == target.world
+                    if heard and here and b.subject == none and not b.serving and b.mob == none { found = some((target.world, target.region, 0)) }
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return found
+    }
+
     fn region_entity(self, entity: AbiHandle, attacker: bool = false) -> (u64, u32, u64) ! i32 {
         if self.whole() { return try self.any_entity(entity, attacker) }
+        if not attacker { if let coming = self.coming_entity(entity) { return coming } }
         let (entities, region, world) = try self.region_entities()
         if region == 0 or world == 0 { fail STATUS_OUT_OF_REGION }
         if not entity.is(HANDLE_ENTITY) { fail STATUS_BAD_HANDLE }
@@ -4931,6 +4966,16 @@ fn plan_stack(codecs: ItemCodecs, stack: Tag) -> Tag? {
     return some(normal)
 }
 
+// Whether `text` has a control character, `DEL` and those from U+0080 to U+009F among them. One in a name shown to everyone starts a line
+// of its own in chat, in the tab list and in the server's log.
+fn has_control(text: String) -> bool {
+    for r in text.runes() {
+        let c = u32(r)
+        if c < 32 or (c >= 127 and c < 160) { return true }
+    }
+    return false
+}
+
 fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
     if b.subject != none { return STATUS_WRONG_PHASE }
     if b.blocks == none and b.levels == none { return STATUS_UNSUPPORTED }
@@ -5643,8 +5688,15 @@ impl HostV1 for CoreHost {
             return read
         }
         var e = s.value.changes()
+        // Deferred slot writes could otherwise restore the spent projectile or
+        // overwrite loot granted just after an advancement completes.
+        let reserved = if let b = s.value.bindings {
+            if let call = b.event {
+                b.region_player == player and (call.event == EVENT_PROJECTILE_LAUNCH or call.event == EVENT_PLAYER_ADVANCEMENT_AWARDED)
+            } else { false }
+        } else { false }
         let conflict = if let pending = e.value.grant { pending.player == player } else { false }
-        if conflict { return leave(s, e, STATUS_CONFLICT) }
+        if reserved or conflict { return leave(s, e, STATUS_CONFLICT) }
         if not s.value.reserve(item.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
         return leave(s, e, STATUS_OK)
@@ -6186,6 +6238,19 @@ impl HostV1 for CoreHost {
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         let prefix = p.prefix ?? Tag.Str(String())
         if let err(_) = prefix.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn player_set_suffix(mut self, ctx: CtxToken, player: AbiHandle, suffix: String) -> i32 {
+        if suffix.len() > 256 or has_control(suffix) { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Suffix(player.raw, suffix.copy()), suffix.len(), some(player))
+    }
+
+    fn player_suffix(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        let p = self.lookup(player) else return STATUS_STALE_HANDLE
+        let suffix = p.suffix ?? Tag.Str(String())
+        if let err(_) = suffix.write_any(mut out) { return STATUS_INTERNAL }
         return STATUS_OK
     }
 
@@ -7865,6 +7930,10 @@ impl HostV1 for CoreHost {
                 let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
                 let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
                 let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
+            }
+            if let given = fields.find(String("seamless")) {
+                let Tag.Byte(on) = given else return STATUS_BAD_ARGUMENT
+                if on != 0 and on != 1 { return STATUS_BAD_ARGUMENT }
             }
             var anvil = true
             if let given = fields.find(String("storage")) {
@@ -9678,6 +9747,31 @@ impl HostV1 for CoreHost {
         let snap = snapshot else return found
         let h = unsafe { services_at(at) }
         let status = match h.value.pack_url(token, name, snap.host, snap.port, snap.velocity_forwarding) {
+            ok(url) => {
+                out = url
+                STATUS_OK
+            },
+            err(why) => why,
+        }
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn web_route(mut self, ctx: CtxToken, path: String, address: String) -> i32 {
+        if self.sensing() { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.web_route(token, path, address)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn web_url(mut self, ctx: CtxToken, connection: AbiHandle, path: String, out: mut String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (found, snapshot, _) = self.resolve_conn_snapshot(ctx, connection)
+        let snap = snapshot else return found
+        let h = unsafe { services_at(at) }
+        let status = match h.value.page_url(token, path, snap.host, snap.port, snap.velocity_forwarding) {
             ok(url) => {
                 out = url
                 STATUS_OK

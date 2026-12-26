@@ -1,0 +1,284 @@
+/// Builds and runs the web link sample (CAL-2732): its route is there once it has loaded, `/web`
+/// gives a player a link on the address they joined by, and the game's port gives the program's page.
+/// A reload to another path takes the old one down, a path another plugin has is refused, a reload
+/// that fails leaves the pages as they were, and a plugin that's disabled for its faults takes its
+/// pages with it.
+module test.plugin_weblink
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.bytes.{find}
+import std.env.{args, variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, read, read_text, remove_file, rename, temp_dir, write, write_text}
+import std.http.{get as http_get}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.process.{Command, which}
+import std.thread.{Task}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{fixture_runtimes, published, run_child}
+
+const SAMPLE: str = "plugins/samples/weblink"
+
+// What the next version adds: a command that ends in a panic.
+const CRASH: str = #"
+
+@command("crash")
+pub fn crash(_ctx: RegionCtx, _src: Source) -> Text ! Text {
+    panic("asked to")
+}
+"#
+
+fn compile(from: String, to: String, wasm: bool) {
+    let calx = variable("CALX") ?? which("calx") else panic("the web link sample needs calx")
+    var words: List<String> = if wasm { ["build", "--target", "wasm32"] } else { ["build", "--plugin"] }
+    words.extend(["weblink.calx", "-o", to.copy()])
+    let built = Command.new(calx).args(words).dir(from).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+}
+
+fn build(dir: String, runtime: str) {
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(join(plugins.copy(), "weblink"))!
+    write(join(plugins.copy(), "weblink.toml"), read("{SAMPLE}/weblink.toml")!)!
+    let wasm = runtime == "wasm"
+    let ext = if wasm { "wasm" } else { native_ext() }
+    compile(String(SAMPLE), join(plugins.copy(), "weblink.{ext}"), wasm)
+    // The next version, beside the plugin's own files till it's its turn.
+    let next = join(dir, "next")
+    make_dir_all(next.copy())!
+    let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
+    write_text(join(next.copy(), "calx.toml"), read_text("{SAMPLE}/calx.toml")!!.replace("../../sdk", sdk))!
+    let code = read_text("{SAMPLE}/weblink.calx")!!.replace("    web: Web\n", "    web: Web\n    crash: Crash\n")
+    assert(code.contains("crash: Crash"))
+    write_text(join(next.copy(), "weblink.calx"), "{code}{CRASH}")!
+    compile(next, join(plugins, "weblink/next.{ext}"), wasm)
+}
+
+// A program with a page, which says what it was asked for and by whom.
+struct Program {
+    net: Net
+    inbox: Receiver<bool>
+}
+
+impl Task for Program {
+    fn run(own self) {
+        var me = self
+        let net = me.net
+        var events = List<Event>()
+        while me.inbox.next() == none {
+            net.poll(20, mut events)
+            for e in events {
+                if let Event.Received(c) = e {
+                    var bytes = List<u8>()
+                    _ = net.read(c, mut bytes)
+                    let text = String.from_utf8(bytes)!
+                    if find(text.to_bytes(), "\r\n\r\n".to_bytes()) == none { continue }
+                    let by = text.split("X-Forwarded-For: ")[1].split("\r\n")[0].copy()
+                    let said = "{text.split(" ")[1]} for {by}"
+                    net.write(c, "HTTP/1.1 200 OK\r\nContent-Length: {said.len()}\r\n\r\n{said}".to_bytes())
+                }
+            }
+        }
+        net.free()
+    }
+}
+
+fn configure(dir: String, path: str, address: String) {
+    write_text(join(dir, "plugins/weblink/config.toml"), "path = \"{path}\"\naddress = \"{address}\"\n")!
+}
+
+fn start(dir: String, wasm: bool) -> Rig {
+    let plugins = join(dir.copy(), "plugins")
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), fault_limit: 1 }
+    settings.budgets.tick_ms = 5000
+    if wasm {
+        settings.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+    } else {
+        settings.trusted = ["weblink"]
+    }
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    let runtime = if wasm { "wasm" } else { "native" }
+    assert(host.load_order == [String("weblink")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    server.server_started()
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What a command tells the client.
+fn told(rig: mut Rig, c: usize, command: str) -> String {
+    rig.clients[c].command_packets = some([])
+    rig.send(c, packet(ServerboundChatCommand { command: String(command) }, State.Play))
+    rig.tick_n(3)
+    var seen = String()
+    for (kind, body) in rig.clients[c].command_packets.take()! {
+        if kind != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        seen.push_str(ClientboundSystemChat.read(mut r)!.content.to_json())
+    }
+    return seen
+}
+
+struct Getter {
+    url: String
+    to: Sender<(i32, String)>
+}
+
+impl Task for Getter {
+    fn run(own self) {
+        var to = self.to
+        var asked = http_get(self.url, [], 20000, 1000000)
+        match asked.wait() {
+            ok(got) => to.send((i32.wrap(got.status), String.from_utf8(got.body.copy())!)),
+            // With no page left, what isn't the game's is a broken first packet.
+            err(e) => to.send((0, "{e}")),
+        }
+    }
+}
+
+// The answer of the game's port, with the server ticking meanwhile.
+fn page(rig: mut Rig, path: str) -> (i32, String) {
+    let inbox = Receiver<(i32, String)>()
+    let thread = unsafe { Thread.spawn(Getter { url: "http://127.0.0.1:{rig.port}{path}", to: inbox.sender() }) }
+    var from = inbox
+    let began = unsafe { Instant.now() }
+    loop {
+        rig.tick()
+        rig.wait_step()
+        if let problem = rig.server.serve_pages() { panic(problem) }
+        if let got = from.next() {
+            thread.join()
+            return got
+        }
+        assert(unsafe { Instant.now() }.secs_since(began) < 30.0, "no answer for {path}")
+    }
+}
+
+fn notices(rig: mut Rig) -> String {
+    var out = String()
+    // A new version is made ready beside the game, for as long as that takes.
+    let began = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "the reload never ends")
+        rig.tick()
+        rig.wait_step()
+    }
+    for _ in 0..40 {
+        rig.tick()
+        rig.wait_step()
+        // The server's own loop tells the pages' thread what has changed between ticks.
+        if let problem = rig.server.serve_pages() { panic(problem) }
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() { out.push_str("{n}\n") }
+        }
+    }
+    return out
+}
+
+fn reload(rig: mut Rig) -> String {
+    let reply = answer(mut rig, "plugin reload weblink")
+    assert(reply.contains("ready to reload"), reply)
+    return notices(mut rig)
+}
+
+fn exercise(dir: String, wasm: bool) {
+    let net = Net.new()!
+    let program = net.listen("127.0.0.1", 0)!
+    let quit = Receiver<bool>()
+    var stop = quit.sender()
+    let thread = unsafe { Thread.spawn(Program { net: net, inbox: quit }) }
+    let address = "127.0.0.1:{program}"
+    configure(dir.copy(), "/", address.copy())
+    var rig = start(dir.copy(), wasm)
+    let sam = rig.join("Sam")
+    let link = told(mut rig, sam, "web")
+    assert(link.contains("\"url\":\"http://localhost:25565/\""), link)
+    assert(page(mut rig, "/a?b") == (200, String("/a?b for 127.0.0.1")))
+
+    // Another path. The game goes on, and what was there is gone.
+    configure(dir.copy(), "/site/", address.copy())
+    let moved = reload(mut rig)
+    let (status, said) = page(mut rig, "/site/a")
+    assert(status == 200 and said == "/site/a for 127.0.0.1", "{status} {said}, after {moved}")
+    assert(page(mut rig, "/a").0 == 404)
+    assert(told(mut rig, sam, "web").contains("http://localhost:25565/site/"))
+    // One another plugin has, and an address that isn't on this machine.
+    if let d = mut rig.server.driver.value { d.host.route_for_test("/taken/", "127.0.0.1:{program}") }
+    configure(dir.copy(), "/taken/", address.copy())
+    let refused = reload(mut rig)
+    assert(refused.contains("Couldn't have /taken/") and refused.contains("conflict"), refused)
+    configure(dir.copy(), "/site/", "192.0.2.1:80")
+    let away = reload(mut rig)
+    assert(away.contains("bad_argument"), away)
+    let (gone, why) = page(mut rig, "/site/a")
+    assert(gone == 404, "{gone}: {why}")
+    assert(told(mut rig, sam, "web").contains("There are no pages now"))
+
+    // A new version that can't take over leaves the pages as they were.
+    configure(dir.copy(), "/site/", address.copy())
+    _ = reload(mut rig)
+    let ext = if wasm { "wasm" } else { native_ext() }
+    let file = join(dir.copy(), "plugins/weblink.{ext}")
+    // Never written over in place: the server has it mapped. Windows lets such a file be renamed and not
+    // removed.
+    rename(file.copy(), "{file}.old")!
+    write(file.copy(), "not a library".to_bytes())!
+    _ = answer(mut rig, "plugin reload weblink")
+    _ = notices(mut rig)
+    assert(page(mut rig, "/site/a").0 == 200, "a failed reload took the pages down")
+    remove_file(file.copy())!
+
+    // The next version, whose fault disables it.
+    rename(join(dir.copy(), "plugins/weblink/next.{ext}"), file)!
+    _ = reload(mut rig)
+    assert(page(mut rig, "/site/a").0 == 200)
+    _ = told(mut rig, sam, "crash")
+    let faults = notices(mut rig)
+    assert(faults.contains("asked to") and page(mut rig, "/site/a").0 == 404, faults)
+    rig.server.stop_pages()
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    stop.send(true)
+    thread.join()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_WEBLINK_DIR") {
+        exercise(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_WEBLINK_WASM_DIR") {
+        exercise(dir, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_WEBLINK_FIXTURES")
+    let publish = "CALCITE_BUILD_WEBLINK_FIXTURES"
+    let runtimes = fixture_runtimes(prebuilt, publish, ["weblink"])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both web link runtimes")
+    // One can be named, so both can run side by side. The suite names the test itself.
+    let only = args().filter(|a| a == "native" or a == "wasm")
+    for runtime in runtimes {
+        if not only.is_empty() and not only.contains(String(runtime)) { continue }
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            build(dir, runtime)
+        }
+        if published(dir, publish, runtime) { continue }
+        run_child("plugin_weblink", if runtime == "wasm" { "CALCITE_WEBLINK_WASM_DIR" } else { "CALCITE_WEBLINK_DIR" }, dir)
+        println("weblink-{runtime} ok")
+    }
+    println("ok")
+}

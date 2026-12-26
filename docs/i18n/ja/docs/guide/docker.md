@@ -13,6 +13,8 @@ description: Calcite の Docker イメージ、Docker Compose、Pterodactyl と 
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
+これは最新のナイトリーです。最新の安定版を使うには、代わりに `ghcr.io/ellipog/calcite:latest` を指定します。最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合に向いています（[ナイトリーと安定版](start.md#nightlies-and-stable-releases)）。
+
 `EULA=true` で [Minecraft EULA](https://aka.ms/MinecraftEULA) に同意します。`EULA=true` がない場合、サーバーは `eula.txt` を読みます。そこで EULA に同意していなければ、同意するよう求めて停止します。初回起動では Mojang からバニラのデータをダウンロードするため、2 回目以降より時間がかかります。
 
 停止するには:
@@ -28,12 +30,15 @@ docker stop -t 60 calcite
 | タグ | 内容 |
 | --- | --- |
 | `nightly` | `main` で公開された最新のナイトリーを指します |
-| `nightly-2026-12-13`、`nightly-2026-12-17` | 特定の Calcite リリース |
+| `nightly-2026-12-13`、`nightly-2026-12-17` | 特定のナイトリー |
+| `latest` | 最新の安定版を指します |
+| `1.0` | バージョンが 1.0 で始まる最新の安定版を指します |
+| `1.0.0` | 特定の安定版 |
 | `sha-<commit>` | Calcite の特定コミットのビルド。コミットの先頭 7 桁の 16 進数で指定します（例: `sha-fb7e603`） |
 
-x86-64-v3（AVX2 を含む）に対応していない x86-64 ホストでは、`ghcr.io/ellipog/calcite:nightly-legacy` または `nightly-2026-12-16-legacy` のような日付付きタグを使います。`-legacy` は AMD64 専用で、Legacy（`x86-64-v2`）アーカイブがあるリリースにだけ公開されます。
+x86-64-v3（AVX2 を含む）に対応していない x86-64 ホストでは、`ghcr.io/ellipog/calcite:nightly-legacy`、`latest-legacy`、`nightly-2026-12-16-legacy` のように、タグの後ろに `-legacy` を付けます。`-legacy` は AMD64 専用で、Legacy（`x86-64-v2`）アーカイブがあるリリースにだけ公開されます。
 
-`latest` タグはありません。プレイヤーがいるサーバーでは日付付きのタグを使ってください。まったく同じイメージが必要な場合は、`ghcr.io/ellipog/calcite@sha256:<digest>` のようにイメージのダイジェストで固定してください。ナイトリーは Calcite のテストを通過しただけのビルドなので、新しいものに移る前にワールドをバックアップしてください。
+プレイヤーがいるサーバーでは、日付付きのタグや `1.0.0` のように 1 つのビルドに固定されたタグを使ってください。いつ移るかを自分で決められます。まったく同じイメージが必要な場合は、`ghcr.io/ellipog/calcite@sha256:<digest>` のようにイメージのダイジェストで固定してください。新しいビルドに移る前にワールドをバックアップしてください。安定版は、それまで動かしていたナイトリーより古いことがあり、その場合はナイトリーが保存した内容をすべて読み込めるとは限りません。前回より古いビルドでワールドを開くと、サーバーが警告を出します。
 
 更新するには、コンテナを停止・削除し、新しいタグと同じボリュームで作り直します。
 
@@ -151,10 +156,12 @@ docker compose down
 
 パネルの管理画面でインポートし（Pterodactyl: Nests、Import Egg、Pelican: Eggs、Import）、その egg でサーバーを作成します。サーバーは `ghcr.io/ellipog/calcite-runtime:bookworm` で動き、インストール時に GitHub Releases から Calcite をダウンロードします。
 
+1.0 より前にインポートした egg は安定版に対応しておらず、`CALCITE_BUILD=release` でのインストールは失敗します。先に新しい egg を上書きインポートしてください。
+
 | 変数 | 既定値 | 内容 |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` は `main` の最新ナイトリーをインストールします。`26.3` のように Calcite のビルドがある Minecraft バージョンを指定すると、そのバージョンの最新ビルドをインストールします。ビルドのないバージョンではインストールが失敗し、あるバージョンの一覧を表示します |
-| `CALCITE_BUILD` | `latest` | `nightly-2026-12-13` や `nightly-26.3` のようなリリースタグを指定すると、`MINECRAFT_VERSION` にかかわらずそのリリースをインストールします。`latest` では `MINECRAFT_VERSION` で決まります |
+| `CALCITE_BUILD` | `latest` | `1.0.0`、`nightly-2026-12-13`、`nightly-26.3` のようなタグを指定すると、`MINECRAFT_VERSION` にかかわらずそのビルドをインストールします。`release` は最新の安定版をインストールします。`latest` では `MINECRAFT_VERSION` で決まります |
 | `CALCITE_CPU` | `auto` | x86-64 では、`auto` が x86-64-v3 への対応を確認し、非対応なら Legacy を選びます。`standard` は x86-64-v3、`legacy` は x86-64-v2 を指定します。ARM64 には影響しません |
 
 `CALCITE_CPU` を変更したら再インストールしてください。古い 26.3 ビルドなど、選んだリリースに Legacy アーカイブがない場合は、アーカイブのあるリリースを選ぶか、x86-64-v3 に対応するホストでのみ `standard` を使ってください。
@@ -180,11 +187,11 @@ auto-update=off
 
 ### パネルでの自動更新 {#auto-update-on-a-panel}
 
-egg は再インストールで更新するので、パネルでは自動更新は最初オフです。オンにするには、`calcite.properties` に `auto-update=apply` を設定してサーバーを再起動します。すると Calcite はその Minecraft バージョンの最新ビルドをダウンロードし、SHA-256 を確認し、古いプログラムと `libwasmtime.so` を `calcite.prev` と `libwasmtime.so.prev` として残して、新しいプログラムにホットリスタートします。`auto-update=check` は新しいビルドが出たことをコンソールに表示するだけです。26.3 のビルドには自動更新がありません。
+egg は再インストールで更新するので、パネルでは自動更新は最初オフです。オンにするには、`calcite.properties` に `auto-update=apply` を設定してサーバーを再起動します。すると Calcite はその Minecraft バージョンの最新のナイトリー（安定版を動かしている場合は最新の安定版）をダウンロードし、SHA-256 を確認し、古いプログラムと `libwasmtime.so` を `calcite.prev` と `libwasmtime.so.prev` として残して、新しいプログラムにホットリスタートします。`auto-update=check` は新しいビルドが出たことをコンソールに表示するだけです。26.3 のビルドには自動更新がありません。
 
 - コンソールの `update check` で動いているビルドがわかります。`.calcite-build` はインストールが書いたタグのままなので、更新後は古いビルドを示します。
 - 更新では `calcite` と `libwasmtime.so` が置き換わります。再インストールでは通知ファイルも置き換わります。
-- 再インストールは `MINECRAFT_VERSION` と `CALCITE_BUILD` で決まるものをインストールします。`CALCITE_BUILD` は `latest` のままにしてください。そうしないと、再インストールで指定したリリースに戻ります。
+- 再インストールは `MINECRAFT_VERSION` と `CALCITE_BUILD` で決まるものをインストールします。`CALCITE_BUILD` は `latest` か `release` のままにしてください。そうしないと、再インストールで指定したビルドに戻ります。
 
 ## 制限 {#limits}
 

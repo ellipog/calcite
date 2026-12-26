@@ -1,0 +1,352 @@
+module tools.check_plugin_api
+
+// Fails where the plugin API no longer has something Calcite 1.0 had, so a plugin built for 1.0
+// would stop loading or do something else (CAL-3273). plugins/api/v1/calcite_v1_1.0.0.toml is the
+// API as 1.0.0 had it, without its docs, and never changes; plugins/api/v1/calcite_v1.toml may
+// only have more than it.
+//
+//     calx tools/check_plugin_api.calx [--schema PATH] [--base PATH]
+//     calx tools/check_plugin_api.calx --freeze --schema PATH --base PATH
+
+import std.cli.{cli}
+import std.fs.{exists, read_text, write_text}
+import std.path
+import std.process.{exit}
+import std.toml.{Toml, parse, write}
+import tools.repo.{die, root}
+
+const SCHEMA: str = "plugins/api/v1/calcite_v1.toml"
+const BASE: str = "plugins/api/v1/calcite_v1_1.0.0.toml"
+
+// What's only written for people. A provider op's `input` and `output` say in words what its bytes
+// are, so a change of those is for the review and the plugins built for 1.0 to catch.
+const PROSE: [str; 5] = ["doc", "returns", "title", "input", "output"]
+
+fn is_prose(key: String) -> bool {
+    return PROSE.any(|p| key == p)
+}
+
+fn table(v: Toml) -> LinkedMap<String, Toml>? {
+    return match v {
+        Toml.Table(t) => some(t.copy()),
+        _ => none,
+    }
+}
+
+fn array(v: Toml?) -> List<Toml> {
+    if let Toml.Array(a) = v {
+        return a.copy()
+    }
+    return []
+}
+
+fn name_of(v: Toml) -> String {
+    let name = v.get("name") else return String("?")
+    return name.as_str() ?? String("?")
+}
+
+fn text(v: Toml?) -> String {
+    return if let t = v { "{t}" } else { String("nothing") }
+}
+
+/// What a key that's left out means, as the generator reads it.
+fn left_out(key: String) -> Toml? {
+    if ["storable", "granted", "flags", "load_only", "optional", "mutable", "cancellable", "exclusive", "native_only"].any(|k| key == k) {
+        return some(Toml.Bool(false))
+    }
+    if ["scopes", "includes", "params", "fields", "values", "ops"].any(|k| key == k) {
+        return some(Toml.Array([]))
+    }
+    return match key {
+        "since" => some(Toml.Str(String("1.0"))),
+        "capability" => some(Toml.Str(String())),
+        "api" => some(Toml.Str(String("semantic"))),
+        "ret" => some(Toml.Str(String("status"))),
+        _ => none,
+    }
+}
+
+/// Whether `key` of a `kind` may go from `was` to `now`: each of these lets a plugin do as much as
+/// before, or more.
+fn allows(kind: String, key: String, was: Toml?, now: Toml?) -> bool {
+    let on = now.copy() == some(Toml.Bool(true))
+    let off = now.copy() == some(Toml.Bool(false))
+    return match "{kind}.{key}" {
+        "function.capability" => now.copy() == some(Toml.Str(String())),
+        "function.load_only" => off,
+        "function.scopes" | "scope.includes" => {
+            let have = array(now.copy())
+            array(was.copy()).all(|s| have.contains(s))
+        },
+        "capability.granted" | "handle.storable" | "event.cancellable" | "event field.mutable" => on,
+        _ => false,
+    }
+}
+
+struct Compare {
+    errors: List<String> = []
+}
+
+impl Compare {
+    fn wrong(mut self, what: own String) {
+        self.errors.push(what)
+    }
+
+    /// The item `was`, a `kind` called `what` in messages, against what's there now.
+    fn item(mut self, kind: String, what: String, was: Toml, now: Toml) {
+        var keys = was.keys()
+        for k in now.keys() {
+            if not keys.contains(k) { keys.push(k.copy()) }
+        }
+        for key in keys {
+            if is_prose(key.copy()) {
+                continue
+            }
+            let a = was.get(key) ?? left_out(key.copy())
+            let b = now.get(key) ?? left_out(key.copy())
+            match key {
+                "params" => self.exact("{kind} parameter", "{what} parameter", array(a), array(b), false),
+                "fields" => self.exact("{kind} field", "{what} field", array(a), array(b), kind == "event"),
+                "values" => self.named("{kind} value", "{what} value", array(a), array(b)),
+                "ops" => self.named("{kind} op", "{what} op", array(a), array(b)),
+                "result" => {
+                    let gone = Toml.Bool(false)
+                    let old_result = a ?? gone.copy()
+                    let new_result = b ?? gone.copy()
+                    if new_result == gone {
+                        self.wrong("{what} result is gone")
+                    } else if old_result == gone {
+                        self.wrong("{what} has a result it didn't have")
+                    } else {
+                        self.item("{kind} result", "{what} result", old_result, new_result)
+                    }
+                },
+                _ => {
+                    if a != b and not allows(kind.copy(), key.copy(), a.copy(), b.copy()) {
+                        self.wrong("{what}: `{key}` was {text(a)} and is {text(b)}")
+                    }
+                },
+            }
+        }
+    }
+
+    /// Items found by name, of which there may be more now.
+    fn named(mut self, kind: String, what: String, was: List<Toml>, now: List<Toml>) {
+        var at = Map<String, usize>()
+        for (i, v) in now.enumerate() {
+            at.insert(name_of(v), i)
+        }
+        for v in was {
+            let name = name_of(v)
+            if let i = at.get(name) {
+                self.item(kind.copy(), "{what} {name}", v, now[i])
+            } else {
+                self.wrong("{what} {name} is gone")
+            }
+        }
+    }
+
+    /// Items in their order. There may be more after them only where `grows`.
+    fn exact(mut self, kind: String, what: String, was: List<Toml>, now: List<Toml>, grows: bool) {
+        for (i, v) in was.enumerate() {
+            let name = name_of(v)
+            if i >= now.len() {
+                self.wrong("{what} {name} is gone")
+            } else if name_of(now[i]) != name {
+                self.wrong("{what} {i + 1} was {name} and is {name_of(now[i])}")
+            } else {
+                self.item(kind.copy(), "{what} {name}", v, now[i])
+            }
+        }
+        if not grows {
+            for i in was.len()..now.len() {
+                self.wrong("{what} {name_of(now[i])} is new, which changes what 1.0's plugins pass or read")
+            }
+        }
+    }
+}
+
+/// What `now` lacks or has another way than `base`.
+fn breaks(base: Toml, now: Toml) -> List<String> {
+    var c = Compare {}
+    let old = table(base) ?? LinkedMap<String, Toml>()
+    for (key, was) in old {
+        let is = now.get(key) else {
+            c.wrong("[{key}] is gone")
+            continue
+        }
+        if let Toml.Array(list) = was {
+            c.named(key.copy(), key.copy(), list, array(some(is)))
+            continue
+        }
+        if key != "abi" {
+            c.item(key.copy(), key.copy(), was, is)
+            continue
+        }
+        let old_minor = (was.get("minor") ?? Toml.Int(0)).as_i64() ?? 0
+        let new_minor = (is.get("minor") ?? Toml.Int(-1)).as_i64() ?? -1
+        if new_minor < old_minor {
+            c.wrong("abi: `minor` was {old_minor} and is {new_minor}")
+        }
+        c.item(key.copy(), key.copy(), without_minor(was), without_minor(is))
+    }
+    return c.errors
+}
+
+fn without_minor(v: Toml) -> Toml {
+    var t = table(v) ?? LinkedMap<String, Toml>()
+    _ = t.remove("minor")
+    return Toml.Table(t)
+}
+
+/// The schema without what's written for people.
+fn bare(v: Toml) -> Toml {
+    return match v {
+        Toml.Table(t) => {
+            var out = LinkedMap<String, Toml>()
+            for (k, x) in t {
+                if not is_prose(k.copy()) { out.insert(k.copy(), bare(x)) }
+            }
+            Toml.Table(out)
+        },
+        Toml.Array(a) => {
+            var out = List<Toml>()
+            for x in a { out.push(bare(x)) }
+            Toml.Array(out)
+        },
+        _ => v.copy(),
+    }
+}
+
+fn load(file: String) -> Toml {
+    let source = match read_text(file.copy()) {
+        ok(t) => t ?? die("check_plugin_api: {file} isn't UTF-8"),
+        err(e) => die("check_plugin_api: reading {file}: {e}"),
+    }
+    return match parse(source) {
+        ok(v) => v,
+        err(e) => die("check_plugin_api: {file}: {e}"),
+    }
+}
+
+/// Checks that the plugin API still has everything Calcite 1.0 had, unchanged.
+@cli(name: "check_plugin_api")
+struct Args {
+    /// The API now, from the repository's root unless absolute.
+    schema: String = SCHEMA
+    /// The API as 1.0 had it.
+    base: String = BASE
+    /// Write the base from the schema instead. It never replaces one.
+    freeze: bool = false
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let schema = load(path.join(root(), args.schema.copy()))
+    let base_file = path.join(root(), args.base.copy())
+    if args.freeze {
+        if exists(base_file.copy()) {
+            die("check_plugin_api: {args.base} is there already, and a released API doesn't change")
+        }
+        let head = "# The plugin API as this release has it, without its docs. It never changes: plugins built\n# for it go on working, which tools/check_plugin_api.calx holds calcite_v1.toml to (CAL-3273).\n\n"
+        if let err(e) = write_text(base_file, "{head}{write(bare(schema))}") {
+            die("check_plugin_api: writing {args.base}: {e}")
+        }
+        println("wrote {args.base}")
+        return
+    }
+    let errors = breaks(load(base_file), schema)
+    for e in errors {
+        eprintln("check_plugin_api: {e}")
+    }
+    if not errors.is_empty() {
+        eprintln("check_plugin_api: Calcite 1.0 has these, so plugins built for it would break. Add something new beside them instead.")
+        exit(1)
+    }
+    println("The plugin API still has everything 1.0 had.")
+}
+
+@test
+fn only_additions_pass() {
+    let source = String(#"
+        [abi]
+        major = 1
+        minor = 26
+
+        [[capability]]
+        name = "files"
+        bit = 0
+
+        [[enum]]
+        name = "Mode"
+        values = [{ name = "a", value = 0 }]
+
+        [[layout]]
+        name = "Pos"
+        size = 4
+        fields = [{ name = "x", type = "i32", offset = 0 }]
+
+        [[function]]
+        id = 1
+        name = "get"
+        doc = "Old words."
+        capability = "files"
+        scopes = ["region"]
+        params = [{ name = "key", type = "str" }]
+        result = { type = "bytes" }
+
+        [[event]]
+        id = 1
+        name = "join"
+        fields = [{ name = "player", type = "u64" }]
+
+        [[provider]]
+        id = 1
+        name = "store"
+        ops = [{ id = 0, name = "load" }]
+        "#)
+    let base = parse(source.copy())!
+    assert(breaks(bare(base), base).is_empty(), "the API is what it was")
+    for (from, to) in [
+        ("Old words.", "New words."),
+        ("minor = 26", "minor = 27"),
+        ("bit = 0", "bit = 0\ngranted = true"),
+        ("\{ name = \"a\", value = 0 \}", "\{ name = \"a\", value = 0 \}, \{ name = \"b\", value = 1, since = \"1.27\" \}"),
+        ("capability = \"files\"", ""),
+        ("scopes = [\"region\"]", "scopes = [\"global\", \"region\"]"),
+        ("\{ name = \"player\", type = \"u64\" \}", "\{ name = \"player\", type = \"u64\", mutable = true \}, \{ name = \"why\", type = \"str\" \}"),
+        ("\{ id = 0, name = \"load\" \}", "\{ id = 0, name = \"load\" \}, \{ id = 1, name = \"save\" \}"),
+        ("[[event]]", "[[function]]\nid = 2\nname = \"put\"\n\n[[event]]"),
+    ] {
+        assert(source.contains(from), "nothing to change: {from}")
+        let found = breaks(base, parse(source.replace(from, to))!)
+        assert(found.is_empty(), "{to}: {found}")
+    }
+    for (from, to, want) in [
+        ("major = 1", "major = 2", "abi: `major` was 1 and is 2"),
+        ("minor = 26", "minor = 25", "abi: `minor` was 26 and is 25"),
+        ("bit = 0", "bit = 1", "capability files: `bit` was 0 and is 1"),
+        ("name = \"files\"", "name = \"folder\"", "capability files is gone"),
+        ("value = 0", "value = 2", "enum Mode value a: `value` was 0 and is 2"),
+        ("offset = 0 \}", "offset = 0 \}, \{ name = \"y\", type = \"i32\", offset = 4 \}", "layout Pos field y is new, which changes what 1.0's plugins pass or read"),
+        ("size = 4", "size = 8", "layout Pos: `size` was 4 and is 8"),
+        ("id = 1\nname = \"get\"", "id = 2\nname = \"get\"", "function get: `id` was 1 and is 2"),
+        ("scopes = [\"region\"]", "scopes = [\"global\"]", "function get: `scopes` was [\"region\"] and is [\"global\"]"),
+        ("scopes = [\"region\"]", "scopes = [\"region\"]\nload_only = true", "function get: `load_only` was false and is true"),
+        ("capability = \"files\"", "capability = \"console\"", "function get: `capability` was \"files\" and is \"console\""),
+        ("params = [\{ name = \"key\", type = \"str\" \}]", "params = []", "function get parameter key is gone"),
+        ("type = \"str\" \}]", "type = \"str\" \}, \{ name = \"n\", type = \"u32\" \}]", "function get parameter n is new, which changes what 1.0's plugins pass or read"),
+        ("type = \"str\"", "type = \"bytes\"", "function get parameter key: `type` was \"str\" and is \"bytes\""),
+        ("result = \{ type = \"bytes\" \}", "", "function get result is gone"),
+        ("result = \{ type = \"bytes\" \}", "result = \{ type = \"str\" \}", "function get result: `type` was \"bytes\" and is \"str\""),
+        ("type = \"u64\"", "type = \"u32\"", "event join field player: `type` was \"u64\" and is \"u32\""),
+        ("\{ name = \"player\", type = \"u64\" \}", "\{ name = \"why\", type = \"str\" \}, \{ name = \"player\", type = \"u64\" \}", "event join field 1 was player and is why"),
+        ("\{ id = 0, name = \"load\" \}", "\{ id = 1, name = \"load\" \}", "provider store op load: `id` was 0 and is 1"),
+    ] {
+        assert(source.contains(from), "nothing to change: {from}")
+        let found = breaks(base, parse(source.replace(from, to))!)
+        assert(found == [String(want)], "{want}: {found}")
+    }
+    let gone = breaks(base, parse(String("[abi]\nmajor = 1\nminor = 26"))!)
+    assert(gone.contains(String("[function] is gone")) and gone.len() == 6, "{gone}")
+}

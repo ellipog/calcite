@@ -13,7 +13,7 @@ const abs = (p: string) => SITE.url + (p === '/' ? '' : p);
 const priority = (p: string) => (p === '/' ? 1 : p.startsWith('/docs/') || p.startsWith('/plugins/') ? 0.6 : 0.8);
 
 const store = async (): Promise<[string, string?][]> =>
-	STORE_INDEXED ? catalogue().then(({ projects }) => storePages(projects), () => storePages({ plugins: [], ports: [] })) : [];
+	STORE_INDEXED ? catalogue().then(({ projects }) => storePages(projects), () => storePages([])) : [];
 
 // Every public page, in every supported locale, with hreflang alternates. The Store's pages are
 // listed only once the deployment sets STORE_INDEXABLE=1 (lib/store/seo.ts).

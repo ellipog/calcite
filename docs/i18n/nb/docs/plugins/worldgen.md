@@ -34,7 +34,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 Registreringen fungerer som beskrevet i [Leverandører](providers.md). Du trenger rettigheten `providers` og en dimensjons-ID som `minecraft:overworld` som mål, eller `*` for alle dimensjoner. Du trenger også `replace: true`, med mindre registreringen legger et lag rundt trinnene. Høyeste prioritet vinner for en dimensjon. Operatøren kan låse valget i `plugins/overrides.toml`. Uten `stages:` dekker registreringen bare trinnet `terrain`, som fyller inn blokktilstandene, og den kan ikke være et lag.
 
-Med `stages:` velger du hva registreringen dekker. Verdien er en maske med `1 << stage` for hvert [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage), 128 for spawnposisjonen og 256 for strukturoppslag. `stages: 36` dekker `terrain` og `features`. Utelat `replace: true` for å legge et lag rundt chunktrinnene. Med `stages:` registrerer `@override` med `worldgen_claim` i stedet for `provider_claim`. `worldgen_claim` gir `bad_argument` for en tom maske, en ukjent bit eller et mål som verken er `*` eller en ID med navnerom, `conflict` når pluginen allerede har registrert ett av trinnene for målet, og `wrong_phase` etter innlasting.
+Med `stages:` velger du hva registreringen dekker. Verdien er en maske med `1 << stage` for hvert [`WorldgenStage`](api/types.md#worldgenstage), 128 for spawnposisjonen og 256 for strukturoppslag. `stages: 36` dekker `terrain` og `features`. Utelat `replace: true` for å legge et lag rundt chunktrinnene. Med `stages:` registrerer `@override` med `worldgen_claim` i stedet for `provider_claim`. `worldgen_claim` gir `bad_argument` for en tom maske, en ukjent bit eller et mål som verken er `*` eller en ID med navnerom, `conflict` når pluginen allerede har registrert ett av trinnene for målet, og `wrong_phase` etter innlasting.
 
 ## Når leverandøren kjører {#when-it-runs}
 
@@ -121,4 +121,4 @@ Når en feature-type plasserer en feature:
 
 `world_name` virker også i et kall for verdensgenerering, for verdenen i `StageInfo`.
 
-Se referansen for [verdensgenerering](../../../../../docs/plugins/api/worldgen.md) og [leverandørene `"worldgen"` og `"feature"`](../../../../../docs/plugins/api/providers.md).
+Se referansen for [verdensgenerering](api/worldgen.md) og [leverandørene `"worldgen"` og `"feature"`](api/providers.md).

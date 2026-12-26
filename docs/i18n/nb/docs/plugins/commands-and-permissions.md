@@ -182,4 +182,4 @@ Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samm
 
 Når flere av disse gjelder, har svaret fra tillatelsesleverandøren forrang. Deretter kommer registreringen av selve noden, og så det lengste prefikset.
 
-Se referansen for [kommandoer](../../../../../docs/plugins/api/command.md) og [tillatelser](../../../../../docs/plugins/api/permission.md).
+Se referansen for [kommandoer](api/command.md) og [tillatelser](api/permission.md).

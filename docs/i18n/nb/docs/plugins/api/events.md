@@ -351,7 +351,7 @@ En spiller tar resultatet av en craftingoppskrift.
 
 ## entity_spawn
 
-En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke denne hendelsen ennå.
+En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, kommer den ikke. Den er ikke der ennå: Bare hendelsens handlere kan lese den, og det de ber om, gjøres når den er på plass. Det som kommer tilbake med en lagret chunk eller en spiller, det som går gjennom en portal, og spillere utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke de
 
 ## entity_remove
 
-En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren utløser ikke denne hendelsen ennå.
+En entitet er borte for godt: drept, forkastet eller despawnet. Hendelsen utløses etter mobenes turer i ticken, og bare handlerne kan fortsatt lese entiteten, slik den var da den forsvant. Det som lastes ut med chunken eller spilleren sin, det som går gjennom en portal, og spillere utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
-| `reason` | `str` | nei | Vanillas grunn til fjerning, for eksempel `killed` eller `discarded`. |
+| `reason` | `str` | nei | Vanillas grunn til fjerning: `killed`, også ved `/kill`, eller `discarded` for alt annet. |
 
 ## entity_damage
 
@@ -944,7 +944,7 @@ Før spillerens blokkbrudd simuleres, med data fra blokkentiteten. Krever `actio
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesguiden. |
 
 ## block_break_committed
 
@@ -957,7 +957,7 @@ Etter at en spiller fjerner en blokk. Krever `action_audit`. Oppføringen beskri
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesguiden. |
 
 ## item_pickup_committed
 
@@ -970,7 +970,7 @@ Etter at en spiller plukker opp items og inventaret endres, også ved delvis opp
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesguiden. |
 
 ## world_restore_result
 
@@ -984,7 +984,7 @@ Resultatet av `world_restore`. Bare pluginen som sendte forespørselen, får res
 | --- | --- | --- | --- |
 | `request` | `i64` | nei | Forespørselsnummeret. |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
-| `record` | `nbt` | nei | Utfallet, planens `key` og eventuelle konflikter. Feltene er beskrevet i veiledningen for verdener og blokker. |
+| `record` | `nbt` | nei | Utfallet, planens `key` og eventuelle konflikter. Feltene er beskrevet i guiden for verdener og blokker. |
 
 ## brew
 
@@ -1104,7 +1104,7 @@ Spillerens endelige utstyr ved synkronisering av plugins. Første observasjon, r
 
 ## player_action
 
-Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denne handlingen.
+Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denne handlingen. En mål-ID gjelder bare i denne verdenen da handlingen skjedde, og er aldri en varig referanse.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1114,15 +1114,15 @@ Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denn
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som handlet. |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen der handlingen skjedde. |
-| `action` | `str` | nei | Handlingsnøkkel. Se hendelsesveiledningen. |
-| `tick` | `i64` | nei | Servertikk for handlingen. |
+| `action` | `str` | nei | Handlingsnøkkel. Se hendelsesguiden. |
+| `tick` | `i64` | nei | Server-tick for handlingen. |
 | `x` | `f64` | nei | Spillerens x-koordinat. |
 | `y` | `f64` | nei | Spillerens y-koordinat. |
 | `z` | `f64` | nei | Spillerens z-koordinat. |
-| `target` | `i32` | nei | Midlertidig ID for enheten i denne verdenen, ikke en varig referanse. Valgfritt. |
-| `item` | `str` | nei | Registernøkkel for gjenstanden. Valgfritt. |
+| `target` | `i32` | nei | Midlertidig ID for entiteten i denne verdenen, ikke en varig referanse. Valgfritt. |
+| `item` | `str` | nei | Registernøkkel for itemet. Valgfritt. |
 | `weapon` | `str` | nei | Registernøkkelen til buen eller armbrøsten som skjøt prosjektilet, hvis kjent. Valgfritt. |
-| `slot` | `str` | nei | Utstyrsplassen til den reparerte gjenstanden. Valgfritt. |
+| `slot` | `str` | nei | Utstyrsplassen til det reparerte itemet. Valgfritt. |
 | `amount` | `i32` | nei | Antall gjenopprettede holdbarhetspoeng. Valgfritt. |
 | `block` | `block_pos` | nei | Målblokken, hvis handlingen har en. Valgfritt. |
 
@@ -1142,8 +1142,8 @@ Hovedblokken er plassert og oppdatert. Bruk block_place for å avbryte før plas
 | `state` | `u32` | nei | Tilstands-ID etter plassering. |
 | `against` | `block_pos` | nei | Blokken spilleren klikket på. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som ble brukt. |
-| `item` | `str` | nei | Registernøkkelen til den opprinnelige gjenstanden. |
-| `tick` | `i64` | nei | Servertikk for handlingen. |
+| `item` | `str` | nei | Registernøkkelen til det opprinnelige itemet. |
+| `tick` | `i64` | nei | Server-tick for handlingen. |
 
 ## piston_committed
 
@@ -1192,7 +1192,7 @@ En spiller er i andre merkede bokser fra denne pluginens egen `world_guards_set`
 
 ## player_experience_gain
 
-En spiller er i ferd med å få erfaring fra en kule eller fra en blokk høstet med `instant_xp`, etter at Reparasjon har tatt sin del. Avbrytes den, får spilleren ingenting, men kulen brukes opp likevel. Kommandoer, fremskritt og pluginer utløser den ikke.
+En spiller er i ferd med å få erfaring fra en kule eller fra en blokk høstet med `instant_xp`, etter at Mending har tatt sin del. Avbrytes den, får spilleren ingenting, men kulen brukes opp likevel. Kommandoer, advancements og plugins utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1206,7 +1206,7 @@ En spiller er i ferd med å få erfaring fra en kule eller fra en blokk høstet 
 
 ## player_level_change
 
-Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett årsak: erfaring, fortrylling, en ambolt, en kommando, en plugin eller gjenoppstandelse uten det. Leveres ved neste plugin-barriere, med endringer i mellomtiden slått sammen til én. Å bli med på serveren utløser den ikke.
+Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett årsak: erfaring, enchanting, en ambolt, en kommando, en plugin eller gjenoppstandelse uten det. Leveres ved neste plugin-barriere, med endringer i mellomtiden slått sammen til én. Å bli med på serveren utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1248,3 +1248,34 @@ En spillregel har fått en ny verdi. Leveres ved neste plugin-barriere, i rekkef
 | `cause` | [`enum:StateCause`](types.md#statecause) | nei | Hva som endret den, det siste der det var flere. |
 | `before` | `str` | nei | Verdien før: `true`, `false` eller et heltall. |
 | `after` | `str` | nei | Verdien nå. |
+
+## player_advancement_awarded
+
+Hendelsen forteller hvilket kriterium som gjorde at spilleren fullførte et advancement. Den utløses før belønninger og kunngjøringer, som kan bli forsinket. Hvis advancementet trekkes tilbake og spilleren fullfører det på nytt, kommer et nytt varsel. Å gi samme kriterium to ganger har ingen effekt. Hendelsen utløses ikke hvis spilleren fullfører advancementet under et livekall fra en plugin, heller ikke når kriteriet gis med `live_player_grant`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som fullførte advancementet. |
+| `advancement` | `str` | nei | Register-ID-en til advancementet, for eksempel `minecraft:story/root`. |
+| `criterion` | `str` | nei | Kriteriet som fullførte advancementet da spilleren fikk det. |
+
+## projectile_launch
+
+Hendelsen utløses før en spiller skyter en pil, avfyrer en rakett med armbrøst, kaster en trylledrikk, en enderperle, en snøball, en isball, et egg, en erfaringsflaske eller en vindladning, eller kaster ut en fiskekrok. Hvert skudd kan avbrytes for seg. Da opprettes ikke prosjektilet, og fortryllelsene som ellers ville blitt aktivert når det opprettes, uteblir. Bruken av gjenstanden teller fortsatt, med vanlig forbruk og slitasje på våpenet. Bare `velocity` kan endres. Det finnes ikke noe øyeblikksbilde for `projectile` før entiteten kommer inn i verdenen. En fiskekrok har ikke `item`. Å kaste en trefork utløser ikke hendelsen, og både inventaret og prosjektilet fungerer som vanlig. Hendelsen utløses heller ikke av skudd fra mobber eller dispensere, raketter som brukes for hånd, eller entiteter som tilkalles, overføres eller lastes inn.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som skyter ut prosjektilet. |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Prosjektilet som skal skytes ut. Det får tildelt et handle før det kommer inn i verdenen. |
+| `shooter` | [`handle:entity`](README.md#handles) | nei | Entitetshandlet for spilleren som skyter ut prosjektilet. |
+| `item` | `str` | nei | Register-ID-en til gjenstanden som brukes som prosjektil, eller stabelen prosjektilet ble laget fra, for eksempel `minecraft:arrow`. Utelates for fiskekroker. Valgfritt. |
+| `pos` | `vec3` | nei | Startposisjonen i blokker. |
+| `velocity` | `vec3` | ja | Starthastigheten i blokker per tick. Hver endret komponent må være et endelig tall fra og med -10 til og med 10. |
