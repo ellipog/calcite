@@ -213,10 +213,11 @@ pub struct Wisps {
 @entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
 pub struct Wisp {
     pub template: String = "minecraft:interaction"
-    pub width: f32 = 1.0f32
-    pub height: f32 = 1.0f32
-    pub eye_height: f32 = 0.85f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub eye_height: f32 = 0.0f32
     pub summonable: bool = true
+    pub data: String = #"[{name: 'width', index: 8, serializer: 3, codec: 'float', default: 1.0f}, {name: 'height', index: 9, serializer: 3, codec: 'float', default: 1.0f}]"#
 }
 
 fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
@@ -323,7 +324,7 @@ impl Part for Recipes {
 
 插件的 `data/` 以及其他任何数据包中的文件，都可以在配方、标签、战利品表、进度、魔咒和方块变换器中，用 ID 引用插件的方块、物品、组件、流体和实体类型。
 
-插件的数据包在世界的数据包之后加载，因此它的文件优先。如果要让世界的数据包能像对待 Fabric 模组那样更改或移除插件自带的内容，请在 `plugins/<id>/` 中其 `data/` 旁边放一个 `pack.mcmeta`，在 `pack` 旁边写上 `"calcite": {"below_world": true}`。这样该数据包就紧接在原版之后加载。`.calcite` 插件包没有 `pack.mcmeta`，因此这需要使用文件夹。
+插件的数据包在世界的数据包之后加载，因此它的文件优先。如果要让世界的数据包能像对待 Fabric 模组那样更改或移除插件自带的内容，请在 `plugins/<id>/` 中或 `.calcite` 插件包的根目录下，在其 `data/` 旁边放一个 `pack.mcmeta`，在 `pack` 旁边写上 `"calcite": {"below_world": true}`。这样该数据包就紧接在原版之后加载。
 
 配方的 `type` 可以是插件注册的 `recipe_serializer`。服务器只检查文件是否为一个带有已知类型的对象。配方书不会显示该配方，但进度和配方标签可以引用它。插件在自己的 [live 实例](live-instance.md#data-packs)中用 `live_resource` 自行读取该文件。
 

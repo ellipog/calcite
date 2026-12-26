@@ -1,6 +1,6 @@
 ---
 title: Pacotes de recursos
-description: Funções de calcite_v1 do grupo de pacotes de recursos.
+description: Publique pacotes de recursos a partir de um plugin e obtenha o endereço de onde cada jogador os baixa.
 ---
 
 # Pacotes de recursos

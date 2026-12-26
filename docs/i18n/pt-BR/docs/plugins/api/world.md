@@ -1,6 +1,6 @@
 ---
 title: Mundos
-description: Funções de calcite_v1 do grupo de mundos.
+description: Crie, copie, salve e restaure mundos, defina hora, clima, borda e dificuldade e reproduza sons e partículas.
 ---
 
 # Mundos

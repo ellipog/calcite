@@ -213,10 +213,11 @@ pub struct Wisps {
 @entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
 pub struct Wisp {
     pub template: String = "minecraft:interaction"
-    pub width: f32 = 1.0f32
-    pub height: f32 = 1.0f32
-    pub eye_height: f32 = 0.85f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub eye_height: f32 = 0.0f32
     pub summonable: bool = true
+    pub data: String = #"[{name: 'width', index: 8, serializer: 3, codec: 'float', default: 1.0f}, {name: 'height', index: 9, serializer: 3, codec: 'float', default: 1.0f}]"#
 }
 
 fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
@@ -323,7 +324,7 @@ Falla con `bad_argument` para una definición que no se puede leer o de más de 
 
 Los archivos del `data/` de un plugin, y los de cualquier otro paquete de datos, pueden nombrar por su ID los bloques, objetos, componentes, fluidos y tipos de entidad del plugin, en recetas, etiquetas, tablas de botín, avances, encantamientos y transformadores de bloques.
 
-El paquete de datos de un plugin se carga después de los paquetes del mundo, así que sus archivos ganan a los de ellos. Para que los paquetes de un mundo puedan cambiar o quitar lo que trae el plugin, como con un mod de Fabric, pon junto a su `data/`, en `plugins/<id>/`, un `pack.mcmeta` con `"calcite": {"below_world": true}` al lado de `pack`. Entonces el paquete se carga justo después del de vanilla. Un paquete `.calcite` no tiene `pack.mcmeta`, así que esto requiere la carpeta.
+El paquete de datos de un plugin se carga después de los paquetes del mundo, así que sus archivos ganan a los de ellos. Para que los paquetes de un mundo puedan cambiar o quitar lo que trae el plugin, como con un mod de Fabric, pon junto a su `data/`, en `plugins/<id>/` o en la raíz del paquete `.calcite`, un `pack.mcmeta` con `"calcite": {"below_world": true}` al lado de `pack`. Entonces el paquete se carga justo después del de vanilla.
 
 El `type` de una receta puede ser un `recipe_serializer` registrado por un plugin. El servidor solo comprueba que el archivo es un objeto con un tipo que conoce. Ningún libro de recetas muestra la receta, pero los avances y las etiquetas de recetas pueden nombrarla. El plugin lee el archivo él mismo con `live_resource`, desde su [instancia live](live-instance.md#data-packs).
 

@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
 
 En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
 

@@ -722,6 +722,26 @@ struct SkippedRow {
     alive: bool
 }
 
+// What `read_teams` has a mob know of its team and its owner's (CAL-517).
+struct Sides {
+    team: i32? = none
+    illager_friend: bool? = none
+    owner_here: bool = false
+    owner_team: i32? = none
+    owner_illager_friend: bool = false
+    friendly_fire: bool = true
+}
+
+impl Sides {
+    // What the mob `m` has of it.
+    fn held(m: Mob) -> Sides {
+        return Sides {
+            team: m.team, illager_friend: m.illager_friend, owner_here: m.owner_here, owner_team: m.owner_team,
+            owner_illager_friend: m.owner_illager_friend, friendly_fire: m.team_friendly_fire,
+        }
+    }
+}
+
 // Full deep-copy oracle captured at `begin_tick` when `CALCITE_CHECK_ENTITIES` is on,
 // verifying every remote read, `end_owner`, and `end_tick` against the lazy frozen cut.
 struct EntityOracle {
@@ -2470,9 +2490,13 @@ pub struct Entities {
     pub teams: Map<i64, List<(i64, i32)>> = Map<i64, List<(i64, i32)>>()
     pub team_rules: List<(i32, i32, bool)> = List<(i32, i32, bool)>()
     pub player_teams: List<((i64, i64), i32?)> = List<((i64, i64), i32?)>()
+    /// Whether `read_teams` goes by every mob next, as where what any of them has may differ; the
+    /// mobs it goes by every time otherwise, by their IDs, as what they have may change with no
+    /// change to them: one on a team, one that has or may have an owner, and one whose team doesn't
+    /// allow friendly fire; and those that came since the last time (CAL-517).
     pub teams_dirty: bool = true
-    pub team_watch_rows: List<usize> = List<usize>()
-    team_watch_len: usize = 0
+    team_watch: List<i32> = List<i32>()
+    team_new: List<i32> = List<i32>()
     pub had_teams: bool = false
     pub iso_early_ran: bool = false
     pub iso_late_ran: bool = false
@@ -9784,7 +9808,7 @@ impl Entities {
             self.mob_ids.push(id)
         }
         if is_mob {
-            self.teams_dirty = true
+            self.team_new.push(id)
         }
         if warden and not self.warden_ids.contains(id) {
             self.warden_ids.push(id)
@@ -19318,15 +19342,20 @@ impl Entities {
         }
     }
 
+    /// Whether the level has `read_teams` to do, with no team on its scoreboard: some mob may have
+    /// something else of its team or its owner than it did, or a team there was is gone.
+    pub fn awaits_teams(self) -> bool {
+        return self.had_teams or self.teams_dirty or not self.team_new.is_empty() or not self.team_watch.is_empty()
+    }
+
     /// The scoreboard's teams as the level reads them before its tick (CAL-517): `uuids`, the
     /// entities on a team by their UUIDs, and `rules`, each team's collision rule, kept, and
     /// `players`, those in the level with their teams; then each mob's team set by its UUID,
     /// `getTeam`, and a tame animal's or a vex's root owner's, where they're here,
     /// `getRootOwner`: a tame animal's the player of its owner's UUID, a vex's the mob of its
-    /// owner's, with that one's team and whether it's of `#illager_friends`.
+    /// owner's, with that one's team and whether it's of `#illager_friends`. Only the mobs for
+    /// which any of it may have changed are gone by, and only those for which it did are written.
     pub fn read_teams(mut self, uuids: List<((i64, i64), i32)>, rules: own List<(i32, i32, bool)>, players: own List<((i64, i64), i32?)>) {
-        let no_teams = uuids.is_empty() and rules.is_empty()
-        let need_team_pass = not no_teams or self.had_teams
         if not self.teams.is_empty() {
             self.teams.clear()
         }
@@ -19336,178 +19365,156 @@ impl Entities {
             }
             self.teams[u.0].push((u.1, t))
         }
+        self.had_teams = not uuids.is_empty() or not rules.is_empty()
         self.team_rules = rules
         self.player_teams = players
         self.unsee_all()
-        if need_team_pass {
+        var watch = List<i32>()
+        // One on a team may be of a UUID that `by_uuid` doesn't have.
+        if self.teams_dirty or (self.uuids_untold and not uuids.is_empty()) {
             for i in 0..self.home.len() {
-                var same = true
-                if let e = self.stores[self.source(i)].rows[self.offset[i]] {
-                    if let Entity.Mob(__mb252) = e.value {
-                        let m = __mb252.value else panic("empty mob")
-                        let next_team = self.team_of_uuid(m.living.body.uuid)
-                        if m.team != next_team {
-                            same = false
-                        }
-                    }
+                if let id = self.side_mob(i) {
+                    watch.push(id)
                 }
-                if same {
+            }
+        } else {
+            var ids = self.team_watch.copy()
+            ids.extend(self.team_new)
+            for (u, _) in uuids {
+                if let id = self.by_uuid.get(u) {
+                    ids.push(id)
+                }
+            }
+            ids.sort()
+            var last: i32? = none
+            for id in ids {
+                if last == some(id) {
                     continue
                 }
-                let taken_bx = self.take_live_row(i) else continue
-                let taken = unbox_entity(taken_bx)
-                let Entity.Mob(__mb253) = taken else {
-                    self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(taken))
-                    continue
+                last = some(id)
+                let i = self.at.get(id) else continue
+                if self.side_mob(i) != none {
+                    watch.push(id)
                 }
-                var a = __mb253
-                if let mv = mut a.value {
-                    mv.team = self.team_of_uuid(mv.living.body.uuid)
-                }
-                self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Mob(a)))
             }
         }
-        if not need_team_pass and not self.teams_dirty and self.team_watch_rows.is_empty() and self.team_watch_len == self.home.len() {
-            return
-        }
-        if not need_team_pass and not self.teams_dirty and self.team_watch_len == self.home.len() {
-            for wi in 0..self.team_watch_rows.len() {
-                let i = self.team_watch_rows[wi]
-                if i >= self.home.len() {
-                    continue
-                }
-                var skip = true
-                if let e = self.stores[self.source(i)].rows[self.offset[i]] {
-                    if let Entity.Mob(__mb254) = e.value {
-                        let m = __mb254.value else panic("empty mob")
-                        let friend_changed = self.illager_friends != none and m.illager_friend != some(self.is_illager_friend_mob(m.species))
-                        if friend_changed or m.is_tame() or m.species == VEX or m.owner_here or m.owner_team != none or m.owner_illager_friend or not m.team_friendly_fire {
-                            skip = false
-                        }
-                    }
-                }
-                if skip {
-                    continue
-                }
-                let taken_bx = self.take_live_row(i) else continue
-                let taken = unbox_entity(taken_bx)
-                let Entity.Mob(__mb255) = taken else {
-                    self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(taken))
-                    continue
-                }
-                var __ab255 = __mb255
-                if let a = mut __ab255.value {
-                    if self.illager_friends != none {
-                        a.illager_friend = some(self.is_illager_friend_mob(a.species))
-                    }
-                    a.owner_here = false
-                    a.owner_team = none
-                    a.owner_illager_friend = false
-                    if a.is_tame() {
-                        if let o = a.living.data.uuid(OWN + 1) {
-                            for (u, t) in self.player_teams {
-                                if u == o {
-                                    a.owner_here = true
-                                    a.owner_team = t
-                                    break
-                                }
-                            }
-                        }
-                    } else if a.species == VEX {
-                        if let o = a.vex_owner {
-                            for row in 0..self.home.len() {
-                                let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
-                                let Entity.Mob(__mb256) = e.value else continue
-                                let owner = __mb256.value else panic("empty mob")
-                                if owner.living.body.uuid == o and not owner.living.body.removed {
-                                    a.owner_here = true
-                                    a.owner_team = owner.get_team()
-                                    a.owner_illager_friend = self.is_illager_friend_mob(owner.species)
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    a.team_friendly_fire = true
-                    if let mine = a.get_team() {
-                        for (s, _, ff) in self.team_rules {
-                            if s == mine {
-                                a.team_friendly_fire = ff
-                                break
-                            }
-                        }
-                    }
-                }
-                self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Mob(__ab255)))
-            }
-            return
-        }
-        self.team_watch_rows.clear()
-        for i in 0..self.home.len() {
-            var skip = true
-            var watch = false
-            if let e = self.stores[self.source(i)].rows[self.offset[i]] {
-                if let Entity.Mob(__mb257) = e.value {
-                    let m = __mb257.value else panic("empty mob")
-                    if m.tamable() or m.species == VEX or m.owner_here or m.owner_team != none or m.owner_illager_friend or not m.team_friendly_fire {
-                        watch = true
-                    }
-                    let friend_changed = self.illager_friends != none and m.illager_friend != some(self.is_illager_friend_mob(m.species))
-                    if friend_changed or m.is_tame() or m.species == VEX or need_team_pass or m.owner_here or m.owner_team != none or m.owner_illager_friend or not m.team_friendly_fire {
-                        skip = false
-                    }
-                }
-            }
-            if watch {
-                self.team_watch_rows.push(i)
-            }
-            if skip {
-                continue
-            }
-            let taken_bx = self.take_live_row(i) else continue
-            let taken = unbox_entity(taken_bx)
-            let Entity.Mob(__mb258) = taken else {
-                self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(taken))
-                continue
-            }
-            var a = unbox_mob(__mb258)
-            if self.illager_friends != none {
-                a.illager_friend = some(self.is_illager_friend_mob(a.species))
-            }
-            a.owner_here = false
-            a.owner_team = none
-            a.owner_illager_friend = false
-            if a.is_tame() {
-                if let o = a.living.data.uuid(OWN + 1) {
-                    for (u, t) in self.player_teams {
-                        if u == o {
-                            a.owner_here = true
-                            a.owner_team = t
-                            break
-                        }
-                    }
-                }
-            } else if a.species == VEX {
-                if let o = a.vex_owner {
-                    for row in 0..self.home.len() {
-                        let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
-                        let Entity.Mob(__mb259) = e.value else continue
-                        let owner = __mb259.value else panic("empty mob")
-                        if owner.living.body.uuid == o and not owner.living.body.removed {
-                            a.owner_here = true
-                            a.owner_team = owner.get_team()
-                            a.owner_illager_friend = self.is_illager_friend_mob(owner.species)
-                            break
-                        }
-                    }
-                }
-            }
-            a.team_friendly_fire = self.friendly_fire(a.get_team())
-            self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Mob(box_mob(a))))
-        }
-        self.had_teams = not no_teams
+        self.team_watch = watch
+        self.team_new.clear()
         self.teams_dirty = false
-        self.team_watch_len = self.home.len()
+        if self.check_entities {
+            for i in 0..self.home.len() {
+                let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
+                let Entity.Mob(mb) = e.value else continue
+                let m = mb.value else panic("empty mob")
+                if self.sides_of(m) != Sides.held(m) {
+                    panic("CALCITE_CHECK_ENTITIES (read_teams): mob {m.living.body.id} was passed over")
+                }
+            }
+        }
+    }
+
+    // Has the mob in the row `i` know its team and its owner's as they are now, its row written
+    // only where they differ from what it has. Its ID where `read_teams` goes by it the next time.
+    fn side_mob(mut self, i: usize) -> i32? {
+        var id = 0
+        var now = Sides()
+        var watched = false
+        var same = true
+        if let e = self.stores[self.source(i)].rows[self.offset[i]] {
+            let Entity.Mob(mb) = e.value else return none
+            let m = mb.value else panic("empty mob")
+            id = m.living.body.id
+            now = self.sides_of(m)
+            watched = m.tamable() or m.species == VEX or now.team != none or not now.friendly_fire
+            same = now == Sides.held(m)
+        } else {
+            return none
+        }
+        if not same {
+            var row = self.take_live_row(i) else return none
+            if let Entity.Mob(mb) = mut row.value {
+                let m = mut mb.value else panic("empty mob")
+                m.team = now.team
+                m.illager_friend = now.illager_friend
+                m.owner_here = now.owner_here
+                m.owner_team = now.owner_team
+                m.owner_illager_friend = now.owner_illager_friend
+                m.team_friendly_fire = now.friendly_fire
+            }
+            self.stores[self.home[i]].rows[self.offset[i]] = some(row)
+        }
+        return if watched { some(id) } else { none }
+    }
+
+    // What the mob `m` is to have of its team and its owner's.
+    fn sides_of(self, m: Mob) -> Sides {
+        var out = Sides { team: self.team_of_uuid(m.living.body.uuid), illager_friend: m.illager_friend }
+        if self.illager_friends != none {
+            out.illager_friend = some(self.is_illager_friend_mob(m.species))
+        }
+        if m.is_tame() {
+            if let (_, t) = self.tamer_here(m) {
+                out.owner_here = true
+                out.owner_team = t
+            }
+        } else if m.species == VEX {
+            if let row = self.vex_owner_row(m) {
+                if let e = self.stores[self.source(row)].rows[self.offset[row]] {
+                    if let Entity.Mob(mb) = e.value {
+                        let owner = mb.value else panic("empty mob")
+                        out.owner_here = true
+                        out.owner_team = self.team_of_mob(owner)
+                        out.owner_illager_friend = self.is_illager_friend_mob(owner.species)
+                    }
+                }
+            }
+        }
+        out.friendly_fire = self.friendly_fire(self.team_of_mob(m))
+        return out
+    }
+
+    // The team of the mob `m`, as `Mob.get_team` has it once `read_teams` has gone by it: its
+    // own, or a tame animal's owner's.
+    fn team_of_mob(self, m: Mob) -> i32? {
+        if let own_team = self.team_of_uuid(m.living.body.uuid) {
+            return some(own_team)
+        }
+        if m.is_tame() {
+            if let (_, t) = self.tamer_here(m) {
+                return t
+            }
+        }
+        return none
+    }
+
+    // The player who owns the tame animal `m`, by their UUID, with their team, where they're in the
+    // level.
+    fn tamer_here(self, m: Mob) -> ((i64, i64), i32?)? {
+        if self.player_teams.is_empty() {
+            return none
+        }
+        let owner = m.living.data.uuid(OWN + 1) else return none
+        for (u, t) in self.player_teams {
+            if u == owner {
+                return some((u, t))
+            }
+        }
+        return none
+    }
+
+    // The row of the mob that owns the vex `m`, where it's here and not gone.
+    fn vex_owner_row(self, m: Mob) -> usize? {
+        let owner = m.vex_owner else return none
+        let (first, end) = self.uuid_rows(owner)
+        for row in first..end {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(mb) = e.value else continue
+            let o = mb.value else panic("empty mob")
+            if o.living.body.uuid == owner and not o.living.body.removed {
+                return some(row)
+            }
+        }
+        return none
     }
 
     /// Whether the team `team` allows friendly fire, `isAllowFriendlyFire`, as one in none does

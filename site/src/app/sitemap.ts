@@ -1,12 +1,13 @@
 import type { MetadataRoute } from 'next';
-import { HREFLANG, localePath, LOCALES } from '@/lib/i18n/config';
+import { DEFAULT_LOCALE, HREFLANG, localePath, LOCALES } from '@/lib/i18n/config';
 import { changed, docs, GUIDE } from '@/lib/repo';
 import { PLUGIN_DOCS, SITE } from '@/lib/site';
 import { catalogue } from '@/lib/store/api';
 import { STORE_INDEXED, storePages } from '@/lib/store/seo';
 
-// The Store's pages come from the directory, so the sitemap is made again at most once an hour.
-export const revalidate = 3600;
+// Made on each visit: the directory can't be reached while the image is built, so a sitemap made
+// then would lack the Store's projects and creators.
+export const dynamic = 'force-dynamic';
 
 const abs = (p: string) => SITE.url + (p === '/' ? '' : p);
 const priority = (p: string) => (p === '/' ? 1 : p.startsWith('/docs/') || p.startsWith('/plugins/') ? 0.6 : 0.8);
@@ -22,6 +23,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 	for (const [p, at] of [...site, ...(await store())]) {
 		const languages: Record<string, string> = {};
 		for (const l of LOCALES) languages[HREFLANG[l]] = abs(localePath(l, p));
+		languages['x-default'] = abs(localePath(DEFAULT_LOCALE, p));
 		for (const l of LOCALES) {
 			out.push({
 				url: abs(localePath(l, p)),

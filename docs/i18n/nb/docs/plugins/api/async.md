@@ -1,6 +1,6 @@
 ---
 title: Asynkron I/O
-description: Funksjonene i gruppen async i calcite_v1.
+description: Send HTTP-forespørsler, les og skriv filer, søk i SQLite, og åpne sockets uten å holde igjen ticken.
 ---
 
 # Asynkron I/O

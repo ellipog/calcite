@@ -213,10 +213,11 @@ pub struct Wisps {
 @entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
 pub struct Wisp {
     pub template: String = "minecraft:interaction"
-    pub width: f32 = 1.0f32
-    pub height: f32 = 1.0f32
-    pub eye_height: f32 = 0.85f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub eye_height: f32 = 0.0f32
     pub summonable: bool = true
+    pub data: String = #"[{name: 'width', index: 8, serializer: 3, codec: 'float', default: 1.0f}, {name: 'height', index: 9, serializer: 3, codec: 'float', default: 1.0f}]"#
 }
 
 fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
@@ -323,7 +324,7 @@ Anropet misslyckas med `bad_argument` för en definition som inte går att läsa
 
 Filerna i en plugins `data/`, och i alla andra datapaket, kan ange pluginens block, föremål, komponenter, vätskor och entitetstyper med deras id, i recept, taggar, loot tables, framsteg, förtrollningar och blocktransformerare.
 
-En plugins datapaket laddas efter världens paket, så dess filer vinner över deras. För att låta en världs paket ändra eller ta bort det som pluginen har med sig, som med en Fabric-mod, lägg en `pack.mcmeta` bredvid dess `data/` i `plugins/<id>/` med `"calcite": {"below_world": true}` bredvid `pack`. Paketet laddas då direkt efter vanillas. Ett `.calcite`-paket har ingen `pack.mcmeta`, så det här kräver mappen.
+En plugins datapaket laddas efter världens paket, så dess filer vinner över deras. För att låta en världs paket ändra eller ta bort det som pluginen har med sig, som med en Fabric-mod, lägg en `pack.mcmeta` bredvid dess `data/`, i `plugins/<id>/` eller överst i `.calcite`-paketet, med `"calcite": {"below_world": true}` bredvid `pack`. Paketet laddas då direkt efter vanillas.
 
 Ett recepts `type` kan vara en `recipe_serializer` som en plugin har registrerat. Servern kontrollerar bara att filen är ett objekt med en typ som den känner till. Ingen receptbok visar receptet, men framsteg och recepttaggar kan ange det. Pluginen läser själv filen med `live_resource`, från sin [liveinstans](live-instance.md#data-packs).
 

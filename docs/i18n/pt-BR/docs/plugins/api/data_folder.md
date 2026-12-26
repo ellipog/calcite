@@ -1,6 +1,6 @@
 ---
 title: Pasta de dados
-description: Funções de calcite_v1 do grupo da pasta de dados.
+description: Leia, grave, liste, renomeie e remova arquivos em uma pasta dentro de plugins/.
 ---
 
 # Pasta de dados

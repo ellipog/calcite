@@ -213,10 +213,11 @@ pub struct Wisps {
 @entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
 pub struct Wisp {
     pub template: String = "minecraft:interaction"
-    pub width: f32 = 1.0f32
-    pub height: f32 = 1.0f32
-    pub eye_height: f32 = 0.85f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub eye_height: f32 = 0.0f32
     pub summonable: bool = true
+    pub data: String = #"[{name: 'width', index: 8, serializer: 3, codec: 'float', default: 1.0f}, {name: 'height', index: 9, serializer: 3, codec: 'float', default: 1.0f}]"#
 }
 
 fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
@@ -323,7 +324,7 @@ A chamada falha com `bad_argument` para uma definição que não pode ser lida o
 
 Os arquivos no `data/` de um plugin, e em qualquer outro data pack, podem citar pelo ID os blocos, itens, componentes, fluidos e tipos de entidade do plugin, em receitas, tags, tabelas de saque, progressos, encantamentos e transformadores de blocos.
 
-O data pack de um plugin carrega depois dos packs do mundo, então os arquivos dele vencem os deles. Para deixar os packs de um mundo mudarem ou removerem o que o plugin traz, como com um mod do Fabric, coloque ao lado do `data/` dele, em `plugins/<id>/`, um `pack.mcmeta` com `"calcite": {"below_world": true}` junto de `pack`. O pack então carrega logo depois do do vanilla. Um pacote `.calcite` não tem `pack.mcmeta`, então isso precisa da pasta.
+O data pack de um plugin carrega depois dos packs do mundo, então os arquivos dele vencem os deles. Para deixar os packs de um mundo mudarem ou removerem o que o plugin traz, como com um mod do Fabric, coloque ao lado do `data/` dele, em `plugins/<id>/` ou na raiz do pacote `.calcite`, um `pack.mcmeta` com `"calcite": {"below_world": true}` junto de `pack`. O pack então carrega logo depois do do vanilla.
 
 O `type` de uma receita pode ser um `recipe_serializer` que um plugin registrou. O servidor só verifica se o arquivo é um objeto com um tipo que ele conhece. Nenhum livro de receitas mostra a receita, mas progressos e tags de receitas podem citá-la. O próprio plugin lê o arquivo com `live_resource`, na [instância live](live-instance.md#data-packs) dele.
 

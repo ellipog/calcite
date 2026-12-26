@@ -50,16 +50,16 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir
 
 每晚系统都会将 `main` 分支上最新通过测试的提交构建为 Windows、Linux 与 macOS（x86-64 与 ARM64）带日期预发布版本（`nightly-YYYY-MM-DD`，保留 30 天）并附带自动生成的变更日志。可在 [calcitemc.com/download](https://calcitemc.com/download) 查看最新与近期构建，或在 [GitHub Releases](https://github.com/ellipog/calcite/releases) 查看每次构建的提交记录、变更日志与校验和。最新每夜构建的固定下载地址保持不变：
 
-- Windows (x86-64): <https://calcitemc.com/download/archive/calcite-windows-x64.zip>
-- Windows (ARM64): <https://calcitemc.com/download/archive/calcite-windows-arm64.zip>
-- Linux (x86-64): <https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz>
-- Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
-- macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
+- [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
+- [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
+- [Linux (x86-64)](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz)
+- [Linux (ARM64)](https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz)
+- [macOS (Apple Silicon)](https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz)
 
 上面的 x86-64 构建需要支持 AVX2 的处理器（x86-64-v3：2013 年起的 Intel Haswell、2015 年起的 AMD Excavator 及更新的型号）。在更老的处理器上（例如 Ivy Bridge 笔记本），它们会因非法指令（illegal instruction）立即停止。这种情况下请使用 Legacy x86-64-v2 构建：
 
-- Windows (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip>
-- Linux (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz>
+- [Windows (x86-64, Legacy)](https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip)
+- [Linux (x86-64, Legacy)](https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz)
 
 在 Linux 上，处理器不支持 AVX2 时 `grep -c avx2 /proc/cpuinfo` 会输出 `0`。Legacy 服务端的 `update` 和 `upgrade` 只会安装 Legacy 构建。
 

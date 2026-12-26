@@ -7,11 +7,14 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AppRouterContext } from 'next/dist/shared/lib/app-router-context.shared-runtime';
 import { SearchParamsContext } from 'next/dist/shared/lib/hooks-client-context.shared-runtime';
+import { LocaleProvider } from '@/components/locale-provider';
+import { StoreProvider } from '@/components/store/context';
 import { DraftForm, problemLine } from '@/components/store/studio/draft';
 import { KeyRow, Publishing } from '@/components/store/studio/publishing';
 import { ProjectStudio, ReleaseRow } from '@/components/store/studio/project';
 import { TrailerButton } from '@/components/store/player';
 import { StudioContext } from '@/components/store/studio/shell';
+import { CLIENT_NB } from '@/lib/i18n/client-nb';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
 import { STORE_JA } from '@/lib/i18n/store-ja';
@@ -879,4 +882,13 @@ test('a creator key shows when it was made, and an upload a short hash', () => {
 	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
 	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
 	assert.ok(row.includes('Teacup v1.0.0'), row);
+});
+
+test('a Norwegian developer key shows its creation time in Oslo', () => {
+	const k = { id: 'k'.repeat(43), created: Date.parse('2026-12-24T13:36:00Z') / 1000 };
+	const row = createElement(StudioContext.Provider, { value: STUDIO }, createElement(KeyRow, { k, reload: async () => {} }));
+	const store = createElement(StoreProvider, { d: STORE_NB, categories: [] }, row);
+	const norwegian = { locale: 'nb' as const, dict: CLIENT_NB, children: store };
+	const html = renderToStaticMarkup(createElement(LocaleProvider, norwegian));
+	assert.match(html, /Opprettet 24\. des\. 2026.*14:36 CET/);
 });

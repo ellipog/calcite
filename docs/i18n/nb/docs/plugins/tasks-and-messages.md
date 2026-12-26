@@ -84,4 +84,4 @@ Når en plugin lastes ut, forkastes oppgavene og alle meldinger til og fra plugi
 
 I en plugin med en [live-instans](live-instance.md#later) ser oppgaver og meldinger minnet til instansen, men de kan ikke bruke `live_*`-funksjonene.
 
-Se [oppgaver](../../../../../docs/plugins/api/task.md) og [meldinger](../../../../../docs/plugins/api/message.md).
+Se [oppgaver](api/task.md) og [meldinger](api/message.md).

@@ -1,6 +1,6 @@
 ---
 title: Registros personalizados
-description: Funções de calcite_v1 do grupo de registros.
+description: Adicione blocos, itens, receitas e outras entradas próprias de um plugin antes de o mundo carregar.
 ---
 
 # Registros personalizados

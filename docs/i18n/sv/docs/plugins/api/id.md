@@ -1,6 +1,6 @@
 ---
 title: Id:n med namnrymd
-description: Funktionerna i calcite_v1 i gruppen id.
+description: Slå upp block, föremål och annat efter namn, till exempel minecraft:stone, så att en plugin fortsätter fungera när Minecrafts sifferbaserade ID:n ändras.
 ---
 
 # Id:n med namnrymd

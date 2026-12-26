@@ -1,6 +1,6 @@
 ---
 title: 文本
-description: calcite_v1 的文本函数。
+description: 将带有颜色、样式和点击操作的标记转换为 Minecraft 文本，并获取文本的纯文字内容。
 ---
 
 # 文本
