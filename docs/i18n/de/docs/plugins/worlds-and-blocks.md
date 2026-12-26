@@ -310,9 +310,9 @@ Lies das Protokoll mit `read_changes` seitenweise. Speichere jede Seite, bevor d
 
 Jede Welt hat ein eigenes, fortlaufend nummeriertes Protokoll, das der Server nicht speichert. Ein neues Protokoll beginnt bei jedem Serverstart einschließlich eines Hot-Restarts, beim erneuten Laden der Welt und wenn ein Plugin eine zuvor von keinem Plugin beobachtete Welt überwacht. Mit einem `next` aus einem früheren Protokoll erhältst du eine Seite ab der ältesten noch verfügbaren Änderung. Dabei steht `missed` auf `MISSED_UNKNOWN`, selbst wenn das Plugin zuvor alles gelesen hatte. Ein Neuladen des Plugins beginnt kein neues Protokoll. In `on_unload` kannst du das Protokoll nicht lesen, in `"server_stopping"` nur mit `whole_world`. Soll möglichst nichts verloren gehen, lies in `"tick_end"` bis zum Ende und speichere zu jeder Seite, ob `waiting` den Wert 0 hatte. So erkennst du nach einem Neustart, ob dein Plugin im Rückstand war. Änderungen nach dem letzten Lesen, während die Spieler den Server verlassen und der Server herunterfährt, bleiben für kein Plugin erhalten.
 
-In `Edit` sammelst du Blöcke für `queue`. Diese Funktion verteilt die Arbeit auf mehrere Ticks und lädt die benötigten Chunks. Gib jeden Block nur einmal an, da Teile einer großen Bearbeitung parallel laufen. `read_edit` liefert den Fortschritt und nach Abschluss die Zeilen zum Rückgängigmachen. Mit `queue_rows` wendest du sie an. Inzwischen veränderte Blöcke bleiben dabei unberührt. Beim Herunterfahren des Servers gehen laufende Bearbeitungen verloren. Verhindert ein Schutzbereich eines anderen Plugins eine Blockänderung, zählt das als Konflikt. `set_line` und `fill` benötigen für jede nach Osten verlaufende Zeile nur so viel Speicher wie ein einzelner Block. Mit `set_biome` setzt du Biome, mit `add_entity` und `remove_entity` fügst du Entitäten hinzu oder entfernst sie. Auch diese Änderungen kannst du rückgängig machen.
+In `Edit` sammelst du Blöcke für `queue`. Diese Funktion verteilt die Arbeit auf mehrere Ticks und lädt die benötigten Chunks. Gib jeden Block nur einmal an, da Teile einer großen Bearbeitung parallel laufen. `read_edit` liefert den Fortschritt und nach Abschluss die Zeilen zum Rückgängigmachen. Mit `queue_rows` wendest du sie an. Inzwischen veränderte Blöcke bleiben dabei unberührt. Hat eine Bearbeitung manche Blöcke zweimal gesetzt und umfasst das Rückgängigmachen mehr als eine Seite, merke jede Seite erst vor, wenn die Bearbeitung der vorigen abgeschlossen ist. Sonst bleiben einige dieser Blöcke unverändert. Beim Herunterfahren des Servers gehen laufende Bearbeitungen verloren. Verhindert ein Schutzbereich eines anderen Plugins eine Blockänderung, zählt das als Konflikt. Ab API 1.31 zählt `refused` ausschließlich diese Konflikte, allerdings nur mit `stream: true`. Sonst bleibt der Wert 0. `set_line` und `fill` benötigen für jede nach Osten verlaufende Zeile nur so viel Speicher wie ein einzelner Block. Mit `set_biome` setzt du Biome, mit `add_entity` und `remove_entity` fügst du Entitäten hinzu oder entfernst sie. Auch diese Änderungen kannst du rückgängig machen. Kann eine Bearbeitung mit Rückgängig-Zeilen die NBT-Daten einer Blockentität nicht schreiben, lässt sie den Block unverändert und zählt in `failed` einen Fehlschlag. Nur mit `stream: true` überspringt sie auch Blöcke und Entitäten, deren Rückgängig-Zeile zusammen mit dem 64 Byte großen Seitenkopf 1 MiB überschreiten würde, und zählt dafür jeweils einen Fehlschlag. Was neben einer Bearbeitung zerbricht, kannst du mit ihren Zeilen nicht wiederherstellen. Das betrifft etwa eine Fackel an einer entfernten Wand oder die andere Hälfte einer Tür. Übergib `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`, damit solche Blöcke unverändert bleiben.
 
-`copy_area` kopiert einen beliebig weit entfernten Quader mit bis zu 268.435.456 Blöcken einschließlich der Blockentitätsdaten und auf Wunsch auch der Biome und Entitäten. Lies die Zeilen nach Abschluss mit `read_edit` aus und füge jede Seite mit `paste` um den gewünschten Abstand versetzt ein. Mit `rows_in` kannst du die Zeilen vorher durchlaufen, drehen oder filtern. Solange in einer Welt eine Bearbeitung oder ein Kopiervorgang läuft, fallen Gemälde und Rahmen dort auch ohne Wand nicht herunter. Du kannst sie also vor der Wand einfügen. Pro Plugin und Welt stehen für Kopien, Bearbeitungen und Zeilen zum Rückgängigmachen zusammen höchstens 64 MiB zur Verfügung. Reicht der Platz nicht mehr aus, endet der laufende Vorgang an dieser Stelle mit `EDIT_STOPPED`. Die Abfrage eines Schutzbereichs dauert unabhängig von der Zahl der Bereiche deutlich weniger als eine Mikrosekunde. Die Überwachung verursacht bei jeder Blockänderung einen geringen Mehraufwand. Beobachtet kein Plugin eine Welt, zeichnet der Server dort nichts auf.
+`copy_area` kopiert einen beliebig weit entfernten Quader mit bis zu 268.435.456 Blöcken einschließlich der Blockentitätsdaten und auf Wunsch auch der Biome und Entitäten. Lies die Zeilen nach Abschluss mit `read_edit` aus und füge jede Seite mit `paste` um den gewünschten Abstand versetzt ein. Mit `rows_in` kannst du die Zeilen vorher durchlaufen, drehen oder filtern. Solange in einer Welt eine Bearbeitung oder ein Kopiervorgang läuft, fallen Gemälde und Rahmen dort auch ohne Wand nicht herunter. Du kannst sie also vor der Wand einfügen. Pro Plugin und Welt stehen für Kopien, Bearbeitungen und Zeilen zum Rückgängigmachen zusammen höchstens 64 MiB zur Verfügung. Reicht der Platz nicht mehr aus, endet der laufende Vorgang an dieser Stelle mit `EDIT_STOPPED`. Mit `stream: true` stoppt die Kopie vor einer Zeile, die zusammen mit dem 64 Byte großen Seitenkopf 1 MiB überschreiten würde. Die Abfrage eines Schutzbereichs dauert unabhängig von der Zahl der Bereiche deutlich weniger als eine Mikrosekunde. Die Überwachung verursacht bei jeder Blockänderung einen geringen Mehraufwand. Beobachtet kein Plugin eine Welt, zeichnet der Server dort nichts auf.
 
 Um einen Bereich in seinen ursprünglich generierten Zustand zurückzuversetzen, öffne mit `world_like` eine temporäre Welt. Die Funktion setzt in den oben beschriebenen Einstellungen das Feld `like`. Kopiere dort mit `copy_area` denselben Quader. Füge die Zeilen ohne Versatz in die eigentliche Welt ein und entferne die temporäre Welt mit `world_delete`. Dafür brauchst du `dynamic_worlds`.
 
@@ -373,6 +373,111 @@ fn list(ctx: RegionCtx) ! AbiError {
     }
 }
 ```
+
+### Rückgängig-Zeilen über einen Absturz hinweg behalten {#keep-an-edits-undo-through-a-crash}
+
+Liest du die Zeilen erst nach Abschluss einer Bearbeitung, gehen sie verloren, wenn der Server vorher stoppt oder abstürzt. Die bis dahin geänderten Blöcke bleiben dagegen geändert. Merke die Bearbeitung deshalb mit `stream: true` vor (ab API 1.31). Dann liefert `read_edit` die Zeilen schon während der Bearbeitung. Lies sie in jedem Tick und speichere jede Seite im selben Aufruf mit `save_rows`. Die Blöcke ändern sich, bevor `@every` und `tick_start` laufen, und das Rettungsjournal sichert die Blöcke und Datensätze eines Ticks gemeinsam. Nach einem abrupten Ende des Servers ist also beides vorhanden oder keines von beiden. Auch beim regulären Herunterfahren wird beides gespeichert.
+
+- Die Zeilen kommen in der Reihenfolge, in der sich die Blöcke geändert haben. Beginne beim Rückgängigmachen mit der letzten Seite. Kehre jede Seite mit `last_first` um und merke sie erst vor, wenn die vorige Bearbeitung abgeschlossen ist.
+- Liest du ab `next` weiter, bestätigst du dem Server, dass du die Zeilen davor hast. Er verwirft sie dann. Das gibt ihren Anteil an den 64 MiB frei, sodass die Rückgängig-Zeilen einer Bearbeitung insgesamt beliebig groß werden können. Die Zeilen, mit denen du die Bearbeitung vorgemerkt hast, zählen weiter, bis sie abgearbeitet sind. Liest du ab einer Stelle vor den noch vorhandenen Zeilen, erhältst du keine Zeilen. `next` nennt dann die erste vorhandene.
+- Zeilen, die ein Plugin nicht gespeichert hat, gehen beim Herunterfahren oder bei einem Absturz verloren. Das gilt auch für die Zeilen des letzten Ticks, wenn der Aufruf des Plugins darin fehlschlug, ausfiel oder abgebrochen wurde, weil [seine Zeit abgelaufen war](capabilities-and-budgets.md). Liest niemand die Zeilen, stoppt die Bearbeitung wie jede andere bei 64 MiB. Sie stoppt auch, sobald ihr Plugin deaktiviert wird.
+- Das Lesen und Speichern einer Seite kostet Zeit deines Plugins. Ihm stehen 10 ms pro Tick zu, sofern der Serverbetreiber ihm nicht mehr gibt. Überschreitet ein Plugin diese Zeit fünfmal in einer Minute, wird es deaktiviert und seine Bearbeitungen mit `stream: true` bleiben stehen, wo sie sind. Blöcke, die sich von ihren Nachbarn unterscheiden, belegen jeweils eine eigene Zeile. Setze `rate` für eine solche Bearbeitung daher auf höchstens 8.192.
+- Eine Bearbeitung mit `stream: true` wartet, solange der Server ohne Spieler pausiert, da dann kein Plugin läuft.
+- Die Reihenfolge der beiden Speichervorgänge ist nur mit dem Rettungsjournal garantiert, das standardmäßig aktiviert ist. Mit `rescue-journal=false` können nach einem Absturz Blöcke ohne ihre Zeilen zurückbleiben.
+- Alle Datensätze einer Welt liegen in einer Datei, die der Server bei jeder Änderung neu schreibt. Schreibe bei mehr als einigen MiB an Zeilen jede Seite zusätzlich einzeln in eine [Datei](async-io.md). Rufe `forget_rows` erst auf, wenn `@io` den Schreibvorgang bestätigt hat, niemals vorher.
+
+Die Nummer einer Bearbeitung gilt nur, bis der Server stoppt. Speichere sie in einem Datensatz mit `@session` und alles, was du zum Rückgängigmachen brauchst, in dauerhaften Datensätzen.
+
+`/pave` legt einen Boden an und merkt sich, was dort vorher war. `/unpave` stellt es wieder her, auch nach einem Absturz mitten in `/pave`:
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+Das Plugin fordert `commands`, `permissions`, `persistence` und `world_write` an.
 
 ## Chunks {#chunks}
 

@@ -495,7 +495,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## world_edit
 
-Merkt eine Bearbeitung beliebig vieler Blöcke, Biome und Entitäten an beliebigen Stellen einer Welt vor. Ab dem nächsten Tick werden die Blöcke in der angegebenen Reihenfolge geändert, höchstens `rate` pro Tick. Benötigte Chunks werden bei Bedarf geladen. Die Bearbeitung läuft auch nach dem Entladen des Plugins weiter. Ersetzte Blöcke lassen unabhängig von ihrem Inhalt nichts fallen. Weicht ein Block vom erwarteten Zustand ab oder verbietet ein Schutzbereich eines anderen Plugins die Änderung, bleibt der Block unverändert und zählt als Konflikt. Mit `world_edit_read` verfolgst du den Fortschritt und erhältst die Zeilen zum Rückgängigmachen. Der Server vermerkt das Plugin und `actor` als Ursache. Beim Serverstopp laufende Bearbeitungen werden später nicht fortgesetzt. Fehlt Platz für weitere Rückgängig-Zeilen, stoppt die Bearbeitung. Sind für dieses Plugin in der Welt bereits 64 MiB an Bearbeitungen und Rückgängig-Zeilen gespeichert, lautet das Ergebnis `budget_exceeded`. Fehlerhafte Zeilen, unbekannte Blockzustände oder Höhen außerhalb der Welt liefern `bad_argument`.
+Merkt eine Bearbeitung beliebig vieler Blöcke, Biome und Entitäten an beliebigen Stellen einer Welt vor. Ab dem nächsten Tick werden die Blöcke in der angegebenen Reihenfolge geändert, höchstens `rate` pro Tick. Benötigte Chunks werden bei Bedarf geladen. Die Bearbeitung läuft auch nach dem Entladen des Plugins weiter. Ersetzte Blöcke lassen unabhängig von ihrem Inhalt nichts fallen. Weicht ein Block vom erwarteten Zustand ab oder verbietet ein Schutzbereich eines anderen Plugins die Änderung, bleibt der Block unverändert und zählt als Konflikt. Mit `world_edit_read` verfolgst du den Fortschritt und erhältst die Zeilen zum Rückgängigmachen. Der Server vermerkt das Plugin und `actor` als Ursache. Beim Serverstopp laufende Bearbeitungen werden später nicht fortgesetzt. Fehlt Platz für weitere Rückgängig-Zeilen, stoppt die Bearbeitung. Setze Bit 30 in `flags`, damit du in beiden Fällen die bis dahin erfolgten Änderungen rückgängig machen kannst. Eine Bearbeitung mit diesem Bit stoppt auch, wenn ihr Plugin deaktiviert wird. Kann eine Bearbeitung mit Rückgängig-Zeilen die NBT-Daten einer Blockentität nicht schreiben, lässt sie den Block unverändert und zählt einen Fehlschlag. Nur mit Bit 30 überspringt sie auch Blöcke und Entitäten, deren Rückgängig-Zeile zusammen mit dem 64 Byte großen Seitenkopf 1 MiB überschreiten würde, und zählt dafür jeweils einen Fehlschlag. Sind für dieses Plugin in der Welt bereits 64 MiB an Bearbeitungen und Rückgängig-Zeilen gespeichert, lautet das Ergebnis `budget_exceeded`. Fehlerhafte Zeilen, unbekannte Blockzustände oder Höhen außerhalb der Welt liefern `bad_argument`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,7 +508,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Welt. |
-| `flags` | `u32` | `BLOCK_UPDATE_*`-Flags pro Block wie bei `block_set`. Bei gesetztem Bit 31 werden keine Rückgängig-Zeilen gespeichert. |
+| `flags` | `u32` | `BLOCK_UPDATE_*`-Flags pro Block wie bei `block_set`. Bei gesetztem Bit 31 werden keine Rückgängig-Zeilen gespeichert. Mit Bit 30 liefert `world_edit_read` sie ab API 1.31 schon während der Bearbeitung. Es lässt sich nicht mit Bit 31 kombinieren. Ein älterer Server lehnt es mit `bad_argument` ab. |
 | `rate` | `i32` | Maximale Anzahl der pro Tick zu ändernden Blöcke von 1 bis 65,536. Für alle Bearbeitungen einer Welt gilt ein gemeinsames Limit von 65,536. |
 | `actor_most` | `i64` | Die höherwertige Hälfte der UUID des Spielers, für den die Bearbeitung erfolgt, oder 0. |
 | `actor_least` | `i64` | Die niederwertige Hälfte oder 0. |
@@ -518,7 +518,7 @@ Ergebnis: `i64`. Die Nummer der Bearbeitung.
 
 ## world_edit_read
 
-Liefert den Fortschritt einer Bearbeitung dieses Plugins und nach Abschluss die Zeilen zum Rückgängigmachen, beginnend mit dem zuletzt geänderten Block. Bei `world_copy` erhältst du stattdessen die kopierten Daten. Übergib die Rückgängig-Zeilen an `world_edit`. Jede Zeile setzt den von der Bearbeitung hinterlassenen Blockzustand voraus, sodass spätere Änderungen erhalten bleiben. Beendete Bearbeitungen bleiben 12,000 Ticks gespeichert. Für andere Bearbeitungen und im Tick der Vormerkung lautet das Ergebnis `not_found`.
+Liefert den Fortschritt einer Bearbeitung dieses Plugins und nach Abschluss die Zeilen zum Rückgängigmachen, beginnend mit dem zuletzt geänderten Block. Bei `world_copy` erhältst du stattdessen die kopierten Daten. Übergib die Rückgängig-Zeilen an `world_edit`. Jede Zeile setzt den von der Bearbeitung hinterlassenen Blockzustand voraus, sodass spätere Änderungen erhalten bleiben. Eine mit Bit 30 in `flags` vorgemerkte Bearbeitung oder eine Kopie mit 4 in `kinds` liefert ihre Zeilen auch während der Ausführung, und zwar in der Reihenfolge ihrer Entstehung. Zum Rückgängigmachen brauchst du diese Zeilen also von der letzten bis zur ersten. Eine Zeile ändert sich nicht mehr, sobald sie lesbar ist. Die Zeilen eines Ticks sind ab dessen Paketphase lesbar. Liest du eine solche Bearbeitung ab einer Nummer über 0, bestätigt dieses Plugin, dass es die Zeilen davor hat. Bei erfolgreichem Aufruf verwirft der Server sie, und sie zählen nicht mehr zu den 64 MiB. Ein Abruf ab einer Stelle vor der ersten noch vorhandenen Zeile liefert keine Zeilen, sondern nur die Nummer, ab der es weitergeht. Solange der Server ohne Spieler pausiert, wartet eine solche Bearbeitung, da kein Plugin aufgerufen wird. Beendete Bearbeitungen bleiben 12.000 Ticks gespeichert. Für andere Bearbeitungen und im Tick der Vormerkung lautet das Ergebnis `not_found`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -532,10 +532,10 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Welt. |
 | `edit` | `i64` | Die Nummer der Bearbeitung. |
-| `from` | `i64` | Anzahl der zu überspringenden Rückgängig-Zeilen gemäß der letzten Seite oder 0. |
-| `most` | `i32` | Maximale Anzahl zu lesender Rückgängig-Zeilen von 0 bis 65,536. Eine Seite umfasst höchstens 1 MiB oder eine einzelne größere Zeile. |
+| `from` | `i64` | Anzahl der zu überspringenden Zeilen gemäß der letzten Seite oder 0. |
+| `most` | `i32` | Maximale Anzahl zu lesender Rückgängig-Zeilen von 0 bis 65.536. Eine Seite umfasst höchstens 1 MiB. Nur Bearbeitungen und Kopien, die ihre Zeilen nicht schon während der Ausführung liefern, können eine einzelne größere Zeile zurückgeben. |
 
-Ergebnis: `bytes`. Im Little-Endian-Format folgen der `i32`-Status (0 wartend, 1 läuft, 2 abgeschlossen, 3 gestoppt), 4 Nullbytes und danach als `i64`-Werte die Anzahl der geprüften Blöcke, die Gesamtzahl der Blöcke, die Anzahl geänderter Blöcke, Konflikte und Fehlschläge, die beim nächsten Abruf zu überspringende Zeilenzahl und die Gesamtzahl der Rückgängig-Zeilen. Danach folgen die Rückgängig-Zeilen im Format von `world_edit`.
+Ergebnis: `bytes`. Im Little-Endian-Format folgen der `i32`-Status (0 wartend, 1 läuft, 2 abgeschlossen, 3 gestoppt), die `u32`-Anzahl der Konflikte durch Schutzbereiche anderer Plugins, die bei ihrem Höchstwert stehen bleibt (die Bytes 4 bis 7 sind null, sofern die Bearbeitung nicht Bit 30 unter API 1.31 oder neuer verwendet), und danach als `i64`-Werte die Anzahl der geprüften Blöcke, die Gesamtzahl der Blöcke, die Anzahl geänderter Blöcke, Konflikte und Fehlschläge, die beim nächsten Abruf zu überspringende Zeilenzahl und die Gesamtzahl der Rückgängig-Zeilen einschließlich der verworfenen. Danach folgen die Rückgängig-Zeilen im Format von `world_edit`.
 
 ## world_edit_end
 
@@ -558,7 +558,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## world_copy
 
-Merkt das Kopieren eines beliebigen Quaders der Welt in das Zeilenformat von `world_edit` vor. Ab dem nächsten Tick werden pro Tick höchstens `rate` Blöcke gelesen und die benötigten Chunks nacheinander bei Bedarf geladen. Mit `world_edit_read` verfolgst du den Fortschritt und erhältst nach Abschluss die Zeilen in Kopierreihenfolge. Mit `world_edit_end` gibst du die Kopie frei. Spätere Änderungen an bereits kopierten Stellen fehlen in der Kopie. Addiere zum Einfügen an anderer Stelle denselben Versatz zu jeder Zeilenposition. Sobald die Kopie zusammen mit den Bearbeitungen dieses Plugins 64 MiB überschreiten würde, stoppt sie. Bei mehr als 268,435,456 Blöcken oder fehlendem Speicherplatz lautet das Ergebnis `budget_exceeded`, bei vertauschten Ecken oder einem Quader außerhalb der Welt `bad_argument`.
+Merkt das Kopieren eines beliebigen Quaders der Welt in das Zeilenformat von `world_edit` vor. Ab dem nächsten Tick werden pro Tick höchstens `rate` Blöcke gelesen und die benötigten Chunks nacheinander bei Bedarf geladen. Mit `world_edit_read` verfolgst du den Fortschritt und erhältst nach Abschluss die Zeilen in Kopierreihenfolge. Mit `world_edit_end` gibst du die Kopie frei. Spätere Änderungen an bereits kopierten Stellen fehlen in der Kopie. Addiere zum Einfügen an anderer Stelle denselben Versatz zu jeder Zeilenposition. Sobald die Kopie zusammen mit den Bearbeitungen dieses Plugins 64 MiB überschreiten würde, stoppt sie. Lies eine größere Kopie deshalb mit 4 in `kinds` schon während der Ausführung. Mit 4 in `kinds` stoppt die Kopie vor einer Zeile, die zusammen mit dem 64 Byte großen Seitenkopf 1 MiB überschreiten würde. Bei mehr als 268.435.456 Blöcken oder fehlendem Speicherplatz lautet das Ergebnis `budget_exceeded`, bei vertauschten Ecken oder einem Quader außerhalb der Welt `bad_argument`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Welt. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | Der Quader einschließlich beider Eckpunkte. |
-| `kinds` | `u32` | Zusätzlich zu Blöcken und Blockentitätsdaten kopieren. 1 steht für Biome, 2 für alle Entitäten außer Spielern. |
+| `kinds` | `u32` | Zusätzlich zu Blöcken und Blockentitätsdaten kopieren. 1 steht für Biome, 2 für alle Entitäten außer Spielern. Addiere ab API 1.31 den Wert 4, um die Zeilen schon während der Ausführung zu lesen, wie bei `world_edit_read` beschrieben. Ein älterer Server lehnt ihn mit `bad_argument` ab. |
 | `rate` | `i32` | Maximale Anzahl der pro Tick zu lesenden Blöcke von 1 bis 65,536. Für Bearbeitungen und Kopien einer Welt gilt ein gemeinsames Limit von 65,536. |
 
 Ergebnis: `i64`. Die Nummer der Kopie, wie bei einer Bearbeitung.
