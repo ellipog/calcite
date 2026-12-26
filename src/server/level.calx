@@ -26618,6 +26618,8 @@ impl Level {
             if item.0 == k {
                 let r = with_late_rest(item.1.rest, pieces.value)
                 item.1.rest = r
+                // It has more than the chunk had then, so it's saved whatever its store has (CAL-3281).
+                item.1.taken = none
                 if queued and not item.1.half_made() { again = some(item.1.copy()) }
             }
         }
@@ -26626,6 +26628,7 @@ impl Level {
                 if item.0 == k {
                     let r = with_late_rest(item.1.rest, pieces.value)
                     item.1.rest = r
+                    item.1.taken = none
                     if queued and not item.1.half_made() { again = some(item.1.copy()) }
                 }
             }
@@ -27651,9 +27654,9 @@ impl Level {
                     let due = self.spawn_due.contains(k)
                     if let t = ticks {
                         let (block, fluid) = t
-                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed })
+                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, taken: some(unsafe { Instant.now() }), inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed })
                     }
-                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed })
+                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, taken: some(unsafe { Instant.now() }), inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed })
                 }
             },
             _ => {},
@@ -28948,7 +28951,7 @@ impl Level {
         if self.old_chunk(k) {
             r = self.with_blending(k, r)
         }
-        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited_get_k(k), spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed, be_base: be_base, be_vib_patches: be_vib_patches, be_hopper_cd: be_hopper_cd, be_order: be_order })
+        return some(Whole { chunk: c, rest: r, last_update: self.game_time, taken: some(unsafe { Instant.now() }), inhabited: self.inhabited_get_k(k), spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed, be_base: be_base, be_vib_patches: be_vib_patches, be_hopper_cd: be_hopper_cd, be_order: be_order })
     }
 
     fn inhabited_grid_slot(k: i64) -> usize {
@@ -32072,6 +32075,28 @@ fn mob_terrain_updates_after_repeated_touch_in_one_tick() {
     assert(next.value.columns.chunk(k)!.value.live!.value.block(0, 0, 0) == 0)
 }
 
+// The entities of a village's chunk can be read just after the server, stopping, has handed the chunk over
+// to be saved, and each villager's schedule goes by the biome it's in: that's the world's then, not a crash.
+@test
+fn a_villager_read_as_the_server_stops_has_a_biome() {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    let k = ChunkPos { x: 0, z: 0 }.pack()
+    level.accept(k, Loaded.Generate)
+    level.lit.insert(k)
+    level.sync_loaded(k)
+    level.confirm_at(k, FULL)
+    level.columns.put_live(k, Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0))
+    level.makes_terrain = true
+    assert(level.noise_biome(1, 1, 1) == 0 and level.attribute_biome_sourced(false, 8, 8, 8) == 0)
+    level.unsaved.insert(k)
+    level.close_chunks(false)
+    assert(level.full_k(k) and not level.columns.slots.contains(k), "the chunk wasn't let go of")
+    assert(level.noise_biome(1, 1, 1) == -1)
+    _ = level.attribute_biome_sourced(true, 8, 8, 8)
+}
+
 // CAL-2560: a chunk marked only as its holder's level changed has just its flags found again,
 // unless its body, set chunk or light came or went, when it's made again; one with no snapshot
 // that still has none copies no bucket. Each terrain is checked against the level as it's made.
@@ -33075,7 +33100,9 @@ impl SpawnLevel for Level {
         if let idx = self.columns.live_idx.get(k) {
             return i32.wrap(self.columns.live_chunks[idx].noise_biome(qx & 3, qy, qz & 3))
         }
-        match self.columns.slots[k] {
+        // As the server stops, a chunk it has handed over to be saved is still marked full.
+        let slot = self.columns.slots.find(k) else return -1
+        match slot {
             Body.Saved(s) => return i32.wrap(s.chunk.value.noise_biome(qx & 3, qy, qz & 3)),
             Body.Flat => {
                 if let f = self.columns.flat {

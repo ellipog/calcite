@@ -994,6 +994,9 @@ pub struct Whole {
     pub chunk: Shared<Chunk>
     pub rest: PackedRest
     pub last_update: i64 = 0
+    /// When this was taken of the chunk, where that's known: a storage provider's store saves it over no
+    /// newer one (CAL-3281).
+    pub taken: Instant? = none
     pub inhabited: i64 = 0
     pub spawn_due: bool = false
     /// What its upgrade from before 1.13 has still to do, when it hasn't started to tick (CAL-74).
@@ -2792,6 +2795,10 @@ pub struct IoState {
     // succeeds), plus whether the last region sync failed (CAL-1761).
     write_seq: u64 = 0
     save_seq: Map<u64, (u64, u64)> = Map<u64, (u64, u64)>()
+    // When each save out to be encoded was taken, by its number, and each held to be written, for a store
+    // that is told (CAL-3281).
+    save_times: Map<u64, Instant> = Map<u64, Instant>()
+    write_times: Map<i64, Instant> = Map<i64, Instant>()
     latest_save: Map<i64, u64> = Map<i64, u64>()
     write_gens: Map<i64, u64> = Map<i64, u64>()
     failed_writes: Map<i64, u64> = Map<i64, u64>()
@@ -3192,6 +3199,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         }
                         // Written once the journal has a batch after its game time (CAL-1040).
                         let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
+                        s.note_save_time(save_n, whole.taken)
                         s.saves.send(Work.Save(pos, save_n, whole, shared_light, deflate_level))
                         return true
                     } else {
@@ -3200,6 +3208,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 }
                 // Written once the journal has a batch after its game time (CAL-1040).
                 let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
+                s.note_save_time(save_n, whole.taken)
                 let shared_light_out: Shared<LightData>? = match light {
                     some(l) => some(Shared(l)),
                     none => none,
@@ -3289,6 +3298,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         Ask.Saved(pos, n, gen, bytes) => {
             let key = chunk_key(pos.x, pos.z)
             let save = s.save_seq.remove(n)
+            let taken = s.save_times.remove(n)
             // A save its starts' pieces were put in isn't a save of its own, nor its failure a
             // save's: one they couldn't be put in is still as it was (CAL-2554).
             let patched = s.patch_seqs.remove(n)
@@ -3306,7 +3316,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         }
                         saved_gen
                     } else { s.next_gen() }
-                    s.write_gen_io(pos, some(b), gen, ig)
+                    s.write_gen_io(pos, some(b), gen, ig, taken)
                     s.written.insert(key, n)
                     s.written_gen.insert(key, gen)
                     if gen == 0 {
@@ -3891,6 +3901,12 @@ impl IoState {
         return self.asked_saves
     }
 
+    // The save numbered `n` was taken at `taken`. A region file's only saves are this thread's, in order.
+    fn note_save_time(mut self, n: u64, taken: Instant?) {
+        let when = taken else return
+        if not self.storage.is_anvil() { self.save_times.insert(n, when) }
+    }
+
     fn record_failed(mut self, key: i64, gen: u64) {
         let g = if gen == 0 { 1u64 } else { gen }
         if (self.failed_writes.get(key) ?? 0) < g {
@@ -3911,7 +3927,7 @@ impl IoState {
         self.write_gen_io(pos, bytes, gen, io_gen)
     }
 
-    fn write_gen_io(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, io_gen: u64) {
+    fn write_gen_io(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, io_gen: u64, taken: Instant? = none) {
         if self.closed {
             return
         }
@@ -3926,6 +3942,7 @@ impl IoState {
         }
         let prev_gen = self.writes.gen_of(key)
         _ = self.writes.put_gen(pos, bytes, gen, self.now_ns())
+        if let when = taken { self.write_times.insert(key, when) } else { _ = self.write_times.remove(key) }
         self.write_gens.insert(key, io_gen)
         if gen == 0 and prev_gen > 0 and prev_gen != PATCH_GEN {
             if let (_, pgen) = self.latest_park.get(key) {
@@ -4063,6 +4080,7 @@ impl IoState {
         if self.writes.has(key) {
             self.writes.remove(key, self.now_ns())
             _ = self.write_gens.remove(key)
+            _ = self.write_times.remove(key)
         }
         if let a = self.away.remove(key) {
             for gen in a.gens { self.gen.send(GenIn.Superseded(key, gen, false)) }
@@ -4243,6 +4261,7 @@ impl IoState {
         self.kept.insert(key)
         _ = self.failed_writes.remove(key)
         _ = self.write_gens.remove(key)
+        _ = self.write_times.remove(key)
         self.parking.remove(key)
         self.recent_full_keys.remove(key)
         _ = self.recent_proto.remove(key)
@@ -4544,16 +4563,18 @@ impl IoState {
             return
         }
         var batch_io_gens = List<u64>()
+        var times = List<(ChunkPos, Instant)>()
         for (pos, _) in outgoing {
             let key = chunk_key(pos.x, pos.z)
             batch_io_gens.push(self.write_gens.remove(key) ?? 0)
+            if let when = self.write_times.remove(key) { times.push((pos, when)) }
             // What's parked and not being saved again is on the disk after this (CAL-114).
             if not self.encoding.contains(key) {
                 self.parking.remove(key)
             }
         }
         var logged = List<Entry>()
-        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves)
+        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, times)
         self.tell(logged)
         self.note_written(ok_keys, failed_keys)
     }
@@ -4591,6 +4612,7 @@ impl IoState {
             let bytes = Shared(held ?? List<u8>())
             var answers_for = if let before = self.away.remove(key) { before.gens } else { List<u64>() }
             answers_for.push(gens[i])
+            _ = self.write_times.remove(key)
             i += 1
             self.handed += 1
             self.away.insert(key, AwaySave { pos: pos, bytes: bytes.copy(), number: self.handed, gens: answers_for, io_gen: self.write_gens.remove(key) ?? 0 })
@@ -4905,10 +4927,13 @@ impl IoState {
             let now = self.now_ns()
             self.writes.need_at_least(key, need)
             _ = self.writes.put_gen(pos, some(bytes), gen, now)
+            // It has more than the save it's made of, so it's saved whatever the store has.
+            _ = self.write_times.remove(key)
         } else {
             let now = self.now_ns()
             self.writes.need_at_least(key, need)
             _ = self.writes.put_gen(pos, some(bytes), PATCH_GEN, now)
+            _ = self.write_times.remove(key)
             self.write_gens.insert(key, io_gen)
         }
         self.written.insert(key, n)
@@ -5281,14 +5306,14 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // Each entry carries its save generation so the generator never lets an older flush acknowledge a
 // newer parked save (CAL-1879), and its monotonic IO write generation so an older held write never
 // clears a newer unresolved write failure (CAL-1761).
-fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false) -> (List<(i64, u64)>, List<i64>) {
+fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, times: List<(ChunkPos, Instant)> = []) -> (List<(i64, u64)>, List<i64>) {
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
     var places = List<ChunkPos>()
     places.reserve(writes.len())
     for i in 0..writes.len() {
         places.push(writes[i].0)
     }
-    let result = storage.write_owned(writes, now, mut logged)
+    let result = storage.write_owned(writes, now, mut logged, times)
     return tell_written(mut storage, places, gens, io_gens, result, mut gen, report, mut failed_writes, mut logged, false)
 }
 

@@ -13,8 +13,9 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat, RuleEntry, ServerboundChangeDifficulty, ServerboundSetGameRule}
-import protocol.state.{State}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSetTime, ClientboundSystemChat, RuleEntry, ServerboundChangeDifficulty, ServerboundSetGameRule}
+import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import resources.identifier.{Identifier}
 import server.i18n.{Locale}
@@ -317,9 +318,9 @@ fn halves(said: String, end: str) -> String {
 }
 
 // What Steve is told after running `line`.
-fn asked(rig: mut Rig, line: str) -> String {
+fn asked(rig: mut Rig, line: String) -> String {
     rig.clients[0].command_packets = some([])
-    rig.send(0, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    rig.send(0, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
     rig.tick()
     for _ in 0..400 {
         if let packets = mut rig.clients[0].command_packets {
@@ -332,6 +333,25 @@ fn asked(rig: mut Rig, line: str) -> String {
         rig.wait_step()
     }
     panic("{line}: no reply")
+}
+
+// The ticks of the Overworld's clock Steve was last sent since `play_bytes` was emptied.
+fn last_time(rig: mut Rig) -> i64 {
+    for _ in 0..400 {
+        if let packets = rig.clients[0].play_bytes {
+            var last: i64? = none
+            for (id, body) in packets {
+                if packet_names(State.Play, Bound.Clientbound)[usize.wrap(id)] != "set_time" { continue }
+                var r = Reader.new(body.copy())
+                for c in ClientboundSetTime.read(mut r)!.clocks {
+                    if c.clock == 0 { last = some(c.total_ticks) }
+                }
+            }
+            if let ticks = last { return ticks }
+        }
+        rig.wait_step()
+    }
+    panic("no time was sent")
 }
 
 fn started(dir: String, link: own Link, net: Net, hardcore: bool = false) -> Rig {
@@ -560,10 +580,64 @@ fn scene(rig: mut Rig) -> List<String> {
     told(mut rig, mut trace, [])
     _ = says(mut rig, "put 3 difficulty 2", "difficulty 2 ")
     told(mut rig, mut trace, ["almanac:spare 2 for 3: 0 to 2"])
-    // The Overworld's time was set for it alone, so a command's reaches the other world on its clock.
+    // The Overworld's time was set for it alone, so it has a clock of its own. A command there moves
+    // that one, which its players see, and the one the other world goes by (CAL-3131).
+    rig.clients[0].play_bytes = some([])
     rig.console_fast("time set 500")
-    told(mut rig, mut trace, ["almanac:spare 0 for 0: 24000 to 500"])
-    _ = says(mut rig, "look 0", "time 30000 ")
+    told(mut rig, mut trace, ["almanac:spare 0 for 0: 24000 to 500", "minecraft:overworld 0 for 0: 30000 to 500"])
+    assert(last_time(mut rig) == 500, "Steve doesn't see the time the command set")
+    rig.clients[0].play_bytes = none
+    _ = says(mut rig, "look 0", "time 500 ")
+    rig.console_fast("execute in almanac:spare run time set 700")
+    told(mut rig, mut trace, ["almanac:spare 0 for 0: 500 to 700"])
+    rig.console_fast("time set day")
+    told(mut rig, mut trace, ["almanac:spare 0 for 0: 700 to 1000", "minecraft:overworld 0 for 0: 500 to 1000"])
+    _ = says(mut rig, "put 0 time 30000", "time 30000 ")
+    told(mut rig, mut trace, ["minecraft:overworld 0 for 3: 1000 to 30000"])
+    rig.console_fast("time add 5")
+    told(mut rig, mut trace, ["almanac:spare 0 for 0: 1000 to 1005", "minecraft:overworld 0 for 0: 30000 to 30005"])
+    let asked_day = asked(mut rig, "time query day")
+    assert(asked_day.contains("6005"), "the day's time where the Overworld has its own: {asked_day}")
+    // Where only one of the two has what's asked already, the other is changed, and it fails where
+    // both have.
+    let spare = "execute in almanac:spare run"
+    for (line, want) in [
+        ("{spare} time set 2000", "commands.time.set.absolute"), ("time set 30005", "commands.time.set.absolute"), ("time set 30005", "commands.time.set.already_at_time"),
+        ("{spare} time set 1000", "commands.time.set.absolute"), ("time set day", "commands.time.set.time_marker"), ("{spare} time set 2000", "commands.time.set.absolute"),
+        ("time set day", "commands.time.set.time_marker"), ("time set day", "commands.time.set.already_at_time_marker"),
+        ("{spare} time pause", "commands.time.pause"), ("time pause", "commands.time.pause"), ("time pause", "commands.time.pause.already_paused"),
+        ("{spare} time resume", "commands.time.resume"), ("time resume", "commands.time.resume"), ("time resume", "commands.time.pause.already_running"),
+        ("{spare} time rate 2", "commands.time.rate"), ("time rate 2", "commands.time.rate"), ("time rate 2", "commands.time.rate.already_same"), ("time rate 1", "commands.time.rate"),
+    ] {
+        let reply = asked(mut rig, line)
+        assert(reply.contains("\"{want}\""), "{line}: {reply}, not {want}")
+    }
+    rig.tick()
+    trace.extend(heard(mut rig))
+    // Paused it stands still, and sleep moves it to the morning. Steve is where waking put them.
+    _ = says(mut rig, "put 0 time 13000", "time 13000 ")
+    rig.console_fast("{spare} time pause")
+    rig.console_fast("gamerule advance_time true")
+    rig.tick_n(3)
+    trace.extend(heard(mut rig))
+    let ran = answer(mut rig, "look 0")
+    assert(not ran.contains("time 13000 "), "the Overworld's own clock stood still: {ran}")
+    rig.console_fast("time pause")
+    let still = answer(mut rig, "look 0")
+    rig.tick_n(20)
+    assert(answer(mut rig, "look 0") == still, "the Overworld's own clock runs while paused: {still}")
+    rig.console_fast("time resume")
+    rig.accept_pending(0)
+    rig.tick()
+    trace.extend(heard(mut rig))
+    rig.send(0, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    for _ in 0..110 { rig.tick() }
+    let up = heard(mut rig)
+    trace.extend(up)
+    assert(up.any(|l| l.starts_with("minecraft:overworld 0 for 1: 13") and l.ends_with(" to 24000")), "asleep on a clock of its own: {up}")
+    rig.console_fast("gamerule advance_time false")
+    rig.tick()
+    trace.extend(heard(mut rig))
     var gone = false
     for _ in 0..200 {
         rig.tick()
