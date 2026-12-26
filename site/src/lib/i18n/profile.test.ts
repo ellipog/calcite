@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fmtDuration, fmtMs, PHASE_META, type PhaseId } from '@/lib/profile-types';
 import { LOCALES, type Locale } from './config';
-import { profileError, profileNumbers, profileText } from './profile';
+import { profileError, profileNoun, profileNumbers, profileText } from './profile';
 import { runText } from './profile-run';
 import { stepLabel, stepText } from './profile-steps';
 import { profileCharts, profilePhases } from './profile-charts';
@@ -61,6 +61,7 @@ test('each language writes numbers and lengths of time its own way', () => {
 	assert.deepEqual(shown('pt'), ['1.234,5%', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
 	assert.deepEqual(shown('nb'), ['1 234,5 %', '52 s', '3 min 20 s', '3 t 5 min', '2 d 3 t', '1,5 µs']);
 	assert.deepEqual(shown('de'), ['1.234,5 %', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
+	assert.deepEqual(shown('pl'), ['1234,5%', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
 	assert.deepEqual(shown('sv'), ['1 234,5 %', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
 });
 
@@ -70,4 +71,14 @@ test('German profiles use translated labels, error messages and decimal commas',
 	assert.equal(runText('de').rules, 'Spielregeln');
 	assert.equal(profileError('de', 'Profile not found.', ''), 'Profil nicht gefunden.');
 	assert.equal(profileCharts('de').percent(12.5), '12,5 %');
+});
+
+test('Polish profiles use translated names, decimal commas and count-dependent nouns', () => {
+	assert.equal(stepLabel('pl', 'player_ticks'), 'Ticki graczy');
+	assert.equal(stepLabel('pl', 'unknown_step'), 'unknown_step');
+	assert.equal(runText('pl').rules, 'Zasady gry');
+	assert.equal(profileError('pl', 'Profile not found.', ''), 'Nie znaleziono profilu.');
+	assert.equal(profileCharts('pl').percent(12.5), '12,5%');
+	assert.deepEqual([0, 1, 2, 4, 5, 12, 14, 21, 22, 112].map((n) => profileNoun('pl', n, 'tick', 'ticks')),
+		['ticków', 'tick', 'ticki', 'ticki', 'ticków', 'ticków', 'ticków', 'ticków', 'ticki', 'ticków']);
 });
