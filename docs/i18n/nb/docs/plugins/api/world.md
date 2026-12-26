@@ -495,7 +495,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_edit
 
-Setter en redigering av et hvilket som helst antall blokker, biomer og entiteter hvor som helst i en verden i kø. Den starter ved neste tick, endrer blokkene i oppgitt rekkefølge, høyst `rate` per tick, laster chunkene den trenger når den når dem, og fortsetter selv om pluginen lastes ut. Blokker som erstattes, slipper ingenting, uansett hva de inneholder. En blokk som ikke er den forventede, eller som en annen plugins boks avviser, blir stående og telles som en konflikt. Følg den og hent radene som angrer den med `world_edit_read`. Serverens endringer viser pluginen og `actor` som årsak. En redigering som pågår når serveren stopper, fullføres ikke senere, og en som ikke får plass til flere angrerader, stopper der. Returnerer `budget_exceeded` med 64 MiB av pluginens redigeringer og angrerader i verdenen, og `bad_argument` for feilformede rader, en ukjent blokktilstand eller en høyde utenfor verdenen.
+Setter en redigering av et hvilket som helst antall blokker, biomer og entiteter hvor som helst i en verden i kø. Den starter ved neste tick, endrer blokkene i oppgitt rekkefølge, høyst `rate` per tick, laster chunkene den trenger når den når dem, og fortsetter selv om pluginen lastes ut. Blokker som erstattes, slipper ingenting, uansett hva de inneholder. En blokk som ikke er den forventede, eller som en annen plugins boks avviser, blir stående og telles som en konflikt. Følg den og hent radene som angrer den med `world_edit_read`. Serverens endringer viser pluginen og `actor` som årsak. En redigering som pågår når serveren stopper, fullføres ikke senere, og en som ikke får plass til flere angrerader, stopper der. Sett bit 30 i `flags` for å kunne angre begge deler så langt de kom. En redigering med den biten stopper også hvis pluginen slås av. En blokk eller entitet der angreraden ville blitt lengre enn 1 MiB, blir som den er og mislykkes, med mindre bit 31 er satt. Returnerer `budget_exceeded` med 64 MiB av pluginens redigeringer og angrerader i verdenen, og `bad_argument` for feilformede rader, en ukjent blokktilstand eller en høyde utenfor verdenen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,17 +508,17 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `flags` | `u32` | `BLOCK_UPDATE_*`-flagg for hver blokk, som for `block_set`. Bit 31 lagrer ingen angrerader. |
+| `flags` | `u32` | `BLOCK_UPDATE_*`-flagg for hver blokk, som for `block_set`. Bit 31 lagrer ingen angrerader. Bit 30, fra API 1.27, lar `world_edit_read` gi dem mens redigeringen pågår, og kan ikke brukes sammen med bit 31. En eldre server avviser den med `bad_argument`. |
 | `rate` | `i32` | Høyst så mange blokker per tick, fra 1 til 65 536. Redigeringene i en verden deler 65 536. |
 | `actor_most` | `i64` | Den mest signifikante halvdelen av UUID-en til spilleren den er for, eller 0. |
 | `actor_least` | `i64` | Den minst signifikante halvdelen, eller 0. |
-| `rows` | `bytes` | Blokkene, little-endian: x, y, z `i32`, tilstanden `u32` som forventes der nå, eller 0xFFFFFFFF for hvilken som helst, tilstanden `u32` som skal settes, og så lengden `i32` på blokkentitetens data og disse dataene som et NBT-compound. En negativ lengde er en annen slags rad: -1 setter en linje med blokker, fulgt av antallet `i32` østover; -2 setter et biom, der tilstanden er biomets register-ID, i så mange celler på 4 x 4 x 4 oppover som `i32` etter den sier; -3 legger til en entitet, fulgt av lengden `i32` på dens NBT og selve NBT-en; og -4 fjerner en entitet og alt som rir på den unntatt spillere, fulgt av dens UUID som to `i64`. |
+| `rows` | `bytes` | Blokkene, little-endian: x, y, z `i32`, tilstanden `u32` som forventes der nå, eller 0xFFFFFFFF for hvilken som helst, tilstanden `u32` som skal settes, og så lengden `i32` på blokkentitetens data og disse dataene som et NBT-compound. En negativ lengde er en annen slags rad: -1 setter en linje med blokker, fulgt av antallet `i32` østover; -2 setter et biom, der tilstanden er biomets register-ID, i så mange celler på 4 x 4 x 4 oppover som `i32` etter den sier; -3 legger til en entitet, fulgt av lengden `i32` på dens NBT og selve NBT-en; og -4 fjerner en entitet og alt som rir på den unntatt spillere, fulgt av dens UUID som to `i64`. Fra API 1.28 setter -9 plasser i beholderen der og lar de andre og blokken være, selv om en utskåret bokhylle, en platespiller og en lesepult da viser i tilstanden hva de inneholder: 0 som tilstanden som skal settes, lengden `i32` på resten, og så for hver av 1 til 256 plasser, ingen av dem to ganger, nummeret `i32`, lengden `i32` på stabelen som forventes i den, eller -1 for hva som helst, lengden `i32` på stabelen som skal legges der, og begge som NBT-compounder uten plass, slik `world_changes_read` gir dem, eller tomme for ingen. Plass -1 er det blokkentiteten har utenom items, som teksten på et skilt eller platen i en platespiller. Hver plass teller som en blokk. En loot table i plass -1 mislykkes, siden looten ville tatt plassen til alt beholderen inneholder. En plass som ikke inneholder det som forventes, er en konflikt, og det er alle sammen når det ikke er noen blokkentitet der eller looten ikke er trukket ennå, og en som ikke ville beholdt stabelen, mislykkes. En stabel er ikke et item som er laget eller tapt, så `item_create` og lignende får ikke vite om den. |
 
 Resultat: `i64`. Nummeret på redigeringen.
 
 ## world_edit_read
 
-Hvor langt en av pluginens redigeringer er kommet og, når den er ferdig, radene som angrer den, med den sist endrede blokken først. Gi radene til `world_edit` for å angre; hver rad forventer blokken redigeringen etterlot, så det som er endret siden, blir stående. En ferdig redigering beholdes i 12 000 ticks. Returnerer `not_found` for alle andre redigeringer og i ticken den settes i kø. For en kopi fra `world_copy` gir den det som ble kopiert.
+Hvor langt en av pluginens redigeringer er kommet og, når den er ferdig, radene som angrer den, med den sist endrede blokken først. Gi radene til `world_edit` for å angre; hver rad forventer blokken redigeringen etterlot, så det som er endret siden, blir stående. En redigering satt i kø med bit 30 i `flags`, eller en kopi med 4 i `kinds`, gir radene sine også mens den pågår, i den rekkefølgen den laget dem, så det som angrer den, er de radene fra den siste til den første. En rad endres aldri når den først kan leses, og radene fra en tick kan leses fra pakkefasen i den ticken. Å lese en slik redigering fra et tall over 0 sier at denne pluginen har radene før det, som serveren glemmer hvis kallet lykkes, og som ikke lenger teller mot de 64 MiB. En lesing fra før den første raden som fortsatt holdes, gir ingen rader, bare tallet å fortsette fra. Mens serveren er satt på pause uten spillere på, venter en slik redigering, siden ingen plugin kalles. En ferdig redigering beholdes i 12 000 ticks. Returnerer `not_found` for alle andre redigeringer og i ticken den settes i kø. For en kopi fra `world_copy` gir den det som ble kopiert.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -532,10 +532,10 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `edit` | `i64` | Nummeret på redigeringen. |
-| `from` | `i64` | Hvor mange angrerader som skal hoppes over, fra forrige side, eller 0. |
+| `from` | `i64` | Hvor mange rader som skal hoppes over, fra forrige side, eller 0. |
 | `most` | `i32` | Høyst så mange angrerader, fra 0 til 65 536. En side er høyst 1 MiB, eller én større rad alene. |
 
-Resultat: `bytes`. Little-endian: tilstanden `i32` (0 venter, 1 pågår, 2 ferdig, 3 stoppet), 4 nullbyte, og så som `i64` antall blokker gjennomgått, alle blokkene, de endrede, konflikter, de som mislyktes, hvor mange angrerader som skal hoppes over neste gang, og hvor mange det er i alt. Så følger angreradene slik `world_edit` tar dem.
+Resultat: `bytes`. Little-endian: tilstanden `i32` (0 venter, 1 pågår, 2 ferdig, 3 stoppet), antallet `u32` konflikter som boksen til en annen plugin avviste, som en server før API 1.27 lar være 0 og som stopper på maksimum, og så som `i64` antall blokker gjennomgått, alle blokkene, de endrede, konflikter, de som mislyktes, hvor mange angrerader som skal hoppes over neste gang, og hvor mange det er i alt, også de glemte. Så følger angreradene slik `world_edit` tar dem.
 
 ## world_edit_end
 
@@ -558,7 +558,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_copy
 
-Setter i kø en kopi av en boks hvor som helst i en verden til rader `world_edit` tar imot. Den starter i neste tick, leser høyst `rate` blokker per tick og laster chunkene den trenger etter hvert som den når dem, én etter én. Følg den med `world_edit_read`, som gir radene når den er ferdig, det først kopierte først, og glem den med `world_edit_end`. Det som endres bak den mens den går, er ikke med. Legg den samme forskyvningen til plassen i hver rad for å lime dem inn et annet sted. En kopi som ville holdt mer enn 64 MiB sammen med pluginens redigeringer, stopper der. Returnerer `budget_exceeded` for mer enn 268 435 456 blokker eller uten plass igjen, og `bad_argument` for en boks med hjørnene feil vei eller utenfor verdenen.
+Setter i kø en kopi av en boks hvor som helst i en verden til rader `world_edit` tar imot. Den starter i neste tick, leser høyst `rate` blokker per tick og laster chunkene den trenger etter hvert som den når dem, én etter én. Følg den med `world_edit_read`, som gir radene når den er ferdig, det først kopierte først, og glem den med `world_edit_end`. Det som endres bak den mens den går, er ikke med. Legg den samme forskyvningen til plassen i hver rad for å lime dem inn et annet sted. En kopi som ville holdt mer enn 64 MiB sammen med pluginens redigeringer, stopper der, så les en større mens den pågår, med 4 i `kinds`. Returnerer `budget_exceeded` for mer enn 268 435 456 blokker eller uten plass igjen, og `bad_argument` for en boks med hjørnene feil vei eller utenfor verdenen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | Boksen, med begge hjørnene i den. |
-| `kinds` | `u32` | Hva som kopieres i tillegg til blokker og blokkentitetsdata: 1 for biomer, 2 for entiteter unntatt spillere. |
+| `kinds` | `u32` | Hva som kopieres i tillegg til blokker og blokkentitetsdata: 1 for biomer, 2 for entiteter unntatt spillere. Legg til 4, fra API 1.27, for å lese radene mens den pågår, slik `world_edit_read` sier. En eldre server avviser den med `bad_argument`. |
 | `rate` | `i32` | Det meste av blokker å lese per tick, fra 1 til 65 536. Redigeringer og kopier i en verden deler 65 536. |
 
 Resultat: `i64`. Nummeret på kopien, som for en redigering.

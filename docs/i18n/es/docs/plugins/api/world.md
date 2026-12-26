@@ -495,7 +495,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_edit
 
-Pone en cola una edición de cualquier número de bloques, biomas y entidades en cualquier parte de un mundo. Empieza en el tick siguiente, cambia los bloques en el orden dado, como máximo `rate` por tick, carga los chunks que necesita al llegar a ellos y sigue aunque el plugin se descargue. Los bloques sustituidos no sueltan nada, contengan lo que contengan. Un bloque que no es el esperado, o que rechaza la caja de otro plugin, se deja como está y cuenta como conflicto. Su avance y las filas que la deshacen se leen con `world_edit_read`. En los cambios del servidor aparecen el plugin y `actor` como causa. Una edición en curso cuando el servidor se detiene no se termina después, y una cuyas filas para deshacer ya no caben se detiene ahí. Devuelve `budget_exceeded` con 64 MiB de ediciones y filas para deshacer de este plugin retenidos en el mundo, y `bad_argument` para filas mal formadas, un estado de bloque desconocido o una altura fuera del mundo.
+Pone en cola una edición de cualquier número de bloques, biomas y entidades en cualquier parte de un mundo. Empieza en el tick siguiente, cambia los bloques en el orden dado, como máximo `rate` por tick, carga los chunks que necesita al llegar a ellos y sigue aunque el plugin se descargue. Los bloques sustituidos no sueltan nada, contengan lo que contengan. Un bloque que no es el esperado, o que rechaza la caja de otro plugin, se deja como está y cuenta como conflicto. Su avance y las filas que la deshacen se leen con `world_edit_read`. En los cambios del servidor aparecen el plugin y `actor` como causa. Una edición en curso cuando el servidor se detiene no se termina después, y una cuyas filas para deshacer ya no caben se detiene ahí. Activa el bit 30 de `flags` para poder deshacer cualquiera de las dos hasta donde llegó. Una edición con ese bit también se detiene si se desactiva su plugin. Un bloque o una entidad cuya fila para deshacer pasaría de 1 MiB queda como está y falla, salvo que el bit 31 esté activado. Devuelve `budget_exceeded` con 64 MiB de ediciones y filas para deshacer de este plugin retenidos en el mundo, y `bad_argument` para filas mal formadas, un estado de bloque desconocido o una altura fuera del mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,17 +508,17 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
-| `flags` | `u32` | Indicadores `BLOCK_UPDATE_*` para cada bloque, como en `block_set`. Con el bit 31 no se guardan filas para deshacer. |
+| `flags` | `u32` | Indicadores `BLOCK_UPDATE_*` para cada bloque, como en `block_set`. Con el bit 31 no se guardan filas para deshacer. El bit 30, desde la API 1.27, permite que `world_edit_read` las dé mientras la edición está en curso, y no puede ir con el bit 31. Un servidor anterior lo rechaza con `bad_argument`. |
 | `rate` | `i32` | El máximo de bloques que cambiar por tick, de 1 a 65.536. Las ediciones de un mundo comparten 65.536. |
 | `actor_most` | `i64` | La mitad más significativa del UUID del jugador para quien se hace, o 0. |
 | `actor_least` | `i64` | La mitad menos significativa, o 0. |
-| `rows` | `bytes` | Los bloques, en little-endian: x, y, z `i32`, el estado `u32` que se espera allí o 0xFFFFFFFF para cualquiera, el estado `u32` que poner y luego la longitud `i32` de los datos de su entidad de bloque y esos datos como compuesto NBT. Una longitud negativa indica otro tipo de fila: -1 pone una línea de bloques, cuyo número `i32` hacia el este va a continuación; -2 pone un bioma, cuyo ID de registro es el estado, en tantas celdas de 4 por 4 por 4 hacia arriba como indica el `i32` siguiente; -3 añade una entidad, seguida de la longitud `i32` de su NBT y el propio NBT; y -4 quita una entidad y todo lo que la monta salvo jugadores, seguida de su UUID en dos `i64`. |
+| `rows` | `bytes` | Los bloques, en little-endian: x, y, z `i32`, el estado `u32` que se espera allí o 0xFFFFFFFF para cualquiera, el estado `u32` que poner y luego la longitud `i32` de los datos de su entidad de bloque y esos datos como compuesto NBT. Una longitud negativa indica otro tipo de fila: -1 pone una línea de bloques, cuyo número `i32` hacia el este va a continuación; -2 pone un bioma, cuyo ID de registro es el estado, en tantas celdas de 4 por 4 por 4 hacia arriba como indica el `i32` siguiente; -3 añade una entidad, seguida de la longitud `i32` de su NBT y el propio NBT; y -4 quita una entidad y todo lo que la monta salvo jugadores, seguida de su UUID en dos `i64`. Desde la API 1.28, -9 pone ranuras del contenedor que hay ahí y deja las demás y el bloque, aunque una estantería tallada, un tocadiscos y un atril muestran entonces en su estado lo que contienen: 0 como estado que poner, la longitud `i32` del resto y, para cada una de entre 1 y 256 ranuras, ninguna repetida, su número `i32`, la longitud `i32` de la pila que se espera en ella o -1 para cualquiera, la longitud `i32` de la pila que poner ahí, y ambas como compuestos NBT sin ranura, tal como las da `world_changes_read`, o vacías si no hay nada. La ranura -1 es lo que la entidad de bloque guarda además de objetos, como el texto de un cartel o el disco de un tocadiscos. Cada ranura cuenta como un bloque. Una tabla de botín en la ranura -1 falla, porque el botín ocuparía el lugar de todo lo que tiene el contenedor. Una ranura que no contiene lo esperado es un conflicto, como lo son todas si ahí no hay una entidad de bloque o el botín aún no se ha generado, y una que no conservaría la pila falla. Una pila no es un objeto creado ni perdido, así que `item_create` y similares no se enteran. |
 
 Resultado: `i64`. El número de la edición.
 
 ## world_edit_read
 
-Indica cuánto ha avanzado una edición de este plugin y, cuando termina, da las filas que la deshacen, empezando por el último bloque cambiado. Pasa esas filas a `world_edit` para deshacerla; cada una espera el bloque que dejó la edición, así que lo cambiado después se queda. Una edición terminada se conserva 12.000 ticks. Devuelve `not_found` para cualquier otra edición y en el tick en que se pone en cola. Para una copia de `world_copy` da lo copiado.
+Indica cuánto ha avanzado una edición de este plugin y, cuando termina, da las filas que la deshacen, empezando por el último bloque cambiado. Pasa esas filas a `world_edit` para deshacerla; cada una espera el bloque que dejó la edición, así que lo cambiado después se queda. Una edición puesta en cola con el bit 30 de sus `flags`, o una copia con 4 en sus `kinds`, da sus filas también mientras está en curso, en el orden en que las hizo, así que lo que la deshace son esas filas de la última a la primera. Una fila no cambia nunca una vez que se puede leer, y las de un tick se pueden leer desde la fase de paquetes de ese tick. Leer una edición así desde un número mayor que 0 dice que este plugin ya tiene las filas anteriores, que el servidor olvida si la llamada tiene éxito y que dejan de contar para los 64 MiB. Leer desde antes de la primera fila que aún se conserva no da filas, solo el número desde el que seguir. Mientras el servidor está en pausa sin jugadores, una edición así espera, porque no se llama a ningún plugin. Una edición terminada se conserva 12.000 ticks. Devuelve `not_found` para cualquier otra edición y en el tick en que se pone en cola. Para una copia de `world_copy` da lo copiado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -532,10 +532,10 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
 | `edit` | `i64` | El número de la edición. |
-| `from` | `i64` | Cuántas filas para deshacer saltar, tomado de la última página, o 0. |
+| `from` | `i64` | Cuántas filas saltar, tomado de la última página, o 0. |
 | `most` | `i32` | El máximo de filas para deshacer que leer, de 0 a 65.536. Una página ocupa como máximo 1 MiB, o una sola fila mayor. |
 
-Resultado: `bytes`. En little-endian: el estado `i32` (0 en espera, 1 en curso, 2 terminada, 3 detenida), 4 bytes a cero y, como `i64`, los bloques recorridos, el total, los cambiados, los conflictos, los fallidos, cuántas filas saltar la próxima vez y cuántas hay en total. Siguen las filas para deshacer, tal como las recibe `world_edit`.
+Resultado: `bytes`. En little-endian: el estado `i32` (0 en espera, 1 en curso, 2 terminada, 3 detenida), el número `u32` de conflictos que rechazó la caja de otro plugin, que un servidor anterior a la API 1.27 deja en 0 y que se detiene en su máximo, y, como `i64`, los bloques recorridos, el total, los cambiados, los conflictos, los fallidos, cuántas filas saltar la próxima vez y cuántas hay en total, contando las olvidadas. Siguen las filas para deshacer, tal como las recibe `world_edit`.
 
 ## world_edit_end
 
@@ -558,7 +558,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_copy
 
-Pone en cola la copia de una caja de cualquier parte de un mundo en filas que acepta `world_edit`. Empieza en el tick siguiente, lee como máximo `rate` bloques por tick y carga los chunks necesarios al llegar a ellos, uno tras otro. Síguela con `world_edit_read`, que da las filas cuando termina, empezando por lo primero copiado, y olvídala con `world_edit_end`. No incluye lo que cambie detrás de ella mientras avanza. Suma el mismo desplazamiento a la posición de cada fila para pegarlas en otro sitio. Una copia que ocuparía más de 64 MiB junto con las ediciones de este plugin se detiene ahí. Devuelve `budget_exceeded` para más de 268.435.456 bloques o si no queda sitio, y `bad_argument` para una caja con las esquinas invertidas o fuera del mundo.
+Pone en cola la copia de una caja de cualquier parte de un mundo en filas que acepta `world_edit`. Empieza en el tick siguiente, lee como máximo `rate` bloques por tick y carga los chunks necesarios al llegar a ellos, uno tras otro. Síguela con `world_edit_read`, que da las filas cuando termina, empezando por lo primero copiado, y olvídala con `world_edit_end`. No incluye lo que cambie detrás de ella mientras avanza. Suma el mismo desplazamiento a la posición de cada fila para pegarlas en otro sitio. Una copia que ocuparía más de 64 MiB junto con las ediciones de este plugin se detiene ahí, así que lee una mayor mientras está en curso, con 4 en `kinds`. Devuelve `budget_exceeded` para más de 268.435.456 bloques o si no queda sitio, y `bad_argument` para una caja con las esquinas invertidas o fuera del mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | La caja, con ambas esquinas dentro. |
-| `kinds` | `u32` | Qué copiar además de los bloques y los datos de entidades de bloque: 1 para biomas, 2 para entidades salvo jugadores. |
+| `kinds` | `u32` | Qué copiar además de los bloques y los datos de entidades de bloque: 1 para biomas, 2 para entidades salvo jugadores. Suma 4, desde la API 1.27, para leer las filas mientras está en curso, como explica `world_edit_read`. Un servidor anterior lo rechaza con `bad_argument`. |
 | `rate` | `i32` | El máximo de bloques que leer por tick, de 1 a 65.536. Las ediciones y copias de un mundo comparten 65.536. |
 
 Resultado: `i64`. El número de la copia, como el de una edición.

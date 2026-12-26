@@ -495,7 +495,7 @@ Returns 0 on success.
 
 ## world_edit
 
-Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one, or that another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world.
+Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one, or that another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with that bit also stops if its plugin is turned off. A block or entity whose undo row would be longer than 1 MiB is left as it is and fails, unless bit 31 is set. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,17 +508,17 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `flags` | `u32` | `BLOCK_UPDATE_*` flags for each block, as for `block_set`. Bit 31 keeps no undo rows. |
+| `flags` | `u32` | `BLOCK_UPDATE_*` flags for each block, as for `block_set`. Bit 31 keeps no undo rows. Bit 30, from API 1.27 on, lets `world_edit_read` give them while the edit runs, and can't go with bit 31. An older server refuses it with `bad_argument`. |
 | `rate` | `i32` | The most blocks to change in a tick, from 1 to 65,536. A world's edits share 65,536. |
 | `actor_most` | `i64` | The most significant half of the UUID of the player it's for, or 0. |
 | `actor_least` | `i64` | The least significant half, or 0. |
-| `rows` | `bytes` | The blocks, little-endian: `i32` x, y and z, the `u32` state expected there now or 0xFFFFFFFF for any, the `u32` state to set, then the `i32` length of its block entity's data and that data as an NBT compound. A negative length is another kind of row: -1 sets a line of blocks, whose `i32` count going east follows; -2 sets a biome, the state being its registry ID, in as many 4 by 4 by 4 cells going up as the `i32` that follows; -3 adds an entity, the `i32` length of its NBT and the NBT following; and -4 removes one and all that rides it but players, its UUID following as two `i64`s. |
+| `rows` | `bytes` | The blocks, little-endian: `i32` x, y and z, the `u32` state expected there now or 0xFFFFFFFF for any, the `u32` state to set, then the `i32` length of its block entity's data and that data as an NBT compound. A negative length is another kind of row: -1 sets a line of blocks, whose `i32` count going east follows; -2 sets a biome, the state being its registry ID, in as many 4 by 4 by 4 cells going up as the `i32` that follows; -3 adds an entity, the `i32` length of its NBT and the NBT following; and -4 removes one and all that rides it but players, its UUID following as two `i64`s. From API 1.28 on, -9 sets slots of the container there and leaves the others and the block, though a chiseled bookshelf, a jukebox and a lectern then show in their state what they hold: 0 for the state to set, the `i32` length of the rest, then for each of 1 to 256 slots, none of them twice, its `i32` number, the `i32` length of the stack expected in it or -1 for any, the `i32` length of the stack to put there, and both as NBT compounds without a slot, as `world_changes_read` gives them, or empty for none. Slot -1 is what the block entity keeps besides items, such as a sign's text or a jukebox's record. Each slot counts as a block does. A loot table in slot -1 fails, as the loot would take the place of all the container holds. One that doesn't hold what's expected is a conflict, as are all of them with no block entity there or loot not rolled yet, and one that wouldn't keep the stack fails. A stack isn't an item made or lost, so `item_create` and its like don't hear of it. |
 
 Result: `i64`. The edit's number.
 
 ## world_edit_read
 
-How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit` to undo it; each expects the block the edit left, so what changed since stays. An ended edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued.
+How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit` to undo it; each expects the block the edit left, so what changed since stays. An edit queued with bit 30 of its `flags`, or a copy with 4 in its `kinds`, gives its rows while it runs too, in the order it made them, so what undoes it is those rows from the last to the first. A row never changes once it can be read, and a tick's rows can be read from the packet phase of that tick on. Reading such an edit from a number above 0 says this plugin has the rows before it, which the server forgets if the call succeeds, and they no longer count towards the 64 MiB. A read from before the first row still held gives no rows, only the number to go on from. While the server is paused with no players on it, such an edit waits, as no plugin is called. An ended edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -532,10 +532,10 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `edit` | `i64` | The edit's number. |
-| `from` | `i64` | How many undo rows to skip, from the last page, or 0. |
+| `from` | `i64` | How many rows to skip, from the last page, or 0. |
 | `most` | `i32` | The most undo rows to read, from 0 to 65,536. A page is at most 1 MiB, or one larger row alone. |
 
-Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), 4 zero bytes, then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all. Undo rows as `world_edit` takes them follow.
+Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), the `u32` count of conflicts that another plugin's box refused, which a server before API 1.27 leaves 0 and which stops at its maximum, then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all, those forgotten too. Undo rows as `world_edit` takes them follow.
 
 ## world_edit_end
 
@@ -558,7 +558,7 @@ Returns 0 on success.
 
 ## world_copy
 
-Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them, one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the first copied first, and forget it with `world_edit_end`. What changes behind it while it runs isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round or outside the world.
+Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them, one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the first copied first, and forget it with `world_edit_end`. What changes behind it while it runs isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would hold more than 64 MiB with this plugin's edits stops there, so read a larger one while it runs, with 4 in `kinds`. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round or outside the world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | The box, both corners in it. |
-| `kinds` | `u32` | What to copy besides blocks and block entity data: 1 for biomes, 2 for entities but players. |
+| `kinds` | `u32` | What to copy besides blocks and block entity data: 1 for biomes, 2 for entities but players. Add 4, from API 1.27 on, to read the rows while it runs, as `world_edit_read` says. An older server refuses it with `bad_argument`. |
 | `rate` | `i32` | The most blocks to read in a tick, from 1 to 65,536. A world's edits and copies share 65,536. |
 
 Result: `i64`. The copy's number, as an edit's.

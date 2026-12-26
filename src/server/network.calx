@@ -455,7 +455,7 @@ import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_n
 import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
 import worldgen.pieces.{Start}
 import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, TemplateAsk, template_path_valid, template_tag}
-import worldgen.block_entities.{light_limit, randomizable as loot_container_kind, trial_config as trial_config_read}
+import worldgen.block_entities.{light_limit, loaded_reporting, randomizable as loot_container_kind, trial_config as trial_config_read}
 import world.containers.{Opening, Part, items_at, items_of, keep_items, opening, put_items, start_open, stop_open}
 import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpack_loot}
 import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names, kept_pick}
@@ -479,8 +479,8 @@ import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
 import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position}
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
-import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
-import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
+import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote, same_tag as same_data, slot_stack, slots_held, tag_bytes, with_slots}
+import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, MAX_UNDO_ROW, ROW_ADD, ROW_BIOME, ROW_NBT_BYTES, ROW_REMOVE, ROW_SLOTS, SlotEdit, put_slot, row_at, slots_in}
 import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_EXPLOSION}
@@ -2974,7 +2974,7 @@ impl LentWorlds for LentLevels {
         return page
     }
 
-    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> List<u8>? {
+    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> (List<u8>, bool)? {
         let lent = self.level(dim) else return none
         let level = unsafe { level_at(lent.at) }
         let page = level.value.edits.page(plugin, id, from, most, PLUGIN_PAGE)
@@ -22093,7 +22093,7 @@ impl Network {
         if threshold <= 0 {
             return false
         }
-        if self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting() {
+        if self.nobody_here() {
             self.empty_ticks = self.empty_ticks.wrapping_add(1)
         } else {
             self.empty_ticks = 0
@@ -22118,6 +22118,16 @@ impl Network {
             self.profiler.add_phase_since(PHASE_PERSISTENCE, save_0)
         }
         return true
+    }
+
+    fn nobody_here(self) -> bool {
+        return self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting()
+    }
+
+    // Whether `paused` is about to say so of this tick.
+    fn pausing(self) -> bool {
+        let threshold = self.pause_when_empty.wrapping_mul(20)
+        return threshold > 0 and self.nobody_here() and self.empty_ticks.wrapping_add(1) >= threshold
     }
 
     /// The levels in the order vanilla's `getAllLevels` has them, `MinecraftServer.levels`, which
@@ -38002,6 +38012,7 @@ impl Network {
             next.adopt_protection(old.host)
             next.edits.extend(old.host.edits)
             next.edits_ended.extend(old.host.edits_ended)
+            next.edits_read.extend(old.host.edits_read)
             if self.link.recording() {
                 self.link.keep_routes(old.host.take_routes())
                 self.link.keep_clocks(old.host.take_clocks())
@@ -114372,6 +114383,7 @@ impl Network {
     fn requested_edits(mut self) {
         var queued = List<(u64, EditJob)>()
         var ended = List<(u64, String, i64)>()
+        var taken = List<(u64, String, i64, i64)>()
         if let driver = mut self.driver.value {
             if not driver.host.edits.is_empty() {
                 queued = driver.host.edits.copy()
@@ -114380,6 +114392,10 @@ impl Network {
             if not driver.host.edits_ended.is_empty() {
                 ended = driver.host.edits_ended.copy()
                 driver.host.edits_ended.clear()
+            }
+            if not driver.host.edits_read.is_empty() {
+                taken = driver.host.edits_read.copy()
+                driver.host.edits_read.clear()
             }
         }
         for (world, job) in queued {
@@ -114390,6 +114406,10 @@ impl Network {
             let d = self.plugin_world_slot(world) else continue
             self.levels[d].edits.end(plugin, id, self.world.game_time)
         }
+        for (world, plugin, id, from) in taken {
+            let d = self.plugin_world_slot(world) else continue
+            self.levels[d].edits.forget(plugin, id, from)
+        }
         for d in 0..self.levels.len() {
             if self.levels[d].edits.is_empty() { continue }
             self.levels[d].edits.expire(self.world.game_time)
@@ -114398,9 +114418,23 @@ impl Network {
             let share = (MAX_EDIT_RATE / working).max(1)
             for i in 0..self.levels[d].edits.jobs.len() {
                 if self.levels[d].edits.jobs[i].phase >= EDIT_DONE { continue }
+                // A paused server calls no plugin, so what a stop then saved would have no undo.
+                if self.levels[d].edits.jobs[i].stream and self.pausing() { continue }
+                // Nobody would keep what undoes the rest, and a plugin that's off is back only after a restart.
+                if self.levels[d].edits.jobs[i].stream and not self.plugin_is_on(self.levels[d].edits.jobs[i].plugin) {
+                    self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
+                    continue
+                }
                 if let area = self.levels[d].edits.jobs[i].copying { self.go_on_copying(d, i, area, share) } else { self.go_on_editing(d, i, share) }
+                self.levels[d].edits.jobs[i].close_row()
             }
         }
+    }
+
+    fn plugin_is_on(self, id: String) -> bool {
+        let driver = self.driver.value else return false
+        let owner = driver.host.find(id) else return false
+        return self.plugin_enabled(owner)
     }
 
     // The next `most` blocks of the `i`th edit in the level `d`, or as far as the chunks it needs are loaded,
@@ -114432,11 +114466,11 @@ impl Network {
                 self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
                 break
             }
-            if r.kind == ROW_ADD or r.kind == ROW_REMOVE or r.kind == ROW_BIOME {
+            if r.kind == ROW_ADD or r.kind == ROW_REMOVE or r.kind == ROW_BIOME or r.kind == ROW_SLOTS {
                 row.valid = false
                 let known = r.x >= -30000000 and r.x < 30000000 and r.z >= -30000000 and r.z < 30000000
                 let k = ChunkPos { x: r.x >> 4, z: r.z >> 4 }
-                if known and not (self.levels[d].full(k) and (r.kind == ROW_BIOME or self.levels[d].entities_are_in(k.pack()))) {
+                if known and not (self.levels[d].full(k) and (r.kind == ROW_BIOME or r.kind == ROW_SLOTS or self.levels[d].entities_are_in(k.pack()))) {
                     self.ask_edit_chunks(d, i)
                     break
                 }
@@ -114447,6 +114481,10 @@ impl Network {
                     self.levels[d].edits.jobs[i].failed += i64(r.count)
                 } else if r.kind == ROW_BIOME {
                     if self.edit_biomes(d, i, r) and not moods.contains(k) { moods.push(k) }
+                } else if r.kind == ROW_SLOTS {
+                    // Even a single slot reads and writes the entire container.
+                    left -= data_cost(tag_bytes(self.levels[d].block_entity_tag(r.x, r.y, r.z)).len() + r.data.len())
+                    self.edit_slots(d, i, f, r, items.copy())
                 } else {
                     self.edit_entity(d, i, r)
                 }
@@ -114476,10 +114514,20 @@ impl Network {
             }
             if old == r.state and r.data.is_empty() { continue }
             if self.levels[d].change_guarded(x, y, z) {
-                self.levels[d].edits.jobs[i].conflicts += 1
+                self.levels[d].edits.jobs[i].refuse()
                 continue
             }
-            let held = if f.has_block_entity(old) { self.levels[d].block_entity_tag(x, y, z) } else { none }
+            var back = List<u8>()
+            if f.has_block_entity(old) {
+                if let tag = self.levels[d].block_entity_tag(x, y, z) {
+                    if let err(_) = tag.write_any(mut back) { back.clear() }
+                }
+            }
+            // It stays where nothing could bring it back.
+            if self.levels[d].edits.jobs[i].keep and EDIT_BYTES + back.len() > MAX_UNDO_ROW {
+                self.levels[d].edits.jobs[i].failed += 1
+                continue
+            }
             var changed = false
             if old != r.state {
                 let scope = self.begin_block_navigation(d)
@@ -114488,7 +114536,7 @@ impl Network {
             }
             if not r.data.is_empty() {
                 var at: usize = 0
-                var limit = Accounter.new(2097152, 510)
+                var limit = Accounter.new(ROW_NBT_BYTES, 510)
                 var loaded = false
                 if let ok(Tag.Compound(data)) = read_any(r.data, mut at, mut limit) {
                     var problems = List<String>()
@@ -114505,10 +114553,6 @@ impl Network {
             self.levels[d].edits.jobs[i].changed += 1
             // Its neighbours may have changed it as it was set, which undoing it has to expect.
             let now = self.levels[d].state_here(x, y, z) ?? r.state
-            var back = List<u8>()
-            if let tag = held {
-                if let err(_) = tag.write_any(mut back) { back.clear() }
-            }
             self.levels[d].edits.jobs[i].replaced(EditRow { x: x, y: y, z: z, expect: now, state: old, data: back })
             if self.levels[d].edits.jobs[i].flags & UPDATE_NEIGHBORS != 0 { set.push((x, y, z, old)) }
             if self.levels[d].has_drops() or self.levels[d].has_events() {
@@ -114577,7 +114621,7 @@ impl Network {
                 }
                 if old == r.state { continue }
                 if self.levels[d].cell_guarded(r.x & ~3, low + at * 4, r.z & ~3) {
-                    self.levels[d].edits.jobs[i].conflicts += 1
+                    self.levels[d].edits.jobs[i].refuse()
                     continue
                 }
                 biomes[index] = r.state
@@ -114600,6 +114644,108 @@ impl Network {
         return changed
     }
 
+    // Sets the slots of the `i`th edit's row `r` in the block entity there, all at once, leaving each
+    // that doesn't hold what's expected, and keeps what undoes those it changed.
+    fn edit_slots(mut self, d: usize, i: usize, f: Facts, r: EditRow, items: Shared<ItemCodecs>?) {
+        let asked = slots_in(r.data)
+        let right = r.expect == EDIT_ANY or self.levels[d].state_here(r.x, r.y, r.z) == some(r.expect)
+        let saved = (if right { self.levels[d].block_entity_tag(r.x, r.y, r.z) } else { none }) ?? Tag.End
+        // A container nobody has opened hasn't its items yet, and what's put in it would be lost.
+        var held = JavaHashMap<String, Tag>()
+        if let Tag.Compound(fields) = saved { if not fields.contains("LootTable") { held = fields.copy() } }
+        var kind = String()
+        if let found = held.find("id") { if let Tag.Str(name) = found { kind = name.copy() } }
+        if kind.is_empty() {
+            self.levels[d].edits.jobs[i].conflicts += i64.wrap(asked.len())
+            return
+        }
+        let before = slots_held(saved)
+        var sets = List<(i32, Tag?)>()
+        for s in asked {
+            if let want = s.expect {
+                let wanted = tag_of(want)
+                if not want.is_empty() and wanted == none {
+                    self.levels[d].edits.jobs[i].failed += 1
+                    continue
+                }
+                if not same_data(slot_stack(before, s.slot), if s.slot < 0 { slot_stack(slots_held(wanted ?? Tag.End), -1) } else { wanted.copy() }) {
+                    self.levels[d].edits.jobs[i].conflicts += 1
+                    continue
+                }
+            }
+            let given = tag_of(s.stack)
+            // What undoes it holds both stacks.
+            let long = self.levels[d].edits.jobs[i].keep and s.stack.len() + tag_bytes(slot_stack(before, s.slot)).len() > MAX_UNDO_ROW - 4096
+            // Loot is rolled as the container is next opened, and takes the place of all it holds.
+            let fills = if let Tag.Compound(fields) = given.copy() ?? Tag.End { s.slot < 0 and fields.contains("LootTable") } else { false }
+            if long or fills or (given == none and not s.stack.is_empty()) {
+                self.levels[d].edits.jobs[i].failed += 1
+            } else {
+                sets.push((s.slot, if s.slot < 0 { slot_stack(slots_held(given ?? Tag.End), -1) } else { given.copy() }))
+            }
+        }
+        sets.retain(|s| not same_data(slot_stack(before, s.0), s.1))
+        if sets.is_empty() { return }
+        // What the block entity wouldn't keep, an item it can't read or a slot it hasn't, is left out
+        // rather than put there, as whatever is there now would go for nothing. It's tried without
+        // what stays, which can be many times as much.
+        var problems = List<String>()
+        var alone = held.copy()
+        _ = alone.remove("Items")
+        if let ok(would) = loaded_reporting(kind.copy(), with_slots(alone, sets), items.copy(), none, mut problems) {
+            let after = slots_held(Tag.Compound(would))
+            var kept = List<(i32, Tag?)>()
+            for (slot, stack) in sets {
+                // Its components are read apart from the rest, so they aren't among what it would keep.
+                var bare = false
+                if let Tag.Compound(fields) = stack.copy() ?? Tag.End {
+                    var rest = fields.copy()
+                    _ = rest.remove("components")
+                    bare = slot < 0 and rest.is_empty()
+                }
+                if stack != none and not bare and not after.contains(slot) { self.levels[d].edits.jobs[i].failed += 1 } else { kept.push((slot, stack.copy())) }
+            }
+            sets = kept
+        }
+        if sets.is_empty() { return }
+        if self.levels[d].change_guarded(r.x, r.y, r.z) {
+            for _ in sets { self.levels[d].edits.jobs[i].refuse() }
+            return
+        }
+        let ok(_) = self.levels[d].load_block_entity_input(r.x, r.y, r.z, with_slots(held, sets), items, true, mut problems) else {
+            self.levels[d].edits.jobs[i].failed += i64.wrap(sets.len())
+            return
+        }
+        self.resolve_loaded(d, r.x, r.y, r.z)
+        let now = slots_held(self.levels[d].block_entity_tag(r.x, r.y, r.z) ?? Tag.End)
+        var expect = r.expect
+        if let state = self.levels[d].state_here(r.x, r.y, r.z) {
+            if let ok(shown) = state_with(f, state, kind, sets, now) {
+                if shown != state {
+                    _ = self.levels[d].set_block_limited(r.x, r.y, r.z, shown, i32.wrap(BLOCK_UPDATE_CLIENTS), UPDATE_LIMIT)
+                    if expect != EDIT_ANY { expect = shown }
+                }
+            }
+        }
+        var back = List<u8>()
+        for (slot, _) in sets {
+            let (was, there) = (slot_stack(before, slot), slot_stack(now, slot))
+            if same_data(was, there) { continue }
+            self.levels[d].edits.jobs[i].changed += 1
+            // Each has two stacks, so one row's may take more than a page.
+            var one = List<u8>()
+            put_slot(mut one, SlotEdit { slot: slot, expect: some(tag_bytes(there)), stack: tag_bytes(was) })
+            if not back.is_empty() and EDIT_BYTES + 4 + back.len() + one.len() > MAX_UNDO_ROW {
+                self.levels[d].edits.jobs[i].replaced(EditRow { x: r.x, y: r.y, z: r.z, expect: expect, state: 0, kind: ROW_SLOTS, data: back })
+                back = List<u8>()
+            }
+            back.extend(one)
+        }
+        if back.is_empty() { return }
+        self.levels[d].edits.jobs[i].replaced(EditRow { x: r.x, y: r.y, z: r.z, expect: expect, state: 0, kind: ROW_SLOTS, data: back })
+        if self.levels[d].has_drops() or self.levels[d].has_events() { self.heard_now(d) }
+    }
+
     // Adds or takes out the entity of the `i`th edit's row `r`, and keeps what undoes it.
     fn edit_entity(mut self, d: usize, i: usize, r: EditRow) {
         if r.kind == ROW_REMOVE {
@@ -114610,7 +114756,7 @@ impl Network {
                     if let id = all.list.id_with_uuid(who) {
                         if let (px, py, pz) = all.list.place(id) {
                             if self.levels[d].change_guarded(mth_floor(px), mth_floor(py), mth_floor(pz)) {
-                                self.levels[d].edits.jobs[i].conflicts += 1
+                                self.levels[d].edits.jobs[i].refuse()
                                 return
                             }
                         }
@@ -114620,6 +114766,10 @@ impl Network {
             }
             let (id, back) = found else {
                 self.levels[d].edits.jobs[i].conflicts += 1
+                return
+            }
+            if self.levels[d].edits.jobs[i].keep and EDIT_BYTES + 4 + back.data.len() > MAX_UNDO_ROW {
+                self.levels[d].edits.jobs[i].failed += 1
                 return
             }
             // What rides it goes with it, as the row that brings it back has them, but players.
@@ -114640,11 +114790,11 @@ impl Network {
             return
         }
         if self.levels[d].change_guarded(r.x, r.y, r.z) {
-            self.levels[d].edits.jobs[i].conflicts += 1
+            self.levels[d].edits.jobs[i].refuse()
             return
         }
         var at: usize = 0
-        var limit = Accounter.new(2097152, 510)
+        var limit = Accounter.new(ROW_NBT_BYTES, 510)
         var added: (i64, i64)? = none
         if let ok(Tag.Compound(data)) = read_any(r.data, mut at, mut limit) {
             let (tag, x, y, z) = moved_entity(data, r.x, r.y, r.z)
@@ -114653,7 +114803,7 @@ impl Network {
                     let hangs = if kind.to_string() == "minecraft:painting" { hung_at(tag, r.x, r.y, r.z) } else { none }
                     let (px, py, pz) = hangs ?? (x, y, z)
                     if hangs != none and self.levels[d].change_guarded(mth_floor(px), mth_floor(py), mth_floor(pz)) {
-                        self.levels[d].edits.jobs[i].conflicts += 1
+                        self.levels[d].edits.jobs[i].refuse()
                         return
                     }
                     let source = Source { output: Output.Console, entity: none, x: px, y: py, z: pz, x_rot: 0.0f32, y_rot: 0.0f32, dim: d, level: OWNERS, silent: true }
@@ -170880,6 +171030,33 @@ fn entity_row(list: mut Entities, id: i32, same: bool) -> EditRow? {
     var data = List<u8>()
     if let err(_) = Tag.Compound(tag).write_any(mut data) { return none }
     return some(EditRow { x: mth_floor(x), y: mth_floor(y), z: mth_floor(z), state: 0, kind: ROW_ADD, data: data })
+}
+
+// The compound `bytes` hold, none for anything else.
+fn tag_of(bytes: List<u8>) -> Tag? {
+    var at: usize = 0
+    var limit = Accounter.new(ROW_NBT_BYTES, 510)
+    let ok(tag) = read_any(bytes, mut at, mut limit) else return none
+    if let Tag.Compound(_) = tag { return some(tag) }
+    return none
+}
+
+fn state_with(f: Facts, state: u32, kind: String, sets: List<(i32, Tag?)>, now: Map<i32, Tag>) -> u32 ! Thrown {
+    var out = state
+    for (slot, _) in sets {
+        if kind == "minecraft:chiseled_bookshelf" {
+            if slot >= 0 and slot < 6 { out = try f.with_bool(out, "slot_{slot}_occupied", now.contains(slot)) }
+        } else if slot < 0 and (kind == "minecraft:jukebox" or kind == "minecraft:lectern") {
+            let (field, says) = if kind == "minecraft:jukebox" { ("RecordItem", "has_record") } else { ("Book", "has_book") }
+            let there = if let Tag.Compound(fields) = slot_stack(now, -1) ?? Tag.End { fields.contains(field) } else { false }
+            if f.get_bool(out, says) != there { out = try f.with_bool(out, says, there) }
+        }
+    }
+    return out
+}
+
+fn data_cost(bytes: usize) -> i32 {
+    return i32.wrap((bytes / 8).min(1048576))
 }
 
 // The entity data `tag` without what names it and what rides it, so that each gets a new one.

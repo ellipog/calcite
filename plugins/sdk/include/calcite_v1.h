@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 26u
-#define CALCITE_V1_ABI_VERSION 0x1001au
+#define CALCITE_V1_ABI_MINOR 28u
+#define CALCITE_V1_ABI_VERSION 0x1001cu
 #define CALCITE_V1_FN_COUNT 427u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -3513,16 +3513,25 @@ CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64
  * is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with
  * `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
  * still running when the server stops isn't finished later, and one whose undo rows find no more
- * room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows
- * held in the world, and `bad_argument` for malformed rows, an unknown block state or a height
- * outside the world. (ID 261)
+ * room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with
+ * that bit also stops if its plugin is turned off. A block or entity whose undo row would be
+ * longer than 1 MiB is left as it is and fails, unless bit 31 is set. Returns `budget_exceeded`
+ * with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for
+ * malformed rows, an unknown block state or a height outside the world. (ID 261)
  */
 CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
 /* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
  * last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit`
- * to undo it; each expects the block the edit left, so what changed since stays. An ended edit is
- * kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued. (ID
- * 262)
+ * to undo it; each expects the block the edit left, so what changed since stays. An edit queued
+ * with bit 30 of its `flags`, or a copy with 4 in its `kinds`, gives its rows while it runs too,
+ * in the order it made them, so what undoes it is those rows from the last to the first. A row
+ * never changes once it can be read, and a tick's rows can be read from the packet phase of that
+ * tick on. Reading such an edit from a number above 0 says this plugin has the rows before it,
+ * which the server forgets if the call succeeds, and they no longer count towards the 64 MiB. A
+ * read from before the first row still held gives no rows, only the number to go on from. While
+ * the server is paused with no players on it, such an edit waits, as no plugin is called. An ended
+ * edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's
+ * queued. (ID 262)
  */
 CALCITE_V1_IMPORT("world_edit_read") int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
 /* Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo
@@ -3534,9 +3543,9 @@ CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t c
  * one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the
  * first copied first, and forget it with `world_edit_end`. What changes behind it while it runs
  * isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would
- * hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more
- * than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round
- * or outside the world. (ID 264)
+ * hold more than 64 MiB with this plugin's edits stops there, so read a larger one while it runs,
+ * with 4 in `kinds`. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room
+ * left, and `bad_argument` for a box the wrong way round or outside the world. (ID 264)
  */
 CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
 /* Shows one player their own time of day, on the default clock of whichever world they're in,
