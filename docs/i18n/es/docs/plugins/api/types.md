@@ -450,6 +450,17 @@ Cuándo oye un plugin un evento entre los demás, para `event_levels`. Los seis 
 | `last` | 16 | Después de `late`. |
 | `monitor` | 32 | Después de todos los demás, pero antes que `observe` de `Priority`. |
 
+### EntityTypeFlag
+
+Lo que `entity_type_flags` dice de un tipo de entidad. Puede haber más bits en el futuro, así que ignora los que no conozcas. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `summon` | 1 | `/summon` y `entity_spawn` pueden generarla. |
+| `fire_immune` | 2 | El fuego y la lava no le hacen daño. |
+| `far` | 4 | Aparece por muy lejos que estén los jugadores. |
+| `peaceful` | 8 | Puede estar en un mundo en pacífico. |
+
 ### ParticleFlag
 
 Cómo muestra `particle_show` una partícula. Un conjunto de bits.

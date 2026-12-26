@@ -1,0 +1,282 @@
+module jrt.minecraft_steps
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{LINEAR_MOVE, LINEAR_PATH, MOVE_STEP, NO_SUCH_ELEMENT_EXCEPTION, PATH_STEP, STEPPED_MOVE, STEPPED_PATH}
+import jrt.component.{each}
+import jrt.minecraft_packets.{Body, Reader}
+import jrt.minecraft_places.{new_vec, vec_of}
+import jrt.vm.{Vm}
+
+// How packets have an entity's way: how far it went, `VecDelta`, in 4096ths of a block, and where it is,
+// `PositionPath`. Each is one move or several with the ticks they take, and with whether the first is begun at once.
+// The classes with their names, fields and those fields' order are as reflection shows them in the unmodified server
+// jar.
+
+const STEPS: usize = 0
+const AT_ONCE: usize = 0
+/// The places of a path's.
+const END: usize = 0
+const PATH_STEPS: usize = 1
+/// The place of a move's ticks after its three axes, and of a place's.
+const MOVE_TICKS: usize = 3
+const PLACE_TICKS: usize = 0
+
+/// The numbers packets have for the two kinds of path.
+const LINEAR: i32 = 0
+const STEPPED: i32 = 1
+
+fn axis_of(axis: str) -> usize {
+    return usize.parse(axis) ?? 0
+}
+
+// One move.
+
+//@ net/minecraft/network/protocol/game/VecDelta.ZERO:Lnet/minecraft/network/protocol/game/VecDelta;
+pub fn no_move(vm: mut Vm) -> Ref {
+    return vm.new_object(LINEAR_MOVE)
+}
+
+//@ net/minecraft/network/protocol/game/VecDelta$Linear.<init>(SSS)V
+pub fn new_linear(vm: mut Vm, this: Ref, x: i16, y: i16, z: i16) {
+    vm.put_i(this, 0, i32(x))
+    vm.put_i(this, 1, i32(y))
+    vm.put_i(this, 2, i32(z))
+}
+
+//@ net/minecraft/network/protocol/game/VecDelta$Linear.xa:S = 0
+//@ net/minecraft/network/protocol/game/VecDelta$Linear.ya:S = 1
+//@ net/minecraft/network/protocol/game/VecDelta$Linear.za:S = 2
+//@ net/minecraft/network/protocol/game/VecDelta$Linear.xa()S = 0
+//@ net/minecraft/network/protocol/game/VecDelta$Linear.ya()S = 1
+//@ net/minecraft/network/protocol/game/VecDelta$Linear.za()S = 2
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep.xa:S = 0
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep.ya:S = 1
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep.za:S = 2
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep.xa()S = 0
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep.ya()S = 1
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep.za()S = 2
+pub fn along(vm: Vm, axis: str, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try vm.get_i(this, axis_of(axis)))
+}
+
+// Several.
+
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep.<init>(SSSI)V
+pub fn new_move_step(vm: mut Vm, this: Ref, x: i16, y: i16, z: i16, ticks: i32) {
+    new_linear(mut vm, this, x, y, z)
+    vm.put_i(this, MOVE_TICKS, ticks)
+}
+
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep.ticks:I
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep.ticks()I
+pub fn move_ticks(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, MOVE_TICKS)
+}
+
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped.<init>(Ljava/util/List;Z)V
+pub fn new_stepped(vm: mut Vm, this: Ref, steps: Ref, at_once: bool) {
+    vm.put_r(this, STEPS, steps)
+    vm.put_i(this, AT_ONCE, if at_once { 1 } else { 0 })
+}
+
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped.steps:Ljava/util/List<Lnet/minecraft/network/protocol/game/VecDelta$Stepped$DeltaStep;>;
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped.steps()Ljava/util/List;
+pub fn move_steps(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, STEPS)
+}
+
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped.startImmediately:Z
+//@ net/minecraft/network/protocol/game/VecDelta$Stepped.startImmediately()Z
+//@ net/minecraft/world/entity/PositionPath$Stepped.startImmediately:Z
+//@ net/minecraft/world/entity/PositionPath$Stepped.startImmediately()Z
+pub fn starts_at_once(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, AT_ONCE)) != 0
+}
+
+/// How far something went, and whether it's on the ground, which are written together: a bit for the ground, and how
+/// many steps it takes above that. Without steps it's one move.
+pub fn next_steps(vm: mut Vm, r: mut Reader) -> (Ref, bool) {
+    let how = r.varint()
+    let on_ground = how & 1 != 0
+    let count = how >> 1
+    if count == 0 {
+        let made = vm.new_object(LINEAR_MOVE)
+        next_move(mut vm, mut r, made)
+        return (made, on_ground)
+    }
+    let at_once = r.byte() != 0
+    var steps: List<Ref> = []
+    for _ in 0..count {
+        if r.is_over { break }
+        let one = vm.new_object(MOVE_STEP)
+        vm.put_i(one, MOVE_TICKS, r.varint())
+        next_move(mut vm, mut r, one)
+        steps.push(one)
+    }
+    let made = vm.new_object(STEPPED_MOVE)
+    let all = vm.new_list(steps)
+    new_stepped(mut vm, made, all, at_once)
+    return (made, on_ground)
+}
+
+fn next_move(vm: mut Vm, r: mut Reader, to: Ref) {
+    for axis in 0usize..3 {
+        let high = i32(i8.wrap(r.byte()))
+        vm.put_i(to, axis, high << 8 | i32(r.byte()))
+    }
+}
+
+/// Whether it could be written.
+pub fn put_steps(vm: mut Vm, out: mut Body, value: Ref, on_ground: bool) -> bool ! Thrown {
+    let ground = if on_ground { 1 } else { 0 }
+    if value == NULL { return false }
+    let class = vm.class_at(value)
+    if class == LINEAR_MOVE {
+        out.varint(ground)
+        put_move(vm, mut out, value)
+        return true
+    }
+    if class != STEPPED_MOVE { return false }
+    let list = try move_steps(vm, value)
+    try vm.not_null(list)
+    let steps = try each(mut vm, list)
+    out.varint(i32.wrap(steps.len()) << 1 | ground)
+    out.boolean(try starts_at_once(vm, value))
+    for step in steps {
+        let one = try vm.cast(step, MOVE_STEP)
+        out.varint(try move_ticks(vm, one))
+        put_move(vm, mut out, one)
+    }
+    return true
+}
+
+fn put_move(vm: Vm, out: mut Body, from: Ref) {
+    for axis in 0usize..3 {
+        out.short(vm.peek_i(from, axis))
+    }
+}
+
+// Where an entity is, at once or on its way there.
+
+//@ net/minecraft/world/entity/PositionPath.of(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/entity/PositionPath;
+pub fn path_to(vm: mut Vm, at: Ref) -> Ref {
+    let made = vm.new_object(LINEAR_PATH)
+    new_linear_path(mut vm, made, at)
+    return made
+}
+
+//@ net/minecraft/world/entity/PositionPath$Linear.<init>(Lnet/minecraft/world/phys/Vec3;)V
+pub fn new_linear_path(vm: mut Vm, this: Ref, at: Ref) {
+    vm.put_r(this, END, at)
+}
+
+//@ net/minecraft/world/entity/PositionPath$Stepped.<init>(Lnet/minecraft/world/phys/Vec3;Ljava/util/List;Z)V
+pub fn new_whole_path(vm: mut Vm, this: Ref, end: Ref, steps: Ref, at_once: bool) {
+    vm.put_r(this, END, end)
+    vm.put_r(this, PATH_STEPS, steps)
+    vm.put_i(this, AT_ONCE, if at_once { 1 } else { 0 })
+}
+
+/// One that ends where its last step is.
+//@ net/minecraft/world/entity/PositionPath$Stepped.<init>(Ljava/util/List;Z)V
+pub fn new_stepped_path(vm: mut Vm, this: Ref, steps: Ref, at_once: bool) ! Thrown {
+    try vm.not_null(steps)
+    let all = try each(mut vm, steps)
+    if all.is_empty() { fail vm.raise_plain(NO_SUCH_ELEMENT_EXCEPTION) }
+    let end = try vm.get_r(try vm.cast(all[all.len() - 1], PATH_STEP), END)
+    new_whole_path(mut vm, this, end, steps, at_once)
+}
+
+//@ net/minecraft/world/entity/PositionPath$Linear.endPosition:Lnet/minecraft/world/phys/Vec3;
+//@ net/minecraft/world/entity/PositionPath$Linear.endPosition()Lnet/minecraft/world/phys/Vec3;
+//@ net/minecraft/world/entity/PositionPath$Stepped.endPosition:Lnet/minecraft/world/phys/Vec3;
+//@ net/minecraft/world/entity/PositionPath$Stepped.endPosition()Lnet/minecraft/world/phys/Vec3;
+pub fn path_end(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, END)
+}
+
+//@ net/minecraft/world/entity/PositionPath$Stepped.steps:Ljava/util/List<Lnet/minecraft/world/entity/PositionStep;>;
+//@ net/minecraft/world/entity/PositionPath$Stepped.steps()Ljava/util/List;
+pub fn path_steps(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PATH_STEPS)
+}
+
+//@ net/minecraft/world/entity/PositionStep.<init>(Lnet/minecraft/world/phys/Vec3;I)V
+pub fn new_path_step(vm: mut Vm, this: Ref, at: Ref, ticks: i32) {
+    vm.put_r(this, END, at)
+    vm.put_i(this, PLACE_TICKS, ticks)
+}
+
+//@ net/minecraft/world/entity/PositionStep.position:Lnet/minecraft/world/phys/Vec3;
+//@ net/minecraft/world/entity/PositionStep.position()Lnet/minecraft/world/phys/Vec3;
+pub fn step_place(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, END)
+}
+
+//@ net/minecraft/world/entity/PositionStep.tickOffset:I
+//@ net/minecraft/world/entity/PositionStep.tickOffset()I
+pub fn step_ticks(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, PLACE_TICKS)
+}
+
+/// A path in a packet, or none for a kind that isn't known.
+pub fn next_path(vm: mut Vm, r: mut Reader) -> Ref? {
+    let kind = r.varint()
+    if kind == LINEAR {
+        let at = next_point(mut vm, mut r)
+        return some(path_to(mut vm, at))
+    }
+    if kind != STEPPED { return none }
+    var steps: List<Ref> = []
+    var end = NULL
+    for _ in 0..r.varint() {
+        if r.is_over { break }
+        end = next_point(mut vm, mut r)
+        let one = vm.new_object(PATH_STEP)
+        new_path_step(mut vm, one, end, r.varint())
+        steps.push(one)
+    }
+    let at_once = r.byte() != 0
+    let made = vm.new_object(STEPPED_PATH)
+    let all = vm.new_list(steps)
+    new_whole_path(mut vm, made, end, all, at_once)
+    return some(made)
+}
+
+/// The three numbers of a point.
+pub fn next_point(vm: mut Vm, r: mut Reader) -> Ref {
+    let x = f64.from_bits(r.long())
+    let y = f64.from_bits(r.long())
+    return new_vec(mut vm, x, y, f64.from_bits(r.long()))
+}
+
+fn put_point(vm: Vm, out: mut Body, at: Ref) ! Thrown {
+    let (x, y, z) = try vec_of(vm, at)
+    for v in [x, y, z] {
+        out.double(v)
+    }
+}
+
+/// Whether it could be written.
+pub fn put_path(vm: mut Vm, out: mut Body, value: Ref) -> bool ! Thrown {
+    try vm.not_null(value)
+    let class = vm.class_at(value)
+    if class == LINEAR_PATH {
+        out.varint(LINEAR)
+        try put_point(vm, mut out, vm.peek_r(value, END))
+        return true
+    }
+    if class != STEPPED_PATH { return false }
+    let list = try path_steps(vm, value)
+    try vm.not_null(list)
+    let steps = try each(mut vm, list)
+    out.varint(STEPPED)
+    out.varint(i32.wrap(steps.len()))
+    for step in steps {
+        let one = try vm.cast(step, PATH_STEP)
+        try put_point(vm, mut out, vm.peek_r(one, END))
+        out.varint(vm.peek_i(one, PLACE_TICKS))
+    }
+    out.boolean(try starts_at_once(vm, value))
+    return true
+}

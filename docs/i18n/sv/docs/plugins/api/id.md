@@ -185,3 +185,21 @@ int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultat: `bytes`. En NBT-samling. Per tillstånd: bytelistorna `light`, `map_color` och `sound`, en plats i `sounds`, heltalslistan `shape`, en plats i `shapes`, och heltalslistan `flags`. Per block: `hardness`, `resistance`, `push_reaction` (0 vanligt, 1 förstörs, 2 blockerar, 3 ignoreras, 4 kan bara knuffas), `redstone` (1 ger signal, 2 läses av komparatorer, 3 båda), `reacts` (1 gör något när ett block intill ändras, 2 när det placeras, 3 båda) och `item`. En form är en lista med det lägsta och högsta hörnet för varje låda, sex tal per låda. Flaggorna är 1 fast, 2 kan ersättas, 4 inget att kollidera med, 8 en hel kub att kollidera med, 16 vätska, 32 lava sätter eld på det, 64 leder redstone, 128 slumpmässiga uppdateringar, 256 kan dölja sidor intill sig, 512 har en vätska, 1024 har en blockentitet, 2048 släpper inget utan rätt verktyg, 4096 säger självt om det kväver, och 8192 att det gör det. Från bit 14, sex bitar var: sidorna, ner, upp, norr, söder, väster och öster, som håller uppe något helt, något på mitten, och något styvt.
+
+## entity_type_flags
+
+Vad som gäller för alla entiteter av en typ, vanillas eller ett plugins. `not_found` om typen inte finns.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 664 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `kind` | `str` | Typens id, till exempel `minecraft:pig`. |
+
+Resultat: `u32`. Bitarna i `EntityTypeFlag`. Fler kan tillkomma, så bortse från dem du inte känner till.

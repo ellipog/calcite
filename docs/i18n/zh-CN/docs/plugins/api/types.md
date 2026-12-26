@@ -450,6 +450,17 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `last` | 16 | 在 `late` 之后。 |
 | `monitor` | 32 | 在其他所有级别之后，但在 `Priority` 的 `observe` 之前。 |
 
+### EntityTypeFlag
+
+`entity_type_flags` 返回的实体类型特性。以后可能增加更多位，请忽略不认识的位。 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `summon` | 1 | 可以用 `/summon` 和 `entity_spawn` 生成。 |
+| `fire_immune` | 2 | 不受火和熔岩伤害。 |
+| `far` | 4 | 无论玩家离得多远都会生成。 |
+| `peaceful` | 8 | 可以存在于和平难度的世界中。 |
+
 ### ParticleFlag
 
 `particle_show` 显示粒子的方式。 位集合。

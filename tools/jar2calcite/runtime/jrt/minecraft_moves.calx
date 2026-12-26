@@ -1,11 +1,13 @@
 module jrt.minecraft_moves
 
-import jrt.base.{Ref, Thrown}
-import jrt.classes.{BYTE_BUF, CLIENTBOUND_TELEPORT_ENTITY_PACKET, LINEAR_MOVE, MOTION_CODEC}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_BUF, CLIENTBOUND_TELEPORT_ENTITY_PACKET, MOTION_CODEC, STEPPED_MOVE, STEPPED_PATH}
 import jrt.minecraft_entity_packets.{motion_in, new_teleport, write_motion}
-import jrt.minecraft_packets.{Body, Reader, fill}
+import jrt.minecraft_packets.{Body, Reader, fill, name_packet}
 import jrt.minecraft_places.{new_vec, vec_of}
+import jrt.minecraft_steps.{put_path, put_steps}
 import jrt.netty.{add_bytes, reader, rest_of, set_reader, skip}
+import jrt.packet_fields.{put_number}
 import jrt.packet_ids as packets
 import jrt.vm.{Vm}
 
@@ -15,14 +17,6 @@ const PARTS: f64 = 4096.0
 
 fn in_parts(v: f64) -> i64 {
     return i64.saturate((v * PARTS + 0.5).floor())
-}
-
-/// That far along each axis, in one go. prims: the three.
-//@ net/minecraft/network/protocol/game/VecDelta$Linear.<init>(SSS)V
-pub fn new_linear(vm: mut Vm, this: Ref, x: i16, y: i16, z: i16) {
-    vm.put_i(this, 0, i32(x))
-    vm.put_i(this, 1, i32(y))
-    vm.put_i(this, 2, i32(z))
 }
 
 /// Counts from a base, which is the middle of the world until it's told one. prims: it.
@@ -59,21 +53,86 @@ pub fn encode_z(vm: Vm, this: Ref, at: Ref) -> i64 ! Thrown {
     return since_base(vm, this, 2, z)
 }
 
+// One that nobody has said yet how far it went, which libraries make to set that afterwards.
+fn unmoved(vm: mut Vm, this: Ref, id: i32, entity: i32, on_ground: bool) ! Thrown {
+    name_packet(mut vm, this, id)
+    try put_number(mut vm, this, "entityId", b'I', i64(entity))
+    try put_number(mut vm, this, "onGround", b'Z', if on_ground { 1 } else { 0 })
+}
+
+/// An entity a little further.
+//@ net/minecraft/network/protocol/game/ClientboundMoveEntityPacket$Pos.<init>(ILnet/minecraft/network/protocol/game/VecDelta;Z)V
+pub fn new_moved_only(vm: mut Vm, this: Ref, entity: i32, by: Ref, on_ground: bool) ! Thrown {
+    if by == NULL {
+        try unmoved(mut vm, this, packets.CLIENTBOUND_MOVE_ENTITY_POS, entity, on_ground)
+        return
+    }
+    var body = Body {}
+    body.varint(entity)
+    if not try put_steps(mut vm, mut body, by, on_ground) {
+        _ = try vm.cast(by, STEPPED_MOVE)
+    }
+    fill(mut vm, this, packets.CLIENTBOUND_MOVE_ENTITY_POS, body)
+}
+
 /// An entity a little further and turned, its angles as bytes already.
 //@ net/minecraft/network/protocol/game/ClientboundMoveEntityPacket$PosRot.<init>(ILnet/minecraft/network/protocol/game/VecDelta;BBZ)V
 pub fn new_moved(vm: mut Vm, this: Ref, entity: i32, by: Ref, yaw: i8, pitch: i8, on_ground: bool) ! Thrown {
-    try vm.not_null(by)
-    let way = try vm.cast(by, LINEAR_MOVE)
+    if by == NULL {
+        try unmoved(mut vm, this, packets.CLIENTBOUND_MOVE_ENTITY_POS_ROT, entity, on_ground)
+        try put_number(mut vm, this, "yRot", b'B', i64(yaw))
+        try put_number(mut vm, this, "xRot", b'B', i64(pitch))
+        return
+    }
     var body = Body {}
     body.varint(entity)
-    // The steps it takes would be above that bit.
-    body.varint(if on_ground { 1 } else { 0 })
-    for axis in 0usize..3 {
-        body.short(vm.peek_i(way, axis))
+    if not try put_steps(mut vm, mut body, by, on_ground) {
+        // Neither of the two ways to move there are.
+        _ = try vm.cast(by, STEPPED_MOVE)
     }
     body.byte(i32(yaw))
     body.byte(i32(pitch))
     fill(mut vm, this, packets.CLIENTBOUND_MOVE_ENTITY_POS_ROT, body)
+}
+
+/// Where an entity is now, at once or on its way there.
+//@ net/minecraft/network/protocol/game/ClientboundEntityPositionSyncPacket.<init>(ILnet/minecraft/world/entity/PositionPath;FFFZ)V
+pub fn new_position_sync(vm: mut Vm, this: Ref, entity: i32, to: Ref, yaw: f32, pitch: f32, head_yaw: f32, on_ground: bool) ! Thrown {
+    if to == NULL {
+        // Libraries make one to say afterwards where it is.
+        name_packet(mut vm, this, packets.CLIENTBOUND_ENTITY_POSITION_SYNC)
+        try put_number(mut vm, this, "id", b'I', i64(entity))
+        for (name, angle) in [("yRot", yaw), ("xRot", pitch), ("yHeadRot", head_yaw)] {
+            try put_number(mut vm, this, name, b'F', i64(angle.to_bits()))
+        }
+        try put_number(mut vm, this, "onGround", b'Z', if on_ground { 1 } else { 0 })
+        return
+    }
+    var body = Body {}
+    body.varint(entity)
+    if not try put_path(mut vm, mut body, to) {
+        // Neither of the two kinds of path there are.
+        _ = try vm.cast(to, STEPPED_PATH)
+    }
+    for angle in [yaw, pitch, head_yaw] {
+        body.float(angle)
+    }
+    body.boolean(on_ground)
+    fill(mut vm, this, packets.CLIENTBOUND_ENTITY_POSITION_SYNC, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket.<init>(ILnet/minecraft/world/phys/Vec3;)V
+pub fn new_motion(vm: mut Vm, this: Ref, entity: i32, motion: Ref) ! Thrown {
+    if motion == NULL {
+        name_packet(mut vm, this, packets.CLIENTBOUND_SET_ENTITY_MOTION)
+        try put_number(mut vm, this, "id", b'I', i64(entity))
+        return
+    }
+    let (x, y, z) = try vec_of(vm, motion)
+    var body = Body {}
+    body.varint(entity)
+    write_motion(mut body, x, y, z)
+    fill(mut vm, this, packets.CLIENTBOUND_SET_ENTITY_MOTION, body)
 }
 
 //@ net/minecraft/network/protocol/game/ClientboundTeleportEntityPacket.teleport(ILnet/minecraft/world/entity/PositionMoveRotation;Ljava/util/Set;Z)Lnet/minecraft/network/protocol/game/ClientboundTeleportEntityPacket;

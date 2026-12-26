@@ -82,6 +82,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `id_resolve` | レジストリ内の名前空間付き ID（`minecraft:stone` など）のハンドル。 | `not_found` |
 | `id_name` | ハンドルの名前空間付き ID。 | `bad_handle` |
 | `id_in_tag` | エントリがタグに含まれるかどうか（現在のデータパックの定義に基づく）。 | |
+| `entity_type_flags` | ある種類のエンティティを `/summon` でスポーンさせられるか、火に強いか、プレイヤーから離れてスポーンするか、ピースフルのワールドにいられるか。 | `not_found` |
 | `registry_names` | 任意のレジストリ内の ID、またはそのタグの ID。 | `not_found` |
 | `registry_read` | エンチャントなどのエントリについてデータパックのファイルに書かれている内容（NBT）。データパック独自のエントリも Minecraft のエントリも読めます。 | `not_found`。アイテムなど、ゲームがコードで定義しているものは `unsupported`。 |
 | `tag_entries` | 任意のレジストリのタグに含まれる ID（現在のデータパックの定義に基づく）。 | `not_found` |
