@@ -13,6 +13,8 @@ Avbildningen är `ghcr.io/ellipog/calcite`, för x86-64 och ARM64:
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
+Det är den senaste nightlyn. Vill du ha den senaste stabila versionen använder du `ghcr.io/ellipog/calcite:latest` i stället. Den är för dig som hellre vill ha en version som bara har fått rättningar ett tag än de senaste funktionerna ([Nightlyer och stabila versioner](start.md#nightlies-and-stable-releases)).
+
 `EULA=true` godkänner [Minecrafts EULA](https://aka.ms/MinecraftEULA). Utan `EULA=true` läser servern `eula.txt`. Om du inte har godkänt EULA:n där ber den dig att godkänna den och stoppar. Första starten laddar ner vanillas data från Mojang, så den tar längre tid än de följande.
 
 För att stoppa den:
@@ -28,12 +30,15 @@ docker stop -t 60 calcite
 | Tagg | Vad det är |
 | --- | --- |
 | `nightly` | Följer den senaste publicerade nightly-versionen från `main` |
-| `nightly-2026-12-13`, `nightly-2026-12-17` | En viss Calcite-version |
+| `nightly-2026-12-13`, `nightly-2026-12-17` | En viss nightly |
+| `latest` | Följer den senaste stabila versionen |
+| `1.0` | Följer den senaste stabila versionen som börjar med 1.0 |
+| `1.0.0` | En viss stabil version |
 | `sha-<commit>` | Bygget av en Calcite-commit, efter dess första 7 hexsiffror, som `sha-fb7e603` |
 
-På x86-64-värdar utan stöd för x86-64-v3 (inklusive AVX2), använd `ghcr.io/ellipog/calcite:nightly-legacy` eller en daterad tagg som `nightly-2026-12-16-legacy`. Varianterna med `-legacy` finns bara för AMD64 och bara för versioner som har ett Legacy-arkiv (`x86-64-v2`).
+På x86-64-värdar utan stöd för x86-64-v3 (inklusive AVX2), sätt `-legacy` efter taggen, som i `ghcr.io/ellipog/calcite:nightly-legacy`, `latest-legacy` eller `nightly-2026-12-16-legacy`. Varianterna med `-legacy` finns bara för AMD64 och bara för versioner som har ett Legacy-arkiv (`x86-64-v2`).
 
-Det finns ingen tagg `latest`. På en server där folk spelar, använd en daterad tagg. Lås avbildningens digest, som i `ghcr.io/ellipog/calcite@sha256:<digest>`, om du behöver exakt samma avbildning. Nightly-versioner har klarat Calcites tester och inget mer, så säkerhetskopiera världen innan du byter till en ny.
+På en server där folk spelar bör du använda en tagg som stannar på en och samma version, till exempel en daterad tagg eller `1.0.0`. Då bestämmer du själv när den byts. Lås avbildningens digest, som i `ghcr.io/ellipog/calcite@sha256:<digest>`, om du behöver exakt samma avbildning. Säkerhetskopiera världen innan du byter till en ny version. En stabil version kan vara äldre än nightlyn du körde innan, och kan då kanske inte läsa allt som nightlyn har sparat. Servern varnar när en värld senast öppnades med en nyare version.
 
 För att uppdatera, stoppa och ta bort containern och starta den igen från den nya taggen med samma volym:
 
@@ -151,10 +156,12 @@ Varje panel har ett eget ägg:
 
 Importera det i panelens administrationsdel (Pterodactyl: Nests, Import Egg; Pelican: Eggs, Import) och skapa sedan en server med det. Servrarna körs i `ghcr.io/ellipog/calcite-runtime:bookworm`, och installationen laddar ner Calcite från GitHub Releases.
 
+Ett egg som importerades före 1.0 känner inte till stabila versioner, och en installation med `CALCITE_BUILD=release` misslyckas. Importera det nya egget över det först.
+
 | Variabel | Standard | Vad den gör |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` installerar den senaste nightly-versionen från `main`. En Minecraft-version som Calcite har byggen för, som `26.3`, installerar den versionens senaste bygge. För en version utan byggen misslyckas installationen och listar de versioner som finns |
-| `CALCITE_BUILD` | `latest` | En versionstagg, som `nightly-2026-12-13` eller `nightly-26.3`, installerar den versionen, oavsett vad `MINECRAFT_VERSION` säger. `latest` lämnar valet till `MINECRAFT_VERSION` |
+| `CALCITE_BUILD` | `latest` | En tagg, som `1.0.0`, `nightly-2026-12-13` eller `nightly-26.3`, installerar den versionen, oavsett vad `MINECRAFT_VERSION` säger. `release` installerar den senaste stabila versionen. `latest` lämnar valet till `MINECRAFT_VERSION` |
 | `CALCITE_CPU` | `auto` | På x86-64 kontrollerar `auto` om x86-64-v3 stöds och väljer Legacy om det inte gör det. `standard` tvingar fram x86-64-v3; `legacy` tvingar fram x86-64-v2. Det påverkar inte ARM64 |
 
 Installera om efter att du ändrat `CALCITE_CPU`. Om en äldre version som 26.3 saknar Legacy-arkiv, välj en version som har ett, eller använd `standard` bara på en värd med x86-64-v3.
@@ -180,11 +187,11 @@ Servrar som installerats med en tidigare version av ägget har `heartbeat=false`
 
 ### Automatisk uppdatering i en panel {#auto-update-on-a-panel}
 
-Automatisk uppdatering är avstängd från början i en panel, eftersom ägget uppdateras genom ominstallation. För att slå på den, sätt `auto-update=apply` i `calcite.properties` och starta om servern. Calcite laddar då ner det senaste bygget för sin Minecraft-version, kontrollerar dess SHA-256, behåller det gamla programmet och `libwasmtime.so` som `calcite.prev` och `libwasmtime.so.prev`, och gör en hot restart till det nya. `auto-update=check` säger bara i konsolen att ett nytt bygge finns. 26.3-byggena har ingen automatisk uppdatering.
+Automatisk uppdatering är avstängd från början i en panel, eftersom ägget uppdateras genom ominstallation. För att slå på den, sätt `auto-update=apply` i `calcite.properties` och starta om servern. Calcite laddar då ner den senaste nightlyn för sin Minecraft-version, eller den senaste stabila versionen om den kör en, kontrollerar dess SHA-256, behåller det gamla programmet och `libwasmtime.so` som `calcite.prev` och `libwasmtime.so.prev`, och gör en hot restart till det nya. `auto-update=check` säger bara i konsolen att ett nytt bygge finns. 26.3-byggena har ingen automatisk uppdatering.
 
 - `update check` i konsolen visar det bygge som körs. `.calcite-build` behåller taggen som installationen skrev, så efter en uppdatering anger den ett äldre bygge.
 - En uppdatering ersätter `calcite` och `libwasmtime.so`. En ominstallation ersätter också licensfilerna.
-- En ominstallation installerar det som `MINECRAFT_VERSION` och `CALCITE_BUILD` väljer. Behåll `CALCITE_BUILD` på `latest`, annars går en ominstallation tillbaka till versionen den anger.
+- En ominstallation installerar det som `MINECRAFT_VERSION` och `CALCITE_BUILD` väljer. Behåll `CALCITE_BUILD` på `latest` eller `release`, annars går en ominstallation tillbaka till versionen den anger.
 
 ## Begränsningar {#limits}
 

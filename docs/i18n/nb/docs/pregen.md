@@ -55,7 +55,7 @@ Oppgavene overlever omstarter og krasj. Hvor langt hver oppgave har kommet, lagr
 
 Spillerne går først. Mens chunkene til en spiller lastes i dimensjonen, for eksempel når spilleren kobler til eller reiser inn i nytt terreng, starter ikke oppgaven på nye chunker, og fremdriftslinjen viser `viker for spillerne`. Den fortsetter når chunkene til spilleren er på plass. På testmaskinen vår hadde en ekte klient som koblet til med render distance 32, fått 90 % av chunkene sine etter 2,8 s uten forhåndsgenerering, og etter 3,5 til 3,7 s med en forhåndsgenerering i gang.
 
-En forhåndsgenerert chunk er den samme chunken som en spiller som gikk dit, ville ha generert.
+En forhåndsgenerert chunk er den chunken en spiller som gikk dit, ville ha generert, bortsett fra detaljer som malm og klumper av granitt. De avhenger av rekkefølgen chunkene genereres i, som i vanilla, og kan være annerledes der to forhåndsgenereringer møtes, eller der en ble startet på nytt.
 
 På testmaskinen vår, med 32 tråder, forhåndsgenereres Oververdenen i en ny verden med omtrent 2 000 chunker i sekundet: en radius på 2 000 blokker, 62 500 chunker, tar 31 sekunder, og serveren bruker høyst 764 MB. Det går like fort som Calcite genererer chunker, så det går raskere med flere kjerner. `chunk-workers` i calcite.properties bestemmer hvor mange tråder som genererer chunker.
 
