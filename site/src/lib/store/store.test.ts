@@ -408,7 +408,7 @@ const JAM = {
 };
 
 test('shelves and events keep the translations their titles have', () => {
-	for (const title of [{ en: 'Jam' }, JAM.title, { ...JAM.title, nb: 'Vinterens pluginkonkurranse' }]) {
+	for (const title of [{ en: 'Jam' }, JAM.title, { ...JAM.title, nb: 'Vinterens pluginkonkurranse' }, { ...JAM.title, pl: 'Zimowy konkurs wtyczek' }]) {
 		assert.deepEqual(shelfOf({ ...SHELVES[0], title })?.title, title);
 		assert.deepEqual(eventOf({ ...JAM, title })?.title, title);
 	}
