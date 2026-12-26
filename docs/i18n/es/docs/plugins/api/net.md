@@ -1,6 +1,6 @@
 ---
 title: Protocolo y conexiones
-description: Funciones de calcite_v1 del grupo de red.
+description: Lee, modifica y envía paquetes sin procesar, usa canales de datos personalizados y decide quién puede iniciar sesión.
 ---
 
 # Protocolo y conexiones

@@ -62,6 +62,7 @@ Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `
 | `pregen ...` | Genererer et område på forhånd ([Forhåndsgenerering av chunker](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Starter serveren på nytt og holder spillerne tilkoblet der det går. `restart into` kan bare brukes fra konsollen, og fra RCON med `restart-into-from-rcon=true` ([Hot restart](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installerer den nyeste versjonen for samme Minecraft-versjon, sier om det finnes en, eller går tilbake til den forrige versjonen ([Oppdateringer og oppgraderinger](configuration.md#updates-and-upgrades)) |
+| `update channel [release\|nightly]` | Sier om serveren følger nightlyer eller stabile utgivelser, eller bytter |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Går over til en nyere Minecraft-versjon, eller lister opp de nyere versjonene ([Oppdateringer og oppgraderinger](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Lister opp det som krasjet serveren og holdes utenfor verdenen, eller slipper én ting inn igjen ([Karantene](../hosting.md#the-crash-report-and-the-quarantine)) |
 | `plugin ...` | Finner, installerer, oppdaterer, fjerner og laster inn plugins på nytt ([Installere plugins](installing-plugins.md)) |

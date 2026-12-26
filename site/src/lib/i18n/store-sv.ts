@@ -1,7 +1,7 @@
 import type { StoreDict } from './store-en';
 
 export const STORE_SV: StoreDict = {
-	meta: { title: 'Pluginbutik', description: 'Pluginer och porterade moddar för Calcite-servrar.' },
+	meta: { title: 'Pluginbutik', description: 'Pluginer och porterade moddar för Calcite-servrar.', ports: 'Minecraft-moddar omgjorda för att köras på Calcite-servrar, med originalmodden och dess utvecklare angivna på varje sida.' },
 	tabs: { plugins: 'Pluginer', ports: 'Porterade moddar', label: 'Delar av katalogen' },
 	creators: { empty: 'Inga utvecklare har publicerat något ännu', noProjects: 'Inga publicerade pluginer ännu', title: 'Utvecklare', project: '1 projekt', projects: '{n} projekt', downloads: 'Nedladdningar', website: 'Webbplats', discord: 'Discord', x: 'X', unnamed: 'Utvecklare', verified: 'Verifierad', verify: 'Verifiera', unverify: 'Ta bort verifiering' },
 	search: { label: 'Sök', plugins: 'Sök efter pluginer', ports: 'Sök efter porterade moddar', pluginsOf: 'Sök bland {n} pluginer', portsOf: 'Sök bland {n} porterade moddar', one: '{n} träff', many: '{n} träffar' },
@@ -348,6 +348,13 @@ export const STORE_SV: StoreDict = {
 		history: 'Utgåvehistorik',
 		releases: 'Utgåvor',
 		noReleases: 'Inga utgåvor',
+		withdraw: 'Dra tillbaka',
+		withdrawPrompt: 'Dra tillbaka {release} från granskningen?',
+		withdrawn: '{release} har dragits tillbaka',
+		removeProject: 'Ta bort projektet',
+		removePrompt: 'Ta bort {name}? Utkastet och utgåvorna under granskning tas också bort.',
+		draftRemoved: 'En utgåva är godkänd, så bara utkastet togs bort.',
+		typeFromBundle: 'När du har ändrat typ eller kategori laddar du upp ett paket med den nya plugin.toml.',
 		build: 'Senaste bygget',
 		minecraft: 'Minecraft',
 		none: 'Inga',

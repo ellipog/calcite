@@ -1,6 +1,6 @@
 ---
 title: Datamapp
-description: Funktionerna i calcite_v1 i gruppen data_folder.
+description: Läs, skriv, lista, byt namn på och ta bort filer i en mapp i plugins/.
 ---
 
 # Datamapp

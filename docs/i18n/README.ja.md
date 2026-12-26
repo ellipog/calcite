@@ -14,7 +14,7 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 ## できること
 
 - **サバイバル：** モブ、戦闘、レッドストーン、農業、取引、エンチャント、襲撃、ネザー、エンド、ボスが、バニラと同じように動きます。
-- **ワールド：** 同じシード値からバニラと同じ地形を生成します。ワールドはバニラから Calcite へ移すことも、元に戻すこともできます。
+- **ワールド：** 同じシード値からバニラと同じ地形を生成します。ワールドは[バニラから Calcite へ移すことも、元に戻すこともできます](https://calcitemc.com/ja/docs/vanilla#moving-a-world)。移す前にバックアップを取ってください。
 - **コマンドとデータパック：** バニラのコマンドと、関数、レシピ、ルートテーブル、ワールド生成を含むデータパックが使えます。
 - **アカウントとチャット：** Mojang アカウントによるオンラインモード、署名付きチャット、Velocity プロキシに対応しています。
 - **再起動：** Linux と macOS では、サーバーの再起動中や新しいビルドへの切り替え中も、プレイヤーは接続したままです。
@@ -24,10 +24,9 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 
 ## 制限
 
-- **安定版はまだありません。** あるのは毎晩作られるナイトリービルドだけです。ワールドを開く前に、必ずバックアップを取ってください。
-- **エンティティの tick は、バニラと同じくすべて 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。プロセッサーが 3 つ以上あれば、プレイヤー同士が離れている場所の自然スポーン、ランダムティック、雨と雪も別のスレッドで処理します。
+- **エンティティの tick は、バニラと同じくすべて 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。プロセッサーが 3 つ以上あれば、プレイヤー同士が離れている場所の自然スポーン、ランダムティック、雨と雪も別のスレッドで処理します。[`parallel-regions=false`](https://calcitemc.com/ja/docs/configuration#multithreading) にすると、これらも 1 つのスレッドで処理します。
 - **他のサーバー用のプラグインや MOD は動きません。** Bukkit、Spigot、Paper のプラグインも、Fabric、Forge、NeoForge の MOD も使えません。
-- **プラグイン API は未完成です。** 一部のイベントと関数は[まだ動きません](https://calcitemc.com/ja/docs/host-api#status)。最初のリリースまでに追加されるものもあります。
+- **プラグイン API の一部のイベントと関数は[まだ動きません](https://calcitemc.com/ja/docs/host-api#status)。** Calcite 1.0 向けに作ったプラグインは、どの 1.x でも引き続き動きます。
 - **Windows では**、再起動すると全プレイヤーが接続し直すことになります。クラッシュしたサーバーは、手動で起動し直すまで止まったままです。
 
 ## サーバーを動かす
@@ -45,6 +44,18 @@ Linux：
 ```sh
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
+
+安定版を選ばない限り、インストーラーはナイトリーを使います。ナイトリーは毎晩、最新の変更からビルドされます。最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合は、安定版が向いています。Windows では `-Release`、Linux では `--release` で選びます。
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+あとから[切り替える](https://calcitemc.com/ja/docs/start#nightlies-and-stable-releases)こともできます。
 
 ほかの人が参加する方法は[フレンドと遊ぶ](ja/docs/guide/friends.md)で説明しています。手動で行う手順は以下のとおりです。
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+ここまでのコマンドで手に入るのは最新のナイトリーです。最新の安定版を使うには、ダウンロード元の `https://calcitemc.com/download/archive/` を `https://calcitemc.com/download/archive/release/` に変えるか、Docker イメージ `ghcr.io/ellipog/calcite:latest` を使います。
 
 初回の起動時に、数メガバイトのゲームデータを Mojang からダウンロードし、新しいワールドを作ります。準備ができると次のように表示され、`localhost` から参加できます。
 

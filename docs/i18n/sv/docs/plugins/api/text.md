@@ -1,6 +1,6 @@
 ---
 title: Text
-description: Funktionerna i calcite_v1 i gruppen text.
+description: Gör om markering med färger, stilar och klickåtgärder till Minecraft-text, och hämta bara orden i en text.
 ---
 
 # Text

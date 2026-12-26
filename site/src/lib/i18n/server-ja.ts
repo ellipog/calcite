@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_JA: ServerDict = {
 	site: {
-		title: 'calcite · Calx で書かれた Minecraft サーバー',
-		description: 'Linux、macOS、Windows 用の Minecraft: Java Edition サーバーを設定し、ワールド生成速度を Pumpkin、バニラ、Paper、C2ME と比較できます。',
+		title: 'Calcite: ワールド生成が速い Minecraft Java サーバー',
+		description: 'Windows、Linux、macOS 用の Minecraft: Java Edition サーバーです。設定方法を確認し、ワールド生成速度を Pumpkin、バニラ、Paper、C2ME と比較できます。',
 		lead: 'Calx でゼロから書いた Minecraft: Java Edition サーバーです。',
 		suffix: ' · calcite Minecraft サーバー',
 		notMojang: 'Minecraft の公式製品ではありません。Mojang または Microsoft によって承認・関連付けられたものではありません。',
 		skipToPage: '本文へ移動',
 		softwareSubCategory: 'Minecraft サーバー',
 		softwareRequirements: '参加には Minecraft が必要です',
+	},
+	search: {
+		download: {
+			title: 'Minecraft {version} 用 Calcite をダウンロード（Windows、Linux、macOS）',
+			description: 'Calcite は Minecraft: Java Edition {version} のサーバーです。Windows、Linux、macOS 版のダウンロードと、設定方法、動作要件。',
+		},
+		reference: '{title}（API リファレンス）',
+		guide: '{title}（プラグインガイド）',
 	},
 	pages: {
 		benchmarks: {
@@ -22,7 +30,7 @@ export const SERVER_JA: ServerDict = {
 		},
 		download: {
 			title: 'ダウンロード',
-			description: 'Windows・Linux・macOS 向けのナイトリービルド。',
+			description: 'Windows・Linux・macOS 向けの Calcite。',
 		},
 		profile: {
 			title: 'プロファイラ',
@@ -61,7 +69,7 @@ export const SERVER_JA: ServerDict = {
 		docs: 'ドキュメント',
 	},
 	docPage: {
-		groups: { running: 'サーバーの運用', plugins: 'プラグイン', reference: 'プラグイン ABI リファレンス（英語）' },
+		groups: { running: 'サーバーの運用', plugins: 'プラグイン', reference: 'プラグイン ABI リファレンス' },
 		colSetting: '設定',
 		colDefault: '既定値',
 		colWhatItDoes: '内容',
@@ -90,7 +98,7 @@ export const SERVER_JA: ServerDict = {
 		whatWorksToday: '現在動作する機能',
 		setup: 'サーバーを設定',
 		start: 'インストール手順',
-		warning: '現在は開発版のみです。開く前にワールドをバックアップしてください。',
+		warning: '開く前にワールドをバックアップしてください。',
 		worlds: { title: 'バニラからの移行', text: 'ワールドフォルダーのコピーを使ってください。データパック、ホワイトリスト、server.properties は変換不要です。' },
 		cores: { title: 'マルチスレッド処理', text: '地形生成、照明計算、保存は並列処理します。プレイヤー同士が離れていれば、スポーン、作物の成長、天候も並列処理します。エンティティは単一スレッドで動作します。' },
 		plugins: { title: 'プラグイン', text: 'Calcite は Calx ネイティブプラグインと WebAssembly プラグインを読み込みます。Bukkit には非対応です。権限チェック付きのプレイヤーコマンドを試せます。' },
@@ -292,7 +300,7 @@ export const SERVER_JA: ServerDict = {
 	},
 	download: {
 		title: 'ダウンロード',
-		devBefore: 'ナイトリービルドです。ワールドを開く前にバックアップを取ってください。',
+		devBefore: 'ワールドを開く前にバックアップを取ってください。',
 		devLink: '現在動作する機能',
 		licenseTitle: 'ライセンス',
 		licenseLead: 'Calcite は MIT License のオープンソースです。商業サーバーやホスティング会社を含め誰でも自由に運用・提供できます。各アーカイブに LICENSE と NOTICE を同梱しています。',

@@ -65,6 +65,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `like` | API 1.11 以降。上の3つの代わりに、読み込み済みのワールドの名前を指定します。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |
 | `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
 | `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
+| `seamless` | 任意。バイト値 1 にすると、両方のワールドのディメンションタイプが同じとき、プレイヤーは読み込み画面なしで出入りできます。クライアントには別のワールドだと知らされず、別のチャンクとエンティティだけが届きます。ワールドには保存されないので、毎回指定してください。まだ対応していないサーバーはこれを無視し、読み込み画面が表示されます。 |
 
 すでに保存されているワールドは、作成時と同じ `dimension_type`、`generator`、`seed`、`storage` でのみ開けます。作成したワールドのプレイヤーと地形は、ほかのワールドと同じように動作します。再起動するとワールドは一覧から消えますが、プラグインがもう一度作成すると、保存済みのチャンクとともに戻ります。
 
@@ -190,7 +191,7 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_pvp(world, enabled)` | そのワールドでプレイヤー同士がダメージを与えられるかどうか。 | `stale_handle`。 |
 | `world_set_spawning(world, enabled)` | そのワールドでモブがスポーンするかどうか。 | `stale_handle`。 |
 | `world_set_difficulty(world, difficulty)` | 0 はピースフル、1 はイージー、2 はノーマル、3 はハード。 | ほかの数値は `bad_argument`。 |
-| `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
+| `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。以後そのワールドは独自の時刻を持ち、そこで実行した `/time` もその時刻を動かします。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 は晴れ、1 は雨、2 は雷雨で、指定した時間だけ続きます。`"weather_change"` を発火します。 | ほかの数値と、1 未満の時間は `bad_argument`。天候のないワールドは `unsupported`。 |
 
 ## テレポートの前に場所を調べる {#looking-at-a-place-before-a-teleport}

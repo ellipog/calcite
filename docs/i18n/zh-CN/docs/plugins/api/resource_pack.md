@@ -1,6 +1,6 @@
 ---
 title: 资源包
-description: calcite_v1 资源包组中的函数。
+description: 从插件发布资源包，并获取玩家下载每个资源包的地址。
 ---
 
 # 资源包

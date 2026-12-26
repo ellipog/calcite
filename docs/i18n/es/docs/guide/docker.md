@@ -13,6 +13,8 @@ La imagen es `ghcr.io/ellipog/calcite`, para x86-64 y ARM64:
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
+Esa es la nightly más reciente. Para la última versión estable, usa `ghcr.io/ellipog/calcite:latest`. Es para ti si prefieres una compilación que lleva un tiempo recibiendo solo correcciones a tener las últimas novedades ([Nightlies y versiones estables](start.md#nightlies-and-stable-releases)).
+
 `EULA=true` acepta el [EULA de Minecraft](https://aka.ms/MinecraftEULA). Sin `EULA=true`, el servidor lee `eula.txt`. Si no has aceptado el EULA ahí, te pide que lo aceptes y se detiene. El primer arranque descarga los datos de vanilla desde Mojang, así que tarda más que los siguientes.
 
 Para detenerlo:
@@ -28,12 +30,15 @@ docker stop -t 60 calcite
 | Etiqueta | Qué es |
 | --- | --- |
 | `nightly` | Sigue la nightly publicada más reciente de `main` |
-| `nightly-2026-12-13`, `nightly-2026-12-17` | Una versión concreta de Calcite |
+| `nightly-2026-12-13`, `nightly-2026-12-17` | Una nightly concreta |
+| `latest` | Sigue la última versión estable |
+| `1.0` | Sigue la última versión estable que empieza por 1.0 |
+| `1.0.0` | Una versión estable concreta |
 | `sha-<commit>` | La compilación de un commit de Calcite, por sus 7 primeros dígitos hexadecimales, como `sha-fb7e603` |
 
-En equipos x86-64 sin compatibilidad con x86-64-v3 (incluido AVX2), usa `ghcr.io/ellipog/calcite:nightly-legacy` o una etiqueta fechada como `nightly-2026-12-16-legacy`. Las variantes `-legacy` son solo para AMD64 y se publican únicamente para versiones con un archivo Legacy (`x86-64-v2`).
+En equipos x86-64 sin compatibilidad con x86-64-v3 (incluido AVX2), añade `-legacy` a la etiqueta, como en `ghcr.io/ellipog/calcite:nightly-legacy`, `latest-legacy` o `nightly-2026-12-16-legacy`. Las variantes `-legacy` son solo para AMD64 y se publican únicamente para versiones con un archivo Legacy (`x86-64-v2`).
 
-No hay etiqueta `latest`. En un servidor donde juega gente, usa una etiqueta con fecha. Fija el digest de la imagen, como en `ghcr.io/ellipog/calcite@sha256:<digest>`, si necesitas exactamente la misma imagen. Las nightlies solo han pasado las pruebas de Calcite, así que haz una copia de seguridad del mundo antes de pasar a una nueva.
+En un servidor donde juega gente, usa una etiqueta que se quede en una sola compilación, como una con fecha o `1.0.0`, y así decides tú cuándo cambia. Fija el digest de la imagen, como en `ghcr.io/ellipog/calcite@sha256:<digest>`, si necesitas exactamente la misma imagen. Haz una copia de seguridad del mundo antes de pasar a una compilación nueva. Una versión estable puede ser más antigua que la nightly que usabas antes, y entonces puede que no lea todo lo que esa nightly guardó. El servidor avisa si el mundo se abrió la última vez con una compilación más nueva.
 
 Para actualizar, detén y elimina el contenedor, y vuelve a crearlo con la nueva etiqueta y el mismo volumen:
 
@@ -151,10 +156,12 @@ Cada panel tiene su propio egg:
 
 Impórtalo en el área de administración del panel (Pterodactyl: Nests, Import Egg; Pelican: Eggs, Import) y crea un servidor con él. Los servidores se ejecutan en `ghcr.io/ellipog/calcite-runtime:bookworm`, y la instalación descarga Calcite desde GitHub Releases.
 
+Un egg importado antes de la 1.0 no conoce las versiones estables, y una instalación con `CALCITE_BUILD=release` falla. Importa antes el egg nuevo encima.
+
 | Variable | Por defecto | Qué hace |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` instala la nightly más reciente de `main`. Una versión de Minecraft para la que Calcite tiene compilaciones, como `26.3`, instala la compilación más reciente de esa versión. Con una versión sin compilaciones, la instalación falla y lista las versiones que hay |
-| `CALCITE_BUILD` | `latest` | Una etiqueta de versión, como `nightly-2026-12-13` o `nightly-26.3`, instala esa versión, diga lo que diga `MINECRAFT_VERSION`. `latest` deja la elección a `MINECRAFT_VERSION` |
+| `CALCITE_BUILD` | `latest` | Una etiqueta, como `1.0.0`, `nightly-2026-12-13` o `nightly-26.3`, instala esa compilación, diga lo que diga `MINECRAFT_VERSION`. `release` instala la última versión estable. `latest` deja la elección a `MINECRAFT_VERSION` |
 | `CALCITE_CPU` | `auto` | En x86-64, `auto` comprueba si el procesador admite x86-64-v3 y elige Legacy si no lo admite. `standard` fuerza x86-64-v3 y `legacy` fuerza x86-64-v2. En ARM64 no tiene efecto |
 
 Reinstala el servidor después de cambiar `CALCITE_CPU`. Si la versión elegida no tiene un archivo Legacy, como algunas compilaciones antiguas de 26.3, elige una versión que lo incluya o usa `standard` solo en un equipo compatible con x86-64-v3.
@@ -180,11 +187,11 @@ Los servidores instalados con una versión anterior del egg tienen `heartbeat=fa
 
 ### Actualización automática en un panel {#auto-update-on-a-panel}
 
-La actualización automática empieza desactivada en un panel, porque el egg se actualiza reinstalando. Para activarla, pon `auto-update=apply` en `calcite.properties` y reinicia el servidor. Calcite descarga entonces la compilación más reciente de su versión de Minecraft, comprueba su SHA-256, guarda el programa y el `libwasmtime.so` anteriores como `calcite.prev` y `libwasmtime.so.prev` y se reinicia en caliente con el nuevo. `auto-update=check` solo avisa en la consola de que hay una compilación nueva. Las compilaciones de 26.3 no tienen actualización automática.
+La actualización automática empieza desactivada en un panel, porque el egg se actualiza reinstalando. Para activarla, pon `auto-update=apply` en `calcite.properties` y reinicia el servidor. Calcite descarga entonces la nightly más reciente de su versión de Minecraft, o la última versión estable si usa una, comprueba su SHA-256, guarda el programa y el `libwasmtime.so` anteriores como `calcite.prev` y `libwasmtime.so.prev` y se reinicia en caliente con el nuevo. `auto-update=check` solo avisa en la consola de que hay una compilación nueva. Las compilaciones de 26.3 no tienen actualización automática.
 
 - `update check` en la consola muestra la compilación que está en marcha. `.calcite-build` conserva la etiqueta que escribió la instalación, así que tras una actualización nombra una compilación anterior.
 - Una actualización reemplaza `calcite` y `libwasmtime.so`. Una reinstalación reemplaza también los avisos.
-- Una reinstalación instala lo que eligen `MINECRAFT_VERSION` y `CALCITE_BUILD`. Deja `CALCITE_BUILD` en `latest`, o una reinstalación vuelve a la versión que indica.
+- Una reinstalación instala lo que eligen `MINECRAFT_VERSION` y `CALCITE_BUILD`. Deja `CALCITE_BUILD` en `latest` o `release`, o una reinstalación vuelve a la compilación que indica.
 
 ## Límites {#limits}
 

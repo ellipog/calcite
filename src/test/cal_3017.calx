@@ -4,6 +4,8 @@
 ///
 /// - `held`: which saves are kept to read from, by themselves: one handed over while an older one is
 ///   on its way, one the store couldn't take, all once a store has ended, and how many at most.
+/// - `handed_again`: when those the store didn't take go back to be handed over again, and that one the
+///   server's thread has a newer save of by then doesn't (CAL-3187).
 /// - `chunk_thread`: a chunk thread answers with them, and has worldgen wait while too many of them do.
 /// - `rounds`: a chunk is changed, unloaded and loaded again, over and over: a block, an armor stand's
 ///   name, and the name of a chest in a chunk that's loaded but doesn't tick. Each time it must be
@@ -12,7 +14,8 @@
 ///   journal can't be written, with room in memory for what waits and without (CAL-2891). Then a freeze
 ///   for a hot restart that's given up, and a stop, each just after an unload.
 /// - What waits once there's no room in memory gets to the provider with nothing changed after, once it
-///   takes saves again or the journal can be written, and the next start has it (CAL-3076).
+///   takes saves again or the journal can be written, and the next start has it (CAL-3076). So does what
+///   there was no room for at all, which its store turned away (CAL-3187).
 /// - `border`: a chunk that's loaded again before a batch had its save, and not touched since, still
 ///   gets to the provider.
 /// - `many`: 576 chunks unloaded at once and loaded again, with a slow provider.
@@ -22,7 +25,7 @@ import nbt.tag.{Tag}
 import server.chunk_jobs.{Ask, HeldSave, IoGenReader, IoState, UNSTORED_HIGH, UNSTORED_LOW, Whole, Work, open_io_state, step_io}
 import server.i18n.{StoreEvent}
 import server.log.{Look}
-import server.unstored.{Unstored}
+import server.unstored.{GoneBack, Unstored}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import std.net.{Net}
 import std.time.{Instant}
@@ -99,6 +102,72 @@ fn held() {
     all.clear()
     check(kept(all).is_empty(), String("cleared"))
     println("ok held")
+}
+
+// How many batches go by till some go back, at most `most`, and those.
+fn go_back(all: mut Unstored<i32>, most: i32) -> (i32, List<(i64, i32)>) {
+    for i in 1..most + 1 {
+        if all.due_again() { return (i, all.go_again(Set<i64>())) }
+    }
+    return (most, [])
+}
+
+fn handed_again() {
+    var all = Unstored<i32> {}
+    check(not all.due_again(), String("none was refused, and some go back"))
+    var refused = List<i64>()
+    for i in 0..6 {
+        all.put(key(i), i, true, true)
+        refused.push(key(i))
+    }
+    all.batched(1)
+    _ = all.stored(1, refused)
+    // One at first, the oldest, and no other till the store has said what came of it.
+    let (first, one) = go_back(mut all, 1)
+    check(first == 1 and one == [(key(0), 0)], "first {one} go back")
+    check(kept(all).len() == 6, "what goes back can't be read any more: {kept(all)}")
+    check(go_back(mut all, 50).1.is_empty(), String("more go back before the store has said a thing"))
+    // It's turned away again, so it's the newest of them, and the next goes back a while later.
+    all.put(key(0), 0, true, true)
+    all.batched(2)
+    _ = all.stored(2, [key(0)])
+    let (later, next) = go_back(mut all, 100)
+    check(later > 10 and later < 40 and next == [(key(1), 1)], "after another refusal {next} go back, {later} batches later")
+    // Once more, so it takes longer.
+    all.put(key(1), 1, true, true)
+    all.batched(3)
+    _ = all.stored(3, [key(1)])
+    let (longer, third) = go_back(mut all, 200)
+    check(longer > later + 10 and third == [(key(2), 2)], "after a third refusal {third} go back, {longer} batches later")
+    // The store takes it, so two go at once, and then more.
+    all.put(key(2), 2, true, true)
+    all.batched(4)
+    check(all.stored(4, []) == [(key(2), 2)], String("the store has what went back"))
+    let (soon, two) = go_back(mut all, 1)
+    check(soon == 1 and two == [(key(3), 3), (key(4), 4)], "then {two} go back")
+    all.put(key(3), 3, true, true)
+    // Nothing comes of the other for a long time, so it goes back once more.
+    all.batched(5)
+    _ = all.stored(5, [])
+    let (_, rest) = go_back(mut all, 200)
+    check(rest == [(key(4), 4), (key(5), 5), (key(0), 0), (key(1), 1)], "at last {rest} go back")
+
+    // The server's thread hands over a newer save of one before it has what went back.
+    var back = GoneBack<i32> {}
+    back.handed(key(1))
+    let to = back.ask() else panic("cal_3017: it can't be asked for what goes back")
+    var reply = to
+    check(back.ask() == none, String("it's asked for more before it has answered"))
+    check(back.take().is_empty(), String("something came back before the answer"))
+    back.handed(key(2))
+    reply.send([(key(1), 1), (key(2), 2)])
+    back.handed(key(3))
+    check(back.take() == [(key(1), 1)], String("an older save comes back, or the newest doesn't"))
+    let second = back.ask() else panic("cal_3017: it can't be asked again")
+    reply = second
+    reply.send([(key(2), 20)])
+    check(back.take() == [(key(2), 20)], String("a save handed over before it was asked for more is taken for a newer one"))
+    println("ok handed_again")
 }
 
 // A chunk thread, whose steps the test takes.
@@ -261,7 +330,11 @@ fn change(rig: mut Rig, round: i32) {
 fn begin(rig: mut Rig) {
     loaded(mut rig, true, "the start")
     _ = answer_fast(mut rig, "setblock {BORDER.x * 16 + 8} 100 8 chest")
-    _ = answer_fast(mut rig, "summon armor_stand {TICKS.x * 16 + 8} -60 8 \{NoGravity:1b\}")
+    // Its tag alone is more than `LITTLE`, so there's no room for its chunk either.
+    var tag = String("")
+    for i in 0..400 { tag.push_str("pad{i}.") }
+    let stand = answer_fast(mut rig, "summon armor_stand {TICKS.x * 16 + 8} -60 8 \{NoGravity:1b,Tags:[\"{tag}\"]\}")
+    check(stand.contains("Summoned"), "no armor stand: {stand}")
     change(mut rig, 0)
 }
 
@@ -338,8 +411,9 @@ const LITTLE: u64 = 2000
 
 // The provider refuses each save. The server keeps them all and has it asked again: in the journal and in
 // memory, or past `limit` bytes compressed. Without `packed` bytes for those either, its store has an
-// older one of each chunk, and the last can only be read.
-fn refusing(v: Vanilla, name: str, limit: u64?, packed: u64 = PACKED_LIMIT) {
+// older one of each chunk, and the last can only be read, till the threads that have it hand it over again.
+// The chunks stay loaded meanwhile with `stay`, and with `pause` the server has paused as nobody's online.
+fn refusing(v: Vanilla, name: str, limit: u64?, packed: u64 = PACKED_LIMIT, stay: bool = false, pause: bool = false) {
     let folder = world(name)
     let provider = Provider.new()
     let id = WorldId.mint()
@@ -358,31 +432,36 @@ fn refusing(v: Vanilla, name: str, limit: u64?, packed: u64 = PACKED_LIMIT) {
     check_read(mut rig, last, name)
     check(stores_say(mut rig, StoreEvent.NoRoom) != room, "{name}: whether the store had room for the refused saves")
     change(mut rig, last + 1)
-    if room { loaded(mut rig, false, name) }
+    if not stay { loaded(mut rig, false, name) }
+    if not room {
+        // Long enough that the store has turned them away, more than once.
+        for _ in 0..900 { step(mut rig) }
+        rig.settle()
+    }
+    if pause {
+        rig.server.set_pause_when_empty(1)
+        for _ in 0..60 { step(mut rig) }
+        rig.settle()
+        check(rig.server.take_logs().any(|e| e.message.contains("pausing")), "{name}: the server hasn't paused")
+    }
     provider.refuse([])
-    let start = unsafe { Instant.now() }
-    if room {
-        gets(mut rig, provider, last + 1, name)
-        stop_server(mut rig)
-        rig = served(v, folder.copy(), provider, id, false, held_limit: limit)
-        loaded(mut rig, true, name)
-        check_read(mut rig, last + 1, name)
-    }
-    while not room and not stores_say(mut rig, StoreEvent.SavesTaken) {
-        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "{name}: the provider never took what the store kept")
-        step(mut rig)
-    }
+    gets(mut rig, provider, last + 1, name)
+    stop_server(mut rig)
+    rig = served(v, folder.copy(), provider, id, false, held_limit: limit)
+    loaded(mut rig, true, name)
+    check_read(mut rig, last + 1, name)
     let (end, _) = rounds(mut rig, provider, last + 1, 4, name)
     stop_after(mut rig, provider, end, name)
     remove_dir_all(folder)!
     println("ok rounds, {name}")
 }
 
-// Ticks till the provider has what `round` left, with nothing changed meanwhile.
+// Ticks till the provider has all that `round` left, with nothing changed meanwhile.
 fn gets(rig: mut Rig, provider: Provider, round: i32, what: str) {
     let start = unsafe { Instant.now() }
-    while not has_round(provider, round) {
-        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "{what}: the provider never got what waited for it")
+    while not has_round(provider, round) or not chunk_has(provider, TICKS, String(block_of(round))) {
+        let has_stand = has(provider, RecordKind.Entities, TICKS, name_of(round))
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "{what}: the provider never got what waited for it, the armor stand: {has_stand}")
         step(mut rig)
     }
 }
@@ -498,6 +577,7 @@ fn many(v: Vanilla) {
 
 pub fn main() {
     held()
+    handed_again()
     chunk_thread()
     let v = load_vanilla_data()
     quick(v, "quick", false, false, 0, 19)
@@ -507,6 +587,8 @@ pub fn main() {
     refusing(v, "refusing", none)
     refusing(v, "little room", some(LITTLE))
     refusing(v, "no room", some(LITTLE), packed: 0)
+    refusing(v, "no room, loaded", some(LITTLE), packed: 0, stay: true)
+    refusing(v, "no room, paused", some(LITTLE), packed: 0, pause: true)
     behind_journal(v, "journal behind", none)
     behind_journal(v, "journal behind, little room", some(LITTLE))
     border(v)

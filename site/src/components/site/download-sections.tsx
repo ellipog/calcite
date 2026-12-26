@@ -6,7 +6,7 @@
 
 import { useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
-import { Downloads } from '@/components/site/downloads';
+import { BuildChoice, Downloads } from '@/components/site/downloads';
 import { Setup } from '@/components/site/setup/setup';
 import { Button } from '@/components/ui/button';
 import { Disclosure } from '@/components/ui/feedback';
@@ -20,6 +20,7 @@ import {
 	TARGET_LIST,
 	TARGETS,
 	type NightlyChange,
+	type Release,
 	type ReleaseBuild,
 	type ReleaseLine,
 	type TargetId,
@@ -162,27 +163,36 @@ function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetI
 
 export function DownloadSections({
 	lines,
+	releases,
 	defaults,
 	setupTitle,
 }: {
 	lines: VersionLine[];
+	// The stable releases, the newest first.
+	releases: Release[];
 	defaults: string;
 	setupTitle: string;
 }) {
 	const { dict } = useLocale();
 	const d = dict.downloads;
-	const versions = downloadVersionOptions(lines);
-	const defaultLine = lines.find((line) => line.tag === versions[0]?.tag);
+	const nightlyVersions = downloadVersionOptions(lines);
+	const defaultLine = lines.find((line) => line.tag === nightlyVersions[0]?.tag);
 	const [releaseTag, setReleaseTag] = useState<string>(defaultLine?.tag ?? DEFAULT_RELEASE_LINE.tag);
+	const [pickedStable, setPickedStable] = useState(false);
 	const [selectedTarget, setSelectedTarget] = useState<TargetId>('windows-x64');
+	const newestStable = releases[0] ?? null;
+	const stable = pickedStable ? newestStable : null;
+	const versions = stable ? [{ tag: stable.tag, version: stable.minecraft, updatedAt: stable.nightly.built, support: 'current' as const }] : nightlyVersions;
 	const activeLine = lines.find((l) => l.tag === releaseTag) ?? defaultLine;
-	const release: ReleaseLine = activeLine
-		? { version: activeLine.version, tag: activeLine.tag, latest: activeLine.latest, kind: activeLine.kind }
-		: DEFAULT_RELEASE_LINE;
-	const latestBuild = activeLine?.builds[0] ?? null;
+	const release: ReleaseLine = stable
+		? { version: stable.minecraft, tag: stable.tag }
+		: activeLine
+			? { version: activeLine.version, tag: activeLine.tag, latest: activeLine.latest, kind: activeLine.kind }
+			: DEFAULT_RELEASE_LINE;
+	const latestBuild = stable ?? activeLine?.builds[0] ?? null;
 	const n = latestBuild?.nightly ?? null;
 
-	const archives = lines.length === 0 ? new Set<string>() : releaseArchives(latestBuild);
+	const archives = lines.length === 0 && !stable ? new Set<string>() : releaseArchives(latestBuild);
 	const sizes: Partial<Record<TargetId, number>> = {};
 	const available: TargetId[] = [];
 	for (const target of TARGET_LIST) {
@@ -191,11 +201,12 @@ export function DownloadSections({
 		if (targetAvailability(target, archives) === 'available') available.push(target.id);
 	}
 
-	const builds = activeLine?.builds ?? [];
+	const builds: ReleaseBuild[] = stable ? releases : (activeLine?.builds ?? []);
 
 	return (
 		<>
 			<section id="build" className="scroll-mt-24">
+				{newestStable && <BuildChoice version={newestStable.version} stable={pickedStable} onChange={setPickedStable} />}
 				<Downloads
 					selected={selectedTarget}
 					setupTitle={setupTitle}
@@ -203,6 +214,7 @@ export function DownloadSections({
 					archives={archives}
 					releaseKnown={latestBuild !== null}
 					release={release}
+					stable={stable !== null}
 					versions={versions}
 					onReleaseChange={setReleaseTag}
 					onTargetChange={setSelectedTarget}
@@ -216,7 +228,7 @@ export function DownloadSections({
 
 			{builds.length > 0 && (
 				<section id="builds" className="rule-t">
-					<Disclosure big summary={`${d.recentBuilds} · ${release.version}`}>
+					<Disclosure big summary={`${d.recentBuilds} · ${stable ? t(d.stable, { version: stable.version }) : release.version}`}>
 						{builds.map((b) => {
 							const count = b.nightly?.changes?.length ?? 0;
 							const countLabel = count > 0 ? t(count === 1 ? d.commitsOne : d.commitsMany, { n: count }) : null;

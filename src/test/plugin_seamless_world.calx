@@ -1,0 +1,230 @@
+/// Players go in and out of a plugin's `seamless` world without their client being told it's another
+/// world (CAL-3285), on Wasmtime: no respawn, and the old chunks and entities are taken away by
+/// packets. A world without it, or of another dimension type, still sends one, and somebody who dies
+/// where their client doesn't know they are gets one for that world first.
+module test.plugin_seamless_world
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, chunks_received, load_nether, load_vanilla_data, packet, stopped}
+import test.support.live_probe.{plugin_server, probe}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.weather.{START_RAINING, STOP_RAINING}
+
+const ID: str = "probe"
+
+const CODE: str = #"
+struct Probe {}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError {
+        _ = self
+    }
+}
+"#
+
+const SEAMS: str = #"
+import calcite.{ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "seams", api: "1.20")
+pub struct Seams {
+    make: Make
+    sky: Sky
+}
+
+/// Clears the sky of the world `name`, or has it rain with 1.
+@command("sky")
+pub fn sky(ctx: ServerCtx, name: String, kind: i32) -> Text ! Text {
+    let ok(world) = ctx.world_by_name("seams:{name}") else return Text.plain("no {name}")
+    if let err(e) = ctx.world_set_weather(world, kind, 20000) { return Text.plain(String(e.name())) }
+    return Text.plain("set")
+}
+
+/// Makes the world `name` like the overworld, with `seamless` as given, or none for 2.
+@command("make")
+pub fn make(ctx: ServerCtx, name: String, seamless: i32) -> Text ! Text {
+    let more = if seamless == 2 { String() } else if seamless == 3 { String(",seamless:'yes'") } else { ",seamless:{seamless}b" }
+    if let err(e) = ctx.world_create("seams:{name}", to_bytes(parse_snbt("\{like:'minecraft:overworld'{more}\}")!)) { return Text.plain(String(e.name())) }
+    return Text.plain("made")
+}
+"#
+
+fn both(dir: String) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], live_terrain: false }
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.configure_dynamic_worlds()
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order.len() == 2, "{host.load_order}")
+    var rig = plugin_server(host, dir, true, saving: true)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.server.server_started()
+    return rig
+}
+
+fn made(rig: mut Rig, name: str, seamless: i32) {
+    let said = answer(mut rig, "seams:make {name} {seamless}")
+    assert(said == "made", "{name}: {said}")
+    for _ in 0..2000 {
+        rig.tick()
+        rig.wait_step()
+        if answer(mut rig, "execute in seams:{name} run forceload add 0 0").starts_with("Marked") { break }
+    }
+    for _ in 0..2000 {
+        if answer(mut rig, "execute in seams:{name} if loaded 0 64 0").contains("passed") { return }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("{name} didn't open")
+}
+
+// How often each packet came that a change of worlds may send, as the client goes to `world`.
+fn goes(rig: mut Rig, at: usize, world: str) -> String {
+    // Somebody who hasn't moved since their chunks came isn't shown what's in them yet.
+    rig.console(String("execute as Steve at @s run tp @s ~ ~ ~-20"))
+    waits(mut rig, at)
+    rig.console(String("execute as Steve at @s run tp @s ~ ~ ~20"))
+    waits(mut rig, at)
+    rig.clients[at].heard.clear()
+    rig.console("execute in {world} run tp Steve 2 -60 3")
+    return heard(mut rig, at)
+}
+
+// Until the client has all that's around it, whose chunks it takes as fast as they come.
+fn waits(rig: mut Rig, at: usize) {
+    rig.accept_pending(at)
+    for _ in 0..40 {
+        rig.send(at, chunks_received())
+        rig.tick()
+    }
+}
+
+fn heard(rig: mut Rig, at: usize) -> String {
+    waits(mut rig, at)
+    let got = rig.clients[at].heard.copy()
+    return "respawn {got.count(|n| n == "respawn")} forget {got.contains("forget_level_chunk")} remove {got.contains("remove_entities")} center {got.contains("set_chunk_cache_center")} chunks {got.contains("level_chunk_with_light")}"
+}
+
+fn same(what: str, got: String, want: str) {
+    assert(got == want, "{what}: {got}, not {want}")
+}
+
+// Goes to `world`, and gives whether the client was told that it rains there, or that it doesn't.
+fn sky_of(rig: mut Rig, at: usize, world: str) -> String {
+    rig.clients[at].game_events.clear()
+    _ = goes(mut rig, at, world)
+    var said = String("nothing")
+    for e in rig.clients[at].game_events {
+        if e.event == START_RAINING { said = String("rain") }
+        if e.event == STOP_RAINING { said = String("clear") }
+    }
+    return said
+}
+
+const TOLD: str = "respawn 1 forget false remove true center true chunks true"
+const UNTOLD: str = "respawn 0 forget true remove true center true chunks true"
+
+fn scene(dir: String) {
+    var rig = both(dir)
+    let wrong = answer(mut rig, String("seams:make c 3"))
+    assert(wrong == "bad_argument", "a word for it: {wrong}")
+    made(mut rig, "a", 1)
+    made(mut rig, "b", 2)
+    made(mut rig, "c", 0)
+    load_nether(mut rig)
+    let steve = rig.join(String("Steve"))
+    rig.clients[steve].listening = true
+    rig.console(String("gamemode creative Steve"))
+    rig.console(String("tp Steve 2 -60 3"))
+    for world in ["minecraft:overworld", "seams:a", "seams:b", "seams:c", "minecraft:the_nether"] {
+        let said = answer(mut rig, "execute in {world} run summon minecraft:armor_stand 4 -60 3 \{NoGravity:1b\}")
+        assert(said.starts_with("Summoned"), "{world}: {said}")
+    }
+    rig.tick_n(5)
+    same("into it", goes(mut rig, steve, "seams:a"), UNTOLD)
+    same("on into a plain one, as the client thinks it's in the overworld", goes(mut rig, steve, "seams:b"), UNTOLD)
+    same("back to where the client thinks it is", goes(mut rig, steve, "minecraft:overworld"), UNTOLD)
+    same("between two plain ones", goes(mut rig, steve, "seams:b"), TOLD)
+    same("into one that says no", goes(mut rig, steve, "seams:c"), TOLD)
+    same("into it from there", goes(mut rig, steve, "seams:a"), UNTOLD)
+    // The Nether has another height, so a client can't keep its level.
+    let nether = goes(mut rig, steve, "minecraft:the_nether")
+    assert(nether.starts_with("respawn 1 forget false"), "to another type: {nether}")
+    let from_nether = goes(mut rig, steve, "seams:a")
+    assert(from_nether.starts_with("respawn 1 forget false"), "from another type: {from_nether}")
+    // Dead in it, back in the overworld, where the client thinks they've been all along.
+    same("out of it", goes(mut rig, steve, "minecraft:overworld"), UNTOLD)
+    same("into the overworld again, told", goes(mut rig, steve, "seams:b"), UNTOLD)
+    same("to the overworld", goes(mut rig, steve, "minecraft:the_nether").replace("remove false", "remove true"), TOLD)
+    same("and the overworld", goes(mut rig, steve, "minecraft:overworld").replace("remove false", "remove true"), TOLD)
+    same("in once more", goes(mut rig, steve, "seams:a"), UNTOLD)
+    // The rain stays behind, both ways: a client that keeps its level keeps what it showed there.
+    same("rain in it", answer(mut rig, String("seams:sky a 1")), "set")
+    rig.tick_n(120)
+    same("out of the rain", sky_of(mut rig, steve, "minecraft:overworld"), "clear")
+    same("into the rain", sky_of(mut rig, steve, "seams:a"), "rain")
+    same("a clear sky in it", answer(mut rig, String("seams:sky a 0")), "set")
+    rig.tick_n(120)
+    rig.console(String("weather rain"))
+    rig.tick_n(120)
+    same("from its clear sky into rain", sky_of(mut rig, steve, "minecraft:overworld"), "rain")
+    same("and out of that", sky_of(mut rig, steve, "seams:a"), "clear")
+    rig.console(String("weather clear"))
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("kill Steve"))
+    rig.tick_n(3)
+    rig.clients[steve].heard.clear()
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(3)
+    let back = heard(mut rig, steve)
+    assert(back.starts_with("respawn 2 "), "dead in it: {back}")
+    // Their client knows where they are again.
+    let after = goes(mut rig, steve, "seams:b")
+    assert(after.starts_with("respawn 1 "), "to a plain one after that: {after}")
+    // One that leaves in it and logs in anew starts with an empty level, as each does after a crash.
+    same("in for the last time", goes(mut rig, steve, "seams:a"), UNTOLD)
+    rig.console(String("kick Steve"))
+    rig.tick_n(3)
+    let again = rig.join(String("Steve"))
+    rig.clients[again].listening = true
+    rig.console(String("gamemode creative Steve"))
+    rig.console(String("tp Steve 2 -60 3"))
+    let anew = goes(mut rig, again, "seams:b")
+    assert(anew.starts_with("respawn 1 "), "after logging in anew: {anew}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SEAMLESS_RUN") {
+        scene(dir)
+        return
+    }
+    if variable("CALCITE_LIVE_INSTANCE_FIXTURES") == none and not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let caps = "\"live\", \"registries\", \"modded_clients\""
+    let built = live_fixture("seamless", ID, probe("AbiError", CODE), caps, [("seams", String(SEAMS), "\"commands\", \"events\", \"dynamic_worlds\", \"world_write\"")]) else return
+    run_child("plugin_seamless_world", "CALCITE_SEAMLESS_RUN", built)
+    println("ok")
+}

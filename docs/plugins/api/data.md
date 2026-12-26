@@ -1,6 +1,6 @@
 ---
 title: Persistent and session data
-description: The calcite_v1 functions in the data group.
+description: Save data on a player, entity, chunk, world or the whole server, and read it back after a restart.
 ---
 
 # Persistent and session data

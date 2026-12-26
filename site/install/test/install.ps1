@@ -11,7 +11,7 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ('calcite install test ' + [guid]::
 [void](New-Item -ItemType Directory $work)
 $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 
-function Assert([bool]$ok, $what) { if (-not $ok) { throw "FAILED: $what" }; Write-Host "ok  $what" }
+function Assert([bool]$ok, $what) { if (-not $ok) { Write-Host $said; throw "FAILED: $what" }; Write-Host "ok  $what" }
 
 # A hidden console window: what's on it, and keys typed into it.
 Add-Type -TypeDefinition @'
@@ -143,7 +143,7 @@ public static class Server {
 }
 '@
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    function New-Release($tag, $mark, [bool]$badSum) {
+    function New-Release($tag, $mark, [bool]$badSum, $committed = '2000-01-01T03:00:00Z', $base) {
         $at = Join-Path $fake $tag
         $tree = Join-Path $work "tree-$tag\calcite"
         [void](New-Item -ItemType Directory $at, $tree)
@@ -162,17 +162,24 @@ public static class Server {
             "$sum  $asset"
         }
         [IO.File]::WriteAllText("$at\SHA256SUMS", (($sums -join "`n") + "`n"))
-        [IO.File]::WriteAllText("$at\nightly.json", '{"minecraft":"26.4.1"}')
+        $more = if ($base) { ", `"base`": `"$base`"" } else { '' }
+        [IO.File]::WriteAllText("$at\nightly.json", "{`"tag`": `"$tag`", `"minecraft`": `"26.4.1`", `"committed`": `"$committed`"$more}")
     }
     New-Release 'nightly-2000-01-01' 'first' $false
-    New-Release 'nightly-2000-01-02' 'second' $false
+    New-Release 'nightly-2000-01-02' 'second' $false '2000-01-02T03:00:00Z'
     New-Release 'nightly-2000-01-03' 'bad' $true
     [IO.File]::WriteAllText("$work\releases.json", '{"lines":[{"tag":"nightly-2000-01-02"},{"tag":"26.4-2000-01-01"}]}')
+    # The same list once stable releases are out. The nightly of the second is newer than 1.0.1.
+    New-Release 'v1.0.0' 'v1.0.0' $false '2000-01-04T12:00:00Z' '2000-01-01T03:00:00Z'
+    New-Release 'v1.0.1' 'v1.0.1' $false '2000-01-05T12:00:00Z' '2000-01-01T03:00:00Z'
+    New-Release 'v1.1.0' 'v1.1.0' $false '2000-01-07T12:00:00Z' '2000-01-06T03:00:00Z'
+    function Set-List($newest) { [IO.File]::WriteAllText("$work\with-releases.json", "{`"lines`":[{`"tag`":`"nightly-2000-01-02`"},{`"tag`":`"26.4-2000-01-01`"}],`"releases`":[{`"tag`":`"$newest`"},{`"tag`":`"v1.0.0`"}]}") }
     [void](New-Item -ItemType Directory "$work\profiles")
     [IO.File]::WriteAllText("$work\profiles\steve", '{"id":"069a79f444e94726a5befca90e38aaf5","name":"Steve"}')
     [IO.File]::WriteAllText("$work\profiles\Alex_1", '{"id":"169a79f444e94726a5befca90e38aaf5","name":"Alex_1"}')
     $env:CALCITE_DOWNLOADS = ([Uri]$fake).AbsoluteUri
     $env:CALCITE_RELEASES = ([Uri]"$work\releases.json").AbsoluteUri
+    $env:CALCITE_LATEST = ([Uri]"$work\latest.json").AbsoluteUri
     $env:CALCITE_PROFILES = ([Uri]"$work\profiles").AbsoluteUri
 
     function Install {
@@ -200,7 +207,8 @@ public static class Server {
     Assert ((Install -Yes -Dir $a -Set motd=other) -eq 0) 'updates to the newest build'
     Assert ((Get-Content "$a\README.txt") -eq 'second README.txt') 'replaces the program'
     Assert ((Get-Content "$a\world\level.dat") -eq 'precious' -and (Get-Content "$a\server.properties") -eq 'motd=mine') 'leaves the world and the settings'
-    Assert (-not (Get-ChildItem $a -Force -Filter '.calcite-*')) 'leaves nothing of its own behind'
+    Assert (-not (Get-ChildItem $a -Force -Filter '.calcite-previous-*')) 'leaves nothing of its own behind'
+    Assert ((Get-Content "$a\.calcite-build") -eq 'nightly-2000-01-02') 'but the build it has'
 
     Assert ((Install -Yes -Dir $a -Build nightly-2000-01-03) -eq 1 -and $said -like "*doesn't match its checksum*") 'refuses a bad checksum'
     Assert ((Get-Content "$a\README.txt") -eq 'second README.txt') 'and changes nothing then'
@@ -215,7 +223,59 @@ public static class Server {
     $lock = [IO.File]::Open("$a\README.txt", 'Open', 'Read', 'None')
     try { $code = Install -Yes -Dir $a -Build nightly-2000-01-01 } finally { $lock.Close() }
     Assert ($code -eq 1 -and (Get-Content "$a\LICENSE") -eq 'second LICENSE' -and (Test-Path "$a\calcite.exe")) 'puts the old program back when a file is in use'
-    Assert (-not (Get-ChildItem $a -Force -Filter '.calcite-*')) 'and cleans up after it'
+    Assert (-not (Get-ChildItem $a -Force -Filter '.calcite-previous-*')) 'and cleans up after it'
+
+    # ---- stable releases
+    Assert ((Install -Yes -Dir "$work\none" -Release) -eq 1 -and $said -like "*there's no stable release yet*") "refuses -Release while there's none"
+    [IO.File]::WriteAllText("$work\latest.json", '{"tag":"v1.0.0"}')
+    Assert ((Install -Yes -Dir "$work\latest" -Release) -eq 0 -and (Get-Content "$work\latest\.calcite-build") -eq 'v1.0.0') "takes GitHub's latest while the list names none"
+    Remove-Item "$work\latest.json"
+    $without = $env:CALCITE_RELEASES
+    $env:CALCITE_RELEASES = ([Uri]"$work\with-releases.json").AbsoluteUri
+    Set-List 'v1.0.1'
+    $s = Join-Path $work 'stable'
+    Assert ((Install -Yes -Dir $s) -eq 0 -and (Get-Content "$s\.calcite-build") -eq 'nightly-2000-01-02') 'installs the newest nightly once there are releases'
+    Assert ((Install -Yes -Dir $s) -eq 0 -and (Get-Content "$s\README.txt") -eq 'second README.txt') 'goes on with nightlies'
+    Set-Content "$s\calcite.properties" 'update-channel=release'
+    Assert ((Install -Yes -Dir $s) -eq 1 -and $said -like '*Calcite 1.0.1 is older than nightly-2000-01-02*' -and (Get-Content "$s\README.txt") -eq 'second README.txt') "doesn't go back to an older release by itself"
+    Assert ((Install -Yes -Dir $s -Release) -eq 0 -and $said -like '*is older than nightly-2000-01-02*Installed Calcite 1.0.1 in*' -and (Get-Content "$s\README.txt") -eq 'v1.0.1 README.txt') "installs the older release when it's asked for"
+    Remove-Item "$s\calcite.properties"
+    Assert ((Install -Yes -Dir $s -Build 1.0.0) -eq 0 -and $said -like '*Calcite 1.0.0 is older than 1.0.1*') 'says that a release named by its number is older'
+    Set-List 'v1.0.1'
+    Assert ((Install -Yes -Dir $s) -eq 0 -and $said -notlike '*older than*') 'says nothing of a newer one'
+    Set-List 'v1.0.0'
+    Assert ((Install -Yes -Dir $s) -eq 1 -and $said -like '*Calcite 1.0.0 is older than 1.0.1*') "doesn't go back to an older stable release by itself"
+    # what isn't known may be older: the server's nightly is gone, or a release says nothing
+    Set-List 'v1.0.1'
+    Set-Content "$s\calcite.properties" @('update-channel : nightly', 'update-channel = release ')
+    foreach ($gone in 'nightly-2000-01-02', 'v1.0.1') {
+        Set-Content "$s\.calcite-build" 'nightly-2000-01-02'
+        Move-Item "$work\releases\$gone\nightly.json" "$work\kept.json"
+        Assert ((Install -Yes -Dir $s) -eq 1 -and $said -like '*Calcite 1.0.1 may be older than nightly-2000-01-02*') "doesn't take a release that may be older, without $gone's time"
+        Move-Item "$work\kept.json" "$work\releases\$gone\nightly.json"
+    }
+    Set-Content "$s\.calcite-build" 'nightly-1999-12-31'
+    Assert ((Install -Yes -Dir $s) -eq 0 -and $said -notlike '*older than*') "takes one from after the day of a nightly that's gone"
+    Remove-Item "$s\calcite.properties"
+    Set-List 'v1.1.0'
+    Assert ((Install -Yes -Dir $s) -eq 0 -and (Get-Content "$s\.calcite-build") -eq 'v1.1.0') 'updates a release to the next one'
+    Set-Content "$s\calcite.properties" 'update-channel=release'
+    Assert ((Install -Yes -Dir $s -Nightly) -eq 0 -and $said -like '*update channel nightly*' -and (Get-Content "$s\README.txt") -eq 'second README.txt') "takes -Nightly, and says what the server's own updates go by"
+    Assert ((Install -Yes -Dir $s) -eq 0 -and (Get-Content "$s\README.txt") -eq 'v1.1.0 README.txt') 'goes to a newer release by its setting'
+    Assert ((Install -Yes -Dir $s -Build 1.0.1) -eq 0 -and (Get-Content "$s\README.txt") -eq 'v1.0.1 README.txt') 'takes a release by its number'
+    Assert ((Install -Yes -Dir $s -Build v1.0) -eq 1) 'refuses half a number'
+    foreach ($pick in '', 'stable') {
+        $q = Join-Path $work "asked for $(if ($pick) { $pick } else { 'nightly' })"
+        $console = Open-Installer "-Dir `"$q`" -NoStart"
+        Send-Answers $console @('Which builds should it run', 'odd', 'Please type one of', $pick, 'called in the server list', '', 'your Minecraft name', '', 'Let only people you list', 'n')
+        Wait-Screen $console 'Put new builds'
+        $bugs = $console.Screen() -like '*Nightly builds can have bugs*'
+        Send-Answers $console @('Put new builds', '', 'Change more settings', '', 'do you agree', 'n')
+        Wait-Screen $console 'calcitemc.com/discord'
+        $console.Type(''); [void]$console.Ended(5000)
+        Assert ((Get-Content "$q\.calcite-build") -eq $(if ($pick) { 'v1.1.0' } else { 'nightly-2000-01-02' }) -and $bugs -eq (-not $pick)) "asks which builds to run, and installs the $(if ($pick) { $pick } else { 'nightly' })"
+    }
+    $env:CALCITE_RELEASES = $without
 
     # ---- as `irm | iex` runs it
     $text = [IO.File]::ReadAllText($script)

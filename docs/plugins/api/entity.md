@@ -1,6 +1,6 @@
 ---
 title: Entities
-description: The calcite_v1 functions in the entity group.
+description: Spawn, move, damage, heal and remove entities, read their data, and tell mobs where to go and what to attack.
 ---
 
 # Entities

@@ -23,9 +23,11 @@ test('the installers are served byte for byte, as text', async () => {
 
 test('the command on the download page is the one each script says', () => {
 	for (const target of TARGET_LIST) {
-		const command = installCommand(target);
-		if (target.os === 'macos') assert.equal(command, null);
-		else assert.ok(readFileSync(`install/install.${target.os === 'windows' ? 'ps1' : 'sh'}`, 'utf8').includes(command!));
+		for (const stable of [false, true]) {
+			const command = installCommand(target, stable);
+			if (target.os === 'macos') assert.equal(command, null);
+			else assert.ok(readFileSync(`install/install.${target.os === 'windows' ? 'ps1' : 'sh'}`, 'utf8').includes(`#     ${command}\n`));
+		}
 	}
 });
 

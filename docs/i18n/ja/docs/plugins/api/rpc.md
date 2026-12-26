@@ -1,6 +1,6 @@
 ---
 title: 管理 RPC
-description: calcite_v1 の RPC グループの関数。
+description: サーバーの管理 API に、ほかのプログラムが呼び出せるメソッドを追加します。
 ---
 
 # 管理 RPC

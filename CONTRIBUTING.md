@@ -26,6 +26,30 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 - For performance changes, use a benchmark on a representative world or Rig fixture. A synthetic microbenchmark alone isn't enough to show a server-level improvement.
 - The same verification standards apply to AI-assisted changes. You are responsible for checking and testing what you submit.
 
+## Stable releases
+
+Each Saturday `main` is branched off as the next stable release, such as `release/1.1`. For a week that branch only gets fixes, and the Saturday after it's released. A crash, lost data or a security hole in the newest release is fixed right away as 1.1.1, on any day. The steps for making a release are at the top of [`nightly.yml`](.github/workflows/nightly.yml). A maintainer starts each one by hand.
+
+`calx tools/release_branch.calx` says which branch it would make and from which commit, and `--push` makes it. It starts from the newest nightly, which is the newest commit on `main` that passed every test. If `main` is failing that day, that's the last commit that passed. If that commit is three days old or more, it makes no branch and says so.
+
+### Copying a fix to a release branch
+
+A fix is merged on `main` first. Then a maintainer copies it to the branch, together with the others that are ready, in one pull request:
+
+1. Start a branch from the release branch, and copy each fix's squash commit from `main`, in the order they were merged:
+
+   ```sh
+   git fetch origin
+   git switch --no-track -c release-1.1-fixes origin/release/1.1
+   git cherry-pick <commit on main> <commit on main>
+   ```
+
+   If one doesn't apply, it needs something from `main` that the branch doesn't have. Rewrite the fix for the branch, or leave it for the next release. Don't copy the feature it needs.
+2. Run `calx check src/calcite.calx`, the tests those pull requests changed, and `calx tools/run_inline_tests.calx`.
+3. Open one pull request with the release branch as its base and the `full-ci` label. Name the pull requests it copies.
+4. Squash-merge it when it's green. In the message, list each fix with its pull request and its commit on `main`, and add a `Co-authored-by` line for each author who isn't you.
+5. The merge starts `rig` on the release branch, and that starts `rig-deep`. Both have to pass on that commit before it can be released. If one fails by chance, use "Re-run failed jobs" on that run.
+
 ## Performance charts
 
 `site/scripts/chart.tsx` renders Calcite-styled cobalt-on-paper PNG charts across 12 panel types (`bar`, `compare`, `line`, `columns`, `breakdown`, `range`, `delta`, `waterfall`, `scatter`, `heatmap`, `histogram`, `table`), with multi-panel layouts (`layout` or arbitrary `rowsLayout`), KPI stat strips, reference lines, log axes, spread bands, annotations, CSV input, and batch mode. It needs [Bun](https://bun.sh) (CI uses 1.4.5), and `bun install` once in `site/`:
