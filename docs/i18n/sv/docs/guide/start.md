@@ -63,6 +63,10 @@ Båda frågar sedan om världen, inställningarna och pluginerna också ska rade
 - **En nightly** byggs varje natt av den senaste commiten på `main` som klarade testerna, så den har de senaste funktionerna och rättningarna. Den får namn efter datumet, till exempel `nightly-2026-12-24`, och sparas i 30 dagar.
 - **En stabil version** har ett versionsnummer, till exempel Calcite 1.0.0. Versioner som börjar med samma två siffror, som 1.0.1, lägger bara till rättningar.
 
+En ny stabil version kommer på lördagar. Den skiljs av från `main` en vecka innan och får bara rättningar den veckan. En version som 1.0.1 kommer däremellan bara vid en krasch, förlorade data eller ett säkerhetshål, och bara för den senaste stabila versionen.
+
+En ny Minecraft-version får först en nightly, oftast inom några timmar. Den stabila versionen kommer några dagar senare, oavsett veckodag: när Calcite stämmer med den nya versionen, gamla världar uppgraderas utan problem och folk har kört nightlyn i två eller tre dagar utan krascher eller förlorade världar. Den sista stabila versionen för den gamla Minecraft-versionen går fortfarande att ladda ner men får inga fler uppdateringar.
+
 På en nightly hämtar `update` och automatiska uppdateringar nyare nightlyer, och på en stabil version nyare stabila versioner. Vill du flytta en server från nightlyer till stabila versioner säkerhetskopierar du världen och skriver det här i konsolen, eller i spelet som operatör på nivå 4:
 
 ```text

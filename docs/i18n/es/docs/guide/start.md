@@ -63,6 +63,10 @@ Después ambos preguntan si quieres borrar también el mundo, los ajustes y los 
 - **Una nightly** se compila cada noche a partir del commit más reciente de `main` cuyas pruebas pasaron, así que tiene las últimas novedades y correcciones. Su nombre lleva la fecha, como `nightly-2026-12-24`, y se conserva 30 días.
 - **Una versión estable** tiene un número, como Calcite 1.0.0. Las que empiezan por los mismos dos números, como 1.0.1, solo le añaden correcciones.
 
+Los sábados sale una nueva versión estable. Se separa de `main` una semana antes y durante esa semana solo recibe correcciones. Entre medias, una versión como la 1.0.1 sale solo si hay un cierre inesperado, una pérdida de datos o un fallo de seguridad, y solo para la versión estable más reciente.
+
+Una versión nueva de Minecraft tiene primero una nightly, normalmente en cuestión de horas. Su versión estable llega unos días después, cualquier día de la semana: cuando Calcite coincide con la nueva versión, los mundos antiguos se actualizan sin problemas y la gente ha usado la nightly dos o tres días sin que se cierre ni se pierda un mundo. La última versión estable para la versión anterior de Minecraft se puede seguir descargando, pero ya no recibe actualizaciones.
+
 En una nightly, `update` y las actualizaciones automáticas instalan nightlies más nuevas, y en una versión estable, versiones estables más nuevas. Para pasar un servidor de las nightlies a las versiones estables, haz una copia de seguridad del mundo y escribe esto en la consola, o en el juego como operador de nivel 4:
 
 ```text

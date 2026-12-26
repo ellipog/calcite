@@ -63,6 +63,10 @@ Depois, os dois perguntam se você também quer apagar o mundo, as configuraçõ
 - **Uma nightly** é compilada toda noite a partir do commit mais recente da `main` cujos testes passaram, então tem as últimas novidades e correções. O nome dela leva a data, como `nightly-2026-12-24`, e ela é mantida por 30 dias.
 - **Uma versão estável** tem um número, como Calcite 1.0.0. As que começam com os mesmos dois números, como a 1.0.1, só acrescentam correções a ela.
 
+Uma nova versão estável sai aos sábados. Ela é separada da `main` uma semana antes e, nessa semana, só recebe correções. Uma versão como a 1.0.1 sai no meio do caminho apenas por causa de um travamento, perda de dados ou falha de segurança, e só para a versão estável mais recente.
+
+Uma versão nova do Minecraft ganha primeiro uma nightly, em geral em poucas horas. A versão estável vem alguns dias depois, em qualquer dia da semana: quando o Calcite corresponde à nova versão, os mundos antigos são atualizados sem problemas e as pessoas já usaram a nightly por dois ou três dias sem travamentos nem mundos perdidos. A última versão estável para o Minecraft anterior continua disponível para download, mas não recebe mais atualizações.
+
 Em uma nightly, o `update` e as atualizações automáticas instalam nightlies mais novas; em uma versão estável, versões estáveis mais novas. Para passar um servidor das nightlies para as versões estáveis, faça backup do mundo e digite isto no console, ou no jogo como operador de nível 4:
 
 ```text

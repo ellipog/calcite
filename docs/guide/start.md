@@ -63,6 +63,10 @@ Both then ask whether to delete the world, settings and plugins too, and keep th
 - **A nightly** is built each night from the newest commit on `main` whose tests passed, so it has the newest features and fixes. It's named after its date, such as `nightly-2026-12-24`, and kept for 30 days.
 - **A stable release** has a version, such as Calcite 1.0.0. Versions that start with the same two numbers, such as 1.0.1, only add fixes to it.
 
+A new stable release comes out on Saturdays. It's branched off `main` a week earlier and only gets fixes during that week. A version such as 1.0.1 comes out in between only for a crash, lost data or a security hole, and only for the newest stable release.
+
+A new Minecraft version gets a nightly first, usually within hours. Its stable release follows a few days later, on any day of the week: once Calcite matches the new version, old worlds upgrade cleanly, and people have run the nightly for two or three days without a crash or a lost world. The last stable release for the old Minecraft version can still be downloaded, but gets no more updates.
+
 `update` and automatic updates get newer nightlies on a nightly, and newer stable releases on a stable release. To move a server from nightlies to stable releases, back up its world, then type this in the console, or in the game as an operator with level 4:
 
 ```text
