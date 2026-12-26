@@ -52,7 +52,7 @@ Eso dibuja todo lo guardado del Overworld, desde arriba y con el norte en la par
 ./calcite --render-generator my_generator --seed 5 --area -512,-512,511,511
 ```
 
-El plugin se copia antes de cargarlo, así que nada cambia en su carpeta. Un plugin sin WebAssembly se compila desde su código fuente. Eso necesita Calx y el SDK, que se busca donde diga el `calx.toml` del plugin, junto a su carpeta o en `plugins/sdk`. Después, el código del plugin se ejecuta en tu máquina sin aislamiento, así que indica solo uno en el que confíes. Como en un servidor, una biblioteca nativa ya compilada no puede generar terreno: consulta [Generación de mundo](../plugins/worldgen.md#when-it-runs).
+El plugin se copia antes de cargarlo, así que nada cambia en su carpeta. Un plugin sin WebAssembly se compila desde su código fuente. Eso necesita Calx y el SDK, que se busca donde diga el `calx.toml` del plugin, junto a su carpeta o en `plugins/sdk`. Después, el código del plugin se ejecuta en tu máquina sin aislamiento, así que indica solo uno en el que confíes. Lo mismo vale para un archivo `.calcite` con una biblioteca nativa y sin WebAssembly, que ejecuta esa biblioteca.
 
 Los chunks se crean como los crea `/pregen`, en una carpeta temporal que se borra al terminar. Los datos del juego salen de `cache` en la carpeta actual, donde los deja un servidor. Si no están, `eula=true` en `eula.txt` acepta el [EULA de Minecraft](https://aka.ms/MinecraftEULA) y permite descargarlos.
 
