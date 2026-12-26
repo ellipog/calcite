@@ -38,7 +38,7 @@ The claim works as on [Providers](providers.md): it needs the `providers` capabi
 
 ## When it runs
 
-Native libraries can generate terrain, whether you build them or the server does. A prebuilt one needs what any prebuilt native library does: with `require-trusted-plugins=true`, its ID in `trusted-plugins`. The server builds one from source with `compile-source-plugins=true` and the ID in `trusted-source-plugins`. A WASM provider needs none of these settings. On Calcite 1.0 a prebuilt native library can't generate terrain. Recordings keep committed terrain results; replay reads those results without calling the provider.
+Native libraries can generate terrain, whether you build them or the server does. A prebuilt one needs what any prebuilt native library does: with `require-trusted-plugins=true`, its ID in `trusted-plugins`. The server builds one from source with `compile-source-plugins=true` and the ID in `trusted-source-plugins`. A WASM provider needs none of these settings. On Calcite 1.0 and 1.1 a prebuilt native library can't generate terrain. Recordings keep committed terrain results; replay reads those results without calling the provider.
 
 Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. `@override` makes its claim while the plugin loads, whether the feature is there or not, so a provider that should be optional needs its own registration. One way is a plugin of its own for the provider. Another keeps one plugin: implement `Part` by hand, have its `part_target` call the generated provider's `part_target` only when `has_feature(FEATURE_WORLDGEN)` is true, and forward `part_call` to it.
 

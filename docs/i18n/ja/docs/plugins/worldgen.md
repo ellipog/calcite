@@ -38,7 +38,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 実行される条件 {#when-it-runs}
 
-ネイティブライブラリは、自分でビルドしたものでも、サーバーがビルドしたものでも地形を生成できます。ビルド済みのものに必要なのは、ほかのビルド済みネイティブライブラリと同じく、`require-trusted-plugins=true` のときに ID を `trusted-plugins` に登録することだけです。サーバーにソースからビルドさせるには、`compile-source-plugins=true` を設定し、ID を `trusted-source-plugins` に登録します。WASM プロバイダーには、これらの設定は必要ありません。Calcite 1.0 では、ビルド済みのネイティブライブラリで地形を生成できません。記録には確定した地形が保存され、リプレイはプロバイダーを呼び出さずにその結果を読み込みます。
+ネイティブライブラリは、自分でビルドしたものでも、サーバーがビルドしたものでも地形を生成できます。ビルド済みのものに必要なのは、ほかのビルド済みネイティブライブラリと同じく、`require-trusted-plugins=true` のときに ID を `trusted-plugins` に登録することだけです。サーバーにソースからビルドさせるには、`compile-source-plugins=true` を設定し、ID を `trusted-source-plugins` に登録します。WASM プロバイダーには、これらの設定は必要ありません。Calcite 1.0 と 1.1 では、ビルド済みのネイティブライブラリで地形を生成できません。記録には確定した地形が保存され、リプレイはプロバイダーを呼び出さずにその結果を読み込みます。
 
 この機能がないと `provider_claim` は `unsupported` で失敗し、プラグインは読み込まれません。`@override` は機能の有無にかかわらずプラグインの読み込み中に取得を行うため、省略可能にしたいプロバイダーには独自の登録が必要です。1 つの方法は、プロバイダーを別のプラグインに分けることです。プラグインを 1 つのままにするなら、`Part` を自分で実装し、その `part_target` から `has_feature(FEATURE_WORLDGEN)` が真のときだけ生成されたプロバイダーの `part_target` を呼び出し、`part_call` をそれに転送します。
 

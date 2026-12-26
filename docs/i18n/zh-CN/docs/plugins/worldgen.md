@@ -38,7 +38,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 何时运行 {#when-it-runs}
 
-原生库可以生成地形，由你构建或由服务器构建都行。预编译的原生库的要求与其他预编译原生库相同：在 `require-trusted-plugins=true` 时，其 ID 须列在 `trusted-plugins` 中。要让服务器从源码构建，请设置 `compile-source-plugins=true`，并将 ID 列在 `trusted-source-plugins` 中。WASM 提供者不需要这些设置。在 Calcite 1.0 上，预编译的原生库不能生成地形。录制会保存已提交的地形结果；回放读取这些结果，不调用提供者。
+原生库可以生成地形，由你构建或由服务器构建都行。预编译的原生库的要求与其他预编译原生库相同：在 `require-trusted-plugins=true` 时，其 ID 须列在 `trusted-plugins` 中。要让服务器从源码构建，请设置 `compile-source-plugins=true`，并将 ID 列在 `trusted-source-plugins` 中。WASM 提供者不需要这些设置。在 Calcite 1.0 和 1.1 上，预编译的原生库不能生成地形。录制会保存已提交的地形结果；回放读取这些结果，不调用提供者。
 
 没有该功能时，`provider_claim` 以 `unsupported` 失败，插件无法加载。无论有没有该功能，`@override` 都会在插件加载时声明，因此可选的提供者需要自己注册。一种做法是把提供者放进单独的插件。另一种做法保留一个插件：手写一个 `Part`，让它的 `part_target` 只在 `has_feature(FEATURE_WORLDGEN)` 为真时调用生成的提供者的 `part_target`，并把 `part_call` 转发给它。
 

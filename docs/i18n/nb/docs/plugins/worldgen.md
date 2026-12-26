@@ -38,7 +38,7 @@ Med `stages:` velger du hva registreringen dekker. Verdien er en maske med `1 <<
 
 ## Når leverandøren kjører {#when-it-runs}
 
-Native biblioteker kan generere terreng, enten du bygger dem selv eller serveren gjør det. Et ferdigbygd bibliotek trenger det samme som alle andre ferdigbygde: med `require-trusted-plugins=true` må ID-en stå i `trusted-plugins`. Serveren bygger et fra kildekode med `compile-source-plugins=true` og ID-en i `trusted-source-plugins`. En WASM-leverandør trenger ingen av disse innstillingene. På Calcite 1.0 kan ikke et ferdigbygd native bibliotek generere terreng. Opptak lagrer terrengresultatene som ble tatt i bruk. Ved avspilling leses disse uten å kalle leverandøren.
+Native biblioteker kan generere terreng, enten du bygger dem selv eller serveren gjør det. Et ferdigbygd bibliotek trenger det samme som alle andre ferdigbygde: med `require-trusted-plugins=true` må ID-en stå i `trusted-plugins`. Serveren bygger et fra kildekode med `compile-source-plugins=true` og ID-en i `trusted-source-plugins`. En WASM-leverandør trenger ingen av disse innstillingene. På Calcite 1.0 og 1.1 kan ikke et ferdigbygd native bibliotek generere terreng. Opptak lagrer terrengresultatene som ble tatt i bruk. Ved avspilling leses disse uten å kalle leverandøren.
 
 Hvis funksjonen mangler, gir `provider_claim` feilen `unsupported` og pluginen lastes ikke inn. `@override` registrerer leverandøren ved innlasting uansett om funksjonen finnes, så en valgfri leverandør må ha egen registrering. Du kan legge leverandøren i en egen plugin eller beholde alt i én plugin. Implementer i så fall `Part` selv, la `part_target` kalle den genererte leverandørens `part_target` bare når `has_feature(FEATURE_WORLDGEN)` er sann, og videresend `part_call` til den.
 
