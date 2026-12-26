@@ -7,7 +7,7 @@ description: Calcite のプラグイン API の仕組み。呼び出し規約、
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.28。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.30。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -189,8 +189,8 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `live` | 31 | いいえ | 呼び出しの間もメモリを保持し、サーバースレッド上で、ティック予算の制限なしに、すべてのワールド、エンティティ、プレイヤーを即座に変更します。この権限を与えられていてもネイティブでないプラグインや、1.22 より前の SDK でビルドしたプラグインはロードされません。 |
 | `hold_tick` | 30 | いいえ | Paper 用に書かれたコードのように、1 ティックに最大 5 秒かけられます。ほかのプラグインならティックの予算で止められるところです。サーバーは待ち、待ったことをログに書きます。`require-trusted-plugins=true` では、管理者の許可か信頼済みのプラグインであることが必要です。 |
 | `data_folder` | 29 | いいえ | `plugin.toml` の `data_folder` で指定したフォルダー `plugins/<data_folder>/` を、その場で結果が返る呼び出しで読み書きします。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
-| `world_files` | 33 | いいえ | `world_file_open` で、サーバー上のすべてのワールドのファイルを読み取ります。全プレイヤーのインベントリ、エンダーチェスト、位置も含まれます。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
-| `tcp_listen` | 32 | いいえ | TCP ポートを開き、届いた接続を受け付けます。対象は `plugins/capabilities.toml` の `listen` が許可するものです。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
+| `world_files` | 34 | いいえ | `world_file_open` で、サーバー上のすべてのワールドのファイルを読み取ります。全プレイヤーのインベントリ、エンダーチェスト、位置も含まれます。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
+| `tcp_listen` | 33 | いいえ | TCP ポートを開き、届いた接続を受け付けます。対象は `plugins/capabilities.toml` の `listen` が許可するものです。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
 
 ### 権限別インポート {#imports-by-capability}
 

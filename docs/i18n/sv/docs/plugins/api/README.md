@@ -7,7 +7,7 @@ description: Så fungerar plugin-API:et i Calcite, med anropskonvention, version
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.28, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.30, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -189,8 +189,8 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `live` | 31 | nej | Behåll minne mellan anrop och ändra alla världar, entiteter och spelare direkt, på servertråden och utan tickbudget. En plugin som får detta och inte är native, eller är byggd med ett SDK från före 1.22, laddas inte. |
 | `hold_tick` | 30 | nej | Ta upp till 5 sekunder på en tick, som kod skriven för Paper kan, där ett annat plugin skulle stoppas vid sin tickbudget. Servern väntar på det, och loggen säger när det hände. Med `require-trusted-plugins=true` krävs operatörens beviljande eller ett betrott plugin. |
 | `data_folder` | 29 | nej | Läsa och skriva mappen som `data_folder` anger i `plugin.toml`, `plugins/<data_folder>/`, med anrop som svarar direkt. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
-| `world_files` | 33 | nej | Läsa filerna i alla världar på servern med `world_file_open`. Det omfattar alla spelares inventarium, enderkista och position. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
-| `tcp_listen` | 32 | nej | Öppna TCP-portar och ta emot anslutningarna som kommer, på det som `listen` i `plugins/capabilities.toml` tillåter. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `world_files` | 34 | nej | Läsa filerna i alla världar på servern med `world_file_open`. Det omfattar alla spelares inventarium, enderkista och position. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
+| `tcp_listen` | 33 | nej | Öppna TCP-portar och ta emot anslutningarna som kommer, på det som `listen` i `plugins/capabilities.toml` tillåter. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 
 ### Importer efter behörighet {#imports-by-capability}
 
