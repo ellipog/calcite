@@ -38,7 +38,7 @@ Maska bitowa `stages:` określa, które etapy obejmuje rejestracja. Użyj `1 << 
 
 ## Kiedy serwer wywołuje dostawcę {#when-it-runs}
 
-Jeśli wtyczka udostępnia natywny generator terenu, serwer musi ją sam skompilować z kodu źródłowego. Ustaw `compile-source-plugins=true` i dodaj identyfikator wtyczki do `trusted-source-plugins`. Sam wpis w `trusted-plugins` nie wystarczy. Gotowa biblioteka natywna nie może generować terenu. Dostawca WASM nie wymaga żadnego z tych ustawień. Nagrania zawierają zatwierdzone wyniki generowania terenu. Podczas odtwarzania serwer odczytuje je bez wywoływania dostawcy.
+Biblioteki natywne mogą generować teren niezależnie od tego, czy skompilujesz je samodzielnie, czy zrobi to serwer. Gotowa biblioteka wymaga tego samego co każda inna: przy `require-trusted-plugins=true` jej identyfikator musi być w `trusted-plugins`. Aby serwer skompilował ją z kodu źródłowego, ustaw `compile-source-plugins=true` i dodaj identyfikator do `trusted-source-plugins`. Dostawca WASM nie wymaga żadnego z tych ustawień. W Calcite 1.0 gotowa biblioteka natywna nie może generować terenu. Nagrania zawierają zatwierdzone wyniki generowania terenu. Podczas odtwarzania serwer odczytuje je bez wywoływania dostawcy.
 
 Jeśli generowanie świata przez wtyczki jest niedostępne, `provider_claim` zwraca `unsupported` i serwer nie wczytuje wtyczki. Atrybut `@override` zawsze próbuje zarejestrować dostawcę podczas wczytywania wtyczki, niezależnie od dostępności tej funkcji. Jeśli dostawca ma być opcjonalny, zarejestruj go osobno. Możesz umieścić go w oddzielnej wtyczce albo samodzielnie zaimplementować `Part` w tej samej wtyczce. W drugim przypadku metoda `part_target` powinna wywoływać `part_target` wygenerowanego dostawcy tylko wtedy, gdy `has_feature(FEATURE_WORLDGEN)` zwraca prawdę. Przekazuj też dostawcy wywołania `part_call`.
 
@@ -86,7 +86,7 @@ Na początku danych wejściowych znajdują się kolejno identyfikator operacji, 
 
 Funkcje `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` i `worldgen_blocks_write` są dostępne tylko podczas umieszczania elementu terenu. Na etapie generowania chunka zwracają `wrong_phase`. Taki sam błąd zwracają tutaj funkcje przeznaczone do obsługi etapów generowania chunka. Element terenu korzysta z tego samego generatora liczb losowych, który przydzieliłaby mu gra. Liczba losowań wpływa więc na rozmieszczenie kolejnych elementów. Dla tych samych danych wejściowych zawsze wykonuj te same losowania. Serwer rozmieszcza elementy w kilku chunkach jednocześnie, w osobnym wątku dla każdego z nich, więc nie przechowuj stanu między wywołaniami.
 
-Gotowa biblioteka natywna z listy `trusted-plugins` może dodawać typy elementów terenu, choć nie może generować samego terenu. Ma dostęp do funkcji `feature_types`, ale nie do `worldgen`. Serwer wywołuje ją z kilku wątków jednocześnie, więc jej kod musi obsługiwać takie wywołania. Po wyłączeniu wtyczki rozmieszczanie elementów przejmuje następna wtyczka, która zarejestrowała ten typ. Jeśli takiej wtyczki nie ma, elementy tego typu się nie pojawiają.
+Gotowa biblioteka natywna może też dodawać typy elementów terenu. Serwer wywołuje ją z kilku wątków jednocześnie, więc jej kod musi obsługiwać takie wywołania. Po wyłączeniu wtyczki rozmieszczanie elementów przejmuje następna wtyczka, która zarejestrowała ten typ. Jeśli takiej wtyczki nie ma, elementy tego typu się nie pojawiają.
 
 Podczas odtwarzania nagrania serwer ponownie wywołuje wtyczkę.
 
