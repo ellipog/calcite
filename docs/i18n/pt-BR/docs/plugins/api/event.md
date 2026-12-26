@@ -156,7 +156,7 @@ Diz em quais dos seis níveis de `EventLevel` o plugin ouve um evento embutido q
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.30 | region, global, net, server, live | `events` | `core` | independente da versão do protocolo |
+| 657 | 1.31 | region, global, net, server, live | `events` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

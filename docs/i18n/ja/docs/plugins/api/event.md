@@ -156,7 +156,7 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.30 | region, global, net, server, live | `events` | `core` | プロトコルバージョンに非依存 |
+| 657 | 1.31 | region, global, net, server, live | `events` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
