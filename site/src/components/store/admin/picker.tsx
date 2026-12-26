@@ -24,6 +24,11 @@ export function Sortable<T>({ list, keyOf, nameOf, className, onChange, children
 	const [said, setSaid] = useState('');
 	const stop = useRef<(() => void) | null>(null);
 	useEffect(() => () => stop.current?.(), []);
+	// The list as it is when a drag ends, which may not be the one it began with.
+	const latest = useRef({ list, onChange });
+	useEffect(() => {
+		latest.current = { list, onChange };
+	});
 
 	function start(e: PointerEvent<HTMLButtonElement>, from: number) {
 		const ol = ref.current;
@@ -63,7 +68,9 @@ export function Sortable<T>({ list, keyOf, nameOf, className, onChange, children
 			window.removeEventListener('keydown', escape, true);
 			stop.current = null;
 			setDrag(null);
-			if (dropped && to !== from) onChange(moveTo(list, from, to));
+			const now = latest.current;
+			const same = now.list.length === list.length && now.list.every((x, i) => keyOf(x) === keyOf(list[i]));
+			if (dropped && to !== from && same) now.onChange(moveTo(now.list, from, to));
 		};
 		const up = () => end(true);
 		const cancel = () => end(false);
@@ -146,7 +153,7 @@ export function Picker({ items, ranked, all, invalid, onChange }: { items: strin
 	const full = items.length >= SHELF_ITEMS_MAX;
 	const found = open ? findListed(all, query) : [];
 	const by = new Map(all.map((p) => [p.project.id, p]));
-	const show = open && (found.length > 0 || query.trim() !== '');
+	const show = open && !full && (found.length > 0 || query.trim() !== '');
 
 	useEffect(() => {
 		list.current?.children[active]?.scrollIntoView({ block: 'nearest' });
@@ -162,7 +169,9 @@ export function Picker({ items, ranked, all, invalid, onChange }: { items: strin
 		setActive(-1);
 	}
 	function pick(p: Pickable | undefined) {
-		if (p && !full && !items.includes(p.project.id)) onChange([...items, p.project.id]);
+		if (!p || full || items.includes(p.project.id)) return;
+		onChange([...items, p.project.id]);
+		if (items.length + 1 >= SHELF_ITEMS_MAX) close();
 	}
 	function key(e: KeyboardEvent<HTMLInputElement>) {
 		if (e.nativeEvent.isComposing) return;
@@ -247,9 +256,14 @@ export function Picker({ items, ranked, all, invalid, onChange }: { items: strin
 									className="drop"
 									aria-label={name}
 									title={name}
-									onClick={() => {
+									onClick={(e) => {
+										const picked = e.currentTarget.closest('ol');
 										onChange(items.filter((y) => y !== x));
-										requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+										// The focus goes to the next one's button, or to the search after the last one.
+										requestAnimationFrame(() => {
+											const left = picked?.isConnected ? [...picked.querySelectorAll<HTMLElement>('.drop')] : [];
+											(left[Math.min(i, left.length - 1)] ?? input.current)?.focus({ preventScroll: true });
+										});
 									}}
 								>
 									<Icon name="close" size={14} />

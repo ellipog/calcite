@@ -143,6 +143,7 @@ export function Featured() {
 	const [wrong, setWrong] = useState<Wrong>({});
 	// The refresh this shows, and the last one turned down to keep what isn't saved.
 	const [shown, setShown] = useState(version);
+	const [loaded, setLoaded] = useState<number | null>(null);
 	const [kept, setKept] = useState(version);
 	const now = rows && saves(rows, event);
 	const dirty = now !== null && now !== saved;
@@ -165,8 +166,13 @@ export function Featured() {
 				setSaved(saves(read, set.event));
 				setAll(found);
 				setWrong({});
+				setLoaded(shown);
 			},
-			(e: unknown) => live && fail(e),
+			(e: unknown) => {
+				if (!live) return;
+				setLoaded(shown);
+				fail(e);
+			},
 		);
 		return () => {
 			live = false;
@@ -175,13 +181,16 @@ export function Featured() {
 
 	// The first thing that's wrong comes into view.
 	useEffect(() => {
-		if (Object.keys(wrong).length) form.current?.querySelector<HTMLElement>('[aria-invalid=true]')?.focus();
+		if (!Object.keys(wrong).length) return;
+		const field = form.current?.querySelector<HTMLElement>('[aria-invalid=true]');
+		if (field) field.focus();
+		else form.current?.querySelector('.fault')?.scrollIntoView({ block: 'center' });
 	}, [wrong]);
 
 	if (!rows || now === null) return null;
 	const right = (key: string) => setWrong((w) => Object.fromEntries(Object.entries(w).filter(([k]) => k !== key)));
 	const update = (key: string, shelf: Shelf | null) => {
-		setRows(rows.flatMap((r) => (r.key !== key ? [r] : shelf ? [{ key, shelf }] : [])));
+		setRows((all) => all && all.flatMap((r) => (r.key !== key ? [r] : shelf ? [{ key, shelf }] : [])));
 		right(key);
 	};
 	const updateEvent = (e: StoreEvent | null) => {
@@ -215,6 +224,8 @@ export function Featured() {
 		<form
 			className="featured-form"
 			ref={form}
+			// What's edited while a refresh loads would be lost.
+			inert={loaded !== shown}
 			noValidate
 			onSubmit={(e) => {
 				e.preventDefault();
