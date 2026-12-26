@@ -277,3 +277,24 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 | `take` | `u64` | Platserna som spelare får ta föremål ur. |
 
 Returnerar 0 vid framgång.
+
+## crafting_transfer
+
+Köar en atomär flytt till spelarens öppna arbetsbänk från en anpassad spelnyttolast. Endast de nio indatarutorna och de 36 huvudplatserna i spelarens förråd används. En fullständig placering uppdaterar förråden och beräknar om resultatet. Om en svarskanal som ägs av pluginen anges, avslutas svaret med 1 vid framgång eller 0 vid avslag.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 428 | 1.27 | net | `world_write` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `moves` | `bytes` | 1 till 45 tripplar av byte: källplats (1 till 45), indataruta (1 till 9) och positivt antal per uppsättning. |
+| `use_max` | `bool` | Placera så många kompletta uppsättningar som möjligt. |
+| `reply` | `str` | Valfri svarskanal i spelfasen. |
+| `reply_prefix` | `bytes` | Högst 128 byte före resultatet. Tomt utan svarskanal. |
+
+Returnerar 0 vid framgång.

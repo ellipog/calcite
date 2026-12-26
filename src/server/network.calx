@@ -6,6 +6,11 @@
 /// `ServerGamePacketListenerImpl` and `PlayerList` do, with players' chat as they handle it.
 module server.network
 
+import plugin.abi_v1.{CAP_MODDED_CLIENTS}
+import plugin.net_hooks.{CraftingTransfer}
+import plugin.recipes.{prepare as prepare_recipe_stream}
+import world.menu.{transfer_crafting}
+
 import server.address_limit.{LatelyNamed, is_public}
 import server.profile_cache.{ProfileCache}
 import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
@@ -14059,6 +14064,7 @@ impl Network {
         let recipes = self.build_recipes(r.value, mut lines)
         for e in lines { self.logs.push(e.copy()) }
         self.world.recipes = some(recipes.copy())
+        // The incoming plugin host binds the rebuilt table after the swap.
         for live in mut self.levels {
             if live.recipes != none { live.recipes = some(recipes.copy()) }
         }
@@ -14081,6 +14087,21 @@ impl Network {
         if let r = self.world.registries.copy() {
             var ignored = List<Entry>()
             self.world.recipes = some(self.build_recipes(r.value, mut ignored))
+            self.bind_plugin_recipes()
+        }
+    }
+
+    fn bind_plugin_recipes(mut self) {
+        if let d = mut self.driver.value {
+            d.host.bindings.recipe_wire = none
+            for p in d.host.plugins {
+                if p.enabled and p.granted & (1u64 << CAP_MODDED_CLIENTS) != 0 {
+                    let recipes = self.world.recipes.copy() else return
+                    let registries = self.world.registries.copy() else return
+                    d.host.bindings.recipe_wire = some(Shared(prepare_recipe_stream(recipes.value, registries.value)))
+                    return
+                }
+            }
         }
     }
 
@@ -38021,6 +38042,7 @@ impl Network {
         }
         self.install_recipes(next.bindings.custom.value.crafting.entries)
         self.driver.value = some(Driver { host: next })
+        self.bind_plugin_recipes()
         self.rules_shown = none
         self.publish_world_state()
         self.refresh_plugin_resource_pack()
@@ -45990,9 +46012,47 @@ impl Network {
                     self.complete_translator_login(mut con, profile_bytes, now)
                     if con.closing { return false }
                 },
+                FrameOp.CraftingTransfer(move_plan) => self.apply_crafting_transfer(mut con, move_plan),
             }
         }
         return not con.closing
+    }
+
+    fn apply_crafting_transfer(mut self, con: mut Connection, move_plan: CraftingTransfer) {
+        let applied = self.transfer_open_crafting(mut con, move_plan.moves, move_plan.use_max)
+        if not move_plan.reply.is_empty() and self.net_hooks.can_send(con.hooks, PROTOCOL_STATE_PLAY, move_plan.reply) == STATUS_OK {
+            let ok(channel) = Identifier.parse(move_plan.reply) else return
+            var payload = move_plan.reply_prefix.copy()
+            payload.push(if applied { 1u8 } else { 0u8 })
+            self.send(mut con, ClientboundCustomPayload { channel: channel, payload: payload }, State.Play)
+        }
+    }
+
+    fn transfer_open_crafting(mut self, con: mut Connection, moves: List<u8>, use_max: bool) -> bool {
+        if con.phase != Phase.Play or con.player.mode == GameType.Spectator or con.player.live_menu != none or not self.items_ready() {
+            return false
+        }
+        let prior_used = {
+            let open = con.player.container else return false
+            if open.opening.kind != CRAFTING_MENU or open.virtual_slots != none { return false }
+            open.menu.used.copy()
+        }
+        if not self.container_valid(con) { return false }
+        var slots = self.container_slots(con)
+        slots.used = prior_used
+        slots.map_facts = self.world.maps.facts()
+        slots.next_map = self.world.maps.last + 1
+        let items = self.items.copy() else return false
+        var effects = List<Effect>()
+        if not transfer_crafting(mut slots, moves, use_max, items, mut effects) { return false }
+        if let current = mut con.player.container {
+            current.held = slots.container.copy()
+            current.menu.used = slots.used.copy()
+        }
+        con.player.inventory = slots.inv
+        self.menu_effects(mut con, effects)
+        self.broadcast_container(mut con)
+        return true
     }
 
     fn drain_injected_in(mut self, con: mut Connection, now: u64) -> bool {
@@ -129586,6 +129646,7 @@ impl Network {
         self.biomes_set_cache.clear()
         self.entity_tag_gen += 1
         self.world.recipes = some(recipes.copy())
+        self.bind_plugin_recipes()
         // The points of interest of `#village` and `#bee_home` as the new tags have them, which
         // each look reads from now on (CAL-1344).
         let (village, bee_home) = self.poi_tags()

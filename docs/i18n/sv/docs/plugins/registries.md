@@ -269,6 +269,12 @@ En utmatare släpper ett föremål från en plugin, vad den än gör med `base`,
 
 `recipe_register(name, definition)` lägger till ett recept medan pluginen laddas. `definition` är JSON-text i samma form som ett datapaketsrecept har, med en fullständig `type`. Anropet kräver `registries`.
 
+En plugin som synkroniserar recept till klienter med moddar kan anropa `recipe_stream` när recepttabellen är klar. Ange de serialiserar-ID:n som klienten har annonserat. Anropet kodar aktiva recept och kompatibla plugindeklarationer med vanillas nätverkskodekar. Pluginen väljer när och på vilken kanal data skickas. Använd `recipe_holders_stream` för vanillas recepthållare.
+
+Registrera det egna receptet och calcite:example-exemplet med recipe_register efter serialiseraren. Egna recept som läses direkt från datapaket behåller bara typen, så exemplen måste deklareras genom detta API.
+
+Egna receptserialiserare kan ange ett ändligt exempel i receptets JSON som `"calcite:example": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}`. Yttre `type` anger fortfarande pluginens serialiserare, registrerad med `crafting: 1b`. Servern använder fortfarande sin live-matcher. Synkroniseringen validerar exemplet och skickar det med ursprungligt recept-ID i standardformatet shaped eller shapeless. Författaren måste se till att exemplet stämmer med den faktiska tillverkningen. Saknade eller ogiltiga exempel och ingredienser med komponentvillkor utelämnas. `player_only` tas med eftersom spelare kan tillverka receptet.
+
 ```calx
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{plugin}

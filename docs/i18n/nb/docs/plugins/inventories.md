@@ -39,6 +39,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Pluginen ber om `events` og `world_write` i `plugin.toml`. Begge gis på forespørsel.
 
+En behandler for tilpassede spillmeldinger kan bruke `crafting_transfer` for å legge hele sett i spillerens åpne arbeidsbenk. Serveren bruker spillerens egne gjenstander, oppdaterer inventar og ruter sammen og kan rapportere om flyttingen ble utført.
+
 ## Spillerens inventar {#player-inventories}
 
 Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinventaret, 36 til 39 er føtter, bein, bryst og hode, og 40 er den andre hånden. Handlet fra `player_inventory` er gyldig ut kallet. Endringer legges i kø og utføres i rekkefølge når håndtereren returnerer. Senere lesinger i samme kall ser dem med en gang.

@@ -39,6 +39,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Pluginen begär `events` och `world_write` i `plugin.toml`, som beviljas på begäran.
 
+En hanterare för anpassade spelnyttolaster kan använda `crafting_transfer` för att placera hela uppsättningar i spelarens öppna arbetsbänk. Servern använder spelarens egna föremål, uppdaterar förrådet och rutnätet tillsammans och kan meddela om flytten genomfördes.
+
 ## Spelares inventarier {#player-inventories}
 
 En spelares inventarium har 41 platser: 0 till 8 snabbfältet, 9 till 35 resten, 36 till 39 fötter, ben, bröst och huvud, och 40 den andra handen. Handtaget från `player_inventory` gäller resten av anropet. Skrivningar ställs i kö och tillämpas i ordning när hanteraren returnerar, och senare läsningar i samma anrop ser dem redan.

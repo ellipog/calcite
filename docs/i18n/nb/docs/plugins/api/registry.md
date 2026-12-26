@@ -50,7 +50,7 @@ Resultat: `u32`. Blokkens første tilstands-ID. Resten følger i rekkefølge ett
 
 ## recipe_register
 
-Registrer en oppskrift ved lasting. Bruk prefikset `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapacks har forrang. Endringer krever omstart av serveren. Grensen er 256 oppskrifter per plugin og 1024 totalt. Sett `player_only` til true for formede, formløse og transmutasjonsoppskrifter for å utelate dem fra automatisk produksjon og blanding av fargestoffer. Kontroller spillerens tillatelser i `craft_item`. Standardverdien er false. For rustningsdekor angir du en navngitt `pattern` i stedet for `result`. Serveren hopper over oppskrifter som mangler et tilgjengelig mønster.
+Registrer en oppskrift ved lasting. Bruk prefikset `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapacks har forrang. Endringer krever omstart av serveren. Grensen er 256 oppskrifter per plugin og 1024 totalt. Sett `player_only` til true for formede, formløse og transmutasjonsoppskrifter for å utelate dem fra automatisk produksjon og blanding av fargestoffer. Kontroller spillerens tillatelser i `craft_item`. Standardverdien er false. For rustningsdekor angir du en navngitt `pattern` i stedet for `result`. Serveren hopper over oppskrifter som mangler et tilgjengelig mønster. Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -66,3 +66,40 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON i datapack-format, opptil 8192 byte. Resultater og ingredienser i rutenettet kan bruke innebygde items eller varianter som pluginen allerede har registrert med et innebygd item som grunnlag. I rutenettet krever `{item, components}` nøyaktig samsvar for hver angitt komponent, også når itemets standardverdi gjelder. Slike oppskrifter vises ikke i oppskriftsboken. Resultater og kontroller i rutenettet støtter navn, beskrivelse, item-modell, egendefinerte modelldata, `minecraft:potion_contents` og `minecraft:potion_duration_scale` (flyttall 0–64). En eliksir kan kombinere en innebygd grunneliksir og opptil 32 egendefinerte effekter (1–1000000 tick, forsterker 0–255). Stasjoner tar innebygde ID-er eller ikke-tomme lister med slike ID-er. Varmebehandling og steinhogging bruker ett `ingredient`. Varmebehandling krever `cookingtime` (1–32767 tick). Valgfri `experience` kan være 0–32767, men må være 0 for leirbål. Ved brygging er `input` og `reagent` objekter med `item` og et valgfritt filter for grunneliksirer i `potion_contents.potions`. `output` gir ett item per flaske som passer. Smiing krever `base`, tillater `template` og `addition` som valgfrie felt og gir ett item i `result`. Transmutasjon bruker separate vanlige ID-er eller lister uten overlapp for `input` og `material`. Endringene i komponentene til inngangselementet kopieres til ett annet vanlig `result` uten overstyringer. `material_count` angir et fast antall plasser fra 1 til 8, som standard 1. For brygging kan du også filtrere `potion_contents.effects` med `contains`, `count` og `size`. Hver test knytter effekt-ID-er til valgfrie intervaller for `duration` og `amplifier` og boolske `ambient` og `visible`. Hver liste og test godtar 1 til 32 oppføringer. Angir du både `potions` og `effects`, må begge stemme. |
 
 Returnerer 0 når kallet lykkes.
+
+## recipe_stream
+
+Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskrifter, pluginerklæringer og player_only-oppskrifter. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i calcite:example gjennom recipe_register. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir wrong_phase før oppskriftene er klare.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `serializers` | `str` | Navneroms-ID-er til serializerne klienten støtter, atskilt med mellomrom. Høyst 32 KiB. |
+| `offset` | `u64` | Første byte som leses. Hvert kall gir opptil 1 MiB. Gå frem med antall mottatte byte til resultatet er tomt, med samme øvrige argumenter og oppskriftstabell. |
+
+Resultat: `bytes`. Antall grupper som VarInt. Hver gruppe har en serializer-ID, antall oppskrifter som VarInt og deretter hver oppskrifts ID og vanilla-nettverkskodekens data.
+
+## recipe_holders_stream
+
+Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskrifter, pluginerklæringer og player_only-oppskrifter. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i calcite:example gjennom recipe_register. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir wrong_phase før oppskriftene er klare.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `offset` | `u64` | Første byte som leses. Hvert kall gir opptil 1 MiB. Gå frem med antall mottatte byte til resultatet er tomt, med samme øvrige argumenter og oppskriftstabell. |
+
+Resultat: `bytes`. Antall typer og type-ID-er som VarInt, så antall oppskrifter som VarInt. Hver oppskrift har identifikator, serializerens register-ID som VarInt og data etter vanillas kodek.

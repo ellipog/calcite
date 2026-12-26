@@ -3,7 +3,7 @@
 module plugin.crafting
 
 import json.strict.{parse_strict}
-import json.tree.{Json, Member, as_i32, get, parse as parse_members}
+import json.tree.{Json, Member, as_i32, get, parse as parse_members, write as write_json}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import plugin.manifest.{reserved_namespace}
@@ -22,7 +22,9 @@ pub struct RecipeReader {
     patch: usize
     items: Registries
     custom_limits: Map<String, i32> = Map<String, i32>()
+    crafting_types: Set<String> = Set<String>()
     pub next_item: usize = 0
+    pub next_serializer: usize = 0
 }
 
 impl RecipeReader {
@@ -41,6 +43,10 @@ impl RecipeReader {
         let at = self.items.find_builtin("item") else return
         self.items.builtin[at].add(id, none)
         self.custom_limits.insert(name.copy(), limit)
+    }
+
+    pub fn bind_crafting_serializer(mut self, name: String) {
+        self.crafting_types.insert(name.copy())
     }
 
     // Ordinary ingredients still use the standard recipe codec. An object is
@@ -95,6 +101,30 @@ impl RecipeReader {
         let ok(json) = parse_strict(definition.to_bytes()) else return none
         let Json.Object(members) = json else return none
         let Json.Str(kind) = get(members, String("type")) ?? Json.Null else return none
+        if self.crafting_types.contains(kind) {
+            // Keep an explicit example with a code-backed recipe. It is only
+            // a client description. The original serializer remains the matcher.
+            if members.len() != 2 { return none }
+            let example = get(members, "calcite:example") else return none
+            let Json.Object(fields) = example else return none
+            let Json.Str(display_type) = get(fields, "type") ?? Json.Null else return none
+            if display_type != "minecraft:crafting_shaped" and display_type != "minecraft:crafting_shapeless" { return none }
+            if get(fields, "player_only") != none or get(fields, "calcite:ingredients") != none or get(fields, "calcite:player_only") != none { return none }
+            var json_bytes = List<u8>()
+            write_json(mut json_bytes, example)
+            let encoded = self.read(String.from_utf8(json_bytes)!) else return none
+            var pos = 0usize
+            var quota = Accounter.unlimited()
+            let ok(display) = read_any(encoded, mut pos, mut quota) else return none
+            if field(display, "calcite:ingredients") != Tag.End { return none }
+            var root = JavaHashMap<String, Tag>()
+            root.insert(String("type"), Tag.Str(kind.copy()))
+            root.insert(String("calcite:example"), display)
+            var out = List<u8>()
+            if let err(_) = Tag.Compound(root).write_any(mut out) { return none }
+            if out.len() > 8192 { return none }
+            return some(out)
+        }
         let grid = kind == "minecraft:crafting_shaped" or kind == "minecraft:crafting_shapeless"
         let brew = kind == "minecraft:brewing"
         let cooking = kind == "minecraft:smelting" or kind == "minecraft:blasting" or kind == "minecraft:smoking" or kind == "minecraft:campfire_cooking"
@@ -509,6 +539,43 @@ pub struct DeclaredRecipes {
     by_name: Map<String, (u32, usize)> = Map<String, (u32, usize)>()
     counts: Map<u32, usize> = Map<u32, usize>()
     seen: Set<String> = Set<String>()
+}
+
+@test
+fn custom_crafting_declarations_keep_validated_examples_and_matcher_ids() {
+    var reader = RecipeReader.new()
+    reader.bind_crafting_serializer(String("example:matcher"))
+    let definition = String(#"{"type":"example:matcher","calcite:example":{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}}"#)
+    var book = DeclaredRecipes()
+    assert(book.add(reader, 1, String("example"), String("custom"), definition, false) == STATUS_OK)
+    var pos = 0usize
+    var quota = Accounter.unlimited()
+    let value = read_any(book.entries[0].1, mut pos, mut quota)!
+    assert(field(value, "type") == Tag.Str(String("example:matcher")))
+    assert(field(field(value, "calcite:example"), "type") == Tag.Str(String("minecraft:crafting_shapeless")))
+    book.finish()
+    let other = definition.replace("minecraft:diamond", "minecraft:emerald")
+    assert(book.add(reader, 1, String("example"), String("custom"), other, true) == STATUS_WRONG_PHASE)
+    assert(book.add(reader, 1, String("example"), String("custom"), definition, true) == STATUS_OK)
+}
+
+@test
+fn custom_crafting_examples_reject_unknown_matchers_and_component_constraints() {
+    var reader = RecipeReader.new()
+    let definition = String(#"{"type":"example:matcher","calcite:example":{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}}"#)
+    var book = DeclaredRecipes()
+    assert(book.add(reader, 1, String("example"), String("custom"), definition, false) == STATUS_BAD_ARGUMENT)
+    reader.bind_crafting_serializer(String("example:matcher"))
+    for invalid in [
+        String(#"{"type":"example:matcher","calcite:example":{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"minecraft:feather","components":{"minecraft:custom_name":"special"}}],"result":{"id":"minecraft:diamond"}}}"#),
+        String(#"{"type":"example:matcher","calcite:example":{"type":"minecraft:crafting_shapeless","ingredients":[],"result":{"id":"minecraft:diamond"}}}"#),
+        String(#"{"type":"example:matcher","calcite:example":{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"},"player_only":true}}"#),
+        String(#"{"type":"example:matcher","calcite:example":{"type":"example:matcher"}}"#),
+    ] {
+        assert(book.add(reader, 1, String("example"), String("custom"), invalid, false) == STATUS_BAD_ARGUMENT)
+    }
+    assert(book.entries.is_empty())
+    assert(book.add(reader, 1, String("example"), String("custom"), definition, false) == STATUS_OK)
 }
 
 impl DeclaredRecipes {

@@ -277,3 +277,24 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 | `take` | `u64` | プレイヤーがアイテムを取り出せるスロット。 |
 
 成功時は 0 を返します。
+
+## crafting_transfer
+
+プレイ中のカスタムペイロードハンドラーから呼び出し、開いている作業台へのアイテム移動を予約します。9 個の入力枠とメインインベントリの 36 枠だけを使い、完全な配置ができる場合だけ両方を更新して結果を再計算します。プラグインの応答チャンネルを指定すると、応答の末尾に成功なら 1、失敗なら 0 を付けます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 428 | 1.27 | net | `world_write` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `moves` | `bytes` | 1〜45 組の 3 バイト。移動元 (1〜45)、入力枠 (1〜9)、1 組あたりの正の個数。 |
+| `use_max` | `bool` | 配置できる完全な組を最大数まで配置します。 |
+| `reply` | `str` | 任意のプレイ用応答チャンネル。 |
+| `reply_prefix` | `bytes` | 結果の前に付ける最大 128 バイト。応答チャンネルがなければ空。 |
+
+成功時は 0 を返します。

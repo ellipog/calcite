@@ -277,3 +277,24 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 | `take` | `u64` | Os espaços de que os jogadores podem tirar itens. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## crafting_transfer
+
+Agenda uma transferência atômica para a bancada de trabalho aberta pelo jogador a partir de um manipulador de payload em jogo. Usa apenas os nove espaços de entrada e os 36 espaços do inventário principal. Uma colocação completa atualiza os inventários e recalcula o resultado. Quando há um canal de resposta do plugin, a resposta termina em 1 se aplicada ou 0 se recusada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 428 | 1.27 | net | `world_write` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `moves` | `bytes` | De 1 a 45 trios de bytes: origem (1 a 45), destino (1 a 9) e quantidade positiva por conjunto. |
+| `use_max` | `bool` | Coloca o maior número possível de conjuntos completos. |
+| `reply` | `str` | Canal opcional de resposta na fase de jogo. |
+| `reply_prefix` | `bytes` | Até 128 bytes antes do resultado. Vazio quando não há canal. |
+
+Retorna 0 se a operação for bem-sucedida.

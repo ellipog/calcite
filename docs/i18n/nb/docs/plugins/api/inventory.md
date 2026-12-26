@@ -277,3 +277,24 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 | `take` | `u64` | Plassene spillere kan ta items ut av. |
 
 Returnerer 0 når kallet lykkes.
+
+## crafting_transfer
+
+Legger en atomisk flytting til spillerens åpne arbeidsbenk i kø fra en tilpasset spillmelding. Bare de ni rutene og de 36 hovedplassene i inventaret brukes. Bare en fullført plassering endrer beholdningene og oppdaterer resultatet. Med en svarkanal eid av pluginen legges 1 ved suksess eller 0 ved avslag bakerst i svaret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 428 | 1.27 | net | `world_write` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `moves` | `bytes` | 1 til 45 grupper på tre byte: kildeplass (1 til 45), rute (1 til 9) og positivt antall per sett. |
+| `use_max` | `bool` | Legg inn flest mulige komplette sett. |
+| `reply` | `str` | Valgfri svarkanal i spillfasen. |
+| `reply_prefix` | `bytes` | Opptil 128 byte før resultatet. Tomt uten svarkanal. |
+
+Returnerer 0 når kallet lykkes.

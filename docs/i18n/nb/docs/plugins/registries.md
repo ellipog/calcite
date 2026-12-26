@@ -269,6 +269,12 @@ Serveren styrer `"calcite:item"` i `custom_data`. `registry_register` avviser en
 
 `recipe_register(name, definition)` legger til en oppskrift mens pluginen lastes inn. `definition` er JSON-tekst i samme format som en oppskrift i en datapack, med hele navnet i `type`. Krever `registries`.
 
+En plugin som synkroniserer oppskrifter til klienter med modifikasjoner, kan kalle `recipe_stream` når oppskriftstabellen er klar. Oppgi serializer-ID-ene klienten har annonsert. Kallet koder aktive oppskrifter, inkludert kompatible plugin-deklarasjoner, med vanillas nettverkskodeker. Pluginen velger tidspunkt og kanal for sending. Bruk `recipe_holders_stream` for vanillas oppskriftsholdere.
+
+Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
+
+Egne oppskriftsserialiserere kan ta med et endelig eksempel i oppskriftens JSON som `"calcite:example": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}`. Ytre `type` viser fortsatt til pluginens serialiserer, registrert med `crafting: 1b`. Serveren bruker fortsatt sin live-matcher. Synkroniseringen validerer eksemplet og sender det med opprinnelig oppskrifts-ID i standard shaped- eller shapeless-format. Forfatteren må sørge for at eksemplet stemmer med faktisk crafting. Manglende eller ugyldige eksempler og ingredienser med komponentkrav utelates. `player_only` tas med fordi spillere kan lage oppskriften.
+
 ```calx
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{plugin}

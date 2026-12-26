@@ -50,7 +50,7 @@ Resultat: `u32`. Blockets första tillstånds-id. Resten följer i mixed-radix-o
 
 ## recipe_register
 
-Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Ändringar kräver en omstart av servern. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster.
+Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Ändringar kräver en omstart av servern. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster. Registrera det egna receptet och calcite:example-exemplet med recipe_register efter serialiseraren. Egna recept som läses direkt från datapaket behåller bara typen, så exemplen måste deklareras genom detta API.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -66,3 +66,40 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON i datapaketsformat på upp till 8192 byte. Resultat och ingredienser i rutnätet kan använda inbyggda föremål eller vanilla-baserade föremål som den här pluginen redan har registrerat. I rutnätet matchar `{item, components}` varje angiven komponent i fullt omfång, inklusive föremålets standardvärden. Sådana recept visas inte i receptboken. Resultat och kontroller i rutnätet stöder namn, beskrivning, föremålsmodeller, egen modelldata, `minecraft:potion_contents` och `minecraft:potion_duration_scale` (flyttal 0–64). En brygd kan kombinera en inbyggd grundbrygd med upp till 32 egna effekter (1–1000000 tickar, förstärkare 0–255). Stationers indata använder vanilla-id:n eller icke-tomma listor med id:n. Tillagning och stenhuggning tar ett `ingredient`. Tillagning kräver `cookingtime` (1–32767 tickar). Valfri `experience` ligger mellan 0 och 32767 och måste vara 0 för lägereldar. Bryggning tar objekten `input` och `reagent` med `item` och ett valfritt `potion_contents.potions`-filter för grundbrygder. Varje matchande flaska ger ett `output`-föremål. Smide kräver `base`, godtar valfria `template` och `addition`, och ger ett `result`-föremål. Transmutation tar skilda vanilla-id:n eller listor för `input` och `material`. Den kopierar indatats komponentpatch till ett annat vanilla-`result` utan åsidosättningar. `material_count` är ett fast antal platser från 1 till 8 (standard 1). Bryggning kan också filtrera `potion_contents.effects` med `contains`, `count` och `size`. Varje test kopplar effekt-id:n till valfria intervall för `duration` och `amplifier`, plus booleska `ambient` och `visible`. Varje lista och test godtar 1 till 32 poster. Både `potions` och `effects` måste matcha om de anges. |
 
 Returnerar 0 vid framgång.
+
+## recipe_stream
+
+Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecept, plugindeklarationer och player_only-recept. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i calcite:example genom recipe_register. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger wrong_phase innan recepten är klara.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `serializers` | `str` | Namnrymds-ID:n för de serialiserare som klienten stöder, åtskilda med mellanslag. Högst 32 KiB. |
+| `offset` | `u64` | Första byte att läsa. Varje anrop ger högst 1 MiB. Gå fram med antalet mottagna byte tills resultatet är tomt, med övriga argument och recepttabellen oförändrade. |
+
+Resultat: `bytes`. Antalet grupper som VarInt. Varje grupp innehåller serialiserarens ID, antalet recept som VarInt och sedan varje recepts ID och data enligt vanillas nätverkskodek.
+
+## recipe_holders_stream
+
+Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecept, plugindeklarationer och player_only-recept. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i calcite:example genom recipe_register. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger wrong_phase innan recepten är klara.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `offset` | `u64` | Första byte att läsa. Varje anrop ger högst 1 MiB. Gå fram med antalet mottagna byte tills resultatet är tomt, med övriga argument och recepttabellen oförändrade. |
+
+Resultat: `bytes`. Antal typer och deras register-ID:n som VarInt, följt av antalet recept som VarInt. Varje recept har sin identifierare, serialiserarens register-ID som VarInt och vanillas kodade receptdata.
