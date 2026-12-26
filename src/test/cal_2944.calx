@@ -5,14 +5,18 @@
 ///
 /// - `waiting`: the first save of (2, -1) still waits for the provider as the pillar's placed.
 /// - `saved`: the provider has it by then.
+/// - `refused`: the provider has it by then, and refuses every save of it for a while after (CAL-3369).
+///   It keeps what it had till it takes saves again, and then gets the pillar without another change.
 /// - Each with a provider that takes whole chunks, and one that takes them by section.
 module test.cal_2944
 
 import std.fs.{is_dir, remove_dir_all}
+import std.time.{Instant}
 import storage.store.{WorldId}
 import test.cal_2890.{open_kept, stop}
 import test.storage_refused.{MemoryFactory, Provider}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data}
+import world.pos.{ChunkPos}
 import world.states.{StateCodec}
 
 const END: usize = 2
@@ -23,6 +27,7 @@ const X: i32 = 2
 const FIRST: str = "32 -64"
 const SECOND: str = "32 48"
 const BOTH: str = "32 0"
+const FIRST_POS: ChunkPos = ChunkPos { x: X, z: -1 }
 
 fn told(rig: mut Rig, command: String, want: str) {
     let said = answer(mut rig, command)
@@ -42,7 +47,30 @@ fn decorated(rig: Rig, way: str, want: (bool, bool)) {
     assert(found == want, "{way}: decorated {found.0} and {found.1}, expected {want.0} and {want.1}")
 }
 
-fn later(v: Vanilla, states: StateCodec, saved: bool, by_section: bool, way: str) {
+// Ticks till what the provider has of (2, -1) isn't `was` any more.
+fn saved_again(rig: mut Rig, provider: Provider, was: List<u8>, way: str) {
+    let began = unsafe { Instant.now() }
+    while provider.chunk_bytes(FIRST_POS) == was {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "{way}: the provider never got the later save")
+        rig.tick()
+    }
+}
+
+// Ticks till the provider has refused saves in this column of chunks for a while: some in one go, and
+// some it was asked again.
+fn refused_a_while(rig: mut Rig, provider: Provider, way: str) {
+    let began = unsafe { Instant.now() }
+    var asked: usize = 0
+    while asked < 4 {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "{way}: the provider was asked to save {asked} times")
+        rig.tick()
+        for call in provider.calls() {
+            if call == "save {X}" { asked += 1 }
+        }
+    }
+}
+
+fn later(v: Vanilla, states: StateCodec, saved: bool, refused: bool, by_section: bool, way: str) {
     let folder = "{WORLDS}/cal2944"
     if is_dir(folder) { remove_dir_all(folder)! }
     let provider = Provider.new()
@@ -58,10 +86,22 @@ fn later(v: Vanilla, states: StateCodec, saved: bool, by_section: bool, way: str
     }
     assert(not rig.server.chunk_lifecycle_for_test(END, X, -1).2, "{way}: the chunk is still held")
     if saved { told(mut rig, String("save-all flush"), "Saved the game") }
+    let first = provider.chunk_bytes(FIRST_POS)
+    if refused {
+        assert(not first.is_empty(), "{way}: the provider doesn't have the first save")
+        _ = provider.calls()
+        provider.refuse_all(["save {X}"])
+    }
     told(mut rig, "{IN_END} forceload add {SECOND}", "force loaded")
     rig.settle()
     for _ in 0..5 { rig.tick() }
     decorated(rig, way, (false, true))
+    if refused {
+        refused_a_while(mut rig, provider, way)
+        assert(provider.chunk_bytes(FIRST_POS) == first, "{way}: the provider has a save it refused")
+        provider.refuse([])
+        saved_again(mut rig, provider, first, way)
+    }
     stop(mut rig, way)
 
     rig = opened(v, folder, provider, id, by_section)
@@ -83,8 +123,9 @@ pub fn main() {
     let v = load_vanilla_data()
     let g = v.world.dims[END].gen.copy() ?? panic("the End isn't generated")
     let states = StateCodec.new(g.blocks.copy())
-    for (saved, by_section, way) in [(false, false, "waiting"), (true, false, "saved"), (false, true, "waiting, by section"), (true, true, "saved, by section")] {
-        later(v, states, saved, by_section, way)
+    for (saved, refused, whole, by_section) in [(false, false, "waiting", "waiting, by section"), (true, false, "saved", "saved, by section"), (true, true, "refused", "refused, by section")] {
+        later(v, states, saved, refused, false, whole)
+        later(v, states, saved, refused, true, by_section)
     }
     println("ok")
 }
