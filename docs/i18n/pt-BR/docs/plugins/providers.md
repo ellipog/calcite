@@ -495,6 +495,7 @@ A entrada é o ID `u32` em little-endian e, em seguida, um composto NBT sem nome
 | Campo | Tipo | O que é |
 | --- | --- | --- |
 | `type` | texto | O tipo de receita. |
+| `world` | texto | O ID do mundo em que acontece, como `minecraft:the_nether`. |
 | `inputs` | lista de compostos | Uma pilha de itens salva para cada espaço, sempre com quantidade 1, ou um composto vazio para um espaço vazio. Na ferraria são o molde, a base e a adição. No cozimento há um só item. |
 | `width`, `height` | int | Só na fabricação: o tamanho da grade, sem as linhas e colunas vazias das bordas. |
 | `crafter` | byte | Só na fabricação: 1 se um fabricador pergunta. |
@@ -507,7 +508,7 @@ Não retorne nenhum byte se nenhuma receita corresponder. Caso contrário, retor
 | `result` | composto | Opcional. A pilha de itens que ela faz, com qualquer componente. Sem ele, o que a própria receita faz com esses itens. |
 | `remaining` | lista de compostos | Opcional, só na fabricação: o que sobra em cada espaço, na ordem de `inputs`, ou um composto vazio para nada. Sem ele, cada item deixa o que deixa na vanilla. |
 
-Responda só com base na entrada. O servidor guarda uma resposta até as receitas ou as reivindicações mudarem, e não diz quem fabrica nem onde. Uma fornalha ou uma fogueira pergunta de novo depois de 20 ticks.
+Responda só com base na entrada. O servidor guarda uma resposta por mundo até as receitas ou as reivindicações mudarem, e não diz quem fabrica. Uma fornalha ou uma fogueira pergunta de novo depois de 20 ticks.
 
 Uma receita adicionada com `recipe_add` que tem `calcite:by_claim` verdadeiro só corresponde onde uma reivindicação a nomeia.
 
