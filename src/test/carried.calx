@@ -1,0 +1,220 @@
+/// What the scheduler keeps of a chunk it put away part-way, `Carried`, comes back as it was (CAL-3175):
+/// each block entity with its data, its state and whether it was made, each table in the order it had
+/// and with room for the same keys after, and what was put in and taken out of the chunk's maps. What
+/// NBT's bytes would lose is kept whole. A chunk with a dungeon in it takes a few hundred bytes.
+module test.carried
+
+import nbt.tag.{HIDDEN, Tag, calcite_mark}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import world.chunk.{BlockStates}
+import worldgen.carried.{Carried}
+import worldgen.facts.{Facts}
+import worldgen.region.{BlockEntity, RegionChunk}
+import worldgen.terrain.{air_filled}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn facts() -> Facts {
+    return match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+// A real chest with `fields`.
+fn chest(x: i32, fields: JavaHashMap<String, Tag>) -> BlockEntity {
+    var be = BlockEntity { x: x, y: 40, z: -7, tag: Tag.End, real: true, kind: "minecraft:chest", cached: some(3011u32), fields: fields.copy() }
+    be.rebuild()
+    return be
+}
+
+fn loot() -> JavaHashMap<String, Tag> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("LootTable", Tag.Str("minecraft:chests/simple_dungeon"))
+    fields.insert("LootTableSeed", Tag.Long(-8211773906254190273))
+    return fields
+}
+
+// `tag` as its bytes, which go over its keys in its own order.
+fn bytes_of(tag: Tag) -> List<u8> {
+    var out = List<u8>()
+    tag.write_payload(mut out)
+    return out
+}
+
+fn same_tag(got: Tag, want: Tag, what: String) {
+    if got != want or bytes_of(got) != bytes_of(want) { panic("{what} came back different") }
+}
+
+fn same(got: BlockEntity, want: BlockEntity, what: String) {
+    if got.x != want.x or got.y != want.y or got.z != want.z { panic("{what}: another place") }
+    if got.real != want.real or got.packed != want.packed or got.plain_dummy != want.plain_dummy { panic("{what}: other marks") }
+    if got.cached != want.cached or got.kind != want.kind { panic("{what}: another state or type") }
+    same_tag(got.tag, want.tag, "{what}, its data")
+    same_tag(Tag.Compound(got.fields.copy()), Tag.Compound(want.fields.copy()), "{what}, its fields")
+    same_tag(Tag.Compound(got.components.copy()), Tag.Compound(want.components.copy()), "{what}, its components")
+    // The keys it's given later go to the same places.
+    var later = got.fields.copy()
+    var wanted = want.fields.copy()
+    for key in ["LootTable", "LootTableSeed", "SpawnData", "Q", "A", "bees"] {
+        later.insert(String(key), Tag.Byte(1))
+        wanted.insert(String(key), Tag.Byte(1))
+    }
+    same_tag(Tag.Compound(later), Tag.Compound(wanted), "{what}, given more")
+    let Tag.Compound(got_data) = got.tag.copy() else return
+    let Tag.Compound(want_data) = want.tag.copy() else return
+    var later_data = got_data
+    var wanted_data = want_data
+    later_data.insert("keepPacked", Tag.Byte(1))
+    wanted_data.insert("keepPacked", Tag.Byte(1))
+    same_tag(Tag.Compound(later_data), Tag.Compound(wanted_data), "{what}, its data given more")
+}
+
+// Keeps a chunk with `block_entities` and gives it to a fresh one. Returns how many bytes it took and
+// how many of them were kept whole.
+fn round(f: Facts, block_entities: List<BlockEntity>, what: str) -> (usize, usize) {
+    var made = RegionChunk.of(f, air_filled(-64, 384))
+    made.block_entities = block_entities.copy()
+    made.map_log = [(1, -60, 3, true), (-30000000, 319, 29999999, false)]
+    made.pending_log = [(4, 5, 6, true), (4, 5, 6, false), (7, 8, 9, true)]
+    let kept = Carried.of(made) ?? panic("{what}: nothing was kept")
+    var back = RegionChunk.of(f, air_filled(-64, 384))
+    kept.give(mut back)
+    if back.block_entities.len() != block_entities.len() { panic("{what}: got {back.block_entities.len()} block entities") }
+    for i in 0..block_entities.len() { same(back.block_entities[i], block_entities[i], "{what} {i}") }
+    if back.map_log != made.map_log or back.pending_log != made.pending_log { panic("{what}: other logs") }
+    return kept.size()
+}
+
+fn in_bytes(f: Facts, be: BlockEntity, what: str) {
+    let (_, whole) = round(f, [be.copy()], what)
+    if whole != 0 { panic("{what} was kept whole") }
+}
+
+fn kept_whole(f: Facts, be: BlockEntity, what: str) {
+    let (_, whole) = round(f, [be.copy()], what)
+    if whole != 1 { panic("{what} wasn't kept whole") }
+}
+
+fn all_kinds(f: Facts) {
+    in_bytes(f, BlockEntity.marker(-1, -64, 15), "a marker")
+    in_bytes(f, chest(1, JavaHashMap<String, Tag>()), "an empty chest")
+    in_bytes(f, chest(2, loot()), "a chest with loot")
+
+    // Its data has 13 keys, five of them made from the rest of it.
+    var spawner = JavaHashMap<String, Tag>()
+    for key in ["Delay", "MaxNearbyEntities", "MaxSpawnDelay", "MinSpawnDelay", "RequiredPlayerRange", "SpawnCount", "SpawnData", "SpawnRange"] { spawner.insert(String(key), Tag.Short(4)) }
+    in_bytes(f, chest(8, spawner), "a spawner")
+
+    var named = chest(3, loot())
+    named.components.insert("minecraft:custom_name", Tag.Str("Kiste æøå"))
+    named.rebuild()
+    in_bytes(f, named, "one with components")
+
+    var stateless = chest(4, loot())
+    stateless.cached = none
+    in_bytes(f, stateless, "one with no state")
+
+    // One a save held, its data as it was saved and not what `rebuild` would make.
+    var held = BlockEntity { x: 5, y: 6, z: 7, tag: Tag.Compound(loot()), real: false, packed: true, kind: "minecraft:barrel" }
+    in_bytes(f, held, "one waiting")
+    held.real = true
+    in_bytes(f, held, "one whose data isn't made of the rest")
+}
+
+fn bytes_would_lose(f: Facts) {
+    // Thirteen keys take 32 bins, and the table keeps them with one key left.
+    var many = JavaHashMap<String, Tag>()
+    for i in 0..13 { many.insert("key {i}", Tag.Int(i)) }
+    kept_whole(f, chest(1, many), "one with 13 keys")
+    for i in 1..13 { _ = many.remove("key {i}") }
+    kept_whole(f, chest(2, many), "one that had 13 keys")
+
+    var marked = loot()
+    marked.insert(String(HIDDEN), calcite_mark(Tag.Int(1)))
+    kept_whole(f, chest(3, marked), "one with what Calcite keeps")
+
+    var zero = loot()
+    zero.insert("speed", Tag.Double(-0.0))
+    kept_whole(f, chest(4, zero), "one with a negative zero")
+
+    // A table that keeps the order its keys went in.
+    var ordered = JavaHashMap<String, Tag>()
+    ordered.keep_order()
+    for key in ["minecraft:lock", "minecraft:custom_name", "minecraft:container"] { ordered.insert(String(key), Tag.Byte(1)) }
+    var in_order = chest(9, loot())
+    in_order.components = ordered
+    in_order.rebuild()
+    kept_whole(f, in_order, "one that keeps an order")
+
+    // A datapack's rule can put a `null` in a spawner's data, which NBT has no bytes for in a list.
+    var null_in = loot()
+    null_in.insert("id", Tag.Str("minecraft:zombie"))
+    null_in.insert("x", Tag.List([Tag.End, Tag.List([Tag.Int(1)])]))
+    kept_whole(f, chest(6, null_in), "one with a null")
+
+    // Each of a mixed list's lists is written in a compound of its own, so it's deeper in bytes than it is.
+    var nested = Tag.Int(1)
+    for _ in 0..300 { nested = Tag.List([Tag.Int(1), nested]) }
+    var deep_lists = loot()
+    deep_lists.insert("x", nested)
+    kept_whole(f, chest(7, deep_lists), "one nested too deep to read")
+
+    // One that waits is given a key in its data as it's saved, so that has to have its room too.
+    kept_whole(f, BlockEntity { x: 8, y: 6, z: 7, tag: Tag.Compound(many), real: false, packed: true, kind: "minecraft:barrel" }, "one waiting that had 13 keys")
+
+    // A NaN never equals itself, so only that it's kept whole is looked at.
+    var deep = JavaHashMap<String, Tag>()
+    deep.insert("speed", Tag.Float(f32.from_bits(0x7fc00001)))
+    var nan = loot()
+    nan.insert("SpawnData", Tag.List([Tag.Compound(deep)]))
+    var made = RegionChunk.of(f, air_filled(-64, 384))
+    made.block_entities = [chest(5, nan)]
+    let kept = Carried.of(made) ?? panic("nothing was kept")
+    let (_, whole) = kept.size()
+    if whole != 1 { panic("one with a NaN wasn't kept whole") }
+}
+
+// Those kept whole come back in their places between the ones in bytes.
+fn mixed(f: Facts) {
+    var zero = loot()
+    zero.insert("speed", Tag.Double(-0.0))
+    let (_, whole) = round(f, [chest(1, zero), BlockEntity.marker(2, 3, 4), chest(5, loot()), chest(6, zero), BlockEntity.marker(7, 8, 9)], "some of each")
+    if whole != 2 { panic("{whole} kept whole, not 2") }
+}
+
+fn small(f: Facts) {
+    var dungeon: List<BlockEntity> = [chest(1, loot()), chest(2, loot())]
+    for i in 0..20 { dungeon.push(BlockEntity.marker(i, 12, 3)) }
+    let (bytes, whole) = round(f, dungeon, "a dungeon")
+    if whole != 0 or bytes > 700 { panic("a dungeon took {bytes} bytes, with {whole} kept whole") }
+}
+
+fn none_to_keep(f: Facts) {
+    if Carried.of(RegionChunk.of(f, air_filled(-64, 384))) != none { panic("a chunk with none was kept") }
+}
+
+pub fn main() {
+    let f = facts()
+    all_kinds(f)
+    bytes_would_lose(f)
+    mixed(f)
+    small(f)
+    none_to_keep(f)
+    println("ok")
+}

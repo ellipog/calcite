@@ -1,11 +1,11 @@
 ---
 title: Complementos de ejemplo
-description: Hogares, Filtro de chat, Solicitudes de teletransporte, Corazón de zombi y Suministros aéreos compilan con el SDK de plugins.
+description: Hogares, Filtro de chat, Solicitudes de teletransporte, Corazón de zombi, Suministros aéreos y Keeper compilan con el SDK de plugins.
 ---
 
 # Complementos de ejemplo
 
-Estos cinco plugins se compilan como bibliotecas nativas o como WebAssembly con el SDK de plugins. Calcite prueba ambas versiones en un servidor de pruebas. La [API del host para plugins](../api/HOST_API.md) y sus guías explican los atributos y las llamadas que usan.
+Estos seis plugins se compilan como bibliotecas nativas o como WebAssembly con el SDK de plugins. Calcite prueba ambas versiones en un servidor de pruebas. La [API del host para plugins](../api/HOST_API.md) y sus guías explican los atributos y las llamadas que usan.
 
 | Complemento | Qué pone a prueba | Archivo |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ Estos cinco plugins se compilan como bibliotecas nativas o como WebAssembly con 
 | Corazón de zombi (botín de mob personalizado) | Eventos de entidades y botín, creación de un objeto | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
 | Solicitudes de teletransporte (teletransporte entre regiones) | Mensajes entre instancias de región, traspaso de un jugador a otra región | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
 | Suministros aéreos (evento temporal del mundo) | Planificador, instancia global, difusión a todas las regiones | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
+| Keeper (protección, registro y edición) | Zonas protegidas, registro de cambios, ediciones del mundo en cola y cómo deshacerlas | [`keeper/keeper.calx`](../../../../../plugins/samples/keeper/keeper.calx) |
 
 Por defecto, un plugin recibe las capacidades que solicita su manifiesto. Cuando un ejemplo de abajo necesita una concesión, es solo con `require-trusted-plugins=true`. Consulta [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md).
 
@@ -30,6 +31,10 @@ Filtro de chat usa [`chatfilter/chatfilter.toml`](../../../../../plugins/samples
 Corazón de zombi añade un objeto comestible, hecho con tinte rojo, al botín de los zombis abatidos por jugadores. Saqueo en el arma que se empuñaba al morir el zombi aumenta la probabilidad. Desde `zombieheart/`, ejecuta `calx build --plugin zombieheart.calx` o `calx build --target wasm32 zombieheart.calx`, y luego instala el binario junto a [`zombieheart.toml`](../../../../../plugins/samples/zombieheart/zombieheart.toml). Necesita una concesión de `registries`. Configura `chance`, `looting_bonus` y `heal` en `plugins/zombieheart/config.toml`.
 
 Suministros aéreos coloca cofres con botín cerca de jugadores conectados y retira los que caducan sin abrirse. Desde `supplydrop/`, ejecuta `calx build --plugin supplydrop.calx` o `calx build --target wasm32 supplydrop.calx`. [Empaqueta el binario](../../docs/plugins/packaging.md) con [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) como `plugin.toml`. Incluye el directorio `data/` del ejemplo en un paquete nativo, o cópialo a `plugins/supplydrop/data/` para cualquiera de las dos versiones. Con `require-trusted-plugins=true`, el `data/` propio de un paquete solo se carga si el plugin está en `trusted-plugins`. Configura `every` y `lifetime` en ticks, `min_players`, `radius` en bloques y `loot` en `plugins/supplydrop/config.toml`. Si la columna elegida no está disponible, el suministro prueba con la del jugador. Un cofre caducado espera hasta que haya un jugador en una región que pueda editarlo.
+
+## Keeper {#keeper}
+
+Keeper protege una zona rectangular con `world_guards_set`. Con `world_changes_watch` y `world_changes_read`, anota en el registro del servidor cada cambio de bloque de ese mundo, incluido el contenido de los contenedores y las entidades de bloque. Pone en cola una edición de un bloque con `world_edit`. El comando `/keeper undo` usa los registros de deshacer para revertirla. Desde `keeper/`, ejecuta `calx build --plugin keeper.calx` o `calx build --target wasm32 keeper.calx`, instala el binario junto a [`keeper.toml`](../../../../../plugins/samples/keeper/keeper.toml) y define la zona en `plugins/keeper/config.toml`. Si usas `require-trusted-plugins=true`, concede `action_audit` y `world_write` en la sección `[plugins.keeper]` de `plugins/capabilities.toml`. Los comandos usan `keeper.admin`. Consulta [`keeper/README.md`](../../../../../plugins/samples/keeper/README.md) para ver la zona, el formato del registro y las acciones que la protección permite o bloquea.
 
 ## Pack links {#pack-links}
 

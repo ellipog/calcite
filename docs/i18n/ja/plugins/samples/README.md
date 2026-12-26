@@ -1,11 +1,11 @@
 ---
 title: サンプルアドオン
-description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓、救援物資はプラグイン SDK でビルドできます。
+description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓、救援物資、Keeper はプラグイン SDK でビルドできます。
 ---
 
 # サンプルアドオン
 
-これらの 5 つのプラグインは、プラグイン SDK を使ってネイティブライブラリまたは WebAssembly としてビルドできます。Calcite は両方のビルドをテストサーバーでテストします。使われている属性と呼び出しは、[プラグインのホスト API](../api/HOST_API.md) とそのガイドで説明しています。
+これらの 6 つのプラグインは、プラグイン SDK を使ってネイティブライブラリまたは WebAssembly としてビルドできます。Calcite は両方のビルドをテストサーバーでテストします。使われている属性と呼び出しは、[プラグインのホスト API](../api/HOST_API.md) とそのガイドで説明しています。
 
 | アドオン | 検証する要素 | ファイル |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 | ゾンビの心臓 (カスタムモブドロップ) | エンティティとドロップのイベント、カスタムアイテムの作成 | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
 | テレポートリクエスト (リージョン間テレポート) | リージョンインスタンス間のメッセージ送信、プレイヤーの別リージョンへの引き渡し | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
 | 救援物資 (時間経過のワールドイベント) | スケジューラ、グローバルインスタンス、全リージョンへのブロードキャスト | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
+| Keeper（保護、記録、編集） | 保護範囲、変更履歴、ワールド編集のキューと取り消し | [`keeper/keeper.calx`](../../../../../plugins/samples/keeper/keeper.calx) |
 
 デフォルトでは、プラグインはマニフェストで要求した権限を得ます。以下のサンプルで権限の付与が必要と書かれているのは、`require-trusted-plugins=true` の場合だけです。[権限と予算](../../docs/plugins/capabilities-and-budgets.md)を参照してください。
 
@@ -30,6 +31,10 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 ゾンビの心臓は、プレイヤーが倒したゾンビのドロップに食べられるアイテムを追加します。ゾンビが死んだ時点でプレイヤーが持っていた武器のドロップ増加で確率が上がります。`zombieheart/` で `calx build --plugin zombieheart.calx` または `calx build --target wasm32 zombieheart.calx` を実行します。バイナリを [`zombieheart.toml`](../../../../../plugins/samples/zombieheart/zombieheart.toml) と同じ場所に置きます。`registries` の付与が必要です。`plugins/zombieheart/config.toml` で `chance`、`looting_bonus`、`heal` を設定できます。
 
 救援物資はオンラインのプレイヤーの近くに戦利品入りのチェストを置き、開けられずに期限切れになったチェストを撤去します。`supplydrop/` で `calx build --plugin supplydrop.calx` または `calx build --target wasm32 supplydrop.calx` を実行します。[`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) を `plugin.toml` として[ビルドをパッケージ化](../../docs/plugins/packaging.md)します。付属の `data/` ディレクトリはネイティブバンドルに含めるか、どちらの実行方式でも使える `plugins/supplydrop/data/` にコピーします。`require-trusted-plugins=true` では、バンドル自身の `data/` は、プラグインが `trusted-plugins` にある場合にだけ読み込まれます。`plugins/supplydrop/config.toml` で、`every` と `lifetime`（ティック単位）、`min_players`、`radius`（ブロック単位）、`loot` を設定します。選ばれた列が使えない場合は、プレイヤーのいる列を試します。期限切れのチェストは、それを編集できるリージョンにプレイヤーが入るまで待ってから撤去されます。
+
+## Keeper {#keeper}
+
+Keeper は `world_guards_set` で設定した直方体の範囲を 1 つ保護します。`world_changes_watch` と `world_changes_read` を使い、そのワールドのブロックの変更をすべて、コンテナやブロックエンティティの内容も含めてサーバーログに記録します。`world_edit` で 1 ブロックの編集をキューに入れ、`/keeper undo` で取り消し用の記録を使って元に戻します。`keeper/` で `calx build --plugin keeper.calx` または `calx build --target wasm32 keeper.calx` を実行し、バイナリを [`keeper.toml`](../../../../../plugins/samples/keeper/keeper.toml) と同じ場所にインストールして、`plugins/keeper/config.toml` で範囲を指定します。`require-trusted-plugins=true` の場合は、`plugins/capabilities.toml` の `[plugins.keeper]` で `action_audit` と `world_write` を許可します。コマンドは `keeper.admin` を使用します。保護範囲、ログの書式、保護によって拒否される操作と許可される操作については [`keeper/README.md`](../../../../../plugins/samples/keeper/README.md) を参照してください。
 
 ## Pack links {#pack-links}
 

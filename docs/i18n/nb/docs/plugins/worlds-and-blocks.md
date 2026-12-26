@@ -196,7 +196,7 @@ Kallene som endrer dem, kjører i den globale instansen på en hvilken som helst
 | `world_set_pvp(world, enabled)` | Om spillere kan skade hverandre der. | `stale_handle`. |
 | `world_set_spawning(world, enabled)` | Om mobs spawner der. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 for peaceful, 1 for easy, 2 for normal eller 3 for hard. | `bad_argument` for et annet tall. |
-| `world_set_time(world, ticks)` | Stiller standardklokken til verdenen. | `bad_argument` for et negativt antall tick. `unsupported` for en verden uten klokke. |
+| `world_set_time(world, ticks)` | Stiller standardklokken til verdenen. Fra da av har verdenen sin egen tid, som `/time` kjørt i den også flytter. | `bad_argument` for et negativt antall tick. `unsupported` for en verden uten klokke. |
 | `world_set_weather(world, weather, ticks)` | 0 for klart vær, 1 for regn eller 2 for torden, så lenge som `ticks` angir. Utløser `"weather_change"`. | `bad_argument` for et annet tall eller en varighet under 1. `unsupported` for en verden uten vær. |
 
 ## Sjekk et sted før du teleporterer noen {#looking-at-a-place-before-a-teleport}

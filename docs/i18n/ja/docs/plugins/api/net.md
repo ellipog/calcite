@@ -646,7 +646,7 @@ int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t
 
 ## channel_close
 
-プラグインが `channel_open` で開いたチャンネルを手放します。どのプラグインも開いていなくなると、クライアントに知らせます。開いていないチャンネルでは何も変わりません。
+プラグインが `channel_open` で開いたチャンネルを手放します。どのプラグインも開いていなくなると、クライアントに知らせます。ただし、`channel_open_quietly` と `at_join` で開いているプラグインがあれば知らせません。`channel_open_quietly` で開いたチャンネルも手放し、その場合はどのクライアントにも知らせません。開いていないチャンネルでは何も変わりません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -684,7 +684,7 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 
 ## connection_go_on
 
-このプラグインが `connection_configured` から待たせている接続を、次のティックの始まりに解放します。ほかに待たせているプラグインがなければ、クライアントは先へ進みます。このプラグインが待たせていない接続には何もしません。
+このプラグインが `connection_configured` または `login_profile` から待たせている接続を、次のティックの始まりに解放します。ほかに待たせているプラグインがなければ、クライアントは先へ進みます。`login_profile` の後は、待たせたハンドラーがもう一度イベントを受け取ります。このプラグインが待たせていない接続には何もしません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -737,3 +737,22 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 | `connection` | [`handle:connection`](README.md#handles) | 接続。 |
 
 結果: `bytes`. compound の無名バイナリ NBT リスト。
+
+## channel_open_quietly
+
+`channel_open` と同じようにチャンネルを開きますが、クライアントへの知らせ方は Paper と同じです。開いたときも閉じたときも、誰にも知らせません。`at_join` を付けると、各クライアントに参加時に知らせます。設定中はブランドの直後、プレイ中はログインの直後に、それぞれ `minecraft:register` を 1 つ送ります。Paper は、プラグインが受信するチャンネルについてこうします。付けなければ、プラグインが送信だけに使うチャンネルと同じく、どのクライアントにも知らせません。どちらの関数で開いたものでも、プラグインがすでに開いているチャンネルに対して呼び出すと、クライアントへの知らせ方が変わります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `channel` | `str` | チャンネルの ID。 |
+| `at_join` | `bool` | 参加するクライアントに知らせるかどうか。 |
+
+成功時は 0 を返します。

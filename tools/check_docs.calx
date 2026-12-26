@@ -28,9 +28,10 @@ module tools.check_docs
 // What a page states has to be what the source has: vanilla's settings and the defaults of
 // Calcite's, Calcite's commands and the levels they need, how many capabilities there are, the
 // fields of each plugin event and whether it can be cancelled, the versions in `values`, and the
-// commits the recorded benchmarks are of. The website's texts about the settings give the numbers
-// the English comments in config.calx do. The plugin store knows every capability the server does,
-// and the schema of a directory entry those the directory puts in `capabilities`.
+// commits the recorded benchmarks are of, with the numbers of the tables in `bench_tables`. The
+// console page's translations give the same levels. The website's texts about the settings give the
+// numbers the English comments in config.calx do. The plugin store knows every capability the
+// server does, and the schema of a directory entry those the directory puts in `capabilities`.
 //
 // A translated page has the same headings, table rows, list items, code blocks and paragraphs as
 // the English one, and its tables start their rows with the same code. check_i18n.calx sees to it
@@ -46,6 +47,7 @@ import std.cli.{cli}
 import std.env.{variable}
 import std.fs.{FsError, append_text, copy, exists, make_dir_all, read_text, remove_dir_all, remove_file, rename, temp_dir, write_text}
 import std.json.{Json, parse as json_parse}
+import std.panic.{Panic, isolate}
 import std.path
 import std.process.{Command, exit}
 import std.regex.{Regex}
@@ -1645,9 +1647,12 @@ fn check_command_table(p: Page, commands: List<(String, String)>, code: String, 
 }
 
 /// Holds the sentence that says which level each of the commands needs against the tree: "`tps` and
-/// `mspt` need permission level 2, `profile` level 3", or "level 2 for `tps` and `mspt`".
-pub fn check_command_levels(lines: List<Line>, commands: List<(String, String)>, out: mut List<Problem>) {
-    var part = regex(#"`([a-z][a-z-]*)`|level (\d)"#)
+/// `mspt` need permission level 2, `profile` level 3", or "level 2 for `tps` and `mspt`". In a
+/// translation any digit that stands alone is a level, and one that leaves a command out may still
+/// say it in other words, so that's only a warning.
+pub fn check_command_levels(file: String, lines: List<Line>, commands: List<(String, String)>, out: mut List<Problem>) {
+    let ours = file == CONSOLE_PAGE
+    var part = regex(if ours { #"`([a-z][a-z-]*)`|level (\d)"# } else { #"`([a-z][a-z-]*)`|`[^`]*`|(\d[\d.,]*)"# })
     var n: usize = 0
     for l in lines {
         n += 1
@@ -1667,8 +1672,13 @@ pub fn check_command_levels(lines: List<Line>, commands: List<(String, String)>,
                 }
                 continue
             }
+            let digit = (caps.get(2) ?? String()).trim_suffix(",").trim_suffix(".").copy()
+            // Other code, or a number such as a version.
+            if digit.len() != 1 {
+                continue
+            }
             level_first = level_first or (level.is_empty() and waiting.is_empty())
-            level = caps.get(2) ?? String()
+            level = digit
             for w in waiting {
                 levels.insert(w.copy(), level.copy())
             }
@@ -1693,14 +1703,14 @@ pub fn check_command_levels(lines: List<Line>, commands: List<(String, String)>,
             }
             let said = held(levels, name.copy())
             if said.is_empty() {
-                out.push(Problem { file: String(CONSOLE_PAGE), line: n, text: "doesn't say `{name}` needs permission level {needs}. Add it" })
+                out.push(Problem { file: file.copy(), line: n, text: "doesn't say `{name}` needs permission level {needs}. Add it", weight: if ours { Weight.Fails } else { Weight.Look } })
             } else if said != needs {
-                out.push(Problem { file: String(CONSOLE_PAGE), line: n, text: "says `{name}` needs permission level {said}, and it's {needs} in {COMMANDS}. Change it" })
+                out.push(Problem { file: file.copy(), line: n, text: "says `{name}` needs permission level {said}, and it's {needs} in {COMMANDS}. Change it" })
             }
         }
         return
     }
-    out.push(Problem { file: String(CONSOLE_PAGE), line: 1, text: "has no sentence giving most of Calcite's own commands a \"level 2\" and so on, for the docs check to read. {POINT_IT}", weight: Weight.Lost })
+    out.push(Problem { file: file.copy(), line: 1, text: "has no sentence giving most of Calcite's own commands a \"level 2\" and so on, for the docs check to read. {POINT_IT}", weight: Weight.Lost })
 }
 
 fn check_command_list(p: Page, commands: List<(String, String)>, code: String, re: mut Patterns, out: mut List<Problem>) {
@@ -2200,6 +2210,147 @@ fn check_recorded(repo: String, p: Page, tree: Tree, out: mut List<Problem>) {
     }
 }
 
+/// A table on the benchmark page whose numbers are recorded: its header, and where each column
+/// after the first and each row are in the files. A column's place is a file and a path
+/// in it, where `#` is the run with as many threads as the row's label says.
+struct BenchTable {
+    head: List<str>
+    columns: List<(str, str)>
+    /// What each row's label means, or none where every label is a number of threads.
+    rows: List<(str, str)>
+}
+
+fn bench_tables() -> List<BenchTable> {
+    return [
+        BenchTable {
+            head: ["Measure", "Windows 11", "Linux"],
+            columns: [("bots-windows", "/medians"), ("bots-linux", "/medians")],
+            rows: [
+                ("MSPT, mean", "/mspt_mean"), ("MSPT, p99", "/mspt_p99"), ("MSPT, max", "/mspt_max"), ("TPS", "/tps"),
+                ("MSPT while joining, mean", "/joining_mspt_mean"), ("MSPT while joining, max", "/joining_mspt_max"),
+                ("Join to all chunks, median", "/join_ms_median"), ("Join to all chunks, max", "/join_ms_max"), ("CPU time", "/cpu_seconds"),
+                ("Peak memory", "/peak_memory_mib"), ("Chunks sent", "/chunks_sent"), ("Bytes to the bots", "/mib_received"),
+            ],
+        },
+        BenchTable {
+            head: ["Threads", "Calcite", "C2ME", "Paper", "Vanilla", "Calcite CPU"],
+            columns: [
+                ("terralith-linux", "/runs/#/chunks_per_second"), ("others-linux", "/servers/c2me/runs/#/chunks_per_second"),
+                ("others-linux", "/servers/paper/runs/#/chunks_per_second"), ("others-linux", "/servers/vanilla/runs/#/chunks_per_second"),
+                ("terralith-linux", "/runs/#/cpu_seconds"),
+            ],
+            rows: [],
+        },
+        BenchTable {
+            head: ["Threads", "Calcite", "Pumpkin", "C2ME", "Paper", "Vanilla", "Calcite CPU", "Pumpkin CPU"],
+            columns: [
+                ("worldgen-linux", "/runs/#/chunks_per_second"), ("pumpkin-worldgen-linux", "/runs/#/chunks_per_second"),
+                ("others-worldgen-linux", "/servers/c2me/runs/#/chunks_per_second"), ("others-worldgen-linux", "/servers/paper/runs/#/chunks_per_second"),
+                ("others-worldgen-linux", "/servers/vanilla/runs/#/chunks_per_second"), ("worldgen-linux", "/runs/#/cpu_seconds"),
+                ("pumpkin-worldgen-linux", "/runs/#/cpu_seconds"),
+            ],
+            rows: [],
+        },
+        BenchTable {
+            head: ["", "25×", "100×"],
+            columns: [("client-linux", "/runs/0"), ("client-linux", "/runs/1")],
+            rows: [
+                ("Join: the client had 95% of its 3,725 chunks", "/join/client_had_95_s"), ("Join: the client had all of them", "/join/client_had_all_s"),
+                ("Flight speed", "/flight/blocks_a_second"), ("Chunks sent a second while flying", "/flight/chunks_a_second"),
+                ("The view the client had, mean", "/flight/had_of_view/0"), ("The view the client had, least", "/flight/had_of_view/1"),
+                ("The nearest chunk it didn't have, median", "/flight/nearest_missing/0"), ("MSPT while flying, mean", "/ticks/mspt_mean"),
+                ("MSPT while flying, p99", "/ticks/mspt_p99"), ("MSPT while flying, max", "/ticks/mspt_max"), ("Memory, idle", "/memory_mib/idle"),
+                ("Memory, a still view-32 player", "/memory_mib/joined"), ("Memory, at the most", "/memory_mib/peak"),
+            ],
+        },
+    ]
+}
+
+/// Whether a cell's number is `real` rounded to as many decimals as the cell has. A half may go
+/// either way. None if the cell has no number.
+pub fn rounds_to(cell: String, real: f64) -> bool? {
+    var number = regex(#"\d[\d,]*(?:\.(\d+))?"#)
+    let caps = number.captures(cell) else return none
+    let said = f64.parse((caps.get(0) ?? String()).replace(",", "")) else return none
+    var half = 0.5
+    for _ in 0..(caps.get(1) ?? String()).len() {
+        half /= 10.0
+    }
+    return some((said - real).abs() <= half * 1.000001)
+}
+
+/// The number at `at` in a result, where `#` is the run with `threads` threads.
+fn recorded_at(doc: Json, at: String, threads: String) -> f64? {
+    let (list, rest) = at.split_once("/#") else return doc.pointer(at)?.as_f64()
+    let runs = doc.pointer(list) else return none
+    for i in 0..runs.len() {
+        let run = runs.at(i) else continue
+        if run.get(String("threads"))?.as_i64() == i64.parse(threads) {
+            return run.pointer(rest)?.as_f64()
+        }
+    }
+    return none
+}
+
+/// Whether `known` may be the table at `line`: the text between it and the table above links one of
+/// its results, or none at all. Two tables with the same header may be of different results.
+fn is_of(known: BenchTable, lines: List<Line>, line: usize) -> bool {
+    var link = regex(#"\]\(results/([\w-]+)\.json\)"#)
+    var linked: List<String> = []
+    var i = line - 1
+    while i > 0 and not lines[i - 1].text.trim().starts_with("|") and not lines[i - 1].text.starts_with("#") {
+        i -= 1
+        for caps in link.captures_all(lines[i].text.copy()) {
+            linked.push(caps.get(1) ?? String())
+        }
+    }
+    return linked.is_empty() or known.columns.any(|c| linked.any(|l| l == c.0))
+}
+
+/// The numbers in the benchmark page's tables are the ones in the results they were recorded in.
+pub fn check_bench_numbers(lines: List<Line>, result: Fn(String) -> Json?, out: mut List<Problem>) {
+    let there = tables(lines.copy())
+    let page = String(BENCH_PAGE)
+    for known in bench_tables() {
+        let name = known.head.join(" | ")
+        var found = false
+        for t in there {
+            if t.head.join(" | ") != name or not is_of(known, lines, t.line) {
+                continue
+            }
+            found = true
+            for (line, cells) in t.rows {
+                var row = String()
+                for (label, at) in known.rows {
+                    if label == cells[0] {
+                        row = String(at)
+                    }
+                }
+                if row.is_empty() and (not known.rows.is_empty() or i64.parse(cells[0]) == none) {
+                    out.push(Problem { file: page.copy(), line: line, text: "has a row \"{cells[0]}\" the docs check doesn't know. Add it to bench_tables in tools/check_docs.calx", weight: Weight.Lost })
+                    continue
+                }
+                for i in 0..known.columns.len().min(cells.len() - 1) {
+                    let (stem, column) = known.columns[i]
+                    let file = "bench/results/{stem}.json"
+                    // A result that's gone is a broken link on the page.
+                    let doc = result(file.copy()) else continue
+                    let real = recorded_at(doc, "{column}{row}", cells[0].copy()) else {
+                        out.push(Problem { file: page.copy(), line: line, text: "gives {cells[i + 1]} for {known.head[i + 1]}, and `{file}` has nothing at {column}{row} for the docs check to read. {POINT_IT}", weight: Weight.Lost })
+                        continue
+                    }
+                    if rounds_to(cells[i + 1].copy(), real) == some(false) {
+                        out.push(Problem { file: page.copy(), line: line, text: "gives {cells[i + 1]} for {known.head[i + 1]} in the row \"{cells[0]}\", and `{file}` has {real}. Bring the page level with the file" })
+                    }
+                }
+            }
+        }
+        if not found {
+            out.push(Problem { file: page.copy(), line: 1, text: "has no table headed \"{name}\" for the docs check to read. {POINT_IT}", weight: Weight.Lost })
+        }
+    }
+}
+
 /// One value a page states and the file it comes from.
 pub struct Value {
     /// Where it's stated, and the pattern whose group is the value. A translation has it too.
@@ -2357,11 +2508,19 @@ fn check_facts(repo: String, pages: List<Page>, paths: List<String>, tree: Tree,
         }
         if p.file == BENCH_PAGE {
             check_recorded(repo.copy(), p, tree, mut out)
+            check_bench_numbers(p.lines.copy(), |f| {
+                match json_parse(text_of(repo.copy(), f, tree)) {
+                    ok(doc) => some(doc),
+                    err(_) => none,
+                }
+            }, mut out)
         } else if p.file == SETTINGS_PAGE and not vanilla.is_empty() {
             check_settings_table(p, vanilla, properties.copy(), mut out)
         } else if p.file == CONSOLE_PAGE and not commands.is_empty() {
             check_command_table(p, commands, code.copy(), mut re, mut out)
-            check_command_levels(p.lines.copy(), commands, mut out)
+            check_command_levels(p.file.copy(), p.lines.copy(), commands, mut out)
+        } else if from == CONSOLE_PAGE and not commands.is_empty() {
+            check_command_levels(p.file.copy(), p.lines.copy(), commands, mut out)
         } else if p.file == OWN_COMMANDS_PAGE and not commands.is_empty() {
             check_command_list(p, commands, code.copy(), mut re, mut out)
         }
@@ -2613,6 +2772,29 @@ fn copy_to(from: String, to: String) ! FsError {
     try copy(from, to)
 }
 
+/// Runs `reading` on the worktree at `dir` and removes the worktree, which a panic while it's read
+/// waits for.
+fn read_and_remove<T, F: Fn(String) -> T>(repo: String, dir: String, reading: F) -> T ! Panic {
+    let result = match isolate(|| reading(dir)) {
+        ok(r) => some(r),
+        err(e) => {
+            remove_worktree(repo, dir)
+            fail e
+        },
+    }
+    remove_worktree(repo, dir)
+    return result!
+}
+
+fn remove_worktree(repo: String, dir: String) {
+    _ = git(repo, ["worktree", "remove", "--force", dir.copy()])
+    if exists(dir.copy()) {
+        if let err(e) = remove_dir_all(dir.copy()) {
+            eprintln("check_docs: can't remove '{dir}': {e}")
+        }
+    }
+}
+
 /// What was wrong with the repository at `base`, checked in a worktree of its own, and which of the
 /// names `now` misses its source defined. A source file renamed since is there by its new name too,
 /// where this version looks for it, and what's wrong on a renamed page is given by the page's new
@@ -2633,20 +2815,17 @@ fn problems_at(repo: String, base: String, moved: List<(String, String)>, now: L
             eprintln("check_docs: can't copy '{from}' to '{to}' to compare: {e}")
         }
     }
-    var found = check_repo(dir.copy())
     var symbols = Set<String>()
     for p in now {
         if is_symbol(p.names.copy()) {
             symbols.insert(p.names.copy())
         }
     }
-    let defined = defined_in(dir.copy(), symbols)
-    _ = git(repo.copy(), ["worktree", "remove", "--force", dir.copy()])
-    if exists(dir.copy()) {
-        if let err(e) = remove_dir_all(dir.copy()) {
-            eprintln("check_docs: can't remove '{dir}': {e}")
-        }
+    let (there, defined) = match read_and_remove(repo.copy(), dir, |d| (check_repo(d.copy()), defined_in(d, symbols.copy()))) {
+        ok(r) => r,
+        err(e) => die("check_docs: the check of {base} stopped: {e}"),
     }
+    var found = there
     for (from, to) in renamed {
         for i in 0..found.len() {
             if found[i].file == from {
@@ -3197,14 +3376,84 @@ fn commands_and_their_levels_come_from_the_tree() {
     }
     assert(said == ["tps 2", "gmc 2", "gms 2", "hot-swap 4"], "got {said.join(", ")}")
     var out: List<Problem> = []
-    check_command_levels(lines_of(String("Ours: `gmc` and `tps` need permission level 2, and `hot-swap` level 4:\n")), commands.copy(), mut out)
-    check_command_levels(lines_of(String("Level 2 is a mod's.\n\nThey need level 2 for `gmc` and `tps`, and level 4 for `hot-swap`.\n")), commands.copy(), mut out)
+    check_command_levels(String(CONSOLE_PAGE), lines_of(String("Ours: `gmc` and `tps` need permission level 2, and `hot-swap` level 4:\n")), commands.copy(), mut out)
+    check_command_levels(String(CONSOLE_PAGE), lines_of(String("Level 2 is a mod's.\n\nThey need level 2 for `gmc` and `tps`, and level 4 for `hot-swap`.\n")), commands.copy(), mut out)
     assert(out.is_empty(), "right levels, either way round: {shown(out)}")
-    check_command_levels(lines_of(String("\nOurs: `gmc`, `tps` and `hot-swap` need permission level 2.\n")), commands.copy(), mut out)
+    check_command_levels(String(CONSOLE_PAGE), lines_of(String("\nOurs: `gmc`, `tps` and `hot-swap` need permission level 2.\n")), commands.copy(), mut out)
     assert(out.len() == 1 and out[0].show().contains(":2: says `hot-swap` needs permission level 2, and it's 4"), "a wrong level: {shown(out)}")
     out = []
-    check_command_levels(lines_of(String("Ours: `gmc` needs permission level 2, `hot-swap` level 4.\n")), commands, mut out)
+    check_command_levels(String(CONSOLE_PAGE), lines_of(String("Ours: `gmc` needs permission level 2, `hot-swap` level 4.\n")), commands, mut out)
     assert(out.len() == 1 and out[0].text.contains("doesn't say `tps` needs"), "one left out: {shown(out)}")
+}
+
+@test
+fn a_translation_gives_the_same_levels() {
+    let commands = own_commands(String(TREE))
+    let twin = String("docs/i18n/nb/docs/guide/console.md")
+    var out: List<Problem> = []
+    for text in ["Fra 26.4: `gmc` og `tps` krever nivå 2, og `hot-swap` nivå 4:\n", "`gmc`、`tps` には権限レベル 2、`hot-swap` にはレベル 4 が必要です。\n", "`gmc` 和 `tps` 需要 2 级权限，`hot-swap` 需要4级：\n"] {
+        check_command_levels(twin.copy(), lines_of(String(text)), commands.copy(), mut out)
+    }
+    assert(out.is_empty(), "the right levels: {shown(out)}")
+    check_command_levels(twin.copy(), lines_of(String("`gmc` og `tps` krever nivå 2, og `hot-swap` nivå 3.\n")), commands.copy(), mut out)
+    assert(out.len() == 1 and out[0].weight == Weight.Fails and out[0].show().starts_with("{twin}:1: says `hot-swap` needs permission level 3, and it's 4"), "a wrong level: {shown(out)}")
+    out = []
+    check_command_levels(twin.copy(), lines_of(String("`gmc` og `tps` krever nivå 2, og resten nivå 4.\n")), commands, mut out)
+    assert(out.len() == 1 and out[0].weight == Weight.Look, "one said in other words: {shown(out)}")
+}
+
+@test
+fn a_benchmark_number_is_the_recorded_one_rounded() {
+    for (cell, real) in [("0.472 ms", 0.471891), ("1,365 MiB", 1364.6), ("20.00", 19.99893), ("269 blocks a second", 269.4), ("0.5", 0.45), ("0.4", 0.45)] {
+        assert(rounds_to(String(cell), real) == some(true), "{cell} is {real}")
+    }
+    for (cell, real) in [("0.473 ms", 0.471891), ("1,364 MiB", 1364.6), ("239.4", 239.4757)] {
+        assert(rounds_to(String(cell), real) == some(false), "{cell} isn't {real}")
+    }
+    assert(rounds_to(String("n/a"), 1.0) == none, "no number")
+}
+
+// What two results of the benchmarks hold in the test below.
+fn result_like(f: String) -> Json? {
+    let runs = "\{\"runs\": [\{\"threads\": 2, \"chunks_per_second\": 470.04, \"cpu_seconds\": 119.2\}]\}"
+    let others = "\{\"servers\": \{\"c2me\": \{\"runs\": [\{\"threads\": 2, \"chunks_per_second\": 115.45\}]\}, \"paper\": \{\"runs\": []\}\}\}"
+    return match json_parse(if f.ends_with("terralith-linux.json") { String(runs) } else if f.ends_with("others-linux.json") { String(others) } else { String() }) {
+        ok(doc) => some(doc),
+        err(_) => none,
+    }
+}
+
+@test
+fn benchmark_tables_are_held_against_their_results() {
+    let table = "| Threads | Calcite | C2ME | Paper | Vanilla | Calcite CPU |\n| --- | --- | --- | --- | --- | --- |\n"
+    var out: List<Problem> = []
+    check_bench_numbers(lines_of("{table}| 2 | 470.0 | 115.4 | | | 118 s |\n"), result_like, mut out)
+    let wrong = out.filter(|p| p.weight == Weight.Fails)
+    var other: List<Problem> = []
+    check_bench_numbers(lines_of("Without the packs, in [`x`](results/worldgen-linux.json):\n\n{table}| 2 | 1.0 | 2.0 | | | 3 s |\n"), result_like, mut other)
+    assert(not other.any(|p| p.weight == Weight.Fails), "a table of another result: {shown(other)}")
+    assert(wrong.len() == 1 and wrong[0].line == 3 and wrong[0].text.starts_with("gives 118 s for Calcite CPU in the row \"2\", and `bench/results/terralith-linux.json` has 119.2"), "got {shown(wrong)}")
+    assert(out.any(|p| p.weight == Weight.Lost and p.text.contains("nothing at /servers/paper")), "a run that isn't there is only a warning: {shown(out)}")
+    assert(out.any(|p| p.weight == Weight.Lost and p.text.starts_with("has no table headed \"Measure | Windows 11 | Linux\"")), "so is a table that's gone: {shown(out)}")
+}
+
+@test
+fn the_base_s_worktree_goes_after_a_panic() {
+    let repo = temp_dir()!
+    in_repo(repo.copy(), ["init", "-q"])
+    put(repo.copy(), "a.md", "# A\n")
+    in_repo(repo.copy(), ["add", "-A"])
+    in_repo(repo.copy(), ["commit", "-q", "-m", "one"])
+    let dir = temp_dir()!
+    in_repo(repo.copy(), ["worktree", "add", "--quiet", "--detach", dir.copy(), "HEAD"])
+    let empty: List<String> = []
+    let panicked = match read_and_remove(repo.copy(), dir.copy(), |d| if exists(d) { empty[0].len() } else { 0 }) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(panicked, "the panic is given back")
+    assert(not exists(dir) and git(repo.copy(), ["worktree", "list"]).lines().len() == 1, "the worktree is gone")
+    remove_dir_all(repo)!
 }
 
 @test

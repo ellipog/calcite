@@ -13,7 +13,7 @@ import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Expe
 import jrt.waits.{HashWork, HttpAsk, HttpFailure, HttpResult}
 import jrt.packet_host.{PacketHost}
 import java.reach.{Reach, reach_of}
-import std.nbt.{Tag, parse_snbt}
+import std.nbt.{Tag, encode_any, parse_snbt}
 
 // Everything outside the machine, with plain Calx types. This one is a stand-in for tests: it keeps
 // files in memory and notes what the plugin did. `tools/jar2calcite/runtime/real/host.calx` has the
@@ -51,6 +51,11 @@ pub struct Host {
     pub done: List<String> = []
     /// Whether what's in a world's files is kept from the plugin, as the server does.
     pub keeps_worlds: bool = false
+    /// The files of worlds the plugin has open, each with how many reads come before its copy is there, and how many do
+    /// for the next one.
+    pub world_reads: Map<u32, (List<u8>, i32)> = Map()
+    pub late: i32 = 0
+    world_next: u32 = 0
     /// Whether it notes which of a bundle's plugins runs, for the test of that.
     pub tells_parts: bool = false
     /// The commands the server doesn't have.
@@ -96,6 +101,8 @@ pub struct Host {
     /// tick.
     pub answers_after: i64 = 20
     pub held_most: i64 = 5000
+    /// Whether it's a call in which nothing can be waited for, as while a server list asks.
+    pub is_hurried: bool = false
     /// How much longer a call between two ticks may go on, in microseconds, and how many are gone each time the
     /// library looks.
     pub gap: i64 = 0
@@ -207,6 +214,8 @@ pub struct Host {
     pub set_to: LinkedMap<String, Tag> = LinkedMap()
     /// What each player's client is set to.
     pub options: Map<(i64, i64), Map<String, Tag>> = Map()
+    /// Who's leaving in this call.
+    pub leaving: Uuid? = none
     /// The channels each player's client has.
     pub channels: Map<(i64, i64), List<String>> = Map()
     /// Inventories, menus and items.
@@ -266,6 +275,32 @@ impl Host {
     pub fn read_file(self, path: String) -> List<u8> ! FileError {
         let bytes = self.files.find(path) else fail FileError.Missing
         if self.keeps_worlds and path.starts_with("{self.level_name()}/") { fail FileError.Denied("a converted plugin can see which files a world has, not what's in them") }
+        return bytes.copy()
+    }
+
+    /// Opens a file of a world, as it is now. The first `late` reads of it that don't wait come before it's there.
+    pub fn world_open(mut self, path: String) -> u32 ! FileError {
+        let bytes = try self.world_whole(path)
+        if self.world_reads.len() >= 16 { fail FileError.Failed("the plugin has 16 files of worlds open, which is the most at a time") }
+        self.world_next += 1
+        self.world_reads.insert(self.world_next, (bytes, self.late))
+        return self.world_next
+    }
+
+    pub fn world_read(mut self, file: u32, at: usize, most: usize, waits: bool) -> List<u8>? ! FileError {
+        let (bytes, late) = self.world_reads.remove(file) else fail FileError.Failed("no file of a world is open by that number")
+        self.world_reads.insert(file, (bytes.copy(), if late > 0 { late - 1 } else { 0 }))
+        if late > 0 and not waits { return none }
+        if late > 0 { self.done.push("the server waits for a copy") }
+        return some(if at >= bytes.len() { [] } else { bytes[at..(at + most).min(bytes.len())].copy() })
+    }
+
+    pub fn world_close(mut self, file: u32) {
+        _ = self.world_reads.remove(file)
+    }
+
+    pub fn world_whole(self, path: String) -> List<u8> ! FileError {
+        let bytes = self.files.find(path) else fail FileError.Missing
         return bytes.copy()
     }
 
@@ -408,6 +443,11 @@ impl Host {
         self.asked.push(ask.copy())
         self.asked_at.push(self.clock)
         return i64.wrap(self.asked.len()) - 1
+    }
+
+    /// Whether this call may hold the server up at all.
+    pub fn can_hold(self) -> bool {
+        return not self.is_hurried
     }
 
     /// Holds the server up until something comes that the plugin asked for, for `millis` at most: how many that took,
@@ -858,9 +898,14 @@ impl Host {
         self.done.push("{if on { "show" } else { "hide" }} {key} {self.named(who)}")
     }
 
-    /// Opens a channel for plugin messages, or lets go of it.
-    pub fn open_channel(mut self, name: String, on: bool) {
-        self.done.push("{if on { "open" } else { "close" }} channel {name}")
+    /// Opens a channel for plugin messages. Clients are told of it as they join, `at_join`, or not at all.
+    pub fn open_channel(mut self, name: String, at_join: bool) {
+        self.done.push("open channel {name}{if at_join { ", told at joins" } else { "" }}")
+    }
+
+    /// Lets go of a channel.
+    pub fn close_channel(mut self, name: String) {
+        self.done.push("close channel {name}")
     }
 
     /// Sends a player's client a message on a channel, if it has it.
@@ -873,6 +918,30 @@ impl Host {
     /// One of the options a player's client has, as `connection_info` names them.
     pub fn client_option(self, who: Uuid, name: str) -> Tag {
         return if let all = self.options.find((who.most, who.least)) { if let t = all.find(name) { t.copy() } else { Tag.End } } else { Tag.End }
+    }
+
+    /// What the server knows of a player's connection, as `connection_info` has it.
+    pub fn connection_bytes(self, who: Uuid) -> List<u8> {
+        var said = LinkedMap<String, Tag>()
+        said.insert("peer_ip", Tag.String("192.0.2.7"))
+        said.insert("peer_port", Tag.Int(50000))
+        said.insert("protocol", Tag.Int(779))
+        said.insert("host", Tag.String("play.example.com"))
+        said.insert("port", Tag.Int(25565))
+        said.insert("brand", Tag.String("vanilla"))
+        if let all = self.options.find((who.most, who.least)) {
+            var options = LinkedMap<String, Tag>()
+            for (name, t) in all { options.insert(name.copy(), t.copy()) }
+            said.insert("options", Tag.Compound(options))
+        }
+        var out: List<u8> = []
+        encode_any(Tag.Compound(said), mut out)
+        return out
+    }
+
+    /// Whether they're leaving, and this call tells the plugin.
+    pub fn is_leaving(self, who: Uuid) -> bool {
+        return self.leaving == some(who)
     }
 
     /// The channels a player's client says it has.

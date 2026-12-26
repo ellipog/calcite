@@ -131,6 +131,7 @@ export const STORE_SV: StoreDict = {
 		hold_tick: 'Kan hålla upp servern i upp till 5 sekunder åt gången',
 		live: 'Läser och ändrar världen, dess entiteter och spelarna direkt, med eget minne',
 		tcp_listen: 'Öppnar egna nätverksportar, för en webbsida eller för att andra program ska kunna ansluta',
+		world_files: 'Läser filerna för alla världar, och därmed alla spelares inventarier, enderkistor och positioner',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

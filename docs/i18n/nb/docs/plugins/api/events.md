@@ -772,7 +772,7 @@ En annen plugin ble deaktivert eller lastet ut.
 
 ## player_login
 
-En klient logget inn, og serveren sjekket utestengelser, hvitelisten og om det var plass. Hvis serveren avviser klienten, starter hendelsen som avbrutt med serverens begrunnelse. Avbryter du, avvises klienten med angitt grunn. Opphever du avbrytelsen, slipper klienten gjennom den aktuelle kontrollen. De øvrige kontrollene gjelder fortsatt.
+En klient logget inn, og serveren sjekket utestengelser, hvitelisten og om det var plass. Hvis serveren avviser klienten, starter hendelsen som avbrutt med serverens begrunnelse. Avbryter du, avvises klienten med angitt grunn. Opphever du avbrytelsen, slipper klienten gjennom den aktuelle kontrollen. De øvrige kontrollene gjelder fortsatt. Serveren står stille for behandlerne, så de kan spørre en database eller nettet og vente på svaret med `async_wait`. Ingen annen hendelse i en innlogging tillater det.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1677,7 +1677,7 @@ Et treff eller en eksplosjon skal til å dytte en mob eller en spiller. Avbryter
 
 ## client_payload
 
-En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `channel_open`. Alle plugins hører det, uansett hvem som åpnet kanalen.
+En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `channel_open` eller `channel_open_quietly`. Alle plugins hører det, uansett hvem som åpnet kanalen.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1700,7 +1700,7 @@ En klient i spill meldte fra om kanaler for egne datapakker den ikke hadde, elle
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `channels` | `list:str` | nei | ID-ene til kanalene. |
+| `channels` | `list:str` | nei | ID-ene til kanalene, i rekkefølgen klienten nevnte dem. |
 | `added` | `bool` | nei | Om den har dem nå. |
 
 ## unknown_command
@@ -3554,7 +3554,7 @@ Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er l
 
 ## login_profile
 
-Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, en proxy eller, i offline-modus, klientens eget navn, og ingenting annet er sjekket. Avbrytes hendelsen, avvises klienten med begrunnelsen. Profilen kan endres, og da går utestengelsene, hvitelisten, plassen, operatørlisten, spillerfilen og `player_login` etter den nye. En klient avvises også hvis en behandler feiler, eller etterlater et navn eller en UUID ingen spiller kan ha.
+Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, en proxy eller, i offline-modus, klientens eget navn, og ingenting annet er sjekket. Avbrytes hendelsen, avvises klienten med begrunnelsen. Profilen kan endres, og da går utestengelsene, hvitelisten, plassen, operatørlisten, spillerfilen og `player_login` etter den nye. En klient avvises også hvis en behandler feiler, eller etterlater et navn eller en UUID ingen spiller kan ha. En behandler som må vente på noe, for eksempel en database, setter `hold`: Da venter denne innloggingen, og ingenting annet, til pluginen kaller `connection_go_on`. Så får den samme behandleren hendelsen igjen, med det den etterlot første gang, og de etter den følger på. Den kan holde den på nytt. En innlogging varer i høyst 30 sekunder, og klienten avvises etter det, eller hvis pluginen som holder den, slås av eller lastes på nytt.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3570,6 +3570,8 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 | `uuid` | `str` | ja | UUID-en som tekst. Bare en plugin med `auth` kan endre den. |
 | `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
 | `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |
+| `hold` | `bool` | ja | Om denne pluginen holder innloggingen. Hvert kall starter med false. |
+| `left` | `bool` | nei | Om klienten forsvant mens en plugin holdt innloggingen. Behandlerne får likevel hendelsen helt til slutt, i opptil et minutt etter at innloggingen begynte, og det de etterlater, fører ikke til noe. |
 
 ## sign_written
 

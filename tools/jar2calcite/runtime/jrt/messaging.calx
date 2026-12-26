@@ -1,11 +1,11 @@
 module jrt.messaging
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CHANNEL_NAME_TOO_LONG_EXCEPTION, CHANNEL_NOT_REGISTERED_EXCEPTION, CRAFT_PLAYER, CRAFT_WORLD, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MESSAGE_TOO_LARGE_EXCEPTION, OUTGOING_CHANNEL, PLAYER_REGISTER_CHANNEL_EVENT, PLAYER_UNREGISTER_CHANNEL_EVENT, PLUGIN_MESSAGE_LISTENER_REGISTRATION, RESERVED_CHANNEL_EXCEPTION, STANDARD_MESSENGER}
+import jrt.classes.{CHANNEL_NAME_TOO_LONG_EXCEPTION, CHANNEL_NOT_REGISTERED_EXCEPTION, CRAFT_PLAYER, CRAFT_WORLD, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MESSAGE_TOO_LARGE_EXCEPTION, OUTGOING_CHANNEL, PLAYER_REGISTER_CHANNEL_EVENT, PLAYER_UNREGISTER_CHANNEL_EVENT, PLUGIN_MESSAGE_LISTENER_REGISTRATION, RESERVED_CHANNEL_EXCEPTION, STANDARD_MESSENGER}
 import jrt.events.{full_name, new_event}
 import jrt.game.{add_to, listed, log_thrown, need, set_listed}
 import jrt.happenings.{Happening}
-import jrt.object.{new_table, same, table_put}
+import jrt.object.{new_table, same, table_entries, table_put}
 import jrt.outside.{Uuid}
 import jrt.player_events.{tell}
 import jrt.players.{everyone, player_ref, uuid_of}
@@ -15,7 +15,8 @@ import jrt.vm.{Vm}
 import jrt.worlds.{id_of}
 
 // Plugin messages: what plugins and clients, or the proxy between them, tell each other in packets of
-// their own. The server has a channel open while some plugin of these has it, to send on or to hear.
+// their own. The server has a channel open while some plugin of these has it, to send on or to hear, and tells
+// clients as they join of those somebody hears, as Paper does (round 61).
 //
 // The proxy's channel is `bungeecord:main` to clients, and `BungeeCord` to plugins since before channels had
 // such names. Each is turned into the other as a plugin gives it, so what's registered as `BungeeCord` is kept
@@ -167,60 +168,65 @@ fn channel_of(vm: Vm, entry: Ref) -> String {
     return if let ok(t) = vm.text(vm.peek_r(entry, CHANNEL)) { t } else { String() }
 }
 
-// `BungeeCord` is no name a client can have a channel by.
-fn open(vm: mut Vm, name: String, is_open: bool) {
-    if name != TO_PLUGINS {
-        vm.host.open_channel(name, is_open)
-    }
-}
-
 /// What a plugin hears a client's channel called.
 pub fn heard_as(name: String) -> String {
     return if name == TO_CLIENTS { String(TO_PLUGINS) } else { name.copy() }
 }
 
-fn is_used(vm: Vm, this: Ref, name: String) -> bool {
-    for at in [OUT, IN] {
+// Whether somebody hears a channel, or none if nobody has it.
+fn is_heard(vm: Vm, this: Ref, name: String) -> bool? {
+    for at in [IN, OUT] {
         if listed(vm, vm.peek_r(this, at)).any(|e| channel_of(vm, e) == name) {
-            return true
+            return some(at == IN)
         }
     }
-    return false
+    return none
 }
 
-// Takes out a plugin's registrations, those for `channel` and `listener` where they're given, and
-// closes the channels that nobody has any more.
+// Has the server open a channel, close it or tell clients of it otherwise, where that's not as it was `before`.
+// `BungeeCord` is no name a client can have a channel by, and a messenger of a plugin's own opens none.
+fn settle(vm: mut Vm, this: Ref, name: String, before: bool?) {
+    if name == TO_PLUGINS or this != vm.single(STANDARD_MESSENGER) {
+        return
+    }
+    let now = is_heard(vm, this, name)
+    if now == before {
+        return
+    }
+    if let at_join = now {
+        vm.host.open_channel(name, at_join)
+    } else {
+        vm.host.close_channel(name)
+    }
+}
+
+// Takes out a plugin's registrations, those for `channel` and `listener` where they're given.
 fn drop_where(vm: mut Vm, this: Ref, at: usize, plugin: Ref, channel: String?, listener: Ref) {
     let list = vm.peek_r(this, at)
     var kept: List<Ref> = []
-    var gone: List<String> = []
+    var gone: List<(String, bool?)> = []
     for e in listed(vm, list) {
         let name = channel_of(vm, e)
         let is_it = vm.peek_r(e, PLUGIN) == plugin and (if let c = channel { c == name } else { true }) and (listener == NULL or vm.peek_r(e, LISTENER) == listener)
         if is_it {
-            gone.push(name)
+            if not gone.any(|g| g.0 == name) {
+                gone.push((name.copy(), is_heard(vm, this, name)))
+            }
         } else {
             kept.push(e)
         }
     }
     set_listed(mut vm, list, kept)
-    if this != vm.single(STANDARD_MESSENGER) {
-        return
-    }
-    for name in gone {
-        if not is_used(vm, this, name) {
-            open(mut vm, name, false)
-        }
+    for (name, before) in gone {
+        settle(mut vm, this, name, before)
     }
 }
 
 fn add(vm: mut Vm, this: Ref, at: usize, entry: Ref, name: String) {
-    let is_new = not is_used(vm, this, name)
+    let before = is_heard(vm, this, name)
     let list = vm.peek_r(this, at)
     add_to(mut vm, list, entry)
-    if is_new and this == vm.single(STANDARD_MESSENGER) {
-        open(mut vm, name, true)
-    }
+    settle(mut vm, this, name, before)
 }
 
 // To send on.
@@ -330,11 +336,21 @@ fn channel_set(vm: mut Vm, entries: List<Ref>) -> Ref ! Thrown {
     return try set_of(mut vm, names)
 }
 
+// The names in the order a `HashMap` has them in, each once, which is the one Paper gives (round 61).
+fn hashed(vm: mut Vm, names: List<Ref>) -> Ref ! Thrown {
+    let table = new_table(mut vm, HASH_SET, false)
+    for name in names {
+        _ = try table_put(mut vm, table, name, NULL)
+    }
+    let sorted = (try table_entries(vm, table)).map(|e| e.0)
+    return try set_of(mut vm, sorted)
+}
+
 //@ org/bukkit/plugin/messaging/Messenger.getOutgoingChannels()Ljava/util/Set;
 pub fn outgoing(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    let all = found(vm, this, OUT, NULL, none)
-    return try channel_set(mut vm, all)
+    let all = found(vm, this, OUT, NULL, none).map(|e| vm.peek_r(e, CHANNEL))
+    return try hashed(mut vm, all)
 }
 
 //@ org/bukkit/plugin/messaging/Messenger.getOutgoingChannels(Lorg/bukkit/plugin/Plugin;)Ljava/util/Set;
@@ -348,8 +364,8 @@ pub fn outgoing_of(vm: mut Vm, this: Ref, plugin: Ref) -> Ref ! Thrown {
 //@ org/bukkit/plugin/messaging/Messenger.getIncomingChannels()Ljava/util/Set;
 pub fn incoming(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    let all = found(vm, this, IN, NULL, none)
-    return try channel_set(mut vm, all)
+    let all = found(vm, this, IN, NULL, none).map(|e| vm.peek_r(e, CHANNEL))
+    return try hashed(mut vm, all)
 }
 
 //@ org/bukkit/plugin/messaging/Messenger.getIncomingChannels(Lorg/bukkit/plugin/Plugin;)Ljava/util/Set;
@@ -489,7 +505,9 @@ pub fn sendable(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref, message: Ref) 
     try need(mut vm, message, "Message cannot be null")
     let name = try checked(mut vm, channel)
     if not has_outgoing(vm, this, plugin, name) {
-        fail vm.raise(CHANNEL_NOT_REGISTERED_EXCEPTION, "Attempted to send a plugin message through the unregistered channel `{name}'.")
+        // By the name it gave, `BungeeCord` too.
+        let given = try vm.text(channel)
+        fail vm.raise(CHANNEL_NOT_REGISTERED_EXCEPTION, "Attempted to send a plugin message through the unregistered channel `{given}'.")
     }
     var bytes: List<i8> = []
     if let Bytes(b) = vm.objects[message.page()].value[message.slot()].data {
@@ -531,14 +549,13 @@ fn recipients(vm: mut Vm, this: Ref) -> List<Uuid> ! Thrown {
 //@ org/bukkit/plugin/messaging/PluginMessageRecipient.getListeningPluginChannels()Ljava/util/Set;
 pub fn listening(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    var names: List<Ref> = []
     for who in try recipients(mut vm, this) {
         for name in vm.host.channels_of(who) {
-            let text = vm.new_text(heard_as(name))
-            _ = try table_put(mut vm, out, text, NULL)
+            names.push(vm.new_text(heard_as(name)))
         }
     }
-    return out
+    return try hashed(mut vm, names)
 }
 
 // A client says which channels it has.

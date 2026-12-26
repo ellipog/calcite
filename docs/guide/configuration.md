@@ -279,10 +279,13 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | The way a player has gone since their last footstep, after they die and respawn | Counted from zero | Counted on |
 | What a player's client gets with the inventory after a respawn or a change of world | No attributes | The player's attributes too |
 | Selectors, scores and data in a book, as it's opened or put on a lectern | They're filled in and the book is marked as done | The book stays as it is |
+| What `/time` and sleep change in a world that a plugin gave a time of its own | That world's time and the one all other worlds share | That world's time alone |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 
 Convert several plugins with `--each`, as in `calx tools/jar2calcite.calx FOLDER --each plugins`. Plugins that need each other then go into one bundle, and each of the others gets its own. In one bundle, plugins that don't need each other take more memory and longer to load.
+
+The first start with a new or updated plugin compiles it, which takes longer and needs more memory than later starts. Six plugins took about a minute on an i9-13900K with 8 threads, and at most 2.2 GiB with a bundle each. As one bundle they needed 5.5 GiB, so a server with 4 GB couldn't start with it. Later starts took about a second and at most 0.6 GiB. The log warns before the server compiles a plugin that needs more memory than is free.
 
 If the log says that a plugin was converted with an older converter, convert its jar again.
 

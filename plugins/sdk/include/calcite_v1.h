@@ -158,6 +158,7 @@ extern "C" {
 #define CALCITE_V1_CAP_LIVE 31u
 #define CALCITE_V1_CAP_HOLD_TICK 30u
 #define CALCITE_V1_CAP_DATA_FOLDER 29u
+#define CALCITE_V1_CAP_WORLD_FILES 33u
 #define CALCITE_V1_CAP_TCP_LISTEN 32u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
@@ -2676,10 +2677,12 @@ typedef struct CalciteHostV1 {
     int32_t (*guards_logins)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
     int32_t (*permission_set_default)(void* host, uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
     int32_t (*event_levels)(void* host, uint64_t ctx, uint32_t event, uint32_t levels);
-    void* reserved_658[2];
+    int32_t (*world_file_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+    int32_t (*world_file_read)(void* host, uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_662[2];
+    int32_t (*world_file_close)(void* host, uint64_t ctx, uint32_t file);
+    int32_t (*channel_open_quietly)(void* host, uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
     int32_t (*entity_type_flags)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
     void* reserved_665[5];
     int32_t (*server_time_zone)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -3131,25 +3134,31 @@ CALCITE_V1_IMPORT("virtual_hide") int32_t calcite_v1_virtual_hide(uint64_t ctx, 
 CALCITE_V1_IMPORT("virtual_destroy") int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 /* Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
  * callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may
- * start one. (ID 115)
+ * start one. A handler of `player_login` may too. (ID 115)
  */
 CALCITE_V1_IMPORT("async_http") int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
 /* Starts a file operation under `plugins/<id>/files/`, off the tick. (ID 116) */
 CALCITE_V1_IMPORT("async_file") int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
 /* Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth
  * provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and
- * `accepted`) may start one. (ID 117)
+ * `accepted`) may start one. A handler of `player_login` may too. (ID 117)
  */
 CALCITE_V1_IMPORT("async_sql") int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
-/* Opens a socket off the tick. Each message it receives completes the operation again. (ID 118) */
+/* Opens a socket off the tick. Each message it receives completes the operation again. In net
+ * scope, only a handler of `player_login` may call it. (ID 118)
+ */
 CALCITE_V1_IMPORT("async_socket") int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
-/* Sends bytes on an open socket. (ID 119) */
+/* Sends bytes on an open socket. In net scope, only a handler of `player_login` may call it. (ID
+ * 119)
+ */
 CALCITE_V1_IMPORT("async_send") int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
 /* The result of a completed operation, as recorded in the input log. Gives `pending` before it
- * completes. (ID 120)
+ * completes. In net scope, only a handler of `player_login` may call it. (ID 120)
  */
 CALCITE_V1_IMPORT("async_result") int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
-/* Cancels an operation, or closes a socket. (ID 121) */
+/* Cancels an operation, or closes a socket. In net scope, only a handler of `player_login` may
+ * call it. (ID 121)
+ */
 CALCITE_V1_IMPORT("async_cancel") int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
 /* Intercepts a packet type a client sends or is sent. Its packets arrive as `packet` calls in a
  * net context. Returns `unsupported` in login, and `denied` for the packets Calcite keeps to
@@ -4693,7 +4702,9 @@ CALCITE_V1_IMPORT("player_run_command") int32_t calcite_v1_player_run_command(ui
  */
 CALCITE_V1_IMPORT("channel_open") int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
 /* Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin has
- * it open. One it hasn't open changes nothing. (ID 505)
+ * it open, unless some plugin has it open with `channel_open_quietly` and `at_join`. It also lets
+ * go of a channel from `channel_open_quietly`, and then no client is told. One it hasn't open
+ * changes nothing. (ID 505)
  */
 CALCITE_V1_IMPORT("channel_close") int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
 /* Sends a player a custom payload on a channel the plugin opened with `channel_open`, once the
@@ -5097,7 +5108,8 @@ CALCITE_V1_IMPORT("database_result") int32_t calcite_v1_database_result(uint64_t
  * a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5 seconds, and all
  * plugins together 15 with their files and chunks, less where `crash-hang-seconds` or
  * `max-tick-time` comes to under 25 seconds. While the server starts, before the first tick, a
- * plugin has a minute. A native plugin gets `unsupported`. (ID 610)
+ * plugin has a minute. A native plugin gets `unsupported`. In net scope, only a handler of
+ * `player_login` may call it. (ID 610)
  */
 CALCITE_V1_IMPORT("async_wait") int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
 /* Says how big the disk is that a file or folder is on, and how much of it is free. The data
@@ -5192,8 +5204,9 @@ CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx
  * `command_run_console`. (ID 641)
  */
 CALCITE_V1_IMPORT("server_data_packs") int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
-/* Lets go of a connection this plugin holds since `connection_configured`, as the next tick
- * starts. The client goes on once no other plugin holds it. Does nothing to a connection this
+/* Lets go of a connection this plugin holds since `connection_configured` or `login_profile`, as
+ * the next tick starts. The client goes on once no other plugin holds it, and after
+ * `login_profile` the handler that held it gets the event again. Does nothing to a connection this
  * plugin doesn't hold. (ID 642)
  */
 CALCITE_V1_IMPORT("connection_go_on") int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -5263,7 +5276,8 @@ CALCITE_V1_IMPORT("part_running") int32_t calcite_v1_part_running(uint64_t ctx, 
  * BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and the
  * others wait their turn. `bad_argument` for a request that can't be read or asks for more than
  * one hash may cost. In net scope, only the auth provider's login callback and a translator
- * plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. (ID 654)
+ * plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. A handler of
+ * `player_login` may too. (ID 654)
  */
 CALCITE_V1_IMPORT("async_hash") int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
 /* Says that the plugin checks who may play, as one does that asks players for a password, or that
@@ -5286,6 +5300,22 @@ CALCITE_V1_IMPORT("permission_set_default") int32_t calcite_v1_permission_set_de
  * come in one call. An `@on` handler of the event is called for each of those. (ID 657)
  */
 CALCITE_V1_IMPORT("event_levels") int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+/* Opens a file in the server's world folder to be read, and gives its number, more than 0. What's
+ * read is a copy of the file as it is now, with all that the server has given out to be written to
+ * it, so a region file is whole however long the plugin takes and whatever the server saves
+ * meanwhile. Whether several files fit together is up to the plugin: `save-off`, `save-all flush`,
+ * the files, then `save-on`. The copy is made off the tick, so this never waits. At most 16 files
+ * at a time, and past the limits on copies and on the disk's free room it's `budget_exceeded`.
+ * `not_found` when no such file is there, and `denied` for the world's own secret,
+ * `worldgen_secret.dat`. (ID 658)
+ */
+CALCITE_V1_IMPORT("world_file_open") int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+/* Reads from an open file. Gives fewer bytes than asked for only at the file's end, and none past
+ * it. While its copy isn't there yet it's `pending`. `io_error` if it can't be made. A recording
+ * keeps how many bytes were read and their checksum, not the bytes, so a replay that comes to a
+ * read stops being the same there. (ID 659)
+ */
+CALCITE_V1_IMPORT("world_file_read") int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
@@ -5297,6 +5327,18 @@ CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, 
  * told. (ID 661)
  */
 CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* Lets go of an open file. All of a plugin's go as it ends or a new version of it takes over. (ID
+ * 662)
+ */
+CALCITE_V1_IMPORT("world_file_close") int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
+/* Opens a channel as `channel_open` does, but tells clients of it only as Paper does. Nobody is
+ * told as it's opened or closed. With `at_join`, each client is told as it joins, in one
+ * `minecraft:register` right after the brand in configuration and one right after the login in
+ * play. Paper does that for the channels its plugins listen on. Without it no client is told, as
+ * for a channel a plugin only sends on. A call for a channel the plugin has open already, by
+ * either function, changes how clients are told. (ID 663)
+ */
+CALCITE_V1_IMPORT("channel_open_quietly") int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
 /* What holds for every entity of a type, vanilla's or a plugin's. `not_found` if there's no such
  * type. (ID 664)
  */
@@ -5313,7 +5355,8 @@ CALCITE_V1_IMPORT("server_time_zone") int32_t calcite_v1_server_time_zone(uint64
  * `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`,
  * `entities`, `poi` and `data` folders even before anything's saved in them, and so has a world
  * that a plugin made and that's closed. Outside `dimensions` it only tells of what's right in the
- * folder. What's in a file isn't told. Returns `not_found` when nothing is there. (ID 680)
+ * folder. What's in a file isn't told. Returns `not_found` when nothing is there. A plugin with
+ * `world_files` is told of all that's in the folder. (ID 680)
  */
 CALCITE_V1_IMPORT("world_folder_stat") int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
 /* Lists the names in a folder of the server's world folder, sorted by their bytes, by the rules of
@@ -5372,7 +5415,8 @@ CALCITE_V1_IMPORT("data_pack_read") int32_t calcite_v1_data_pack_read(uint64_t c
  * while something the server sent hasn't been given to the plugin, `pending` before the socket is
  * open, `bad_handle` for any other than a TCP connection the plugin opened, and `bad_argument` for
  * a host that can't be one. If the server says more before the handshake, that's refused, as it
- * came unencrypted, and the socket is closed. (ID 705)
+ * came unencrypted, and the socket is closed. In net scope, only a handler of `player_login` may
+ * call it. (ID 705)
  */
 CALCITE_V1_IMPORT("async_start_tls") int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
 

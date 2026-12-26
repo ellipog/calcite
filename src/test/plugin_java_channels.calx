@@ -1,0 +1,257 @@
+/// When clients hear of plugins' channels, on a live server with a converted plugin and a native one (CAL-2835, D3001).
+/// A converted plugin's go as on Paper: only those it listens on, once right after the brand in configuration and once
+/// right after the login in play, and nobody hears of it as they're opened or closed later. The native plugin's
+/// `channel_open` tells clients at once, as the interface promises. What clients name comes in the order they named it.
+module test.plugin_java_channels
+
+import protocol.common.{ClientboundCustomPayload, ServerboundClientInformation, ServerboundCustomPayload}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.login.{ServerboundLoginAcknowledged}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{core, information, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+
+const LISTENS: str = #"
+enable
+  Messenger m = getServer().getMessenger()
+  m.registerIncomingPluginChannel(this, "asks:zeta", this)
+  m.registerIncomingPluginChannel(this, "asks:alpha", this)
+  m.registerIncomingPluginChannel(this, "asks:mid", this)
+  m.registerIncomingPluginChannel(this, "BungeeCord", this)
+  m.registerIncomingPluginChannel(this, "asks:beta", this)
+  m.registerIncomingPluginChannel(this, "other:last", this)
+  m.registerOutgoingPluginChannel(this, "asks:out")
+message
+  log "heard", channel, player.getName()
+command more
+  Messenger m = getServer().getMessenger()
+  m.registerOutgoingPluginChannel(this, "asks:lateout")
+  m.registerIncomingPluginChannel(this, "asks:latein", this)
+command back
+  Messenger m = getServer().getMessenger()
+  m.unregisterOutgoingPluginChannel(this, "asks:lateout")
+  m.unregisterIncomingPluginChannel(this, "asks:latein")
+command show
+  Messenger m = getServer().getMessenger()
+  Player p = sender as Player
+  log "in", m.getIncomingChannels()
+  log "out", m.getOutgoingChannels()
+  log "client", p.getListeningPluginChannels()
+command leave
+  getServer().getPluginManager().disablePlugin(this)
+command send
+  Player p = sender as Player
+  p.sendPluginMessage(this, "asks:out", "hello".getBytes())
+  p.sendPluginMessage(this, "BungeeCord", "hello".getBytes())
+on PlayerRegisterChannelEvent
+  log "registers", e.getChannel()
+on PlayerUnregisterChannelEvent
+  log "takes back", e.getChannel()
+on PlayerJoinEvent
+  log "joined with", e.getPlayer().getListeningPluginChannels()
+"#
+
+const OPENS: str = ##"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "opens", api: "1.27")
+pub struct OpensOne {
+    opening: Opening
+    named: Named
+}
+
+pub struct Opening {}
+
+impl Part for Opening {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_open("native:open")
+    }
+}
+
+@on("client_channels")
+pub fn named(ctx: RegionCtx, e: Event) ! AbiError {
+    var channels: List<String> = []
+    if let List(all) = e.fields["channels"] {
+        for t in all { channels.push(t.as_str() ?? "?") }
+    }
+    let added: bool = e.get("added") ?? false
+    try ctx.log(LOG_LEVEL_INFO, "{if added { "named" } else { "took back" }} {channels.join(", ")}")
+}
+"##
+
+/// The names the converted plugin listens on, in the order of Java's `HashMap`, each with a NUL after it, here a `|`.
+const TOLD: str = "minecraft:register asks:alpha|bungeecord:main|other:last|asks:beta|asks:mid|asks:zeta|"
+
+fn payload(channel: str, text: str, state: State) -> List<u8> {
+    return packet(ServerboundCustomPayload { channel: Identifier.parse(String(channel))!, payload: text.replace("|", "\u{0}").to_bytes() }, state)
+}
+
+/// What came on channels, each with its channel, and a `|` for a NUL.
+fn payloads(sent: List<(String, List<u8>)>) -> List<String> {
+    var out: List<String> = []
+    for (name, body) in sent {
+        if name != "custom_payload" { continue }
+        var r = Reader.new(body.copy())
+        let p = ClientboundCustomPayload.read(mut r)!
+        out.push("{p.channel.to_string()} {(String.from_utf8(p.payload) ?? "?").replace("\u{0}", "|")}")
+    }
+    return out
+}
+
+/// Lets somebody join, whose client names the channels in `names` in configuration if there are any, and gives their
+/// place and what they were sent in configuration. What they're sent in play is kept from the first packet on.
+fn arrive(s: mut Server, name: str, names: str) -> (usize, List<(String, List<u8>)>) {
+    let at = s.rig.hello(String(name))
+    s.rig.until_finished(at)
+    s.rig.clients[at].state = State.Configuration
+    s.rig.clients[at].finished = false
+    s.rig.clients[at].early_bytes = some([])
+    s.rig.send(at, packet(ServerboundLoginAcknowledged {}, State.Login))
+    s.rig.settle()
+    s.rig.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+    if not names.is_empty() { s.rig.send(at, payload("minecraft:register", names, State.Configuration)) }
+    s.rig.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+    s.rig.until_finished(at)
+    let early: List<(String, List<u8>)> = s.rig.clients[at].early_bytes.take() ?? []
+    s.rig.clients[at].play_bytes = some([])
+    s.rig.finish_join(at)
+    s.rig.tick_n(2)
+    return (at, early)
+}
+
+fn same(s: mut Server, got: List<String>, want: List<str>, about: str) {
+    s.want(got == want.map(|w| String(w)), "{about}: {got}")
+}
+
+/// What the plugins logged since is this and nothing else.
+fn logged(s: mut Server, want: List<str>, about: str) {
+    s.listen()
+    let got = s.log.filter(|l| not l.contains("granted elevated")).map(|l| l.copy())
+    s.log.clear()
+    same(mut s, got, want, about)
+}
+
+/// A client is told of the converted plugin's channels in its second packet of configuration, and again in its second
+/// of play, and then of the native one's.
+fn told_at_join(s: mut Server, at: usize, early: List<(String, List<u8>)>, who: str) {
+    let first = early.map(|p| p.0.copy())
+    s.want(first.len() > 3 and first[..3] == ["custom_payload", "custom_payload", "update_enabled_features"], "{who} in configuration: {first}")
+    let before = payloads(early)
+    s.want(before.len() == 2 and before[0].starts_with("minecraft:brand ") and before[1] == TOLD, "{who} is told in configuration: {before}")
+    let sent = s.sent(at)
+    let names = sent.map(|p| p.0.copy())
+    s.want(names.len() > 3 and names[..3] == ["login", "custom_payload", "change_difficulty"], "{who} in play: {names}")
+    let after = payloads(sent)
+    same(mut s, after, [TOLD, "minecraft:register native:open"], who)
+}
+
+fn exercise(dir: String) {
+    var s = Server.start(dir.copy(), 2)
+    s.keep_players(dir.copy())
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    let (ann, early) = arrive(mut s, "Ann", "")
+    told_at_join(mut s, ann, early, "Ann")
+    logged(mut s, ["[listens] joined with []"], "Ann joins")
+
+    // Channels opened and closed while she's there, and what the plugin says of them.
+    let opened = payloads(s.packets_of(ann, "more"))
+    same(mut s, opened, [], "nobody's told of new ones")
+    _ = s.packets_of(ann, "show")
+    logged(mut s, ["[listens] in [asks:alpha, asks:latein, bungeecord:main, other:last, asks:beta, asks:mid, asks:zeta]", "[listens] out [asks:lateout, asks:out]", "[listens] client []"], "with two more")
+    let closed = payloads(s.packets_of(ann, "back"))
+    same(mut s, closed, [], "nor of those that go")
+    _ = s.packets_of(ann, "show")
+    logged(mut s, ["[listens] in [asks:alpha, bungeecord:main, other:last, asks:beta, asks:mid, asks:zeta]", "[listens] out [asks:out]", "[listens] client []"], "without them")
+
+    // Her client names some, one of them twice. The events have them in that order, for native plugins too.
+    let unsent = payloads(s.packets_of(ann, "send"))
+    same(mut s, unsent, [], "a client that named none is sent nothing")
+    logged(mut s, ["[listens] threw org.bukkit.plugin.messaging.ChannelNotRegisteredException: Attempted to send a plugin message through the unregistered channel `BungeeCord'."], "a channel it doesn't send on")
+    s.rig.send(ann, payload("minecraft:register", "asks:out|other:one|asks:in|asks:out", State.Play))
+    s.rig.send(ann, payload("minecraft:register", "other:one", State.Play))
+    s.rig.tick_n(2)
+    s.listen()
+    let events = s.log.filter(|l| l.starts_with("[listens]")).map(|l| l.copy())
+    let native = s.log.filter(|l| l.starts_with("[opens]")).map(|l| l.copy())
+    s.log.clear()
+    same(mut s, events, ["[listens] registers asks:out", "[listens] registers other:one", "[listens] registers asks:in"], "each once, as she named them")
+    same(mut s, native, ["[opens] named asks:out, other:one, asks:in"], "the native plugin hears them")
+    let answered = payloads(s.packets_of(ann, "send"))
+    same(mut s, answered, ["asks:out hello"], "and now it arrives, with nothing else")
+    s.log.clear()
+    _ = s.packets_of(ann, "show")
+    s.logged("[listens] client [other:one, asks:in, asks:out]")
+    s.log.clear()
+    s.rig.send(ann, payload("minecraft:unregister", "asks:out", State.Play))
+    s.rig.send(ann, payload("asks:mid", "hi", State.Play))
+    s.rig.send(ann, payload("asks:out", "hi", State.Play))
+    s.rig.tick_n(2)
+    s.listen()
+    let heard = s.log.filter(|l| l.starts_with("[listens]")).map(|l| l.copy())
+    s.log.clear()
+    same(mut s, heard, ["[listens] takes back asks:out", "[listens] heard asks:mid Ann"], "it hears those it listens on")
+    let gone = payloads(s.packets_of(ann, "send"))
+    same(mut s, gone, [], "taken back")
+    s.listen()
+    s.log.clear()
+
+    // One who named them in configuration has them at the join, without an event.
+    let (bob, early_too) = arrive(mut s, "Bob", "asks:in|asks:out|other:one")
+    told_at_join(mut s, bob, early_too, "Bob")
+    logged(mut s, ["[listens] joined with [other:one, asks:in, asks:out]"], "Bob joins")
+
+    // A hot restart tells nobody again, as they were told when they joined.
+    s = s.restarted(dir.copy())
+    s.rig.tick_n(2)
+    for at in [ann, bob] {
+        let again = payloads(s.sent(at))
+        s.want(not again.any(|p| p.contains("asks:")), "told again after a restart: {again}")
+    }
+    s.log.clear()
+    _ = s.packets_of(ann, "show")
+    s.logged("[listens] client [other:one, asks:in]")
+
+    // A plugin that's disabled takes its channels with it, and nobody hears of that either.
+    let quiet = payloads(s.packets_of(ann, "leave"))
+    same(mut s, quiet, [], "the converted plugin goes without a word")
+    let (cid, plain) = arrive(mut s, "Cid", "")
+    let in_configuration = payloads(plain)
+    s.want(in_configuration.len() == 1, "only the brand: {in_configuration}")
+    let in_play = payloads(s.sent(cid))
+    same(mut s, in_play, ["minecraft:register native:open"], "only the native plugin's")
+    s.stop()
+    s.all_well()
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("skip: no calx")
+        return
+    }
+    if not has_wasm_ld() {
+        println("skip: no wasm-ld")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Listens.jar")
+    write(jar, plugin_jar("Listens", LISTENS))!
+    let said = convert(calx, [jar], join(plugins, "listens.calcite"))
+    assert(not said.contains("aren't there") and not said.contains("never tells it"), said)
+    assert(build_plugin(dir.copy(), "opens", String(OPENS), "\"events\", \"modded_clients\"", true, "1.27"), "building opens needs calx")
+    exercise(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

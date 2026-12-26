@@ -1,0 +1,119 @@
+/// A region file that a plugin opens in each tick as a chunk of it unloads (D3000). In one of them the chunk is with the
+/// thread that writes and not on the disk yet. Every copy is whole, and from there on each has the chunk as it was last.
+module test.world_reads_unloads
+
+import plugin.world_reads.{Source, WorldReads}
+import server.log.{Entry}
+import std.fs.{exists, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.thread.{sleep}
+import std.time.{Instant}
+import storage.region.{stored_in, unpack}
+import storage.regions.{read_root}
+import test.support.java_server.{Server}
+import world.pos.{ChunkPos}
+
+const FILE: str = "dimensions/minecraft/overworld/region/r.0.0.mca"
+/// The chunk that comes and goes, in that region, and a block of it.
+const CHUNK: i32 = 25
+const BLOCKS: [str; 5] = ["gold_block", "diamond_block", "emerald_block", "lapis_block", "redstone_block"]
+
+fn has(bytes: List<u8>, text: str) -> bool {
+    let wanted = text.to_bytes()
+    for i in 0..bytes.len().saturating_sub(wanted.len()) { if bytes[i..i + wanted.len()] == wanted { return true } }
+    return false
+}
+
+// The chunk's NBT in a region file's bytes, every chunk of which has to be whole.
+fn chunk_in(bytes: List<u8>, what: String) -> List<u8> {
+    var its: List<u8> = []
+    for i in 0usize..1024 {
+        let stored = stored_in(bytes, i) else continue
+        var lines = List<Entry>()
+        let pos = ChunkPos { x: i32.wrap(i % 32), z: i32.wrap(i / 32) }
+        let ok(some(payload)) = unpack(pos, stored, mut lines) else panic("{what}: {pos} is torn")
+        if let err(_) = read_root(payload) { panic("{what}: {pos} can't be read") }
+        if pos.x == CHUNK and pos.z == CHUNK { its = payload.copy() }
+    }
+    return its
+}
+
+fn is_loaded(s: mut Server) -> bool {
+    s.rig.server.rcon("execute if loaded 404 80 404")
+    return s.rig.server.rcon_reply().contains("passed")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    var s = Server.start(dir.copy(), plugins: 0, saves: true)
+    let ann = s.join("Ann")
+    s.rig.console("gamemode spectator Ann")
+    var reads = WorldReads.new(join(dir.copy(), "copies"))
+    let live = join(dir.copy(), "world/{FILE}")
+    var longest: u64 = 0
+    for block in BLOCKS {
+        s.rig.console("tp Ann 404 100 404")
+        s.rig.accept_pending(ann)
+        // Other threads make the chunks, in their own time.
+        let start = unsafe { Instant.now() }
+        while not is_loaded(mut s) {
+            assert(unsafe { Instant.now() }.secs_since(start) < 120.0, "the chunk never loads")
+            s.rig.tick()
+            unsafe { sleep(5000000) }
+        }
+        s.rig.server.rcon("fill 400 80 400 408 84 408 {block}")
+        let filled = s.rig.server.rcon_reply()
+        assert(filled.contains("filled"), "nothing changes: {filled}")
+        s.rig.console("tp Ann -900 100 -900")
+        s.rig.accept_pending(ann)
+        var gone = false
+        for _ in 0..1000 {
+            s.rig.tick()
+            if not is_loaded(mut s) {
+                gone = true
+                break
+            }
+        }
+        assert(gone, "the chunk never unloads")
+        let (chunks, _) = s.rig.server.writers_of(0)
+        let thread = chunks ?? panic("nobody writes the region files")
+        // The chunk is out of reach some ticks before the server lets go of it and hands it to the thread. So there's a
+        // copy in each tick from here on. Once one has what the chunk went with, so do all after it.
+        var (before, after) = (0, 0)
+        while after < 5 {
+            assert(before < 1000, "no copy has the {block} the chunk unloaded with")
+            if exists(live) {
+                let began = unsafe { Instant.now() }
+                let file = match reads.open_file("p", FILE, live, Source.Chunks(thread.copy()), false) {
+                    ok(n) => n,
+                    err(e) => panic("{block}: it isn't opened: {e.why}"),
+                }
+                longest = longest.max(unsafe { Instant.now() }.nanos_since(began))
+                // The world goes on before anybody waits for the copy.
+                s.rig.tick()
+                var all: List<u8> = []
+                loop {
+                    let part = match reads.read("p", file, u64(all.len()), 1048576, 20000000000, false) {
+                        ok(p) => p,
+                        err(e) => panic("{block}: {e.why}"),
+                    }
+                    if part.is_empty() { break }
+                    all.extend(part)
+                }
+                _ = reads.close("p", file)
+                let is_there = has(chunk_in(all, "with {block}"), block)
+                assert(is_there or after == 0, "a later copy hasn't the {block} an earlier one had")
+                if is_there { after += 1 } else { before += 1 }
+            } else {
+                s.rig.tick()
+                before += 1
+            }
+        }
+        println("{block}: in a copy after {before} without it")
+    }
+    println("opened within {longest / 1000} us")
+    reads.close_all()
+    s.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

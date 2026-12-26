@@ -37,6 +37,8 @@ The library says which of its functions can wait, and the converter checks it:
 
 A stream on a socket or a pipe waits in its `read`. What reads through others, such as a `BufferedReader`, asks the one inside for a part at a time. It keeps what it got in itself, or in a frame, and only gives it once it has what it needs.
 
+Reading a world's file waits too, through `(vm.pausable_world)(...)` and `(vm.pausable_world_whole)(...)`, for the server's copy of it ([D3000](../../docs/decisions/D3000.md)). It also waits for its turn. A thread that packs a large world would never wait for anything else, and hold the server up until its time was over. So the plugin's threads read 256 KiB of worlds' files in a turn: one in each tick, and as many between two ticks as there's time for. Only a plugin that asks where worlds are can wait in these. In any other, `Files.readAllBytes` is as it was.
+
 A callback through `vm.hooks` can't stop, since the library function above it couldn't go on. Such a callback is *pinned*, and so is everything the server calls directly. This is safe by default: a new library function works, and only waits less well until somebody makes it pausable.
 
 ### Reflection

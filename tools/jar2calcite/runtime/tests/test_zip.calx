@@ -13,11 +13,13 @@ import jrt.jars
 import jrt.net.{new_uri}
 import jrt.object.{new_table}
 import jrt.own_jar.{plugin_file, protection_domain}
+import jrt.packing.{piece}
 import jrt.security.{domain_source, source_location}
 import jrt.streams_io.{deflater_init_flushing, drain, finish, flush_through, new_input, packer_init, packer_init_flushing_unsized, put_bytes, written}
 import jrt.vm.{MESSAGE, Vm}
 import jrt.zips
-import std.zlib.{Format, compress, decompress}
+import std.zip.{Zip}
+import std.zlib.{Format, compress, crc32, decompress}
 
 fn main() {
     var vm = start()
@@ -26,6 +28,7 @@ fn main() {
     checksums(mut vm)
     inflaters(mut vm)
     deflaters(mut vm)
+    in_pieces(mut vm)
     streams(mut vm)
     flushes(mut vm)
     zip_files(mut vm)
@@ -225,6 +228,104 @@ fn deflaters(vm: mut Vm) {
     z.add(all_of(mut vm, d))
     _ = z.go_on(10)
     assert(z.is_done())
+}
+
+// What's large goes out a piece at a time, so that no call packs all of it: some that gets smaller, some that doesn't and
+// zeros, as a region file has them.
+fn large() -> List<u8> {
+    var out: List<u8> = []
+    var x: u32 = 7
+    for n in 0..300000 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        out.push(u8.wrap(x))
+        if n % 5000 == 0 { out.extend([0; 3000]) }
+    }
+    for n in 0..40000 { out.extend("line {n % 977} of a log, ".to_bytes()) }
+    out.truncate(900000)
+    return out
+}
+
+fn in_pieces(vm: mut Vm) {
+    let plain = large()
+    for level in [0u32, 1, 6, 9] {
+        for part in [plain[..262144].copy(), plain[600000..862144].copy(), plain[290000..552144].copy(), [], [5]] {
+            // Two of them and an end are one stream.
+            var all = piece(part, level)
+            assert(all[all.len() - 4..] == [0, 0, 255, 255], "it ends at a whole byte")
+            assert(all.len() <= compress(part, Format.Raw, level).len() + 30, "level {level}: {all.len()} bytes")
+            all.extend(piece(part, level))
+            all.extend(compress([1, 2], Format.Raw, level))
+            var twice = part.copy()
+            twice.extend(part)
+            twice.extend([1, 2])
+            assert(decompress(all, Format.Raw, 1000000)! == twice, "level {level}, a part of {part.len()}")
+        }
+    }
+
+    // As commons-compress and zip4j do it: what a Deflater has is taken until it wants more.
+    let d = vm.new_object(DEFLATER)
+    let buffer = vm.new_bytes(BYTE_ARRAY, 4096)!
+    for raw in [false, true] {
+        zips.deflater_init_raw(mut vm, d, 6, raw)!
+        var out: List<u8> = []
+        var most: usize = 0
+        for from in 0..(plain.len() + 8191) / 8192 {
+            let array = new_byte_array(mut vm, plain[from * 8192..(from * 8192 + 8192).min(plain.len())])
+            zips.deflater_input(mut vm, d, array)!
+            while not zips.deflater_needs_input(mut vm, d)! {
+                let n = zips.deflate_array(mut vm, d, buffer)!
+                assert(n > 0, "it has nothing and wants nothing")
+                out.extend(byte_array(vm, buffer)![..usize.wrap(n)])
+            }
+            most = most.max(from * 8192 + 8192 - zips_given(vm, d))
+        }
+        assert(out.len() > 300000 and most <= 262144 + 8192, "before its end {out.len()} bytes came, and it kept {most}")
+        zips.deflater_finish(mut vm, d)!
+        out.extend(all_of(mut vm, d))
+        assert(decompress(out, if raw { Format.Raw } else { Format.Zlib }, 1000000)! == plain, "a Deflater's pieces, raw: {raw}")
+    }
+
+    // A GZIPOutputStream, and an archive with a large entry of each kind between two small ones.
+    let sink = vm.new_with(BYTE_ARRAY_OUTPUT_STREAM, Data.Bytes([]))
+    let gzip = vm.new_object(GZIPOUTPUT_STREAM)
+    deflater_init_flushing(mut vm, gzip, sink, false)!
+    for from in 0usize..9 { put_bytes(mut vm, gzip, plain[from * 100000..from * 100000 + 100000].map(|b| i8.wrap(b)))! }
+    let before = written(vm, sink)!.len()
+    assert(before > 300000, "before its end {before} bytes came")
+    flush_through(mut vm, gzip)!
+    assert(written(vm, sink)!.len() == before, "a flush isn't for this one")
+    put_bytes(mut vm, gzip, plain[900000..].map(|b| i8.wrap(b)))!
+    finish(mut vm, gzip)!
+    assert(decompress(written(vm, sink)!, Format.Gzip, 1000000)! == plain, "a GZIPOutputStream's pieces")
+
+    let file = vm.new_with(BYTE_ARRAY_OUTPUT_STREAM, Data.Bytes([]))
+    let z = vm.new_object(ZIP_OUTPUT_STREAM)
+    zips.zip_out_init(mut vm, z, file)!
+    for name in ["first", "packed", "kept", "last"] {
+        let e = entry(mut vm, name)
+        let its = if name == "packed" or name == "kept" { plain.copy() } else { name.to_bytes() }
+        if name == "kept" {
+            zips.entry_set_method(mut vm, e, 0)!
+            zips.entry_set_size(mut vm, e, i64.wrap(its.len()))!
+            zips.entry_set_crc(mut vm, e, i64(crc32(its)))!
+        }
+        zips.zip_out_next(mut vm, z, e)!
+        let had = written(vm, file)!.len()
+        let array = new_byte_array(mut vm, its)
+        for from in 0..(its.len() + 65535) / 65536 { zips.zip_out_write(mut vm, z, array, i32.wrap(from * 65536), i32.wrap((its.len() - from * 65536).min(65536)))! }
+        assert((written(vm, file)!.len() > had) == (its.len() > 262144), "{name}: what's written before its end")
+        zips.zip_out_close_entry(mut vm, z)!
+    }
+    zips.zip_out_close(mut vm, z)!
+    let made = Zip.open(written(vm, file)!)!
+    assert(made.entries().map(|e| e.name.copy()) == ["first", "packed", "kept", "last"], "the archive's names")
+    for (name, its) in [("first", "first".to_bytes()), ("packed", plain.copy()), ("kept", plain.copy()), ("last", "last".to_bytes())] { assert(made.read_named(name)! == its, "{name} in the archive") }
+}
+
+fn zips_given(vm: Vm, d: Ref) -> usize {
+    return if let Bytes(xs) = vm.objects[d.page()].value[d.slot()].data { usize.wrap(zips.deflater_total_in(vm, d)!) - xs.len() } else { 0 }
 }
 
 fn streams(vm: mut Vm) {

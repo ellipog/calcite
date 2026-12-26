@@ -772,7 +772,7 @@ En annan plugin inaktiverades eller laddades ur.
 
 ## player_login
 
-En klient loggade in och servern kontrollerade dess bannlysning, vitlistan och om det finns plats för den. Den börjar avbruten, med serverns orsak, där servern avvisar den. Att avbryta avvisar den med orsaken; att häva avbrottet släpper den förbi kontrollen som avvisade den, och serverns andra kontroller gäller fortfarande.
+En klient loggade in och servern kontrollerade dess bannlysning, vitlistan och om det finns plats för den. Den börjar avbruten, med serverns orsak, där servern avvisar den. Att avbryta avvisar den med orsaken; att häva avbrottet släpper den förbi kontrollen som avvisade den, och serverns andra kontroller gäller fortfarande. Servern står stilla för hanterarna, så de kan fråga en databas eller webben och vänta på svaret med `async_wait`. Ingen annan händelse i en inloggning tillåter det.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1677,7 +1677,7 @@ En träff eller en explosion ska just knuffa en mobb eller en spelare. Att avbry
 
 ## client_payload
 
-En klient i spel skickade ett eget datapaket på en kanal som plugins har öppnat med `channel_open`. Alla plugins hör det, vem som än öppnade kanalen.
+En klient i spel skickade ett eget datapaket på en kanal som plugins har öppnat med `channel_open` eller `channel_open_quietly`. Alla plugins hör det, vem som än öppnade kanalen.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1700,7 +1700,7 @@ En klient i spel anmälde kanaler för egna datapaket som den inte hade, eller t
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
-| `channels` | `list:str` | nej | Kanalernas ID:n. |
+| `channels` | `list:str` | nej | Kanalernas ID:n, i den ordning klienten nämnde dem. |
 | `added` | `bool` | nej | Om den har dem nu. |
 
 ## unknown_command
@@ -3554,7 +3554,7 @@ Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har 
 
 ## login_profile
 
-Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantören, en proxy eller, i offlineläge, klientens eget namn, och inget annat har kontrollerats. Avbryts händelsen avvisas klienten med skälet. Profilen kan ändras, och då går avstängningarna, vitlistan, platsen, operatörslistan, spelarfilen och `player_login` efter den nya. En klient avvisas också om en hanterare misslyckas, eller lämnar ett namn eller UUID som ingen spelare kan ha.
+Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantören, en proxy eller, i offlineläge, klientens eget namn, och inget annat har kontrollerats. Avbryts händelsen avvisas klienten med skälet. Profilen kan ändras, och då går avstängningarna, vitlistan, platsen, operatörslistan, spelarfilen och `player_login` efter den nya. En klient avvisas också om en hanterare misslyckas, eller lämnar ett namn eller UUID som ingen spelare kan ha. En hanterare som måste vänta på något, till exempel en databas, sätter `hold`: Då väntar den här inloggningen, och inget annat, tills pluginen anropar `connection_go_on`. Sedan får samma hanterare händelsen igen, med det den lämnade första gången, och de efter den följer. Den kan hålla kvar den igen. En inloggning tar högst 30 sekunder, och klienten avvisas efter det, eller om pluginen som håller kvar den stängs av eller laddas om.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3570,6 +3570,8 @@ Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantör
 | `uuid` | `str` | ja | UUID som text. Bara ett plugin med `auth` kan ändra det. |
 | `properties` | `list:nbt` | ja | Det sessionsservern säger om dem, en lista med compounds med `name`, `value` och, om den är signerad, `signature`. Skinnet finns i den som heter `textures`. |
 | `reason` | `text` | ja | Varför den avvisas, om händelsen avbryts. |
+| `hold` | `bool` | ja | Om den här pluginen håller kvar inloggningen. Varje anrop börjar med false. |
+| `left` | `bool` | nej | Om klienten försvann medan ett plugin höll inloggningen. Hanterarna får ändå händelsen till slutet, i upp till en minut efter att inloggningen började, och det de lämnar leder inte till något. |
 
 ## sign_written
 

@@ -11,7 +11,7 @@ I/O utenfor ticken. Resultatene tas opp som inndata til ticken, slik at `--repla
 
 ## async_http
 
-Starter en HTTP- eller HTTPS-forespørsel utenfor ticken. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) gjøre dette.
+Starter en HTTP- eller HTTPS-forespørsel utenfor ticken. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) gjøre dette. En behandler av `player_login` kan også gjøre det.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultat: [`handle:async_op`](README.md#handles). Operasjonen.
 
 ## async_sql
 
-Kjører en SQL-setning på pluginens egen SQLite-database utenfor ticken. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) gjøre dette.
+Kjører en SQL-setning på pluginens egen SQLite-database utenfor ticken. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) gjøre dette. En behandler av `player_login` kan også gjøre det.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,11 +71,11 @@ Resultat: [`handle:async_op`](README.md#handles). Operasjonen.
 
 ## async_socket
 
-Åpner en socket utenfor ticken. Operasjonen fullføres på nytt for hver melding socketen mottar.
+Åpner en socket utenfor ticken. Operasjonen fullføres på nytt for hver melding socketen mottar. I net-konteksten kan bare en behandler av `player_login` kalle den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global, server, live | `sockets` | `async_io` | versjonsuavhengig |
+| 118 | 1.0 | region, global, net, server, live | `sockets` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -91,11 +91,11 @@ Resultat: [`handle:async_op`](README.md#handles). Socketen.
 
 ## async_send
 
-Sender byte gjennom en åpen socket.
+Sender byte gjennom en åpen socket. I net-konteksten kan bare en behandler av `player_login` kalle den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global, server, live | ingen | `async_io` | versjonsuavhengig |
+| 119 | 1.0 | region, global, net, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -110,11 +110,11 @@ Returnerer 0 når kallet lykkes.
 
 ## async_result
 
-Resultatet av en fullført operasjon slik det er registrert i inndataloggen. Gir `pending` mens operasjonen pågår.
+Resultatet av en fullført operasjon slik det er registrert i inndataloggen. Gir `pending` mens operasjonen pågår. I net-konteksten kan bare en behandler av `player_login` kalle den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global, server, live | ingen | `async_io` | versjonsuavhengig |
+| 120 | 1.0 | region, global, net, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -128,11 +128,11 @@ Resultat: `bytes`. En NBT-compound med `ok` og deretter `status`, `headers` og `
 
 ## async_cancel
 
-Avbryter en operasjon eller lukker en socket.
+Avbryter en operasjon eller lukker en socket. I net-konteksten kan bare en behandler av `player_login` kalle den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global, server, live | ingen | `async_io` | versjonsuavhengig |
+| 121 | 1.0 | region, global, net, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -165,11 +165,11 @@ Resultat: [`handle:async_op`](README.md#handles). Lytteren. Bruk kit.udp_reply f
 
 ## async_wait
 
-Holder serveren igjen til en av pluginens operasjoner har et resultat eller en av dens socketer en melding, eller til `timeout_ms` er over. Kode skrevet for Paper gjør dette når den spør nettet eller en database på hovedtråden. `async_result` gir deretter resultatet, og callbacken kalles ikke for det. Det neste kallet gir det neste. Tiden teller ikke mot pluginens budsjetter. I en tick kan en plugin vente like lenge som `hold_tick` lar den bruke på en tick, 5 sekunder, og alle plugins til sammen 15 med filene og chunkene sine, mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. Mens serveren starter, før den første ticken, har en plugin ett minutt. En native plugin får `unsupported`.
+Holder serveren igjen til en av pluginens operasjoner har et resultat eller en av dens socketer en melding, eller til `timeout_ms` er over. Kode skrevet for Paper gjør dette når den spør nettet eller en database på hovedtråden. `async_result` gir deretter resultatet, og callbacken kalles ikke for det. Det neste kallet gir det neste. Tiden teller ikke mot pluginens budsjetter. I en tick kan en plugin vente like lenge som `hold_tick` lar den bruke på en tick, 5 sekunder, og alle plugins til sammen 15 med filene og chunkene sine, mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. Mens serveren starter, før den første ticken, har en plugin ett minutt. En native plugin får `unsupported`. I net-konteksten kan bare en behandler av `player_login` kalle den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | versjonsuavhengig |
+| 610 | 1.27 | global, net, server, live | `hold_tick` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -230,7 +230,7 @@ Returnerer antallet. Tiden som er igjen, i mikrosekunder.
 
 ## async_hash
 
-Hasher et passord utenfor ticken, siden det å lagre og sjekke et skal ta tid: med Argon2, BCrypt eller PBKDF2. Noen få hasher kjører samtidig, med 256 MiB minne til sammen, og de andre venter på tur. `bad_argument` for en forespørsel som ikke kan leses, eller som ber om mer enn én hash får koste. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) starte en.
+Hasher et passord utenfor ticken, siden det å lagre og sjekke et skal ta tid: med Argon2, BCrypt eller PBKDF2. Noen få hasher kjører samtidig, med 256 MiB minne til sammen, og de andre venter på tur. `bad_argument` for en forespørsel som ikke kan leses, eller som ber om mer enn én hash får koste. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) starte en. En behandler av `player_login` kan også gjøre det.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,11 +249,11 @@ Resultat: [`handle:async_op`](README.md#handles). Operasjonen.
 
 ## async_start_tls
 
-Fortsetter med TLS over en åpen TCP-socket, for en protokoll som begynner ukryptert og så bytter, når pluginen har lest serverens svar på det. Socketen beholder handlen sin. Det neste resultatet sier at den er åpen igjen, med det som ble avtalt, som for en socket av typen `tls`, eller hvorfor ikke, og da er socketen lukket: den går aldri tilbake til ukryptert. Fram til det resultatet gir `async_send` `pending` og sender ingenting. Det som ble sendt før, går først. `conflict` så lenge pluginen ikke har fått noe serveren har sendt, `pending` før socketen er åpen, `bad_handle` for alt annet enn en TCP-tilkobling pluginen åpnet, og `bad_argument` for en vert som ikke kan være en. Sier serveren mer før håndtrykket, avvises det, siden det kom ukryptert, og socketen lukkes.
+Fortsetter med TLS over en åpen TCP-socket, for en protokoll som begynner ukryptert og så bytter, når pluginen har lest serverens svar på det. Socketen beholder handlen sin. Det neste resultatet sier at den er åpen igjen, med det som ble avtalt, som for en socket av typen `tls`, eller hvorfor ikke, og da er socketen lukket: den går aldri tilbake til ukryptert. Fram til det resultatet gir `async_send` `pending` og sender ingenting. Det som ble sendt før, går først. `conflict` så lenge pluginen ikke har fått noe serveren har sendt, `pending` før socketen er åpen, `bad_handle` for alt annet enn en TCP-tilkobling pluginen åpnet, og `bad_argument` for en vert som ikke kan være en. Sier serveren mer før håndtrykket, avvises det, siden det kom ukryptert, og socketen lukkes. I net-konteksten kan bare en behandler av `player_login` kalle den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | versjonsuavhengig |
+| 705 | 1.27 | region, global, net, server, live | `sockets` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

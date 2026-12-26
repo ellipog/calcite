@@ -131,6 +131,7 @@ export const STORE_ZH: StoreDict = {
 		hold_tick: '一次最多可让服务器等待 5 秒',
 		live: '在自己的常驻内存中运行，即时读取和更改世界、实体和玩家',
 		tcp_listen: '打开自己的网络端口，用于网页或供其他程序连接',
+		world_files: '读取所有世界的文件，因此也能读取每个玩家的物品栏、末影箱和位置',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

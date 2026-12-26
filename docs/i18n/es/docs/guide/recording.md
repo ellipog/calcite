@@ -19,6 +19,8 @@ Cada arranque escribe entonces un nuevo registro de entradas en `recordings/`, n
 
 Con plugins cargados, también guarda lo que el reloj decidió de sus llamadas, en el tick y mientras se cargan y se descargan: cuáles se quedaron sin tiempo, cuáles se saltaron porque su plugin ya había gastado su tiempo del tick y cuándo ocurrió cada fallo. Una reproducción se rige por esto y no por su propio reloj, así que detiene, salta y desactiva plugins en las mismas llamadas en una máquina más rápida o más lenta. Los plugins no se pueden recargar en vivo mientras el servidor graba.
 
+Un plugin con la capacidad `world_files`, como uno que hace copias de seguridad, lee mundos enteros. El registro solo guarda cuántos bytes dio cada una de esas lecturas y su suma de verificación. Una reproducción no puede darle al plugin lo que contenían, así que lo dice cuando llega a una y desde ahí deja de ser igual.
+
 Un hilo dedicado escribe el registro tras cada vuelta del bucle, así que el tick nunca espera al disco. Grabar cuesta alrededor de un microsegundo por cada chunk de 7 KB enviado, para calcular su hash; desactivado, no cuesta nada.
 
 El registro contiene lo que enviaron los jugadores y la clave privada del servidor. Mantenlo en privado.

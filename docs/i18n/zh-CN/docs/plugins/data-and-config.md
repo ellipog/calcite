@@ -158,13 +158,15 @@ data_folder = "SetHome"
 | `not_found` | 文件或途经的文件夹不存在。 |
 | `denied` | 路径越出文件夹或经过链接、被系统拒绝、文件为只读，或是直接位于文件夹中的 `plugin.toml`。 |
 | `io_error` | 其他情况：磁盘已满、应为文件处是文件夹、文件夹非空，或文件超过 16 MiB。 |
-| `budget_exceeded` | 插件在本 tick 内已调用 4,096 次或读写了 64 MiB，或本 tick 已为所有插件的文件和[区块](calling-the-host.md)总共等待了 15 秒。`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时会更短。在 `on_load` 和 `on_unload` 中为 65,536 次和 1 GiB，服务器启动和停止期间没有时间限制。 |
+| `budget_exceeded` | 插件在本 tick 内已调用 4,096 次或读写了 64 MiB，或本 tick 已为所有插件的文件和[区块](calling-the-host.md)总共等待了 15 秒。`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时会更短。在 `on_load` 和 `on_unload` 中，以及拥有 [`hold_tick`](capabilities-and-budgets.md) 的插件的每个 tick 中，为 65,536 次和 1 GiB。服务器启动和停止期间，加载和卸载没有时间限制。 |
 
 从 1.27 起，`world_folder_stat(path)` 和 `world_folder_list(path)` 对服务器的世界文件夹提供同样的信息，供在其中查找世界的插件使用：`dimensions/minecraft/the_nether` 是下界的文件夹。已打开的世界即使尚未保存任何内容，也有 `region`、`entities`、`poi` 和 `data` 文件夹。它们只提供名称、大小和时间，不提供文件的内容；在 `dimensions` 之外，只提供直接位于世界文件夹中的内容。
 
+有了 `world_files` 能力，插件（例如做备份的插件）可以看到并读取整个世界文件夹：`world_file_open(path)` 返回一个编号，`world_file_read(file, from, length, wait)` 返回文件的一部分，`world_file_close(file)` 释放该文件。它读取的是服务器制作的副本，所以无论插件读多久、期间保存了什么，区域文件都是完整的（[D3000](../../../../decisions/D3000.md)）。副本就绪之前，读取返回 `pending`；带 `wait` 时则等待副本，期间会占住这个 tick。每个文件各自是完整的。如果备份中的所有文件都要来自同一时刻，请在之前使用 `save-off` 和 `save-all flush`，之后使用 `save-on`。一个插件最多同时打开 16 个文件。所有副本合计最多 1 GiB（只打开一个文件时除外），并始终在磁盘上留出 1 GiB 空闲空间。用于 `seed-protection` 的世界密钥 `worldgen_secret.dat` 不会显示：拥有它的人可以算出矿石的位置。请自己把它的副本与备份一起保存。录制只保存读取的字节数及其校验和，不保存内容，因此回放到读取处之后就不再相同。
+
 服务器会像 Paper 一样等待磁盘，因此磁盘慢时 tick 也会变慢。这段时间不算在插件头上：不计入其[预算](capabilities-and-budgets.md#what-a-budget-measures)，也不会使调用出错。
 
-调用写入的内容会保留，即使该调用随后失败。在[重载](reloading.md)加载新版本期间，或热重启的新进程处于试运行期间，更改保存在内存中，插件自己的调用可以看到，待其接管后再写入磁盘。录制会保留每次调用的结果，包括文件内容；回放则完全不读写磁盘。
+调用写入的内容会保留，即使该调用随后失败。在[重载](reloading.md)加载新版本期间，或热重启的新进程处于试运行期间，更改保存在内存中，插件自己的调用可以看到，待其接管后再写入磁盘。录制会保留每次调用的结果，包括文件内容（世界的文件除外）；回放则完全不读写磁盘。
 
 如果文件夹名称与插件自身的 ID 相同（不区分大小写），则不会从 `plugins/<id>/data/` 读取数据包。
 

@@ -279,10 +279,13 @@ Un plugin hecho a partir de un plugin de Java para Paper tiene `follows = "paper
 | La distancia recorrida desde el último sonido de paso de un jugador, tras morir y reaparecer | Se cuenta desde cero | Se sigue contando |
 | Lo que recibe el cliente de un jugador con el inventario al reaparecer o cambiar de mundo | Sin atributos | También los atributos del jugador |
 | Selectores, puntuaciones y datos de un libro al abrirlo o ponerlo en un atril | Se sustituyen por sus valores y el libro queda marcado como resuelto | El libro se queda como está |
+| Lo que cambian `/time` y dormir en un mundo al que un plugin dio su propia hora | La hora de ese mundo y la que comparten todos los demás | Solo la hora de ese mundo |
 
 Todo lo demás sigue como en el juego, y en un servidor sin un plugin así también sigue así todo esto. Para mantener también estas cosas como en el juego, pon `follow-paper=false` en `calcite.properties`. El valor predeterminado es `true`. Un plugin convertido que cuente con alguna de ellas puede funcionar entonces de otra forma que en Paper.
 
 Convierte varios plugins con `--each`, por ejemplo `calx tools/jar2calcite.calx CARPETA --each plugins`. Los plugins que se necesitan entre sí quedan entonces en un mismo paquete, y cada uno de los demás recibe el suyo. En un solo paquete, los plugins que no se necesitan ocupan más memoria y tardan más en cargarse.
+
+El primer inicio con un plugin nuevo o actualizado lo compila, y eso tarda más y necesita más memoria que los inicios posteriores. Seis plugins tardaron alrededor de un minuto en un i9-13900K con 8 hilos, y usaron como máximo 2,2 GiB con un paquete cada uno. En un solo paquete necesitaron 5,5 GiB, así que un servidor con 4 GB no pudo iniciar con él. Los inicios posteriores tardaron alrededor de un segundo y usaron como máximo 0,6 GiB. El registro avisa antes de que el servidor compile un plugin que necesita más memoria de la que hay libre.
 
 Si el registro dice que un plugin se convirtió con un conversor antiguo, convierte de nuevo su jar.
 

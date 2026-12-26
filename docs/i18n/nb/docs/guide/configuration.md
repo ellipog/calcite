@@ -279,10 +279,13 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | Hvor langt en spiller har gått siden forrige fottrinn, etter å ha dødd og kommet tilbake | Telles fra null | Telles videre |
 | Det spillerens klient får sammen med inventaret når spilleren kommer tilbake eller bytter verden | Ingen attributter | Spillerens attributter også |
 | Selektorer, poeng og data i en bok når den åpnes eller legges på en lesepult | De byttes ut med verdiene sine, og boken merkes som ferdig | Boken forblir som den er |
+| Det `/time` og søvn endrer i en verden som en plugin har gitt en egen tid | Tiden i den verdenen og den som alle de andre verdenene deler | Bare tiden i den verdenen |
 
 Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
 
 Konverter flere plugins med `--each`, for eksempel `calx tools/jar2calcite.calx MAPPE --each plugins`. Plugins som trenger hverandre, havner da i samme pakke, og hver av de andre får sin egen. I én pakke bruker plugins som ikke trenger hverandre, mer minne og lengre tid på å laste.
+
+Første start med en ny eller oppdatert plugin kompilerer den, og det tar lengre tid og krever mer minne enn senere starter. Seks plugins brukte rundt et minutt på en i9-13900K med 8 tråder, og høyst 2,2 GiB med hver sin pakke. I én pakke trengte de 5,5 GiB, så en server med 4 GB kunne ikke starte med den. Senere starter tok rundt et sekund og høyst 0,6 GiB. Loggen advarer før serveren kompilerer en plugin som trenger mer minne enn det som er ledig.
 
 Sier loggen at en plugin ble konvertert med en eldre konverterer, må du konvertere jar-filen på nytt.
 

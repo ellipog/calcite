@@ -272,6 +272,10 @@ pub const CAP_HOLD_TICK: u32 = 30
 /// `plugin.toml`, `plugins/<data_folder>/`, with calls that answer at once. With
 /// `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin.
 pub const CAP_DATA_FOLDER: u32 = 29
+/// The `world_files` capability's bit. Read the files of every world on this server, with
+/// `world_file_open`. That includes every player's inventory, ender chest and position. With
+/// `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin.
+pub const CAP_WORLD_FILES: u32 = 33
 /// The `tcp_listen` capability's bit. Open TCP ports and take the connections that come, on what
 /// `listen` in `plugins/capabilities.toml` allows. With `require-trusted-plugins=true`, needs an
 /// explicit grant, even for trusted plugins.
@@ -1792,7 +1796,9 @@ pub const EVENT_PLUGIN_DISABLED: u32 = 46
 /// The `player_login` event. A client logged in and the server checked its ban, the whitelist and
 /// room for it. It starts cancelled, with the server's reason, where the server refuses it.
 /// Cancelling refuses it with the reason; uncancelling lets it past the check that refused it, and
-/// the server's other checks still apply.
+/// the server's other checks still apply. The server stands still for its handlers, so they can ask
+/// a database or the web and wait for the answer with `async_wait`. No other event of a login
+/// allows that.
 pub const EVENT_PLAYER_LOGIN: u32 = 47
 /// The `player_transfer` event. A player is about to be sent to another server, by `/transfer` or
 /// `player_transfer`. Cancelling keeps them here. A hot restart's own transfers don't fire it.
@@ -1988,7 +1994,8 @@ pub const EVENT_CREEPER_CHARGE: u32 = 99
 /// that's resisted, or for an armor stand's.
 pub const EVENT_ENTITY_KNOCKBACK: u32 = 100
 /// The `client_payload` event. A client in play sent a custom payload on a channel that plugins
-/// opened with `channel_open`. Every plugin hears it, whoever opened the channel.
+/// opened with `channel_open` or `channel_open_quietly`. Every plugin hears it, whoever opened the
+/// channel.
 pub const EVENT_CLIENT_PAYLOAD: u32 = 101
 /// The `client_channels` event. A client in play announced custom payload channels it didn't have,
 /// or took some back.
@@ -2386,7 +2393,11 @@ pub const EVENT_PLAYER_JOIN_PLACE: u32 = 240
 /// checked. Cancelling turns it away with the reason. The profile can be changed, and the bans, the
 /// whitelist, the room, the operators' list, the player's file and `player_login` then go by the
 /// new one. A client is also turned away if a handler fails, or leaves a name or a UUID no player
-/// can have.
+/// can have. A handler that has to wait for something, such as a database, sets `hold`: this login
+/// waits, and nothing else does, until the plugin calls `connection_go_on`. Then the same handler
+/// gets the event again, with what it left the first time, and the ones after it follow. It can
+/// hold it again. A login takes 30 seconds at most, and a client is turned away after that, or if
+/// the plugin that holds it is disabled or reloaded.
 pub const EVENT_LOGIN_PROFILE: u32 = 241
 /// The `sign_written` event. A client sent what its player wrote in a sign's editor. This is fired
 /// before anything's checked, so there may be no sign there, as with one only their client was
@@ -12020,6 +12031,24 @@ fn do_event_levels(token: u64, event: u32, levels: u32) ! AbiError {
     }
 }
 
+fn do_world_file_open(token: u64, path: String) -> u32 ! AbiError {
+    var out: u32 = 0
+    let status = abi.world_file_open(token, path, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_world_file_read(token: u64, file: u32, from: u64, length: u32, wait: bool) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.world_file_read(token, file, from, length, wait, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 fn do_command_turn(token: u64, number: i64) -> bool ! AbiError {
     var out = false
     let status = abi.command_turn(token, number, mut out)
@@ -12036,6 +12065,20 @@ fn do_command_check(token: u64, from: List<u8>, line: String) -> List<u8> ! AbiE
         fail AbiError { code: status }
     }
     return out
+}
+
+fn do_world_file_close(token: u64, file: u32) ! AbiError {
+    let status = abi.world_file_close(token, file)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_channel_open_quietly(token: u64, channel: String, at_join: bool) ! AbiError {
+    let status = abi.channel_open_quietly(token, channel, at_join)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
 }
 
 fn do_entity_type_flags(token: u64, kind: String) -> u32 ! AbiError {
@@ -12744,7 +12787,7 @@ impl RegionCtx {
 
     /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
     /// callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`)
-    /// may start one.
+    /// may start one. A handler of `player_login` may too.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -12756,28 +12799,30 @@ impl RegionCtx {
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
     /// auth provider's login callback and a translator plugin's login `frame` calls (excluding
-    /// `closed` and `accepted`) may start one.
+    /// `closed` and `accepted`) may start one. A handler of `player_login` may too.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
 
-    /// Opens a socket off the tick. Each message it receives completes the operation again.
+    /// Opens a socket off the tick. Each message it receives completes the operation again. In net
+    /// scope, only a handler of `player_login` may call it.
     pub fn async_socket(self, kind: u32, address: String, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_socket(self.token, kind, address, callback)
     }
 
-    /// Sends bytes on an open socket.
+    /// Sends bytes on an open socket. In net scope, only a handler of `player_login` may call it.
     pub fn async_send(self, op: AsyncOp, data: List<u8>) ! AbiError {
         try do_async_send(self.token, op, data)
     }
 
     /// The result of a completed operation, as recorded in the input log. Gives `pending` before it
-    /// completes.
+    /// completes. In net scope, only a handler of `player_login` may call it.
     pub fn async_result(self, op: AsyncOp) -> List<u8> ! AbiError {
         return try do_async_result(self.token, op)
     }
 
-    /// Cancels an operation, or closes a socket.
+    /// Cancels an operation, or closes a socket. In net scope, only a handler of `player_login` may
+    /// call it.
     pub fn async_cancel(self, op: AsyncOp) ! AbiError {
         try do_async_cancel(self.token, op)
     }
@@ -13875,9 +13920,10 @@ impl RegionCtx {
         return try do_server_data_packs(self.token, refresh)
     }
 
-    /// Lets go of a connection this plugin holds since `connection_configured`, as the next tick
-    /// starts. The client goes on once no other plugin holds it. Does nothing to a connection this
-    /// plugin doesn't hold.
+    /// Lets go of a connection this plugin holds since `connection_configured` or `login_profile`,
+    /// as the next tick starts. The client goes on once no other plugin holds it, and after
+    /// `login_profile` the handler that held it gets the event again. Does nothing to a connection
+    /// this plugin doesn't hold.
     pub fn connection_go_on(self, connection: Connection) ! AbiError {
         try do_connection_go_on(self.token, connection)
     }
@@ -13950,7 +13996,8 @@ impl RegionCtx {
     /// BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and
     /// the others wait their turn. `bad_argument` for a request that can't be read or asks for more
     /// than one hash may cost. In net scope, only the auth provider's login callback and a
-    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
+    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. A
+    /// handler of `player_login` may too.
     pub fn async_hash(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_hash(self.token, request, callback)
     }
@@ -13974,6 +14021,31 @@ impl RegionCtx {
         try do_event_levels(self.token, event, levels)
     }
 
+    /// Opens a file in the server's world folder to be read, and gives its number, more than 0.
+    /// What's read is a copy of the file as it is now, with all that the server has given out to be
+    /// written to it, so a region file is whole however long the plugin takes and whatever the
+    /// server saves meanwhile. Whether several files fit together is up to the plugin: `save-off`,
+    /// `save-all flush`, the files, then `save-on`. The copy is made off the tick, so this never
+    /// waits. At most 16 files at a time, and past the limits on copies and on the disk's free room
+    /// it's `budget_exceeded`. `not_found` when no such file is there, and `denied` for the world's
+    /// own secret, `worldgen_secret.dat`.
+    pub fn world_file_open(self, path: String) -> u32 ! AbiError {
+        return try do_world_file_open(self.token, path)
+    }
+
+    /// Reads from an open file. Gives fewer bytes than asked for only at the file's end, and none
+    /// past it. While its copy isn't there yet it's `pending`. `io_error` if it can't be made. A
+    /// recording keeps how many bytes were read and their checksum, not the bytes, so a replay that
+    /// comes to a read stops being the same there.
+    pub fn world_file_read(self, file: u32, from: u64, length: u32, wait: bool) -> List<u8> ! AbiError {
+        return try do_world_file_read(self.token, file, from, length, wait)
+    }
+
+    /// Lets go of an open file. All of a plugin's go as it ends or a new version of it takes over.
+    pub fn world_file_close(self, file: u32) ! AbiError {
+        try do_world_file_close(self.token, file)
+    }
+
     /// What holds for every entity of a type, vanilla's or a plugin's. `not_found` if there's no
     /// such type.
     pub fn entity_type_flags(self, kind: String) -> u32 ! AbiError {
@@ -13995,6 +14067,7 @@ impl RegionCtx {
     /// `entities`, `poi` and `data` folders even before anything's saved in them, and so has a
     /// world that a plugin made and that's closed. Outside `dimensions` it only tells of what's
     /// right in the folder. What's in a file isn't told. Returns `not_found` when nothing is there.
+    /// A plugin with `world_files` is told of all that's in the folder.
     pub fn world_folder_stat(self, path: String) -> DataFolderStat ! AbiError {
         return try do_world_folder_stat(self.token, path)
     }
@@ -14013,7 +14086,8 @@ impl RegionCtx {
     /// `conflict` while something the server sent hasn't been given to the plugin, `pending` before
     /// the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and
     /// `bad_argument` for a host that can't be one. If the server says more before the handshake,
-    /// that's refused, as it came unencrypted, and the socket is closed.
+    /// that's refused, as it came unencrypted, and the socket is closed. In net scope, only a
+    /// handler of `player_login` may call it.
     pub fn async_start_tls(self, op: AsyncOp, server: String, own_check: bool) ! AbiError {
         try do_async_start_tls(self.token, op, server, own_check)
     }
@@ -14420,7 +14494,7 @@ impl GlobalCtx {
 
     /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
     /// callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`)
-    /// may start one.
+    /// may start one. A handler of `player_login` may too.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -14432,28 +14506,30 @@ impl GlobalCtx {
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
     /// auth provider's login callback and a translator plugin's login `frame` calls (excluding
-    /// `closed` and `accepted`) may start one.
+    /// `closed` and `accepted`) may start one. A handler of `player_login` may too.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
 
-    /// Opens a socket off the tick. Each message it receives completes the operation again.
+    /// Opens a socket off the tick. Each message it receives completes the operation again. In net
+    /// scope, only a handler of `player_login` may call it.
     pub fn async_socket(self, kind: u32, address: String, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_socket(self.token, kind, address, callback)
     }
 
-    /// Sends bytes on an open socket.
+    /// Sends bytes on an open socket. In net scope, only a handler of `player_login` may call it.
     pub fn async_send(self, op: AsyncOp, data: List<u8>) ! AbiError {
         try do_async_send(self.token, op, data)
     }
 
     /// The result of a completed operation, as recorded in the input log. Gives `pending` before it
-    /// completes.
+    /// completes. In net scope, only a handler of `player_login` may call it.
     pub fn async_result(self, op: AsyncOp) -> List<u8> ! AbiError {
         return try do_async_result(self.token, op)
     }
 
-    /// Cancels an operation, or closes a socket.
+    /// Cancels an operation, or closes a socket. In net scope, only a handler of `player_login` may
+    /// call it.
     pub fn async_cancel(self, op: AsyncOp) ! AbiError {
         try do_async_cancel(self.token, op)
     }
@@ -15272,7 +15348,9 @@ impl GlobalCtx {
     }
 
     /// Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin
-    /// has it open. One it hasn't open changes nothing.
+    /// has it open, unless some plugin has it open with `channel_open_quietly` and `at_join`. It
+    /// also lets go of a channel from `channel_open_quietly`, and then no client is told. One it
+    /// hasn't open changes nothing.
     pub fn channel_close(self, channel: String) ! AbiError {
         try do_channel_close(self.token, channel)
     }
@@ -15466,7 +15544,8 @@ impl GlobalCtx {
     /// budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5
     /// seconds, and all plugins together 15 with their files and chunks, less where
     /// `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts,
-    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
+    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`. In net
+    /// scope, only a handler of `player_login` may call it.
     pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
         return try do_async_wait(self.token, timeout_ms)
     }
@@ -15543,9 +15622,10 @@ impl GlobalCtx {
         return try do_server_data_packs(self.token, refresh)
     }
 
-    /// Lets go of a connection this plugin holds since `connection_configured`, as the next tick
-    /// starts. The client goes on once no other plugin holds it. Does nothing to a connection this
-    /// plugin doesn't hold.
+    /// Lets go of a connection this plugin holds since `connection_configured` or `login_profile`,
+    /// as the next tick starts. The client goes on once no other plugin holds it, and after
+    /// `login_profile` the handler that held it gets the event again. Does nothing to a connection
+    /// this plugin doesn't hold.
     pub fn connection_go_on(self, connection: Connection) ! AbiError {
         try do_connection_go_on(self.token, connection)
     }
@@ -15618,7 +15698,8 @@ impl GlobalCtx {
     /// BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and
     /// the others wait their turn. `bad_argument` for a request that can't be read or asks for more
     /// than one hash may cost. In net scope, only the auth provider's login callback and a
-    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
+    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. A
+    /// handler of `player_login` may too.
     pub fn async_hash(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_hash(self.token, request, callback)
     }
@@ -15650,6 +15731,41 @@ impl GlobalCtx {
         try do_event_levels(self.token, event, levels)
     }
 
+    /// Opens a file in the server's world folder to be read, and gives its number, more than 0.
+    /// What's read is a copy of the file as it is now, with all that the server has given out to be
+    /// written to it, so a region file is whole however long the plugin takes and whatever the
+    /// server saves meanwhile. Whether several files fit together is up to the plugin: `save-off`,
+    /// `save-all flush`, the files, then `save-on`. The copy is made off the tick, so this never
+    /// waits. At most 16 files at a time, and past the limits on copies and on the disk's free room
+    /// it's `budget_exceeded`. `not_found` when no such file is there, and `denied` for the world's
+    /// own secret, `worldgen_secret.dat`.
+    pub fn world_file_open(self, path: String) -> u32 ! AbiError {
+        return try do_world_file_open(self.token, path)
+    }
+
+    /// Reads from an open file. Gives fewer bytes than asked for only at the file's end, and none
+    /// past it. While its copy isn't there yet it's `pending`. `io_error` if it can't be made. A
+    /// recording keeps how many bytes were read and their checksum, not the bytes, so a replay that
+    /// comes to a read stops being the same there.
+    pub fn world_file_read(self, file: u32, from: u64, length: u32, wait: bool) -> List<u8> ! AbiError {
+        return try do_world_file_read(self.token, file, from, length, wait)
+    }
+
+    /// Lets go of an open file. All of a plugin's go as it ends or a new version of it takes over.
+    pub fn world_file_close(self, file: u32) ! AbiError {
+        try do_world_file_close(self.token, file)
+    }
+
+    /// Opens a channel as `channel_open` does, but tells clients of it only as Paper does. Nobody
+    /// is told as it's opened or closed. With `at_join`, each client is told as it joins, in one
+    /// `minecraft:register` right after the brand in configuration and one right after the login in
+    /// play. Paper does that for the channels its plugins listen on. Without it no client is told,
+    /// as for a channel a plugin only sends on. A call for a channel the plugin has open already,
+    /// by either function, changes how clients are told.
+    pub fn channel_open_quietly(self, channel: String, at_join: bool) ! AbiError {
+        try do_channel_open_quietly(self.token, channel, at_join)
+    }
+
     /// What holds for every entity of a type, vanilla's or a plugin's. `not_found` if there's no
     /// such type.
     pub fn entity_type_flags(self, kind: String) -> u32 ! AbiError {
@@ -15671,6 +15787,7 @@ impl GlobalCtx {
     /// `entities`, `poi` and `data` folders even before anything's saved in them, and so has a
     /// world that a plugin made and that's closed. Outside `dimensions` it only tells of what's
     /// right in the folder. What's in a file isn't told. Returns `not_found` when nothing is there.
+    /// A plugin with `world_files` is told of all that's in the folder.
     pub fn world_folder_stat(self, path: String) -> DataFolderStat ! AbiError {
         return try do_world_folder_stat(self.token, path)
     }
@@ -15708,7 +15825,8 @@ impl GlobalCtx {
     /// `conflict` while something the server sent hasn't been given to the plugin, `pending` before
     /// the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and
     /// `bad_argument` for a host that can't be one. If the server says more before the handshake,
-    /// that's refused, as it came unencrypted, and the socket is closed.
+    /// that's refused, as it came unencrypted, and the socket is closed. In net scope, only a
+    /// handler of `player_login` may call it.
     pub fn async_start_tls(self, op: AsyncOp, server: String, own_check: bool) ! AbiError {
         try do_async_start_tls(self.token, op, server, own_check)
     }
@@ -16297,16 +16415,39 @@ impl NetCtx {
 
     /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
     /// callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`)
-    /// may start one.
+    /// may start one. A handler of `player_login` may too.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
     /// auth provider's login callback and a translator plugin's login `frame` calls (excluding
-    /// `closed` and `accepted`) may start one.
+    /// `closed` and `accepted`) may start one. A handler of `player_login` may too.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
+    }
+
+    /// Opens a socket off the tick. Each message it receives completes the operation again. In net
+    /// scope, only a handler of `player_login` may call it.
+    pub fn async_socket(self, kind: u32, address: String, callback: u32) -> AsyncOp ! AbiError {
+        return try do_async_socket(self.token, kind, address, callback)
+    }
+
+    /// Sends bytes on an open socket. In net scope, only a handler of `player_login` may call it.
+    pub fn async_send(self, op: AsyncOp, data: List<u8>) ! AbiError {
+        try do_async_send(self.token, op, data)
+    }
+
+    /// The result of a completed operation, as recorded in the input log. Gives `pending` before it
+    /// completes. In net scope, only a handler of `player_login` may call it.
+    pub fn async_result(self, op: AsyncOp) -> List<u8> ! AbiError {
+        return try do_async_result(self.token, op)
+    }
+
+    /// Cancels an operation, or closes a socket. In net scope, only a handler of `player_login` may
+    /// call it.
+    pub fn async_cancel(self, op: AsyncOp) ! AbiError {
+        try do_async_cancel(self.token, op)
     }
 
     /// The intercepted packet's body, without its length and ID.
@@ -16872,6 +17013,19 @@ impl NetCtx {
         return try do_database_result(self.token, call, wait)
     }
 
+    /// Holds the server up until one of the plugin's operations has a result or one of its sockets
+    /// a message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or
+    /// a database on the main thread. `async_result` then gives the result, and the callback isn't
+    /// called for it. The next call gives the next one. The time doesn't count toward the plugin's
+    /// budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5
+    /// seconds, and all plugins together 15 with their files and chunks, less where
+    /// `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts,
+    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`. In net
+    /// scope, only a handler of `player_login` may call it.
+    pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
+        return try do_async_wait(self.token, timeout_ms)
+    }
+
     /// Says how big the disk is that a file or folder is on, and how much of it is free. The data
     /// folder itself has an answer before it's there, and any other path returns `not_found` when
     /// nothing is at it.
@@ -16919,9 +17073,10 @@ impl NetCtx {
         return try do_server_data_packs(self.token, refresh)
     }
 
-    /// Lets go of a connection this plugin holds since `connection_configured`, as the next tick
-    /// starts. The client goes on once no other plugin holds it. Does nothing to a connection this
-    /// plugin doesn't hold.
+    /// Lets go of a connection this plugin holds since `connection_configured` or `login_profile`,
+    /// as the next tick starts. The client goes on once no other plugin holds it, and after
+    /// `login_profile` the handler that held it gets the event again. Does nothing to a connection
+    /// this plugin doesn't hold.
     pub fn connection_go_on(self, connection: Connection) ! AbiError {
         try do_connection_go_on(self.token, connection)
     }
@@ -16983,7 +17138,8 @@ impl NetCtx {
     /// BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and
     /// the others wait their turn. `bad_argument` for a request that can't be read or asks for more
     /// than one hash may cost. In net scope, only the auth provider's login callback and a
-    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
+    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. A
+    /// handler of `player_login` may too.
     pub fn async_hash(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_hash(self.token, request, callback)
     }
@@ -17015,6 +17171,31 @@ impl NetCtx {
         try do_event_levels(self.token, event, levels)
     }
 
+    /// Opens a file in the server's world folder to be read, and gives its number, more than 0.
+    /// What's read is a copy of the file as it is now, with all that the server has given out to be
+    /// written to it, so a region file is whole however long the plugin takes and whatever the
+    /// server saves meanwhile. Whether several files fit together is up to the plugin: `save-off`,
+    /// `save-all flush`, the files, then `save-on`. The copy is made off the tick, so this never
+    /// waits. At most 16 files at a time, and past the limits on copies and on the disk's free room
+    /// it's `budget_exceeded`. `not_found` when no such file is there, and `denied` for the world's
+    /// own secret, `worldgen_secret.dat`.
+    pub fn world_file_open(self, path: String) -> u32 ! AbiError {
+        return try do_world_file_open(self.token, path)
+    }
+
+    /// Reads from an open file. Gives fewer bytes than asked for only at the file's end, and none
+    /// past it. While its copy isn't there yet it's `pending`. `io_error` if it can't be made. A
+    /// recording keeps how many bytes were read and their checksum, not the bytes, so a replay that
+    /// comes to a read stops being the same there.
+    pub fn world_file_read(self, file: u32, from: u64, length: u32, wait: bool) -> List<u8> ! AbiError {
+        return try do_world_file_read(self.token, file, from, length, wait)
+    }
+
+    /// Lets go of an open file. All of a plugin's go as it ends or a new version of it takes over.
+    pub fn world_file_close(self, file: u32) ! AbiError {
+        try do_world_file_close(self.token, file)
+    }
+
     /// What holds for every entity of a type, vanilla's or a plugin's. `not_found` if there's no
     /// such type.
     pub fn entity_type_flags(self, kind: String) -> u32 ! AbiError {
@@ -17036,6 +17217,7 @@ impl NetCtx {
     /// `entities`, `poi` and `data` folders even before anything's saved in them, and so has a
     /// world that a plugin made and that's closed. Outside `dimensions` it only tells of what's
     /// right in the folder. What's in a file isn't told. Returns `not_found` when nothing is there.
+    /// A plugin with `world_files` is told of all that's in the folder.
     pub fn world_folder_stat(self, path: String) -> DataFolderStat ! AbiError {
         return try do_world_folder_stat(self.token, path)
     }
@@ -17044,6 +17226,20 @@ impl NetCtx {
     /// rules of `world_folder_stat`.
     pub fn world_folder_list(self, path: String) -> String ! AbiError {
         return try do_world_folder_list(self.token, path)
+    }
+
+    /// Goes on under TLS over an open TCP socket, for a protocol that begins in the clear and
+    /// switches, once the plugin has read the server's answer to that. The socket keeps its handle.
+    /// Its next result says it's open again, with what was agreed, as for a socket of the kind
+    /// `tls`, or why not, and then the socket is closed: it never goes back to the clear. Until
+    /// that result `async_send` gives `pending` and sends nothing. What was sent before goes first.
+    /// `conflict` while something the server sent hasn't been given to the plugin, `pending` before
+    /// the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and
+    /// `bad_argument` for a host that can't be one. If the server says more before the handshake,
+    /// that's refused, as it came unencrypted, and the socket is closed. In net scope, only a
+    /// handler of `player_login` may call it.
+    pub fn async_start_tls(self, op: AsyncOp, server: String, own_check: bool) ! AbiError {
+        try do_async_start_tls(self.token, op, server, own_check)
     }
 }
 
@@ -17950,7 +18146,7 @@ impl ServerCtx {
 
     /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
     /// callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`)
-    /// may start one.
+    /// may start one. A handler of `player_login` may too.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -17962,28 +18158,30 @@ impl ServerCtx {
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
     /// auth provider's login callback and a translator plugin's login `frame` calls (excluding
-    /// `closed` and `accepted`) may start one.
+    /// `closed` and `accepted`) may start one. A handler of `player_login` may too.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
 
-    /// Opens a socket off the tick. Each message it receives completes the operation again.
+    /// Opens a socket off the tick. Each message it receives completes the operation again. In net
+    /// scope, only a handler of `player_login` may call it.
     pub fn async_socket(self, kind: u32, address: String, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_socket(self.token, kind, address, callback)
     }
 
-    /// Sends bytes on an open socket.
+    /// Sends bytes on an open socket. In net scope, only a handler of `player_login` may call it.
     pub fn async_send(self, op: AsyncOp, data: List<u8>) ! AbiError {
         try do_async_send(self.token, op, data)
     }
 
     /// The result of a completed operation, as recorded in the input log. Gives `pending` before it
-    /// completes.
+    /// completes. In net scope, only a handler of `player_login` may call it.
     pub fn async_result(self, op: AsyncOp) -> List<u8> ! AbiError {
         return try do_async_result(self.token, op)
     }
 
-    /// Cancels an operation, or closes a socket.
+    /// Cancels an operation, or closes a socket. In net scope, only a handler of `player_login` may
+    /// call it.
     pub fn async_cancel(self, op: AsyncOp) ! AbiError {
         try do_async_cancel(self.token, op)
     }
@@ -19002,7 +19200,9 @@ impl ServerCtx {
     }
 
     /// Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin
-    /// has it open. One it hasn't open changes nothing.
+    /// has it open, unless some plugin has it open with `channel_open_quietly` and `at_join`. It
+    /// also lets go of a channel from `channel_open_quietly`, and then no client is told. One it
+    /// hasn't open changes nothing.
     pub fn channel_close(self, channel: String) ! AbiError {
         try do_channel_close(self.token, channel)
     }
@@ -19590,7 +19790,8 @@ impl ServerCtx {
     /// budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5
     /// seconds, and all plugins together 15 with their files and chunks, less where
     /// `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts,
-    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
+    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`. In net
+    /// scope, only a handler of `player_login` may call it.
     pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
         return try do_async_wait(self.token, timeout_ms)
     }
@@ -19717,9 +19918,10 @@ impl ServerCtx {
         return try do_server_data_packs(self.token, refresh)
     }
 
-    /// Lets go of a connection this plugin holds since `connection_configured`, as the next tick
-    /// starts. The client goes on once no other plugin holds it. Does nothing to a connection this
-    /// plugin doesn't hold.
+    /// Lets go of a connection this plugin holds since `connection_configured` or `login_profile`,
+    /// as the next tick starts. The client goes on once no other plugin holds it, and after
+    /// `login_profile` the handler that held it gets the event again. Does nothing to a connection
+    /// this plugin doesn't hold.
     pub fn connection_go_on(self, connection: Connection) ! AbiError {
         try do_connection_go_on(self.token, connection)
     }
@@ -19807,7 +20009,8 @@ impl ServerCtx {
     /// BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and
     /// the others wait their turn. `bad_argument` for a request that can't be read or asks for more
     /// than one hash may cost. In net scope, only the auth provider's login callback and a
-    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
+    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. A
+    /// handler of `player_login` may too.
     pub fn async_hash(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_hash(self.token, request, callback)
     }
@@ -19839,6 +20042,26 @@ impl ServerCtx {
         try do_event_levels(self.token, event, levels)
     }
 
+    /// Opens a file in the server's world folder to be read, and gives its number, more than 0.
+    /// What's read is a copy of the file as it is now, with all that the server has given out to be
+    /// written to it, so a region file is whole however long the plugin takes and whatever the
+    /// server saves meanwhile. Whether several files fit together is up to the plugin: `save-off`,
+    /// `save-all flush`, the files, then `save-on`. The copy is made off the tick, so this never
+    /// waits. At most 16 files at a time, and past the limits on copies and on the disk's free room
+    /// it's `budget_exceeded`. `not_found` when no such file is there, and `denied` for the world's
+    /// own secret, `worldgen_secret.dat`.
+    pub fn world_file_open(self, path: String) -> u32 ! AbiError {
+        return try do_world_file_open(self.token, path)
+    }
+
+    /// Reads from an open file. Gives fewer bytes than asked for only at the file's end, and none
+    /// past it. While its copy isn't there yet it's `pending`. `io_error` if it can't be made. A
+    /// recording keeps how many bytes were read and their checksum, not the bytes, so a replay that
+    /// comes to a read stops being the same there.
+    pub fn world_file_read(self, file: u32, from: u64, length: u32, wait: bool) -> List<u8> ! AbiError {
+        return try do_world_file_read(self.token, file, from, length, wait)
+    }
+
     /// While a command runs, has its queue call the plugin back once it comes to that, after what
     /// was given before: a call for a command whose input has `turn`, the number, and an empty
     /// `command`. So a plugin that runs a command of its own keeps to the game's order. False if no
@@ -19852,6 +20075,21 @@ impl ServerCtx {
     /// nobody's told.
     pub fn command_check(self, from: List<u8>, line: String) -> List<u8> ! AbiError {
         return try do_command_check(self.token, from, line)
+    }
+
+    /// Lets go of an open file. All of a plugin's go as it ends or a new version of it takes over.
+    pub fn world_file_close(self, file: u32) ! AbiError {
+        try do_world_file_close(self.token, file)
+    }
+
+    /// Opens a channel as `channel_open` does, but tells clients of it only as Paper does. Nobody
+    /// is told as it's opened or closed. With `at_join`, each client is told as it joins, in one
+    /// `minecraft:register` right after the brand in configuration and one right after the login in
+    /// play. Paper does that for the channels its plugins listen on. Without it no client is told,
+    /// as for a channel a plugin only sends on. A call for a channel the plugin has open already,
+    /// by either function, changes how clients are told.
+    pub fn channel_open_quietly(self, channel: String, at_join: bool) ! AbiError {
+        try do_channel_open_quietly(self.token, channel, at_join)
     }
 
     /// What holds for every entity of a type, vanilla's or a plugin's. `not_found` if there's no
@@ -19875,6 +20113,7 @@ impl ServerCtx {
     /// `entities`, `poi` and `data` folders even before anything's saved in them, and so has a
     /// world that a plugin made and that's closed. Outside `dimensions` it only tells of what's
     /// right in the folder. What's in a file isn't told. Returns `not_found` when nothing is there.
+    /// A plugin with `world_files` is told of all that's in the folder.
     pub fn world_folder_stat(self, path: String) -> DataFolderStat ! AbiError {
         return try do_world_folder_stat(self.token, path)
     }
@@ -19936,7 +20175,8 @@ impl ServerCtx {
     /// `conflict` while something the server sent hasn't been given to the plugin, `pending` before
     /// the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and
     /// `bad_argument` for a host that can't be one. If the server says more before the handshake,
-    /// that's refused, as it came unencrypted, and the socket is closed.
+    /// that's refused, as it came unencrypted, and the socket is closed. In net scope, only a
+    /// handler of `player_login` may call it.
     pub fn async_start_tls(self, op: AsyncOp, server: String, own_check: bool) ! AbiError {
         try do_async_start_tls(self.token, op, server, own_check)
     }
@@ -20565,7 +20805,7 @@ impl LiveCtx {
 
     /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
     /// callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`)
-    /// may start one.
+    /// may start one. A handler of `player_login` may too.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -20577,28 +20817,30 @@ impl LiveCtx {
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
     /// auth provider's login callback and a translator plugin's login `frame` calls (excluding
-    /// `closed` and `accepted`) may start one.
+    /// `closed` and `accepted`) may start one. A handler of `player_login` may too.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
 
-    /// Opens a socket off the tick. Each message it receives completes the operation again.
+    /// Opens a socket off the tick. Each message it receives completes the operation again. In net
+    /// scope, only a handler of `player_login` may call it.
     pub fn async_socket(self, kind: u32, address: String, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_socket(self.token, kind, address, callback)
     }
 
-    /// Sends bytes on an open socket.
+    /// Sends bytes on an open socket. In net scope, only a handler of `player_login` may call it.
     pub fn async_send(self, op: AsyncOp, data: List<u8>) ! AbiError {
         try do_async_send(self.token, op, data)
     }
 
     /// The result of a completed operation, as recorded in the input log. Gives `pending` before it
-    /// completes.
+    /// completes. In net scope, only a handler of `player_login` may call it.
     pub fn async_result(self, op: AsyncOp) -> List<u8> ! AbiError {
         return try do_async_result(self.token, op)
     }
 
-    /// Cancels an operation, or closes a socket.
+    /// Cancels an operation, or closes a socket. In net scope, only a handler of `player_login` may
+    /// call it.
     pub fn async_cancel(self, op: AsyncOp) ! AbiError {
         try do_async_cancel(self.token, op)
     }
@@ -22375,7 +22617,9 @@ impl LiveCtx {
     }
 
     /// Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin
-    /// has it open. One it hasn't open changes nothing.
+    /// has it open, unless some plugin has it open with `channel_open_quietly` and `at_join`. It
+    /// also lets go of a channel from `channel_open_quietly`, and then no client is told. One it
+    /// hasn't open changes nothing.
     pub fn channel_close(self, channel: String) ! AbiError {
         try do_channel_close(self.token, channel)
     }
@@ -22592,7 +22836,8 @@ impl LiveCtx {
     /// budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5
     /// seconds, and all plugins together 15 with their files and chunks, less where
     /// `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts,
-    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
+    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`. In net
+    /// scope, only a handler of `player_login` may call it.
     pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
         return try do_async_wait(self.token, timeout_ms)
     }
@@ -22679,9 +22924,10 @@ impl LiveCtx {
         return try do_server_data_packs(self.token, refresh)
     }
 
-    /// Lets go of a connection this plugin holds since `connection_configured`, as the next tick
-    /// starts. The client goes on once no other plugin holds it. Does nothing to a connection this
-    /// plugin doesn't hold.
+    /// Lets go of a connection this plugin holds since `connection_configured` or `login_profile`,
+    /// as the next tick starts. The client goes on once no other plugin holds it, and after
+    /// `login_profile` the handler that held it gets the event again. Does nothing to a connection
+    /// this plugin doesn't hold.
     pub fn connection_go_on(self, connection: Connection) ! AbiError {
         try do_connection_go_on(self.token, connection)
     }
@@ -22754,7 +23000,8 @@ impl LiveCtx {
     /// BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and
     /// the others wait their turn. `bad_argument` for a request that can't be read or asks for more
     /// than one hash may cost. In net scope, only the auth provider's login callback and a
-    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
+    /// translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. A
+    /// handler of `player_login` may too.
     pub fn async_hash(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_hash(self.token, request, callback)
     }
@@ -22786,6 +23033,41 @@ impl LiveCtx {
         try do_event_levels(self.token, event, levels)
     }
 
+    /// Opens a file in the server's world folder to be read, and gives its number, more than 0.
+    /// What's read is a copy of the file as it is now, with all that the server has given out to be
+    /// written to it, so a region file is whole however long the plugin takes and whatever the
+    /// server saves meanwhile. Whether several files fit together is up to the plugin: `save-off`,
+    /// `save-all flush`, the files, then `save-on`. The copy is made off the tick, so this never
+    /// waits. At most 16 files at a time, and past the limits on copies and on the disk's free room
+    /// it's `budget_exceeded`. `not_found` when no such file is there, and `denied` for the world's
+    /// own secret, `worldgen_secret.dat`.
+    pub fn world_file_open(self, path: String) -> u32 ! AbiError {
+        return try do_world_file_open(self.token, path)
+    }
+
+    /// Reads from an open file. Gives fewer bytes than asked for only at the file's end, and none
+    /// past it. While its copy isn't there yet it's `pending`. `io_error` if it can't be made. A
+    /// recording keeps how many bytes were read and their checksum, not the bytes, so a replay that
+    /// comes to a read stops being the same there.
+    pub fn world_file_read(self, file: u32, from: u64, length: u32, wait: bool) -> List<u8> ! AbiError {
+        return try do_world_file_read(self.token, file, from, length, wait)
+    }
+
+    /// Lets go of an open file. All of a plugin's go as it ends or a new version of it takes over.
+    pub fn world_file_close(self, file: u32) ! AbiError {
+        try do_world_file_close(self.token, file)
+    }
+
+    /// Opens a channel as `channel_open` does, but tells clients of it only as Paper does. Nobody
+    /// is told as it's opened or closed. With `at_join`, each client is told as it joins, in one
+    /// `minecraft:register` right after the brand in configuration and one right after the login in
+    /// play. Paper does that for the channels its plugins listen on. Without it no client is told,
+    /// as for a channel a plugin only sends on. A call for a channel the plugin has open already,
+    /// by either function, changes how clients are told.
+    pub fn channel_open_quietly(self, channel: String, at_join: bool) ! AbiError {
+        try do_channel_open_quietly(self.token, channel, at_join)
+    }
+
     /// What holds for every entity of a type, vanilla's or a plugin's. `not_found` if there's no
     /// such type.
     pub fn entity_type_flags(self, kind: String) -> u32 ! AbiError {
@@ -22807,6 +23089,7 @@ impl LiveCtx {
     /// `entities`, `poi` and `data` folders even before anything's saved in them, and so has a
     /// world that a plugin made and that's closed. Outside `dimensions` it only tells of what's
     /// right in the folder. What's in a file isn't told. Returns `not_found` when nothing is there.
+    /// A plugin with `world_files` is told of all that's in the folder.
     pub fn world_folder_stat(self, path: String) -> DataFolderStat ! AbiError {
         return try do_world_folder_stat(self.token, path)
     }
@@ -22825,7 +23108,8 @@ impl LiveCtx {
     /// `conflict` while something the server sent hasn't been given to the plugin, `pending` before
     /// the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and
     /// `bad_argument` for a host that can't be one. If the server says more before the handshake,
-    /// that's refused, as it came unencrypted, and the socket is closed.
+    /// that's refused, as it came unencrypted, and the socket is closed. In net scope, only a
+    /// handler of `player_login` may call it.
     pub fn async_start_tls(self, op: AsyncOp, server: String, own_check: bool) ! AbiError {
         try do_async_start_tls(self.token, op, server, own_check)
     }

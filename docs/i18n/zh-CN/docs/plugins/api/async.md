@@ -11,7 +11,7 @@ description: 发送 HTTP 请求、读写文件、查询 SQLite 和打开套接�
 
 ## async_http
 
-在 tick 之外发起 HTTP 或 HTTPS 请求。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起请求。
+在 tick 之外发起 HTTP 或 HTTPS 请求。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起请求。`player_login` 的处理器也可以。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr
 
 ## async_sql
 
-在 tick 之外对插件自己的 SQLite 数据库执行语句。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起操作。
+在 tick 之外对插件自己的 SQLite 数据库执行语句。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起操作。`player_login` 的处理器也可以。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,11 +71,11 @@ int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_le
 
 ## async_socket
 
-在刻主流程之外打开套接字。每收到一条消息，就再次完成该操作。
+在刻主流程之外打开套接字。每收到一条消息，就再次完成该操作。在 net 作用域中，只有 `player_login` 的处理器可以调用它。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global, server, live | `sockets` | `async_io` | 不绑定协议版本 |
+| 118 | 1.0 | region, global, net, server, live | `sockets` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -91,11 +91,11 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 ## async_send
 
-通过已打开的套接字发送字节。
+通过已打开的套接字发送字节。在 net 作用域中，只有 `player_login` 的处理器可以调用它。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 119 | 1.0 | region, global, net, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -110,11 +110,11 @@ int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr
 
 ## async_result
 
-已完成操作的结果，以输入日志中的记录为准。完成前返回 `pending`。
+已完成操作的结果，以输入日志中的记录为准。完成前返回 `pending`。在 net 作用域中，只有 `player_login` 的处理器可以调用它。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 120 | 1.0 | region, global, net, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -128,11 +128,11 @@ int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, siz
 
 ## async_cancel
 
-取消操作或关闭套接字。
+取消操作或关闭套接字。在 net 作用域中，只有 `player_login` 的处理器可以调用它。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 121 | 1.0 | region, global, net, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -165,11 +165,11 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 ## async_wait
 
-让服务器停下等待，直到插件的某个操作有了结果、某个套接字收到消息，或 `timeout_ms` 已过。为 Paper 编写的代码在主线程上访问网络或数据库时就是这样做的。之后 `async_result` 给出结果，并且不会为它调用回调。下一次调用给出下一个结果。这段时间不计入插件的预算。在一刻中，插件能等待的时间与 `hold_tick` 允许它在一刻中花费的时间相同，即 5 秒；所有插件连同它们的文件和区块合计 15 秒，`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时更短。服务器启动期间、第一刻之前，每个插件有一分钟。原生插件会得到 `unsupported`。
+让服务器停下等待，直到插件的某个操作有了结果、某个套接字收到消息，或 `timeout_ms` 已过。为 Paper 编写的代码在主线程上访问网络或数据库时就是这样做的。之后 `async_result` 给出结果，并且不会为它调用回调。下一次调用给出下一个结果。这段时间不计入插件的预算。在一刻中，插件能等待的时间与 `hold_tick` 允许它在一刻中花费的时间相同，即 5 秒；所有插件连同它们的文件和区块合计 15 秒，`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时更短。服务器启动期间、第一刻之前，每个插件有一分钟。原生插件会得到 `unsupported`。在 net 作用域中，只有 `player_login` 的处理器可以调用它。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
+| 610 | 1.27 | global, net, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -230,7 +230,7 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 
 ## async_hash
 
-在 tick 之外计算密码的哈希，因为存储和检查密码本来就应当耗时：使用 Argon2、BCrypt 或 PBKDF2。同时只运行少数几个哈希，总共使用 256 MiB 内存，其余的排队等待。无法读取的请求，或超出单个哈希允许开销的请求，返回 `bad_argument`。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起操作。
+在 tick 之外计算密码的哈希，因为存储和检查密码本来就应当耗时：使用 Argon2、BCrypt 或 PBKDF2。同时只运行少数几个哈希，总共使用 256 MiB 内存，其余的排队等待。无法读取的请求，或超出单个哈希允许开销的请求，返回 `bad_argument`。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起操作。`player_login` 的处理器也可以。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,11 +249,11 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
 
 ## async_start_tls
 
-在已打开的 TCP 套接字上转入 TLS，用于先以明文开始、随后切换的协议。请在插件读完服务器对切换的答复之后调用。套接字的句柄保持不变。它的下一个结果说明已重新打开，并像 `tls` 类型的套接字那样附上协商的内容，或说明未能打开的原因；若未能打开，套接字随即关闭，绝不会退回明文。在该结果到来之前，`async_send` 返回 `pending`，且不发送任何内容。之前发送的内容会先发出。服务器发来的内容尚有未交给插件的部分时返回 `conflict`，套接字打开之前返回 `pending`，不是由插件打开的 TCP 连接时返回 `bad_handle`，主机无效时返回 `bad_argument`。如果服务器在握手之前又发来内容，由于它未经加密，将被拒绝，并关闭套接字。
+在已打开的 TCP 套接字上转入 TLS，用于先以明文开始、随后切换的协议。请在插件读完服务器对切换的答复之后调用。套接字的句柄保持不变。它的下一个结果说明已重新打开，并像 `tls` 类型的套接字那样附上协商的内容，或说明未能打开的原因；若未能打开，套接字随即关闭，绝不会退回明文。在该结果到来之前，`async_send` 返回 `pending`，且不发送任何内容。之前发送的内容会先发出。服务器发来的内容尚有未交给插件的部分时返回 `conflict`，套接字打开之前返回 `pending`，不是由插件打开的 TCP 连接时返回 `bad_handle`，主机无效时返回 `bad_argument`。如果服务器在握手之前又发来内容，由于它未经加密，将被拒绝，并关闭套接字。在 net 作用域中，只有 `player_login` 的处理器可以调用它。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | 不绑定协议版本 |
+| 705 | 1.27 | region, global, net, server, live | `sockets` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

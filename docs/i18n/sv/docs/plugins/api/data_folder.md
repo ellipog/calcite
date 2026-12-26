@@ -193,9 +193,66 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 
 Returnerar 0 vid framgång.
 
+## world_file_open
+
+Öppnar en fil i serverns världsmapp för läsning och ger dess nummer, större än 0. Det som läses är en kopia av filen som den är nu, med allt som servern har lämnat ifrån sig för att skrivas till den. En regionfil är därför hel, hur lång tid pluginen än tar på sig och vad servern än sparar under tiden. Om flera filer passar ihop är upp till pluginen: `save-off`, `save-all flush`, filerna och sedan `save-on`. Kopian görs utanför ticken, så det här anropet väntar aldrig. Högst 16 filer åt gången, och över gränserna för kopior och ledigt diskutrymme ger det `budget_exceeded`. `not_found` när det inte finns någon sådan fil, och `denied` för världens egen hemlighet, `worldgen_secret.dat`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 658 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filen, som `world_folder_list` har den. |
+
+Resultat: `u32`. Filens nummer.
+
+## world_file_read
+
+Läser från en öppen fil. Ger färre byte än vad som begärdes bara vid filens slut, och inga efter det. Så länge kopian inte är klar ger det `pending`, och `io_error` om den inte kan göras. En inspelning behåller hur många byte som lästes och deras kontrollsumma, inte själva byten, så en uppspelning som kommer till en läsning är inte längre densamma därifrån.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 659 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `file` | `u32` | Numret som `world_file_open` gav. |
+| `from` | `u64` | Den första bytens plats i filen. |
+| `length` | `u32` | Hur många byte, högst 16 MiB. |
+| `wait` | `bool` | Om anropet ska vänta på kopian, så länge som en tick fortfarande får vänta. Servern står stilla under tiden, så en plugins egen tråd bör hellre fråga igen. |
+
+Resultat: `bytes`. Det som finns där.
+
+## world_file_close
+
+Släpper en öppen fil. Alla filer som en plugin har öppna släpps när den avslutas eller en ny version av den tar över.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 662 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `file` | `u32` | Numret som `world_file_open` gav. |
+
+Returnerar 0 vid framgång.
+
 ## world_folder_stat
 
-Säger om en sökväg i serverns världsmapp är en fil eller en mapp, hur stor den är och när den senast ändrades. Det är för en plugin som letar efter världar, som Bukkits gör: `dimensions/minecraft/the_nether` är mappen för Nether. En öppen värld har sina mappar `region`, `entities`, `poi` och `data` även innan något har sparats i dem, och det har också en stängd värld som en plugin gjorde. Utanför `dimensions` berättar den bara om det som ligger direkt i mappen. Innehållet i filer ges inte. Ger `not_found` när inget finns där.
+Säger om en sökväg i serverns världsmapp är en fil eller en mapp, hur stor den är och när den senast ändrades. Det är för en plugin som letar efter världar, som Bukkits gör: `dimensions/minecraft/the_nether` är mappen för Nether. En öppen värld har sina mappar `region`, `entities`, `poi` och `data` även innan något har sparats i dem, och det har också en stängd värld som en plugin gjorde. Utanför `dimensions` berättar den bara om det som ligger direkt i mappen. Innehållet i filer ges inte. Ger `not_found` när inget finns där. En plugin med `world_files` får veta om allt som finns i den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

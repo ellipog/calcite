@@ -1,11 +1,11 @@
 ---
 title: Eksempelplugins
-description: Bygg Homes, Chat filter, Teleport requests, Zombie heart og Supply drops med SDK-en for plugins.
+description: Bygg Homes, Chat filter, Teleport requests, Zombie heart, Supply drops og Keeper med SDK-en for plugins.
 ---
 
 # Eksempelplugins
 
-Du kan bygge disse fem pluginene som native biblioteker eller WebAssembly med SDK-en for plugins. Calcite tester begge variantene på en testserver. [Host-API for plugins](../api/HOST_API.md) og guidene der forklarer attributtene og kallene de bruker.
+Du kan bygge disse seks pluginene som native biblioteker eller WebAssembly med SDK-en for plugins. Calcite tester begge variantene på en testserver. [Host-API for plugins](../api/HOST_API.md) og guidene der forklarer attributtene og kallene de bruker.
 
 | Plugin | Hva den tester | Fil |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ Du kan bygge disse fem pluginene som native biblioteker eller WebAssembly med SD
 | Zombiehjerte (egen mob-drop) | Hendelser for entiteter og loot, lage et item | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
 | Teleportforespørsler (teleport mellom regioner) | Meldinger mellom regioninstanser, overlevere en spiller til en annen region | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
 | Supply drops (tidsstyrt hendelse i verdenen) | Planlegging, den globale instansen, kringkasting til alle regioner | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
+| Keeper (beskyttelse, logging og redigering) | Beskyttede områder, endringslogg og hvordan du legger verdensendringer i kø og angrer dem | [`keeper/keeper.calx`](../../../../../plugins/samples/keeper/keeper.calx) |
 
 Som standard får en plugin rettighetene manifestet ber om. Når det står nedenfor at et eksempel trenger en `grant`, gjelder det bare med `require-trusted-plugins=true`. Se [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md).
 
@@ -30,6 +31,10 @@ Med `/tpa <player>` ber du om å få teleportere til en annen spiller. Mottakere
 Zombie heart gir zombier som drepes av spillere, en sjanse til å slippe et spiselig item laget av rødt fargestoff. Looting på våpenet spilleren holder når zombien dør, øker sjansen. Kjør `calx build --plugin zombieheart.calx` eller `calx build --target wasm32 zombieheart.calx` i `zombieheart/`. Legg programfilen ved siden av [`zombieheart.toml`](../../../../../plugins/samples/zombieheart/zombieheart.toml). Pluginen trenger en `grant` for `registries`. Sett `chance`, `looting_bonus` og `heal` i `plugins/zombieheart/config.toml`.
 
 Supply drops plasserer kister med loot i nærheten av påloggede spillere og fjerner uåpnede kister når tiden går ut. Kjør `calx build --plugin supplydrop.calx` eller `calx build --target wasm32 supplydrop.calx` i `supplydrop/`. [Pakk pluginen](../../docs/plugins/packaging.md) med [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) som `plugin.toml`. Legg den medfølgende `data/`-mappen i en native-pakke, eller kopier den til `plugins/supplydrop/data/`, som virker i begge kjøremiljøene. Med `require-trusted-plugins=true` lastes `data/` fra selve pakken bare inn hvis pluginen står i `trusted-plugins`. Sett `every` og `lifetime` i tick, `min_players`, `radius` i blokker og `loot` i `plugins/supplydrop/config.toml`. Hvis den valgte kolonnen er utilgjengelig, prøver pluginen kolonnen der spilleren står. En utløpt kiste blir stående til en spiller er i en region som kan endre den.
+
+## Keeper {#keeper}
+
+Keeper beskytter ett konfigurert område med `world_guards_set`. Med `world_changes_watch` og `world_changes_read` skriver den alle blokkendringer i verdenen til serverloggen, inkludert innholdet i beholdere og blokkentiteter. Den legger en endring av én blokk i kø med `world_edit`. Kommandoen `/keeper undo` bruker angredataene til å reversere endringen. Kjør `calx build --plugin keeper.calx` eller `calx build --target wasm32 keeper.calx` fra `keeper/`, installer binærfilen ved siden av [`keeper.toml`](../../../../../plugins/samples/keeper/keeper.toml) og angi området i `plugins/keeper/config.toml`. Med `require-trusted-plugins=true` må du gi tilgang til `action_audit` og `world_write` under `[plugins.keeper]` i `plugins/capabilities.toml`. Kommandoene bruker `keeper.admin`. Se [`keeper/README.md`](../../../../../plugins/samples/keeper/README.md) for området, logglinjen og hvilke handlinger beskyttelsen tillater og avviser.
 
 ## Pack links {#pack-links}
 

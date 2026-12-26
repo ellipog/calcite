@@ -1,0 +1,118 @@
+/// Checks that a stop doesn't write a region file with every few of its chunks, as each write syncs the
+/// file (CAL-1914): once the IO thread's told that the server stops, what the rescue journal has
+/// waits for the last saves, and once those are all asked, by the generator as it drains or by the close, a
+/// region goes as soon as none of its chunks is being encoded, while others still are. What's held is in
+/// the region files once it has closed.
+/// A chunk saved late, as the generator drains, isn't held for ever.
+module test.cal_1914
+
+import nbt.snbt.{parse_compound}
+import protocol.ids.{DATA_VERSION}
+import server.chunk_jobs.{Ask, IoState, check_drain_flushes_a_late_save, open_io_state, step_io}
+import server.log.{Entry}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.store.{RecordKind, RecordStore, StoreId}
+import world.pos.{ChunkPos}
+import worldgen.references.{chunk_key}
+
+fn check(got: bool, what: String) {
+    if not got { panic(what) }
+}
+
+fn saved(pos: ChunkPos) -> List<u8> {
+    let root = parse_compound("\{DataVersion: {DATA_VERSION}, xPos: {pos.x}, zPos: {pos.z}, yPos: -4, Status: \"minecraft:full\"\}")!
+    return encode_tag(root, Compression.Deflate)
+}
+
+// A chunk saved on tick 4, whose journal batch `Ask.Durable(5)` says is on the disk.
+fn hold(state: mut IoState, asks: mut Receiver<Ask>, to: mut Sender<Ask>, pos: ChunkPos) {
+    state.writes.need_at_least(chunk_key(pos.x, pos.z), 5)
+    to.send(Ask.Write(pos, saved(pos)))
+    check(step_io(mut state, mut asks, false), String("the write wasn't taken"))
+}
+
+fn on_disk(dir: String, pos: ChunkPos) -> bool {
+    var store = RegionStorage.new(dir, false)
+    var lines = List<Entry>()
+    let found = store.read(pos, mut lines)! != none
+    store.close()!
+    return found
+}
+
+// Whether what the journal has stays held with nothing else to do, where the server stops or not.
+fn while_running(net: Net, stops: bool) {
+    let dir = temp_dir()!
+    let (s, a, t, _work, _saves, _done, _gen) = open_io_state(RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Chunk, dir.copy(), true), net.waker()!)
+    var state = s
+    var asks = a
+    var to = t
+    let pos = ChunkPos { x: 3, z: 4 }
+    to.send(Ask.Gate)
+    check(step_io(mut state, mut asks, false), String("no gate"))
+    if stops {
+        to.send(Ask.Stopping)
+        check(step_io(mut state, mut asks, false), String("the stop wasn't taken"))
+    }
+    hold(mut state, mut asks, mut to, pos)
+    to.send(Ask.Durable(5))
+    while step_io(mut state, mut asks, false) {}
+    check(state.writes.is_empty() != stops, "with the server stopping {stops}, {state.writes.len()} chunks are held")
+    check(on_disk(dir.copy(), pos) != stops, "with the server stopping {stops}, the chunk is in its region file or not")
+    to.send(Ask.Close)
+    while step_io(mut state, mut asks, false) {}
+    check(state.closed and state.writes.is_empty(), String("it didn't close"))
+    check(on_disk(dir.copy(), pos), String("the chunk isn't in its region file after the close"))
+    remove_dir_all(dir)!
+}
+
+// Two regions, one with a chunk still being encoded as the close is asked, or the flush of the drain.
+fn region_by_region(net: Net, drains: bool) {
+    let dir = temp_dir()!
+    let (s, a, t, _work, _saves, _done, _gen) = open_io_state(RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Chunk, dir.copy(), true), net.waker()!)
+    var state = s
+    var asks = a
+    var to = t
+    to.send(Ask.Gate)
+    to.send(Ask.Stopping)
+    let late = ChunkPos { x: 40, z: 0 }
+    to.send(Ask.ParkStarts(late, 1, Shared(parse_compound("\{\}")!)))
+    while step_io(mut state, mut asks, false) {}
+    // More of the region that has to wait, so it isn't how many are ready that decides.
+    let whole = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 31, z: 31 }]
+    let waits = [ChunkPos { x: 32, z: 0 }, ChunkPos { x: 33, z: 0 }, ChunkPos { x: 34, z: 0 }]
+    for pos in whole { hold(mut state, mut asks, mut to, pos) }
+    for pos in waits { hold(mut state, mut asks, mut to, pos) }
+    to.send(Ask.Durable(5))
+    var flushed = Receiver<bool>()
+    to.send(if drains { Ask.Flush(flushed.sender()) } else { Ask.Close })
+    while step_io(mut state, mut asks, false) {}
+    check(not state.closed, String("it closed with a chunk being encoded"))
+    check(state.writes.len() == waits.len(), "{state.writes.len()} chunks are held, not the {waits.len()} of the region that waits")
+    for pos in whole { check(on_disk(dir.copy(), pos), "the chunk at {pos.x}, {pos.z} waits, with none of its region being encoded") }
+    to.send(Ask.Saved(late, 1, 1, some(saved(late))))
+    while step_io(mut state, mut asks, false) {}
+    if drains {
+        check(flushed.next() == some(true), String("the flush wasn't answered"))
+        to.send(Ask.Close)
+        while step_io(mut state, mut asks, false) {}
+    }
+    check(state.closed and state.writes.is_empty(), String("it didn't close"))
+    for pos in waits { check(on_disk(dir.copy(), pos), "the chunk at {pos.x}, {pos.z} isn't in its region file") }
+    check(on_disk(dir.copy(), late), String("the chunk encoded last isn't in its region file"))
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    let net = Net.new()!
+    while_running(net, false)
+    while_running(net, true)
+    region_by_region(net, false)
+    region_by_region(net, true)
+    let dir = temp_dir()!
+    check_drain_flushes_a_late_save(dir.copy(), net.waker()!, saved(ChunkPos { x: 26, z: 4 }))
+    remove_dir_all(dir)!
+    println("ok")
+}

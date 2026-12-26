@@ -5,7 +5,7 @@ import { ordered } from '@/lib/dither/bayer';
 import { markBits } from '@/lib/dither/mark';
 import { INK, PAPER } from '@/lib/dither/math';
 import { CAMS, fade, view } from '@/lib/brand/terrain';
-import { snippet } from '@/lib/meta';
+import { CARD, snippet } from '@/lib/meta';
 import { bitsToPNG } from '@/lib/png';
 
 // A page's card for link previews: the mark and the name small, the section, the page's title
@@ -13,7 +13,7 @@ import { bitsToPNG } from '@/lib/png';
 // pixels. Each section looks at the world from somewhere else. The home page's card, with the
 // name large, is app/opengraph-image.tsx.
 
-export const CARD = { width: 1200, height: 630 };
+export { CARD };
 
 const url = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
 

@@ -30,18 +30,70 @@ pub struct Problem {
     pub column: i32
 }
 
+/// Where a reader is: a line and a column from 1, and how many characters are before it.
+pub struct Place {
+    pub line: i32
+    pub column: i32
+    pub offset: i32
+}
+
+/// What the rules for namespaces say is wrong: the rule by its name, what it's about, and that in words.
+pub struct Broken {
+    pub rule: str
+    pub about: List<String>
+    pub words: String
+}
+
+pub fn unbound_element(prefix: String, whole: String) -> Broken {
+    return Broken { rule: "ElementPrefixUnbound", about: [prefix.copy(), whole.copy()], words: "The prefix \"{prefix}\" for element \"{whole}\" is not bound." }
+}
+
+pub fn unbound_attribute(element: String, whole: String, prefix: String) -> Broken {
+    return Broken {
+        rule: "AttributePrefixUnbound", about: [element.copy(), whole.copy(), prefix.copy()],
+        words: "The prefix \"{prefix}\" for attribute \"{whole}\" associated with an element type \"{element}\" is not bound.",
+    }
+}
+
+/// Two attributes of a tag that are the same, each given as its namespace and its whole name.
+pub fn repeated(element: String, all: List<(String, String)>) -> Broken? {
+    for i in 1..all.len() {
+        let (uri, whole) = all[i].copy()
+        let local = if let (_, after) = whole.split_once(":") { after.copy() } else { whole.copy() }
+        for (other_uri, other) in all[..i] {
+            if uri.is_empty() {
+                if other != whole { continue }
+                return some(Broken { rule: "AttributeNotUnique", about: [element.copy(), whole.copy()], words: "Attribute \"{whole}\" was already specified for element \"{element}\"." })
+            }
+            let its = if let (_, after) = other.split_once(":") { after.copy() } else { other.copy() }
+            if other_uri != uri or its != local { continue }
+            return some(Broken { rule: "AttributeNSNotUnique", about: [element.copy(), local.copy(), uri.copy()], words: "Attribute \"{local}\" bound to namespace \"{uri}\" was already specified for element \"{element}\"." })
+        }
+    }
+    return none
+}
+
 pub struct Reader {
     pub version: String? = none
     pub encoding: String? = none
     pub standalone: bool = false
+    /// Whether the document says if it stands alone.
+    pub says_alone: bool = false
     /// Whether a DOCTYPE ends it, as plugins ask for that read what others send them.
     pub no_doctype: bool = false
+    /// Whether a text comes apart where there's a reference in it, and the character that stands for by itself.
+    pub splits: bool = false
+    /// Whether who asks looks for attributes that are there twice, by their namespaces.
+    pub is_aware: bool = false
+    // Whether the text that came last is such a character.
+    is_single: bool = false
     b: List<u8>
     at: usize = 0
     // Where what isn't an entity's goes on, and at what line and column.
     from: usize = 0
     line: i32 = 1
     column: i32 = 1
+    offset: i32 = 0
     began: bool = false
     has_root: bool = false
     open: List<String> = []
@@ -62,7 +114,7 @@ fn starts_name(c: u8) -> bool {
     return c >= 0x80 or c == b'_' or c == b':' or (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
 }
 
-fn goes_on_name(c: u8) -> bool {
+pub fn goes_on_name(c: u8) -> bool {
     return starts_name(c) or c == b'-' or c == b'.' or (c >= b'0' and c <= b'9')
 }
 
@@ -118,24 +170,50 @@ impl Reader {
         return Reader { b: whole.to_bytes() }
     }
 
-    /// The line and the column it's at. In an entity, that's behind its name.
-    pub fn place(self) -> (i32, i32) {
+    /// Where it's at. In an entity, that's behind its name.
+    pub fn place(self) -> Place {
         var line = self.line
         var column = self.column
+        var offset = self.offset
         for i in self.from..self.at.min(self.b.len()) {
+            if self.b[i] & 0xC0 == 0x80 { continue }
+            offset += 1
+            column += 1
             if self.b[i] == b'\n' {
                 line += 1
                 column = 1
-            } else if self.b[i] & 0xC0 != 0x80 {
-                column += 1
             }
         }
-        return (line, column)
+        return Place { line: line, column: column, offset: offset }
+    }
+
+    /// The same, counted from there the next time.
+    pub fn reached(mut self) -> Place {
+        let place = self.place()
+        if self.at > self.from {
+            self.from = self.at
+            self.line = place.line
+            self.column = place.column
+            self.offset = place.offset
+        }
+        return place
+    }
+
+    /// How many characters Java's parser is ahead of a text's end as it tells of it: it has read what tells it that the text
+    /// is over. It isn't for a character that a reference stands for.
+    pub fn ahead(self, joined: bool) -> i32 {
+        if self.is_single and not joined { return 0 }
+        return if self.sees("</") { 2 } else if self.now() == b'<' or self.now() == b'&' { 1 } else { 0 }
     }
 
     pub fn wrong(self, words: own String) -> Problem {
-        let (line, column) = self.place()
-        return Problem { words: words, line: line, column: column }
+        let place = self.place()
+        return Problem { words: words, line: place.line, column: place.column }
+    }
+
+    fn sees_name(self, name: String) -> bool {
+        let w = name.to_bytes()
+        return self.at + w.len() <= self.b.len() and self.b[self.at..self.at + w.len()] == w
     }
 
     fn sees(self, what: str) -> bool {
@@ -226,6 +304,7 @@ impl Reader {
                 fail self.wrong("The standalone document declaration value must be \"yes\" or \"no\", not \"{how}\".")
             }
             self.standalone = how == "yes"
+            self.says_alone = true
         }
         _ = self.skip_space()
         if not self.sees("?>") {
@@ -234,14 +313,18 @@ impl Reader {
         self.at += 2
     }
 
+    /// Reads what the document says of itself, if it does.
+    pub fn begin(mut self) ! Problem {
+        if self.began { return }
+        self.began = true
+        if self.sees("<?xml") and self.at + 5 < self.b.len() and is_space(self.b[self.at + 5]) {
+            try self.declaration()
+        }
+    }
+
     /// The next piece, or none at the end. What's only spaces outside the root isn't one.
     pub fn next(mut self) -> Piece? ! Problem {
-        if not self.began {
-            self.began = true
-            if self.sees("<?xml") and self.at + 5 < self.b.len() and is_space(self.b[self.at + 5]) {
-                try self.declaration()
-            }
-        }
+        try self.begin()
         if self.open.is_empty() {
             _ = self.skip_space()
             if self.at >= self.b.len() {
@@ -257,6 +340,8 @@ impl Reader {
             fail self.wrong("XML document structures must start and end within the same entity.")
         } else if self.now() != b'<' {
             let words = try self.words()
+            // Text that nothing ends isn't told of.
+            if self.at >= self.b.len() { fail self.wrong("XML document structures must start and end within the same entity.") }
             // An entity can stand for nothing at all.
             return if words.is_empty() { try self.next() } else { some(Piece.Words(words)) }
         }
@@ -314,21 +399,22 @@ impl Reader {
 
     fn end_tag(mut self) -> String ! Problem {
         self.at += 2
-        let name = self.name()
         if self.open.is_empty() {
+            _ = self.name()
             fail self.wrong("The markup in the document {if self.has_root { "following" } else { "preceding" }} the root element must be well-formed.")
         }
         let last = self.open[self.open.len() - 1].copy()
-        if name != last {
+        if not self.sees_name(last) {
             fail self.wrong("The element type \"{last}\" must be terminated by the matching end-tag \"</{last}>\".")
         }
+        self.at += last.len()
         _ = self.skip_space()
         if self.now() != b'>' {
-            fail self.wrong("The end-tag for element type \"{name}\" must end with a '>' delimiter.")
+            fail self.wrong("The end-tag for element type \"{last}\" must end with a '>' delimiter.")
         }
         self.at += 1
         _ = self.open.pop()
-        return name
+        return last
     }
 
     fn start_tag(mut self) -> Piece ! Problem {
@@ -372,7 +458,7 @@ impl Reader {
             }
             self.at += 1
             let value = try self.value(name, of, quote)
-            if attributes.any(|a| a.0 == of) {
+            if not self.is_aware and attributes.any(|a| a.0 == of) {
                 fail self.wrong("Attribute \"{of}\" was already specified for element \"{name}\".")
             }
             attributes.push((of, value))
@@ -407,9 +493,13 @@ impl Reader {
     // Text up to the next tag, with what its entities stand for.
     fn words(mut self) -> String ! Problem {
         var out: List<u8> = []
+        self.is_single = false
         while self.at < self.b.len() and self.b[self.at] != b'<' {
             if self.b[self.at] == b'&' {
+                if self.splits and not out.is_empty() { break }
                 try self.reference(mut out)
+                self.is_single = self.splits and not out.is_empty()
+                if self.is_single { break }
                 continue
             }
             if self.b[self.at] == b']' and self.sees("]]>") {
@@ -475,10 +565,11 @@ impl Reader {
         }
         self.inside.push((name, self.b.len() - self.at))
         // What's before it has been read, so it isn't kept.
-        let (line, column) = self.place()
+        let place = self.place()
         self.from = given.len() + self.from.max(self.at) - self.at
-        self.line = line
-        self.column = column
+        self.line = place.line
+        self.column = place.column
+        self.offset = place.offset
         var rest = given.to_bytes()
         rest.extend(self.b[self.at..])
         self.b = rest

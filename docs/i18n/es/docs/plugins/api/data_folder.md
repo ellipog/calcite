@@ -193,9 +193,66 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 
 Devuelve 0 si la operación se completa correctamente.
 
+## world_file_open
+
+Abre para leer un archivo de la carpeta del mundo del servidor y devuelve su número, mayor que 0. Lo que se lee es una copia del archivo tal como está ahora, con todo lo que el servidor ya ha entregado para escribirse en él. Por eso un archivo de región está entero, tarde lo que tarde el plugin y guarde lo que guarde el servidor mientras tanto. Que varios archivos concuerden depende del plugin: `save-off`, `save-all flush`, los archivos y después `save-on`. La copia se hace fuera del tick, así que esta llamada nunca espera. Como máximo 16 archivos a la vez; al superar los límites de copias o de espacio libre en el disco devuelve `budget_exceeded`. `not_found` cuando no existe ese archivo, y `denied` para el secreto propio del mundo, `worldgen_secret.dat`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 658 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | El archivo, tal como lo da `world_folder_list`. |
+
+Resultado: `u32`. El número del archivo.
+
+## world_file_read
+
+Lee de un archivo abierto. Solo da menos bytes de los pedidos al final del archivo, y ninguno después. Mientras la copia no está lista devuelve `pending`, y `io_error` si no se puede hacer. Una grabación conserva cuántos bytes se leyeron y su suma de comprobación, no los bytes, así que una reproducción que llega a una lectura deja de ser igual desde ahí.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 659 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `file` | `u32` | El número que dio `world_file_open`. |
+| `from` | `u64` | La posición del primer byte en el archivo. |
+| `length` | `u32` | Cuántos bytes, como máximo 16 MiB. |
+| `wait` | `bool` | Si la llamada espera a la copia, mientras el tick aún pueda esperar. El servidor se detiene entretanto, así que es mejor que un hilo propio del plugin vuelva a preguntar. |
+
+Resultado: `bytes`. Lo que hay ahí.
+
+## world_file_close
+
+Suelta un archivo abierto. Todos los de un plugin se sueltan cuando termina o cuando una versión nueva lo sustituye.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 662 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `file` | `u32` | El número que dio `world_file_open`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## world_folder_stat
 
-Indica si una ruta de la carpeta del mundo del servidor es un archivo o una carpeta, su tamaño y cuándo cambió por última vez. Es para un plugin que busca mundos, como hacen los de Bukkit: `dimensions/minecraft/the_nether` es la carpeta del Nether. Un mundo abierto tiene sus carpetas `region`, `entities`, `poi` y `data` incluso antes de que se guarde algo en ellas, y también las tiene un mundo cerrado que creó un plugin. Fuera de `dimensions` solo indica lo que hay directamente en la carpeta. No da el contenido de los archivos. Devuelve `not_found` si no hay nada.
+Indica si una ruta de la carpeta del mundo del servidor es un archivo o una carpeta, su tamaño y cuándo cambió por última vez. Es para un plugin que busca mundos, como hacen los de Bukkit: `dimensions/minecraft/the_nether` es la carpeta del Nether. Un mundo abierto tiene sus carpetas `region`, `entities`, `poi` y `data` incluso antes de que se guarde algo en ellas, y también las tiene un mundo cerrado que creó un plugin. Fuera de `dimensions` solo indica lo que hay directamente en la carpeta. No da el contenido de los archivos. Devuelve `not_found` si no hay nada. A un plugin con `world_files` se le muestra todo lo que contiene.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

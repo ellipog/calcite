@@ -11,7 +11,7 @@ Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` 
 
 ## async_http
 
-Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
+Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. A handler of `player_login` may too.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Result: [`handle:async_op`](README.md#handles). The operation.
 
 ## async_sql
 
-Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
+Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. A handler of `player_login` may too.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,11 +71,11 @@ Result: [`handle:async_op`](README.md#handles). The operation.
 
 ## async_socket
 
-Opens a socket off the tick. Each message it receives completes the operation again.
+Opens a socket off the tick. Each message it receives completes the operation again. In net scope, only a handler of `player_login` may call it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global, server, live | `sockets` | `async_io` | version-resilient |
+| 118 | 1.0 | region, global, net, server, live | `sockets` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -91,11 +91,11 @@ Result: [`handle:async_op`](README.md#handles). The socket.
 
 ## async_send
 
-Sends bytes on an open socket.
+Sends bytes on an open socket. In net scope, only a handler of `player_login` may call it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global, server, live | none | `async_io` | version-resilient |
+| 119 | 1.0 | region, global, net, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -110,11 +110,11 @@ Returns 0 on success.
 
 ## async_result
 
-The result of a completed operation, as recorded in the input log. Gives `pending` before it completes.
+The result of a completed operation, as recorded in the input log. Gives `pending` before it completes. In net scope, only a handler of `player_login` may call it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global, server, live | none | `async_io` | version-resilient |
+| 120 | 1.0 | region, global, net, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -128,11 +128,11 @@ Result: `bytes`. An NBT compound: `ok`, then `status`, `headers` and `body` for 
 
 ## async_cancel
 
-Cancels an operation, or closes a socket.
+Cancels an operation, or closes a socket. In net scope, only a handler of `player_login` may call it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global, server, live | none | `async_io` | version-resilient |
+| 121 | 1.0 | region, global, net, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -165,11 +165,11 @@ Result: [`handle:async_op`](README.md#handles). The listener. Use kit.udp_reply 
 
 ## async_wait
 
-Holds the server up until one of the plugin's operations has a result or one of its sockets a message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or a database on the main thread. `async_result` then gives the result, and the callback isn't called for it. The next call gives the next one. The time doesn't count toward the plugin's budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5 seconds, and all plugins together 15 with their files and chunks, less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts, before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
+Holds the server up until one of the plugin's operations has a result or one of its sockets a message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or a database on the main thread. `async_result` then gives the result, and the callback isn't called for it. The next call gives the next one. The time doesn't count toward the plugin's budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5 seconds, and all plugins together 15 with their files and chunks, less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts, before the first tick, a plugin has a minute. A native plugin gets `unsupported`. In net scope, only a handler of `player_login` may call it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | version-resilient |
+| 610 | 1.27 | global, net, server, live | `hold_tick` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -230,7 +230,7 @@ Returns the count. The time left, in microseconds.
 
 ## async_hash
 
-Hashes a password off the tick, as storing and checking one should take long: with Argon2, BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and the others wait their turn. `bad_argument` for a request that can't be read or asks for more than one hash may cost. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
+Hashes a password off the tick, as storing and checking one should take long: with Argon2, BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and the others wait their turn. `bad_argument` for a request that can't be read or asks for more than one hash may cost. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. A handler of `player_login` may too.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,11 +249,11 @@ Result: [`handle:async_op`](README.md#handles). The operation.
 
 ## async_start_tls
 
-Goes on under TLS over an open TCP socket, for a protocol that begins in the clear and switches, once the plugin has read the server's answer to that. The socket keeps its handle. Its next result says it's open again, with what was agreed, as for a socket of the kind `tls`, or why not, and then the socket is closed: it never goes back to the clear. Until that result `async_send` gives `pending` and sends nothing. What was sent before goes first. `conflict` while something the server sent hasn't been given to the plugin, `pending` before the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and `bad_argument` for a host that can't be one. If the server says more before the handshake, that's refused, as it came unencrypted, and the socket is closed.
+Goes on under TLS over an open TCP socket, for a protocol that begins in the clear and switches, once the plugin has read the server's answer to that. The socket keeps its handle. Its next result says it's open again, with what was agreed, as for a socket of the kind `tls`, or why not, and then the socket is closed: it never goes back to the clear. Until that result `async_send` gives `pending` and sends nothing. What was sent before goes first. `conflict` while something the server sent hasn't been given to the plugin, `pending` before the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and `bad_argument` for a host that can't be one. If the server says more before the handshake, that's refused, as it came unencrypted, and the socket is closed. In net scope, only a handler of `player_login` may call it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | version-resilient |
+| 705 | 1.27 | region, global, net, server, live | `sockets` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

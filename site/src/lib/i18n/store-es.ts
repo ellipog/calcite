@@ -136,6 +136,7 @@ export const STORE_ES: StoreDict = {
 		hold_tick: 'Puede detener el servidor hasta 5 segundos seguidos',
 		live: 'Lee y cambia al instante el mundo, sus entidades y los jugadores, con memoria propia',
 		tcp_listen: 'Abre puertos de red propios, para una página web o para que se conecten otros programas',
+		world_files: 'Lee los archivos de todos los mundos, y con ellos el inventario, el cofre de ender y la posición de cada jugador',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

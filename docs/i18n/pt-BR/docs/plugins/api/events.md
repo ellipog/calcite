@@ -772,7 +772,7 @@ Outro plugin foi desativado ou descarregado.
 
 ## player_login
 
-Um cliente entrou e o servidor verificou o banimento, a lista de permissões e se havia vaga. Se o servidor recusar a entrada, o evento começa cancelado com o motivo. Cancelar recusa a entrada com o motivo. Desfazer o cancelamento permite passar pela verificação que o recusou; as demais continuam valendo.
+Um cliente entrou e o servidor verificou o banimento, a lista de permissões e se havia vaga. Se o servidor recusar a entrada, o evento começa cancelado com o motivo. Cancelar recusa a entrada com o motivo. Desfazer o cancelamento permite passar pela verificação que o recusou; as demais continuam valendo. O servidor para enquanto os manipuladores são executados, então eles podem consultar um banco de dados ou a web e esperar a resposta com `async_wait`. Nenhum outro evento de um login permite isso.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1677,7 +1677,7 @@ Um golpe ou uma explosão está prestes a empurrar uma criatura ou um jogador. C
 
 ## client_payload
 
-Um cliente em jogo enviou dados personalizados por um canal que plugins abriram com `channel_open`. Todos os plugins ouvem, não importa quem abriu o canal.
+Um cliente em jogo enviou dados personalizados por um canal que plugins abriram com `channel_open` ou `channel_open_quietly`. Todos os plugins ouvem, não importa quem abriu o canal.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1700,7 +1700,7 @@ Um cliente em jogo anunciou canais de dados personalizados que não tinha, ou re
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
-| `channels` | `list:str` | não | Os IDs dos canais. |
+| `channels` | `list:str` | não | Os IDs dos canais, na ordem em que o cliente os citou. |
 | `added` | `bool` | não | Se agora ele os tem. |
 
 ## unknown_command
@@ -3554,7 +3554,7 @@ Onde um jogador que está entrando aparece no jogo, antes de os chunks de lá se
 
 ## login_profile
 
-Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de autenticação, por um proxy ou, no modo offline, pelo próprio nome, e nada mais foi verificado. Cancelar o recusa com o motivo. O perfil pode ser alterado, e então os banimentos, a lista de permissões, a lotação, a lista de operadores, o arquivo do jogador e `player_login` seguem o novo. Um cliente também é recusado se um manipulador falhar ou deixar um nome ou UUID que nenhum jogador pode ter.
+Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de autenticação, por um proxy ou, no modo offline, pelo próprio nome, e nada mais foi verificado. Cancelar o recusa com o motivo. O perfil pode ser alterado, e então os banimentos, a lista de permissões, a lotação, a lista de operadores, o arquivo do jogador e `player_login` seguem o novo. Um cliente também é recusado se um manipulador falhar ou deixar um nome ou UUID que nenhum jogador pode ter. Um manipulador que precisa esperar algo, como um banco de dados, ativa `hold`: este login espera, e nada mais, até o plugin chamar `connection_go_on`. Então o mesmo manipulador recebe o evento de novo, com o que deixou da primeira vez, e os seguintes vêm depois. Ele pode segurá-lo outra vez. Um login dura no máximo 30 segundos, e depois disso o cliente é recusado, assim como se o plugin que o segura for desativado ou recarregado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3570,6 +3570,8 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `uuid` | `str` | sim | O UUID como texto. Só um plugin com `auth` pode alterá-lo. |
 | `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |
+| `hold` | `bool` | sim | Se este plugin segura o login. Cada chamada começa com false. |
+| `left` | `bool` | não | Se o cliente saiu enquanto um plugin segurava o login. Os handlers ainda recebem o evento até o fim, por até um minuto depois do início do login, e o que eles deixam não tem efeito. |
 
 ## sign_written
 

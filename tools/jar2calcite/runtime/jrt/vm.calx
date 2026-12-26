@@ -13,7 +13,7 @@ import jrt.memory.{end_of_last, end_of_text, zeros}
 import jrt.waits.{Frame, MOST_LOOKS, Waits}
 import jrt.saved.{SavedClass}
 import jrt.old_parts.{OldKinds}
-import jrt.outside.{Comeback, Completed, Granted, LineRan, Passing, Uuid, WorldDone}
+import jrt.outside.{Comeback, Completed, FileError, Granted, LineRan, Passing, Uuid, WorldDone}
 import std.nbt.{Tag}
 
 // The machine: every object, the classes, the static fields and what the library calls back.
@@ -446,6 +446,8 @@ pub struct Hooks {
     pub next_element: fn(mut Vm, Ref) -> Ref ! Thrown
     //@ java/util/concurrent/Executor.execute(Ljava/lang/Runnable;)V
     pub execute: fn(mut Vm, Ref, Ref) ! Thrown
+    //@ java/security/Principal.getName()Ljava/lang/String;
+    pub principal_name: fn(mut Vm, Ref) -> Ref ! Thrown
     // A `TimeZone` of a plugin's own class, `jrt.old_dates`.
     //@ java/util/TimeZone.getID()Ljava/lang/String;
     pub zone_id: fn(mut Vm, Ref) -> Ref ! Thrown
@@ -2054,6 +2056,9 @@ pub struct Round {
     pub is_same: bool = false
     pub is_restored: bool = false
     pub is_turned: bool = false
+    /// Whether it can be held between its calls, and when the first was then.
+    pub waits: bool = false
+    pub since: i64 = 0
 }
 
 /// One of its objects, the how manieth of its class, and what was put into it at the last call.
@@ -2140,6 +2145,14 @@ pub struct Coming {
     pub changed: bool
     /// Whether it has no record yet.
     pub is_new: bool
+}
+
+/// What `jrt.world_reading` has the server give of a world's files: one opened, a part of it, one let go of, and a whole one.
+pub struct WorldReading {
+    pub open: fn(mut Vm, String) -> u32 ! FileError
+    pub read: fn(mut Vm, u32, usize, usize, bool) -> List<u8>? ! FileError
+    pub close: fn(mut Vm, u32)
+    pub whole: fn(Vm, String) -> List<u8> ! FileError
 }
 
 /// What `jrt.world_files` has the server do with the folder of a world that isn't open.
@@ -2278,6 +2291,11 @@ pub struct Vm {
     /// Runs a listener's method by its place in `handlers`, with the listener and the event, if it's one that
     /// can wait, and says whether it is. For `//~ pausable` functions, which can go on after a wait in it.
     pub pausable_handler: fn(mut Vm, i32, Ref, Ref) -> bool ! Thrown
+    /// The next part of a world's file by its number at the server, from there on and none at its end, and all of the file at
+    /// a path, or `none` where that's no such file or nothing can wait. For `//~ pausable` functions: a thread waits in it for
+    /// the server's copy, and for its turn. Only a plugin that asks where worlds are has more than the end here (D3000).
+    pub pausable_world: fn(mut Vm, u32, usize) -> List<u8> ! Thrown
+    pub pausable_world_whole: fn(mut Vm, String) -> List<u8>? ! Thrown
     /// The plugin's classes that a configuration keeps objects of, with the names they're known by there
     /// now and what makes such an object again. Only a plugin that has one has that in it.
     pub saved: List<SavedClass> = []
@@ -2374,6 +2392,8 @@ pub struct Vm {
     pub hurries: List<fn(mut Vm) -> bool> = []
     /// What deletes and copies worlds' folders, for a plugin that opens or closes worlds: `jrt.world_files`.
     pub world_files: WorldFiles? = none
+    /// What reads the files of worlds, for a plugin that asks where those are: `jrt.world_reading` (D3000).
+    pub world_reading: WorldReading? = none
     /// What makes worlds of the plugin's own generators, once it has one: `jrt.generators`.
     pub own_terrain: OwnTerrain? = none
     /// What populators set in chunks that aren't made yet, until `jrt.coming_chunks` writes it down.
@@ -2516,6 +2536,9 @@ pub struct Vm {
     pub is_first: bool = true
     pub is_last: bool = true
     pub rounds: List<Round> = []
+    /// Those that wait for their next call while others go on, and what puts them there and takes them back.
+    pub held_rounds: List<Round> = []
+    pub holds_rounds: (fn(mut Vm, own (u32, LinkedMap<String, Tag>)?) -> bool)? = none
     /// The classes of the events told of in this call so far, and the place of the function that does.
     pub told_now: List<i32> = []
     pub asked_now: usize = 0
@@ -2741,7 +2764,7 @@ impl Vm {
     /// its objects have, the numbers of the classes it is, the number of the one it extends or -1, and
     /// `interface`, `unknown` or `elsewhere` if it's that.
     pub fn new(classes: str, static_refs: usize, static_prims: usize, hooks: own Hooks) -> Vm {
-        var vm = Vm { classes: [], pausable: hooks, hooks: hooks, read_kept: nothing_kept, write_kept: nowhere_kept, old_item: no_old_item, set_up: has_no_enums, call_member: has_no_members, pausable_member: has_no_members, pausable_handler: none_waits, method_of: is_not_followed, host: Host.new() }
+        var vm = Vm { classes: [], pausable: hooks, hooks: hooks, read_kept: nothing_kept, write_kept: nowhere_kept, old_item: no_old_item, set_up: has_no_enums, call_member: has_no_members, pausable_member: has_no_members, pausable_handler: none_waits, pausable_world: no_world, pausable_world_whole: no_worlds, method_of: is_not_followed, host: Host.new() }
         // The place for null.
         _ = vm.add(Obj { class: 0, fields: NO_FIELDS, data: Data.Nothing })
         for line in classes.lines() {
@@ -4497,6 +4520,12 @@ impl Vm {
                 out.extend(t.refs)
             }
         }
+        for round in self.held_rounds {
+            for t in round.told {
+                out.push(t.object)
+                out.extend(t.refs)
+            }
+        }
     }
 
     // Everything that's reached without another object.
@@ -4779,6 +4808,17 @@ fn has_no_enums(vm: mut Vm, _class: i32) -> bool ! Thrown {
 // `Vm.call_member` until the generated code has one.
 fn has_no_members(vm: mut Vm, _code: i32, _on: Ref, _refs: List<Ref>, _numbers: List<i64>) -> Ref ! Thrown {
     return try absent<Ref>(mut vm, "a method the converter left out")
+}
+
+// `Vm.pausable_world` and `Vm.pausable_world_whole` of a plugin that never asks where worlds are.
+fn no_world(vm: mut Vm, _file: u32, _at: usize) -> List<u8> ! Thrown {
+    vm.touch()
+    return []
+}
+
+fn no_worlds(vm: mut Vm, _path: String) -> List<u8>? ! Thrown {
+    vm.touch()
+    return none
 }
 
 // `Vm.pausable_handler` where no listener's method can wait.

@@ -8,12 +8,10 @@ import { CAMS, fade, view } from '@/lib/brand/terrain';
 import { openGraphLocale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { bitsToPNG } from '@/lib/png';
-import { SITE } from '@/lib/site';
 
 // The card link previews show: the mark and the name over the world, seen from the ground, in one
 // ink, every dot a whole 2 × 2 pixels. The text is set, not dithered, as the brand has it.
 
-export const alt = SITE.title;
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 
