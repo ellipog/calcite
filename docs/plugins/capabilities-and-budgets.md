@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 By default (`require-trusted-plugins=false`), any known capability listed in `plugin.toml` is granted unless listed under `deny` in `plugins/capabilities.toml`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
 
-Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 32 capabilities are granted on request, and the other 23 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 33 capabilities are granted on request, and the other 24 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
 
 ```toml
 [plugins.notes]
@@ -49,7 +49,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
 
-The server's tick deadline is separate from a plugin's budget. A command given to the console or over RCON isn't held to it, and runs even in a late tick. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
+The server's tick deadline is separate from a plugin's budget. A command given to the console or over RCON isn't held to it, and runs even in a late tick. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point. On a server that can't keep up, plugins still have the first tenth of each tick, 5 ms at 20 ticks a second. A handler of an event it can cancel isn't held to the deadline and is asked in a late tick too, but an `Observe` handler isn't. The plugin's own budget still counts: once it's spent, its handlers are skipped, and what they could have cancelled happens, unless a player's packet caused it.
 
 The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000 and `worldgen-budget-ms` up to 600000:
 

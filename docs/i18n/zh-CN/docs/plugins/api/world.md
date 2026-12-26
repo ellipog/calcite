@@ -508,7 +508,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
-| `flags` | `u32` | 每个方块的 `BLOCK_UPDATE_*` 标志，与 `block_set` 相同。第 31 位表示不保留撤销行。第 30 位自 API 1.27 起可用，让 `world_edit_read` 在编辑进行期间就给出撤销行，不能与第 31 位同时使用。较旧的服务器会以 `bad_argument` 拒绝。 |
+| `flags` | `u32` | 每个方块的 `BLOCK_UPDATE_*` 标志，与 `block_set` 相同。第 31 位表示不保留撤销行。第 30 位自 API 1.31 起可用，让 `world_edit_read` 在编辑进行期间就给出撤销行，不能与第 31 位同时使用。较旧的服务器会以 `bad_argument` 拒绝。 |
 | `rate` | `i32` | 每刻最多更改的方块数，1 到 65,536。同一世界的编辑共用 65,536。 |
 | `actor_most` | `i64` | 编辑所属玩家 UUID 的高位一半，或 0。 |
 | `actor_least` | `i64` | 低位的一半，或 0。 |
@@ -535,7 +535,7 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | `from` | `i64` | 要跳过的行数，取自上一页，或 0。 |
 | `most` | `i32` | 最多读取的撤销行数，0 到 65,536。一页最多 1 MiB。只有未开启流式读取的编辑和复制才可能单独返回更大的一行。 |
 
-结果： `bytes`. 小端序：状态 `i32`（0 等待，1 进行中，2 完成，3 已停止），被其他插件的区域框拒绝的冲突数 `u32`（达到最大值后不再增加，只有编辑设置了第 30 位时才计数（API 1.27 起），否则偏移量 4 至 7 的字节均为 0），然后以 `i64` 依次为已处理的方块数、方块总数、已更改数、冲突数、失败数、下次要跳过的行数和行总数，总数包括已丢弃的行。之后是 `world_edit` 可直接接受的撤销行。
+结果： `bytes`. 小端序：状态 `i32`（0 等待，1 进行中，2 完成，3 已停止），被其他插件的区域框拒绝的冲突数 `u32`（达到最大值后不再增加，只有编辑设置了第 30 位时才计数（API 1.31 起），否则偏移量 4 至 7 的字节均为 0），然后以 `i64` 依次为已处理的方块数、方块总数、已更改数、冲突数、失败数、下次要跳过的行数和行总数，总数包括已丢弃的行。之后是 `world_edit` 可直接接受的撤销行。
 
 ## world_edit_end
 
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | 要复制的框，两角都在框内。 |
-| `kinds` | `u32` | 除方块和方块实体数据外还要复制的内容：1 为生物群系，2 为玩家以外的实体。自 API 1.27 起，加 4 可在进行期间读取行，见 `world_edit_read`。较旧的服务器会以 `bad_argument` 拒绝。 |
+| `kinds` | `u32` | 除方块和方块实体数据外还要复制的内容：1 为生物群系，2 为玩家以外的实体。自 API 1.31 起，加 4 可在进行期间读取行，见 `world_edit_read`。较旧的服务器会以 `bad_argument` 拒绝。 |
 | `rate` | `i32` | 每刻最多读取的方块数，1 到 65,536。一个世界的编辑和复制共用 65,536。 |
 
 结果： `i64`. 复制的编号，用法与编辑的编号相同。

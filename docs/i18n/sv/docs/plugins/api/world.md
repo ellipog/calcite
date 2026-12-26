@@ -508,7 +508,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `flags` | `u32` | `BLOCK_UPDATE_*`-flaggor för varje block, som för `block_set`. Bit 31 sparar inga ångerrader. Bit 30, från API 1.27, låter `world_edit_read` ge dem medan redigeringen pågår, och kan inte användas med bit 31. En äldre server nekar den med `bad_argument`. |
+| `flags` | `u32` | `BLOCK_UPDATE_*`-flaggor för varje block, som för `block_set`. Bit 31 sparar inga ångerrader. Bit 30, från API 1.31, låter `world_edit_read` ge dem medan redigeringen pågår, och kan inte användas med bit 31. En äldre server nekar den med `bad_argument`. |
 | `rate` | `i32` | Högst så många block per tick, från 1 till 65 536. En världs redigeringar delar på 65 536. |
 | `actor_most` | `i64` | Den mest signifikanta halvan av UUID:t för spelaren den görs åt, eller 0. |
 | `actor_least` | `i64` | Den minst signifikanta halvan, eller 0. |
@@ -535,7 +535,7 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | `from` | `i64` | Hur många rader att hoppa över, från förra sidan, eller 0. |
 | `most` | `i32` | Högst så många ångerrader, från 0 till 65 536. En sida är högst 1 MiB. Bara redigeringar och kopior utan strömning kan ge en större rad för sig. |
 
-Resultat: `bytes`. Little-endian: tillståndet `i32` (0 väntar, 1 pågår, 2 klar, 3 stoppad), antalet `u32` konflikter som en annan plugins box nekade, som stannar vid sitt maximum och är 0 i byte 4 till 7 om inte redigeringen har bit 30 satt (från API 1.27), och sedan som `i64` antalet genomgångna block, alla block, de ändrade, konflikter, de som misslyckades, hur många ångerrader att hoppa över nästa gång och hur många det finns totalt, även de glömda. Sedan följer ångerraderna som `world_edit` tar dem.
+Resultat: `bytes`. Little-endian: tillståndet `i32` (0 väntar, 1 pågår, 2 klar, 3 stoppad), antalet `u32` konflikter som en annan plugins box nekade, som stannar vid sitt maximum och är 0 i byte 4 till 7 om inte redigeringen har bit 30 satt (från API 1.31), och sedan som `i64` antalet genomgångna block, alla block, de ändrade, konflikter, de som misslyckades, hur många ångerrader att hoppa över nästa gång och hur många det finns totalt, även de glömda. Sedan följer ångerraderna som `world_edit` tar dem.
 
 ## world_edit_end
 
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | Boxen, med båda hörnen i den. |
-| `kinds` | `u32` | Vad som kopieras utöver block och blockentitetsdata: 1 för biom, 2 för entiteter utom spelare. Lägg till 4, från API 1.27, för att läsa raderna medan den pågår, som `world_edit_read` säger. En äldre server nekar det med `bad_argument`. |
+| `kinds` | `u32` | Vad som kopieras utöver block och blockentitetsdata: 1 för biom, 2 för entiteter utom spelare. Lägg till 4, från API 1.31, för att läsa raderna medan den pågår, som `world_edit_read` säger. En äldre server nekar det med `bad_argument`. |
 | `rate` | `i32` | Högsta antalet block att läsa per tick, från 1 till 65 536. En världs redigeringar och kopior delar på 65 536. |
 
 Resultat: `i64`. Kopians nummer, som för en redigering.

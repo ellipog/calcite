@@ -613,16 +613,16 @@ Why an entity spawned.
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `natural` | 0 | Natural spawning. |
+| `natural` | 0 | Natural spawning, with patrols, phantoms, sieges, cats and wandering traders. |
 | `spawner` | 1 | A spawner or trial spawner. |
 | `spawn_egg` | 2 | A spawn egg. |
-| `breeding` | 3 | Breeding. |
+| `breeding` | 3 | Breeding, hatching, or a shulker or an allay that makes another. |
 | `command` | 4 | A command. |
 | `plugin` | 5 | A plugin. |
-| `chunk_generation` | 6 | Chunk generation. |
-| `structure` | 7 | A structure. |
+| `chunk_generation` | 6 | Chunk generation, structures included. |
+| `structure` | 7 | A structure placed in the world, such as by `/place`. |
 | `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
-| `other` | 9 | Anything else. |
+| `other` | 9 | Anything else, such as a drop, a projectile, a falling block, a golem that's built or a raid. |
 
 ### WorldgenStage
 

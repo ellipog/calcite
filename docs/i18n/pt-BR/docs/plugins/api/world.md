@@ -508,7 +508,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
-| `flags` | `u32` | Sinalizadores `BLOCK_UPDATE_*` para cada bloco, como em `block_set`. O bit 31 não guarda linhas de desfazer. O bit 30, a partir da API 1.27, permite que `world_edit_read` as dê enquanto a edição roda, e não pode ir junto com o bit 31. Um servidor mais antigo o recusa com `bad_argument`. |
+| `flags` | `u32` | Sinalizadores `BLOCK_UPDATE_*` para cada bloco, como em `block_set`. O bit 31 não guarda linhas de desfazer. O bit 30, a partir da API 1.31, permite que `world_edit_read` as dê enquanto a edição roda, e não pode ir junto com o bit 31. Um servidor mais antigo o recusa com `bad_argument`. |
 | `rate` | `i32` | O máximo de blocos a mudar por tick, de 1 a 65.536. As edições de um mundo dividem 65.536. |
 | `actor_most` | `i64` | A metade mais significativa do UUID do jogador para quem ela é feita, ou 0. |
 | `actor_least` | `i64` | A metade menos significativa, ou 0. |
@@ -535,7 +535,7 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | `from` | `i64` | Quantas linhas pular, vindo da última página, ou 0. |
 | `most` | `i32` | O máximo de linhas de desfazer a ler, de 0 a 65.536. Uma página tem no máximo 1 MiB. Só as edições e cópias sem leitura durante a execução podem devolver uma linha maior sozinha. |
 
-Resultado: `bytes`. Em little-endian: o estado `i32` (0 esperando, 1 em andamento, 2 concluída, 3 parada), a quantidade `u32` de conflitos que a caixa de outro plugin recusou, que para no seu máximo e vale 0 nos bytes 4 a 7, a menos que a edição tenha ativado o bit 30 (API 1.27 ou posterior), e, como `i64`, os blocos percorridos, o total, os mudados, os conflitos, os que falharam, quantas linhas pular da próxima vez e quantas existem ao todo, contando as esquecidas. Seguem as linhas de desfazer como `world_edit` as recebe.
+Resultado: `bytes`. Em little-endian: o estado `i32` (0 esperando, 1 em andamento, 2 concluída, 3 parada), a quantidade `u32` de conflitos que a caixa de outro plugin recusou, que para no seu máximo e vale 0 nos bytes 4 a 7, a menos que a edição tenha ativado o bit 30 (API 1.31 ou posterior), e, como `i64`, os blocos percorridos, o total, os mudados, os conflitos, os que falharam, quantas linhas pular da próxima vez e quantas existem ao todo, contando as esquecidas. Seguem as linhas de desfazer como `world_edit` as recebe.
 
 ## world_edit_end
 
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | A caixa, com os dois cantos dentro. |
-| `kinds` | `u32` | O que copiar além dos blocos e dos dados de entidades de bloco: 1 para biomas, 2 para entidades, exceto jogadores. Some 4, a partir da API 1.27, para ler as linhas enquanto ela roda, como `world_edit_read` explica. Um servidor mais antigo o recusa com `bad_argument`. |
+| `kinds` | `u32` | O que copiar além dos blocos e dos dados de entidades de bloco: 1 para biomas, 2 para entidades, exceto jogadores. Some 4, a partir da API 1.31, para ler as linhas enquanto ela roda, como `world_edit_read` explica. Um servidor mais antigo o recusa com `bad_argument`. |
 | `rate` | `i32` | O máximo de blocos a ler por tick, de 1 a 65.536. As edições e cópias de um mundo dividem 65.536. |
 
 Resultado: `i64`. O número da cópia, como o de uma edição.

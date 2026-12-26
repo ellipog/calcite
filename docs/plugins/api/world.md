@@ -508,7 +508,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `flags` | `u32` | `BLOCK_UPDATE_*` flags for each block, as for `block_set`. Bit 31 keeps no undo rows. Bit 30, from API 1.27 on, lets `world_edit_read` give them while the edit runs, and can't go with bit 31. An older server refuses it with `bad_argument`. |
+| `flags` | `u32` | `BLOCK_UPDATE_*` flags for each block, as for `block_set`. Bit 31 keeps no undo rows. Bit 30, from API 1.31 on, lets `world_edit_read` give them while the edit runs, and can't go with bit 31. An older server refuses it with `bad_argument`. |
 | `rate` | `i32` | The most blocks to change in a tick, from 1 to 65,536. A world's edits share 65,536. |
 | `actor_most` | `i64` | The most significant half of the UUID of the player it's for, or 0. |
 | `actor_least` | `i64` | The least significant half, or 0. |
@@ -535,7 +535,7 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | `from` | `i64` | How many rows to skip, from the last page, or 0. |
 | `most` | `i32` | The most undo rows to read, from 0 to 65,536. A page is at most 1 MiB. Only edits and copies without streaming can return a larger row alone. |
 
-Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), the `u32` count of conflicts that another plugin's box refused, which stops at its maximum (bytes 4 to 7 are zero unless the edit uses bit 30 on API 1.27 or later), then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all, those forgotten too. Undo rows as `world_edit` takes them follow.
+Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), the `u32` count of conflicts that another plugin's box refused, which stops at its maximum (bytes 4 to 7 are zero unless the edit uses bit 30 on API 1.31 or later), then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all, those forgotten too. Undo rows as `world_edit` takes them follow.
 
 ## world_edit_end
 
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | The box, both corners in it. |
-| `kinds` | `u32` | What to copy besides blocks and block entity data: 1 for biomes, 2 for entities but players. Add 4, from API 1.27 on, to read the rows while it runs, as `world_edit_read` says. An older server refuses it with `bad_argument`. |
+| `kinds` | `u32` | What to copy besides blocks and block entity data: 1 for biomes, 2 for entities but players. Add 4, from API 1.31 on, to read the rows while it runs, as `world_edit_read` says. An older server refuses it with `bad_argument`. |
 | `rate` | `i32` | The most blocks to read in a tick, from 1 to 65,536. A world's edits and copies share 65,536. |
 
 Result: `i64`. The copy's number, as an edit's.

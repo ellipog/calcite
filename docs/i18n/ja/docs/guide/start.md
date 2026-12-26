@@ -1,11 +1,11 @@
 ---
 title: はじめに
-description: ナイトリービルドのダウンロードまたはソースからのビルド、起動、Minecraft からの参加手順。
+description: ナイトリーまたは安定版のインストール、ソースからのビルド、起動、Minecraft からの参加手順。
 ---
 
 # はじめに
 
-Calcite の正式リリースはまだありません。ナイトリービルドをダウンロードするか、ソースからビルドして利用できます。Calx をインストールすれば、ビルドはコマンド 1 つです。
+[ナイトリーまたは安定版](#nightlies-and-stable-releases)をインストールするか、ソースからビルドして利用できます。Calx をインストールすれば、ビルドはコマンド 1 つです。
 
 ## コマンド 1 つでインストール {#install-it-with-one-command}
 
@@ -21,7 +21,19 @@ Linux では、ターミナルで次を実行します。
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-お使いのプロセッサ向けの最新ナイトリーをダウンロードして SHA-256 を検証し、インストール先のフォルダー、サーバー名、あなたの Minecraft 名、参加を許可する相手、Minecraft の EULA に同意するかを質問します。Enter を押すと提案された値をそのまま使います。さらに設定を変更する場合は、ゲームモード、難易度、ワールドタイプ、シード値、最大人数、描画距離、ポートも選べます。ポート 25565 が別のサーバーに使われている場合は、次の空きポートを提案します。最後に参加用のアドレスが表示され、サーバーを起動できなかった場合はその理由が表示されます。サーバーのウィンドウ下部のバーは [`console-dashboard`](console.md#the-dashboard) で設定します。ほかの人が接続する方法は[フレンドと遊ぶ](friends.md)を参照してください。質問は英語で表示されます。
+これで最新のナイトリーが入ります。最新の安定版を使うには、Windows では `-Release`、Linux では `--release` を付けます。
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合は、安定版が向いています。あとから切り替える方法は[ナイトリーと安定版](#nightlies-and-stable-releases)を参照してください。
+
+インストーラーは、お使いのプロセッサ向けのビルドをダウンロードして SHA-256 を検証し、インストール先のフォルダー、ナイトリーと安定版のどちらを使うか、サーバー名、あなたの Minecraft 名、参加を許可する相手、Minecraft の EULA に同意するかを質問します。Enter を押すと提案された値をそのまま使います。さらに設定を変更する場合は、ゲームモード、難易度、ワールドタイプ、シード値、最大人数、描画距離、ポートも選べます。ポート 25565 が別のサーバーに使われている場合は、次の空きポートを提案します。最後に参加用のアドレスが表示され、サーバーを起動できなかった場合はその理由が表示されます。サーバーのウィンドウ下部のバーは [`console-dashboard`](console.md#the-dashboard) で設定します。ほかの人が接続する方法は[フレンドと遊ぶ](friends.md)を参照してください。質問は英語で表示されます。
 
 - Windows では、ユーザーフォルダ内の `calcite` にサーバーが置かれ、デスクトップとスタートメニューにショートカットが作られます。管理者権限は不要です。
 - Linux では `~/calcite` に置かれ、systemd でバックグラウンド動作させたり、マシンと同時に起動させたりできます。`~/calcite/manage` で起動と停止、ログの表示、コンソールコマンドの実行ができます。root で実行した場合は、専用ユーザー `calcite` とシステムサービスが作られ、ファイルは `/opt/calcite` に置かれます。コマンドは `sudo /usr/local/bin/calcite` です。
@@ -46,15 +58,41 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir
 
 どちらもその後、ワールド、設定、プラグインも削除するかを質問します。`delete` と入力しない限り削除されません。
 
+## ナイトリーと安定版 {#nightlies-and-stable-releases}
+
+- **ナイトリー**は、テストを通過した `main` の最新コミットから毎晩ビルドされるため、最新の機能と修正が入っています。`nightly-2026-12-24` のように日付が名前になり、30 日間保管されます。
+- **安定版**には、Calcite 1.0.0 のようなバージョンがあります。1.0.1 のように最初の 2 つの数字が同じバージョンでは、修正だけが加わります。
+
+新しい安定版は土曜日に公開されます。1 週間前に `main` から分岐し、その週は修正だけを取り込みます。1.0.1 のようなバージョンがその間に出るのは、クラッシュ、データの消失、セキュリティホールがあったときだけで、対象は最新の安定版だけです。
+
+Minecraft の新しいバージョンには、まずナイトリーが、たいてい数時間以内に出ます。安定版はその数日後で、曜日は決まっていません。Calcite が新しいバージョンと一致し、古いワールドが問題なくアップグレードでき、ナイトリーが 2、3 日のあいだクラッシュもワールドの消失もなく使われてから公開されます。古い Minecraft バージョン向けの最後の安定版は引き続きダウンロードできますが、更新はされません。
+
+`update` と自動更新は、ナイトリーのサーバーには新しいナイトリーを、安定版のサーバーには新しい安定版をインストールします。ナイトリーから安定版に移るには、ワールドをバックアップしてから、コンソールで、またはゲーム内でレベル 4 のオペレーターとして次のように入力します。
+
+```text
+update channel release
+update
+```
+
+`update channel nightly` でナイトリーに戻り、`update channel` でサーバーがどちらに従っているかを確認できます。切り替えだけでは何もインストールされません。インストールは `update` が行います。対応する設定は `calcite.properties` の `update-channel` です（[アップデートとアップグレード](configuration.md#updates-and-upgrades)）。
+
+- 1.0 より前のナイトリーは、まだ安定版に対応していません。先に `update` と入力して、新しいナイトリーにしてください。
+- ナイトリーには、まだどの安定版にも入っていない変更が含まれていることがよくあります。その場合、`update` はそのことを表示して何もインストールしません。サーバーは、それらの変更がすべて入った最初の安定版が出たときに更新されます。
+- `update --force` を使うと、それでも最新の安定版をインストールします。そのビルドはナイトリーより古いため、ナイトリーが保存した内容をすべて読み込めるとは限りません。前回より古いビルドでワールドを開くと、サーバーが警告を出します。
+
+特定のビルドを選ぶには、`update 1.0.0` や `update nightly-2026-12-24` を使います。インストーラーでは `--build 1.0.0` と `-Build 1.0.0` です。Docker とホスティングパネルでは、[タグ](docker.md#tags)と[変数](docker.md#pterodactyl-and-pelican)で選びます。
+
 ## ナイトリービルドをダウンロード {#download-a-nightly}
 
-毎晩、テストを通過した `main` の最新コミットが Windows、Linux、macOS（x86-64 および ARM64）向けに日付付きプレリリース（`nightly-YYYY-MM-DD`、30 日間保持）と自動変更履歴付きでビルドされます。[calcitemc.com/download](https://calcitemc.com/download) に最新・最近のビルドがあり、[GitHub Releases](https://github.com/ellipog/calcite/releases) で各ビルドのコミット、変更履歴、チェックサムを確認できます。最新ナイトリーの固定 URL は毎日同じです。
+毎晩、テストを通過した `main` の最新コミットが Windows、Linux、macOS（x86-64 および ARM64）向けに日付付きプレリリース（`nightly-YYYY-MM-DD`、30 日間保持）と自動変更履歴付きでビルドされます。[calcitemc.com/download](https://calcitemc.com/download) に最近のナイトリーと安定版があり、[GitHub Releases](https://github.com/ellipog/calcite/releases) で各ビルドのコミット、変更履歴、チェックサムを確認できます。最新ナイトリーの固定 URL は毎日同じです。
 
 - [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
 - [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
 - [Linux (x86-64)](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz)
 - [Linux (ARM64)](https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz)
 - [macOS (Apple Silicon)](https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz)
+
+最新の安定版は `release/` の下にあります（例: <https://calcitemc.com/download/archive/release/calcite-linux-x64.tar.gz>）。特定のビルドは、そのタグの下にあります（例: <https://calcitemc.com/download/archive/v1.0.0/calcite-linux-x64.tar.gz>）。ファイル名は同じです。
 
 上記の x86-64 ビルドには AVX2 対応のプロセッサー（x86-64-v3：2013 年以降の Intel Haswell、2015 年以降の AMD Excavator、およびそれより新しいもの）が必要です。それより古いプロセッサー（Ivy Bridge 世代のノート PC など）では、不正な命令（illegal instruction）ですぐに停止します。その場合は Legacy x86-64-v2 ビルドを使ってください。
 
@@ -63,7 +101,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir
 
 Linux では、AVX2 のないプロセッサーで `grep -c avx2 /proc/cpuinfo` が `0` を出力します。Legacy のサーバーの `update` と `upgrade` は Legacy ビルドだけをインストールします。
 
-ナイトリービルドは Calcite のテストを通過しているのみなので、既存のワールドを開く前に必ずバックアップを取ってください。各アーカイブを展開すると `calcite` フォルダができ、サーバー本体、WASM プラグインの実行に使う Wasmtime ライブラリ（`libwasmtime.so`、`wasmtime.dll`、`libwasmtime.dylib` のいずれか）、`LICENSE`、`NOTICE`、`THIRD_PARTY.txt`、短い readme が入っています。Windows ではさらに `start.cmd` も入っています。Wasmtime ライブラリはサーバー本体と同じ場所に置いたままにしてください。26.3 のビルドは WASM プラグインを実行できず、このライブラリは付属しません。そのフォルダでサーバーを起動するか、サーバーのファイルを置きたいフォルダにコピーして、[起動する](#start-it)へ進んでください。
+新しいビルドでワールドを開く前に、バックアップを取ってください。各アーカイブを展開すると `calcite` フォルダができ、サーバー本体、WASM プラグインの実行に使う Wasmtime ライブラリ（`libwasmtime.so`、`wasmtime.dll`、`libwasmtime.dylib` のいずれか）、`LICENSE`、`NOTICE`、`THIRD_PARTY.txt`、短い readme が入っています。Windows ではさらに `start.cmd` も入っています。Wasmtime ライブラリはサーバー本体と同じ場所に置いたままにしてください。26.3 のビルドは WASM プラグインを実行できず、このライブラリは付属しません。そのフォルダでサーバーを起動するか、サーバーのファイルを置きたいフォルダにコピーして、[起動する](#start-it)へ進んでください。
 
 ダウンロードページでは[事前にサーバーをセットアップ](/ja/download#setup)することもできます。フレンドとのサバイバルやフラットなクリエイティブワールドなどのプリセットを選び、好みに合わせて設定を変更して参加を許可するプレイヤーを指定すると、`server.properties`、`whitelist.json`、`ops.json`、`calcite.properties`、`server-icon.png` を同梱し、サーバー名のフォルダに展開されるアーカイブを作成できます。アーカイブはブラウザ内で生成されます。
 
@@ -179,7 +217,7 @@ Minecraft で「マルチプレイ」→「サーバーを追加」を開き、`
 
 Calcite には公式イメージ `ghcr.io/ellipog/calcite` と、Pterodactyl・Pelican 用の egg があります。[Docker とホスティングパネル](docker.md)を参照してください。別のベースイメージで自分でビルドする場合は次のとおりです。
 
-最小イメージには libcurl と CA 証明書を追加する必要があります。以下の `Dockerfile` は `/data` にファイルを置いてナイトリービルドを実行し、Docker の `TARGETARCH` に応じて `calcite-linux-x64.tar.gz` または `calcite-linux-arm64.tar.gz` を選ぶため、同じファイルで x86-64 と ARM64 の両方をビルドできます。
+最小イメージには libcurl と CA 証明書を追加する必要があります。以下の `Dockerfile` は `/data` にファイルを置いて最新のナイトリーを実行し（ファイル名の前に `release/` を付けると最新の安定版になります）、Docker の `TARGETARCH` に応じて `calcite-linux-x64.tar.gz` または `calcite-linux-arm64.tar.gz` を選ぶため、同じファイルで x86-64 と ARM64 の両方をビルドできます。
 
 ```dockerfile
 FROM ubuntu:26.04
