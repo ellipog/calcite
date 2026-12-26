@@ -5,7 +5,7 @@ module world_tools
 
 import abi
 import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_WORLD, GlobalCtx, LIFETIME_SAVED, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_NOT_FOUND, Uuid, World}
-import kit.{Event, TickCtx, bytes_of, checked, from_bytes, signed, to_bytes}
+import kit.{Ctx, Event, TickCtx, bytes_of, checked, from_bytes, signed, to_bytes}
 import std.bytes.{i32_le, i64_le, put_i32_le, put_u32_le, put_u64_le, u32_le}
 import std.nbt.{Tag, encode_any}
 
@@ -392,11 +392,18 @@ pub const ROW_ADD_ENTITY: i32 = -3
 pub const ROW_REMOVE_ENTITY: i32 = -4
 
 pub const ANY_STATE: u32 = 0xFFFFFFFF
+const ROW_BOX: i32 = -6
+const ROW_SET: i32 = -7
+const ROW_MIX: i32 = -8
+// Added to the number of a set or a mix, it stands for it in a row.
+const NAMED: u32 = 0xC0000000
 const NO_UNDO: u32 = 0x80000000
 const STREAM_UNDO: u32 = 0x40000000
 const CALL_BYTES: usize = 1048576
 // The most blocks one line row sets.
 const LINE_BLOCKS: i32 = 1048576
+// The most blocks one box row sets.
+const BOX_BLOCKS: i64 = 268435456
 
 /// The blocks to change, put together over as many calls as it takes and queued with `queue`.
 pub struct Edit {
@@ -404,6 +411,10 @@ pub struct Edit {
     // Where each part of at most `CALL_BYTES` ends.
     ends: List<usize> = []
     count: i64 = 0
+    // The rows that name sets and mixes, which each part starts with, and how many there are.
+    named: List<u8> = []
+    sets: u32 = 0
+    mixes: u32 = 0
 }
 
 impl Edit {
@@ -442,6 +453,73 @@ impl Edit {
         }
     }
 
+    /// `fill` in one row whatever its size, so a large box takes the plugin no longer than a small one
+    /// and `expect` and `state` can be what `states` and `mix` gave. A server before API 1.28 refuses
+    /// the edit.
+    pub fn fill_box(mut self, min: BlockPos, max: BlockPos, state: u32, expect: u32? = none) {
+        let (wide, tall, deep) = (i64(max.x) - i64(min.x) + 1, i64(max.y) - i64(min.y) + 1, i64(max.z) - i64(min.z) + 1)
+        if wide < 1 or tall < 1 or deep < 1 { return }
+        if wide > 65536 or tall > 65536 or deep > 65536 or wide * tall * deep > BOX_BLOCKS {
+            var (end, start) = (max, min)
+            if wide >= tall and wide >= deep {
+                end.x = i32.wrap(i64(min.x) + wide / 2 - 1)
+                start.x = end.x + 1
+            } else if deep >= tall {
+                end.z = i32.wrap(i64(min.z) + deep / 2 - 1)
+                start.z = end.z + 1
+            } else {
+                end.y = i32.wrap(i64(min.y) + tall / 2 - 1)
+                start.y = end.y + 1
+            }
+            self.fill_box(min, end, state, expect)
+            self.fill_box(start, max, state, expect)
+            return
+        }
+        var sizes = List<u8>()
+        for v in [wide, tall, deep] { put_i32_le(mut sizes, i32.wrap(v)) }
+        self.row(EditRow { pos: min, state: state, expect: expect ?? ANY_STATE, kind: ROW_BOX, count: i32.wrap(wide * tall * deep), data: sizes })
+    }
+
+    /// The states from the first to the last of each pair, as `states_of` gives a block's, or with
+    /// `except` all others. Pass what it returns as the `expect` of blocks, lines and boxes added to
+    /// this edit after it. Blocks it leaves out are left as they are and aren't conflicts. An edit
+    /// has at most 64, each of at most 4,096 pairs.
+    pub fn states(mut self, ranges: List<(u32, u32)>, except: bool = false) -> u32 ! AbiError {
+        return try self.name(ROW_SET, if except { 1 } else { 0 }, 0, ranges)
+    }
+
+    /// States to pick from, each with how much it weighs. Pass what it returns as the `state` of
+    /// blocks, lines and boxes added to this edit after it. The same mix and `seed` always give a
+    /// place the same state. An edit has at most 64, each of at most 4,096 states.
+    pub fn mix(mut self, of: List<(u32, u32)>, seed: u64 = 0) -> u32 ! AbiError {
+        return try self.name(ROW_MIX, u32.wrap(seed), u32.wrap(seed >> 32), of)
+    }
+
+    fn name(mut self, kind: i32, low: u32, high: u32, pairs: List<(u32, u32)>) -> u32 ! AbiError {
+        let number = if kind == ROW_SET { self.sets } else { self.mixes }
+        var row = List<u8>()
+        for v in [number, 0, 0, low, high, u32.wrap(kind), u32.wrap(pairs.len() * 8)] { put_u32_le(mut row, v) }
+        for (a, b) in pairs {
+            put_u32_le(mut row, a)
+            put_u32_le(mut row, b)
+        }
+        if number == 64 or pairs.is_empty() or pairs.len() > 4096 or self.named.len() + row.len() > CALL_BYTES / 2 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        self.make_room(row.len())
+        self.rows.extend(row)
+        self.named.extend(row)
+        if kind == ROW_SET { self.sets += 1 } else { self.mixes += 1 }
+        return NAMED + number
+    }
+
+    // Starts another part where `more` bytes don't fit in this one.
+    fn make_room(mut self, more: usize) {
+        let part = if self.ends.is_empty() { 0usize } else { self.ends[self.ends.len() - 1] }
+        if self.rows.len() - part + more <= CALL_BYTES { return }
+        self.ends.push(self.rows.len())
+        let first = self.named.copy()
+        self.rows.extend(first)
+    }
+
     /// Sets the biome, a registry entry's runtime ID, of the 4 by 4 by 4 cell `pos` is in and those
     /// above it, `cells` in all.
     pub fn set_biome(mut self, pos: BlockPos, biome: u32, cells: i32 = 1) {
@@ -471,14 +549,13 @@ impl Edit {
 
     /// Adds a row as `rows_in` gave it.
     pub fn row(mut self, r: EditRow) {
-        let part = if self.ends.is_empty() { 0usize } else { self.ends[self.ends.len() - 1] }
-        if self.rows.len() - part + 28 + r.data.len() > CALL_BYTES { self.ends.push(self.rows.len()) }
+        self.make_room(28 + r.data.len())
         for v in [r.pos.x, r.pos.y, r.pos.z] { put_i32_le(mut self.rows, v) }
         put_u32_le(mut self.rows, r.expect)
         put_u32_le(mut self.rows, r.state)
         put_i32_le(mut self.rows, if r.kind == ROW_BLOCK { i32.wrap(r.data.len()) } else { r.kind })
         if r.kind == ROW_LINE or r.kind == ROW_BIOME { put_i32_le(mut self.rows, r.count) }
-        if r.kind == ROW_ADD_ENTITY { put_i32_le(mut self.rows, i32.wrap(r.data.len())) }
+        if r.kind == ROW_ADD_ENTITY or r.kind == ROW_BOX { put_i32_le(mut self.rows, i32.wrap(r.data.len())) }
         self.rows.extend(r.data)
         self.count += i64(r.count)
     }
@@ -504,6 +581,36 @@ impl Edit {
         }
         return numbers
     }
+}
+/// The first and the last state ID of `block`, such as `minecraft:oak_stairs`, for `Edit.states`.
+pub fn states_of<C: Ctx>(c: C, block: String) -> (u32, u32) ! AbiError {
+    let token = c.token_of()
+    var state = 0u32
+    _ = try checked(abi.block_state_resolve(token, block, mut state))
+    let name = block_at(token, state)
+    // A block's states are next to each other, so both ends are found by halving.
+    var (first, last) = (0u32, state)
+    while first < last {
+        let mid = (first + last) / 2
+        if block_at(token, mid) == name { last = mid } else { first = mid + 1 }
+    }
+    var step = 1u32
+    while block_at(token, state + step) == name { step *= 2 }
+    last = state + step / 2
+    var past = state + step
+    while last + 1 < past {
+        let mid = (last + past) / 2
+        if block_at(token, mid) == name { last = mid } else { past = mid }
+    }
+    return (first, last)
+}
+
+// The block `state` is of, empty past the last state.
+fn block_at(token: u64, state: u32) -> String {
+    var out = List<u8>()
+    if abi.block_state_name(token, state, mut out) < 0 { return String("") }
+    let name = String.from_utf8(out) else return String("")
+    return (name.split_once("[") ?? (name.copy(), String(""))).0
 }
 
 /// One row of an edit, a copy or what undoes an edit.

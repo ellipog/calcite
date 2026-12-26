@@ -373,6 +373,51 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### 在大范围内替换和混合方块 {#replace-and-mix-blocks-in-a-large-area}
+
+从 API 1.28 起，`Edit.fill_box` 无论大小都只占编辑的一行，因此插件处理十个方块与一千万个方块的工作量相同。`states` 指定可以替换的方块，`mix` 指定要放在那里的方块，由服务器为每个方块做出选择。
+
+- `states` 接受状态 ID 的范围。`states_of` 给出一个方块的全部状态，无论其朝向如何。使用 `except: true` 时，表示除此之外的所有状态。
+- 集合未包含的方块保持不变，也不算冲突，但会计入 `rate`；一个世界中所有编辑合计每刻最多 65,536 个方块。100 × 100 × 100 个方块的框至少需要 16 刻。
+- `mix` 接受各个状态及其权重。同样的混合和种子每次都会让同一位置得到相同的方块，因此可以分块完成一个区域，也可以重做。
+- `states` 和 `mix` 给出的内容只在调用它们的那个 `Edit` 中有效，用于之后添加的方块、线和框。一次编辑中两者各最多 64 个。
+- 一行中的框最多包含 268,435,456 个方块，更大的框由 `fill_box` 拆分。
+- 撤销混合时每个方块约需 24 字节，因此超过 280 万个方块的混合会达到 64 MiB。请用 `stream: true` 将其加入队列，并如下文所示在运行时读取各行，或使用 `undo: false`。
+
+`/weather_walls` 把一个区域中的石头变成看起来陈旧的混合，其他一切保持不变：
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+它请求 `commands`、`permissions` 和 `world_write`。
+
 ### 崩溃后仍保留编辑的撤销 {#keep-an-edits-undo-through-a-crash}
 
 如果在编辑结束后才读取各行，服务器在此之前停止或崩溃就会丢失它们，而已更改的方块仍会保留。从 API 1.27 起，用 `stream: true` 将编辑加入队列，`read_edit` 就会在其运行时给出各行。请每刻读取它们，并在同一次调用中用 `save_rows` 保存每一页。方块在 `@every` 和 `tick_start` 运行之前更改，救援日志将一刻中的方块和记录一起保存，因此被强制终止的服务器恢复后要么两者都有，要么都没有。正常停止时也会同时保存两者。

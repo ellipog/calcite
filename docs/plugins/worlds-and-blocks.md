@@ -373,6 +373,51 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Replace and mix blocks in a large area
+
+`Edit.fill_box`, from API 1.28, is one row of an edit whatever its size, so the plugin does the same work for ten blocks as for ten million. `states` names the blocks it may replace and `mix` the ones it puts there, and the server picks for each block.
+
+- `states` takes ranges of state IDs. `states_of` gives a block's, whichever way it's turned. With `except: true` it's every state but those.
+- Blocks the set leaves out stay and aren't conflicts, but they do count towards `rate`, which is at most 65,536 blocks a tick for all edits in a world. A box of 100 by 100 by 100 blocks takes at least 16 ticks.
+- `mix` takes states with how much each weighs. The same mix and seed give a place the same block each time, so an area can be done in parts, or again.
+- What `states` and `mix` give is good only in the `Edit` they were called on, for blocks, lines and boxes added after it. An edit has at most 64 of each.
+- A box has at most 268,435,456 blocks in one row, and `fill_box` splits a larger one.
+- Undoing a mix takes about 24 bytes a block, so one of more than 2.8 million blocks reaches the 64 MiB. Queue it with `stream: true` and read its rows as it runs, as shown below, or with `undo: false`.
+
+`/weather_walls` turns the stone in an area into a mix that looks old, and leaves everything else:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+It requests `commands`, `permissions` and `world_write`.
+
 ### Keep an edit's undo through a crash
 
 Rows read once an edit has ended are lost if the server stops or crashes before that, while the blocks it had changed stay. Queue the edit with `stream: true`, from API 1.27, and `read_edit` gives the rows as it runs. Read them each tick and keep each page with `save_rows` in the same call. Blocks change before `@every` and `tick_start` run, and the rescue journal saves a tick's blocks and records together, so a killed server comes back with both or neither. A stop saves both too.

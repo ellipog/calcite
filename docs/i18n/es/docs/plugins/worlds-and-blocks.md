@@ -373,6 +373,51 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Reemplazar y mezclar bloques en una zona grande {#replace-and-mix-blocks-in-a-large-area}
+
+`Edit.fill_box`, desde la API 1.28, es una sola fila de una edición sea cual sea su tamaño, así que el plugin hace el mismo trabajo para diez bloques que para diez millones. `states` nombra los bloques que puede reemplazar y `mix` los que pone allí, y el servidor elige para cada bloque.
+
+- `states` recibe rangos de ID de estado. `states_of` da los de un bloque, esté girado como esté. Con `except: true` son todos los estados menos esos.
+- Los bloques que el conjunto deja fuera se quedan y no son conflictos, pero sí cuentan para `rate`, que es como máximo de 65.536 bloques por tick para todas las ediciones de un mundo. Una caja de 100 por 100 por 100 bloques tarda al menos 16 ticks.
+- `mix` recibe estados con el peso de cada uno. La misma mezcla y la misma semilla dan a un lugar el mismo bloque cada vez, así que una zona se puede hacer por partes, o de nuevo.
+- Lo que dan `states` y `mix` solo vale en el `Edit` en el que se llamaron, para los bloques, líneas y cajas que se añadan después. Una edición tiene como máximo 64 de cada uno.
+- Una caja tiene como máximo 268.435.456 bloques en una fila, y `fill_box` divide una más grande.
+- Deshacer una mezcla ocupa unos 24 bytes por bloque, así que una de más de 2,8 millones de bloques llega a los 64 MiB. Ponla en cola con `stream: true` y lee sus filas mientras se ejecuta, como se muestra más abajo, o con `undo: false`.
+
+`/weather_walls` convierte la piedra de una zona en una mezcla que parece antigua, y deja todo lo demás:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Pide `commands`, `permissions` y `world_write`.
+
 ### Conservar tras un fallo cómo deshacer una edición {#keep-an-edits-undo-through-a-crash}
 
 Las filas que se leen cuando una edición ha terminado se pierden si el servidor se detiene o falla antes, mientras que los bloques que ya había cambiado se quedan. Pon la edición en cola con `stream: true`, desde la API 1.27, y `read_edit` da las filas mientras se ejecuta. Léelas en cada tick y guarda cada página con `save_rows` en la misma llamada. Los bloques cambian antes de que se ejecuten `@every` y `tick_start`, y el diario de rescate guarda juntos los bloques y los registros de un tick, así que un servidor terminado a la fuerza vuelve con ambos o con ninguno. Una parada también guarda ambos.

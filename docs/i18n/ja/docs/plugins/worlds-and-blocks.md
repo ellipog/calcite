@@ -373,6 +373,51 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### 広い範囲のブロックを置き換えて混ぜる {#replace-and-mix-blocks-in-a-large-area}
+
+API 1.28 以降の `Edit.fill_box` は、大きさにかかわらず編集の 1 行なので、10 ブロックでも 1,000 万ブロックでもプラグインの作業は同じです。`states` は置き換えてよいブロック、`mix` は代わりに置くブロックで、サーバーがブロックごとに選びます。
+
+- `states` にはステート ID の範囲を渡します。`states_of` は、向きにかかわらずブロックのステートを返します。`except: true` を付けると、それら以外のすべてのステートになります。
+- 対象から外れたブロックはそのままで、競合にはなりませんが、`rate` には数えます。`rate` は、ワールド内のすべての編集を合わせて 1 ティックに最大 65,536 ブロックです。100 × 100 × 100 ブロックのボックスには少なくとも 16 ティックかかります。
+- `mix` には、ステートとそれぞれの重みを渡します。同じ混合とシードなら同じ場所はいつも同じブロックになるので、範囲を分けて行うことも、やり直すこともできます。
+- `states` と `mix` が返すものは、呼び出した `Edit` の中で、その後に加えるブロック、線、ボックスにだけ使えます。1 つの編集で使えるのは、それぞれ最大 64 個です。
+- 1 行のボックスは最大 268,435,456 ブロックで、それより大きいものは `fill_box` が分割します。
+- 混合の取り消しには 1 ブロックあたり約 24 バイト必要なので、280 万ブロックを超えると 64 MiB に達します。`stream: true` でキューに入れて、下に示すように実行中に行を読み取るか、`undo: false` を使ってください。
+
+`/weather_walls` は、範囲内の石を古びて見える混合に変え、ほかはすべてそのままにします：
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+`commands`、`permissions`、`world_write` を要求します。
+
 ### クラッシュ後も編集の取り消しを残す {#keep-an-edits-undo-through-a-crash}
 
 編集が終わってから行を読む場合、その前にサーバーが停止またはクラッシュすると行は失われ、変更済みのブロックは残ります。API 1.27 以降、`stream: true` で編集をキューに入れると、`read_edit` は実行中に行を返します。毎ティック読み取り、同じ呼び出しの中で各ページを `save_rows` で保存してください。ブロックは `@every` と `tick_start` の実行より前に変わり、レスキュージャーナルは 1 ティックのブロックとレコードをまとめて保存するので、強制終了されたサーバーは、両方があるか、どちらもない状態で戻ります。通常の停止でも両方を保存します。

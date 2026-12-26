@@ -373,6 +373,51 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Ersätt och blanda block i ett stort område {#replace-and-mix-blocks-in-a-large-area}
+
+`Edit.fill_box`, från API 1.28, är en enda rad i en redigering oavsett storlek, så pluginen gör samma arbete för tio block som för tio miljoner. `states` nämner blocken som den får ersätta och `mix` dem som den sätter där, och servern väljer för varje block.
+
+- `states` tar intervall av tillstånds-ID:n. `states_of` ger ett blocks, hur det än är vridet. Med `except: true` är det alla tillstånd utom de.
+- Block som mängden utelämnar blir kvar och är inte konflikter, men de räknas mot `rate`, som är högst 65 536 block per tick för alla redigeringar i en värld. En låda på 100 gånger 100 gånger 100 block tar minst 16 tickar.
+- `mix` tar tillstånd med hur mycket vart och ett väger. Samma blandning och seed ger en plats samma block varje gång, så ett område kan göras i delar, eller på nytt.
+- Det som `states` och `mix` ger gäller bara i den `Edit` som de anropades på, för block, linjer och lådor som läggs till efter det. En redigering har högst 64 av varje.
+- En låda har högst 268 435 456 block i en rad, och `fill_box` delar upp en större.
+- Att ångra en blandning tar ungefär 24 byte per block, så en på mer än 2,8 miljoner block når de 64 MiB. Köa den med `stream: true` och läs dess rader medan den körs, som visas nedan, eller med `undo: false`.
+
+`/weather_walls` gör stenen i ett område till en blandning som ser gammal ut, och lämnar allt annat:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Den begär `commands`, `permissions` och `world_write`.
+
 ### Behåll en redigerings ångring genom en krasch {#keep-an-edits-undo-through-a-crash}
 
 Rader som läses när en redigering är klar går förlorade om servern stannar eller kraschar före det, medan blocken som den hade ändrat blir kvar. Köa redigeringen med `stream: true`, från API 1.27, så ger `read_edit` raderna medan den körs. Läs dem varje tick och spara varje sida med `save_rows` i samma anrop. Block ändras innan `@every` och `tick_start` körs, och rescue-journalen sparar en ticks block och poster tillsammans, så en server som dödats kommer tillbaka med båda eller ingetdera. Ett vanligt stopp sparar också båda.
