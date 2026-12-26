@@ -1,6 +1,6 @@
 ---
 title: 名前空間付き ID
-description: calcite_v1 の id グループの関数。
+description: ブロックやアイテムなどを minecraft:stone のような名前で検索します。Minecraft の数値 ID が変わってもプラグインは動作し続けます。
 ---
 
 # 名前空間付き ID

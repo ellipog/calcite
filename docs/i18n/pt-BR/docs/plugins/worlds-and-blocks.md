@@ -65,6 +65,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 | `like` | Desde a API 1.11, no lugar das três acima. O nome de um mundo carregado. O novo é gerado como ele, sem revelar a semente ao plugin. |
 | `storage` | Opcional. `anvil`, o padrão, ou o nome da [oferta de armazenamento](../../../../../docs/plugins/STORAGE.md) de um plugin. |
 | `source` | Opcional, só com `anvil`. O nome de um modelo a copiar quando o mundo ainda não existe. |
+| `seamless` | Opcional. O byte 1 deixa os jogadores entrarem e saírem sem tela de carregamento quando os dois mundos têm o mesmo tipo de dimensão: o cliente não fica sabendo que é outro mundo e só recebe outros chunks e entidades. Não é salvo com o mundo, então informe-o todas as vezes. Um servidor que ainda não o conhece o ignora, e os jogadores veem a tela de carregamento. |
 
 Um mundo que já está salvo só abre com o `dimension_type`, o `generator`, a `seed` e o `storage` com que foi criado. Jogadores e terreno em um mundo criado funcionam como em qualquer outro. Depois de um reinício ele some da lista até o plugin criá-lo de novo, com os chunks salvos dele.
 
@@ -190,7 +191,7 @@ As chamadas que os mudam rodam na instância global em qualquer mundo carregado,
 | `world_set_pvp(world, enabled)` | Se os jogadores podem ferir uns aos outros ali. | `stale_handle`. |
 | `world_set_spawning(world, enabled)` | Se criaturas surgem ali. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 pacífica, 1 fácil, 2 normal ou 3 difícil. | `bad_argument` para outro número. |
-| `world_set_time(world, ticks)` | Define o relógio padrão do mundo. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |
+| `world_set_time(world, ticks)` | Define o relógio padrão do mundo. A partir daí o mundo tem um horário próprio, que `/time` executado nele também muda. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |
 | `world_set_weather(world, weather, ticks)` | 0 limpo, 1 chuva ou 2 tempestade, por esse tempo. Dispara `"weather_change"`. | `bad_argument` para outro número ou uma duração abaixo de 1. `unsupported` para um mundo sem clima. |
 
 ## Olhar um lugar antes de um teletransporte {#looking-at-a-place-before-a-teleport}

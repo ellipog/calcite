@@ -2,7 +2,6 @@ import { openGraphLocale, LOCALES } from '@/lib/i18n/config';
 import { card, CARD } from '@/lib/og-card';
 import { docs } from '@/lib/repo';
 
-export const alt = 'Calcite documentation';
 export const size = CARD;
 export const contentType = 'image/png';
 export const dynamicParams = false;

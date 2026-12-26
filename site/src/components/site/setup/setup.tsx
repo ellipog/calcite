@@ -133,6 +133,8 @@ export function Setup({
 
 	const preset = presetOf(s);
 	const folder = slug(s.name);
+	// A stable release goes by its own version, and a nightly by the Minecraft version it's for.
+	const made = release.tag.startsWith('v') ? `calcite-${release.tag.slice(1)}` : release.version;
 	const add = useMemo(() => files(s, defaults, icon?.png ?? null), [s, defaults, icon]);
 	const calcite = calciteProperties(s, defaults);
 	const listedCount = s.players.filter((p) => idOn(s, p)).length;
@@ -177,7 +179,7 @@ export function Setup({
 	const build = async (which: TargetId) => {
 		const t = TARGETS[which];
 		const cacheKey = `${release.tag}/${which}`;
-		const name = `${folder}-${release.version}-${which}.${t.ext}`;
+		const name = `${folder}-${made}-${which}.${t.ext}`;
 		try {
 			let src = fetched.current[cacheKey];
 			if (!src) {
@@ -445,7 +447,7 @@ export function Setup({
 					</div>
 					<dl className="grid gap-2 text-sm">
 						{[
-							[dl.system, <a className="link" key="build" href="#build">{current.label} · {release.version} ↑</a>],
+							[dl.system, <a className="link" key="build" href="#build">{current.label} · {release.tag.startsWith('v') ? `Calcite ${release.tag.slice(1)}` : release.version} ↑</a>],
 							[sd.game.mode, `${sd.game.modes[s.gamemode]} · ${s.hardcore ? sd.game.hardcore : sd.game.difficulties[s.difficulty]}`],
 							[sd.groups.world, sd.world.worlds[s.worldType]],
 							[sd.game.maxPlayers, s.maxPlayers],

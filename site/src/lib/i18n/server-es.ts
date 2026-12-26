@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ES: ServerDict = {
 	site: {
-		title: 'calcite · servidor de Minecraft escrito en Calx',
-		description: 'Configura un servidor de Minecraft: Java Edition para Linux, macOS o Windows y compara la generación de mundos con Pumpkin, vanilla, Paper y C2ME.',
+		title: 'Calcite: servidor de Minecraft Java con generación de mundos rápida',
+		description: 'Un servidor de Minecraft: Java Edition para Windows, Linux y macOS. Configúralo y compara su generación de mundos con Pumpkin, vanilla, Paper y C2ME.',
 		lead: 'Un servidor de Minecraft: Java Edition escrito desde cero en Calx.',
 		suffix: ' · servidor de Minecraft calcite',
 		notMojang: 'No es un producto oficial de Minecraft. No está aprobado ni asociado con Mojang o Microsoft.',
 		skipToPage: 'Saltar al contenido',
 		softwareSubCategory: 'Servidor de Minecraft',
 		softwareRequirements: 'Requiere Minecraft para conectarse',
+	},
+	search: {
+		download: {
+			title: 'Descargar Calcite para Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite es un servidor para Minecraft: Java Edition {version}. Descárgalo para Windows, Linux o macOS y consulta cómo configurarlo y qué necesita.',
+		},
+		reference: '{title} (referencia de la API)',
+		guide: '{title} (guía de plugins)',
 	},
 	pages: {
 		benchmarks: {
@@ -22,7 +30,7 @@ export const SERVER_ES: ServerDict = {
 		},
 		download: {
 			title: 'Descargar',
-			description: 'Compilaciones nightly para Windows, Linux y macOS.',
+			description: 'Calcite para Windows, Linux y macOS.',
 		},
 		profile: {
 			title: 'Perfilador',
@@ -61,7 +69,7 @@ export const SERVER_ES: ServerDict = {
 		docs: 'Documentación',
 	},
 	docPage: {
-		groups: { running: 'Ejecutar un servidor', plugins: 'Plugins', reference: 'Referencia de la ABI de plugins (en inglés)' },
+		groups: { running: 'Ejecutar un servidor', plugins: 'Plugins', reference: 'Referencia de la ABI de plugins' },
 		colSetting: 'Ajuste',
 		colDefault: 'Por defecto',
 		colWhatItDoes: 'Qué hace',
@@ -90,7 +98,7 @@ export const SERVER_ES: ServerDict = {
 		whatWorksToday: 'Qué funciona hoy',
 		setup: 'Configurar un servidor',
 		start: 'Guía de instalación',
-		warning: 'Solo hay versiones de desarrollo. Haz una copia de seguridad de tu mundo antes de abrirlo.',
+		warning: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
 		worlds: { title: 'Migrar un mundo vanilla', text: 'Usa una copia de la carpeta del mundo. Los datapacks, la whitelist y server.properties no necesitan conversión.' },
 		cores: { title: 'Uso de varios núcleos', text: 'La generación, la iluminación y el guardado se reparten entre hilos. También la aparición de mobs, el crecimiento y el clima si los jugadores están lejos entre sí. Las entidades siguen en un solo hilo.' },
 		plugins: { title: 'Plugins', text: 'Calcite carga plugins nativos de Calx y plugins WebAssembly, no de Bukkit. Prueba un comando de jugador con una comprobación de permisos.' },
@@ -292,7 +300,7 @@ export const SERVER_ES: ServerDict = {
 	},
 	download: {
 		title: 'Descargar',
-		devBefore: 'Compilación nightly. Haz una copia de seguridad de tu mundo antes de abrirlo.',
+		devBefore: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
 		devLink: 'Qué funciona hoy',
 		licenseTitle: 'Licencia',
 		licenseLead: 'Calcite es código abierto bajo la Licencia MIT. Cualquiera puede ejecutarlo u ofrecerlo, incluidos servidores comerciales y empresas de hosting. Cada archivo incluye LICENSE y NOTICE.',

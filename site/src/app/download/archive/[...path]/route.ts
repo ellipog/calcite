@@ -5,8 +5,9 @@ import { resolveReleaseTag } from '@/lib/releases';
 // sends no CORS headers) and so scripts/Dockerfiles have a stable latest URL at
 // /download/archive/<file>. Both /download/archive/<tag>/<file> and /download/archive/<file>
 // share one catch-all handler because Next.js forbids sibling dynamic segments with different
-// slug names at runtime. Only valid release tags (or `latest`/`nightly` aliases) and the release
-// archive filenames are served; a CDN may keep each for an hour.
+// slug names at runtime. Only valid release tags (or an alias: `latest` and `nightly` for the newest
+// nightly, `release` for the newest stable release) and the release archive filenames are served; a
+// CDN may keep each for an hour, an alias for five minutes.
 
 export async function GET(_req: Request, { params }: { params: Promise<{ path: string[] }> }) {
 	const { path } = await params;
@@ -22,7 +23,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ path: s
 	}
 	const type = ARCHIVE_MIMES[file];
 	if (!type) return new Response('No such archive', { status: 404 });
-	const isAlias = rawTag === 'latest' || rawTag === 'nightly';
+	const isAlias = rawTag === 'latest' || rawTag === 'nightly' || rawTag === 'release';
 	let tag = await resolveReleaseTag(rawTag);
 	if (tag === undefined) return new Response('Release availability could not be verified', { status: 502 });
 	if (!tag) return new Response('No such release', { status: 404 });

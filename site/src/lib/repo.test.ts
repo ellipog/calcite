@@ -79,6 +79,6 @@ test('plugin guide pages use the Plugins sidebar heading in every locale', () =>
 test('translated sample tables load the same plugin sources as English', () => {
 	const sources = (locale: (typeof LOCALES)[number]) => samples(locale).map(({ id, path, code }) => ({ id, path, code }));
 	const expected = sources('en');
-	assert.equal(expected.length, 5);
+	assert.equal(expected.length, 6);
 	for (const locale of LOCALES) assert.deepEqual(sources(locale), expected, locale);
 });

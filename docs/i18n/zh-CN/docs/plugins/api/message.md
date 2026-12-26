@@ -1,6 +1,6 @@
 ---
 title: 消息
-description: calcite_v1 消息组中的函数。
+description: 在插件的各个实例之间以及向其他插件发送数据。
 ---
 
 # 消息

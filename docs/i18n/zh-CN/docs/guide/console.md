@@ -62,6 +62,7 @@ Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及
 | `pregen ...` | 提前预生成指定区域的区块（见[预生成区块](../pregen.md)） |
 | `restart`, `restart transfer`, `restart into <path>` | 重启服务端，并尽可能保持玩家连接。`restart into` 仅限控制台使用，设置了 `restart-into-from-rcon=true` 时 RCON 也可使用（见[热重启](../hosting.md#hot-restarts)） |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | 安装同一 Minecraft 版本的最新构建、检查是否有新构建，或退回上一个构建（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |
+| `update channel [release\|nightly]` | 显示服务端跟随每夜构建还是稳定版，或进行切换 |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | 升级到更新的 Minecraft 版本，或列出有哪些更新的版本（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |
 | `quarantine list`, `quarantine release <id>` | 列出导致过服务端崩溃、被隔离在世界之外的对象，或释放其中一项（见[崩溃报告与隔离机制](../hosting.md#the-crash-report-and-the-quarantine)） |
 | `plugin ...` | 查找、安装、更新、删除和重载插件（见[安装插件](installing-plugins.md)） |

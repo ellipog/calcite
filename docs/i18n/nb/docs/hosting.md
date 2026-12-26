@@ -122,7 +122,7 @@ En innstilling som er endret før omstarten, eller en ny versjon, kan bety at de
 | `max-world-size`, world borderen | World borderen |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Chunkene sine på nytt, de nærmeste først, like mye data som når de kommer inn. Med `hide-ores-decoys` på skjer dette ved hver hot restart, fordi hver prosess legger ut sin egen falske malm |
 | Tagger, oppskrifter og advancements, fra datapacks eller en ny versjon | Taggene, oppskriftene, oppskriftsboken og advancementene |
-| Kanalene pluginer registrerer | Den nye listen |
+| Kanalene plugins registrerer | Den nye listen |
 | Alt annet i spillet | Tab-listen, tiden, været, spawnpunktet, tick-raten, helsen, erfaringen, effektene, attributtene, boss bars, kommandoene og inventaret sendes på nytt |
 
 Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen starter: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`. Det samme gjelder lytterne `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*` og `status-heartbeat-interval`, og alle innstillinger i calcite.properties som de andre tabellene i denne delen ikke nevner. `crash-guard` og `crash-keep-players` leses bare når du selv starter prosessen, så en omstart endrer dem ikke.
@@ -150,7 +150,7 @@ Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen 
 | Dimensjonene, for eksempel med en datapack som legger til eller fjerner en |
 | Registrene, for eksempel med en datapack som endrer en malerivariant, et biom eller en dimensjonstype, eller en ny versjon med andre registre |
 | Feature flags som er slått på, for eksempel med en feature pack |
-| Blokkene, gjenstandene, entitetene og annet som pluginer registrerer, for eksempel når en plugin legges til, fjernes eller oppdateres |
+| Blokkene, itemene, entitetene og annet som plugins registrerer, for eksempel når en plugin legges til, fjernes eller oppdateres |
 | Et register fra en datapack som en plugin sender til klienter med moden sin |
 | `level-name`, en annen verden |
 | Noe den gamle versjonen fortalte klientene, som denne versjonen ikke kjenner til |
@@ -286,6 +286,8 @@ Med innstillingene slik Calcite leveres, på Linux eller macOS, skjer dette med 
 3. Høyst et kvart sekund av det spilleren gjorde, går tapt, og ingen items kommer tilbake to ganger eller forsvinner.
 
 Ingen trenger å koble til på nytt, starte serveren igjen eller reparere verdenen. Krasjrapporten ligger i `crash-reports/`, og det som krasjet serveren, holdes utenfor verdenen til en operatør slipper det inn igjen.
+
+Det tar lengre tid når spillere nettopp har vært over mye nytt land, fordi hver chunk i journalen først skrives inn i verdenen og kontrolleres. Spillerne er tilkoblet og ser «Reconfiguring» så lenge. Med 12 spillere, der to fløy over nytt land, måtte 20 026 chunker og 30 551 entitetschunker gjenopprettes etter en kill -9 av serveren etter 6 minutter, og det tok 68 sekunder. Da supervisoren og serveren ble drept samtidig, tok 13 527 chunker og 23 735 entitetschunker 48 sekunder. Begge ble målt på fire prosessorer i en stasjonær Ryzen-maskin med btrfs. Når 500 eller flere skal gjenopprettes, sier konsollen hvor mange det er, og deretter omtrent hvert 5. sekund hvor langt den er kommet. La den bli ferdig: Hvis den drepes, gjør neste oppstart det på nytt.
 
 Målt med `src/rig/crash_guard.calx --shipped`: Tre spillere plasserer blokker, går rundt, fyller en kiste, gir et kjæledyr nytt navn og kaster items, og konsollen setter en poengsum og tiden. Serveren krasjer etter 22 til 31 sekunder, 10 ganger på hver måte. Den siste kolonnen er en kill -9 med supervisoren og journalen slått av, så serveren lagrer slik vanilla gjør. Det er 20 kjøringer, der siste lagring skjedde 20 til 35 sekunder før kill -9. Vanilla autolagrer hvert 5. minutt, så den kan miste opptil så mye. Median / verste, i sekunder:
 
@@ -469,7 +471,7 @@ Noen panics stopper bare den ene tingen de skjedde i, og serveren fortsetter. De
 | Koding av pakker til en spiller | Tilkoblingen til spilleren lukkes |
 | Tolking av en kommando | Avsenderen får «An unexpected error occurred while trying to execute that command» |
 | Lysberegning for chunker | Lysberegningen for dimensjonen starter på nytt og lyser opp alle innlastede chunker på nytt. Fram til da beholder chunkene lyset de hadde. Chunker som lagres i mellomtiden, lagres uten lys og får lys igjen neste gang de lastes inn. |
-| Spørre pluginer om et treff eller en helbredelse under en plugins [live-kall](plugins/live-instance.md) | Treffet eller helbredelsen fortsetter som om ingen plugin var spurt |
+| Spørre plugins om et treff eller en helbredelse under en plugins [live-kall](plugins/live-instance.md) | Treffet eller helbredelsen fortsetter som om ingen plugin var spurt |
 
 Hver av dem skriver en rapport til `crash-reports/contained-<time>-<where>.txt`, eller til `debug/` for en chunk, og logger hvor den ligger. Mer enn 20 av dem på ett minutt på samme sted regnes som et krasj, eller mer enn 3 i lysberegningen. En panic noe annet sted er et krasj.
 

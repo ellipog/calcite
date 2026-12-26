@@ -14,7 +14,7 @@ module server.entity_io
 import nbt.tag.{Tag}
 import server.chunk_jobs.{io_thread, pending_read}
 import server.log.{Entry}
-import server.unstored.{Unstored}
+import server.unstored.{GoneBack, Unstored}
 import std.net.{Waker}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
@@ -51,12 +51,13 @@ pub enum Ask {
     /// rescue journal's log (CAL-1040).
     Write(ChunkPos, Tag?, u64)
     /// `Write`, gated behind atomic rescue-journal batch sequence `need_seq` (CAL-1761).
-    WriteGated(ChunkPos, Tag?, u64, u64)
+    /// With when it was taken, for a store that's told which of two saves is newer (CAL-3281).
+    WriteGated(ChunkPos, Tag?, u64, u64, Instant?)
     /// An atomic group of entity chunk writes from a single logical save/unload pass so a
     /// cross-region entity move is never split across journal commits or region flushes.
     WriteBatch(List<(ChunkPos, Tag?, u64)>)
     /// `WriteBatch`, with per-write atomic rescue-journal batch sequence gates (CAL-1761).
-    WriteBatchGated(List<(ChunkPos, Tag?, u64, u64)>)
+    WriteBatchGated(List<(ChunkPos, Tag?, u64, u64, Instant?)>)
     /// A chunk's NBT that the rescue journal takes to the store in its next batch, or none where it has no
     /// entities, to read the chunk from till the store has it (CAL-3017).
     Unstored(ChunkPos, Tag?)
@@ -64,6 +65,8 @@ pub enum Ask {
     Batched(u64)
     /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
     Stored(u64, List<ChunkPos>)
+    /// Gives back some of those the store didn't take, where it's time to, for a later batch (CAL-3187).
+    Again(Sender<List<(i64, Tag?)>>)
     Close
     /// From now on, each batch written is first added to a rescue journal of its own, as `setup`
     /// says, its chunks' keys in the folder given (CAL-1040).
@@ -205,6 +208,8 @@ pub struct PendingEntityWrite {
     // The number of the last full save whose base the thread was told of before it was handed the
     // write, which the log marks its record with (CAL-1976).
     pub gen: u64 = 0
+    // When it was taken, where the store is told (CAL-3281).
+    taken: Instant? = none
 }
 
 pub struct PendingEntityWrites {
@@ -243,16 +248,16 @@ impl PendingEntityWrites {
         self.put_gated(pos, tag, tick, now, 0, 0)
     }
 
-    pub fn put_gated(mut self, pos: ChunkPos, tag: own Tag?, tick: u64, now: u64, need: u64, gen: u64) {
+    pub fn put_gated(mut self, pos: ChunkPos, tag: own Tag?, tick: u64, now: u64, need: u64, gen: u64, taken: Instant? = none) {
         let key = chunk_key(pos.x, pos.z)
         if let idx = self.at.get(key) {
             let keep_at = self.list[idx].at_ns
             let earliest_need = self.list[idx].earliest_need.min(need)
-            self.list[idx] = PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: keep_at, journaled: false, coalesced: true, need: need, earliest_need: earliest_need, gen: gen }
+            self.list[idx] = PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: keep_at, journaled: false, coalesced: true, need: need, earliest_need: earliest_need, gen: gen, taken: taken }
             return
         }
         self.at.insert(key, self.list.len())
-        self.list.push(PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: now, journaled: false, coalesced: false, need: need, earliest_need: need, gen: gen })
+        self.list.push(PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: now, journaled: false, coalesced: false, need: need, earliest_need: need, gen: gen, taken: taken })
         match self.since {
             none => self.since = some(now),
             some(prev) => if now < prev {
@@ -1031,17 +1036,16 @@ impl EntityIoState {
     fn flush_batch(mut self, batch: own List<PendingEntityWrite>) {
         var encoded = List<(ChunkPos, List<u8>?)>()
         encoded.reserve(batch.len())
-        // Only a store that also has these saves from the saver asks which is newer.
-        var ticks = List<(ChunkPos, u64)>()
+        var times = List<(ChunkPos, Instant)>()
         for w in batch {
-            if not self.storage.is_anvil() and w.tick > 0 { ticks.push((w.pos, w.tick)) }
+            if let at = w.taken { times.push((w.pos, at)) }
             let bytes: List<u8>? = match w.tag {
                 some(t) => some(encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)),
                 none => none,
             }
             encoded.push((w.pos, bytes))
         }
-        write_out(mut self.storage, mut encoded, mut self.done, self.waker, mut self.failed_writes, self.deterministic_saves, ticks)
+        write_out(mut self.storage, mut encoded, mut self.done, self.waker, mut self.failed_writes, self.deterministic_saves, times)
     }
 
     fn sync_instance(mut self) {
@@ -1264,7 +1268,7 @@ fn any_blocked(positions: List<ChunkPos>, blocked: Set<i64>) -> bool {
 // the disk, which changes nothing a read gives, as that comes from what's held first (CAL-1902).
 fn reads_pass(ask: Ask) -> bool {
     return match ask {
-        Ask.Batched(_) | Ask.Stored(_, _) => true,
+        Ask.Batched(_) | Ask.Stored(_, _) | Ask.Again(_) => true,
         Ask.Durable(_) | Ask.Failed(_) | Ask.Base(_) | Ask.Prune(_) => true,
         Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _, _) | Ask.Sync(_) => true,
         _ => false,
@@ -1293,9 +1297,9 @@ fn pop_ready_read_from(queue: mut Deque<Ask>, reads: mut usize, blocked: mut Set
                     blocked.insert(pos.pack())
                     prefix.push(Ask.Write(pos, tag, tick))
                 },
-                Ask.WriteGated(pos, tag, tick, need) => {
+                Ask.WriteGated(pos, tag, tick, need, taken) => {
                     blocked.insert(pos.pack())
-                    prefix.push(Ask.WriteGated(pos, tag, tick, need))
+                    prefix.push(Ask.WriteGated(pos, tag, tick, need, taken))
                 },
                 Ask.WriteBatch(items) => {
                     for i in 0..items.len() {
@@ -1365,9 +1369,9 @@ fn pop_ready_read_from(queue: mut Deque<Ask>, reads: mut usize, blocked: mut Set
                 blocked.insert(pos.pack())
                 prefix.push(Ask.Write(pos, tag, tick))
             },
-            Ask.WriteGated(pos, tag, tick, need) => {
+            Ask.WriteGated(pos, tag, tick, need, taken) => {
                 blocked.insert(pos.pack())
-                prefix.push(Ask.WriteGated(pos, tag, tick, need))
+                prefix.push(Ask.WriteGated(pos, tag, tick, need, taken))
             },
             Ask.WriteBatch(items) => {
                 for i in 0..items.len() {
@@ -1674,11 +1678,11 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 s.flush_overflow_while_failed()
             }
         },
-        Ask.WriteGated(pos, tag, tick, need_seq) => {
+        Ask.WriteGated(pos, tag, tick, need_seq, taken) => {
             if not s.closed {
                 let key = chunk_key(pos.x, pos.z)
                 if s.writes.place(key) == none and s.writes.len() >= WRITE_HARD_CAP and s.writes.has_ready(s.gated, s.durable) {
-                    s.deferred.push_first(Ask.WriteGated(pos, tag, tick, need_seq))
+                    s.deferred.push_first(Ask.WriteGated(pos, tag, tick, need_seq, taken))
                     let flushed = s.write_one_region()
                     s.last_was_write = true
                     s.dirty_mem = true
@@ -1687,7 +1691,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                     }
                     return if wait_for_ask { true } else { flushed }
                 }
-                s.writes.put_gated(pos, tag, tick, s.now_ns(), need_seq, s.gen)
+                s.writes.put_gated(pos, tag, tick, s.now_ns(), need_seq, s.gen, taken)
                 s.flush_overflow_while_failed()
             }
         },
@@ -1775,8 +1779,8 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 let now = s.now_ns()
                 var queue = items
                 queue.reverse()
-                while let (pos, tag, tick, need_seq) = queue.pop() {
-                    s.writes.put_gated(pos, tag, tick, now, need_seq, s.gen)
+                while let (pos, tag, tick, need_seq, taken) = queue.pop() {
+                    s.writes.put_gated(pos, tag, tick, now, need_seq, s.gen, taken)
                 }
                 s.flush_overflow_while_failed()
             }
@@ -1799,6 +1803,10 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             if not s.closed { s.unstored.put(chunk_key(pos.x, pos.z), tag, true, true) }
         },
         Ask.Batched(batch) => s.unstored.batched(batch),
+        Ask.Again(to) => {
+            var reply = to
+            reply.send(if s.unstored.due_again() { s.unstored.go_again(Set<i64>()) } else { [] })
+        },
         Ask.Stored(batch, refused) => _ = s.unstored.stored(batch, refused.map(|pos| chunk_key(pos.x, pos.z))),
         Ask.Gate => {
             s.gated = true
@@ -1985,12 +1993,12 @@ fn has_records(t: Tag) -> bool {
 }
 
 // Writes the chunks held, each that fails logging vanilla's `Failed to store entity chunk` line.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker, failed_writes: mut Set<i64>, deterministic_saves: bool, ticks: List<(ChunkPos, u64)> = []) {
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker, failed_writes: mut Set<i64>, deterministic_saves: bool, times: List<(ChunkPos, Instant)> = []) {
     var logged = List<Entry>()
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
     // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): Anvil's write fails
     // every chunk of it at once, as a region file's write does.
-    let result = storage.write(writes, now, mut logged, ticks)
+    let result = storage.write(writes, now, mut logged, times)
     var failed_set = Set<i64>()
     for (pos, e) in result.failed {
         let key = chunk_key(pos.x, pos.z)
@@ -2142,6 +2150,9 @@ pub struct EntityJobs {
     deterministic_saves: bool = false
     sealed_before_start: bool = false
     storage: RecordStore?
+    // Whether the store is told when each write was taken: a storage provider's, which may also have saves of
+    // the same records from the saver (CAL-3281).
+    timed: bool = false
     compression: Compression
     decode_entities: bool = false
     keep_raw: bool = true
@@ -2155,12 +2166,14 @@ pub struct EntityJobs {
     closing_away: usize = 0
     // Reentrant producer-side write grouping so multi-chunk entity saves/moves publish atomically.
     write_group_depth: usize = 0
-    grouped_writes: List<(ChunkPos, Tag?, u64, u64)>? = none
+    grouped_writes: List<(ChunkPos, Tag?, u64, u64, Instant?)>? = none
     // The last full save `base` was told of before the thread started, which it's told first.
     base_before_start: u64 = 0
     gate_before_start: Receiver<EntityGateStart>? = none
-    // Whether the thread keeps the saves the rescue journal takes to the store, `keep_unstored`.
+    // Whether the thread keeps the saves the rescue journal takes to the store, `keep_unstored`, and those
+    // of them that come back.
     keeps_unstored: bool = false
+    gone_back: GoneBack<Tag?> = GoneBack<Tag?> {}
     // What `take_lines` took that wasn't lines, which `take_done` gives first (CAL-1886).
     held_done: Deque<EntityDone>? = none
     // For a test: the chunks whose reads `take_done` keeps back, and those it did (CAL-1902).
@@ -2190,7 +2203,8 @@ impl EntityJobs {
         let to_asks = asks.sender()
         let done = Receiver<EntityDone>()
         let to_done = done.sender()
-        return EntityJobs { storage: some(store), compression: compression, decode_entities: false, keep_raw: true, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
+        let timed = not store.is_anvil()
+        return EntityJobs { storage: some(store), timed: timed, compression: compression, decode_entities: false, keep_raw: true, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
     }
 
     /// Like `new`, for `entities/` folders: decodes entity chunk NBT (`unpack_root` and
@@ -2207,7 +2221,8 @@ impl EntityJobs {
         let to_asks = asks.sender()
         let done = Receiver<EntityDone>()
         let to_done = done.sender()
-        return EntityJobs { storage: some(store), compression: compression, decode_entities: true, keep_raw: keep_raw, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
+        let timed = not store.is_anvil()
+        return EntityJobs { storage: some(store), timed: timed, compression: compression, decode_entities: true, keep_raw: keep_raw, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
     }
 
     /// Test-only `EntityJobs` wired to caller-owned channels without spawning a background thread.
@@ -2226,7 +2241,8 @@ impl EntityJobs {
         if batch.is_empty() {
             return
         }
-        var any_gated = false
+        // Only this kind has when each was taken.
+        var any_gated = self.timed
         for i in 0..batch.len() {
             if batch[i].3 > 0 {
                 any_gated = true
@@ -2240,7 +2256,7 @@ impl EntityJobs {
             var plain = List<(ChunkPos, Tag?, u64)>()
             var queue = batch
             queue.reverse()
-            while let (pos, tag, tick, _) = queue.pop() {
+            while let (pos, tag, tick, _, _) = queue.pop() {
                 plain.push((pos, tag, tick))
             }
             self.to_asks.send(Ask.WriteBatch(plain))
@@ -2325,15 +2341,16 @@ impl EntityJobs {
 
     /// `write_at`, gated behind atomic rescue-journal batch sequence `need_seq` (CAL-1761).
     pub fn write_gated(mut self, pos: ChunkPos, tag: own Tag?, tick: u64, need_seq: u64) {
+        let taken: Instant? = if self.timed { some(unsafe { Instant.now() }) } else { none }
         if self.write_group_depth > 0 {
-            var list = self.grouped_writes.take() ?? List<(ChunkPos, Tag?, u64, u64)>()
-            list.push((pos, tag, tick, need_seq))
+            var list = self.grouped_writes.take() ?? List<(ChunkPos, Tag?, u64, u64, Instant?)>()
+            list.push((pos, tag, tick, need_seq, taken))
             self.grouped_writes = some(list)
             return
         }
         self.start()
-        if need_seq > 0 {
-            self.to_asks.send(Ask.WriteGated(pos, tag, tick, need_seq))
+        if need_seq > 0 or self.timed {
+            self.to_asks.send(Ask.WriteGated(pos, tag, tick, need_seq, taken))
         } else {
             self.to_asks.send(Ask.Write(pos, tag, tick))
         }
@@ -2358,6 +2375,7 @@ impl EntityJobs {
     pub fn hold_unstored(mut self, pos: ChunkPos, tag: own Tag?) {
         if not self.keeps_unstored { return }
         self.start()
+        self.gone_back.handed(chunk_key(pos.x, pos.z))
         self.to_asks.send(Ask.Unstored(pos, tag))
     }
 
@@ -2365,6 +2383,16 @@ impl EntityJobs {
     /// the batch.
     pub fn batched(mut self, batch: u64) {
         if self.keeps_unstored and self.storage == none { self.to_asks.send(Ask.Batched(batch)) }
+    }
+
+    /// Entity chunks whose last save the store didn't take, to be in the next batch, each with that save,
+    /// and has the thread look for more. Asked once for each batch, and as often while none is made
+    /// (CAL-3187).
+    pub fn saves_again(mut self) -> List<(i64, Tag?)> {
+        if not self.keeps_unstored or self.storage != none { return [] }
+        let came = self.gone_back.take()
+        if let to = self.gone_back.ask() { self.to_asks.send(Ask.Again(to)) }
+        return came
     }
 
     /// Holds entity writes until the saver reports the matching atomic journal batch durable,

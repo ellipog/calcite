@@ -1,6 +1,6 @@
 ---
 title: 服务
-description: calcite_v1 服务组中的函数。
+description: 以名称和版本向其他插件提供函数，并调用其他插件提供的函数。
 ---
 
 # 服务

@@ -13,6 +13,8 @@ The image is `ghcr.io/ellipog/calcite`, for x86-64 and ARM64:
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
+That's the newest nightly. For the newest stable release, use `ghcr.io/ellipog/calcite:latest` instead. It's for you if you'd rather have a build that has only had fixes for a while than the newest features ([Nightlies and stable releases](start.md#nightlies-and-stable-releases)).
+
 `EULA=true` accepts the [Minecraft EULA](https://aka.ms/MinecraftEULA). Without `EULA=true`, the server reads `eula.txt`. If you haven't accepted the EULA there, it asks you to accept it and stops. The first start downloads vanilla's data from Mojang, so it takes longer than the next ones.
 
 To stop it:
@@ -28,12 +30,15 @@ docker stop -t 60 calcite
 | Tag | What it is |
 | --- | --- |
 | `nightly` | Follows the newest published nightly from `main` |
-| `nightly-2026-12-13`, `nightly-2026-12-17` | A particular Calcite release |
+| `nightly-2026-12-13`, `nightly-2026-12-17` | One nightly |
+| `latest` | Follows the newest stable release |
+| `1.0` | Follows the newest stable release whose version starts with 1.0 |
+| `1.0.0` | One stable release |
 | `sha-<commit>` | The build of one Calcite commit, by its first 7 hex digits, such as `sha-fb7e603` |
 
-On x86-64 hosts without x86-64-v3 support (including AVX2), use `ghcr.io/ellipog/calcite:nightly-legacy` or a dated tag such as `nightly-2026-12-16-legacy`. The `-legacy` variants are AMD64-only and are available only for releases with a Legacy (`x86-64-v2`) archive.
+On x86-64 hosts without x86-64-v3 support (including AVX2), put `-legacy` after the tag, as in `ghcr.io/ellipog/calcite:nightly-legacy`, `latest-legacy` or `nightly-2026-12-16-legacy`. The `-legacy` variants are AMD64-only and are available only for releases with a Legacy (`x86-64-v2`) archive.
 
-There's no `latest` tag. On a server people play on, use a dated tag. Pin the image digest, as in `ghcr.io/ellipog/calcite@sha256:<digest>`, if you need the exact same image. Nightlies have passed Calcite's tests and nothing more, so back up the world before you move to a new one.
+On a server people play on, use a tag that stays on one build, such as a dated one or `1.0.0`, so you choose when it changes. Pin the image digest, as in `ghcr.io/ellipog/calcite@sha256:<digest>`, if you need the exact same image. Back up the world before you move to a new build. A stable release can be older than a nightly you ran before it, and may then not read everything that nightly saved. The server warns when a world was last opened with a newer build.
 
 To update, stop and remove the container and start it again from the new tag with the same volume:
 
@@ -151,10 +156,12 @@ Each panel has its own egg:
 
 Import it in the panel's admin area (Pterodactyl: Nests, Import Egg; Pelican: Eggs, Import), then create a server with it. Servers run in `ghcr.io/ellipog/calcite-runtime:bookworm`, and the install downloads Calcite from GitHub Releases.
 
+An egg imported before 1.0 doesn't know stable releases, and an install with `CALCITE_BUILD=release` fails. Import the new egg over it first.
+
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` installs the newest nightly from `main`. A Minecraft version Calcite has builds for, such as `26.3`, installs that version's newest build. For a version with no builds, the install fails and lists the versions there are |
-| `CALCITE_BUILD` | `latest` | A release tag, such as `nightly-2026-12-13` or `nightly-26.3`, installs that release, whatever `MINECRAFT_VERSION` says. `latest` leaves the choice to `MINECRAFT_VERSION` |
+| `CALCITE_BUILD` | `latest` | A tag, such as `1.0.0`, `nightly-2026-12-13` or `nightly-26.3`, installs that build, whatever `MINECRAFT_VERSION` says. `release` installs the newest stable release. `latest` leaves the choice to `MINECRAFT_VERSION` |
 | `CALCITE_CPU` | `auto` | On x86-64, `auto` checks for x86-64-v3 support and selects Legacy if it is unavailable. `standard` forces x86-64-v3; `legacy` forces x86-64-v2. This does not affect ARM64 |
 
 Reinstall after changing `CALCITE_CPU`. If an older release such as 26.3 has no Legacy archive, choose a release that provides one, or use `standard` only on an x86-64-v3 host.
@@ -180,11 +187,11 @@ Servers installed with an earlier version of the egg have `heartbeat=false`, `pr
 
 ### Auto-update on a panel
 
-Auto-update starts off on a panel, since a reinstall is how the egg updates. To turn it on, set `auto-update=apply` in `calcite.properties` and restart the server. Calcite then downloads the newest build for its Minecraft version, checks its SHA-256, keeps the old program and `libwasmtime.so` as `calcite.prev` and `libwasmtime.so.prev`, and hot-restarts into the new one. `auto-update=check` only says in the console that a new build is out. The 26.3 builds have no auto-update.
+Auto-update starts off on a panel, since a reinstall is how the egg updates. To turn it on, set `auto-update=apply` in `calcite.properties` and restart the server. Calcite then downloads the newest nightly for its Minecraft version, or the newest stable release if it runs one, checks its SHA-256, keeps the old program and `libwasmtime.so` as `calcite.prev` and `libwasmtime.so.prev`, and hot-restarts into the new one. `auto-update=check` only says in the console that a new build is out. The 26.3 builds have no auto-update.
 
 - `update check` in the console shows the build that's running. `.calcite-build` keeps the tag the install wrote, so after an update it names an older build.
 - An update replaces `calcite` and `libwasmtime.so`. A reinstall also replaces the notices.
-- A reinstall installs what `MINECRAFT_VERSION` and `CALCITE_BUILD` pick. Keep `CALCITE_BUILD` at `latest`, or a reinstall goes back to the release it names.
+- A reinstall installs what `MINECRAFT_VERSION` and `CALCITE_BUILD` pick. Keep `CALCITE_BUILD` at `latest` or `release`, or a reinstall goes back to the build it names.
 
 ## Limits
 

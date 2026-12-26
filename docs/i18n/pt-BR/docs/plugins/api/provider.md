@@ -1,9 +1,9 @@
 ---
-title: Provedores
-description: Funções de calcite_v1 do grupo de provedores.
+title: Funções de provedores
+description: Substitua ou envolva um sistema do jogo, como a IA dos mobs, a verificação de permissões ou o local onde os chunks são salvos.
 ---
 
-# Provedores
+# Funções de provedores
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
