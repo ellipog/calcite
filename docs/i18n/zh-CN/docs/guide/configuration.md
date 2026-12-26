@@ -17,7 +17,7 @@ Calcite 服务端目录结构与原版服务端一致，且按原版方式解析
 
 | 配置项 | 说明 |
 | --- | --- |
-| `server-ip`, `server-port` | 监听地址与端口，默认端口为 25565 |
+| `server-ip`, `server-port` | 监听地址与端口。`server-ip` 留空则监听所有 IPv4 和 IPv6 地址。默认端口为 25565 |
 | `online-mode` | 通过 Mojang 验证玩家账号，默认开启 |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | 服务器列表中展示的状态信息 |
 | `enable-legacy-status`, `status-contact-details` | 是否响应 1.7 之前版本客户端的服务器列表查询（默认开启），以及随状态信息一并发送的联系方式 |
