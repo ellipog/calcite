@@ -134,7 +134,7 @@ data_folder = "SetHome"
 
 En plugin som er skrevet for Calcite, er bedre tjent med postene og konfigurasjonen over, eller med [`async_file`](async-io.md), som ikke holder igjen ticken.
 
-Navnet er 1 til 64 bokstaver, sifre, `_`, `-` og `.`, skrevet slik mappen heter. En plugin lastes ikke inn hvis mappen tilhører en annen plugin eller inneholder kildekoden til en plugin, uansett store og små bokstaver. Hvis to pluginer navngir samme mappe, lastes ingen av dem inn. Fjern en av dem, eller sett `data_folder` under `deny` for en av dem i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` må operatøren gi rettigheten eller klarere pluginen.
+Navnet er 1 til 64 bokstaver, sifre, `_`, `-` og `.`, skrevet slik mappen heter. En plugin lastes ikke inn hvis mappen tilhører en annen plugin eller inneholder kildekoden til en plugin, uansett store og små bokstaver. Hvis to plugins navngir samme mappe, lastes ingen av dem inn. Fjern en av dem, eller sett `data_folder` under `deny` for en av dem i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` må operatøren gi rettigheten eller klarere pluginen.
 
 `data_folder` kan også være en liste, for eksempel `["Vault", "Shop"]`, for en plugin som var flere Java-pluginer. Hvert navn følger de samme reglene, og en sti begynner da med navnet på mappen: `Vault/config.yml`. `data_folder_rename` kan flytte en fil fra én mappe til en annen. En logglinje som begynner med `[Vault] `, vises med det navnet i stedet for pluginens ID, og en kommando kan ha navnet på en mappe foran seg: se [kommandoer](commands-and-permissions.md).
 
@@ -187,4 +187,4 @@ Siden 1.21 gir den samme tillatelsen en plugin SQLite-databaser i datamappen, so
 
 Plugindata lagres separat fra chunkene i verdenen. En plugin kan også lagre chunkene i verdener som er laget med `world_create`. Se [å opprette verdener](worlds-and-blocks.md#storage) og [kontrakten for lagring av verdener](../../../../../docs/plugins/STORAGE.md).
 
-Se referansen for [data](../../../../../docs/plugins/api/data.md), [konfigurasjon](../../../../../docs/plugins/api/config.md) og [datamappen](api/data_folder.md).
+Se referansen for [data](api/data.md), [konfigurasjon](api/config.md) og [datamappen](api/data_folder.md).

@@ -422,7 +422,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_set_encryption
 
-Slår på AES-128-CFB8-transportkryptering på en tilkobling tatt over med `connection_translate`, i nøyaktig kallrekkefølge med `frame_emit`. Send 16 byte for symmetrisk pre-26.4-kryptering (`in_key = in_iv = out_key = out_iv = secret`) eller 64 byte (`in_key`, `in_iv`, `out_key`, `out_iv`) for delte 26.4+-nøkler. Gir `denied` hvis pluginen ikke eier tilkoblingen, `bad_argument` ved annen lengde, og `wrong_phase` utenfor login eller hvis kryptering allerede er på.
+Slår på AES-128-CFB8-transportkryptering på en tilkobling tatt over med `connection_translate`, i nøyaktig kallrekkefølge med `frame_emit`. Send 16 byte for symmetrisk pre-26.4-kryptering (`in_key = in_iv = out_key = out_iv = secret`) eller 64 byte (`in_key[16] || in_iv[16] || out_key[16] || out_iv[16]`) for kryptering med delte nøkler fra og med 26.4. Gir `denied` hvis pluginen ikke eier tilkoblingen, `bad_argument` ved annen lengde, og `wrong_phase` utenfor login eller hvis kryptering allerede er på.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -460,7 +460,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_login_complete
 
-Fullfører innlogging for en tilkobling tatt over med `connection_translate` og `TRANSLATE_FLAG_OWN_LOGIN`. Kjører Calcites vanlige tilgangssjekker (`pre_auth`, utestengelser, hviteliste, spillerbegrensning, `player_login`-hendelse og duplikat-innlogging) uten å sende 26.4.1-innloggingspakker, og går direkte til configuration (standard) eller venter på `login_acknowledged` når `enter_configuration` er 0. Gir `denied` hvis pluginen ikke tok tilkoblingen med `own_login` eller i `PRIORITY_OBSERVE`, `wrong_phase` utenfor login, ved `closed` eller hvis fullføring allerede er startet, og `bad_argument` ved ugyldig profil.
+Fullfører innlogging for en tilkobling tatt over med `connection_translate` og `TRANSLATE_FLAG_OWN_LOGIN`. Kjører Calcites vanlige tilgangssjekker (`pre_auth`, utestengelser, hviteliste, spillergrense, `player_login`-hendelsen og dobbel innlogging) uten å sende 26.4.1-innloggingspakker, og går deretter rett til configuration (standard) eller venter i `ProtocolSwitching` på `login_acknowledged` når `enter_configuration` er 0. Gir `denied` hvis pluginen ikke tok tilkoblingen med `own_login` eller i `PRIORITY_OBSERVE`, `wrong_phase` utenfor login, ved `closed` eller hvis fullføring allerede er startet, og `bad_argument` for en ugyldig profil-compound (over 1 MiB, ugyldig brukernavn, over 16 egenskaper, eller `name`/`value`/`signature` i en egenskap på over 64/32767/1024 UTF-16-enheter).
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -473,13 +473,13 @@ int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen som er tatt over. |
-| `profile` | `bytes` | Navnløs binær NBT-compound med `name` (String, påkrevd), valgfri `uuid` (String med/uten bindestreker eller IntArray med 4 elementer), valgfri `properties` (liste med opptil 16 `{name, value, signature?}`) og valgfri `enter_configuration` (Byte eller Int, standard 1). |
+| `profile` | `bytes` | Navnløs binær NBT-compound med `name` (String, påkrevd), valgfri `uuid` (String med bindestreker eller med 32 heksadesimale tegn, eller IntArray med 4 elementer), valgfri `properties` (liste med opptil 16 `{name, value, signature?}`) og valgfri `enter_configuration` (Byte eller Int, standard 1). |
 
 Returnerer 0 når kallet lykkes.
 
 ## registry_remap_fallback
 
-Setter en utgående mange-til-én-reservetilordning for et register på gjeldende tilkobling, slik at flere server-ID-er kan peke til samme klient-ID (for eksempel nye blokker til stein). Erstatter enhver eksisterende bijektiv eller reservetilordning på det registeret. For `block` er parene `(server_block_state_id, client_block_state_id)`; for øvrige registre `(server_id, client_id)`. Tom tilordning fjerner en aktiv reservetilordning uten å røre en bijektiv `registry_remap`. Gir `denied` i `PRIORITY_OBSERVE`, `wrong_phase` i pakkehooker utenfor handshake, `closed`, `accepted` eller autentiseringsleverandørkall, `bad_argument` ved ugyldige argumenter og `stale_handle` for en annen tilkobling.
+Setter en utgående mange-til-én-reservetilordning for et register på gjeldende tilkobling, slik at flere server-ID-er kan peke til samme klient-ID (for eksempel nye blokker til stein). Erstatter enhver eksisterende bijektiv eller reservetilordning på det registeret. For `block` er parene `(server_block_state_id, client_block_state_id)`; for øvrige registre `(server_id, client_id)`. Tom tilordning fjerner en aktiv reservetilordning uten å røre en bijektiv `registry_remap`. Gir `denied` i `PRIORITY_OBSERVE`, `wrong_phase` i pakkehooker utenfor handshake, `closed`, `accepted` eller autentiseringsleverandørkall, `bad_argument` for et ukjent register, en lengde som ikke er delelig med 8, en server-ID som er oppgitt to ganger, eller en klient-ID utenfor gyldig område, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -532,7 +532,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_clicks_by_item
 
-Setter om en stabel som en `container_click` på `connection` ikke gir noen komponenter, bare sammenlignes på gjenstand og antall, for en oversatt klient som ikke kan beskrive komponentene slik serveren gjør. Calcite sammenligner det et klikk sier at klienten har med det serveren har, og sender det som er forskjellig. Mens det er på, betyr `ingen komponenter` at de er `ukjent` i stedet for `ingen`, så en fortryllet eller navngitt stabel ikke sendes på nytt etter hvert klikk. En stabel som får en komponent, satt eller fjernet, sammenlignes fortsatt i sin helhet. Klikkene flytter uansett serverens egne stabler, og en gammel tilstands-ID gjør fortsatt at alt sendes. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+Setter om en stabel som en `container_click` på `connection` ikke gir noen komponenter, bare sammenlignes på item og antall, for en oversatt klient som ikke kan beskrive komponentene slik serveren gjør. Calcite sammenligner det et klikk sier at klienten har med det serveren har, og sender det som er forskjellig. Mens det er på, betyr `ingen komponenter` at de er `ukjent` i stedet for `ingen`, så en enchantet eller navngitt stabel ikke sendes på nytt etter hvert klikk. En stabel som får en komponent, satt eller fjernet, sammenlignes fortsatt i sin helhet. Klikkene flytter uansett serverens egne stabler, og en gammel tilstands-ID gjør fortsatt at alt sendes. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -545,13 +545,13 @@ int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
-| `on` | `bool` | Om stabler uten komponenter bare sammenlignes på gjenstand og antall. |
+| `on` | `bool` | Om stabler uten komponenter bare sammenlignes på item og antall. |
 
 Returnerer 0 når kallet lykkes.
 
 ## connection_use_once
 
-Setter om ett klikk fra en oversatt klient bare bruker én ting. Et klikk er opptil fire bruk, i denne rekkefølgen: hovedhånden på blokken eller enheten, hovedhånden alene, den andre hånden på den, den andre hånden alene. En klient på serverens versjon stopper ved den første som blir tatt imot, eller som mislykkes på en blokk. En eldre klient som får vist en annen blokk eller gjenstand i stedet for en den ikke kjenner, tar feil og går videre. Mens det er på, gjør de senere brukene i et klikk som er over, ingenting: sekvensen deres bekreftes, og inventaret og de klikkede blokkene sendes på nytt. Slippes en bruk forbi, er det den neste sin tur. De regnes som samme klikk i samme tick eller den neste, uten noe annet imellom enn armbevegelser, svar på keep-alive og ping, kvitteringer for chunk-bunker og, før en `use_item`, én `move_player_pos_rot` til der spilleren er, eller til hvor som helst mens spilleren sitter i eller på noe, med sin `client_tick_end`. En bruk som en plugin avbrøt, regnes ikke som tatt imot. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+Setter om ett klikk fra en oversatt klient bare bruker én ting. Et klikk er opptil fire bruk, i denne rekkefølgen: hovedhånden på blokken eller entiteten, hovedhånden alene, den andre hånden på den, den andre hånden alene. En klient på serverens versjon stopper ved den første som blir tatt imot, eller som mislykkes på en blokk. En eldre klient som får vist en annen blokk eller et annet item i stedet for noe den ikke kjenner, tar feil og går videre. Mens det er på, gjør de senere brukene i et klikk som er over, ingenting: sekvensen deres bekreftes, og inventaret og de klikkede blokkene sendes på nytt. Slippes en bruk forbi, er det den neste sin tur. De regnes som samme klikk i samme tick eller den neste, uten noe annet imellom enn armbevegelser, svar på keep-alive og ping, kvitteringer for chunk-bunker og, før en `use_item`, én `move_player_pos_rot` til der spilleren er, eller til hvor som helst mens spilleren sitter i eller på noe, med sin `client_tick_end`. En bruk som en plugin avbrøt, regnes ikke som tatt imot. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -570,7 +570,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_resend
 
-Sender en oversatt klient chunkene og tingene den har én gang til, for en som får se dem annerledes fra nå av, for eksempel når den har tatt imot en ressurspakke. Etter et vellykket kall går de nærmeste først, i det tempoet klienten tar imot chunker, på plassen de chunkene den ennå ikke har fått, lar være igjen. Tingene i inventaret, og i menyen den har åpen, går med en gang. Hver chunk er en `level_chunk_with_light` med det chunken inneholder når den sendes, og når pluginen som en frame som alle andre. Klienten beholder chunkene sine imens, så det som endrer og beveger seg i dem, sendes som før. Chunker mer enn 33 fra spilleren langs en av aksene sendes ikke på nytt. Et kall mens noen fortsatt gjenstår, begynner forfra. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+Sender en oversatt klient chunkene og tingene den har én gang til, for en som får se dem annerledes fra nå av, for eksempel når den har tatt imot en resource pack. Etter et vellykket kall går de nærmeste først, i det tempoet klienten tar imot chunker, på plassen de chunkene den ennå ikke har fått, lar være igjen. Tingene i inventaret, og i menyen den har åpen, går med en gang. Hver chunk er en `level_chunk_with_light` med det chunken inneholder når den sendes, og når pluginen som en frame som alle andre. Klienten beholder chunkene sine imens, så det som endrer og beveger seg i dem, sendes som før. Chunker mer enn 33 fra spilleren langs en av aksene sendes ikke på nytt. Et kall mens noen fortsatt gjenstår, begynner forfra. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -588,7 +588,7 @@ Returnerer 0 når kallet lykkes.
 
 ## pack_registry_send
 
-Sender en klient i konfigurasjon et datapakkeregister fra moden dens, som klienten venter å få fra enhver server: et en mod legger til i `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Oppføringene er `.json`-filene i `data/<namespace>/<folder>/` i datapakkene som er slått på, og i mappene under den. ID-en til en fil er `<namespace>:<path>` uten `.json`. Filen i den siste pakken med hver ID gjelder, og klienten får dem sortert etter ID, med JSON-en som NBT. Felter som er null, utelates. En fil som ikke kan sendes, logges og utelates: en som ikke er JSON, har null i en liste eller er over 1 MiB. Uten filer får klienten et tomt register. Det sendes når kallet er ferdig, i rekkefølge med de egendefinerte dataene fra kallet, og én gang per konfigurasjon, uansett hvor mange ganger det kalles. `bad_argument` for et navn eller en mappe som ikke kan være det, `wrong_phase` utenfor konfigurasjonen og `denied` for et register serveren sender selv.
+Sender en klient i konfigurasjon et datapack-register fra moden dens, som klienten venter å få fra enhver server: et en mod legger til i `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Oppføringene er `.json`-filene i `data/<namespace>/<folder>/` i datapackene som er slått på, og i mappene under den. ID-en til en fil er `<namespace>:<path>` uten `.json`. Filen i den siste pakken med hver ID gjelder, og klienten får dem sortert etter ID, med JSON-en som NBT. Felter som er null, utelates. En fil som ikke kan sendes, logges og utelates: en som ikke er JSON, har null i en liste eller er over 1 MiB. Uten filer får klienten et tomt register. Det sendes når kallet er ferdig, i rekkefølge med de egendefinerte dataene fra kallet, og én gang per konfigurasjon, uansett hvor mange ganger det kalles. `bad_argument` for et navn eller en mappe som ikke kan være det, `wrong_phase` utenfor konfigurasjonen og `denied` for et register serveren sender selv.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

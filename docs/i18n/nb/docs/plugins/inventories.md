@@ -353,4 +353,4 @@ Disse hendelsene kommer før noe skjer i en meny eller med et item, og en behand
 - Spilleren får itemene etter at kommandoen har lyktes, og bare hvis inventaret, posisjonen og den valgte plassen er som før. Sjekk derfor i en senere kommando at tallet har økt, før du noterer at settet er hentet.
 - Pluginen har egne tall for hver spiller. De starter på nytt når spilleren kobler til igjen eller serveren starter på nytt.
 
-Se referansen for [inventar](../../../../../docs/plugins/api/inventory.md).
+Se referansen for [inventar](api/inventory.md).

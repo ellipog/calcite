@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](../../../../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
+I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
 
 En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
 

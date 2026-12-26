@@ -289,4 +289,4 @@ En spiller som ingen plugin sier noe om, har kommandoene operatørnivået gir. D
 
 Når flere av disse gjelder, har det `player_set_permissions` sier om spilleren, forrang. Deretter kommer svaret fra pluginen som kalte `permission_answers`, svaret fra tillatelsesleverandøren, registreringen av selve noden, og så det lengste prefikset.
 
-Se referansen for [kommandoer](../../../../../docs/plugins/api/command.md) og [tillatelser](../../../../../docs/plugins/api/permission.md).
+Se referansen for [kommandoer](api/command.md) og [tillatelser](api/permission.md).
