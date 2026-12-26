@@ -249,6 +249,16 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `completions` | チャットの補完候補を変更します。 | `action`（0 追加、1 削除、2 設定）と `words`。 |
 | `add_pack`、`remove_pack` | リソースパックを勧めるか、取り除きます。 | `id`、`url`、`hash`、`required`、`prompt`。`id` がなければすべて取り除きます。 |
 
+次のものは、プラグインが `player_add` で作った、[クライアントのない](players.md#players-without-a-client)プレイヤーのためのものです。ほかのプレイヤーには `bad_argument` を返します。`leave` 以外は呼び出しが終わるときに、その呼び出しがプレイヤーに求めたほかのことと同じ順番で行われるので、その結果のイベントがプラグインに届きます。
+
+| アクション | 動作 | 受け取るもの |
+| --- | --- | --- |
+| `tick` | プレイヤーの 1 ティック。ほかのプレイヤーにはクライアントの接続が与えるもので、動き、息をし、食べ、ダメージを受けます。いるチャンクが読み込まれていない間は待ちます。 | 押しているキー：`forward` と `sideways`（-1 から 1 の float、左は 0 より上）、`jump`（0 または 1）。 |
+| `place` | プレイヤーはワールド内の別の場所に移るか、別の方を向き、それまでの動きを続けます。イベントはありません。 | `at`（3 つの double）、`yaw`、`pitch`。省いたものは変わりません。 |
+| `options` | クライアントが自分について伝える内容。読み込んだままにするチャンクは `view_distance`（設定するまで 2）とサーバーの値で決まります。変わると `"client_options"` が発火します。 | `locale`、`view_distance`、`chat_visibility`（`full`、`system`、`hidden`）、`chat_colors`、`skin_parts`（部位ごとに 1 ビット）、`main_hand`（`left` または `right`）、`text_filtering`、`server_listing`、`particles`（`all`、`decreased`、`minimal`）。省いたものは変わりません。 |
+| `click` | プレイヤーのクライアントから来たのと同じクリックやキー。規則もイベントも同じです。クライアントは指しているものに両手を順に試し、次に対象なしで試し、どれかが何かをするまで続けます。すべてをその順番で求めてください。最初に何かをしたものより後のものは省かれます。 | `do`：`use_block`、`use_item`、`use_entity`、`attack`、それに伴う腕の振りの `punch`、ブロックを掘り始める `dig`、`stop_digging`、掘り終えたときの `dug`、弓など使用中のアイテムを放す `release`、`stop_using`、`swap_hands`、`drop`、`drop_all`、`stab`、または `loaded`。最初の 3 秒間は `loaded` がないとほかのものは効きません。ブロックには `pos` と `face`、クリックした点の `cursor`（ブロックの角またはエンティティの足元から）、`entity`、もう一方の手なら 1 の `hand`。 |
+| `leave` | プレイヤーは退出し、保存されます。チャットには何も出ませんが、`"player_quit"` にはメッセージがあります。その呼び出しからはもう見つからず、イベントは次のティックに届きます。 | |
+
 次のものはプレイヤーのクライアントの表示だけを変えます。サーバーが次に本来の内容を送るまで続きます：
 
 | アクション | 見せるもの | 受け取るもの |
@@ -291,7 +301,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_viewers` | クライアントがそれを持っているプレイヤーの UUID `viewers` と、`by_default`。 | |
 | `get_guards` | あるダメージを各種の防御がどれだけ減らすかを示す `guards`。 | `type` と `amount`。 |
 | `get_sees` | 1。プラグインがプレイヤーから隠しているものは 0。 | `uuid`。 |
-| `get_client` | `brand`、`address`、`input`、`idle_ms` など、プレイヤーのクライアントについてサーバーが知っていること。 | |
+| `get_client` | `brand`、`address`、`input`、`idle_ms` など、プレイヤーのクライアントについてサーバーが知っていること。周りのワールドが届くと `loaded` が 1 になります。プラグインが作った、クライアントのないプレイヤーには `made` が 1 として入ります。 | |
 | `get_respawn` | プレイヤーのベッドやアンカーでリスポーンする場所。`dimension`、`at`、`yaw`、`pitch`。 | |
 | `get_stat`、`get_cooldown` | `count` または `ticks`。 | `kind` と `value`、または `group`。 |
 

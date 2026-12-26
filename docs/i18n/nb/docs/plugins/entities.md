@@ -249,6 +249,16 @@ Disse er for spillere:
 | `completions` | Endrer hva chatten foreslår for spilleren. | `action`, 0 legg til, 1 fjern og 2 sett, og `words`. |
 | `add_pack`, `remove_pack` | Tilbyr en ressurspakke eller tar en bort. | `id`, `url`, `hash`, `required` og `prompt`. Uten `id` fjernes alle. |
 
+Disse er for spillere en plugin har laget med `player_add`, og som [ikke har noen klient](players.md#players-without-a-client). `bad_argument` for alle andre spillere. Alle unntatt `leave` utføres når kallet er over, i samme rekkefølge som det andre kallet ber om for spilleren, så plugins får hendelsene for det som skjer.
+
+| Handling | Hva den gjør | Hva den tar |
+| --- | --- | --- |
+| `tick` | En tick for spilleren, det tilkoblingen til en klient gir de andre: spilleren beveger seg, puster, spiser og tar skade. Spilleren venter mens chunken hen er i, ikke er lastet. | Tastene som holdes nede: `forward` og `sideways`, flyttall fra -1 til 1, der venstre er over 0, og `jump`, 0 eller 1. |
+| `place` | Spilleren er et annet sted i verdenen sin, eller snudd en annen vei, og beveger seg videre som før. Ingen hendelse. | `at`, tre doubles, `yaw` og `pitch`. Det du utelater, blir som det er. |
+| `options` | Det en klient ville sagt om seg selv. Chunkene spilleren holder lastet, følger `view_distance`, som er 2 til du setter den, og serverens egen. En endring utløser `"client_options"`. | `locale`, `view_distance`, `chat_visibility`: `full`, `system` eller `hidden`, `chat_colors`, `skin_parts`, en bit for hver, `main_hand`: `left` eller `right`, `text_filtering`, `server_listing` og `particles`: `all`, `decreased` eller `minimal`. Det du utelater, blir som det er. |
+| `click` | Et klikk eller en tast, som om det kom fra klienten til spilleren: samme regler og samme hendelser. En klient prøver begge hendene på det den peker på, og så uten mål, til noe skjer. Be om alle i den rekkefølgen, så hoppes de som kommer etter den første som gjør noe, over. | `do`: `use_block`, `use_item`, `use_entity`, `attack`, `punch` for svingen som hører til, `dig` for å begynne på en blokk, `stop_digging`, `dug` når den er gjennom, `release` for å slippe gjenstanden som brukes, for eksempel en bue, `stop_using`, `swap_hands`, `drop`, `drop_all`, `stab`, eller `loaded`, siden ingenting annet teller de første tre sekundene uten den. `pos` og `face` for en blokk, `cursor`, punktet som klikkes, regnet fra hjørnet av blokken eller føttene til entiteten, `entity`, og `hand`, 1 for den andre hånden. |
+| `leave` | Spilleren går og lagres. Ingenting sies i chatten, men `"player_quit"` har meldingen. Kallet finner ikke spilleren lenger, og hendelsen kommer i neste tick. | |
+
 Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender det som er riktig:
 
 | Handling | Hva den viser | Hva den tar |
@@ -291,7 +301,7 @@ En handling som begynner med `get_`, ser bare etter og svarer med det den fant, 
 | `get_viewers` | `viewers`, UUID-ene til spillerne som har den i klienten, og `by_default`. | |
 | `get_guards` | `guards`, hva hver type beskyttelse ville tatt av for en skade. | `type` og `amount`. |
 | `get_sees` | 1, eller 0 der en plugin skjuler noe for spilleren. | `uuid`. |
-| `get_client` | Det serveren vet om klienten til spilleren, for eksempel `brand`, `address`, `input` og `idle_ms`. | |
+| `get_client` | Det serveren vet om klienten til spilleren, for eksempel `brand`, `address`, `input` og `idle_ms`. `loaded` er 1 når den har verdenen rundt spilleren. `made` finnes, som 1, for en spiller en plugin har laget, og som ikke har noen klient. | |
 | `get_respawn` | Hvor sengen eller ankeret til spilleren ville latt spilleren respawne: `dimension`, `at`, `yaw` og `pitch`. | |
 | `get_stat`, `get_cooldown` | `count` eller `ticks`. | `kind` og `value`, eller `group`. |
 

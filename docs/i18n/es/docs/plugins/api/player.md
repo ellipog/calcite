@@ -1384,3 +1384,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | Si se ponen en el libro. |
 
 Resultado: `i32`. Cuántas recetas cambió.
+
+## player_add
+
+Crea un jugador sin cliente: en la lista de jugadores y en el mundo como cualquier otro, y guardado al salir. Empieza de cero cada vez, sin nada de lo guardado salvo sus estadísticas y avances. Cuenta para `max-players`, aunque un servidor lleno tiene sitio para él. El plugin le da sus ticks, pasos y clics con `entity_act`, y con esa misma función lo hace salir, como explica la guía de jugadores. También sale con el plugin y antes de un reinicio en caliente. Todos ven que se une, y `player_join` llega cuando termina la llamada. No hay inicio de sesión, así que no se consultan los baneos ni la lista de permitidos. Devuelve `conflict` si hay conectado un jugador con ese UUID o lo tiene una entidad, `budget_exceeded` a partir de 1000 de ellos, y `wrong_phase` en los controladores de la mayoría de los eventos y a un plugin nativo. `last_error` tiene el motivo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.30 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo al que llega. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Su UUID. |
+| `name` | `str` | Su nombre, de 1 a 16 caracteres. |
+| `with` | `bytes` | Un compuesto NBT: `at`, su posición como tres doubles, y si los tiene `yaw` y `pitch`, floats, y `textures` y `signature` de la skin, tal como los da Mojang, y `options`, un compuesto con lo que toma la acción `options`, y `address` y `port`, de donde `get_client` dice después que viene. |
+
+Resultado: [`handle:player`](README.md#handles). El jugador.

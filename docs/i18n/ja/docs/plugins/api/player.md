@@ -1384,3 +1384,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | 加えるかどうか。 |
 
 結果: `i32`. 変わったレシピの数。
+
+## player_add
+
+クライアントのないプレイヤーを作ります。ほかのプレイヤーと同じようにプレイヤーリストとワールドに入り、退出時に保存されます。統計と進捗以外は保存されたものを引き継がず、毎回新しく始まります。`max-players` に数えられますが、満員のサーバーにも入れます。プレイヤーガイドのとおり、プラグインは `entity_act` でティック、移動、クリックをさせ、同じ関数で退出させます。プラグインがなくなるときと、ホットリスタートの前にも退出します。参加は全員に表示され、`player_join` は呼び出しが終わってから届きます。ログインがないので、BAN や許可リストは確認されません。同じ UUID のプレイヤーがオンラインのとき、またはエンティティがその UUID を持つときは `conflict`、1,000 人を超えると `budget_exceeded`、ほとんどのイベントのハンドラー内とネイティブプラグインには `wrong_phase` を返します。理由は `last_error` にあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.30 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プレイヤーが入るワールド。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+| `name` | `str` | プレイヤーの名前。1 から 16 文字です。 |
+| `with` | `bytes` | NBT コンパウンド。`at` は位置を表す 3 つの double です。必要なら float の `yaw` と `pitch`、Mojang が渡すとおりのスキンの `textures` と `signature`、操作 `options` が受け取る内容のコンパウンド `options`、`get_client` が接続元として返す `address` と `port` を入れます。 |
+
+結果: [`handle:player`](README.md#handles). プレイヤー。

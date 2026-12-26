@@ -487,6 +487,42 @@ pub fn options_tag(i: ClientInformation) -> Tag {
     return Tag.Compound(out)
 }
 
+/// `was` with what's in `m`, written as `options_tag` has it. What's of another kind stays as it was.
+pub fn options_from(m: JavaHashMap<String, Tag>, was: ClientInformation) -> ClientInformation {
+    var out = was.copy()
+    for (name, value) in m {
+        let word = if let Tag.Str(s) = value { s.copy() } else { String() }
+        let number = value.number_long()
+        match name {
+            "locale" => if not word.is_empty() and word.len() <= 16 { out.language = word },
+            "view_distance" => if let n = number { out.view_distance = i8.wrap(n.max(2).min(32)) },
+            "chat_visibility" => match word {
+                "full" => out.chat_visibility = ChatVisibility.Full,
+                "system" => out.chat_visibility = ChatVisibility.System,
+                "hidden" => out.chat_visibility = ChatVisibility.Hidden,
+                _ => {},
+            },
+            "chat_colors" => if let n = number { out.chat_colors = n != 0 },
+            "skin_parts" => if let n = number { out.model_customisation = u8.wrap(n) },
+            "main_hand" => match word {
+                "left" => out.main_hand = HumanoidArm.Left,
+                "right" => out.main_hand = HumanoidArm.Right,
+                _ => {},
+            },
+            "text_filtering" => if let n = number { out.text_filtering_enabled = n != 0 },
+            "server_listing" => if let n = number { out.allows_listing = n != 0 },
+            "particles" => match word {
+                "all" => out.particle_status = ParticleStatus.All,
+                "decreased" => out.particle_status = ParticleStatus.Decreased,
+                "minimal" => out.particle_status = ParticleStatus.Minimal,
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
 impl ConnSnapshot {
     pub fn to_nbt_bytes(self) -> List<u8> ! i32 {
         var fields = JavaHashMap<String, Tag>()
@@ -6121,8 +6157,11 @@ impl CoreHost {
     // Does `act` now, after what this call staged for entities before it, so what the call reads next
     // has both. In a handler of an event the server's in the middle of a step, so there it's staged as
     // an order, which is done as the step ends.
-    fn act_now(self, entity: AbiHandle, dim: usize, act: String, with: Tag, size: usize, out: mut List<u8>) -> i32 {
+    //
+    // With `at_once` it isn't staged: `wrong_phase` where it can't be done in the call.
+    fn act_now(self, entity: AbiHandle, dim: usize, act: String, with: Tag, size: usize, out: mut List<u8>, at_once: bool = false) -> i32 {
         let live = self.live() else {
+            if at_once { return STATUS_WRONG_PHASE }
             // A native plugin isn't lent the world as it is, and Calx ends its call the moment the host
             // uses a queue made outside it, as loot with an explorer map in it does (CLX-896). So all
             // it asks for waits for its call to end.
@@ -6148,6 +6187,8 @@ impl CoreHost {
         // One that's to wait, for plugins to hear of what comes of it, which can't be in this call.
         var waits = false
         if let Tag.Compound(m) = with { waits = m.contains("after") }
+        // Nor can what a player it made comes to in a tick or by a click.
+        if act == "tick" or act == "place" or act == "options" or act == "click" { waits = true }
         // Nor can what an explosion breaks and hurts.
         if act == "explode" {
             if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.End) { waits = waits or said == Tag.Byte(1) }
@@ -6188,11 +6229,12 @@ impl CoreHost {
             unsafe { _ = e.into_ptr() }
         }
         unsafe { _ = s.into_ptr() }
+        if at_once and not is_free { return STATUS_WRONG_PHASE }
         if is_free {
             let answer = live.act(NowAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy(), puts: puts }, orders, mut draws)
             let is_done = if let LiveAnswer.Later = answer { false } else { true }
             // What it may have done to players.
-            let touches = not earlier.is_empty() or (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or orders.any(|o| o.player != 0)
+            let touches = not earlier.is_empty() or (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or act == "add_player" or orders.any(|o| o.player != 0)
             var after = unsafe { state_at(self.state) }
             if let current = mut after.value.bindings {
                 current.draws = draws
@@ -6223,8 +6265,12 @@ impl CoreHost {
                 unsafe { _ = e.into_ptr() }
             }
             unsafe { _ = after.into_ptr() }
-            if let LiveAnswer.Later = answer {} else { return live_answer(answer, mut out) }
+            if let LiveAnswer.Later = answer {} else {
+                if at_once { if let LiveAnswer.Refused(_, why) = answer { self.say_why(why) } }
+                return live_answer(answer, mut out)
+            }
         }
+        if at_once { return STATUS_WRONG_PHASE }
         return self.act_waits(entity, dim, act, with, size, waits, mut out)
     }
 
@@ -10136,11 +10182,32 @@ impl HostV1 for CoreHost {
         return self.act_now(entity, dim, act, Tag.Compound(given), with.len(), mut out)
     }
 
+    fn player_add(mut self, ctx: CtxToken, world: AbiHandle, uuid: Uuid, name: String, with: List<u8>, out: mut AbiHandle) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        var given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+        let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
+        given.insert(String("uuid"), Tag.IntArray([i32.wrap(uuid.most >> 32), i32.wrap(uuid.most), i32.wrap(uuid.least >> 32), i32.wrap(uuid.least)]))
+        given.insert(String("name"), Tag.Str(name.copy()))
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var said = List<u8>()
+        let status = self.act_now(AbiHandle { raw: 0 }, dim, "add_player", Tag.Compound(given), with.len() + name.len(), mut said, at_once: true)
+        self.kept_off(wall, cpu)
+        if status != STATUS_OK { return status }
+        let ok(Tag.Long(raw)) = component_tag(said) else return STATUS_INTERNAL
+        out = AbiHandle { raw: u64.wrap(raw) }
+        return STATUS_OK
+    }
+
     fn world_act(mut self, ctx: CtxToken, world: AbiHandle, act: String, with: List<u8>, out: mut List<u8>) -> i32 {
         if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
         let given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
+        // That's `player_add`'s.
+        if act == "add_player" { return STATUS_BAD_ARGUMENT }
         if act == "get_player_entity" { return self.entity_of(given, mut out) }
         let wall = call_begins_ns()
         let cpu = unsafe { cx_clock_thread_cpu_ns() }

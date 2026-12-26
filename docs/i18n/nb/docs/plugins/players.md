@@ -105,6 +105,32 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 En teleportering utløser `"player_teleport"` med en `cause`: en kommando, en enderperle, en chorusfrukt, en portal eller en plugin.
 
 
+## Spillere uten klient {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` lager en spiller ingen spiller som, for en plugin med `whole_world` og `world_write`. `with` er en NBT-compound: `at`, stedet som tre doubles, og der de finnes `yaw`, `pitch`, `textures` og `signature` for skinnet, `options`, en compound med det handlingen med det navnet tar, og `address` og `port`, som `get_client` så sier at spilleren kommer fra.
+
+Det er en spiller som alle andre: i listen, i verdenen, et mål for mobber, og regnes med for søvn og for `max-players`, selv om en full server har plass. Chunkene rundt spilleren forblir lastet. Det skjer ingen innlogging, så verken utestengelser eller hvitelisten sjekkes, og spilleren begynner på nytt hver gang, uten annet lagret enn statistikk og fremskritt. En ekte spiller kan ha samme navn. `player_by_name` og kommandoer finner da den som kom først.
+
+Alle ser spilleren komme inn. `"player_join"` kommer når kallet er over. For å skille dem fra de andre kan du se etter `made` i svaret fra [oppslaget](entities.md#looks) `get_client`.
+
+Pluginen din gir dem tickene deres, høyst én per tick. Ellers står de stille, også i lufta:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+De faller, svømmer og dyttes i den ticken. Med `forward` går de. `click` lar dem bruke, slå og grave, `options` setter det en klient ville sagt om seg selv, for eksempel render distance, og `leave` lar dem gå. [Guiden om entiteter](entities.md#acts) viser hva hver av dem tar. De tar ingen fallskade med mindre pluginen din gir den, og de utløser aldri `"player_move"` eller `"player_slot_change"`, siden de kommer fra en klient.
+
+De går når pluginen din slås av eller lastes på nytt, og før en hot restart. Det kan være 1000 av dem samtidig.
+
+
 ## Banne spillere {#player-bans}
 
 Disse kallene krever `moderation` og virker bare i kommandoer og planlagte callbacks i den globale instansen (`wrong_phase` ellers). De leser og endrer de samme utestengelsene som `/ban` og `/pardon`, etter UUID, så spilleren trenger ikke å være pålogget.

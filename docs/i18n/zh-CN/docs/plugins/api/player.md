@@ -1384,3 +1384,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | 是否加入。 |
 
 结果： `i32`. 有多少个配方发生了变化。
+
+## player_add
+
+创建一个没有客户端的玩家：和其他玩家一样出现在玩家列表和世界中，离开时会保存。每次都重新开始，除统计信息和进度外不会读取任何已保存的内容。此玩家计入 `max-players`，但服务器满员时仍可加入。插件用 `entity_act` 让此玩家运行刻、移动和点击，并用同一函数让其离开，详见玩家指南。插件停用时以及热重启之前，此玩家也会离开。所有人都会看到此玩家加入，`player_join` 在调用结束后触发。由于没有登录过程，不会检查封禁或白名单。如果有相同 UUID 的玩家在线或某个实体使用了该 UUID，返回 `conflict`；超过 1,000 个时返回 `budget_exceeded`；在大多数事件的处理程序中以及对原生插件返回 `wrong_phase`。原因见 `last_error`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.30 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 玩家进入的世界。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家的 UUID。 |
+| `name` | `str` | 玩家的名称，1 到 16 个字符。 |
+| `with` | `bytes` | NBT 复合标签：`at` 是用三个 double 表示的位置；如有需要，还可包含 float 类型的 `yaw` 和 `pitch`，以及 Mojang 提供的皮肤 `textures` 和 `signature`，以及 `options`，即 `options` 操作所接受内容的复合标签，以及 `address` 和 `port`，即 `get_client` 之后报告的来源地址。 |
+
+结果： [`handle:player`](README.md#handles). 该玩家。

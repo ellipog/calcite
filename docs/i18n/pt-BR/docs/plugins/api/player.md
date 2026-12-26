@@ -1384,3 +1384,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | Se elas devem ser colocadas. |
 
 Resultado: `i32`. Quantas receitas isso mudou.
+
+## player_add
+
+Cria um jogador sem cliente: na lista de jogadores e no mundo como qualquer outro, e salvo ao sair. Ele começa do zero a cada vez, sem nada do que foi salvo além de suas estatísticas e progressos. Conta para `max-players`, embora um servidor cheio tenha lugar para ele. O plugin dá a ele seus ticks, passos e cliques com `entity_act`, e com a mesma função o faz sair, como explica o guia de jogadores. Ele também sai com o plugin e antes de uma reinicialização a quente. Todos veem que ele entrou, e `player_join` vem quando a chamada termina. Não há login, então nenhum banimento nem a lista de permissões é consultado. Retorna `conflict` se um jogador com o UUID estiver online ou uma entidade o tiver, `budget_exceeded` depois de 1.000 deles, e `wrong_phase` nos manipuladores da maioria dos eventos e para um plugin nativo. `last_error` tem o motivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.30 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo em que ele entra. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID dele. |
+| `name` | `str` | O nome dele, de 1 a 16 caracteres. |
+| `with` | `bytes` | Um composto NBT: `at`, o lugar como três doubles, e, se houver, `yaw` e `pitch`, floats, e `textures` e `signature` da skin, como a Mojang os fornece, e `options`, um composto com o que a ação `options` recebe, e `address` e `port`, de onde `get_client` depois diz que ele vem. |
+
+Resultado: [`handle:player`](README.md#handles). O jogador.

@@ -249,6 +249,16 @@ Estas son para jugadores:
 | `completions` | Cambia lo que el chat le completa. | `action`, 0 añadir, 1 quitar y 2 fijar, y `words`. |
 | `add_pack`, `remove_pack` | Ofrece un paquete de recursos o quita uno. | `id`, `url`, `hash`, `required` y `prompt`. Sin `id` se quitan todos. |
 
+Estas son para los jugadores que un plugin ha creado con `player_add`, que [no tienen cliente](players.md#players-without-a-client). `bad_argument` para cualquier otro jugador. Todas salvo `leave` se hacen al terminar la llamada, en orden con lo demás que esta les pide, así que los plugins reciben los eventos de lo que resulta.
+
+| Acción | Hace | Recibe |
+| --- | --- | --- |
+| `tick` | Un tick del jugador, lo que la conexión de un cliente da a los demás: se mueve, respira, come y recibe daño. Espera mientras el chunk donde está no esté cargado. | Las teclas que mantiene pulsadas: `forward` y `sideways`, floats de -1 a 1, con la izquierda por encima de 0, y `jump`, 0 o 1. |
+| `place` | El jugador está en otro lugar de su mundo, o mira hacia otro lado, y sigue moviéndose como antes. Sin evento. | `at`, tres doubles, `yaw` y `pitch`. Lo que se omite se queda como está. |
+| `options` | Lo que un cliente diría de sí mismo. Los chunks que mantiene cargados dependen de `view_distance`, 2 hasta que lo cambies, y de la del servidor. Un cambio dispara `"client_options"`. | `locale`, `view_distance`, `chat_visibility`: `full`, `system` o `hidden`, `chat_colors`, `skin_parts`, un bit para cada una, `main_hand`: `left` o `right`, `text_filtering`, `server_listing` y `particles`: `all`, `decreased` o `minimal`. Lo que se omite se queda como está. |
+| `click` | Un clic o una tecla, como si viniera de su cliente: las mismas reglas y los mismos eventos. Un cliente prueba ambas manos con lo que tiene delante, y luego sin objetivo, hasta que una hace algo. Pídelas todas en ese orden, y las que van después de la primera que hace algo se omiten. | `do`: `use_block`, `use_item`, `use_entity`, `attack`, `punch` para el gesto que lo acompaña, `dig` para empezar con un bloque, `stop_digging`, `dug` cuando lo ha roto, `release` para soltar el objeto que usa, como un arco, `stop_using`, `swap_hands`, `drop`, `drop_all`, `stab`, o `loaded`, ya que sin él nada más cuenta en sus tres primeros segundos. `pos` y `face` para un bloque, `cursor`, el punto en que hace clic, desde la esquina del bloque o los pies de la entidad, `entity`, y `hand`, 1 para la otra mano. |
+| `leave` | El jugador se va y se guarda. No se dice nada en el chat, aunque `"player_quit"` tiene el mensaje. La llamada ya no lo encuentra, y el evento llega en el siguiente tick. | |
+
 Y estas solo cambian lo que muestra el cliente de un jugador, hasta que el servidor vuelva a enviar lo real:
 
 | Acción | Qué muestra | Qué acepta |
@@ -291,7 +301,7 @@ Una acción cuyo nombre empieza por `get_` solo mira y responde con lo que encon
 | `get_viewers` | `viewers`, los UUID de los jugadores cuyos clientes la tienen, y `by_default`. | |
 | `get_guards` | `guards`, lo que cada tipo de protección quitaría de un daño. | `type` y `amount`. |
 | `get_sees` | 1, o 0 donde un plugin oculta algo al jugador. | `uuid`. |
-| `get_client` | Lo que el servidor sabe del cliente del jugador, como `brand`, `address`, `input` e `idle_ms`. | |
+| `get_client` | Lo que el servidor sabe del cliente del jugador, como `brand`, `address`, `input` e `idle_ms`. `loaded` es 1 cuando ya tiene el mundo a su alrededor. `made` está, como 1, para un jugador que ha creado un plugin, que no tiene cliente. | |
 | `get_respawn` | Dónde lo harían reaparecer su cama o su nexo: `dimension`, `at`, `yaw` y `pitch`. | |
 | `get_stat`, `get_cooldown` | `count` o `ticks`. | `kind` y `value`, o `group`. |
 
