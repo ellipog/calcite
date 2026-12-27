@@ -132,11 +132,12 @@ pub struct Brute {
 
 | Klucz w `mob` | Znaczenie |
 | --- | --- |
-| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` lub `minecraft:pig`. |
+| `base` | Mob, na którym się opiera: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` lub od API 1.38 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` albo `minecraft:iron_golem`. |
 | `attributes` | Wartości bazowe atrybutów (domyślnie takie jak u moba bazowego). Mob zaczyna z pełnym zdrowiem. `minecraft:scale` nadaje mu inny rozmiar, który widzą też klienci bez modyfikacji. Serwer odrzuca atrybut, którego nie ma mob bazowy ani nie daje cel z `goals`, oraz wartość spoza zakresu. |
 | `experience` | Doświadczenie za zabicie go przez gracza, najwyżej 1 000 000 (domyślnie takie jak u moba bazowego). |
 | `name` | Jego nazwa, gdy klient nie ma tłumaczenia dla tego typu. |
 | `goals` | Co robi: `'base'` (domyślnie), `'none'` lub [lista celów](#goals-of-its-own). |
+| `sounds` | Jak brzmi: `ambient`, `hurt`, `death` i `step`, każdy to ID dźwięku lub `'none'` (domyślnie takie jak u moba bazowego), oraz `ambient_interval`, ile ticków co najmniej milczy po dźwięku otoczenia. ID spoza `minecraft:` słyszą gracze, których paczka zasobów je zawiera. Od API 1.38. |
 
 Oprócz `mob` taki typ może mieć `callbacks` (tylko `interact`), `category`, `summonable` oraz te same wartości `template`, `width`, `height` i `eye_height` co mob bazowy. Rejestracja z innym kluczem, także wewnątrz `mob`, zwraca `bad_argument`.
 
@@ -178,11 +179,11 @@ Każdy ma `priority` od 0 do 1000 (najniższy idzie pierwszy) oraz te klucze:
 | `WaterAvoidingRandomStrollGoal` | `speed` 1; `chance` 0.001, jak często idzie w dowolne miejsce zamiast na ląd |
 | `LookAtPlayerGoal` | `distance` 8; `chance` 0.02 |
 | `PanicGoal` | `speed` 1.25 |
-| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Daje mobowi `minecraft:attack_damage`, 2, gdy mob bazowy go nie ma. |
+| `MeleeAttackGoal` | `speed` 1; `follow_unseen` false. Daje mobowi `minecraft:attack_damage`, 2, gdy mob bazowy go nie ma. Nie na creeperze, którego ciosy nic nie robią. |
 | `AvoidEntityGoal` | `target` `minecraft:player`; `distance` 6; `speed` 1; `near_speed` 1.2, prędkość w odległości do 7 bloków |
-| `TemptGoal` | `items`, tag z tym, za czym moby z vanilla chodzą lub co jedzą, np. `#minecraft:wolf_food` (domyślnie jedzenie krowy lub świni); `speed` 1.2. Daje mobowi `minecraft:tempt_range`, 10, gdy mob bazowy go nie ma. |
-| `BreedGoal` | `speed` 1. Tylko na krowie lub świni. |
-| `FollowParentGoal` | `speed` 1.1. Tylko na krowie lub świni. |
+| `TemptGoal` | `items`, tag z tym, za czym moby z vanilla chodzą lub co jedzą, np. `#minecraft:wolf_food` (domyślnie jedzenie moba bazowego, jeśli jest zwierzęciem); `speed` 1.2. Daje mobowi `minecraft:tempt_range`, 10, gdy mob bazowy go nie ma. |
+| `BreedGoal` | `speed` 1. Tylko na krowie, świni, owcy, kurczaku lub wilku. |
+| `FollowParentGoal` | `speed` 1.1. Tylko na krowie, świni, owcy, kurczaku lub wilku. |
 | `HurtByTargetGoal` | `alert` false, czy dołączają inne moby tego rodzaju |
 | `NearestAttackableTargetGoal` | `target` `minecraft:player`; `interval` 10; `must_see` true |
 

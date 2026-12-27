@@ -48,9 +48,9 @@ import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.effects.{SPEED, effect_id}
 import world.entity_facts.{FIRE_IMMUNE, TypeFacts, attribute_max, attribute_min, category_names, entity_template as vanilla_entity_template, types as vanilla_types}
-import world.mob.{COW, PIG, species_named}
-import world.goals.{TEMPT_COW, TEMPT_PIG, tempt_tags}
-import world.plugin_mobs.{LISTED_AVOID, LISTED_BREED, LISTED_FLOAT, LISTED_FOLLOW_PARENT, LISTED_HURT_BY, LISTED_LOOK_AROUND, LISTED_LOOK_AT, LISTED_MELEE, LISTED_NEAREST, LISTED_PANIC, LISTED_STROLL, LISTED_TEMPT, ListedGoal, plugin_key}
+import world.mob.{CHICKEN, COW, CREEPER, PIG, SHEEP, WOLF, species_named}
+import world.goals.{TEMPT_CHICKEN, TEMPT_COW, TEMPT_PIG, TEMPT_SHEEP, TEMPT_WOLF_FOOD, tempt_tags}
+import world.plugin_mobs.{LISTED_AVOID, LISTED_BREED, LISTED_FLOAT, LISTED_FOLLOW_PARENT, LISTED_HURT_BY, LISTED_LOOK_AROUND, LISTED_LOOK_AT, LISTED_MELEE, LISTED_NEAREST, LISTED_PANIC, LISTED_STROLL, LISTED_TEMPT, ListedGoal, OwnSounds, plugin_key}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec, counts_past_i32}
@@ -291,6 +291,7 @@ pub struct MobDef {
     pub label: String? = none
     /// The goals it lists instead of its base's (CAL-3392).
     pub goals: List<ListedGoal>? = none
+    pub sounds: OwnSounds = OwnSounds()
 }
 
 // What an entity type that's a mob may say beside `mob`: its size only as its base's, and nothing a
@@ -298,7 +299,7 @@ pub struct MobDef {
 const MOB_TYPE_KEYS: [str; 8] = ["mob", "template", "width", "height", "eye_height", "category", "summonable", "callbacks"]
 
 /// The mobs of vanilla's a plugin's can be made on.
-pub const MOB_BASES: [str; 5] = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider", "minecraft:cow", "minecraft:pig"]
+pub const MOB_BASES: [str; 11] = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider", "minecraft:cow", "minecraft:pig", "minecraft:sheep", "minecraft:chicken", "minecraft:wolf", "minecraft:creeper", "minecraft:enderman", "minecraft:iron_golem"]
 
 /// One of a custom entity's `SynchedEntityData` slots: its name, its index in the entity's data,
 /// the `EntityDataSerializers` ID its client reads it with, its value's shape and its default.
@@ -3248,7 +3249,8 @@ fn vanilla_type(name: String) -> (usize, TypeFacts) ! String {
 }
 
 // The keys `mob` may have, and the most experience it may give, which drops in some 400 orbs.
-const MOB_KEYS: [str; 5] = ["base", "attributes", "experience", "name", "goals"]
+const MOB_KEYS: [str; 6] = ["base", "attributes", "experience", "name", "goals", "sounds"]
+const SOUND_KEYS: [str; 5] = ["ambient", "hurt", "death", "step", "ambient_interval"]
 const MOST_EXPERIENCE: i32 = 1_000_000
 
 // The goals a mob type may list (CAL-3392), by their classes' names, with their `LISTED_` kinds and
@@ -3309,6 +3311,9 @@ fn goal_items(m: JavaHashMap<String, Tag>, base: String, species: i32) -> u64 ! 
     if not m.contains("items") {
         if species == COW { return TEMPT_COW }
         if species == PIG { return TEMPT_PIG }
+        if species == SHEEP { return TEMPT_SHEEP }
+        if species == CHICKEN { return TEMPT_CHICKEN }
+        if species == WOLF { return TEMPT_WOLF_FOOD }
         fail "a TemptGoal on {base} names its items"
     }
     let tag = try str_key(m, "items")
@@ -3335,7 +3340,8 @@ fn read_goals(m: JavaHashMap<String, Tag>, base: String, species: i32) -> List<L
         for (key, _) in g {
             if key != "goal" and key != "priority" and not takes.split(" ").any(|k| k == key) { fail "{name} has no key {key}" }
         }
-        if (kind == LISTED_BREED or kind == LISTED_FOLLOW_PARENT) and species != COW and species != PIG { fail "a mob made on {base} can't have {name}, as it doesn't breed" }
+        if (kind == LISTED_BREED or kind == LISTED_FOLLOW_PARENT) and not [COW, PIG, SHEEP, CHICKEN, WOLF].any(|s| s == species) { fail "a mob made on {base} can't have {name}, as it doesn't breed" }
+        if kind == LISTED_MELEE and species == CREEPER { fail "a mob made on {base} can't have {name}, as its hits do nothing" }
         if not g.contains("priority") { fail "{name} has no priority" }
         let speed = if kind == LISTED_PANIC { 1.25 } else if kind == LISTED_TEMPT { 1.2 } else if kind == LISTED_FOLLOW_PARENT { 1.1 } else { 1.0 }
         out.push(ListedGoal {
@@ -3356,6 +3362,39 @@ fn read_goals(m: JavaHashMap<String, Tag>, base: String, species: i32) -> List<L
     return some(out)
 }
 
+// The sound `sounds` has for `key` (CAL-3393): empty for `none`, one of vanilla's as `sound_event` has
+// it, or another namespace's in full, which a client has from a resource pack.
+fn own_sound(m: JavaHashMap<String, Tag>, key: str) -> String? ! String {
+    if not m.contains(key) { return none }
+    let given = try str_key(m, key)
+    if given == "none" { return some(String()) }
+    let ok(id) = Identifier.parse(given) else fail "{given} isn't a sound's ID"
+    let name = id.to_string()
+    // A client leaves on a longer one.
+    if name.len() > usize.wrap(MAX_STRING) { fail "{key}'s ID is too long" }
+    if not name.starts_with("minecraft:") { return some(name) }
+    let path = name[10..].copy()
+    let registry = builtin_names().position(|n| n == "sound_event") else fail "no vanilla sounds"
+    if not builtin_entries(registry).any(|e| e == path) { fail "{name} isn't one of vanilla's sounds" }
+    return some(path)
+}
+
+// What `mob` sounds like where it says so.
+fn read_sounds(m: JavaHashMap<String, Tag>) -> OwnSounds ! String {
+    if not m.contains("sounds") { return OwnSounds() }
+    let Tag.Compound(s) = m["sounds"] else fail "sounds isn't a compound"
+    for (key, _) in s {
+        if not SOUND_KEYS.any(|k| k == key) { fail "sounds has no key {key}" }
+    }
+    return OwnSounds {
+        ambient: try own_sound(s, "ambient"),
+        hurt: try own_sound(s, "hurt"),
+        death: try own_sound(s, "death"),
+        step: try own_sound(s, "step"),
+        ambient_interval: if s.contains("ambient_interval") { some(try whole_in(s, "ambient_interval", 0, 0, 72000)) } else { none },
+    }
+}
+
 // What `mob`, made on `base`, has of its own, of the category `category`.
 fn read_mob(mob: Tag, base: String, category: String) -> MobDef ! String {
     let Tag.Compound(m) = mob else fail "mob isn't a compound"
@@ -3365,7 +3404,7 @@ fn read_mob(mob: Tag, base: String, category: String) -> MobDef ! String {
     let (id, _) = try vanilla_type(base)
     let species = species_named(base) else fail "a mob can't be made on {base} yet"
     let place = category_names().position(|n| n == category) else fail "{category} isn't a mob category"
-    var out = MobDef { species: species, base: i32.wrap(id), category: i32.wrap(place), goals: try read_goals(m, base, species) }
+    var out = MobDef { species: species, base: i32.wrap(id), category: i32.wrap(place), goals: try read_goals(m, base, species), sounds: try read_sounds(m) }
     let has = Attributes.of_type(u32.wrap(id))
     // What its goals ask for and its base hasn't, at the attributes' own defaults (CAL-3392).
     var added = List<(u32, f64)>()
