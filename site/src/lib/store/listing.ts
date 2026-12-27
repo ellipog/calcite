@@ -99,20 +99,12 @@ export interface Listing {
 	trailer?: string;
 }
 
-// Earlier directory entries have no Norwegian, Swedish, German or Polish title. Preserve that when editing them.
-type OptionalTitleLocale = 'nb' | 'sv' | 'de' | 'pl';
-type FeaturedTitle = Record<Exclude<Locale, OptionalTitleLocale>, string> & Partial<Record<OptionalTitleLocale, string>>;
-
-/** Whether a featured title may leave out `locale`, as catalogs from before it was added do. */
-export function optionalTitle(locale: Locale): locale is OptionalTitleLocale {
-	return locale === 'nb' || locale === 'sv' || locale === 'de' || locale === 'pl';
-}
+/** A featured title: the one every language falls back to, and any translations of it. */
+export type FeaturedTitle = { en: string } & Partial<Record<Locale, string>>;
 
 /** A featured list an admin sets: the shape the directory service's
  *  /api/v1/featured sends and /api/v1/admin/featured takes. */
 export interface Shelf {
-	id: string;
-	tab: 'plugins' | 'ports';
 	title: FeaturedTitle;
 	/** Approval IDs, in order. */
 	items: string[];
@@ -123,7 +115,6 @@ export interface Shelf {
 /** An event an admin sets beside the shelves, as /api/v1/featured sends it: its first and last
  *  UTC days, its art, and its entries, which the store tags with its title. */
 export interface StoreEvent {
-	tab: 'plugins' | 'ports';
 	title: FeaturedTitle;
 	starts: string;
 	ends: string;
@@ -217,21 +208,17 @@ export function apiListingOf(v: unknown): ApiListing | null {
 }
 
 function titleOf(value: unknown): FeaturedTitle | null {
-	if (!isObject(value)) return null;
-	const entries = LOCALES.filter((l) => !optionalTitle(l) || value[l] !== undefined);
-	if (!entries.every((l) => typeof value[l] === 'string')) return null;
-	return Object.fromEntries(entries.map((l) => [l, value[l]])) as FeaturedTitle;
+	const en = isObject(value) && text(value.en);
+	if (!isObject(value) || !en) return null;
+	return { en, ...Object.fromEntries(LOCALES.flatMap((l) => (l !== 'en' && text(value[l]) ? [[l, value[l]]] : []))) };
 }
 
 /** A shelf from the service, or null when it is malformed. */
 export function shelfOf(v: unknown): Shelf | null {
 	if (!isObject(v) || !Array.isArray(v.items)) return null;
-	const id = text(v.id);
 	const title = titleOf(v.title);
-	if (!id || (v.tab !== 'plugins' && v.tab !== 'ports') || !title) return null;
+	if (!title) return null;
 	return {
-		id,
-		tab: v.tab,
 		title,
 		items: v.items.filter((i): i is string => typeof i === 'string'),
 		ranked: v.ranked === true,
@@ -249,10 +236,9 @@ export function eventOf(v: unknown): StoreEvent | null {
 	const title = titleOf(v.title);
 	const starts = text(v.starts) ?? '';
 	const ends = text(v.ends) ?? '';
-	if ((v.tab !== 'plugins' && v.tab !== 'ports') || (v.placement !== 'feature' && v.placement !== 'strip')) return null;
+	if (v.placement !== 'feature' && v.placement !== 'strip') return null;
 	if (!isDay(starts) || !isDay(ends) || ends < starts || !title) return null;
 	return {
-		tab: v.tab,
 		title,
 		starts,
 		ends,

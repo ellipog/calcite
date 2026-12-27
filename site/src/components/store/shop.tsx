@@ -212,9 +212,10 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 	const typed = type ? projects.filter((p) => p.tab === type) : projects;
 	const noSaved = savedOnly && !typed.some((p) => saved.has(p.id));
 	const narrowed = savedOnly || searching || chips.length > 0;
-	// The type alone keeps the event and the shelves of that type.
+	// The type alone keeps the event and the shelves with entries of that type.
 	const front = !savedOnly && !searching && chips.length === (type ? 1 : 0);
-	const banner = event && (!type || event.tab === type) ? event : null;
+	const entered = event ? typed.filter((p) => event.entries.includes(p.id)).length : 0;
+	const banner = event && (!type || entered > 0) ? event : null;
 	const [one, many] = ports ? [d.search.ports, d.search.portsOf] : [d.search.plugins, d.search.pluginsOf];
 
 	return (
@@ -239,9 +240,9 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 				<output aria-live="polite">{searching ? fill(list.length === 1 ? d.search.one : d.search.many, { n: list.length }) : ''}</output>
 				<kbd aria-hidden="true">/</kbd>
 			</label>
-			{front && banner && <EventBanner event={banner} entries={typed.filter((p) => banner.entries.includes(p.id)).length} onTag={onTag} />}
+			{front && banner && <EventBanner event={banner} entries={entered} onTag={onTag} />}
 			{front && banner?.placement !== 'feature' && (
-				<Featured label={ports ? d.featured.ports : d.featured.plugins} shelves={shelves.filter((s) => !type || s.tab === type)} projects={typed} />
+				<Featured label={ports ? d.featured.ports : d.featured.plugins} shelves={shelves} projects={typed} />
 			)}
 			{projects.length === 0 ? (
 				<Gate as="h2" seed="calcite-plugins" title={ports ? d.browse.noPorts : d.browse.noPlugins}>

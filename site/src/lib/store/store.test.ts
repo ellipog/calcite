@@ -392,16 +392,13 @@ test('featured shelves come from the directory without malformed ones', async ()
 	const { get } = fake();
 	assert.deepEqual(await readShelves(get), SHELVES);
 	assert.deepEqual(await featured(get), SHELVES);
-	const { ja: _ja, ...title } = SHELVES[0].title;
-	void _ja;
-	assert.equal(shelfOf({ ...SHELVES[0], title }), null, 'a title missing a language');
-	assert.equal(shelfOf({ ...SHELVES[0], tab: 'mods' }), null);
+	assert.deepEqual(shelfOf({ ...SHELVES[0], title: { en: 'Picks' } })?.title, { en: 'Picks' }, 'one title is enough');
+	assert.equal(shelfOf({ ...SHELVES[0], title: { ja: 'おすすめ' } }), null, 'a translation of no title');
 	assert.deepEqual(shelfOf({ ...SHELVES[0], items: ['a', 1], ranked: 'yes' }), { ...SHELVES[0], items: ['a'], ranked: false });
 	assert.deepEqual(await readShelves(async () => null), []);
 });
 
 const JAM = {
-	tab: 'plugins',
 	title: { en: 'Winter Plugin Jam', zh: '冬季插件大赛', ja: '冬のプラグインジャム', es: 'Jam de plugins de invierno', pt: 'Jam de plugins de inverno' },
 	starts: '2026-12-01',
 	ends: '2026-12-14',
@@ -410,22 +407,14 @@ const JAM = {
 	placement: 'strip',
 };
 
-test('shelves and events preserve each optional title independently', () => {
-	for (const title of [
-		JAM.title,
-		{ ...JAM.title, nb: 'Vinterens pluginkonkurranse' },
-		{ ...JAM.title, sv: 'Vinterns plugintävling' },
-		{ ...JAM.title, de: 'Winterfest' },
-		{ ...JAM.title, pl: 'Zimowy konkurs wtyczek' },
-	]) {
+test('shelves and events keep the translations their titles have', () => {
+	for (const title of [{ en: 'Jam' }, JAM.title, { ...JAM.title, nb: 'Vinterens pluginkonkurranse' }, { ...JAM.title, pl: 'Zimowy konkurs wtyczek' }]) {
 		assert.deepEqual(shelfOf({ ...SHELVES[0], title })?.title, title);
 		assert.deepEqual(eventOf({ ...JAM, title })?.title, title);
 	}
-	for (const locale of ['nb', 'sv', 'de', 'pl']) {
-		const invalid = { ...JAM.title, [locale]: 42 };
-		assert.equal(shelfOf({ ...SHELVES[0], title: invalid }), null);
-		assert.equal(eventOf({ ...JAM, title: invalid }), null);
-	}
+	const invalid = { ...JAM.title, nb: 42 };
+	assert.deepEqual(shelfOf({ ...SHELVES[0], title: invalid })?.title, JAM.title, 'a translation that is no text is left out');
+	assert.deepEqual(eventOf({ ...JAM, title: invalid })?.title, JAM.title);
 });
 
 test('the event comes from the directory, from its first day to its last', async () => {
@@ -643,7 +632,7 @@ test('the browse page has every project, and the type filter narrows it to plugi
 	const projects = catalogueOf(NEWEST);
 	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
 	const event = eventOf({ ...JAM, starts: '2026-12-01', ends: '2026-12-31' });
-	const render = (tab: 'plugins' | 'ports') => renderToStaticMarkup(createElement(StoreProvider, store, createElement(Shop, { tab, projects, shelves: SHELVES, event })));
+	const render = (tab: 'plugins' | 'ports', shown = event, shelves = SHELVES) => renderToStaticMarkup(createElement(StoreProvider, store, createElement(Shop, { tab, projects, shelves, event: shown })));
 	const cards = (html: string) => html.match(/<article class="product">.*?<\/article>/g) ?? [];
 	const ports = projects.filter((p) => p.tab === 'ports');
 
@@ -660,11 +649,16 @@ test('the browse page has every project, and the type filter narrows it to plugi
 	assert.match(only, /aria-pressed="true"><span>Mod ports<\/span>/);
 	assert.match(only, /class="chip" aria-label="Remove Type: Mod ports"/);
 	assert.ok(only.includes(`Search ${ports.length} mod ports`));
-	assert.ok(only.includes('id="featured"') && !only.includes('class="campaign'), 'the shelves of mod ports, without the event for plugins');
-	// both sections' shelves are on the page with everything
+	assert.ok(only.includes('id="featured"') && !only.includes('class="campaign'), 'the shelves with mod ports, without an event of plugins only');
+	assert.ok(render('ports', { ...event!, entries: [ports[0].id] }).includes('class="campaign'), 'and with one that has a mod port');
+	// A shelf shows while it has something of the type.
 	const shelves = (html: string) => html.match(/<div class="shelves">.*?<\/div>/)?.[0].match(/<button/g)?.length;
+	const isPort = (id: string) => ports.some((p) => p.id === id);
 	assert.equal(shelves(all), SHELVES.length);
-	assert.equal(shelves(only), SHELVES.filter((s) => s.tab === 'ports').length);
+	assert.ok(SHELVES.some((s) => s.items.some(isPort) && !s.items.every(isPort)), 'a shelf with both');
+	assert.equal(shelves(only), SHELVES.filter((s) => s.items.some(isPort)).length);
+	const pluginsOnly = { ...SHELVES[0], items: SHELVES.flatMap((s) => s.items).filter((id) => !isPort(id)) };
+	assert.ok(!render('ports', null, [pluginsOnly]).includes('id="featured"'), 'none of plugins only');
 	assert.deepEqual(projects.filter((p) => matches(p, { type: 'plugins' }, new Set())), projects.filter((p) => p.tab === 'plugins'));
 });
 
