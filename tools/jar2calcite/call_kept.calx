@@ -1,0 +1,348 @@
+module tools.jar2calcite.call_kept
+
+import std.env.{args}
+import std.fs.{make_dir_all, write}
+import std.json.{Json}
+import std.path
+import std.process.{exit}
+import tools.jar2calcite.every.written_calls.{AT_ONCE, Made, NAMED, PLUGIN, Writer, as_json, asked_on, items, jar, put, read, word}
+import tools.jar2calcite.every.compare.{compare, answers}
+import tools.jar2calcite.every.javadoc.{above, read_facts}
+import tools.jar2calcite.every.plugin_text.{long_form, switch}
+import tools.jar2calcite.library.{read_library}
+import tools.repo.{root}
+
+// Makes a plugin that sets all it can on things a server saves, has the server stop, and asks after the next start
+// what's still there. `call_paper.calx` only sees what's there at once and a tick later.
+//
+// What it sets and asks is what `call_every.calx` found setters and getters for. The plugin's own part, with what
+// takes more than one call, is in `every/kept_plugin.txt`.
+
+const HELP: str = #"
+Makes a plugin that sees what's kept over a restart.
+
+  calx run --release tools/jar2calcite/call_kept.calx -- RUN FACTS OUT
+      RUN is the folder call_every.calx was run in with --pairs, and FACTS what every/facts.calx made of the Javadoc.
+      Writes OUT/Every.jar, OUT/plan.txt with a line for each question, and OUT/plan-set.txt with one for each
+      setter.
+      The plugin wants the players Ann and Bob to join, and stops the server by itself. It has to be started twice.
+      Its folder has set.txt and before.txt after the first time, and after.txt after the second.
+
+  calx run --release tools/jar2calcite/call_kept.calx -- --compare OUT PAPER OURS REPORT [USES]
+      PAPER and OURS are the plugin's folders of the two servers. Writes to REPORT where one of them kept something
+      that the other didn't, or something else than the other. With USES it's by the number of plugins, as with
+      call_paper.calx.
+"#
+
+const TEMPLATE: str = "tools/jar2calcite/every/kept_plugin.txt"
+const DIFFERS: str = "tools/jar2calcite/every/differs.txt"
+
+/// Each thing is there three times: with its setters called in their order and in the opposite one, as some undo what
+/// others did, and as it was made.
+const TIMES: usize = 3
+
+/// What isn't set: it's about who may join, ends the thing or sends it away, or changes the one who's set with it.
+const NOT_SET: [str; 14] = ["setOp", "setWhitelisted", "setResourcePack", "setTexturePack", "setPersistent", "setSpectatorTarget", "setVelocity", "addPassenger", "setPassenger", "remove", "clear", "setLastDamageCause", "setPlayerTime", "setPlayerProfile"]
+
+/// What isn't asked: it does something, or says another thing each time.
+const NOT_ASKED: [str; 40] = [
+    "eject", "leave", "clear", "remove", "close", "create", "wake", "jump", "shear", "launch", "hatch", "complete", "ignite", "toggle", "swing", "stop", "start", "open", "reset", "copy", "spigot",
+    "getEntityId", "getSoundPitch", "getSocketAddress", "getTicksLived", "getPing", "getLastLogin", "getLastSeen", "getLastPlayed", "getFirstPlayed", "getAddress", "getHAProxyAddress", "getPlayerTime", "getTracked", "getIdleDuration", "getServer", "getScheduler", "getUniqueId", "getEntitySpawnReason", "getSpawnReason",
+]
+
+/// A number of these is a time, and one tick of it is as good as none.
+const TIMED: [str; 11] = ["Ticks", "Duration", "Fuse", "Delay", "Cooldown", "Time", "Lived", "Air", "Age", "Anger", "Fuel"]
+
+/// What takes more than one call: the interface it's of, the method that stands for it in the plan, and the functions
+/// of `ask/More` that ask for it and set it.
+const MORE: [(str, str, str, str); 8] = [
+    ("org/bukkit/persistence/PersistentDataHolder", "org/bukkit/persistence/PersistentDataHolder.getPersistentDataContainer()Lorg/bukkit/persistence/PersistentDataContainer;", "data", "set_data"),
+    ("org/bukkit/attribute/Attributable", "org/bukkit/attribute/Attributable.getAttribute(Lorg/bukkit/attribute/Attribute;)Lorg/bukkit/attribute/AttributeInstance;", "attributes", "set_attributes"),
+    ("org/bukkit/entity/LivingEntity", "org/bukkit/entity/LivingEntity.addPotionEffect(Lorg/bukkit/potion/PotionEffect;)Z", "", "set_effects"),
+    ("org/bukkit/entity/LivingEntity", "org/bukkit/entity/LivingEntity.getEquipment()Lorg/bukkit/inventory/EntityEquipment;", "equipment", "set_equipment"),
+    ("org/bukkit/inventory/InventoryHolder", "org/bukkit/inventory/InventoryHolder.getInventory()Lorg/bukkit/inventory/Inventory;", "", "set_inventory"),
+    ("org/bukkit/entity/HumanEntity", "org/bukkit/entity/HumanEntity.getEnderChest()Lorg/bukkit/inventory/Inventory;", "", "set_ender_chest"),
+    ("org/bukkit/entity/HumanEntity", "org/bukkit/entity/HumanEntity.discoverRecipe(Lorg/bukkit/NamespacedKey;)Z", "", "set_recipes"),
+    ("org/bukkit/inventory/Merchant", "org/bukkit/inventory/Merchant.getRecipes()Ljava/util/List;", "offers", "set_offers"),
+]
+
+fn main() {
+    let given = args()
+    if given.len() < 3 or (given[0].starts_with("-") and (given[0] != "--compare" or given.len() < 5)) {
+        println(HELP.trim())
+        return
+    }
+
+    match run_with(given) {
+        ok(told) => println(told),
+        err(e) => {
+            eprintln("call_kept: {e}")
+            exit(1)
+        },
+    }
+}
+
+fn run_with(given: List<String>) -> String ! Error {
+    if given[0] == "--compare" { return try against(given) }
+    return try make(given[0], given[1], given[2])
+}
+
+/// The plugin's getters or its setters, each once.
+struct Methods {
+    /// What each does, and its name in the plan.
+    texts: List<String> = []
+    names: List<String> = []
+    places: Map<String, usize> = Map()
+}
+
+impl Methods {
+    fn add(mut self, text: String, name: String) -> usize {
+        if let had = self.places.get(text) { return had }
+        let n = self.texts.len()
+        self.places.insert(text.copy(), n)
+        self.texts.push(text.copy())
+        self.names.push(name.copy())
+        return n
+    }
+
+    /// The class that does the one of a number. `takes` is the type of its methods, `loads` puts what they take on the
+    /// stack, and `frame` is what's in the first variables.
+    fn classes(self, class: str, takes: str, loads: str, frame: str) -> String {
+        let all = self.texts.len()
+        let parts = (all + AT_ONCE - 1) / AT_ONCE
+        let outer = takes.replace("(", "(I")
+        var out = "class ask/{class}\nmethod of {outer} public static\niload_0\nldc_w int {AT_ONCE}\nidiv\n{switch(0, parts, |k| "iload_0\n{loads}invokestatic ask/{class}{k}.of {outer}", frame)}end\nendclass\n"
+        for k in 0..parts {
+            let (from, end) = (k * AT_ONCE, ((k + 1) * AT_ONCE).min(all))
+            out.push_str("class ask/{class}{k}\nmethod of {outer} public static\niload_0\n{switch(from, end - from, |i| "{loads}invokestatic ask/{class}{k}.m{i} {takes}", frame)}end\n")
+            for i in from..end { out.push_str("method m{i} {takes} public static\nstack 60 6\n{self.texts[i]}end\n") }
+            out.push_str("endclass\n")
+        }
+        return out
+    }
+}
+
+fn make(run: String, facts: String, out: String) -> String ! Error {
+    var w = Writer {
+        lib: try read_library(path.join(root(), "tools/jar2calcite/runtime")),
+        facts: try read_facts(facts),
+        in_world: true,
+    }
+    _ = w.read_plan(try read(path.join(run, "calls")))
+    var kinds: List<(String, String)> = [("", "org/bukkit/craftbukkit/entity/CraftPlayer")]
+    var pairs: Map<String, List<(Json, Json, Json)>> = Map()
+    var alone: Map<String, List<Json>> = Map()
+    for line in (try read(path.join(run, "results"))).lines() {
+        let p = line.split("\t")
+        if p[0] == "P" {
+            let how = try as_json(p[4])
+            let kind = word(how.at(1) ?? Json.Null, 2)
+            if word(how, 0) == "spawned" and kind != "PLAYER" { kinds.push((kind, p[1].copy())) }
+            w.pool.push((p[1].copy(), how))
+            w.made.push(Made.NotYet)
+        } else if p[0] == "D" and p[1].contains("/entity/") {
+            if not pairs.contains(p[1]) { pairs.insert(p[1].copy(), []) }
+            pairs[p[1]].push((try as_json(p[2]), try as_json(p[3]), if p[6].is_empty() { Json.Null } else { try as_json(p[6]) }))
+        } else if p[0] == "C" and p[1].contains("/entity/") and not p[2].contains("[\"unknown\"]") {
+            if not alone.contains(p[1]) { alone.insert(p[1].copy(), []) }
+            alone[p[1]].push(try as_json(p[2]))
+        }
+    }
+    var (getters, setters) = (Methods {}, Methods {})
+    // The getter of each setter, by the setter's number.
+    var getter_of: List<i64> = []
+    var names: List<String> = []
+    var (set_tables, get_tables): (List<List<usize>>, List<List<usize>>) = ([], [])
+    var (plan, plan_set): (List<String>, List<String>) = ([], [])
+    var by_class: Map<String, (List<usize>, List<usize>)> = Map()
+    for (kind, class) in kinds {
+        if not by_class.contains(class) {
+            var (asked, set): (List<usize>, List<usize>) = ([], [])
+            let all = above(w.lib, class)
+            for (of, name, ask, change) in MORE {
+                if not all.any(|up| up == of) { continue }
+                var getter: i64 = -1
+                if not ask.is_empty() {
+                    let n = getters.add("aload_0\ninvokestatic ask/More.{ask} (Ljava/lang/Object;)Ljava/lang/Object;\nputstatic ask/Keep.got Ljava/lang/Object;\nreturn\n", String(name))
+                    asked.push(n)
+                    getter = i64.wrap(n)
+                }
+                let n = setters.add("iload_1\nifne over\naload_0\ninvokestatic ask/More.{change} (Ljava/lang/Object;)V\nlabel over\nframe Ljava/lang/Object; I\nreturn\n", String(name))
+                if n == getter_of.len() { getter_of.push(getter) }
+                set.push(n)
+            }
+            for up in all {
+                let theirs = if let x = w.getters.find(up) { x.copy() } else { List<String>() }
+                for one in theirs {
+                    if NOT_ASKED.any(|x| one.starts_with(x)) { continue }
+                    let key = "{up}.{one}"
+                    let n = asks(mut w, mut getters, asked_on(key, local()), class) else continue
+                    if not asked.contains(n) and not asked.any(|had| is_said_the_same(getters.names[had], key)) { asked.push(n) }
+                }
+            }
+            var done = Set<String>()
+            for (setter, getter, other) in if let x = pairs.find(class) { x.copy() } else { List<(Json, Json, Json)>() } {
+                let key = word(setter, 1)
+                if is_not_set(key) { continue }
+                done.insert(key.copy())
+                let g = asks(mut w, mut getters, put(getter, 3, local()), class) else continue
+                if not asked.contains(g) { asked.push(g) }
+                let n = sets(mut w, mut setters, setter, other, class) else continue
+                if n == getter_of.len() { getter_of.push(i64.wrap(g)) }
+                if not set.contains(n) { set.push(n) }
+            }
+            for setter in if let x = alone.find(class) { x.copy() } else { List<Json>() } {
+                let key = word(setter, 1)
+                let name = name_of(key)
+                if is_not_set(key) or done.contains(key) or not (name.starts_with("set") or name.starts_with("add")) { continue }
+                done.insert(key.copy())
+                let n = sets(mut w, mut setters, setter, Json.Null, class) else continue
+                if n == getter_of.len() { getter_of.push(-1) }
+                if not set.contains(n) { set.push(n) }
+            }
+            by_class.insert(class.copy(), (asked, set))
+        }
+        let (asked, set) = by_class[class].copy()
+        let is_player = kind.is_empty()
+        let times: usize = if is_player { 2 } else { TIMES }
+        for time in 0..times {
+            let name = if is_player { String(if time == 0 { "Ann" } else { "Bob" }) } else { kind.copy() }
+            var its = if time == 2 { List<usize>() } else { set.copy() }
+            if time == 1 { its.reverse() }
+            let how: str = if time == 2 { "as it was made" } else if time == 1 { "set backwards" } else { "set" }
+            names.push(name.copy())
+            for n in its { plan_set.push("{plan_set.len()}\tsetters\t{setters.names[n]}\t{class}\t{name}, {how}") }
+            for n in asked { plan.push("{plan.len()}\t{if is_player { "players" } else { "entities" }}\t{getters.names[n]}\t{class}\t{name}, {how}") }
+            set_tables.push(its)
+            get_tables.push(asked.copy())
+        }
+    }
+    var text: List<String> = [NAMED]
+    for line in (try read(path.join(root(), TEMPLATE))).lines() { text.push(long_form(line)) }
+    let shared = try read(path.join(root(), PLUGIN))
+    let from = shared.find("\nclass ask/Say\n") else fail "{PLUGIN} has no class ask/Say"
+    for line in shared[from + 1..].lines() { text.push(long_form(line)) }
+    text.push("class ask/Table\nmethod count ()I public static\nldc_w int {names.len()}\nireturn\nend\nmethod names ()Ljava/lang/String; public static\nldc_w text \"{names.join(",")}\nareturn\nend\n")
+    text.push("method getter_of ()Ljava/lang/String; public static\nldc_w text \"{characters(getter_of)}\nareturn\nend\n")
+    text.push(table("setters", set_tables))
+    text.push(table("getters", get_tables))
+    text.push("endclass\n")
+    text.push(getters.classes("Get", "(Ljava/lang/Object;)V", "aload_1\n", "frame I Ljava/lang/Object;\n"))
+    text.push(setters.classes("Set", "(Ljava/lang/Object;I)V", "aload_1\niload_2\n", "frame I Ljava/lang/Object; I\n"))
+    text.push(w.given())
+    try make_dir_all(out)
+    try jar(out, text.join(""))
+    try write(path.join(out, "plan.txt"), "{plan.join("\n")}\n".to_bytes())
+    try write(path.join(out, "plan-set.txt"), "{plan_set.join("\n")}\n".to_bytes())
+    return "{names.len()} things with {setters.texts.len()} setters and {getters.texts.len()} getters: {plan_set.len()} are set, and {plan.len()} are asked twice."
+}
+
+// Whether two interfaces' methods are one, as those of `Player` and `Entity` that both name.
+fn is_said_the_same(a: String, b: String) -> bool {
+    let (x, y) = (a.find("(") ?? a.len(), b.find("(") ?? b.len())
+    return a[x..] == b[y..] and name_of(a) == name_of(b)
+}
+
+fn local() -> Json {
+    return Json.Array([Json.Str(String("local"))])
+}
+
+fn name_of(key: String) -> String {
+    let cut = key.find("(") ?? key.len()
+    return key[(key[..cut].find_last(".") ?? 0) + 1..cut].copy()
+}
+
+fn is_not_set(key: String) -> bool {
+    let name = name_of(key)
+    return NOT_SET.any(|x| if x == "setPersistent" { name == x } else { name.starts_with(x) })
+}
+
+// The number of the getter `e`, or none if a plugin can't call it.
+fn asks(w: mut Writer, getters: mut Methods, e: Json, class: String) -> usize? {
+    match w.asks(e, class) {
+        ok(text) => {
+            let given = items(e, 4).len() + items(e, 5).len()
+            return some(getters.add("{text}putstatic ask/Keep.got Ljava/lang/Object;\nreturn\n", if given == 0 { word(e, 1) } else { "{word(e, 1)} {e}" }))
+        },
+        err(_) => return none,
+    }
+}
+
+// The number of the setter `e`, which calls `other` when it's asked for another value.
+fn sets(w: mut Writer, setters: mut Methods, e: Json, other: Json, class: String) -> usize? {
+    let first = one_set(mut w, e, 600, class) else return none
+    let second = if other == Json.Null { String() } else { one_set(mut w, other, 700, class) ?? "" }
+    return some(setters.add("iload_1\nifne other\n{first}return\nlabel other\nframe Ljava/lang/Object; I\n{second}return\n", word(e, 1)))
+}
+
+fn one_set(w: mut Writer, e: Json, time: i64, class: String) -> String? {
+    var call = put(e, 3, local())
+    let key = word(e, 1)
+    let name = name_of(key)
+    // A time that's over in a tick would say nothing.
+    if TIMED.any(|x| name.contains(x)) and (key.contains("I)") or key.contains("J)")) {
+        var all = items(call, 5)
+        let last = all.len() - 1
+        all[last] = Json.Str("{time}")
+        call = put(call, 5, Json.Array(all))
+    }
+    let (text, result) = match w.called(call, class, false) {
+        ok(x) => x,
+        err(_) => return none,
+    }
+    return some("{text}{if result == "V" { "" } else if result == "J" or result == "D" { "pop2\n" } else { "pop\n" }}")
+}
+
+// Numbers as the characters of a text, each its number and 256, so none is one that a text can't have.
+fn characters(all: List<i64>) -> String {
+    var out = String()
+    for n in all { out.push(rune.try_from(u32.wrap(n + 256)) ?? panic("{n} is past what a character has")) }
+    return out
+}
+
+// A method that gives the numbers for each thing. Things of a class have the same, so each list is there once.
+fn table(name: str, all: List<List<usize>>) -> String {
+    var arms = switch(0, all.len(), |i| "ldc_w text \"{characters(all[i].map(|n| i64.wrap(n)))}\nareturn", "frame I\n")
+    // Its last one is for a number there's no thing for.
+    arms = arms.replace("areturn\nreturn\n", "areturn\n")
+    return "method {name} (I)Ljava/lang/String; public static\niload_0\n{arms.trim_suffix("return\n")}aconst_null\nareturn\nend\n"
+}
+
+/// Compares what two servers kept. Something counts if one of them says after the restart what it said before it and
+/// the other doesn't, or if they said the same before and not after.
+fn against(given: List<String>) -> String ! Error {
+    let plan = path.join(given[1], "plan.txt")
+    let many = (try read(plan)).lines().len()
+    var sides: List<List<String>> = []
+    for folder in [given[2].copy(), given[3].copy()] {
+        for file in ["before.txt", "after.txt"] { sides.push(answers(try read(path.join(folder, file)), many)) }
+    }
+    var out: List<List<String>> = [[], []]
+    var (both, neither, found): (usize, usize, usize) = (0, 0, 0)
+    for n in 0..many {
+        let (kept, ours_kept) = (sides[0][n] == sides[1][n], sides[2][n] == sides[3][n])
+        if kept and ours_kept {
+            both += 1
+        } else if kept == ours_kept and (sides[0][n] != sides[2][n] or sides[1][n] == sides[3][n]) {
+            neither += 1
+        } else {
+            found += 1
+            // What each said before is told too, since what it's now says little alone.
+            out[0].push("{n} \tafter={sides[1][n]}\tbefore={sides[0][n]} |")
+            out[1].push("{n} \tafter={sides[3][n]}\tbefore={sides[2][n]} |")
+        }
+    }
+    let report = given[4].copy()
+    let (theirs, ours) = ("{report}.paper", "{report}.ours")
+    try write(theirs, "{out[0].join("\n")}\n".to_bytes())
+    try write(ours, "{out[1].join("\n")}\n".to_bytes())
+    // `SETTER then GETTER` is what compare() takes for a line with parts.
+    let named = (try read(plan)).lines().map(|line| {
+        let p = line.split("\t")
+        "{p[0]}\t{p[1]}\t{p[2]} then of {p[4]}"
+    })
+    let its_plan = "{report}.plan"
+    try write(its_plan, "{named.join("\n")}\n".to_bytes())
+    let told = try compare(its_plan, theirs, ours, try read(path.join(root(), DIFFERS)), report, if given.len() > 5 { try read(given[5]) } else { String() })
+    return "{both} are kept by both, {neither} by neither, {found} by one or as something else.\n{told}"
+}
