@@ -141,6 +141,8 @@ Mit der Standardeinstellung `rescue-journal=true` sind diese Operationen auch be
 
 Dazu schreibt der Server das Journal außerhalb des Ticks ohne die Einträge der betroffenen Welt neu. Auf dem Testrechner dauerte das bei 32 MiB bis zu einer Viertelsekunde, bei 256 MiB etwa eine Sekunde und bei 500 MiB zwei bis drei Sekunden. Oberhalb von 256 MiB führt der Server die Journaldateien standardmäßig zusammen. Rund 500 MiB entsprechen etwa der maximalen Größe. Bei hoher CPU- und Datenträgerauslastung kann es ein Vielfaches dieser Zeit dauern. Entlädst du währenddessen eine andere Welt oder rufst eine dieser Funktionen für sie auf, wartet der Tick bis zum Abschluss. Bearbeite deshalb mehrere Welten nacheinander.
 
+Ein Snapshot hält auch fest, welche Plugins die Welt generiert haben, und nach dem Zurücksetzen machen sie dort weiter. Passt eines davon nicht mehr, etwa weil es fehlt oder seine Version die alte nicht fortsetzt, liefert `world_rollback` den Fehler `conflict` und die Welt bleibt geöffnet. Die Ursache steht im Protokoll. Siehe [Weltgenerierung](worldgen.md#when-it-runs).
+
 Die [gespeicherten Datensätze](data-and-config.md) eines Plugins bleiben beim Löschen oder Zurücksetzen der Welt unverändert. Die Daten der Welt und ihrer Chunks sind unter dem Weltnamen gespeichert. Eine neue Welt mit demselben Namen übernimmt sie daher. Entferne unerwünschte Daten vor dem Löschen der Welt oder nach dem Öffnen der neuen Welt.
 
 ### Speicherung {#storage}

@@ -9,7 +9,8 @@
 /// and isn't tried again after a crash; a wrapper that's gone stops the start too; an owner can have what's kept cleared, and
 /// then another goes on in turn; a damaged file stops the start and stays as it is till then; a dimension opened while its plugin is disabled isn't pinned to the next
 /// one, and one that's deleted keeps no pins; a save that fails as one opens doesn't make a replay
-/// differ; and the terrain and surface stages run in superflat and debug worlds too (CAL-3481).
+/// differ; the terrain and surface stages run in superflat and debug worlds too (CAL-3481); and a
+/// snapshot keeps what generated its world, which a rollback has back or is refused for (CAL-3486).
 module test.plugin_generators
 
 import calcite.{main as server_main}
@@ -19,7 +20,7 @@ import std.fs.{copy_dir_all, exists, list, make_dir_all, read, read_text, remove
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Child, Command, Stdio, current_exe, exit}
-import storage.generators.{PinPart, generators_path, load_generators}
+import storage.generators.{GeneratorPin, PinPart, PinnedDimension, generators_path, load_generators, save_generators}
 import test.support.plugin_fixture.{build_plugin}
 import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla}
 
@@ -111,6 +112,8 @@ import std.nbt.{parse_snbt}
 @plugin(id: "maker", api: "1.20")
 pub struct Maker {
     make: Make
+    snap: Snap
+    back: Back
     drop: Drop
     opened: Opened
 }
@@ -127,6 +130,22 @@ pub fn make(ctx: GlobalCtx) -> Text ! Text {
     let world = try ctx.world_create("maker:w", to_bytes(parse_snbt(settings)!))
     try (Opened { world: world.raw }).put(ctx)
     return Text.plain("made")
+}
+
+/// Keeps a snapshot of it, asked again till it's done.
+@command("snap")
+pub fn snap(ctx: GlobalCtx) -> Text ! Text {
+    let opened = try Opened.of(ctx)
+    if let err(e) = ctx.world_snapshot(World { raw: opened.world }) { return Text.plain("not yet {e.code}") }
+    return Text.plain("kept a snapshot")
+}
+
+/// Has that back, asked again till it's done.
+@command("back")
+pub fn back(ctx: GlobalCtx) -> Text ! Text {
+    let opened = try Opened.of(ctx)
+    if let err(e) = ctx.world_rollback(World { raw: opened.world }) { return Text.plain("not yet {e.code}") }
+    return Text.plain("put the snapshot back")
 }
 
 /// Deletes it, asked again till it's gone.
@@ -162,6 +181,14 @@ fn session(exe: String, startup: String, x: i32, block: str, world: str = "minec
         console.enter(String(first))
         console.hear(0, "made")
     }
+    look(mut console, x, block, world, y)
+    console.stop()
+    let parts: List<str> = ["was cleared, as asked", "generates part of each new chunk", "generated part of the chunks", "now generates part of the chunks", "now run in another order", "conflict (minecraft:the_nether)"]
+    return console.lines.filter(|line| parts.any(|part| line.contains(part)))
+}
+
+// Loads the chunk at `x`, 0 of `world` and checks what's at `y`, near its bottom unless given.
+fn look(console: mut Console, x: i32, block: str, world: str, y: i32 = -61) {
     var passed = false
     for _ in 0..480 {
         let from = console.lines.len()
@@ -179,9 +206,126 @@ fn session(exe: String, startup: String, x: i32, block: str, world: str = "minec
         if let line = console.server.read_line(250) { console.lines.push(line) }
     }
     if not passed { console.give_up("the chunk at {x} never had {block}") }
-    console.stop()
-    let parts: List<str> = ["was cleared, as asked", "generates part of each new chunk", "generated part of the chunks", "now generates part of the chunks", "now run in another order", "conflict (minecraft:the_nether)"]
-    return console.lines.filter(|line| parts.any(|part| line.contains(part)))
+}
+
+// Types `command` till the server says `text`.
+fn until(console: mut Console, command: str, text: str) {
+    let from = console.lines.len()
+    for _ in 0..240 {
+        console.enter(String(command))
+        for _ in 0..4 { if let line = console.server.read_line(250) { console.lines.push(line) } }
+        if console.heard(from, text) { return }
+    }
+    console.give_up("{command} never came to {text}")
+}
+
+// A server with the world `w` open.
+fn with_world(exe: String, startup: String) -> Console {
+    var console = Console { server: started(exe, startup) }
+    console.hear(0, "Done (")
+    console.enter(String("maker:make"))
+    console.hear(0, "made")
+    return console
+}
+
+fn bring(startup: String, fixtures: String, id: str, given: str = "1.0.0") {
+    copy_file(fixtures, startup, "{id}.{native_ext()}")
+    version(startup, id, given)
+}
+
+fn drop(startup: String, id: str) {
+    remove_file(join(startup.copy(), "plugins/{id}.{native_ext()}"))!
+    remove_file(join(startup, "plugins/{id}.toml"))!
+}
+
+// A snapshot of `w` keeps what generated it, `islands`. With only `low` left it can't come back, and with
+// both `islands` goes on with it, whatever generated `w` since (CAL-3486).
+fn rolled_back(exe: String, startup: String, fixtures: String) {
+    let world = join(startup.copy(), "world")
+    let file = generators_path(join(world.copy(), "dimensions/maker/w"))
+    settings(startup)
+    bring(startup, fixtures, "islands", "2.0.0")
+    var first = with_world(exe, startup)
+    look(mut first, 0, "diamond_block", "maker:w")
+    until(mut first, "maker:snap", "kept a snapshot")
+    first.stop()
+    assert(not exists(file), "a snapshot put a list in the world's own folder")
+
+    // A plugin that has stopped the generation there doesn't let the snapshot back either.
+    drop(startup, "islands")
+    bring(startup, fixtures, "far", "1.0.0")
+    write(join(world.copy(), "data/calcite/clear-generators"), [])!
+    var stopped = with_world(exe, startup)
+    // The world may still be opening.
+    until(mut stopped, "execute in maker:w run forceload add 2000 0", "No new chunks are generated in")
+    stopped.enter(String("execute in maker:w run forceload remove all"))
+    until(mut stopped, "maker:back", "Couldn't roll back the world maker:w: islands 2.0.0 generated part of the chunks in maker:w, and now it doesn't")
+    stopped.stop()
+
+    drop(startup, "far")
+    bring(startup, fixtures, "low", "1.0.0")
+    write(join(world.copy(), "data/calcite/clear-generators"), [])!
+    var second = with_world(exe, startup)
+    look(mut second, 1600, "gold_block", "maker:w")
+    until(mut second, "maker:back", "Couldn't roll back the world maker:w: islands 2.0.0 generated part of the chunks in maker:w, and now it doesn't")
+    look(mut second, 3200, "gold_block", "maker:w")
+    second.enter(String("maker:back"))
+    second.enter(String("maker:back"))
+    look(mut second, 3200, "gold_block", "maker:w")
+    second.stop()
+    let refusals = second.lines.filter(|line| line.contains("Couldn't roll back the world"))
+    assert(refusals.len() == 1, "the log says it {refusals.len()} times")
+    assert(pinned(world, " maker:w") == ["low 1.0.0"], "{pinned(world, " maker:w")}")
+    assert(made_by(world) == ["low 1.0.0"], "a refused rollback changed what generates the world: {made_by(world)}")
+
+    // A newer one that goes on with what it made, which the log says as the world opens, and the replay's.
+    copy_file(fixtures, startup, "islands.{native_ext()}")
+    version(startup, "islands", "2.1.0", ">=2.0, <3")
+    settings(startup, true)
+    clear_folder(join(startup.copy(), "recordings"))
+    var third = with_world(exe, startup)
+    look(mut third, 4800, "gold_block", "maker:w")
+    until(mut third, "maker:back", "put the snapshot back")
+    assert(made_by(world) == ["islands 2.0.0"], "a rollback left what generates the world: {made_by(world)}")
+    assert(not exists(file), "the list is still in the world's own folder")
+    let from = third.lines.len()
+    third.enter(String("maker:make"))
+    third.hear(from, "made")
+    third.hear(from, "islands generated part of the chunks in maker:w with version 2.0.0, and goes on with them as version 2.1.0.")
+    look(mut third, 4800, "diamond_block", "maker:w")
+    third.stop()
+    assert(made_by(world) == ["islands 2.1.0"], "{made_by(world)}")
+    let said = replayed(exe, startup)
+    assert(said.contains("islands generated part of the chunks in maker:w with version 2.0.0, and goes on with them as version 2.1.0."), "the replay has something else generate the world:\n{said}")
+    settings(startup)
+
+    // Killed before the server took the list in: it does as the world opens.
+    let pin = GeneratorPin { plugin: String("low"), version: String("1.0.0"), target: String("*"), kind: PinPart.Stage(2) }
+    save_generators(join(world.copy(), "dimensions/maker/w"), [PinnedDimension { dimension: String("maker:w"), pins: [pin] }])!
+    _ = session(exe, startup, 6400, "gold_block", "maker:w", "maker:make")
+    assert(made_by(world) == ["low 1.0.0"], "{made_by(world)}")
+    assert(not exists(file), "the list is still in the world's own folder")
+
+    // A snapshot from before they had a list says nothing of what generated it.
+    var lists = 0
+    for entry in walk(join(world.copy(), ".calcite-world-ops"))! {
+        if not entry.path.ends_with("generators.dat") { continue }
+        remove_file(entry.path)!
+        lists += 1
+    }
+    assert(lists == 1, "{lists} snapshots have a list")
+    var last = with_world(exe, startup)
+    until(mut last, "maker:back", "put the snapshot back")
+    last.stop()
+    assert(made_by(world) == ["low 1.0.0"], "{made_by(world)}")
+    for id in ["islands", "low"] { drop(startup, id) }
+}
+
+// The pins of `w`, each as its plugin and version.
+fn made_by(world: String) -> List<String> {
+    let all = load_generators(world)! ?? panic("nothing is kept of what generates the world")
+    let at = all.position(|one| one.dimension == "maker:w") ?? panic("nothing is kept of what generates maker:w")
+    return all[at].pins.map(|pin| "{pin.plugin} {pin.version}")
 }
 
 fn told(lines: List<String>, expected: List<String>) {
@@ -361,16 +505,6 @@ fn unwrapped(exe: String, startup: String, fixtures: String) {
     remove_file(join(startup.copy(), "plugins/around.{ext}"))!
     remove_file(join(startup.copy(), "plugins/around.toml"))!
     refused(exe, startup, ["around 1.0.0 generated part of the chunks in {EVERYWHERE}, and now it doesn't"])
-}
-
-fn bring(startup: String, fixtures: String, id: str) {
-    copy_file(fixtures, startup, "{id}.{native_ext()}")
-    version(startup, id, "1.0.0")
-}
-
-fn drop(startup: String, id: str) {
-    remove_file(join(startup.copy(), "plugins/{id}.{native_ext()}"))!
-    remove_file(join(startup, "plugins/{id}.toml"))!
 }
 
 // The terrain and surface stages of a world with no noise: over its layers, over a plugin's whole
@@ -570,6 +704,8 @@ fn run(fixtures: String) {
     remove_file(join(startup.copy(), "plugins/islands.toml"))!
     clear_folder(world)
     disabled(exe, startup, fixtures)
+    clear_folder(world)
+    rolled_back(exe, startup, fixtures)
     remove_file(join(startup.copy(), "plugins/maker.{ext}"))!
     remove_file(join(startup.copy(), "plugins/maker.toml"))!
     clear_folder(world)
