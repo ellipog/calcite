@@ -361,7 +361,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"item_pickup_committed"` | não | `player`, `record` |
 | `"world_restore_result"` | não | `request`, `world`, `record` |
 | `"item_consumed"` | sim | `player`, `item`*, `hand`?, `replacement`*? |
-| `"inventory_click"` | sim | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`? |
+| `"inventory_click"` | sim | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`? |
 | `"recipe_book_place"` | sim | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | não | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | sim | `player`, `pos`?, `inventory`, `info`?, `title`*? |

@@ -336,6 +336,7 @@ Ein Spieler hat in einen geöffneten Behälter oder in sein Inventar geklickt. D
 | `accepts` | `bool` | nein | Ob der Slot annimmt, was der Klick hineinlegen würde: was am Cursor hängt oder bei einem Tausch im anderen Slot liegt. Entfällt außerhalb des Fensters. Optional. |
 | `gives` | `bool` | nein | Ob der Spieler nehmen darf, was im Slot liegt. Optional. |
 | `most` | `i32` | nein | Wie viele Gegenstände der Slot von dem fasst, was der Klick hineinlegen würde. Optional. |
+| `clicked` | `item` | nein | Was beim Klick im Slot lag. Entfällt, wenn er leer war. Ein früher ausgeführter Handler kann seitdem etwas anderes hineingelegt haben. Neu in Calcite 1.37. Optional. |
 
 ## container_open
 

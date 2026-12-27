@@ -103,6 +103,7 @@ export const SERVER_DE: ServerDict = {
 		setup: 'Server konfigurieren',
 		start: 'Installationsanleitung',
 		warning: 'Sichere deine Welt, bevor du sie öffnest.',
+		activeServers: { words: { one: 'aktiver Server', other: 'aktive Server' }, caption: 'Höchststand pro Tag' },
 		worlds: {
 			title: 'Eine Vanilla-Welt übernehmen',
 			text: 'Verwende eine Kopie deines Weltordners. Deine Datenpakete, die Whitelist und die server.properties funktionieren ohne Konvertierung.',

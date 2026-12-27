@@ -52,6 +52,8 @@ permissions = "ranks"
 
 Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fixação que nomeia um plugin sem reivindicação é registrada no log e ignorada.
 
+Uma reivindicação de `"worldgen"` que já substituiu parte dos chunks de um mundo continua à frente de outra com prioridade maior. Se uma fixação escolher outro plugin ali, o servidor não inicia até que a lista de geradores do mundo seja limpa. Veja [Geração de mundo](worldgen.md).
+
 ## Chamadas {#calls}
 
 | Chamada | Retorna | Falha com |

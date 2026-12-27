@@ -361,7 +361,7 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | `"item_pickup_committed"` | nei | `player`, `record` |
 | `"world_restore_result"` | nei | `request`, `world`, `record` |
 | `"item_consumed"` | ja | `player`, `item`*, `hand`?, `replacement`*? |
-| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`? |
+| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`? |
 | `"recipe_book_place"` | ja | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | nei | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | ja | `player`, `pos`?, `inventory`, `info`?, `title`*? |

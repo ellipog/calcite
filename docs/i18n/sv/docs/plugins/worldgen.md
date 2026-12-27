@@ -54,6 +54,21 @@ Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte beh�
 
 När pluginen har stängts av genereras inga nya chunkar i de dimensioner den genererar i förrän servern startas om med en plugin som fungerar. Varken nästa anspråk eller vanilla tar över, eftersom deras chunkar inte skulle passa resten av världen. Chunkar som redan är sparade laddas fortfarande.
 
+Världen sparar vilka plugins som genererar var och en av dess dimensioner, med version och ordning, i `data/calcite/generators.dat` i sin mapp. Servern sparar filen innan den sparar den första chunken och jämför den vid varje start. En plugin som är ny för världen läggs till. Om den skulle ersätta en som redan har genererat en del av världen fortsätter den gamla, oavsett prioritet. En värld där ingen plugin genererar har ingen sådan fil.
+
+Servern startar inte om nya chunkar kanske inte passar ihop med de sparade: när en plugin i filen saknas, genererar mindre än förut, körs i en annan ordning eller har en version som inte fortsätter från den som är sparad där, eller när `plugins/overrides.toml` väljer en annan. Det gäller även omslutningar. Om en plugin öppnar en sådan värld medan servern körs är det bara den världen som förblir stängd.
+
+För att fortsätta med de plugins som är installerade nu lägger du en tom fil med namnet `clear-generators` i världens mapp `data/calcite/` och startar servern. Den rensar listan för alla dimensioner, tar bort filen och behåller den gamla listan bredvid den nya. Det behöver du för att byta till en annan generator, för att ta bort en omslutning och för att starta med en skadad lista som du inte har någon kopia av.
+
+Om en ny version skapar samma chunkar från samma seed anger du i `plugin.toml` vilka versioner den fortsätter från:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Utan det startar inte världar som den gamla versionen genererade med den nya, och `/plugin update` och `/update --plugins` utelämnar den om någon värld i serverns mapp behöver den gamla. Att gå tillbaka till en äldre version räknas också som en ändring: efter `/plugin rollback` måste den äldre versionen ange den nyare, eller så måste listan rensas.
+
 [Kartor över världar och generatorer](../guide/maps.md) visar hur du ritar det en generator gör utan en server, och hur du kontrollerar att den gör samma chunkar varje gång.
 
 ## I pluginet som körs {#in-the-running-plugin}

@@ -166,7 +166,7 @@ Para contar servidores Calcite activos sin recopilar métricas, el servidor env�
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos.
+No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos. También guarda el máximo de cada día. La [página de inicio](https://calcitemc.com/es) muestra ambos números.
 
 Se ejecuta en un hilo en segundo plano con tiempos de espera cortos, falla en silencio sin conexión y no se ejecuta en sesiones `--replay` ni del test rig. Para desactivarlo, configura `heartbeat=false` en `calcite.properties`.
 

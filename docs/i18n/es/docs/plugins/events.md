@@ -361,7 +361,7 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"item_pickup_committed"` | no | `player`, `record` |
 | `"world_restore_result"` | no | `request`, `world`, `record` |
 | `"item_consumed"` | sí | `player`, `item`*, `hand`?, `replacement`*? |
-| `"inventory_click"` | sí | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`? |
+| `"inventory_click"` | sí | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`? |
 | `"recipe_book_place"` | sí | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | no | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | sí | `player`, `pos`?, `inventory`, `info`?, `title`*? |
