@@ -127,6 +127,8 @@ Un plugin que comprueba quién puede jugar, como uno que pide una contraseña a 
 - **Nativo.** Cada llamada se ejecuta en un heap propio del plugin que admite hasta el límite y se vacía cuando la llamada vuelve. Una llamada que lo llena entra en pánico, lo que es un fallo. Lo que un plugin conserva entre llamadas vive en el host, como sus [datos y configuración](data-and-config.md), y en los handles de registro que fija en `on_load`. Un plugin con la capacidad `live` tiene además una [instancia live](live-instance.md), cuya memoria no se vacía.
 - **WebAssembly.** El límite se aplica a la memoria lineal de cada instancia, que se conserva entre llamadas y nunca se reduce. Las llamadas del plugin comparten una instancia, y un plugin de terreno tiene hasta 16 más para sus etapas de generación del mundo. El módulo no puede ampliar su memoria por encima del límite: un plugin en Calx entra en pánico, lo que es un fallo.
 
+Un plugin nativo escrito en otro lenguaje, como C o Rust, no tiene ninguno de estos límites. Sus llamadas se ejecutan en la memoria del propio servidor: no se cuenta combustible, no hay tope de memoria y lo que una llamada reserva no se libera cuando vuelve o falla. Una llamada que supera su presupuesto sí se detiene en la siguiente función del host a la que llama, pero deja como estaba lo que tenía abierto o bloqueado. Si no llama a ninguna, se ejecuta hasta el final, así que un bucle sin fin retiene el servidor hasta que `crash-hang-seconds` lo reinicia. Instala un plugin así solo si confías en su autor, o compílalo para WebAssembly, donde los límites valen para cualquier lenguaje.
+
 ## Fallos {#faults}
 
 Una llamada falla cuando:

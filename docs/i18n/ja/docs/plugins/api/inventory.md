@@ -278,13 +278,34 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 
 成功時は 0 を返します。
 
+## crafting_transfer
+
+プレイ中のカスタムペイロードハンドラーから呼び出し、開いている作業台へのアイテム移動を予約します。9 個の入力枠とメインインベントリの 36 枠だけを使い、完全な配置ができる場合だけ両方を更新して結果を再計算します。プラグインの応答チャンネルを指定すると、応答の末尾に成功なら 1、失敗なら 0 を付けます。先に `recipe_book_place` が届き、それをキャンセルすると転送は拒否されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `moves` | `bytes` | 1〜45 組の 3 バイト。移動元 (1〜45)、入力枠 (1〜9)、1 組あたりの正の個数。 |
+| `use_max` | `bool` | 配置できる完全な組を最大数まで配置します。 |
+| `reply` | `str` | 任意のプレイ用応答チャンネル。 |
+| `reply_prefix` | `bytes` | 結果の前に付ける最大 128 バイト。応答チャンネルがなければ空。 |
+
+成功時は 0 を返します。
+
 ## item_parse
 
 コマンドと同じ書き方のアイテムを読み取ります。例: `minecraft:stick[max_stack_size=5]`。その後ろは読みません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 516 | 1.35 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 516 | 1.37 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -302,7 +323,7 @@ int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 525 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 525 | 1.37 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -320,7 +341,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 526 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 526 | 1.37 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -338,7 +359,7 @@ int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 527 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 527 | 1.37 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -356,7 +377,7 @@ int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 528 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 528 | 1.37 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
@@ -378,7 +399,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 529 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 529 | 1.37 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
@@ -396,7 +417,7 @@ int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 530 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 530 | 1.37 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -415,7 +436,7 @@ int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 531 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 531 | 1.37 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
@@ -433,7 +454,7 @@ int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 532 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 532 | 1.37 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
@@ -452,7 +473,7 @@ int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 533 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 533 | 1.37 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
@@ -472,7 +493,7 @@ int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t prop
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 537 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 537 | 1.37 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
@@ -490,7 +511,7 @@ int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 538 | 1.35 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 538 | 1.37 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -509,7 +530,7 @@ int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t it
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 548 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 548 | 1.37 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
@@ -529,7 +550,7 @@ int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 620 | 1.35 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 620 | 1.37 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -547,7 +568,7 @@ int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 621 | 1.35 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 621 | 1.37 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -565,7 +586,7 @@ int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 622 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 622 | 1.37 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);

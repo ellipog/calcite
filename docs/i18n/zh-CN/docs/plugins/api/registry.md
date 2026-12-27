@@ -50,7 +50,7 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 
 ## recipe_register
 
-在加载时注册配方。请给 `crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform` 或 `smithing_trim` 加上 `minecraft:` 前缀。数据包优先。更改配方后需要重启服务器。每个插件最多注册 256 个配方，总共最多 1024 个。 有序、无序和转化配方可设置 `player_only` 为 true，以排除自动合成和染料混合。玩家权限仍需在 `craft_item` 中检查。默认为 false。纹饰配方需用 `pattern` 指定纹饰图案 ID，无需提供 `result`。服务器会跳过找不到图案的配方。
+在加载时注册配方。请给 `crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform` 或 `smithing_trim` 加上 `minecraft:` 前缀。数据包优先。更改配方后需要重启服务器。每个插件最多注册 256 个配方，总共最多 1024 个。 有序、无序和转化配方可设置 `player_only` 为 true，以排除自动合成和染料混合。玩家权限仍需在 `craft_item` 中检查。默认为 false。纹饰配方需用 `pattern` 指定纹饰图案 ID，无需提供 `result`。服务器会跳过找不到图案的配方。 注册合成序列化器后，通过 recipe_register 声明自定义配方及 calcite:example 示例。直接从数据包加载的自定义配方仅保留类型，因此示例须通过此 API 声明。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -67,13 +67,50 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 成功时返回 0。
 
+## recipe_stream
+
+为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:example 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `serializers` | `str` | 客户端支持的序列化器 ID，带命名空间，以空格分隔，最多 32 KiB。 |
+| `offset` | `u64` | 起始字节位置。每次调用最多返回 1 MiB。保持其他参数不变，按返回的字节数前进，直到结果为空。请在同一次回调中读完，因为配方可能在两次回调之间改变。 |
+
+结果： `bytes`. 以 VarInt 表示的组数。每组包含序列化器 ID 和一个表示配方数的 VarInt，随后是每条配方的 ID 及其原版网络编解码器数据。
+
+## recipe_holders_stream
+
+为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:example 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `offset` | `u64` | 起始字节位置。每次调用最多返回 1 MiB。保持其他参数不变，按返回的字节数前进，直到结果为空。请在同一次回调中读完，因为配方可能在两次回调之间改变。 |
+
+结果： `bytes`. 先写入 VarInt 类型数量和各类型的 VarInt 注册表 ID，再写入 VarInt 配方数量。每条配方包含标识符、VarInt 序列化器注册表 ID 和原版网络编解码器数据。
+
 ## advancement_list
 
 现有的所有进度，包括只给予配方的进度。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 518 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
+| 518 | 1.37 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -87,7 +124,7 @@ int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_c
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 519 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
+| 519 | 1.37 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -105,7 +142,7 @@ int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 540 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
+| 540 | 1.37 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -124,7 +161,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 541 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
+| 541 | 1.37 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -142,7 +179,7 @@ int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 542 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
+| 542 | 1.37 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -160,7 +197,7 @@ int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 543 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
+| 543 | 1.37 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -174,7 +211,7 @@ int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 544 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
+| 544 | 1.37 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +229,7 @@ int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t nam
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 545 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
+| 545 | 1.37 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -212,7 +249,7 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 645 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
+| 645 | 1.37 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -232,7 +269,7 @@ int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 646 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
+| 646 | 1.37 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -250,7 +287,7 @@ int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 700 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
+| 700 | 1.37 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -269,7 +306,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 701 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
+| 701 | 1.37 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -287,7 +324,7 @@ int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 702 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
+| 702 | 1.37 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
@@ -301,7 +338,7 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 703 | 1.35 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+| 703 | 1.37 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
@@ -320,7 +357,7 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 704 | 1.35 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+| 704 | 1.37 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);

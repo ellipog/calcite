@@ -127,6 +127,8 @@ En plugin som kontrollerar vilka som får spela, till exempel en som ber spelarn
 - **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`. En plugin med behörigheten `live` har också en [liveinstans](live-instance.md), vars minne inte nollställs.
 - **WebAssembly.** Taket gäller varje instans linjära minne, som finns kvar mellan anrop och aldrig krymper. Pluginens anrop delar en instans, och en terrängplugin har upp till 16 till för sina världsgenereringssteg. Modulen kan inte växa sitt minne förbi taket: en Calx-plugin får panik, vilket är en krasch.
 
+En native plugin skriven i ett annat språk, som C eller Rust, har ingen av de här gränserna. Dess anrop körs i serverns eget minne: inget bränsle räknas, det finns inget minnestak och det som ett anrop allokerar frigörs inte när det returnerar eller misslyckas. Ett anrop som överskrider sin budget stoppas fortfarande vid nästa värdfunktion det anropar, men lämnar det som det hade öppnat eller låst som det var. Om det inte anropar någon körs det till sitt slut, så en loop som aldrig tar slut håller upp servern tills `crash-hang-seconds` startar om den. Installera en sådan plugin bara om du litar på den som gjort den, eller bygg den för WebAssembly, där gränserna gäller i alla språk.
+
 ## Krascher {#faults}
 
 Ett anrop kraschar när:

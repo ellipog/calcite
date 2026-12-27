@@ -1278,7 +1278,7 @@ Wszyscy, którzy mają zapisane dane na tym serwerze, niezależnie od tego, czy 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.35 | server | brak | `core` | odporne na zmiany wersji |
+| 514 | 1.37 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1292,7 +1292,7 @@ Jak daleko gracz jest z postępem, z uwzględnieniem tego, co przyznało i odebr
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.35 | server | brak | `core` | odporne na zmiany wersji |
+| 520 | 1.37 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1311,7 +1311,7 @@ Przyznaje graczowi jedno kryterium postępu lub je odbiera. Ostatnie brakujące 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.35 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 521 | 1.37 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1332,7 +1332,7 @@ Zmienia slot paska szybkiego dostępu trzymany przez gracza.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.35 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 534 | 1.37 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1351,7 +1351,7 @@ Jak długo gracz musi czekać, aby ponownie użyć grupy przedmiotów.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.35 | server | brak | `core` | odporne na zmiany wersji |
+| 535 | 1.37 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1370,7 +1370,7 @@ Ustawia, jak długo gracz musi czekać, aby ponownie użyć grupy przedmiotów.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.35 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 536 | 1.37 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1390,7 +1390,7 @@ Receptury w książce receptur gracza.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.35 | server | brak | `core` | odporne na zmiany wersji |
+| 546 | 1.37 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1408,7 +1408,7 @@ Dodaje receptury do książki receptur gracza lub je z niej usuwa. ID, którym n
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.35 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 547 | 1.37 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);

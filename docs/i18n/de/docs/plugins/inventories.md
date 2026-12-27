@@ -39,6 +39,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Das Plugin fordert die Berechtigungen `events` und `world_write` in `plugin.toml` an. Beide werden auf Anfrage gewährt.
 
+Ein Handler für eigene Nutzdaten im Spiel kann mit `crafting_transfer` vollständige Sätze in die offene Vanilla-Werkbank des Spielers legen. Der Server verwendet die vorhandenen Stapel des Spielers, ändert Inventar und Handwerksfeld gemeinsam und kann melden, ob er die Verschiebung ausgeführt hat.
+
 ## Spielerinventare {#player-inventories}
 
 Das Spielerinventar hat 41 Slots. Die Schnellzugriffsleiste belegt die Slots 0 bis 8, das übrige Hauptinventar die Slots 9 bis 35. Die Slots 36 bis 39 sind der Reihe nach für Füße, Beine, Brust und Kopf vorgesehen, Slot 40 für die Nebenhand. Das Handle von `player_inventory` gilt bis zum Ende des Aufrufs. Sobald der Handler zurückkehrt, übernimmt der Server die vorgemerkten Änderungen der Reihe nach. Liest du im selben Aufruf erneut aus dem Inventar, siehst du die Änderungen schon.

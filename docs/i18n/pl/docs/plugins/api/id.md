@@ -107,7 +107,7 @@ ID z rejestru, także te z paczek danych i wtyczek, lub ID jego tagów zgodnie z
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.35 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 524 | 1.37 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Wpisy tagu zgodnie z bieżącymi definicjami z paczek danych. Zwraca `not_found`
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.35 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 539 | 1.37 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ Wpis rejestru definiowanego przez paczki danych, np. zaklęcie, utwór muzyczny 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.35 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 549 | 1.37 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Wszystkie bloki z ich stanami i właściwościami stanów, do jednorazowego odcz
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.35 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 580 | 1.37 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ Właściwości każdego stanu bloku, niezależne od miejsca, do jednorazowego od
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.35 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 581 | 1.37 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

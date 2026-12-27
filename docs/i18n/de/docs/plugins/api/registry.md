@@ -50,7 +50,7 @@ Ergebnis: `u32`. Die erste Zustands-ID des Blocks. Die weiteren IDs folgen der R
 
 ## recipe_register
 
-Registriert beim Laden ein Rezept. Verwende das Präfix `minecraft:` mit `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` oder `smithing_trim`. Datenpakete haben Vorrang. Änderungen erfordern einen Serverneustart. Zulässig sind 256 Rezepte pro Plugin und 1024 insgesamt. Setze bei formgebundenen, formlosen und Transmutationsrezepten `player_only` auf true, um automatisches Herstellen und das Mischen von Farbstoffen zu überspringen. Prüfe die Spielerberechtigungen in `craft_item`. Der Standardwert ist false. Gib für eine Rüstungsverzierung ein benanntes Muster unter `pattern` statt `result` an. Der Server überspringt Rezepte mit fehlenden Mustern.
+Registriert beim Laden ein Rezept. Verwende das Präfix `minecraft:` mit `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` oder `smithing_trim`. Datenpakete haben Vorrang. Änderungen erfordern einen Serverneustart. Zulässig sind 256 Rezepte pro Plugin und 1024 insgesamt. Setze bei formgebundenen, formlosen und Transmutationsrezepten `player_only` auf true, um automatisches Herstellen und das Mischen von Farbstoffen zu überspringen. Prüfe die Spielerberechtigungen in `craft_item`. Der Standardwert ist false. Gib für eine Rüstungsverzierung ein benanntes Muster unter `pattern` statt `result` an. Der Server überspringt Rezepte mit fehlenden Mustern. Registriere das eigene Rezept mit seinem Beispiel `calcite:example` über `recipe_register` nach dem Serializer. Von Rezepten mit eigenem Serializer aus Datenpaketen bleibt nur der Typ erhalten, deshalb musst du Beispiele über diese API angeben.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -67,13 +67,50 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 Gibt bei Erfolg 0 zurück.
 
+## recipe_stream
+
+Kodiert die aktiven Rezepte für Clients mit Mods. Enthalten sind Rezepte aus geladenen Datenpaketen und Plugin-Deklarationen, die ein unterstützter Vanilla-Stream-Codec abbilden kann, auch solche mit `player_only`. Eigene Crafting-Serializer können in `calcite:example` ein geprüftes geformtes oder formloses Beispiel angeben. Zutaten mit Komponentenbedingungen und eigene Matcher ohne Beispiel fehlen. Bevor die Rezepte bereit sind, folgt `wrong_phase`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `serializers` | `str` | Die IDs der Serializer, die der Client unterstützt, mit Namensraum und durch Leerzeichen getrennt. Höchstens 32 KiB. |
+| `offset` | `u64` | Das erste zu lesende Byte. Jeder Aufruf liefert höchstens 1 MiB. Erhöhe den Wert um die Länge des Ergebnisses, bis es leer ist, und lass die anderen Argumente gleich. Lies alles in einem einzigen Aufruf deines Handlers, da sich die Rezepte dazwischen ändern können. |
+
+Ergebnis: `bytes`. Die Anzahl der Gruppen als VarInt. Jede Gruppe enthält die ID eines Serializers und die Anzahl der Rezepte als VarInt, danach für jedes Rezept seine ID und die Daten des Vanilla-Stream-Codecs.
+
+## recipe_holders_stream
+
+Kodiert die aktiven Rezepte als Vanilla-Rezepteinträge, mit den vorhandenen Rezepttypen. Eigene Crafting-Serializer können in `calcite:example` ein geprüftes geformtes oder formloses Beispiel angeben. Rezepte mit `player_only` sind enthalten. Zutaten mit Komponentenbedingungen und eigene Matcher ohne Beispiel fehlen. Bevor die Rezepte bereit sind, folgt `wrong_phase`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `offset` | `u64` | Das erste zu lesende Byte. Jeder Aufruf liefert höchstens 1 MiB. Erhöhe den Wert um die Länge des Ergebnisses, bis es leer ist, und lass die anderen Argumente gleich. Lies alles in einem einzigen Aufruf deines Handlers, da sich die Rezepte dazwischen ändern können. |
+
+Ergebnis: `bytes`. Die Anzahl der Rezepttypen als VarInt und ihre Registry-IDs als VarInt, danach die Anzahl der Rezepte als VarInt. Jedes Rezept besteht aus seiner ID, der Registry-ID des Serializers als VarInt und den Daten des Vanilla-Stream-Codecs.
+
 ## advancement_list
 
 Alle vorhandenen Fortschritte, auch solche, die nur Rezepte geben.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 518 | 1.35 | server | keine | `core` | versionsunabhängig |
+| 518 | 1.37 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -87,7 +124,7 @@ Was ein Fortschritt ist: wie er angezeigt wird, wo er in seinem Baum steht und w
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 519 | 1.35 | server | keine | `core` | versionsunabhängig |
+| 519 | 1.37 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -105,7 +142,7 @@ Fügt im laufenden Betrieb ein Rezept hinzu. Es bleibt bis zu `/reload`, einem N
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 540 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+| 540 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -124,7 +161,7 @@ Nimmt ein Rezept bis zu `/reload` oder einem Neustart weg, auch das eines Datenp
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 541 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+| 541 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -142,7 +179,7 @@ Stellt die Rezepte so wieder her, wie die Datenpakete sie haben, oder nimmt alle
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 542 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+| 542 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -160,7 +197,7 @@ Die ID jedes Rezepts, in der Reihenfolge, in der der Server sie abgleicht.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 543 | 1.35 | server | keine | `core` | versionsunabhängig |
+| 543 | 1.37 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -174,7 +211,7 @@ Ein Rezept, wie `recipe_add` es annimmt. `not_found`, wenn es das Rezept nicht g
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 544 | 1.35 | server | keine | `core` | versionsunabhängig |
+| 544 | 1.37 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +229,7 @@ Was ein Herstellungsraster ergäbe, ohne es herzustellen. Es gelten die Rezepte 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 545 | 1.35 | server | keine | `core` | versionsunabhängig |
+| 545 | 1.37 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -212,7 +249,7 @@ Fügt im laufenden Betrieb einen Fortschritt hinzu. Der Rest des Aufrufs kann ih
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 645 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+| 645 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -232,7 +269,7 @@ Entfernt einen Fortschritt aus dem, was die Welt für `advancement_load` behält
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 646 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+| 646 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -250,7 +287,7 @@ Fügt im laufenden Betrieb eine Mischung für Braustände hinzu. Sie verbraucht 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 700 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+| 700 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -269,7 +306,7 @@ Entfernt eine Mischung wieder. `not_found`, wenn es keine solche gibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 701 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+| 701 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -287,7 +324,7 @@ Entfernt alle von Plugins hinzugefügten Mischungen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 702 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+| 702 | 1.37 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
@@ -301,7 +338,7 @@ Legt eine Datei in ein eigenes Datenpaket des Plugins, das nach den Paketen der 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 703 | 1.35 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
+| 703 | 1.37 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
@@ -320,7 +357,7 @@ Liest vor dem Laden der Welt die JSON-Dateien in einem Ordner der geladenen Date
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 704 | 1.35 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
+| 704 | 1.37 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
