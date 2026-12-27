@@ -111,7 +111,7 @@ import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmIns
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
-import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
+import plugin.worldgen_selection.{Claim, Claimant, Kept, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
@@ -141,6 +141,7 @@ import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
+import storage.generators.{GeneratorPin, PinPart, PinnedDimension, compare_pins}
 import storage.pin.{Pin, pin_first, pin_read}
 import world.chunk.{BlockStates, Chunk}
 
@@ -220,6 +221,8 @@ pub struct Settings {
     pub stay_broken: bool = false
     pub game_time: i64 = 0
     pub recovered_data: Shared<Map<String, List<u8>>>? = none
+    /// Which plugins generate each dimension, as the world's folder has it (CAL-3447).
+    pub generators: List<PinnedDimension> = []
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
     pub probation: bool = false
@@ -446,6 +449,17 @@ pub enum Notice {
     /// The plugin made part of each new chunk of these dimensions, so no more are made there till
     /// the server restarts (CAL-3446).
     GenerationStopped(String, List<String>)
+    /// The plugin generated part of these dimensions' chunks with this version, and doesn't any more, or
+    /// less of them (CAL-3447).
+    GeneratorGone(String, String, List<String>)
+    /// Another plugin replaces what it generated of them: its ID and version, and the other's ID.
+    GeneratorReplaced(String, String, String, List<String>)
+    /// It generates them with another version than before: its ID, that one and the one it has now.
+    GeneratorChanged(String, String, String, List<String>)
+    /// It generates part of these dimensions' chunks from now on: its ID and version.
+    GeneratorAdded(String, String, List<String>)
+    /// The plugins that generate these dimensions' chunks run in another order than before.
+    GeneratorsReordered(List<String>)
     /// The yes of a permissions provider without `session_op` to one of Minecraft's commands didn't count, as
     /// `require-trusted-plugins` is on (D2683): its ID and the command's node. Once per plugin.
     GivenInVain(String, String)
@@ -5072,12 +5086,141 @@ impl PluginHost {
     }
 
     fn select_worldgen(mut self) {
+        self.keep_makers()
         let valid = match provider_override(self.settings.dir, "worldgen") {
             ok(some(value)) => self.generation_policy.configure(value),
             ok(none) => true,
             err(_) => false,
         }
         self.resolve_worldgen(valid)
+    }
+
+    // Has each stage's replacement in chunks the world has go on before another plugin's.
+    fn keep_makers(mut self) {
+        var kept = Kept()
+        for one in self.settings.generators {
+            for pin in one.pins {
+                let PinPart.Stage(stage) = pin.kind else continue
+                if not pin.wrap { kept.keep(stage, one.dimension, pin.plugin) }
+            }
+        }
+        self.generation_policy.kept = some(Shared(kept))
+    }
+
+    // The same of each feature type in the dimension `key`.
+    fn kept_types(self, key: String) -> Shared<Kept>? {
+        var kept = Kept()
+        for one in self.settings.generators {
+            if one.dimension != key { continue }
+            for pin in one.pins {
+                let PinPart.Feature(kind) = pin.kind else continue
+                kept.keep(WORLDGEN_STAGE_FEATURES, kind, pin.plugin)
+            }
+        }
+        return some(Shared(kept))
+    }
+
+    // The version its manifest gives, with what `Version` leaves out of it.
+    fn version_of(self, i: usize) -> String {
+        let text = self.plugins[i].manifest.version_text.copy()
+        return if text.is_empty() { "{self.plugins[i].manifest.version}" } else { text }
+    }
+
+    // What makes part of each new chunk of the dimension `key`, in the order they run: for each stage,
+    // then for each feature type, by the same choice as `terrain_hook` and `feature_hook`.
+    fn makers(self, key: String) -> List<GeneratorPin> {
+        var out = List<GeneratorPin>()
+        let enabled = self.worldgen_enabled()
+        for stage in 0u32..WORLDGEN_LOCATE {
+            if WORLDGEN_CHUNK_STAGES & (1u32 << stage) == 0 { continue }
+            var policy = Selection()
+            var chain = List<usize>()
+            if self.has_explicit_stage(stage) {
+                policy = self.generation_policy.for_stage(stage, self.stage_claims)
+                for (i, _) in policy.op_chain(key.copy(), 0, enabled) { chain.push(i) }
+            } else if stage == WORLDGEN_STAGE_TERRAIN {
+                policy = self.generation_policy.copy()
+                if let i = policy.maker(key.copy()) { if enabled.contains(i) { chain.push(i) } }
+            }
+            for i in chain {
+                let (target, wrap) = policy.claimed(i, key.copy()) else continue
+                out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: self.version_of(i), target: target, kind: PinPart.Stage(stage), wrap: wrap })
+            }
+        }
+        var types = Selection { kept: self.kept_types(key), stage: WORLDGEN_STAGE_FEATURES }
+        var kinds = List<String>()
+        var all = Set<usize>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or p.features.is_empty() { continue }
+            all.insert(i)
+            types.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.features.copy() })
+            for (kind, _) in p.features { if not kinds.contains(kind.copy()) { kinds.push(kind.copy()) } }
+        }
+        kinds.sort()
+        for kind in kinds {
+            let chain = types.op_chain(kind.copy(), 0, all)
+            if chain.is_empty() { continue }
+            let i = chain[0].0
+            out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: self.version_of(i), target: kind.copy(), kind: PinPart.Feature(kind.copy()) })
+        }
+        return out
+    }
+
+    /// Takes down what generates each dimension of `keys`, before any of its chunks are generated, and
+    /// says how that differs from what did. Whether `settings.generators` has to be saved again: not
+    /// where nothing changed, and never for a world no plugin generates in.
+    pub fn pin_generators(mut self, keys: List<String>) -> bool {
+        var gone = List<(String, String, List<String>)>()
+        var replaced = List<(String, String, String, List<String>)>()
+        var changed = List<(String, String, String, List<String>)>()
+        var added = List<(String, String, List<String>)>()
+        var reordered = List<String>()
+        var save = false
+        for key in keys {
+            // Nothing's generated there, or won't be once it opens, as a plugin that would is disabled.
+            // What was pinned is still, and the next plugin's claim isn't pinned in its place.
+            if self.generation_stopped(key) or not self.lost_makers(key).is_empty() { continue }
+            let at = self.settings.generators.position(|one| one.dimension == key)
+            let now = self.makers(key)
+            if at == none and now.is_empty() { continue }
+            let found = compare_pins(if let i = at { self.settings.generators[i].pins.copy() } else { [] }, now)
+            for (id, version) in found.gone {
+                if let i = gone.position(|g| g.0 == id and g.1 == version) { gone[i].2.push(key.copy()) } else { gone.push((id.copy(), version.copy(), [key.copy()])) }
+            }
+            for (id, version, by) in found.replaced {
+                if let i = replaced.position(|r| r.0 == id and r.1 == version and r.2 == by) { replaced[i].3.push(key.copy()) } else { replaced.push((id.copy(), version.copy(), by.copy(), [key.copy()])) }
+            }
+            for (id, was, version) in found.changed {
+                if let i = changed.position(|c| c.0 == id and c.1 == was) { changed[i].3.push(key.copy()) } else { changed.push((id.copy(), was.copy(), version.copy(), [key.copy()])) }
+            }
+            for (id, version) in found.added {
+                if let i = added.position(|a| a.0 == id) { added[i].2.push(key.copy()) } else { added.push((id.copy(), version.copy(), [key.copy()])) }
+            }
+            if found.reordered { reordered.push(key.copy()) }
+            if not found.save { continue }
+            save = true
+            if let i = at { self.settings.generators[i].pins = found.pins.copy() } else { self.settings.generators.push(PinnedDimension { dimension: key.copy(), pins: found.pins.copy() }) }
+        }
+        for (id, version, dims) in gone { self.notices.push(Notice.GeneratorGone(id.copy(), version.copy(), dims.copy())) }
+        for (id, version, by, dims) in replaced { self.notices.push(Notice.GeneratorReplaced(id.copy(), version.copy(), by.copy(), dims.copy())) }
+        for (id, was, version, dims) in changed { self.notices.push(Notice.GeneratorChanged(id.copy(), was.copy(), version.copy(), dims.copy())) }
+        for (id, version, dims) in added { self.notices.push(Notice.GeneratorAdded(id.copy(), version.copy(), dims.copy())) }
+        if not reordered.is_empty() { self.notices.push(Notice.GeneratorsReordered(reordered)) }
+        if save {
+            self.keep_makers()
+            _ = self.generation_policy.resolve()
+        }
+        return save
+    }
+
+    /// Forgets what generated the dimension `key`, which is deleted with its chunks. Whether anything
+    /// was pinned there.
+    pub fn unpin_generators(mut self, key: String) -> bool {
+        let at = self.settings.generators.position(|one| one.dimension == key) else return false
+        _ = self.settings.generators.remove(at)
+        self.keep_makers()
+        _ = self.generation_policy.resolve()
+        return true
     }
 
     fn resolve_worldgen(mut self, valid: bool) {
@@ -5089,6 +5232,8 @@ impl PluginHost {
             var keys = Set<String>()
             keys.insert("*")
             for (_, name) in self.dimensions { keys.insert(name.copy()) }
+            // The dimensions aren't known yet as the plugins load, but for those with something kept.
+            for one in self.settings.generators { keys.insert(one.dimension.copy()) }
             for (_, _, entry) in self.stage_claims { keys.insert(entry.target.copy()) }
             for legacy in self.generation_policy.claims {
                 for (key, _) in legacy.targets { keys.insert(key.copy()) }
@@ -5898,7 +6043,7 @@ impl PluginHost {
     /// (CAL-2676). A replay places them again, as it makes the rest of its chunks again.
     pub fn feature_hook(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> Shared<FeatureHook>? {
         if world >= worlds or world >= self.dimensions.len() or type_id < 0 or self.unload_prepared { return none }
-        var selection = Selection()
+        var selection = Selection { kept: self.kept_types(self.dimensions[world].1), stage: WORLDGEN_STAGE_FEATURES }
         var kinds = List<String>()
         for (i, p) in self.plugins.enumerate() {
             if not p.enabled or p.features.is_empty() { continue }
@@ -5986,7 +6131,7 @@ impl PluginHost {
     fn lost_makers(self, key: String) -> List<usize> {
         var out = List<usize>()
         var all = Set<usize>()
-        var types = Selection()
+        var types = Selection { kept: self.kept_types(key), stage: WORLDGEN_STAGE_FEATURES }
         var kinds = List<String>()
         var lost_type = false
         for (i, p) in self.plugins.enumerate() {

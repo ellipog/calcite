@@ -99,7 +99,7 @@ import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater
 import server.i18n.{log_sleep_pages, log_sleep_ports, log_sleep_unsupported}
 import server.sleep.{EmptyClock}
 import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
-import server.i18n.{log_anti_seed_cracker, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
+import server.i18n.{log_anti_seed_cracker, log_generators_not_saved, log_generators_unusable, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
 import plugin.manifest.{id_problem}
 import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
@@ -160,6 +160,7 @@ import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{CrashKeeper, Running}
 import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
+import storage.generators.{GENERATORS_FILE, PinnedDimension, parse_generators, read_generators}
 import storage.filefix.{UpgradeNote, fix_world, is_current, needs_file_fixing}
 import storage.older_dimensions.{tell_older_dimensions}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
@@ -1675,6 +1676,14 @@ fn worldgen_secret(folder: WorldFolder?, link: mut Link, out: mut Log, loc: Loca
     return some(secret)
 }
 
+// Which plugins generate the world, as its folder has it, or in a replay as the recording read it.
+fn world_generators(folder: WorldFolder?, link: mut Link) -> List<PinnedDimension> ! String {
+    var live: List<u8>? = none
+    if let f = folder { live = try read_generators(f.path) }
+    let bytes = link.generators_file(live) else return []
+    return try parse_generators(bytes)
+}
+
 // What the world saved of its random sequences, `data/minecraft/random_sequences.dat`, which
 // vanilla reads first, as the server's made, or fresh ones (CAL-153); then of its weather, clocks
 // and borders (CAL-105): `data/minecraft/weather.dat`,
@@ -2781,9 +2790,20 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if not config.local_identity_provider.is_empty() and local_identity.is_empty() {
         out.write("ServerMain", Level.Warn, log_local_identity_inactive(Locale.En, config.local_identity_provider.copy()), Look.Words(log_local_identity_inactive(server_locale, config.local_identity_provider.copy())))
     }
+    // Which plugins generated the world so far, which decides whose claims go on (CAL-3447).
+    let generators = match world_generators(folder, mut link) {
+        ok(all) => all,
+        err(why) => {
+            // A hot restart's old server runs on, told why.
+            if let a = adoption.take() { a.give_up(log_generators_unusable(Locale.En, GENERATORS_FILE, why.copy())) }
+            say(mut out, Level.Error, log_generators_unusable(Locale.En, GENERATORS_FILE, why.copy()), Look.Words(log_generators_unusable(server_locale, GENERATORS_FILE, why)))
+            return
+        },
+    }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
     var plugins = if (prewarming and not warming_plugins) or plugins_held {
         var host = PluginHost.empty()
+        host.settings.generators = generators
         if not plugins_held {
             host.settings.wasm = some(WasmConfig { pinned: some(wasmtime.copy()) })
         }
@@ -2808,6 +2828,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         // them (CAL-1689).
         plugin_config.terrain_inputs = replaying != none or config.record_inputs
         if let level = level_data { plugin_config.game_time = level.time }
+        plugin_config.generators = generators
         if pinned != none {
             plugin_config.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
         }
@@ -3482,6 +3503,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     }
     network.set_world_gen(gen_settings.write(), gen_settings.structures)
     network.set_pregen(pregen_tasks)
+    // Which plugins generate the world is saved before any chunk of it is (CAL-3447).
+    if let err(why) = network.pin_generators(if let f = folder { some(f.path.copy()) } else { none }) {
+        if let a = adoption.take() { a.give_up(log_generators_not_saved(Locale.En, GENERATORS_FILE, why.copy())) }
+        say(mut out, Level.Error, log_generators_not_saved(Locale.En, GENERATORS_FILE, why.copy()), Look.Words(log_generators_not_saved(server_locale, GENERATORS_FILE, why)))
+        return
+    }
     // Then what's saved is written on the saver's thread. A replay has no folder, and saves
     // nothing.
     if let f = folder {

@@ -54,6 +54,8 @@ Calls run on several worker threads at once, so the provider must not keep state
 
 Once the plugin is disabled, no new chunks are generated in the dimensions it generates in until the server restarts with a plugin that works. Neither the next claim nor vanilla takes over, as their chunks wouldn't fit the rest of the world. Chunks that are already saved still load.
 
+The world keeps which plugins generate each of its dimensions, with their versions and the order they run in, in `data/calcite/generators.dat` in its folder. The server saves it before it generates the first chunk and compares it at each start. It warns when a plugin is gone, generates less than before, has another version or runs in another order, as new chunks may not match the saved ones then. A plugin that's new to the world is added. If it would replace one that already generated part of the world, the old one goes on, whatever their priorities. To switch, pin the new one in `plugins/overrides.toml`. If the file is damaged, the server doesn't start until you put back a copy or remove it. A world no plugin generates in has no such file.
+
 [Maps of worlds and generators](../guide/maps.md) shows how to draw what a generator makes without a server, and how to check that it makes the same chunks every time.
 
 ## Worker cache

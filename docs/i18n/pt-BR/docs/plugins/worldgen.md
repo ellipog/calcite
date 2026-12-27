@@ -54,6 +54,8 @@ As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o proved
 
 Depois que o plugin é desativado, nenhum chunk novo é gerado nas dimensões em que ele gera até o servidor reiniciar com um plugin que funcione. Nem a próxima reivindicação nem o vanilla assume, porque os chunks deles não combinariam com o resto do mundo. Os chunks já salvos continuam carregando.
 
+O mundo guarda em `data/calcite/generators.dat`, na pasta dele, quais plugins geram cada uma das dimensões, com as versões e a ordem em que são executados. O servidor salva o arquivo antes de gerar o primeiro chunk e o compara a cada início. Ele avisa quando um plugin sumiu, gera menos do que antes, tem outra versão ou é executado em outra ordem, porque aí os chunks novos podem não combinar com os salvos. Um plugin novo para o mundo é adicionado. Se ele fosse substituir um que já gerou parte do mundo, o antigo continua, sejam quais forem as prioridades. Para trocar, fixe o novo em `plugins/overrides.toml`. Se o arquivo estiver danificado, o servidor não inicia até você restaurar uma cópia ou apagá-lo. Um mundo em que nenhum plugin gera não tem esse arquivo.
+
 [Mapas de mundos e geradores](../guide/maps.md) mostra como desenhar sem um servidor o que um gerador cria e como conferir se ele cria os mesmos chunks todas as vezes.
 
 ## Cache do worker {#worker-cache}
