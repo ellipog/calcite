@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Standardmäßig erhält das Plugin alle angeforderten Berechtigungen, die der Betreiber nicht unter `deny` in `plugins/capabilities.toml` aufgeführt hat.
 
-Ist `require-trusted-plugins=true` in `calcite.properties` gesetzt, erhält ein Plugin nur 9 der 33 Berechtigungen auf Anfrage, darunter `files`. Die übrigen 24, etwa `providers`, `console` oder `net_http`, muss der Betreiber zusätzlich in `plugins/capabilities.toml` erteilen.
+Ist `require-trusted-plugins=true` in `calcite.properties` gesetzt, erhält ein Plugin nur 9 der 35 Berechtigungen auf Anfrage, darunter `files`. Die übrigen 26, etwa `providers`, `console` oder `net_http`, muss der Betreiber zusätzlich in `plugins/capabilities.toml` erteilen.
 
 ```toml
 [plugins.notes]

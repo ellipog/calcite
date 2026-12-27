@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Domyślnie wtyczka otrzymuje wszystkie uprawnienia, o które prosi, z wyjątkiem tych, które operator wymienił w sekcji `deny` w pliku `plugins/capabilities.toml`.
 
-Po ustawieniu `require-trusted-plugins=true` w pliku `calcite.properties` wtyczka otrzymuje na żądanie tylko 9 z 33 uprawnień, w tym `files`. Pozostałe 24, takie jak `providers`, `console` czy `net_http`, operator musi dodatkowo przyznać w pliku `plugins/capabilities.toml`.
+Po ustawieniu `require-trusted-plugins=true` w pliku `calcite.properties` wtyczka otrzymuje na żądanie tylko 9 z 35 uprawnień, w tym `files`. Pozostałe 26, takie jak `providers`, `console` czy `net_http`, operator musi dodatkowo przyznać w pliku `plugins/capabilities.toml`.
 
 ```toml
 [plugins.notes]

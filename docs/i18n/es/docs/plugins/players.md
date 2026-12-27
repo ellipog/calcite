@@ -104,7 +104,6 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 
 Un teletransporte dispara `"player_teleport"` con su `cause`: un comando, una perla de ender, una fruta coral, un portal o un plugin.
 
-
 ## Jugadores sin cliente {#players-without-a-client}
 
 `player_add(world, uuid, name, with)` crea un jugador con el que nadie juega, para un plugin con `whole_world` y `world_write`. `with` es un compound NBT: `at`, su lugar como tres doubles, y si los tiene `yaw`, `pitch`, `textures` y `signature` de la skin, `options`, un compound con lo que recibe la acción de ese nombre, y `address` y `port`, de donde `get_client` dirá después que viene.
@@ -129,7 +128,6 @@ pub fn tick_them(ctx: ServerCtx) ! AbiError {
 En ese tick caen, nadan y reciben empujones. Con `forward` caminan. `click` les hace usar, golpear y cavar, `options` fija lo que un cliente diría de sí mismo, como su distancia de visión, y `leave` hace que se vayan. La [guía de entidades](entities.md#acts) dice lo que recibe cada una. No reciben daño por caída a menos que tu plugin se lo haga, y nunca disparan `"player_move"` ni `"player_slot_change"`, porque esos vienen de un cliente.
 
 Se van cuando tu plugin se desactiva o se recarga, y antes de un reinicio en caliente. Puede haber 1000 a la vez.
-
 
 ## Bloqueos de jugadores {#player-bans}
 
@@ -191,33 +189,6 @@ Funcionan en una región o en la instancia global, con cualquier jugador conecta
 
 `session_op` se concede cuando el manifiesto la pide, salvo que el operador la deniegue. Con `require-trusted-plugins=true` necesita un `grant` en `plugins/capabilities.toml`, incluso para un plugin que está en `trusted-plugins`. Consulta [capacidades](capabilities-and-budgets.md#capabilities).
 
-## El marcador, las listas y los ajustes {#the-scoreboard-the-lists-and-the-settings}
-
-Necesitan un manifiesto con la API 1.31. Lo que cambian se cambia cuando termina la llamada, y las lecturas no lo tienen hasta entonces. Los cambios son para la instancia global, y `access_read` y `server_settings` funcionan también en una región.
-
-| Llamada | Qué hace | Errores posibles |
-| --- | --- | --- |
-| `scoreboard_read()` | El marcador del mundo como el NBT que guarda el juego: `Objectives`, `PlayerScores`, `DisplaySlots` y `Teams`. Solo para un plugin con `whole_world`. | `wrong_phase` para los demás. |
-| `scoreboard_change(changes)` | Hace una lista de cambios en orden, sin decir nada en el chat. Cada uno es un compuesto con un `op` de la tabla de abajo. Necesita `world_write`. | `bad_layout` si no es una lista de compuestos. |
-| `access_read(list)` | Los operadores, la lista blanca, los bloqueos de jugadores o los de IP, según `AccessList`. Necesita `moderation`. | `bad_argument` para otra lista. |
-| `access_change(list, entry, add)` | Añade una entrada, sobre la que haya, o la quita, y guarda la lista. `uuid`, o `ip`, dice de quién es. No se avisa ni se desconecta a nadie. Necesita `moderation`. | `bad_argument` sin un `uuid` o `ip` válido. |
-| `server_settings()` | Los ajustes con los que funciona el servidor ahora, por sus nombres en `server.properties`. | |
-| `server_set_setting(name, value)` | Cambia un ajuste y lo escribe en `server.properties`. Necesita `console`. | `not_found` para uno que necesita reiniciar. `bad_argument` para un valor que no puede tener. |
-
-Lo que no está en un cambio se queda como está, y un objetivo o un equipo que no existe se crea. Un compuesto vacío quita un `format` o el `display_name` de una puntuación.
-
-| `op` | Campos |
-| --- | --- |
-| `objective` | `name`, `criteria` para uno nuevo, `display_name`, `hearts`, `auto_update`, `format` |
-| `remove_objective` | `name` |
-| `display` | `slot`, como `sidebar`, y `objective`, vacío para no mostrar ninguno |
-| `score` | `holder`, `objective`, `value`, `display_name`, `format`, y `locked` 0 para desbloquear un trigger |
-| `reset` | `holder`, y `objective`, vacío para todos |
-| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` de 0 a 15 o -1 para ninguno, `friendly_fire`, `see_friendly_invisibles`, y `name_tags`, `death_messages` y `collision` como los numera el juego, 0 para siempre y 1 para nunca |
-| `remove_team` | `name` |
-| `join` | `holder`, y el `name` del equipo |
-| `leave` | `holder` |
-
 Un prefijo y un sufijo duran hasta que se quitan, el jugador se va o el plugin se desactiva, y se conservan al recargar el plugin. Un reinicio en caliente también los quita, y `"player_join"` no se dispara después de uno. Así que pon ambos cuando un jugador entra, en `"hot_restart_adopt"` y cada vez que cambie su rango. Poner lo que ya está no envía nada.
 
 ```calx
@@ -260,6 +231,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## El marcador, las listas y los ajustes {#the-scoreboard-the-lists-and-the-settings}
+
+Necesitan un manifiesto con la API 1.31. Lo que cambian se cambia cuando termina la llamada, y las lecturas no lo tienen hasta entonces. Los cambios son para la instancia global, y `access_read` y `server_settings` funcionan también en una región.
+
+| Llamada | Qué hace | Errores posibles |
+| --- | --- | --- |
+| `scoreboard_read()` | El marcador del mundo como el NBT que guarda el juego: `Objectives`, `PlayerScores`, `DisplaySlots` y `Teams`. Solo para un plugin con `whole_world`. | `wrong_phase` para los demás. |
+| `scoreboard_change(changes)` | Hace una lista de cambios en orden, sin decir nada en el chat. Cada uno es un compuesto con un `op` de la tabla de abajo. Necesita `world_write`. | `bad_layout` si no es una lista de compuestos. |
+| `access_read(list)` | Los operadores, la lista blanca, los bloqueos de jugadores o los de IP, según `AccessList`. Necesita `moderation`. | `bad_argument` para otra lista. |
+| `access_change(list, entry, add)` | Añade una entrada, sobre la que haya, o la quita, y guarda la lista. `uuid`, o `ip`, dice de quién es. No se avisa ni se desconecta a nadie. Necesita `moderation`. | `bad_argument` sin un `uuid` o `ip` válido. |
+| `server_settings()` | Los ajustes con los que funciona el servidor ahora, por sus nombres en `server.properties`. | |
+| `server_set_setting(name, value)` | Cambia un ajuste y lo escribe en `server.properties`. Necesita `console`. | `not_found` para uno que necesita reiniciar. `bad_argument` para un valor que no puede tener. |
+
+Lo que no está en un cambio se queda como está, y un objetivo o un equipo que no existe se crea. Un compuesto vacío quita un `format` o el `display_name` de una puntuación.
+
+| `op` | Campos |
+| --- | --- |
+| `objective` | `name`, `criteria` para uno nuevo, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, como `sidebar`, y `objective`, vacío para no mostrar ninguno |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, y `locked` 0 para desbloquear un trigger |
+| `reset` | `holder`, y `objective`, vacío para todos |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` de 0 a 15 o -1 para ninguno, `friendly_fire`, `see_friendly_invisibles`, y `name_tags`, `death_messages` y `collision` como los numera el juego, 0 para siempre y 1 para nunca |
+| `remove_team` | `name` |
+| `join` | `holder`, y el `name` del equipo |
+| `leave` | `holder` |
 
 ## Títulos, alimento y libros {#titles-food-and-books}
 

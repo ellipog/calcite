@@ -70,6 +70,9 @@ Uchwyt gracza, który był już kiedyś na serwerze, ale teraz nie jest połącz
 | `player_abilities(player)` | Struktura `Abilities` z polem `flags` (1 – niewrażliwość na obrażenia, 2 – lot, 4 – możliwość latania, 8 – tryb kreatywny z natychmiastowym niszczeniem bloków i bez zużywania przedmiotów) oraz polami `fly_speed` i `walk_speed`. | `out_of_region`, `stale_handle`. |
 | `player_experience(player)` | Struktura `ExperienceStatus` ze stanem z początku wywołania funkcji zwrotnej. Zawiera zatwierdzony poziom `level`, stopień wypełnienia paska `progress` i zapisaną sumę punktów `total` (`XpTotal`). Nie uwzględnia oczekujących zmian z `player_give_experience`. | `wrong_phase`, jeśli migawka jest niedostępna. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Czy gracz zdobył dany postęp, np. `minecraft:story/root`. Funkcja zwraca `false` tylko dla znanego postępu, którego gracz jeszcze nie zdobył. | `bad_argument` dla nieprawidłowego identyfikatora, `not_found` dla nieznanego postępu. `wrong_phase`, jeśli migawka jest niedostępna. `out_of_region`, `stale_handle`. |
+| `advancement_list()`, `advancement_read(id)` | ID wszystkich postępów oraz dane jednego z nich: nazwa, kryteria i wymagania, miejsce w drzewie i sposób wyświetlania. Zakres serwera z `whole_world`. | `not_found` dla nieistniejącego postępu, `wrong_phase` w każdym innym zakresie. |
+| `advancement_load(id, json, keep)`, `advancement_remove(id)` | Dodawanie postępu podczas działania serwera i usuwanie go z tego, co zachowuje świat. Jest dostępny od razu, więc jedno wywołanie może go dodać, przyznać i znów usunąć, a gracz zobaczy powiadomienie. Znika po `/reload` lub ponownym uruchomieniu, chyba że `keep` zachowało go w świecie. Zakres serwera z `whole_world` i `world_write`. | `conflict`, jeśli ID jest zajęte, `bad_argument`, jeśli nie jest to postęp, `wrong_phase` w każdym innym zakresie. |
+| `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | Jak daleko gracz jest z postępem i kiedy spełnił każde kryterium, a także przyznanie lub odebranie kryterium. Zakres serwera z `whole_world`. | `not_found` dla nieistniejącego postępu, `stale_handle`, `wrong_phase` w każdym innym zakresie. |
 | `player_entity(player)` | Uchwyt `Entity` bytu gracza, który można przekazać do `entity_snapshot`. Traci ważność po odrodzeniu gracza, zmianie świata lub opuszczeniu serwera. | `unsupported`, jeśli byt gracza jeszcze nie istnieje. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | Ekwipunek gracza dostępny na czas tego wywołania. Zobacz [Ekwipunki](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | Indeks slotu wybranego na pasku szybkiego dostępu, od `0` do `8`. Numeracja odpowiada slotom paska w `player_inventory`. | `out_of_region`, `stale_handle`. |
@@ -92,7 +95,7 @@ Uchwyt gracza, który był już kiedyś na serwerze, ale teraz nie jest połącz
 | `player_show_experience(player, level, progress)` | Wyświetla inny poziom i stan paska tylko w kliencie danego gracza, np. na potrzeby odliczania. Nie zmienia doświadczenia gracza. Efekt utrzymuje się do następnego wysłania rzeczywistego stanu doświadczenia. Aby go przywrócić wcześniej, wyświetl wartości odczytane przez `player_experience`. | `bad_argument`, jeśli poziom jest ujemny lub stopień wypełnienia paska wykracza poza zakres od 0 do 1. |
 | `player_merchant_reset(player)` | Losuje nowe oferty osadnika, z którym gracz właśnie handluje, i wyświetla je wraz z cenami. Stosuje te same zasady co podstawowa wersja gry przy losowaniu pierwszych ofert dla danego zawodu i poziomu osadnika. Zmiana następuje po zakończeniu wywołania, o ile okno jest nadal otwarte. Wymaga `world_write`. Wtyczka decyduje, którym osadnikom można zmienić oferty, więc najpierw sprawdź wynik `player_merchant`. | `not_found`, jeśli gracz nie ma otwartego okna handlu. `bad_argument`, jeśli handluje z wędrownym handlarzem. |
 | `player_set_abilities(player, abilities)` | Zmienia zdolności gracza i wysyła je do klienta. Wymaga `player_admin`. | `bad_argument`, jeśli wartość flag przekracza 15, włączono lot bez zezwolenia na latanie lub prędkość wykracza poza zakres od 0 do 1. |
-| `player_kick(player, reason)` | Rozłącza gracza i podaje powód. | `unsupported`. |
+| `player_kick(player, reason)` | Rozłącza gracza i podaje powód, tak jak `/kick`. Po zakończeniu wywołania następuje `"player_kick"`, w którym można zmienić powód lub zatrzymać gracza. | `denied` w funkcji obsługi tego zdarzenia. |
 | `player_transfer(player, server, port)` | Przenosi gracza na inny serwer, tak jak `/transfer`. Żądanie trafia do kolejki. Po zakończeniu procedury obsługi lub funkcji zwrotnej, która je zgłosiła, serwer wywołuje zdarzenie `"player_transfer"` tak jak przy `/transfer`. Anulowanie zdarzenia zatrzymuje przenoszenie. Wtyczka może sprawdzić wynik we własnej funkcji obsługi `"player_transfer"`. Wymaga `player_admin`. | `bad_argument`, jeśli `server` jest pusty lub zajmuje ponad 32767 bajtów albo numer portu wykracza poza zakres od 1 do 65535. `denied` podczas obsługi `"player_transfer"`. `stale_handle`, jeśli gracz opuszcza serwer. |
 | `player_connection(player)` | Zwraca połączenie gracza na potrzeby [własnych danych i surowych pakietów](raw-packets.md). Podczas obsługi `player_login` i `configuration_start` działa także dla gracza, którego dotyczy zdarzenie, choć nie dołączył on jeszcze do gry. | `stale_handle`, jeśli gracz nie jest połączony lub opuszcza serwer. |
 | `connection_player(connection)` | Wykonuje odwrotną operację w wątku sieciowym. Zwraca gracza korzystającego z połączenia, którego dotyczy bieżące wywołanie, np. nadawcę własnych danych. | `wrong_phase` poza wywołaniem sieciowym lub zanim połączenie przejdzie do fazy gry. |
@@ -100,8 +103,6 @@ Uchwyt gracza, który był już kiedyś na serwerze, ale teraz nie jest połącz
 Do obliczania poziomów i punktów doświadczenia służy moduł `calcite.experience`. Funkcja `spendable(xp)` zwraca liczbę punktów, które gracz może wydać, `to_reach(level)` liczbę punktów potrzebnych do osiągnięcia danego poziomu, a `needed(level)` liczbę punktów potrzebnych do przejścia z danego poziomu na następny. Funkcja `from_points(points)` zwraca strukturę `ExperienceStatus` odpowiadającą podanej liczbie punktów. Funkcja `spend(ctx, player, points)` pobiera punkty tylko wtedy, gdy gracz ma ich wystarczająco dużo, i zwraca informację, czy się to udało. Używaj jej tylko raz na gracza w ramach jednego wywołania wtyczki, bo nie widzi jeszcze zmian oczekujących w kolejce. Funkcja `drop_points(ctx, world, at, points)` tworzy we wskazanym miejscu kule doświadczenia o podanej łącznej wartości.
 
 Teleportacja wywołuje zdarzenie `"player_teleport"`. Pole `cause` wskazuje jej przyczynę. Może to być polecenie, enderperła, owoc refrenusu, portal lub wtyczka.
-
-Host jeszcze nie obsługuje: `player_kick`. Funkcja zwraca `unsupported`.
 
 ## Blokowanie graczy {#player-bans}
 
@@ -205,6 +206,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Wtyczka otrzymuje uprawnienie `session_op`, jeśli poprosi o nie w manifeście, chyba że operator jej go odmówi. Przy ustawieniu `require-trusted-plugins=true` wymagany jest wpis `grant` w pliku `plugins/capabilities.toml`, nawet jeśli wtyczka jest na liście `trusted-plugins`. Więcej informacji znajdziesz w sekcji [Uprawnienia](capabilities-and-budgets.md#capabilities).
+
+## Tablica wyników, listy i ustawienia {#the-scoreboard-the-lists-and-the-settings}
+
+Wymagają one manifestu z API 1.31. Zmiany następują po powrocie z wywołania, a odczyty nie pokazują ich wcześniej. Zmieniać może tylko instancja globalna, a `access_read` i `server_settings` działają też w regionie.
+
+| Wywołanie | Działanie | Błędy |
+| --- | --- | --- |
+| `scoreboard_read()` | Tablica wyników świata jako NBT zapisywane przez grę: `Objectives`, `PlayerScores`, `DisplaySlots` i `Teams`. Tylko dla wtyczki z `whole_world`. | `wrong_phase` dla innych. |
+| `scoreboard_change(changes)` | Wykonuje kolejno listę zmian, bez komunikatów na czacie. Każda to złożony tag z `op` z poniższej tabeli. Wymaga `world_write`. | `bad_layout` dla wszystkiego poza listą złożonych tagów. |
+| `access_read(list)` | Operatorzy, biała lista, zablokowani gracze lub zablokowane adresy IP, według `AccessList`. Wymaga `moderation`. | `bad_argument` dla innej listy. |
+| `access_change(list, entry, add)` | Dodaje wpis, także w miejsce istniejącego, lub go usuwa i zapisuje listę. `uuid` lub `ip` określa, kogo dotyczy. Nikt nie jest powiadamiany ani rozłączany. Wymaga `moderation`. | `bad_argument` bez poprawnego `uuid` lub `ip`. |
+| `server_settings()` | Ustawienia, z którymi serwer teraz działa, według nazw w `server.properties`. | |
+| `server_set_setting(name, value)` | Zmienia ustawienie i zapisuje je w `server.properties`. Wymaga `console`. | `not_found` dla ustawienia wymagającego ponownego uruchomienia. `bad_argument` dla niedozwolonej wartości. |
+
+To, czego nie ma w zmianie, pozostaje bez zmian, a nieistniejący cel lub drużyna zostaje utworzona. Pusty złożony tag usuwa `format` lub `display_name` wyniku.
+
+| `op` | Pola |
+| --- | --- |
+| `objective` | `name`, `criteria` dla nowego, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, np. `sidebar`, i `objective`, puste, aby nie pokazywać żadnego |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format` i `locked`, 0, aby odblokować wyzwalacz |
+| `reset` | `holder` i `objective`, puste dla wszystkich |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` od 0 do 15 lub -1 dla żadnego, `friendly_fire`, `see_friendly_invisibles` oraz `name_tags`, `death_messages` i `collision` z numerami używanymi przez grę, 0 dla zawsze i 1 dla nigdy |
+| `remove_team` | `name` |
+| `join` | `holder` i `name` drużyny |
+| `leave` | `holder` |
 
 ## Tytuły, jedzenie i książki {#titles-food-and-books}
 

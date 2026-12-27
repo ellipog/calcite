@@ -840,7 +840,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"loot_generate"`、`"crafter_craft"`、`"block_cook"`、`"block_destroy"`、`"block_ring"` は、何かが起こる前に、ブロックのリージョンでティックの予算を使って実行されます。`"block_destroy"` はひとりでに、またはコマンドで壊れるブロックのもので、プレイヤーが掘ったときは `"block_break"` が発火します。`"map_ready"` と `"map_wanted"` はティックの最後にグローバルインスタンスで実行されます。`"map_wanted"` は、プラグインが `map_change` で自分で描くと伝えた地図についてだけ発火します。
 
-`"anvil_damage"`、`"beacon_change"`、`"beacon_effect"`、`"block_break_block"`、`"block_hears"`、`"block_loot"`、`"block_shear"`、`"dispenser_shear"`、`"egg_form"`、`"lock_check"`、`"target_hit"`、`"vault_change"` はプラグインが開くものでは発火しません。
+`"beacon_effect"`、`"beacon_change"`、`"anvil_damage"`、`"target_hit"`、`"vault_change"`、`"block_loot"`、`"block_hears"`、`"lock_check"`、`"egg_form"`、`"block_break_block"`、`"dispenser_shear"`、`"block_shear"` は、ブロックのリージョンでティック予算を使い、何かが起こる前に実行されます。`"block_hears"` はセンサーの近くで1ティックに何度も来ることがあるため、処理は小さくしてください。最初はブロックに聞こえるはずかどうかが入っていて、`hears` でどちらにも変えられますが、羊毛の壁はそれでもさえぎります。`"beacon_effect"` は届く範囲のプレイヤーと効果ごとに発火します。`"lock_check"` はプラグインが開くものでは発火しません。
 
 `"block_act"`、`"block_crack"` はブロックのリージョンでティックの予算を使って実行されます。`"block_can_build"` は誰かがブロックを置こうとするたびに `"block_place"` より前に発火し、ハンドラは `allowed` で、サーバーが置けないとする場所に置かせたり、その逆にしたりできます。`"block_crack"` は1つのブロックを掘る間に何度も届くので、処理は軽くしてください。`"spawn_change"` は地点が動いたあとにグローバルインスタンスで実行されます。
 

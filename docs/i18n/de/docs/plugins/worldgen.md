@@ -54,6 +54,21 @@ Da mehrere Worker-Threads den Provider gleichzeitig aufrufen, darf er zwischen d
 
 Unter [Karten von Welten und Generatoren](../guide/maps.md) erfährst du, wie du das erzeugte Gelände ohne Server darstellst und prüfst, ob der Generator jedes Mal dieselben Chunks erzeugt.
 
+## Im laufenden Plugin {#in-the-running-plugin}
+
+Ein Provider läuft in Kopien des Plugins, die nichts von dem wissen, was das Plugin im Speicher hat. Ist der Generator ein Objekt im laufenden Plugin, wie bei einem aus Java konvertierten, öffnet das Plugin seine Welt mit [`world_open`](worlds-and-blocks.md) und nennt in `made` die Phasen, die es selbst erzeugt. Die Chunk-Worker warten dann auf das Plugin.
+
+| Aufruf | Rückgabe | Regeln und Fehler |
+| --- | --- | --- |
+| `terrain_next()` | Den nächsten wartenden Chunk als NBT-Compound: seine `id`, den `name` der Welt, `x`, `z`, `stage`, `min_y`, `height`, seine bisherigen `biomes` und, sobald Vanilla etwas erzeugt hat, seine `blocks`. | `not_found`, wenn keiner wartet. |
+| `terrain_make(id, blocks, biomes, again)` | Nichts. | Blöcke und Biome kommen Abschnitt für Abschnitt in der Form, die in der [Referenz](api/world.md) steht, oder sind leer, um zu bleiben, wie sie sind. Ohne `again` wird das Plugin bei den anderen Chunks der Welt nicht mehr nach dieser Phase gefragt. `bad_argument` für Blöcke oder Biome, die nicht zur Welt passen. Der Chunk wartet dann weiter. |
+
+`"terrain_wanted"` meldet, dass Chunks warten. Der Handler läuft auf dem Serverthread und hält den Tick auf. Erzeuge also ein paar und kehre zurück: Der Server fragt sofort wieder, solange weitere warten. `without` nennt, was Vanilla weglässt: 1 für das Rauschen, 2 für die Oberfläche, 4 für Höhlen, 8 für Merkmale und das, woraus Bauwerke bestehen, und 16 für die Mobs, mit denen ein Chunk kommt.
+
+`chunk_load` kann nicht auf einen Chunk warten, der auf dasselbe Plugin wartet, und liefert 0. Erzeuge, was wartet, und lade ihn dann erneut. Auch das Erzeugen zählt als Warten und nicht zu den Budgets des Plugins, doch ein Chunk darf nicht länger dauern als ein Aufruf. Ein Tick wartet insgesamt 15 Sekunden. Vor dem ersten Tick des Servers gilt diese Grenze nicht.
+
+Das können nur WASM-Plugins, native erhalten `unsupported`. Weder `made` noch `without` wird gespeichert. Gib sie also bei jedem Öffnen der Welt an.
+
 ## Cache pro Worker {#worker-cache}
 
 Registriere beim Laden `init` (3) mit `provider_claim_ops(claim, 9)` oder zusätzlich zu `init` auch `shutdown` (4) mit der Maske `25`. Das geht nur für Chunk-Phasen. Spawnposition und Struktursuche bleiben unverändert. `init` erhält den ursprünglichen Seed, den kleinsten Y-Wert, die Höhe und die Welt-ID. Gib über `invocation_output` bis zu 64 KiB zurück. In den Chunk-Phasen liest du diese Bytes in `invocation_input` direkt hinter der Operations-ID. Der Host hält sie für diese Registrierung in jeder Worker-Kopie unveränderlich vor.
