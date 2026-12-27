@@ -46,6 +46,8 @@ En omslutning av `initial_mobs` kan behålla eller undertrycka vanillas spawning
 
 I stegmasken utgör ytregler och utgrävning ett steg, `surface_and_carvers`. Vanilla varvar dem, så de kan inte göras anspråk på separat. En omslutning som bara skickar vidare till vanilla måste lämna chunken oförändrad jämfört med vanilla.
 
+Superplatta världar och felsökningsvärldar kör också de här stegen. Där får en omslutning av `terrain` de platta lagren, eller luft i en felsökningsvärld, och vanillas `surface_and_carvers` ändrar ingenting.
+
 Spawnposition och strukturuppslag går bara att ersätta än så länge. En omslutningsmask som innehåller någon av de åtgärderna returnerar `bad_argument`.
 
 För `structure_starts` returnerar en ersättning en NBT-lista med strukturstarter i sparat format via `invocation_output`. En ogiltig start avvisar hela resultatet med en varning. Vanilla används bara om det uttryckligen begärs. Uppspelning använder den inspelade utdatan utan att anropa leverantören, och starter läses in oförändrade från den sparade världen.

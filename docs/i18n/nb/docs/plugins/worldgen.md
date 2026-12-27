@@ -46,6 +46,8 @@ Et lag rundt `initial_mobs` kan beholde eller undertrykke spawning i vanilla og 
 
 I trinnmasken utgjør overflateregler og carvers ett trinn, `surface_and_carvers`. Vanilla fletter dem sammen, så de kan ikke registreres separat. Et lag som bare videresender til vanilla, må la chunken være som i vanilla.
 
+Superflate verdener og feilsøkingsverdener kjører også disse trinnene. Der får et lag rundt `terrain` de flate lagene, eller luft i en feilsøkingsverden, og vanillas `surface_and_carvers` endrer ingenting.
+
 Foreløpig kan du bare erstatte operasjonene for spawnposisjon og strukturoppslag. En maske som legger et lag rundt en av dem, gir `bad_argument`.
 
 For `structure_starts` returnerer en erstatning en NBT-liste med strukturstarter i lagringsformat via `invocation_output`. Er én start ugyldig, avvises hele resultatet med en advarsel. Vanilla brukes bare på uttrykkelig forespørsel. Avspilling bruker resultatet fra opptaket uten å kalle leverandøren. Når verdenen lastes inn igjen, leses startene uendret.
