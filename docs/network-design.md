@@ -13,6 +13,8 @@ description: Progetto di una rete di server Calcite dietro una sola porta, dichi
 - il ritorno su `entry` di chi viene tolto da un altro server ([sezione 5](#chi-viene-tolto-da-un-server)). Lo provano `src/test/server_switch.calx` e, col programma vero, `src/rig/network_live.calx`;
 - lo spegnimento dei server vuoti, che ripartono quando ci va qualcuno ([sezione 4](#server-che-dormono)). Lo provano `src/test/network_host.calx`, `src/test/server_switch.calx` e `src/rig/network_live.calx`.
 
+Come si usa lo dice la [guida](guide/network.md), in inglese come le altre.
+
 Mancano la sala d'attesa, le code, i modelli e le modifiche a rete accesa. I messaggi della rete sono solo in inglese.
 
 ## 1. Obiettivo
