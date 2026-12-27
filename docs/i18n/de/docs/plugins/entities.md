@@ -190,7 +190,7 @@ Diese gelten für jede Entität:
 | `sight_range` | Macht sie aus dieser Entfernung sichtbar, höchstens so weit, wie die Sicht eines Spielers reicht, bis ihr Chunk entladen wird. Ohne `blocks` gilt wieder die Entfernung ihres Typs. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Zeigt denen, die sie sehen, ein Entitätsereignis, eine Animation oder die rote Neigung bei Verletzung. | `event`, `action` oder `yaw`. |
 | `by_default` | Ob Spieler sie sehen, denen kein Plugin sie gezeigt oder verborgen hat. Das wird mit ihr gespeichert. Liefert `changed`, die UUIDs der Spieler, deren Sicht auf sie sich dadurch geändert hat, in der Reihenfolge ihres Beitritts. | `on`, 0 oder 1. |
-| `target`, `attack` | Lässt einen Mob etwas verfolgen oder einmal schlagen. | `to`. Ohne das lässt der Mob bei `target` davon ab. |
+| `target`, `attack` | Lässt einen Mob etwas verfolgen oder einmal schlagen. Mit `attack` schlägt auch ein Spieler zu, nach den Regeln eines eigenen Klicks, aber aus jeder Entfernung. | `to`. Ohne das lässt der Mob bei `target` davon ab. |
 | `shoot` | Lässt einen Mob, der schießt oder wirft, das in seinem nächsten Zug auf jemanden tun. | `entity` und `power`, wie weit ein Bogen gespannt ist, ohne Angabe 1. |
 | `blink` | Lässt einen Enderman teleportieren. Antwortet mit `moved`. | `entity`, um in jemandes Nähe zu kommen, oder nichts für irgendwohin innerhalb von 32 Blöcken. |
 | `burst` | Lässt einen geworfenen Trank zerplatzen oder eine Windkugel bersten, wo sie ist. Danach ist sie weg. | |

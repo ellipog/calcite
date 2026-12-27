@@ -190,7 +190,7 @@ Disse er for alle entiteter:
 | `sight_range` | Gjør at den ses fra så langt unna, så langt spillerens synsfelt rekker, til chunken dens lastes ut. Uten `blocks` gjelder avstanden for typen igjen. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Viser dem som ser den, en entitetshendelse, en animasjon eller den røde rykningen ved skade. | `event`, `action` eller `yaw`. |
 | `by_default` | Om spillere ser den når ingen plugin har vist eller skjult den for dem, noe som lagres med den. Gir `changed`, UUID-ene til spillerne som begynte eller sluttet å se den, i rekkefølgen de ble med. | `on`, 0 eller 1. |
-| `target`, `attack` | Får en mob til å gå etter noe eller slå det én gang. | `to`. Uten den slipper moben målet ved `target`. |
+| `target`, `attack` | Får en mob til å gå etter noe eller slå det én gang. Med `attack` slår også en spiller til, etter reglene for et eget klikk, men fra hvilken som helst avstand. | `to`. Uten den slipper moben målet ved `target`. |
 | `shoot` | Får en mob som skyter eller kaster, til å gjøre det mot noen i sin neste tur. | `entity`, og `power`, hvor langt en bue er spent, 1 om den utelates. |
 | `blink` | Får en enderman til å teleportere. Svarer med `moved`. | `entity`, for å komme nær noen, eller ingenting for et sted innen 32 blokker. |
 | `burst` | Får en kastet trylledrikk eller en vindladning til å sprekke der den er, og så er den borte. | |
