@@ -411,10 +411,19 @@ pub fn structure_state(zip: Data, structures: Structures, possible: List<i32>, s
     return state
 }
 
-/// Only completed calls can go on the tape. A capacity failure must retry.
+/// Only completed calls can go on the tape. A failed call, or one there's no memory for, leaves the
+/// chunk unmade, to be tried again. `Vanilla` is what a provider asked for, never what a failed
+/// one leaves (CAL-3446).
 pub enum TerrainResult {
     Vanilla
     Replaced(String)
+    Unavailable
+}
+
+/// The same, of a chunk's structure starts.
+pub enum StartsResult {
+    Vanilla
+    Replaced(StartOutput)
     Unavailable
 }
 
@@ -438,6 +447,8 @@ pub interface TerrainProvider {
     fn draining(self) -> bool
     fn active(self) -> bool
     fn capacity(self) -> bool
+    /// Whether a plugin that makes part of each chunk is disabled, so no more are made (CAL-3446).
+    fn frozen(self) -> bool { return false }
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult
 
     fn claims_starts(self) -> bool { return false }
@@ -468,7 +479,7 @@ pub interface TerrainProvider {
         _ = chunk
         return TerrainResult.Vanilla
     }
-    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartOutput? {
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
         _ = registries
         _ = density
         _ = x
@@ -476,7 +487,7 @@ pub interface TerrainProvider {
         _ = states
         _ = chunk
         _ = vanilla
-        return none
+        return StartsResult.Vanilla
     }
     fn record_starts(self, x: i32, z: i32, result: StartOutput) {
         _ = x
@@ -518,7 +529,7 @@ impl TerrainHook {
         return self.provider.replace_biomes(x, z, states, source, mut chunk, registries, density)
     }
 
-    pub fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartOutput? {
+    pub fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
         return self.provider.replace_starts(x, z, states, chunk, vanilla, registries, density)
     }
 
@@ -548,6 +559,10 @@ impl TerrainHook {
 
     pub fn capacity(self) -> bool {
         return self.provider.capacity()
+    }
+
+    pub fn frozen(self) -> bool {
+        return self.provider.frozen()
     }
 
     pub fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool {
@@ -926,6 +941,12 @@ pub enum Made {
     /// The block's chunks' biomes, `z` outer, `x` inner, as `BiomeSource.chunk` gives them.
     Biomes(i32, i32, List<List<i32>>, List<Entry>)
     Unavailable(i32, i32)
+    /// The same of a block's starts or biomes, by where the block is (CAL-3446).
+    NoStarts(i32, i32)
+    NoBiomes(i32, i32)
+    /// The same of a decoration or a finishing, the job back as it went out.
+    Undecorated(DecorateJob)
+    Unfinished(FinishJob)
     Terrain(i32, i32, RegionChunk, List<Entry>)
     /// The job back, with its chunks and its starts as the decoration left them.
     Decorated(DecorateJob, List<Entry>)
@@ -1889,6 +1910,10 @@ impl Worker {
                 self.decorate(d)
             },
             Job.Finish(f) => {
+                // As it went out, to hand back where a provider's call fails.
+                let unmade: FinishJob? = if let hook = self.setup.value.terrain_hook {
+                    if hook.value.claims_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS) { some(f.copy()) } else { none }
+                } else { none }
                 let FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts, blending: blending, cache_disk: cache_disk } = f
                 var lines = List<Entry>()
                 let st_tag = if starts.is_empty() and refs.is_empty() {
@@ -1905,7 +1930,9 @@ impl Worker {
                         if hook.value.claims_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS) {
                             let source = chunk.copy()
                             var vanilla = true
-                            _ = hook.value.replace_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS, x, z, table, source, mut chunk, mut vanilla, self.stage_registries(), some(self.density_source()))
+                            if let TerrainResult.Unavailable = hook.value.replace_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS, x, z, table, source, mut chunk, mut vanilla, self.stage_registries(), some(self.density_source())) {
+                                return Made.Unfinished(unmade!)
+                            }
                             chunk.skip_vanilla_mobs = not vanilla
                             if let edits = chunk.terrain_edits.take() {
                                 rest.entities.extend(edits.value.entities.copy())
@@ -2071,7 +2098,9 @@ impl Worker {
         let block_cache: BlockSpreadCache? = some(prepare_block_spread(self.placer.structures.value, self.state, x0, z0))
         for z in z0..(bz + 1) << BLOCK_SHIFT {
             for x in x0..(bx + 1) << BLOCK_SHIFT {
-                lists.push(self.chunk_starts_opt(x, z, false, block_cache, mut problems))
+                var failed = false
+                lists.push(self.chunk_starts_opt(x, z, false, block_cache, mut problems, mut failed))
+                if failed { return Made.NoStarts(bx, bz) }
             }
         }
         return Made.Starts(bx, bz, lists, problems, rebuilt)
@@ -2084,11 +2113,14 @@ impl Worker {
         self.state.set_rings(rings)
         self.flat_as(adjusted)
         var problems = List<Entry>()
-        let starts = self.chunk_starts_opt(x, z, true, none, mut problems)
+        // A replay's provider has them from its recording, and never fails.
+        var failed = false
+        let starts = self.chunk_starts_opt(x, z, true, none, mut problems, mut failed)
         return (starts, problems)
     }
 
-    fn chunk_starts_opt(mut self, x: i32, z: i32, peek: bool, block_cache: BlockSpreadCache?, problems: mut List<Entry>) -> List<Start> {
+    // The chunk's starts, or `failed` where a provider's call for them failed.
+    fn chunk_starts_opt(mut self, x: i32, z: i32, peek: bool, block_cache: BlockSpreadCache?, problems: mut List<Entry>, failed: mut bool) -> List<Start> {
         if let hook = self.setup.value.terrain_hook.copy() {
             if let record = hook.value.provider.recorded_starts(x, z, peek) {
                 if let reason = record.rejected {
@@ -2122,7 +2154,12 @@ impl Worker {
                         return out
                     },
                 }
-                if let result = hook.value.replace_starts(x, z, table, chunk, vanilla, self.stage_registries(), some(self.density_source())) {
+                let answer = hook.value.replace_starts(x, z, table, chunk, vanilla, self.stage_registries(), some(self.density_source()))
+                if let StartsResult.Unavailable = answer {
+                    failed = true
+                    return List<Start>()
+                }
+                if let StartsResult.Replaced(result) = answer {
                     if let reason = result.rejected {
                         problems.push(invalid_provider_starts(result.id, x, z, reason))
                         hook.value.record_starts(x, z, result)
@@ -2231,7 +2268,9 @@ impl Worker {
                     let x = (bx << BLOCK_SHIFT) + (i32.wrap(i) & ((1 << BLOCK_SHIFT) - 1))
                     let z = (bz << BLOCK_SHIFT) + (i32.wrap(i) >> BLOCK_SHIFT)
                     var chunk = quart_chunk(table, min_y, count, biomes[i])
-                    if let TerrainResult.Replaced(_) = hook.value.replace_biomes(x, z, table, source, mut chunk, self.stage_registries(), some(self.density_source())) {
+                    let answer = hook.value.replace_biomes(x, z, table, source, mut chunk, self.stage_registries(), some(self.density_source()))
+                    if let TerrainResult.Unavailable = answer { return Made.NoBiomes(bx, bz) }
+                    if let TerrainResult.Replaced(_) = answer {
                         for qx in 0..4 {
                             for qy in 0..(count * 4) {
                                 for qz in 0..4 {
@@ -2411,6 +2450,9 @@ impl Worker {
     // Decorates the job's chunk, in the region of the nine around it, its starts first pointed at
     // this worker's pools and templates.
     fn decorate(mut self, job: own DecorateJob) -> Made {
+        // As it went out, to hand back where a provider's call fails (CAL-3446).
+        let staged = if let hook = self.setup.value.terrain_hook { hook.value.claims_chunk_stage(WORLDGEN_STAGE_FEATURES) } else { false }
+        let undecorated: DecorateJob? = if staged or self.setup.value.features != none { some(job.copy()) } else { none }
         let DecorateJob { x: x, z: z, chunks: chunks, biomes: biomes, refs: refs, starts: given, time: time, border: border, below_zero: below_zero, .. } = job
         var starts = given
         var problems = List<Entry>()
@@ -2462,13 +2504,22 @@ impl Worker {
                 err(t) => problems.push(Entry.warn("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}")),
             }
         }
+        if r.provider_failed {
+            _ = r.finish_decorate(mut self.region_scratch)
+            return Made.Undecorated(undecorated!)
+        }
         if let selected = hook {
             let (original, original_starts) = before!
             let facts = self.g.env.facts.copy()
             let source = stage_chunk(facts.table, original.chunks[4].filled, original.chunks[4].upscaled_biomes, original.zoom.chunks[4].value)
             var result = stage_chunk(facts.table, r.chunks[4].filled, r.chunks[4].upscaled_biomes, r.zoom.chunks[4].value)
             var vanilla = true
-            if let TerrainResult.Replaced(_) = selected.value.replace_chunk_stage(WORLDGEN_STAGE_FEATURES, x, z, facts.table, source, mut result, mut vanilla, self.stage_registries(), some(self.density_source())) {
+            let answer = selected.value.replace_chunk_stage(WORLDGEN_STAGE_FEATURES, x, z, facts.table, source, mut result, mut vanilla, self.stage_registries(), some(self.density_source()))
+            if let TerrainResult.Unavailable = answer {
+                _ = r.finish_decorate(mut self.region_scratch)
+                return Made.Undecorated(undecorated!)
+            }
+            if let TerrainResult.Replaced(_) = answer {
                 if not vanilla {
                     r = original.copy()
                     starts = original_starts.copy()

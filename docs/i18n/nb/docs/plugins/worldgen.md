@@ -50,7 +50,9 @@ Foreløpig kan du bare erstatte operasjonene for spawnposisjon og strukturoppsla
 
 For `structure_starts` returnerer en erstatning en NBT-liste med strukturstarter i lagringsformat via `invocation_output`. Er én start ugyldig, avvises hele resultatet med en advarsel. Vanilla brukes bare på uttrykkelig forespørsel. Avspilling bruker resultatet fra opptaket uten å kalle leverandøren. Når verdenen lastes inn igjen, leses startene uendret.
 
-Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde tilstand mellom kall. Alt en chunk trenger, kommer fra trinnet, seedet og chunkens egne seksjoner. Mislykkede kall og kjørefeil teller mot pluginens feilgrense. Slås pluginen av, genereres senere chunker av neste registrerte leverandør eller vanilla.
+Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde tilstand mellom kall. Alt en chunk trenger, kommer fra trinnet, seedet og chunkens egne seksjoner. Mislykkede kall og kjørefeil teller mot pluginens feilgrense. Chunken blir verken sendt eller lagret, og serveren ber om den på nytt. Det gjelder også når en wrapper ser bort fra et mislykket kall under seg.
+
+Slås pluginen av, genereres det ingen nye chunker i dimensjonene den genererer i, før serveren startes på nytt med en plugin som virker. Verken neste registrerte leverandør eller vanilla tar over, for chunkene deres ville ikke passet med resten av verdenen. Chunker som alt er lagret, lastes fortsatt.
 
 [Kart over verdener og generatorer](../guide/maps.md) viser hvordan du tegner det en generator lager uten en server, og hvordan du sjekker at den lager de samme chunkene hver gang.
 
@@ -86,7 +88,7 @@ Inndataene er operasjons-ID-en, X, Y og Z for utgangspunktet, verdenens laveste 
 
 Kallene er `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` og `worldgen_blocks_write`. De virker bare i disse kallene: i et chunk-trinn gir de `wrong_phase`, og det gjør også chunk-trinnets kall her. Tilfeldighetstallene er de vanilla ville gitt featuren, så det som plasseres etter den, avhenger av hvor mange den trekker. Trekk like mange for samme inndata. Flere chunker plasserer features samtidig, hver på sin egen tråd, så ikke behold tilstand mellom kall.
 
-Et ferdigbygd native-bibliotek kan også legge til feature-typer. Serveren kaller det fra flere tråder samtidig, så koden må tåle det. Hvis pluginen deaktiveres, plasserer den neste pluginen med typen featurene, og uten en slik plasseres ingenting.
+Et ferdigbygd native-bibliotek kan også legge til feature-typer. Serveren kaller det fra flere tråder samtidig, så koden må tåle det. Når et kall mislykkes, blir chunken ikke laget, akkurat som i et chunk-trinn. Slås en plugin med en feature-type av, genereres det ingen nye chunker i noen dimensjon, enten biomene der bruker typen eller ikke.
 
 Avspilling av et opptak kaller pluginen på nytt.
 
