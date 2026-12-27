@@ -1502,13 +1502,13 @@ impl Columns {
         return none
     }
 
-    fn cached_air_rows(self, y0: i32, y1: i32) -> bool {
+    fn cached_air_rows(self, y0: i32, y1: i32, area: (i32, i32, i32, i32)? = none) -> bool {
         if self.rtick_kind == RTICK_SAVED {
             if let sc = self.rtick_saved {
-                return chunk_air_rows(sc.value, y0, y1)
+                return chunk_air_rows(sc.value, y0, y1, area)
             }
         } else if self.rtick_kind == RTICK_LIVE {
-            return chunk_air_rows(self.live_chunks[self.rtick_live_idx], y0, y1)
+            return chunk_air_rows(self.live_chunks[self.rtick_live_idx], y0, y1, area)
         } else if self.rtick_kind == RTICK_FLAT {
             if self.flat_uniform_blocks {
                 let n = self.flat_layer_states.len()
@@ -1522,7 +1522,7 @@ impl Columns {
                 return true
             }
             if let f = self.flat {
-                return chunk_air_rows(f.chunk, y0, y1)
+                return chunk_air_rows(f.chunk, y0, y1, area)
             }
         }
         return false
@@ -41010,7 +41010,7 @@ impl Level {
         self.asked_chunks.restore_slots(slots_from(saved, at))
     }
 
-    // Whether the blocks from x0, y0, z0 to x1, y1, z1 are all air in one chunk loaded full,
+    // Whether the blocks from x0, y0, z0 to x1, y1, z1 are all air in chunks loaded full,
     // in the world's height, read as `state_here` reads them.
     fn box_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
         if self.region != none or self.post_center != none or self.terrain != none {
@@ -41024,6 +41024,9 @@ impl Level {
         let cx1 = x1 >> 4
         let cz0 = z0 >> 4
         let cz1 = z1 >> 4
+        // Check the individual cells of a short stride where the row mask alone
+        // can't rule out a block. Wider differences can wrap in block coordinates.
+        let small = x0 <= x1 and z0 <= z1 and i64(x1) - i64(x0) <= 1 and i64(z1) - i64(z0) <= 1 and y1 - y0 <= 2
         if cx0 != cx1 or cz0 != cz1 {
             if self.columns.rtick_flat_around and cx0 >= self.columns.rtick_cx - 1 and cx1 <= self.columns.rtick_cx + 1 and cz0 >= self.columns.rtick_cz - 1 and cz1 <= self.columns.rtick_cz + 1 {
                 if not self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y) {
@@ -41038,20 +41041,35 @@ impl Level {
                 }
                 return true
             }
-            return false
+            if not small {
+                return false
+            }
+            // Across a boundary the box contains just the last and first columns.
+            // `read_air` still requires every chunk to be in the read cache.
+            for cz in cz0..=cz1 {
+                let lz = if cz == cz0 { z0 & 15 } else { 0 }
+                let hz = if cz == cz1 { z1 & 15 } else { 15 }
+                for cx in cx0..=cx1 {
+                    let lx = if cx == cx0 { x0 & 15 } else { 0 }
+                    let hx = if cx == cx1 { x1 & 15 } else { 15 }
+                    let k = pack_chunk(cx, cz)
+                    if not self.full_k(k) or not self.columns.air_rows(k, y0 - world_min_y, y1 - world_min_y, some((lx, lz, hx, hz))) {
+                        return false
+                    }
+                }
+            }
+            return true
         }
         let pos = ChunkPos { x: cx0, z: cz0 }
         let k = pos.pack()
+        let area = if small { some((x0 & 15, z0 & 15, x1 & 15, z1 & 15)) } else { none }
         if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
-            return self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y)
+            return self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y, area)
         }
         if self.columns.rtick_flat_around and (cx0 - self.columns.rtick_cx).abs() <= 1 and (cz0 - self.columns.rtick_cz).abs() <= 1 and self.full_k(k) {
             return self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y)
         }
-        if not self.full_k(k) or not self.columns.air_rows(k, y0 - world_min_y, y1 - world_min_y) {
-            return false
-        }
-        return true
+        return self.full_k(k) and self.columns.air_rows(k, y0 - world_min_y, y1 - world_min_y, area)
     }
 
     fn state_here_k(self, cx: i32, cz: i32, k: i64, x: i32, y: i32, z: i32) -> u32? {
@@ -41232,13 +41250,25 @@ impl Level {
     }
 }
 
-fn chunk_air_rows(chunk: Chunk, y0: i32, y1: i32) -> bool {
+// Whole rows unless a small area in this chunk is given. Leave the cache and tickets
+// to the caller so an unsuccessful check still reads the blocks in the walk's order.
+fn chunk_air_rows(chunk: Chunk, y0: i32, y1: i32, area: (i32, i32, i32, i32)?) -> bool {
     for sec in (y0 >> 4)..=(y1 >> 4) {
         let lo = if (y0 >> 4) == sec { y0 & 15 } else { 0 }
         let hi = if (y1 >> 4) == sec { y1 & 15 } else { 15 }
         let want = ((1u32 << u32.wrap(hi - lo + 1)) - 1u32) << u32.wrap(lo)
-        if (u32(chunk.section_y_mask(usize.wrap(sec))) & want) != 0u32 {
-            return false
+        var rows = u32(chunk.section_y_mask(usize.wrap(sec))) & want
+        while rows != 0u32 {
+            let (x0, z0, x1, z1) = area else return false
+            let y = rows.trailing_zeros()
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    if chunk.section_block(usize.wrap(sec), x, y, z) != AIR_STATE {
+                        return false
+                    }
+                }
+            }
+            rows &= rows - 1u32
         }
     }
     return true
@@ -41265,24 +41295,23 @@ fn flat_columns(columns: Columns, pos: ChunkPos) -> bool {
 }
 
 impl Columns {
-    // Whether the rows from `y0` to `y1`, from the bottom of the world, of the chunk at `k` are
-    // all air, as its sections' masks of rows that may hold a block tell; false where its
-    // blocks aren't here.
-    fn air_rows(self, k: i64, y0: i32, y1: i32) -> bool {
+    // Air in the chunk at `k`, from the bottom of the world, over `area` or the whole
+    // rows. False where its blocks aren't here.
+    fn air_rows(self, k: i64, y0: i32, y1: i32, area: (i32, i32, i32, i32)?) -> bool {
         if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
-            return self.cached_air_rows(y0, y1)
+            return self.cached_air_rows(y0, y1, area)
         }
         if not self.live_chunks.is_empty() {
             if let idx = self.live_idx.get(k) {
-                return chunk_air_rows(self.live_chunks[idx], y0, y1)
+                return chunk_air_rows(self.live_chunks[idx], y0, y1, area)
             }
         }
         let slot_body = self.slots.find(k) else return false
         match slot_body {
-            Body.Saved(s) => return chunk_air_rows(s.chunk.value, y0, y1),
+            Body.Saved(s) => return chunk_air_rows(s.chunk.value, y0, y1, area),
             Body.Flat => {
                 if let f = self.flat {
-                    return chunk_air_rows(f.chunk, y0, y1)
+                    return chunk_air_rows(f.chunk, y0, y1, area)
                 }
             },
             Body.Loading => {},
