@@ -46,6 +46,8 @@ Warstwa pośrednia na etapie `initial_mobs` może zezwolić na domyślne pojawia
 
 W masce etapów reguły kształtowania powierzchni i drążenie terenu tworzą jeden etap `surface_and_carvers`. Gra wykonuje te czynności na przemian, więc nie da się ich zarejestrować osobno. Jeśli warstwa pośrednia tylko przekazuje wywołanie domyślnemu generatorowi, wynikowy chunk musi być identyczny z tym, który wygenerowałaby sama gra.
 
+Światy superpłaskie i debugowania też przechodzą przez te etapy. Warstwa pośrednia etapu `terrain` dostaje tam płaskie warstwy, a w świecie debugowania powietrze, natomiast `surface_and_carvers` samej gry niczego nie zmienia.
+
 Wyznaczanie punktu odrodzenia i wyszukiwanie struktur można na razie tylko zastąpić. Jeśli maska warstwy pośredniej obejmuje którąkolwiek z tych operacji, rejestracja kończy się błędem `bad_argument`.
 
 Jeśli zastępujesz etap `structure_starts`, zwróć przez `invocation_output` listę NBT z danymi początkowymi struktur w formacie zapisu świata. Jeśli choć jeden wpis jest nieprawidłowy, serwer odrzuca cały wynik i wyświetla ostrzeżenie. Używa domyślnego generatora tylko na wyraźne żądanie. Podczas odtwarzania serwer korzysta z nagranego wyniku bez wywoływania dostawcy. Przy ponownym wczytaniu świata odczytuje zapisane dane początkowe bez zmian.

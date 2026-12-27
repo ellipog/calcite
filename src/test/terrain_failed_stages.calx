@@ -9,8 +9,9 @@ import server.link.{Link}
 import server.network.{Network}
 import std.net.{Net}
 import std.thread
+import std.time.{Instant}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
-import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on}
 import server.log.{Entry}
 import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
@@ -22,6 +23,8 @@ const WORLDS: str = "build/worlds"
 const APART: i32 = 40
 const FULL: str = "status: \"minecraft:full\""
 const NEVER: i32 = 1000000
+// How long the chunks may take to come, and a stop to save, in seconds.
+const LONGEST: f64 = 180.0
 const STONE: u32 = 1
 
 // What fails: a stage, or `WHOLE`, a provider's of the whole terrain, for the chunk at `x`, 0, so many
@@ -139,23 +142,47 @@ fn opened(v: Vanilla, fails: List<Fails>, left: Shared<Receiver<List<Fails>>>, l
     return rig
 }
 
+// A tick, and what has come by then. It doesn't settle: a chunk that fails is asked for again after 250 ms,
+// so on a slow machine there may be no moment without one on its way (CAL-3500).
+fn step(rig: mut Rig) {
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    rig.drain()
+    unsafe { thread.sleep(5000000) }
+}
+
 fn made(rig: mut Rig) {
     // So no lava flows in what's compared.
     rig.console("tick freeze")
     for s in 0..STAGES.len() {
         for never in [false, true] {
             let x = at(s, never)
-            rig.console("execute in minecraft:the_nether run forceload add {x * 16} 0")
+            rig.console_fast("execute in minecraft:the_nether run forceload add {x * 16} 0")
+            step(mut rig)
         }
     }
+    let began = unsafe { Instant.now() }
     for s in 0..STAGES.len() {
-        let x = at(s, false)
-        for _ in 0..2000 {
-            if rig.server.chunk_full_for_test(1, x, 0) { break }
-            rig.tick()
-            unsafe { thread.sleep(5000000) }
+        // And those around it, as their light reaches into it.
+        for x in at(s, false) - 1..at(s, false) + 2 {
+            for z in -1..2 {
+                while not rig.server.chunk_full_for_test(1, x, z) {
+                    assert(unsafe { Instant.now() }.secs_since(began) < LONGEST, "the chunk at {x} {z} never came, by the one that fails at {STAGES[s]}")
+                    step(mut rig)
+                }
+            }
         }
-        assert(rig.server.chunk_full_for_test(1, x, 0), "the chunk that fails at {STAGES[s]} never came")
+    }
+}
+
+// Stops the server and waits for its saves, but not for chunks still on their way, which a stopped server
+// is never given.
+fn halted(rig: mut Rig) {
+    rig.server.halt()
+    let began = unsafe { Instant.now() }
+    while rig.server.saves_away() > 0 or rig.server.closing() > 0 {
+        assert(unsafe { Instant.now() }.secs_since(began) < LONGEST, "shutdown timed out: {rig.server.closing()} connections closing, {rig.server.saves_away()} saves: {rig.server.saves_left_for_test()}")
+        rig.wait_step()
     }
 }
 
@@ -197,7 +224,7 @@ pub fn main() {
     let plain_net = Net.new()!
     var plain = opened(v, [], Shared(Receiver<List<Fails>>()), Link.live(plain_net), "terrain-failed-plain", plain_net)
     made(mut plain)
-    stopped(mut plain)
+    halted(mut plain)
 
     let left = Shared(Receiver<List<Fails>>())
     var fails = List<Fails>()
@@ -208,13 +235,13 @@ pub fn main() {
     let net = Net.new()!
     var rig = opened(v, fails, left, Link.record(net), "terrain-failed", net)
     made(mut rig)
-    rig.tick_n(20)
+    for _ in 0..20 { step(mut rig) }
     for s in 0..STAGES.len() {
         assert(not rig.server.chunk_full_for_test(1, at(s, true), 0), "the chunk that always fails at {STAGES[s]} came")
     }
     _ = rig.server.take_logs()
     let log = rig.server.take_log()
-    stopped(mut rig)
+    halted(mut rig)
     var turns = left.value.share()
     for f in turns.wait()! {
         assert(if f.times < 3 { f.times == 0 } else { f.times < NEVER }, "the chunk at {f.x} was tried too seldom at {f.stage}: {f.times} left")

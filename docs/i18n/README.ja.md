@@ -45,14 +45,14 @@ Linux：
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-安定版を選ばない限り、インストーラーはナイトリーを使います。ナイトリーは毎晩、最新の変更からビルドされます。最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合は、安定版が向いています。Windows では `-Release`、Linux では `--release` で選びます。
+安定版を選ばない限り、インストーラーはナイトリーを使います。ナイトリーは毎晩、最新の変更からビルドされます。最新の機能よりも、しばらく修正だけを重ねてきたビルドを使いたい場合は、安定版が向いています。Windows では次の 1 つ目、Linux では 2 つ目のコマンドでインストールします。
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 あとから[切り替える](https://calcitemc.com/ja/docs/start#nightlies-and-stable-releases)こともできます。

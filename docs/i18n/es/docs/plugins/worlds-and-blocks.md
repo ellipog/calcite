@@ -148,6 +148,8 @@ Son seguras con `rescue-journal=true`, el valor por defecto. Antes de eliminar o
 
 Para ello, el servidor vuelve a escribir el diario sin ese mundo, fuera del tick. En la máquina donde se midió, tardó hasta un cuarto de segundo con un diario de 32 MiB, alrededor de un segundo con uno de 256 MiB, el tamaño a partir del cual se fusionan sus archivos por defecto, y de dos a tres segundos con uno de 500 MiB, más o menos lo máximo que ocupa. Con la CPU y el disco ocupados puede tardar varias veces más. Hasta que termina, descargar otro mundo o hacer una de estas llamadas para él hace esperar al tick. Si vas a eliminar o restaurar varios mundos, espera a que termine uno antes de empezar con el siguiente.
 
+Una instantánea también guarda qué plugins generaron el mundo, y tras restaurarla siguen con él. Si alguno ya no encaja, por ejemplo porque no está o porque su versión no continúa la antigua, `world_rollback` falla con `conflict` y deja el mundo abierto. El motivo está en el registro del servidor. Consulta [Generación de mundos](worldgen.md#when-it-runs).
+
 Los [registros guardados](data-and-config.md) del propio plugin no se eliminan ni se restauran con el mundo. Los del mundo y sus chunks se conservan bajo el nombre del mundo, así que un mundo nuevo con el mismo nombre los tiene. Elimina los que no quieras antes de eliminar el mundo, o cuando el nuevo ya esté abierto.
 
 ### Almacenamiento {#storage}

@@ -21,14 +21,14 @@ W Linuksie wykonaj w terminalu poniższe polecenie.
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Tak zainstalujesz najnowsze nocne wydanie. Aby zainstalować najnowsze stabilne, dodaj `-Release` w systemie Windows lub `--release` w Linuksie.
+Tak zainstalujesz najnowsze nocne wydanie. Aby zainstalować najnowsze stabilne, użyj pierwszego z tych poleceń w systemie Windows lub drugiego w Linuksie:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 Wybierz stabilne wydanie, jeśli od najnowszych funkcji wolisz wersję, która od pewnego czasu dostaje tylko poprawki. W sekcji [Nocne i stabilne wydania](#nightlies-and-stable-releases) przeczytasz, jak później zmienić ten wybór.

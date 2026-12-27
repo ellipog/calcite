@@ -123,7 +123,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Et kall ser sine egne endringer med en gang: spillere og entiteter der det flyttet dem, blokker det satte, entiteter det opprettet eller fjernet, og itemene, spillmodusene, evnene, maten og erfaringen det satte. Skade, helbredelse, effekter, blokkentitetsdata og høydekart vises i senere kall. Hosten utfører endringene når kallet har returnert, hvis det lyktes, og flytter spillere på slutten av ticken etter å ha lastet inn chunkene de kommer til.
+Et kall ser sine egne endringer med en gang: spillere og entiteter der det flyttet dem, blokker det satte, entiteter det opprettet eller fjernet, og itemene, spillmodusene, evnene, maten og erfaringen det satte. Skade, helbredelse, effekter, blokkentitetsdata og høydekart vises i senere kall. I et `whole_world`-kall teller høydespørringer likevel med blokkene som er satt før dem. Hosten utfører endringene når kallet har returnert, hvis det lyktes, og flytter spillere på slutten av ticken etter å ha lastet inn chunkene de kommer til.
 
 | Kall | Resultat | Mulige feil |
 | --- | --- | --- |

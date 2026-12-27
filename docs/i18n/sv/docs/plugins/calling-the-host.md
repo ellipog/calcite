@@ -123,7 +123,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flyttade dem, block det satte, entiteter det skapade eller tog bort, och föremålen, spellägena, förmågorna, maten och erfarenheten det satte. Skada, läkning, effekter, blockentitetsdata och höjdkartor syns i senare anrop. Värden gör ändringarna när anropet har returnerat, om det lyckades, och flyttar spelare i slutet av ticken efter att ha läst in chunkarna de kommer till.
+Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flyttade dem, block det satte, entiteter det skapade eller tog bort, och föremålen, spellägena, förmågorna, maten och erfarenheten det satte. Skada, läkning, effekter, blockentitetsdata och höjdkartor syns i senare anrop. I ett `whole_world`-anrop räknar höjdfrågor däremot med blocken som satts före dem. Värden gör ändringarna när anropet har returnerat, om det lyckades, och flyttar spelare i slutet av ticken efter att ha läst in chunkarna de kommer till.
 
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |

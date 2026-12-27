@@ -45,14 +45,14 @@ W systemie Linux użyj terminala.
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Instalator używa wersji nocnych, chyba że wybierzesz stabilne wydania. Wersja nocna powstaje co noc z najnowszych zmian. Stabilne wydanie jest dla ciebie, jeśli od najnowszych funkcji wolisz wersję, która od pewnego czasu dostaje tylko poprawki. Wybierzesz je opcją `-Release` w systemie Windows i `--release` w Linuksie.
+Instalator używa wersji nocnych, chyba że wybierzesz stabilne wydania. Wersja nocna powstaje co noc z najnowszych zmian. Stabilne wydanie jest dla ciebie, jeśli od najnowszych funkcji wolisz wersję, która od pewnego czasu dostaje tylko poprawki. Zainstalujesz je pierwszym z tych poleceń w systemie Windows, a drugim w Linuksie:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 Później możesz [przełączyć serwer między nimi](https://calcitemc.com/pl/docs/start#nightlies-and-stable-releases).

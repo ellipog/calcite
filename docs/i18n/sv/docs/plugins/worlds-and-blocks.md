@@ -148,6 +148,8 @@ De är säkra att använda med `rescue-journal=true`, som är standard. Innan en
 
 För att göra det skriver servern om journalen utan den världen, utanför ticken. På maskinen där det mättes tog det upp till en kvarts sekund för en journal på 32 MiB, ungefär en sekund för 256 MiB, storleken då dess filer slås ihop som standard, och två till tre sekunder för 500 MiB, ungefär det mesta den innehåller. När processorn och disken är upptagna kan det ta flera gånger så lång tid. Tills det är klart får ticken vänta om en annan värld laddas ur eller om något av de här anropen görs för den. Om du ska rensa flera världar, vänta tills en är klar innan du börjar med nästa.
 
+En ögonblicksbild sparar även vilka plugins som genererade världen, och efter en återställning fortsätter de med den. Om någon av dem inte längre passar, till exempel för att den saknas eller har en version som inte fortsätter från den gamla, misslyckas `world_rollback` med `conflict` och lämnar världen öppen. Orsaken står i serverloggen. Se [Världsgenerering](worldgen.md#when-it-runs).
+
 En plugins egna [sparade poster](data-and-config.md) tas varken bort eller återställs med världen. Posterna för världen och dess chunkar behålls under världens namn, så en ny värld med samma namn får dem. Ta bort dem du inte vill ha innan du tar bort världen, eller när den nya är öppen.
 
 ### Lagring {#storage}

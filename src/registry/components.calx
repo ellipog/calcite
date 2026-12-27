@@ -12,7 +12,7 @@ import json.gson.{JsonWriter}
 import json.tree.{Json, Member, parse}
 import nbt.snbt.{units_of}
 import nbt.tag.{Accounter, FLIGHT, MAX_DEPTH, Tag, calcite_mark, copied_map, flight_duration, read_any}
-import plugin.value_codec.{Codec as Shape, FieldPredicate}
+import plugin.value_codec.{Codec as Shape, ComponentDef, FieldPredicate}
 import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, OwnDefaults, Read, Refs, Then, same}
@@ -225,21 +225,28 @@ fn read_optional_stack(c: Codecs, value: Json, r: Registries, refs: mut Refs) ->
     return read_item_stack(c, value, r, mut refs)
 }
 
+// A value may hold a component like it, up to NBT's 512 deep, so all but reading its shape is in
+// functions of their own, for a debug build's frame of this one to be small (CAL-3276).
 fn component_value(c: Codecs, input: Json, name: String, r: Registries, refs: mut Refs) -> Read {
+    let shape = component_shape(c, name) else return component_alone(c, input, name)
+    return component_held(c, name, c.read(shape, input, r, mut refs))
+}
+
+// What reads the component `name` by its shape, or none where its value's tags alone say what it is or it has none.
+fn component_shape(c: Codecs, name: String) -> usize? {
+    let regs = c.registries else return none
+    let ext = regs.value.item_extensions else return none
+    let part = ext.value.components.find(name.copy()) else return none
+    return if part.codec.is_held() { c.find("component shape {name}") } else { none }
+}
+
+// `component_value` of one that isn't read by its shape.
+fn component_alone(c: Codecs, input: Json, name: String) -> Read {
     let regs = c.registries else return Read.bad("missing registries")
     let ext = regs.value.item_extensions else return Read.bad("missing component definitions")
     let part = ext.value.components.find(name.copy()) else return Read.bad("missing component {name}")
-    let value = if part.codec.is_held() {
-        let shape = c.find("component shape {name}") else return Read.bad("missing component {name}")
-        var got = c.read(shape, input, r, mut refs)
-        if got.threw() {
-            return got
-        }
-        if let e = got.error.take() {
-            return Read.bad("Component {name}: {e}")
-        }
-        got.value.take() ?? Tag.End
-    } else if c.nbt {
+    if part.codec.is_held() { return Read.bad("missing component {name}") }
+    let value = if c.nbt {
         c.as_tag(input)
     } else {
         match part.codec.from_json(input) {
@@ -247,6 +254,25 @@ fn component_value(c: Codecs, input: Json, name: String, r: Registries, refs: mu
             err(e) => return Read.bad("Component {name}: {e}"),
         }
     }
+    return component_checked(part, name, value)
+}
+
+// `component_value` of one whose shape read as `read`.
+fn component_held(c: Codecs, name: String, read: own Read) -> Read {
+    var got = read
+    if got.threw() {
+        return got
+    }
+    if let e = got.error.take() {
+        return Read.bad("Component {name}: {e}")
+    }
+    let regs = c.registries else return Read.bad("missing registries")
+    let ext = regs.value.item_extensions else return Read.bad("missing component definitions")
+    let part = ext.value.components.find(name.copy()) else return Read.bad("missing component {name}")
+    return component_checked(part, name, got.value.take() ?? Tag.End)
+}
+
+fn component_checked(part: ComponentDef, name: String, value: own Tag) -> Read {
     // The player root, Inventory list, stack and components surround the whole codec value.
     if not value.fits_depth(MAX_DEPTH - PLAYER_STACK_DEPTH - 2) {
         return Read.bad("Component {name} exceeds the player save depth limit")
@@ -285,9 +311,16 @@ fn read_patch(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
     return patch_record(c, value, r, mut refs)
 }
 
+// A component may hold a patch of its own, up to NBT's 512 deep, so what's done with what was read is
+// in a function of its own, for a debug build's frame of this one to be small (CAL-3276).
 fn patch_record(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
     let at = c.find(String("component patch record")) else return Read.bad(String("there's no component patch codec"))
-    var got = c.read(at, value, r, mut refs)
+    return collapsed_patch(c, value, r, c.read(at, value, r, mut refs))
+}
+
+// `patch_record` of what `value` read as.
+fn collapsed_patch(c: Codecs, value: Json, r: Registries, given_read: own Read) -> Read {
+    var got = given_read
     let read = got.value.take() else return got
     let Tag.Compound(patch) = read else {
         got.value = some(read)

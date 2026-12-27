@@ -123,7 +123,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych pozycji graczy i bytów, ustawionych bloków, przywołanych i usuniętych bytów oraz zmian przedmiotów, trybów gry, zdolności, poziomu głodu i doświadczenia. Obrażenia, leczenie, efekty, dane bytów bloków i mapy wysokości widać dopiero w kolejnych wywołaniach. Host wprowadza zmiany po pomyślnym zakończeniu wywołania. Graczy przenosi na koniec ticka, wczytując przy tym docelowe chunki.
+Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych pozycji graczy i bytów, ustawionych bloków, przywołanych i usuniętych bytów oraz zmian przedmiotów, trybów gry, zdolności, poziomu głodu i doświadczenia. Obrażenia, leczenie, efekty, dane bytów bloków i mapy wysokości widać dopiero w kolejnych wywołaniach. W wywołaniu `whole_world` zapytania o wysokość uwzględniają jednak bloki ustawione wcześniej. Host wprowadza zmiany po pomyślnym zakończeniu wywołania. Graczy przenosi na koniec ticka, wczytując przy tym docelowe chunki.
 
 | Wywołanie | Wynik | Możliwe błędy |
 | --- | --- | --- |

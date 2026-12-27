@@ -34,7 +34,7 @@ import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ClientboundCustomQuery, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{ClientboundBlockUpdate, ClientboundBundleDelimiter, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ClientboundPlayerPosition, ClientboundSetEntityData, ClientboundStartConfiguration, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction}
+import protocol.play.{ClientboundBlockUpdate, ClientboundBundleDelimiter, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ClientboundPlayerPosition, ClientboundSetEntityData, ClientboundStartConfiguration, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerLoaded}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -2396,6 +2396,62 @@ fn unclaimed_chunk_events(dir: String) {
     stopped(mut rig)
 }
 
+// While a player waits in a nether portal the chunks it leads to are read or made, but not loaded, so
+// plugins hear of none of them, new or generated before, nor of any that goes as the player steps out.
+fn portal_chunk_events(dir: String) {
+    let net = Net.new()!
+    let server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "portal-world"), true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    rig.server.install_plugins(chunk_host(dir, false))
+    rig.port = rig.server.listen("127.0.0.1", 0)!
+    let steve = rig.join("Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("gamerule players_nether_portal_creative_delay 200")
+    // The Nether's one region, which has all its chunks.
+    rig.console("execute in minecraft:the_nether run forceload add 4800 4800")
+    for line in ["tp Steve 1606 -60 14", "fill 1599 -61 8 1602 -57 8 minecraft:obsidian", "fill 1600 -60 8 1601 -58 8 minecraft:nether_portal[axis=x]"] {
+        rig.console(line)
+        rig.accept_pending(steve)
+        rig.send(steve, packet(ServerboundPlayerLoaded {}, State.Play))
+        rig.tick_n(15)
+    }
+    let (x, z) = (12, 0)
+    let forced = "execute in minecraft:the_nether run forceload"
+    let start = unsafe { Instant.now() }
+    for side in ["new", "generated before"] {
+        rig.tick_n(60)
+        _ = logged(mut rig)
+        rig.console("tp Steve 1601 -60 8.5")
+        rig.accept_pending(steve)
+        rig.tick_n(120)
+        assert(rig.server.chunk_ready_for_test(1, x, z), "{side}: the chunk isn't ready while Steve waits")
+        rig.console("tp Steve 1606 -60 14")
+        rig.accept_pending(steve)
+        while rig.server.chunk_lifecycle_for_test(1, x, z).2 {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "{side}: the chunk never went")
+            rig.tick()
+        }
+        let told = logged(mut rig)
+        assert(not told.contains("faulted") and not told.contains("the_nether"), "{side}: {told}")
+        if side == "generated before" { break }
+        // The plugin hears of it when it's loaded otherwise.
+        rig.console("{forced} add {x * 16} {z * 16}")
+        var trace = String()
+        while not trace.contains("load true minecraft:the_nether {x} {z}") {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "chunk load: {trace}")
+            rig.tick()
+            trace = "{trace}, {logged(mut rig)}"
+        }
+        rig.console("{forced} remove {x * 16} {z * 16}")
+        while not trace.contains("unload minecraft:the_nether {x} {z}") {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "chunk unload: {trace}")
+            rig.tick()
+            trace = "{trace}, {logged(mut rig)}"
+        }
+    }
+    stopped(mut rig)
+}
+
 fn startup_chunk_events(dir: String) {
     let net = Net.new()!
     var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "startup-world"), true)
@@ -2461,6 +2517,7 @@ fn chunk_cases(prebuilt: String?, publish: String?) {
         } else {
             run_child("plugin_events", "CALCITE_CHUNK_EVENTS_DIR", dir.copy(), true)
             run_child("plugin_events", "CALCITE_UNCLAIMED_CHUNK_EVENTS_DIR", dir.copy(), true)
+            run_child("plugin_events", "CALCITE_PORTAL_CHUNK_EVENTS_DIR", dir.copy(), true)
             run_child("plugin_events", "CALCITE_STARTUP_CHUNK_EVENTS_DIR", dir.copy(), true)
             for threads in [1usize, 4] {
                 run_child_on("plugin_events", "CALCITE_CHUNK_REPLAY_DIR", dir.copy(), threads, true)
@@ -5016,6 +5073,10 @@ pub fn run_events(part: EventSteps) {
     }
     if let dir = variable("CALCITE_UNCLAIMED_CHUNK_EVENTS_DIR") {
         unclaimed_chunk_events(dir)
+        return
+    }
+    if let dir = variable("CALCITE_PORTAL_CHUNK_EVENTS_DIR") {
+        portal_chunk_events(dir)
         return
     }
     if let dir = variable("CALCITE_CHUNK_REPLAY_DIR") {

@@ -45,14 +45,14 @@ On Linux:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-The installer uses nightlies unless you pick stable releases. A nightly is built each night from the newest changes. A stable release is for you if you'd rather have a build that has only had fixes for a while than the newest features. `-Release` on Windows and `--release` on Linux pick it:
+The installer uses nightlies unless you pick stable releases. A nightly is built each night from the newest changes. A stable release is for you if you'd rather have a build that has only had fixes for a while than the newest features. To install one, use the first of these commands on Windows or the second on Linux:
 
 ```powershell
-& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+irm https://calcitemc.com/install-stable.ps1 | iex
 ```
 
 ```sh
-curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+curl -fsSL https://calcitemc.com/install-stable.sh | sh
 ```
 
 A server can [switch between the two](docs/guide/start.md#nightlies-and-stable-releases) later.

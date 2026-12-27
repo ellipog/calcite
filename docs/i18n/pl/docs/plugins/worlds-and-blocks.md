@@ -148,6 +148,8 @@ Te operacje są bezpieczne przy domyślnym ustawieniu `rescue-journal=true`. Prz
 
 W tym celu serwer poza tickiem zapisuje dziennik od nowa z pominięciem danego świata. Na komputerze użytym do pomiarów zajęło to do ćwierć sekundy dla dziennika o rozmiarze 32 MiB i około sekundy dla 256 MiB. Po przekroczeniu tego progu serwer domyślnie scala pliki dziennika. Dla 500 MiB, czyli niemal maksymalnego rozmiaru dziennika, zapis trwał od dwóch do trzech sekund. Przy dużym obciążeniu procesora i dysku może potrwać kilka razy dłużej. Jeśli w tym czasie zamkniesz inny świat lub wywołasz dla niego jedną z tych funkcji, tick zaczeka na zakończenie zapisu. Gdy chcesz wyczyścić kilka światów, poczekaj na zakończenie każdej operacji, zanim rozpoczniesz następną.
 
+Migawka przechowuje też informację, które wtyczki wygenerowały świat, i po przywróceniu to one generują go dalej. Jeśli któraś już nie pasuje, na przykład jej brakuje lub jej wersja nie kontynuuje starej, `world_rollback` zwraca `conflict` i pozostawia świat otwarty. Przyczynę znajdziesz w dzienniku. Zobacz [Generowanie świata](worldgen.md#when-it-runs).
+
 Usuwanie i przywracanie świata nie wpływa na [rekordy zapisane przez wtyczkę](data-and-config.md). Rekordy świata i jego chunków są przechowywane pod nazwą świata, więc nowy świat o tej samej nazwie je odziedziczy. Usuń zbędne dane przed usunięciem świata lub po otwarciu nowego.
 
 ### Zapis światów {#storage}

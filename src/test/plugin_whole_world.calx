@@ -28,7 +28,7 @@ import test.support.kept_players.{keep}
 import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes}
 
 const REACH: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, Entity, Location, Player, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, REGISTRY_SOUND_EVENT, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Task, Uuid, VIRTUAL_MENU_PHASE_CLOSED, Vec3, World}
+import calcite.{AbiError, BlockBox, BlockPos, Entity, HEIGHTMAP_MOTION_BLOCKING, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, HEIGHTMAP_OCEAN_FLOOR, HEIGHTMAP_WORLD_SURFACE, Location, Player, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, REGISTRY_SOUND_EVENT, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Task, Uuid, VIRTUAL_MENU_PHASE_CLOSED, Vec3, World}
 import calcite.attrs.{command, every, on, plugin, task}
 import calcite.kit.{Event, Source, TaskOn, Text, to_bytes}
 import std.nbt.{Tag}
@@ -39,6 +39,9 @@ pub struct Reach {
     go: Go
     jump: Jump
     dig: Dig
+    heights: Heights
+    lift: Lift
+    lower: Lower
     herd: Herd
     chart: Chart
     wilt: Wilt
@@ -142,6 +145,60 @@ pub fn dig(ctx: ServerCtx, target: Player) -> Text ! Text {
     let there = try ctx.chunk_loaded(w, x >> 4, z >> 4)
     let absent = try ctx.chunk_loaded(w, far.x >> 4, far.z >> 4)
     return Text.plain("dug {before} then {after} row {row.len()} {first == gold} far {missing.code == STATUS_NOT_FOUND} loaded {there} {absent}.")
+}
+
+fn height(ctx: ServerCtx, w: World, kind: u32) -> i32 ! Text {
+    let here = try ctx.world_top_y(w, 8, 8, kind)
+    let there = try ctx.terrain_top_y(w, 8, 8, kind)
+    if here != there { fail Text.plain("different heights {here} and {there}") }
+    return here
+}
+
+@command("heights")
+pub fn heights(ctx: ServerCtx) -> Text ! Text {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let air = try ctx.block_state_resolve("minecraft:air")
+    let stone = try ctx.block_state_resolve("minecraft:stone")
+    let leaves = try ctx.block_state_resolve("minecraft:oak_leaves[persistent=true]")
+    let at = BlockPos { x: 8, y: 80, z: 8 }
+    let raised = BlockPos { x: 8, y: 82, z: 8 }
+    let above = BlockPos { x: 8, y: 83, z: 8 }
+    let before = try height(ctx, w, HEIGHTMAP_WORLD_SURFACE)
+    try ctx.block_set(w, at, air, 3)
+    let below = try height(ctx, w, HEIGHTMAP_WORLD_SURFACE)
+    try ctx.block_set(w, raised, stone, 3)
+    try ctx.block_set(w, above, leaves, 3)
+    let surface = try height(ctx, w, HEIGHTMAP_WORLD_SURFACE)
+    let motion = try height(ctx, w, HEIGHTMAP_MOTION_BLOCKING)
+    let bare = try height(ctx, w, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES)
+    let section = try ctx.chunk_section_read(w, 0, 5, 0)
+    if section.states[136] != air or section.states[648] != stone or section.states[904] != leaves or section.non_air != 2 {
+        fail Text.plain("section missed a change")
+    }
+    try ctx.block_set(w, above, air, 3)
+    let floor = try height(ctx, w, HEIGHTMAP_OCEAN_FLOOR)
+    _ = try Lift.after(ctx, TaskOn.Global, 4, 0, [])
+    _ = try Lower.after(ctx, TaskOn.Global, 4, 0, [])
+    return Text.plain("heights {before} {below} {surface} {motion} {bare} {floor}.")
+}
+
+// Two tasks in the same tick. The second sees the first one's block, then
+// sees the stone below it again after replacing that block with air.
+@task
+pub fn lift(ctx: ServerCtx, _captures: List<u8>) ! AbiError {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let stone = try ctx.block_state_resolve("minecraft:stone")
+    try ctx.block_set(w, BlockPos { x: 8, y: 90, z: 8 }, stone, 3)
+}
+
+@task
+pub fn lower(ctx: ServerCtx, _captures: List<u8>) ! AbiError {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let before = try ctx.world_top_y(w, 8, 8, HEIGHTMAP_WORLD_SURFACE)
+    let air = try ctx.block_state_resolve("minecraft:air")
+    try ctx.block_set(w, BlockPos { x: 8, y: 90, z: 8 }, air, 3)
+    let after = try ctx.terrain_top_y(w, 8, 8, HEIGHTMAP_WORLD_SURFACE)
+    for p in try others(ctx, 0) { try send(ctx, p, "tasks {before} {after}") }
 }
 
 fn pigs(ctx: ServerCtx, w: World, near: Location) -> usize ! AbiError {
@@ -632,6 +689,14 @@ fn exercise(dir: String, runtime: String, log: mut List<String>) {
     assert(console.contains("Bob at minecraft:the_nether 4.5 120.0 4.5") and console.contains("for console."), "console: {console}")
     must(said(mut rig, ann, "plain:peek Bob", mut log), "peek refused true from minecraft:overworld.")
     must(said(mut rig, ann, "reach:worlds", mut log), "minecraft:overworld -64 384 ")
+
+    rig.console("setblock 8 80 8 minecraft:stone")
+    must(said(mut rig, ann, "reach:heights", mut log), "heights 81 -60 84 84 83 83.")
+    rig.tick_n(5)
+    let task_heights = told(mut rig, ann)
+    log.push("heights in tasks {task_heights}")
+    must(task_heights, "tasks 91 83")
+    rig.console("setblock 8 82 8 minecraft:air")
 
     must(said(mut rig, ann, "reach:dig Bob", mut log), "dug minecraft:air then minecraft:gold_block row 8 true far true loaded true false.")
     rig.server.rcon("execute in minecraft:the_nether run execute if block 6 120 6 minecraft:gold_block")

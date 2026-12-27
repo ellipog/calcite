@@ -46,6 +46,8 @@ Ein Wrapper für `initial_mobs` kann das Spawnen von Mobs durch Vanilla zulassen
 
 In der Bitmaske bilden die Oberflächenregeln und das Aushöhlen des Geländes eine gemeinsame Phase namens `surface_and_carvers`. Vanilla verschränkt beide Schritte, daher kannst du sie nur zusammen registrieren. Ein Wrapper, der den Aufruf lediglich an Vanilla weiterleitet, muss genau denselben Chunk liefern wie Vanilla selbst.
 
+Auch Superflach- und Debug-Welten durchlaufen diese Phasen. Unter einem `terrain`-Wrapper liegen dort die flachen Schichten, in einer Debug-Welt Luft, und Vanillas `surface_and_carvers` ändert nichts.
+
 Die Bestimmung der Spawnposition und die Struktursuche kannst du derzeit nur ersetzen. Enthält die Maske eines Wrappers eine dieser Operationen, erhältst du `bad_argument`.
 
 Wenn du `structure_starts` ersetzt, gibst du über `invocation_output` eine NBT-Liste mit den Startdaten der Strukturen im Speicherformat der Welt zurück. Ist ein Eintrag ungültig, verwirft der Server das gesamte Ergebnis und gibt eine Warnung aus. Er greift nur auf ausdrückliche Anforderung auf Vanilla zurück. Bei der Wiedergabe verwendet er die aufgezeichnete Ausgabe, ohne den Provider aufzurufen. Beim erneuten Laden der Welt bleiben die gespeicherten Startdaten unverändert.

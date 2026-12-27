@@ -148,6 +148,8 @@ Kallene er trygge med `rescue-journal=true`, som er standard. Før en verden sle
 
 For å få til dette skriver serveren journalen på nytt uten verdenen, utenfor ticken. På maskinen det ble målt på, tok det opptil et kvart sekund for en journal på 32 MiB, omtrent ett sekund for 256 MiB, som er størrelsen filene slås sammen ved som standard, og to til tre sekunder for 500 MiB, som er omtrent det meste den inneholder. Når CPU-en og disken er opptatt, kan det ta flere ganger så lang tid. Til det er ferdig, må ticken vente hvis en annen verden lastes ut eller et av disse kallene gjøres for den. Skal du rydde flere verdener, bør du vente til én er ferdig før du begynner på den neste.
 
+Et øyeblikksbilde tar også vare på hvilke plugins som genererte verdenen, og etter en rollback fortsetter de med den. Hvis en av dem ikke lenger passer, for eksempel fordi den er borte eller har en versjon som ikke fortsetter fra den gamle, gir `world_rollback` `conflict`, og verdenen forblir åpen. Årsaken står i serverloggen. Se [Verdensgenerering](worldgen.md#when-it-runs).
+
 Pluginens egne [varige poster](data-and-config.md) blir verken slettet eller rullet tilbake sammen med verdenen. Postene for verdenen og chunkene i den beholdes under navnet på verdenen, så en ny verden med samme navn får dem. Fjern dem du ikke vil ha, før du sletter verdenen eller når den nye er åpen.
 
 ### Lagring {#storage}

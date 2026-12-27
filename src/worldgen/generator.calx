@@ -450,9 +450,6 @@ pub const LEAVES_FEATURES: u32 = 4
 pub interface TerrainProvider {
     /// The steps vanilla makes no chunk with, `LEAVES_*` (CAL-2839).
     fn leaves_out(self) -> u32 { return 0 }
-    /// Whether it goes over a flat world's layers too, as over vanilla's noise. A stage that a plugin claims for
-    /// worlds in general doesn't: those keep their layers (CAL-2839).
-    fn over_layers(self) -> bool { return false }
     /// Has the workers wait for nobody, as the server's thread waits for them, until it's over.
     fn hold(self, still: bool) { _ = still }
     fn worker_cache(self) -> bool { return false }
@@ -529,8 +526,6 @@ unsafe impl Send for TerrainHook {}
 
 impl TerrainHook {
     pub fn leaves_out(self) -> u32 { return self.provider.leaves_out() }
-
-    pub fn over_layers(self) -> bool { return self.provider.over_layers() }
 
     pub fn hold(self, still: bool) { self.provider.hold(still) }
 
@@ -1795,31 +1790,6 @@ impl Worker {
         return made
     }
 
-    // Has a job's hook go over a flat chunk's layers, for the terrain and then for the surface, as over vanilla's
-    // noise (CAL-2839). It's whether it changed anything, or none while the chunk has to wait.
-    fn stages_over_layers(self, j: TerrainJob, f: mut Filled, upscaled: mut List<BiomeContainer>) -> bool? {
-        let hook = j.hook else return some(false)
-        if not hook.value.over_layers() { return some(false) }
-        let table = self.g.env.facts.table.copy()
-        let quarts = j.biomes[4].value.copy()
-        var changed = false
-        for stage in [WORLDGEN_STAGE_TERRAIN, WORLDGEN_STAGE_SURFACE_AND_CARVERS] {
-            if not hook.value.claims_chunk_stage(stage) { continue }
-            let source = if stage == WORLDGEN_STAGE_TERRAIN { stage_chunk(table, air_filled(self.w.level_min, self.w.level_height), upscaled, quarts) } else { stage_chunk(table, f, upscaled, quarts) }
-            var result = stage_chunk(table, f, upscaled, quarts)
-            var vanilla = true
-            match hook.value.replace_chunk_stage(stage, j.x, j.z, table, source, mut result, mut vanilla, self.stage_registries(), some(self.density_source())) {
-                TerrainResult.Vanilla => {},
-                TerrainResult.Unavailable => return none,
-                TerrainResult.Replaced(_) => {
-                    changed = true
-                    apply_stage_chunk(mut f, table, result, quarts, mut upscaled)
-                },
-            }
-        }
-        return some(changed)
-    }
-
     // Has a flat level's structures read its layers as they were before `adjustGenerationSettings`
     // first ran, or after, `adjusted` (CAL-500).
     fn flat_as(mut self, adjusted: bool) {
@@ -2447,50 +2417,50 @@ impl Worker {
                 other => return other,
             }
         }
-        var unavailable = false
-        if (self.debug or self.flat_layers != none) and j.hook != none and j.biomes.len() == 9 {
-            if let ok(b) = CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
-                var upscaled = b
-                if let filled = j.hook!.value.fill(j, self.g.env.facts.table, self.w.level_min, mut upscaled, mut unavailable, self.setup.value.terrain_registries, self.density_source()) {
-                    var rc = RegionChunk.of(self.g.env.facts, filled)
-                    rc.upscaled_biomes = upscaled
-                    rc.custom_upscaled_biomes = true
-                    return Made.Terrain(x, z, rc, [])
+        if self.debug or self.flat_layers != none {
+            let table = self.g.env.facts.table.copy()
+            var upscaled = List<BiomeContainer>()
+            if j.biomes.len() == 9 {
+                match CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, table.biome_count()) {
+                    ok(u) => upscaled = u,
+                    err(_) => {},
                 }
+            }
+            let hook: Shared<TerrainHook>? = if upscaled.is_empty() { none } else { j.hook.copy() }
+            var replaced: Filled? = none
+            if let chosen = hook {
+                var unavailable = false
+                replaced = chosen.value.fill(j, table, self.w.level_min, mut upscaled, mut unavailable, self.setup.value.terrain_registries, self.density_source())
                 if unavailable { return Made.Unavailable(x, z) }
             }
-        }
-        // The debug world's is air (CAL-499).
-        if self.debug {
-            var rc = RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height))
-            if j.biomes.len() == 9 {
-                match CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
-                    ok(u) => rc.upscaled_biomes = u,
-                    err(_) => {},
-                }
-            }
-            return Made.Terrain(x, z, rc, List<Entry>())
-        }
-        // A flat level's is its layers, as they are when the job went out (CAL-500).
-        if let full = self.flat_layers {
-            let layers = if j.adjusted { self.flat_adjusted.copy() ?? full.copy() } else { full.copy() }
-            var filled = flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height)
-            var upscaled: List<BiomeContainer>? = none
-            var custom_biomes = false
-            if j.biomes.len() == 9 {
-                match CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
-                    ok(u) => {
-                        var biomes = u
-                        let changed = self.stages_over_layers(j, mut filled, mut biomes) else return Made.Unavailable(x, z)
-                        custom_biomes = changed
-                        upscaled = some(biomes)
-                    },
-                    err(_) => {},
+            var custom = replaced != none
+            // A flat level's is its layers, as they are when the job went out (CAL-500), and the
+            // debug world's is air (CAL-499).
+            var filled = if let given = replaced { given } else if let full = self.flat_layers {
+                flat_terrain(if j.adjusted { self.flat_adjusted.copy() ?? full.copy() } else { full.copy() }, table, self.w.level_min, self.w.level_height)
+            } else { air_filled(self.w.level_min, self.w.level_height) }
+            // Neither has surface rules or carvers, so that stage starts from what the terrain
+            // stage left, and so does what vanilla makes of it (CAL-3481).
+            if let chosen = hook {
+                let quarts = j.biomes[4].value.copy()
+                for stage in [WORLDGEN_STAGE_TERRAIN, WORLDGEN_STAGE_SURFACE_AND_CARVERS] {
+                    if not chosen.value.claims_chunk_stage(stage) { continue }
+                    var result = stage_chunk(table, filled, upscaled, quarts)
+                    let source = if stage == WORLDGEN_STAGE_TERRAIN { stage_chunk(table, air_filled(self.w.level_min, self.w.level_height), upscaled, quarts) } else { result.copy() }
+                    var vanilla = true
+                    match chosen.value.replace_chunk_stage(stage, x, z, table, source, mut result, mut vanilla, self.stage_registries(), some(self.density_source())) {
+                        TerrainResult.Vanilla => {},
+                        TerrainResult.Unavailable => return Made.Unavailable(x, z),
+                        TerrainResult.Replaced(_) => {
+                            custom = true
+                            apply_stage_chunk(mut filled, table, result, quarts, mut upscaled)
+                        },
+                    }
                 }
             }
             var rc = RegionChunk.of(self.g.env.facts, filled)
-            if let biomes = upscaled { rc.upscaled_biomes = biomes }
-            rc.custom_upscaled_biomes = custom_biomes
+            rc.upscaled_biomes = upscaled
+            rc.custom_upscaled_biomes = custom
             return Made.Terrain(x, z, rc, List<Entry>())
         }
         if let b = j.beard.take() {

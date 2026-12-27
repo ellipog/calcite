@@ -471,7 +471,7 @@ Envía de 1 a 1024 entradas `BreakTarget` distintas con una posición `pos` y el
 
 El servidor admite en total 4096 objetivos en la cola de lotes. Una lista no válida se rechaza entera. Una válida puede tardar varios ticks y completarse solo en parte. Para cada objetivo se siguen comprobando el plazo original de 200 ticks, la carga de chunks, la región, el alcance, la herramienta y la protección.
 
-Los plugins comparten la cola. Cada jugador puede tener hasta 2048 objetivos en espera. El servidor alterna entre jugadores de bloque en bloque y respeta el orden de sus lotes. Enviar varios lotes no da turnos adicionales. Si la cola está llena, espera antes de enviar una lista más corta. Una solicitud rechazada devuelve `budget_exceeded` sin ticket. La espera no amplía el plazo original.
+Los plugins comparten la cola. Cada jugador puede tener hasta 2048 objetivos en espera. El servidor alterna entre jugadores de bloque en bloque y respeta el orden de sus lotes. Enviar varios lotes no da turnos adicionales. Si la cola está llena, espera antes de enviar una lista más corta. Una solicitud rechazada devuelve `budget_exceeded` sin ticket. La espera no amplía el plazo original. Los lotes de un jugador también esperan mientras ese jugador pica otro bloque, y terminan si rompe uno directamente. Las solicitudes individuales no esperan.
 
 El servidor procesa hasta 32 solicitudes de rotura por tick entre todos los jugadores, incluidas hasta 16 individuales. Divide los trabajos grandes en varios lotes. Los índices de los padres solo valen dentro de un lote. Espera a que el resultado sea `mined` antes de continuar una rama en otro lote. Enviar más solicitudes no reinicia el plazo de 200 ticks. El plugin elige qué vecinos incluir.
 

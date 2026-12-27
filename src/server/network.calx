@@ -324,9 +324,9 @@ import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, d
 import server.player_save.{DEATH_KEPT, LASTS, PlayerSaveSnap, PlayerTimes, last_times, put_times}
 import server.saving.{Kept, SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS, SaverFlush}
 import storage.paper.{paper_ids}
-import storage.generators.{CLEAR_FILE, GENERATORS_FILE, PinnedDimension, clear_done, generators_path, save_generators, set_generators_aside}
+import storage.generators.{CLEAR_FILE, GENERATORS_FILE, PinnedDimension, clear_done, generators_bytes, generators_path, parse_generators, save_generators, set_generators_aside}
 import storage.pin.{pin_read}
-import storage.world_templates.{DELETE as WORLD_DELETE, ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template, delete_temporary, is_temporary, mark_temporary}
+import storage.world_templates.{DELETE as WORLD_DELETE, ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, drop_list, is_managed as managed_anvil, list_in, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, snapshot_list, stage_template, delete_temporary, is_temporary, mark_temporary}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
 import server.wave_audit.{RegionAudit, WORK_AFTER, WORK_ALONE, WORK_MOBS, WORK_RANDOM, WORK_SCHEDULED, WORK_SPAWNING, WORK_TICK_THREAD, WaveAudit, WaveTiming}
 import server.waypoints.{Beacon, DimBounds, OddOne, PeerLookup, PeerView, Told, ToldBatch, Waypoints, odd_one, past_quick, receives, told_the_same, transmits}
@@ -532,7 +532,7 @@ import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots, is_ite
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, VILLAGE_TYPES, types_of}
 import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
-import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position}
+import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position, spiral}
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote, same_tag as same_data, slot_stack, slots_held, tag_bytes, with_slots}
@@ -10852,8 +10852,15 @@ const DISK_BUSY_S: i64 = 150
 // (CAL-526): `FULL`'s 33; `STRUCTURE_STARTS`' and `EMPTY`'s 44, `FULL`'s generation reaching 11
 // chunks out to them.
 const FULL_STATUS_LEVEL: i32 = 33
+// The last level before `FULL`'s, of a chunk that lights a full one beside it.
+const LIGHT_STATUS_LEVEL: i32 = 34
 const STARTS_STATUS_LEVEL: i32 = 44
 const EMPTY_STATUS_LEVEL: i32 = 44
+// The ticks between what loads ahead of a player who waits in a nether portal, `portal_ahead`.
+const PORTAL_AHEAD_EVERY: i32 = 5
+// How many ticks before they go that begins at the earliest. A world can keep its portals shut with a
+// wait of days, where one who stands in a portal shouldn't have the other side loaded.
+const PORTAL_AHEAD_FROM: i32 = 200
 // `ChunkLevel.byStatus(BIOMES)`, the level at or below which a holder's chunk is read for a biome,
 // `getNoiseBiome`'s `getChunk` (CAL-1263).
 const BIOMES_STATUS_LEVEL: i32 = 44
@@ -13220,6 +13227,11 @@ pub struct Network {
     // being deleted.
     generators_unsaved: bool = false
     generators_leaving: List<String> = List<String>()
+    // The plugins' worlds that a rollback gave the generators of their snapshot, till each opens again,
+    // when a recording takes them down (CAL-3486).
+    generators_rolled: Set<String> = Set<String>()
+    // Why each of them last couldn't be rolled back, which the log has said.
+    rollbacks_refused: Map<String, String> = Map<String, String>()
     collisions: CollisionStates? = none
     // Whether each block state is a liquid, which players' poses pass through, made from the
     // block facts when a pose is first fitted (CAL-141).
@@ -13636,6 +13648,10 @@ pub struct Network {
     journal_staged: LinkedMap<String, LinkedMap<i64, (ChunkPos, ChunkWhole?)>>? = none
     journal_staged_count: usize = 0
     journal_stage_started: u64? = none
+    // Whether saves wait for the next batch that a paused server would make none for: those that a store
+    // turned away and that came back (CAL-3472), and what an autosave or `save-all` handed over after its
+    // own batch (CAL-3507).
+    journal_again: bool = false
     // The autosave whose chunks the chunk and entity threads are to be asked about at the next
     // batch, and once asked, its tick and their answers to come; and whether a clean stop's to
     // remove the journal once everything's written (CAL-1040). Each with the save's number among
@@ -14772,7 +14788,7 @@ enum PreparedAnvil {
 
 enum AnvilJob {
     Prepare(AnvilOpen)
-    Lifecycle(u64, u8, String, Identifier, Receiver<bool>?, WorldJournal?)
+    Lifecycle(u64, u8, String, Identifier, Receiver<bool>?, WorldJournal?, PinnedDimension?)
     Stop
 }
 
@@ -14836,8 +14852,8 @@ impl ThreadTask for AnvilOpenWorker {
         var worker = self
         while let next_job = worker.requests.wait() {
             let AnvilJob.Prepare(given) = next_job else {
-                if let AnvilJob.Lifecycle(raw, op, root, name, gate, journal) = next_job {
-                    let failed: (String, String)? = match AnvilOpenWorker.change_world(root, name, op, gate, journal) {
+                if let AnvilJob.Lifecycle(raw, op, root, name, gate, journal, made) = next_job {
+                    let failed: (String, String)? = match AnvilOpenWorker.change_world(root, name, op, gate, journal, made) {
                         ok => none,
                         err(why) => some((name.to_string(), why)),
                     }
@@ -14865,14 +14881,14 @@ impl ThreadTask for AnvilOpenWorker {
 }
 
 impl AnvilOpenWorker {
-    fn change_world(root: String, name: Identifier, op: u8, gate: own Receiver<bool>?, journal: own WorldJournal?) ! String {
+    fn change_world(root: String, name: Identifier, op: u8, gate: own Receiver<bool>?, journal: own WorldJournal?, made: PinnedDimension?) ! String {
         if let held = journal {
             var records = held
             // Nothing's let go of for an operation that can't be done.
             _ = try world_folder_ready(root.copy(), name.namespace.copy(), name.path.copy(), op)
             try records.forget()
         }
-        try world_folder_lifecycle(root, name.namespace, name.path, op, gate)
+        try world_folder_lifecycle(root, name.namespace, name.path, op, gate, made)
     }
 }
 
@@ -18308,6 +18324,7 @@ impl Network {
 
     // The dimension `key` is deleted with its chunks, so a new one with its name starts over (CAL-3447).
     fn unpin_dimension(mut self, key: String) {
+        self.generators_rolled.remove(key)
         self.generators_leaving = self.generators_leaving.filter(|one| one != key)
         if let driver = mut self.driver.value {
             if not driver.host.unpin_generators(key) { return }
@@ -18337,6 +18354,59 @@ impl Network {
         self.generators_leaving = self.generators_leaving.filter(|one| one != key)
         self.generators_unsaved = true
         if let err(why) = self.save_pins() { self.generators_not_saved(why) }
+    }
+
+    // What a rollback made generate the world `key`, which opens: a recording takes it down, and a replay
+    // has it from there, as it has no files.
+    fn take_down_rolled(mut self, key: String) {
+        var live: List<u8>? = none
+        if self.generators_rolled.contains(key) {
+            self.generators_rolled.remove(key)
+            if let driver = self.driver.value {
+                if let ok(bytes) = generators_bytes([driver.host.generators_of(key)]) { live = some(bytes) }
+            }
+        }
+        let bytes = self.link.world_generators(live) else return
+        if not self.link.replaying() { return }
+        match parse_generators(bytes) {
+            ok(all) => {
+                let at = all.position(|one| one.dimension == key) else return
+                if let driver = mut self.driver.value { driver.host.set_generators(key, all[at].pins) }
+            },
+            err(why) => self.link.bad_world_generators(why),
+        }
+    }
+
+    // Why the world `key` can't have its snapshot back: the plugins that made its chunks no longer fit
+    // them, or what they were can't be read (CAL-3486). None where it can.
+    fn rollback_refused(mut self, key: String) -> String? {
+        let root = self.dynamic_root.copy() else return none
+        let all = match snapshot_list(root, key) {
+            ok(some(a)) => a,
+            ok(none) => return none,
+            err(why) => return some(why),
+        }
+        let at = all.position(|one| one.dimension == key) else return none
+        let driver = mut self.driver.value else return none
+        var why = List<String>()
+        for n in driver.host.problems_with(key, all[at].pins) {
+            for e in notice_entries(n, Locale.En, 0) { why.push(e.message.copy()) }
+        }
+        return if why.is_empty() { none } else { some(why.join(" ")) }
+    }
+
+    // Takes in the list that a rollback put in the folder `folder` of the world `key`, which is closed: from
+    // now on it's what generates the world. The file goes once that's saved, so after a crash in between
+    // it's taken in as the world opens (CAL-3486).
+    fn take_rolled_back(mut self, folder: String, key: String) ! String {
+        let all = (try list_in(folder)) else return
+        if let at = all.position(|one| one.dimension == key) {
+            if let driver = mut self.driver.value { driver.host.set_generators(key, all[at].pins) }
+            self.generators_rolled.insert(key.copy())
+            self.generators_unsaved = true
+            try self.save_pins()
+        }
+        try drop_list(folder)
     }
 
     fn pinned_now(self) -> List<PinnedDimension> {
@@ -20545,6 +20615,9 @@ impl Network {
                 self.levels[d].save_eagerly(self.save_clock(), true)
                 // Then its entities, `entityManager.autoSave` (CAL-148).
                 self.save_entity_chunks(d)
+                // Where only the journal's batches take them to the store, they're for the one after
+                // this save's, which a paused server has to be told to make (CAL-3507).
+                if self.shared_provider_dimensions.contains(d) { self.journal_again = true }
             }
         }
         self.save_level()
@@ -21314,7 +21387,7 @@ impl Network {
         }
         // Counted only where there is one, as entity chunks saved later wait for the batch after it.
         if saves.is_empty() { return }
-        self.levels[d].batched(batch_seq)
+        _ = self.levels[d].batched(batch_seq)
         self.journal_batches = batch_seq
         if not self.hand_batch(saves, [], batch_seq) { return }
         if let s = mut self.saving {
@@ -21699,20 +21772,30 @@ impl Network {
     }
 
     // While an empty server is paused no batch follows another, so what a world's store turned away is
-    // looked for here, as often, and a batch made only where some came back (CAL-3187).
+    // looked for here, as often, and a batch made only where some came back (CAL-3187), be it as the last
+    // batch was made (CAL-3472), or where a save handed over entity chunks after its batch (CAL-3507).
     fn journal_paused(mut self) {
         if self.journal_every <= 0 or self.halted or self.empty_ticks % self.journal_every != 0 { return }
-        var came = false
         for d in self.all_levels() {
             if not self.shared_provider_dimensions.contains(d) { continue }
-            came = self.levels[d].take_again() or came
+            if self.levels[d].take_again() { self.journal_again = true }
             var es = self.take_entities(d)
-            came = entities_again(mut es) or came
+            if entities_again(mut es) { self.journal_again = true }
             self.put_entities(d, es)
         }
         // One that couldn't have every chunk in this tick goes on in the next.
-        if came or self.journal_stage_started != none { _ = self.journal_snapshot_live() }
+        if self.journal_again or self.journal_stage_started != none { _ = self.journal_snapshot_live() }
     }
+
+    /// Makes a batch now, unless the saver is busy. Whether saves wait for the next, such as those that a
+    /// store turned away and that came back as it was made.
+    pub fn batch_for_test(mut self) -> bool {
+        _ = self.journal_snapshot_live()
+        return self.journal_again
+    }
+
+    /// Whether saves still wait for a batch that a paused server has to be told to make.
+    pub fn batch_due_for_test(self) -> bool { return self.journal_again }
 
     // One atomic batch for the rescue journal, all as this tick left it (CAL-1039): each player in
     // the world as `save_player_as` saves them, with their statistics and advancements staggered
@@ -21726,6 +21809,7 @@ impl Network {
         let dims = self.all_levels()
         let whole = self.journal_whole
         self.journal_whole = false
+        self.journal_again = false
         if drain_all {
             self.drain_all_journal_chunks(dims.copy())
         }
@@ -21783,7 +21867,7 @@ impl Network {
             for (pos, tag) in pois {
                 saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
             }
-            self.levels[d].batched(batch_seq)
+            if self.levels[d].batched(batch_seq) { self.journal_again = true }
         }
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
@@ -22058,7 +22142,7 @@ impl Network {
             if let jobs = mut es.jobs { jobs.batched(batch_seq) }
             cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
             // Only now, as the cap lets go of the oldest, and these aren't in a batch yet.
-            _ = entities_again(mut es)
+            if entities_again(mut es) { self.journal_again = true }
         }
         self.put_entities_box_inner(d, es_bx, false)
     }
@@ -34922,6 +35006,16 @@ impl Network {
         if not record {
             self.saved_spawn_state_for_test = none
         }
+    }
+
+    /// The world's spawn as it is with the border, `effective_respawn`.
+    pub fn effective_spawn_for_test(self) -> BlockPos {
+        return self.effective_respawn.pos
+    }
+
+    /// The mobs of each category that count for how many may spawn in the level `d`, `spawn_state_of`.
+    pub fn counted_mobs_for_test(mut self, d: usize) -> List<i32> {
+        return self.spawn_state_of(d, 0, List<SpawnerPlayer>()).counts
     }
 
     pub fn last_spawn_state_for_test(self) -> SpawnState? {
@@ -50088,6 +50182,7 @@ impl Network {
             if not self.world.mobs.is_empty() { self.world.extend_mob_settings() }
             let view = self.plugin_snapshot()
             self.publish_plugin_services(view)
+            self.take_down_rolled(dim.id.to_string())
             if let err(why) = self.pin_dimensions([dim.id.to_string()]) { self.generators_not_saved(why) }
             self.feature_types_to(d)
             dim.gen = self.world.dims[d].gen.copy()
@@ -50099,7 +50194,7 @@ impl Network {
                 if self.link.replaying() {
                     replay_targets = driver.host.replay_terrain(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height)
                 } else if let jobs = mut store_jobs {
-                    if let hook = driver.host.terrain_hook(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height) { jobs.bind_terrain(hook) }
+                    if let hook = driver.host.terrain_hook(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height) { jobs.bind_terrain(hook, self.link.recording()) }
                     // The plugin that opens it makes it where it runs, rather than in copies of itself.
                     if let (made, desk) = asked {
                         if let ok(waker) = self.link.waker() { jobs.bind_terrain(TerrainHook.new(asked_terrain(made, key.copy(), desk, waker))) }
@@ -52672,6 +52767,7 @@ impl Network {
     }
 
     fn open_dynamic_stores(mut self, world: Identifier, folder: String, storage: String?) -> (DimensionStores, WorldId) ! String {
+        if storage == none { try self.take_rolled_back(folder, world.to_string()) }
         if let driver = self.driver.value {
             // Only this world stays closed (CAL-3448).
             var why = List<String>()
@@ -52826,15 +52922,16 @@ impl Network {
             self.link.diverged("unknown dynamic world lifecycle handle {handle.index()}")
             return
         }
+        let key = self.world.dims[d].id.to_string()
         let live = if self.link.replaying() { self.replay_flush(d) }
         else if self.shared_provider_dimensions.contains(d) { STATUS_UNSUPPORTED }
         else if self.dynamic_root == none { STATUS_IO_ERROR }
         else if not managed_anvil(join_path(self.dynamic_root.copy()!, self.dim_folder(d))) { STATUS_CONFLICT }
         // Before the flush, as a replay takes a conflict for one that did nothing, `replay_flush`.
         else if op != WORLD_SNAPSHOT and not self.journal_alone() { STATUS_CONFLICT }
+        else if op == WORLD_ROLLBACK and not self.may_roll_back(key) { STATUS_CONFLICT }
         else {
             let flushed = self.flush_dynamic_world(d)
-            let key = self.world.dims[d].id.to_string()
             // Last, as nothing else can keep it from being deleted then.
             if flushed == STATUS_OK and op == WORLD_DELETE and not self.save_without(key) { STATUS_IO_ERROR } else { flushed }
         }
@@ -52856,10 +52953,24 @@ impl Network {
         if not self.link.replaying() {
             self.start_anvil_worker()
             let journal: WorldJournal? = if op == WORLD_SNAPSHOT { none } else { self.world_journal(d) }
+            let made = if let driver = self.driver.value { some(driver.host.generators_of(key)) } else { none }
             if let worker = mut self.anvil_worker {
-                worker.requests.send(AnvilJob.Lifecycle(raw, op, self.dynamic_root.copy()!, self.world.dims[d].id.copy(), self.anvil_copy_gate_for_test.take(), journal))
+                worker.requests.send(AnvilJob.Lifecycle(raw, op, self.dynamic_root.copy()!, self.world.dims[d].id.copy(), self.anvil_copy_gate_for_test.take(), journal, made))
             }
         }
+    }
+
+    // Whether the plugins still fit the snapshot of the world `key`. The log says why not, once where a
+    // plugin asks again and again.
+    fn may_roll_back(mut self, key: String) -> bool {
+        let why = self.rollback_refused(key) else {
+            _ = self.rollbacks_refused.remove(key)
+            return true
+        }
+        if let said = self.rollbacks_refused.find(key) { if said == why { return false } }
+        self.rollbacks_refused.insert(key.copy(), why.copy())
+        self.logs.push(Entry.error(log_world_rollback_failed(self.locale, key, why)).diagnostic())
+        return false
     }
 
     // Whether the rescue folder holds no saver's journal but this server's, where there's one.
@@ -52920,6 +53031,12 @@ impl Network {
                     // The plugin only gets a status. A replay changes no files, so it can't say this.
                     let line = if op == WORLD_SNAPSHOT { log_world_snapshot_failed(self.locale, folder, why) } else if op == WORLD_ROLLBACK { log_world_rollback_failed(self.locale, folder, why) } else { log_world_delete_failed(self.locale, folder, why) }
                     self.logs.push(Entry.error(line).diagnostic())
+                } else if op == WORLD_ROLLBACK {
+                    // Where this fails, opening the world tries it again.
+                    if let ok(id) = Identifier.parse(name) {
+                        let folder = join_path(self.dynamic_root.copy()!, "dimensions/{id.namespace}/{id.path}")
+                        if let err(why) = self.take_rolled_back(folder, name) { self.generators_not_saved(why) }
+                    }
                 }
             }
             let handle = AbiHandle { raw: raw }
@@ -123377,10 +123494,13 @@ impl Network {
             return
         }
         var goes = false
+        var waits = false
         if p.inside {
             p.inside = false
             if can_use_portal(con) {
-                goes = p.time >= self.portal_wait(con, p)
+                let wait = self.portal_wait(con, p)
+                goes = p.time >= wait
+                waits = not goes and wait - p.time <= PORTAL_AHEAD_FROM
                 p.time += 1
             }
         } else {
@@ -123391,6 +123511,9 @@ impl Network {
                 con.player.portal = some(p)
             }
             con.player.portal_known = none
+            if waits and p.time % PORTAL_AHEAD_EVERY == 1 {
+                self.portal_ahead(con)
+            }
             return
         }
         con.player.portal = some(p)
@@ -123420,6 +123543,85 @@ impl Network {
         }
         con.player.portal_plan = none
         con.player.portal_known = none
+    }
+
+    // What the way of the nether portal the player waits in reads, loaded while they wait, so the
+    // server's thread needn't wait for it as they go. Vanilla loads none of it before, one chunk
+    // after the other, and where the other side was never generated that takes seconds. Asked again
+    // every few ticks, as what's to load next depends on what's there, and as its tickets run out
+    // soon after nobody waits: first what the search for a portal reads; then the chunks with one,
+    // or those where one would be built, `portal_site`, and those the ticket of a player who comes
+    // out keeps loaded, `load_portal`. Nothing's built or chosen here. They're held one level short
+    // of full, so until the player goes nothing in the game finds them loaded, and the trip itself
+    // makes them full, which reads no more, as the chunks beside them are held too (D2705).
+    fn portal_ahead(mut self, con: Connection) {
+        if self.dry != none or not self.chunk_priority_allowed() { return }
+        let t = self.traveller_of(con) else return
+        if t.end or t.gateway or t.spectator { return }
+        let to = self.portal_target(t.from) else return
+        if self.dim_is(to, "the_nether") and not self.world.nether_portals { return }
+        let aim = self.portal_aim(t, to)
+        let center = aim.chunk()
+        let radius = self.portal_radius(to)
+        let r = radius.floor_div(16) + 1
+        var exits = List<ChunkPos>()
+        var middle = center
+        if radius > 16 {
+            for cx in center.x - r..center.x + r + 1 {
+                for cz in center.z - r..center.z + r + 1 {
+                    self.levels[to].load_ahead(ChunkPos { x: cx, z: cz }, EMPTY_STATUS_LEVEL)
+                }
+            }
+            if not self.levels[to].pois_known(center, r) { return }
+            for cx in center.x - r + 1..center.x + r {
+                for cz in center.z - r + 1..center.z + r {
+                    let c = ChunkPos { x: cx, z: cz }
+                    if self.levels[to].poi_first_invalid(c) >= 0 and not self.levels[to].reached(c, EMPTY_STATUS_LEVEL, false) { return }
+                }
+            }
+            var nearest = i64.MAX
+            for pos in self.portal_points(to, aim, radius) {
+                let c = ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }
+                if not exits.contains(c) { exits.push(c) }
+                let (dx, dy, dz) = (i64(pos.x) - i64(aim.x), i64(pos.y) - i64(aim.y), i64(pos.z) - i64(aim.z))
+                let d = dx * dx + dy * dy + dz * dz
+                if d < nearest {
+                    nearest = d
+                    middle = c
+                }
+            }
+        }
+        if exits.is_empty() {
+            // The chunks of the spiral's columns, in the order `portal_site_reading` comes to them, then
+            // what a frame at its edge has past them.
+            for (x, z) in spiral(aim.x, aim.z, 16) {
+                let c = ChunkPos { x: x >> 4, z: z >> 4 }
+                if not exits.contains(c) { exits.push(c) }
+            }
+            for cx in (aim.x - 17) >> 4..((aim.x + 18) >> 4) + 1 {
+                for cz in (aim.z - 17) >> 4..((aim.z + 18) >> 4) + 1 {
+                    let c = ChunkPos { x: cx, z: cz }
+                    if not exits.contains(c) { exits.push(c) }
+                }
+            }
+        }
+        // Each with those about it by x, then by z, as the trip would have them made (D2335): in what
+        // order chunks are decorated changes their blocks, and with those where a portal's built.
+        // The first is decorated after all about it but the last, as on the trip: it's to be full there, and
+        // waits for more than they do.
+        for (x, z) in [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (0, 0)] {
+            self.levels[to].load_ahead(ChunkPos { x: exits[0].x + x, z: exits[0].z + z }, LIGHT_STATUS_LEVEL)
+        }
+        for c in exits { self.load_ahead_around(to, c, 1) }
+        self.load_ahead_around(to, middle, PORTAL_RADIUS + 1)
+    }
+
+    fn load_ahead_around(mut self, d: usize, center: ChunkPos, r: i32) {
+        for cx in center.x - r..center.x + r + 1 {
+            for cz in center.z - r..center.z + r + 1 {
+                self.levels[d].load_ahead(ChunkPos { x: cx, z: cz }, LIGHT_STATUS_LEVEL)
+            }
+        }
     }
 
     // The plugins' `portal_use` for the player about to go through the portal `p`, its way read:
@@ -134010,10 +134212,6 @@ impl Network {
     }
 
     fn block_break_action(mut self, con: mut Connection, x: i32, y: i32, z: i32, action: i32, direction: i32) {
-        if action == START_DESTROY_BLOCK or action == ABORT_DESTROY_BLOCK {
-            con.mining_origin = none
-            self.settle_player_batches(plugin_player(con), none, "interrupted")
-        }
         // A demo that's over digs nothing, `DemoMode.handleBlockBreakAction` (CAL-507).
         if self.demo_over(mut con) {
             return
@@ -134055,6 +134253,8 @@ impl Network {
                 return
             }
             let there = self.block_at(d, f, x, y, z) ?? f.ids.air_state
+            // A swing at the block that just broke leaves the player's batches waiting.
+            if con.mining_origin != none and f.is_air(there) and self.has_player_batches(con) { return }
             if self.half_barred(mut con, ACT_BREAK, f, there, x, y, z, false) {
                 self.dig_over(mut con, f, x, y, z)
                 return
@@ -134204,6 +134404,11 @@ impl Network {
         })
     }
 
+    fn has_player_batches(self, con: Connection) -> bool {
+        let driver = self.driver.value else return false
+        return driver.host.has_player_batches(plugin_player(con))
+    }
+
     fn current_mining_tool(self, con: Connection) -> bool {
         if not mining_recipient(con) { return false }
         let base = con.mining_origin else return false
@@ -134268,7 +134473,7 @@ impl Network {
         }
     }
 
-    fn stale_batch_reason(self, req: MineRequest) -> (String, bool)? {
+    fn stale_batch_reason(self, req: MineRequest, paused: mut bool) -> (String, bool)? {
         let slot = self.plugin_teleport_slot(req.player) else return some((String("offline"), true))
         let d = self.plugin_world_slot(req.world) else return some((String("wrong_world"), false))
         let cell = self.connections[slot] else return some((String("offline"), true))
@@ -134281,6 +134486,7 @@ impl Network {
             con.phase != Phase.Play or not player_alive(con) or con.player.mode != GameType.Survival
         if gone { return some((String("interrupted"), true)) }
         if base.op != req.origin { return some((String("interrupted"), false)) }
+        paused = (con.player.digging.destroying or con.player.digging.delayed) and self.current_mining_tool(con)
         return none
     }
 
@@ -134298,13 +134504,18 @@ impl Network {
             let (owner, epoch, req) = next else break
             if self.plugin_epoch(owner) != some(epoch) { continue }
             if req.batch != 0 {
-                if let (stale, all) = self.stale_batch_reason(req) {
+                var paused = false
+                if let (stale, all) = self.stale_batch_reason(req, mut paused) {
                     if let d = mut self.driver.value {
                         let outcome = if d.host.batch_ready(owner, req) { stale.copy() } else { String("blocked") }
                         d.host.batch_result(owner, req, 0, outcome)
                         let origin: i64? = if all { none } else { some(req.origin) }
                         _ = d.host.settle_player_batches(req.player, origin, stale)
                     }
+                    continue
+                }
+                if paused {
+                    if let d = mut self.driver.value { d.host.defer_batch(owner, epoch, req) }
                     continue
                 }
             }
@@ -135945,6 +136156,12 @@ impl Network {
     // level and tool. A teleport or slot replacement must not redirect the break.
     // `cancelled` where a plugin cancelled the break (CAL-1685).
     fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32, cancelled: mut bool, delayed: bool = false) -> bool {
+        // Holding attack can start a dig behind a block that just broke. The previous
+        // batch waits until the player lets go or commits to breaking the next block.
+        if con.mining_origin != none {
+            con.mining_origin = none
+            self.settle_player_batches(plugin_player(con), none, "interrupted")
+        }
         var attempt = MiningAttempt()
         return self.attempt_break(mut con, x, y, z, delayed, mut cancelled, mut attempt)
     }
@@ -167471,6 +167688,12 @@ impl Network {
         return self.levels[d].full(ChunkPos { x: cx, z: cz })
     }
 
+    /// Whether the chunk at `cx`, `cz` in level `d` was read, or made, as far as one a portal leads to is
+    /// ahead of a trip.
+    pub fn chunk_ready_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
+        return self.levels[d].reached(ChunkPos { x: cx, z: cz }, LIGHT_STATUS_LEVEL, false)
+    }
+
     /// Whether the chunk at `cx`, `cz` in level `d` has the ticket the server's thread's block
     /// reads add (CAL-2846).
     pub fn read_ticket_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
@@ -197889,6 +198112,8 @@ impl Network {
             out.push(join_path(folder.copy(), String(name)))
         }
         out.push(self.users.file_path())
+        // Which a plugin's world that opens, is deleted or is rolled back meanwhile changes (CAL-3486).
+        if let world = self.generators_in { out.push(generators_path(world)) }
         return out
     }
 

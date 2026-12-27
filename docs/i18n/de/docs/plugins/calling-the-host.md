@@ -123,7 +123,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spieler und Entitäten, gesetzte Blöcke, erzeugte oder entfernte Entitäten sowie Änderungen an Gegenständen, Spielmodi, Fähigkeiten, Nahrung und Erfahrung. Schaden, Heilung, Effekte, Blockentitätsdaten und Höhenkarten sind erst in späteren Aufrufen sichtbar. Der Host übernimmt die Änderungen nach erfolgreicher Rückkehr aus dem Aufruf. Spieler versetzt er am Ende des Ticks und lädt dabei die Zielchunks.
+Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spieler und Entitäten, gesetzte Blöcke, erzeugte oder entfernte Entitäten sowie Änderungen an Gegenständen, Spielmodi, Fähigkeiten, Nahrung und Erfahrung. Schaden, Heilung, Effekte, Blockentitätsdaten und Höhenkarten sind erst in späteren Aufrufen sichtbar. In einem `whole_world`-Aufruf berücksichtigen Höhenabfragen dagegen die zuvor gesetzten Blöcke. Der Host übernimmt die Änderungen nach erfolgreicher Rückkehr aus dem Aufruf. Spieler versetzt er am Ende des Ticks und lädt dabei die Zielchunks.
 
 | Aufruf | Rückgabewert oder Wirkung | Mögliche Fehler |
 | --- | --- | --- |
