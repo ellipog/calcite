@@ -566,6 +566,7 @@ Hvorfor spilleren teleporteres utenom respawn.
 | `portal` | 2 | Reise gjennom en portal. |
 | `ender_pearl` | 3 | En enderperle landet. |
 | `chorus_fruit` | 4 | Spilleren spiste en chorusfrukt. |
+| `dismount` | 5 | Spilleren gikk av det de red på, dit de da havner. Sendes bare mens en plugin med `follows = "paper"` kjører. |
 
 ### Adoption
 

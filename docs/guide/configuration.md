@@ -291,6 +291,7 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | What `/time` and sleep change in a world that a plugin gave a time of its own | That world's time and the one all other worlds share | That world's time alone |
 | Riding a player | Nothing can | A plugin can have a player or an entity do it |
 | A monster that such a plugin spawns on peaceful | It can't be spawned | It's spawned, and gone a tick later |
+| Where a player ends up on getting off what they ride | Plugins hear nothing of it | Plugins hear of it as a teleport, and can refuse it or choose another place |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 

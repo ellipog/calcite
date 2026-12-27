@@ -566,6 +566,7 @@ Por que um jogador é teletransportado fora do renascimento.
 | `portal` | 2 | Viagem por um portal. |
 | `ender_pearl` | 3 | A aterrissagem de uma pérola de ender. |
 | `chorus_fruit` | 4 | Comer uma fruta do coro. |
+| `dismount` | 5 | Descer do que montavam, para onde ficam. Só é enviado enquanto um plugin com `follows = "paper"` está em execução. |
 
 ### Adoption
 
