@@ -94,6 +94,17 @@ fn routes() {
     for by in [Route.AdminFeatured, Route.FindPlugins, Route.VerifyLogin(String("x")), Route.UnverifyLogin(String("x"))] {
         check(by.admins_only(), "only an admin's")
     }
+    // What an admin reads about one upload, plugin or creator.
+    let one = "ab".repeat(32)
+    for (path, r) in [
+        ("uploads/{one}", Route.AdminUpload(one.copy())), (String("ids/my-plugin"), Route.AdminPlugin(String("my-plugin"))),
+        (String("creators/github/88"), Route.AdminCreator(String("github"), String("88"))), (String("creators/github/@Some-Body"), Route.AdminCreatorLogin(String("Some-Body"))),
+    ] {
+        check(get("/api/v1/admin/{path}") == r and r.admins_only() and not r.writes() and post("/api/v1/admin/{path}") == Route.WrongMethod("GET"), "an admin reads {path}")
+    }
+    for bad in ["uploads/abc", "ids/Not-An-Id", "ids/my-plugin/uploads", "creators/github/@-x", "creators/github/x", "creators/88"] {
+        check(get("/api/v1/admin/{bad}") == Route.Unknown, "nothing to read at {bad}")
+    }
     check(not Route.AdminFeatured.writes() and not Route.FindPlugins.writes() and Route.VerifyLogin(String("x")).writes() and Route.UnverifyLogin(String("x")).writes(), "and which of them write")
     check(get("/api/v1/admin/webhooks") == Route.Webhooks and post(String("/api/v1/admin/webhooks")) == Route.AddWebhook, "webhooks, by method")
     check(route(String("DELETE"), String("/api/v1/admin/webhooks"), String("/auth/callback")) == Route.WrongMethod("GET, POST") and head("/api/v1/admin/webhooks") == Route.WrongMethod("GET, POST"), "only GET and POST there")
@@ -117,7 +128,7 @@ fn routes() {
     check(head("/index.json") == Route.IndexDoc and head("/blobs/{d}.calcite") == Route.Blob(d.copy()), "HEAD for the documents and blobs")
     check(head("/api/v1/sign-in") == Route.WrongMethod("GET") and head("/auth/callback") == Route.WrongMethod("GET"), "no HEAD that starts or ends a sign-in")
     check(head("/api/v1/session") == Route.WrongMethod("GET") and head("/api/v1/listings") == Route.WrongMethod("GET"), "no HEAD for the API")
-    check(get("/api/v2/listings") == Route.Unknown and get("/") == Route.Unknown and get("/api/v1/admin/ids/my-plugin") == Route.Unknown, "unknown paths")
+    check(get("/api/v2/listings") == Route.Unknown and get("/") == Route.Unknown and get("/api/v1/admin/ids") == Route.Unknown, "unknown paths")
 
     // Which routes need the form token, and which an admin.
     check(Route.SignOut.writes() and Route.Upload.writes() and Route.Decide(d.copy()).writes() and Route.CiRepositories(String("x")).writes(), "writes")
@@ -221,9 +232,13 @@ fn bodies() {
     check(repositories_in(parsed(#"{"repositories":[12,34]}"#)) == some([12i64, 34].to_list()) and repositories_in(parsed(#"{"repositories":[]}"#)) == some(List<i64>()), "repository IDs")
     check(repositories_in(parsed(#"{"repositories":[12,"34"]}"#)) == none and repositories_in(parsed(#"{"repositories":12}"#)) == none and repositories_in(parsed("\{\}")) == none, "only a list of IDs")
 
-    let forced = forced_in(parsed(#"{"to":{"provider":"github","account_id":"88"},"reason":"account_lost"}"#)) ?? panic("forced")
-    check(forced.0.account == "88", "a forced hand-over")
-    check(forced_in(parsed(#"{"to":{"provider":"github","account_id":"88"},"reason":"bored"}"#)) == none and forced_in(parsed(#"{"reason":"bad_faith"}"#)) == none, "a reason and an account")
+    let forced = forced_in(parsed(#"{"from":{"provider":"github","account_id":"66"},"to":{"provider":"github","account_id":"88"},"reason":"account_lost"}"#)) ?? panic("forced")
+    check(forced.0.account == "66" and forced.1.account == "88", "a forced hand-over, from its owner to another")
+    for reason in [#","reason":"bored""#, ""] {
+        let doc = json.parse(#"{"from":{"provider":"github","account_id":"66"},"to":{"provider":"github","account_id":"88"}#{reason}}"#)!
+        check(forced_in(doc) == none, "a reason there is: {doc}")
+    }
+    check(forced_in(parsed(#"{"from":{"provider":"github","account_id":"66"},"reason":"bad_faith"}"#)) == none and forced_in(parsed(#"{"to":{"provider":"github","account_id":"88"},"reason":"bad_faith"}"#)) == none, "and both accounts")
 
     let d = "ab".repeat(32)
     let first = page_of(String(), false, 100, 1000) ?? panic("no query")
@@ -718,7 +733,7 @@ fn service() {
     refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_user.copy(), []), 403, "admins_only", "revoking by someone who isn't an admin")
     let why = String(#"{"reason":"Malware"}"#).to_bytes()
     refused(send("POST", port, "/api/v1/admin/takedown/{d}", as_user.copy(), why.copy()), 403, "admins_only", "a takedown by someone who isn't an admin")
-    let to_77 = String(#"{"to":{"provider":"github","account_id":"77"},"reason":"bad_faith"}"#).to_bytes()
+    let to_77 = String(#"{"from":{"provider":"github","account_id":"66"},"to":{"provider":"github","account_id":"77"},"reason":"bad_faith"}"#).to_bytes()
     refused(send("POST", port, String("/api/v1/admin/ids/my-plugin/force-handover"), as_user.copy(), to_77), 403, "admins_only", "a hand-over forced by someone who isn't an admin")
     refused(send("POST", port, "/api/v1/admin/publish/{d}", as_admin.copy(), []), 409, "unchanged", "publishing what isn't approved")
     refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_admin.copy(), []), 409, "unchanged", "revoking what isn't approved")
@@ -733,7 +748,7 @@ fn service() {
     refused(send("POST", port, "/api/v1/admin/reviews/{d}", as_admin.copy(), String(#"{"decision":"maybe"}"#).to_bytes()), 400, "bad_request", "a decision that isn't one")
     refused(send("POST", port, "/api/v1/admin/reviews/{d}", as_admin.copy(), String(#"{"decision":"approve"}"#).to_bytes()), 404, "not_found", "a decision on no upload")
     refused(send("POST", port, String("/api/v1/admin/ids/my-plugin/force-handover"), as_admin.copy(), to_88.copy()), 400, "bad_request", "a forced hand-over without a reason")
-    let forced = String(#"{"to":{"provider":"github","account_id":"88"},"reason":"bad_faith"}"#).to_bytes()
+    let forced = String(#"{"from":{"provider":"github","account_id":"66"},"to":{"provider":"github","account_id":"88"},"reason":"bad_faith"}"#).to_bytes()
     refused(send("POST", port, String("/api/v1/admin/ids/my-plugin/force-handover"), as_admin.copy(), forced), 409, "unchanged", "forcing an ID no one owns")
     refused(send("GET", port, "/api/v1/uploads/{d}", [h("Cookie", "{SESSION_COOKIE}={user}")], []), 404, "not_found", "an upload that isn't there")
     let no_uploads = send("GET", port, String("/api/v1/uploads"), [h("Cookie", "{SESSION_COOKIE}={user}")], [])
