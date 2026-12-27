@@ -1274,7 +1274,7 @@ Resultat: `bytes`. Suffixet som en NBT-textkomponent, eller en tom textkomponent
 
 ## player_merchant_preview
 
-Reserverar framtida erbjudanden och skickar en förhandsvisning om samma bybos meny är öppen och klienten har annonserat kanalen. Nyttolasten innehåller 0 för en tom lista, annars 1 följt av erbjudandena i vanilla-format. Erbjudandena sparas och blir tillgängliga vid nivåökning. När erbjudandena återställs dras även de reserverade på nytt.
+Reserverar framtida erbjudanden och skickar en förhandsvisning om samma bybos meny är öppen och klienten har annonserat kanalen. Nyttolasten innehåller 0 för en tom lista, annars 1 följt av erbjudandena i vanilla-format. Erbjudandena sparas och blir tillgängliga vid nivåökning. Utan `protocol` i `plugin.toml` returneras `unsupported`. Erbjudandena dras där bybon står vid förhandsvisningen. Priserna tar inte hänsyn till rykte eller Byns hjälte. Kartografens första förhandsvisning kan ta tid eftersom den söker efter strukturer och skapar kartor. Vid återställning dras reserverade grupper utan kartor om. För stora nyttolaster utelämnas utan felmeddelande. Begär en ny förhandsvisning efter återställning eller nivåökning. `not_found` utan öppen meny eller registrerad kanal. `bad_argument` för en vandrande handlare. `denied` om pluginen inte får använda kanalen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -4,7 +4,11 @@ import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.play.{ServerboundInteract, ServerboundSelectTrade}
-import protocol.state.{State}
+import protocol.common.{ServerboundCustomPayload}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
 import server.link.{Link}
 import std.env.{variable}
 import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
@@ -19,8 +23,8 @@ import world.menu.{QUICK_MOVE}
 
 pub const TRADE_FIXTURE: str = #"
 import calcite.abi
-import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_TRADES, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
-import std.bytes.{u32_le}
+import calcite.{CALL_KIND_MESSAGE, MESSAGE_TARGET_PLAYER, PROTOCOL_STATE_PLAY, STATUS_DENIED, CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_TRADES, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import std.bytes.{put_u64_le, u32_le, u64_le}
 
 fn wrapping(ctx: u64) -> bool {
     var bytes = List<u8>()
@@ -30,6 +34,9 @@ fn wrapping(ctx: u64) -> bool {
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
+    let channel = if wrapping(ctx) { "trade_wrap:other" } else { "trade_test:preview" }
+    let registered = abi.channel_register(ctx, String(channel), 1u32 << PROTOCOL_STATE_PLAY)
+    if registered != STATUS_OK { return registered }
     var claim = 0u64
     let mode = if wrapping(ctx) { PROVIDER_MODE_WRAP } else { PROVIDER_MODE_REPLACE }
     if abi.provider_claim(ctx, PROVIDER_TRADES, String("*"), mode, 0, mut claim) != STATUS_UNSUPPORTED { return -50 }
@@ -59,6 +66,21 @@ fn stack(out: mut List<u8>, key: str, item: str) {
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
     var input = List<u8>()
+    if kind == CALL_KIND_MESSAGE {
+        if abi.invocation_input(ctx, mut input) < 0 { return -60 }
+        if claim == 42 and input.len() == 9 {
+            let player = u64_le(input, 1)
+            if abi.player_merchant_preview(ctx, player, "trade_wrap:other") != STATUS_DENIED { return -61 }
+            if input[0] == 1 { return abi.player_merchant_reset(ctx, player) }
+            return abi.player_merchant_preview(ctx, player, "trade_test:preview")
+        }
+        if input.len() != 1 { return -62 }
+        var player = 0u64
+        let status = abi.connection_player(ctx, 0x0900000000000000, mut player)
+        if status != STATUS_OK { return status }
+        put_u64_le(mut input, player)
+        return abi.message_send(ctx, MESSAGE_TARGET_PLAYER, player, 42, input, 0)
+    }
     if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or len < 6 or u32_le(input, 0) != 0 or input[4] != 10 { return -51 }
     let text = String.from_utf8(input[5..].copy()) ?? String()
     var output = List<u8>()
@@ -94,7 +116,9 @@ fn fixtures(dir: String, calx: String, wasm: bool) {
     build(dir, calx, if wasm { "wasm-src" } else { "native-src" }, "trade_test", String(TRADE_FIXTURE), dest.copy(), wasm: wasm)
     let ext = if wasm { "wasm" } else { native_ext() }
     copy(join(dest.copy(), "trade_test.{ext}"), join(dest.copy(), "trade_wrap.{ext}"))!
-    write_text(join(dest, "trade_wrap.toml"), "id = \"trade_wrap\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+    for id in ["trade_test", "trade_wrap"] {
+        write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.38\"\nprotocol = [779]\ncapabilities = [\"providers\", \"modded_clients\", \"world_write\"]\n")!
+    }
 }
 
 fn host(v: Vanilla, dir: String, name: str, mode: str, replaying: bool) -> PluginHost {
@@ -121,6 +145,69 @@ fn traces(notices: List<Notice>) -> List<String> {
         if let Notice.Faulted(f) = n { lines.push("{f}") }
     }
     return lines
+}
+
+fn request(rig: mut Rig, at: usize, op: u8) -> List<u8>? {
+    rig.clients[at].play_bytes = some([])
+    rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("trade_test:preview")!, payload: [op] }, State.Play))
+    for _ in 0..4 { rig.tick() }
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for (id, body) in rig.clients[at].play_bytes! {
+        if names[usize.wrap(id)] != "custom_payload" { continue }
+        var r = Reader.new(body.copy())
+        if r.string(128)! == "trade_test:preview" { return some(r.rest()) }
+    }
+    return none
+}
+
+fn preview(rig: mut Rig, at: usize) {
+    let query = String("data get entity @e[tag=trade_fixture,limit=1] \"calcite:reserved_offers\"")
+    assert(request(mut rig, at, 0) == none, "sent before registration")
+    assert(not answer(mut rig, query.copy()).contains("profession"), "reserved before registration")
+    rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "trade_test:preview".to_bytes() }, State.Play))
+    rig.tick()
+    let body = request(mut rig, at, 0) else panic("missing preview")
+    assert(body.len() > 2 and body[0] == 1 and body[1] == 4, "expected four reserved offers: {body}")
+    assert(request(mut rig, at, 0) == some(body.copy()), "reopening rerolled the preview")
+    let saved = answer(mut rig, query.copy())
+    assert(saved.contains("minecraft:diamond"), "missing reservations: {saved}")
+    rig.console(#"data modify entity @e[tag=trade_fixture,limit=1] "calcite:reserved_offers"."2"[0].sell.id set value "minecraft:apple""#)
+    rig.console(#"data modify entity @e[tag=trade_fixture,limit=1] "calcite:reserved_offers"."3"[0].sell.id set value "minecraft:filled_map""#)
+    let changed = answer(mut rig, query.copy())
+    assert(changed.contains("minecraft:apple"), "fixture did not change: {changed}")
+    _ = request(mut rig, at, 1)
+    let reset = answer(mut rig, query)
+    assert(reset.contains("minecraft:filled_map"), "reset replaced a map batch: {reset}")
+    assert(not reset.contains("minecraft:apple") and reset.contains("minecraft:diamond"), "reset did not redraw: {reset}")
+}
+
+fn level_up(rig: mut Rig, at: usize, scenario: str) {
+    rig.console(#"summon villager 0.5 -60 2.5 {Tags:["promote"],NoAI:1b,VillagerData:{profession:"minecraft:farmer",type:"minecraft:plains",level:1},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},xp:10}]},"calcite:reserved_offers":{profession:"minecraft:farmer","2":[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:nether_star",count:1}}]}}"#)
+    rig.tick()
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    if scenario == "profession" {
+        rig.console(#"data modify entity @e[tag=promote,limit=1] VillagerData.profession set value "minecraft:librarian""#)
+    } else if scenario == "invalid" {
+        rig.console(#"data modify entity @e[tag=promote,limit=1] "calcite:reserved_offers"."2"[0].sell.id set value "gone:coin""#)
+    }
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    rig.console("give Trader minecraft:emerald")
+    rig.send(at, packet(ServerboundSelectTrade { item: 0 }, State.Play))
+    rig.tick()
+    let menu = rig.clients[at].container
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(menu, state, 2, 0, QUICK_MOVE))
+    rig.tick()
+    let level = answer(mut rig, "data get entity @e[tag=promote,limit=1] VillagerData.level")
+    assert(level.ends_with(": 2"), "{scenario}: did not level up: {level}")
+    let offers = answer(mut rig, "data get entity @e[tag=promote,limit=1] Offers.Recipes")
+    assert(offers.contains("minecraft:nether_star") == (scenario == "kept"), "{scenario}: {offers}")
+    assert(not offers.contains("gone:coin"), "{scenario}: {offers}")
+    if scenario == "profession" { assert(not offers.contains("minecraft:diamond"), "used farmer trades: {offers}") }
+    if scenario == "invalid" { assert(offers.contains("minecraft:diamond"), "missing fallback: {offers}") }
+    rig.console("kill @e[tag=promote]")
+    rig.tick()
 }
 
 fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, List<u8>) {
@@ -151,6 +238,7 @@ fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, Lis
                 let d = mut rig.server.driver.value else panic("missing trades host")
                 panic("the replacement was not installed: {offer}; {traces(d.host.take_notices())}")
             }
+            preview(mut rig, a)
             rig.console(String("give Trader minecraft:emerald"))
             rig.send(a, packet(ServerboundSelectTrade { item: 0 }, State.Play))
             rig.tick()
@@ -169,6 +257,16 @@ fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, Lis
         rig.console("kill @e[type=minecraft:{species}]")
         rig.tick()
     }
+    rig.console(#"summon villager 0.5 -60 2.5 {Tags:["high"],NoAI:1b,VillagerData:{profession:"minecraft:farmer",type:"minecraft:plains",level:2147483647},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1}}]}}"#)
+    rig.tick()
+    let high = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: high, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    _ = request(mut rig, a, 1)
+    assert(request(mut rig, a, 0) == some([0u8]), "no future offers above master")
+    rig.console("kill @e[tag=high]")
+    rig.tick()
+    for scenario in ["kept", "profession", "invalid"] { level_up(mut rig, a, scenario) }
     let logs = if let d = mut rig.server.driver.value { traces(d.host.take_notices()) } else { panic("missing trades host") }
     let log = if record {
         _ = rig.server.take_logs()

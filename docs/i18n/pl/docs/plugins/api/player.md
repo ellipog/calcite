@@ -1274,7 +1274,7 @@ Wynik: `bytes`. Sufiks jako komponent tekstowy NBT lub pusty komponent tekstowy,
 
 ## player_merchant_preview
 
-Rezerwuje przyszłe oferty i wysyła podgląd, jeśli menu tego samego osadnika jest nadal otwarte, a klient zgłosił kanał. Dane zawierają 0 dla pustej listy lub 1 i oferty zapisane w formacie podstawowej gry. Oferty są zapisywane i odblokowywane przy awansie. Ponowne losowanie obejmuje również zarezerwowane oferty.
+Rezerwuje przyszłe oferty i wysyła podgląd, jeśli menu tego samego osadnika jest nadal otwarte, a klient zgłosił kanał. Dane zawierają 0 dla pustej listy lub 1 i oferty zapisane w formacie podstawowej gry. Oferty są zapisywane i odblokowywane przy awansie. Brak `protocol` w `plugin.toml` powoduje zwrócenie `unsupported`. Oferty są losowane w miejscu pobytu osadnika w chwili podglądu. Ceny pomijają reputację i efekt Bohater wioski. Pierwszy podgląd kartografa może potrwać, ponieważ wymaga wyszukania struktur i utworzenia map. Reset losuje ponownie zarezerwowane zestawy bez map. Zbyt duże pakiety są pomijane bez błędu. Po resecie lub awansie ponownie poproś o podgląd. `not_found` bez otwartego menu lub zarejestrowanego kanału. `bad_argument` dla wędrownego handlarza. `denied` przy braku uprawnień do kanału.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

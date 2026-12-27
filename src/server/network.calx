@@ -216,7 +216,7 @@ import server.chunks.{ChunkSender, Spiral, VANILLA_VIEW, chunks_held, column, in
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.command_safety.{FunctionSafety, analyze_functions, analyze_rollback}
 import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_FAILED, RESTART_MISSING, RESTART_REJOIN, RESTART_START}
-import server.client_ids.{client_block_state, client_entity_type, client_explosion, client_falling_body, client_menu_slot, client_packet, filter_metadata, mapped, mapped_chunks, plain_chunk, shares_view, view_only}
+import server.client_ids.{client_block_state, client_entity_type, client_explosion, client_falling_body, client_menu_slot, client_offers, client_packet, filter_metadata, mapped, mapped_chunks, plain_chunk, shares_view, view_only}
 import server.client_debug_info.{ClientDebugInfo}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
@@ -8523,6 +8523,28 @@ struct SpawnMakingFacts {
     hard: List<Aabb>
 }
 
+// Preserve an intentionally empty batch. If all its offers stopped decoding, draw again.
+fn reserved_through(codecs: ItemCodecs, saved: Tag) -> Tag? {
+    let Tag.Compound(batches) = saved else return none
+    let Tag.Str(profession) = batches.find("profession") else return none
+    var clean = JavaHashMap<String, Tag>()
+    for level in 2..6 {
+        let key = "{level}"
+        let Tag.List(batch) = batches.find(key) else continue
+        var offers = JavaHashMap<String, Tag>()
+        offers.insert(String("Recipes"), Tag.List(batch.copy()))
+        let Tag.Compound(parsed) = codecs.offers(Tag.Compound(offers)) else continue
+        if batch.is_empty() {
+            clean.insert(key, Tag.List([]))
+        } else if let Tag.List(recipes) = parsed.find("Recipes") {
+            if not recipes.is_empty() { clean.insert(key, Tag.List(recipes.copy())) }
+        }
+    }
+    if clean.is_empty() { return none }
+    clean.insert(String("profession"), Tag.Str(profession.copy()))
+    return some(Tag.Compound(clean))
+}
+
 // The item stacks the entity tag `tag` holds as vanilla's codecs read them and write them
 // back (CAL-330), so an ID or a registry key without its namespace, a level of the wrong
 // kind of number or a missing count is saved as vanilla saves it: `equipment`'s, each slot's
@@ -8574,6 +8596,11 @@ fn stacks_through(codecs: ItemCodecs, tag: own JavaHashMap<String, Tag>) -> Java
             out.insert(String("Offers"), o)
         } else {
             _ = out.remove("Offers")
+        }
+    }
+    if let saved = out.remove("calcite:reserved_offers") {
+        if let valid = reserved_through(codecs, saved) {
+            out.insert(String("calcite:reserved_offers"), valid)
         }
     }
     // A mannequin's profile as `ResolvableProfile.CODEC` reads it, and its description as
@@ -56206,8 +56233,9 @@ impl Network {
         if mob.villager_merchant() {
             let offers = self.draw_offers(d, mob, none)
             // Redraw any advertised batches before the merchant packet triggers a new preview.
-            for level in (mob.villager_level() + 1)..6 {
-                if mob.reserved_offers(level) != none {
+            for level in 2..6 {
+                if level <= mob.villager_level() { continue }
+                if mob.can_redraw_batch(level) {
                     let future = self.draw_offers_at_level(d, mob, none, level)
                     mob.reserve_offers(level, future)
                 }
@@ -56240,7 +56268,8 @@ impl Network {
         }
         var preview = List<Tag>()
         if mob.villager_merchant() {
-            for level in (mob.villager_level() + 1)..6 {
+            for level in 2..6 {
+                if level <= mob.villager_level() { continue }
                 let offers = match mob.reserved_offers(level) {
                     some(saved) => saved,
                     none => {
@@ -56259,7 +56288,16 @@ impl Network {
         if not preview.is_empty() {
             let streams = self.streams else return
             let r = self.world.registries else return
-            SentOffers.of(preview, streams, r.value).write(mut w)
+            let offers = SentOffers.of(preview, streams, r.value)
+            if mapped(con.hooks, self.net_hooks) {
+                var encoded = Writer.new()
+                offers.write(mut encoded)
+                if encoded.problem() != none { return }
+                var input = Reader.new(encoded.into_bytes())
+                if let err(_) = client_offers(con.hooks, self.net_hooks, mut input, mut w, self.packet_items, self.streams) { return }
+            } else {
+                offers.write(mut w)
+            }
         }
         if w.problem() != none { return }
         let payload = w.into_bytes()
