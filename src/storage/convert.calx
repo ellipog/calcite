@@ -9,15 +9,16 @@
 ///
 /// Nothing the world was kept in is deleted. The records it no longer uses are in each dimension's
 /// `storage/` folder: Anvil's in `storage/anvil/`, a plugin's in `storage/<plugin>/`. An older set there
-/// moves to a name ending in `.old`, and a set with that name stops the conversion, as only its owner
-/// knows whether it may go.
+/// moves to a name ending in `.old`, and a set with that name stops the conversion before it copies
+/// anything, as only its owner knows whether it may go. What a conversion that failed or was cut short
+/// had made does go, as no world was ever kept in it.
 module storage.convert
 
 import plugin.escape.{clipped, escaped}
 import plugin.storage_instance.{StorageFactory}
-import server.i18n.{Locale, log_convert_copied, log_convert_unreadable}
+import server.i18n.{Locale, log_convert_copied, log_convert_stayed, log_convert_unreadable}
 import server.log.{Entry, Look}
-import std.fs.{FsError, exists, is_dir, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, rename_synced, write_parts}
+import std.fs.{Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, rename_synced, write_parts}
 import std.path.{parent_dir}
 import std.pool.{Pool}
 import std.process.{processors}
@@ -28,6 +29,7 @@ import storage.region.{Compression, encode, unpack}
 import storage.regions.{ChunkRead}
 import storage.store.{DimensionStores, JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, kinds}
 import storage.world.{join}
+import storage.world_templates.{is_dynamic}
 import world.pos.{ChunkPos}
 
 // The folders in `storage/` that aren't a plugin's: its ID may be neither, as `Conversion.new` checks.
@@ -36,8 +38,10 @@ const FRESH: str = "anvil-new"
 const OLD: str = ".old"
 
 // In the world's `storage/`, there from before the first record's copied till the world has moved: what's
-// in the way of the next try is then this one's half-made copy, and may go.
+// in the way of the next try is then this one's half-made copy, and may go. It names what's being made, and
+// has a second line, `PLACING`, once Anvil's new folders start to take their places.
 const MARK: str = "converting.txt"
+const PLACING: str = "placing"
 
 // Records read, packed and written together, and regions between two syncs, which bound what a plugin
 // keeps in memory.
@@ -117,6 +121,14 @@ struct Dimension {
     folder: String
 }
 
+impl Dimension {
+    // Its `region/`, `entities/` or `poi/`.
+    fn records(self, kind: RecordKind) -> String { return join(self.folder.copy(), String(kind.folder())) }
+
+    // What's named `name` in its `storage/`.
+    fn stored(self, name: String) -> String { return join(join(self.folder.copy(), String(FOLDER)), name.copy()) }
+}
+
 struct Copier {
     id: String
     from: Side
@@ -192,18 +204,17 @@ impl Copier {
         let pack = if let Side.Anvil(_) = self.to { self.pack } else { Compression.Stored }
         var n = 0u64
         var since = 0usize
-        for (_, places) in try places_of(mut source) {
+        for (region, places) in try places_of(mut source) {
+            // Read as if they weren't there, so only the region file can say that they were.
+            var ignored = List<Entry>()
+            for (pos, why) in source.misplaced(region, mut ignored) { self.left_out(kind, pos, why) }
             source.ahead(places.copy())
             var held = List<Held>()
             for i in 0..places.len() {
                 match nbt_at(mut source, places[i]) {
                     ok(some(nbt)) => held.push(Held { pos: places[i], nbt: nbt }),
                     ok(none) => {},
-                    err(why) => {
-                        let (x, z, shown) = (places[i].x, places[i].z, escaped(clipped(why.copy())))
-                        let words = log_convert_unreadable(self.locale, self.id, String(kind.folder()), x, z, shown)
-                        self.out.send(Note.Line(Entry.error(log_convert_unreadable(Locale.En, self.id, String(kind.folder()), x, z, shown)).calcite(Look.Words(words))))
-                    },
+                    err(why) => self.left_out(kind, places[i], why),
                 }
                 if held.len() == BATCH or i + 1 == places.len() {
                     if pack == Compression.Stored {
@@ -230,6 +241,13 @@ impl Copier {
         }
         if let why = target.sync() { fail "{self.id} {kind.folder()}: {why}" }
         return n
+    }
+
+    // Tells of a record that can't be read, which counts it.
+    fn left_out(mut self, kind: RecordKind, pos: ChunkPos, why: String) {
+        let shown = escaped(clipped(why.copy()))
+        let words = log_convert_unreadable(self.locale, self.id, String(kind.folder()), pos.x, pos.z, shown)
+        self.out.send(Note.Line(Entry.error(log_convert_unreadable(Locale.En, self.id, String(kind.folder()), pos.x, pos.z, shown)).calcite(Look.Words(words))))
     }
 
     // Reads every record of both and fails at the first that isn't the same.
@@ -264,8 +282,7 @@ impl Copier {
 
 // Each region a store has records in, with where they are, in an order that's always the same.
 fn places_of(store: mut RecordStore) -> List<(ChunkPos, List<ChunkPos>)> ! String {
-    var regions = store.regions()
-    if let why = store.faulted() { fail why }
+    var regions = try store.list_regions()
     regions.sort_by_key(|r| r.pack())
     var out = List<(ChunkPos, List<ChunkPos>)>()
     for region in regions {
@@ -310,29 +327,59 @@ pub fn convert<O: ConvertOut>(world: String, from: StorageFactory?, to: StorageF
     if (from == none) == (to == none) { fail "a world is moved between Anvil and one storage plugin" }
     let base = join(world.copy(), String(FOLDER))
     let mark = join(base.copy(), String(MARK))
-    // What an earlier try was making, where it was cut short.
-    let half: String? = if let ok(text) = read_text(mark.copy()) { some((text ?? String()).trim().copy()) } else { none }
+    // What an earlier try was making, where it was cut short, and whether it was putting that in place.
+    var half = String()
+    var placing = false
+    if let ok(some(text)) = read_text(mark.copy()) {
+        let lines = text.trim().split("\n")
+        half = lines[0].trim().copy()
+        placing = lines.len() > 1 and lines[1].trim() == PLACING and half == FRESH and from != none
+    }
     if let err(e) = make_dir_all(base.copy()) { fail "{base} can't be made: {e}" }
     let kept = if let f = from { f.plugin.copy() } else { String(ANVIL) }
     let next = if let f = to { f.plugin.copy() } else { String(FRESH) }
     if next == ANVIL or kept == FRESH or (to != none and next == FRESH) { fail "{next} isn't a storage plugin's ID" }
-    let dimensions = dimensions_of(join(world.copy(), String("dimensions")), if from == none { none } else { some(kept.copy()) })
-    // What an earlier try left half made goes. Anything else in the way was the world's once.
+    if half == kept or half == ANVIL or half.contains("/") or half.contains(".") { half = String() }
+    let dimensions = try dimensions_of(join(world.copy(), String("dimensions")), if from == none { none } else { some(kept.copy()) })
+    // Whatever is in the way is found before anything's changed.
     for d in dimensions {
-        let store = join(d.folder.copy(), String(FOLDER))
-        if let name = half {
-            if not name.is_empty() and name != kept and name != ANVIL and not name.contains("/") and not name.contains(".") {
-                let made = join(store.copy(), name.copy())
-                if let err(e) = removed(made) { fail "{made} can't be removed: {e}" }
+        if half != next { try room_for(d.stored(next)) }
+        for kind in kinds() {
+            let place = d.records(kind)
+            if to == none {
+                if not placing { try room_for(place) }
+            } else if exists(place) {
+                try room_for(join(d.stored(String(ANVIL)), String(kind.folder())))
             }
         }
-        try put_aside(join(store, next.copy()))
-        if from == none { try room_for(join(join(d.folder.copy(), String(FOLDER)), String(ANVIL))) }
+    }
+    // What an earlier try left half made goes. Anything else in the way was the world's once.
+    for d in dimensions {
+        if not half.is_empty() { try gone(d.stored(half)) }
+        if placing {
+            // It found nothing in the way, so where one is aside now, it had put its own in that one's place.
+            for kind in kinds() {
+                let place = d.records(kind)
+                if exists("{place}{OLD}") { try gone(place) }
+            }
+        }
+        try put_aside(d.stored(next))
     }
     if let err(e) = write_parts(mark.copy(), [(0u64, next.to_bytes())], true) { fail "{mark} can't be written: {e}" }
     let id = WorldId.mint()
-    let done = try copy_all(dimensions, from, pinned, to, id, pack, locale, mut out)
-    var result = done
+    let copied = match copy_all(dimensions, from, pinned, to, id, pack, locale, mut out) {
+        ok(done) => done,
+        err(why) => {
+            // A disk that's full would stay so. What can't be removed now goes at the next try.
+            var clear = true
+            for d in dimensions {
+                if let err(_) = gone(d.stored(next)) { clear = false }
+            }
+            if clear { if let err(_) = remove_file(mark) {} }
+            fail why
+        },
+    }
+    var result = copied
     // What the world's read from changes with the pin record alone, and all it names is on the disk by now.
     if let factory = to {
         let pin = Pin { provider: factory.plugin.copy(), format: factory.format, world: id }
@@ -340,25 +387,26 @@ pub fn convert<O: ConvertOut>(world: String, from: StorageFactory?, to: StorageF
         result.pin = some(pin)
         // Nothing reads these any more, so a move that fails harms nothing.
         for d in dimensions {
-            for kind in kinds() { move_in(join(d.folder.copy(), String(kind.folder())), join(join(join(d.folder.copy(), String(FOLDER)), String(ANVIL)), String(kind.folder()))) }
+            for kind in kinds() {
+                let place = d.records(kind)
+                if let err(why) = move_in(place, join(d.stored(String(ANVIL)), String(kind.folder()))) {
+                    out.line(Entry.warn(log_convert_stayed(Locale.En, place, why)).calcite(Look.Words(log_convert_stayed(locale, place, why))))
+                }
+            }
         }
     } else {
+        if let err(e) = write_parts(mark.copy(), [(0u64, "{FRESH}\n{PLACING}".to_bytes())], true) { fail "{mark} can't be written: {e}" }
         for d in dimensions {
-            let fresh = join(join(d.folder.copy(), String(FOLDER)), String(FRESH))
             for kind in kinds() {
-                let place = join(d.folder.copy(), String(kind.folder()))
-                // Left by a conversion cut short after its pin record was written, or by hand; but where one
-                // of those is aside already, what a try cut short here made.
-                if half != none and exists(place) and exists("{place}{OLD}") {
-                    if let err(e) = removed(place) { fail "{place} can't be removed: {e}" }
-                }
+                let place = d.records(kind)
+                // Left by a conversion cut short after its pin record was written, or by hand.
                 try put_aside(place)
-                let made = join(fresh.copy(), String(kind.folder()))
+                let made = join(d.stored(String(FRESH)), String(kind.folder()))
                 if is_dir(made) {
                     if let err(e) = rename_synced(made.copy(), place.copy()) { fail "{made} can't be moved to {place}: {e}" }
                 }
             }
-            if let err(_) = removed(fresh) {}
+            if let err(_) = gone(d.stored(String(FRESH))) {}
         }
         if let problem = pin_take_away(world.copy()) { fail problem.words(locale) }
     }
@@ -367,41 +415,75 @@ pub fn convert<O: ConvertOut>(world: String, from: StorageFactory?, to: StorageF
 }
 
 /// The world's dimensions that have records: those of `provider`, a storage plugin's ID, or Anvil's with
-/// none. One that a plugin made with a pin record of its own isn't the world's to move.
-fn dimensions_of(root: String, provider: String?) -> List<Dimension> {
+/// none. A world that a plugin made isn't this one's to move. It fails where a folder can't be read, as
+/// what's in it would be left behind.
+fn dimensions_of(root: String, provider: String?) -> List<Dimension> ! String {
     var out = List<Dimension>()
-    for namespace in names_in(root) { find_dimensions(join(root.copy(), namespace.copy()), namespace, String(), provider, mut out) }
+    for namespace in try names_in(root) { try find_dimensions(join(root.copy(), namespace.copy()), namespace, String(), provider, mut out) }
     return out
 }
 
-fn find_dimensions(folder: String, namespace: String, name: String, provider: String?, out: mut List<Dimension>) {
-    let store = join(folder.copy(), String(FOLDER))
-    if not name.is_empty() and not exists(pin_path(folder.copy())) {
+fn find_dimensions(folder: String, namespace: String, name: String, provider: String?, out: mut List<Dimension>) ! String {
+    let found = Dimension { id: "{namespace}:{name}", folder: folder.copy() }
+    if not name.is_empty() and not try there(pin_path(folder.copy())) and not try is_dynamic(folder.copy()) {
         var has = false
         if let id = provider {
-            has = is_dir(join(store.copy(), id.copy()))
+            has = try folder_there(found.stored(id))
         } else {
-            for kind in kinds() { has = has or is_dir(join(folder.copy(), String(kind.folder()))) }
+            for kind in kinds() { has = try folder_there(found.records(kind)) or has }
         }
-        if has { out.push(Dimension { id: "{namespace}:{name}", folder: folder.copy() }) }
+        if has { out.push(found) }
     }
-    for part in names_in(folder) {
+    for part in try names_in(folder) {
         if not name.is_empty() and (part == FOLDER or part == "region" or part == "entities" or part == "poi" or part == "data") { continue }
-        find_dimensions(join(folder.copy(), part.copy()), namespace, if name.is_empty() { part.copy() } else { "{name}/{part}" }, provider, mut out)
+        try find_dimensions(join(folder.copy(), part.copy()), namespace, if name.is_empty() { part.copy() } else { "{name}/{part}" }, provider, mut out)
     }
 }
 
-// The folders in `folder`, in order.
-fn names_in(folder: String) -> List<String> {
+// Whether there's something at `path`, or why nobody can tell.
+fn there(path: String) -> bool ! String {
+    match file_kind(path.copy()) {
+        ok(found) => return found != none,
+        err(e) => fail "{path} can't be read: {e}",
+    }
+}
+
+// The same of a folder. Anything else there, as a link to a disk that's away, would read as an empty one.
+fn folder_there(path: String) -> bool ! String {
+    if is_dir(path) { return true }
+    if try there(path) { fail "{path} isn't a folder" }
+    return false
+}
+
+// The folders in `folder`, in order: none where it isn't there.
+fn names_in(folder: String) -> List<String> ! String {
     var out = List<String>()
-    if let ok(names) = list(folder.copy()) {
-        for n in names { if is_dir(join(folder.copy(), n.copy())) { out.push(n.copy()) } }
+    if not try there(folder) { return out }
+    let names = match list(folder.copy()) {
+        ok(all) => all,
+        err(e) => fail "{folder} can't be read: {e}",
+    }
+    for n in names {
+        let path = join(folder.copy(), n.copy())
+        if is_dir(path) {
+            out.push(n.copy())
+            continue
+        }
+        match file_kind(path.copy()) {
+            // One to a folder on a disk that isn't there now.
+            ok(some(Kind.Link)) => if not is_file(path) { fail "{path} is a link that leads nowhere" },
+            ok(_) => {},
+            err(e) => fail "{path} can't be read: {e}",
+        }
     }
     out.sort()
     return out
 }
 
-fn removed(folder: String) ! FsError { if exists(folder) { try remove_dir_all(folder.copy()) } }
+fn gone(folder: String) ! String {
+    if not exists(folder) { return }
+    if let err(e) = remove_dir_all(folder.copy()) { fail "{folder} can't be removed: {e}" }
+}
 
 // Fails where the name an older set of records at `folder` would get is taken.
 fn room_for(folder: String) ! String {
@@ -414,12 +496,12 @@ fn put_aside(folder: String) ! String {
     if let err(e) = rename_synced(folder.copy(), "{folder}{OLD}") { fail "{folder} can't be moved to {folder}{OLD}: {e}" }
 }
 
-fn move_in(from: String, to: String) {
+fn move_in(from: String, to: String) ! String {
     if not is_dir(from) { return }
-    if exists(to) and exists("{to}{OLD}") { return }
-    if exists(to) { if let err(_) = rename_synced(to.copy(), "{to}{OLD}") { return } }
-    if let err(_) = make_dir_all(parent_dir(to) ?? String()) { return }
-    if let err(_) = rename_synced(from.copy(), to.copy()) {}
+    try put_aside(to)
+    let parent = parent_dir(to) ?? String()
+    if let err(e) = make_dir_all(parent) { fail "{parent} can't be made: {e}" }
+    if let err(e) = rename_synced(from.copy(), to.copy()) { fail "it can't be moved to {to}: {e}" }
 }
 
 // Converts each dimension on a thread of its own, and tells `out` how it's getting on.
@@ -429,8 +511,8 @@ fn copy_all<O: ConvertOut>(dimensions: List<Dimension>, from: StorageFactory?, p
     let threads = (usize(unsafe { processors() }) / (dimensions.len() + 1)).max(1).min(8)
     var running = List<Thread>()
     for d in dimensions {
-        let source = try side_of(d, from, if let p = pinned { p.world.copy() } else { id.copy() }, d.folder.copy())
-        let target = try side_of(d, to, id, join(join(d.folder.copy(), String(FOLDER)), String(FRESH)))
+        let source = side_of(d, from, if let p = pinned { p.world.copy() } else { id.copy() }, d.folder.copy())
+        let target = side_of(d, to, id, d.stored(String(FRESH)))
         running.push(unsafe { Thread.spawn(Copier { id: d.id.copy(), from: source, to: target, pack: pack, locale: locale, out: notes.sender(), threads: threads }) })
     }
     var why: String? = none
@@ -464,23 +546,22 @@ fn copy_all<O: ConvertOut>(dimensions: List<Dimension>, from: StorageFactory?, p
     while let t = running.pop() { t.join() }
     if let e = why { fail e }
     for d in dimensions {
-        let store = join(d.folder.copy(), String(FOLDER))
-        let anvil = if from == none { d.folder.copy() } else { join(store.copy(), String(FRESH)) }
-        var there = 0u64
-        for kind in kinds() { there += bytes_in(join(anvil.copy(), String(kind.folder()))) }
+        let anvil = if from == none { d.folder.copy() } else { d.stored(String(FRESH)) }
+        var ours = 0u64
+        for kind in kinds() { ours += bytes_in(join(anvil.copy(), String(kind.folder()))) }
         let plugin = if let f = from { f.plugin.copy() } else { to!.plugin.copy() }
-        let theirs = bytes_in(join(store, plugin))
-        result.from_bytes += if from == none { there } else { theirs }
-        result.to_bytes += if from == none { theirs } else { there }
+        let theirs = bytes_in(d.stored(plugin))
+        result.from_bytes += if from == none { ours } else { theirs }
+        result.to_bytes += if from == none { theirs } else { ours }
     }
     return result
 }
 
-fn side_of(d: Dimension, factory: StorageFactory?, world: WorldId, anvil: String) -> Side ! String {
+fn side_of(d: Dimension, factory: StorageFactory?, world: WorldId, anvil: String) -> Side {
     let made = factory else return Side.Anvil(anvil.copy())
-    var there = made.copy()
-    there.root = join(join(d.folder.copy(), String(FOLDER)), made.plugin.copy())
-    return Side.Provider(there, world.copy())
+    var theirs = made.copy()
+    theirs.root = d.stored(made.plugin)
+    return Side.Provider(theirs, world.copy())
 }
 
 fn bytes_in(folder: String) -> u64 {

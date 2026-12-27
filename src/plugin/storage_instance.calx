@@ -262,19 +262,24 @@ impl ProviderInstance {
         }
     }
 
-    // `call` for a record that may be in a job: once that one's finished, it's asked for again.
+    // `call` for a record that may be in a job: once that one's finished, it's asked for again. A plugin
+    // that puts it off each time doesn't hold up the store's other calls for good.
     fn look_up(mut self, request: StorageRequest) -> StorageReply ! String {
-        loop {
+        var failed = 0usize
+        for _ in 0..PUT_OFF_MOST {
             self.take_finished()
             let reply = try self.call(request)
             let StorageReply.Later(id) = reply else return reply
             if not self.running().contains(id) { fail "the storage plugin waits for a job it never gave" }
             while self.running().contains(id) {
                 let (done, made) = self.finished(true) else fail "the storage workers are gone"
+                if done == id and made == none { failed += 1 }
                 _ = try self.call(StorageRequest.Finish(done, made))
             }
+            if failed == FAILED_MOST { fail "the storage plugin's job for the record failed {failed} times" }
             _ = self.give_jobs(false)
         }
+        fail "the storage plugin put the record off {PUT_OFF_MOST} times"
     }
 
     // The numbers of the jobs that are out.
@@ -312,12 +317,15 @@ impl ProviderInstance {
     // again, where it has jobs.
     fn give_jobs(mut self, upkeep: bool) -> u64? {
         loop {
-            let running = self.running().len()
+            let out = self.running()
+            let running = out.len()
             if running >= self.workers * 2 { return some(JOB_WAIT_NS) }
             // Upkeep leaves room for what's read meanwhile.
             let more = upkeep and running * 2 < self.workers
             let ok(StorageReply.Planned(id, wait_ms, job)) = self.call(StorageRequest.Plan(more)) else return none
             if id == 0 { return some(if running > 0 { JOB_WAIT_NS } else { u64(wait_ms.max(LEAST_UPKEEP_MS)) * 1000000 }) }
+            // One that's out already would be given again and again.
+            if out.contains(id) { return some(JOB_WAIT_NS) }
             var held = self.jobs.value.share()
             var pool = held.next() else return none
             pool.give(id, job, self.factory, self.workers)
@@ -396,6 +404,11 @@ const LEAST_UPKEEP_MS: u32 = 50
 // How many milliseconds of CPU time a job may take, unless the plugin's budget is more. No store waits
 // for the whole of it but one that reads a record the job has.
 const JOB_CALL_MS: i32 = 5000
+
+// How many times a read may be told to wait for a job, and how many of those jobs may fail, before it
+// fails itself. A record may take a few jobs, one after another.
+const PUT_OFF_MOST: usize = 8
+const FAILED_MOST: usize = 2
 
 // The most records one call names as read soon.
 const AHEAD_MOST: usize = 4096
@@ -639,9 +652,16 @@ impl StorageInstance for ProviderInstance {
     }
 
     fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
-        return match self.call(StorageRequest.Scan(kind)) {
-            ok(StorageReply.Regions(regions)) => regions,
-            _ => [],
+        return match self.list_regions(kind) {
+            ok(regions) => regions,
+            err(_) => [],
+        }
+    }
+
+    fn list_regions(mut self, kind: RecordKind) -> List<ChunkPos> ! String {
+        match try self.call(StorageRequest.Scan(kind)) {
+            StorageReply.Regions(regions) => return regions,
+            r => fail problem(r),
         }
     }
 

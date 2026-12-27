@@ -569,6 +569,7 @@ Chunks, entidades e pontos de interesse ficam nos arquivos de região do vanilla
 Para mover um mundo, pare o servidor, faça um backup e inicie-o uma vez com `--convert-storage <plugin ID>`. `--convert-storage anvil` o traz de volta. O servidor copia todos os registros, lê todos de novo e os compara, e só então usa os novos. Se ele parar antes disso, o mundo está como estava, e a próxima inicialização com a opção começa de novo. O log diz quanto já foi feito e qual foi o resultado.
 
 - Você precisa de espaço para o mundo duas vezes. Os arquivos antigos ficam na pasta `storage/` de cada dimensão, os do Anvil em `storage/anvil/`. Apague-os quando estiver satisfeito com o mundo.
+- Os mundos criados por plugins ficam onde estão.
 - Esta versão precisa já ter aberto o mundo antes, e `rescue-journal` precisa continuar ativado.
 - Chunks que não podem ser lidos são citados no log e ficam de fora. O servidor os gera de novo, como faz sem uma mudança.
 - Enquanto um plugin guarda o mundo, um reinício é sempre completo: os jogadores são desconectados, e o plugin precisa estar presente para o servidor iniciar. O vanilla e as ferramentas que leem arquivos de região não veem os chunks até você movê-los de volta.

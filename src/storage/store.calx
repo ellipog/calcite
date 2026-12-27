@@ -196,6 +196,8 @@ pub interface StorageInstance {
     fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64>
     /// The regions it has a record of `kind` in.
     fn regions(mut self, kind: RecordKind) -> List<ChunkPos>
+    /// As `regions`, failing where it can't say, which `regions` answers with none.
+    fn list_regions(mut self, kind: RecordKind) -> List<ChunkPos> ! String { return self.regions(kind) }
     /// Makes every save so far durable: none, or why it couldn't.
     fn flush(mut self) -> String?
     /// The records of `kind` at `chunks` will be read soon, in that order: for one that can make them ready.
@@ -262,6 +264,7 @@ impl StorageInstance for EndedInstance {
     fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? { return some(self.why.copy()) }
     fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> { return [] }
     fn regions(mut self, kind: RecordKind) -> List<ChunkPos> { return [] }
+    fn list_regions(mut self, kind: RecordKind) -> List<ChunkPos> ! String { fail self.why.copy() }
     fn flush(mut self) -> String? { return some(self.why.copy()) }
     fn close(mut self) {}
     fn takes_sections(self) -> bool { return self.sections }
@@ -1282,8 +1285,8 @@ impl Repair {
         return bits
     }
 
-    fn regions(self, kind: RecordKind, instance: mut InstanceBox) -> List<ChunkPos> {
-        var out = instance.inner.regions(kind)
+    fn list_regions(self, kind: RecordKind, instance: mut InstanceBox) -> List<ChunkPos> ! String {
+        var out = try instance.inner.list_regions(kind)
         for (key, there) in self.saves.changed() {
             let (k, pos) = place_of(key)
             let region = ChunkPos { x: pos.x >> 5, z: pos.z >> 5 }
@@ -2508,7 +2511,12 @@ impl Task for StoreService {
                     } else { Answer.Retrying(false) }
                 },
                 Call.Presence(region) => Answer.Bits(if let live = mut repair { live.presence(kind, region, mut instance) } else { instance.inner.presence(kind, region) }),
-                Call.Regions => Answer.Regions(if let live = repair { live.regions(kind, mut instance) } else { instance.inner.regions(kind) }),
+                Call.Regions => {
+                    match regions_in(repair, kind, mut instance) {
+                        ok(found) => Answer.Regions(found),
+                        err(why) => Answer.Done(some(why)),
+                    }
+                },
                 Call.Flush => Answer.Done(if let live = mut repair { live.flush(self.id, mut instance) } else { instance.inner.flush() }),
                 Call.Kept => Answer.Kept([]),
                 Call.Drain | Call.Release => Answer.Done(none),
@@ -2531,6 +2539,12 @@ impl Task for StoreService {
             }
         }
     }
+}
+
+// The regions `instance` has records of `kind` in, those of saves it refused among them.
+fn regions_in(repair: Repair?, kind: RecordKind, instance: mut InstanceBox) -> List<ChunkPos> ! String {
+    let live = repair else return try instance.inner.list_regions(kind)
+    return try live.list_regions(kind, mut instance)
 }
 
 fn answer_gate(gate: mut Receiver<bool>, faults: mut Receiver<String>, faulted: mut String?, live: bool) -> bool {
@@ -2589,7 +2603,6 @@ fn unopened(call: Call, why: own String) -> Answer {
         Call.SaveAll(records, _) => Answer.Saved(records.map(|_| some(why.copy())), none),
         Call.Retry(_) => Answer.Retrying(false),
         Call.Presence(_) => Answer.Bits([0xFFFFFFFFFFFFFFFFu64; 16]),
-        Call.Regions => Answer.Regions(List<ChunkPos>()),
         _ => Answer.Done(some(why)),
     }
 }
@@ -3033,19 +3046,36 @@ impl RecordStore {
 
     /// The regions it has records in, as `RegionStorage.regions` lists them.
     pub fn regions(mut self) -> List<ChunkPos> {
-        if self.after_close() != none {
-            return List<ChunkPos>()
+        return match self.list_regions() {
+            ok(found) => found,
+            err(_) => [],
         }
+    }
+
+    /// The same, failing where they can't be listed: for who takes a store with none for an empty one.
+    pub fn list_regions(mut self) -> List<ChunkPos> ! String {
+        if let why = self.after_close() { fail why }
         let kind = self.kind
-        return match mut self.backend {
-            Backend.Anvil(storage) => storage.regions(),
+        match mut self.backend {
+            Backend.Anvil(storage) => {
+                match storage.list_regions() {
+                    ok(found) => return found,
+                    err(e) => fail "the region files can't be listed: {e}",
+                }
+            },
             Backend.Instance(link) => {
                 match link.ask(kind, Call.Regions) {
-                    some(Answer.Regions(r)) => r,
-                    _ => List<ChunkPos>(),
+                    some(Answer.Regions(found)) => return found,
+                    answer => fail done_of(answer) ?? String("no answer"),
                 }
             },
         }
+    }
+
+    /// Anvil's chunks of `region` that its header has a wrong place for, as `RegionStorage.misplaced`.
+    pub fn misplaced(mut self, region: ChunkPos, lines: mut List<Entry>) -> List<(ChunkPos, String)> {
+        let Backend.Anvil(storage) = mut self.backend else return []
+        return storage.misplaced(region, mut lines)
     }
 
     /// Writes each of `records`, its position and its bytes from `encode_tag`, or none to delete

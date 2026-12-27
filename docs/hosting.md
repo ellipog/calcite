@@ -569,6 +569,7 @@ Chunks, entities and points of interest are in vanilla's region files unless a s
 To move a world, stop the server, make a backup and start it once with `--convert-storage <plugin ID>`. `--convert-storage anvil` moves it back. The server copies every record, reads all of them again and compares them, and only then uses the new ones. If it stops before that, the world is as it was, and the next start with the flag begins again. The log says how far it is and what it came to.
 
 - You need room for the world twice. The old files stay in each dimension's `storage/` folder, Anvil's in `storage/anvil/`. Delete them once you're happy with the world.
+- Worlds that plugins made stay where they are.
 - The world has to be one this version has opened before, and `rescue-journal` has to stay on.
 - Chunks that can't be read are named in the log and left out. The server generates them again, as it does without a move.
 - While a plugin keeps the world, a restart is always a full one: players are disconnected, and the plugin has to be there for the server to start. Vanilla and tools that read region files don't see the chunks until you move them back.

@@ -8,6 +8,8 @@
 ///   failed.
 /// - `replaced`: a chunk saved again while the saver has the one before is read as it's now, and is
 ///   written once the saver says so of the later one.
+/// - `asked_meanwhile`: a chunk that the saver has as its region is first asked about is read once it's
+///   saved, not taken for one that was never there.
 /// - `sealed`: what the thread hands over once a hot restart has closed the journal isn't saved, and its
 ///   store lets go. After a restart that failed the journal, opened again, takes what comes then.
 /// - `server`: a server with such an Overworld, whose generator has half-made chunks, lets go of the
@@ -20,6 +22,7 @@ import protocol.ids.{DATA_VERSION}
 import server.chunk_jobs.{Ask, ChunkGate, Done, HandedChunk, IoGenReader, IoState, PATCH_GEN, TakesChunks, ToSaver, Work, open_io_state, step_io}
 import server.i18n.{Locale, restart_stores}
 import server.link.{Link}
+import server.log.{Entry}
 import server.network.{RestartSettle}
 import server.saving.{Saving}
 import std.fs.{is_dir, make_dir_all, remove_dir_all, write}
@@ -34,7 +37,7 @@ import storage.store.{RecordKind, RecordStore, StoreId, StoreOwners, WorldId}
 import test.cal_1877.{answered_save, journal_holds}
 import test.cal_2890.{kept}
 import test.forced_generation.{normal_world}
-import test.storage_refused.{MemoryFactory, Provider}
+import test.storage_refused.{MemoryFactory, Provider, open_world}
 import test.support.hostile.{Rig, WORLDS, answer, open_server_in}
 import world.pos.{ChunkPos}
 
@@ -184,6 +187,45 @@ fn told_written(gen: mut IoGenReader) -> List<(i64, u64)> {
         out.extend(keys)
     }
     return out
+}
+
+fn asked_meanwhile() {
+    let folder = "{WORLDS}/cal2985-asked"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    var world = open_world(folder, "asked")
+    var store = world.stores.take(RecordKind.Chunk)!
+    var saver = store.saver(1)!
+    store.remember_absent()
+    let (state, asks, to_asks, looks, encodes, done, reader) = open_io_state(store, net.waker()!)
+    var io = state
+    var inbox = asks
+    var to = to_asks
+    var work = looks
+    var handed = Receiver<(List<HandedChunk>, bool)>()
+    to.send(Ask.HandOver(some(ToSaver.of(Taker { to: handed.sender() }, direct: true))))
+    let pos = ChunkPos { x: 0, z: 0 }
+    to.send(Ask.Write(pos, a_chunk("minecraft:full")))
+    steps(mut io, mut inbox)
+    let (chunks, _) = handed.next() ?? panic("cal_2985: the saver was handed nothing")
+    // The provider has nothing in the region yet.
+    to.send(Ask.Peek(ChunkPos { x: 1, z: 0 }))
+    steps(mut io, mut inbox)
+    check(work.next() == none, "a chunk that was never saved is read")
+    var lines = List<Entry>()
+    check(saver.write([(pos, some(chunks[0].bytes.value.copy()))], mut lines, []).all_written(), "the chunk wasn't saved: {lines}")
+    to.send(Ask.Taken([(pos, chunks[0].number, none)]))
+    to.send(Ask.Peek(pos))
+    steps(mut io, mut inbox)
+    let Work.Peek(at, _, _) = work.next() ?? panic("cal_2985: a saved chunk is taken for one that was never there") else panic("cal_2985: a look read something else")
+    check(at.x == 0 and at.z == 0, "a look at the chunk read {at.x}, {at.z}")
+    to.send(Ask.Close)
+    steps(mut io, mut inbox)
+    _ = (encodes, done, reader, io)
+    check(world.close() == none, "the store didn't close")
+    remove_dir_all(folder)!
+    println("ok asked_meanwhile")
 }
 
 fn replaced() {
@@ -466,6 +508,7 @@ fn server() {
 pub fn main() {
     chunk_thread()
     replaced()
+    asked_meanwhile()
     sealed()
     server()
     println("ok")
