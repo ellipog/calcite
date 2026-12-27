@@ -37,7 +37,7 @@ export const STORE_JA: StoreDict = {
 		browseAll: 'すべて表示',
 	},
 	card: { downloads: 'ダウンロード数', updated: '更新: {when}', save: '保存', saved: '保存済み', unsave: '保存を解除', saveNamed: '{name} を保存', more: 'ほか {n} 件', less: '閉じる' },
-	translation: { start: '日本語に翻訳', rest: '残りも翻訳', loading: '言語を準備中: {n}', done: 'ブラウザーによる翻訳', original: '原文を表示', again: '翻訳を表示', failed: '翻訳できませんでした。' },
+	translation: { start: '日本語に翻訳', rest: '残りも翻訳', loading: '言語データを準備中: {n}', done: 'ブラウザーによる翻訳', original: '原文を表示', again: '翻訳を表示', failed: '翻訳できませんでした。' },
 	clients: { vanilla: 'バニラクライアント' },
 	port: { tag: 'Mod 移植', unofficial: '非公式', confirmed: '公式と確認済み' },
 	byline: '{name} のプラグインと Mod 移植。',
