@@ -3126,6 +3126,10 @@ impl Task for IoThread {
     }
 }
 
+// How many of a full save's chunks there are for each saver it starts: one takes about 0.4 ms, and a
+// thread's start less than that many take.
+const SAVES_A_SAVER: usize = 16
+
 const SAVE_POINT_WAIT_NS: u64 = 2000000000
 
 // How many steps go between two region files synced for the rescue journal while more is asked of the
@@ -12643,6 +12647,8 @@ pub struct ChunkJobs {
     saves: Receiver<Work>
     to_saves: Sender<Work>
     savers: usize = 0
+    // How many of them a full save under way started, `full_save`.
+    full_savers: usize = 0
     save_tables: Shared<SaveTables>? = none
     worker_fence_id: u64 = 0
     stop_savers: usize = 1
@@ -13505,6 +13511,34 @@ impl ChunkJobs {
         }
     }
 
+    /// A full save is about to hand over `count` chunks and waits till they're on the disk, with the tick
+    /// thread, so the savers may take its processors: as many as a stop has, one for each
+    /// `SAVES_A_SAVER` chunks. `full_save_done` ends those again.
+    pub fn full_save(mut self, count: usize) {
+        if self.storage != none or self.close_requested { return }
+        let want = self.stop_savers.min((count + SAVES_A_SAVER - 1) / SAVES_A_SAVER)
+        if self.savers >= want { return }
+        self.start()
+        let tables = self.ensure_save_tables()
+        while self.savers < want {
+            self.add_saver(tables.copy())
+            self.full_savers += 1
+        }
+        self.notify_gen_saver_count()
+    }
+
+    /// The full save's chunks are on the disk: ends the savers `full_save` started, each after what it was
+    /// handed before, so play has as many as it had.
+    pub fn full_save_done(mut self) {
+        // A fence counts the workers there are, and a close ends them all.
+        if self.full_savers == 0 or self.fence_open or self.close_requested { return }
+        let spare = self.full_savers.min(self.savers)
+        self.full_savers = 0
+        self.to_asks.send(Ask.Retire(0, spare))
+        self.savers -= spare
+        self.notify_gen_saver_count()
+    }
+
     /// How many saver threads have started.
     pub fn saver_count(self) -> usize {
         return self.savers
@@ -13762,6 +13796,7 @@ impl ChunkJobs {
         self.to_asks.send(Ask.Retire(readers, savers))
         self.started -= readers
         self.savers -= savers
+        self.full_savers = 0
         // A generator's thread not started is told how many there are as it starts.
         if savers > 0 and gen_started {
             self.notify_gen_saver_count()
