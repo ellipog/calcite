@@ -79,7 +79,7 @@ import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
 import server.holding.{PASSED}
-import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
+import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_stubs, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
 import std.bytes.{put_u32_le}
@@ -172,7 +172,7 @@ import world.maps.{MapData, MapLoan, map_of}
 import world.loot.{Explored, ExploreAsk, Loot, LootLoan, LootParams, SimpleBlockDrop, item_entity_value, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int, weapon_effects, item_filtered_value}
 import world.lent_world.{LentWorld}
 import world.random_sequences.{SequenceRandom}
-import world.containers.{Opening, Part, chest_connected_pos, chest_parts, items_at, shulker_event, slots_of, start_open, stop_open}
+import world.containers.{Opening, Part, chest_connected_pos, chest_parts, chest_parts_where, items_at, shulker_event, slots_of, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot, vehicle_loot}
 import world.copper.{first as copper_first, previous as copper_previous, waxed, waxed_state, weathers}
 import world.block_updates.{crafter_craft, crafter_front, crafter_throws}
@@ -183,7 +183,7 @@ import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
 import world.light.{CompactLayer, CompactLight, LightStates, SkySources, expand_compact_layer}
-import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
+import world.mob.{ChestAt, ChestSpot, ChestsNear, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
 import world.paths.{PathTypeCache}
 import world.block_rules.{BlockMakes, BlockRuleCalls, BlockRules, MakeAnswer, NeighborAsk, PowerAsk, RULE_NEIGHBOR, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
@@ -648,6 +648,27 @@ fn rest_map_of(c: ChunkTerrain) -> OpenHashMap<BlockPos, Tag> {
     return block_entity_map(saved)
 }
 
+// The map of a chunk's block entities `saved`, in the order `order` where the generator made it, as
+// `Columns.rest_map` has it.
+fn map_in_order(saved: List<Tag>, order: List<(i32, i32, i32)>?) -> OpenHashMap<BlockPos, Tag> {
+    if let o = order {
+        return ordered_block_entity_map(saved, o)
+    }
+    return block_entity_map(saved)
+}
+
+// Where each block entity of a chunk's map is and its type, in the map's order, those with none
+// left out.
+fn kinds_in(map: OpenHashMap<BlockPos, Tag>) -> List<(BlockPos, String)> {
+    var out = List<(BlockPos, String)>()
+    for (pos, tag) in map {
+        if let kind = kind_of(tag) {
+            out.push((pos, kind))
+        }
+    }
+    return out
+}
+
 impl TerrainColumns {
     fn display_blocks(self, pos: ChunkPos, states: Map<u32, String>) -> List<(i32, i32, i32, u32)> {
         let ct = self.chunk(pos.pack()) else return []
@@ -739,6 +760,16 @@ impl TerrainColumns {
             return saved
         }
         return rest_map_of(c.value)
+    }
+
+    // As `Columns.block_entity_kinds_of`.
+    fn block_entity_kinds_of(self, k: i64) -> List<(BlockPos, String)> {
+        let c = self.chunk(k) else return List<(BlockPos, String)>()
+        if let entries = c.value.block_entities {
+            return kinds_in(entries.value)
+        }
+        let bytes = c.value.rest_be else return List<(BlockPos, String)>()
+        return kinds_in(map_in_order(packed_block_entity_stubs(bytes.value), if let order = c.value.orders { some(order.value.copy()) } else { none }))
     }
 
     // As `Columns.listener_set`.
@@ -1910,6 +1941,18 @@ impl Columns {
             return saved
         }
         return self.rest_map(k)
+    }
+
+    // Where each of the block entities `block_entities_of` gives is and its type, in the same order,
+    // with none copied or read whole, so what chests hold costs nothing.
+    fn block_entity_kinds_of(self, k: i64) -> List<(BlockPos, String)> {
+        if let entries = self.block_entities.find(k) {
+            return kinds_in(entries)
+        }
+        if not self.rests.has_block_entities(k) {
+            return List<(BlockPos, String)>()
+        }
+        return kinds_in(map_in_order(self.rests.block_entity_stubs(k), if let order = self.orders.find(k) { some(order.copy()) } else { none }))
     }
 
     fn current_tag(self, pos: BlockPos, saved: Tag) -> Tag {
@@ -22956,6 +22999,78 @@ impl Level {
         }
     }
 
+    // Whether the block entity at x, y, z is `block`'s own, by the types `near` has, and read only where
+    // its chunk wasn't looked in or it still waits to be promoted, as those aren't among them.
+    fn near_owns(self, f: Facts, near: ChestsNear, block: u32, x: i32, y: i32, z: i32) -> bool {
+        let pos = BlockPos { x: x, y: y, z: z }
+        let wanted = f.block_entity_kind(block) else return false
+        if near.chunks.contains(pos.chunk().pack()) {
+            if let kind = near.kinds.find(pos) { return kind == wanted }
+            if not self.waits(pos.chunk().pack(), pos) { return false }
+        }
+        let saved = self.block_entity_tag(x, y, z) else return false
+        return (kind_of(saved) ?? String()) == wanted
+    }
+
+    /// For tests: has the block entity at x, y, z wait to be promoted, as one the generator left does
+    /// (CAL-913). Whether there was one.
+    pub fn have_wait_for_test(mut self, x: i32, y: i32, z: i32) -> bool {
+        let pos = BlockPos { x: x, y: y, z: z }
+        let k = pos.chunk().pack()
+        _ = self.columns.prepare_block_entities(k)
+        var gone: Tag? = none
+        if let held = mut self.columns.block_entities.find(k) { gone = held.remove(pos) }
+        let tag = gone else return false
+        if not self.columns.pending.contains(k) { self.columns.pending.insert(k, JavaHashMap<BlockPos, Tag>()) }
+        self.columns.pending[k].insert(pos, tag)
+        return true
+    }
+
+    /// For tests: each chest a copper golem in the chunk cx, cz looks at, by `chest_spot` and
+    /// `chest_locked` against `chest_at`, which reads it whole: how many there are, and what differs
+    /// of what it's picked by or of the chunks asked for as it's read, empty where nothing does.
+    pub fn golem_chests_for_test(self, cx: i32, cz: i32) -> (usize, List<String>) {
+        var out = List<String>()
+        let near = self.chests_near(cx, cz, 3)
+        var places = List<(i32, i32, i32)>()
+        for z in cz - 3..cz + 4 {
+            for x in cx - 3..cx + 4 {
+                let c = ChunkPos { x: x, z: z }
+                if not self.full(c) { continue }
+                for (p, saved) in self.columns.block_entities_of(c.pack()) {
+                    let kind = kind_of(saved) ?? String()
+                    if kind == "minecraft:chest" or kind == "minecraft:trapped_chest" { places.push((p.x, p.y, p.z)) }
+                }
+            }
+        }
+        if places != near.places { out.push("looked at in another order: {near.places}, not {places}") }
+        for (x, y, z) in near.places {
+            self.asked_chunks.clear()
+            let whole = self.chest_at(x, y, z, none)
+            let whole_asked = (self.asked_chunks.pending(), self.asked_chunks.slots())
+            var asks = false
+            for slot in whole_asked.1 { asks = asks or slot != 0 }
+            if not asks { out.push("{x} {y} {z}: read whole, it asked for no chunk, so nothing's compared") }
+            self.asked_chunks.clear()
+            let spot = self.chest_spot(x, y, z, near)
+            let spot_asked = (self.asked_chunks.pending(), self.asked_chunks.slots())
+            if whole_asked.0 != spot_asked.0 { out.push("{x} {y} {z}: {spot_asked.0} chunks asked for, not {whole_asked.0}") }
+            for i in 0usize..12 {
+                if whole_asked.1[i] != spot_asked.1[i] { out.push("{x} {y} {z}: other chunks asked for") }
+            }
+            let same = match whole {
+                some(w) => match spot {
+                    some(s) => s.state == w.state and s.parts == w.parts and s.opens == w.opens and self.chest_locked(x, y, z) == w.locked,
+                    none => false,
+                },
+                none => spot == none,
+            }
+            if not same { out.push("{x} {y} {z}: picked by something else") }
+        }
+        self.asked_chunks.clear()
+        return (near.places.len(), out)
+    }
+
     /// Whether the chunk at `k` holds a structure's start, `getAllStarts` not empty.
     pub fn has_starts(self, k: i64) -> bool {
         return not self.starts_in(k).is_empty()
@@ -34660,24 +34775,50 @@ impl MobLight for Level {
     // The chests in the full chunks within `r` of a chunk, as a copper golem looks for them
     // (CAL-317): x first, then z, `ChunkPos.rangeClosed`, each chunk's block entities in their
     // map's order, those of a chest, trapped and copper ones too, `ChestBlockEntity`.
-    fn chests_near(self, cx: i32, cz: i32, r: i32) -> List<(i32, i32, i32)> {
-        var out = List<(i32, i32, i32)>()
+    fn chests_near(self, cx: i32, cz: i32, r: i32) -> ChestsNear {
+        var out = ChestsNear()
         for z in (cz - r)..(cz + r + 1) {
             for x in (cx - r)..(cx + r + 1) {
                 let c = ChunkPos { x: x, z: z }
                 if not self.full(c) {
                     continue
                 }
-                let chests = if let t = self.terrain { t.value.columns.block_entities_of(c.pack()) } else { self.columns.block_entities_of(c.pack()) }
-                for (p, saved) in chests {
-                    let kind = kind_of(saved.copy()) else continue
+                let kinds = if let t = self.terrain { t.value.columns.block_entity_kinds_of(c.pack()) } else { self.columns.block_entity_kinds_of(c.pack()) }
+                out.chunks.insert(c.pack())
+                for (p, kind) in kinds {
                     if kind == "minecraft:chest" or kind == "minecraft:trapped_chest" {
-                        out.push((p.x, p.y, p.z))
+                        out.places.push((p.x, p.y, p.z))
                     }
+                    out.kinds.insert(p, kind.copy())
                 }
             }
         }
         return out
+    }
+
+    // `chest_at` as far as a golem picks a chest by, but for its lock, `ChestSpot`. The blocks read
+    // are `chest_at`'s, in its order, the one above last again, as what's read is also what the
+    // chunk cache is asked for.
+    fn chest_spot(self, x: i32, y: i32, z: i32, near: ChestsNear) -> ChestSpot? {
+        let shared = self.env.copy() else return none
+        let Env { facts: f, .. } = shared.value
+        if self.shared_items == none { return none }
+        let state = self.block_state(x, y, z) else return none
+        let parts = match chest_parts_where(f, self, state, x, y, z, true, |block, bx, by, bz| self.near_owns(f, near, block, bx, by, bz)) {
+            ok(p) => p ?? [(x, y, z)].to_list(),
+            err(_) => return none,
+        }
+        let opens = match chest_parts_where(f, self, state, x, y, z, false, |block, bx, by, bz| self.near_owns(f, near, block, bx, by, bz)) {
+            ok(p) => p != none,
+            err(_) => false,
+        }
+        _ = self.block_state(x, y + 1, z)
+        return some(ChestSpot { state: state, parts: parts, opens: opens })
+    }
+
+    fn chest_locked(self, x: i32, y: i32, z: i32) -> bool {
+        let Tag.Compound(tags) = self.block_entity_tag(x, y, z) ?? Tag.End else return false
+        return tags.contains("lock") and not no_lock(tags["lock"])
     }
 
     // The chest at the block as a copper golem sees it (CAL-317), `ChestAt`: its halves as
@@ -45743,10 +45884,24 @@ impl MobLight for RoLevel {
         unsafe { _ = lv.into_ptr() }
         return out
     }
-    fn chests_near(self, cx: i32, cz: i32, r: i32) -> List<(i32, i32, i32)> {
+    fn chests_near(self, cx: i32, cz: i32, r: i32) -> ChestsNear {
         let cell: [u64; 1] = [self.addr]
         let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
         let out = lv.value.chests_near(cx, cz, r)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn chest_spot(self, x: i32, y: i32, z: i32, near: ChestsNear) -> ChestSpot? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.chest_spot(x, y, z, near)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn chest_locked(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.chest_locked(x, y, z)
         unsafe { _ = lv.into_ptr() }
         return out
     }
@@ -46252,5 +46407,59 @@ impl CollisionBlocks for RoLevel {
     }
     fn read_stamp(self) -> ReadStamp? {
         return none
+    }
+}
+
+// `block_entity_kinds_of` gives the places and types `block_entities_of` does, in its order, which
+// decides between two chests as near a copper golem: from a chunk's rest, packed tight or not and
+// one alone among them, with and without the generator's order, and from its own map.
+@test
+fn kinds_are_as_the_block_entities_read_whole() {
+    let types: List<str> = ["minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel", "minecraft:hopper", ""]
+    var seed = 11u32
+    for count in [1, 2, 7, 40, 200] {
+        var saved = List<Tag>()
+        var order = List<(i32, i32, i32)>()
+        for i in 0..count {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            let roll = i32.wrap(seed >> 8)
+            // Some at a place another has.
+            let (x, y, z) = (roll & 15, 60 + (roll >> 4 & 3), roll >> 6 & 15)
+            var tags = JavaHashMap<String, Tag>()
+            let kind = types[usize.wrap(i64(roll >> 10 & 255)) % types.len()]
+            if not kind.is_empty() { tags.insert(String("id"), Tag.Str(String(kind))) }
+            tags.insert(String("x"), Tag.Int(x))
+            tags.insert(String("y"), if i % 5 == 4 { Tag.Double(f64(y) + 0.5) } else { Tag.Int(y) })
+            tags.insert(String("z"), Tag.Int(z))
+            var held = JavaHashMap<String, Tag>()
+            held.insert(String("id"), Tag.Str(String("minecraft:chest")))
+            held.insert(String("x"), Tag.Int(3))
+            tags.insert(String("Items"), Tag.List([Tag.Compound(held)]))
+            saved.push(Tag.Compound(tags))
+            if i % 3 != 0 { order.push((x, y, z)) }
+        }
+        saved.push(Tag.Int(4))
+        order.reverse()
+        var level = Level.new(0, 0)
+        level.columns.rests.put(9, PackedRest.of(ChunkRest.empty(24)).with_block_entities([]))
+        level.columns.rests.put(5, PackedRest.of(ChunkRest.empty(24)).with_block_entities(saved))
+        level.columns.rests.put(6, PackedRest.of(ChunkRest.empty(24)).with_block_entities(saved))
+        level.columns.orders.insert(6, order)
+        level.columns.block_entities.insert(7, level.columns.block_entities_of(6))
+        for k in [5i64, 6i64, 7i64, 8i64, 9i64] {
+            let want = kinds_in(level.columns.block_entities_of(k))
+            assert(level.columns.block_entity_kinds_of(k) == want, "{count} in chunk {k}")
+            assert(want.is_empty() == (k > 7), "{count} in chunk {k}: {want.len()}")
+            // And as a worker reads them, from its copy of the chunk.
+            var columns = TerrainColumns()
+            for _ in 0..256 { columns.buckets.push(Shared(TerrainBucket())) }
+            if let chunk = level.build_chunk_terrain(k) {
+                var bucket = TerrainBucket()
+                bucket.chunks.insert(k, chunk)
+                columns.buckets[terrain_bucket_of(k)] = Shared(bucket)
+            }
+            let lent = columns.block_entity_kinds_of(k)
+            assert(lent == want and lent == kinds_in(columns.block_entities_of(k)), "{count} in chunk {k}, as a worker reads it")
+        }
     }
 }
