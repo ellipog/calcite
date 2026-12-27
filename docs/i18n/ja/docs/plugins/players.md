@@ -7,6 +7,8 @@ description: プレイヤーの検索、プレイヤーの位置の読み取り�
 
 プラグインはプレイヤーを `Player` ハンドルで指定します。ハンドラーはイベントからハンドルを取得し（`e.player("player")`）、`server_players`、`player_by_name`、`player_by_uuid` でプレイヤーを検索できます。ハンドルは 1 つのセッションを表します。プレイヤーが退出すると、`player_online` はオンラインでないと返し、ほかの呼び出しは `stale_handle` で失敗します。
 
+死亡画面のプレイヤーはまだオンラインです。インベントリ、満腹度、経験値、進捗は読み取れますが、それらを変更する呼び出しやプレイヤーのエンティティを使う呼び出しは、リスポーンするまで `stale_handle` で失敗します。古いバージョンの Calcite では読み取りも失敗します。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}

@@ -7,6 +7,8 @@ description: 查找玩家、读取玩家所在的位置，以及向玩家发送�
 
 插件用 `Player` 句柄指代玩家。处理函数从事件中获取句柄（`e.player("player")`），`server_players`、`player_by_name` 和 `player_by_uuid` 可以查找玩家。一个句柄代表一次会话：玩家离开后，`player_online` 返回否，其他调用以 `stale_handle` 失败。
 
+处于死亡界面的玩家仍然在线。其物品栏、饥饿值、经验和进度可以读取，但在玩家重生之前，更改这些内容或使用玩家实体的调用会以 `stale_handle` 失败。较旧版本的 Calcite 也会拒绝读取。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}

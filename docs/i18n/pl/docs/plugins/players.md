@@ -7,6 +7,8 @@ description: Jak wyszukiwać graczy, sprawdzać ich położenie, wysyłać im wi
 
 Wtyczka odwołuje się do gracza za pomocą uchwytu `Player`. Funkcja obsługi zdarzenia pobiera go z samego zdarzenia (`e.player("player")`). Do wyszukiwania graczy służą funkcje `server_players`, `player_by_name` i `player_by_uuid`. Uchwyt jest ważny przez jedną sesję. Gdy gracz opuści serwer, `player_online` zwraca fałsz, a pozostałe wywołania kończą się błędem `stale_handle`.
 
+Gracz na ekranie śmierci jest nadal online. Można odczytać jego ekwipunek, głód, doświadczenie i postępy, ale wywołania, które je zmieniają lub używają encji gracza, kończą się błędem `stale_handle`, dopóki gracz się nie odrodzi. Starsze wersje Calcite odrzucają także odczyty.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
