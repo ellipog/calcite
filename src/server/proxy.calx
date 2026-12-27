@@ -29,10 +29,20 @@
 /// - **A client a plugin translates for** speaks another version's packets, which the gate doesn't
 ///   know, so it can't hold that client. `Translated` says which ones those are, and it closes them
 ///   when the server dies (CAL-2754).
+/// - **A client that goes from one server to another**, where the gate has several: what happens
+///   after a crash, done on purpose for one client. The server it's on says `Move` with the other's
+///   ID, and the gate asks the other for a place, `admit`. Where there's one, it tells the first to
+///   `release` the player, who's saved and taken out of the world there, and `LetGo` is the last
+///   that server says of the client. The gate asks the client back to configuration and offers it to
+///   the other with a new token. Where there's no place, the client was never touched, and the server
+///   it's on is told why, `refused`. Past `LetGo` there's no way back, so a client the other server
+///   doesn't take goes to the network's `entry`.
 module server.proxy
 
+import auth.profile.{GameProfile}
+import java.uuid.{Uuid}
 import protocol.codec.{Decoder, Encoder}
-import protocol.common.{ClientInformation, ClientboundDisconnect, ClientboundKeepAlive, ServerboundKeepAlive}
+import protocol.common.{ClientInformation, ClientboundDisconnect, ClientboundKeepAlive, ClientboundResourcePackPop, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration}
 import protocol.frame.{FrameReader, MAX_FRAME, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -70,6 +80,10 @@ pub const HELLO: u8 = 8
 pub const FILE: u8 = 9
 pub const PART: u8 = 10
 pub const TRANSLATED: u8 = 11
+/// The client's to go on to the server of the network whose ID the body is, and the server has let
+/// it go, after which it says nothing more of it.
+pub const MOVE: u8 = 12
+pub const LET_GO: u8 = 13
 
 /// The most a record may hold: a `Data` record is split where a frame ends once it's past
 /// `DATA_SPLIT`, and a frame is at most 2 MiB, so this is room to spare.
@@ -98,6 +112,10 @@ const SHRINK_CHECK_MS: u64 = 500
 /// What a resume's blob starts with, and its format.
 pub const RESUME_MAGIC: str = "calcite-resume"
 pub const RESUME_FORMAT: i32 = 1
+
+/// The format of one for a client that comes from another server of the network. It's written the
+/// same, and one held through a crash keeps the first, which a server of an older build reads.
+pub const RESUME_MOVED: i32 = 2
 
 /// A record: its length, the kind's byte and the body's, as 4 bytes big-endian, then the kind,
 /// then the body.
@@ -544,13 +562,15 @@ pub struct Resume {
     pub port: u16
     pub transferred: bool
     pub peer: String
+    /// Whether the client comes from another server of the network, not from a crash of this one.
+    pub moved: bool = false
 }
 
 impl Resume {
     pub fn to_blob(self) -> List<u8> {
         var w = Writer.new()
         w.string(String(RESUME_MAGIC), 32)
-        w.i32(RESUME_FORMAT)
+        w.i32(if self.moved { RESUME_MOVED } else { RESUME_FORMAT })
         w.byte_array(self.decoder)
         w.byte_array(self.encoder)
         w.byte_array(self.profile)
@@ -570,7 +590,7 @@ impl Resume {
             fail DecodeError { message: "not a resume" }
         }
         let format = try r.i32()
-        if format != RESUME_FORMAT {
+        if format != RESUME_FORMAT and format != RESUME_MOVED {
             fail DecodeError { message: "resume format {format}" }
         }
         let decoder = try r.byte_array(16777216)
@@ -582,7 +602,7 @@ impl Resume {
         let port = try r.u16()
         let transferred = try r.bool()
         let peer = try r.string(255)
-        return Resume { decoder: decoder, encoder: encoder, profile: profile, information: information, protocol: protocol, host: host, port: port, transferred: transferred, peer: peer }
+        return Resume { decoder: decoder, encoder: encoder, profile: profile, information: information, protocol: protocol, host: host, port: port, transferred: transferred, peer: peer, moved: format == RESUME_MOVED }
     }
 }
 
@@ -880,6 +900,22 @@ pub struct Member {
     pub crashed_at: Instant? = none
 }
 
+/// A client's way to another server, from when the one it's on asks for it to when that one has let
+/// it go.
+pub struct Moving {
+    /// The server it goes to, its place in `Proxy.members`.
+    pub to: usize
+    /// What that server's answer says it's of.
+    ticket: List<u8>
+    /// Whether that server was asked for a place, and whether it has one, so that the server the
+    /// client is on was told to let it go.
+    asked: bool = false
+    granted: bool = false
+    /// When the last of those came to be, and how many times the client's server was told.
+    since: Instant
+    told: u32 = 0
+}
+
 /// A client's connection, as the gate holds it.
 pub struct Gated {
     pub client: Conn
@@ -920,6 +956,10 @@ pub struct Gated {
     /// How many times it was held, and offered to a server since it was last bound.
     pub tries: u32 = 0
     pub resumes: u32 = 0
+    /// Where it's to go from the server it's on, and whether it has left that one and isn't in play
+    /// on the next yet.
+    pub moving: Moving? = none
+    pub arriving: bool = false
 }
 
 /// What the gate says of what it did, for the supervisor to log.
@@ -955,6 +995,11 @@ pub struct Proxy {
     ending: List<(Conn, Instant)> = List<(Conn, Instant)>()
     /// How long each has for that, in ms.
     pub close_ms: u64 = CLOSE_MS
+    /// How long a server has to answer for a client who'd come to it, and to wake for one, in ms.
+    pub admit_ms: u64 = ADMIT_MS
+    pub wake_ms: u64 = WAKE_MS
+    /// How long a server has to take a held client, and to let one go, before it's told again, in ms.
+    pub again_ms: u64 = RESUME_AGAIN_MS
     // The next keep-alive challenge.
     challenge: i64 = 1
     // Shared scratch buffer for client socket reads and its shrink-hysteresis state.
@@ -990,6 +1035,11 @@ const ASK_AGAIN_MS: u64 = 2000
 /// in ms: nothing's sent it meanwhile, so it's well under a client's 30 seconds.
 const RESUME_AGAIN_MS: u64 = 5000
 
+/// How long a server has to say whether a client may come to it, and how long one that sleeps has to
+/// wake for it, in ms. The client plays on where it is meanwhile.
+const ADMIT_MS: u64 = 10000
+const WAKE_MS: u64 = 60000
+
 /// How long a client asked back to configuration has to say it's there, in ms.
 const ACK_MS: u64 = 20000
 
@@ -1023,6 +1073,15 @@ const MOST_GIVEN: usize = 65536
 /// How much of what a client sent may wait for the server that has the client, which reads it each
 /// tick: as much as a server with no gate keeps for a client in play (CAL-2575).
 const MOST_QUEUED: usize = 4 * (MAX_FRAME + 3)
+
+// The player a client is, as the server that let it in said, or none before that.
+fn player_of(g: Gated) -> Uuid? {
+    var r = Reader.new(g.profile.copy())
+    return match GameProfile.read(mut r) {
+        ok(p) => some(p.id),
+        err(_) => none,
+    }
+}
 
 fn ms_since(t: Instant) -> u64 {
     return unsafe { Instant.now() }.nanos_since(t) / 1000000
@@ -1422,17 +1481,18 @@ impl Proxy {
             g.inbound.status_requests = 0
             g.inbound.ping = none
         }
-        if g.stage == Stage.Acking and g.inbound.state == State.Configuration {
-            g.stage = Stage.Held
-            g.phase = State.Configuration
-            g.since = unsafe { Instant.now() }
-        }
         for k in g.inbound.keep_alives {
             if g.keep_alive == some(k) {
                 g.keep_alive = none
             }
         }
         g.inbound.keep_alives.clear()
+        if g.stage == Stage.Acking and g.inbound.state == State.Configuration {
+            g.stage = Stage.Held
+            g.phase = State.Configuration
+            g.since = unsafe { Instant.now() }
+            if g.arriving { self.clear_packs(mut g) }
+        }
         self.gated[slot] = some(g)
     }
 
@@ -1473,16 +1533,22 @@ impl Proxy {
                 some(cid) => {
                     if kind == DATA {
                         match records.drain_data_into(mut self.data_buf.buf) {
-                            ok => self.apply_data(cid),
+                            ok => self.apply_data(cid, conn),
                             err(_) => {
                                 records.clear()
                                 self.net.close(conn)
                                 break
                             },
                         }
+                    } else if kind == LET_GO and self.let_go(cid, conn) {
+                        // Whatever's still to come from it is for no one.
+                        bound = none
+                        records.clear()
+                        self.net.close(conn)
+                        break
                     } else {
                         let body = self.data_buf.buf.copy()
-                        self.apply(cid, kind, body)
+                        self.apply(cid, conn, kind, body)
                     }
                 },
             }
@@ -1537,7 +1603,8 @@ impl Proxy {
 
     // Fast path for server->client DATA records: mutates `self.gated[slot]` in place and writes
     // directly from `self.data_buf.buf` without moving `Gated` or allocating a per-record copy.
-    fn apply_data(mut self, id: u32) {
+    // Only the connection of the server that has the client, `by`, is heard.
+    fn apply_data(mut self, id: u32, by: Conn) {
         let client = Conn.from_id(id)
         let slot = client.slot()
         if slot >= self.gated.len() {
@@ -1546,7 +1613,7 @@ impl Proxy {
         var status_of: usize? = none
         var write_client: Conn? = none
         if let g = mut self.gated[slot] {
-            if g.client != client {
+            if g.client != client or g.server != some(by) {
                 return
             }
             if g.inbound.state == State.Status and not g.inbound.translated {
@@ -1569,15 +1636,15 @@ impl Proxy {
         }
     }
 
-    // A record from the server for the client `id`.
-    fn apply(mut self, id: u32, kind: u8, body: own List<u8>) {
+    // A record for the client `id` on the server's connection `by`.
+    fn apply(mut self, id: u32, by: Conn, kind: u8, body: own List<u8>) {
         let client = Conn.from_id(id)
         let slot = client.slot()
         if slot >= self.gated.len() {
             return
         }
         var g = self.gated[slot].take() else return
-        if g.client != client {
+        if g.client != client or g.server != some(by) {
             self.gated[slot] = some(g)
             return
         }
@@ -1608,6 +1675,7 @@ impl Proxy {
             // Back in play: what it went through before counts no more.
             if g.phase == State.Play {
                 g.tries = 0
+                g.arriving = false
             }
         } else if kind == PROFILE {
             g.profile = body
@@ -1615,6 +1683,8 @@ impl Proxy {
             g.information = body
         } else if kind == TRANSLATED {
             g.inbound.translate()
+        } else if kind == MOVE {
+            self.start_move(mut g, String.from_utf8(body) ?? String())
         } else if kind == FILE or kind == PART {
             g.since = unsafe { Instant.now() }
             if kind == FILE {
@@ -1637,6 +1707,175 @@ impl Proxy {
             }
         }
         self.gated[slot] = some(g)
+    }
+
+    // The server a client plays on asks for it to go on to the server called `to`. Where that can't
+    // be, it's told why at once, and else `step_move` sees to it.
+    fn start_move(mut self, g: mut Gated, to: String) {
+        var place: usize? = none
+        for i in 0..self.members.len() {
+            if self.members[i].id == to { place = some(i) }
+        }
+        let at = place else {
+            self.refuse_move(g, "unknown")
+            return
+        }
+        if g.inbound.translated {
+            self.refuse_move(g, "version")
+        } else if g.moving != none or g.stage != Stage.Bound or g.phase != State.Play or not g.inbound.sound() {
+            self.refuse_move(g, "busy")
+        } else if at == g.member {
+            self.refuse_move(g, "here")
+        } else {
+            g.moving = some(Moving { to: at, ticket: random_bytes(16), since: unsafe { Instant.now() } })
+            self.step_move(mut g)
+        }
+    }
+
+    // Tells the server a client is on that it stays there, and why: in a word, with the reason the
+    // other server gave where there's one, as JSON in hex.
+    fn refuse_move(mut self, g: Gated, why: str, reason: String? = none) {
+        let who = player_of(g) else return
+        self.members[g.member].lines.push("refused {who.to_string()} {why} {reason.copy() ?? String("-")}")
+    }
+
+    // What's due for a client who's to go to another server: that one asked for a place once it's up,
+    // and the wait for its answer, then for the client's own to let it go, brought to an end.
+    fn step_move(mut self, g: mut Gated) {
+        var m = g.moving.take() else return
+        let waited = ms_since(m.since)
+        if m.granted {
+            if waited >= self.again_ms {
+                // A hot restart may have read the line and dropped it. One that never answers has
+                // the client still.
+                if m.told >= MOST_TRIES { return }
+                self.tell_release(g, mut m)
+            }
+        } else if not self.members[m.to].up {
+            // One that sleeps wakes for it, as `joining` says there's someone.
+            if m.asked or not self.members[m.to].asleep or waited >= self.wake_ms {
+                self.refuse_move(g, "down")
+                return
+            }
+        } else if not m.asked {
+            m.asked = true
+            m.since = unsafe { Instant.now() }
+            self.members[m.to].lines.push("admit {hex(m.ticket)} {hex(g.profile)} {g.peer}")
+        } else if waited >= self.admit_ms {
+            self.refuse_move(g, "silent")
+            return
+        }
+        g.moving = some(m)
+    }
+
+    // Tells the server a client is on to let it go.
+    fn tell_release(mut self, g: Gated, m: mut Moving) {
+        let who = player_of(g) else return
+        m.told += 1
+        m.since = unsafe { Instant.now() }
+        self.members[g.member].lines.push("release {who.to_string()} {self.members[m.to].id}")
+    }
+
+    /// What the server `member` says of a client who'd come to it: `admitted`, `full` or `denied`, the
+    /// ticket it was asked with, and the reason it's denied, as JSON in hex.
+    pub fn heard(mut self, line: String, member: usize = 0) {
+        let words = line.split(" ")
+        if words.len() < 2 { return }
+        let ticket = from_hex(words[1]) else return
+        for slot in 0..self.gated.len() {
+            var g = self.gated[slot].take() else continue
+            if let had = g.moving.take() {
+                var m = had
+                if m.to != member or m.granted or not m.asked or m.ticket != ticket {
+                    g.moving = some(m)
+                } else if g.stage != Stage.Bound or g.server == none {
+                    // It closes, or its server went: there's no one to let it go.
+                } else if words[0] == "admitted" {
+                    m.granted = true
+                    self.tell_release(g, mut m)
+                    g.moving = some(m)
+                } else if words[0] == "full" {
+                    self.refuse_move(g, "full")
+                } else {
+                    self.refuse_move(g, "denied", if words.len() >= 3 { some(words[2].copy()) } else { none })
+                }
+            }
+            self.gated[slot] = some(g)
+        }
+    }
+
+    // The server that has the client `id` on its connection `by` has let it go: it goes on to where
+    // that server was told to let it go to. Whether it was the client's, so that nothing more of what
+    // comes on `by` is its.
+    fn let_go(mut self, id: u32, by: Conn) -> bool {
+        let client = Conn.from_id(id)
+        let slot = client.slot()
+        if slot >= self.gated.len() { return false }
+        var g = self.gated[slot].take() else return false
+        let its = g.client == client and g.server == some(by) and g.stage == Stage.Bound
+        if its {
+            // One it wasn't told to let go has no place kept for it, and no server.
+            let to = match g.moving.take() {
+                some(m) => if m.granted { m.to } else { self.entry },
+                none => self.entry,
+            }
+            self.go_on(mut g, to)
+        }
+        self.gated[slot] = some(g)
+        return its
+    }
+
+    // Whether a client whose server went had been told to let it go, and so goes on to the other server
+    // rather than wait for its own: that one was only to save it, and its last save counts.
+    fn finish_move(mut self, g: mut Gated) -> bool {
+        let m = g.moving.take() else return false
+        if not m.granted { return false }
+        self.go_on(mut g, m.to)
+        return true
+    }
+
+    // A client its server is done with goes to the server `to`: it's asked back to configuration and
+    // held for it.
+    fn go_on(mut self, g: mut Gated, to: usize) {
+        g.member = to
+        g.arriving = true
+        g.server = none
+        g.records.clear()
+        g.asked_at = none
+        g.resumes = 0
+        g.token = random_bytes(16)
+        if not g.inbound.sound() {
+            self.end_client(g.client)
+            g.stage = Stage.Closing
+            return
+        }
+        _ = self.ask_back(mut g)
+    }
+
+    // Whether a client who left one server for another that doesn't take it, or is gone, goes to the
+    // network's entry instead, which it then does.
+    fn turn_to_entry(self, g: mut Gated) -> bool {
+        if not g.arriving or g.member == self.entry { return false }
+        g.member = self.entry
+        g.resumes = 0
+        return true
+    }
+
+    // Takes away the packs of the server a client left, once it's in configuration. A client says how a
+    // pack it was still loading went, and a server that didn't send it closes one that does, so the
+    // client isn't offered until it has answered a keep-alive sent after.
+    fn clear_packs(mut self, g: mut Gated) {
+        self.write_packet(mut g, packet_bytes(ClientboundResourcePackPop { pack: none }, State.Configuration))
+        self.ask_alive(mut g)
+    }
+
+    // Sends a held client a keep-alive.
+    fn ask_alive(mut self, g: mut Gated) {
+        let k = self.challenge
+        self.challenge += 1
+        self.write_packet(mut g, packet_bytes(ClientboundKeepAlive { challenge: k }, State.Configuration))
+        g.keep_alive = some(k)
+        g.keep_alive_at = some(unsafe { Instant.now() })
     }
 
     // The status the server `member` sent, kept to answer with while it isn't up.
@@ -1739,13 +1978,19 @@ impl Proxy {
         self.members[member].asleep = true
     }
 
-    /// Whether a client waits for the server `member` to play on, which wakes it if it sleeps. One that
-    /// asks for the server list's status, or hasn't said what it wants, doesn't.
+    /// Whether a client waits for the server `member` to play on, or is to come to it from another, which
+    /// wakes it if it sleeps. One that asks for the server list's status, or hasn't said what it wants,
+    /// doesn't.
     pub fn joining(self, member: usize = 0) -> bool {
         for c in self.gated {
             let g = c else continue
             if g.member == member and g.stage == Stage.Waiting and came_to_join(g) {
                 return true
+            }
+            // One that left another server for it, or was turned to it.
+            if g.member == member and g.arriving and (g.stage == Stage.Held or g.stage == Stage.Acking) { return true }
+            if let m = g.moving {
+                if m.to == member and not m.asked { return true }
             }
         }
         return false
@@ -1822,7 +2067,9 @@ impl Proxy {
                     self.end_client(g.client)
                 },
                 Stage.Bound => {
-                    if self.lost_server(mut g) {
+                    if self.finish_move(mut g) {
+                        // It was leaving, and does.
+                    } else if self.lost_server(mut g) {
                         held += 1
                     } else if g.inbound.translated {
                         if to_play(g) {
@@ -1881,6 +2128,12 @@ impl Proxy {
             g.stage = Stage.Closing
             return false
         }
+        return self.ask_back(mut g)
+    }
+
+    // Has a client no server has wait in configuration, and true, or tells it to join again where it's
+    // in a state it can't be taken back from.
+    fn ask_back(mut self, g: mut Gated) -> bool {
         if g.phase == State.Play {
             self.hold(mut g)
             return true
@@ -1890,6 +2143,7 @@ impl Proxy {
             // there.
             g.stage = if g.inbound.state == State.Configuration { Stage.Held } else { Stage.Acking }
             g.since = unsafe { Instant.now() }
+            if g.stage == Stage.Held and g.arriving { self.clear_packs(mut g) }
             return true
         }
         self.send_away(mut g)
@@ -1909,9 +2163,11 @@ impl Proxy {
         }
     }
 
-    // Asks a client in play back to configuration, after the hotbar message where that's on.
+    // Asks a client in play back to configuration, after the hotbar message where that's on, which
+    // tells of a crash, so not for one that goes to another server.
     fn hold(self, g: mut Gated) {
-        if let m = self.held_message {
+        let word: String? = if g.arriving { none } else { self.held_message.copy() }
+        if let m = word {
             let text = if m == CRASH_MESSAGE_HELD { crash_held(self.client_locale(g)) } else { m.copy() }
             self.write_packet(mut g, packet_bytes(ClientboundSystemChat { content: Component.literal(text), overlay: true }, State.Play))
         }
@@ -2005,6 +2261,7 @@ impl Proxy {
             var g = self.gated[slot].take() else continue
             match g.stage {
                 Stage.Held => {
+                    if not self.members[g.member].up { _ = self.turn_to_entry(mut g) }
                     let due = match g.keep_alive_at {
                         some(at) => ms_since(at) >= KEEP_ALIVE_MS,
                         none => ms_since(g.since) >= KEEP_ALIVE_MS / 2,
@@ -2015,19 +2272,16 @@ impl Proxy {
                     }
                     if self.members[g.member].up and (g.keep_alive == none or waited) {
                         if g.resumes >= MOST_TRIES {
-                            // Offered and not taken, over and over: sent away.
-                            self.send_away(mut g)
+                            // Offered and not taken, over and over: sent away, unless there's the entry
+                            // to go to, which may not be up.
+                            if not self.turn_to_entry(mut g) { self.send_away(mut g) }
                             self.gated[slot] = some(g)
                             continue
                         }
                         g.resumes += 1
                         self.resume(mut g)
                     } else if due and g.keep_alive == none {
-                        let k = self.challenge
-                        self.challenge += 1
-                        self.write_packet(mut g, packet_bytes(ClientboundKeepAlive { challenge: k }, State.Configuration))
-                        g.keep_alive = some(k)
-                        g.keep_alive_at = some(unsafe { Instant.now() })
+                        self.ask_alive(mut g)
                     }
                 },
                 Stage.Acking => {
@@ -2062,21 +2316,30 @@ impl Proxy {
                 Stage.Resuming => {
                     if self.members[g.member].up {
                         if let at = g.asked_at {
-                            if ms_since(at) >= RESUME_AGAIN_MS {
-                                // Not taken: offered again as it is now.
+                            if ms_since(at) >= self.again_ms {
+                                // Not taken: offered again as it is now, or to the entry where another
+                                // server that was to have it never does.
                                 g.waiting = List<u8>()
-                                self.resume(mut g)
+                                if g.arriving { g.resumes += 1 }
+                                if g.resumes > MOST_TRIES and self.turn_to_entry(mut g) {
+                                    g.stage = Stage.Held
+                                } else {
+                                    self.resume(mut g)
+                                }
                             }
                         }
                     }
                 },
                 Stage.Bound => {
+                    self.step_move(mut g)
                     // Its server connection closed without a word, and a server's still up: as
                     // when a hot restart's new process that had it died, and the old server took
                     // the server back. Held as through a crash, for the server that's up.
                     if g.server == none and self.members[g.member].up and ms_since(g.since) >= ORPHAN_MS {
-                        if self.lost_server(mut g) {
-                            self.said.push(Said.Info(log_proxy_holding_one(self.locale)))
+                        if self.finish_move(mut g) {
+                            // It was leaving, and does.
+                        } else if self.lost_server(mut g) {
+                            if not self.turn_to_entry(mut g) { self.said.push(Said.Info(log_proxy_holding_one(self.locale))) }
                         } else if g.inbound.translated and to_play(g) {
                             self.said.push(Said.Info(log_proxy_translated(self.locale, 1)))
                         }
@@ -2153,7 +2416,7 @@ impl Proxy {
             port = i.port
             transferred = i.intention == ClientIntent.Transfer
         }
-        let resume = Resume { decoder: g.inbound.decoder.handed(), encoder: g.out.handed(), profile: g.profile.copy(), information: g.information.copy(), protocol: protocol, host: host, port: port, transferred: transferred, peer: g.peer.copy() }
+        let resume = Resume { decoder: g.inbound.decoder.handed(), encoder: g.out.handed(), profile: g.profile.copy(), information: g.information.copy(), protocol: protocol, host: host, port: port, transferred: transferred, peer: g.peer.copy(), moved: g.arriving }
         g.token = random_bytes(16)
         self.members[g.member].lines.push("resume {g.client.id()} {hex(g.token)} {hex(resume.to_blob())}")
         g.stage = Stage.Resuming
@@ -2227,13 +2490,13 @@ impl Proxy {
         return (all, self.held(none))
     }
 
-    // How many clients it's holding, all of them or those of one server.
+    // How many clients it's holding: all of them, or those one server had and is to have again.
     fn held(self, member: usize?) -> usize {
         var held: usize = 0
         for c in self.gated {
             let g = c else continue
             if let m = member {
-                if g.member != m { continue }
+                if g.member != m or g.arriving { continue }
             }
             if g.stage == Stage.Held or g.stage == Stage.Acking or g.stage == Stage.Resuming {
                 held += 1
@@ -2305,11 +2568,18 @@ impl Proxy {
     }
 }
 
-/// A `client` or `resume` line from the gate, as a server reads it: the client's ID, the token,
-/// and the client's address, or what it's to carry on.
+/// A line from the gate, as a server reads it. `client` and `resume` offer it a client: its ID, the
+/// token, and the client's address, or what it's to carry on. The others are of a player who goes from
+/// one server of a network to another.
 pub enum Offer {
     Client { id: u32, token: List<u8>, peer: String }
     Resume { id: u32, token: List<u8>, blob: List<u8> }
+    /// Whether there's a place for a player, to answer with the ticket.
+    Admit { ticket: List<u8>, profile: List<u8>, peer: String }
+    /// The player's to be let go, to the server called `to`.
+    Release { player: Uuid, to: String }
+    /// The player stays, and why.
+    Refused { player: Uuid, why: String, reason: String }
 }
 
 /// The offer a line from the gate makes, or none for any other line.
@@ -2326,6 +2596,20 @@ pub fn offer_of(line: String) -> Offer? {
         let token = from_hex(words[2]) else return none
         let blob = from_hex(words[3]) else return none
         return some(Offer.Resume { id: id, token: token, blob: blob })
+    }
+    if words.len() >= 4 and words[0] == "admit" {
+        let ticket = from_hex(words[1]) else return none
+        let profile = from_hex(words[2]) else return none
+        let peer = if words.len() >= 5 { "{words[3]} {words[4]}" } else { String("-") }
+        return some(Offer.Admit { ticket: ticket, profile: profile, peer: peer })
+    }
+    if words.len() == 3 and words[0] == "release" {
+        let player = Uuid.parse(words[1].copy()) else return none
+        return some(Offer.Release { player: player, to: words[2].copy() })
+    }
+    if words.len() == 4 and words[0] == "refused" {
+        let player = Uuid.parse(words[1].copy()) else return none
+        return some(Offer.Refused { player: player, why: words[2].copy(), reason: words[3].copy() })
     }
     return none
 }
