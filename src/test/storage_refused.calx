@@ -34,6 +34,7 @@ import std.env.{os}
 import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write, write_parts}
 import std.hash.{sha256}
 import std.net.{Net}
+import std.path
 import std.thread
 import std.time.{Instant, Timestamp}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
@@ -49,6 +50,7 @@ import storage.store.{CALL_BOUND_NS, Checkpointed, DimensionStores, InstanceFact
 import storage.store.{Given, JournalRevision, JournalWrite, NO_ROOM, Prepared, ProviderCheckpoint, ProviderRevision, RevisionRead, RevisionWrite, revision_step}
 import storage.unsynced.{Unsynced}
 import storage.world.{gzipped}
+import test.support.kept_file.{Kept, keep_in_place, let_go}
 import test.support.whole_journal.{WholeJournal}
 import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
@@ -4047,6 +4049,60 @@ fn stop_after_one_that_stayed(dir: String) {
     _ = s.stores.drain_rest()
 }
 
+// A stop marked the first journal and can neither mark nor remove the next, as another program has its file: a
+// record's save there builds on the one in the first, so that stays too, and the next start puts both back. It
+// does right then, as where the server ends in the middle of the stop, and after a stop that `goes_on`
+// (CAL-3416).
+fn stop_while_another_has_a_journal(dir: String, goes_on: bool) {
+    var s = open_server(dir, "saver-one-held-{goes_on}", retry: 60000000000)
+    let rescue = "{s.case}/rescue"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    _ = s.batch(3, "only in the first")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    s.saving.pass_journal()
+    _ = s.done()
+    s.saving.fail_journal_syncs(0)
+    _ = s.batch(1, "three")
+    s.saving.settle_providers(0)
+    _ = s.done()
+    let files = journal_files(rescue, String("journal"))
+    check(files.len() == 2, "the journal didn't go on in another file")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(4, "last")
+    let there = block_marks("{s.case}/world", 3)
+    let its = files[1].1.copy()
+    var kept: Kept? = none
+    // Elsewhere no program can keep a file from being moved, so a folder is where it would be moved to.
+    if os() == "windows" { kept = some(keep_in_place(its)) } else { make_dir_all("{its}.gone/held")! }
+    s.saving.pass_journal()
+    let said = s.done()
+    check(said.any(|e| e.message.contains("Couldn't mark the rescue journal")), "the journal was marked: {said}")
+    check(said.any(|e| e.message.contains("{path.file_name(its)!} is still there")), "the log doesn't name the file that's held: {said}")
+    if let k = kept.take() { let_go(k) } else { remove_dir_all("{its}.gone")! }
+    for name in there { remove_dir_all(name.copy())! }
+    for (_, file) in files { check(exists(file.copy()), "the stop removed {file} without the other") }
+    check(not list(rescue.copy())!.any(|name| name.ends_with(".gone")), "a journal wasn't moved back")
+    if goes_on {
+        s.saving.fail_journal_syncs(0)
+        s.saving.clean()
+        let lines = s.done()
+        check(not lines.any(|e| e.message.contains("are lost")), "the stop says {lines}")
+    }
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let after = s.provider.after_a_crash()
+    start_shared(left, after, s.id.world, "14-00-00")
+    var saves: List<(i32, str)> = [(1, "three"), (2, "in memory"), (3, "only in the first")]
+    if goes_on { saves.push((4, "last")) }
+    for (x, name) in saves {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    _ = s.stores.drain_rest()
+}
+
 // What a provider's records in a journal are of is still known once it goes on under another ID, so a stop can say
 // what's lost of a provider that has ended (CAL-3287).
 fn knows_what_is_in_the_one_before(dir: String) {
@@ -4146,6 +4202,7 @@ pub fn main() {
     two_saves_on_one(dir)
     stop_with_sections_in_two(dir)
     stop_after_one_that_stayed(dir)
+    for goes_on in [false, true] { stop_while_another_has_a_journal(dir, goes_on) }
     knows_what_is_in_the_one_before(dir)
     goes_on_once_the_unread_is_taken(dir)
     keeps_its_journal_past_the_savers(dir)
