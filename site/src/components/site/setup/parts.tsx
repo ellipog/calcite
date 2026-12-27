@@ -77,7 +77,7 @@ export function ServerRow({ s, icon }: { s: Setup; icon: string | null }) {
 		return () => clearInterval(id);
 	}, [moving]);
 	return (
-		<div className="flex gap-3 bg-ink p-2 font-mono text-[14px] leading-[18px] text-paper" aria-label={dict.setup.preview.serverListAria}>
+		<div className="flex min-w-0 gap-3 bg-ink p-2 font-mono text-[14px] leading-[18px] text-paper" aria-label={dict.setup.preview.serverListAria}>
 			{icon ? (
 				// eslint-disable-next-line @next/next/no-img-element -- a blob URL, made in the browser
 				<img src={icon} width={64} height={64} alt="" className="size-16 flex-none [image-rendering:pixelated]" />

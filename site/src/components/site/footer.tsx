@@ -7,19 +7,24 @@ import { getClientDict } from '@/lib/i18n/client';
 import { COMPARE, getCompareDict } from '@/lib/i18n/compare';
 import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
-import { PLUGIN_STORE, SITE } from '@/lib/site';
+import { getToolsDict } from '@/lib/i18n/tools';
+import { PLUGIN_STORE, SITE, TOOLS } from '@/lib/site';
 
 // The links, split as the pages' heads are, then the ground across the whole window, standing on
 // the bottom bar: a cut through a world, to bedrock, that can be mined (ground.tsx).
 export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 	const d = getServerDict(locale);
 	const c = getClientDict(locale);
+	const tools = getToolsDict(locale);
 	const nav = [
 		{ href: localePath(locale, '/docs'), label: c.nav.docs },
 		{ href: localePath(locale, '/benchmarks'), label: c.nav.benchmarks },
 		{ href: localePath(locale, COMPARE), label: getCompareDict(locale).nav },
 		{ href: localePath(locale, PLUGIN_STORE), label: c.nav.plugins },
 		{ href: localePath(locale, '/profile'), label: c.nav.profiler },
+		{ href: localePath(locale, TOOLS.motd), label: tools.motd.title },
+		{ href: localePath(locale, TOOLS.properties), label: tools.properties.title },
+		{ href: localePath(locale, TOOLS.pregen), label: tools.pregen.title },
 		{ href: localePath(locale, '/download'), label: c.nav.download },
 	];
 	const out = [

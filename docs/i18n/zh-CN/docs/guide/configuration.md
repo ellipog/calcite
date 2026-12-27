@@ -13,6 +13,8 @@ Calcite 服务端目录结构与原版服务端一致，且按原版方式解析
 
 服务端启动时会按原版行为回写该文件，因此新建服务端会生成包含全部原版配置项的文件，各项均为原版默认值。唯一的例外是 `white-list`：原版默认为 `true`，Calcite 默认为 `false`（[原因](../../../../../rig/differences/properties-whitelist-default.md)）。原版不读取的自定义键会被原样保留。
 
+[server.properties 生成器](https://calcitemc.com/zh/server-properties-generator)可以为新服务器生成该文件，[MOTD 编辑器](https://calcitemc.com/zh/minecraft-motd-editor)可以生成 `motd` 行和图标。
+
 各配置项的作用如下：
 
 | 配置项 | 说明 |

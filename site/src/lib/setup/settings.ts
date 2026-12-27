@@ -247,13 +247,23 @@ function value(v: string) {
 		.replace(/[^\x20-\x7e]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0'));
 }
 
-/** server.properties with the keys the setup decides, sorted as vanilla writes them. Calcite adds
- *  every other key, at its default, when it first starts. */
-export function serverProperties(s: Setup): string {
-	const motd = s.motd
+/** The MOTD as server.properties has it, with the section signs the game reads. */
+const motdText = (motd: Setup['motd']) =>
+	motd
 		.map((l) => l.replace(/&([0-9a-fk-or])/gi, '§$1'))
 		.filter((l, i) => i === 0 || l)
 		.join('\n');
+
+/** The MOTD's line of server.properties, for a server that has the file already. */
+export const motdLine = (motd: Setup['motd']) => `motd=${value(motdText(motd))}`;
+
+const FOR_CALCITE = ['#Set up on calcitemc.com/download', '#Calcite adds the other settings, at their defaults, on its first start'];
+const FOR_ANY = ['#Made on calcitemc.com/server-properties-generator', '#The server adds the other settings, at their defaults, when it starts'];
+
+/** server.properties with the keys the setup decides, sorted as vanilla writes them. Every key is
+ *  vanilla's, and the server adds the others, at their defaults, when it starts. `any` is for a
+ *  server that may not be Calcite. */
+export function serverProperties(s: Setup, any = false): string {
 	const keys: Record<string, string | number | boolean> = {
 		'allow-flight': s.allowFlight,
 		difficulty: s.hardcore ? 'hard' : s.difficulty,
@@ -265,7 +275,7 @@ export function serverProperties(s: Setup): string {
 		'level-seed': s.seed,
 		'level-type': s.worldType,
 		'max-players': s.maxPlayers,
-		motd,
+		motd: motdText(s.motd),
 		'online-mode': s.onlineMode,
 		'pause-when-empty-seconds': s.pauseWhenEmpty,
 		'server-port': s.port,
@@ -277,7 +287,7 @@ export function serverProperties(s: Setup): string {
 	const lines = Object.keys(keys)
 		.sort()
 		.map((k) => `${k}=${value(String(keys[k]))}`);
-	return ['#Minecraft server properties', '#Set up on calcitemc.com/download', '#Calcite adds the other settings, at their defaults, on its first start', ...lines].join('\n') + '\n';
+	return ['#Minecraft server properties', ...(any ? FOR_ANY : FOR_CALCITE), ...lines].join('\n') + '\n';
 }
 
 /** The players with a UUID on this server, each with it. */
@@ -303,13 +313,14 @@ export function calciteProperties(s: Setup, defaults: string): string | null {
 	return defaults.replace(/^console-dashboard=.*$/m, `console-dashboard=${s.dashboard}`).replace(/^login-throttle=.*$/m, `login-throttle=${s.loginThrottle}`);
 }
 
-/** Every file the setup ships, by name, as text or as bytes (the icon). */
-export function files(s: Setup, defaults: string, icon: Uint8Array | null): { name: string; data: string | Uint8Array }[] {
-	const out: { name: string; data: string | Uint8Array }[] = [{ name: 'server.properties', data: serverProperties(s) }];
+/** Every file the setup ships, by name, as text or as bytes (the icon). Without Calcite's `defaults`
+ *  they're the files any server reads. */
+export function files(s: Setup, defaults: string | null, icon: Uint8Array | null): { name: string; data: string | Uint8Array }[] {
+	const out: { name: string; data: string | Uint8Array }[] = [{ name: 'server.properties', data: serverProperties(s, defaults === null) }];
 	const l = listed(s);
 	if (l.length) out.push({ name: 'whitelist.json', data: whitelistJson(s) });
 	if (l.some((p) => p.op)) out.push({ name: 'ops.json', data: opsJson(s) });
-	const c = calciteProperties(s, defaults);
+	const c = defaults === null ? null : calciteProperties(s, defaults);
 	if (c) out.push({ name: 'calcite.properties', data: c });
 	if (icon) out.push({ name: 'server-icon.png', data: icon });
 	return out;

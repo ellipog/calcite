@@ -64,6 +64,8 @@ Un chunk pregenerado es el que habría generado un jugador al caminar hasta all�
 
 En nuestra máquina de pruebas, con 32 hilos, el Overworld de un mundo nuevo pregenera a unos 2000 chunks por segundo: un radio de 2000 bloques, 62 500 chunks, tarda 31 segundos con un uso máximo de memoria de 764 MB. Va tan rápido como Calcite genera chunks, así que escala con más núcleos. `chunk-workers` en calcite.properties ajusta cuántos hilos generan chunks.
 
+La [calculadora de pregeneración](https://calcitemc.com/es/pregeneration-calculator) da los chunks, el tiempo y el espacio en disco de un radio o un borde del mundo.
+
 ## Con una tarjeta gráfica {#with-a-graphics-card}
 
 Una tarjeta gráfica puede calcular la mayor parte del terreno de cada chunk nuevo: la piedra, las cuevas y el agua y la lava que hay en ellas. El procesador sigue encargándose de los biomas, la superficie, las menas, las estructuras, las plantas y la luz. Con el servidor en cuatro núcleos de un Core i9-13900K, una RTX 4090 le quitó al procesador entre un 5 y un 10 % del trabajo de pregenerar el Overworld. Le quita más donde el terreno es una parte mayor del trabajo. Los gráficos pequeños integrados en un procesador pueden ser demasiado lentos para ayudar.

@@ -13,6 +13,8 @@ Calcite サーバーのフォルダ構成はバニラサーバーと同じであ
 
 サーバー起動時にバニラと同様にファイルを書き戻すため、新規サーバーにはバニラの全設定がバニラのデフォルト値で書かれたファイルが生成されます。唯一の例外は `white-list` で、バニラでは `true`、Calcite では `false` です（[理由](../../../../../rig/differences/properties-whitelist-default.md)）。バニラが読み込まないキーはそのまま保持されます。
 
+新しいサーバーのファイルは [server.properties ジェネレーター](https://calcitemc.com/ja/server-properties-generator)で、`motd` の行とアイコンは [MOTD エディター](https://calcitemc.com/ja/minecraft-motd-editor)で作れます。
+
 各設定の内容は以下のとおりです。
 
 | 設定 | 内容 |
