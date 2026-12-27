@@ -234,7 +234,7 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## スコアボード、リスト、設定 {#the-scoreboard-the-lists-and-the-settings}
 
-API 1.31 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
+API 1.35 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
 
 | 呼び出し | 内容 | 失敗する場合 |
 | --- | --- | --- |

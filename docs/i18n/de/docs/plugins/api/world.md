@@ -726,7 +726,7 @@ Liest einen Teil einer geladenen Welt, einschließlich dessen, was dieser Aufruf
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 585 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -745,7 +745,7 @@ Ergebnis: `bytes`. Der Teil als NBT-Compound.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.31 | server | `world_write` | `core` | versionsunabhängig |
+| 586 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -764,7 +764,7 @@ Was ein Merkmal, etwa ein Baum, an einer Stelle setzen würde, ohne es zu setzen
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 587 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -785,7 +785,7 @@ Liest einen Teil des jetzigen Stands eines Chunks, ohne ihn zu laden. `state` en
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 588 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -806,7 +806,7 @@ Die Blöcke, die Biome oder das Licht eines ganzen geladenen Chunks in einem Auf
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 589 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -827,7 +827,7 @@ Ergebnis: `bytes`. Die Abschnitte des Chunks, von unten beginnend. Jeder beginnt
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 591 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -846,7 +846,7 @@ Schließt eine von einem Plugin geöffnete Welt, während der Aufruf wartet. Mit
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 592 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -865,7 +865,7 @@ Der nächste auf dieses Plugin wartende Chunk einer Welt, die es mit `made` geö
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.31 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 593 | 1.35 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -879,7 +879,7 @@ Gibt einem Chunk, den `terrain_next` geliefert hat, seine Blöcke und Biome und 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.31 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 594 | 1.35 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -900,7 +900,7 @@ Was eine Beutetabelle ergibt, ausgelost mit einem Zufallszustand des Plugins, oh
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 595 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -919,7 +919,7 @@ Liest eine Bauwerksvorlage so, wie ihre Datei sie enthält: eine aus den Datenpa
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 596 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +937,7 @@ Was eine Bauwerksvorlage an einer Stelle setzen würde, ohne es zu setzen. Nicht
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 597 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +956,7 @@ Liest einen Teil einer Karte. `view` enthält die Mitte `x` und `z`, `scale`, 0 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 598 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +975,7 @@ Erstellt oder ändert sofort eine Karte. Liefert `not_found` für eine unbekannt
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.31 | server | `world_write` | `core` | versionsunabhängig |
+| 599 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Was ein an einer Stelle erzeugtes Bauwerk in einem Chunk setzen würde, ohne es 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.31 | server | keine | `core` | versionsunabhängig |
+| 624 | 1.35 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1015,7 +1015,7 @@ Ein Teil einer Welt, den eine ältere Minecraft-Version gespeichert hat, in der 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.31 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 625 | 1.35 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1035,7 +1035,7 @@ Lädt vor der Rückkehr mehrere Chunks, wie `chunk_load` einen lädt, und erstel
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.31 | server | `world_write` | `core` | versionsunabhängig |
+| 626 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1054,7 +1054,7 @@ Verschiebt das Verzeichnis einer nicht geöffneten Welt in das Datenverzeichnis 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 665 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1073,7 +1073,7 @@ Löscht den Ordner einer nicht offenen Welt, während der Aufruf wartet. Der Nam
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 682 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1091,7 +1091,7 @@ Kopiert den Ordner einer Welt unter einen neuen Namen, während der Aufruf warte
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.31 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 683 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

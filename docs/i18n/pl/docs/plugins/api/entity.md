@@ -378,7 +378,7 @@ Obecny stan bytu, także gracza, którego nie ma w jego zapisanych danych, jako 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.31 | server | brak | `core` | odporne na zmiany wersji |
+| 550 | 1.35 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -396,7 +396,7 @@ Jeden z atrybutów bytu, także gracza, jako złożony tag NBT: `base`, `value` 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.31 | server | brak | `core` | odporne na zmiany wersji |
+| 551 | 1.35 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +415,7 @@ Tworzy migawki wszystkich bytów wczytanych w świecie: najpierw graczy w kolejn
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.31 | server | brak | `core` | odporne na zmiany wersji |
+| 552 | 1.35 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ Natychmiast wykonuje czynność na bycie, także na graczu, więc następne wywo
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.31 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 553 | 1.35 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -453,7 +453,7 @@ Natychmiast wykonuje czynność w świecie, tak jak `entity_act` na bycie: `expl
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.31 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 554 | 1.35 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
