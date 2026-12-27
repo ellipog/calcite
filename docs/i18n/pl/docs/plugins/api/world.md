@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
-| `particle` | `bytes` | Bezimienny tag złożony w binarnym formacie NBT zawierający `type` i opcje tego typu, jak w `/particle`. Od wersji 1.21 także `speeds`, czyli trzy wartości float dla osi zamiast `speed`, oraz `randomization` o wartości `default`, `alternative` lub `alternative_with_speed`. |
+| `particle` | `bytes` | Bezimienny tag złożony w binarnym formacie NBT zawierający `type` i opcje tego typu, jak w `/particle`. Od wersji 1.37 także `speeds`, czyli trzy wartości float dla osi zamiast `speed`, oraz `randomization` o wartości `default`, `alternative` lub `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Punkt środkowy. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
 | `count` | `i32` | Liczba cząsteczek. Wartość 0 oznacza jedną cząsteczkę poruszającą się w kierunku `spread` z prędkością `speed`. |

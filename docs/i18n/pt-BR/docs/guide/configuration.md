@@ -297,6 +297,7 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | O que um jogador fica sabendo sobre um comando que não pode ser lido | Duas mensagens | Uma mensagem com as duas linhas |
 | As sugestões para um comando quando não há nenhuma | Uma resposta vazia | Nenhuma resposta |
 | Um jogador morto que ainda não renasceu | Pode usar o chat e executar comandos | Não pode |
+| O que surge primeiro no mundo quando um mob morre | Os itens dele | A experiência dele |
 
 Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
 

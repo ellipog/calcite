@@ -432,6 +432,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `guards` | `nbt` | いいえ | それを守るもの。それぞれ double で、何もしないものは含まれません。これから `amount` から引かれるもの（この順）：構えた盾が防ぐ割合の `shield`、防具の値の `armor` と `toughness`、それぞれが引く割合の `resistance` と `enchantments`、衝撃吸収の値の `absorption`。`amount` にすでに含まれるもの：前回の攻撃が覆う分の `last`、寒さで増える倍率の `cold`、ヘルメットが引く割合の `hat`。Calcite 1.37 で追加。 省略できます。 |
 | `final` | `f32` | はい | 送られることはありません。設定すると、何に守られていてもちょうどその量が減ります。ただし、衝撃吸収は先にその分を引きます。0 以上の有限の値。Calcite 1.37 で追加。 省略できます。 |
 | `critical` | `bool` | いいえ | プレイヤーのクリティカルヒットかどうか。Calcite 1.37 で追加。 省略できます。 |
+| `sweep` | `bool` | いいえ | プレイヤーのなぎ払い攻撃が、攻撃された相手の隣にいるこのエンティティに届いたものかどうか。Calcite 1.37 で追加。 省略できます。 |
 | `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.37 以降のホストが送ります。 省略できます。 |
 
 ## entity_death
@@ -457,6 +458,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`hostile` など。Calcite 1.37 で追加。 省略できます。 |
 | `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.37 で追加。 省略できます。 |
 | `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.37 で追加。 省略できます。 |
+| `by` | [`handle:entity`](README.md#handles) | いいえ | 判明している場合、致命傷の原因となったもの。プレイヤーとは限りません。Calcite 1.37 で追加。 省略できます。 |
+| `dealt_by` | [`handle:entity`](README.md#handles) | いいえ | 判明している場合、矢や TNT など、直接ダメージを与えたもの。原因となったもの自身が与えた場合は `by` と同じです。Calcite 1.37 で追加。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.37 以降のホストが送ります。 省略できます。 |
 
 ## entity_heal
 
@@ -880,6 +884,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`player` など。Calcite 1.37 で追加。 省略できます。 |
 | `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.37 で追加。 省略できます。 |
 | `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.37 で追加。 省略できます。 |
+| `by` | [`handle:entity`](README.md#handles) | いいえ | 判明している場合、致命傷の原因となったもの。プレイヤーとは限りません。Calcite 1.37 で追加。 省略できます。 |
+| `dealt_by` | [`handle:entity`](README.md#handles) | いいえ | 判明している場合、矢や TNT など、直接ダメージを与えたもの。原因となったもの自身が与えた場合は `by` と同じです。Calcite 1.37 で追加。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.37 以降のホストが送ります。 省略できます。 |
 
 ## player_swing
 
@@ -1298,6 +1305,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `amount` | `i32` | はい | 経験値ポイント。0 以上。 |
 | `reason` | `str` | いいえ | 経験値の出どころ。`orb` または `mining`。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | オーブから得た場合、そのオーブ。Calcite 1.37 で追加。 省略できます。 |
 
 ## player_level_change
 

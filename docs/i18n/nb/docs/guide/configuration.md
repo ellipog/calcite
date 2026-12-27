@@ -297,6 +297,7 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | Det en spiller får vite om en kommando som ikke kan leses | To meldinger | Én melding med begge linjene |
 | Forslag til en kommando når det ikke finnes noen | Et tomt svar | Ikke noe svar |
 | En spiller som er død og ikke har kommet tilbake ennå | Kan chatte og kjøre kommandoer | Kan ikke |
+| Det som kommer først inn i verdenen når en mob dør | Gjenstandene | Erfaringen |
 
 Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
 

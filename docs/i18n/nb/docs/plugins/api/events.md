@@ -432,6 +432,7 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `guards` | `nbt` | nei | Det som beskytter den, hver del en double som mangler når den ikke gjør noe. Det som fortsatt skal trekkes fra `amount`, i denne rekkefølgen: `shield`, delen et hevet skjold tar, `armor` og `toughness`, poengene, `resistance` og `enchantments`, delen hver av dem tar, og `absorption`, poengene. Det som allerede er med i `amount`: `last`, det forrige treff dekker, `cold`, hvor mye mer kulde skader den, og `hat`, delen hjelmen tar. Lagt til i Calcite 1.37. Valgfritt. |
 | `final` | `f32` | ja | Sendes aldri. Sett det for å få trukket fra akkurat så mye, uansett beskyttelse, men absorpsjon tar fortsatt sin del først. Et endelig tall på minst 0. Lagt til i Calcite 1.37. Valgfritt. |
 | `critical` | `bool` | nei | Om det er et kritisk treff fra en spiller. Lagt til i Calcite 1.37. Valgfritt. |
+| `sweep` | `bool` | nei | Om en spillers sveipeangrep når den ved siden av den som ble truffet. Lagt til i Calcite 1.37. Valgfritt. |
 | `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.37. Valgfritt. |
 
 ## entity_death
@@ -457,6 +458,9 @@ En mob er i ferd med å dø. Hvis hendelsen avbrytes, lever den videre med `revi
 | `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `hostile`. Lagt til i Calcite 1.37. Valgfritt. |
 | `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.37. Valgfritt. |
 | `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.37. Valgfritt. |
+| `by` | [`handle:entity`](README.md#handles) | nei | Den som forårsaket den dødelige skaden, spiller eller ikke, hvis kjent. Lagt til i Calcite 1.37. Valgfritt. |
+| `dealt_by` | [`handle:entity`](README.md#handles) | nei | Det som påførte den, for eksempel pilen eller TNT-en, hvis kjent. Det samme som `by` hvis den som forårsaket skaden, gjorde det selv. Lagt til i Calcite 1.37. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.37. Valgfritt. |
 
 ## entity_heal
 
@@ -880,6 +884,9 @@ En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og fø
 | `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `player`. Lagt til i Calcite 1.37. Valgfritt. |
 | `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.37. Valgfritt. |
 | `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.37. Valgfritt. |
+| `by` | [`handle:entity`](README.md#handles) | nei | Den som forårsaket den dødelige skaden, spiller eller ikke, hvis kjent. Lagt til i Calcite 1.37. Valgfritt. |
+| `dealt_by` | [`handle:entity`](README.md#handles) | nei | Det som påførte den, for eksempel pilen eller TNT-en, hvis kjent. Det samme som `by` hvis den som forårsaket skaden, gjorde det selv. Lagt til i Calcite 1.37. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.37. Valgfritt. |
 
 ## player_swing
 
@@ -1298,6 +1305,7 @@ En spiller er i ferd med å få erfaring fra en kule eller fra en blokk høstet 
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `amount` | `i32` | ja | Erfaringspoeng, minst 0. |
 | `reason` | `str` | nei | Hvor de kommer fra: `orb` eller `mining`. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Erfaringskulen, hvis poengene kommer fra en. Lagt til i Calcite 1.37. Valgfritt. |
 
 ## player_level_change
 

@@ -432,6 +432,7 @@ Un jugador o una criatura está a punto de recibir daño. Si lo cancelas, es com
 | `guards` | `nbt` | no | Lo que lo protege, cada parte un double, que falta si no hace nada. Lo que aún se quitará de `amount`, en este orden: `shield`, la parte que para un escudo levantado; `armor` y `toughness`, sus puntos; `resistance` y `enchantments`, la parte que quita cada uno; y `absorption`, sus puntos. Lo que `amount` ya incluye: `last`, lo que cubre el golpe anterior; `cold`, cuánto más daño le hace el frío; y `hat`, la parte que quita su casco. Añadido en Calcite 1.37. Opcional. |
 | `final` | `f32` | sí | No se envía nunca. Indícalo para que se quite exactamente esa cantidad, lo proteja lo que lo proteja, aunque la absorción toma antes su parte. Finito y como mínimo 0. Añadido en Calcite 1.37. Opcional. |
 | `critical` | `bool` | no | Si es el golpe crítico de un jugador. Añadido en Calcite 1.37. Opcional. |
+| `sweep` | `bool` | no | Si el ataque de barrido de un jugador la alcanza junto a quien recibió el golpe. Añadido en Calcite 1.37. Opcional. |
 | `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Lo envían los servidores desde la 1.37. Opcional. |
 
 ## entity_death
@@ -457,6 +458,9 @@ Una criatura está a punto de morir. Si se cancela, sigue viva con `revive` de s
 | `sound_category` | `str` | sí | Como qué suena, con el nombre que le da `/playsound`, como `hostile`. Añadido en Calcite 1.37. Opcional. |
 | `sound_volume` | `f32` | sí | Su volumen, 1 es lo normal. Añadido en Calcite 1.37. Opcional. |
 | `sound_pitch` | `f32` | sí | Su tono, 1 es lo normal. Añadido en Calcite 1.37. Opcional. |
+| `by` | [`handle:entity`](README.md#handles) | no | Quien causó el daño mortal, sea un jugador o no, si se conoce. Añadido en Calcite 1.37. Opcional. |
+| `dealt_by` | [`handle:entity`](README.md#handles) | no | Lo que lo infligió, como la flecha o la TNT, si se conoce. Es lo mismo que `by` si lo hizo por sí mismo. Añadido en Calcite 1.37. Opcional. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Lo envían los servidores desde la 1.37. Opcional. |
 
 ## entity_heal
 
@@ -880,6 +884,9 @@ Un jugador está a punto de morir, antes de que se avise a nadie y antes de que 
 | `sound_category` | `str` | sí | Como qué suena, con el nombre que le da `/playsound`, como `player`. Añadido en Calcite 1.37. Opcional. |
 | `sound_volume` | `f32` | sí | Su volumen, 1 es lo normal. Añadido en Calcite 1.37. Opcional. |
 | `sound_pitch` | `f32` | sí | Su tono, 1 es lo normal. Añadido en Calcite 1.37. Opcional. |
+| `by` | [`handle:entity`](README.md#handles) | no | Quien causó el daño mortal, sea un jugador o no, si se conoce. Añadido en Calcite 1.37. Opcional. |
+| `dealt_by` | [`handle:entity`](README.md#handles) | no | Lo que lo infligió, como la flecha o la TNT, si se conoce. Es lo mismo que `by` si lo hizo por sí mismo. Añadido en Calcite 1.37. Opcional. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Lo envían los servidores desde la 1.37. Opcional. |
 
 ## player_swing
 
@@ -1298,6 +1305,7 @@ Un jugador está a punto de ganar experiencia de un orbe o de una cosecha recogi
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `amount` | `i32` | sí | Puntos de experiencia, como mínimo 0. |
 | `reason` | `str` | no | De dónde vienen: `orb` o `mining`. |
+| `entity` | [`handle:entity`](README.md#handles) | no | El orbe, si los puntos vienen de uno. Añadido en Calcite 1.37. Opcional. |
 
 ## player_level_change
 
