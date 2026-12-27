@@ -1,10 +1,10 @@
-Calcite nightly for Minecraft MINECRAFT, DATE
+BUILD_NAME for Minecraft MINECRAFT, DATE
 
 A Minecraft: Java Edition server written from scratch in Calx (https://calcitemc.com).
 Built from https://github.com/ellipog/calcite/commit/COMMIT
 with Calx CALXVERSION, https://github.com/ellipog/calx/commit/CALX
 
-This is a development build: the newest commit on BRANCH whose tests passed, and tested no further.
+BUILD_ABOUT
 Back up a world before you open it with this build.
 
 CPU_NOTICE

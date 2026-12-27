@@ -1,6 +1,6 @@
 ---
 title: RPC de administración
-description: Funciones de calcite_v1 del grupo RPC.
+description: Añade métodos a la API de administración del servidor para que los llamen otros programas.
 ---
 
 # RPC de administración

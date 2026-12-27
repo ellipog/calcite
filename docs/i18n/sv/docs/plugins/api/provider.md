@@ -1,9 +1,9 @@
 ---
-title: Leverantörer
-description: Funktionerna i calcite_v1 i gruppen provider.
+title: Leverantörsfunktioner
+description: Ta över eller kapsla in ett spelsystem, som mob-AI, behörighetskontroller eller var chunkar sparas.
 ---
 
-# Leverantörer
+# Leverantörsfunktioner
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 

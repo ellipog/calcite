@@ -1,6 +1,6 @@
 ---
 title: 协议和连接
-description: calcite_v1 网络组中的函数。
+description: 读取、更改和发送原始数据包，使用自定义载荷通道，并决定谁可以登录。
 ---
 
 # 协议和连接
@@ -632,7 +632,7 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 423 | 1.22 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 434 | 1.38 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);

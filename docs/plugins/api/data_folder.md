@@ -1,6 +1,6 @@
 ---
 title: Data folder
-description: The calcite_v1 functions in the data_folder group.
+description: Read, write, list, rename and remove files in one folder in plugins/.
 ---
 
 # Data folder

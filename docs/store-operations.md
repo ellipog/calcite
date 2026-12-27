@@ -27,7 +27,7 @@ Use Ubuntu 24.04 LTS x86-64, 4 vCPU, 8 GiB RAM and at least 100 GB SSD. Keep tim
    sudo /usr/local/sbin/calcite-store /opt/calcite-store /var/lib/calcite-store health
    ~~~
 
-   A nonzero exit means unhealthy. It probes Next and the signed index through Caddy and checks the three TLS certificates, backup age, free space and automatic updates. `calcite-store-health.timer` runs it every 30 minutes; see [Alerts](#alerts) for who hears of a failure. Logs: journalctl -u calcite-store -u calcite-store-backup -u calcite-store-update and docker logs for the individual containers. For internal TLS, the deploy exports caddy-root.crt for your staging browser. Do not trust that CA on production clients.
+   A nonzero exit means unhealthy. It probes Next and the signed index through Caddy and checks the TLS certificate of each hostname, backup age, free space and automatic updates. `calcite-store-health.timer` runs it every 30 minutes; see [Alerts](#alerts) for who hears of a failure. Logs: journalctl -u calcite-store -u calcite-store-backup -u calcite-store-update and docker logs for the individual containers. For internal TLS, the deploy exports caddy-root.crt for your staging browser. Do not trust that CA on production clients.
 
 ## Shared host with an existing Caddy
 
@@ -47,9 +47,11 @@ Restrict the snippet to root and the Caddy service. Validate the full host confi
 
 ### Main site and Store on one hostname
 
-For the shared public layout, set `STORE_SITE_HOST=calcitemc.com`, `STORE_LEGACY_SITE_HOST=store.calcitemc.com` and `STORE_BUILD=public`. Set `STORE_PRIVATE=0` to allow public access without the staging password. Leave `STORE_INDEXABLE` unset or set it to `0` to keep Store pages out of search and the sitemap. With `STORE_PRIVATE=1`, the legacy hostname setting scopes the gate to localized Store pages, the directory browser API and auth paths, in upper or lower case, to Next's `/_next/data/` addresses, and to any address with an encoded slash or backslash in its path. The main site, release routes and the separately authenticated MCP endpoint remain outside the gate. The old hostname redirects GET and HEAD requests at its root and Store pages; it rejects callbacks and other requests rather than forwarding them to the new origin.
+For the shared public layout, set `STORE_SITE_HOST=calcitemc.com`, `STORE_LEGACY_SITE_HOST=store.calcitemc.com` and `STORE_BUILD=public`. Set `STORE_PRIVATE=0` to allow public access without the staging password. Leave `STORE_INDEXABLE` unset or set it to `0` to keep Store pages out of search and the sitemap, or set it to `1` to have them in both. With `STORE_PRIVATE=1`, the legacy hostname setting scopes the gate to localized Store pages, the directory browser API and auth paths, in upper or lower case, to Next's `/_next/data/` addresses, and to any address with an encoded slash or backslash in its path. The main site, release routes and the separately authenticated MCP endpoint remain outside the gate. The old hostname redirects GET and HEAD requests at its root and Store pages; it rejects callbacks and other requests rather than forwarding them to the new origin.
 
 Use a **DNS-only** apex A record pointed at the shared VPS and no apex AAAA unless the VPS serves IPv6. On this layout Caddy overwrites the client IP header used for profile upload rate limiting with the direct peer's IP and still caps those uploads at 4 MiB. Do not enable a proxy without changing the trusted client IP configuration. Leave the download, media and unrelated DNS records unchanged.
+
+To redirect another hostname to the site, such as `www.calcitemc.com`, add its DNS-only record first, then set `STORE_WWW_HOST` to it and run the bootstrap again. Every address there redirects for good (301) to the same path and query on `STORE_SITE_HOST`. It gets a certificate of its own, which `health` then checks too. On a shared host, then add its domain token from `caddy/allowed-domains` to the gateway and install the new snippet; `health` fails until both are in. Empty, the default, leaves the hostname out.
 
 Render into a separate checkout/state pair first: rendering also writes the directory's public URL. Add the new apex to the staged TLS allowlist and validate the complete candidate before activation. Probe both names on a private listener using host resolution overrides. At cutover, coordinate the Caddy configuration, apex DNS, directory public URL and GitHub callback `https://calcitemc.com/auth/callback/directory`. Directory sessions remain host-only; old sessions do not carry over. Update the health probe's `monitor.netrc` hostname and verify sign-in and the signed index before retiring the old host's Store routes.
 
@@ -104,6 +106,20 @@ Rotate the online key before its expiry. Sign a new key list using --previous wi
 An admin verifies a creator with Verify on the creator's page, or with the admin MCP's `verify_creator`. A verified creator's releases and media are approved and published as they upload; the Verified tab in Store admin lists them and ends a verification. Approving a release in Store admin or over MCP publishes it.
 
 Store admin's MCP tab issues admin keys for `POST /mcp` on the site's hostname: at most three per admin, each shown once and valid for 30 days. A key works only while its account is in STORE_ADMINS, and the directory log records every admin MCP call. Revoke a key there, or end the account's sessions to revoke all of them.
+
+`verify_creator` and `unverify_creator` take the creator's GitHub account number, or the login they last signed in to the store with. A GitHub login can be renamed and then taken by somebody else, so check the account number and login in the answer. A login that several accounts signed in with is refused: use the account number, which `find_plugins` gives.
+
+An admin key can do what its admin can in Store admin, except make, list or revoke admin keys: those are made on the MCP tab alone. Its tools review releases and media, set the featured shelves, verify creators and manage webhooks. They also read what the store keeps about an upload (`get_upload`), a plugin (`get_plugin`) and a creator (`get_creator`). Each tool tells the AI's app whether it only reads, and whether what it does can't be undone.
+
+`force_handover` moves a plugin to another account without its owner's agreement, because the account was lost (`account_lost`), was compromised (`account_compromised`) or acted in bad faith (`bad_faith`). It takes the current owner's account number, and is refused with `changed` when somebody else owns the plugin. Check the account number and login of both accounts in the answer: an account that never signed in to the store has no login there. Another hand-over moves the plugin back, but not what this one removed: its CI repositories, and its images and trailers waiting for review.
+
+`add_webhook` and `rotate_webhook_secret` give the webhook's secret once, in their answer, so it ends up in the AI's conversation. Use the Webhooks tab when it shouldn't.
+
+## Featured shelves
+
+The Featured page in Store admin sets the shelves and the event on the store's front page. A shelf takes plugins and mod ports together. It needs one title, and its translations are optional.
+
+Over MCP, `find_plugins` finds published plugins by name, creator or ID, `get_featured` reads what's set, and `set_featured` replaces all of it. `set_featured` takes the `set_at` that `get_featured` gave, and is refused with `changed` when somebody has set the shelves since. Read them again before trying once more. The Featured page is refused in the same way: use Refresh, which drops what isn't saved.
 
 ## CI uploads
 

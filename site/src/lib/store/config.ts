@@ -3,10 +3,12 @@
 
 export const STORE_BASE = '/plugins';
 
+/** What a project is: a plugin of its own, or the port of a mod. Shelves and events are stored with it. */
 export type Tab = 'plugins' | 'ports';
 
+/** The browse page, with its type filter on mod ports for `ports`. */
 export const tabPath = (tab: Tab) => (tab === 'plugins' ? STORE_BASE : `${STORE_BASE}/ports`);
-export const projectPath = (tab: Tab, id: string) => (tab === 'plugins' ? `${STORE_BASE}/${id}` : `${STORE_BASE}/ports/${id}`);
+export const projectPath = (id: string) => `${STORE_BASE}/${id}`;
 
 /** The server's commands (D2520), which docs/guide/installing-plugins.md explains. */
 export const INSTALL_COMMAND = { install: '/plugin install', update: '/plugin update', updateArgs: 'all' } as const;

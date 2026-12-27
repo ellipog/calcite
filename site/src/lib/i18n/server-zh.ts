@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ZH: ServerDict = {
 	site: {
-		title: 'calcite · 使用 Calx 编写的 Minecraft 服务端',
-		description: '配置适用于 Linux、macOS 和 Windows 的 Minecraft Java 版服务端，对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
+		title: 'Calcite：世界生成快速的 Minecraft Java 版服务端',
+		description: '适用于 Windows、Linux 和 macOS 的 Minecraft Java 版服务端。了解如何配置，并对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
 		lead: '用 Calx 从零编写的 Minecraft Java 版服务端。',
 		suffix: ' · calcite Minecraft 服务端',
 		notMojang: '非官方 Minecraft 产品。未经 Mojang 或 Microsoft 批准或与其关联。',
 		skipToPage: '跳至正文',
 		softwareSubCategory: 'Minecraft 服务端',
 		softwareRequirements: '需使用 Minecraft 加入',
+	},
+	search: {
+		download: {
+			title: '下载适用于 Minecraft {version} 的 Calcite（Windows、Linux、macOS）',
+			description: 'Calcite 是 Minecraft Java 版 {version} 的服务端。下载 Windows、Linux 或 macOS 版本，并查看配置方法和系统要求。',
+		},
+		reference: '{title}（API 参考）',
+		guide: '{title}（插件指南）',
 	},
 	pages: {
 		benchmarks: {
@@ -22,7 +30,7 @@ export const SERVER_ZH: ServerDict = {
 		},
 		download: {
 			title: '下载',
-			description: 'Windows、Linux 和 macOS 每夜构建。',
+			description: '适用于 Windows、Linux 和 macOS 的 Calcite。',
 		},
 		profile: {
 			title: '性能分析',
@@ -61,7 +69,7 @@ export const SERVER_ZH: ServerDict = {
 		docs: '查看文档',
 	},
 	docPage: {
-		groups: { running: '运行服务端', plugins: '插件', reference: '插件 ABI 参考（英文）' },
+		groups: { running: '运行服务端', plugins: '插件', reference: '插件 ABI 参考' },
 		colSetting: '配置项',
 		colDefault: '默认值',
 		colWhatItDoes: '作用',
@@ -90,7 +98,8 @@ export const SERVER_ZH: ServerDict = {
 		whatWorksToday: '目前支持的功能',
 		setup: '配置服务器',
 		start: '安装指南',
-		warning: '目前仅提供每夜构建版。打开世界前请先备份。',
+		warning: '打开世界前请先备份。',
+		activeServers: { words: { one: '台服务器正在运行', other: '台服务器正在运行' }, caption: '每日最高同时活跃数' },
 		worlds: { title: '迁移原版世界', text: '请使用世界文件夹的副本。数据包、白名单和 server.properties 无需转换。' },
 		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。玩家相距较远时，生物生成、作物生长和天气也是如此。实体在单个线程上运行。' },
 		plugins: { title: '插件支持', text: 'Calcite 加载 Calx 原生插件和 WebAssembly 插件，不支持 Bukkit 插件。可试用带权限检查的玩家命令。' },
@@ -122,7 +131,7 @@ export const SERVER_ZH: ServerDict = {
 			statLostLabel: '最多回滚进度',
 			statLostNote: '任意崩溃下；按原版方式保存为 {offRolled}',
 			statDupLabel: '丢失或复制物品',
-			statDupNote: '按原版方式保存时复制了 {offDuplicated}',
+			statDupNote: '按原版方式保存时，{total} 件中复制了 {low} 至 {high} 件',
 		},
 		performance: {
 			title: '世界生成',
@@ -237,7 +246,7 @@ export const SERVER_ZH: ServerDict = {
 			title: '光照引擎',
 			p1: '对照测试平台在原版服务端与 Calcite 上对三组工作负载各预热后运行 15 次光照探针，并校验两者为每个方块算出的 0 至 15 光照等级是否完全一致。每一轮全部一致。',
 			p2Before: '关于测试平台如何逐方块、逐数据包校验其余原版行为，请参阅',
-			p2Link: '世界与原版',
+			p2Link: '从原版或 Paper 迁移',
 			p2After: '。',
 			p3: '超平坦世界只有天空光逐层衰减，双方工作量都很小；真正拉开差距的是复杂地形。',
 			figTitle: '光照耗时（毫秒，15 次中位数）',
@@ -292,7 +301,7 @@ export const SERVER_ZH: ServerDict = {
 	},
 	download: {
 		title: '下载',
-		devBefore: '每夜构建。打开已有世界前请先备份。',
+		devBefore: '打开已有世界前请先备份。',
 		devLink: '目前支持的功能',
 		licenseTitle: '许可证',
 		licenseLead: 'Calcite 基于 MIT 许可证开源，任何人（包括商业服与托管服务商）都可以自由运行或提供服务。每个压缩包内均附带 LICENSE 与 NOTICE 文件。',

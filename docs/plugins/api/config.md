@@ -1,6 +1,6 @@
 ---
 title: Config
-description: The calcite_v1 functions in the config group.
+description: Read the plugin's config.toml, and write one with default values if there's none.
 ---
 
 # Config

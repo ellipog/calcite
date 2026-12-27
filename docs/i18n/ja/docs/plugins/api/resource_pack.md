@@ -1,6 +1,6 @@
 ---
 title: リソースパック
-description: calcite_v1 のリソースパックグループの関数。
+description: プラグインからリソースパックを公開し、プレイヤーが各パックをダウンロードするアドレスを取得します。
 ---
 
 # リソースパック
@@ -25,7 +25,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | --- | --- | --- |
 | `name` | `str` | プラグインがパックに付ける名前。`a` から `z`、`0` から `9`、`_`、`-`、`.` の 1 から 64 文字で、それ以外は `bad_argument` です。 |
 | `source` | [`enum:PackSource`](types.md#packsource) | パックを作る元。 |
-| `data` | `bytes` | `file` と `folder` では `plugins/<id>/files/` からの相対パス（UTF-8）、`zip` では zip、`entries` では複合タグ。 |
+| `data` | `bytes` | `file` と `folder` では `plugins/<id>/files/` からの相対パス（UTF-8）、`bundle` では `assets/` からの相対パス、`zip` では zip、`entries` では複合タグ。 |
 | `file_name` | `str` | ブラウザーがパックを保存するときの名前。空の場合は `<name>.zip` です。ASCII の英数字、空白、`._-()+` 以外の文字は `_` になります。 |
 | `callback` | `u32` | 完了時にプラグインの `on_call` が受け取るコールバック番号。その後 `async_result` は名前なし NBT 複合タグを返します。`ok` と `name` に続いて `sha1`（String、小文字の 16 進数）、`size`（Long）、`path`（String、`/<sha1>.zip`）、または `error` です。 |
 

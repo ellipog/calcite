@@ -1,6 +1,6 @@
 ---
 title: Commands
-description: The calcite_v1 functions in the command group.
+description: Add commands with arguments, answer whoever typed them, and run console commands.
 ---
 
 # Commands

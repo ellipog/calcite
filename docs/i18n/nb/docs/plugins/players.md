@@ -7,6 +7,8 @@ description: Finn spillere, se hvor de er, send meldinger, teleporter dem og end
 
 En plugin viser til en spiller med et handle av typen `Player`. Håndterere får et slikt handle fra hendelsen (`e.player("player")`), og du kan slå opp spillere med `server_players`, `player_by_name` og `player_by_uuid`. Et handle gjelder én økt. Når spilleren logger ut, svarer `player_online` nei, og de andre kallene gir feilen `stale_handle`.
 
+En spiller på dødsskjermen er fortsatt pålogget. Du kan lese inventaret, maten, erfaringen og advancements, men kall som endrer dem eller bruker spillerens entitet, gir feilen `stale_handle` til spilleren gjenoppstår. Eldre versjoner av Calcite avviser også lesingen.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -42,7 +44,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Pluginen ber om `events`, `player_admin` og `world_write` i `plugin.toml`. Disse rettighetene gis på forespørsel.
 
-Endringer legges i kø og utføres i rekkefølge når håndtereren returnerer. Senere lesinger i samme kall ser de fleste av dem med en gang. Derfor gir `player_game_mode` den nye spillmodusen rett etter `player_set_game_mode`. Unntakene, som erfaring, prefikser og skins, er nevnt nedenfor.
+Endringer legges i kø og utføres i rekkefølge når håndtereren returnerer. Senere lesinger i samme kall ser de fleste av dem med en gang. Derfor gir `player_game_mode` den nye spillmodusen rett etter `player_set_game_mode`. Unntakene, som erfaring, prefikser, suffikser og skins, er nevnt nedenfor.
 
 ## Regioner {#regions}
 
@@ -92,7 +94,7 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 | `player_show_experience(player, level, progress)` | Viser et annet nivå og en annen linje bare i spillerens klient, for eksempel en nedtelling. Erfaringen endres ikke. Det blir stående til den virkelige erfaringen sendes neste gang. Vis det `player_experience` leser, for å sette den tilbake. | `bad_argument` for et negativt nivå eller en fremdrift utenfor 0 til 1. |
 | `player_merchant_reset(player)` | Trekker nye tilbud for landsbyboeren spilleren handler med, slik vanilla trekker de første tilbudene for yrket og nivået. Tilbudene og prisene vises når kallet returnerer hvis menyen fortsatt er åpen. Krever `world_write`. Pluginen bestemmer hvilke landsbyboere som kan nullstilles. Les `player_merchant` først. | `not_found` hvis ingen handelsmeny er åpen. `bad_argument` for menyen til en vandrende handelsmann. |
 | `player_set_abilities(player, abilities)` | Endrer evnene og sender dem til klienten. Krever `player_admin`. | `bad_argument` for flagg over 15, flyging uten flygetillatelse eller hastighet utenfor 0 til 1. |
-| `player_kick(player, reason)` | Kobler fra spilleren med en begrunnelse. | `unsupported`. |
+| `player_kick(player, reason)` | Kobler fra en spiller med en grunn, som `/kick` gjør. Frakoblingen settes i kø: når håndtereren eller callbacken som gjorde kallet returnerer, fyrer `player_kick` som for `/kick`, og en avbrudd beholder spilleren her. Kalleren ser utfallet i sin egen `player_kick`-håndterer. | `bad_argument` eller `bad_layout` hvis grunnen ikke er en NBT-tekstkomponent. `denied` i en håndterer for `"player_kick"` eller `"player_transfer"`. `stale_handle` hvis spilleren er på vei ut. Krever `player_admin`. |
 | `player_transfer(player, server, port)` | Sender spilleren til en annen server som med `/transfer`. Overføringen legges i kø. Når håndtereren eller callbacken som ba om overføringen, returnerer, utløses `"player_transfer"` som ved `/transfer`. En avbrytelse stopper overføringen. Den som kaller, ser resultatet i sin egen håndterer for `"player_transfer"`. Krever `player_admin`. | `bad_argument` for tom `server`, lengde over 32 767 byte eller port utenfor 1 til 65 535. `denied` i en håndterer for `"player_transfer"`. `stale_handle` for en spiller på vei ut. |
 | `player_connection(player)` | Henter spillerens tilkobling for [egendefinerte nyttelaster og råpakker](raw-packets.md). I håndterere for `player_login` og `configuration_start` virker det også for spilleren hendelsen gjelder, selv om spilleren ennå ikke er pålogget. | `stale_handle` når spilleren er frakoblet eller på vei ut. |
 | `connection_player(connection)` | Det motsatte, på nettverkstråden: spilleren på tilkoblingen kallet gjelder, for eksempel den som sendte en egendefinert nyttelast. | `wrong_phase` utenfor et nettverkskall, eller før tilkoblingen er i spill. |
@@ -100,8 +102,6 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 `calcite.experience` gjør utregningene. `spendable(xp)` gir poengene en spiller kan bruke, `to_reach(level)` poengene det tar å nå et nivå, `needed(level)` poengene fra et nivå til det neste, og `from_points(points)` den `ExperienceStatus` de utgjør. `spend(ctx, player, points)` trekker poengene bare hvis spilleren har råd, og sier om den gjorde det. Kall den én gang per spiller i hvert kall, siden den ikke ser endringer som fortsatt venter. `drop_points(ctx, world, at, points)` slipper kuler for så mye.
 
 En teleportering utløser `"player_teleport"` med en `cause`: en kommando, en enderperle, en chorusfrukt, en portal eller en plugin.
-
-Mangler fortsatt i hosten: `player_kick`. Kallet returnerer `unsupported`.
 
 ## Banne spillere {#player-bans}
 
@@ -156,10 +156,55 @@ Disse kallene virker i en region eller den globale instansen for alle påloggede
 | `player_set_prefix(player, prefix)` | Viser formatert tekst foran spillernavnet i chatten, i spillerlisten og over hodet til du fjerner den med `""`. Verken lag eller signert chat endres. Krever `virtual`. | `bad_argument` ved mer enn 256 byte. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | Det samme for et midlertidig prefiks som `[AFK]`, som legges i et eget lag utenom grunnprefikset. Det nyeste laget står før eldre lag og grunnprefikset. Et oppdatert lag beholder plassen sin, og `""` fjerner bare laget til denne pluginen. Lagene forsvinner når spilleren kobler fra, eller når pluginen lastes ut eller lastes inn på nytt. Krever `virtual`. | `bad_argument` ved mer enn 256 byte. `stale_handle`. |
 | `player_prefix(player)` | Prefikset spilleren har fått av plugins, med alle prefikslagene, som en NBT-tekstkomponent. Lag på poengtavlen og endringer som fortsatt står i kø, er ikke med. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Viser markering etter navnet på spilleren i chatten og i tab-listen, etter det laget legger til. Teksten over hodet er en egen linje over navnet, så der står det etter prefikset. Den endrer verken lag eller signert chat. Bare suffikset fra én plugin vises om gangen: den siste som setter et, erstatter det fra en annen plugin, og `""` fjerner bare det fra denne pluginen. Krever `virtual`. | `bad_argument` over 256 byte, eller med et kontrolltegn som et linjeskift. `stale_handle`. |
+| `player_suffix(player)` | Suffikset pluginer har gitt spilleren, som en NBT-tekstkomponent. Lag og endringer som fortsatt står i kø, er ikke med. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Gir spilleren et operatørnivå fra 0 til 4 til det fjernes, spilleren kobler fra eller pluginen lastes ut. `ops.json` endres ikke. Krever `session_op`. | `bad_argument` utenfor 0 til 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Fjerner operatørnivået fra pluginen og gjenoppretter spillerens lagrede nivå. Krever `session_op`. | `stale_handle`. |
 
 En plugin får `session_op` når manifestet ber om det, med mindre operatøren nekter det. Med `require-trusted-plugins=true` kreves det en `grant` i `plugins/capabilities.toml`, også for en plugin i `trusted-plugins`. Se [rettigheter](capabilities-and-budgets.md#capabilities).
+
+Et prefiks og et suffiks varer til de fjernes, spilleren går eller pluginen slås av, og blir værende når pluginen lastes inn på nytt. En hot restart fjerner dem også, og `"player_join"` utløses ikke etter en. Sett derfor begge når en spiller logger på, ved `"hot_restart_adopt"` og hver gang rangen endres. Å sette det som allerede er der, sender ingenting.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 ## Titler, mat og bøker {#titles-food-and-books}
 
@@ -223,4 +268,4 @@ Kontoen endres ikke, og et lag forsvinner når spilleren kobler fra, eller når 
 
 I en [live-instans](live-instance.md#players) virker disse kallene for alle spillere, og `live_player` og andre virker med en gang.
 
-Se referansen for [spillere](../../../../../docs/plugins/api/player.md).
+Se referansen for [spillere](api/player.md).

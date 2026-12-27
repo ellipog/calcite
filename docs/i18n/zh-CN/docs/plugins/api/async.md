@@ -1,6 +1,6 @@
 ---
 title: 异步 I/O
-description: calcite_v1 异步组中的函数。
+description: 发送 HTTP 请求、读写文件、查询 SQLite 和打开套接字，而不拖慢 tick。
 ---
 
 # 异步 I/O

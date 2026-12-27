@@ -1,6 +1,6 @@
 ---
 title: Typer
-description: Enum-typerna i calcite_v1 och layouterna för dess bulkposter.
+description: Alla enum-typer och postlayouter i plugin-API:et, med värden, fält och storlekar.
 ---
 
 # Typer
@@ -89,6 +89,9 @@ Vanillas typer av höjdkartor.
 | `none` | 0 | Lämna urvalet som det är. |
 | `left_right` | 1 | Vänd Z, så att norr och söder byter plats. |
 | `front_back` | 2 | Vänd X, så att öster och väster byter plats. |
+| `upside_down` | 4 | Vänd Y, så att varje block som kan vara upp och ner vänds. |
+| `upside_down_left_right` | 5 | Vänd Y och Z, som `upside_down` och `left_right` tillsammans. |
+| `upside_down_front_back` | 6 | Vänd Y och X, som `upside_down` och `front_back` tillsammans. |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ Vad `resource_pack_publish` gör paketet av.
 | `folder` | 1 | En mapp under `plugins/<id>/files/`, som Calcite zippar. Namn som börjar med en punkt utelämnas. |
 | `zip` | 2 | En färdig zips byte, som serveras precis som de är. |
 | `entries` | 3 | Filer som Calcite zippar: en namnlös NBT-compound från varje sökväg i paketet, till exempel `assets/minecraft/lang/en_us.json`, till dess innehåll som en bytearray. |
+| `bundle` | 4 | En färdig zip i pluginens egen `assets/`-mapp, som serveras precis som den är: i dess `.calcite`-fil, eller i mappen för en plugin som servern bygger. En server före 1.35 svarar `bad_argument`. |
 
 ### SocketKind
 
@@ -613,16 +617,16 @@ Varför en entitet spawnade.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
-| `natural` | 0 | Naturlig spawning. |
+| `natural` | 0 | Naturlig spawning, inklusive patruller, phantoms, belägringar, katter och kringresande handelsmän. |
 | `spawner` | 1 | En spawner eller trial spawner. |
 | `spawn_egg` | 2 | Ett spawnägg. |
-| `breeding` | 3 | Avel. |
+| `breeding` | 3 | Avel, kläckning, eller en shulker eller allay som skapar en till. |
 | `command` | 4 | Ett kommando. |
 | `plugin` | 5 | En plugin. |
-| `chunk_generation` | 6 | Chunkgenerering. |
-| `structure` | 7 | En struktur. |
+| `chunk_generation` | 6 | Chunkgenerering, inklusive strukturerna i dem. |
+| `structure` | 7 | En struktur som placeras i världen, till exempel med `/place`. |
 | `conversion` | 8 | En annan entitet som omvandlas, som en zombiebybo som botas. |
-| `other` | 9 | Allt annat. |
+| `other` | 9 | Allt annat, som ett släppt föremål, en projektil, ett fallande block, en golem som byggs eller en räd. |
 
 ### WorldgenStage
 

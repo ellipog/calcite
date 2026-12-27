@@ -1,6 +1,6 @@
 ---
 title: Kärna
-description: Funktionerna i calcite_v1 i gruppen core.
+description: Kontrollera plugin-API:ets version och funktioner, läs indata till ett anrop, returnera utdata och skriv till serverloggen.
 ---
 
 # Kärna

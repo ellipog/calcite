@@ -1,6 +1,6 @@
 ---
 title: 权限
-description: calcite_v1 权限组中的函数。
+description: 注册权限节点，为每个管理员级别设置默认值，并检查玩家是否拥有某项权限。
 ---
 
 # 权限

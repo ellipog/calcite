@@ -1,6 +1,6 @@
 ---
 title: Världsgenerering
-description: Funktionerna i calcite_v1 i gruppen worldgen.
+description: Generera terräng och sätt block, höjdkartor, entiteter och blockentiteter medan en chunk skapas.
 ---
 
 # Världsgenerering

@@ -184,6 +184,18 @@ Vanilla's own worldgen, without the packs: Calcite (Minecraft 26.4.1, commit 65e
 
 Calcite led every thread count: 4.65 times Pumpkin's rate on one thread (7.24 times C2ME's, 6.65 times Paper's, 9.49 times vanilla's), 7.17 times Pumpkin on 8 (5.60 times C2ME), 6.03 times Pumpkin on 16 (5.22 times C2ME), and 4.11 times Pumpkin on 32 (4.38 times C2ME, 21.89 times vanilla). Pumpkin was the fastest competitor on 1, 2 and 32 threads (reaching 1,346.2 chunks/s unrestricted at 32 threads), while C2ME led it on 4 to 16 threads and Paper on 4 and 8, because Pumpkin sizes its internal compute pool from half its visible CPUs (at 16 threads Pumpkin's three passes were 864.0, 909.4 and one slow outlier at 491.0; all pass spreads are in the JSON files). Over the whole launch, Calcite used 50 s of CPU on one thread (against Pumpkin's 162 s, Paper's 308 s, C2ME's 343 s and vanilla's 401 s), 60 s at 8 threads (against 172, 335, 360 and 476 s), and 95 s at 32 threads (against 241, 491, 585 and 676 s). Peak RSS ranged from 761 MiB (1 thread) to 1,307 MiB (32 threads) for Calcite, and 668 MiB to 1,079 MiB for Pumpkin. Earlier on Linux 26.3 at commit dbd4af7, Calcite made 484.9, 950.0, 1,785.6, 3,012.7, 3,542.6 and 3,824.4 across 1 to 32 threads; earlier on Windows 11 (`results/worldgen-windows.json`), Calcite made 150.6, 1,014.1, 1,559.4 and 2,022.1 at 565d961 (and 136.3, 832.1, 1,286.4 and 1,689.8 at 868e0a0). Here the workers spent 59 to 62% on terrain, 29 to 31% on features, 3% on biomes, 2% on starts and 3 to 4% finishing chunks. These go through the whole server, as a player's chunks do: each chunk is lit, saved to its region file, deflated, and kept until it's let go. The generator by itself, with no server around it, made 3,078 to 3,091 chunks a second on 31 workers under WSL, over a 120-chunk radius on another seed (CAL-88).
 
+### Disk space
+
+What a pregenerated chunk takes on the disk, for the site's pregeneration calculator, recorded in [`results/pregen-disk-linux.json`](results/pregen-disk-linux.json): the 1.0.0 release (Minecraft 26.4.1, commit fe8d579) with 4 `chunk-workers` and its other settings at their defaults, on a new world with the same seed. `pregen` made three squares of 4,096 chunks in each dimension, around 0, 0, around 10,240, 10,240 and around -20,480, 5,120, and then the server was stopped. The sizes are the files' own.
+
+| Dimension | Region files, a chunk | Entities and points of interest, a chunk | Around the squares, a chunk along the edge |
+| --- | --- | --- | --- |
+| Overworld | 9,929 bytes | 388 bytes | 82,688 bytes |
+| Nether | 6,470 bytes | 131 bytes | 59,760 bytes |
+| End | 4,350 bytes | 15 bytes | 54,645 bytes |
+
+The chunks around an area are made in part and saved too. That's the last column, over the 256 chunks along each square's four edges, so it matters less the larger the area is.
+
 ## A real client
 
 ```sh
@@ -280,13 +292,20 @@ These print their results, or write them where they're told. None is recorded in
 | Benchmark | What it times |
 | --- | --- |
 | [`boot.calx`](boot.calx) | Starting with a folder datapack of about 40 MiB of JSON, with a warm cache and a cold one. `--base PATH` compares two builds |
+| [`scoreboard_journal_bench.calx`](../src/rig/scoreboard_journal_bench.calx) | Five server ticks with a rescue journal, with and without a score change before each batch |
 | [`hoppers.calx`](hoppers.calx) | A 100×100 field of 1 to 10 layers of barrels and hoppers, on Calcite or a Java server. `--mixed` adds furnaces, mobs, items and minecarts |
 | [`technical.calx`](technical.calx) | Hopper chains, item sorters, furnace arrays, redstone, pistons and hopper minecarts, on Calcite or a Java server |
+| [`grant_bench.calx`](../src/rig/grant_bench.calx) | Time to grant and revoke all advancements and unlock every recipe for one player |
 | [`tnt.calx`](tnt.calx) | TNT chain reactions, on Calcite or a Java server |
 | [`wide_states.calx`](wide_states.calx) | Vanilla's own worldgen on one build or two, in passes that alternate |
+| [`dispenser_bench.calx`](../src/rig/dispenser_bench.calx) | The tick with dispensers on clocks or 500 full droppers on one signal, with up to 5,000 mobs elsewhere in the level; `volley` runs only the droppers |
+| [`chest_unload_bench.calx`](../src/rig/chest_unload_bench.calx) | The slowest tick as 16 chunks with up to 16,384 full chests unload, unchanged or with a block changed in each, and as they load again |
 | [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
+| [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players |
 | [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |
 | [`item_level_bench.calx`](../src/rig/item_level_bench.calx), [`item_ticks_bench.calx`](../src/rig/item_ticks_bench.calx) | Item entities' collisions and ticks |
+| [`mass_teleport_bench.calx`](../src/rig/mass_teleport_bench.calx) | Time to show a crowd in enchanted armour to each other after a teleport, with and without shared spawn packets |
 | [`registry_load_bench.calx`](../src/rig/registry_load_bench.calx) | Loading the registries |
+| [`entity_tick_bench.calx`](../src/rig/entity_tick_bench.calx) | Server ticks with 1,000 entities of one kind, including orbs, displays and mobs with waypoints |
 
 `hoppers.calx`, `technical.calx` and `tnt.calx` take `--server` (a Calcite binary or a server jar), `--dir` (a new folder) and `--eula-file` (an `eula.txt` you've accepted).

@@ -1,6 +1,6 @@
 ---
 title: Tipos
-description: Las enumeraciones de calcite_v1 y las disposiciones de sus registros en bloque.
+description: Todas las enumeraciones y estructuras de registros de la API de plugins, con sus valores, campos y tamaños.
 ---
 
 # Tipos
@@ -89,6 +89,9 @@ La dirección en la que se refleja una selección de bloques antes de girarla.
 | `none` | 0 | No se refleja la selección. |
 | `left_right` | 1 | Invierte el eje Z e intercambia el norte y el sur. |
 | `front_back` | 2 | Invierte el eje X e intercambia el este y el oeste. |
+| `upside_down` | 4 | Invierte el eje Y y da la vuelta a cada bloque que puede estar boca abajo. |
+| `upside_down_left_right` | 5 | Invierte Y y Z, como `upside_down` y `left_right` juntos. |
+| `upside_down_front_back` | 6 | Invierte Y y X, como `upside_down` y `front_back` juntos. |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ A partir de qué crea el paquete `resource_pack_publish`.
 | `folder` | 1 | Una carpeta en `plugins/<id>/files/`, que Calcite comprime. Se omiten los nombres que empiezan por un punto. |
 | `zip` | 2 | Los bytes de un zip terminado, que se sirven exactamente como están. |
 | `entries` | 3 | Archivos que Calcite comprime: un compuesto NBT sin nombre de cada ruta del paquete, como `assets/minecraft/lang/en_us.json`, a sus bytes en un array de bytes. |
+| `bundle` | 4 | Un zip terminado en la carpeta `assets/` del propio plugin, que se sirve exactamente como está: en su archivo `.calcite` o en la carpeta de un plugin que compila el servidor. Un servidor anterior a 1.35 responde `bad_argument`. |
 
 ### SocketKind
 
@@ -613,16 +617,16 @@ Por qué apareció una entidad.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `natural` | 0 | Aparición natural. |
+| `natural` | 0 | Aparición natural, incluidos patrullas, phantoms, asedios, gatos y vendedores ambulantes. |
 | `spawner` | 1 | Un generador o un generador de pruebas. |
 | `spawn_egg` | 2 | Un huevo generador. |
-| `breeding` | 3 | Reproducción. |
+| `breeding` | 3 | Reproducción, eclosión, o un shulker o un allay que crea otro. |
 | `command` | 4 | Un comando. |
 | `plugin` | 5 | Un plugin. |
-| `chunk_generation` | 6 | Generación de chunks. |
-| `structure` | 7 | Una estructura. |
+| `chunk_generation` | 6 | Generación de chunks, incluidas sus estructuras. |
+| `structure` | 7 | Una estructura colocada en el mundo, por ejemplo con `/place`. |
 | `conversion` | 8 | La conversión de otra entidad, como al curar a un aldeano zombi. |
-| `other` | 9 | Cualquier otro caso. |
+| `other` | 9 | Cualquier otro caso, como un objeto soltado, un proyectil, un bloque que cae, un gólem construido o una invasión. |
 
 ### WorldgenStage
 

@@ -7,7 +7,7 @@ import plugin.datapacks.{find_packs}
 import plugin.loader.{PluginHost, Settings}
 import server.log.{Entry}
 import std.env.{variable}
-import std.fs.{is_dir, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{is_dir, is_file, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe}
 import std.zip.{Writer, Zip}
@@ -47,11 +47,13 @@ fn build(dir: String) -> List<u8> {
     return read(lib)!
 }
 
-fn bundle(lib: List<u8>, value: String) -> List<u8> {
+// The plugin's bundle, with `meta` as its pack.mcmeta unless that's empty.
+fn bundle(lib: List<u8>, value: String, meta: str = "") -> List<u8> {
     var zip = Writer.new()
     zip.add("plugin.toml", "id = \"sample\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n".to_bytes())
     zip.add("native/{target()}.{native_ext()}", lib.copy())
     zip.add("data/sample/recipe/item.json", value.to_bytes())
+    if not meta.is_empty() { zip.add("pack.mcmeta", String(meta).to_bytes()) }
     return zip.finish()
 }
 
@@ -74,8 +76,61 @@ fn verify(world: String, packs: List<PluginPack>, expected: String) -> String {
     return fingerprint(setup)!
 }
 
+// A bundle's pack.mcmeta says whether the world's packs win over the plugin's, as the one in a
+// plugin's folder does, also where the cache has the bundle's data/ alone, as an older Calcite left
+// it.
+fn beside_the_world(dir: String, lib: List<u8>) {
+    let world = join(dir, "own-datapacks")
+    make_dir_all(join(world, "own/data/sample/recipe"))!
+    write_text(join(world, "own/pack.mcmeta"), #"{"pack":{"description":"own","min_format":129,"max_format":129}}"#)!
+    write_text(join(world, "own/data/sample/recipe/item.json"), "the world's")!
+    let settings = Settings { dir: join(dir, "own-plugins"), cache: join(dir, "own-cache"), reports: join(dir, "reports") }
+    make_dir_all(settings.dir)!
+    let path = join(settings.dir, "sample.calcite")
+    let above = #"{"pack":{"description":"sample","min_format":129,"max_format":129}}"#
+    let below = #"{"pack":{"description":"sample","min_format":129,"max_format":129},"calcite":{"below_world":true}}"#
+    var hashes = Set<String>()
+    for (meta, order, recipe) in [
+        ("", "vanilla,file/own,plugin/sample", "the plugin's"),
+        (above, "vanilla,file/own,plugin/sample", "the plugin's"),
+        (below, "vanilla,plugin/sample,file/own", "the world's"),
+    ] {
+        write(path, bundle(lib, "the plugin's", meta))!
+        var host = PluginHost.start(settings.copy(), [])
+        check(host.load_order == [String("sample")], "the bundle with `{meta}` loads")
+        let found = find_packs(host)
+        check(found.problems.is_empty() and found.packs.len() == 1, "the pack with `{meta}`: {found.problems}")
+        let hash = host.plugins[0].artifact.data_hash.copy()
+        check(not hashes.contains(hash), "a changed pack.mcmeta changes what a reload compares")
+        hashes.insert(hash)
+        let file = join(found.packs[0].root, "pack.mcmeta")
+        if not meta.is_empty() {
+            remove_file(file)!
+            check(find_packs(host).problems.is_empty(), "taken out again")
+        }
+        check(is_file(file) == not meta.is_empty(), "pack.mcmeta beside data/ only where the bundle has one")
+        let setup = Setup {
+            datapacks: world.copy(), make: true, safe: false, init: true, features: 1,
+            config: DataPacks { enabled: ["vanilla"], disabled: [] }, plugins: find_packs(host).packs,
+        }
+        var logs = List<Entry>()
+        var allow = AllowList.nothing()
+        var vanilla = Writer.new()
+        vanilla.add("data/minecraft/dimension_type/overworld.json", "vanilla".to_bytes())
+        let repo = discover(Zip.open(vanilla.finish())!, setup, mut allow, mut logs)
+        let selection = repo.select(setup, mut logs)
+        check(selection.packs.enabled.join(",") == order, "with `{meta}` the order is {selection.packs.enabled}")
+        let resources = repo.open(selection, mut logs)
+        for f in resources.list(String("recipe"), String(".json"), mut logs)! {
+            check(resources.read(f)! == recipe.to_bytes(), "with `{meta}` the recipe is {recipe}")
+        }
+        host.shutdown()
+    }
+}
+
 fn exercise(dir: String) {
     let lib = build(dir)
+    beside_the_world(dir, lib)
     let world = join(dir, "datapacks")
     make_dir_all(world)!
     var settings = Settings { dir: join(dir, "plugins"), cache: join(dir, "cache"), reports: join(dir, "reports"), require_trusted: true }

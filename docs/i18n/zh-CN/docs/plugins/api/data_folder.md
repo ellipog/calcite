@@ -1,6 +1,6 @@
 ---
 title: 数据文件夹
-description: calcite_v1 数据文件夹组中的函数。
+description: 在 plugins/ 中的一个文件夹里读取、写入、列出、重命名和删除文件。
 ---
 
 # 数据文件夹

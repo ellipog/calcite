@@ -1,6 +1,6 @@
 ---
 title: 非同期 I/O
-description: calcite_v1 の非同期グループの関数。
+description: ティックを止めずに、HTTP リクエストの送信、ファイルの読み書き、SQLite への問い合わせ、ソケットの利用を行います。
 ---
 
 # 非同期 I/O

@@ -1,6 +1,6 @@
 ---
 title: live インスタンス
-description: live グループの calcite_v1 関数。
+description: ネイティブプラグインから、サーバースレッド上でブロック、エンティティ、ワールドを直ちに変更します。
 ---
 
 # live インスタンス

@@ -1,10 +1,11 @@
 /// Packing a plugin's folder into a `.calcite` bundle, as `calcite --pack-plugin FOLDER` does. The
 /// plugin directory accepts an upload only in the form this writes (`plugin.directory_inspect`).
 ///
-/// The bundle holds the folder's plugin.toml, plugin.wasm, native/, src/, data/ and assets/, and
-/// nothing else in it. Each file is added with std.zip's Writer and its defaults, in the order of
-/// its name's bytes, dated 1980-01-01 and with mode 0o644, so the same files always pack to the
-/// same bytes. Folders get no entries of their own, and names beginning with a dot are skipped.
+/// The bundle holds the folder's plugin.toml, plugin.wasm, pack.mcmeta, native/, src/, data/ and
+/// assets/, and nothing else in it. Each file is added with std.zip's Writer and its defaults, in
+/// the order of its name's bytes, dated 1980-01-01 and with mode 0o644, so the same files always
+/// pack to the same bytes. Folders get no entries of their own, and names beginning with a dot are
+/// skipped.
 /// A link or any other special file, a name `name_fault` refuses and names `find_clash` refuses
 /// stop the packing, so the bundle loads the same on every system.
 ///
@@ -16,11 +17,11 @@
 /// warning.
 module plugin.pack
 
-import plugin.bundle.{BUNDLE_EXT, BUNDLE_MAX, MANIFEST, NAME_MAX, NAME_PART_MAX, NameClash, NameFault, WASM_ENTRY, entry_max, find_clash, is_native_entry, name_fault}
+import plugin.bundle.{BUNDLE_EXT, BUNDLE_MAX, MANIFEST, NAME_MAX, NAME_PART_MAX, NameClash, NameFault, PACK_META, WASM_ENTRY, entry_max, find_clash, is_native_entry, name_fault}
 import plugin.directory_inspect.{UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, UPLOAD_MAX}
 import plugin.escape.{escaped}
 import plugin.manifest.{CALCITE_NAMESPACE, reserved_namespace}
-import server.i18n.{Locale, pack_bundle_too_large, pack_changed, pack_clash, pack_clash_case, pack_clash_folder, pack_clash_folder_case, pack_directory_refuses, pack_file_too_large, pack_gone, pack_manifest_not_utf8, pack_name, pack_name_character, pack_name_device, pack_name_dot, pack_name_empty, pack_name_empty_part, pack_name_long, pack_name_long_part, pack_no_manifest, pack_not_a_file, pack_not_a_folder, pack_not_native, pack_over_files, pack_over_manifest, pack_over_size, pack_over_unpacked, pack_read, pack_too_large, pack_too_many, pack_write, plugin_refused, plugin_why_reserved_calcite, plugin_why_reserved_vanilla}
+import server.i18n.{Locale, pack_bundle_too_large, pack_changed, pack_clash, pack_clash_case, pack_clash_folder, pack_clash_folder_case, pack_directory_refuses, pack_file_too_large, pack_gone, pack_manifest_not_utf8, pack_name, pack_name_character, pack_name_device, pack_name_dot, pack_name_empty, pack_name_empty_part, pack_name_long, pack_name_long_part, pack_no_manifest, pack_not_a_file, pack_not_a_folder, pack_not_native, pack_over_file, pack_over_files, pack_over_size, pack_over_unpacked, pack_read, pack_too_large, pack_too_many, pack_write, plugin_refused, plugin_why_reserved_calcite, plugin_why_reserved_vanilla}
 import std.fs.{File, FsError, Kind, create_new, kind, list, open_read, real_path, remove_file, rename_synced}
 import std.path.{file_name, join}
 import std.toml
@@ -30,7 +31,7 @@ import std.zip.{Writer}
 pub const PACK_FILES_MAX: usize = 65534
 
 // What a bundle holds at its top: files, then folders.
-const TOP_FILES: [str; 2] = [MANIFEST, WASM_ENTRY]
+const TOP_FILES: [str; 3] = [MANIFEST, WASM_ENTRY, PACK_META]
 const TOP_FOLDERS: [str; 4] = ["native", "src", "data", "assets"]
 
 /// Why a folder can't be packed.
@@ -82,6 +83,8 @@ pub enum OverLimit {
     Unpacked
     /// Its plugin.toml is over `UPLOAD_MANIFEST_MAX` bytes.
     Manifest
+    /// Its pack.mcmeta is over `UPLOAD_MANIFEST_MAX` bytes.
+    PackMeta
 }
 
 /// A plugin's folder, packed.
@@ -126,15 +129,16 @@ pub fn warning(loc: Locale, over: OverLimit) -> String {
         OverLimit.Files(count) => pack_over_files(loc, count, UPLOAD_ENTRIES_MAX),
         OverLimit.Size => pack_over_size(loc, UPLOAD_MAX),
         OverLimit.Unpacked => pack_over_unpacked(loc, UPLOAD_MAX),
-        OverLimit.Manifest => pack_over_manifest(loc, UPLOAD_MANIFEST_MAX),
+        OverLimit.Manifest => pack_over_file(loc, MANIFEST, UPLOAD_MANIFEST_MAX),
+        OverLimit.PackMeta => pack_over_file(loc, PACK_META, UPLOAD_MANIFEST_MAX),
     })
 }
 
 /// The plugin directory's limits a bundle of `size` bytes is over, holding `files` files that come
-/// to `unpacked` bytes, `manifest` of them in plugin.toml: the ones `inspect_upload` refuses an
-/// upload for before it reads it. A bundle this writes with at most `UPLOAD_ENTRIES_MAX` files is
+/// to `unpacked` bytes, `manifest` of them in plugin.toml and `pack_meta` in pack.mcmeta: the ones
+/// `inspect_upload` turns an upload down for before it reads those. A bundle this writes with at most `UPLOAD_ENTRIES_MAX` files is
 /// under the directory's `UPLOAD_DIRECTORY_MAX`, as its names are at most `NAME_MAX` bytes.
-pub fn over_limits(files: usize, size: u64, unpacked: u64, manifest: u64) -> List<OverLimit> {
+pub fn over_limits(files: usize, size: u64, unpacked: u64, manifest: u64, pack_meta: u64) -> List<OverLimit> {
     var out = List<OverLimit>()
     if files > UPLOAD_ENTRIES_MAX {
         out.push(OverLimit.Files(files))
@@ -147,6 +151,9 @@ pub fn over_limits(files: usize, size: u64, unpacked: u64, manifest: u64) -> Lis
     }
     if manifest > UPLOAD_MANIFEST_MAX {
         out.push(OverLimit.Manifest)
+    }
+    if pack_meta > UPLOAD_MANIFEST_MAX {
+        out.push(OverLimit.PackMeta)
     }
     return out
 }
@@ -200,6 +207,7 @@ pub fn pack_folder(folder: String, limit: u64 = BUNDLE_MAX) -> Packed ! PackErro
     var w = Writer.new()
     var total: u64 = 0
     var manifest: u64 = 0
+    var pack_meta: u64 = 0
     for name in names {
         var disk = folder.copy()
         for part in name.split("/") {
@@ -207,6 +215,7 @@ pub fn pack_folder(folder: String, limit: u64 = BUNDLE_MAX) -> Packed ! PackErro
         }
         let bytes = try read_within(disk, name, max - total, max)
         total += u64(bytes.len())
+        if name == PACK_META { pack_meta = u64(bytes.len()) }
         if name == MANIFEST {
             manifest = u64(bytes.len())
             let source = String.from_utf8(bytes.copy()) else {
@@ -225,7 +234,7 @@ pub fn pack_folder(folder: String, limit: u64 = BUNDLE_MAX) -> Packed ! PackErro
     if u64(bytes.len()) > max {
         fail PackError.BundleTooLarge(max)
     }
-    let over = over_limits(names.len(), u64(bytes.len()), total, manifest)
+    let over = over_limits(names.len(), u64(bytes.len()), total, manifest, pack_meta)
     return Packed { bytes: bytes, files: names.len(), over: over }
 }
 

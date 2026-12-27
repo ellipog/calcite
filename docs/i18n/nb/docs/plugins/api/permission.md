@@ -1,6 +1,6 @@
 ---
 title: Tillatelser
-description: Funksjonene i gruppen permission i calcite_v1.
+description: Registrer tillatelser med en standardverdi for hvert operatørnivå, og sjekk om en spiller har en av dem.
 ---
 
 # Tillatelser

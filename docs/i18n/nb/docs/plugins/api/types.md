@@ -1,6 +1,6 @@
 ---
 title: Typer
-description: Enum-typer i calcite_v1 og minneoppsett for poster som overføres i bolker.
+description: Alle enum-typer og postoppsett i plugin-API-et, med verdier, felter og størrelser.
 ---
 
 # Typer
@@ -89,6 +89,9 @@ Retningen et utvalg blokker speilvendes i før det roteres.
 | `none` | 0 | Ingen speilvending. |
 | `left_right` | 1 | Snu Z-aksen slik at nord og sør bytter plass. |
 | `front_back` | 2 | Snu X-aksen slik at øst og vest bytter plass. |
+| `upside_down` | 4 | Snu Y-aksen, slik at hver blokk som kan stå opp ned, snus. |
+| `upside_down_left_right` | 5 | Snu Y og Z, som `upside_down` og `left_right` sammen. |
+| `upside_down_front_back` | 6 | Snu Y og X, som `upside_down` og `front_back` sammen. |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ Hva `resource_pack_publish` lager pakken av.
 | `folder` | 1 | En mappe under `plugins/<id>/files/`, som Calcite zipper. Navn som starter med punktum, tas ikke med. |
 | `zip` | 2 | Bytene til en ferdig zip, som serveres akkurat som de er. |
 | `entries` | 3 | Filer Calcite zipper: en NBT-compound uten navn fra hver sti i pakken, som `assets/minecraft/lang/en_us.json`, til innholdet som en bytetabell. |
+| `bundle` | 4 | En ferdig zip i pluginens egen `assets/`-mappe, som serveres akkurat som den er: i `.calcite`-filen, eller i mappen til en plugin serveren bygger. En server før 1.35 svarer `bad_argument`. |
 
 ### SocketKind
 
@@ -613,16 +617,16 @@ Hvorfor en entitet spawnet.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
-| `natural` | 0 | Naturlig spawning. |
+| `natural` | 0 | Naturlig spawning, medregnet patruljer, phantoms, beleiringer, katter og omreisende handelsmenn. |
 | `spawner` | 1 | En spawner eller trial spawner. |
 | `spawn_egg` | 2 | Et spawnegg. |
-| `breeding` | 3 | Avl. |
+| `breeding` | 3 | Avl, klekking, eller en shulker eller allay som lager en til. |
 | `command` | 4 | En kommando. |
 | `plugin` | 5 | En plugin. |
-| `chunk_generation` | 6 | Generering av chunker. |
-| `structure` | 7 | En struktur. |
+| `chunk_generation` | 6 | Generering av chunker, medregnet strukturene i dem. |
+| `structure` | 7 | En struktur som settes inn i verdenen, for eksempel med `/place`. |
 | `conversion` | 8 | En annen entitet forvandles, for eksempel når en zombielandsbyboer kureres. |
-| `other` | 9 | Andre årsaker. |
+| `other` | 9 | Andre årsaker, for eksempel en gjenstand som slippes, et prosjektil, en fallende blokk, en golem som bygges, eller et raid. |
 
 ### WorldgenStage
 

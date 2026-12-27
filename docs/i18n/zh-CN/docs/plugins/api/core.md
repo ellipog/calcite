@@ -1,6 +1,6 @@
 ---
 title: 核心
-description: calcite_v1 核心组中的函数。
+description: 检查插件 API 的版本和特性，读取调用的输入，返回输出，并写入服务器日志。
 ---
 
 # 核心

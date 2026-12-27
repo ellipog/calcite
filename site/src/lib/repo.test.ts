@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { LOCALES } from './i18n/config';
-import { decisionFile, decisionRows, decisions, docs, phases, samples } from './repo';
+import { decisionFile, decisionRows, decisions, docs, phases, samples, writtenDates } from './repo';
 
 const PLAN = `| Phase | Builds | Gate |
 | --- | --- | --- |
@@ -36,6 +36,12 @@ test('a phase of the plan has passed once every gate before and in it is ticked'
 	assert.deepEqual(states(PLAN.replaceAll('[x]', '[ ]')), ['now', 'next', 'next']);
 });
 
+test('the change dates written for a build without git are read, and nothing else is a date', () => {
+	const text = JSON.stringify({ 'docs/a.md': '2026-12-24T18:01:02+01:00', 'docs/b.md': '2026-12-24T17:01:02Z', 'docs/c.md': 'yesterday', 'docs/d.md': '2026-13-45T00:00:00Z', 'docs/e.md': 5 });
+	assert.deepEqual([...writtenDates(text)], [['docs/a.md', '2026-12-24T18:01:02+01:00'], ['docs/b.md', '2026-12-24T17:01:02Z']]);
+	for (const bad of ['', '{"docs/a.md":"2026-', '[]', 'null', '"x"']) assert.equal(writtenDates(bad).size, 0, bad);
+});
+
 test('a plan whose phases or gates have another form fails', () => {
 	assert.throws(() => phases('# Plan\n'), /docs\/PLAN\.md: no table of phases/);
 	assert.throws(() => phases(PLAN.replace('## Phase 1:', '## Stage 1:')), /docs\/PLAN\.md: no gates under "## Phase 1:"/);
@@ -62,7 +68,7 @@ test('a decision is found as a row and as a file of its own', () => {
 });
 
 test('plugin guide pages use the Plugins sidebar heading in every locale', () => {
-	const labels = { en: 'Plugins', es: 'Plugins', ja: 'プラグイン', pt: 'Plugins', nb: 'Plugins', sv: 'Pluginer', zh: '插件' };
+	const labels = { en: 'Plugins', es: 'Plugins', ja: 'プラグイン', pt: 'Plugins', nb: 'Plugins', sv: 'Pluginer', de: 'Plugins', pl: 'Wtyczki', zh: '插件' };
 	for (const locale of LOCALES) {
 		for (const slug of ['host-api', 'worlds-and-blocks']) {
 			assert.equal(docs(locale).find((page) => page.slug === slug)?.group, labels[locale], `${locale}: ${slug}`);
@@ -73,6 +79,6 @@ test('plugin guide pages use the Plugins sidebar heading in every locale', () =>
 test('translated sample tables load the same plugin sources as English', () => {
 	const sources = (locale: (typeof LOCALES)[number]) => samples(locale).map(({ id, path, code }) => ({ id, path, code }));
 	const expected = sources('en');
-	assert.equal(expected.length, 5);
+	assert.equal(expected.length, 6);
 	for (const locale of LOCALES) assert.deepEqual(sources(locale), expected, locale);
 });

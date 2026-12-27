@@ -1,0 +1,75 @@
+/// Checks that the supervisor is told before the tick thread waits for the disk, so that its hang guard
+/// doesn't kill a server that's saving (CAL-3232): once for each `save-all flush` and each unload of a
+/// plugin's world, and not for a `save-all`, which waits for nothing. The `stop-hang` phase of the hot
+/// restart check has the guard itself.
+module test.cal_3232
+
+import server.link.{Link}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import std.time.{Instant}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, WORLDS, load_vanilla_data, open_server_in}
+
+// Both ends of a connection on `net`, the supervisor's first.
+fn channel(net: Net) -> (Conn, Conn) {
+    let port = net.listen("127.0.0.1", 0)!
+    let theirs = net.connect("127.0.0.1", port)!
+    var ours: Conn? = none
+    var open = false
+    let began = unsafe { Instant.now() }
+    while ours == none or not open {
+        assert(unsafe { Instant.now() }.secs_since(began) < 30.0, "the channel never opened")
+        var events = List<Event>()
+        net.poll(25, mut events)
+        for e in events {
+            if let Event.Accepted(c) = e { ours = some(c) }
+            if let Event.Connected(c) = e { open = c == theirs }
+        }
+    }
+    return (theirs, ours!)
+}
+
+// What the supervisor is told by the time it has heard `lines` lines, or nothing for half a second.
+fn heard(net: Net, supervisor: Conn, lines: usize) -> String {
+    var bytes = List<u8>()
+    let began = unsafe { Instant.now() }
+    let limit = if lines == 0 { 0.5 } else { 30.0 }
+    while unsafe { Instant.now() }.secs_since(began) < limit {
+        var events = List<Event>()
+        net.poll(25, mut events)
+        _ = net.read(supervisor, mut bytes)
+        let text = String.from_utf8(bytes.copy()) ?? panic("the supervisor heard {bytes}")
+        if lines > 0 and text.split("\n").len() > lines { return text }
+    }
+    return String.from_utf8(bytes.copy()) ?? panic("the supervisor heard {bytes}")
+}
+
+pub fn main() {
+    let folder = "{WORLDS}/cal3232"
+    if is_dir(folder.copy()) { remove_dir_all(folder.copy())! }
+    make_dir_all("{folder}/world/players/data")!
+    let net = Net.new()!
+    let (supervisor, ours) = channel(net)
+    var server = open_server_in(load_vanilla_data(), Link.live(net), "{folder}/dims", false, true, none, none, -1, false, none, none)
+    server.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
+    server.supervised_on(some(ours))
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+
+    rig.server.rcon("save-all")
+    let plain = heard(net, supervisor, 0)
+    assert(plain.is_empty() and not rig.server.take_told_busy(), "a save-all told the supervisor: {plain}")
+    for what in ["a flush", "a second flush", "an unload"] {
+        if what == "an unload" {
+            assert(rig.server.unload_world_for_test(2), "the End wasn't unloaded")
+        } else {
+            rig.server.rcon("save-all flush")
+            let said = rig.server.rcon_reply()
+            assert(said.contains("Saved the game"), "{what} said: {said}")
+        }
+        let told = heard(net, supervisor, 1)
+        assert(told == "busy 150\n", "{what} told the supervisor: {told}")
+        assert(rig.server.take_told_busy() and not rig.server.take_told_busy(), "{what}: the beat after it isn't sent once")
+    }
+    println("ok")
+}

@@ -71,6 +71,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`own-commands.md`](own-commands.md) | identity | Game masters and owners get Calcite's own commands in their commands packet, after vanilla's |
 | [`own-version.md`](own-version.md) | identity | `/version` ends with a line for Calcite's build, after vanilla's lines |
 | [`pack-overlay-parent-dir.md`](pack-overlay-parent-dir.md) | exploit | Pack overlays reject `".."` as a directory name so folder packs cannot read outside their directory |
+| [`paper-world-settings.md`](paper-world-settings.md) | feature | A world from Paper keeps its seed, game rules, weather, time and scheduled functions, which Paper has in the Overworld's folder |
 | [`pending-connections-per-address.md`](pending-connections-per-address.md) | exploit | One address may have 32 connections open whose players haven't joined, and more are closed at once |
 | [`properties-on-windows.md`](properties-on-windows.md) | platform | server.properties ends its lines with `\n` on Windows, and its date names the zone by its offset there |
 | [`properties-range-percentage.md`](properties-range-percentage.md) | bug | A server.properties `entity-broadcast-range-percentage` that isn't a number is the default, instead of stopping the server |
@@ -79,6 +80,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`query-local-host.md`](query-local-host.md) | platform | Query `hostip` reads an IPv4-mapped name service answer as IPv4, doesn't look up a machine name outside ASCII, and on macOS skips interfaces that are up without a link, when `server-ip` is empty or `0.0.0.0` |
 | [`query-plugins.md`](query-plugins.md) | feature | With `enable-query` on, the full query lists the plugins enabled, where vanilla's list is always empty |
 | [`rcon-client-cap.md`](rcon-client-cap.md) | exploit | Open RCON client connections are capped at 32 instead of growing without bound |
+| [`refused-save-temp-file.md`](refused-save-temp-file.md) | feature | A player's save that's refused leaves no temporary file, as it's tried again |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |
 | [`split-hot-regions.md`](split-hot-regions.md) | feature | With `parallel-regions`, a crowded region's random ticks and precipitation run by cell while its dimension has players in others too |

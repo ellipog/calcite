@@ -1,0 +1,397 @@
+/// Checks releases of Calcite, `v1.0.0`, beside the nightlies (CAL-3272): how a build is named, which
+/// builds an update looks for and how that's switched, that a nightly is never replaced by a release
+/// with less in it without being asked, and that a world says which build last opened it. The updates
+/// are fetched from a server on this machine, with a `releases.json` like the site's.
+module test.update_channel
+
+import command.dispatcher.{entity_types}
+import java.properties.{Properties}
+import plugin.directory_client.{stamped_time}
+import server.build_info.{build_label, build_name, current_target, tag_version}
+import server.build_record.{WORLD_FILE, note_in}
+import server.commands.{OWNERS, Parsed, UpdateAsk, full_tree, parse_in}
+import server.config.{CalciteConfig, default_text, with_setting}
+import server.i18n.{
+    Locale, updater_already_latest_build, updater_channel_now, updater_channel_set, updater_channel_unsaved, updater_invalid_tag,
+    updater_minecraft_version, updater_newer_mc, updater_no_builds_for_mc, updater_refuse_downgrade, updater_going_back, updater_release_later, updater_release_unlisted, updater_release_older,
+}
+import server.updater.{
+    Channel, UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, channel_of, is_ahead, matches_build_identity, parse_manifest, valid_release_tag,
+}
+import std.bytes.{hex}
+import std.env.{arch, os}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.path
+import std.crypto.{random_bytes}
+import std.tar.{Writer as TarWriter}
+import std.time.{Instant}
+import std.zip.{Writer as ZipWriter}
+
+const EARLY: str = "2026-12-24T03:00:00Z"
+const CUT: str = "2026-12-25T18:00:00Z"
+const LATE: str = "2026-12-26T03:00:00Z"
+const NEXT: str = "2027-01-01T18:00:00Z"
+
+const LINES: str = ##"{"version":"26.4.1","kind":"nightly","tag":"nightly-2026-12-26","commit":"late","built":"2026-12-26T04:00:00Z","changes":2,"builds":[]},{"version":"26.4","kind":"maintenance","tag":"26.4-2026-12-17","commit":"old","built":"2026-12-17T04:00:00Z","changes":1,"builds":[]}"##
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got {got}, want {want}")
+    }
+}
+
+fn check_bool(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn text_of(p: String) -> String {
+    return read_text(p)! ?? String()
+}
+
+// One entry of the manifest's `releases`.
+fn release(version: str, minecraft: str, commit: str, base: str) -> String {
+    return "\{\"version\":\"{version}\",\"tag\":\"v{version}\",\"minecraft\":\"{minecraft}\",\"base\":\"{base}\",\"commit\":\"{commit}\",\"built\":\"2026-12-26T12:00:00Z\",\"changes\":3,\"plugin_api\":\"1.0.0\",\"protocol\":778,\"wasmtime_version\":\"45.0.0\"\}"
+}
+
+fn manifest_of(releases: List<String>) -> String {
+    let more = if releases.is_empty() { String() } else { ",\"releases\":[{releases.join(",")}]" }
+    return "\{\"latest_version\":\"26.4.1\",\"lines\":[{LINES}]{more}\}"
+}
+
+fn check_names() {
+    for (tag, version) in [("v1.0.0", "1.0.0"), ("v0.0.0", "0.0.0"), ("v1.10.9999", "1.10.9999")] {
+        check(tag_version(String(tag)) ?? String("none"), String(version))
+        check(build_label(String(tag)), String(version))
+        check(build_name(String(tag)), "Calcite {version}")
+        check_bool(valid_release_tag(String(tag)), String(tag))
+    }
+    for tag in ["", "v", "1.0.0", "v1.0", "v1", "v1.0.0.0", "v01.0.0", "v1.00.0", "v1.0.10000", "v1.0.0-rc1", "v1.0.0/..", "v1.0.+1", "v1.0.-1", "v1..0", "V1.0.0", "v1.0.0 ", "v99999999999.0.0"] {
+        check(tag_version(String(tag)) ?? String("none"), String("none"))
+        check_bool(not valid_release_tag(String(tag)), "`{tag}` is no tag")
+    }
+    for tag in ["", "nightly-2026-12-24", "26.4-2026-12-17"] {
+        check(build_label(String(tag)), String(tag))
+        check(build_name(String(tag)), String(tag))
+    }
+    // The plugin store's clock floor, for a tag without a date.
+    let midnight = stamped_time(String("nightly-2026-12-24"), String(EARLY))
+    check("{midnight}", "{stamped_time(String("nightly-2026-12-24"), String())}")
+    check("{stamped_time(String("v1.0.0"), String(EARLY)) - midnight}", "10800")
+    check("{stamped_time(String("v1.0.0"), String())}", "0")
+}
+
+fn check_settings() {
+    check_bool(channel_of(String("auto"), String("v1.0.0")) == Channel.Release, String("auto on a release"))
+    for tag in ["nightly-2026-12-24", "26.4-2026-12-17", ""] {
+        check_bool(channel_of(String("auto"), String(tag)) == Channel.Nightly, "auto on `{tag}`")
+        check_bool(channel_of(String("release"), String(tag)) == Channel.Release, "release on `{tag}`")
+    }
+    check_bool(channel_of(String("nightly"), String("v1.0.0")) == Channel.Nightly, String("nightly on a release"))
+
+    check(CalciteConfig.defaults().update_channel, String("auto"))
+    for (written, want) in [("release", "release"), ("nightly", "nightly"), ("auto", "auto"), ("stable", "auto"), ("", "auto")] {
+        var p = Properties.new()
+        p.set("update-channel", String(written))
+        check(CalciteConfig.from(p).update_channel, String(want))
+    }
+
+    // The setting's line changes and no other does.
+    let set = |text: str| with_setting(String(text), String("update-channel"), String("release"))
+    check(set(""), String("update-channel=release\n"))
+    check(set("a=1"), String("a=1\nupdate-channel=release\n"))
+    check(set("a=1\r\n"), String("a=1\r\nupdate-channel=release\r\n"))
+    check(set("# update-channel=auto\nupdate-channel=auto\nb=2\n"), String("# update-channel=auto\nupdate-channel=release\nb=2\n"))
+    check(set("update-channel = nightly\r\nb=2"), String("update-channel=release\r\nb=2"))
+    check(set("update-channel=auto\nupdate-channel:nightly\n"), String("update-channel=auto\nupdate-channel=release\n"))
+    check(set("update-channels=x\n"), String("update-channels=x\nupdate-channel=release\n"))
+    check(set("motd=a\\\nupdate-channel=auto\n"), String("motd=a\\\nupdate-channel=auto\nupdate-channel=release\n"))
+    // A line that ends with a backslash takes in the next one, unless the backslash is escaped.
+    check(set("a=C:\\x\\\n"), String("a=C:\\x\\\n\nupdate-channel=release\n"))
+    check(set("a=C:\\x\\"), String("a=C:\\x\\\n\nupdate-channel=release\n"))
+    check(set("a=C:\\x\\\r\n"), String("a=C:\\x\\\r\n\r\nupdate-channel=release\r\n"))
+    check(set("a=1\\\\\n"), String("a=1\\\\\nupdate-channel=release\n"))
+    check(set("a=1\\\\\\\nupdate-channel=auto\n"), String("a=1\\\\\\\nupdate-channel=auto\nupdate-channel=release\n"))
+    check(set("# a\\\nupdate-channel=auto\n"), String("# a\\\nupdate-channel=release\n"))
+    let whole = default_text()
+    check(with_setting(whole.copy(), String("update-channel"), String("release")), whole.replace("\nupdate-channel=auto\n", "\nupdate-channel=release\n"))
+
+    let t = full_tree()
+    let types = entity_types()
+    for (input, want) in [("update channel", ""), ("update channel release", "release"), ("update channel nightly", "nightly")] {
+        match parse_in(t, String(input), OWNERS, types) {
+            ok(Parsed.Update(UpdateAsk.Channel(to))) => check(to, String(want)),
+            _ => panic("failed to parse `{input}`"),
+        }
+        if let ok(_) = parse_in(t, String(input), OWNERS - 1, types) { panic("`{input}` ran for someone who isn't an owner") }
+    }
+    for input in ["update channel stable", "update channel nightly now"] {
+        if let ok(_) = parse_in(t, String(input), OWNERS, types) { panic("`{input}` ran") }
+    }
+}
+
+fn check_order() {
+    for (tag, base, other, other_base, want) in [
+        ("nightly-2026-12-26", LATE, "v1.0.0", CUT, true), ("nightly-2026-12-24", EARLY, "v1.0.0", CUT, false),
+        // Made from one commit on main, each has all the other has.
+        ("nightly-2026-12-25", CUT, "v1.0.0", CUT, false), ("v1.0.0", CUT, "nightly-2026-12-25", CUT, false),
+        ("nightly-2026-12-26", LATE, "v1.1.0", NEXT, false), ("v1.1.0", NEXT, "nightly-2026-12-26", LATE, true),
+        // Releases go by their versions.
+        ("v1.0.0", NEXT, "v1.0.1", CUT, false), ("v1.0.10", CUT, "v1.0.9", CUT, true), ("v1.0.0", CUT, "v1.0.0", CUT, false),
+        // What isn't known may be ahead.
+        ("nightly-2026-12-24", "", "v1.0.0", CUT, true), ("nightly-2026-12-24", EARLY, "v1.0.0", "", true), ("nightly-2026-12-24", "soon", "v1.0.0", CUT, true),
+    ] {
+        check_bool(is_ahead(String(tag), String(base), String(other), String(other_base)) == want, "{tag} is ahead of {other}: not {want}")
+    }
+
+    let bad = [
+        release("1.0", "26.4.1", "a", CUT), release("1.0.4", "../x", "a", CUT), String("7"), String("\{\}"),
+        String(##"{"version":"9.0.0","tag":"nightly-2026-12-26","minecraft":"26.4.1"}"##),
+    ]
+    var all: List<String> = [release("1.0.9", "26.4.1", "a", CUT), release("1.0.10", "26.4.1", "b", CUT), release("1.0.2", "26.4", "c", CUT)]
+    all.extend(bad)
+    let m = parse_manifest(manifest_of(all)) ?? panic("the manifest isn't read")
+    check("{m.lines.len()} {m.releases.len()}", "2 3")
+    var got = List<String>()
+    for line in m.in_channel(Channel.Release) { got.push("{line.version} {line.tag} {line.commit} {line.protocol ?? 0} {line.plugin_api.copy() ?? "-"}") }
+    check(got.join(", "), String("26.4.1 v1.0.10 b 778 1.0.0, 26.4 v1.0.2 c 778 1.0.0"))
+    var nightly = List<String>()
+    for line in m.in_channel(Channel.Nightly) { nightly.push(line.tag.copy()) }
+    check(nightly.join(", "), String("nightly-2026-12-26, 26.4-2026-12-17"))
+    // A release is never read from among the lines.
+    let mixed = parse_manifest(String(##"{"lines":[{"version":"26.4.1","tag":"v1.0.0"},{"version":"26.4","tag":"26.4-2026-12-17"}]}"##)) ?? panic("the manifest isn't read")
+    check("{mixed.lines.len()} {mixed.lines[0].tag}", "1 26.4-2026-12-17")
+
+    check_bool(matches_build_identity(String("v1.0.0"), String("a"), String("v1.0.0"), String("a")), String("a release is itself"))
+    check_bool(not matches_build_identity(String("nightly-2026-12-25"), String("a"), String("v1.0.0"), String("a")), String("a nightly isn't the release from its commit"))
+}
+
+// What a build says as it opens `world`: the newer one that opened it last, or `fine`.
+fn opened(world: String, tag: str, base: str) -> String {
+    return note_in(world, String(tag), String(base)) ?? String("fine")
+}
+
+fn check_world(dir: String) {
+    let world = path.join(dir.copy(), "world")
+    let file = path.join(world.copy(), WORLD_FILE)
+    make_dir_all(world.copy())!
+    check(opened(world.copy(), "nightly-2026-12-26", LATE), String("fine"))
+    check(text_of(file.copy()), "nightly-2026-12-26\n{LATE}\n")
+    check(opened(world.copy(), "nightly-2026-12-26", LATE), String("fine"))
+    // Said once: the older build is the last one from then on.
+    check(opened(world.copy(), "v1.0.0", CUT), String("nightly-2026-12-26"))
+    check(opened(world.copy(), "v1.0.0", CUT), String("fine"))
+    check(opened(world.copy(), "v1.0.1", CUT), String("fine"))
+    check(opened(world.copy(), "v1.0.0", CUT), String("v1.0.1"))
+    check(opened(world.copy(), "nightly-2026-12-26", LATE), String("fine"))
+    // A damaged file says nothing and is put right.
+    for damaged in [String(), String("nightly-2026-12-26"), String("nightly-2026-12-26\n\n"), "../x\n{LATE}\n", "nightly-2026-12-26\n{LATE}\nmore\n", "x".repeat(5000)] {
+        write_text(file.copy(), damaged)!
+        check(opened(world.copy(), "v1.0.0", CUT), String("fine"))
+        check(text_of(file.copy()), "v1.0.0\n{CUT}\n")
+    }
+    // Nothing there to write to: a file where the folder goes, or a folder where the file goes.
+    let blocked = path.join(dir.copy(), "blocked")
+    make_dir_all(blocked.copy())!
+    write_text(path.join(blocked.copy(), "data"), String("in the way"))!
+    check_bool(note_in(blocked.copy(), String("v1.0.0"), String(CUT)) == none, String("a world with no room for the file"))
+    check(text_of(path.join(blocked, "data")), String("in the way"))
+    let taken = path.join(dir, "taken")
+    make_dir_all(path.join(taken.copy(), WORLD_FILE))!
+    check_bool(note_in(taken, String("v1.0.0"), String(CUT)) == none, String("a world with a folder there"))
+}
+
+struct Site {
+    srv: Server
+    base: String
+    dir: String
+    target: String
+    archive_file: String
+    archive: List<u8>
+}
+
+struct Outcome {
+    said: List<String>
+    staged: String
+}
+
+impl Site {
+    // What an updater does for `msgs`, on the build `tag` with `base` that follows `channel`.
+    // `auto` is its `auto-update`.
+    fn ask(mut self, releases: List<String>, tag: str, commit: str, base: str, channel: str, msgs: List<UpdateMsg>, auto: str = "off", minecraft: str = "26.4.1") -> Outcome {
+        let exe = path.join(self.dir.copy(), if os() == "windows" { "calcite.exe" } else { "calcite" })
+        write_text(exe.copy(), String("OLD_PROGRAM"))!
+        var updater = Updater.start_with(UpdaterSetup {
+            manifest_url: "{self.base}api/releases.json",
+            release_base: "{self.base}releases/download",
+            exe_path: exe.copy(),
+            world_dir: path.join(self.dir.copy(), "world"),
+            backups_dir: path.join(self.dir.copy(), "backups"),
+            auto_update: String(auto),
+            initial_delay_ms: if auto == "off" { 60000 } else { 0 },
+            check_interval_ms: 60000,
+            current_version: String(minecraft),
+            current_commit: String(commit),
+            current_tag: String(tag),
+            current_base: String(base),
+            channel: String(channel),
+            settings_file: path.join(self.dir.copy(), "calcite.properties"),
+            target: self.target.copy(),
+        })
+        let manifest = manifest_of(releases)
+        var out = Outcome { said: List<String>(), staged: String() }
+        for msg in msgs { updater.send(msg.copy()) }
+        let started = unsafe { Instant.now() }
+        // An automatic check that finds nothing to do says nothing, so it's given a moment.
+        var asked = auto == "off"
+        while updater.busy() or not asked {
+            check_bool(unsafe { Instant.now() }.secs_since(started) < 60.0, String("the updater is busy for good"))
+            if let req = self.srv.next(25) {
+                if req.path == "/api/releases.json" {
+                    self.srv.respond(req, Response.json(manifest.copy()))
+                    asked = true
+                } else if req.path.ends_with("/SHA256SUMS") {
+                    self.srv.respond(req, Response.text("{hex(sha256(self.archive))}  {self.archive_file}\n"))
+                } else if req.path.ends_with("/{self.archive_file}") {
+                    self.srv.respond(req, Response.new(200, String("application/octet-stream"), self.archive.copy()))
+                } else {
+                    self.srv.respond(req, Response.text(String("not found"), 404))
+                }
+            }
+            while let ev = updater.next_event() {
+                match ev {
+                    UpdateEvent.Log(_, line) => out.said.push(line),
+                    UpdateEvent.ReadyHotRestart { tag: staged, commit: _, auto: _, client: _ } => out.staged = staged,
+                    _ => {},
+                }
+            }
+        }
+        updater.stop()
+        check(text_of(exe), String(if out.staged.is_empty() { "OLD_PROGRAM" } else { "NEW_PROGRAM" }))
+        return out
+    }
+}
+
+fn apply(tag: str, force: bool = false) -> List<UpdateMsg> {
+    return [UpdateMsg.ApplyUpdate { tag: String(tag), include_plugins: false, force: force }]
+}
+
+fn refused(out: Outcome, why: String) {
+    check(out.staged.copy(), String())
+    check(out.said.join("\n"), why)
+}
+
+fn check_updates(site: mut Site) {
+    let en = Locale.En
+    let nightly = "nightly-2026-12-26"
+    let one: List<String> = [release("1.0.0", "26.4.1", "one", CUT)]
+    let two: List<String> = [release("1.0.0", "26.4.1", "one", CUT), release("1.1.0", "26.4.1", "two", NEXT)]
+
+    // By default each stays with its own kind.
+    check(site.ask(one.copy(), "nightly-2026-12-24", "x", EARLY, "auto", apply("")).staged, String(nightly))
+    check(site.ask(two.copy(), "v1.0.0", "one", CUT, "auto", apply("")).staged, String("v1.1.0"))
+    refused(site.ask(one.copy(), "v1.0.0", "one", CUT, "auto", apply("")), updater_already_latest_build(en, String("26.4.1"), String("Calcite 1.0.0")))
+    // Before there's a release, a nightly does as ever, and one that follows releases waits.
+    check(site.ask(List<String>(), "nightly-2026-12-24", "x", EARLY, "auto", apply("")).staged, String(nightly))
+    refused(site.ask(List<String>(), "nightly-2026-12-24", "x", EARLY, "release", apply("")), updater_no_builds_for_mc(en, String("26.4.1")))
+
+    // From a nightly to releases: only one that has all the nightly has.
+    let later = updater_release_later(en, String(nightly), String("Calcite 1.0.0"))
+    refused(site.ask(one.copy(), nightly, "late", LATE, "release", apply("")), later.copy())
+    refused(site.ask(one.copy(), nightly, "late", LATE, "release", [UpdateMsg.CheckUpdate]), later.copy())
+    refused(site.ask(one.copy(), nightly, "late", LATE, "release", List<UpdateMsg>(), auto: "apply"), String())
+    refused(site.ask(one.copy(), nightly, "late", LATE, "release", List<UpdateMsg>(), auto: "check"), String())
+    check(site.ask(two.copy(), nightly, "late", LATE, "release", apply("")).staged, String("v1.1.0"))
+    check(site.ask(two.copy(), nightly, "late", LATE, "release", List<UpdateMsg>(), auto: "apply").staged, String("v1.1.0"))
+    check(site.ask(one.copy(), "nightly-2026-12-24", "x", EARLY, "release", apply("")).staged, String("v1.0.0"))
+    // The nightly made from the release's own commit is another build.
+    check(site.ask(one.copy(), "nightly-2026-12-25", "one", CUT, "release", apply("")).staged, String("v1.0.0"))
+    // And from a release to nightlies.
+    check(site.ask(one.copy(), "v1.0.0", "one", CUT, "nightly", apply("")).staged, String(nightly))
+
+    // One asked for by its version.
+    for word in ["1.0.0", "v1.0.0"] {
+        check(site.ask(one.copy(), "nightly-2026-12-24", "x", EARLY, "auto", apply(word)).staged, String("v1.0.0"))
+        refused(site.ask(one.copy(), nightly, "late", LATE, "auto", apply(word)), updater_release_older(en, String(nightly), String("Calcite 1.0.0"), String("update v1.0.0 --force")))
+        let forced = site.ask(one.copy(), nightly, "late", LATE, "auto", apply(word, force: true))
+        check(forced.staged.copy(), String("v1.0.0"))
+        check(forced.said[0].copy(), updater_going_back(en, String(nightly), String("Calcite 1.0.0")))
+    }
+    let older = site.ask(one.copy(), nightly, "late", LATE, "release", apply("", force: true))
+    check(older.staged.copy(), String("v1.0.0"))
+    check(older.said[0].copy(), updater_going_back(en, String(nightly), String("Calcite 1.0.0")))
+    refused(site.ask(two.copy(), "v1.1.0", "two", NEXT, "auto", apply("1.0.0")), updater_release_older(en, String("Calcite 1.1.0"), String("Calcite 1.0.0"), String("update v1.0.0 --force")))
+    // One that isn't listed may be for another Minecraft version.
+    for (tag, commit, base) in [(nightly, "late", LATE), ("v1.0.0", "one", CUT)] {
+        for force in [false, true] {
+            refused(site.ask(one.copy(), tag, commit, base, "auto", apply("2.0.0", force: force)), updater_release_unlisted(en, String("Calcite 2.0.0")))
+        }
+    }
+    // A dated nightly goes in as ever.
+    check(site.ask(one.copy(), "v1.0.0", "one", CUT, "auto", apply("nightly-2026-12-20")).staged, String("nightly-2026-12-20"))
+    refused(site.ask(one.copy(), nightly, "late", LATE, "auto", apply("newest")), updater_invalid_tag(en, String("newest")))
+
+    // Minecraft's versions aren't Calcite's.
+    for (word, newer) in [("26.4.1", false), ("26.4", false), ("v26.4.1", false), ("26.5", true), ("27.1.0", true)] {
+        refused(site.ask(one.copy(), nightly, "late", LATE, "auto", apply(word)), updater_minecraft_version(en, String(word).trim_prefix("v").copy(), newer))
+    }
+    let other: List<String> = [release("2.0.0", "26.5", "far", NEXT), release("0.9.0", "26.4", "past", EARLY)]
+    refused(site.ask(other.copy(), nightly, "late", LATE, "auto", apply("2.0.0")), updater_newer_mc(en, String("26.5"), String("Calcite 2.0.0")))
+    refused(site.ask(other.copy(), nightly, "late", LATE, "auto", apply("0.9.0")), updater_refuse_downgrade(en, String("26.4.1"), String("26.4")))
+    // A Minecraft version no release is for is still told of a newer one.
+    let alone = site.ask(other.copy(), nightly, "late", LATE, "release", [UpdateMsg.CheckUpdate])
+    check(alone.said.join("\n"), "{updater_no_builds_for_mc(en, String("26.4.1"))}\n{updater_newer_mc(en, String("26.5"), String("Calcite 2.0.0"))}")
+
+    // Switching says what follows from it, keeps the setting and installs nothing.
+    let file = path.join(site.dir.copy(), "calcite.properties")
+    write_text(file.copy(), String("a=1\nupdate-channel=auto\n"))!
+    refused(site.ask(one.copy(), nightly, "late", LATE, "auto", [UpdateMsg.Follow(String())]), updater_channel_now(en, false))
+    refused(site.ask(one.copy(), "v1.0.0", "one", CUT, "auto", [UpdateMsg.Follow(String())]), updater_channel_now(en, true))
+    check(text_of(file.copy()), String("a=1\nupdate-channel=auto\n"))
+    refused(site.ask(one.copy(), nightly, "late", LATE, "auto", [UpdateMsg.Follow(String("release"))]), "{updater_channel_set(en, true)}\n{later}")
+    check(text_of(file.copy()), String("a=1\nupdate-channel=release\n"))
+    let back = site.ask(one.copy(), "v1.0.0", "one", CUT, "auto", [UpdateMsg.Follow(String("nightly"))])
+    check("{back.said[0]} {back.said.len()} {back.said[1].contains(nightly)} [{back.staged}]", "{updater_channel_set(en, false)} 2 true []")
+    check(text_of(file.copy()), String("a=1\nupdate-channel=nightly\n"))
+    // It holds for what comes after even where it can't be saved.
+    remove_file(file.copy())!
+    make_dir_all(file.copy())!
+    var msgs: List<UpdateMsg> = [UpdateMsg.Follow(String("release"))]
+    msgs.extend(apply(""))
+    let unsaved = site.ask(two.copy(), nightly, "late", LATE, "auto", msgs)
+    check(unsaved.staged.copy(), String("v1.1.0"))
+    check_bool(unsaved.said[1].starts_with(updater_channel_unsaved(en, String("release"), String())), unsaved.said[1].copy())
+    check_bool(not is_file(file), String("the setting's file"))
+}
+
+pub fn main() {
+    check_names()
+    check_settings()
+    check_order()
+
+    let dir = path.join(temp_dir()!, "calcite-update-channel-{hex(random_bytes(6))}")
+    check_world(path.join(dir.copy(), "worlds"))
+    make_dir_all(path.join(dir.copy(), "server/world"))!
+    let target = current_target() ?? "{os()}-{arch()}"
+    let archive_file = archive_name(target.copy()) ?? panic("no release archive for {target}")
+    let archive = if archive_file.ends_with(".zip") {
+        var z = ZipWriter.new()
+        z.add(String("calcite/calcite.exe"), String("NEW_PROGRAM").to_bytes(), level: 1, mode: 0o755)
+        z.finish()
+    } else {
+        var t = TarWriter.new()
+        t.add(String("calcite/calcite"), String("NEW_PROGRAM").to_bytes(), mode: 0o755)
+        t.finish_gz(1)
+    }
+    var srv = Server.listen(0)!
+    srv.log = false
+    let base = srv.url()
+    var site = Site { srv: srv, base: base, dir: path.join(dir.copy(), "server"), target: target, archive_file: archive_file, archive: archive }
+    check_updates(mut site)
+    site.srv.shutdown(1000)
+    remove_dir_all(dir)!
+    println("ok")
+}

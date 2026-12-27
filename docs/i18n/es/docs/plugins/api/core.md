@@ -1,6 +1,6 @@
 ---
 title: Núcleo
-description: Funciones de calcite_v1 del grupo principal.
+description: Comprueba la versión y las funciones de la API de plugins, lee la entrada de una llamada, devuelve su salida y escribe en el registro del servidor.
 ---
 
 # Núcleo

@@ -1,6 +1,6 @@
 ---
 title: Permissions
-description: The calcite_v1 functions in the permission group.
+description: Register permission nodes with a default for each operator level, and check whether a player has one.
 ---
 
 # Permissions

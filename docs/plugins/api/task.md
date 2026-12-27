@@ -1,6 +1,6 @@
 ---
 title: Tasks
-description: The calcite_v1 functions in the task group.
+description: Run code later or on a timer, and cancel it.
 ---
 
 # Tasks

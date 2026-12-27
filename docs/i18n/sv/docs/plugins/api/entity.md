@@ -1,6 +1,6 @@
 ---
 title: Entiteter
-description: Funktionerna i calcite_v1 i gruppen entity.
+description: Spawna, flytta, skada, läk och ta bort entiteter, läs deras data och bestäm vart mobbar ska gå och vad de ska anfalla.
 ---
 
 # Entiteter

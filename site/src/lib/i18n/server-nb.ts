@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_NB: ServerDict = {
 	site: {
-		title: 'calcite · en Minecraft-server skrevet i Calx',
-		description: 'Kjør en server for Minecraft: Java Edition på Linux, macOS eller Windows. Sett opp en nightly-versjon og sammenlign verdensgenereringen med Pumpkin, vanilla, Paper og C2ME.',
+		title: 'Calcite: Minecraft Java-server med rask verdensgenerering',
+		description: 'En server for Minecraft: Java Edition på Windows, Linux og macOS. Sett den opp, og sammenlign verdensgenereringen med Pumpkin, vanilla, Paper og C2ME.',
 		lead: 'En server for Minecraft: Java Edition, skrevet fra bunnen av i Calx.',
 		suffix: ' · Minecraft-serveren calcite',
 		notMojang: 'Ikke et offisielt Minecraft-produkt. Ikke godkjent av eller tilknyttet Mojang eller Microsoft.',
 		skipToPage: 'Hopp til innholdet',
 		softwareSubCategory: 'Minecraft-server',
 		softwareRequirements: 'Minecraft for å koble til',
+	},
+	search: {
+		download: {
+			title: 'Last ned Calcite for Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite er en server for Minecraft: Java Edition {version}. Last den ned for Windows, Linux eller macOS, og se hvordan du setter den opp og hva den krever.',
+		},
+		reference: '{title} (API-referanse)',
+		guide: '{title} (plugin-guide)',
 	},
 	pages: {
 		benchmarks: {
@@ -22,7 +30,7 @@ export const SERVER_NB: ServerDict = {
 		},
 		download: {
 			title: 'Last ned',
-			description: 'Nightly-versjoner for Windows, Linux og macOS.',
+			description: 'Calcite for Windows, Linux og macOS.',
 		},
 		profile: {
 			title: 'Profiler',
@@ -90,7 +98,8 @@ export const SERVER_NB: ServerDict = {
 		whatWorksToday: 'Hva som virker i dag',
 		setup: 'Sett opp en server',
 		start: 'Installasjonsguide',
-		warning: 'Bare nightly-versjoner foreløpig. Ta sikkerhetskopi av verdenen før du åpner den.',
+		warning: 'Ta sikkerhetskopi av verdenen før du åpner den.',
+		activeServers: { words: { one: 'aktiv server', other: 'aktive servere' }, caption: 'Flest samtidig, hver dag' },
 		worlds: { title: 'Flytt en vanilla-verden', text: 'Bruk en kopi av verdensmappen. Datapackene, hvitelisten og server.properties virker som de er, uten konvertering.' },
 		cores: { title: 'Flere tråder', text: 'Verdensgenerering, lysberegning og lagring kjører på egne arbeidstråder. Det gjør også spawning, vekst og vær når spillerne er langt fra hverandre. Entitetene går på én tråd.' },
 		plugins: { title: 'Støtte for plugins', text: 'Calcite laster native Calx-plugins og WebAssembly-plugins, ikke Bukkit-plugins. Prøv en spillerkommando med en tilgangssjekk.' },
@@ -122,7 +131,7 @@ export const SERVER_NB: ServerDict = {
 			statLostLabel: 'Mest spilletid tapt',
 			statLostNote: 'mot {offRolled} når serveren lagrer slik vanilla gjør',
 			statDupLabel: 'Items tapt eller duplisert',
-			statDupNote: 'når serveren lagrer slik vanilla gjør, ble {offDuplicated} items duplisert',
+			statDupNote: 'når serveren lagrer slik vanilla gjør, ble {low} til {high} av {total} items duplisert',
 		},
 		performance: {
 			title: 'Verdensgenerering',
@@ -237,7 +246,7 @@ export const SERVER_NB: ServerDict = {
 			title: 'Lys',
 			p1: 'Riggen kjører lysmålingen sin på vanillas server og på Calcite, 15 ganger på hver etter oppvarming, med tre ulike arbeidslaster. Den sjekker at de to motorene gir hver blokk samme lysnivå, fra 0 til 15. Det gjorde de i hver eneste kjøring.',
 			p2Before: 'Hvordan riggen sjekker resten av vanilla, blokk for blokk og pakke for pakke, står i ',
-			p2Link: 'Verdener og vanilla',
+			p2Link: 'Flytt fra vanilla eller Paper',
 			p2After: '.',
 			p3: 'Lyset i en flat verden kommer fra himmelen, ett nivå om gangen, så det er lite arbeid uansett. Det er i terreng forskjellen viser seg.',
 			figTitle: 'Millisekunder for å beregne lys, median av 15',
@@ -292,7 +301,7 @@ export const SERVER_NB: ServerDict = {
 	},
 	download: {
 		title: 'Last ned',
-		devBefore: 'Nightly-versjon. Ta sikkerhetskopi av verdenen før du åpner den.',
+		devBefore: 'Ta sikkerhetskopi av verdenen før du åpner den.',
 		devLink: 'Hva som virker i dag',
 		licenseTitle: 'Lisens',
 		licenseLead: 'Calcite er åpen kildekode under MIT-lisensen. Alle kan kjøre eller tilby den, også kommersielle servere og hostingselskaper. Hvert arkiv inneholder LICENSE og NOTICE.',

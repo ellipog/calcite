@@ -1,6 +1,6 @@
 ---
 title: 設定
-description: calcite_v1 の config グループの関数。
+description: プラグインの config.toml を読み取り、ファイルがなければ既定値で作成します。
 ---
 
 # 設定

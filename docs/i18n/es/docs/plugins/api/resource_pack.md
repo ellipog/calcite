@@ -1,6 +1,6 @@
 ---
 title: Paquetes de recursos
-description: Funciones de calcite_v1 del grupo de paquetes de recursos.
+description: Publica paquetes de recursos desde un plugin y obtén la dirección de la que cada jugador los descarga.
 ---
 
 # Paquetes de recursos
@@ -25,7 +25,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | --- | --- | --- |
 | `name` | `str` | El nombre que el plugin da al paquete: de 1 a 64 caracteres entre `a` y `z`, `0` y `9`, `_`, `-` y `.`; si no, `bad_argument`. |
 | `source` | [`enum:PackSource`](types.md#packsource) | A partir de qué se crea. |
-| `data` | `bytes` | Para `file` y `folder`, la ruta en UTF-8 relativa a `plugins/<id>/files/`. Para `zip`, el zip. Para `entries`, el compuesto. |
+| `data` | `bytes` | Para `file` y `folder`, la ruta en UTF-8 relativa a `plugins/<id>/files/`. Para `bundle`, la relativa a `assets/`. Para `zip`, el zip. Para `entries`, el compuesto. |
 | `file_name` | `str` | El nombre con el que un navegador guarda el paquete, o vacío para `<name>.zip`. Los caracteres que no sean letras ASCII, dígitos, espacios ni `._-()+` pasan a ser `_`. |
 | `callback` | `u32` | El número de callback que recibe el `on_call` del plugin al terminar. `async_result` da entonces un compuesto NBT sin nombre: `ok` y `name`, y después `sha1` (String, hexadecimal en minúsculas), `size` (Long) y `path` (String, `/<sha1>.zip`), o `error`. |
 

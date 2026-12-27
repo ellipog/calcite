@@ -1,6 +1,7 @@
 import { DEFAULT_LOCALE, HTML_LANG, localePath, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { SITE } from '@/lib/site';
+import { versionPath, type VersionPage } from '@/lib/versions';
 
 export type Thing = Record<string, unknown>;
 
@@ -22,7 +23,8 @@ export function websiteLd(locale: Locale = DEFAULT_LOCALE): Thing {
 	};
 }
 
-export function softwareLd(locale: Locale = DEFAULT_LOCALE): Thing {
+/** Calcite itself, with the version when it's known. */
+export function softwareLd(locale: Locale = DEFAULT_LOCALE, version?: string): Thing {
 	const d = getServerDict(locale);
 	return {
 		'@type': 'SoftwareApplication',
@@ -33,7 +35,11 @@ export function softwareLd(locale: Locale = DEFAULT_LOCALE): Thing {
 		applicationCategory: 'GameApplication',
 		applicationSubCategory: d.site.softwareSubCategory,
 		softwareRequirements: d.site.softwareRequirements,
+		operatingSystem: 'Windows, Linux, macOS',
+		downloadUrl: abs(localePath(locale, '/download')),
+		...(version ? { softwareVersion: version } : {}),
 		isAccessibleForFree: true,
+		offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
 		license: `${SITE.blob}LICENSE`,
 		author: { '@id': id('studio') },
 		sameAs: [SITE.github],
@@ -42,6 +48,29 @@ export function softwareLd(locale: Locale = DEFAULT_LOCALE): Thing {
 
 export const WEBSITE: Thing = websiteLd('en');
 export const SOFTWARE: Thing = softwareLd('en');
+
+/** Calcite for one Minecraft version, from the newest stable release for it or, without one, the newest nightly. */
+export function versionLd({ page, title, description, locale }: { page: VersionPage; title: string; description: string; locale: Locale }): Thing {
+	const { version, nightly, stable } = page;
+	const build = stable[0] ?? nightly;
+	const { sameAs, license, isAccessibleForFree, offers, author, applicationCategory, operatingSystem } = softwareLd(locale);
+	return {
+		'@type': 'SoftwareApplication',
+		name: `Calcite (${title})`,
+		description,
+		url: abs(localePath(locale, versionPath(version))),
+		inLanguage: HTML_LANG[locale],
+		applicationCategory,
+		operatingSystem,
+		softwareRequirements: `Minecraft: Java Edition ${version}`,
+		...(build ? { softwareVersion: stable[0]?.version ?? build.tag, datePublished: build.nightly?.built || build.publishedAt, downloadUrl: build.htmlUrl } : {}),
+		isAccessibleForFree,
+		offers,
+		license,
+		author,
+		sameAs,
+	};
+}
 
 /** The trail from the home page to a page: each step's name and address. */
 export function trail(steps: [name: string, path: string][], locale: Locale = DEFAULT_LOCALE): Thing {

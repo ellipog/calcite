@@ -17,7 +17,7 @@ import java.uuid.{Uuid}
 import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
 import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
-    ABI_VERSION, AbiHandle, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
+    ABI_VERSION, AbiHandle, CAP_SESSION_OP, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
@@ -32,12 +32,13 @@ import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
-import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
+import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, command_of, default_allows, valid_node}
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
 import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, read_component}
 import plugin.virtual.{Draft, VirtualTable, object_handle, object_id, read_spec_with}
+import plugin.web.{Asked, Route, RouteTable, valid_page}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.link.{PlayerFileInput, PlayerFileTape}
@@ -616,6 +617,8 @@ pub struct Aside {
     events: List<(usize, List<EventField>)> = []
     // Its management RPC methods (CAL-2090).
     rpc: List<RpcMethod> = []
+    // The web pages it had routes for (CAL-2732).
+    routes: List<Route> = []
 }
 
 /// The services, behind `HostV1`.
@@ -633,8 +636,14 @@ pub struct ServiceHost {
     pub scheduler: Scheduler
     pub post: Post
     pub io: AsyncIo
+    /// The plugins' web pages (CAL-2732).
+    pub web: RouteTable = RouteTable {}
     /// Lines plugins logged: the plugin, the level and the line.
     pub logs: List<(String, u32, String)>
+    /// The permissions providers whose yes to a command didn't count, each with that command's node, and those
+    /// the log was told of (D2683).
+    pub in_vain: List<(String, String)> = []
+    told_in_vain: Set<String> = Set<String>()
     /// Commands plugins asked to run as the console, run at the barrier.
     pub console: List<String>
     pub broadcasts: List<Broadcast> = []
@@ -952,6 +961,21 @@ impl ServiceHost {
         return problem ?? loaded
     }
 
+    /// Whether the yes of `plugin`, the permissions provider, to `node` counts for the player whose handle is
+    /// `player` (D2683). The log says once of each plugin that one didn't.
+    pub fn takes_yes(mut self, plugin: String, player: u64, node: String) -> bool {
+        if not self.permissions.is_kept(node) { return true }
+        if let p = self.plugins.find(plugin) {
+            if p.granted & (1u64 << CAP_SESSION_OP) != 0 { return true }
+        }
+        // An operator of the command's level has it all the same.
+        if not self.told_in_vain.contains(plugin) and self.permissions.above(node, self.world.op_level(player)) {
+            self.told_in_vain.insert(plugin.copy())
+            self.in_vain.push((plugin.copy(), command_of(node)))
+        }
+        return false
+    }
+
     // An old invocation must never acquire a replacement plugin's grants or publish its exports.
     fn invalidate_calls(mut self, id: String) {
         var slots = List<u32>()
@@ -990,6 +1014,7 @@ impl ServiceHost {
         }
         self.io.drop_plugin(id)
         self.folders.drop_plugin(id)
+        _ = self.web.take(id)
         self.randoms.forget(id)
         self.drop_events(id)
         self.virtuals.drop_plugin(id)
@@ -1090,6 +1115,7 @@ impl ServiceHost {
         }
         aside.looked = self.take_lookups(id)
         aside.rpc = self.rpc.of(id)
+        aside.routes = self.web.take(id)
         // Its events stay found by their IDs, but the new version defines them again.
         for k in 0..self.events.len() {
             if self.events[k].owner == id and self.events[k].live {
@@ -1134,6 +1160,7 @@ impl ServiceHost {
         self.randoms.restore_plugin(id.copy(), aside.randoms)
         self.store.put_back(id, aside.store)
         self.virtuals.put_back(id)
+        self.web.put_back(id, aside.routes)
         let old = self.swapping.remove(id.copy()) ?? List<Service>()
         if let p = mut self.plugins.find(id) {
             if let c = aside.config { p.config = c.copy() }
@@ -2776,6 +2803,15 @@ impl HostV1 for ServiceHost {
         return STATUS_OK
     }
 
+    fn web_route(mut self, ctx: CtxToken, path: String, address: String) -> i32 {
+        return match self.web.set(self.plugin_of(ctx), path, address) {
+            Asked.Done => STATUS_OK,
+            Asked.Bad => STATUS_BAD_ARGUMENT,
+            Asked.Taken => STATUS_CONFLICT,
+            Asked.Full => STATUS_BUDGET_EXCEEDED,
+        }
+    }
+
     fn async_sql(mut self, ctx: CtxToken, sql: String, params: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
         let plugin = self.plugin_of(ctx)
         var q = self.queue_for(ctx)
@@ -2836,6 +2872,15 @@ impl ServiceHost {
     pub fn pack_url(self, ctx: CtxToken, name: String, host: String, port: u16, proxied: bool) -> String ! i32 {
         let pack = self.io.packs.find(self.plugin_of(ctx), name) else fail STATUS_NOT_FOUND
         let url = pack_address(self.io.packs.base, host, port, proxied, pack.sha1) else fail STATUS_DENIED
+        return url
+    }
+
+    /// `web_url`: where the browser of a player whose client connected to `host` and `port`, behind
+    /// a proxy or not, finds the calling plugin's `page`, or the status that says why not.
+    pub fn page_url(self, ctx: CtxToken, page: String, host: String, port: u16, proxied: bool) -> String ! i32 {
+        if not valid_page(page) { fail STATUS_BAD_ARGUMENT }
+        if not self.web.has(self.plugin_of(ctx), page) { fail STATUS_NOT_FOUND }
+        let url = self.web.url(page, host, port, proxied) else fail STATUS_DENIED
         return url
     }
 

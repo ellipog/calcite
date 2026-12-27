@@ -12,7 +12,9 @@
 /// rescue journal itself can't be written (CAL-2891, D2576). And of those past the limit of the journal's
 /// and of the memory's: they're kept compressed and get to the provider by themselves, or by way of a
 /// stop, till there's no room for that either (CAL-3076). And a player who's back while the saver is in the
-/// provider's calls doesn't wait for it (CAL-2894).
+/// provider's calls doesn't wait for it (CAL-2894). Then a provider that fails for good, or never comes back
+/// from a call: everything else is saved as before, it's asked nothing more, what's saved of its world is in
+/// the journal and read from there, and the next start gives it all of that (CAL-2892).
 module test.storage_refused
 
 import java.uuid.{Uuid}
@@ -22,13 +24,17 @@ import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.chunk_jobs.{Ask, ChunkContext, ChunkGate, HandedChunk, Whole}
-import server.entity_io.{Ask as EntityAsk, EntityGate}
+import server.chunk_jobs.{Ask, ChunkContext, ChunkGate, ChunkJobs, HandedChunk, Whole}
+import server.entity_io.{Ask as EntityAsk, EntityGate, EntityJobs}
 import server.i18n.{Locale, StoreEvent}
 import server.log.{Entry, Look}
 import server.saving.{SAVER_FLUSH_TRIM_INTERVAL_NANOS, SAVER_IDLE_NANOS, SETTLE_NANOS, Save, Saving, StoreReaders}
-import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, remove_file, rename, temp_dir, walk, write}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write, write_parts}
+import std.hash.{sha256}
 import std.net.{Net}
+import std.path
 import std.thread
 import std.time.{Instant, Timestamp}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
@@ -38,18 +44,19 @@ import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Contents, Known, PACKED_LIMIT, Room}
-import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, read_journal, recover_shared, recover_through}
+import storage.rescue.{Header, Journal, JournalSetup, LiveJournal, LiveProviderJournal, ProviderMutation, Record, Recovery, RecoveryStores, StoreFor, dimension_of, end_past, file_start, forget_ended, frame, journal_files, mark_past, read_journal, recover_shared, recover_through, shared_provider_record, spatial_key}
 import storage.section_delta.{SectionEntry, SectionResult, SectionState, wire_section_revision}
-import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
-import storage.store.{JournalRevision, JournalWrite, NO_ROOM, Prepared, ProviderCheckpoint, RevisionRead, RevisionWrite, revision_step}
+import storage.store.{CALL_BOUND_NS, Checkpointed, DimensionStores, InstanceFactory, InstanceRead, JournalReplay, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners, WorldId}
+import storage.store.{Given, JournalRevision, JournalWrite, NO_ROOM, Prepared, ProviderCheckpoint, ProviderRevision, RevisionRead, RevisionWrite, revision_step}
 import storage.unsynced.{Unsynced}
 import storage.world.{gzipped}
+import test.support.kept_file.{Kept, keep_in_place, let_go}
 import test.support.whole_journal.{WholeJournal}
 import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
 
-const DIMENSION: str = "minecraft:overworld"
-const PLAYER: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+pub const DIMENSION: str = "minecraft:overworld"
+pub const PLAYER: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
 
 // How long after a refusal the provider is asked again, short of the second it is in play.
 const RETRY: u64 = 2000000
@@ -98,7 +105,8 @@ struct Disk {
     flushed_sections: Map<i64, SectionState> = Map<i64, SectionState>()
     // `save`, `read`, `flush` and `presence`, or `save 9` for the record at x = 9 alone. With
     // `corrupt 9` what it has at x = 9 doesn't read, and with `changes 9` it wants the chunk there
-    // whole.
+    // whole. With `breaks 9` a save it refuses at x = 9 leaves the record so that it doesn't read, and
+    // with `swaps 9` something else changes it then.
     refuses: List<String> = List<String>()
     // The next saves it takes though it says it doesn't.
     lies: u32 = 0
@@ -107,9 +115,13 @@ struct Disk {
     fault_times: u32 = 1
     // How long each call takes.
     slow_ns: u64 = 0
+    // The call that doesn't come back till it's let go of.
+    hangs: String? = none
     // Whether an instance that faults takes with it what no flush had.
     forgets: bool = false
     calls: List<String> = List<String>()
+    // The records whose saves it refused so far.
+    refused: Set<(u8, i64)> = Set<(u8, i64)>()
 }
 
 /// A provider's disk, which outlives its instances, for the test and the store's thread by turns.
@@ -139,6 +151,15 @@ impl Provider {
         var (disk, put) = self.take()
         disk.refuses = what.copy()
         put.send(disk)
+    }
+
+    // Whether the call `whole` hangs. It's asked at each call, so it doesn't copy the disk.
+    fn hangs(self, whole: String) -> bool {
+        let (disk, back) = self.take()
+        var put = back
+        let found = disk.hangs == some(whole.copy())
+        put.send(disk)
+        return found
     }
 
     fn corrupt(self, x: i32) -> bool {
@@ -175,7 +196,19 @@ impl Provider {
         put.send(disk)
     }
 
-    fn lie(self, times: u32) {
+    // What a save it refused at `x` does to the record.
+    fn after_refusal(self, x: i32) {
+        let (disk, back) = self.take()
+        let swaps = disk.refuses.contains("swaps {x}")
+        let breaks = disk.refuses.contains("breaks {x}")
+        var put = back
+        put.send(disk)
+        if swaps { self.change(x, "another") }
+        if breaks { self.refuse_all(["corrupt {x}"]) }
+    }
+
+    /// Has it say of the next `times` saves that it doesn't take them, though it does.
+    pub fn lie(self, times: u32) {
         var (disk, put) = self.take()
         disk.lies = times
         put.send(disk)
@@ -188,6 +221,28 @@ impl Provider {
         put.send(disk)
     }
 
+    // The call `what`, as `Disk.refuses` names it, doesn't come back till `let_go`.
+    fn hang(self, what: String) {
+        var (disk, put) = self.take()
+        disk.hangs = some(what.copy())
+        put.send(disk)
+    }
+
+    fn let_go(self) {
+        var (disk, put) = self.take()
+        disk.hangs = none
+        put.send(disk)
+    }
+
+    // Waits till one of its calls is `what`.
+    fn asked_for(self, what: str) {
+        let began = unsafe { Instant.now() }
+        while not self.copy_disk().calls.contains(String(what)) {
+            check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "the provider was never asked to {what}")
+            unsafe { thread.sleep(500000) }
+        }
+    }
+
     /// What it was asked since this was last called.
     pub fn calls(self) -> List<String> {
         var (disk, put) = self.take()
@@ -195,6 +250,15 @@ impl Provider {
         disk.calls = List<String>()
         put.send(disk)
         return calls
+    }
+
+    /// How many different records' saves it refused so far.
+    pub fn records_refused(self) -> usize {
+        let (disk, back) = self.take()
+        let count = disk.refused.len()
+        var put = back
+        put.send(disk)
+        return count
     }
 
     /// The NBT it has of the record at `x`, 0, none where it has none.
@@ -241,10 +305,18 @@ impl Provider {
     }
 
     // Something other than the server changes the entity chunk at `x`.
-    fn change(self, x: i32, name: str) {
+    pub fn change(self, x: i32, name: str) {
         var (disk, put) = self.take()
         disk.nbt.insert(key_of(RecordKind.Entities, at(x)), ([99u8; 16], some(nbt_of(at(x), String(name)))))
         put.send(disk)
+    }
+
+    /// Another provider with what this one has now, that refuses the same.
+    pub fn copied(self) -> Provider {
+        let other = Provider.new()
+        var (_, put) = other.take()
+        put.send(self.copy_disk())
+        return other
     }
 
     /// The provider after a crash of its machine: only what it flushed.
@@ -298,6 +370,9 @@ struct MemoryInstance {
     by_section: bool = false
     // Whether it takes a chunk's sections as bytes alone.
     raw: bool = true
+    batch_revisions: bool = false
+    // Whether it's a recovery's, whose store flushes it as it closes whatever it came to.
+    recovers: bool = false
     fault: String? = none
     read: Known? = none
 }
@@ -305,6 +380,7 @@ struct MemoryInstance {
 impl MemoryInstance {
     // Notes the call `what`, of the record at `x` where it's of one: why it's refused, if it is.
     fn asked(mut self, what: str, x: i32?) -> String? {
+        if self.recovers and what == "flush" and self.fault != none { return self.fault.copy() }
         check(self.fault == none, "a faulted instance was asked to {what}")
         var (disk, put) = self.provider.take()
         let whole = if let i = x { "{what} {i}" } else { String(what) }
@@ -322,6 +398,7 @@ impl MemoryInstance {
         let wait = disk.slow_ns
         put.send(disk)
         if wait > 0 { unsafe { thread.sleep(wait) } }
+        while self.provider.hangs(whole) { unsafe { thread.sleep(1000000) } }
         if let why = self.fault { return some(why.copy()) }
         return if refused { some(String("the provider is busy")) } else { none }
     }
@@ -380,10 +457,34 @@ impl StorageInstance for MemoryInstance {
         return self.write_revision_checked(mutation).problem()
     }
 
+    fn batches_revisions(self) -> bool { return self.batch_revisions }
+
+    fn write_revisions_checked(mut self, mutations: List<JournalWrite>) -> List<RevisionWrite> {
+        var (disk, put) = self.provider.take()
+        disk.calls.push("batch {mutations.len()}")
+        put.send(disk)
+        var out = List<RevisionWrite>()
+        out.reserve(mutations.len())
+        for i in 0..mutations.len() {
+            if self.fault != none {
+                out.push(RevisionWrite.Failed(self.fault!.copy()))
+            } else {
+                out.push(self.write_revision_checked(mutations[i]))
+            }
+        }
+        return out
+    }
+
     fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
-        if let why = self.asked("save", some(mutation.pos.x)) { return RevisionWrite.Failed(why) }
+        let why = self.asked("save", some(mutation.pos.x))
         var (disk, put) = self.provider.take()
         let key = key_of(mutation.kind, mutation.pos)
+        if let said = why {
+            disk.refused.insert(key)
+            put.send(disk)
+            self.provider.after_refusal(mutation.pos.x)
+            return RevisionWrite.Failed(said)
+        }
         var result = RevisionWrite.Accepted
         if let entry = mutation.section_entry()! {
             check(self.raw or mutation.sections != none, "a provider that doesn't take bytes alone was given them")
@@ -460,11 +561,12 @@ pub struct MemoryFactory {
     pub provider: Provider
     pub by_section: bool
     pub raw: bool = true
+    pub batch_revisions: bool = false
 }
 
 impl InstanceFactory for MemoryFactory {
     fn make(mut self) -> dyn StorageInstance {
-        return MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, raw: self.raw }
+        return MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, raw: self.raw, batch_revisions: self.batch_revisions }
     }
 }
 
@@ -487,7 +589,7 @@ impl RecoveryStores for MemoryStores {
     fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String {
         if folder.contains("the_nether") { return StoreFor.Anvil }
         if self.opened == none {
-            self.opened = some(try self.owners.open_instance(StoreId { world: self.named.copy(), dimension: dimension_of(folder) }, MemoryInstance { provider: self.provider.copy(), by_section: self.by_section }))
+            self.opened = some(try self.owners.open_instance(StoreId { world: self.named.copy(), dimension: dimension_of(folder) }, MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, recovers: true }))
         }
         let stores = mut self.opened else fail "no store"
         let store = stores.take(kind) else fail "the {kind.folder()} store was taken already"
@@ -530,7 +632,7 @@ pub struct World {
 
 /// Opens one in a new world, its journal of `most` bytes before it's too big. With `whole` the journal
 /// keeps what a flush covers.
-pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false, packed: u64 = PACKED_LIMIT) -> World {
+pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false, packed: u64 = PACKED_LIMIT, batch_revisions: bool = false) -> World {
     let case = "{dir}/{name}"
     new_world(case)
     let folder = "{case}/world"
@@ -544,7 +646,7 @@ pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u6
     let provider = Provider.new()
     var owners = StoreOwners.new()
     owners.set_retries_for_test(limit, retry, packed)
-    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw }
+    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw, batch_revisions: batch_revisions }
     var stores = if whole {
         owners.open_pinned(folder, pin.world, id.dimension, factory, WholeJournal { of: journal.copy() })!
     } else {
@@ -574,6 +676,13 @@ impl World {
     /// Waits till the store has logged each of `want` since it opened, in their order.
     pub fn told(mut self, want: List<str>, what: str) { told(mut self.entities, want, what, mut self.lines) }
 
+    /// What the store has logged since it opened, a word for each line.
+    pub fn said(mut self) -> List<String> {
+        let more = self.entities.untold()
+        self.lines.extend(more)
+        return events(self.lines)
+    }
+
     /// Saves it, where the provider's instance may end meanwhile: why it failed.
     pub fn save_failed(mut self, x: i32, name: String) -> String? {
         let given = self.entities.write([(at(x), some(record(at(x), name)))], 1, mut self.lines)
@@ -599,8 +708,8 @@ impl World {
         return all
     }
 
-    // The next start: what a crash recovery comes to.
-    fn start(self, stamp: str, lines: mut List<Entry>) -> Recovery { return next_start(self.case, self.id.world, self.provider, self.by_section, stamp, mut lines) }
+    /// The next start: what a crash recovery comes to.
+    pub fn start(self, stamp: str, lines: mut List<Entry>) -> Recovery { return next_start(self.case, self.id.world, self.provider, self.by_section, stamp, mut lines) }
 }
 
 /// The next start of the world in `case`, `world` by its ID: what a crash recovery comes to.
@@ -610,7 +719,7 @@ pub fn next_start(case: String, world: String, provider: Provider, by_section: b
 }
 
 // The store's lines of what a provider refused, by a word for each.
-fn events(lines: List<Entry>) -> List<String> {
+pub fn events(lines: List<Entry>) -> List<String> {
     var out = List<String>()
     for e in lines {
         if let Look.Store(line) = e.look {
@@ -623,6 +732,8 @@ fn events(lines: List<Entry>) -> List<String> {
                 StoreEvent.RecordForeign(x, _) => out.push("foreign {x}"),
                 StoreEvent.SavesLost(n) => out.push("lost {n}"),
                 StoreEvent.JournalStays => out.push(String("stays")),
+                StoreEvent.ProviderEnded(_) => out.push(String("ended")),
+                StoreEvent.LiveLate(_, _) => out.push(String("late")),
                 _ => out.push("{line.event}"),
             }
         }
@@ -767,6 +878,53 @@ fn refused_flushes(dir: String) {
     check(w.close() == none, "the store didn't close")
 }
 
+// A refused flush must not be skipped on a subsequent flush with no new writes in between, while a
+// clean back-to-back flush with no intervening writes is skipped.
+fn refused_flush_is_not_skipped(dir: String) {
+    // The store's own next try is a minute off, so each flush here is one the test asked for.
+    var w = open_world(dir, "refused-flush-retry", retry: 60000000000)
+    w.save(1, "taken")
+    w.provider.refuse(["flush"])
+    _ = w.provider.calls()
+    check(w.entities.sync() != none, "a refused flush says it's done")
+    check(w.provider.calls() == calls_of(["flush"]), "the first refused flush didn't reach the provider")
+    check(w.entities.sync() != none, "a second flush after a refused one was skipped")
+    check(w.provider.calls() == calls_of(["flush"]), "the second flush after a refused one didn't reach the provider")
+    w.provider.refuse([])
+    _ = w.provider.calls()
+    check(w.entities.sync() == none, "a flush once the provider accepts again failed")
+    check(w.provider.calls().contains("flush"), "the retry flush didn't reach the provider")
+    _ = w.provider.calls()
+    check(w.entities.sync() == none, "a back-to-back clean flush failed")
+    check(w.provider.calls().is_empty(), "a back-to-back clean flush with no writes hit the provider")
+    check(w.close() == none, "the store didn't close")
+}
+
+// A flush the journal couldn't let go of its saves after, as its last write had failed: the next one lets
+// go of them, though the provider has nothing new and isn't asked.
+fn flushed_with_a_broken_journal(dir: String) {
+    var w = open_world(dir, "flush-broken-journal")
+    w.save(1, "taken")
+    var direct = w.journal!.copy()
+    let other = ProviderRevision { base: none, next: wire_section_revision(1) }
+    direct.fail_syncs(1)
+    check(
+        match direct.sync_mutation(w.id, RecordKind.Entities, at(9), some(nbt_of(at(9), "other")), other) {
+            ok(_) => false,
+            err(_) => true,
+        },
+        "the journal took a save it was to refuse"
+    )
+    check(w.entities.sync() == none, "a flush with a broken journal failed")
+    check(w.source.snapshot(w.id)!.len() == 1, "a broken journal let go of a save")
+    _ = direct.sync_mutation(w.id, RecordKind.Entities, at(9), some(nbt_of(at(9), "other")), other)!
+    _ = w.provider.calls()
+    check(w.entities.sync() == none, "a flush after it failed")
+    check(w.provider.calls().is_empty(), "the provider was asked to flush nothing")
+    check(w.source.snapshot(w.id)!.is_empty(), "the journal keeps what was flushed: {w.source.snapshot(w.id)!.len()}")
+    check(w.close() == none, "the store didn't close")
+}
+
 /// A chunk with those sections, each full of one byte.
 pub fn sections_with(values: List<(u32, u8)>) -> SectionState {
     var state = SectionState()
@@ -877,13 +1035,23 @@ fn journal_checks_the_bytes(dir: String) {
         ("a change said to be a first save", none, change.encode()!),
         ("the bytes of another save", some(other), change.encode()!),
     ]
+    let good3 = sections_with([(0, 3u8), (1, 4u8)]).encode_snapshot()!
     for (what, entry, bytes) in bad {
-        let taken = match journal.sync_sections_encoded_batch(id, [(at(1), none, good.copy()), (at(2), entry.copy(), bytes.copy())]) {
+        var batch: List<(ChunkPos, SectionEntry?, List<u8>)> = [
+            (at(1), none, good.copy()),
+            (at(2), entry.copy(), bytes.copy()),
+            (at(3), none, good3.copy()),
+        ]
+        let taken = match journal.sync_sections_encoded_batch_or_restore(id, mut batch) {
             ok(_) => true,
             err(_) => false,
         }
         check(not taken, "the journal took bytes that are {what}")
         check(source.snapshot(id)!.is_empty(), "a batch with bytes that are {what} is in the journal")
+        check(
+            batch.len() == 3 and batch[0].0 == at(1) and batch[0].2 == good and batch[1].0 == at(2) and batch[1].2 == bytes and batch[2].0 == at(3) and batch[2].2 == good3,
+            "a failed batch ({what}) didn't leave every item intact in order"
+        )
     }
     let writes = journal.sync_sections_encoded_batch(id, [(at(1), none, good.copy()), (at(2), some(change.copy()), change.encode()!)])!
     check(writes.len() == 2 and writes[0].pos == at(1) and writes[1].pos == at(2) and writes[1].provider!.next == wire_section_revision(2), "the journal gave back other saves")
@@ -1138,8 +1306,7 @@ fn lost_at_the_stop(dir: String) {
 }
 
 // A store whose own journal can't be written keeps its saves in memory, reads them from there, and
-// gives its provider none of them. Once it can they go in it and to the provider by themselves, and
-// one that can't to the last says what is lost (CAL-2891).
+// gives its provider none of them. Once it can they go in it and to the provider by themselves (CAL-2891).
 fn waits_for_its_journal(dir: String) {
     var w = open_world(dir, "own-journal", whole: true)
     w.save(1, "first")
@@ -1158,16 +1325,9 @@ fn waits_for_its_journal(dir: String) {
     w.save(1, "fourth")
     check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "fourth")), "saves don't go on")
     check(w.close() == none, "the store didn't close")
-
-    var lost = open_world(dir, "own-journal-lost")
-    lost.save(1, "first")
-    lost.journal!.fail_syncs(ALWAYS)
-    lost.save(1, "second")
-    check(lost.close() != none, "a stop that loses a save says it's done")
-    lost.told(["in memory", "lost 1"], "a stop that loses a save")
 }
 
-// Chunks by section, one of them saved for the first time, which goes to the journal as bytes: they
+// Chunks by section, all but one of them saved for the first time, which go to the journal as bytes: they
 // wait in memory just the same, and go to the provider once the journal has them.
 fn sections_wait_for_the_journal(dir: String) {
     var w = open_world(dir, "own-journal-sections", by_section: true, whole: true)
@@ -1178,15 +1338,19 @@ fn sections_wait_for_the_journal(dir: String) {
     w.journal!.fail_syncs(ALWAYS)
     let second = sections_with([(0, 2u8), (1, 1u8)])
     let new = sections_with([(0, 3u8), (5, 9u8)])
-    let both: List<(ChunkPos, List<u8>?)> = [(at(1), some(second.encode_snapshot()!)), (at(2), some(new.encode_snapshot()!))]
-    check(chunks.write(both, 1, mut lines).all_written(), "chunks the journal can't have failed: {lines}")
+    let newer = sections_with([(0, 6u8), (7, 5u8)])
+    let newest = sections_with([(3, 8u8)])
+    let batch: List<(ChunkPos, List<u8>?)> = [(at(3), some(newer.encode_snapshot()!)), (at(1), some(second.encode_snapshot()!)), (at(2), some(new.encode_snapshot()!)), (at(4), some(newest.encode_snapshot()!))]
+    check(chunks.write(batch, 1, mut lines).all_written(), "chunks the journal can't have failed: {lines}")
     told(mut chunks, ["in memory"], "a journal that can't be written", mut lines)
     check(w.provider.sections_of(1)!.sections == first.sections and w.provider.sections_of(2) == none, "a chunk went to the provider ahead of the journal")
     w.journal!.fail_syncs(0)
     told(mut chunks, ["in memory", "taken"], "a journal that can be written again", mut lines)
     holds_chunk(w.provider, 1, second, "the provider")
     holds_chunk(w.provider, 2, new, "the provider")
-    check(w.source.snapshot(w.id)!.len() == 3, "the journal has {w.source.snapshot(w.id)!.len()} saves of the three")
+    holds_chunk(w.provider, 3, newer, "the provider")
+    holds_chunk(w.provider, 4, newest, "the provider")
+    check(w.source.snapshot(w.id)!.len() == 5, "the journal has {w.source.snapshot(w.id)!.len()} saves of the five")
     check(chunks.close() == none and w.close() == none, "the store didn't close")
 }
 
@@ -1373,8 +1537,8 @@ fn chunk_changed_by_another(dir: String) {
     }
 }
 
-// An instance that comes up with nothing in the place of one that faulted ends the store, rather
-// than have every chunk made anew over what may only be missing.
+// An instance that comes up with nothing in the place of one that faulted isn't used, rather than have
+// every chunk made anew over what may only be missing.
 fn replaced_by_an_empty_one(dir: String) {
     var w = open_world(dir, "emptied")
     w.provider.change(1, "from before")
@@ -1382,7 +1546,12 @@ fn replaced_by_an_empty_one(dir: String) {
     w.provider.empty()
     w.provider.fault("read 50")
     _ = w.entities.read_revision(at(50), mut w.lines)
-    check(not w.entities.write([(at(2), some(record(at(2), "beside")))], 1, mut w.lines).all_written(), "a store goes on without the records it had: {w.lines}")
+    // What a new save of this one would build on isn't known, so the journal can't have it.
+    w.save(2, "beside")
+    w.told(["ended", "in memory"], "one without the records it had")
+    w.reads(2, "beside", "one without the records it had")
+    w.reads(1, "ours", "one without the records it had")
+    check(w.entities.faulted() != none, "a store whose provider ended doesn't say so")
     match w.entities.read_revision(at(1), mut w.lines) {
         RevisionRead.Failed(_, _) => {},
         other => panic("storage_refused: a record that's gone reads as {other}"),
@@ -1391,8 +1560,8 @@ fn replaced_by_an_empty_one(dir: String) {
     check(w.close() != none, "a store that ended says it's done")
 }
 
-// An instance that faulted with its files, and nobody knows what the disk has of them: the store ends
-// and the journal keeps what no flush had, for the next start (CAL-2951).
+// An instance that faulted with its files, and nobody knows what the disk has of them: it isn't replaced,
+// and the journal keeps what no flush had, for the next start (CAL-2951), with what's saved after.
 fn replaced_with_no_word_of_its_files(dir: String) {
     var w = open_world(dir, "no-word")
     w.save(1, "ours")
@@ -1400,7 +1569,11 @@ fn replaced_with_no_word_of_its_files(dir: String) {
     w.provider.fault("read 50")
     _ = w.entities.read_revision(at(50), mut w.lines)
     check(w.entities.sync() != none, "a flush counts though nobody knows what the disk has")
-    check(not w.entities.write([(at(2), some(record(at(2), "after")))], 1, mut w.lines).all_written(), "a store goes on though nobody knows what the disk has: {w.lines}")
+    _ = w.provider.calls()
+    w.save(1, "after")
+    w.save(2, "lost")
+    w.told(["ended", "in memory"], "one nobody knows the disk of")
+    check(w.provider.calls().is_empty(), "a provider that ended is asked again")
     check(w.close() != none, "a store that ended says it's done")
     w.provider = w.provider.after_a_crash()
     check(w.provider.has(RecordKind.Entities, 1) == none, "the save was on the disk")
@@ -1413,7 +1586,150 @@ fn replaced_with_no_word_of_its_files(dir: String) {
         Recovery.Done(_) => {},
         other => panic("storage_refused: the start after it came to {other}: {lines}"),
     }
-    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "ours")), "the journal let go of a save that wasn't on the disk")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "after")), "the journal let go of a save that wasn't on the disk")
+}
+
+// Once the provider has ended nothing tries again by itself, so what the store's own journal couldn't have
+// goes in it with the next save, also the first save of a chunk that the provider said has no record. And a
+// chunk's sections go on from the last ones known.
+fn journal_back_after_the_end(dir: String) {
+    var w = open_world(dir, "ended-journal", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    save_chunk(mut chunks, 1, 1, mut w.lines)
+    check(chunks.presence(at(0), mut w.lines)[0] == 0b10, "the provider doesn't say which chunk it has")
+    for x in 1i32..4 { w.save(x, "first") }
+    w.provider.refuse(["unsynced"])
+    w.provider.fault("read 50")
+    _ = w.entities.read_revision(at(50), mut w.lines)
+    w.journal!.fail_syncs(ALWAYS)
+    w.save(1, "second")
+    save_chunk(mut chunks, 4, 4, mut w.lines)
+    w.told(["ended", "in memory"], "a journal that can't be written after the end")
+    w.journal!.fail_syncs(0)
+    w.save(2, "second")
+    save_chunk(mut chunks, 1, 2, mut w.lines)
+    save_chunk(mut chunks, 1, 3, mut w.lines)
+    // Only the last of a store's kinds to close asks for the rest.
+    _ = chunks.close()
+    check(w.close() != none, "a store that ended says it's done")
+    let copied = "{w.case}-ended"
+    copy_dir_all(w.case.copy(), copied.copy())!
+    w.case = copied
+    w.provider = w.provider.after_a_crash()
+    var lines = List<Entry>()
+    match w.start("02-40-00", mut lines) {
+        Recovery.Done(_) => {},
+        other => panic("storage_refused: the start after it came to {other}: {lines}"),
+    }
+    for (x, name) in [(1i32, "second"), (2, "second"), (3, "first")] { check(w.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the start after it lost {x}") }
+    let has = w.provider.sections_of(1)!
+    check(has.sections == sections_with([(0, 3u8)]).sections, "the start after it lost a chunk's sections: {has}")
+    check(w.provider.sections_of(4) != none, "the start after it lost a new chunk")
+}
+
+// A store's own journal that takes a while to sync, or can't be read, as often as told.
+struct RoughJournal {
+    of: LiveProviderJournal
+    // How many nanoseconds the next sync takes, and how many reads fail.
+    plan: Shared<Receiver<(u64, u32)>>
+}
+
+impl RoughJournal {
+    fn next(self, to: (u64, u32)?, reads: bool) -> bool {
+        var from = self.plan.value.share()
+        var put = from.sender()
+        let (slow, unread) = from.wait()!
+        if let given = to {
+            put.send(given)
+            return false
+        }
+        if reads {
+            put.send((slow, unread.saturating_sub(1)))
+            return unread > 0
+        }
+        put.send((0, unread))
+        if slow > 0 { unsafe { thread.sleep(slow) } }
+        return false
+    }
+}
+
+impl JournalReplay for RoughJournal {
+    fn takes_mutations(self) -> bool { return true }
+
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String {
+        if self.next(none, true) { fail "no file can be opened" }
+        return try self.of.snapshot(id)
+    }
+
+    fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
+        _ = self.next(none, false)
+        return try self.of.sync_mutation(id, kind, pos, nbt, revision)
+    }
+
+    fn flushed(mut self, held: List<(RecordKind, ChunkPos)>) -> bool { return self.of.flushed(held) }
+}
+
+// The provider has ended. The journal couldn't be read then, so saves wait in memory till it can. Later a save
+// takes longer than a call may, as on a slow disk, and the provider still isn't opened again, nor said to
+// have ended twice. The next start gives it all of them. With `stops` the store stops before it has read
+// the journal again, so it does as it stops.
+fn slow_and_unread_after_the_end(dir: String, stops: bool) {
+    let case = "{dir}/ended-rough-{stops}"
+    new_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String(DIMENSION) }
+    var lines = List<Entry>()
+    let log = LiveProviderJournal.open(setup_of(case, "entities-provider-minecraft_overworld", true), folder.copy(), id.dimension, LiveJournal.new("world", id.world), mut lines)!
+    let plan = Receiver<(u64, u32)>()
+    var to = plan.sender()
+    to.send((0, 0))
+    let journal = RoughJournal { of: log, plan: Shared(plan) }
+    let provider = Provider.new()
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(SHORT_BOUND)
+    var stores = owners.open_pinned(folder, pin.world, id.dimension, MemoryFactory { provider: provider.copy(), by_section: false }, journal.copy())!
+    check(stores.open_provider(mut lines) == none, "the provider doesn't open: {lines}")
+    var entities = stores.take(RecordKind.Entities)!
+    for (x, name) in [(1i32, "one"), (2, "one")] { check(entities.write([(at(x), some(record(at(x), String(name))))], 1, mut lines).all_written(), "the save of {x} failed: {lines}") }
+    var direct = stores.checkpoint()!
+    let times = moments(2)
+    check(direct.write_batch(RecordKind.Chunk, [(at(3), chunk_of(20))], mut lines, [some(times[1])]) == [Checkpointed.Saved], "a chunk's save failed: {lines}")
+    provider.refuse(["unsynced"])
+    provider.fault("read 50")
+    _ = journal.next(some((0u64, u32.MAX)), false)
+    _ = entities.read_revision(at(50), mut lines)
+    _ = provider.calls()
+    check(entities.write([(at(1), some(record(at(1), "waits")))], 1, mut lines).all_written(), "a save while the journal can't be read failed: {lines}")
+    told(mut entities, ["ended", "in memory"], "a journal that can't be read", mut lines)
+    reads_in(mut entities, 1, "waits", "while the journal can't be read")
+    _ = journal.next(some((0u64, 0u32)), false)
+    if not stops {
+        // It's read once a second at most.
+        unsafe { thread.sleep(1100000000) }
+        // The first save once it can be is of a chunk that waited, and older than the one it has.
+        check(direct.write_batch(RecordKind.Chunk, [(at(3), chunk_of(10))], mut lines, [some(times[0])]) == [Checkpointed.Saved], "a chunk that waited failed: {lines}")
+        let chunks = journal.snapshot(id)!.filter(|given| given.kind == RecordKind.Chunk)
+        check(chunks.len() == 1 and Contents.Nbt(chunks[0].nbt.copy()) == chunk_of(20), "an older chunk went over the newer one: {chunks.len()}")
+        check(entities.write([(at(2), some(record(at(2), "later")))], 1, mut lines).all_written(), "a save once it can failed: {lines}")
+        _ = journal.next(some((SHORT_BOUND + SHORT_BOUND / 2, 0u32)), false)
+        _ = entities.write([(at(2), some(record(at(2), "slow")))], 1, mut lines)
+        check(entities.write([(at(2), some(record(at(2), "last")))], 1, mut lines).all_written(), "a save after a slow one failed: {lines}")
+        reads_in(mut entities, 2, "last", "after a slow save")
+        check(provider.calls().is_empty(), "a provider that ended is asked again")
+        lines.extend(entities.untold())
+        check(events(lines) == [String("ended"), String("in memory"), String("late")], "the store said {events(lines)}")
+    }
+    _ = entities.close()
+    check(not stores.drain_rest().is_empty(), "a store that ended says it's done")
+    let left = "{case}-left"
+    copy_dir_all(case.copy(), left.copy())!
+    var said = List<Entry>()
+    match next_start(left, id.world, provider, false, "02-50-00", mut said) {
+        Recovery.Done(_) => {},
+        other => panic("storage_refused: the start after it came to {other}: {said}"),
+    }
+    for (x, name) in [(1i32, "waits"), (2, if stops { "one" } else { "last" })] { check(provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the start after it lost {x}") }
 }
 
 // A stop, and a crash, while saves are held: the journal has them, and the next start gives them to
@@ -1462,33 +1778,36 @@ fn player_tag(score: u64) -> Tag {
     return compound([("UUID", Tag.IntArray(id.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("Score", Tag.Int(i32.wrap(score)))])
 }
 
-// The saver of a server with a dimension a provider keeps, in the saver's own journal with the
-// players, as a plugin's world is, or in one of the dimension's own.
-struct Server {
-    case: String
-    provider: Provider
-    id: StoreId
-    saving: Saving
+/// The saver of a server with a dimension a provider keeps, in the saver's own journal with the
+/// players, as a plugin's world is, or in one of the dimension's own.
+pub struct Server {
+    pub case: String
+    pub provider: Provider
+    pub id: StoreId
+    pub saving: Saving
     playback: LiveJournal
     owners: StoreOwners
-    stores: DimensionStores
+    pub stores: DimensionStores
     tick: u64
     net: Net
     // Told of each trim of the saver's memory.
     trimmed: Receiver<u32>
 }
 
-fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: bool = false, by_section: bool = false, retry: u64 = RETRY, dimension: str = DIMENSION, packed: u64 = PACKED_LIMIT, idle: u64 = SAVER_IDLE_NANOS) -> Server {
+/// Opens one in a new world, whose player saves and batches go through its journal.
+pub fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: bool = false, by_section: bool = false, retry: u64 = RETRY, dimension: str = DIMENSION, packed: u64 = PACKED_LIMIT, idle: u64 = SAVER_IDLE_NANOS, bound: u64 = CALL_BOUND_NS) -> Server {
     let case = "{dir}/{name}"
     new_world(case)
     let folder = "{case}/world"
     let pin = pin_first(folder.copy(), "test-store", 1)!
     let id = StoreId { world: pin.world.to_string(), dimension: String(dimension) }
     let source = LiveJournal.new("world", folder)
-    let playback = source.for_provider(id.world.copy())
+    // The saver's journal has the records, or one of the store's own, which `for_provider` doesn't read.
+    let playback = if own_journal { LiveJournal.new("world", id.world.copy()) } else { source.for_provider(id.world.copy()) }
     let provider = Provider.new()
     var owners = StoreOwners.new()
     owners.set_retries_for_test(limit, retry, packed)
+    owners.set_call_bound_for_test(bound)
     var lines = List<Entry>()
     let factory = MemoryFactory { provider: provider.copy(), by_section: by_section }
     var stores = if own_journal {
@@ -1507,8 +1826,8 @@ fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: boo
 }
 
 impl Server {
-    // A tick's batch: the player, with their file, and the entity chunk at `x` named `name`.
-    fn batch(mut self, x: i32, name: String) -> List<Entry> {
+    /// A tick's batch: the player, with their file, and the entity chunk at `x` named `name`.
+    pub fn batch(mut self, x: i32, name: String) -> List<Entry> {
         self.hand_over(x, name)
         return self.done()
     }
@@ -1535,7 +1854,8 @@ impl Server {
         return asked.wait() == some(true)
     }
 
-    fn done(mut self) -> List<Entry> {
+    /// Waits for the saver: what it logged.
+    pub fn done(mut self) -> List<Entry> {
         self.saving.wait()
         var lines = List<Entry>()
         for logged in self.saving.take_done() { lines.extend(logged.copy()) }
@@ -1549,7 +1869,8 @@ impl Server {
         check(read("{self.case}/world/players/data/{PLAYER}.dat")! == gzipped(player_tag(self.tick)), "{what}: the player isn't saved")
     }
 
-    fn has(self, x: i32, name: String) -> bool {
+    /// Whether the provider has the entity chunk at `x` as `name`.
+    pub fn has(self, x: i32, name: String) -> bool {
         return self.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), name))
     }
 }
@@ -2075,7 +2396,7 @@ fn told_reader(from: mut Receiver<EntityAsk>) -> List<String> {
                 let but = refused.map(|pos| "{pos.x}").join(" ")
                 out.push(if but.is_empty() { "stored {batch}" } else { "stored {batch} but {but}" })
             },
-            EntityAsk.StoreLost => out.push(String("lost")),
+
             _ => out.push(String("something else")),
         }
     }
@@ -2083,8 +2404,8 @@ fn told_reader(from: mut Receiver<EntityAsk>) -> List<String> {
 }
 
 // What reads the saves a store doesn't have yet (CAL-3017) lets go of one the journal can't have either, as
-// its store answers with it from memory, but not of one there's no room for. Only once the store has ended
-// is it told that nothing is saved any more.
+// its store answers with it from memory, but not of one there's no room for. Nothing changes for it once the
+// provider has ended.
 fn saver_tells_what_reads(dir: String) {
     var s = open_server(dir, "saver-reads")
     var reader = Receiver<EntityAsk>()
@@ -2102,7 +2423,7 @@ fn saver_tells_what_reads(dir: String) {
     _ = s.batch(1, "three")
     let after = told_reader(mut reader)
     check(after == [String("stored 4")], "once the journal is written again it's told {after}")
-    // An instance that faulted with its files, and nobody knows what the disk has of them, ends the store.
+    // An instance that faulted with its files, and nobody knows what the disk has of them, isn't replaced.
     var entities = s.stores.take(RecordKind.Entities)!
     var lines = List<Entry>()
     s.provider.refuse(["unsynced"])
@@ -2110,10 +2431,7 @@ fn saver_tells_what_reads(dir: String) {
     _ = entities.read_revision(at(50), mut lines)
     for x in [1i32, 2] { lines.extend(s.batch(x, "beside")) }
     let ended = told_reader(mut reader)
-    check(ended == [String("lost")], "once its store has ended it's told {ended}: {lines}")
-    s.saving.read_by(String(DIMENSION), StoreReaders { entities: some(EntityGate.of(reader.sender())) })
-    _ = s.done()
-    check(told_reader(mut reader) == [String("lost")], "one that comes later isn't told")
+    check(ended == [String("stored 5"), String("stored 6")] and events(lines) == [String("ended")], "once its provider has ended it's told {ended}: {lines}")
     _ = entities.close()
     _ = s.stores.drain_rest()
 
@@ -2373,16 +2691,19 @@ fn saver_takes_half_made_chunks(dir: String) {
     check(s.saving.flush_status() == (true, true), "a flush isn't done once the journal can be written")
     check(s.provider.has(RecordKind.Chunk, 5) == some(nbt_of(at(5), "behind")) and s.provider.has(RecordKind.Chunk, 6) == some(nbt_of(at(6), "later")), "the provider lacks what the journal couldn't have at first")
 
-    // Once the store has ended none is saved, one that comes later either.
+    // Once the provider has ended the store has them in memory: what the provider has of them, which a
+    // save in the journal says, was never asked.
     s.provider.refuse(["unsynced"])
     s.provider.fault("read 50")
     _ = store.read_revision(at(50), mut lines)
-    saver.take_chunks([half_made(7, 8, "lost")], true)
-    _ = answered(mut asks, 1, "as the store ends")
+    saver.take_chunks([half_made(7, 8, "as it ends")], true)
+    _ = answered(mut asks, 1, "as the provider ends")
     saver.take_chunks([half_made(8, 9, "later")], true)
-    let ended = answered(mut asks, 1, "after the store ended")
-    check(ended == [String("8 9 nothing is saved there till the server starts again")], "one after the store ended came to {ended}")
-    check(s.provider.has(RecordKind.Chunk, 8) == none, "an ended store saved a half-made chunk")
+    let ended = answered(mut asks, 1, "after the provider ended")
+    check(ended == [String("8 9 saved")], "one after the provider ended came to {ended}")
+    check(s.provider.has(RecordKind.Chunk, 8) == none, "a provider that ended was given a half-made chunk")
+    check(not s.playback.snapshot(s.id)!.any(|r| r.kind == RecordKind.Chunk and r.pos == at(8)), "the journal has a chunk nobody knows the provider's record of")
+    check(store.read_chunk(at(8), mut lines) != ChunkRead.Absent, "the store lacks a half-made chunk after the provider ended: {lines}")
     _ = store.close()
     _ = s.stores.drain_rest()
 }
@@ -2646,14 +2967,1434 @@ fn saver_keeps_room_for_play(dir: String) {
     check(s.stores.drain_rest().is_empty(), "the store didn't close")
 }
 
+// A second dimension of `s` that another provider keeps, in the same journal.
+fn beside(s: mut Server, dimension: str) -> (Provider, DimensionStores) {
+    let provider = Provider.new()
+    let factory = MemoryFactory { provider: provider.copy(), by_section: false }
+    let world = WorldId.parse(s.id.world.copy())!
+    var stores = s.owners.open_pinned("{s.case}/world", world, String(dimension), factory, s.playback.copy())!
+    var lines = List<Entry>()
+    check(stores.open_provider(mut lines) == none, "the provider beside it opens: {lines}")
+    s.saving.provider(String(dimension), stores.shared_checkpoint()!)
+    return (provider, stores)
+}
+
+fn entities_of(dimension: str, x: i32, name: String) -> Save {
+    return Save.Entities("dimensions/{String(dimension).replace(":", "/")}/entities", at(x), some(named(at(x), name)))
+}
+
+// Ends the provider of `s`, whose instance faults with its files, in a call of `entities`': what's logged.
+// Whether the call has the line of the end or the next one does depends on which thread is first.
+fn end_provider(s: Server, entities: mut RecordStore) -> List<Entry> {
+    s.provider.refuse(["unsynced"])
+    s.provider.fault("read 50")
+    var lines = List<Entry>()
+    _ = entities.read_revision(at(50), mut lines)
+    return lines
+}
+
+// The entity chunk at `x` as the store reads it.
+fn reads_in(entities: mut RecordStore, x: i32, name: str, what: str) {
+    var lines = List<Entry>()
+    match entities.read(at(x), mut lines) {
+        ok(some(tag)) => check(tag == named(at(x), String(name)), "{what}: {x} reads as {tag}"),
+        ok(none) => panic("storage_refused: {what}: {x} reads as nothing"),
+        err(e) => panic("storage_refused: {what}: {x} reads as {e.message}"),
+    }
+}
+
+// The provider of one world ends: the players, another provider's world and one in region files are
+// saved as before, and its own saves are in the journal, where they stay for the next start.
+fn saver_goes_past_the_end(dir: String) {
+    let end = "minecraft:the_end"
+    var s = open_server(dir, "saver-ended")
+    let (other, rest) = beside(mut s, end)
+    var other_stores = rest
+    _ = s.batch(1, "one")
+    _ = s.batch(3, "three")
+    var entities = s.stores.take(RecordKind.Entities)!
+    var lines = end_provider(s, mut entities)
+    _ = s.provider.calls()
+    for name in ["two", "later"] {
+        s.tick += 1
+        s.saving.tick = s.tick
+        s.saving.snapshot(s.tick, [entities_of(DIMENSION, 1, name), entities_of(end, 1, name), entities_of("minecraft:the_nether", 1, name)], live: [Save.Player(Uuid.parse(String(PLAYER))!, String("Tester"), Shared(player_tag(s.tick)))], batch_seq: s.tick, entity_tick: some(s.tick))
+        lines.extend(s.done())
+        s.saved_player("a batch after the end")
+        check(other.has(RecordKind.Entities, 1) == some(nbt_of(at(1), String(name))), "another provider doesn't have its save")
+        reads_in(mut entities, 1, name, "after the end")
+    }
+    check(events(lines) == [String("ended")], "the saver logs {lines}")
+    // One it never said a word of can't go in the journal.
+    lines.extend(s.batch(9, "unknown"))
+    s.saved_player("a save on an unknown revision")
+    check(events(lines) == [String("ended"), String("in memory")], "the saver logs {lines} with one on an unknown revision")
+    reads_in(mut entities, 9, "unknown", "on an unknown revision")
+    // The provider has that one, and isn't asked. It isn't said to be nothing, which would be made anew.
+    var unread = List<Entry>()
+    if let ok(tag) = entities.read(at(3), mut unread) { panic("storage_refused: one that only a provider that ended has reads as {tag}") }
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, false) and not s.all_written(), "all is said to be written though a provider ended")
+    // Full saves let go of the others', and of nothing of its own.
+    for _ in 0..2 { s.full_save() }
+    let kept = s.playback.snapshot(s.id)!
+    check(kept.len() == 4 and kept.any(|r| r.nbt == some(nbt_of(at(1), "later"))), "the prunes kept {kept.len()} of its records")
+    check(s.playback.snapshot(StoreId { world: s.id.world.copy(), dimension: String(end) })!.is_empty(), "the prunes kept another provider's records")
+    check(s.batch(1, "last").is_empty(), "a save after a prune logs something")
+    check(s.provider.calls().is_empty(), "a provider that ended is asked again")
+    s.saving.settle_providers(SETTLE_NANOS)
+    s.saving.clean()
+    _ = s.done()
+    // Only the last of a store's kinds to close says what's left.
+    _ = entities.close()
+    check(not s.stores.drain_rest().is_empty() and other_stores.drain_rest().is_empty(), "the stores say they're done, or not")
+    check(not journal_files("{s.case}/rescue", "journal").is_empty(), "a stop let go of the journal")
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    s.provider.refuse([])
+    start_shared(left, s.provider, s.id.world, "06-00-00")
+    check(s.has(1, "last") and s.has(3, "three"), "the start after it lost a save")
+}
+
+// How often each thread named `name` has stopped to wait so far, on Linux.
+fn waits_of(name: str) -> List<u64> {
+    var out = List<u64>()
+    for id in list("/proc/self/task")! {
+        let ok(some(comm)) = read_text("/proc/self/task/{id}/comm") else continue
+        if comm.trim() != name { continue }
+        let ok(some(status)) = read_text("/proc/self/task/{id}/status") else continue
+        for line in status.lines() {
+            if line.starts_with("voluntary_ctxt_switches:") { out.push(u64.parse(line.split(":")[1].trim())!) }
+        }
+    }
+    return out
+}
+
+// With the server paused, a provider that ended leaves nothing to do, though saves of its world wait in
+// memory alone: neither the saver nor the store's thread wakes.
+fn paused_after_the_end(dir: String) {
+    if not exists("/proc/self/task") { return }
+    var s = open_server(dir, "saver-ended-paused", limit: 400, idle: 50000000)
+    for x in 1i32..4 { _ = s.batch(x, "one") }
+    var entities = s.stores.take(RecordKind.Entities)!
+    _ = end_provider(s, mut entities)
+    // On unknown revisions, and past the journal's room.
+    for x in 1i32..20 { _ = s.batch(x, "two") }
+    _ = s.provider.calls()
+    check(unsafe { s.trimmed.wait_for(20000000000) } != none, "the saver never lets go of its memory")
+    // Calx wakes a thread once, 2 s into a wait, to give back its memory.
+    unsafe { thread.sleep(3000000000) }
+    let before = (waits_of("Saver"), waits_of("World store"))
+    check(not before.0.is_empty() and not before.1.is_empty(), "no thread is the saver's or the store's")
+    unsafe { thread.sleep(3000000000) }
+    let after = (waits_of("Saver"), waits_of("World store"))
+    check(after == before, "with nothing to do they waited {before}, then {after}")
+    check(s.provider.calls().is_empty(), "a provider that ended is asked again")
+    _ = entities.close()
+    _ = s.stores.drain_rest()
+}
+
+// How long a call may take where one never comes back.
+const SHORT_BOUND: u64 = 2000000000
+
+// The provider never comes back from a save the journal has. The saver waits for it once, then saves the
+// rest as before, and once the call is back after all, the next save goes on from what the journal has.
+fn saver_goes_past_a_call_that_hangs(dir: String) {
+    for own_journal in [false, true] {
+        var s = open_server(dir, "saver-hang-{own_journal}", own_journal: own_journal, bound: SHORT_BOUND)
+        var reader = Receiver<EntityAsk>()
+        s.saving.read_by(String(DIMENSION), StoreReaders { entities: some(EntityGate.of(reader.sender())) })
+        for x in 1i32..3 { _ = s.batch(x, "one") }
+        // All of them, so with a journal of the store's own none waits for its first save to be let in it.
+        var first = List<Save>()
+        for x in 3i32..60 { first.push(entities_of(DIMENSION, x, "one")) }
+        s.tick += 1
+        s.saving.tick = s.tick
+        s.saving.snapshot(s.tick, first, live: [Save.Player(Uuid.parse(String(PLAYER))!, String("Tester"), Shared(player_tag(s.tick)))], batch_seq: s.tick, entity_tick: some(s.tick))
+        _ = s.done()
+        _ = told_reader(mut reader)
+        s.provider.hang("save 1")
+        let began = unsafe { Instant.now() }
+        // Many at once, which wait no longer than one.
+        var many = List<Save>()
+        for x in 1i32..60 { many.push(entities_of(DIMENSION, x, "two")) }
+        s.tick += 1
+        s.saving.tick = s.tick
+        s.saving.snapshot(s.tick, many, live: [Save.Player(Uuid.parse(String(PLAYER))!, String("Tester"), Shared(player_tag(s.tick)))], batch_seq: s.tick, entity_tick: some(s.tick))
+        var lines = s.done()
+        s.saved_player("a batch whose provider hangs")
+        lines.extend(s.batch(2, "three"))
+        s.saved_player("a batch while it still hangs")
+        // Nothing hands this one over again.
+        lines.extend(s.batch(20, "once"))
+        let took = unsafe { Instant.now() }.nanos_since(began)
+        check(took < SHORT_BOUND * 10, "three batches took {took / 1000000} ms with a call that never comes back")
+        check(events(lines) == [String("late")] and lines.len() == 1, "while it hangs the log says {lines}")
+        let behind = told_reader(mut reader)
+        check(behind.len() == 3 and behind[0].starts_with("stored 4 but 1") and behind[1] == String("stored 5 but 2") and behind[2] == String("stored 6 but 20"), "while it hangs it's told {behind}")
+        s.saving.begin_flush()
+        check(s.saving.flush_status() == (true, false) and not s.all_written(), "all is said to be written while the provider hangs")
+        s.full_save()
+        if not own_journal { check(s.playback.snapshot(s.id)!.any(|r| r.nbt == some(nbt_of(at(1), "two"))), "a prune let go of a save the provider may not have") }
+        _ = s.provider.calls()
+        // The saver looks whether the call is back by itself (CAL-3280), and would log that it ended. Not while it
+        // waits for the next batch.
+        s.saving.hold_for_test()
+        s.provider.let_go()
+        var entities = s.stores.take(RecordKind.Entities)!
+        var back = List<Entry>()
+        told(mut entities, ["ended"], "a call that's back after all", mut back)
+        for x in 1i32..4 {
+            let logged = s.batch(x, "four")
+            check(logged.is_empty(), "a save after it logs {logged}")
+        }
+        reads_in(mut entities, 1, "four", "after a call that's back")
+        reads_in(mut entities, 20, "once", "after a call that's back")
+        check(s.provider.calls().is_empty(), "a provider that ended is asked again")
+        s.saving.settle_providers(SETTLE_NANOS)
+        s.saving.clean()
+        _ = s.done()
+        _ = entities.close()
+        check(not s.stores.drain_rest().is_empty(), "a store that ended says it's done")
+        let left = "{s.case}-left"
+        copy_dir_all(s.case.copy(), left.copy())!
+        if own_journal {
+            var said = List<Entry>()
+            match next_start(left, s.id.world, s.provider, false, "07-00-00", mut said) {
+                Recovery.Done(_) => {},
+                other => panic("storage_refused: the start after it came to {other}: {said}"),
+            }
+        } else {
+            start_shared(left, s.provider, s.id.world, "07-00-00")
+        }
+        for x in 1i32..4 { check(s.has(x, "four"), "the start after it lost {x} (own journal: {own_journal})") }
+        check(s.has(20, "once"), "the start after it lost one saved while the call hung (own journal: {own_journal})")
+    }
+}
+
+// On an idle server no save follows the one that waits for a call that hangs. It's saved once the call is
+// back all the same, in the journal, as the provider ended with it (CAL-3280). Then nothing wakes the saver
+// or the store's thread any more.
+fn saver_saves_what_waited_by_itself(dir: String) {
+    for own_journal in [false, true] {
+        var s = open_server(dir, "saver-hang-idle-{own_journal}", own_journal: own_journal, idle: 50000000, bound: SHORT_BOUND)
+        for x in 1i32..4 { _ = s.batch(x, "one") }
+        s.provider.hang("save 1")
+        for x in 1i32..4 { _ = s.batch(x, "two") }
+        let waits = s.playback.snapshot(s.id)!
+        for x in 2i32..4 { check(not waits.any(|r| r.nbt == some(nbt_of(at(x), "two"))), "the journal has {x} while the call hangs (own journal: {own_journal})") }
+        s.provider.let_go()
+        let began = unsafe { Instant.now() }
+        loop {
+            let has = s.playback.snapshot(s.id)!
+            if [1i32, 2, 3].all(|x| has.any(|r| r.nbt == some(nbt_of(at(x), "two")))) { break }
+            check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "with nothing saved after it, the journal never gets what waited (own journal: {own_journal})")
+            unsafe { thread.sleep(5000000) }
+        }
+        if not own_journal and exists("/proc/self/task") {
+            // Its last trim, and the one time Calx wakes a thread by itself.
+            unsafe { thread.sleep(5000000000) }
+            let before = (waits_of("Saver"), waits_of("World store"))
+            unsafe { thread.sleep(3000000000) }
+            let after = (waits_of("Saver"), waits_of("World store"))
+            check(after == before, "with nothing left to save they waited {before}, then {after}")
+        }
+        s.saving.clean()
+        _ = s.done()
+        _ = s.stores.drain_rest()
+    }
+}
+
+// A saver beside the one of `s`, let go of with saves that wait for a call that hangs: told once it ends.
+fn let_go_of_a_saver(s: Server) -> Receiver<bool> {
+    let exited = Receiver<bool>()
+    var other = Saving.start_with_idle_trim(PlayerFiles { folder: "{s.case}/other/players/data" }, "{s.case}/other", s.net.waker()!, true, 50000000, none, SAVER_FLUSH_TRIM_INTERVAL_NANOS, some(exited.sender()))
+    other.open_journal_with(setup_of(s.case, "other", false), none)
+    other.provider(String(DIMENSION), s.stores.shared_checkpoint()!)
+    let folder = "dimensions/{String(DIMENSION).replace(":", "/")}/entities"
+    for (tick, name) in [(1u64, "one"), (2, "two"), (3, "three")] {
+        if name == "two" { s.provider.hang("save 1") }
+        other.tick = tick
+        other.snapshot(tick, [Save.Entities(folder.copy(), at(1), some(named(at(1), name)))], batch_seq: tick, entity_tick: some(tick))
+        other.wait()
+    }
+    return exited
+}
+
+// Saves wait for a call that never comes back, and the server lets go of the saver with no stop: it ends.
+fn saver_ends_while_a_call_hangs(dir: String) {
+    var s = open_server(dir, "saver-hang-let-go", bound: SHORT_BOUND)
+    var ended = let_go_of_a_saver(s)
+    check(unsafe { ended.wait_for(20000000000) } == some(true), "the saver doesn't end while a call hangs")
+    s.provider.let_go()
+    s.saving.clean()
+    _ = s.done()
+    _ = s.stores.drain_rest()
+}
+
+// Saves that had no room to wait while a call hung are lost. Once the call is back the log says of how many
+// records, but of none that was saved again by then, and it says so once.
+fn saver_tells_what_had_no_room(dir: String) {
+    for own_journal in [false, true] {
+        var s = open_server(dir, "saver-hang-full-{own_journal}", own_journal: own_journal, packed: 0, bound: SHORT_BOUND)
+        for x in 1i32..6 { _ = s.batch(x, "one") }
+        s.provider.hang("save 1")
+        var lines = s.batch(1, "two")
+        for x in 2i32..6 { lines.extend(s.batch(x, "gone")) }
+        lines.extend(s.batch(5, "gone too"))
+        check(events(lines) == [String("late")] and lines.len() == 1, "while it hangs the log says {lines}")
+        // The saver looks whether the call is back by itself (CAL-3280), but not while it waits for this.
+        s.saving.hold_for_test()
+        s.provider.let_go()
+        var entities = s.stores.take(RecordKind.Entities)!
+        var back = List<Entry>()
+        told(mut entities, ["ended"], "a call that's back after all", mut back)
+        s.hand_over(4, "again")
+        s.saving.release()
+        let said = events(s.done())
+        // With a journal of the store's own, the one whose call hung counts too: only the store knows that
+        // its journal has it.
+        check(said == ["lost {if own_journal { 4 } else { 3 }}"], "of three records whose saves had no room the log says {said} (own journal: {own_journal})")
+        let after = s.batch(2, "again")
+        check(after.is_empty(), "a save after that logs {after}")
+        reads_in(mut entities, 1, "two", "after a call that's back")
+        for x in [2i32, 4i32] { reads_in(mut entities, x, "again", "after a call that's back") }
+        s.saving.clean()
+        _ = s.done()
+        _ = entities.close()
+        _ = s.stores.drain_rest()
+    }
+}
+
+// As many times as `count` says, each later than the one before.
+fn moments(count: usize) -> List<Instant> {
+    var out = [unsafe { Instant.now() }].to_list()
+    while out.len() < count {
+        let now = unsafe { Instant.now() }
+        if now.nanos_since(out[out.len() - 1]) > 0 { out.push(now) }
+    }
+    return out
+}
+
+// An IO thread's save of the entity chunk at `x`, taken at `time`: whether it was saved.
+fn io_save(entities: mut RecordStore, x: i32, name: String, time: Instant) -> bool {
+    var lines = List<Entry>()
+    return entities.write([(at(x), some(record(at(x), name)))], 1, mut lines, [(at(x), time)]).all_written()
+}
+
+// With a journal of the store's own, an IO thread saves the same records as the saver, which keeps its saves
+// while a call hangs. The one taken last stays, whichever comes last: an IO thread's after the call, an older
+// one it only gets to then, and one whose own call was the one that hung, which an older one of the saver's
+// comes after. With `by_saver` that call is the saver's, and an IO thread's save came just before it.
+fn the_save_taken_last_stays(dir: String, by_saver: bool) {
+    var s = open_server(dir, "saver-hang-order-{by_saver}", own_journal: true, bound: SHORT_BOUND)
+    var direct = s.stores.checkpoint()!
+    for x in 1i32..6 { _ = s.batch(x, "one") }
+    var entities = s.stores.take(RecordKind.Entities)!
+    let early = moments(2)[0]
+    if by_saver { check(io_save(mut entities, 4, "io last", unsafe { Instant.now() }), "a save before the call that hangs failed") }
+    s.provider.hang("save 1")
+    if not by_saver { check(not io_save(mut entities, 1, "io last", unsafe { Instant.now() }), "a save whose call hangs counts as saved") }
+    for x in (if by_saver { 1i32 } else { 2 })..4 { _ = s.batch(x, "saver") }
+    s.saving.hold_for_test()
+    s.provider.let_go()
+    var lines = List<Entry>()
+    told(mut entities, ["ended"], "a call that's back after all", mut lines)
+    let began = unsafe { Instant.now() }
+    let saved = (io_save(mut entities, 2, "io last", unsafe { Instant.now() }), io_save(mut entities, 3, "io first", early))
+    check(saved == (true, true), "an IO thread's two saves came to {saved.0} and {saved.1} after {unsafe { Instant.now() }.nanos_since(began) / 1000000} ms")
+    let late = if by_saver { 4i32 } else { 1 }
+    check(direct.write_batch(RecordKind.Entities, [(at(late), Contents.Nbt(some(nbt_of(at(late), "saver"))))], mut lines, [some(early)]) == [Checkpointed.Saved], "an older save of the saver's failed: {lines}")
+    _ = s.batch(5, "beside")
+    for (x, name) in [(1i32, if by_saver { "saver" } else { "io last" }), (2, "io last"), (3, "saver"), (4, if by_saver { "io last" } else { "one" })] { reads_in(mut entities, x, name, "after the saves that waited") }
+    check(s.batch(2, "last").is_empty(), "a save after it logs something")
+    reads_in(mut entities, 2, "last", "after both")
+    s.saving.clean()
+    _ = s.done()
+    _ = entities.close()
+    _ = s.stores.drain_rest()
+}
+
+// A chunk that a player was in for `time` ticks. Each says the same tick, as all do while the game is frozen
+// (CAL-3282).
+fn chunk_of(time: i64) -> Contents {
+    var nbt = List<u8>()
+    compound([("LastUpdate", Tag.Long(5)), ("InhabitedTime", Tag.Long(time))]).write_unnamed(mut nbt)
+    return Contents.Nbt(some(nbt))
+}
+
+// Of two saves of a record the one taken last stays, whichever comes last. One taken at the same time as the
+// one it has, or at a time that isn't known, is saved, and any goes over one whose time isn't known. With `ended` it's the store's journal that has them.
+fn the_chunk_taken_last_stays(dir: String, ended: bool) {
+    var s = open_server(dir, "saver-chunk-order-{ended}", own_journal: true)
+    var direct = s.stores.checkpoint()!
+    var entities = s.stores.take(RecordKind.Entities)!
+    var lines = List<Entry>()
+    let times = moments(8)
+    let kinds = [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi]
+    for kind in kinds { check(direct.write_batch(kind, [(at(1), chunk_of(5))], mut lines, [some(times[0])]) == [Checkpointed.Saved], "a first save failed: {lines}") }
+    if ended { lines.extend(end_provider(s, mut entities)) }
+    let steps: List<(i64, usize?, i64)> = [(20, some(3), 20), (10, some(2), 20), (21, some(3), 21), (30, some(5), 30), (7, some(1), 30), (40, none, 40), (8, some(4), 8), (6, some(1), 8), (50, some(7), 50)]
+    for kind in kinds {
+        for (name, when, stays) in steps {
+            let time: Instant? = if let i = when { some(times[i]) } else { none }
+            check(direct.write_batch(kind, [(at(1), chunk_of(name))], mut lines, [time]) == [Checkpointed.Saved], "the {kind.folder()} save {name} failed: {lines}")
+            var has = s.provider.has(kind, 1)
+            if ended {
+                let kept = s.playback.snapshot(s.id)!.filter(|given| given.kind == kind)
+                has = kept[kept.len() - 1].nbt.copy()
+            }
+            check(Contents.Nbt(has) == chunk_of(stays), "after the {kind.folder()} save {name} the last isn't {stays} (ended: {ended})")
+        }
+    }
+    _ = entities.close()
+    _ = s.stores.drain_rest()
+}
+
+// A newer save in memory alone, as the store's journal can't be written: an older one that comes then doesn't
+// take its place, and one that comes once it can goes in with the newer one's contents. A newer one that had
+// no room is in neither, so an older one is saved.
+fn an_older_save_beside_one_in_memory(dir: String) {
+    var w = open_world(dir, "older-beside-memory", whole: true)
+    let times = moments(3)
+    w.save(1, "first")
+    w.journal!.fail_syncs(ALWAYS)
+    check(io_save(mut w.entities, 1, "newer", times[1]) and io_save(mut w.entities, 1, "older", times[0]), "a save the journal can't have failed")
+    w.reads(1, "newer", "an older save after one in memory alone")
+    w.journal!.fail_syncs(0)
+    // In one call with others, which are saved as they are.
+    let both: List<(ChunkPos, List<u8>?)> = [(at(2), some(record(at(2), "before"))), (at(1), some(record(at(1), "older"))), (at(3), some(record(at(3), "after")))]
+    check(w.entities.write(both, 1, mut w.lines, [(at(1), times[0]), (at(3), times[0])]).all_written(), "an older save failed once the journal works")
+    for (x, name) in [(1i32, "newer"), (2, "before"), (3, "after")] {
+        w.reads(x, name, "an older save once the journal works")
+        let had = w.source.snapshot(w.id)!.filter(|given| given.pos == at(x))
+        check(had[had.len() - 1].nbt == some(nbt_of(at(x), name)), "the journal's last of {x} isn't {name}")
+    }
+    // A retry may have put it in the journal first, and the provider gets it from the next one.
+    let began = unsafe { Instant.now() }
+    while w.provider.has(RecordKind.Entities, 1) != some(nbt_of(at(1), "newer")) {
+        check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "the provider doesn't get the newer one")
+        unsafe { thread.sleep(500000) }
+    }
+    check(io_save(mut w.entities, 1, "newest", times[2]), "a newer save failed after it")
+    w.reads(1, "newest", "a newer save after it")
+    check(w.close() == none, "the store didn't close")
+
+    let size = u64(nbt_of(at(1), "older").len())
+    var full = open_world(dir, "older-after-no-room", limit: size * 2, packed: 0)
+    full.save(1, "first")
+    full.journal!.fail_syncs(ALWAYS)
+    check(not io_save(mut full.entities, 1, String("x").repeat(4000), times[1]), "a save there's no room for counts as saved")
+    full.journal!.fail_syncs(0)
+    check(io_save(mut full.entities, 1, "older", times[0]), "an older save failed after one that had no room")
+    full.reads(1, "older", "after one that had no room")
+    check(full.close() == none, "the store that had no room didn't close")
+}
+
+// The same for chunks by section, whose first saves go to the journal as their bytes. What's in memory alone
+// keeps its time though the journal had its bytes, and the older one still has its own where the newer one,
+// too large here, can't be saved.
+fn an_older_chunk_beside_one_in_memory(dir: String) {
+    // No retry comes in between.
+    var w = open_world(dir, "older-chunk-beside-memory", by_section: true, whole: true, limit: 1 << 26, retry: 600000000000)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    let times = moments(2)
+    let newer = sections_with([(0, 6u8), (7, 5u8)])
+    let older = sections_with([(0, 2u8), (1, 1u8)])
+    let other = sections_with([(3, 8u8)])
+    w.journal!.fail_syncs(ALWAYS)
+    check(chunks.write([(at(1), some(newer.encode_snapshot()!))], 1, mut lines, [(at(1), times[1])]).all_written(), "a chunk the journal can't have failed: {lines}")
+    w.journal!.fail_syncs(0)
+    let both: List<(ChunkPos, List<u8>?)> = [(at(1), some(older.encode_snapshot()!)), (at(2), some(other.encode_snapshot()!))]
+    check(chunks.write(both, 1, mut lines, [(at(1), times[0]), (at(2), times[0])]).all_written(), "an older chunk failed once the journal works: {lines}")
+    holds_chunk(w.provider, 1, newer, "after an older chunk, the provider")
+    holds_chunk(w.provider, 2, other, "beside an older chunk, the provider")
+
+    var large = SectionState()
+    large.sections.insert(0u32, [7u8; 17000000])
+    w.provider.refuse(["read"])
+    check(chunks.write([(at(3), some(SectionState().change(large, 1, true)!.encode()!))], 1, mut lines, [(at(3), times[1])]).all_written(), "a chunk the provider doesn't say what it has of failed: {lines}")
+    w.provider.refuse([])
+    check(w.provider.sections_of(3) == none, "the provider has a chunk it didn't read")
+    let rest: List<(ChunkPos, List<u8>?)> = [(at(4), some(other.encode_snapshot()!)), (at(3), some(older.encode_snapshot()!))]
+    check(chunks.write(rest, 1, mut lines, [(at(4), times[0]), (at(3), times[0])]).all_written(), "an older chunk failed after one that's too large: {lines}")
+    holds_chunk(w.provider, 3, older, "after one that's too large, the provider")
+    told(mut chunks, ["in memory", "dropped 3"], "an older chunk after one that's too large", mut lines)
+    holds_chunk(w.provider, 4, other, "beside one that's too large, the provider")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+}
+
+// A save the provider refuses is in the journal, so an older one doesn't go over it. Another instance of the
+// provider is given what the journal has, but what it has of the rest isn't known: the times go.
+fn an_older_save_after_a_refused_one(dir: String) {
+    var w = open_world(dir, "older-after-refused")
+    let times = moments(3)
+    w.save(1, "first")
+    w.provider.refuse(["save"])
+    check(io_save(mut w.entities, 1, "newer", times[1]) and io_save(mut w.entities, 1, "older", times[0]), "a save the provider refuses failed")
+    w.reads(1, "newer", "an older save after a refused one")
+    w.provider.refuse([])
+    // `io_save` has the line that says it was refused.
+    w.told(["taken"], "an older save after a refused one")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "newer")), "the provider's isn't the one that was refused")
+    w.provider.fault("read 50")
+    _ = w.entities.read_revision(at(50), mut w.lines)
+    w.reads(1, "newer", "another instance")
+    check(io_save(mut w.entities, 1, "older", times[0]), "a save to another instance failed")
+    w.reads(1, "older", "the first save after another instance")
+    check(w.close() == none, "the store didn't close")
+}
+
+// How many of `calls` save the record at `x`.
+fn saves_at(calls: List<String>, x: i32) -> usize { return calls.filter(|call| call == "save {x}").len() }
+
+// How long the IO threads are given to get a save past the gate that holds it, longer than any waits to be
+// written together with others.
+const PAST_THE_DELAY: u64 = 600000000
+
+// With a journal of the store's own, as the server's own world has, the saver's batches and the IO threads both
+// save a record. An IO thread's save waits for the next batch, which has a newer one where the record has
+// changed since, and is let go of once that's saved: it doesn't go over it (CAL-3281). With `flushes`, another
+// IO thread has the provider flush between the two.
+fn a_gated_save_goes_over_no_newer_one(dir: String, flushes: bool) {
+    var s = open_server(dir, "gated-order-{flushes}", own_journal: true)
+    var pois = s.stores.take(RecordKind.Poi)!
+    var entities = EntityJobs.entities_with_store(s.stores.take(RecordKind.Entities)!, Compression.Deflate, s.net.waker()!, false)
+    entities.close_permanently_on_stop()
+    s.saving.entity_gate(entities.gate())
+    _ = s.batch(9, "first")
+    var between = false
+    for x in 1i32..9 {
+        _ = s.batch(x, "one")
+        entities.write_gated(at(x), some(named(at(x), "older")), s.tick + 1, s.tick + 1)
+        if not flushes { unsafe { thread.sleep(PAST_THE_DELAY) } }
+        check(s.has(x, "one"), "an entity chunk's save didn't wait for the journal's batch")
+        _ = s.provider.calls()
+        check(s.batch(x, "newer").is_empty(), "the batch after it logs something")
+        if flushes {
+            // Where the thread was slow to get here, its save may have been first: then another is tried.
+            between = saves_at(s.provider.calls(), x) == 1
+            check(pois.sync() == none, "the provider didn't flush")
+        }
+        entities.flush()
+        check(s.has(x, "newer"), "an entity chunk's save that waited for the batch went over the batch's newer one (flushed between: {between})")
+        if between or not flushes { break }
+    }
+    check(between == flushes, "no flush came between two saves of an entity chunk")
+    entities.close()
+    while entities.closing() > 0 { _ = entities.take_done(); unsafe { thread.sleep(1000000) } }
+    _ = pois.close()
+    s.saving.clean()
+    _ = s.done()
+    _ = s.stores.drain_rest()
+}
+
+// The same of the chunks, which the chunk thread holds till the journal has a batch of a later tick.
+fn a_gated_chunk_goes_over_no_newer_one(dir: String, flushes: bool) {
+    var s = open_server(dir, "gated-chunk-{flushes}", own_journal: true)
+    var pois = s.stores.take(RecordKind.Poi)!
+    let context = chunk_context()
+    let folder = String("dimensions/minecraft/overworld/region")
+    s.saving.context(folder.copy(), context.copy())
+    var chunks = ChunkJobs.with_store(s.stores.take(RecordKind.Chunk)!, context.copy(), none, s.net.waker()!, 1)
+    chunks.close_permanently_on_stop()
+    s.saving.gate(chunks.gate())
+    var whole = Whole { chunk: Shared(Chunk.new(context.table, -64, 24, context.format.plains)), rest: PackedRest.of(ChunkRest.empty(24)), light_on: false }
+    var between = false
+    for x in 1i32..9 {
+        for (name, time) in [("one", 1i64), ("newer", 3)] {
+            if name == "newer" {
+                whole.last_update = i64.wrap(s.tick)
+                whole.inhabited = 2
+                whole.taken = some(unsafe { Instant.now() })
+                chunks.save_chunk(at(x), whole.copy(), none)
+                if not flushes { unsafe { thread.sleep(PAST_THE_DELAY) } }
+                check(inhabited(s.provider, x) == some(1i64), "a chunk's save didn't wait for the journal's batch")
+                _ = s.provider.calls()
+            }
+            s.tick += 1
+            whole.last_update = i64.wrap(s.tick)
+            whole.inhabited = time
+            whole.taken = some(unsafe { Instant.now() })
+            s.saving.tick = s.tick
+            s.saving.snapshot(s.tick, [Save.Chunk(folder.copy(), at(x), some(whole.copy()))], batch_seq: s.tick)
+            check(s.done().is_empty(), "the batch with the {name} chunk logs something")
+        }
+        if flushes {
+            between = saves_at(s.provider.calls(), x) == 1
+            check(pois.sync() == none, "the provider didn't flush")
+        }
+        chunks.flush()
+        check(inhabited(s.provider, x) == some(3i64), "a chunk's save that waited for the batch went over the batch's newer one (flushed between: {between})")
+        if between or not flushes { break }
+    }
+    check(between == flushes, "no flush came between two saves of a chunk")
+    chunks.close()
+    while chunks.closing() > 0 { _ = chunks.take_done(); unsafe { thread.sleep(1000000) } }
+    _ = pois.close()
+    s.saving.clean()
+    _ = s.done()
+    _ = s.stores.drain_rest()
+}
+
+// A save that the journal has is given to a store that ended only after a newer one, which waits in its
+// memory: the newer one stays there, and so it does when the store has the older one already.
+fn given_after_a_newer_one(dir: String) {
+    var s = open_server(dir, "saver-given-late")
+    _ = s.batch(1, "one")
+    var direct = s.stores.shared_checkpoint()!
+    var entities = s.stores.take(RecordKind.Entities)!
+    var lines = List<Entry>()
+    let order = JournalRevision { tick: 0, saver: true, prefix: String("journal"), file: 0, batch: 0, index: 0 }
+    let Prepared.Write(older) = direct.prepare(RecordKind.Entities, at(1), Contents.Nbt(some(nbt_of(at(1), "two"))), order, Room.All, mut lines) else panic("storage_refused: a save can't be journaled")
+    lines.extend(end_provider(s, mut entities))
+    for time in ["first", "second"] {
+        check(direct.put_aside(RecordKind.Entities, at(1), Contents.Nbt(some(nbt_of(at(1), time))), Room.All, mut lines) == Checkpointed.Saved, "the {time} newer save has no room")
+        check(direct.give(older.copy(), none, mut lines, last: true) == Given.Done, "the older save isn't taken the {time} time")
+        reads_in(mut entities, 1, time, "after an older save given late")
+    }
+    _ = s.batch(2, "beside")
+    reads_in(mut entities, 1, "second", "once the journal has it")
+    _ = entities.close()
+    _ = s.stores.drain_rest()
+}
+
+// A stop, or a hot restart's seal, while the provider never comes back from a call: from a save before it, and
+// from the flush of its own. Each ends in the time of a few calls, with the journal kept.
+fn stops_while_a_call_hangs(dir: String) {
+    for call in ["save 1", "flush"] {
+        for seal in [false, true] {
+            var s = open_server(dir, "saver-hang-stop-{call.replace(" ", "-")}-{seal}", bound: SHORT_BOUND)
+            _ = s.batch(1, "one")
+            let had = s.provider.after_a_crash()
+            check(had.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "one")), "the first save isn't on the provider's disk")
+            let began = unsafe { Instant.now() }
+            if call == "save 1" {
+                _ = s.provider.calls()
+                s.provider.hang(String(call))
+                s.hand_over(1, "two")
+                s.provider.asked_for("save 1")
+                // Too late for the journal, so the log says that it's lost.
+                s.hand_over(2, "gone")
+            } else {
+                s.provider.refuse(["save"])
+                _ = s.batch(1, "two")
+                s.provider.refuse([])
+                s.provider.hang(String(call))
+            }
+            s.saving.settle_providers(SETTLE_NANOS)
+            s.saving.clean(seal)
+            let said = events(s.done())
+            check(said.contains("lost 1") == (call == "save 1"), "a stop with {call} never coming back says {said}")
+            check(not s.stores.drain_rest().is_empty(), "a stop with a call that never comes back says it's done")
+            let took = unsafe { Instant.now() }.nanos_since(began)
+            check(took < SHORT_BOUND * 12, "with {call} never coming back it took {took / 1000000} ms")
+            let left = "{s.case}-left"
+            copy_dir_all(s.case.copy(), left.copy())!
+            start_shared(left, had, s.id.world, "08-00-00")
+            check(had.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "two")), "the start after {call} hung lost a save")
+            s.provider.let_go()
+        }
+    }
+}
+
+// A save the store can't take, as it doesn't build on the newest one held: it fails alone, and the next save of
+// the same chunk goes through. So does one after a chunk that came without its sections.
+fn goes_on_after_a_failed_save(dir: String) {
+    var s = open_server(dir, "saver-one-fails", retry: 60000000000)
+    var direct = s.stores.shared_checkpoint()!
+    var lines = List<Entry>()
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save"])
+    _ = s.batch(1, "two")
+    let order = JournalRevision { tick: 0, saver: true, prefix: String("journal"), file: 0, batch: 0, index: 0 }
+    let odd = JournalWrite { id: s.id.copy(), kind: RecordKind.Entities, pos: at(1), nbt: some(nbt_of(at(1), "odd")), revision: order.copy(), provider: some(ProviderRevision { base: some([7u8; 16]), next: [8u8; 16] }) }
+    let Given.Failed(_) = direct.give(odd, none, mut lines) else panic("storage_refused: a save on another revision was taken")
+    check(s.batch(1, "three").is_empty(), "the save after one that failed logs something")
+    s.saved_player("after one that failed")
+    s.provider.refuse([])
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, true) and s.has(1, "three"), "the save after one that failed isn't the provider's")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+
+    var by = open_server(dir, "saver-no-sections", by_section: true, retry: 60000000000)
+    var chunks = by.stores.shared_checkpoint()!
+    by.provider.refuse(["save"])
+    let Prepared.Write(first) = chunks.prepare(RecordKind.Chunk, at(3), Contents.Sections(sections_with([(0, 1u8)])), order.copy(), Room.All, mut lines) else panic("storage_refused: a chunk's first save can't be journaled")
+    check(chunks.give(first.copy(), none, mut lines) == Given.Done, "a chunk without its sections isn't held")
+    let Prepared.Write(second) = chunks.prepare(RecordKind.Chunk, at(3), Contents.Sections(sections_with([(0, 2u8)])), order.copy(), Room.All, mut lines) else panic("storage_refused: its next save can't be journaled")
+    check(second.provider!.base == some(first.provider!.next), "its next save doesn't go on from it")
+    check(chunks.give(second.copy(), some(sections_with([(0, 2u8)])), mut lines) == Given.Done, "its next save isn't taken")
+    _ = by.stores.drain_rest()
+}
+
+// A stop whose journal can't be written and can't be marked as older than the world either, so it's removed
+// before the world is saved. The store's own journal isn't the saver's: it has the only copy on a disk of what
+// the provider still refuses, and stays till the store has closed (CAL-3265).
+//
+// Its header names the `level.dat` there was as it began, and only the saver's journal knew the later ones. So
+// the next start has to take the world as the journal's with one that an autosave wrote before, where the
+// server ends in the middle of the stop, and with one that the stop itself writes, `ends`, where no new journal
+// can be made and the mark for the store's own can't be either till the end.
+fn stop_without_a_mark(dir: String, ends: bool) {
+    let net = Net.new()!
+    var w = open_world(dir, "no-mark-{ends}")
+    w.save(1, String("taken"))
+    w.provider.refuse(["save"])
+    w.save(1, String("refused"))
+    let world = "{w.case}/world"
+    let rescue = "{w.case}/rescue"
+    var saving = Saving.start(PlayerFiles { folder: "{world}/players/data" }, world.copy(), net.waker()!)
+    // Of another ID than the store's own, as the server's is.
+    var setup = setup_of(w.case, "journal", false)
+    setup.id = String("0022")
+    saving.open_journal(setup)
+    if not ends {
+        saving.save(Save.Level(level_at(2)))
+        saving.wait()
+    }
+    saving.fail_journal_syncs(4000000000)
+    let id = Uuid.parse(String(PLAYER))!
+    saving.tick = 1
+    saving.snapshot(1, [], live: [Save.Player(id, String("Alice"), Shared(player_tag(2)))], batch_seq: 1, entity_tick: some(1u64))
+    saving.wait()
+    // Each name the mark could have in the next minute.
+    let second = unsafe { Timestamp.now() }.unix_ms / 1000
+    var there = List<String>()
+    for s in second..second + 60 { there.push("{world}/rescue-past-0022-{s}") }
+    if ends { there.push("{world}/rescue-past-0011-all.part") }
+    for name in there { make_dir_all("{name}/in the way")! }
+    saving.pass_journal()
+    saving.wait()
+    for name in there { remove_dir_all(name.copy())! }
+    let level = "{world}/level.dat"
+    if ends {
+        let before = read(level.copy())!
+        saving.save(Save.Level(level_at(3)))
+        saving.clean(true)
+        saving.wait()
+        check(read(level)! != before, "the stop didn't write level.dat")
+        // As where the journal couldn't start again: it would have known this one.
+        for (_, file) in journal_files(rescue, String("journal")) { remove_file(file.copy())! }
+    }
+    var lines = List<Entry>()
+    var done = saving.take_done()
+    while let some_lines = done.pop_first() { lines.extend(some_lines) }
+    check(lines.any(|e| e.message.contains("Couldn't mark the rescue journal")), "the journal was marked: {lines}")
+    check(journal_files(rescue, String("entities-provider-minecraft_overworld")).len() == 1, "the store's own journal went with the saver's")
+    let crashed = "{w.case}-crashed"
+    copy_dir_all(w.case.copy(), crashed.copy())!
+    let after = w.provider.after_a_crash()
+    after.refuse([])
+    let next = next_start(crashed, w.id.world, after, false, "02-00-00", mut lines)
+    check(if let Recovery.Done(_) = next { true } else { false }, "the next start recovers nothing: {lines}")
+    check(after.has(RecordKind.Entities, 1) == some(nbt_of(at(1), String("refused"))), "the save the provider refused is lost")
+    w.provider.refuse([])
+    check(w.close() == none, "the store doesn't close")
+}
+
+// The same for a world whose records are in the saver's own journal: what its provider refused, or took and
+// hasn't flushed, was in that alone, so it goes in the next one ahead of all else, `soon` right as the stop
+// goes past the one before, or once it can be written. Where it can't be read, `damaged`, it's lost, and what
+// comes after stays out of the next one, which a start couldn't put on it (CAL-3287).
+fn stop_takes_along_what_is_refused(dir: String, soon: bool, damaged: bool) {
+    var s = open_server(dir, "saver-takes-along-{soon}-{damaged}")
+    let world = "{s.case}/world"
+    let rescue = "{s.case}/rescue"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["flush"])
+    _ = s.batch(3, "unflushed")
+    s.provider.refuse(["save", "flush"])
+    for name in ["two", "three"] { _ = s.batch(1, name) }
+    _ = s.batch(2, "new")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(4, "in memory")
+    if not soon { _ = s.batch(1, "four") }
+    let there = block_marks(world, 1)
+    if soon { s.saving.fail_journal_syncs(1) }
+    if damaged {
+        let file = journal_files(rescue, String("journal"))[0].1.copy()
+        write_parts(file.copy(), [(metadata(file)!.size / 2, [0xA5u8; 64])], false)!
+    }
+    s.saving.pass_journal()
+    let lines = s.done()
+    check(lines.any(|e| e.message.contains("Couldn't mark the rescue journal")), "the journal was marked: {lines}")
+    for name in there { remove_dir_all(name.copy())! }
+    if not soon {
+        s.saving.fail_journal_syncs(0)
+        s.saving.clean()
+        check(s.done().any(|e| e.message.contains("are lost")) == damaged, "the stop says otherwise of what's lost")
+    }
+    let files = journal_files(rescue, String("journal"))
+    // Where it was tried in vain in between, there's a marked one with nothing in it.
+    check(files.len() == (if soon or damaged { 1usize } else { 2 }), "the stop left {files}")
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let after = s.provider.after_a_crash()
+    check(after.has(RecordKind.Entities, 3) == none, "the provider flushed what it refused to")
+    start_shared(left, after, s.id.world, "05-00-00")
+    if damaged {
+        check(after.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "one")), "the provider has another save than its last")
+        check(after.has(RecordKind.Entities, 4) == some(nbt_of(at(4), "in memory")), "a save that builds on nothing lost is lost")
+        _ = s.stores.drain_rest()
+        return
+    }
+    for (x, name) in [(1i32, if soon { "three" } else { "four" }), (2, "new"), (3, "unflushed"), (4, "in memory")] {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    _ = s.stores.drain_rest()
+}
+
+// Has none of the first `count` IDs that a journal of this one's has be marked as older than the world in the
+// next minute: what's in the way, for the test to remove.
+pub fn block_marks(world: String, count: usize) -> List<String> {
+    var id = String("0011")
+    let second = unsafe { Timestamp.now() }.unix_ms / 1000
+    var there = List<String>()
+    for _ in 0..count {
+        for its in second..second + 60 {
+            let name = "{world}/rescue-past-{id}-{its}"
+            // The mark of one before may have it.
+            if not exists(name.copy()) { there.push(name) }
+        }
+        id = hex(sha256("{id} renewed".to_bytes()))
+    }
+    for name in there { make_dir_all("{name}/in the way")! }
+    return there
+}
+
+// The next journal takes those saves and no more, so it doesn't know the `level.dat` that the stop writes. It's
+// marked as older, or removed as well where it can't be, `blocked`: the next start runs either way (CAL-3287).
+fn stop_with_part_of_what_is_refused(dir: String, blocked: bool) {
+    var s = open_server(dir, "saver-takes-part-{blocked}")
+    let world = "{s.case}/world"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    let there = block_marks(world, if blocked { 6 } else { 1 })
+    s.saving.pass_journal()
+    _ = s.done()
+    s.saving.save(Save.Level(level_at(3)))
+    s.saving.fail_journal_syncs(ALWAYS, 1)
+    s.saving.clean()
+    let lines = s.done()
+    for name in there { remove_dir_all(name.copy())! }
+    check(lines.any(|e| e.message.contains("are lost")) == blocked, "the stop says {lines}")
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let level = read("{left}/world/level.dat")!
+    let after = s.provider.after_a_crash()
+    var stores = MemoryStores.new(after, false, s.id.world)
+    var said = List<Entry>()
+    let next = recover_shared("{left}/rescue", "{left}/world", String("world"), "2026-12-22_06-00-00", none, Locale.En, mut stores, mut said, Set<String>())
+    match next {
+        Recovery.Done(_) => check(not blocked, "the start after it found something"),
+        Recovery.Nothing => check(blocked, "the start after it found nothing"),
+        other => panic("storage_refused: the start after it came to {other}: {said}"),
+    }
+    check(read("{left}/world/level.dat")! == level, "the start after it put level.dat back")
+    check(after.has(RecordKind.Entities, 1) == some(nbt_of(at(1), String(if blocked { "one" } else { "two" }))), "the save that was refused is lost")
+    _ = s.stores.drain_rest()
+}
+
+// A stop marked the first journal and can't mark the next: a record's saves are in both, so they go along from
+// both (CAL-3287).
+fn stop_takes_along_from_marked_ones(dir: String) {
+    var s = open_server(dir, "saver-takes-from-marked")
+    let world = "{s.case}/world"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    _ = s.batch(3, "only in the first")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    s.saving.pass_journal()
+    _ = s.done()
+    s.saving.fail_journal_syncs(0)
+    _ = s.batch(1, "three")
+    s.saving.settle_providers(0)
+    _ = s.done()
+    check(journal_files("{s.case}/rescue", String("journal")).len() == 2, "the journal didn't go on in another file")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(4, "last")
+    let there = block_marks(world, 3)
+    s.saving.pass_journal()
+    _ = s.done()
+    for name in there { remove_dir_all(name.copy())! }
+    s.saving.fail_journal_syncs(0)
+    s.saving.clean()
+    let lines = s.done()
+    check(not lines.any(|e| e.message.contains("are lost")), "the stop says {lines}")
+    check(journal_files("{s.case}/rescue", String("journal")).len() == 1, "the journals before it are still there")
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let after = s.provider.after_a_crash()
+    start_shared(left, after, s.id.world, "07-00-00")
+    for (x, name) in [(1i32, "three"), (2, "in memory"), (3, "only in the first"), (4, "last")] {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    _ = s.stores.drain_rest()
+}
+
+// A batch that couldn't be synced may be on the disk all the same, at the end of the journal that a stop marked.
+// The next one has the same saves again, as others on the same ones, and a start takes only those (CAL-3287).
+// With `twice` the journal after it was marked too, with a batch that failed as all it has.
+fn stop_after_a_batch_that_is_there(dir: String, twice: bool) {
+    var s = open_server(dir, "saver-failed-there-{twice}")
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(1, "three")
+    _ = s.batch(2, "new")
+    s.saving.pass_journal()
+    _ = s.done()
+    if twice {
+        _ = s.batch(3, "newer")
+        s.saving.settle_providers(0)
+        _ = s.done()
+        check(journal_files("{s.case}/rescue", String("journal")).len() == 2, "no journal was started after the marked one")
+        s.saving.pass_journal()
+        _ = s.done()
+    }
+    s.saving.fail_journal_syncs(0)
+    s.saving.clean()
+    _ = s.done()
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let after = s.provider.after_a_crash()
+    start_shared(left, after, s.id.world, "08-00-00")
+    for (x, name) in [(1i32, "three"), (2, "new")] {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    if twice { check(after.has(RecordKind.Entities, 3) == some(nbt_of(at(3), "newer")), "the save newer is lost") }
+    _ = s.stores.drain_rest()
+}
+
+// No sync of the journal works from the last change on, till the stop is over, though each batch gets on the disk.
+// With `more` the stop has another save, so there are two such journals (CAL-3287).
+fn stop_with_no_sync(dir: String, more: bool) {
+    var s = open_server(dir, "saver-no-sync-{more}", retry: 60000000000)
+    _ = s.batch(1, "one")
+    _ = s.batch(2, "one")
+    s.provider.refuse(["save 1"])
+    _ = s.batch(1, "refused")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "last")
+    s.saving.pass_journal()
+    _ = s.done()
+    if more {
+        s.saving.settle_providers(1000000000)
+        _ = s.batch(3, "another")
+    }
+    _ = s.stores.drain_rest()
+    s.saving.clean()
+    _ = s.done()
+    check(journal_files("{s.case}/rescue", String("journal")).len() >= 2, "no journal was started after the marked one")
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    s.provider.refuse([])
+    start_shared(left, s.provider, s.id.world, "09-00-00")
+    check(s.has(1, "refused") and s.has(2, "last"), "a save of the last journal is lost")
+    if more { check(s.has(3, "another"), "a save after the mark is lost") }
+}
+
+// The saver's journals of `case`, each its ID and its batches of saves: which entity chunk, the number it builds
+// on, 0 for none, its own number, and the name in it.
+fn write_journals(case: String, world: String, journals: List<(String, List<List<(i32, u8, u8, str)>>)>) {
+    let level = hex(sha256(read("{case}/world/level.dat")!))
+    make_dir_all("{case}/rescue")!
+    var tick: u64 = 0
+    for n in 0..journals.len() {
+        let (id, batches) = journals[n].copy()
+        var bytes = file_start(Header { level: String("world"), data_version: DATA_VERSION, id: id, level_hash: level.copy(), started_ms: 5 })
+        for i in 0..batches.len() {
+            tick += 1
+            var records = List<Record>()
+            for (x, base, next, name) in batches[i] {
+                let from: [u8; 16]? = if base == 0 { none } else { some([base; 16]) }
+                records.push(shared_provider_record(spatial_key("dimensions/{DIMENSION.replace(":", "/")}/entities", at(x)), tick, world.copy(), ProviderMutation { base: from, next: [next; 16], payload: nbt_of(at(x), String(name)) })!)
+            }
+            bytes.extend(frame(u64(i) + 1, tick, records))
+        }
+        write("{case}/rescue/journal-{n + 1}.bin", bytes)!
+    }
+}
+
+// Two saves of a record on the same one. Where the later is in a journal that goes on from the one before, whose
+// last batch has the earlier, that batch had failed, and a start takes the later. Anywhere else it's no failed
+// batch, so nothing starts (CAL-3287).
+fn two_saves_on_one(dir: String) {
+    let a = String("0011")
+    let b = hex(sha256("{a} renewed".to_bytes()))
+    let c = hex(sha256("{b} renewed".to_bytes()))
+    let first: List<(i32, u8, u8, str)> = [(1, 0, 1, "one")]
+    let failed: List<(i32, u8, u8, str)> = [(1, 1, 2, "failed"), (1, 2, 3, "failed too")]
+    let taken: List<(i32, u8, u8, str)> = [(1, 1, 4, "taken")]
+    let another: List<(i32, u8, u8, str)> = [(2, 0, 9, "another")]
+    let cases: List<(str, bool, List<(String, List<List<(i32, u8, u8, str)>>)>)> = [
+        ("last", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [taken.copy()])]),
+        ("goes-on", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [taken.copy(), [(1, 4, 5, "taken")]])]),
+        ("same-number", true, [(a.copy(), [first.copy(), [(1, 1, 4, "failed")]]), (b.copy(), [taken.copy()])]),
+        ("first-save", true, [(a.copy(), [[(1, 0, 2, "failed")]]), (b.copy(), [[(1, 0, 4, "taken")]])]),
+        ("empty-between", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), []), (c.copy(), [taken.copy()])]),
+        ("another-between", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [another.copy()]), (c.copy(), [taken.copy()])]),
+        ("both-failed", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [[(1, 1, 6, "failed")]]), (c.copy(), [taken.copy()])]),
+        ("in-both", true, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [failed.copy()]), (c.copy(), [taken.copy()])]),
+        ("taken-in-one", false, [(a.copy(), [first.copy(), failed.copy()]), (b.copy(), [failed.copy(), another.copy()]), (c.copy(), [taken.copy()])]),
+        ("same-journal", false, [(a.copy(), [first.copy(), failed.copy(), taken.copy()])]),
+        ("not-the-last", false, [(a.copy(), [first.copy(), failed.copy(), another.copy()]), (b.copy(), [taken.copy()])]),
+        ("not-all-in-it", false, [(a.copy(), [first.copy(), [(1, 1, 2, "good")], [(1, 2, 3, "failed")]]), (b.copy(), [taken.copy()])]),
+        ("other-journal", false, [(a.copy(), [first.copy(), failed.copy()]), (String("0022"), [taken.copy()])]),
+        ("other-between", false, [(a.copy(), [first.copy(), failed.copy()]), (String("0022"), [another.copy()]), (hex(sha256("0022 renewed".to_bytes())), [taken.copy()])]),
+    ]
+    for (name, starts, journals) in cases {
+        // Without the world's plugin too, which puts its saves off till a start that has it.
+        for put_off in [false, true] {
+            let case = "{dir}/two-saves-{name}-{put_off}"
+            new_world(case)
+            let world = pin_first("{case}/world", "test-store", 1)!.world.to_string()
+            write_journals(case, world, journals)
+            let provider = Provider.new()
+            if put_off {
+                var lines = List<Entry>()
+                var stores = MemoryStores.new(provider, false, world)
+                var without = Set<String>()
+                without.insert(String(DIMENSION))
+                _ = recover_shared("{case}/rescue", "{case}/world", String("world"), "2026-12-26_09-00-00", none, Locale.En, mut stores, mut lines, without)
+                check(provider.has(RecordKind.Entities, 1) == none, "{name}: a save was given to a provider that isn't there")
+            }
+            if starts {
+                start_shared(case, provider, world, "10-00-00")
+                check(provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "taken")), "{name}: the save that was taken is lost")
+                continue
+            }
+            var lines = List<Entry>()
+            var stores = MemoryStores.new(provider, false, world)
+            let next = recover_shared("{case}/rescue", "{case}/world", String("world"), "2026-12-26_10-00-00", none, Locale.En, mut stores, mut lines, Set<String>())
+            check(if let Recovery.Retry(_) = next { true } else { false }, "{name}: the start came to {next}")
+            check(provider.has(RecordKind.Entities, 1) == none, "{name}: the provider was given one of the two")
+        }
+    }
+}
+
+// A chunk saved by section, whose numbers are counted: the same save is in the failed batches of two marked
+// journals, then a newer one with its number is in the next. A start takes that, also after one without the
+// world's plugin, which puts them off (CAL-3287).
+fn stop_with_sections_in_two(dir: String) {
+    var s = open_server(dir, "saver-sections-in-two", by_section: true, retry: 60000000000)
+    let context = chunk_context()
+    let folder = String("dimensions/minecraft/overworld/region")
+    s.saving.context(folder.copy(), context.copy())
+    var whole = Whole { chunk: Shared(Chunk.new(context.table, -64, 24, context.format.plains)), rest: PackedRest.of(ChunkRest.empty(24)), light_on: false }
+    for time in 1i64..5 {
+        if time == 2 { s.provider.refuse(["save", "flush"]) }
+        if time == 3 { s.saving.fail_journal_syncs(ALWAYS) }
+        if time == 4 { s.saving.fail_journal_syncs(0) }
+        s.tick += 1
+        whole.last_update = 7
+        whole.inhabited = time
+        whole.taken = some(unsafe { Instant.now() })
+        s.saving.tick = s.tick
+        s.saving.snapshot(s.tick, [Save.Chunk(folder.copy(), at(3), some(whole.copy()))], batch_seq: s.tick)
+        _ = s.done()
+        if time == 3 {
+            s.saving.pass_journal()
+            _ = s.done()
+            // Another world is closed meanwhile.
+            s.saving.settle_providers(0)
+            s.saving.pass_journal()
+            _ = s.done()
+        }
+    }
+    s.saving.clean()
+    _ = s.done()
+    check(journal_files("{s.case}/rescue", String("journal")).len() == 3, "there aren't two marked journals and one after them")
+    for put_off in [false, true] {
+        let left = "{s.case}-left-{put_off}"
+        copy_dir_all(s.case.copy(), left.copy())!
+        let after = s.provider.after_a_crash()
+        if put_off {
+            var lines = List<Entry>()
+            var stores = MemoryStores.new(after, true, s.id.world)
+            var without = Set<String>()
+            without.insert(String(DIMENSION))
+            _ = recover_shared("{left}/rescue", "{left}/world", String("world"), "2026-12-26_11-00-00", none, Locale.En, mut stores, mut lines, without)
+        }
+        start_shared(left, after, s.id.world, "12-00-00", by_section: true)
+        check(inhabited(after, 3) == some(4), "the newest save of the chunk is lost, put off: {put_off}")
+    }
+    _ = s.stores.drain_rest()
+}
+
+// A journal that can neither be marked nor removed is still there as the next one is removed: what goes along from
+// that begins in the first (CAL-3287).
+fn stop_after_one_that_stayed(dir: String) {
+    // Windows has no folder whose files can't be removed that a test could make.
+    if os() == "windows" { return }
+    var s = open_server(dir, "saver-one-stayed", retry: 60000000000)
+    let rescue = "{s.case}/rescue"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    let there = block_marks("{s.case}/world", 4)
+    set_mode(rescue.copy(), 0o555u32)!
+    s.saving.pass_journal()
+    _ = s.done()
+    set_mode(rescue.copy(), 0o755u32)!
+    s.saving.fail_journal_syncs(0)
+    _ = s.batch(1, "three")
+    s.saving.settle_providers(0)
+    _ = s.done()
+    check(journal_files(rescue, String("journal")).len() == 2, "the first journal is gone, or there's none after it")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(3, "last")
+    s.saving.pass_journal()
+    _ = s.done()
+    for name in there { remove_dir_all(name.copy())! }
+    s.saving.fail_journal_syncs(0)
+    s.saving.clean()
+    let lines = s.done()
+    check(not lines.any(|e| e.message.contains("are lost")), "the stop says {lines}")
+    let after = s.provider.after_a_crash()
+    start_shared(s.case, after, s.id.world, "13-00-00")
+    for (x, name) in [(1i32, "three"), (2, "in memory"), (3, "last")] {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    _ = s.stores.drain_rest()
+}
+
+// A stop marked the first journal and can neither mark nor remove the next, as another program has its file: a
+// record's save there builds on the one in the first, so that stays too, and the next start puts both back. It
+// does right then, as where the server ends in the middle of the stop, and after a stop that `goes_on`
+// (CAL-3416).
+fn stop_while_another_has_a_journal(dir: String, goes_on: bool) {
+    var s = open_server(dir, "saver-one-held-{goes_on}", retry: 60000000000)
+    let rescue = "{s.case}/rescue"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    _ = s.batch(3, "only in the first")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    s.saving.pass_journal()
+    _ = s.done()
+    s.saving.fail_journal_syncs(0)
+    _ = s.batch(1, "three")
+    s.saving.settle_providers(0)
+    _ = s.done()
+    let files = journal_files(rescue, String("journal"))
+    check(files.len() == 2, "the journal didn't go on in another file")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(4, "last")
+    let there = block_marks("{s.case}/world", 3)
+    let its = files[1].1.copy()
+    var kept: Kept? = none
+    // Elsewhere no program can keep a file from being moved, so a folder is where it would be moved to.
+    if os() == "windows" { kept = some(keep_in_place(its)) } else { make_dir_all("{its}.gone/held")! }
+    s.saving.pass_journal()
+    let said = s.done()
+    check(said.any(|e| e.message.contains("Couldn't mark the rescue journal")), "the journal was marked: {said}")
+    check(said.any(|e| e.message.contains("{path.file_name(its)!} is still there")), "the log doesn't name the file that's held: {said}")
+    if let k = kept.take() { let_go(k) } else { remove_dir_all("{its}.gone")! }
+    for name in there { remove_dir_all(name.copy())! }
+    for (_, file) in files { check(exists(file.copy()), "the stop removed {file} without the other") }
+    check(not list(rescue.copy())!.any(|name| name.ends_with(".gone")), "a journal wasn't moved back")
+    if goes_on {
+        s.saving.fail_journal_syncs(0)
+        s.saving.clean()
+        let lines = s.done()
+        check(not lines.any(|e| e.message.contains("are lost")), "the stop says {lines}")
+    }
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let after = s.provider.after_a_crash()
+    start_shared(left, after, s.id.world, "14-00-00")
+    var saves: List<(i32, str)> = [(1, "three"), (2, "in memory"), (3, "only in the first")]
+    if goes_on { saves.push((4, "last")) }
+    for (x, name) in saves {
+        check(after.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the save {name} is lost")
+    }
+    _ = s.stores.drain_rest()
+}
+
+// What a provider's records in a journal are of is still known once it goes on under another ID, so a stop can say
+// what's lost of a provider that has ended (CAL-3287).
+fn knows_what_is_in_the_one_before(dir: String) {
+    let case = "{dir}/keys-before"
+    new_world(case)
+    let world = pin_first("{case}/world", "test-store", 1)!.world.to_string()
+    var lines = List<Entry>()
+    var orders = List<JournalRevision>()
+    var journal = Journal.open(setup_of(case, "journal", false), "{case}/world", mut lines)
+    let folder = "dimensions/{DIMENSION.replace(":", "/")}/entities"
+    let key = spatial_key(folder, at(1))
+    journal.add_shared(1, [], [shared_provider_record(key, 1, world, ProviderMutation { base: none, next: [1u8; 16], payload: nbt_of(at(1), "one") })!], mut lines, mut orders)
+    check(journal.took() and journal.keys_in([dimension_of(key)]) == [key.copy()], "the journal doesn't have the save: {lines}")
+    journal.renew()
+    journal.add(2, [("level.dat", 2u64, read("{case}/world/level.dat")!)], mut lines)
+    check(journal.took() and journal.keys_in([dimension_of(key)]) == [key.copy()], "the save in the journal before isn't known")
+    journal.clean()
+    check(journal.keys_in([dimension_of(key)]).is_empty(), "a save in a journal that's gone is still known")
+}
+
+// The refused save couldn't be read from the journal that's removed, and the provider takes it after all: the
+// next save of the record goes on from there, in the journal and to the provider (CAL-3287).
+fn goes_on_once_the_unread_is_taken(dir: String) {
+    var s = open_server(dir, "saver-unread-taken")
+    let world = "{s.case}/world"
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "in memory")
+    let file = journal_files("{s.case}/rescue", String("journal"))[0].1.copy()
+    write_parts(file.copy(), [(metadata(file)!.size / 2, [0xA5u8; 64])], false)!
+    let there = block_marks(world, 1)
+    s.saving.pass_journal()
+    _ = s.done()
+    for name in there { remove_dir_all(name.copy())! }
+    s.saving.fail_journal_syncs(0)
+    _ = s.batch(1, "three")
+    s.provider.refuse([])
+    s.saving.settle_providers(SETTLE_NANOS)
+    s.saving.clean()
+    let lines = s.done()
+    check(not lines.any(|e| e.message.contains("are lost")), "the stop says {lines}")
+    check(s.has(1, "three") and s.has(2, "in memory"), "a save after one that couldn't be read isn't the provider's")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// The saver's journal couldn't be written for long, so the world was saved past it and that's removed
+// (CAL-2984). The store's own goes on: it has the save the provider refused, before and after.
+fn keeps_its_journal_past_the_savers(dir: String) {
+    var w = open_world(dir, String("past-the-savers"))
+    w.save(1, String("taken"))
+    w.provider.refuse(["save"])
+    w.save(1, String("refused"))
+    let rescue = "{w.case}/rescue"
+    write("{rescue}/journal-0.bin", [1u8])!
+    mark_past("{w.case}/world", String("0022"))!
+    var lines = List<Entry>()
+    end_past("{w.case}/world", rescue.copy(), [String("0022")], Locale.En, mut lines)!
+    check(journal_files(rescue.copy(), String("journal")).is_empty() and lines.is_empty(), "the saver's journal is still there: {lines}")
+    check(journal_files(rescue, String("entities-provider-minecraft_overworld")).len() == 1, "the store's journal went with the saver's")
+    w.save(2, String("after"))
+    // Saved since by an autosave, before the next journal has a batch.
+    let level = "{w.case}/world/level.dat"
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("LevelName"), Tag.Str(String("saved since")))
+    data.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    write(level.copy(), gzipped(compound([("Data", Tag.Compound(data))])))!
+    let marked = list("{w.case}/world")!.filter(|f| f.starts_with("rescue-past-"))
+    check(marked.len() == 1 and marked[0].ends_with("-all"), "the store's journal is left with the marks {marked}")
+    let crashed = "{w.case}-crashed"
+    copy_dir_all(w.case.copy(), crashed.copy())!
+    forget_ended("{w.case}/world")
+    check(not list("{w.case}/world")!.any(|f| f.starts_with("rescue-past-")), "the mark stays once a new journal has begun")
+    let after = w.provider.after_a_crash()
+    after.refuse([])
+    let next = next_start(crashed, w.id.world, after, false, "02-00-00", mut lines)
+    check(if let Recovery.Done(_) = next { true } else { false }, "the next start recovers nothing: {lines}")
+    check(after.has(RecordKind.Entities, 1) == some(nbt_of(at(1), String("refused"))) and after.has(RecordKind.Entities, 2) == some(nbt_of(at(2), String("after"))), "the saves the provider refused are lost")
+    w.provider.refuse([])
+    check(w.close() == none, "the store doesn't close")
+}
+
+// The world's `level.dat` with the time `time`, as the saver is handed it.
+fn level_at(time: i64) -> Tag {
+    return compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))])
+}
+
+// A provider that negotiates batched revisions receives multi-record saves in one batch call,
+// handling per-item accept, refusal (held for retry), and delta conflict (retried whole).
+fn batched_revisions_mixed_outcomes(dir: String) {
+    var w = open_world(dir, "batched-mixed", by_section: true, batch_revisions: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    let s0 = sections_with([(0, 9u8)])
+    check(chunks.write([(at(0), some(s0.encode_snapshot()!))], 1, mut lines).all_written(), "warmup save failed: {lines}")
+    let s1 = sections_with([(0, 1u8), (1, 1u8)])
+    let s2 = sections_with([(0, 2u8), (1, 2u8)])
+    let s3 = sections_with([(0, 3u8), (1, 3u8)])
+    _ = w.provider.calls()
+    check(chunks.write([(at(1), some(s1.encode_snapshot()!)), (at(2), some(s2.encode_snapshot()!)), (at(3), some(s3.encode_snapshot()!))], 1, mut lines).all_written(), "initial batched save failed: {lines}")
+    let first_calls = w.provider.calls()
+    check(first_calls.contains("batch 3"), "initial multi-chunk save did not use batched revisions: {first_calls}")
+    check(chunks.sync() == none, "flush after batched save failed")
+    check(w.provider.calls().contains("flush"), "flush after batched save was skipped")
+    holds_chunk(w.provider, 1, s1, "initial batch 1")
+    holds_chunk(w.provider, 2, s2, "initial batch 2")
+    holds_chunk(w.provider, 3, s3, "initial batch 3")
+
+    // Mixed batch: 1 accepted, 2 refused (held), 3 delta conflict (retried whole and accepted).
+    let u1 = sections_with([(0, 11u8), (1, 1u8)])
+    let u2 = sections_with([(0, 22u8), (1, 2u8)])
+    let u3 = sections_with([(0, 33u8), (1, 3u8)])
+    w.provider.refuse(["save 2", "changes 3"])
+    _ = w.provider.calls()
+    check(chunks.write([(at(1), some(u1.encode_snapshot()!)), (at(2), some(u2.encode_snapshot()!)), (at(3), some(u3.encode_snapshot()!))], 2, mut lines).all_written(), "mixed batched save failed: {lines}")
+    let mixed_calls = w.provider.calls()
+    check(mixed_calls.contains("batch 3"), "mixed multi-chunk save did not use batched revisions: {mixed_calls}")
+    holds_chunk(w.provider, 1, u1, "mixed batch accepted 1")
+    holds_chunk(w.provider, 2, s2, "mixed batch refused 2 stays old")
+    holds_chunk(w.provider, 3, u3, "mixed batch conflict 3 retried whole")
+
+    // Once refusal clears, held chunk 2 is delivered and flushed.
+    w.provider.refuse([])
+    told(mut chunks, ["refused", "taken"], "a batched refused chunk", mut lines)
+    holds_chunk(w.provider, 2, u2, "held chunk 2 after retry")
+    check(chunks.close() == none and w.close() == none, "the batched store didn't close")
+}
+
+// In a mixed batch with timestamps, a record that is stored keeps its time (blocking an older save),
+// a refused record held by the journal also keeps its time, and a record that fails forgets its time
+// so an older save of it still goes through (#1883).
+fn batched_failed_item_forgets_its_time(dir: String) {
+    var w = open_world(dir, "batched-mixed-time", batch_revisions: true)
+    let times = moments(3)
+    var cp = w.stores.checkpoint()!
+    // Warm up so ProviderCheckpoint grows batch size > 1.
+    let warm = cp.write_batch(RecordKind.Entities, [(at(0), Contents.Nbt(some(nbt_of(at(0), "warm"))))], mut w.lines, [some(times[0])])
+    check(warm == [Checkpointed.Saved], "batched mixed time warmup: {warm}")
+
+    // Mixed batch: 1 and 3 stored in one batch call at times[1]; 32 (in another region whose
+    // presence isn't cached) reads corrupt and fails.
+    w.provider.refuse(["presence", "corrupt 32"])
+    _ = w.provider.calls()
+    let got = cp.write_batch(
+        RecordKind.Entities,
+        [
+            (at(1), Contents.Nbt(some(nbt_of(at(1), "newer")))),
+            (at(32), Contents.Nbt(some(nbt_of(at(32), "newer")))),
+            (at(3), Contents.Nbt(some(nbt_of(at(3), "newer")))),
+        ],
+        mut w.lines,
+        [some(times[1]), some(times[1]), some(times[1])],
+    )
+    check(got.len() == 3 and got[0] == Checkpointed.Saved and got[1] != Checkpointed.Saved and got[2] == Checkpointed.Saved, "mixed batch outcomes: {got}")
+    let calls = w.provider.calls()
+    check(calls.contains("batch 2"), "mixed timestamp batch did not use batched revisions: {calls}")
+
+    // Clear refusal and send older saves (times[0]): 1 and 3 keep "newer", while failed 32 takes "older".
+    w.provider.refuse([])
+    let older = cp.write_batch(
+        RecordKind.Entities,
+        [
+            (at(1), Contents.Nbt(some(nbt_of(at(1), "older")))),
+            (at(32), Contents.Nbt(some(nbt_of(at(32), "older")))),
+            (at(3), Contents.Nbt(some(nbt_of(at(3), "older")))),
+        ],
+        mut w.lines,
+        [some(times[0]), some(times[0]), some(times[0])],
+    )
+    check(older == [Checkpointed.Saved, Checkpointed.Saved, Checkpointed.Saved], "older saves after mixed batch: {older}")
+    w.reads(1, "newer", "stored item 1 kept its newer time")
+    w.reads(32, "older", "failed item 32 forgot its time and took the older save")
+    w.reads(3, "newer", "stored item 3 kept its newer time")
+
+    // A refused item in a mixed batch is held by the journal and keeps its newer time.
+    w.provider.refuse(["save 5"])
+    let held = cp.write_batch(
+        RecordKind.Entities,
+        [
+            (at(4), Contents.Nbt(some(nbt_of(at(4), "newer")))),
+            (at(5), Contents.Nbt(some(nbt_of(at(5), "newer")))),
+        ],
+        mut w.lines,
+        [some(times[1]), some(times[1])],
+    )
+    check(held == [Checkpointed.Saved, Checkpointed.Saved], "mixed batch with held save: {held}")
+    let older_held = cp.write_batch(
+        RecordKind.Entities,
+        [
+            (at(4), Contents.Nbt(some(nbt_of(at(4), "older")))),
+            (at(5), Contents.Nbt(some(nbt_of(at(5), "older")))),
+        ],
+        mut w.lines,
+        [some(times[0]), some(times[0])],
+    )
+    check(older_held == [Checkpointed.Saved, Checkpointed.Saved], "older saves after held batch: {older_held}")
+    w.reads(4, "newer", "stored item 4 kept its newer time")
+    w.reads(5, "newer", "held item 5 kept its newer time")
+    w.provider.refuse([])
+    check(w.close() == none, "the batched mixed-time store didn't close")
+
+    // Direct `give_writes` `Given.Failed` in a mixed section batch: chunk 1 is accepted in
+    // `batch 2`, chunk 2 conflicts and its snapshot retry faults (ending the store so `taken` is
+    // not cleared by replacement). Chunk 1 keeps `times[1]`; failed chunk 2 forgets `times[1]`
+    // so an older save at `times[0]` still goes through.
+    var sw = open_world(dir, "batched-give-failed-time", by_section: true, batch_revisions: true)
+    var scp = sw.stores.checkpoint()!
+    var chunks = sw.stores.take(RecordKind.Chunk)!
+    let base1 = sections_with([(0, 1u8), (1, 1u8)])
+    let base2 = sections_with([(0, 2u8), (1, 2u8)])
+    check(scp.write_batch(RecordKind.Chunk, [(at(0), Contents.Sections(sections_with([(0, 9u8)])))], mut sw.lines, [some(times[0])]) == [Checkpointed.Saved], "section mixed time warmup")
+    check(scp.write_batch(RecordKind.Chunk, [(at(1), Contents.Sections(base1)), (at(2), Contents.Sections(base2))], mut sw.lines, [some(times[0]), some(times[0])]) == [Checkpointed.Saved, Checkpointed.Saved], "section mixed time seed")
+    let newer1 = sections_with([(0, 11u8), (1, 1u8)])
+    let newer2 = sections_with([(0, 22u8), (1, 2u8)])
+    let older1 = sections_with([(0, 101u8), (1, 1u8)])
+    let older2 = sections_with([(0, 102u8), (1, 2u8)])
+    sw.provider.fault("save 2")
+    sw.provider.refuse(["changes 2", "open"])
+    _ = sw.provider.calls()
+    let mixed = scp.write_batch(
+        RecordKind.Chunk,
+        [(at(1), Contents.Sections(newer1.copy())), (at(2), Contents.Sections(newer2.copy()))],
+        mut sw.lines,
+        [some(times[1]), some(times[1])],
+    )
+    check(mixed == [Checkpointed.Saved, Checkpointed.Saved], "give_writes mixed fault retried on ended store: {mixed}")
+    let scalls = sw.provider.calls()
+    check(scalls.contains("batch 2"), "section mixed fault did not use batched revisions: {scalls}")
+    let after = scp.write_batch(
+        RecordKind.Chunk,
+        [(at(1), Contents.Sections(older1)), (at(2), Contents.Sections(older2))],
+        mut sw.lines,
+        [some(times[0]), some(times[0])],
+    )
+    check(after == [Checkpointed.Saved, Checkpointed.Saved], "older saves after give_writes fault: {after}")
+    holds_chunk(sw.provider, 1, newer1.copy(), "accepted chunk 1")
+    let after_p = sw.provider.after_a_crash()
+    after_p.refuse([])
+    _ = chunks.close()
+    _ = sw.close()
+    let recovered = next_start(sw.case, sw.id.world, after_p, true, "02-00-00", mut sw.lines)
+    check(if let Recovery.Done(_) = recovered { true } else { false }, "recovery after give_writes fault: {sw.lines}")
+    holds_chunk(after_p, 1, newer1, "accepted chunk 1 after recovery")
+    holds_chunk(after_p, 2, newer2, "retried chunk 2 after recovery")
+}
+
 pub fn main() {
     let dir = temp_dir()!
+    for ends in [false, true] { stop_without_a_mark(dir, ends) }
+    for (soon, damaged) in [(false, false), (true, false), (false, true)] { stop_takes_along_what_is_refused(dir, soon, damaged) }
+    for blocked in [false, true] { stop_with_part_of_what_is_refused(dir, blocked) }
+    stop_takes_along_from_marked_ones(dir)
+    for twice in [false, true] { stop_after_a_batch_that_is_there(dir, twice) }
+    for more in [false, true] { stop_with_no_sync(dir, more) }
+    two_saves_on_one(dir)
+    stop_with_sections_in_two(dir)
+    stop_after_one_that_stayed(dir)
+    for goes_on in [false, true] { stop_while_another_has_a_journal(dir, goes_on) }
+    knows_what_is_in_the_one_before(dir)
+    goes_on_once_the_unread_is_taken(dir)
+    keeps_its_journal_past_the_savers(dir)
     refused_then_taken(dir)
     refused_for_good(dir)
     refused_reads(dir)
     refused_flushes(dir)
+    refused_flush_is_not_skipped(dir)
+    flushed_with_a_broken_journal(dir)
     refused_sections(dir, true)
     refused_sections(dir, false)
+    batched_revisions_mixed_outcomes(dir)
+    batched_failed_item_forgets_its_time(dir)
     first_saves_through_a_crash(dir)
     journal_checks_the_bytes(dir)
     past_the_limit(dir)
@@ -2675,6 +4416,8 @@ pub fn main() {
     asks_again_after_a_drain(dir)
     replaced_by_an_empty_one(dir)
     replaced_with_no_word_of_its_files(dir)
+    journal_back_after_the_end(dir)
+    for stops in [false, true] { slow_and_unread_after_the_end(dir, stops) }
     stopped_while_refusing(dir)
     saver_goes_on(dir)
     back_during_a_call(dir)
@@ -2702,6 +4445,24 @@ pub fn main() {
     saver_tells_older_half_made_chunks(dir)
     saver_tells_older_after_a_fault(dir)
     saver_keeps_room_for_play(dir)
+    saver_goes_past_the_end(dir)
+    saver_goes_past_a_call_that_hangs(dir)
+    saver_saves_what_waited_by_itself(dir)
+    saver_ends_while_a_call_hangs(dir)
+    saver_tells_what_had_no_room(dir)
+    for by_saver in [false, true] { the_save_taken_last_stays(dir, by_saver) }
+    for ended in [false, true] { the_chunk_taken_last_stays(dir, ended) }
+    an_older_save_beside_one_in_memory(dir)
+    an_older_chunk_beside_one_in_memory(dir)
+    an_older_save_after_a_refused_one(dir)
+    for flushes in [false, true] {
+        a_gated_save_goes_over_no_newer_one(dir, flushes)
+        a_gated_chunk_goes_over_no_newer_one(dir, flushes)
+    }
+    given_after_a_newer_one(dir)
+    stops_while_a_call_hangs(dir)
+    goes_on_after_a_failed_save(dir)
+    paused_after_the_end(dir)
     remove_dir_all(dir)!
     println("ok")
 }

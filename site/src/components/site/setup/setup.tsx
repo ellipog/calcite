@@ -5,75 +5,28 @@
 // sends no CORS headers) and the files go in here, in the browser (lib/setup/archive.ts), so what's
 // set never leaves the page. Player names are the one thing sent anywhere, to be looked up.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { Callout, Disclosure } from '@/components/ui/feedback';
-import { Field, Segmented, Select, Switch } from '@/components/ui/form';
+import { Field, Segmented } from '@/components/ui/form';
 import { CodeBlock, useToast } from '@/components/ui/overlay';
 import { Progress } from '@/components/ui/progress';
-import { Slider } from '@/components/ui/slider';
 import { Tabs } from '@/components/ui/tabs';
 import { mb, startCommand, TARGETS, type ReleaseLine, type TargetId } from '@/lib/downloads';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { retar, rezip, zipOf } from '@/lib/setup/archive';
-import {
-	applyPreset,
-	calciteProperties,
-	COLOURS,
-	DASHBOARDS,
-	decode,
-	DEFAULTS,
-	DIFFICULTIES,
-	encode,
-	files,
-	FORMATS,
-	idOn,
-	MODES,
-	opsJson,
-	plainMotd,
-	presetOf,
-	PRESETS,
-	serverProperties,
-	slug,
-	whitelistJson,
-	WORLDS,
-	type Setup as SetupT,
-	type WorldType,
-} from '@/lib/setup/settings';
-import { IconPicker, ServerRow, toIcon, type Fit } from './parts';
-import { Players } from './players';
+import { applyPreset, calciteProperties, DASHBOARDS, DEFAULTS, encode, files, idOn, presetOf, PRESETS, slug, type Setup as SetupT } from '@/lib/setup/settings';
+import { MotdFields, useIcon } from './appearance';
+import { AccessFields, fileTabs, GameFields, Group, PauseField, PortField, Presets, warningsFor, WorldFields } from './options';
+import { IconPicker, ServerRow } from './parts';
+import { save, useLinked } from './shared';
 
 interface Job {
 	label: string;
 	value?: number;
 	done?: string;
 	error?: string;
-}
-
-function save(blob: Blob, name: string) {
-	const a = document.createElement('a');
-	a.href = URL.createObjectURL(blob);
-	a.download = name;
-	document.body.append(a);
-	a.click();
-	a.remove();
-	setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
-}
-
-// A random seed, as a signed 64-bit number, as vanilla picks one.
-function randomSeed() {
-	const b = new BigInt64Array(1);
-	crypto.getRandomValues(b);
-	return b[0].toString();
-}
-
-function Group({ title, children }: { title: string; children: React.ReactNode }) {
-	return (
-		<Disclosure big summary={title}>
-			<div className="grid gap-6">{children}</div>
-		</Disclosure>
-	);
 }
 
 export function Setup({
@@ -96,11 +49,10 @@ export function Setup({
 	const [s, setS] = useState<SetupT>(DEFAULTS);
 	const set = useCallback((f: (s: SetupT) => SetupT) => setS(f), []);
 	const put = <K extends keyof SetupT>(k: K, v: SetupT[K]) => setS((x) => ({ ...x, [k]: v }));
-	const [icon, setIcon] = useState<{ png: Uint8Array; url: string } | null>(null);
+	const { icon, picker } = useIcon();
 	const [from, setFrom] = useState<string>('vanilla');
 	const [job, setJob] = useState<Job | null>(null);
 	const fetched = useRef<Record<string, Uint8Array>>({});
-	const motdAt = useRef(0);
 	const toast = useToast();
 	const { dict } = useLocale();
 	const sd = dict.setup;
@@ -114,70 +66,26 @@ export function Setup({
 		stepNav.current?.scrollIntoView({ block: 'start' });
 	}
 
-	useEffect(() => {
-		let live = true;
-		const m = /^#setup=(.+)$/.exec(location.hash);
-		const linked = m ? decode(m[1]) : null;
-		if (linked) {
-			queueMicrotask(() => {
-				if (!live) return;
-				setS(linked);
-				setFrom(presetOf(linked) ?? '');
-				document.getElementById('setup')?.scrollIntoView();
-			});
-		}
-		return () => {
-			live = false;
-		};
-	}, []);
+	useLinked((linked) => {
+		setS(linked);
+		setFrom(presetOf(linked) ?? '');
+		document.getElementById('setup')?.scrollIntoView();
+	});
 
 	const preset = presetOf(s);
 	const folder = slug(s.name);
+	// A stable release goes by its own version, and a nightly by the Minecraft version it's for.
+	const made = release.tag.startsWith('v') ? `calcite-${release.tag.slice(1)}` : release.version;
 	const add = useMemo(() => files(s, defaults, icon?.png ?? null), [s, defaults, icon]);
 	const calcite = calciteProperties(s, defaults);
 	const listedCount = s.players.filter((p) => idOn(s, p)).length;
 
-	const warnings: string[] = [];
-	if (!s.onlineMode) warnings.push(sd.preview.warnOnlineOff);
-	if (s.whitelist && listedCount === 0) warnings.push(sd.preview.warnWhitelistEmpty);
-	const missing = s.onlineMode ? s.players.filter((p) => p.missing) : [];
-	if (missing.length) {
-		warnings.push(tpl(missing.length === 1 ? sd.preview.warnMissingOne : sd.preview.warnMissingMany, { names: missing.map((p) => p.name).join(', ') }));
-	}
-
-	const [image, setImage] = useState<Blob | null>(null);
-	const [fit, setFit] = useState<Fit>('fill');
-	useEffect(() => {
-		if (!image) return;
-		let live = true;
-		toIcon(image, fit)
-			.then(async (png) => {
-				const bytes = new Uint8Array(await png.arrayBuffer());
-				if (!live) return;
-				setIcon((old) => {
-					if (old) URL.revokeObjectURL(old.url);
-					return { png: bytes, url: URL.createObjectURL(png) };
-				});
-			})
-			.catch(() => {
-				if (live) toast(sd.icon.browserCantRead);
-			});
-		return () => {
-			live = false;
-		};
-	}, [image, fit, toast, sd.icon.browserCantRead]);
-	const pickImage = (b: Blob | null) => {
-		setImage(b);
-		if (!b) {
-			if (icon) URL.revokeObjectURL(icon.url);
-			setIcon(null);
-		}
-	};
+	const warnings = warningsFor(s, sd);
 
 	const build = async (which: TargetId) => {
 		const t = TARGETS[which];
 		const cacheKey = `${release.tag}/${which}`;
-		const name = `${folder}-${release.version}-${which}.${t.ext}`;
+		const name = `${folder}-${made}-${which}.${t.ext}`;
 		try {
 			let src = fetched.current[cacheKey];
 			if (!src) {
@@ -226,15 +134,6 @@ export function Setup({
 		}
 	};
 
-	const insert = (code: string) => {
-		const i = motdAt.current;
-		setS((x) => {
-			const motd: [string, string] = [...x.motd];
-			motd[i] = motd[i] + code;
-			return { ...x, motd };
-		});
-	};
-
 	const current = TARGETS[target];
 	const busy = job !== null && job.value !== 1 && !job.error;
 	const unavailable = available !== undefined && !available.includes(target);
@@ -265,135 +164,27 @@ export function Setup({
 				<div className="grid min-w-0 content-start gap-6">
 					<div className={step === 0 ? 'grid gap-5' : 'hidden'}>
 						<span className="label">{sd.startFrom}</span>
-						<div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-							{PRESETS.map((p) => (
-								<button key={p.id} type="button" aria-pressed={preset === p.id}
-									onClick={() => { setS((x) => applyPreset(x, p)); setFrom(p.id); }}
-									className="rule px-2 py-3 font-bold hover:underline aria-pressed:bg-ink aria-pressed:text-paper">
-									{sd.presets[p.id].name}
-								</button>
-							))}
-						</div>
+						<Presets preset={preset} onPick={(p) => { setS((x) => applyPreset(x, p)); setFrom(p.id); }} />
 						<p aria-live="polite" className="min-h-10 text-sm">{preset ? sd.presets[preset].about : from && tpl(sd.changed, { name: fromPresetName })}</p>
 						<Field label={sd.server.name} placeholder="calcite" value={s.name} maxLength={60} onChange={(e) => put('name', e.target.value)} hint={tpl(sd.server.nameHint, { folder })} />
 						<Group title={flow.appearance}>
-							<div className="grid gap-6 md:grid-cols-2">
-								{[0, 1].map((i) => (
-									<Field
-										key={i}
-										label={tpl(sd.server.motdLine, { n: i + 1 })}
-										value={s.motd[i]}
-										maxLength={120}
-										placeholder={i === 1 ? sd.server.motdPlaceholder2 : undefined}
-										onFocus={() => (motdAt.current = i)}
-										onChange={(e) => {
-											const motd: [string, string] = [...s.motd];
-											motd[i] = e.target.value;
-											put('motd', motd);
-										}}
-										hint={plainMotd(s.motd[i]).length > 45 ? tpl(sd.server.motdHint, { n: plainMotd(s.motd[i]).length }) : undefined}
-									/>
-								))}
-							</div>
-							<Disclosure summary={sd.server.coloursAndFormats}>
-								<p className="mb-3 max-w-[60ch] text-sm leading-normal">{sd.server.coloursHelp}</p>
-								<div className="flex flex-wrap gap-1.5">
-									{[...Object.keys(COLOURS).map((k) => [k, sd.server.colours[k] ?? COLOURS[k].name] as const), ...Object.keys(FORMATS).map((k) => [k, sd.server.formats[k] ?? FORMATS[k]] as const)].map(([k, name]) => (
-										<Button key={k} variant="secondary" size="sm" onClick={() => insert(`&${k}`)}>
-											&amp;{k} {name}
-										</Button>
-									))}
-								</div>
-							</Disclosure>
-							<IconPicker icon={icon?.url ?? null} fit={fit} onFit={setFit} onImage={pickImage} onError={toast} />
+							<MotdFields motd={s.motd} onChange={(motd) => put('motd', motd)} />
+							<IconPicker {...picker} />
 						</Group>
 					</div>
 
 					<div className={step === 1 ? 'grid min-w-0 gap-2' : 'hidden'}>
-						<div className="grid gap-4 rule-b pb-5">
-							<h3 className="text-xl font-bold">{sd.groups.access}</h3>
-							<Switch checked={s.whitelist} onChange={(e) => put('whitelist', e.target.checked)}>
-								{sd.access.whitelist}
-							</Switch>
-							<Switch checked={s.onlineMode} onChange={(e) => put('onlineMode', e.target.checked)}>{sd.access.onlineMode}</Switch>
-							<Players s={s} set={set} />
-							<p className="max-w-[62ch] text-sm leading-normal">{s.onlineMode ? sd.access.helpOnline : sd.access.helpOffline}</p>
-						</div>
+						<AccessFields s={s} set={set} />
 						<Group title={sd.groups.game}>
-							<div className="grid gap-6 sm:grid-cols-2">
-								<Select label={sd.game.mode} value={s.gamemode} onChange={(e) => put('gamemode', e.target.value as SetupT['gamemode'])}>
-									{MODES.map((m) => <option key={m} value={m}>{sd.game.modes[m]}</option>)}
-								</Select>
-								{s.hardcore ? (
-									<div className="grid gap-1.5">
-										<span className="label">{sd.game.difficulty}</span>
-										<div className="flex items-center gap-3">
-											<span className="bg-ink px-3.5 py-[9px] font-mono text-[13px] leading-none text-paper">{sd.game.difficulties.hard}</span>
-											<span className="font-mono text-xs text-soft">{sd.game.hardcoreAlways}</span>
-										</div>
-									</div>
-								) : (
-									<Select label={sd.game.difficulty} value={s.difficulty} onChange={(e) => put('difficulty', e.target.value as SetupT['difficulty'])}>
-										{DIFFICULTIES.map((d) => <option key={d} value={d}>{sd.game.difficulties[d]}</option>)}
-									</Select>
-								)}
-							</div>
-							<div className="flex flex-wrap gap-x-8 gap-y-3">
-								<Switch checked={s.hardcore} onChange={(e) => put('hardcore', e.target.checked)}>
-									{sd.game.hardcore}
-								</Switch>
-								<Switch checked={s.forceGamemode} onChange={(e) => put('forceGamemode', e.target.checked)}>
-									{tpl(sd.game.forceGamemode, { mode: sd.game.modes[s.gamemode] })}
-								</Switch>
-								<Switch checked={s.allowFlight} onChange={(e) => put('allowFlight', e.target.checked)}>
-									{sd.game.allowFlight}
-								</Switch>
-							</div>
-							<div className="grid gap-6 md:grid-cols-2">
-								<Slider label={sd.game.maxPlayers} min={1} max={200} value={s.maxPlayers} onValueChange={(v) => put('maxPlayers', v)} />
-								<Slider
-									label={sd.game.spawnProtection}
-									min={0}
-									max={64}
-									value={s.spawnProtection}
-									format={(v) => (v === 0 ? sd.game.off : tpl(v === 1 ? sd.game.blockOne : sd.game.blockMany, { n: v }))}
-									onValueChange={(v) => put('spawnProtection', v)}
-								/>
-							</div>
+							<GameFields s={s} set={set} />
 						</Group>
-
 						<Group title={sd.groups.world}>
-							<div className="grid gap-6 md:grid-cols-2">
-								<Select label={sd.world.type} value={s.worldType} onChange={(e) => put('worldType', e.target.value as WorldType)}>
-									{WORLDS.map((w) => (
-										<option key={w.id} value={w.id}>
-											{sd.world.worlds[w.id]}
-										</option>
-									))}
-								</Select>
-								<div className="flex items-end gap-3">
-									<Field label={sd.world.seed} placeholder={sd.world.seedPlaceholder} value={s.seed} maxLength={60} onChange={(e) => put('seed', e.target.value)} className="min-w-0 flex-1" />
-									<Button variant="secondary" size="sm" className="mb-2.5" onClick={() => put('seed', randomSeed())}>
-										{sd.world.pickOne}
-									</Button>
-								</div>
-								<Field label={sd.world.folder} value={s.levelName} maxLength={60} placeholder="world" onChange={(e) => put('levelName', e.target.value.replace(/[\\/:*?"<>|]/g, ''))} hint={sd.world.folderHint} />
-								<div className="flex items-end pb-3">
-									<Switch checked={s.structures} onChange={(e) => put('structures', e.target.checked)}>
-										{sd.world.structures}
-									</Switch>
-								</div>
-							</div>
-							<div className="grid gap-6 md:grid-cols-2">
-								<Slider label={sd.world.viewDistance} min={2} max={32} value={s.viewDistance} unit={sd.world.chunks} onValueChange={(v) => put('viewDistance', v)} />
-								<Slider label={sd.world.simulationDistance} min={2} max={32} value={s.simulationDistance} unit={sd.world.chunks} onValueChange={(v) => put('simulationDistance', v)} />
-							</div>
+							<WorldFields s={s} set={set} />
 						</Group>
-
 						<Group title={sd.groups.running}>
-							<Field label={sd.server.port} type="number" min={1} max={65535} value={s.port} onChange={(e) => put('port', Math.min(65535, Math.max(1, Number(e.target.value) || 25565)))} hint={sd.server.portHint} />
+							<PortField s={s} set={set} />
 							<div className="grid gap-6 md:grid-cols-2">
-								<Slider label={sd.running.pauseWhenEmpty} min={0} max={300} step={10} value={s.pauseWhenEmpty} format={(v) => (v === 0 ? sd.running.never : tpl(sd.running.seconds, { n: v }))} onValueChange={(v) => put('pauseWhenEmpty', v)} />
+								<PauseField s={s} set={set} />
 								<Field label={sd.running.loginThrottle} type="number" min={0} max={60000} step={500} value={s.loginThrottle} onChange={(e) => put('loginThrottle', Math.min(60000, Math.max(0, Number(e.target.value) || 0)))} hint={sd.running.loginThrottleHint} />
 							</div>
 							<Segmented
@@ -445,7 +236,7 @@ export function Setup({
 					</div>
 					<dl className="grid gap-2 text-sm">
 						{[
-							[dl.system, <a className="link" key="build" href="#build">{current.label} · {release.version} ↑</a>],
+							[dl.system, <a className="link" key="build" href="#build">{current.label} · {release.tag.startsWith('v') ? `Calcite ${release.tag.slice(1)}` : release.version} ↑</a>],
 							[sd.game.mode, `${sd.game.modes[s.gamemode]} · ${s.hardcore ? sd.game.hardcore : sd.game.difficulties[s.difficulty]}`],
 							[sd.groups.world, sd.world.worlds[s.worldType]],
 							[sd.game.maxPlayers, s.maxPlayers],
@@ -460,9 +251,7 @@ export function Setup({
 						<Tabs
 							label={sd.preview.theFiles}
 							tabs={[
-								{ title: 'server.properties', content: <CodeBlock code={serverProperties(s).trimEnd()} lang="properties" /> },
-								{ title: 'whitelist.json', content: listedCount ? <CodeBlock code={whitelistJson(s).trimEnd()} lang="json" /> : <p className="text-[15px] leading-normal">{sd.preview.notWrittenWhitelist}</p> },
-								{ title: 'ops.json', content: s.players.some((p) => p.op && idOn(s, p)) ? <CodeBlock code={opsJson(s).trimEnd()} lang="json" /> : <p className="text-[15px] leading-normal">{sd.preview.notWrittenOps}</p> },
+								...fileTabs(s, sd),
 								{
 									title: 'calcite.properties',
 									content: calcite ? <CodeBlock code={calcite.trimEnd()} lang="properties" className="max-h-[420px] overflow-y-auto" /> : <p className="text-[15px] leading-normal">{sd.preview.notWrittenCalcite}</p>,

@@ -1,6 +1,6 @@
 ---
 title: Types
-description: The calcite_v1 enums and the layouts of its bulk records.
+description: Every enum and record layout in the plugin API, with its values, fields and sizes.
 ---
 
 # Types
@@ -89,6 +89,9 @@ Which way to reflect a block selection before turning it.
 | `none` | 0 | Leave the selection as it is. |
 | `left_right` | 1 | Reverse Z, swapping north and south. |
 | `front_back` | 2 | Reverse X, swapping east and west. |
+| `upside_down` | 4 | Reverse Y, turning over each block that can be upside down. |
+| `upside_down_left_right` | 5 | Reverse Y and Z, as `upside_down` and `left_right` together. |
+| `upside_down_front_back` | 6 | Reverse Y and X, as `upside_down` and `front_back` together. |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ What `resource_pack_publish` makes the pack from.
 | `folder` | 1 | A folder under `plugins/<id>/files/`, which Calcite zips. Names that start with a dot are left out. |
 | `zip` | 2 | A finished zip's bytes, served exactly as they are. |
 | `entries` | 3 | Files Calcite zips: an unnamed NBT compound from each path in the pack, such as `assets/minecraft/lang/en_us.json`, to its bytes as a byte array. |
+| `bundle` | 4 | A finished zip in the plugin's own `assets/` folder, served exactly as it is: in its `.calcite` file, or in the folder of a plugin the server builds. A server before 1.35 answers `bad_argument`. |
 
 ### SocketKind
 
@@ -613,16 +617,16 @@ Why an entity spawned.
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `natural` | 0 | Natural spawning. |
+| `natural` | 0 | Natural spawning, with patrols, phantoms, sieges, cats and wandering traders. |
 | `spawner` | 1 | A spawner or trial spawner. |
 | `spawn_egg` | 2 | A spawn egg. |
-| `breeding` | 3 | Breeding. |
+| `breeding` | 3 | Breeding, hatching, or a shulker or an allay that makes another. |
 | `command` | 4 | A command. |
 | `plugin` | 5 | A plugin. |
-| `chunk_generation` | 6 | Chunk generation. |
-| `structure` | 7 | A structure. |
+| `chunk_generation` | 6 | Chunk generation, structures included. |
+| `structure` | 7 | A structure placed in the world, such as by `/place`. |
 | `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
-| `other` | 9 | Anything else. |
+| `other` | 9 | Anything else, such as a drop, a projectile, a falling block, a golem that's built or a raid. |
 
 ### WorldgenStage
 

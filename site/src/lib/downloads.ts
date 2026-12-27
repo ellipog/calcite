@@ -34,6 +34,11 @@ export function isNightlyTag(tag: string): boolean {
 	return tag === 'nightly' || DATED_NIGHTLY_RE.test(tag);
 }
 
+// The version of a release of Calcite, `1.0.0` for the tag `v1.0.0`, or null for any other tag.
+export function releaseVersion(tag: string): string | null {
+	return /^v((?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3}))$/.exec(tag)?.[1] ?? null;
+}
+
 export function parseVersionFromRelease(tag: string, title: string, nightly: Nightly | null): string | null {
 	if (nightly?.minecraft) return nightly.minecraft;
 	const legacy = /^nightly-(\d+\.\d+(?:\.\d+)?)$/.exec(tag);
@@ -55,6 +60,12 @@ export function compareVersionsDesc(a: string, b: string): number {
 	}
 	return b.localeCompare(a);
 }
+
+/** The first Minecraft version with a page of its own. */
+const FIRST_VERSION_PAGE = '26.4.1';
+
+export const hasVersionPage = (version: string): boolean =>
+	/^[1-9]\d{0,2}\.(?:0|[1-9]\d{0,2})(?:\.[1-9]\d{0,2})?$/.test(version) && compareVersionsDesc(version, FIRST_VERSION_PAGE) <= 0;
 
 export function releaseDownloadBase(tag: string): string {
 	return `${SITE.github}/releases/download/${tag}/`;
@@ -91,11 +102,13 @@ export interface Nightly {
 	plugin_api?: string;
 	protocol?: number;
 	wasmtime_version?: string;
-	kind?: 'nightly' | 'maintenance' | 'custom';
+	kind?: 'nightly' | 'maintenance' | 'release' | 'custom';
 	minecraft?: string;
 	branch?: string;
 	commit: string;
 	committed: string;
+	// When the newest commit on main that's in the build was made.
+	base?: string;
 	calx: string;
 	calx_release?: string | null;
 	built: string;
@@ -110,7 +123,7 @@ export interface ReleaseBuild {
 	tag: string;
 	title: string;
 	minecraft: string;
-	kind: 'nightly' | 'maintenance';
+	kind: 'nightly' | 'maintenance' | 'release';
 	publishedAt: string;
 	committedDate: string;
 	htmlUrl: string;
@@ -151,6 +164,12 @@ export function buildWasmtimeVersion(build: ReleaseBuild): string | undefined {
 	if (match && match[0] === meta.wasmtime_version && match.slice(1).every((n) => Number(n) <= 65535)) return meta.wasmtime_version;
 }
 
+// A stable release of Calcite, such as 1.0.0.
+export interface Release extends ReleaseBuild {
+	version: string;
+	nightly: Nightly;
+}
+
 export interface VersionLine {
 	version: string;
 	tag: string;
@@ -164,10 +183,14 @@ const DOWNLOAD_VERSION_SUPPORT: Readonly<Record<string, 'maintenance' | 'unsuppo
 	'26.3': 'unsupported',
 };
 
+/** How a version is updated, where `newest` is the newest one there are builds for. */
+export const versionSupport = (version: string, newest: string) => (version === newest ? 'current' : DOWNLOAD_VERSION_SUPPORT[version] ?? 'unsupported');
+
 export function downloadVersionOptions(lines: VersionLine[]) {
-	return [...lines].sort((a, b) => compareVersionsDesc(a.version, b.version)).map((line, i) => {
+	const sorted = [...lines].sort((a, b) => compareVersionsDesc(a.version, b.version));
+	return sorted.map((line) => {
 		const build = line.builds[0];
-		const support = i === 0 ? 'current' : DOWNLOAD_VERSION_SUPPORT[line.version] ?? 'unsupported';
+		const support = versionSupport(line.version, sorted[0].version);
 		return { tag: line.tag, version: line.version, updatedAt: build?.nightly?.built || build?.publishedAt || '', support } as const;
 	});
 }
@@ -317,10 +340,11 @@ export function startCommand(target: BuildTarget, archive = target.file, folder 
 	return `tar -xzf ${archive}\ncd ${folder}\n./calcite`;
 }
 
-/** The one-line installer for a system (site/install), or null where there isn't one. */
-export function installCommand(target: BuildTarget): string | null {
-	if (target.os === 'windows') return 'irm https://calcitemc.com/install.ps1 | iex';
-	if (target.os === 'linux') return 'curl -fsSL https://calcitemc.com/install.sh | sh';
+/** The one-line installer for a system (site/install), or null where there isn't one. It takes the
+ *  newest nightly, or with `stable` the newest stable release. */
+export function installCommand(target: BuildTarget, stable = false): string | null {
+	if (target.os === 'windows') return `irm https://calcitemc.com/install${stable ? '-stable' : ''}.ps1 | iex`;
+	if (target.os === 'linux') return `curl -fsSL https://calcitemc.com/install${stable ? '-stable' : ''}.sh | sh`;
 	return null;
 }
 

@@ -1,9 +1,9 @@
 ---
-title: Hendelser
-description: Funksjonene i gruppen event i calcite_v1.
+title: Hendelsesfunksjoner
+description: Abonner på hendelser i serveren, endre eller avbryt dem, og definer pluginens egne hendelser.
 ---
 
-# Hendelser
+# Hendelsesfunksjoner
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 

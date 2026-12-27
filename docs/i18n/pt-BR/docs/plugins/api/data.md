@@ -1,6 +1,6 @@
 ---
 title: Dados persistentes e de sessão
-description: Funções de calcite_v1 do grupo de dados.
+description: Salve dados de um jogador, entidade, chunk, mundo ou de todo o servidor e leia-os de volta após reiniciar.
 ---
 
 # Dados persistentes e de sessão

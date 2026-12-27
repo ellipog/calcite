@@ -1066,10 +1066,10 @@ fn unopened_stores(dir: String, want: Recovered) {
 }
 
 // `cut_world` in `case` recovered through `stores`, which fail once it's changed things: a retry
-// whose why holds each of `says`, a line saying the server doesn't start, and the journals kept;
+// whose why holds each of `says`, `line` in the last line logged, and the journals kept;
 // then the next start, with the stores well and what's in `block` gone, reaches the same bytes as
 // `want`.
-fn retried_part_way(case: String, stores: own InstanceStores, says: List<str>, want: Recovered, what: str) {
+fn retried_part_way(case: String, stores: own InstanceStores, says: List<str>, want: Recovered, what: str, line: str = "couldn't be applied in full") {
     var given = stores
     var lines = List<Entry>()
     let r = recover_case(case.copy(), mut given, "2026-12-14_13-00-00", mut lines)
@@ -1078,7 +1078,7 @@ fn retried_part_way(case: String, stores: own InstanceStores, says: List<str>, w
     for s in says {
         check(why.contains(s), "{what}: why: {why}")
     }
-    check(lines.len() > 0 and lines[lines.len() - 1].message.contains("couldn't be applied in full"), "{what}: the line: {lines}")
+    check(lines.len() > 0 and lines[lines.len() - 1].message.contains(line), "{what}: the line: {lines}")
     let rescue = "{case}/rescue"
     check(journal_files(rescue.copy(), String("journal")).len() == 1 and journal_files(rescue.copy(), String(LOG_PREFIX)).len() == 1, "{what}: the journals kept")
     check(is_file("{attempt_dir(case.copy(), String(what))}/{CHANGING}"), "{what}: the attempt kept")
@@ -1124,7 +1124,7 @@ fn failing_late(dir: String, want: Recovered) {
             stores.block.push(path.file_name(file.copy()) ?? String(prefix))
         }
     }
-    retried_part_way(case, stores, ["can't be moved to"], want, "a journal that can't be moved")
+    retried_part_way(case, stores, ["can't be moved to"], want, "a journal that can't be moved", "is in the world, but the last step failed")
 }
 
 // A start that began applying the journal and didn't finish, as a store failed its 2nd write;
@@ -2100,7 +2100,9 @@ fn live_case(case: String, die_at: u32, fails: bool, block_flush: bool) -> List<
     check(calls_in("{case}/old") == [opened.copy(), String("blocked"), String("returned"), String("close")], String("old instance did not close without further calls"))
     let replacement = calls_in("{case}/replacement")
     check(replacement.len() >= 3 and replacement[..3] == [opened, String("save region 1,0"), String("save entities 2,0")], "replacement didn't replay in order: {replacement}")
-    check(lines.len() == 1 and lines[0].message.contains("didn't answer"), "live fault lines: {lines}")
+    // One that can't be replaced has ended, and the log says that too.
+    check(lines.len() == (if fails { 2 } else { 1 }) and lines[0].message.contains("didn't answer"), "live fault lines: {lines}")
+    check(not fails or lines[1].message.contains("stopped working: no room left"), "the end isn't told of: {lines}")
     same_tree(tree("{case}/rescue"), committed, String("live replay changed the journals"))
     same_tree(tree("{case}/world"), world_before, String("live replay changed unrelated world data"))
     wal.close()
@@ -2789,8 +2791,9 @@ fn checkpoint_items(first: i32, count: i32) -> List<(ChunkPos, Contents)> {
 }
 
 // What `count` entity chunks saved at once by the saver come to with the provider `factory` makes,
-// after one by itself, where a call to it may take `bound` nanoseconds, and what was logged.
-fn checkpoint_batch(case: String, factory: LiveMutationFactory, count: i32, bound: u64) -> (List<Checkpointed>, List<Entry>) {
+// after one by itself, where a call to it may take `bound` nanoseconds, what was logged, and how many calls they took,
+// each of which syncs the journal once.
+fn checkpoint_batch(case: String, factory: LiveMutationFactory, count: i32, bound: u64) -> (List<Checkpointed>, List<Entry>, u64) {
     var wal = new_world(case.copy())
     wal.close()
     let folder = "{case}/world"
@@ -2804,10 +2807,12 @@ fn checkpoint_batch(case: String, factory: LiveMutationFactory, count: i32, boun
     let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension.copy(), LiveJournal.new("world", id.world.copy()), mut lines)!
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(bound)
-    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory.copy(), journal)!
+    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory.copy(), journal.copy())!
     var checkpoint = stores.checkpoint()!
     check(all_saved(checkpoint.write_batch(RecordKind.Entities, checkpoint_items(50, 1), mut lines), 1), "{case}: the first save failed: {lines}")
+    let before = journal.syncs()
     let came = checkpoint.write_batch(RecordKind.Entities, checkpoint_items(100, count), mut lines)
+    let calls = journal.syncs() - before
     check(came.len() == usize.wrap(count), "{case}: {came.len()} results for {count} saves")
     var store = stores.take(RecordKind.Entities)!
     for i in 0..count {
@@ -2818,24 +2823,26 @@ fn checkpoint_batch(case: String, factory: LiveMutationFactory, count: i32, boun
         }
     }
     check(store.close() == none and stores.drain_rest().is_empty(), "{case}: the provider didn't close")
-    return (came, lines)
+    return (came, lines, calls)
 }
 
-// A provider so slow that all its saves in one call would take longer than a call may is never held
-// to be stuck. One that faults in the middle of a batch loses nothing, and a record that faults
+// A slow provider gets its saves in calls that each take no more than about a hundredth of what a call may, so it's
+// never held to be stuck. One that faults in the middle of a batch loses nothing, and a record that faults
 // every instance is the only one that isn't saved.
 fn saver_batches(dir: String) {
     let slow = "{dir}/saver-batch-slow"
-    // 100 take twice the bound, and one has room beside a sync on a slow disk.
-    let (kept, said) = checkpoint_batch(slow.copy(), LiveMutationFactory { case: slow, slow_ns: 60000000 }, 100, 3000000000)
+    // At most 20 of 60 ms each fit in a hundredth of the bound, and fewer where the disk or the machine is slow. The
+    // bound itself is far longer than a busy machine holds up a call (CAL-3198).
+    let (kept, said, calls) = checkpoint_batch(slow.copy(), LiveMutationFactory { case: slow, slow_ns: 60000000 }, 100, 120000000000)
     check(all_saved(kept, 100) and said.is_empty(), "a slow provider's saves: {kept}, {said}")
+    check(calls >= 5, "a slow provider got 100 saves in {calls} calls")
     let faulted = "{dir}/saver-batch-faulted"
-    let (again, _) = checkpoint_batch(faulted.copy(), LiveMutationFactory { case: faulted, fault_at: 5 }, 6, PATIENT_NS)
+    let (again, _, _) = checkpoint_batch(faulted.copy(), LiveMutationFactory { case: faulted, fault_at: 5 }, 6, PATIENT_NS)
     check(all_saved(again, 6), "a fault in a batch of the saver's lost records: {again}")
     let unread = "{dir}/saver-batch-unread"
-    let (rest, _) = checkpoint_batch(unread.copy(), LiveMutationFactory { case: unread, fault_x: 103 }, 6, PATIENT_NS)
+    let (rest, _, _) = checkpoint_batch(unread.copy(), LiveMutationFactory { case: unread, fault_x: 103 }, 6, PATIENT_NS)
     for i in 0..rest.len() {
-        let as_it_should = if i == 3 { if let Checkpointed.Failed(_) = rest[i] { true } else { false } } else { rest[i] == Checkpointed.Saved }
+        let as_it_should = if i == 3 { if let Checkpointed.Unheard(_) = rest[i] { true } else { false } } else { rest[i] == Checkpointed.Saved }
         check(as_it_should, "a record that faults the instance, with others: {rest}")
     }
 }

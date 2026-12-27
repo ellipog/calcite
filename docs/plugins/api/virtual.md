@@ -1,6 +1,6 @@
 ---
 title: Virtual objects
-description: The calcite_v1 functions in the virtual group.
+description: Show holograms, fake blocks and other objects to chosen players without changing the world.
 ---
 
 # Virtual objects

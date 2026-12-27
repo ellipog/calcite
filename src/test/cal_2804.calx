@@ -5,9 +5,10 @@ module test.cal_2804
 // at midnight in the rain, and two in a second dimension like it, each with animals, monsters, dirt
 // and grass, crops, leaves, a snowy patch and water.
 //
-// Every packet, entity and block is the same on 1, 2, 4 and 8 workers, while regions join and part
-// and through a thunderstorm and full mob caps, after which the workers go on with the terrain they
-// had. With nothing for the workers to do it's all as it is with the setting off, and so is a server
+// Every packet, entity and block is the same on 1, 2, 4 and 8 workers, but for the order of chunks
+// equally far from a player (CAL-3313). That holds while regions join and part and through a
+// thunderstorm and full mob caps, after which the workers go on with the terrain they had. With
+// nothing for the workers to do it's all as it is with the setting off, and so is a server
 // with everyone in one region, however much there is in it and whatever areas are forceloaded away
 // from them (D2616). A recording replays as it was made, whatever the setting says by then, and a
 // hot restart can change it.
@@ -15,6 +16,7 @@ module test.cal_2804
 import protocol.codec.{Codec}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
 import resources.identifier.{Identifier}
 import server.link.{Link}
 import server.log.{Entry}
@@ -28,7 +30,7 @@ import storage.players.{PlayerFiles}
 import storage.world.{WorldFolder}
 import test.support.hostile.{Client, Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on, stopped}
 import world.modes.{Difficulty, GameType}
-import world.pos.{BlockPos}
+import world.pos.{BlockPos, ChunkPos}
 
 const FAR: i32 = 1024
 const NEAR: i32 = 24
@@ -283,8 +285,6 @@ fn apart_ticks(server: Network) -> i32 {
 // What's seen of a server that goes by `way` with areas of both dimensions forceloaded away from its
 // players, while they stand together, and by the end, once they've parted and met, left and joined,
 // and all gone (D2616). Then how many ticks a dimension went by its regions, and the recording.
-// No player whose packets are compared goes back to land that was unloaded: chunks read again come
-// back in any order, and two as near as each other can then be sent in another order (CAL-3100).
 fn forced(v: Vanilla, way: Way, records: bool = false) -> (List<Seen>, i32, List<u8>) {
     let net = Net.new()!
     var rig = served(v, if records { Link.record(net) } else { Link.live(net) }, net, way)
@@ -373,15 +373,46 @@ fn packet(p: (i32, List<u8>)) -> String {
     return "{packet_names(State.Play, Bound.Clientbound)[usize.wrap(p.0)]} {p.1}"
 }
 
+// Which chunk the packet `name` holds, if it holds one.
+fn chunk_of(name: String, bytes: List<u8>) -> ChunkPos? {
+    if name != "level_chunk_with_light" { return none }
+    var r = Reader.new(bytes.copy())
+    return some(ChunkPos { x: r.i32()!, z: r.i32()! })
+}
+
+// Whether two players got the same packets in the same order, but for chunks as near the player as
+// each other: whichever of those is ready first can go first, so they may have swapped places
+// (CAL-3100, CAL-3313). By the end each has been sent the same ones, with the same bytes.
+fn same_packets(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>, what: String) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var center = ChunkPos { x: 0, z: 0 }
+    // The chunks that came at another place in the other's packets.
+    var ones = List<List<u8>>()
+    var others = List<List<u8>>()
+    for i in 0..a.len().min(b.len()) {
+        if a[i] == b[i] {
+            if names[usize.wrap(a[i].0)] == "set_chunk_cache_center" {
+                var r = Reader.new(a[i].1.copy())
+                center = ChunkPos { x: r.varint()!, z: r.varint()! }
+            }
+            continue
+        }
+        let one = chunk_of(names[usize.wrap(a[i].0)], a[i].1)
+        let other = chunk_of(names[usize.wrap(b[i].0)], b[i].1)
+        let tied = if let p = one { if let q = other { p.distance_squared(center) == q.distance_squared(center) } else { false } } else { false }
+        check(tied, "{what}'s packet {i} differs with the player's view at {center.x}, {center.z}, {packet(a[i])} and {packet(b[i])}")
+        ones.push(a[i].1.copy())
+        others.push(b[i].1.copy())
+    }
+    ones.sort()
+    others.sort()
+    for i in 0..ones.len() { check(ones[i] == others[i], "{what} got other chunks, {ones[i]} and {others[i]}") }
+    check(a.len() == b.len() and not a.is_empty(), "{what} got {a.len()} and {b.len()} packets")
+}
+
 fn same(a: Seen, b: Seen, what: String) {
     check(a.bytes.len() == b.bytes.len(), "{what}: {a.bytes.len()} and {b.bytes.len()} players")
-    for p in 0..a.bytes.len() {
-        let n = a.bytes[p].len().min(b.bytes[p].len())
-        for i in 0..n {
-            check(a.bytes[p][i] == b.bytes[p][i], "{what}: player {p}'s packet {i} differs, {packet(a.bytes[p][i])} and {packet(b.bytes[p][i])}")
-        }
-        check(a.bytes[p].len() == b.bytes[p].len() and n > 0, "{what}: player {p} got {a.bytes[p].len()} and {b.bytes[p].len()} packets")
-    }
+    for p in 0..a.bytes.len() { same_packets(a.bytes[p], b.bytes[p], "{what}: player {p}") }
     check(a.entities == b.entities, "{what}: entities differ:\n{a.entities}\n----\n{b.entities}")
     check(a.blocks == b.blocks, "{what}: blocks differ")
 }

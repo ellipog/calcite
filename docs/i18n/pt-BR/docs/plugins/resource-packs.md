@@ -53,12 +53,13 @@ O [exemplo Pack links](../../../../../plugins/samples/packlink/packlink.calx) pu
 | `PackSource.Folder(path)` | Uma pasta no mesmo lugar, que o Calcite compacta. Arquivos e pastas cujo nome começa com ponto ficam de fora |
 | `PackSource.Zip(bytes)` | Um zip pronto que o plugin tem na memória |
 | `PackSource.Files(files)` | Arquivos que o plugin tem na memória, cada um com seu caminho no pacote e seus bytes, que o Calcite compacta |
+| `PackSource.Bundle(path)` | Um zip pronto que vem com o plugin: `PackSource.Bundle(String("lobby.zip"))` é `assets/lobby.zip` no arquivo `.calcite` dele. Coloque-o direto em `assets/`: o que está em uma pasta lá dentro é oferecido a todos os jogadores. Precisa do Calcite 1.2 |
 
 O trabalho é feito fora do tick, e o callback de [`@io`](async-io.md) roda quando o pacote está no ar. Então `r.pack` tem o SHA-1, o tamanho e o caminho em que o endereço termina. Se falhou, `r.ok` é false e `r.error` diz por quê. `r.pack_name` é o nome do pacote nos dois casos.
 
 - O nome é do próprio plugin: de 1 a 64 caracteres entre `a` e `z`, `0` e `9`, `_`, `-` e `.`. Dois plugins podem usar o mesmo nome.
 - Publicar um nome de novo substitui o pacote quando o novo está pronto. Se o novo falhar, o antigo continua no ar.
-- Um pacote pode ter 250 MiB. Um plugin pode ter 128 pacotes, 1 GiB no total.
+- Um pacote pode ter 250 MiB (128 MiB se vier do `assets/` do próprio plugin). Um plugin pode ter 128 pacotes, 1 GiB no total.
 - O navegador salva o pacote como `<name>.zip`. Informe `file_name` para escolher outro nome.
 - Os pacotes continuam no ar ao recarregar o plugin e em um reinício sem queda. Depois de uma inicialização comum, publique-os de novo.
 

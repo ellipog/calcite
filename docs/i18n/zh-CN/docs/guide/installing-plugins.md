@@ -11,7 +11,7 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 | 命令 | 作用 |
 | --- | --- |
-| `/plugin list` 或 `/plugin` | 列出已安装的插件：版本、哪些有更新、哪些已被商店撤下，以及哪些在等待重启 |
+| `/plugin list` 或 `/plugin` | 列出已安装的插件：版本、哪些有更新、哪些已不在商店中，以及哪些在等待重启 |
 | `/plugin browse [<page>]` | 列出商店中的插件 |
 | `/plugin search <words>` | 搜索商店。在末尾加上 `--page 2` 查看下一页 |
 | `/plugin info <id>` | 显示插件的创作者、版本、适用环境、依赖和所需权限 |
@@ -61,6 +61,8 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 `/plugin rollback confirm` 会把两个文件夹恢复到上一次变更之前的状态，因此插件在那之后保存的数据也会一起回退。原有内容保留在 `backups/plugins-replaced-<time>/` 中。这种方式只能撤销最近一次变更。如果你最后做的是插件变更，`/update rollback` 的效果相同，并且不改动 Calcite 的版本。如果之后只更新了 Calcite，它会恢复 Calcite，而不改动插件。
 
 如果重启后某个插件没有加载，服务器会在没有它的情况下启动，并在日志中说明原因。使用 `/plugin rollback` 可以恢复旧版本。
+
+如果某个插件生成了你的世界的一部分，那么没有该插件，或其版本不能继续旧版本时，服务端不会启动。日志会说明如何继续。参见[世界生成](../plugins/worldgen.md)。
 
 服务器不会删除旧备份。
 

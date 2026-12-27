@@ -1,0 +1,120 @@
+/// A chunk just outside the finished ones is decorated and goes no further, also where it's let go of
+/// and asked for again while its save still waits for light (CAL-3129). The save told the generator
+/// that nothing wanted it any more, after which it was asked for as one to finish.
+///
+/// A chunk is force loaded, let go of and force loaded again: once with light doing its work in
+/// between, and once with it held till the chunks have been asked for again. What's saved of each
+/// chunk around it has to be as far along both times.
+module test.cal_3129
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.forced_sections.{calcite_regions, chunk_tag}
+import server.link.{Link}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
+
+const SEED: i64 = 114862964781274189
+// The chunk that's force loaded, away from the spawn's, and how far around it is looked at.
+const AT: i32 = 60
+const AROUND: i32 = 3
+// How far from it the chunks are that are decorated and go no further.
+const EDGE: i32 = 3
+const OVERWORLD: usize = 0
+
+// A tick that waits on no other thread, as `Rig.tick` waits for light, which is held.
+fn tick_unwaited(rig: mut Rig) {
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    rig.wait_step()
+}
+
+// How far along each chunk around is saved, by rows, with light held while they're asked for again
+// where `held`.
+fn statuses(data: Vanilla, held: bool) -> List<String> {
+    var v = data.copy()
+    var props = ServerProperties.defaults()
+    props.view_distance = 2
+    props.simulation_distance = 2
+    let settings = WorldGenSettings.new_world(SEED, true, String("minecraft:normal"))
+    let packs = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!))
+    var world = World.load(props, SEED, v.registries.copy(), v.chat_types.copy(), settings.dimensions, some(packs.copy()), v.lang.copy())!
+    world.set_data(packs)
+    world.settings.chunk_workers = 2
+    world.advancements = some(v.advancements.copy())
+    world.recipes = some(v.recipes.copy())
+    v.world = world
+    let folder = temp_dir()!
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), folder.copy(), true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    let began = unsafe { Instant.now() }
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 120.0, "level not ready")
+        rig.tick()
+    }
+    let block = AT * 16
+    rig.console("forceload add {block} {block}")
+    rig.tick_n(40)
+    if held { rig.server.stall_light_for_test(true) }
+    rig.console_fast("forceload remove {block} {block}")
+    for _ in 0..40 { tick_unwaited(mut rig) }
+    rig.console_fast("forceload add {block} {block}")
+    for _ in 0..10 { tick_unwaited(mut rig) }
+    if held {
+        // Held again and asked for, with the save from before still to come.
+        for i in -EDGE..EDGE + 1 {
+            for (x, z) in [(AT + i, AT - EDGE), (AT + i, AT + EDGE), (AT - EDGE, AT + i), (AT + EDGE, AT + i)] {
+                let (_, _, again) = rig.server.chunk_lifecycle_for_test(OVERWORLD, x, z)
+                let asked = rig.server.chunk_asked_for_test(OVERWORLD, x, z)
+                let waits = rig.server.chunk_save_waits_for_test(OVERWORLD, x, z)
+                assert(again and asked and waits, "chunk {x} {z}: held {again}, asked for {asked}, its save waits {waits}")
+            }
+        }
+        rig.server.stall_light_for_test(false)
+    }
+    rig.tick_n(60)
+    stopped(mut rig)
+    let regions = calcite_regions(folder, String("minecraft:overworld"))
+    var out = List<String>()
+    for z in AT - AROUND..AT + AROUND + 1 {
+        for x in AT - AROUND..AT + AROUND + 1 {
+            var status = String("none")
+            if let tag = chunk_tag(regions, x, z)! {
+                if let s = tag.get(String("status")) { status = s.as_str() ?? String("none") }
+            }
+            out.push(status)
+        }
+    }
+    remove_dir_all(folder)!
+    return out
+}
+
+pub fn main() {
+    let data = load_vanilla_data()
+    let usual = statuses(data, false)
+    let again = statuses(data, true)
+    let side = AROUND * 2 + 1
+    var wrong = List<String>()
+    for i in 0..usual.len() {
+        let x = i32.wrap(i) % side - AROUND
+        let z = i32.wrap(i) / side - AROUND
+        let far = x.abs().max(z.abs())
+        if far < EDGE {
+            assert(usual[i] == "minecraft:full", "the chunk {x} {z} away is only at {usual[i]}")
+        }
+        if far == EDGE {
+            assert(usual[i] == "minecraft:initialize_light", "the chunk {x} {z} away is at {usual[i]}")
+        }
+        if usual[i] != again[i] {
+            wrong.push("{x} {z}: {usual[i]} and {again[i]}")
+        }
+    }
+    assert(wrong.is_empty(), "with light held, {wrong.len()} chunks are saved otherwise: {wrong.join(", ")}")
+    println("ok")
+}

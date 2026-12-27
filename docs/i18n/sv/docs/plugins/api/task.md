@@ -1,6 +1,6 @@
 ---
 title: Uppgifter
-description: Funktionerna i calcite_v1 i gruppen task.
+description: Kör kod senare eller med jämna mellanrum, och avbryt den.
 ---
 
 # Uppgifter

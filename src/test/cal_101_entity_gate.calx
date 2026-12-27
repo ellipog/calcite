@@ -1,0 +1,91 @@
+module test.cal_101_entity_gate
+
+// Check that parallel spawning preserves entity order. Splitting the turns as well
+// is a negative control: that mode runs the two groups in round-robin order.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, one_player, stopped}
+import world.entities.{Picking}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+pub fn tagged(rig: Rig, tag: String) -> Picking {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains(tag) {
+            return p.copy()
+        }
+    }
+    panic("missing {tag}")
+}
+
+// mode 0: WHOLE (parallel-regions off). mode 1: parallel-regions on, entities one
+// pass. mode 2: split entity turns for test. Returns the order three West pigs and
+// three East pigs, summoned West first, take their turns in, plus how many regions
+// natural spawning went by.
+fn gate_order(v: Vanilla, rsa: RsaKey, mode: i32, threads: usize) -> (String, usize) {
+    let (made, _) = one_player(v, rsa, "cal101-gate-{mode}-{threads}", "West", true)
+    var rig = made
+    rig.console("gamerule spawn_mobs false")
+    if mode == 1 {
+        check(rig.server.use_parallel_regions(true), "parallel-regions would not turn on")
+    }
+    if mode == 2 {
+        rig.server.split_entities_for_test()
+    }
+    let east = rig.join("East")
+    rig.console("tp East 1024.5 -60 0.5")
+    rig.accept_pending(east)
+    let names = ["w1", "w2", "w3", "e1", "e2", "e3"]
+    for (i, name) in names.enumerate() {
+        let x = if i < 3 { 4 * i } else { 1012 + 4 * i }
+        rig.console("summon pig {x}.5 -60 6.5 \{NoAI:1b,Tags:[\"{name}\"]\}")
+    }
+    rig.tick_n(3)
+    let (logical, _) = rig.server.lockstep_region_counts()
+    check(logical == 2, "distant players gave {logical} regions, mode {mode}")
+    check((rig.server.entity_region(0, tagged(rig, "w1").id) != rig.server.entity_region(0, tagged(rig, "e1").id)) == (mode == 2), "mode {mode}: wrong owners for the pigs")
+    let spawning = rig.server.spawn_region_count_for_test(0)
+    rig.server.trace_entities()
+    rig.tick()
+    var order = List<String>()
+    for line in rig.server.take_trace().lines() {
+        if line.starts_with("K ") {
+            continue
+        }
+        let id = i32.parse(line.split(" ")[1])!
+        for name in names {
+            if tagged(rig, name).id == id {
+                order.push(String(name))
+            }
+        }
+    }
+    stopped(mut rig)
+    return (order.join(" "), spawning)
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let whole = "w1 w2 w3 e1 e2 e3"
+    let split = "w1 e1 w2 e2 w3 e3"
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let (off_order, off_spawning) = gate_order(v, rsa, 0, threads)
+        check(off_order == whole, "WHOLE order changed at {threads} workers: {off_order}")
+        check(off_spawning == 0, "parallel off laid out {off_spawning} spawning regions at {threads} workers")
+        let (on_order, on_spawning) = gate_order(v, rsa, 1, threads)
+        check(on_order == whole, "parallel-regions changed entity turns at {threads} workers: {on_order}")
+        check(on_spawning >= 2, "parallel on laid out only {on_spawning} spawning regions at {threads} workers")
+        let (split_order, _) = gate_order(v, rsa, 2, threads)
+        check(split_order == split, "split order changed at {threads} workers: {split_order}")
+        check(split_order != on_order, "split turns matched WHOLE at {threads} workers; the gate would be vacuous")
+    }
+    set_workers(original)
+    println("ok")
+}

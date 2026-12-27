@@ -239,7 +239,7 @@ Una llamada que entra en pánico o agota su presupuesto se detiene, y se libera 
 
 Una llamada que devuelve un estado negativo también es un fallo, pero la memoria no se libera: la misma instancia vuelve a recibir `start`, `chunk_load` y lo demás. Así que vacíalo todo en `start`, o cada entidad de bloque estará dos veces. Mejor aún, no devuelvas nunca un estado negativo. Registra el error y devuelve 0, como hace el ejemplo.
 
-Tras 5 fallos en 60 segundos, el plugin queda [desactivado](capabilities-and-budgets.md#faults) hasta que se reinicie el servidor. Su instancia no recibe entonces `save` ni `stop`, porque sus llamadas ya no se ejecutan: se pierde lo que no había escrito en entidades de bloque, entidades o registros. Sus bloques se quedan y no hacen nada.
+Tras 5 fallos en 60 segundos, el plugin queda [desactivado](capabilities-and-budgets.md#faults) hasta que se reinicie el servidor. Su instancia no recibe entonces `save` ni `stop`, porque sus llamadas ya no se ejecutan: se pierde lo que no había escrito en entidades de bloque, entidades o registros. Sus bloques se quedan y no hacen nada. Sus entidades también se quedan, pero las de un tipo con el que se usó `live_entity_spawn_data` ya no se envían a los clientes que tienen su mod, salvo que ya las tengan o que su contenido se diera sin `when_seen` desde que se cargó la entidad.
 
 ## Lo que desencadena un cambio {#what-a-change-sets-off}
 
@@ -414,7 +414,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 }
 ```
 
-Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Para todos los que ven un bloque o una entidad, usa `live_chunk_watchers` y `live_watchers`. En [Paquetes sin procesar y clientes con mods](raw-packets.md) están los ID de registro que necesita un cliente con el mod, y lo que se muestra en su lugar a los clientes de vanilla.
+Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la llamada quita una entidad después de enviarla, sale antes, para que el cliente aún tenga la entidad. Para todos los que ven un bloque o una entidad, usa `live_chunk_watchers` y `live_watchers`. En [Paquetes sin procesar y clientes con mods](raw-packets.md) están los ID de registro que necesita un cliente con el mod, y lo que se muestra en su lugar a los clientes de vanilla.
 
 ## El mundo alrededor {#the-world-around}
 

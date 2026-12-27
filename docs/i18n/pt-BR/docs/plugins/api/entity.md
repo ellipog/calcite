@@ -1,6 +1,6 @@
 ---
 title: Entidades
-description: Funções de calcite_v1 do grupo de entidades.
+description: Gere, mova, cause dano, cure e remova entidades, leia os dados delas e diga aos mobs aonde ir e o que atacar.
 ---
 
 # Entidades

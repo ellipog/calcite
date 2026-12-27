@@ -1,6 +1,6 @@
 ---
 title: Serviços
-description: Funções de calcite_v1 do grupo de serviços.
+description: Ofereça funções a outros plugins com um nome e uma versão e chame as que eles oferecem.
 ---
 
 # Serviços

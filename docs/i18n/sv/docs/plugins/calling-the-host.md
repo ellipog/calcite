@@ -77,7 +77,7 @@ Register namnges med `REGISTRY_*`-konstanter. Ett handtag från `id_resolve` fö
 | --- | --- | --- |
 | `id_resolve` | Ett handtag för ett id med namnrymd, som `minecraft:stone`, i ett register. | `not_found` |
 | `id_name` | Ett handtags id med namnrymd. | `bad_handle` |
-| `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. | `unsupported`, utom för ett block i ett anrop av [leverantören `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. Ett [återanrop för `"feature"`](worldgen.md#feature-types) kontrollerar bara block i ögonblicksbilden av registret på placeringsplatsen. En okänd tagg ger `0`. | `bad_handle` för en ogiltig post och `wrong_phase` under inläsning. I återanropet ger andra poster än block `unsupported`. Annars ger `loot_table` och `dimension` `unsupported`, ogiltigt tagg-ID ger `bad_argument` och okänd tagg ger `not_found`. |
 | `block_state_resolve` | Körnings-id:t för ett blocktillstånd skrivet som kommandon skriver det, som `minecraft:oak_stairs[facing=east]`. Utelämnade egenskaper får sina standardvärden. | `not_found` för ett block som inte finns. `bad_argument` för text som inte går att läsa. `wrong_phase` vid laddningen för ett eget block vars tillstånd inte har angetts ännu. |
 | `block_state_name` | Ett blocktillstånd utskrivet med varje egenskap, som `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` efter det sista tillståndet. |
 | `text_parse` | En textkomponent, som NBT, från markering som `<green>Hi <bold>{name}`. `kit.Text.parse` omsluter den. | `unsupported` på världsgenereringens arbetare. |
@@ -115,7 +115,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 }
 ```
 
-Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flyttade dem, block det satte, entiteter det skapade eller tog bort, och föremålen, spellägena, förmågorna, maten och erfarenheten det satte. Skada, läkning, effekter, blockentitetsdata och höjdkartor syns i senare anrop. Värden gör ändringarna när anropet har returnerat, om det lyckades, och flyttar spelare i slutet av ticken efter att ha läst in chunkarna de kommer till.
+Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flyttade dem, block det satte, entiteter det skapade eller tog bort, och föremålen, spellägena, förmågorna, maten och erfarenheten det satte. Skada, läkning, effekter, blockentitetsdata och höjdkartor syns i senare anrop. I ett `whole_world`-anrop räknar höjdfrågor däremot med blocken som satts före dem. Värden gör ändringarna när anropet har returnerat, om det lyckades, och flyttar spelare i slutet av ticken efter att ha läst in chunkarna de kommer till.
 
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |

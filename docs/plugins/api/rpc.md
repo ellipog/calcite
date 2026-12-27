@@ -1,6 +1,6 @@
 ---
 title: Management RPC
-description: The calcite_v1 functions in the rpc group.
+description: Add methods to the server's management API for other programs to call.
 ---
 
 # Management RPC

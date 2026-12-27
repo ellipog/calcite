@@ -1,9 +1,9 @@
 ---
-title: 事件
-description: calcite_v1 事件组中的函数。
+title: 事件函数
+description: 订阅服务器事件，更改或取消事件，并定义插件自己的事件。
 ---
 
-# 事件
+# 事件函数
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 

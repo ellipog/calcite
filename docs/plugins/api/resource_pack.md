@@ -1,6 +1,6 @@
 ---
 title: Resource packs
-description: The calcite_v1 functions in the resource_pack group.
+description: Publish resource packs from a plugin, and get the address a player downloads each one from.
 ---
 
 # Resource packs
@@ -25,7 +25,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | --- | --- | --- |
 | `name` | `str` | The plugin's own name for the pack: 1 to 64 of `a` to `z`, `0` to `9`, `_`, `-` and `.`, else `bad_argument`. |
 | `source` | [`enum:PackSource`](types.md#packsource) | What to make it from. |
-| `data` | `bytes` | For `file` and `folder`, the UTF-8 path relative to `plugins/<id>/files/`. For `zip`, the zip. For `entries`, the compound. |
+| `data` | `bytes` | For `file` and `folder`, the UTF-8 path relative to `plugins/<id>/files/`. For `bundle`, the one relative to `assets/`. For `zip`, the zip. For `entries`, the compound. |
 | `file_name` | `str` | The name a browser saves the pack under, or empty for `<name>.zip`. Characters other than ASCII letters, digits, spaces and `._-()+` become `_`. |
 | `callback` | `u32` | The callback number the plugin's `on_call` gets on completion. `async_result` then gives an unnamed NBT compound: `ok` and `name`, then `sha1` (String, lowercase hex), `size` (Long) and `path` (String, `/<sha1>.zip`), or `error`. |
 

@@ -1,6 +1,6 @@
 ---
 title: プレイヤー
-description: calcite_v1 のプレイヤーグループの関数。
+description: プレイヤーを検索し、名前と位置を読み取り、メッセージの送信、テレポート、回復、状態の変更を行います。
 ---
 
 # プレイヤー
@@ -195,7 +195,7 @@ int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t 
 
 ## player_kick
 
-理由を付けてプレイヤーを切断します。まだホストになく、`unsupported` を返します。
+理由付きでプレイヤーを切断します（`/kick` と同様）。切断はキューに入れられます。呼び出しを行ったハンドラまたはコールバックが戻ると、`player_kick` が `/kick` のときのように発火し、キャンセルされるとプレイヤーはここに残ります。呼び出し元は、自身の `player_kick` ハンドラで結果を確認できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1234,3 +1234,40 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | 各軸に沿った距離。 |
 
 成功時は 0 を返します。
+
+## player_set_suffix
+
+チャットの送信者名と Tab リストで、プレイヤーの名前の後ろに表示するマークアップをキューに入れます。チームが名前に付け加えるものより後ろに付きます。名前の上の独立した行である頭上ラベルでは、接頭辞の後に続きます。チームと署名付きメッセージはそのままです。表示される接尾辞は一度に 1 つのプラグインのものだけで、設定するとほかのプラグインのものと入れ替わります。プラグインをリロードしても残り、プレイヤーが切断するか、プラグインが無効になると消えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+| `suffix` | `str` | 制御文字を含まない最大 256 バイトのマークアップ。空ならこのプラグインの接尾辞を消去します。ほかのプラグインのものは残ります。 |
+
+成功時は 0 を返します。
+
+## player_suffix
+
+プレイヤーのスナップショットから、プラグインがプレイヤーに付けた接尾辞を読み取ります。チームが名前の後ろに付け加えるものや、保留中の変更は含みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+
+結果: `bytes`. NBT テキストコンポーネントの接尾辞。接尾辞がなければ空のテキストコンポーネント。

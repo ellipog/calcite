@@ -1,6 +1,6 @@
 ---
 title: Worldgen
-description: The calcite_v1 functions in the worldgen group.
+description: Generate terrain by setting blocks, heightmaps, entities and block entities while a chunk is being made.
 ---
 
 # Worldgen

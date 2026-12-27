@@ -38,7 +38,7 @@ The claim works as on [Providers](providers.md): it needs the `providers` capabi
 
 ## When it runs
 
-Native providers must be built from source by the server, with `compile-source-plugins=true` and the ID listed in `trusted-source-plugins`, not `trusted-plugins`. A prebuilt native library can't generate terrain. A WASM provider needs neither setting. Recordings keep committed terrain results; replay reads those results without calling the provider.
+Native libraries can generate terrain, whether you build them or the server does. A prebuilt one needs what any prebuilt native library does: with `require-trusted-plugins=true`, its ID in `trusted-plugins`. The server builds one from source with `compile-source-plugins=true` and the ID in `trusted-source-plugins`. A WASM provider needs none of these settings. On Calcite 1.0 and 1.1 a prebuilt native library can't generate terrain. Recordings keep committed terrain results; replay reads those results without calling the provider.
 
 Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. `@override` makes its claim while the plugin loads, whether the feature is there or not, so a provider that should be optional needs its own registration. One way is a plugin of its own for the provider. Another keeps one plugin: implement `Part` by hand, have its `part_target` call the generated provider's `part_target` only when `has_feature(FEATURE_WORLDGEN)` is true, and forward `part_call` to it.
 
@@ -46,11 +46,30 @@ An `initial_mobs` wrapper can keep or suppress vanilla spawning and add entities
 
 In the stage mask, surface rules and carving form one stage, `surface_and_carvers`. Vanilla interleaves them, so they cannot be claimed separately. A wrapper that only forwards to vanilla must leave the chunk unchanged from vanilla.
 
+Superflat and debug worlds run these stages too. There, vanilla gives a `terrain` wrapper the flat layers, or air in a debug world, and vanilla's `surface_and_carvers` changes nothing.
+
 Spawn position and structure lookup are replace-only for now. A wrap mask that includes either operation returns `bad_argument`.
 
 For `structure_starts`, a replacement returns an NBT list of saved-format structure starts via `invocation_output`. An invalid start rejects the entire result with a warning. Vanilla is used only if explicitly requested. Replay uses the recorded output without calling the provider, and starts reload unchanged from the saved world.
 
-Calls run on several worker threads at once, so the provider must not keep state between them. Everything a chunk needs comes from the stage, the seed and the chunk's own sections. A call that fails or faults counts against the plugin's fault limit, and once it's disabled the next claim or vanilla generates later chunks.
+Calls run on several worker threads at once, so the provider must not keep state between them. Everything a chunk needs comes from the stage, the seed and the chunk's own sections. A call that fails or faults counts against the plugin's fault limit. Its chunk isn't sent or saved, and the server asks for it again. That holds for a wrapper that ignores a failed call below it too.
+
+Once the plugin is disabled, no new chunks are generated in the dimensions it generates in until the server restarts with a plugin that works. Neither the next claim nor vanilla takes over, as their chunks wouldn't fit the rest of the world. Chunks that are already saved still load.
+
+The world keeps which plugins generate each of its dimensions, with their versions and the order they run in, in `data/calcite/generators.dat` in its folder. The server saves it before it saves the first chunk and compares it at each start. A plugin that's new to the world is added. If it would replace one that already generated part of the world, the old one goes on, whatever their priorities. A world no plugin generates in has no such file.
+
+The server doesn't start if new chunks might not match the saved ones: when a plugin in the file is gone, generates less than before, runs in another order or has a version that doesn't go on from the one kept there, or when `plugins/overrides.toml` picks another one. That goes for wrappers too. If a plugin opens such a world while the server runs, only that world stays closed.
+
+To go on with the plugins that are installed now, put an empty file named `clear-generators` in the world's `data/calcite/` folder and start the server. It clears the list of every dimension, removes that file and keeps the old list beside the new one. You need this to switch to another generator, to take out a wrapper, and to start with a damaged list you have no copy of.
+
+If a new version makes the same chunks from the same seed, name the versions it goes on from in `plugin.toml`:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Without that, worlds the old version generated don't start with the new one, and `/plugin update` and `/update --plugins` leave it out if any world in the server's folder needs the old one. Going back to an older version counts as a change too: after `/plugin rollback`, the older version has to name the newer one, or the list has to be cleared.
 
 [Maps of worlds and generators](../guide/maps.md) shows how to draw what a generator makes without a server, and how to check that it makes the same chunks every time.
 
@@ -86,7 +105,7 @@ The input is the op ID, the origin's X, Y and Z, the world's lowest Y and its he
 
 The calls are `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` and `worldgen_blocks_write`. They only work in these calls: in a chunk stage they fail with `wrong_phase`, and so do the chunk stage's calls here. The random is the one vanilla would give the feature, so what's placed after it depends on how much it draws. Draw the same for the same input. Several chunks place features at once, each on its own thread, so keep no state between calls.
 
-A prebuilt native library in `trusted-plugins` can add feature types, though it can't generate terrain: it has the feature `feature_types` but not `worldgen`. The server calls it from several threads at once, so its code has to be ready for that. If the plugin is disabled, the next plugin with the type places its features, and without one they place nothing.
+A prebuilt native library can add feature types too. The server calls it from several threads at once, so its code has to be ready for that. A failed call leaves its chunk unmade, as in a chunk stage. A plugin with a feature type that's disabled stops new chunks in every dimension, whether or not its biomes use the type.
 
 A replay of a recording calls the plugin again.
 

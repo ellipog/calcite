@@ -1,6 +1,6 @@
 ---
 title: Protokoll och anslutningar
-description: Funktionerna i calcite_v1 i gruppen net.
+description: Läs, ändra och skicka råa paket, använd egna payload-kanaler och bestäm vem som får logga in.
 ---
 
 # Protokoll och anslutningar
@@ -628,11 +628,11 @@ Returnerar 0 vid framgång.
 
 ## connection_resend_light
 
-Skickar en översatt klient ljuset i några sektioner av en chunk den har en gång till, för en som får se ett annat block i stället för ett den inte känner till. En klient räknar själv ut ljuset runt ett block som ändras, utifrån blocket den får se, så en lampa som visas som ett block utan ljus förblir mörk. Efter ett lyckat anrop får klienten en `light_update` med himmelsljuset och blockljuset i de sektionerna, så snart ljusmotorn har tagit med allt som ändrades före anropet, oftast i nästa tick. Den når pluginet som en frame som alla andra. Anrop för samma chunk dessförinnan skickas som ett, med alla sektioner från den lägsta till den högsta som efterfrågades. Inget skickas för en chunk som klienten inte har, eller en mer än 33 från spelaren längs någon av axlarna. Ger `bad_argument` om `highest_section` är lägre än `lowest_section`, `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+Skickar en översatt klient ljuset i några sektioner av en chunk den har en gång till, för en som får se ett annat block i stället för ett den inte känner till. En klient räknar själv ut ljuset runt ett block som ändras, utifrån blocket den får se, så en lampa som visas som ett block utan ljus förblir mörk. Efter ett lyckat anrop får klienten en `light_update` med himmelsljuset och blockljuset i de sektionerna, så snart ljusmotorn har tagit med allt som ändrades före anropet, oftast i nästa tick. Den når pluginet som en frame som alla andra. Anrop för samma chunk dessförinnan skickas som ett, med alla sektioner från den lägsta till den högsta som efterfrågades. När ljuset i 1 024 chunkar väntar gör en till att alla chunkar klienten har skickas, som `connection_resend` gör. Inget skickas för en chunk som klienten inte har, eller en mer än 33 från spelaren längs någon av axlarna. Ger `bad_argument` för en chunk utanför världen eller om `highest_section` är lägre än `lowest_section`, `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 423 | 1.22 | net | `raw_packets` | `raw_packets` | protokollbunden |
+| 434 | 1.38 | net | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);

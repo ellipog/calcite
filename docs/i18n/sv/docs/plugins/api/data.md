@@ -1,6 +1,6 @@
 ---
 title: Varaktig data och sessionsdata
-description: Funktionerna i calcite_v1 i gruppen data.
+description: Spara data för en spelare, en entitet, en chunk, en värld eller hela servern och läs tillbaka dem efter en omstart.
 ---
 
 # Varaktig data och sessionsdata

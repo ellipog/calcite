@@ -1,9 +1,9 @@
 ---
-title: Ressurspakker
-description: Funksjonene i gruppen resource_pack i calcite_v1.
+title: Resource packs
+description: Publiser resource packs fra en plugin og hent nedlastingsadressen for hver av dem.
 ---
 
-# Ressurspakker
+# Resource packs
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
@@ -11,7 +11,7 @@ Pakker en plugin publiserer mens serveren kjører, og adressen en spiller laster
 
 ## resource_pack_publish
 
-Publiserer en ressurspakke spillere kan laste ned, utenfor ticken. Calcite leser eller zipper den, sjekker at den er en zip med en `pack.mcmeta` i roten, regner ut hashen og tar vare på sin egen kopi, så senere endringer i pluginens filer ikke endrer det som serveres. Pakken er oppe når callbacken kjører, og blir oppe til den trekkes tilbake, erstattes eller pluginen lastes ut. En direkte omlasting og en varm omstart beholder den. Publiser den på nytt etter en vanlig start. Publiseres samme navn på nytt, erstattes pakken når den nye er klar, og den gamle blir oppe hvis det går galt. Ingen spiller blir tilbudt pakken: gi dem adressen fra `resource_pack_url`. En pakke kan være 250 MiB, det meste en klient laster ned, og en plugin kan ha 128 pakker på til sammen 1 GiB. Returnerer `denied` for en sti utenfor mappen eller når 256 operasjoner allerede er i gang.
+Publiserer en resource pack spillere kan laste ned, utenfor ticken. Calcite leser eller zipper den, sjekker at den er en zip med en `pack.mcmeta` i roten, regner ut hashen og tar vare på sin egen kopi, så senere endringer i pluginens filer ikke endrer det som serveres. Pakken er oppe når callbacken kjører, og blir oppe til den trekkes tilbake, erstattes eller pluginen lastes ut. Den forblir tilgjengelig ved omlasting og hot restart. Publiser den på nytt etter en vanlig start. Publiseres samme navn på nytt, erstattes pakken når den nye er klar, og den gamle blir oppe hvis det går galt. Ingen spiller blir tilbudt pakken: gi dem adressen fra `resource_pack_url`. En pakke kan være 250 MiB, det meste en klient laster ned, og en plugin kan ha 128 pakker på til sammen 1 GiB. Returnerer `denied` for en sti utenfor mappen eller når 256 operasjoner allerede er i gang.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -25,7 +25,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | --- | --- | --- |
 | `name` | `str` | Pluginens eget navn på pakken: 1 til 64 av `a` til `z`, `0` til `9`, `_`, `-` og `.`, ellers `bad_argument`. |
 | `source` | [`enum:PackSource`](types.md#packsource) | Hva den skal lages av. |
-| `data` | `bytes` | For `file` og `folder`: stien i UTF-8, relativ til `plugins/<id>/files/`. For `zip`: zip-filen. For `entries`: compounden. |
+| `data` | `bytes` | For `file` og `folder`: stien i UTF-8, relativ til `plugins/<id>/files/`. For `bundle`: stien relativ til `assets/`. For `zip`: zip-filen. For `entries`: compounden. |
 | `file_name` | `str` | Navnet en nettleser lagrer pakken under, eller tomt for `<name>.zip`. Andre tegn enn bokstaver og sifre i ASCII, mellomrom og `._-()+` blir til `_`. |
 | `callback` | `u32` | Callbacknummeret `on_call` i pluginen får når operasjonen er ferdig. `async_result` gir da en NBT-compound uten navn: `ok` og `name`, og så `sha1` (String, små heksadesimale tegn), `size` (Long) og `path` (String, `/<sha1>.zip`), eller `error`. |
 

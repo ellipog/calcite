@@ -34,11 +34,11 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 Registreringen fungerer som beskrevet i [Leverandører](providers.md). Du trenger rettigheten `providers` og en dimensjons-ID som `minecraft:overworld` som mål, eller `*` for alle dimensjoner. Du trenger også `replace: true`, med mindre registreringen legger et lag rundt trinnene. Høyeste prioritet vinner for en dimensjon. Operatøren kan låse valget i `plugins/overrides.toml`. Uten `stages:` dekker registreringen bare trinnet `terrain`, som fyller inn blokktilstandene, og den kan ikke være et lag.
 
-Med `stages:` velger du hva registreringen dekker. Verdien er en maske med `1 << stage` for hvert [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage), 128 for spawnposisjonen og 256 for strukturoppslag. `stages: 36` dekker `terrain` og `features`. Utelat `replace: true` for å legge et lag rundt chunktrinnene. Med `stages:` registrerer `@override` med `worldgen_claim` i stedet for `provider_claim`. `worldgen_claim` gir `bad_argument` for en tom maske, en ukjent bit eller et mål som verken er `*` eller en ID med navnerom, `conflict` når pluginen allerede har registrert ett av trinnene for målet, og `wrong_phase` etter innlasting.
+Med `stages:` velger du hva registreringen dekker. Verdien er en maske med `1 << stage` for hvert [`WorldgenStage`](api/types.md#worldgenstage), 128 for spawnposisjonen og 256 for strukturoppslag. `stages: 36` dekker `terrain` og `features`. Utelat `replace: true` for å legge et lag rundt chunktrinnene. Med `stages:` registrerer `@override` med `worldgen_claim` i stedet for `provider_claim`. `worldgen_claim` gir `bad_argument` for en tom maske, en ukjent bit eller et mål som verken er `*` eller en ID med navnerom, `conflict` når pluginen allerede har registrert ett av trinnene for målet, og `wrong_phase` etter innlasting.
 
 ## Når leverandøren kjører {#when-it-runs}
 
-Serveren må bygge native leverandører fra kildekode, med `compile-source-plugins=true` og ID-en i `trusted-source-plugins`, ikke i `trusted-plugins`. Et ferdigbygd native bibliotek kan ikke generere terreng. En WASM-leverandør trenger ingen av disse innstillingene. Opptak lagrer terrengresultatene som ble tatt i bruk. Ved avspilling leses disse uten å kalle leverandøren.
+Native biblioteker kan generere terreng, enten du bygger dem selv eller serveren gjør det. Et ferdigbygd bibliotek trenger det samme som alle andre ferdigbygde: med `require-trusted-plugins=true` må ID-en stå i `trusted-plugins`. Serveren bygger et fra kildekode med `compile-source-plugins=true` og ID-en i `trusted-source-plugins`. En WASM-leverandør trenger ingen av disse innstillingene. På Calcite 1.0 og 1.1 kan ikke et ferdigbygd native bibliotek generere terreng. Opptak lagrer terrengresultatene som ble tatt i bruk. Ved avspilling leses disse uten å kalle leverandøren.
 
 Hvis funksjonen mangler, gir `provider_claim` feilen `unsupported` og pluginen lastes ikke inn. `@override` registrerer leverandøren ved innlasting uansett om funksjonen finnes, så en valgfri leverandør må ha egen registrering. Du kan legge leverandøren i en egen plugin eller beholde alt i én plugin. Implementer i så fall `Part` selv, la `part_target` kalle den genererte leverandørens `part_target` bare når `has_feature(FEATURE_WORLDGEN)` er sann, og videresend `part_call` til den.
 
@@ -46,11 +46,30 @@ Et lag rundt `initial_mobs` kan beholde eller undertrykke spawning i vanilla og 
 
 I trinnmasken utgjør overflateregler og carvers ett trinn, `surface_and_carvers`. Vanilla fletter dem sammen, så de kan ikke registreres separat. Et lag som bare videresender til vanilla, må la chunken være som i vanilla.
 
+Superflate verdener og feilsøkingsverdener kjører også disse trinnene. Der får et lag rundt `terrain` de flate lagene, eller luft i en feilsøkingsverden, og vanillas `surface_and_carvers` endrer ingenting.
+
 Foreløpig kan du bare erstatte operasjonene for spawnposisjon og strukturoppslag. En maske som legger et lag rundt en av dem, gir `bad_argument`.
 
 For `structure_starts` returnerer en erstatning en NBT-liste med strukturstarter i lagringsformat via `invocation_output`. Er én start ugyldig, avvises hele resultatet med en advarsel. Vanilla brukes bare på uttrykkelig forespørsel. Avspilling bruker resultatet fra opptaket uten å kalle leverandøren. Når verdenen lastes inn igjen, leses startene uendret.
 
-Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde tilstand mellom kall. Alt en chunk trenger, kommer fra trinnet, seedet og chunkens egne seksjoner. Mislykkede kall og kjørefeil teller mot pluginens feilgrense. Slås pluginen av, genereres senere chunker av neste registrerte leverandør eller vanilla.
+Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde tilstand mellom kall. Alt en chunk trenger, kommer fra trinnet, seedet og chunkens egne seksjoner. Mislykkede kall og kjørefeil teller mot pluginens feilgrense. Chunken blir verken sendt eller lagret, og serveren ber om den på nytt. Det gjelder også når en wrapper ser bort fra et mislykket kall under seg.
+
+Slås pluginen av, genereres det ingen nye chunker i dimensjonene den genererer i, før serveren startes på nytt med en plugin som virker. Verken neste registrerte leverandør eller vanilla tar over, for chunkene deres ville ikke passet med resten av verdenen. Chunker som alt er lagret, lastes fortsatt.
+
+Verdenen tar vare på hvilke plugins som genererer hver av dimensjonene, med versjon og rekkefølge, i `data/calcite/generators.dat` i mappen sin. Serveren lagrer filen før den lagrer den første chunken, og sammenligner den ved hver start. En plugin som er ny for verdenen, blir lagt til. Hvis den ville erstattet en som alt har generert en del av verdenen, fortsetter den gamle, uansett prioritet. En verden der ingen plugin genererer, har ingen slik fil.
+
+Serveren starter ikke hvis nye chunker kanskje ikke passer med de lagrede: når en plugin i filen er borte, genererer mindre enn før, kjører i en annen rekkefølge eller har en versjon som ikke fortsetter fra den som er lagret der, eller når `plugins/overrides.toml` velger en annen. Det gjelder også lag som pakker inn andre. Åpner en plugin en slik verden mens serveren kjører, er det bare den verdenen som forblir lukket.
+
+For å fortsette med pluginene som er installert nå, legger du en tom fil med navnet `clear-generators` i verdenens `data/calcite/`-mappe og starter serveren. Den tømmer listen for alle dimensjonene, fjerner filen og tar vare på den gamle listen ved siden av den nye. Det trenger du for å bytte til en annen generator, for å fjerne et slikt lag og for å starte med en skadet liste du ikke har kopi av.
+
+Hvis en ny versjon lager de samme chunkene fra den samme seeden, oppgir du i `plugin.toml` hvilke versjoner den fortsetter fra:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Uten det starter ikke verdener den gamle versjonen genererte, med den nye, og `/plugin update` og `/update --plugins` utelater den hvis en verden i serverens mappe trenger den gamle. Å gå tilbake til en eldre versjon regnes også som en endring: Etter `/plugin rollback` må den eldre versjonen oppgi den nyere, eller så må listen tømmes.
 
 [Kart over verdener og generatorer](../guide/maps.md) viser hvordan du tegner det en generator lager uten en server, og hvordan du sjekker at den lager de samme chunkene hver gang.
 
@@ -86,7 +105,7 @@ Inndataene er operasjons-ID-en, X, Y og Z for utgangspunktet, verdenens laveste 
 
 Kallene er `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` og `worldgen_blocks_write`. De virker bare i disse kallene: i et chunk-trinn gir de `wrong_phase`, og det gjør også chunk-trinnets kall her. Tilfeldighetstallene er de vanilla ville gitt featuren, så det som plasseres etter den, avhenger av hvor mange den trekker. Trekk like mange for samme inndata. Flere chunker plasserer features samtidig, hver på sin egen tråd, så ikke behold tilstand mellom kall.
 
-Et ferdigbygd native-bibliotek i `trusted-plugins` kan legge til feature-typer, selv om det ikke kan generere terreng: det har funksjonen `feature_types`, men ikke `worldgen`. Serveren kaller det fra flere tråder samtidig, så koden må tåle det. Hvis pluginen deaktiveres, plasserer den neste pluginen med typen featurene, og uten en slik plasseres ingenting.
+Et ferdigbygd native-bibliotek kan også legge til feature-typer. Serveren kaller det fra flere tråder samtidig, så koden må tåle det. Når et kall mislykkes, blir chunken ikke laget, akkurat som i et chunk-trinn. Slås en plugin med en feature-type av, genereres det ingen nye chunker i noen dimensjon, enten biomene der bruker typen eller ikke.
 
 Avspilling av et opptak kaller pluginen på nytt.
 
@@ -121,4 +140,4 @@ Når en feature-type plasserer en feature:
 
 `world_name` virker også i et kall for verdensgenerering, for verdenen i `StageInfo`.
 
-Se referansen for [verdensgenerering](../../../../../docs/plugins/api/worldgen.md) og [leverandørene `"worldgen"` og `"feature"`](../../../../../docs/plugins/api/providers.md).
+Se referansen for [verdensgenerering](api/worldgen.md) og [leverandørene `"worldgen"` og `"feature"`](api/providers.md).

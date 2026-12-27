@@ -1,6 +1,6 @@
 ---
 title: Tarefas
-description: Funções de calcite_v1 do grupo de tarefas.
+description: Execute código mais tarde ou em intervalos, e cancele-o.
 ---
 
 # Tarefas

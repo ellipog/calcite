@@ -7,6 +7,8 @@ description: プレイヤーの検索、プレイヤーの位置の読み取り�
 
 プラグインはプレイヤーを `Player` ハンドルで指定します。ハンドラーはイベントからハンドルを取得し（`e.player("player")`）、`server_players`、`player_by_name`、`player_by_uuid` でプレイヤーを検索できます。ハンドルは 1 つのセッションを表します。プレイヤーが退出すると、`player_online` はオンラインでないと返し、ほかの呼び出しは `stale_handle` で失敗します。
 
+死亡画面のプレイヤーはまだオンラインです。インベントリ、満腹度、経験値、進捗は読み取れますが、それらを変更する呼び出しやプレイヤーのエンティティを使う呼び出しは、リスポーンするまで `stale_handle` で失敗します。古いバージョンの Calcite では読み取りも失敗します。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -42,7 +44,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 プラグインは `plugin.toml` で `events`、`player_admin`、`world_write` を要求します。これらの権限は要求すれば付与されます。
 
-変更はキューに入り、ハンドラーが戻ったときに順番に適用されます。同じ呼び出し内の後続の読み取りにはほとんどの変更がすでに反映されているため、`player_set_game_mode` の直後に `player_game_mode` を呼ぶと新しいモードが返ります。経験値、プレフィックス、スキンなどの例外は、以下のそれぞれの箇所に書いてあります。
+変更はキューに入り、ハンドラーが戻ったときに順番に適用されます。同じ呼び出し内の後続の読み取りにはほとんどの変更がすでに反映されているため、`player_set_game_mode` の直後に `player_game_mode` を呼ぶと新しいモードが返ります。経験値、プレフィックス、サフィックス、スキンなどの例外は、以下のそれぞれの箇所に書いてあります。
 
 ## リージョン {#regions}
 
@@ -92,7 +94,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_show_experience(player, level, progress)` | カウントダウンなど、別のレベルとバーをそのプレイヤーのクライアントだけに表示します。経験値は変わりません。実際の経験値が次に送られるまで残ります。元に戻すには `player_experience` で読んだ値を表示します。 | レベルが負、または進行度が 0 から 1 の範囲外なら `bad_argument`。 |
 | `player_merchant_reset(player)` | プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、価格付きでプレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。`world_write` が必要です。どの村人をリセットしてよいかはプラグインが決めます。先に `player_merchant` を読んでください。 | 取引メニューが開いていなければ `not_found`。行商人のものなら `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
-| `player_kick(player, reason)` | 理由を付けてプレイヤーを切断します。 | `unsupported`。 |
+| `player_kick(player, reason)` | 理由付きでプレイヤーを切断します（`/kick` と同様）。切断はキューに入れられます。呼び出しを行ったハンドラまたはコールバックが戻ると、`player_kick` が `/kick` のときのように発火し、キャンセルされるとプレイヤーはここに残ります。呼び出し元は、自身の `player_kick` ハンドラで結果を確認できます。 | 理由が NBT テキストコンポーネントでない場合は `bad_argument` または `bad_layout`。`player_kick` または `player_transfer` ハンドラ内では `denied`。プレイヤーが退出中の場合は `stale_handle`。`player_admin` が必要です。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
 | `connection_player(connection)` | ネットワークスレッドで使う、逆の呼び出し：カスタムペイロードを送ったプレイヤーなど、現在の呼び出しの対象になっている接続のプレイヤー。 | net の呼び出しの外、または接続がプレイ中になる前は `wrong_phase`。 |
@@ -100,8 +102,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 計算には `calcite.experience` を使えます。`spendable(xp)` はプレイヤーが使えるポイント、`to_reach(level)` はそのレベルに達するまでのポイント、`needed(level)` は次のレベルまでのポイント、`from_points(points)` はそのポイントに当たる `ExperienceStatus` を返します。`spend(ctx, player, points)` は足りるときだけポイントを消費し、消費したかどうかを返します。保留中の変更は見えないため、一回の呼び出しでプレイヤーごとに一度だけ使ってください。`drop_points(ctx, world, at, points)` はその分のオーブを落とします。
 
 テレポートは `"player_teleport"` を発火し、`cause` にはその原因（コマンド、エンダーパール、コーラスフルーツ、ポータル、プラグイン）が入ります。
-
-まだホストにないもの：`player_kick`。これは `unsupported` を返します。
 
 ## プレイヤーの BAN {#player-bans}
 
@@ -156,10 +156,55 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 | `player_set_prefix(player, prefix)` | `""` で解除するまで、チャット、タブリスト、頭上のラベルでプレイヤーの名前の前にマークアップを表示します。チームも署名付きチャットも変更しません。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
 | `player_set_prefix_layer(player, prefix)` | `[AFK]` のような一時的なプレフィックスについて同じことをします。基本のプレフィックスとは別に保持されます。新しいレイヤーほど先に表示され、基本のプレフィックスが最後になります。レイヤーを更新しても順番は変わらず、`""` ではこのプラグインのレイヤーだけを解除します。レイヤーは、プレイヤーの切断時、またはプラグインのアンロード時かリロード時に消えます。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
 | `player_prefix(player)` | プラグインがプレイヤーに付けているプレフィックス（レイヤーを含む）を NBT テキストコンポーネントで返します。チームやキュー内の変更は含みません。 | `stale_handle`。 |
+| `player_set_suffix(player, suffix)` | チャットとタブ一覧で、プレイヤーの名前の後ろにマークアップを表示します。チームが付け加えるものより後ろに付きます。頭上のラベルは名前の上の独立した行なので、そこではプレフィックスの後に続きます。チームも署名付きチャットも変更しません。表示されるサフィックスは一度に 1 つのプラグインのものだけで、最後に設定したものがほかのプラグインのものと入れ替わり、`""` で消えるのはこのプラグインのものだけです。`virtual` が必要です。 | 256 バイトを超えるか、改行などの制御文字があると `bad_argument`。`stale_handle`。 |
+| `player_suffix(player)` | プラグインがプレイヤーに付けたサフィックス。NBT テキストコンポーネントです。チームのものと、まだキューにある変更は含みません。 | `stale_handle`。 |
 | `player_set_op_level(player, level)` | 解除されるか、プレイヤーが切断するか、プラグインがアンロードされるまで、プレイヤーに 0 から 4 の OP レベルを与えます。`ops.json` は変更されません。`session_op` が必要です。 | 0 から 4 の範囲外は `bad_argument`。`stale_handle`。 |
 | `player_clear_op_level(player)` | プラグインが与えた OP レベルを取り除き、プレイヤーの保存されたレベルに戻します。`session_op` が必要です。 | `stale_handle`。 |
 
 `session_op` は、サーバー管理者が拒否しない限り、マニフェストで要求すれば付与されます。`require-trusted-plugins=true` の場合は、`trusted-plugins` にあるプラグインでも `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
+
+プレフィックスとサフィックスは、消去するか、プレイヤーが退出するか、プラグインが無効になるまで続き、プラグインをリロードしても残ります。ホットリスタートでも消え、その後に `"player_join"` は発火しません。そのため、プレイヤーの参加時、`"hot_restart_adopt"`、ランクが変わるたびに、両方を設定してください。すでにあるものを設定しても、何も送られません。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 ## タイトル、満腹度、本 {#titles-food-and-books}
 

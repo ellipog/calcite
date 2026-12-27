@@ -1,6 +1,6 @@
 ---
 title: Behörigheter
-description: Funktionerna i calcite_v1 i gruppen permission.
+description: Registrera behörigheter med ett standardvärde för varje operatörsnivå och kontrollera om en spelare har en av dem.
 ---
 
 # Behörigheter

@@ -1,6 +1,6 @@
 ---
 title: Datamappe
-description: Funksjonene i gruppen data_folder i calcite_v1.
+description: Les, skriv, list opp, gi nytt navn til og fjern filer i én mappe i plugins/.
 ---
 
 # Datamappe

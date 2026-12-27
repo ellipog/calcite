@@ -38,7 +38,7 @@ A reivindicação funciona como em [Provedores](providers.md): exige a capacidad
 
 ## Quando roda {#when-it-runs}
 
-Provedores nativos precisam ser compilados a partir do código-fonte pelo servidor, com `compile-source-plugins=true` e o ID em `trusted-source-plugins`, não em `trusted-plugins`. Uma biblioteca nativa pré-compilada não consegue gerar terreno. Um provedor WASM não precisa de nenhuma das duas configurações. A gravação guarda o terreno aplicado; a reprodução lê esses resultados sem chamar o provedor.
+Bibliotecas nativas podem gerar terreno, tanto as que você compila quanto as que o servidor compila. Uma pré-compilada precisa do mesmo que qualquer outra: com `require-trusted-plugins=true`, o ID dela em `trusted-plugins`. Para o servidor compilar a partir do código-fonte, use `compile-source-plugins=true` e coloque o ID em `trusted-source-plugins`. Um provedor WASM não precisa de nenhuma dessas configurações. No Calcite 1.0 e 1.1, uma biblioteca nativa pré-compilada não consegue gerar terreno. A gravação guarda o terreno aplicado; a reprodução lê esses resultados sem chamar o provedor.
 
 Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. `@override` faz sua reivindicação enquanto o plugin carrega, com ou sem o recurso, então um provedor que deve ser opcional precisa de um registro próprio. Uma forma é colocar o provedor em um plugin à parte. Outra mantém um só plugin: implemente `Part` à mão, faça seu `part_target` chamar o `part_target` do provedor gerado só quando `has_feature(FEATURE_WORLDGEN)` for verdadeiro e encaminhe `part_call` para ele.
 
@@ -46,11 +46,30 @@ Um wrapper de `initial_mobs` pode manter ou suprimir a geração de mobs do vani
 
 Na máscara de estágios, as regras de superfície e a escavação formam um único estágio, `surface_and_carvers`. O vanilla intercala as duas operações, então elas não podem ser reivindicadas separadamente. Um wrapper que apenas delega ao vanilla deve gerar um chunk idêntico ao do vanilla.
 
+Mundos superplanos e de depuração também executam esses estágios. Neles, um wrapper de `terrain` recebe as camadas planas, ou ar em um mundo de depuração, e o `surface_and_carvers` do vanilla não muda nada.
+
 Por enquanto, a escolha do ponto de nascimento e a busca de estruturas só aceitam substituições. Uma máscara de wrapper que inclua qualquer uma dessas operações retorna `bad_argument`.
 
 Para `structure_starts`, uma substituição retorna por `invocation_output` uma lista NBT de inícios de estruturas no formato de salvamento. Um início inválido descarta todo o resultado e gera um aviso. O vanilla só é usado se for solicitado explicitamente. A reprodução usa o resultado gravado sem chamar o provedor, e os inícios são recarregados sem alterações do mundo salvo.
 
-As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o provedor não deve guardar estado entre elas. Tudo de que um chunk precisa vem do estágio, da seed e das próprias seções do chunk. Uma chamada que falha ou gera uma falha grave conta para o limite de falhas do plugin e, depois que ele é desativado, a próxima reivindicação ou o vanilla gera os chunks seguintes.
+As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o provedor não deve guardar estado entre elas. Tudo de que um chunk precisa vem do estágio, da seed e das próprias seções do chunk. Uma chamada que falha ou gera uma falha grave conta para o limite de falhas do plugin. O chunk dela não é enviado nem salvo, e o servidor o pede de novo. Isso também vale quando um wrapper ignora uma chamada que falhou abaixo dele.
+
+Depois que o plugin é desativado, nenhum chunk novo é gerado nas dimensões em que ele gera até o servidor reiniciar com um plugin que funcione. Nem a próxima reivindicação nem o vanilla assume, porque os chunks deles não combinariam com o resto do mundo. Os chunks já salvos continuam carregando.
+
+O mundo guarda em `data/calcite/generators.dat`, na pasta dele, quais plugins geram cada uma das dimensões, com as versões e a ordem em que são executados. O servidor salva o arquivo antes de salvar o primeiro chunk e o compara a cada início. Um plugin novo para o mundo é adicionado. Se ele fosse substituir um que já gerou parte do mundo, o antigo continua, sejam quais forem as prioridades. Um mundo em que nenhum plugin gera não tem esse arquivo.
+
+O servidor não inicia se os chunks novos puderem não combinar com os salvos: quando um plugin do arquivo sumiu, gera menos do que antes, é executado em outra ordem ou tem uma versão que não continua a que está guardada ali, ou quando `plugins/overrides.toml` escolhe outro. Isso vale também para wrappers. Se um plugin abrir um mundo assim com o servidor em execução, só esse mundo fica fechado.
+
+Para continuar com os plugins instalados agora, coloque um arquivo vazio chamado `clear-generators` na pasta `data/calcite/` do mundo e inicie o servidor. Ele limpa a lista de todas as dimensões, remove esse arquivo e guarda a lista antiga ao lado da nova. Você precisa disso para trocar de gerador, para tirar um wrapper e para iniciar com uma lista danificada da qual não tem cópia.
+
+Se uma versão nova cria os mesmos chunks a partir da mesma seed, informe no `plugin.toml` quais versões ela continua:
+
+```toml
+[worldgen]
+continues = ">=1.4, <2"
+```
+
+Sem isso, os mundos que a versão antiga gerou não iniciam com a nova, e `/plugin update` e `/update --plugins` a deixam de fora se algum mundo na pasta do servidor precisar da antiga. Voltar para uma versão mais antiga também conta como mudança: depois de `/plugin rollback`, a versão mais antiga precisa citar a mais nova, ou a lista precisa ser limpa.
 
 [Mapas de mundos e geradores](../guide/maps.md) mostra como desenhar sem um servidor o que um gerador cria e como conferir se ele cria os mesmos chunks todas as vezes.
 
@@ -86,7 +105,7 @@ A entrada é o ID da operação, X, Y e Z da origem, o Y mais baixo do mundo e a
 
 As chamadas são `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` e `worldgen_blocks_write`. Elas só funcionam nestas chamadas: em um estágio de chunk falham com `wrong_phase`, assim como as chamadas dos estágios de chunk aqui. Os números aleatórios são os que o vanilla daria à característica, então o que é colocado depois dela depende de quantos ela tira. Tire os mesmos para a mesma entrada. Vários chunks colocam características ao mesmo tempo, cada um na sua própria thread, então não guarde estado entre chamadas.
 
-Uma biblioteca nativa pré-compilada em `trusted-plugins` pode adicionar tipos de característica, embora não possa gerar terreno: ela tem o recurso `feature_types`, mas não `worldgen`. O servidor a chama de várias threads ao mesmo tempo, então o código dela precisa estar pronto para isso. Se o plugin for desativado, o próximo plugin com o tipo coloca as características dele, e sem nenhum elas não colocam nada.
+Uma biblioteca nativa pré-compilada também pode adicionar tipos de característica. O servidor a chama de várias threads ao mesmo tempo, então o código dela precisa estar pronto para isso. Quando uma chamada falha, o chunk dela não é feito, como em um estágio de chunk. Se um plugin com um tipo de característica for desativado, nenhuma dimensão gera chunks novos, mesmo que os biomas dela não usem o tipo.
 
 Uma reprodução de uma gravação chama o plugin de novo.
 

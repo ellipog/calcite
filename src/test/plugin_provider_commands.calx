@@ -1,0 +1,111 @@
+/// Checks what a permissions provider's answers do for Minecraft's own commands (D2683), on a live server, natively
+/// and on Wasmtime: its no always counts, and its yes too, but with `require-trusted-plugins=true` only if the
+/// plugin has `session_op`, which the log says once.
+module test.plugin_provider_commands
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, load_vanilla_data, packet, stopped}
+import test.support.plugin_fixture.{all_logged, build_plugin, fixture_runtimes, recorded_server}
+
+/// It gives everybody `/weather` and takes `/me` from everybody.
+const VOTES: str = ##"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "votes", api: "1.0")
+pub struct Votes {
+    vote: Vote
+}
+
+@override("permissions", replace: true)
+pub fn vote(_ctx: RegionCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let node = String.from_utf8(input[8..]) ?? String()
+    if node == "minecraft.command.weather" { return [1] }
+    if node == "minecraft.command.me" { return [0] }
+    return [2]
+}
+"##
+
+/// How the server runs: as it does by default, where the plugin is refused `session_op`, with
+/// `require-trusted-plugins=true`, and with `session_op` granted there.
+const WAYS: [str; 3] = ["open", "kept", "granted"]
+
+// What Steve is told once they've typed `line`.
+fn types(rig: mut Rig, steve: usize, line: str) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    rig.send(steve, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    rig.tick_n(20)
+    var told = List<String>()
+    for (id, body) in rig.clients[steve].play_bytes.take() ?? List<(i32, List<u8>)>() {
+        if names[usize.wrap(id)] != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        told.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+    }
+    return told.join("\n")
+}
+
+fn exercise(dir: String, runtime: String, way: String) {
+    var rig = recorded_server(dir.copy(), ["votes"], load_vanilla_data(), join(dir, "{way}-world"), runtime == "wasm", strict: way != "open")
+    let steve = rig.join(String("Steve"))
+    rig.tick_n(20)
+    for _ in 0..2 {
+        let weather = types(mut rig, steve, "weather clear")
+        assert(weather.contains("commands.weather.set.clear") == (way != "kept"), "/weather, {way}: {weather}")
+        let me = types(mut rig, steve, "me waves")
+        assert(me.contains("command.unknown.command"), "/me, {way}: {me}")
+    }
+    let said = all_logged(mut rig.server).filter(|l| l.contains("doesn't count"))
+    if way == "kept" {
+        assert(said.len() == 1 and said[0].starts_with("Plugin votes allowed a player minecraft.command.weather, but that doesn't count.") and said[0].contains("plugins/capabilities.toml"), "the log: {said}")
+    } else {
+        assert(said.is_empty(), "the log, {way}: {said}")
+    }
+    stopped(mut rig)
+    println("{runtime}, {way}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PROVIDER_COMMANDS_DIR") {
+        exercise(dir, variable("CALCITE_PROVIDER_COMMANDS_RUNTIME") ?? String("native"), variable("CALCITE_PROVIDER_COMMANDS_WAY") ?? String("open"))
+        return
+    }
+    let prebuilt = variable("CALCITE_PROVIDER_COMMANDS_FIXTURES")
+    let publish = "CALCITE_BUILD_PROVIDER_COMMANDS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["votes"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "votes", String(VOTES), "\"providers\", \"session_op\"", runtime == "wasm"), "building votes needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            for way in WAYS {
+                let grants = match way {
+                    "open" => "deny = [\"session_op\"]",
+                    "granted" => "grant = [\"providers\", \"session_op\"]",
+                    _ => "grant = [\"providers\"]",
+                }
+                write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.votes]\n{grants}\n")!
+                // Native libraries stay mapped till the process that loaded them exits.
+                let child = Command.new(current_exe()).arg("plugin_provider_commands").env("CALCITE_PROVIDER_COMMANDS_DIR", dir.copy()).env("CALCITE_PROVIDER_COMMANDS_RUNTIME", String(runtime)).env("CALCITE_PROVIDER_COMMANDS_WAY", String(way)).output()!
+                assert(child.status.success(), "{runtime}, {way}: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

@@ -213,10 +213,11 @@ pub struct Wisps {
 @entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
 pub struct Wisp {
     pub template: String = "minecraft:interaction"
-    pub width: f32 = 1.0f32
-    pub height: f32 = 1.0f32
-    pub eye_height: f32 = 0.85f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub eye_height: f32 = 0.0f32
     pub summonable: bool = true
+    pub data: String = #"[{name: 'width', index: 8, serializer: 3, codec: 'float', default: 1.0f}, {name: 'height', index: 9, serializer: 3, codec: 'float', default: 1.0f}]"#
 }
 
 fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
@@ -267,6 +268,12 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 ## レシピ {#recipes}
 
 `recipe_register(name, definition)` は、プラグインの読み込み中にレシピを追加します。`definition` はデータパックのレシピと同じ形式の JSON テキストで、`type` は省略せずに書きます。`registries` が必要です。
+
+Mod 入りクライアントとレシピを同期するプラグインは、レシピ一覧の準備ができたら `recipe_stream` を呼び出します。クライアントが通知したシリアライザー ID を渡すと、有効なレシピと互換性のあるプラグイン宣言がバニラの通信コーデックでエンコードされます。送信のタイミングとチャンネルはプラグインが決めます。 バニラのレシピホルダー形式には `recipe_holders_stream` を使います。
+
+クラフトシリアライザーの登録後、独自レシピと calcite:example の表示例を recipe_register で宣言します。データパックから直接読み込む独自レシピは種類のみ保持されるため、表示例はこの API で宣言してください。
+
+独自のクラフトシリアライザーは、レシピ JSON に `"calcite:example": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}` のような有限の 表示例を追加できます。外側の `type` は `crafting: 1b` で登録したプラグインのシリアライザーを指定します。サーバー側は引き続き live matcher で判定します。同期時に表示例を検証し、元のレシピ ID のまま標準の shaped または shapeless 形式で送ります。作者は実際のクラフト結果と表示例を一致させてください。表示例がない場合や不正な場合、および材料のコンポーネント条件は送信対象から除外します。`player_only` の宣言はプレイヤーが作成できるため送信します。
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -323,7 +330,7 @@ impl Part for Recipes {
 
 プラグインの `data/` やほかのデータパックのファイルは、レシピ、タグ、ルートテーブル、進捗、エンチャント、ブロック変換で、プラグインのブロック、アイテム、コンポーネント、液体、エンティティの種類を ID で指定できます。
 
-プラグインのデータパックはワールドのパックより後に読み込まれるので、プラグインのファイルが優先されます。Fabric の MOD のように、プラグインに含まれるものをワールドのパックが変えたり外したりできるようにするには、`plugins/<id>/` の `data/` の隣に、`pack` と並べて `"calcite": {"below_world": true}` を書いた `pack.mcmeta` を置きます。すると、パックはバニラのすぐ後に読み込まれます。`.calcite` バンドルには `pack.mcmeta` がないので、これにはフォルダーが必要です。
+プラグインのデータパックはワールドのパックより後に読み込まれるので、プラグインのファイルが優先されます。Fabric の MOD のように、プラグインに含まれるものをワールドのパックが変えたり外したりできるようにするには、`plugins/<id>/` か `.calcite` バンドルのルートで、`data/` の隣に、`pack` と並べて `"calcite": {"below_world": true}` を書いた `pack.mcmeta` を置きます。すると、パックはバニラのすぐ後に読み込まれます。
 
 レシピの `type` には、プラグインが登録した `recipe_serializer` を指定できます。サーバーが確認するのは、ファイルが知っている種類を持つオブジェクトであることだけです。このレシピはレシピブックには出ませんが、進捗やレシピタグでは指定できます。ファイルは、プラグインが自分の [live インスタンス](live-instance.md#data-packs)から `live_resource` で読み取ります。
 

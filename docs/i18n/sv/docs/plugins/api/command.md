@@ -1,6 +1,6 @@
 ---
 title: Kommandon
-description: Funktionerna i calcite_v1 i gruppen command.
+description: Lägg till kommandon med argument, svara den som skrev dem och kör konsolkommandon.
 ---
 
 # Kommandon

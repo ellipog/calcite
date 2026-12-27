@@ -1,6 +1,6 @@
 ---
 title: Server, time and randomness
-description: The calcite_v1 functions in the server group.
+description: Read the game time and the online players, send a message to everyone, and get random numbers that replay the same way.
 ---
 
 # Server, time and randomness

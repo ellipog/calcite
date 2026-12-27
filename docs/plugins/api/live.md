@@ -1,6 +1,6 @@
 ---
 title: Live instance
-description: The calcite_v1 functions in the live group.
+description: Change blocks, entities and worlds at once from a native plugin on the server thread.
 ---
 
 # Live instance
