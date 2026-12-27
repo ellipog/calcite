@@ -1235,13 +1235,50 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 
 Returnerar 0 vid framgång.
 
+## player_set_suffix
+
+Ställer markering i kö som visas efter en spelares namn, både som avsändare i chatten och i tab-listan, efter det som ett lag lägger till namnet. I etiketten ovanför huvudet, som är en egen rad över namnet, står den efter prefixet. Lag och signerade meddelanden förblir som de är. Bara en plugins suffix visas åt gången: att sätta ett ersätter en annan plugins. Det finns kvar när pluginen laddas om och försvinner när spelaren kopplar från eller pluginen stängs av.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Inloggad spelare. |
+| `suffix` | `str` | Markering på upp till 256 byte utan kontrolltecken, eller tom för att rensa ditt suffix. En annan plugins blir kvar. |
+
+Returnerar 0 vid framgång.
+
+## player_suffix
+
+Läser suffixet som pluginer har gett en spelare, från spelarens ögonblicksbild. Omfattar inte det som ett lag lägger till efter namnet och tittar inte på skrivningar i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Inloggad spelare. |
+
+Resultat: `bytes`. Suffixet som en NBT-textkomponent, eller en tom textkomponent om det inte finns något suffix.
+
 ## players_known
 
 Alla med sparade data på den här servern, inloggade eller inte. Anropet läser filernas namn, så det är för en lista som någon bett om och inte för varje tick. En spelare som är här för första gången är inte med förrän spelaren har sparats.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.30 | server | ingen | `core` | versionstålig |
+| 514 | 1.35 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1255,7 +1292,7 @@ Hur långt en spelare har kommit med ett framsteg, efter det som detta anrop har
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.30 | server | ingen | `core` | versionstålig |
+| 520 | 1.35 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1274,7 +1311,7 @@ Ger en spelare ett kriterium i ett framsteg, eller tar tillbaka det. Det sista e
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.30 | server | `world_write` | `core` | versionstålig |
+| 521 | 1.35 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1295,7 +1332,7 @@ Får en spelare att hålla en annan plats i snabbfältet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.30 | server | `world_write` | `core` | versionstålig |
+| 534 | 1.35 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1314,7 +1351,7 @@ Hur länge en spelare måste vänta innan en grupp föremål kan användas igen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.30 | server | ingen | `core` | versionstålig |
+| 535 | 1.35 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1333,7 +1370,7 @@ Sätter hur länge en spelare måste vänta innan en grupp föremål kan använd
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.30 | server | `world_write` | `core` | versionstålig |
+| 536 | 1.35 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1353,7 +1390,7 @@ Recepten i en spelares receptbok.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.30 | server | ingen | `core` | versionstålig |
+| 546 | 1.35 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1371,7 +1408,7 @@ Lägger recept i en spelares receptbok, eller tar ut dem ur den. ID:n som inte h
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.30 | server | `world_write` | `core` | versionstålig |
+| 547 | 1.35 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1384,3 +1421,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | Om de ska läggas i boken. |
 
 Resultat: `i32`. Hur många recept det ändrade.
+
+## player_add
+
+Skapar en spelare utan klient: i spelarlistan och i världen som alla andra, och sparad när den lämnar. Spelaren börjar om varje gång, utan något av det som sparats förutom statistik och framsteg. Den räknas mot `max-players`, men en full server har plats för den. Pluginen ger spelaren dess tick, steg och klick med `entity_act` och låter den lämna med samma funktion, som guiden om spelare beskriver. Spelaren lämnar också med pluginen och före en snabb omstart. Alla ser spelaren ansluta, och `player_join` kommer när anropet är klart. Det finns ingen inloggning, så varken bannlysningar eller tillåtelselistan kontrolleras. Returnerar `conflict` om en spelare med samma UUID är inne eller en entitet har det, `budget_exceeded` efter 1 000 sådana spelare och `wrong_phase` i de flesta händelsers hanterare och till en inbyggd plugin. `last_error` har orsaken.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.35 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen spelaren kommer till. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Spelarens UUID. |
+| `name` | `str` | Spelarens namn, 1 till 16 tecken. |
+| `with` | `bytes` | En NBT-compound: `at`, platsen som tre double-värden, och vid behov `yaw` och `pitch`, float-värden, samt skinnets `textures` och `signature`, så som Mojang ger dem, och `options`, en compound med det som handlingen `options` tar, och `address` och `port`, som `get_client` sedan säger att den kommer från. |
+
+Resultat: [`handle:player`](README.md#handles). Spelaren.

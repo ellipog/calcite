@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.30")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.35")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -249,6 +249,16 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `completions` | 更改聊天为玩家补全的内容。 | `action`，0 添加、1 移除、2 设置，以及 `words`。 |
 | `add_pack`、`remove_pack` | 提供一个资源包，或移除一个。 | `id`、`url`、`hash`、`required` 和 `prompt`。不带 `id` 时移除全部。 |
 
+以下操作适用于插件用 `player_add` 创建的、[没有客户端](players.md#players-without-a-client)的玩家。对其他玩家返回 `bad_argument`。除 `leave` 外，它们都在调用结束时执行，并与该调用对玩家的其他要求保持先后顺序，因此插件会收到由此产生的事件。
+
+| 操作 | 作用 | 接受 |
+| --- | --- | --- |
+| `tick` | 玩家的一个 tick，其他玩家的由客户端连接提供：移动、呼吸、进食和受伤。所在区块未加载时，玩家会等待。 | 按住的键：`forward` 和 `sideways`，-1 到 1 的 float，向左大于 0，以及 `jump`，0 或 1。 |
+| `place` | 玩家位于其世界中的另一处，或转向另一方向，并继续原来的运动。没有事件。 | `at`，三个 double，以及 `yaw` 和 `pitch`。省略的内容保持不变。 |
+| `options` | 客户端会自行说明的内容。玩家保持加载的区块取决于 `view_distance`（设置之前为 2）和服务器自身的视距。更改会触发 `"client_options"`。 | `locale`、`view_distance`、`chat_visibility`：`full`、`system` 或 `hidden`、`chat_colors`、`skin_parts`（每个部位一位）、`main_hand`：`left` 或 `right`、`text_filtering`、`server_listing` 和 `particles`：`all`、`decreased` 或 `minimal`。省略的内容保持不变。 |
+| `click` | 一次点击或按键，如同来自玩家的客户端：规则和事件都相同。客户端会对所指的目标依次尝试两只手，然后不带目标再试，直到其中一次起作用。请按此顺序全部请求，第一个起作用之后的会被略去。 | `do`：`use_block`、`use_item`、`use_entity`、`attack`、随之挥手的 `punch`、开始挖掘方块的 `dig`、`stop_digging`、挖掘完成时的 `dug`、松开正在使用的物品（例如弓）的 `release`、`stop_using`、`swap_hands`、`drop`、`drop_all`、`stab`，或 `loaded`，没有它时，最初三秒内其他操作都不起作用。方块用 `pos` 和 `face`，`cursor` 是点击的位置，从方块的角或实体的脚部算起，另有 `entity`，以及 `hand`，1 表示另一只手。 |
+| `leave` | 玩家离开并被保存。聊天中不会显示，但 `"player_quit"` 带有该消息。这次调用不再能找到该玩家，事件在下一个 tick 到来。 | |
+
 以下操作只更改玩家客户端显示的内容，直到服务器下次发送真实内容：
 
 | 操作 | 显示 | 接受 |
@@ -291,7 +301,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_viewers` | `viewers`，客户端中有它的玩家的 UUID，以及 `by_default`。 | |
 | `get_guards` | `guards`，各种防护会从某次伤害中减去多少。 | `type` 和 `amount`。 |
 | `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |
-| `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。 | |
+| `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。客户端已有周围的世界时，`loaded` 为 1。由插件创建、没有客户端的玩家带有值为 1 的 `made`。 | |
 | `get_respawn` | 玩家的床或重生锚会让其在哪里重生：`dimension`、`at`、`yaw` 和 `pitch`。 | |
 | `get_stat`、`get_cooldown` | `count` 或 `ticks`。 | `kind` 和 `value`，或 `group`。 |
 
@@ -307,6 +317,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周围兴趣点的类型 `found` 及各自的位置 `at`。 | `pos`；`of`，类型 ID 列表；`radius`，以方块计，最多 4096；`taken`，0 表示还有空位的，1 表示已被占用的。 |
 | `get_attributes` | `attributes`，某类实体初始拥有的属性，各带其基础值。 | `of`，类型的 ID。 |
 | `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
+| `get_left` | 实体离开世界时的样子：它保存的 `data`、它的 `box`、眼睛高度 `eyes`，以及它存在了多少 `ticks`。没有保留的则为空：服务器只保留插件询问过的最近几千个，而且只在有遵循 Paper 的插件运行时保留。 | 它当时的句柄 `entity`。 |
 | `get_synced_type` | `values`，某类生物刚生成时客户端拥有的值，写法与 `get_synced` 相同。 | `of`，类型的 ID。 |
 | `get_path_type` | 某处对行走的生物来说是什么，`type`：Minecraft 所用名称的小写，如 `walkable`。 | `pos`。 |
 | `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
@@ -332,6 +343,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 狼 | `interested`，它是否歪着头。只读：`wet`。 |
 | 狐狸 | `interested`、`pouncing`、`faceplanted` 和 `defending`。 |
 | 猫 | `lying` 和 `head_up`。 |
+| 骆驼、骆驼尸壳 | `sitting`，1 立即坐下，0 立即站起。 |
+| 狼、猫、鹦鹉、鹦鹉螺 | `tame`，不论主人是谁。没有主人时不会保存。 |
 | 熊猫 | `sitting`、`on_back`、`rolling` 和 `sneezing`。`unhappy`、`sneeze` 和 `eating`，以游戏刻计。只读：`thunder`，它是否害怕雷暴。 |
 | 村民、流浪商人 | `unhappy`，它摇头多少游戏刻。 |
 | 悦灵 | `dancing` 和 `can_duplicate`。`keeps_dancing`，为 1 时没有唱片机也继续跳舞。`jukebox`，它随之跳舞的唱片机的位置，三个 int 的数组。 |
@@ -368,6 +381,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 盔甲架 | `moves`，为 0 时停在原处。`ticks_itself`，为 0 时它不会发生任何变化。 |
 | 物品 | `mob_pickup`，为 0 时生物不能捡起它。 |
 | 下落的方块 | `expires`，为 0 时可以一直下落。 |
+| 方块、物品和文本展示实体 | `start_interpolation`，开始移动前的刻数，不会保存。只能读取：要更改它，请使用数据中的 `start_interpolation`。 |
 | 矿车 | `damage`，离损坏有多近。`max_speed`，以方块每游戏刻计。`slows_empty`，无人乘坐时是否减速。`in_air` 和 `derailed`，三个 double，在空中和脱离铁轨时每游戏刻与速度相乘。 |
 | 船 | 只读：`status`：0 在水面，1 在水下，2 在流动的水下，3 在陆地，4 在空中。 |
 | 浮漂 | `hooked`，它钩住了谁。`wait_ticks`，鱼到来前的时间；`bite_ticks`，咬钩前的时间。`least_wait`、`most_wait`、`least_bite` 和 `most_bite`，它们的取值范围。`least_angle` 和 `most_angle`，鱼来的方向。`lures`、`sky` 和 `rain`，为 0 时不计饵钓、天空被遮挡和下雨对等待时间的影响。只读：`hook_state`，0 飞行中，1 已钩住，2 浮动；以及 `bites` 和 `open_water`，还有 `angler`，抛出它的人的 UUID。 |

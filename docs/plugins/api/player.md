@@ -1235,13 +1235,50 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 
 Returns 0 on success.
 
+## player_set_suffix
+
+Queues markup to show after a player's name as chat's sender and in the tab list, after what a team adds to the name. In the label above the head, which is a line of its own over the name, it follows the prefix. Teams and signed messages stay as they are. One plugin's suffix shows at a time: setting one replaces another plugin's. It lasts through a reload of the plugin, and goes when the player disconnects or the plugin is disabled.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `suffix` | `str` | Markup up to 256 bytes without control characters, or empty to clear your suffix. Another plugin's stays. |
+
+Returns 0 on success.
+
+## player_suffix
+
+Reads the suffix plugins gave a player, from the player snapshot. Does not include what a team adds after the name or look at queued writes.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+
+Result: `bytes`. The suffix as an NBT text component, or an empty text component if there is no suffix.
+
 ## players_known
 
 Everybody with saved data on this server, online or not. It reads the names of the files, so it's for a list somebody asked for and not for every tick. A player who's here for the first time isn't in it until they're saved.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.30 | server | none | `core` | version-resilient |
+| 514 | 1.35 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1255,7 +1292,7 @@ How far a player is with an advancement, after what this call has granted and re
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.30 | server | none | `core` | version-resilient |
+| 520 | 1.35 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1274,7 +1311,7 @@ Grants a player one criterion of an advancement, or takes it back. The last one 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.30 | server | `world_write` | `core` | version-resilient |
+| 521 | 1.35 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1295,7 +1332,7 @@ Has a player hold another slot of their hotbar.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.30 | server | `world_write` | `core` | version-resilient |
+| 534 | 1.35 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1314,7 +1351,7 @@ How long a player must wait to use a group of items again.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.30 | server | none | `core` | version-resilient |
+| 535 | 1.35 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1333,7 +1370,7 @@ Sets how long a player must wait to use a group of items again.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.30 | server | `world_write` | `core` | version-resilient |
+| 536 | 1.35 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1353,7 +1390,7 @@ The recipes in a player's recipe book.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.30 | server | none | `core` | version-resilient |
+| 546 | 1.35 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1371,7 +1408,7 @@ Puts recipes in a player's recipe book, or takes them out of it. IDs of no recip
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.30 | server | `world_write` | `core` | version-resilient |
+| 547 | 1.35 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1384,3 +1421,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | Whether to put them in. |
 
 Result: `i32`. How many recipes that changed.
+
+## player_add
+
+Makes a player without a client: in the player list and in the world as any other, and saved as they leave. They start anew each time, with nothing that was saved but their statistics and advancements. They count towards `max-players`, though a full server has room for them. The plugin gives them their ticks, steps and clicks with `entity_act` and has them leave with it, as the players guide says. They also leave with the plugin, and before a hot restart. Everyone sees them join, and `player_join` comes once the call is over. There's no login, so no ban or allowlist is asked. Returns `conflict` where a player with the UUID is online or an entity has it, `budget_exceeded` past 1,000 of them, and `wrong_phase` in most events' handlers and to a native plugin. `last_error` has the reason.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.35 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world they come into. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Their UUID. |
+| `name` | `str` | Their name, of 1 to 16 characters. |
+| `with` | `bytes` | An NBT compound: `at`, their place as three doubles, and where they have them `yaw` and `pitch`, floats, the skin's `textures` and `signature`, as Mojang gives them, `options`, a compound of what the `options` act takes, and `address` and `port`, which `get_client` then says they come from. |
+
+Result: [`handle:player`](README.md#handles). The player.

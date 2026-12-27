@@ -1,0 +1,399 @@
+---
+title: Entitäten
+description: Position, Bewegung und Zustand von Entitäten abfragen, Entitäten spawnen, bewegen, verändern und ihnen Schaden zufügen.
+---
+
+# Entitäten
+
+Mit einem `Entity`-Handle verweist dein Plugin auf eine Entität. Ihren Zustand liest du als `EntitySnapshot` aus. Entitätsaufrufe laufen in einer Region und gelten für die dortigen Entitäten. Eine [Live-Instanz](live-instance.md#entities) bietet eigene Aufrufe für alle Entitäten auf dem Server.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "nosprint", name: "No sprinting", version: "0.1.0")
+pub struct NoSprint {
+    walk: Walk
+}
+
+// Players can't sprint into a new block: the move is rejected.
+@on("player_move_block")
+pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let me = try ctx.entity_snapshot(try ctx.player_entity(player))
+    if me.flags & 4 != 0 {
+        try Event.cancel(ctx, true)
+    }
+}
+```
+
+In normalen Regionsereignissen, Aufgaben, die einem Spieler folgen, und Regionsbefehlen kannst du lokale Entitäten abfragen und mit `world_write` Änderungen vormerken. Beim Lesen siehst du die Momentaufnahme des aktuellen Callbacks ohne die vorgemerkten Änderungen. Am Ende des Schritts führt der Server erfolgreiche Änderungen der Reihe nach aus. Bei einem Fehler verwirft er alle Änderungen des betroffenen Aufrufs. Für [Mob-KI](providers.md#mob-ai) und [Kampf](providers.md#combat) gelten weiterhin die Regeln des jeweiligen Providers.
+
+## Momentaufnahmen {#snapshots}
+
+`entity_snapshot(entity)` gibt ein `EntitySnapshot` zurück:
+
+| Feld | Inhalt |
+| --- | --- |
+| `entity` | Das Handle der Entität. |
+| `kind` | Der Registereintrag des Entitätstyps für `id_name`. |
+| `uuid_most`, `uuid_least` | Die UUID. |
+| `x`, `y`, `z` | Die Position. |
+| `vx`, `vy`, `vz` | Die Geschwindigkeit in Blöcken pro Tick. |
+| `yaw`, `pitch` | Die Blickrichtung. |
+| `health` | Die Gesundheit, bei unbelebten Entitäten 0. |
+| `flags` | 1 am Boden, 2 schleicht, 4 sprintet, 8 brennt, 16 unsichtbar, 32 leuchtet, 64 Lebewesen, 128 Spieler. |
+
+Findet der Server die Entität nicht, erhältst du `stale_handle`. Liegt sie in einer anderen Region, erhältst du `out_of_region`.
+
+## Aufrufe {#calls}
+
+Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehlschlagen, wenn sie nicht mehr existiert, oder mit `bad_handle`, wenn das Handle zu etwas anderem gehört. Für Änderungen brauchst du `world_write`. Eine neu gespawnte Entität kannst du noch im selben Aufruf ändern.
+
+| Aufruf | Wirkung | Fehler |
+| --- | --- | --- |
+| `entity_snapshot(entity)` | Liest den Zustand der Entität wie oben beschrieben. | `stale_handle`, `out_of_region`. |
+| `entities_in_box(world, box)` | Liefert zuerst die Spieler in der Reihenfolge ihres Beitritts, dann alle übrigen Entitäten nach Entitäts-ID sortiert. | `out_of_region`, wenn mindestens ein Chunk des Bereichs außerhalb der Region liegt. `bad_argument` bei vertauschten Grenzen oder mehr als 1024 Chunks. |
+| `entity_spawn(world, kind, at, nbt)` | Merkt wie `/summon` das Erzeugen einer Entität in dieser Region vor und gibt ihr Handle zurück. Für `nbt` übergibst du einen NBT-Compound mit Zusatzdaten oder lässt das Feld leer. | `denied`, wenn sich der Typ nicht beschwören lässt oder im Schwierigkeitsgrad „Friedlich“ unzulässig ist. `bad_argument` bei einer Position außerhalb der Welt oder wenn `nbt` den Schlüssel `Passengers` enthält. `out_of_region`. `wrong_phase` bei einem `mob_ai`-Aufruf sowie in einem `"player_death"`-Handler, wenn der Spieler während des Entitäts-Ticks stirbt. |
+| `entity_remove(entity)` | Entfernt eine Entität, ohne sie zu töten oder Gegenstände fallen zu lassen. | `denied` bei Spielern. `out_of_region`. |
+| `entity_teleport(entity, to)` | Teleportiert eine lokale Entität. Verlässt ein Spieler dabei die Region, erfolgt die Übergabe an der Synchronisationsbarriere. | `bad_argument` bei einer Position außerhalb der Welt oder einem nicht endlichen Winkel. `bad_handle` oder `stale_handle` für die Welt. `denied` in einem `"player_teleport"`-Handler. `out_of_region`. |
+| `entity_set_velocity(entity, velocity)` | Legt die Geschwindigkeit in Blöcken pro Tick fest. | `bad_argument`, wenn eine Komponente nicht endlich ist oder außerhalb von −10 bis 10 liegt. `out_of_region`. |
+| `entity_damage(entity, amount, source, attacker)` | Fügt wie `/damage` nach den Schadensregeln des Servers Schaden zu. `source` gibt die Schadensart an, `attacker` einen Mob aus dieser Region oder das Null-Handle, falls es keinen Angreifer gibt. Der Schaden wird keinem Spieler zugerechnet. Hat ein Spieler den Mob in den letzten 100 Ticks verletzt, zählt die Tötung trotzdem für ihn. | `bad_argument` bei negativem oder nicht endlichem Schaden, wenn `source` keine Schadensart ist oder wenn ein Spieler oder ein gezähmtes Tier mit Besitzer angreift. `out_of_region`. |
+| `entity_heal(entity, amount)` | Heilt die Entität höchstens bis zu ihrer maximalen Gesundheit. | `bad_argument` bei einem negativen oder nicht endlichen Wert. `out_of_region`. |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Fügt einen Statuseffekt hinzu. `duration` gibt die Dauer in Ticks an, −1 steht für unbegrenzte Dauer. Für `flags` gilt 1 für Umgebungseffekte, 2 für sichtbare Partikel und 4 für ein sichtbares Symbol. | `bad_argument` bei einer Dauer von 0 oder unter −1, einer Verstärkerstufe außerhalb von 0 bis 255 oder einem unbekannten Flag. `out_of_region`. |
+| `entity_remove_effect(entity, effect)` | Entfernt einen Statuseffekt. | `bad_argument`, wenn der angegebene Wert kein Statuseffekt ist. `out_of_region`. |
+| `entity_nbt_read(entity)` | Liefert die NBT-Daten der Entität wie bei `/data get entity`. | `out_of_region`. `budget_exceeded` bei mehr als 1 MiB. |
+| `entity_nbt_merge(entity, nbt)` | Führt die übergebenen NBT-Daten wie bei `/data merge entity` mit denen der Entität zusammen. | `denied` bei Spielern. `bad_layout`, wenn die Bytes kein einzelnes NBT-Tag ergeben, `bad_argument`, wenn das Tag kein Compound ist. `out_of_region`. `budget_exceeded` bei mehr als 1 MiB. |
+
+Darf ein Aufruf keine Entitäten ändern, etwa bei einer Berechtigungsprüfung, geben Änderungsversuche `wrong_phase` zurück. In einem `"mob_ai"`-Aufruf kannst du von den bereits vorhandenen Entitäten nur den gerade handelnden Mob ändern ([Mob-KI](providers.md#mob-ai)).
+
+Beim Lesen erhältst du auch die NBT-Daten von Spielern und die gespeicherten Schlüssel eigener Entitäten. Beim Zusammenführen bleibt die UUID der Entität erhalten. Wie beim entsprechenden Befehl kannst du damit keine Spieler ändern. Selektoren akzeptieren registrierte Typen, etwa `@e[type=my_plugin:wisp]`. Hat ein gespeicherter Schlüssel denselben Namen wie ein eigener Datenslot, übernimmt der Slot den Wert, sofern er zu seinem Codec passt.
+
+Klickt ein Spieler auf eine Glocke, lässt dieses Plugin alle Mobs im Umkreis von 8 Blöcken um die Glocke leuchten:
+
+```calx
+import calcite.{AbiError, BlockBox, BlockPos, Entity, REGISTRY_MOB_EFFECT, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bellglow", name: "Bell glow", version: "0.1.0")
+pub struct BellGlow {
+    ring: Ring
+}
+
+const LIVING: u32 = 64
+const PLAYER: u32 = 128
+
+@on("player_interact_block")
+pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let here = try ctx.player_location(player)
+    let world = World { raw: here.world }
+    let clicked = try ctx.block_state_name(try ctx.block_get(world, at))
+    if not clicked.starts_with("minecraft:bell") { return }
+    let glowing = try ctx.id_resolve(REGISTRY_MOB_EFFECT, String("minecraft:glowing"))
+    let box = BlockBox { min_x: at.x - 8, min_y: at.y - 8, min_z: at.z - 8, max_x: at.x + 8, max_y: at.y + 8, max_z: at.z + 8 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & LIVING == 0 or near.flags & PLAYER != 0 { continue }
+        try ctx.entity_add_effect(Entity { raw: near.entity }, glowing, 200, 0, 0)
+    }
+}
+```
+
+Das Plugin benötigt `events` und `world_write`. Am Rand einer Region kann der Suchbereich über die Regionsgrenze hinausragen. Dann schlägt `entities_in_box` mit `out_of_region` fehl.
+
+## Für den ganzen Server {#for-the-whole-server}
+
+Ein Plugin mit [`whole_world`](calling-the-host.md#the-whole-world) kann in seinen Serveraufrufen mehr abfragen und tun: mehr darüber, was eine Entität ist, und das meiste, was das Spiel mit einer tut. Diese Aufrufe nehmen eine Entität in einer beliebigen Welt an, auch einen Spieler, und lesen den Server in seinem jetzigen Stand. Überall sonst liefern sie `wrong_phase`.
+
+| Aufruf | Funktion | Fehler |
+| --- | --- | --- |
+| `entity_body(entity)` | Was die Entität ist, soweit es nicht in ihren gespeicherten Daten steht, als NBT-Compound, siehe unten. | `stale_handle`. |
+| `entity_attribute(entity, attribute)` | Ein Attribut als NBT-Compound: `base`, `value` mit allen Modifikatoren und `modifiers`, jeweils mit `id`, `amount` und `operation`. | `not_found` für eines, das sie nicht hat. |
+| `world_entities(world)` | Ein `EntitySnapshot` von jeder geladenen Entität der Welt: zuerst die Spieler in der Reihenfolge ihres Beitritts, dann die übrigen nach Entitäts-ID. | `stale_handle` für eine nicht geladene Welt. |
+| `entity_act(entity, act, with)` | Führt an der Entität eine der [Aktionen](#acts) unten aus. | `bad_argument` für eine unbekannte Aktion. `denied` für eine durch `set_guards` geschützte Entität. |
+| `world_act(world, act, with)` | Führt eine aus, die eine Welt betrifft. | `bad_argument`. |
+
+`entity_act` und `world_act` erfordern `world_write`. Dieser Befehl nimmt einem Spieler zwei Herzen, egal was er trägt, und wer ihn ausführt, ist der Angreifer:
+
+```calx
+import calcite.{Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.35")
+pub struct StrikePlugin {
+    strike: Strike
+}
+
+@command("strike")
+pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can strike.")
+    var with = LinkedMap<String, Tag>()
+    with.insert(String("type"), Tag.String(String("minecraft:player_attack")))
+    with.insert(String("amount"), Tag.Float(4.0f32))
+    with.insert(String("final"), Tag.Float(4.0f32))
+    with.insert(String("by"), Tag.Long(i64.wrap((try ctx.player_entity(me)).raw)))
+    let answer = try ctx.entity_act(try ctx.player_entity(target), String("hurt"), to_bytes(Tag.Compound(with)))
+    let name = try ctx.player_name(target)
+    if let Tag.Compound(said) = try from_bytes(answer) {
+        if let Tag.Byte(1) = said["dead"] { return Text.plain("{name} is dead.") }
+    }
+    return Text.plain("{name} was struck.")
+}
+```
+
+### Was eine Entität ist {#what-an-entity-is}
+
+`entity_body` hat diese Schlüssel und lässt die weg, die auf die Entität nicht zutreffen:
+
+| Schlüssel | Inhalt |
+| --- | --- |
+| `number` | Die ID, die sie in Paketen hat. |
+| `box` | Ihr Kollisionsquader: `x`, `y` und `z` der niedrigsten Ecke, dann die der höchsten. |
+| `eyes` | Wie hoch ihre Augen über den Füßen sind. |
+| `pose` | Ihre Pose, etwa `standing`. |
+| `ticks` | Wie lange sie schon lebt, in Ticks. |
+| `vehicle`, `passengers` | Worauf sie reitet und was auf ihr reitet, als UUID. |
+| `target` | Wen ein Mob verfolgt, als UUID. |
+| `killer` | Der Spieler, der sie zuletzt verletzt hat und dem ihr Tod angerechnet würde, als UUID. |
+| `camera` | Woraus ein Zuschauer sieht, als UUID. |
+| `item`, `hand`, `using`, `used` | Der benutzte Gegenstand, die Hand, 0 Haupthand und 1 Nebenhand, und die verbleibenden und, bei einem Spieler, vergangenen Ticks. |
+| `last_damage`, `no_damage_ticks` | Wie stark sie zuletzt verletzt wurde und wie viele Ticks lang ein nicht stärkerer Schlag nichts bewirkt. |
+| `attack_ticks` | Die Ticks seit dem letzten Schlag eines Spielers. Sind es wenige, ist sein nächster Schlag schwächer. |
+| `arrows`, `stingers` | Wie viele in ihr stecken. |
+| `flags` | Eine Liste dessen, was davon zutrifft: `water`, `lava`, `rain`, `snow`, `bubbles`, `climbing`, `gliding`, `swimming`, `sneaking`, `sprinting`, `jumping`, `blocking`, `glowing` und `invisible`. |
+
+### Aktionen {#acts}
+
+Eine Aktion besteht aus einem Wort und einem NBT-Compound mit dem, was sie braucht. Schlüssel darin sind optional, wenn nichts anderes angegeben ist. Eine Entität darin ist ihr Handle als Long, `at` und `to` sind Listen aus drei Doubles, `pos` ist ein Int-Array aus drei Werten und ein Text das NBT einer Komponente.
+
+Eine Aktion geschieht sofort. Was der Aufruf als Nächstes liest, enthält sie also, und zuvor geschieht, was der Aufruf für Entitäten vorgemerkt hat. Sie bleibt bestehen, wenn der Aufruf später fehlschlägt, und Plugins erhalten keine Ereignisse davon. Nur für das, was sie gespawnt hat, wird nach dem Aufruf `"entity_coming"` ausgelöst. Behandelt ein anderes Plugin `"entity_damage"`, wartet auch `hurt` darauf, damit es den Schaden verhindern kann. Mit `after` im Compound geschieht die Aktion nach dem Aufruf, und Plugins erhalten die Ereignisse.
+
+Im Handler eines Ereignisses ist der Server mitten in einem Schritt. Dort geschieht eine Aktion am Ende des Schritts, und die Antwort ist `{later:1b}`. Anders ist es bei `"server_started"`, `"server_stopping"`, `"restart_handoff"` und `"player_join"`: Dort geschehen Aktionen sofort. Die Aktionen eines nativen Plugins warten immer auf das Ende seines Aufrufs.
+
+Diese gelten für jede Entität:
+
+| Aktion | Funktion | Angaben |
+| --- | --- | --- |
+| `set` | Ändert ihre gespeicherten Daten. | `patch`, ein Compound, das eingefügt wird, und `remove`, eine Liste von Schlüsseln, die zuerst entfernt werden. Ein Schlüssel in beiden wird also ersetzt. Bei einem Spieler nur, was das Spiel getrennt von Gegenständen, Orten und Fähigkeiten speichert, etwa `Health`, `Fire`, `Air`, `Tags` und `data`. Mit `lasts` 1 bleibt nach dem Respawn, was `set` an einem Spieler geändert hat, ebenso sein Geh- und Flugtempo und seine Portal-Abklingzeit. |
+| `attribute` | Ändert ein Attribut. | `attribute` und eines von `base`, ein Double, `reset`, `add`, die ID eines Modifikators mit `amount` und `operation`, oder `remove`, die ID eines Modifikators. Ein mit `keep` 0 hinzugefügter Modifikator wird nicht gespeichert. `register` gibt der Entität eines, das ihr Typ nicht hat, mit dem Standardwert des Attributs. Hat sie es schon, beginnt es neu. |
+| `hurt` | Fügt Schaden zu. Antwortet mit `hurt` und `dead`. | `amount`, `type`, eine Schadensart, `by`, der Angreifer, `direct`, was sie getroffen hat, etwa ein Pfeil, und `at`, woher es kam. `final` ist, was am Ende abgezogen wird, egal was sie schützt. Mit `told` laufen die eigenen `"entity_damage"`-Handler des Plugins dafür nicht. |
+| `kill` | Tötet sie. | `type`. |
+| `effect`, `remove_effect` | Gibt einen Statuseffekt oder nimmt ihn. Antwortet mit `changed`. | `id`, `duration` in Ticks, `amplifier` und `flags`, wie bei `entity_add_effect`. `remove_effect` ohne `id` nimmt alle. |
+| `ride` | Lässt sie auf etwas aufsteigen oder absteigen. Liefert `conflict`, wenn das nicht geht. | `on` oder nichts zum Absteigen. |
+| `state` | Ändert, was sie gerade tut. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` und `visual_only` eines Blitzes, 0 oder 1, `no_physics`, um durch Blöcke zu gehen, bei einem Spieler bis zu seinem nächsten Tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` und `stingers`, `velocity`, ihre Bewegung als Liste aus drei Zahlen, zu der ein Treffer seinen Stoß addiert, wenn sie im Ereignis des Treffers gesetzt wird, und die Wörter unter [Zustände](#states). |
+| `swing` | Schwingt eine Hand. | `hand`. |
+| `sight_range` | Macht sie aus dieser Entfernung sichtbar, höchstens so weit, wie die Sicht eines Spielers reicht, bis ihr Chunk entladen wird. Ohne `blocks` gilt wieder die Entfernung ihres Typs. | `blocks`. |
+| `event`, `animate`, `hurt_look` | Zeigt denen, die sie sehen, ein Entitätsereignis, eine Animation oder die rote Neigung bei Verletzung. | `event`, `action` oder `yaw`. |
+| `by_default` | Ob Spieler sie sehen, denen kein Plugin sie gezeigt oder verborgen hat. Das wird mit ihr gespeichert. Liefert `changed`, die UUIDs der Spieler, deren Sicht auf sie sich dadurch geändert hat, in der Reihenfolge ihres Beitritts. | `on`, 0 oder 1. |
+| `target`, `attack` | Lässt einen Mob etwas verfolgen oder einmal schlagen. | `to`. Ohne das lässt der Mob bei `target` davon ab. |
+| `shoot` | Lässt einen Mob, der schießt oder wirft, das in seinem nächsten Zug auf jemanden tun. | `entity` und `power`, wie weit ein Bogen gespannt ist, ohne Angabe 1. |
+| `blink` | Lässt einen Enderman teleportieren. Antwortet mit `moved`. | `entity`, um in jemandes Nähe zu kommen, oder nichts für irgendwohin innerhalb von 32 Blöcken. |
+| `burst` | Lässt einen geworfenen Trank zerplatzen oder eine Windkugel bersten, wo sie ist. Danach ist sie weg. | |
+| `sleep`, `wake` | Lässt einen Dorfbewohner sich in ein Bett legen oder aufstehen. Antwortet mit `slept` oder `woken`. | `pos`, der Block des Betts. |
+| `drink` | Lässt eine Hexe einen Trank trinken. | `item`. |
+| `swallow`, `ignite_cube` | Lässt einen Schwefelwürfel einen Gegenstand verschlucken oder zündet den Block an, den er hält. Antwortet mit `did`. | `item` oder `soon`, 1 für eine kurze Zündschnur. |
+| `disturb` | Lässt einen Wärter, der auf niemanden wütend ist, nach einem Block sehen. | `pos`. |
+| `rouse` | Erweckt einen Knarz gegen einen Spieler oder lässt ihn wieder stillstehen. | `entity` oder nichts. |
+| `school` | Lässt einen Kabeljau, Lachs oder Tropenfisch einem anderen nachschwimmen oder nicht mehr. | `entity` oder nichts. |
+| `walk` | Lässt einen Mob irgendwohin gehen. | `to` und `speed`. Ohne `to` hält er an. Antwortet mit `goes`, ob es einen Weg gibt. |
+| `look` | Lässt einen Mob irgendwohin schauen. | `at` sowie `turn` und `tilt`, um wie viele Grad je Tick er sich dreht und wie weit er den Kopf höchstens neigt. |
+| `use` | Lässt sie benutzen, was sie hält. | `do`, also `start`, `stop` oder `finish`, `hand` und `ticks`, wie viel noch übrig ist. |
+| `wear` | Nutzt ab, was sie hält oder trägt, wie beim Benutzen. | `amount` und `slot`: 0 Haupthand, 1 Nebenhand, 2 bis 5 Füße bis Kopf, 6 Körper, 7 Sattel. |
+| `pickup` | Zeigt, wie sie einen Gegenstand aufhebt, der bleibt, wo er ist. | `entity`, der Gegenstand, und `amount`. |
+| `shear` | Schert einen Mob, der fallen lässt, was er sonst auch fallen ließe. | |
+| `zombify` | Verwandelt einen Dorfbewohner in einen Zombiedorfbewohner. Antwortet mit dessen `uuid`. | |
+| `trades` | Ändert, was ein Dorfbewohner verkauft. Antwortet mit `added`, wie viele Angebote dazukamen. | `do`, also `restock`, `demand`, um nur seine Preise neu zu berechnen, `add` oder `levels`, und `amount`, wie viele Angebote seiner Stufe oder wie viele Stufen höher. Bei `make` erstellt ein Dorfbewohner oder fahrender Händler, den noch niemand gefragt hat, jetzt seine Angebote, und `added` ist deren Anzahl. |
+| `memory` | Lässt das Gehirn eines Mobs, der eines hat, sich etwas merken oder es vergessen. | `name`, etwa `minecraft:home`, `value`, wie Speicherstände es haben, oder nichts zum Vergessen, und `ticks`, wie lange er es sich merkt, ohne Angabe für immer. |
+| `combat` | Ändert die Verletzungen, die ein Spieler oder Mob vom laufenden Kampf behält und aus denen seine Todesmeldung entsteht. | `reset`, 1, um alle zu vergessen, `entries`, die stattdessen zu behaltenden, und `add`, eine weitere, jeweils wie bei `get_combat`. |
+| `goals_out` | Nimmt einem Mob Ziele weg, solange er geladen ist: die mit einem `name`, die, die eine der `controls` belegen, oder alle. | `name`, wie bei `get_goals`, und `controls`: 1 Bewegen, 2 Schauen, 4 Springen und 8 sein Angriffsziel, zusammengezählt. Mit `priority` nur die dieser Priorität. |
+| `goal` | Hält unter den Zielen eines Mobs einen Platz für eines frei, das das Plugin selbst ausführt. Solange es laufen will (`wants`) und seine Steuerungen hat, bekommt kein Ziel mit einer höheren `priority`-Zahl sie. | `id`, eine vom Plugin gewählte Zahl, `priority`, `controls` und `wants`. `gone` gibt den Platz auf. `firm` verhindert, dass andere ihm die Steuerungen nehmen, solange es läuft. Mit einem `name` ist es eines von Minecraft selbst, etwa `PanicGoal`, das der Server ausführt, gebildet aus `speed`, `interval`, `chance`, `distance`, `up`, `within`, `of` und ja oder nein in `level`, `checks_idle`, `follows_unseen`, `alerts` und `must_see`. `of` nennt die Arten, nach denen es sucht, `mobs` für jede. |
+| `move` | Bewegt einen Mob sofort, so weit die Blöcke im Weg es zulassen. | `by`, drei Doubles. |
+| `travel` | Bewegt einen Mob so, wie er sich in seinem Tick bewegt, durch Wasser und Luft und auf Stufen, mit seiner `speed`. | `by`, drei Doubles: seitwärts, nach oben und vorwärts. |
+| `jump` | Lässt einen Mob nach seiner Art vom Boden abspringen, egal wo er ist. | |
+| `run` | Führt jetzt einen Teil vom Zug eines Mobs aus, für ein Plugin, das seine KI mit `NoAI` ausgeschaltet hält und ihn selbst bewegt, mit `travel` danach. | `part`: `navigation`, `moves`, `look`, `jump` oder `body`. Mit `as` läuft `moves` als `walking`, `flying` (`tilt` und `hovers`) oder `swimming` (`tilt`, `turn`, `in_water`, `out_of_water` und `held_up`) und `look` als `walking` oder `swimming` (`turn`), anstelle der Weise seiner Art. |
+| `gets_about` | Lässt einen Mob seinen Weg auf andere Weise finden als seine Art, bis er wieder geladen wird. Den aktuellen Weg gibt er auf. | `way`: `ground`, `flying`, `swimming`, `amphibious` oder `climbing`. `costs`, was Wegtypen kosten, während er einen Weg sucht, etwa `{walkable: 0.0f}`. `way` kann auch `own` sein, wieder die seiner Art. |
+| `path_costs` | Ändert, was Wegtypen einen Mob kosten, bis er wieder geladen wird. | `costs`, ein Compound aus Wegtypen, etwa `water_border`, und Floats. Unter 0 meidet er sie ganz. |
+
+Diese gelten für Spieler:
+
+| Aktion | Funktion | Angaben |
+| --- | --- | --- |
+| `kick` | Trennt seine Verbindung. | `reason`. |
+| `say` | Sagt etwas im Chat, als hätte er es eingetippt, sodass Plugins davon erfahren. | `text`, bis zu 256 Zeichen. |
+| `respawn` | Lässt ihn nach dem Aufruf respawnen, falls er tot ist. Soll es während des Aufrufs geschehen, verwende zuerst `ask`: Das ermittelt den Ort und antwortet mit `world`, `at`, `yaw`, `pitch`, `kind` und `missing` wie `player_respawn` oder mit `later`, wenn es bis nach dem Aufruf warten muss. Dann bringt `go` ihn dorthin. Dein eigener `player_respawn`-Handler wird so nicht gefragt, nur die anderer Plugins. | `ask` oder `go`. Mit `go` auch `world`, `at`, `yaw` und `pitch`, um ihn woandershin zu bringen. |
+| `respawn_point` | Legt fest, wo er respawnt, oder vergisst es. | `pos`, `dimension`, `yaw`, `pitch` und `forced`. |
+| `sleep`, `wake` | Legt ihn schlafen oder lässt ihn aufstehen. `sleep` antwortet mit `slept`. | `pos` und `forced`, um unabhängig von der Uhrzeit zu schlafen. |
+| `sleep_ignored` | Lässt die Nacht auch ohne ihn vergehen. | `on`. |
+| `open_sign` | Öffnet nach dem Aufruf den Editor eines Schilds in seiner Welt. | `pos` und `front`, 0 für die Rückseite. |
+| `camera` | Lässt einen Zuschauer aus etwas heraussehen. | `to` oder nichts für seine eigenen Augen. |
+| `stat` | Setzt eine Statistik. | `kind`, `value` und `count`. |
+| `cooldown` | Legt fest, wie lange ein Gegenstand nicht benutzbar ist. | `group` und `ticks`. |
+| `mend` | Repariert mit Erfahrung, was er trägt. Antwortet mit `left`, dem Rest. | `amount`. |
+| `active` | Zählt für `player-idle-timeout` als etwas, was er getan hat. | |
+| `break_block` | Baut einen Block mit dem ab, was er hält, als hätte er es selbst getan. Antwortet mit `broke`. | `pos`. |
+| `view_distance` | Legt fest, wie viele Chunks weit ihm gesendet werden, höchstens so viele, wie der Server sendet. | `chunks` oder 0 für den Wert des Servers. |
+| `simulation_distance` | Legt fest, wie viele Chunks weit um ihn herum die Welt tickt, unabhängig von der eigenen Distanz des Servers. | `chunks`, von 2 bis 32, oder 0 für den Wert des Servers. |
+| `save` | Speichert ihn jetzt. | |
+| `commands` | Sendet ihm seine Befehle erneut. | |
+| `hide` | Verbirgt einen Spieler oder eine Entität vor ihm oder zeigt sie. Das gilt, bis das Plugin endet oder der oder die Verborgene geht oder entladen wird. Mit einem Namen unter `by` zählt es für ein Plugin dieses Namens und bleibt, wenn dein Plugin endet. Liefert `changed`, ob sich dadurch etwas an seiner Sicht geändert hat. | `uuid`, `on` und eventuell `by`. |
+| `list` | Hält einen Spieler aus seiner Tab-Liste heraus oder nimmt ihn auf. | `uuid` und `on`. |
+| `tab_name`, `tab_order` | Setzt seinen Namen in der Tab-Liste oder seinen Platz. | `name` oder `order`. |
+| `tab_text` | Setzt den Text über und unter seiner Tab-Liste. | `header` und `footer`. |
+| `transfer` | Schickt ihn auf einen anderen Server. | `host` und `port`. |
+| `store_cookie` | Hinterlegt Bytes bei seinem Client. | `key` und `value`, bis zu 5120 Bytes. |
+| `completions` | Ändert, was der Chat für ihn vervollständigt. | `action`, 0 hinzufügen, 1 entfernen und 2 setzen, und `words`. |
+| `add_pack`, `remove_pack` | Bietet ein Ressourcenpaket an oder nimmt eines weg. | `id`, `url`, `hash`, `required` und `prompt`. Ohne `id` verschwinden alle. |
+
+Diese gelten für die Spieler, die ein Plugin mit `player_add` erstellt hat und die [keinen Client](players.md#players-without-a-client) haben. Bei jedem anderen Spieler liefern sie `bad_argument`. Alle außer `leave` geschehen nach dem Ende des Aufrufs, in der Reihenfolge mit dem, was er sonst von ihnen verlangt. Plugins erhalten also die Ereignisse, die daraus folgen.
+
+| Aktion | Funktion | Angaben |
+| --- | --- | --- |
+| `tick` | Ein Tick des Spielers, wie ihn die anderen durch die Verbindung ihres Clients erhalten: Er bewegt sich, atmet, isst und wird verletzt. Solange sein Chunk nicht geladen ist, wartet er. | Die Tasten, die er dabei hält: `forward` und `sideways`, Floats von -1 bis 1, links über 0, und `jump`, 0 oder 1. |
+| `place` | Er ist woanders in seiner Welt oder anders gedreht und bewegt sich weiter wie zuvor. Kein Ereignis. | `at`, drei Doubles, `yaw` und `pitch`. Was fehlt, bleibt. |
+| `options` | Was ein Client über sich sagen würde. Welche Chunks der Spieler geladen hält, richtet sich nach `view_distance`, 2, bis du es setzt, und nach der Sichtweite des Servers. Eine Änderung löst `"client_options"` aus. | `locale`, `view_distance`, `chat_visibility`: `full`, `system` oder `hidden`, `chat_colors`, `skin_parts`, ein Bit für jeden Teil, `main_hand`: `left` oder `right`, `text_filtering`, `server_listing` und `particles`: `all`, `decreased` oder `minimal`. Was fehlt, bleibt. |
+| `click` | Ein Klick oder Tastendruck, als käme er vom Client des Spielers, mit denselben Regeln und denselben Ereignissen. Ein Client versucht es mit beiden Händen an dem, worauf er zeigt, und dann ohne, bis eine etwas bewirkt. Verlange alle in dieser Reihenfolge. Die nach der ersten, die etwas bewirkt, entfallen. | `do`: `use_block`, `use_item`, `use_entity`, `attack`, `punch` für den zugehörigen Armschwung, `dig`, um einen Block anzufangen, `stop_digging`, `dug`, wenn er durch ist, `release`, um den benutzten Gegenstand loszulassen, etwa einen Bogen, `stop_using`, `swap_hands`, `drop`, `drop_all`, `stab` oder `loaded`, denn ohne das zählt in den ersten drei Sekunden des Spielers nichts anderes. `pos` und `face` für einen Block, `cursor`, die angeklickte Stelle, von der Ecke des Blocks oder den Füßen der Entität aus, `entity` und `hand`, 1 für die andere. |
+| `leave` | Der Spieler geht und wird gespeichert. Im Chat erfährt es niemand, `"player_quit"` hat die Meldung aber. Der Aufruf findet ihn nicht mehr, und das Ereignis kommt im nächsten Tick. | |
+
+Und diese ändern nur, was der Client eines Spielers zeigt, bis der Server das nächste Mal das Echte sendet:
+
+| Aktion | Zeigt | Angaben |
+| --- | --- | --- |
+| `show_block`, `show_blocks` | Andere Blöcke. | `pos` und `state` oder `blocks`, ein Int-Array aus `x`, `y`, `z` und Zustand für jeden. |
+| `show_tile` | Andere Daten in einer Blockentität. | `pos`, `type` und `data`. |
+| `show_sign` | Den Editor eines Schilds, das es nicht geben muss. Was der Spieler schreibt, kommt als `"sign_written"` zurück. | `pos` und `front`, 0 für die Rückseite. |
+| `show_crack` | Einen Block beim Abbauen. | `pos`, `id`, eine Zahl für jeden gezeigten Block, und `stage`, 0 bis 9. |
+| `show_level_event` | Ein Level-Ereignis. | `pos`, `event` und `data` oder `record`, der Gegenstand der Schallplatte, deren Musikstück ein Ereignis nimmt. |
+| `show_map` | Was auf einer Karte ist. | `map`, `scale`, `locked`, `icons`, jeweils mit `type`, `x`, `y`, `rotation` und eventuell `name`, sowie `x`, `y`, `width`, `height` und `colors`, der Teil des Bilds, der sich ändert. |
+| `show_experience` | Eine andere Erfahrungsleiste. | `progress`, `level` und `total`. |
+| `show_health` | Andere Herzen und anderen Hunger oder wieder die eigenen. | `health`, `food` und `saturation`. |
+| `health_scale` | Volle Gesundheit als so viele Punkte, zwei je Herz, bis er geht. | `scale` und `on`. |
+| `compass` | Einen anderen Ort, auf den Kompasse zeigen. | `pos`, `dimension` und `yaw`. |
+| `show_effect` | Einen Effekt oder mit `gone` keinen. | `entity`, `id`, `amplifier`, `duration` und `flags`. |
+| `show_event`, `show_hurt` | Ein Entitätsereignis oder die Neigung bei Verletzung. | `entity` und `event` oder `yaw`. |
+| `show_equipment` | Was eine Entität hält und trägt. | `entity` und `slots`, ein Compound aus Gegenständen. |
+| `stop_sound` | Stoppt Geräusche. | `sound` und `category`. |
+| `game_event` | Ein Spielereignis, etwa Regen. | `event` und `param`. |
+
+`world_act` hat zwei, die etwas tun. `explode` nimmt `at`, `power`, bis 128, `fire`, `breaks`, 0, um Blöcke in Ruhe zu lassen, und `source`. Ohne `source` lässt jeder zerstörte Block seine Drops fallen. Mit einer entscheiden die Spielregeln für TNT oder für Mobs. Die andere, `save`, speichert jede Welt wie `save-all flush`, und bei der Rückkehr des Aufrufs sind die Dateien vollständig.
+
+### Abfragen {#looks}
+
+Eine Aktion, deren Name mit `get_` beginnt, sieht nur nach und antwortet mit dem Gefundenen, auch im Handler eines Ereignisses. Einem nativen Plugin liefern sie `wrong_phase`.
+
+| Abfrage | Antwort | Angaben |
+| --- | --- | --- |
+| `get_data` | Die gespeicherten Daten der Entität. | `keys`, eine Liste, um nur diese zu erhalten. |
+| `get_state` | Diejenigen der Wörter unter [Zustände](#states), die sie hat. | `of`, eine Liste von Wörtern. |
+| `get_synced` | `values`, ein Byte-Array für jeden Wert, den Clients von ihr haben: seine ID, 1, wenn er nicht der Standard ist, sonst 0, dann die ID seines Serialisierers und der Wert, wie `set_entity_data` sie hat. | |
+| `get_sight_range` | Wie weit sie zu sehen ist, in Blöcken: `blocks` für sie allein und `reach` mit dem, was auf ihr reitet. Leer, solange sie noch nicht verfolgt wird. | |
+| `get_path` | Der Weg, auf dem ein Mob ist, oder der, den er fände: `nodes`, ein Int-Array aus `x`, `y` und `z` für jeden Knoten, `next`, zu welchem er geht, und `reached`, ob er dort endet. Leer für keinen. | `to` und `reach`, wie viele Blöcke entfernt nah genug ist. |
+| `get_goals` | `goals`, ein Compound für jedes Ziel eines Mobs: `name` oder `id` bei einem des Plugins, `priority`, `controls` und `running`. `targets` sagt, ob es bestimmt, wen der Mob verfolgt. Daneben `chooses`, ob Ziele in seinem nächsten Tick beginnen und enden, was sie in jedem zweiten tun. | |
+| `get_dig` | Bei einem Schnüffler: `can`, ob er dort graben darf, wo er ist, oder `at`, ein Block, an dem er graben könnte, jedes Mal ein anderer und weggelassen, wenn er keinen findet. | `finds`, 1 für `at`. |
+| `get_memory` | `value`, was sich das Gehirn eines Mobs unter einem Namen merkt, weggelassen, wenn das nichts ist. | `name`. |
+| `get_combat` | Der Kampf, in dem ein Spieler oder Mob ist. `entries` sind seine Verletzungen, die älteste zuerst: `type`, eine Schadensart, `cause` und `direct`, die UUIDs des Verursachers und dessen, was ihn getroffen hat, `amount`, `distance`, wie tief er gefallen war, und `fall`, wovon er fiel: `generic`, `ladder`, `vines`, `weeping_vines`, `twisting_vines`, `scaffolding`, `other_climbable` oder `water`. `significant` ist die Stelle des schlimmsten Sturzes darunter, `hurting` und `fighting`, ob der Kampf noch andauert und ob gegen jemanden, `duration`, wie viele Ticks er gedauert hat, `last`, wie alt er bei der letzten Verletzung war, und `falling`, wovon er jetzt fallen würde. | `message`, um auch die `message` zu erhalten, die sein Tod jetzt hätte. |
+| `get_reward` | `experience`, was ein Mob jetzt fallen ließe. Ein Teil wird jedes Mal ausgelost. | |
+| `get_hangs` | 1 oder 0, wenn ein Gemälde oder ein Rahmen mit dieser Änderung herunterfiele. | `Facing` für einen Rahmen, `facing` oder `variant` für ein Gemälde, wie sie jeweils gespeichert werden. |
+| `get_viewers` | `viewers`, die UUIDs der Spieler, deren Clients sie haben, und `by_default`. | |
+| `get_guards` | `guards`, was jede Art von Schutz von einem Schaden abzöge. | `type` und `amount`. |
+| `get_sees` | 1 oder 0, wenn ein Plugin etwas vor dem Spieler verbirgt. | `uuid`. |
+| `get_client` | Was der Server über den Client des Spielers weiß, etwa `brand`, `address`, `input` und `idle_ms`. `loaded` ist 1, sobald er die Welt um sich hat. `made` ist mit dem Wert 1 da, wenn ein Plugin den Spieler erstellt hat, der dann keinen hat. | |
+| `get_respawn` | Wo der Spieler durch sein Bett oder seinen Anker respawnen würde: `dimension`, `at`, `yaw` und `pitch`. | |
+| `get_stat`, `get_cooldown` | `count` oder `ticks`. | `kind` und `value` oder `group`. |
+
+Und von einer Welt, mit `world_act`:
+
+| Abfrage | Antwort | Angaben |
+| --- | --- | --- |
+| `get_ray` | Der Block, auf den eine Linie zuerst trifft: `at`, `block` und `face`. | `from`, `to`, `solid`, 1 nur für das, was beim Gehen im Weg ist, und `fluids`, 1 für Quellen und 2 für alle. |
+| `get_near` | `entities`, die Handles dessen, was in einem Quader ist, und `boxes`, sechs Doubles für jedes. | `box`, sechs Doubles. |
+| `get_structure` | Die ID des nächsten Bauwerks, `found`, und wo es ist, `at`, oder nichts. | `pos`, `of`, eine Liste von Bauwerks-IDs, `radius`, wie viele der Quadrate, in denen es platziert wird, weit gesucht wird, ohne Angabe 100, und `unexplored`, 1 für eines, zu dem noch keine Entdeckerkarte geführt hat. |
+| `get_biome` | Die ID des nächsten Bioms, `found`, und wo es ist, `at`, oder nichts. | `pos`, `of`, eine Liste von Biom-IDs, `radius` in Blöcken und die Schrittweiten der Suche, `across` und `up`, ohne Angabe 32 und 64. |
+| `get_biome` mit `natural` | Was der Generator der Welt selbst sagt, egal was ihre Chunks haben: `found`, bei `biome` die ID des Bioms an einer Stelle oder bei `all` eine Liste aller, die er erzeugen kann, oder `climate`, Temperatur, Feuchtigkeit, Kontinentalität, Erosion, Tiefe und Seltsamkeit an einer Stelle in Zehntausendsteln. | `natural`, eines von `biome`, `all` und `climate`, und `pos` für eine Stelle. |
+| `get_poi` | Die Typen der Points of Interest in der Umgebung, `found`, und wo jeder ist, `at`. | `pos`, `of`, eine Liste von Typ-IDs, `radius` in Blöcken, höchstens 4096, und `taken`, 0 für die mit freiem Platz und 1 für die, die jemand belegt. |
+| `get_attributes` | `attributes`, die Attribute, mit denen Entitäten eines Typs beginnen, jeweils mit ihrem Basiswert. | `of`, die ID des Typs. |
+| `get_burn` | Wie viele `ticks` ein Gegenstand als Brennstoff brennt, 0 für einen, der nicht brennt. Ein Schmelzofen oder Räucherofen verbraucht ihn schneller. | `item`, der Gegenstandsstapel. |
+| `get_left` | Was eine Entität war, als sie die Welt verließ: was sie gespeichert hat als `data`, ihr Quader `box`, wie hoch ihre Augen sind, `eyes`, und wie viele `ticks` sie da war. Nichts für eine, die nicht aufbewahrt wird: Der Server behält die letzten paar tausend, nach denen ein Plugin gefragt hat, und nur, solange ein Plugin läuft, das sich nach Paper richtet. | `entity`, das Handle, das sie hatte. |
+| `get_synced_type` | `values`, was Clients von einem frisch erzeugten Mob eines Typs haben, wie bei `get_synced`. | `of`, die ID des Typs. |
+| `get_path_type` | Was eine Stelle für einen gehenden Mob ist, `type`: der Name von Minecraft dafür in Kleinbuchstaben, etwa `walkable`. | `pos`. |
+| `get_saved` | Die gespeicherten `data` eines Spielers, `count` einer Statistik oder wann er zum ersten Mal kam, das vorletzte Mal ging, sich zuletzt anmeldete und zuletzt gesehen wurde. Er muss nicht online sein. | `uuid` und `kind` und `value` oder `times`. |
+| `get_player_entity` | Die `entity` eines Spielers. Anders als `player_entity` antwortet es auch für einen, der gestorben und noch nicht respawnt ist. Seine Attribute und Daten lassen sich weiterhin lesen. | `player`. |
+
+### Zustände {#states}
+
+Die Aktion `state` ändert diese Wörter, und die Abfrage `get_state` liest sie. Gespeichert werden sie nicht, außer `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction` und `ticks_itself`: Wurde eines davon einmal geändert, wird es mit der Entität gespeichert, unter dem Namen, den Paper dafür hat, etwa `Bukkit.Aware`. Ein Wort, das die Entität nicht hat, wird ignoriert, und die Abfrage lässt es weg. Ein Spieler, der respawnt, behält `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning` und `flying_fall_damage`.
+
+Ja oder nein ist 1 oder 0. Eine andere Entität ist in der Aktion ihr Handle oder 0 für keine und in der Abfrage ihre UUID. Gibt es keine, lässt die Abfrage das Wort weg.
+
+| Für | Wörter |
+| --- | --- |
+| Spieler | `ticks`, wie lange er schon da ist. `exp_ticks`, wie lange es dauert, bis er wieder Erfahrung aufheben kann. `affects_spawning`, 0, damit seinetwegen nichts spawnt. `flying_fall_damage`, 1, damit Stürze ihn verletzen, auch wenn er fliegen darf, -1, bis ein Plugin es setzt. `floating_ticks`, wie lange er schon in der Luft hängt, wofür seine Verbindung getrennt wird. `full_regen_every`, wie viele Ticks zwischen den Heilungen eines ganz satten Spielers liegen, normalerweise 10, `regen_every`, dasselbe für einen nicht ganz satten, normalerweise 80, und `starve_every`, wie viele es sind, bis der Hunger ihn wieder verletzt, normalerweise 80. `hurt_yaw`, aus welcher Richtung sein letzter Treffer kam, in Grad gegenüber seiner Blickrichtung. Nur zum Lesen: `view_chunks`, was `view_distance` gesetzt hat, und `simulation_chunks`, was `simulation_distance` gesetzt hat. |
+| Spieler, Mobs, Rüstungsständer | `most_air`, wie viele Ticks lang sie den Atem anhalten kann. `collides`, 0, damit andere sie nicht schieben und Projektile durch sie hindurchfliegen. `most_no_damage_ticks`, womit `no_damage_ticks` nach einem Schlag beginnt, normalerweise 20. `pose_locked` und `freeze_locked`, 1, damit ihre Pose oder ihre Unterkühlung bleibt, wie sie ist. Nur zum Ändern: `stance`, die Nummer ihrer Pose. `exempt`, eine Liste von UUIDs, für die `collides` umgekehrt gilt. Nur zum Lesen: `slots`, welche Ausrüstungsplätze sie gerade benutzen kann, zusammengezählt: Haupthand 1, Nebenhand 2, Füße 4, Beine 8, Brust 16, Kopf 32, Körper 64, Sattel 128. |
+| Alle außer Spielern | `ticks`, wie lange sie schon lebt. `saved`, 0, um sie nicht mit der Welt zu speichern. `no_physics`, 1, um sie durch Blöcke zu lassen. `incendiary`, ob ihre Explosion Feuer hinterlässt, weggelassen, bis ein Plugin es setzt. `blast_power`, wie stark die Explosion eines Feuerballs oder Witherschädels ist, weggelassen, bis ein Plugin es setzt. `shot_from`, der Werfer, aus dem sie kam, ein Int-Array aus drei Werten. `size`, wie breit und wie hoch sie ist, zwei Floats. Das gilt, bis sich etwas an ihr ändert, das ihre Größe bestimmt. Eine leere Liste stellt die übliche Größe wieder her. Nur zum Lesen: `controller`, wer sie steuert, `can_be_shot`, ob ein Projektil sie treffen kann, und `lets_through`, ob ein Feuerball trotzdem durch sie hindurchfliegt. `ticks_itself`, 0, damit der Server sie nicht tickt: Sie bleibt, wie sie ist, bis ein Plugin sie ändert. `step_height`, welche Höhe sie im Gehen überwindet. Lebende Entitäten haben das stattdessen aus ihrem Attribut. `friction`, 0, damit weder Luft noch Boden sie bremst, 1, damit beide es immer tun, -1 wie bei ihrer Art. Ein Gegenstand behält dabei nur sein waagerechtes Tempo, und eine Lore richtet sich nicht danach. `needs_sync`, 1, damit Clients in diesem Tick erfahren, wie sie sich bewegt. Nur zum Lesen: `was_at`, wo sie zu Beginn ihres letzten Ticks war, drei Doubles, und `collided`, wogegen sie dabei gestoßen ist, zusammengezählt: 1 für eine Wand, 2 für etwas über oder unter ihr, 4 für den Boden. |
+| Mobs | Nur zum Lesen: `seats`, wo seine Reiter sitzen, bevor er sich dreht, eine Liste aus drei Doubles für jeden. `moves_to`, wohin er geradeaus geht und wie schnell, vier Doubles, oder eine leere Liste zum Anhalten. `operation`, 0, während er wartet, 1 auf dem Weg dorthin, 2 beim Seitwärtsgehen und 3 beim Sprung auf einen Block. `behaviors`, ob sein Gehirn etwas zu tun hat, 0, um alles daraus zu entfernen. Nur zum Ändern: `behaving`, 0, um zu beenden, was sein Gehirn gerade tut, sodass es beim nächsten Denken neu beginnt, `path_next`, zu welchem Knoten seines Wegs er als Nächstes geht, `strafes`, wie weit er vorwärts und seitwärts tritt, zwei Floats, und `jumps`, 1, um ihn springen zu lassen. Nur zum Lesen: `moves` und `looks`, ob er geradeaus unterwegs ist und ob er irgendwohin schaut, und `looks_to`, wohin. |
+| Mobs, Rüstungsständer | `arrow_ticks` und `stinger_ticks`, wie lange es dauert, bis der nächste herausfällt. `body_yaw` und `head_yaw`, wohin Körper und Kopf zeigen. `uses_portals`, 0, um sie von Portalen fernzuhalten. `riptiding`, ob sie sich dreht wie jemand mit Sog, auch bei einem Spieler. `forwards`, `sideways` und `upwards`, wie sie steuert, und `speed`, wie schnell sie sich dorthin bewegt. `travels`, 0, damit sie steuert, sich aber nicht selbst bewegt, für ein Plugin, das sie mit `travel` bewegt. `hurt_ticks`, wie lange sie noch verletzt aussieht. `steps_heard`, 0 für lautlose Schritte. Nur zum Ändern: `step_sound`, ein Geräusch für ihre Schritte. Nur zum Lesen: `steps`, wie viele lautlose sie gemacht hat. `fire_immune` und `fall_immune`, ob Feuer und Stürze ihr nichts anhaben. `jumps_itself`, 0, damit sie nicht vom Boden abhebt, wenn sie springen würde, für ein Plugin, das sie mit `jump` springen lässt, und dazu nur zum Lesen `jumps_tried`, wie oft sie es getan hätte. `eyes_in_water` und `dismounts_underwater`, ob ihre Augen als unter Wasser gelten und ob ihre Reiter dort absteigen müssen: 1, 0 oder -1 für das Übliche. Nur zum Ändern: `shown_as`, der Typ, für den Spieler sie halten, die sie von da an zu sehen bekommen, oder leerer Text für ihren eigenen. Eine, die mit `CalciteShownAs` in ihren Daten gespawnt wird, hat ihn von Anfang an. |
+| Mobs | `aware`, 0, damit er von selbst nichts tut, wobei er weiterhin fällt und geschoben wird. `turns_body`, `moves_itself` und `looks_itself`, 0, um dem Plugin zu überlassen, wie sich sein Körper dreht, wie er sich bewegt und wohin er schaut, was es dann mit `run` ausführt. `aggressive`, ob er angriffsbereit aussieht. `idle_ticks`, wie lange schon kein Spieler in seiner Nähe war, wonach er verschwinden kann. `burns_in_day`, ob ihn Tageslicht verbrennt. `raid_ticks_outside`, wie lange er schon von seinem Überfall weg ist. Nur zum Lesen: `stays_in_peaceful` und `sunlight`, wie wahrscheinlich ihn die Sonne in einem Tick anzündet, wenn er zu denen gehörte, die brennen. `floats`, `opens_doors` und `passes_doors`, ob seine Wege durch Wasser, geschlossene Türen und offene führen. `goes_in_peaceful`, ob er im friedlichen Modus die Welt verlässt, -1 wie bei seinem Typ. Nur zum Ändern: `ambient_sound`, `hurt_sound` und `death_sound`, die IDs von Geräuschen anstelle seiner eigenen oder leerer Text für keines. `synced`, eine Liste von Werten in der Form von `get_synced`, und zwar die seiner Art eigenen ab 8 außer seiner Gesundheit, aber keinen, der etwas anderes benennt, etwa eine Variante oder einen Gegenstand. |
+| Pferde und Verwandte | `rearing`. `most_temper`, wie hoch sein Temperament steigt, 100 oder 30 bei einem Lama. |
+| Lamas | `caravan_head` und `caravan_tail`, wem es folgt und wer ihm folgt. |
+| Schweine, Schreiter | `boost_ticks`, wie lange sein Spurt dauert, und `boosted_ticks`, wie viel davon vorbei ist. Ein Schreiter hat auch `shivering`. |
+| Wölfe | `interested`, ob er den Kopf schief legt. Nur zum Lesen: `wet`. |
+| Füchse | `interested`, `pouncing`, `faceplanted` und `defending`. |
+| Katzen | `lying` und `head_up`. |
+| Kamele, Wüstenzombie-Kamele | `sitting`, 1 zum Hinsetzen und 0 zum Aufstehen, sofort. |
+| Wölfe, Katzen, Papageien, Nautilusse | `tame`, egal wem es gehört. Ohne Besitzer wird es nicht gespeichert. |
+| Pandas | `sitting`, `on_back`, `rolling` und `sneezing`. `unhappy`, `sneeze` und `eating` in Ticks. Nur zum Lesen: `thunder`, ob er Angst vor einem Gewitter hat. |
+| Dorfbewohner, fahrende Händler | `unhappy`, wie viele Ticks lang er den Kopf schüttelt. |
+| Hilfsgeister | `dancing` und `can_duplicate`. `keeps_dancing`, 1, um ohne Plattenspieler weiterzutanzen. `jukebox`, wo der steht, zu dem er tanzt, ein Int-Array aus drei Werten. |
+| Mobs, die sich scheren lassen | Nur zum Lesen: `shearable`, ob es gerade etwas abzuscheren gibt. |
+| Schleime, Magmawürfel, Schwefelwürfel | `wanders`, 0, damit er bleibt, wo er ist, solange er niemanden verfolgt. |
+| Fahrende Händler | `drinks_potions` und `drinks_milk`, 0, damit er sie nicht trinkt. |
+| Gürteltiere | `pose`: 0 ruhig, 1 rollt sich ein, 2 verängstigt, 3 rollt sich aus. |
+| Schnüffler | `pose`: 0 ruhig, 1 glücklich, 2 wittert, 3 schnüffelt, 4 sucht, 5 gräbt, 6 steht auf. |
+| Kupfergolems | `pose`: 0 ruhig, 1 nimmt einen Gegenstand, 2 findet keinen, 3 legt einen ab, 4 legt keinen ab. |
+| Axolotl | `playing_dead`. |
+| Fledermäuse | `flies_to`, ein Int-Array aus drei Werten. |
+| Bienen | `rolling` und `sting_ticks`, wie lange ihr Stich her ist. `keeps_rolling`, 1 oder 0, damit sie sich dreht oder nicht, -1, um es der Biene zu überlassen. |
+| Schwefelwürfel | Nur zum Lesen: `can_explode`, ob er etwas hält, das explodiert und noch nicht gezündet ist. |
+| Phantome | Nur zum Lesen: `came_for`, die UUID des Spielers, dessentwegen es von selbst kam. |
+| Kabeljau, Lachs, Tropenfisch | Nur zum Lesen: `school_size` und `school_most`, wie viele in seinem Schwarm sind und sein können, und `school_leader`, wem er nachschwimmt. |
+| Kamele | `dashing`. |
+| Delfine | `treasure`, ein Int-Array aus drei Werten. |
+| Frösche | `tongue_target`, wen seine Zunge fangen will. |
+| Papageien | Nur zum Lesen: `ride_ticks`, wie lange er schon auf keiner Schulter mehr sitzt. |
+| Eisbären | `standing`. |
+| Schildkröten | `laying`. Nur zum Lesen: `going_home`. |
+| Knarze | `active`. |
+| Creeper | `swell`, wie nah er am Explodieren ist: 0 gar nicht, 30 so weit. `igniter`, die UUID dessen, der ihn gezündet hat, wie sie gespeichert wird. |
+| Endermen | `screaming` und `stared_at`. |
+| Ghasts, Plagegeister | `charging`. |
+| Wächter | `moving` und `beam_target`, auf wen sein Strahl gerichtet ist. `beam_ticks`, wie nah der Strahl daran ist zu verletzen, von -10 bis 80 oder 60 bei einem Großen Wächter. |
+| Piglins | `charging_crossbow` und `dancing`. `barter_items` und `loved_items`, Listen von Gegenstands-IDs, gegen die er außer denen des Spiels tauscht und auf die er aus ist. Sie werden mit ihm gespeichert. Nur zum Ändern: `dance_ticks`, wie lange er von jetzt an tanzt. |
+| Zombies | `drowning`, ob er zittert, während er zum Ertrunkenen wird. |
+| Räuber eines Überfalls | `celebrating`. |
+| Magier, Illusionisten | `spell`: 0 keiner, 1 Plagegeister, 2 Fangzähne, 3 Wololo, 4 Verschwinden, 5 Blindheit. Ein Magier hat auch `wololo`, das Schaf, das er rot färben will. |
+| Hexen | `drinking` und `using_ticks`, wie lange es dauert, bis ihr Trank leer ist. |
+| Wither | `head_0`, `head_1` und `head_2`, auf wen jeder Kopf aus ist, der mittlere zuerst. `boss_bar`, ein Compound mit seiner Bossleiste, wie sie die `raids` einer Welt haben, auch mit `add` und `remove`. Nur zum Lesen: `head_turns`, wohin die beiden seitlichen Köpfe zeigen und dann wie weit nach unten, vier Floats. |
+| Enderdrachen | `podium`, der Block, den er umkreist und auf dem er landet, ein Int-Array aus drei Werten, 0, 0, 0, solange kein Plugin ihn geändert hat. Nur zum Lesen: `parts`, eine Liste mit `id`, `uuid`, `pos`, `width` und `height` jedes Teils seines Körpers, und `gone`. |
+| Rüstungsständer | `moves`, 0, damit er bleibt, wo er ist. `ticks_itself`, 0, damit nichts mit ihm geschieht. |
+| Gegenstände | `mob_pickup`, 0, damit Mobs ihn nicht aufheben. |
+| Fallende Blöcke | `expires`, 0, um ihn so lange fallen zu lassen, wie es dauert. |
+| Block-, Gegenstands- und Textanzeigen | `start_interpolation`, die Ticks, bis sie sich zu bewegen beginnt, die nie gespeichert werden. Nur zum Lesen: Ändere sie über `start_interpolation` in ihren Daten. |
+| Loren | `damage`, wie nah sie am Zerbrechen ist. `max_speed` in Blöcken je Tick. `slows_empty`, ob sie leer langsamer wird. `in_air` und `derailed`, drei Doubles, mit denen ihr Tempo in jedem Tick in der Luft und abseits der Schienen multipliziert wird. |
+| Boote | Nur zum Lesen: `status`: 0 auf dem Wasser, 1 darunter, 2 unter fließendem Wasser, 3 an Land, 4 in der Luft. |
+| Angelhaken | `hooked`, wen er gefangen hat. `wait_ticks`, wie lange es dauert, bis ein Fisch kommt, und `bite_ticks`, bis er anbeißt. `least_wait`, `most_wait`, `least_bite` und `most_bite`, woraus diese ausgelost werden. `least_angle` und `most_angle`, woher der Fisch kommt. `lures`, `sky` und `rain`, 0, um wegzulassen, was Köder, ein verdeckter Himmel und Regen an der Wartezeit ändern. Nur zum Lesen: `hook_state`, 0 fliegt, 1 eingehakt, 2 treibt, dazu `bites` und `open_water` sowie `angler`, die UUID dessen, der ihn ausgeworfen hat. |
+| Feuerwerksraketen | `attached`, wen sie mitzieht. |
+| Blitze | `visual_only`, `flashes`, wie viele noch folgen, `bolt_ticks`, wie lange dieser dauert, und `cause`, der Spieler, der ihn herbeigerufen hat. |
+| Enderaugen | `eye_ticks`, wie lange es schon fliegt. `drops_item`, ob es als Gegenstand herunterfällt. `target_at`, drei Doubles, wohin es fliegt. |
+| Dreizacke | `loyalty` und `glint`. |
+
+## Eigene Entitätstypen {#custom-entity-types}
+
+Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du mit `entity_spawn` erzeugen. Mit `/summon` geht das ebenfalls, wenn für den Typ `summonable` gesetzt ist. Die Entität hat wie jede andere eine Position, eine Ausrichtung, Tags und weitere Eigenschaften. Ihre Größe legt der Typ fest, auch 0 × 0 ist möglich. Sie bleibt an Ort und Stelle, sofern der Typ keinen [`physics`-Callback](registries.md#callbacks) hat, der sie in jedem Tick bewegt. Beim Speichern bleiben alle Schlüssel erhalten, die der Server selbst nicht ausliest, etwa die deines Plugins. Ist das Plugin beim Laden des Chunks nicht geladen, verwirft der Server die gespeicherte Entität. So verfährt auch Vanilla mit unbekannten Entitätstypen.
+
+Kennt ein Client den eigenen Typ über seine [Registerzuordnung](raw-packets.md#registry-remapping), erhält er diesen Typ. Andere Clients sehen die Vanilla-Vorlage `template` in `add_entity` oder gar keine Entität, wenn die Vorlage fehlt. Ohne `modded_clients` müssen `width`, `height` und `eye_height` mit der Vorlage übereinstimmen, sonst gibt die Registrierung `bad_argument` zurück. Für einen eigenen `data`-Slot innerhalb der Vorlage musst du denselben Serializer verwenden wie die Vorlage an diesem Index. Zusätzliche Slots außerhalb der Vorlage erhalten Vanilla-Clients nicht. Beim Speichern bleibt die ID des eigenen Typs erhalten.
+
+Referenz: [entity](api/entity.md).

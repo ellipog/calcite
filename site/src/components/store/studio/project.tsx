@@ -11,7 +11,8 @@ import { formatTimestamp } from '@/lib/store/admin';
 import { projectPath, STUDIO, STUDIO_TABS, studioPath, type StudioTab } from '@/lib/store/config';
 import { listedCapabilities } from '@/lib/store/directory';
 import { size } from '@/lib/store/format';
-import { emptyDraft, labelOf, maintained, uploadBundle, wholeOf, type Draft, type StudioProject, type Upload } from '@/lib/store/studio';
+import { directoryText } from '@/lib/store/safe';
+import { emptyDraft, labelOf, maintained, ownedByAnother, readsMedia, removalOf, uploadBundle, wholeOf, type Draft, type Removal, type StudioProject, type Upload } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { WorkHead } from '../workspace';
 import { CopyField } from '../parts';
@@ -20,14 +21,16 @@ import { MediaEditor, Preview } from './media';
 import { Mark, Prompt, StatusMark, UploadForm } from './parts';
 import { useStudio } from './shell';
 
-export type ReleaseState = 'pending' | 'approved' | 'rejected' | 'published' | 'revoked' | 'taken_down';
+export type ReleaseState = 'pending' | 'approved' | 'rejected' | 'published' | 'revoked' | 'taken_down' | 'taken_out';
 export const releaseState = (u: Upload): ReleaseState =>
 	u.state !== 'approved'
 		? u.state
 		: u.revoked_at !== null
 			? u.taken_down
 				? 'taken_down'
-				: 'revoked'
+				: u.by_creator
+					? 'taken_out'
+					: 'revoked'
 			: u.published_at !== null
 				? 'published'
 				: 'approved';
@@ -95,6 +98,61 @@ function RemoveProject({ id, name }: { id: string; name: string }) {
 	);
 }
 
+/** What taking a release out of the store does, or the `whole` plugin, for the question before it. */
+export function RemovalNotes({ r, whole }: { r: Removal; whole: boolean }) {
+	const { d } = useStore();
+	const s = d.studio;
+	return (
+		<>
+			{r.needed_by.length > 0 && <p>{fill(s.takeOutNeeded, { names: r.needed_by.map((p) => directoryText(p.name)).join(', ') })}</p>}
+			{!whole && <p>{r.offered ? fill(s.takeOutOffered, { version: `v${r.offered}` }) : s.takeOutNothing}</p>}
+			{r.uploads.length > 0 && <p>{fill(s.takeOutUploads, { versions: r.uploads.map((v) => `v${v}`).join(', ') })}</p>}
+			<p>{s.takeOutKept}</p>
+		</>
+	);
+}
+
+// Asks first, with what the directory says it would do. Without `sha256` it's the whole plugin.
+function TakeOut({ id, sha256, what }: { id: string; sha256?: string; what: string }) {
+	const { d } = useStore();
+	const s = d.studio;
+	const { run, takeOut, busy } = useStudio();
+	const [asking, setAsking] = useState<Removal | null>(null);
+	return (
+		<>
+			<button
+				type="button"
+				className={sha256 ? 'link' : 'btn danger'}
+				disabled={busy}
+				onClick={() =>
+					run(async () => {
+						setAsking(await removalOf(id, sha256));
+					})
+				}
+			>
+				{s.takeOut}
+			</button>
+			{asking && (
+				<Prompt
+					title={fill(s.takeOutPrompt, { what })}
+					keep={d.admin.cancel}
+					act={s.takeOut}
+					onKeep={() => setAsking(null)}
+					onAct={() => {
+						setAsking(null);
+						run(async () => {
+							const served = await takeOut(id, sha256);
+							return fill(served ? s.tookOut : s.tookOutLate, { what });
+						});
+					}}
+				>
+					<RemovalNotes r={asking} whole={!sha256} />
+				</Prompt>
+			)}
+		</>
+	);
+}
+
 /** A release, with its project's `name` where releases of several are listed. */
 export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
 	const { d, intl } = useStore();
@@ -142,6 +200,11 @@ export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
 				<CopyField label="SHA-256" value={u.sha256} />
 			</details>
 			{state === 'pending' && <Withdraw u={u} />}
+			{(state === 'published' || state === 'approved') && !u.another_owns && (
+				<div className="row-actions">
+					<TakeOut id={u.id} sha256={u.sha256} what={`v${u.version}`} />
+				</div>
+			)}
 		</li>
 	);
 }
@@ -158,9 +221,11 @@ function Overview({ p, draft }: { p: StudioProject; draft: Draft | null }) {
 				<section>
 					<div className="section-head">
 						<h2>{s.releases}</h2>
-						<Link className="link" href={href(studioPath(p.id, 'releases'))}>
-							{s.uploadBundle}
-						</Link>
+						{!ownedByAnother(p) && (
+							<Link className="link" href={href(studioPath(p.id, 'releases'))}>
+								{s.uploadBundle}
+							</Link>
+						)}
 					</div>
 					{p.releases.length ? (
 						<ul className="release-list">
@@ -189,15 +254,17 @@ function Overview({ p, draft }: { p: StudioProject; draft: Draft | null }) {
 				)}
 			</div>
 			<div>
-				<section>
-					<div className="section-head">
-						<h2>{s.storeCard}</h2>
-						<Link className="link" href={href(studioPath(p.id, 'preview'))}>
-							{s.tabs.preview}
-						</Link>
-					</div>
-					<Preview p={p} card />
-				</section>
+				{!ownedByAnother(p) && (
+					<section>
+						<div className="section-head">
+							<h2>{s.storeCard}</h2>
+							<Link className="link" href={href(studioPath(p.id, 'preview'))}>
+								{s.tabs.preview}
+							</Link>
+						</div>
+						<Preview p={p} card />
+					</section>
+				)}
 				{draft && <TableOut draft={maintained(draft, publisher)} />}
 			</div>
 		</div>
@@ -210,10 +277,12 @@ function Releases({ p }: { p: StudioProject }) {
 	const { token } = useStudio();
 	return (
 		<div className="work-columns">
-			<section>
-				<h2>{s.uploadBundle}</h2>
-				<UploadForm send={(file, said) => uploadBundle(token, file, said)} said tag={Boolean(p.draft?.source)} />
-			</section>
+			{!ownedByAnother(p) && (
+				<section>
+					<h2>{s.uploadBundle}</h2>
+					<UploadForm send={(file, said) => uploadBundle(token, file, said)} said tag={Boolean(p.draft?.source)} />
+				</section>
+			)}
 			<section>
 				<h2>{s.history}</h2>
 				{p.releases.length ? (
@@ -246,7 +315,6 @@ export function ProjectStudio() {
 	const query = useSearchParams();
 	const id = query.get('id') ?? '';
 	const given = query.get('tab') ?? 'overview';
-	const tab: StudioTab = (STUDIO_TABS as readonly string[]).includes(given) ? (given as StudioTab) : 'overview';
 	const { projects, uploads, opened, openDraft, fail } = useStudio();
 	const [edits, setEdits] = useState(0);
 	const onEdit = useCallback(() => setEdits((n) => n + 1), []);
@@ -258,10 +326,14 @@ export function ProjectStudio() {
 	}, [listed, draft, openDraft, fail]);
 	if (!p) return uploads === null ? null : <p className="empty">{s.noProject}</p>;
 	const owned = approved(p) !== undefined;
+	const another = ownedByAnother(p);
+	// Only the owner reads its media and changes its listing.
+	const tabs = another ? STUDIO_TABS.filter((t) => t === 'overview' || t === 'releases') : STUDIO_TABS;
+	const tab: StudioTab = tabs.find((t) => t === given) ?? 'overview';
 	const name = labelOf(p.id, projects);
 	return (
 		<>
-			<WorkHead title={name} back={[STUDIO, s.projects]} mark={<Mark id={p.id} owned={owned} edits={edits} />}>
+			<WorkHead title={name} back={[STUDIO, s.projects]} mark={<Mark id={p.id} owned={readsMedia(p)} edits={edits} />}>
 				<StatusMark status={p.status} />
 				{p.live && (
 					<Link className="btn" href={href(projectPath(p.id))}>
@@ -269,9 +341,11 @@ export function ProjectStudio() {
 					</Link>
 				)}
 				{!owned && <RemoveProject id={p.id} name={name} />}
+				{!another && p.releases.some((u) => u.state === 'approved' && u.revoked_at === null) && <TakeOut id={p.id} what={name} />}
 			</WorkHead>
+			{another && <p>{s.anotherOwns}</p>}
 			<nav className="tabs sub-tabs" aria-label={fill(s.projectNav, { name })}>
-				{STUDIO_TABS.map((t) => (
+				{tabs.map((t) => (
 					<Link key={t} href={href(studioPath(p.id, t))} aria-current={t === tab ? 'page' : undefined}>
 						{s.tabs[t]}
 					</Link>

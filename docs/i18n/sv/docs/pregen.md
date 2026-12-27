@@ -1,4 +1,9 @@
-# Förgenerera chunkar
+---
+title: Så förgenererar du chunkar
+description: Förgenerera chunkarna i en Minecraft-värld med /pregen innan spelarna utforskar den, så att de slipper vänta på ny terräng. Underkommandona är desamma som i modden Chunky.
+---
+
+# Så förgenererar du chunkar
 
 Calcite kan generera chunkarna i ett område i förväg, som modden Chunky gör, så att spelare som utforskar där aldrig behöver vänta på världsgenereringen. Det är inbyggt, så det finns inget att installera. Kommandot är `/pregen`, med Chunkys underkommandon, så de fungerar likadant. Bara konsolen och operatörer på nivå 4 kan använda det, eftersom det kan hålla alla generatortrådar upptagna i timmar.
 

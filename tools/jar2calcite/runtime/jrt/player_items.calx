@@ -4,16 +4,17 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.bags.{Bag}
 import jrt.bodies.{tag_of}
 import jrt.cooldowns.{cool_down}
-import jrt.classes.{CRAFT_ENTITY_EQUIPMENT, CRAFT_PLAYER, GIVE_RESULT, ILLEGAL_ARGUMENT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{CRAFT_ENTITY_EQUIPMENT, CRAFT_PLAYER, GIVE_RESULT, ILLEGAL_ARGUMENT_EXCEPTION, PLAYER_INVENTORY, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.entity_host.{change_saved, saved}
+import jrt.entities.{kind_of, known_as}
 import jrt.enums_bukkit.{constant_name, is_item, key_text, whole_key}
 import jrt.equipment.{slot_name}
 import jrt.game.{elements, need}
-import jrt.inventories.{PLAYER_SIZE, add_stack, ender_inventory, get_main_hand, player_inventory}
+import jrt.inventories.{PLAYER_SIZE, add_stack, clear, ender_inventory, get_main_hand, player_inventory}
 import jrt.items.{get_type, item_array, most_of}
 import jrt.outside.{Uuid}
 import jrt.players.{entity_ref, uuid_of}
-import jrt.slots.{GEAR, HOLDER, KIND, MOST, OWNER, PLAYER, SIZE, item_in, new_server_item, put_at, put_in, stack_of, stacks_in}
+import jrt.slots.{GEAR, HOLDER, KIND, MOST, OWNER, PLAYER, SIZE, item_in, new_server_item, put_at, put_in, slots_at, stack_of, stacks_in}
 import jrt.stack.{Stack, compound, text_in}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -365,6 +366,12 @@ fn own_place(vm: Vm, inventory: Ref, place: i32) -> i32 ! Thrown {
     }
 }
 
+// Whose gear it is, for the host: there or gone, or `none` where nothing's known of it any more.
+fn wearer(vm: mut Vm, this: Ref) -> Uuid? ! Thrown {
+    let owner = vm.peek_r(this, OWNER)
+    return try known_as(mut vm, owner)
+}
+
 pub fn gear_at(vm: mut Vm, this: Ref, place: i32) -> Ref ! Thrown {
     try vm.not_null(this)
     if vm.peek_i(this, KIND) == PLAYER {
@@ -372,7 +379,9 @@ pub fn gear_at(vm: mut Vm, this: Ref, place: i32) -> Ref ! Thrown {
         let item = item_in(mut vm, this, at)
         return if item == NULL { new_server_item(mut vm, Stack()) } else { item }
     }
-    let there = stacks_in(mut vm, this)[usize.wrap(place)].copy() ?? Stack()
+    // One that's gone still wears what it wore.
+    let who = (try wearer(mut vm, this)) else return new_server_item(mut vm, Stack())
+    let there = slots_at(mut vm, Bag.Gear(who))[usize.wrap(place)].copy() ?? Stack()
     return new_server_item(mut vm, there)
 }
 
@@ -383,11 +392,23 @@ pub fn set_gear_at(vm: mut Vm, this: Ref, place: i32, item: Ref, silent: bool) !
     if vm.peek_i(this, KIND) == PLAYER {
         let at = try own_place(vm, this, place)
         put_in(mut vm, this, at, s)
-    } else if silent {
-        let who = try uuid_of(vm, vm.peek_r(this, HOLDER))
-        put_at(mut vm, Bag.QuietGear(who), place, s)
-    } else {
-        put_in(mut vm, this, place, s)
+    } else if let who = try wearer(mut vm, this) {
+        put_at(mut vm, if silent { Bag.QuietGear(who) } else { Bag.Gear(who) }, place, s)
+    }
+}
+
+//@ org/bukkit/inventory/EntityEquipment.clear()V
+pub fn clear_gear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(this, KIND) == PLAYER {
+        try clear(mut vm, this)
+        return
+    }
+    let who = (try wearer(mut vm, this)) else return
+    for (i, s) in slots_at(mut vm, Bag.Gear(who)).enumerate() {
+        if s != none {
+            put_at(mut vm, Bag.Gear(who), i32.wrap(i), none)
+        }
     }
 }
 
@@ -448,18 +469,21 @@ pub fn set_named_gear_quietly(vm: mut Vm, which: str, this: Ref, item: Ref, sile
 const USUAL_CHANCE: f32 = 0.085
 
 // Whose equipment it is, or `none` for a player, an armor stand or a mannequin, which have no chances.
-fn mob_with(vm: Vm, this: Ref) -> Uuid? ! Thrown {
+fn mob_with(vm: mut Vm, this: Ref) -> Uuid? ! Thrown {
     try vm.not_null(this)
     if vm.peek_i(this, KIND) == PLAYER {
         return none
     }
-    let who = try uuid_of(vm, vm.peek_r(this, HOLDER))
-    let info = vm.host.entity(who) else return none
-    return if ["minecraft:player", "minecraft:armor_stand", "minecraft:mannequin"].any(|k| info.kind == k) { none } else { some(who) }
+    let holder = vm.peek_r(this, HOLDER)
+    let kind = try kind_of(mut vm, holder)
+    if ["minecraft:player", "minecraft:armor_stand", "minecraft:mannequin"].any(|k| kind == k) {
+        return none
+    }
+    return try known_as(mut vm, holder)
 }
 
-fn chance_at(vm: Vm, this: Ref, place: i32) -> f32 ! Thrown {
-    let who = try mob_with(vm, this) else return 1.0
+fn chance_at(vm: mut Vm, this: Ref, place: i32) -> f32 ! Thrown {
+    let who = try mob_with(mut vm, this) else return 1.0
     return match saved(vm.host, who, chance_path(place)) ?? Tag.End {
         Float(c) => c,
         Double(c) => f32.nearest(c),
@@ -472,8 +496,9 @@ fn chance_path(place: i32) -> String {
 }
 
 fn set_chance_at(vm: mut Vm, this: Ref, place: i32, chance: f32) ! Thrown {
-    let who = try mob_with(vm, this) else {
-        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Only a mob's equipment has drop chances")
+    let who = try mob_with(mut vm, this) else {
+        let why = if vm.is_a(this, PLAYER_INVENTORY) { "Cannot set drop chance for PlayerInventory" } else { "Only a mob's equipment has drop chances" }
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, why)
     }
     if chance < 0.0 {
         let slot = GEAR_SLOTS.split(" ")[usize.wrap(place)].to_upper_root()
@@ -487,7 +512,7 @@ fn set_chance_at(vm: mut Vm, this: Ref, place: i32, chance: f32) ! Thrown {
 pub fn drop_chance(vm: mut Vm, this: Ref, slot: Ref) -> f32 ! Thrown {
     try need(mut vm, slot, "slot must not be null")
     let name = try slot_name(vm, slot)
-    return try chance_at(vm, this, gear_place(name))
+    return try chance_at(mut vm, this, gear_place(name))
 }
 
 //@ org/bukkit/inventory/EntityEquipment.setDropChance(Lorg/bukkit/inventory/EquipmentSlot;F)V
@@ -504,8 +529,8 @@ pub fn set_drop_chance(vm: mut Vm, this: Ref, slot: Ref, chance: f32) ! Thrown {
 //@ org/bukkit/inventory/EntityEquipment.getLeggingsDropChance()F = 3
 //@ org/bukkit/inventory/EntityEquipment.getChestplateDropChance()F = 4
 //@ org/bukkit/inventory/EntityEquipment.getHelmetDropChance()F = 5
-pub fn named_chance(vm: Vm, which: str, this: Ref) -> f32 ! Thrown {
-    return try chance_at(vm, this, i32.parse(String(which)) ?? 0)
+pub fn named_chance(vm: mut Vm, which: str, this: Ref) -> f32 ! Thrown {
+    return try chance_at(mut vm, this, i32.parse(String(which)) ?? 0)
 }
 
 //@ org/bukkit/inventory/EntityEquipment.setItemInMainHandDropChance(F)V = 0

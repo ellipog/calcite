@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 30u
-#define CALCITE_V1_ABI_VERSION 0x1001eu
+#define CALCITE_V1_ABI_MINOR 35u
+#define CALCITE_V1_ABI_VERSION 0x10023u
 #define CALCITE_V1_FN_COUNT 706u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -225,6 +225,9 @@ extern "C" {
 #define CALCITE_V1_BLOCK_MIRROR_NONE 0u
 #define CALCITE_V1_BLOCK_MIRROR_LEFT_RIGHT 1u
 #define CALCITE_V1_BLOCK_MIRROR_FRONT_BACK 2u
+#define CALCITE_V1_BLOCK_MIRROR_UPSIDE_DOWN 4u
+#define CALCITE_V1_BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT 5u
+#define CALCITE_V1_BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK 6u
 #define CALCITE_V1_BLOCK_ROTATION_NONE 0u
 #define CALCITE_V1_BLOCK_ROTATION_CLOCKWISE_90 1u
 #define CALCITE_V1_BLOCK_ROTATION_CLOCKWISE_180 2u
@@ -771,61 +774,62 @@ extern "C" {
 #define CALCITE_V1_EVENT_GAME_RULE_CHANGE 81u
 #define CALCITE_V1_EVENT_PLAYER_ADVANCEMENT_AWARDED 82u
 #define CALCITE_V1_EVENT_PROJECTILE_LAUNCH 83u
-#define CALCITE_V1_EVENT_EXPLOSION_BLOCKS 84u
-#define CALCITE_V1_EVENT_ENTITY_CHANGE_BLOCK 85u
-#define CALCITE_V1_EVENT_ENTITY_SHOOT 86u
-#define CALCITE_V1_EVENT_PLAYER_TOGGLE 87u
-#define CALCITE_V1_EVENT_PLAYER_FOOD 88u
-#define CALCITE_V1_EVENT_ENTITY_COMBUST 89u
-#define CALCITE_V1_EVENT_PLAYER_FISH 90u
-#define CALCITE_V1_EVENT_ENTITY_SHEAR 91u
-#define CALCITE_V1_EVENT_PLAYER_BED 92u
-#define CALCITE_V1_EVENT_PLAYER_HIDE 93u
-#define CALCITE_V1_EVENT_ENTITY_INTERACT 94u
-#define CALCITE_V1_EVENT_ENTITY_MOUNT 95u
-#define CALCITE_V1_EVENT_VEHICLE_DAMAGE 96u
-#define CALCITE_V1_EVENT_HANGING_BREAK 97u
-#define CALCITE_V1_EVENT_ENTITY_AIR 98u
-#define CALCITE_V1_EVENT_ENTITY_LEASH 99u
-#define CALCITE_V1_EVENT_ENTITY_TAME 100u
-#define CALCITE_V1_EVENT_CREEPER_CHARGE 101u
-#define CALCITE_V1_EVENT_ENTITY_KNOCKBACK 102u
-#define CALCITE_V1_EVENT_CLIENT_PAYLOAD 103u
-#define CALCITE_V1_EVENT_CLIENT_CHANNELS 104u
-#define CALCITE_V1_EVENT_UNKNOWN_COMMAND 105u
-#define CALCITE_V1_EVENT_COMMANDS_SENT 106u
-#define CALCITE_V1_EVENT_CLIENT_OPTIONS 107u
-#define CALCITE_V1_EVENT_BUCKET_USE 108u
-#define CALCITE_V1_EVENT_PLAYER_HIT_BLOCK 109u
-#define CALCITE_V1_EVENT_PLAYER_DIG_ABORT 110u
-#define CALCITE_V1_EVENT_PLAYER_RELEASE_ITEM 111u
-#define CALCITE_V1_EVENT_PLAYER_STEP 112u
-#define CALCITE_V1_EVENT_RESTART_HANDOFF 113u
-#define CALCITE_V1_EVENT_ITEM_DESPAWN 114u
-#define CALCITE_V1_EVENT_POTION_SPLASH 115u
-#define CALCITE_V1_EVENT_ENTITY_BREED 116u
-#define CALCITE_V1_EVENT_PLAYER_TOTEM 117u
-#define CALCITE_V1_EVENT_SLIME_SPLIT 118u
-#define CALCITE_V1_EVENT_STAND_SWAP 119u
-#define CALCITE_V1_EVENT_VEHICLE_MOVE 120u
-#define CALCITE_V1_EVENT_MENU_DRAG 121u
-#define CALCITE_V1_EVENT_CREATIVE_SLOT 122u
-#define CALCITE_V1_EVENT_INVENTORY_CLOSE 123u
-#define CALCITE_V1_EVENT_SWAP_HANDS 124u
-#define CALCITE_V1_EVENT_ITEM_DAMAGE 125u
-#define CALCITE_V1_EVENT_ITEM_BREAK 126u
-#define CALCITE_V1_EVENT_ITEM_MEND 127u
-#define CALCITE_V1_EVENT_MENU_RESULT 128u
-#define CALCITE_V1_EVENT_ITEM_MOVE 129u
-#define CALCITE_V1_EVENT_HOPPER_PICKUP 130u
-#define CALCITE_V1_EVENT_FURNACE_BURN 131u
-#define CALCITE_V1_EVENT_FURNACE_START 132u
-#define CALCITE_V1_EVENT_FURNACE_SMELT 133u
-#define CALCITE_V1_EVENT_FURNACE_EXTRACT 134u
-#define CALCITE_V1_EVENT_BREW_FUEL 135u
-#define CALCITE_V1_EVENT_ENCHANT_OFFERS 136u
-#define CALCITE_V1_EVENT_ENCHANT_ITEM 137u
-#define CALCITE_V1_EVENT_TRADE_SELECT 138u
+#define CALCITE_V1_EVENT_RECIPE_BOOK_PLACE 84u
+#define CALCITE_V1_EVENT_EXPLOSION_BLOCKS 85u
+#define CALCITE_V1_EVENT_ENTITY_CHANGE_BLOCK 86u
+#define CALCITE_V1_EVENT_ENTITY_SHOOT 87u
+#define CALCITE_V1_EVENT_PLAYER_TOGGLE 88u
+#define CALCITE_V1_EVENT_PLAYER_FOOD 89u
+#define CALCITE_V1_EVENT_ENTITY_COMBUST 90u
+#define CALCITE_V1_EVENT_PLAYER_FISH 91u
+#define CALCITE_V1_EVENT_ENTITY_SHEAR 92u
+#define CALCITE_V1_EVENT_PLAYER_BED 93u
+#define CALCITE_V1_EVENT_PLAYER_HIDE 94u
+#define CALCITE_V1_EVENT_ENTITY_INTERACT 95u
+#define CALCITE_V1_EVENT_ENTITY_MOUNT 96u
+#define CALCITE_V1_EVENT_VEHICLE_DAMAGE 97u
+#define CALCITE_V1_EVENT_HANGING_BREAK 98u
+#define CALCITE_V1_EVENT_ENTITY_AIR 99u
+#define CALCITE_V1_EVENT_ENTITY_LEASH 100u
+#define CALCITE_V1_EVENT_ENTITY_TAME 101u
+#define CALCITE_V1_EVENT_CREEPER_CHARGE 102u
+#define CALCITE_V1_EVENT_ENTITY_KNOCKBACK 103u
+#define CALCITE_V1_EVENT_CLIENT_PAYLOAD 104u
+#define CALCITE_V1_EVENT_CLIENT_CHANNELS 105u
+#define CALCITE_V1_EVENT_UNKNOWN_COMMAND 106u
+#define CALCITE_V1_EVENT_COMMANDS_SENT 107u
+#define CALCITE_V1_EVENT_CLIENT_OPTIONS 108u
+#define CALCITE_V1_EVENT_BUCKET_USE 109u
+#define CALCITE_V1_EVENT_PLAYER_HIT_BLOCK 110u
+#define CALCITE_V1_EVENT_PLAYER_DIG_ABORT 111u
+#define CALCITE_V1_EVENT_PLAYER_RELEASE_ITEM 112u
+#define CALCITE_V1_EVENT_PLAYER_STEP 113u
+#define CALCITE_V1_EVENT_RESTART_HANDOFF 114u
+#define CALCITE_V1_EVENT_ITEM_DESPAWN 115u
+#define CALCITE_V1_EVENT_POTION_SPLASH 116u
+#define CALCITE_V1_EVENT_ENTITY_BREED 117u
+#define CALCITE_V1_EVENT_PLAYER_TOTEM 118u
+#define CALCITE_V1_EVENT_SLIME_SPLIT 119u
+#define CALCITE_V1_EVENT_STAND_SWAP 120u
+#define CALCITE_V1_EVENT_VEHICLE_MOVE 121u
+#define CALCITE_V1_EVENT_MENU_DRAG 122u
+#define CALCITE_V1_EVENT_CREATIVE_SLOT 123u
+#define CALCITE_V1_EVENT_INVENTORY_CLOSE 124u
+#define CALCITE_V1_EVENT_SWAP_HANDS 125u
+#define CALCITE_V1_EVENT_ITEM_DAMAGE 126u
+#define CALCITE_V1_EVENT_ITEM_BREAK 127u
+#define CALCITE_V1_EVENT_ITEM_MEND 128u
+#define CALCITE_V1_EVENT_MENU_RESULT 129u
+#define CALCITE_V1_EVENT_ITEM_MOVE 130u
+#define CALCITE_V1_EVENT_HOPPER_PICKUP 131u
+#define CALCITE_V1_EVENT_FURNACE_BURN 132u
+#define CALCITE_V1_EVENT_FURNACE_START 133u
+#define CALCITE_V1_EVENT_FURNACE_SMELT 134u
+#define CALCITE_V1_EVENT_FURNACE_EXTRACT 135u
+#define CALCITE_V1_EVENT_BREW_FUEL 136u
+#define CALCITE_V1_EVENT_ENCHANT_OFFERS 137u
+#define CALCITE_V1_EVENT_ENCHANT_ITEM 138u
+#define CALCITE_V1_EVENT_TRADE_SELECT 139u
 #define CALCITE_V1_EVENT_ENTITY_ADD 140u
 #define CALCITE_V1_EVENT_MERCHANT_OFFER 141u
 #define CALCITE_V1_EVENT_XP_BOTTLE 142u
@@ -2566,7 +2570,9 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
     int32_t (*web_route)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
     int32_t (*web_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_429[72];
+    int32_t (*player_set_suffix)(void* host, uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+    int32_t (*player_suffix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_431[70];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -2693,7 +2699,8 @@ typedef struct CalciteHostV1 {
     int32_t (*channel_open_quietly)(void* host, uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
     int32_t (*entity_type_flags)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
     int32_t (*world_move_out)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
-    void* reserved_666[4];
+    int32_t (*player_add)(void* host, uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+    void* reserved_667[3];
     int32_t (*server_time_zone)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     void* reserved_671[9];
     int32_t (*world_folder_stat)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -3632,7 +3639,7 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
  * disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where
  * the client connected), `typed_host` (String, what the player typed, which differs from `host`
  * when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`),
- * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.30, `transferred` (Byte),
+ * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.35, `transferred` (Byte),
  * whether another server sent the client here, `brand` (String), what the client calls itself,
  * missing until it says so, `channels` (List of String), the custom payload channels the client
  * announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int),
@@ -3792,10 +3799,12 @@ CALCITE_V1_IMPORT("player_grant_sequence") int32_t calcite_v1_player_grant_seque
  */
 CALCITE_V1_IMPORT("player_grant_items") int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
 /* Mirror a box of block states, then turn it. Positions and states follow vanilla structure
- * placement. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are
- * read or written. The buffer carries no block entity data or entities. Returns `wrong_phase`
- * without the region's live registry and `bad_argument` for an invalid box, buffer length, state
- * ID, mirror or rotation. (ID 239)
+ * placement, which has no upside down. Turned over, a state swaps top and bottom, floor and
+ * ceiling, and up and down where the block has both, and others stay as they are. A plugin's
+ * blocks turn as their definitions say, or stay as they are. No blocks are read or written. The
+ * buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live
+ * registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation. (ID
+ * 239)
  */
 CALCITE_V1_IMPORT("blocks_transform") int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
 /* Identifies the channel of the current custom payload. The numeric target and payload bytes stay
@@ -3948,16 +3957,27 @@ CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64
  * is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with
  * `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
  * still running when the server stops isn't finished later, and one whose undo rows find no more
- * room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows
- * held in the world, and `bad_argument` for malformed rows, an unknown block state or a height
- * outside the world. (ID 261)
+ * room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with
+ * that bit also stops if its plugin is turned off. An edit that keeps undo leaves a block in place
+ * and counts a failure if it can't write the block entity's NBT. Only with bit 30 does it also
+ * skip a block or entity and count a failure if the undo row and its 64-byte page header would
+ * exceed 1 MiB. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in
+ * the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the
+ * world. (ID 261)
  */
 CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
 /* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
  * last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit`
- * to undo it; each expects the block the edit left, so what changed since stays. An ended edit is
- * kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued. (ID
- * 262)
+ * to undo it; each expects the block the edit left, so what changed since stays. An edit queued
+ * with bit 30 of its `flags`, or a copy with 4 in its `kinds`, gives its rows while it runs too,
+ * in the order it made them, so what undoes it is those rows from the last to the first. A row
+ * never changes once it can be read, and a tick's rows can be read from the packet phase of that
+ * tick on. Reading such an edit from a number above 0 says this plugin has the rows before it,
+ * which the server forgets if the call succeeds, and they no longer count towards the 64 MiB. A
+ * read from before the first row still held gives no rows, only the number to go on from. While
+ * the server is paused with no players on it, such an edit waits, as no plugin is called. An ended
+ * edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's
+ * queued. (ID 262)
  */
 CALCITE_V1_IMPORT("world_edit_read") int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
 /* Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo
@@ -3968,10 +3988,12 @@ CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t c
  * tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them,
  * one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the
  * first copied first, and forget it with `world_edit_end`. What changes behind it while it runs
- * isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would
- * hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more
- * than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round
- * or outside the world. (ID 264)
+ * isn't in it. To paste them elsewhere, add the same offset to every row's place or, from API 1.34
+ * on, put a row -5 before them, which can mirror and turn them too. A copy that would hold more
+ * than 64 MiB with this plugin's edits stops there, so read a larger one while it runs, with 4 in
+ * `kinds`. With 4 in `kinds`, the copy stops before a row that would exceed 1 MiB with its 64-byte
+ * page header. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left,
+ * and `bad_argument` for a box the wrong way round or outside the world. (ID 264)
  */
 CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
 /* Shows one player their own time of day, on the default clock of whichever world they're in,
@@ -4707,6 +4729,17 @@ CALCITE_V1_IMPORT("web_route") int32_t calcite_v1_web_route(uint64_t ctx, const 
  * reaches. (ID 428)
  */
 CALCITE_V1_IMPORT("web_url") int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Queues markup to show after a player's name as chat's sender and in the tab list, after what a
+ * team adds to the name. In the label above the head, which is a line of its own over the name, it
+ * follows the prefix. Teams and signed messages stay as they are. One plugin's suffix shows at a
+ * time: setting one replaces another plugin's. It lasts through a reload of the plugin, and goes
+ * when the player disconnects or the plugin is disabled. (ID 429)
+ */
+CALCITE_V1_IMPORT("player_set_suffix") int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+/* Reads the suffix plugins gave a player, from the player snapshot. Does not include what a team
+ * adds after the name or look at queued writes. (ID 430)
+ */
+CALCITE_V1_IMPORT("player_suffix") int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)
@@ -5382,6 +5415,17 @@ CALCITE_V1_IMPORT("entity_type_flags") int32_t calcite_v1_entity_type_flags(uint
  * has the reason. (ID 665)
  */
 CALCITE_V1_IMPORT("world_move_out") int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
+/* Makes a player without a client: in the player list and in the world as any other, and saved as
+ * they leave. They start anew each time, with nothing that was saved but their statistics and
+ * advancements. They count towards `max-players`, though a full server has room for them. The
+ * plugin gives them their ticks, steps and clicks with `entity_act` and has them leave with it, as
+ * the players guide says. They also leave with the plugin, and before a hot restart. Everyone sees
+ * them join, and `player_join` comes once the call is over. There's no login, so no ban or
+ * allowlist is asked. Returns `conflict` where a player with the UUID is online or an entity has
+ * it, `budget_exceeded` past 1,000 of them, and `wrong_phase` in most events' handlers and to a
+ * native plugin. `last_error` has the reason. (ID 666)
+ */
+CALCITE_V1_IMPORT("player_add") int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
 /* The name of the time zone the server's machine is in, as the tz database has it, such as
  * `Europe/Oslo`. It's for a plugin that shows a time of day or waits for one. How far the zone is
  * ahead of UTC changes over the year, so look that up for the moment it's about. The name is `UTC`

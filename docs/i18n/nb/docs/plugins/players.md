@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Pluginen ber om `events`, `player_admin` og `world_write` i `plugin.toml`. Disse rettighetene gis på forespørsel.
 
-Endringer legges i kø og utføres i rekkefølge når håndtereren returnerer. Senere lesinger i samme kall ser de fleste av dem med en gang. Derfor gir `player_game_mode` den nye spillmodusen rett etter `player_set_game_mode`. Unntakene, som erfaring, prefikser og skins, er nevnt nedenfor.
+Endringer legges i kø og utføres i rekkefølge når håndtereren returnerer. Senere lesinger i samme kall ser de fleste av dem med en gang. Derfor gir `player_game_mode` den nye spillmodusen rett etter `player_set_game_mode`. Unntakene, som erfaring, prefikser, suffikser og skins, er nevnt nedenfor.
 
 ## Regioner {#regions}
 
@@ -104,6 +104,30 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 
 En teleportering utløser `"player_teleport"` med en `cause`: en kommando, en enderperle, en chorusfrukt, en portal eller en plugin.
 
+## Spillere uten klient {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` lager en spiller ingen spiller som, for en plugin med `whole_world` og `world_write`. `with` er en NBT-compound: `at`, stedet som tre doubles, og der de finnes `yaw`, `pitch`, `textures` og `signature` for skinnet, `options`, en compound med det handlingen med det navnet tar, og `address` og `port`, som `get_client` så sier at spilleren kommer fra.
+
+Det er en spiller som alle andre: i listen, i verdenen, et mål for mobber, og regnes med for søvn og for `max-players`, selv om en full server har plass. Chunkene rundt spilleren forblir lastet. Det skjer ingen innlogging, så verken utestengelser eller hvitelisten sjekkes, og spilleren begynner på nytt hver gang, uten annet lagret enn statistikk og fremskritt. En ekte spiller kan ha samme navn. `player_by_name` og kommandoer finner da den som kom først.
+
+Alle ser spilleren komme inn. `"player_join"` kommer når kallet er over. For å skille dem fra de andre kan du se etter `made` i svaret fra [oppslaget](entities.md#looks) `get_client`.
+
+Pluginen din gir dem tickene deres, høyst én per tick. Ellers står de stille, også i lufta:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+De faller, svømmer og dyttes i den ticken. Med `forward` går de. `click` lar dem bruke, slå og grave, `options` setter det en klient ville sagt om seg selv, for eksempel render distance, og `leave` lar dem gå. [Guiden om entiteter](entities.md#acts) viser hva hver av dem tar. De tar ingen fallskade med mindre pluginen din gir den, og de utløser aldri `"player_move"` eller `"player_slot_change"`, siden de kommer fra en klient.
+
+De går når pluginen din slås av eller lastes på nytt, og før en hot restart. Det kan være 1000 av dem samtidig.
 
 ## Banne spillere {#player-bans}
 
@@ -158,14 +182,59 @@ Disse kallene virker i en region eller den globale instansen for alle påloggede
 | `player_set_prefix(player, prefix)` | Viser formatert tekst foran spillernavnet i chatten, i spillerlisten og over hodet til du fjerner den med `""`. Verken lag eller signert chat endres. Krever `virtual`. | `bad_argument` ved mer enn 256 byte. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | Det samme for et midlertidig prefiks som `[AFK]`, som legges i et eget lag utenom grunnprefikset. Det nyeste laget står før eldre lag og grunnprefikset. Et oppdatert lag beholder plassen sin, og `""` fjerner bare laget til denne pluginen. Lagene forsvinner når spilleren kobler fra, eller når pluginen lastes ut eller lastes inn på nytt. Krever `virtual`. | `bad_argument` ved mer enn 256 byte. `stale_handle`. |
 | `player_prefix(player)` | Prefikset spilleren har fått av plugins, med alle prefikslagene, som en NBT-tekstkomponent. Lag på poengtavlen og endringer som fortsatt står i kø, er ikke med. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Viser markering etter navnet på spilleren i chatten og i tab-listen, etter det laget legger til. Teksten over hodet er en egen linje over navnet, så der står det etter prefikset. Den endrer verken lag eller signert chat. Bare suffikset fra én plugin vises om gangen: den siste som setter et, erstatter det fra en annen plugin, og `""` fjerner bare det fra denne pluginen. Krever `virtual`. | `bad_argument` over 256 byte, eller med et kontrolltegn som et linjeskift. `stale_handle`. |
+| `player_suffix(player)` | Suffikset pluginer har gitt spilleren, som en NBT-tekstkomponent. Lag og endringer som fortsatt står i kø, er ikke med. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Gir spilleren et operatørnivå fra 0 til 4 til det fjernes, spilleren kobler fra eller pluginen lastes ut. `ops.json` endres ikke. Krever `session_op`. | `bad_argument` utenfor 0 til 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Fjerner operatørnivået fra pluginen og gjenoppretter spillerens lagrede nivå. Krever `session_op`. | `stale_handle`. |
 
 En plugin får `session_op` når manifestet ber om det, med mindre operatøren nekter det. Med `require-trusted-plugins=true` kreves det en `grant` i `plugins/capabilities.toml`, også for en plugin i `trusted-plugins`. Se [rettigheter](capabilities-and-budgets.md#capabilities).
 
+Et prefiks og et suffiks varer til de fjernes, spilleren går eller pluginen slås av, og blir værende når pluginen lastes inn på nytt. En hot restart fjerner dem også, og `"player_join"` utløses ikke etter en. Sett derfor begge når en spiller logger på, ved `"hot_restart_adopt"` og hver gang rangen endres. Å sette det som allerede er der, sender ingenting.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
+
 ## Poengtavlen, listene og innstillingene {#the-scoreboard-the-lists-and-the-settings}
 
-Disse krever et manifest med API 1.21. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
+Disse krever et manifest med API 1.35. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |

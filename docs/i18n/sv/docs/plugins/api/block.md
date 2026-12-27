@@ -274,7 +274,7 @@ Resultat: `u32`. Blocktillståndets id vid körning.
 
 ## blocks_transform
 
-Spegla en låda med blocktillstånd och vrid den sedan. Positioner och tillstånd följer strukturplaceringen i vanilla. En plugins block vrids som deras definitioner säger, eller förblir som de är. Inga block läses eller skrivs. Bufferten innehåller varken blockentitetsdata eller entiteter. Returnerar `wrong_phase` utan regionens aktiva register och `bad_argument` för en ogiltig låda, buffertlängd, spegling eller rotation eller ett ogiltigt tillstånds-id.
+Speglar en låda med blocktillstånd och vrider den sedan. Positioner och tillstånd följer vanillas strukturplacering, som inte har något upp och ner. När det vänds byter ett tillstånd plats på topp och botten, golv och tak, och upp och ner där blocket har båda, och andra förblir som de är. En plugins block vrids som deras definitioner säger, eller förblir som de är. Inga block läses eller skrivs. Bufferten bär ingen blockentitetsdata eller entiteter. Returnerar `wrong_phase` utan regionens aktiva register och `bad_argument` för en ogiltig låda, buffertlängd, tillstånds-id, spegling eller vridning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speglingen som ska tillämpas först. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Vridningen efter speglingen. |
 
-Resultat: `bytes`. Samma layout för `blocks_write`, med start vid det nya lägsta hörnet. En kvarts vridning byter längderna för X och Z. Y förblir oförändrat.
+Resultat: `bytes`. Samma layout för `blocks_write`, med start vid det nya lägsta hörnet. En kvarts vridning byter längderna för X och Z. Längden i Y förblir oförändrad.
 
 ## break_blocks_as_player
 
@@ -360,7 +360,7 @@ Ett blocks biom, ljus, redstonesignaler och klimat, och om ett tillstånd skulle
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.30 | region, server, live | ingen | `core` | versionstålig |
+| 582 | 1.35 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Gör något med ett block så som spelet gör det, när steget som gjorde anrope
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.30 | region, server, live | `world_write` | `core` | versionstålig |
+| 583 | 1.35 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ Vad ett block skulle släppa om det slogs sönder, utan att slå sönder det. De
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.30 | region, server, live | ingen | `core` | versionstålig |
+| 584 | 1.35 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ Konturen av ett blocktillstånd, så som en spelare som tittar på det ser den. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.30 | server | ingen | `core` | versionstålig |
+| 590 | 1.35 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Gör det som att sätta blocket som står där med `flags` skulle göra, utan at
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.30 | region, server, live | `world_write` | `core` | versionstålig |
+| 623 | 1.35 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

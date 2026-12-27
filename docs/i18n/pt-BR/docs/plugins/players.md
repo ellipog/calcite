@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 O plugin solicita as capacidades `events`, `player_admin` e `world_write` em `plugin.toml`, que são concedidas mediante solicitação.
 
-As alterações entram em uma fila e são aplicadas em ordem quando o handler retorna. Leituras posteriores na mesma chamada já veem a maioria delas, então `player_game_mode` retorna o novo modo logo depois de `player_set_game_mode`. As exceções, como experiência, prefixos e skins, estão indicadas abaixo.
+As alterações entram em uma fila e são aplicadas em ordem quando o handler retorna. Leituras posteriores na mesma chamada já veem a maioria delas, então `player_game_mode` retorna o novo modo logo depois de `player_set_game_mode`. As exceções, como experiência, prefixos, sufixos e skins, estão indicadas abaixo.
 
 ## Regiões {#regions}
 
@@ -104,6 +104,30 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 
 Um teleporte dispara `"player_teleport"` com sua `cause`: um comando, uma pérola do Ender, uma fruta do coro, um portal ou um plugin.
 
+## Jogadores sem cliente {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` cria um jogador com quem ninguém joga, para um plugin com `whole_world` e `world_write`. `with` é um compound NBT: `at`, o lugar dele como três doubles, e, se houver, `yaw`, `pitch`, `textures` e `signature` da skin, `options`, um compound com o que a ação desse nome recebe, e `address` e `port`, de onde `get_client` dirá depois que ele vem.
+
+É um jogador como qualquer outro: está na lista e no mundo, os mobs vão atrás dele, e ele conta para dormir e para `max-players`, embora um servidor cheio tenha lugar para ele. Os chunks ao redor continuam carregados. Não há login, então nenhum banimento nem a lista de permissões é consultada, e ele começa do zero a cada vez, sem nada salvo além das estatísticas e dos progressos. Um jogador real pode ter o mesmo nome. Nesse caso, `player_by_name` e os comandos encontram quem chegou primeiro.
+
+Todos o veem entrar. `"player_join"` vem quando a chamada termina. Para distinguir esses jogadores dos outros, procure `made` no que a [consulta](entities.md#looks) `get_client` responde.
+
+Seu plugin dá a eles os ticks, no máximo um por tick. Sem isso, eles ficam parados, também no ar:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+Nesse tick eles caem, nadam e são empurrados. Com `forward`, andam. `click` faz com que usem, batam e cavem, `options` define o que um cliente diria de si mesmo, como a distância de visão, e `leave` faz com que saiam. O [guia de entidades](entities.md#acts) lista o que cada uma recebe. Eles não sofrem dano de queda a menos que seu plugin o cause, e nunca disparam `"player_move"` nem `"player_slot_change"`, pois esses vêm de um cliente.
+
+Eles saem quando seu plugin é desativado ou recarregado, e antes de uma reinicialização a quente. Pode haver 1000 ao mesmo tempo.
 
 ## Banimentos de jogadores {#player-bans}
 
@@ -158,14 +182,59 @@ Estas funcionam em uma região ou na instância global, com qualquer jogador onl
 | `player_set_prefix(player, prefix)` | Mostra marcação antes do nome do jogador no chat, na lista do Tab e em um rótulo acima da cabeça dele, até ser limpa com `""`. Não altera os times nem o chat assinado. Exige `virtual`. | `bad_argument` acima de 256 bytes. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | O mesmo para um prefixo temporário como `[AFK]`, separado do prefixo base. A camada mais recente vem antes das antigas e do prefixo base. Atualizar uma camada mantém a posição dela, e `""` limpa só a deste plugin. As camadas são removidas quando o jogador se desconecta ou o plugin é descarregado ou recarregado. Exige `virtual`. | `bad_argument` acima de 256 bytes. `stale_handle`. |
 | `player_prefix(player)` | O prefixo que os plugins dão ao jogador, incluindo as camadas, como um componente de texto NBT. Os times e as mudanças ainda na fila não aparecem nele. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Mostra marcação depois do nome do jogador no chat e na lista de jogadores, após o que a equipe dele acrescenta. O rótulo acima da cabeça é uma linha própria sobre o nome, então ali ele vem depois do prefixo. Não muda equipes nem o chat assinado. O sufixo de um só plugin aparece por vez: o último a definir um substitui o de outro plugin, e `""` limpa só o deste plugin. Exige `virtual`. | `bad_argument` se passar de 256 bytes ou tiver um caractere de controle, como uma quebra de linha. `stale_handle`. |
+| `player_suffix(player)` | O sufixo que os plugins deram ao jogador, como componente de texto NBT. Não inclui equipes nem mudanças ainda na fila. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Dá ao jogador um nível de operador de 0 a 4 até que seja limpo, ele se desconecte ou o plugin seja descarregado. `ops.json` não é alterado. Exige `session_op`. | `bad_argument` fora de 0 a 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Remove o nível de operador do plugin, voltando ao nível salvo do jogador. Exige `session_op`. | `stale_handle`. |
 
 `session_op` é concedida quando o manifesto a pede, a menos que o operador a negue. Com `require-trusted-plugins=true`, ela precisa de um `grant` em `plugins/capabilities.toml`, mesmo para um plugin em `trusted-plugins`. Veja [capacidades](capabilities-and-budgets.md#capabilities).
 
+Um prefixo e um sufixo duram até serem limpos, o jogador sair ou o plugin ser desativado, e permanecem quando o plugin é recarregado. Um hot restart também acaba com eles, e `"player_join"` não dispara depois de um. Então defina os dois quando um jogador entrar, em `"hot_restart_adopt"` e sempre que o rank dele mudar. Definir o que já está lá não envia nada.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
+
 ## O placar, as listas e as configurações {#the-scoreboard-the-lists-and-the-settings}
 
-Elas precisam de um manifesto com a API 1.21. O que mudam é mudado quando a chamada termina, e as leituras não têm isso antes. As mudanças são para a instância global, e `access_read` e `server_settings` funcionam também em uma região.
+Elas precisam de um manifesto com a API 1.35. O que mudam é mudado quando a chamada termina, e as leituras não têm isso antes. As mudanças são para a instância global, e `access_read` e `server_settings` funcionam também em uma região.
 
 | Chamada | O que faz | Erros possíveis |
 | --- | --- | --- |

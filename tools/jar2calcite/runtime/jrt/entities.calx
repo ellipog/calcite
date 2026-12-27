@@ -1,12 +1,13 @@
 module jrt.entities
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.bodies.{Body, merged, place_tags, tag_at, tag_of}
-import jrt.classes.{BLOCK_FACE, CRAFT_ENTITY, CRAFT_LIVING_ENTITY, CRAFT_PLAYER, ENTITY_STORE, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, POSE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.bodies.{Body, Unborn, merged, place_tags, tag_at, tag_of}
+import jrt.classes.{BLOCK_FACE, CRAFT_ENTITY, CRAFT_LIVING_ENTITY, CRAFT_PLAYER, ENTITY_STORE, FOX, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, POSE, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.entity_host.{body, change_saved, remove as take_away, replace_saved, saved, set_flag, set_velocity, show_event}
 import jrt.entity_kinds.{category_of, class_of_kind, kind_of_class}
 import jrt.enums_bukkit.{known}
 import jrt.locations.{new_vector, spot}
+import jrt.lost_entities.{NUMBER_PLACE, keep_bytes, lost}
 import jrt.object.{new_table}
 import jrt.outside.{EntityInfo, Place, Uuid}
 import jrt.vm.{Vm, int}
@@ -25,10 +26,10 @@ import std.nbt.{Tag}
 pub const NAME: usize = 0
 pub const WORLD: usize = 1
 pub const LAST_DAMAGE: usize = 2
-pub const NUMBER: usize = 2
+pub const NUMBER: usize = NUMBER_PLACE
 pub const GONE: usize = 3
 /// What `GONE` is where the plugin has taken the entity away and the server hasn't said so yet.
-const TAKEN: i32 = 2
+pub const TAKEN: i32 = 2
 const X: usize = 4
 const YAW: usize = 7
 const PITCH: usize = 8
@@ -301,21 +302,67 @@ pub fn here(vm: mut Vm, this: Ref) -> Uuid? ! Thrown {
     return some(try uuid_of(vm, this))
 }
 
-/// What an entity is that it doesn't save, or `none` once it's gone.
+// The ID a gone entity's data goes by at the host, or `none` for a player and for one nothing is kept of.
+fn lost_id(vm: mut Vm, this: Ref) -> Uuid? ! Thrown {
+    let place = vm.peek_r(this, WORLD)
+    if place == NULL or vm.is_a(this, CRAFT_PLAYER) {
+        return none
+    }
+    let (who, world, gone) = (try uuid_of(vm, this), try id_of(vm, place), vm.peek_i(this, GONE))
+    let id = lost(mut vm, this, who, world, gone == TAKEN, gone != 0)
+    // The server's word that it left is as good as another entity in its place.
+    if id != none and gone == 0 {
+        vm.put_i(this, GONE, 1)
+    }
+    return id
+}
+
+/// The ID an entity goes by for the host, there or gone, or `none` for one nothing is known of any more. For what's
+/// read and set of it, and not for whether it's there, which `here` says.
+pub fn known_as(vm: mut Vm, this: Ref) -> Uuid? ! Thrown {
+    if let who = try here(mut vm, this) {
+        return some(who)
+    }
+    return try lost_id(mut vm, this)
+}
+
+/// What `info` says, or of one that's gone what it was as it went, with what was set since.
+pub fn last_info(vm: mut Vm, this: Ref) -> EntityInfo? ! Thrown {
+    if let e = try info(mut vm, this) {
+        return some(e)
+    }
+    let id = (try lost_id(mut vm, this)) else return none
+    let u = vm.host.unborn.find(|o| o.is_lost and o.id == id) else return none
+    return some(u.info())
+}
+
+/// Keeps `u`, an entity as a plugin heard of it last, for its object, where the server has nothing of it.
+pub fn keep_last(vm: mut Vm, this: Ref, u: Unborn) {
+    if let ok(id) = lost_id(mut vm, this) {
+        if id != none {
+            return
+        }
+    }
+    if let ok(who) = uuid_of(vm, this) {
+        keep_bytes(mut vm, this, who, u)
+    }
+}
+
+/// What an entity is that it doesn't save, or `none` for one nothing is known of any more.
 pub fn body_of(vm: mut Vm, this: Ref) -> Body? ! Thrown {
-    let who = (try here(mut vm, this)) else return none
+    let who = (try known_as(mut vm, this)) else return none
     return body(vm.host, who)
 }
 
 /// One saved value of an entity's, by its path.
 pub fn value(vm: mut Vm, this: Ref, path: String) -> Tag? ! Thrown {
-    let who = (try here(mut vm, this)) else return none
+    let who = (try known_as(mut vm, this)) else return none
     return saved(vm.host, who, path)
 }
 
 /// Sets one saved value of an entity's. False once it's gone.
 pub fn set_value(vm: mut Vm, this: Ref, path: String, to: own Tag) -> bool ! Thrown {
-    let who = (try here(mut vm, this)) else return false
+    let who = (try known_as(mut vm, this)) else return false
     let is_whole = if let Compound(_) = to { true } else { to == Tag.End }
     let at = path.find(".") else {
         // Merging would leave what the old one had and this one hasn't.
@@ -389,7 +436,7 @@ pub fn is_in_world(vm: mut Vm, this: Ref) -> bool ! Thrown {
 
 //@ org/bukkit/entity/Entity.isOnGround()Z
 pub fn is_on_ground(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    return if let e = try info(mut vm, this) { e.on_ground } else { false }
+    return if let e = try last_info(mut vm, this) { e.on_ground } else { false }
 }
 
 /// Lets go of the object of an entity that never came into the world.
@@ -405,7 +452,8 @@ pub fn never_came(vm: mut Vm, o: Ref, who: Uuid) {
 //@ org/bukkit/entity/Entity.remove()V
 pub fn remove(vm: mut Vm, this: Ref) ! Thrown {
     if vm.is_a(this, CRAFT_PLAYER) {
-        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Cannot remove player, use Player.kick instead")
+        let name = try vm.text(vm.peek_r(this, 0))
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Cannot remove player {name}, use Player#kickPlayer(String) instead.")
     }
     let e = (try info(mut vm, this)) else return
     let who = try uuid_of(vm, this)
@@ -424,7 +472,7 @@ pub fn remove(vm: mut Vm, this: Ref) ! Thrown {
 
 //@ org/bukkit/entity/Entity.getVelocity()Lorg/bukkit/util/Vector;
 pub fn get_velocity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let v = if let e = try info(mut vm, this) { e.velocity } else { (0.0, 0.0, 0.0) }
+    let v = if let e = try last_info(mut vm, this) { e.velocity } else { (0.0, 0.0, 0.0) }
     return new_vector(mut vm, v)
 }
 
@@ -454,7 +502,7 @@ pub fn set_rotation(vm: mut Vm, this: Ref, yaw: f32, pitch: f32) ! Thrown {
     at.yaw = yaw
     at.pitch = pitch
     if vm.is_a(this, CRAFT_PLAYER) {
-        _ = vm.host.teleport(who, at)
+        _ = vm.host.turn(who, at)
         return
     }
     let (_, turn) = place_tags(at)
@@ -536,6 +584,10 @@ pub fn get_spawn_category(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/entity/Entity.isInvisible()Z = invisible
 //@ org/bukkit/entity/HumanEntity.isBlocking()Z = blocking
 pub fn is_so(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+    // A fox sleeps in no bed, so its pose doesn't say it.
+    if what == "sleeping" and vm.is_a(this, FOX) {
+        return ((try value(mut vm, this, "Sleeping")) ?? Tag.End).as_int() == some(1)
+    }
     let b = (try body_of(mut vm, this)) else return false
     for word in what.split(" ") {
         let yes = match word {

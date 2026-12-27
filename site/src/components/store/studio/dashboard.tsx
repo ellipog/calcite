@@ -7,7 +7,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { formatTimestamp } from '@/lib/store/admin';
 import { STUDIO, studioPath } from '@/lib/store/config';
-import { labelOf, STATUSES, type ProjectStatus } from '@/lib/store/studio';
+import { labelOf, readsMedia, STATUSES, type ProjectStatus } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { Gate, WorkHead } from '../workspace';
 import { Mark, StatusMark } from './parts';
@@ -60,7 +60,7 @@ export function Dashboard() {
 					return (
 						<li key={p.id}>
 							<Link href={href(studioPath(p.id))}>
-								<Mark id={p.id} owned={p.releases.some((u) => u.state === 'approved')} />
+								<Mark id={p.id} owned={readsMedia(p)} />
 								<span className="what">
 									<b>{labelOf(p.id, projects)}</b>
 									<small>

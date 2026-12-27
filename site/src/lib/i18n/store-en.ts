@@ -36,7 +36,7 @@ export interface StoreDict {
 		noSavedPorts: string;
 		browseAll: string;
 	};
-	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
+	card: { downloads: string; updated: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	clients: { vanilla: string };
 	port: { tag: string; unofficial: string; confirmed: string };
 	/** A creator's description when their profile has no bio. */
@@ -162,6 +162,7 @@ export interface AdminDict {
 	published: string;
 	revoked: string;
 	takenDown: string;
+	takenOut: string;
 	withdrawnBy: string;
 	anAdmin: string;
 	reason: string;
@@ -233,20 +234,20 @@ export interface AdminDict {
 	activity: string;
 	noEvents: string;
 	types: Record<EventType, string>;
+	shelves: string;
+	shelfTitle: string;
+	find: string;
+	findPlaceholder: string;
+	picked: string;
+	move: string;
+	notListed: string;
 	noShelves: string;
 	addShelf: string;
 	removeShelf: string;
-	shelfId: string;
 	ranked: string;
-	items: string;
-	itemPlaceholder: string;
-	add: string;
-	up: string;
-	down: string;
 	remove: string;
 	save: string;
-	shelvesSaved: string;
-	shelfN: string;
+	saved: string;
 	event: string;
 	addEvent: string;
 	removeEvent: string;
@@ -255,7 +256,7 @@ export interface AdminDict {
 	starts: string;
 	ends: string;
 	art: string;
-	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string; dates: string; art: string };
+	problems: { items: string; title: string; dates: string; art: string };
 }
 
 /** The creator pages: projects, releases, media, performance, profile and publishing. */
@@ -270,7 +271,7 @@ export interface StudioDict {
 	profile: string;
 	publishing: string;
 	statuses: Record<ProjectStatus, string>;
-	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string; taken_down: string };
+	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string; taken_down: string; taken_out: string };
 	mediaStates: { pending: string; approved: string; rejected: string };
 	all: string;
 	filter: string;
@@ -291,6 +292,15 @@ export interface StudioDict {
 	removeProject: string;
 	removePrompt: string;
 	draftRemoved: string;
+	takeOut: string;
+	takeOutPrompt: string;
+	takeOutKept: string;
+	takeOutUploads: string;
+	takeOutOffered: string;
+	takeOutNothing: string;
+	takeOutNeeded: string;
+	tookOut: string;
+	tookOutLate: string;
 	typeFromBundle: string;
 	build: string;
 	minecraft: string;
@@ -298,6 +308,7 @@ export interface StudioDict {
 	storeCard: string;
 	viewInStore: string;
 	mediaAfterApproval: string;
+	anotherOwns: string;
 	icon: string;
 	gallery: string;
 	iconFile: string;
@@ -416,7 +427,7 @@ export const STORE_EN: StoreDict = {
 		noSavedPorts: 'No saved mod ports',
 		browseAll: 'Browse all',
 	},
-	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
+	card: { downloads: 'Downloads', updated: 'Updated {when}', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
 	clients: { vanilla: 'Vanilla client' },
 	port: { tag: 'Mod port', unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	byline: 'Plugins and mod ports by {name}.',
@@ -594,6 +605,7 @@ export const STORE_EN: StoreDict = {
 		published: 'Published',
 		revoked: 'Revoked',
 		takenDown: 'Taken down',
+		takenOut: 'Taken out',
 		withdrawnBy: 'Withdrawn by',
 		anAdmin: 'Admin',
 		reason: 'Reason',
@@ -673,20 +685,20 @@ export const STORE_EN: StoreDict = {
 			'review.approved': 'Approved',
 			'review.rejected': 'Rejected',
 		},
+		shelves: 'Shelves',
+		shelfTitle: 'Title',
+		find: 'Plugins and mod ports',
+		findPlaceholder: 'Name, creator or ID',
+		picked: 'Added',
+		move: 'Move {name}',
+		notListed: 'Not in the store',
 		noShelves: 'No shelves',
 		addShelf: 'Add shelf',
 		removeShelf: 'Remove shelf',
-		shelfId: 'Shelf ID',
 		ranked: 'Ranked',
-		items: 'Plugin IDs',
-		itemPlaceholder: 'plugin-id',
-		add: 'Add',
-		up: 'Move {id} up',
-		down: 'Move {id} down',
-		remove: 'Remove {id}',
-		save: 'Save shelves',
-		shelvesSaved: 'Shelves saved',
-		shelfN: 'Shelf {n}',
+		remove: 'Remove {name}',
+		save: 'Save',
+		saved: 'Saved',
 		event: 'Event',
 		addEvent: 'Add event',
 		removeEvent: 'Remove event',
@@ -696,14 +708,10 @@ export const STORE_EN: StoreDict = {
 		ends: 'Ends',
 		art: 'Art',
 		problems: {
-			shelves: 'At most {n} shelves',
-			items: '{shelf}: 1 to {n} plugins',
-			id: '{shelf}: the ID takes lowercase letters, digits and hyphens, starts with a letter, and is at most {n} bytes',
-			duplicateId: 'Shelf ID {id} is used more than once',
-			title: '{shelf}: the {language} title needs 1 to {n} characters',
-			duplicateItem: '{shelf}: {item} is listed more than once',
-			dates: '{shelf}: give a start and an end on or after it',
-			art: '{shelf}: the art needs an https address',
+			items: 'Add 1 to {n} plugins or mod ports',
+			title: 'Give it a title',
+			dates: 'Give a start, and an end on or after it',
+			art: 'The art needs an https address',
 		},
 	},
 	studio: {
@@ -716,8 +724,8 @@ export const STORE_EN: StoreDict = {
 		performance: 'Performance',
 		profile: 'Profile',
 		publishing: 'Publishing & MCP',
-		statuses: { live: 'Live', review: 'In review', approved: 'Approved', rejected: 'Rejected', revoked: 'Revoked', draft: 'Draft' },
-		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked', taken_down: 'Taken down' },
+		statuses: { live: 'Live', review: 'In review', approved: 'Approved', rejected: 'Rejected', revoked: 'Revoked', taken_out: 'Taken out', draft: 'Draft' },
+		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked', taken_down: 'Taken down', taken_out: 'Taken out' },
 		mediaStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected' },
 		all: 'All',
 		filter: 'Filter by state',
@@ -738,6 +746,15 @@ export const STORE_EN: StoreDict = {
 		removeProject: 'Remove project',
 		removePrompt: 'Remove {name}? Its draft and its releases in review go with it.',
 		draftRemoved: 'A release is approved, so only the draft was removed.',
+		takeOut: 'Take out of the store',
+		takeOutPrompt: 'Take {what} out of the store?',
+		takeOutKept: 'Servers that have it can keep using it. This can’t be undone, but you can publish a higher version later.',
+		takeOutUploads: 'In review, and withdrawn too: {versions}.',
+		takeOutOffered: 'The store then offers {version}.',
+		takeOutNothing: 'The store then has no version of it.',
+		takeOutNeeded: 'These plugins need it: {names}.',
+		tookOut: '{what} is out of the store',
+		tookOutLate: '{what} is taken out, but the store’s list isn’t updated yet',
 		typeFromBundle: 'After changing the type or category, upload a bundle with the new plugin.toml.',
 		build: 'Latest build',
 		minecraft: 'Minecraft',
@@ -745,6 +762,7 @@ export const STORE_EN: StoreDict = {
 		storeCard: 'Store card',
 		viewInStore: 'View in store',
 		mediaAfterApproval: 'Media opens once a release of this ID is approved.',
+		anotherOwns: 'Another creator owns this plugin.',
 		icon: 'Icon',
 		gallery: 'Gallery',
 		iconFile: 'Icon image',

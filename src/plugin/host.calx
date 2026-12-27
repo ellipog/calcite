@@ -85,13 +85,13 @@ import plugin.registries.{Def, EntityDef, Entry, PluginRegistries, decode_fallba
 import plugin.text.{checked_message, checked_wire, component_tag, read_component}
 import protocol.ids.{DATA_VERSION, PROTOCOL_VERSION, game_version}
 import protocol.wire.{MAX_STRING, Reader as WireReader}
-import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_180, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90}
+import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_ROTATION_CLOCKWISE_180, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.asked_terrain.{ASKED_STAGES, TerrainDesk, WITHOUT_ANY, chunk_of}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.boss_bars.{BarWish}
-import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
+import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows, fits_page}
 import world.change_log.{MISSED_UNKNOWN}
 import world.game_rule_map.{rule_is_number, rule_of_world, rule_range}
 import world.guards.{GuardSet, MAX_MESSAGE, read_guards}
@@ -485,6 +485,42 @@ pub fn options_tag(i: ClientInformation) -> Tag {
     out.insert(String("server_listing"), Tag.Byte(if i.allows_listing { 1 } else { 0 }))
     out.insert(String("particles"), Tag.Str(String(match i.particle_status { ParticleStatus.All => "all", ParticleStatus.Decreased => "decreased", ParticleStatus.Minimal => "minimal" })))
     return Tag.Compound(out)
+}
+
+/// `was` with what's in `m`, written as `options_tag` has it. What's of another kind stays as it was.
+pub fn options_from(m: JavaHashMap<String, Tag>, was: ClientInformation) -> ClientInformation {
+    var out = was.copy()
+    for (name, value) in m {
+        let word = if let Tag.Str(s) = value { s.copy() } else { String() }
+        let number = value.number_long()
+        match name {
+            "locale" => if not word.is_empty() and word.len() <= 16 { out.language = word },
+            "view_distance" => if let n = number { out.view_distance = i8.wrap(n.max(2).min(32)) },
+            "chat_visibility" => match word {
+                "full" => out.chat_visibility = ChatVisibility.Full,
+                "system" => out.chat_visibility = ChatVisibility.System,
+                "hidden" => out.chat_visibility = ChatVisibility.Hidden,
+                _ => {},
+            },
+            "chat_colors" => if let n = number { out.chat_colors = n != 0 },
+            "skin_parts" => if let n = number { out.model_customisation = u8.wrap(n) },
+            "main_hand" => match word {
+                "left" => out.main_hand = HumanoidArm.Left,
+                "right" => out.main_hand = HumanoidArm.Right,
+                _ => {},
+            },
+            "text_filtering" => if let n = number { out.text_filtering_enabled = n != 0 },
+            "server_listing" => if let n = number { out.allows_listing = n != 0 },
+            "particles" => match word {
+                "all" => out.particle_status = ParticleStatus.All,
+                "decreased" => out.particle_status = ParticleStatus.Decreased,
+                "minimal" => out.particle_status = ParticleStatus.Minimal,
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    return out
 }
 
 impl ConnSnapshot {
@@ -1080,7 +1116,7 @@ pub interface LentWorlds {
         return none
     }
     /// How far an edit of `plugin`'s got in world `dim`, as `Edits.page` says.
-    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> List<u8>? {
+    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> (List<u8>, bool)? {
         return none
     }
     /// How many more bytes of edits `plugin` may queue in world `dim`.
@@ -1367,6 +1403,18 @@ pub interface LentPlayers {
     fn put_now(self, player: u64, slot: u32, stack: Tag?)
 }
 
+/// The players an event's directory leaves out, and everyone's connections, made as a call asks for
+/// them: making them all for each move of each player costs the square of the players.
+pub interface LentDirectory {
+    /// How many players the whole directory has.
+    fn total(self) -> usize
+    /// The whole directory as it was when the event began, but for the players of `known`, who are as
+    /// they are there.
+    fn everyone(self, known: Shared<List<OnlinePlayer>>) -> Shared<List<OnlinePlayer>>
+    /// The connection whose handle is `raw`, none where it's gone or going.
+    fn connection(self, raw: u64) -> ConnSnapshot?
+}
+
 /// What a call in the server scope reads in an event that a level fires in the middle of its own work,
 /// where a region's reads the blocks of that level alone (CAL-3040): every world's blocks and entities,
 /// and the inventories that calls before it changed.
@@ -1452,6 +1500,7 @@ pub enum PlayerChange {
     Format(String, i32, String, String)
     Membership(u64, String)
     Prefix(u64, String)
+    Suffix(u64, String)
     PrefixLayer(u64, String)
     Skin(u64, ProfileProperty?)
     Level(u64, i32?)
@@ -1920,6 +1969,8 @@ pub struct SpawnOrder {
     pub id: i32
     pub seed: i64
     pub parts: List<(i32, i64)>
+    /// Whether it comes on peaceful too, where its type isn't allowed (D2996).
+    pub on_peaceful: bool = false
 }
 
 pub enum EntityAction {
@@ -2569,6 +2620,8 @@ pub struct Effects {
     /// The edits it queued and ended, each with its world.
     pub edits: List<(u64, EditJob)> = []
     pub edits_ended: List<(u64, i64)> = []
+    /// How far it has read the rows of edits that forget those read.
+    pub edits_read: List<(u64, i64, i64)> = []
 }
 
 impl Effects {
@@ -2898,6 +2951,7 @@ pub struct OnlinePlayer {
     pub name: String
     pub locale: String = String()
     pub prefix: Tag? = none
+    pub suffix: Tag? = none
     pub skin: Shared<ProfileProperty>? = none
     pub skin_full: bool = false
     // A removed player can still be connected while awaiting respawn.
@@ -3160,6 +3214,9 @@ pub struct Bindings {
     /// The address of the `Site` a call that places a feature has, 0 for any other call.
     pub feature_site: u64 = 0
     pub online: Shared<List<OnlinePlayer>>? = none
+    /// Where `online` may have only some of the players, what has the rest: it lacks some while it's
+    /// shorter than `LentDirectory.total`.
+    pub everyone: dyn LentDirectory? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: Shared<List<(u64, String)>>? = none
     /// Those closed whose `world_unload` plugins haven't had yet. They still answer with their name while
@@ -3212,6 +3269,8 @@ pub struct Bindings {
     /// Whether the plugin whose call it is follows Paper (D2996), so a player who waits to respawn has what
     /// they carry, know and are to it still, and one who leaves too while it hears of it (CAL-2835).
     pub follows_paper: bool = false
+    /// Whether that plugin gets a monster it spawns on peaceful, which goes in its next tick, as on Paper (D2996).
+    pub spawns_on_peaceful: bool = false
     /// In such a call, the blocks and entity orders of the calls before it that the server hasn't
     /// made yet, which its reads see too.
     pub placed: Shared<Placed>? = none
@@ -3338,6 +3397,7 @@ pub struct CallAside {
     watching: List<u64>
     secondary_break: bool
     online: Shared<List<OnlinePlayer>>?
+    everyone: dyn LentDirectory?
     profiles: Shared<Profiles>?
     worlds: Shared<List<(u64, String)>>?
     owners: Shared<Owners>?
@@ -3376,10 +3436,12 @@ impl Bindings {
     /// Puts aside what's the running call's alone, so another plugin can be called in the middle of
     /// it, which loads no chunk (CAL-2676).
     pub fn put_aside(mut self) -> CallAside {
+        // What's called meanwhile may change the players, whom this call goes on seeing as they were.
+        self.fill_online()
         let held = CallAside {
             menu_owner: self.menu_owner.take(), menu_serial: self.menu_serial, mining: self.mining.take(), batch_mining: self.batch_mining.take(),
             restoring: self.restoring.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
-            secondary_break: self.secondary_break, online: self.online.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
+            secondary_break: self.secondary_break, online: self.online.take(), everyone: self.everyone.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
             region: self.region, region_world: self.region_world, region_player: self.region_player, unrouted: self.unrouted, service_clock: self.service_clock,
             whole: self.whole, placed: self.placed.take(), ordered: self.ordered.take(), in_level: self.in_level, midway: self.midway, plugin: self.plugin,
             conn_snapshots: self.conn_snapshots.take(), event: self.event.take(), inventories: self.inventories.take(), players: self.players.take(),
@@ -3419,6 +3481,7 @@ impl Bindings {
         self.watching = held.watching
         self.secondary_break = held.secondary_break
         self.online = held.online
+        self.everyone = held.everyone
         self.profiles = held.profiles
         self.worlds = held.worlds
         self.owners = held.owners
@@ -3464,6 +3527,31 @@ impl Bindings {
         return none
     }
 
+    // Whether `online` lacks players that `everyone` has.
+    fn lacks_players(self) -> bool {
+        let lent = self.everyone else return false
+        let known = self.online else return false
+        return known.value.len() < lent.total()
+    }
+
+    /// Has everyone in `online`, where it had only some.
+    pub fn fill_online(mut self) {
+        if not self.lacks_players() { return }
+        self.online = some(self.everyone!.everyone(self.online!))
+    }
+
+    /// The online player whose handle is `raw`.
+    pub fn online_player(mut self, raw: u64) -> OnlinePlayer? {
+        if let known = self.online {
+            for p in known.value {
+                if p.info.player == raw { return some(p.copy()) }
+            }
+        }
+        if not self.lacks_players() { return none }
+        self.fill_online()
+        return self.online_player(raw)
+    }
+
     // An invocation owns its bindings, not the shared directory. Publish the same
     // change to subsequent callbacks only once the loader accepts its effects. A call in the
     // server scope sees the moves to other regions and worlds and the experience it sets as well
@@ -3481,6 +3569,7 @@ impl Bindings {
             PlayerChange.Food(id, _) => id,
             _ => return,
         }
+        if self.lacks_players() and not self.online!.value.any(|p| p.info.player == raw) { self.fill_online() }
         let directory = self.online.copy() else return
         var players = directory.value.copy()
         for p in mut players {
@@ -4818,7 +4907,7 @@ impl CoreHost {
     // instance reaches a connection (CAL-2069): `stale_handle` for the current-connection handle
     // and a player who has left or is leaving.
     fn connection_online(self, connection: AbiHandle) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         if connection.generation() == 0 { return STATUS_STALE_HANDLE }
         let p = self.lookup(AbiHandle.make(HANDLE_PLAYER, connection.index(), connection.generation())) else return STATUS_STALE_HANDLE
         if p.departing { return STATUS_STALE_HANDLE }
@@ -4908,6 +4997,12 @@ impl CoreHost {
                     live = connection.raw
                 } else {
                     status = STATUS_STALE_HANDLE
+                }
+            } else if let lent = b.everyone {
+                snap = lent.connection(connection.raw)
+                if snap == none { status = STATUS_STALE_HANDLE } else {
+                    status = STATUS_OK
+                    live = connection.raw
                 }
             } else {
                 status = STATUS_STALE_HANDLE
@@ -5162,7 +5257,39 @@ impl CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    // Everyone online, none in a call that may not see them.
     fn directory(self) -> Shared<List<OnlinePlayer>>? {
+        self.fill_directory()
+        return self.known_players()
+    }
+
+    // Binds whoever the event's directory left out. That's the server's work, so its time is kept off
+    // the plugin's budgets, as when it was done ahead of the call.
+    fn fill_directory(self) {
+        var s = unsafe { state_at(self.state) }
+        let net = (CtxToken { raw: s.value.live }).scope() == SCOPE_NET
+        var clocks = List<u64>()
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        if let b = mut s.value.bindings {
+            if not net and b.subject == none and b.lacks_players() {
+                b.fill_online()
+                // On a set clock no time passes in the host, so there's none to give back.
+                if b.folder_clock != 0 {
+                    clocks.push(b.folder_clock)
+                    if b.service_clock != 0 { clocks.push(b.service_clock) }
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        if not clocks.is_empty() {
+            off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+        }
+    }
+
+    // The players bound so far, which may be only some of those online: enough to tell whether the
+    // call may see any, or to find one of them.
+    fn known_players(self) -> Shared<List<OnlinePlayer>>? {
         let s = unsafe { state_at(self.state) }
         var online: Shared<List<OnlinePlayer>>? = none
         if let b = s.value.bindings {
@@ -5243,11 +5370,23 @@ impl CoreHost {
     }
 
     fn lookup(self, player: AbiHandle) -> OnlinePlayer? {
+        let known = self.known_players() else return none
+        for p in known.value {
+            if p.info.player == player.raw { return some(p.copy()) }
+        }
         let online = self.directory() else return none
+        if online.value.len() == known.value.len() { return none }
         for p in online.value {
             if p.info.player == player.raw { return some(p.copy()) }
         }
         return none
+    }
+
+    // Players among whom is the one whose entity's handle is `entity`, if anyone online is.
+    fn players_with(self, entity: u64) -> Shared<List<OnlinePlayer>>? {
+        let known = self.known_players() else return none
+        if entity != 0 and known.value.any(|p| p.snapshot.entity == entity) { return some(known) }
+        return self.directory()
     }
 
     // The online player named `name`, ignoring case, as vanilla's names are matched.
@@ -5307,7 +5446,7 @@ impl CoreHost {
                 }
                 if not is_kept { return STATUS_STALE_HANDLE }
             }
-        } else if self.directory() == none { return STATUS_WRONG_PHASE }
+        } else if self.known_players() == none { return STATUS_WRONG_PHASE }
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
         var e = s.value.changes()
@@ -6129,8 +6268,11 @@ impl CoreHost {
     // Does `act` now, after what this call staged for entities before it, so what the call reads next
     // has both. In a handler of an event the server's in the middle of a step, so there it's staged as
     // an order, which is done as the step ends.
-    fn act_now(self, entity: AbiHandle, dim: usize, act: String, with: Tag, size: usize, out: mut List<u8>) -> i32 {
+    //
+    // With `at_once` it isn't staged: `wrong_phase` where it can't be done in the call.
+    fn act_now(self, entity: AbiHandle, dim: usize, act: String, with: Tag, size: usize, out: mut List<u8>, at_once: bool = false) -> i32 {
         let live = self.live() else {
+            if at_once { return STATUS_WRONG_PHASE }
             // A native plugin isn't lent the world as it is, and Calx ends its call the moment the host
             // uses a queue made outside it, as loot with an explorer map in it does (CLX-896). So all
             // it asks for waits for its call to end.
@@ -6156,6 +6298,8 @@ impl CoreHost {
         // One that's to wait, for plugins to hear of what comes of it, which can't be in this call.
         var waits = false
         if let Tag.Compound(m) = with { waits = m.contains("after") }
+        // Nor can what a player it made comes to in a tick or by a click.
+        if act == "tick" or act == "place" or act == "options" or act == "click" { waits = true }
         // Nor can what an explosion breaks and hurts.
         if act == "explode" {
             if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.End) { waits = waits or said == Tag.Byte(1) }
@@ -6196,11 +6340,12 @@ impl CoreHost {
             unsafe { _ = e.into_ptr() }
         }
         unsafe { _ = s.into_ptr() }
+        if at_once and not is_free { return STATUS_WRONG_PHASE }
         if is_free {
             let answer = live.act(NowAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy(), puts: puts }, orders, mut draws)
             let is_done = if let LiveAnswer.Later = answer { false } else { true }
             // What it may have done to players.
-            let touches = not earlier.is_empty() or (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or orders.any(|o| o.player != 0)
+            let touches = not earlier.is_empty() or (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or act == "add_player" or orders.any(|o| o.player != 0)
             var after = unsafe { state_at(self.state) }
             if let current = mut after.value.bindings {
                 current.draws = draws
@@ -6231,8 +6376,12 @@ impl CoreHost {
                 unsafe { _ = e.into_ptr() }
             }
             unsafe { _ = after.into_ptr() }
-            if let LiveAnswer.Later = answer {} else { return live_answer(answer, mut out) }
+            if let LiveAnswer.Later = answer {} else {
+                if at_once { if let LiveAnswer.Refused(_, why) = answer { self.say_why(why) } }
+                return live_answer(answer, mut out)
+            }
         }
+        if at_once { return STATUS_WRONG_PHASE }
         return self.act_waits(entity, dim, act, with, size, waits, mut out)
     }
 
@@ -6428,7 +6577,7 @@ impl CoreHost {
             if attacker and v.owned { fail STATUS_BAD_ARGUMENT }
             return (v.world, v.region, 0)
         }
-        let players = self.directory() else fail STATUS_STALE_HANDLE
+        let players = self.players_with(entity.raw) else fail STATUS_STALE_HANDLE
         for p in players.value {
             if entity.raw == 0 or (p.snapshot.entity != entity.raw and p.remains != entity.raw) { continue }
             if not self.act_reaches(p, act) { fail STATUS_STALE_HANDLE }
@@ -6497,7 +6646,7 @@ impl CoreHost {
             }
             unsafe { _ = s.into_ptr() }
             if staged and not attacker { return (world, region, 0) }
-        } else if let players = self.directory() {
+        } else if let players = self.players_with(entity.raw) {
             for p in players.value {
                 if p.snapshot.entity != entity.raw { continue }
                 if p.removed or p.departing { fail STATUS_STALE_HANDLE }
@@ -6518,7 +6667,7 @@ impl CoreHost {
         let h = AbiHandle { raw: key }
         if owner != entity or not h.is(HANDLE_ENTITY) { return (owner, key, none) }
         if h.generation() != MOB_HANDLE_GENERATION {
-            let online = self.directory() else fail STATUS_UNSUPPORTED
+            let online = self.players_with(key) else fail STATUS_UNSUPPORTED
             for p in online.value {
                 if p.entity == key or p.snapshot.entity == key { return (player, p.info.player, none) }
             }
@@ -6862,7 +7011,7 @@ impl CoreHost {
             return i32.wrap(other.index())
         }
         if attacker { fail STATUS_BAD_ARGUMENT }
-        let online = self.directory() else fail STATUS_STALE_HANDLE
+        let online = self.players_with(other.raw) else fail STATUS_STALE_HANDLE
         for p in online.value {
             if p.snapshot.entity == 0 or p.snapshot.entity != other.raw { continue }
             if p.removed or p.entity_id < 0 { fail STATUS_STALE_HANDLE }
@@ -7407,7 +7556,7 @@ fn own_type_flags(def: EntityDef) -> u32 {
 // bounds, as `/summon`'s; `out_of_region` in another world than the call's region's, where the
 // point's chunk is outside it, or in a call with no region; `bad_handle` for a handle that isn't
 // an entity type's; `denied` for a type that can't be summoned, or on peaceful one `/summon`
-// refuses there; `bad_layout` for bytes that aren't one tag and `bad_argument` for a tag that
+// refuses there, unless `spawns_on_peaceful`; `bad_layout` for bytes that aren't one tag and `bad_argument` for a tag that
 // isn't a compound or that has passengers, which a spawn doesn't take yet.
 fn spawn_checked(b: Bindings, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: List<u8>) -> (String, Tag?) ! i32 {
     if b.subject != none or b.serving { fail STATUS_WRONG_PHASE }
@@ -7433,7 +7582,7 @@ fn spawn_checked(b: Bindings, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: 
         let facts = type_facts()
         if usize(id) >= names.len() { fail STATUS_BAD_HANDLE }
         if usize(id) >= facts.len() or facts[usize(id)].flags & SUMMON == 0 { fail STATUS_DENIED }
-        if peaceful and facts[usize(id)].flags & PEACEFUL == 0 { fail STATUS_DENIED }
+        if peaceful and not b.spawns_on_peaceful and facts[usize(id)].flags & PEACEFUL == 0 { fail STATUS_DENIED }
         name = "minecraft:{names[usize(id)]}"
     } else {
         let e = b.custom.value.entry(REGISTRY_ENTITY_TYPE, id) else fail STATUS_BAD_HANDLE
@@ -7524,6 +7673,16 @@ fn plan_stack(codecs: ItemCodecs, stack: Tag) -> Tag? {
     let normal = codecs.stack(stack, false) else return none
     if not normal.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { return none }
     return some(normal)
+}
+
+// Whether `text` has a control character, `DEL` and those from U+0080 to U+009F among them. One in a name shown to everyone starts a line
+// of its own in chat, in the tab list and in the server's log.
+fn has_control(text: String) -> bool {
+    for r in text.runes() {
+        let c = u32(r)
+        if c < 32 or (c >= 127 and c < 160) { return true }
+    }
+    return false
 }
 
 fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
@@ -8353,7 +8512,7 @@ impl HostV1 for CoreHost {
     // Live sessions win. The upper half of the index space names cached profiles
     // only; those handles never pass lookup or queue a change to a session.
     fn player_by_name(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         if let p = self.named(name) {
             out = AbiHandle { raw: p.info.player }
             return STATUS_OK
@@ -8381,7 +8540,7 @@ impl HostV1 for CoreHost {
 
     // A handle from an earlier session, or for a player who left, is offline, not an error.
     fn player_online(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         return if self.lookup(player) == none { 0 } else { 1 }
     }
 
@@ -8390,7 +8549,7 @@ impl HostV1 for CoreHost {
             out = n.name.copy()
             return STATUS_OK
         }
-        if player.index() >= 0x80000000 and player.generation() == 1 and self.directory() != none {
+        if player.index() >= 0x80000000 and player.generation() == 1 and self.known_players() != none {
             let profiles = self.profiles() else return STATUS_STALE_HANDLE
             let profile = profiles.value.entries.find(player.index()) else return STATUS_STALE_HANDLE
             out = profile.name.copy()
@@ -8411,7 +8570,7 @@ impl HostV1 for CoreHost {
             out = n.uuid
             return STATUS_OK
         }
-        if player.index() >= 0x80000000 and player.generation() == 1 and self.directory() != none {
+        if player.index() >= 0x80000000 and player.generation() == 1 and self.known_players() != none {
             let profiles = self.profiles() else return STATUS_STALE_HANDLE
             let profile = profiles.value.entries.find(player.index()) else return STATUS_STALE_HANDLE
             out = Uuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
@@ -8423,7 +8582,7 @@ impl HostV1 for CoreHost {
     }
 
     fn player_locale(mut self, ctx: CtxToken, player: AbiHandle, out: mut String) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         if ctx.scope() == SCOPE_NET {
             let p = self.lookup(player) else return STATUS_STALE_HANDLE
             out = p.locale
@@ -9444,15 +9603,28 @@ impl HostV1 for CoreHost {
     }
 
     fn player_prefix(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
-        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         let prefix = p.prefix ?? Tag.Str(String())
         if let err(_) = prefix.write_any(mut out) { return STATUS_INTERNAL }
         return STATUS_OK
     }
 
-    fn player_skin(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+    fn player_set_suffix(mut self, ctx: CtxToken, player: AbiHandle, suffix: String) -> i32 {
+        if suffix.len() > 256 or has_control(suffix) { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Suffix(player.raw, suffix.copy()), suffix.len(), some(player))
+    }
+
+    fn player_suffix(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
         if self.directory() == none { return STATUS_WRONG_PHASE }
+        let p = self.lookup(player) else return STATUS_STALE_HANDLE
+        let suffix = p.suffix ?? Tag.Str(String())
+        if let err(_) = suffix.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn player_skin(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        if self.known_players() == none { return STATUS_WRONG_PHASE }
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         var fields = JavaHashMap<String, Tag>()
         if let skin = p.skin {
@@ -10017,7 +10189,7 @@ impl HostV1 for CoreHost {
             out = subject.location
             return STATUS_OK
         }
-        if self.directory() == none { return STATUS_UNSUPPORTED }
+        if self.known_players() == none { return STATUS_UNSUPPORTED }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         out = Location { world: p.info.world, x: p.info.x, y: p.info.y, z: p.info.z, yaw: p.yaw, pitch: p.pitch }
         return STATUS_OK
@@ -10029,21 +10201,21 @@ impl HostV1 for CoreHost {
             out = subject.mode
             return STATUS_OK
         }
-        if self.directory() == none { return STATUS_UNSUPPORTED }
+        if self.known_players() == none { return STATUS_UNSUPPORTED }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         out = p.info.game_mode
         return STATUS_OK
     }
 
     fn player_selected_slot(mut self, ctx: CtxToken, player: AbiHandle, out: mut u32) -> i32 {
-        if self.directory() == none { return STATUS_UNSUPPORTED }
+        if self.known_players() == none { return STATUS_UNSUPPORTED }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         out = p.selected_slot
         return STATUS_OK
     }
 
     fn player_entity(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
-        if self.directory() == none { return STATUS_UNSUPPORTED }
+        if self.known_players() == none { return STATUS_UNSUPPORTED }
         let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
         if p.snapshot.entity == 0 { return STATUS_UNSUPPORTED }
         out = AbiHandle { raw: p.snapshot.entity }
@@ -10079,7 +10251,7 @@ impl HostV1 for CoreHost {
             out = target.snapshot
             return STATUS_OK
         }
-        let online = self.directory() else return STATUS_UNSUPPORTED
+        let online = self.players_with(entity.raw) else return STATUS_UNSUPPORTED
         for p in online.value {
             if p.snapshot.entity == 0 or p.snapshot.entity != entity.raw { continue }
             let local = match self.local_player(AbiHandle { raw: p.info.player }, true) { ok(v) => v, err(e) => return e }
@@ -10133,10 +10305,11 @@ impl HostV1 for CoreHost {
         }
         var e = s.value.changes()
         let whole = s.value.bindings!.whole
+        let on_peaceful = s.value.bindings!.spawns_on_peaceful
         let owners = s.value.bindings!.owners.copy()!
         let region = if whole { region_at(s.value.bindings!.worlds, some(owners.copy()), world.raw, at.x, at.z) } else { s.value.bindings!.region }
         e.value.entity_orders.push(EntityOrder { world: world.raw, region: region, owners: owners, target: mob_handle(id), plugin: s.value.id.copy(), whole: whole,
-            action: EntityAction.Spawn(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts }) })
+            action: EntityAction.Spawn(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts, on_peaceful: on_peaceful }) })
         e.value.draws = some(left)
         out = AbiHandle { raw: mob_handle(id) }
         return leave(s, e, STATUS_OK)
@@ -10181,11 +10354,32 @@ impl HostV1 for CoreHost {
         return self.act_now(entity, dim, act, Tag.Compound(given), with.len(), mut out)
     }
 
+    fn player_add(mut self, ctx: CtxToken, world: AbiHandle, uuid: Uuid, name: String, with: List<u8>, out: mut AbiHandle) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        var given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+        let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
+        given.insert(String("uuid"), Tag.IntArray([i32.wrap(uuid.most >> 32), i32.wrap(uuid.most), i32.wrap(uuid.least >> 32), i32.wrap(uuid.least)]))
+        given.insert(String("name"), Tag.Str(name.copy()))
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var said = List<u8>()
+        let status = self.act_now(AbiHandle { raw: 0 }, dim, "add_player", Tag.Compound(given), with.len() + name.len(), mut said, at_once: true)
+        self.kept_off(wall, cpu)
+        if status != STATUS_OK { return status }
+        let ok(Tag.Long(raw)) = component_tag(said) else return STATUS_INTERNAL
+        out = AbiHandle { raw: u64.wrap(raw) }
+        return STATUS_OK
+    }
+
     fn world_act(mut self, ctx: CtxToken, world: AbiHandle, act: String, with: List<u8>, out: mut List<u8>) -> i32 {
         if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
         let given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
+        // That's `player_add`'s.
+        if act == "add_player" { return STATUS_BAD_ARGUMENT }
         if act == "get_player_entity" { return self.entity_of(given, mut out) }
         let wall = call_begins_ns()
         let cpu = unsafe { cx_clock_thread_cpu_ns() }
@@ -10542,8 +10736,8 @@ impl HostV1 for CoreHost {
     }
 
     fn world_edit(mut self, ctx: CtxToken, world: AbiHandle, flags: u32, rate: i32, actor_most: i64, actor_least: i64, rows: List<u8>, out: mut i64) -> i32 {
-        if rate < 1 or rate > MAX_EDIT_RATE or flags & 0x7FFFFC00 != 0 { return STATUS_BAD_ARGUMENT }
-        if rows.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        if rate < 1 or rate > MAX_EDIT_RATE or flags & 0x3FFFFC00 != 0 or flags & 0xC0000000 == 0xC0000000 { return STATUS_BAD_ARGUMENT }
+        if not fits_page(rows, MAX_PAYLOAD) { return STATUS_BUDGET_EXCEEDED }
         let (levels, dim, id) = match self.own_world(world) {
             ok(found) => found,
             err(status) => return status,
@@ -10562,12 +10756,12 @@ impl HostV1 for CoreHost {
         if e.value.edits.len() >= MAX_CALL_EDITS or rows.len() > left or not s.value.reserve(rows.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         out = serial + i64.wrap(e.value.edits.len())
         let actor: (i64, i64)? = if actor_most == 0 and actor_least == 0 { none } else { some((actor_most, actor_least)) }
-        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, actor: actor, flags: i32.wrap(flags & 0x3FF), rate: rate, rows: rows.copy(), total: total, keep: flags & 0x80000000 == 0 }))
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, actor: actor, flags: i32.wrap(flags & 0x3FF), rate: rate, rows: rows.copy(), total: total, keep: flags & 0x80000000 == 0, stream: flags & 0x40000000 != 0 }))
         return leave(s, e, STATUS_OK)
     }
 
     fn world_copy(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, kinds: u32, rate: i32, out: mut i64) -> i32 {
-        if rate < 1 or rate > MAX_EDIT_RATE or kinds > 3 { return STATUS_BAD_ARGUMENT }
+        if rate < 1 or rate > MAX_EDIT_RATE or kinds > 7 { return STATUS_BAD_ARGUMENT }
         let (levels, dim, id) = match self.own_world(world) {
             ok(found) => found,
             err(status) => return status,
@@ -10588,8 +10782,8 @@ impl HostV1 for CoreHost {
         let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
         if e.value.edits.len() >= MAX_CALL_EDITS or left == 0 or not s.value.reserve(64) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         out = serial + i64.wrap(e.value.edits.len())
-        let area = Copying { min: (box.min_x, box.min_y, box.min_z), max: (box.max_x, box.max_y, box.max_z), kinds: kinds, chunk: (box.min_x >> 4, box.min_z >> 4), next: (box.min_x, box.min_y, box.min_z) }
-        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: rate, rows: [], total: floor_blocks * tall, copying: some(area) }))
+        let area = Copying { min: (box.min_x, box.min_y, box.min_z), max: (box.max_x, box.max_y, box.max_z), kinds: kinds & 3, chunk: (box.min_x >> 4, box.min_z >> 4), next: (box.min_x, box.min_y, box.min_z) }
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: rate, rows: [], total: floor_blocks * tall, stream: kinds & 4 != 0, copying: some(area) }))
         return leave(s, e, STATUS_OK)
     }
 
@@ -10599,9 +10793,14 @@ impl HostV1 for CoreHost {
             ok(found) => found,
             err(status) => return status,
         }
-        let page = levels.edit(dim, id, edit, from, usize.wrap(most)) else return STATUS_NOT_FOUND
+        let (page, forgets) = levels.edit(dim, id, edit, from, usize.wrap(most)) else return STATUS_NOT_FOUND
         out = page
-        return STATUS_OK
+        if not forgets { return STATUS_OK }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.edits_read.push((world.raw, edit, from))
+        return leave(s, e, STATUS_OK)
     }
 
     fn world_edit_end(mut self, ctx: CtxToken, world: AbiHandle, edit: i64) -> i32 {
@@ -10609,8 +10808,7 @@ impl HostV1 for CoreHost {
             ok(found) => found,
             err(status) => return status,
         }
-        let held: List<u8>? = levels.edit(dim, id, edit, 0, 0)
-        if held == none { return STATUS_NOT_FOUND }
+        if levels.edit(dim, id, edit, 0, 0) == none { return STATUS_NOT_FOUND }
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(0) { return exhausted(s) }
         var e = s.value.changes()
@@ -10923,7 +11121,7 @@ impl HostV1 for CoreHost {
     // Transform the state in the forward order used by StructureTemplate.
     fn blocks_transform(mut self, ctx: CtxToken, box: BlockBox, states: List<u8>, mirror: u32, rotation: u32, out: mut List<u8>) -> i32 {
         let (dx, dy, dz) = block_dimensions(box) else return STATUS_BAD_ARGUMENT
-        if states.len() != usize.wrap(dx * dy * dz) * 4 or mirror > 2 or rotation > 3 { return STATUS_BAD_ARGUMENT }
+        if states.len() != usize.wrap(dx * dy * dz) * 4 or mirror & 3 == 3 or mirror > 6 or rotation > 3 { return STATUS_BAD_ARGUMENT }
         let s = unsafe { state_at(self.state) }
         let facts = if let b = s.value.bindings { clipboard_facts(b) } else { none }
         unsafe { _ = s.into_ptr() }
@@ -10934,9 +11132,14 @@ impl HostV1 for CoreHost {
             if u32_le(states, 4 * i) >= known { return STATUS_BAD_ARGUMENT }
         }
         let (width, depth) = if rotation % 2 == 0 { (dx, dz) } else { (dz, dx) }
+        let over = mirror & BLOCK_MIRROR_UPSIDE_DOWN != 0
+        let across = mirror & 3
+        // A state's upside down is looked up by its properties' names, once for each in the box.
+        var upended = Map<u32, u32>()
         out.clear()
         out.reserve(states.len())
         for y in 0..dy {
+            let sy = if over { dy - 1 - y } else { y }
             for z in 0..depth {
                 for x in 0..width {
                     let (mx, mz) = match rotation {
@@ -10945,10 +11148,15 @@ impl HostV1 for CoreHost {
                         BLOCK_ROTATION_COUNTERCLOCKWISE_90 => (dx - 1 - z, x),
                         _ => (x, z),
                     }
-                    let sx = if mirror == BLOCK_MIRROR_FRONT_BACK { dx - 1 - mx } else { mx }
-                    let sz = if mirror == BLOCK_MIRROR_LEFT_RIGHT { dz - 1 - mz } else { mz }
-                    let state = u32_le(states, usize.wrap((y * dz + sz) * dx + sx) * 4)
-                    put_u32_le(mut out, f.rotate(f.mirror(state, i32.wrap(mirror)), i32.wrap(rotation)))
+                    let sx = if across == BLOCK_MIRROR_FRONT_BACK { dx - 1 - mx } else { mx }
+                    let sz = if across == BLOCK_MIRROR_LEFT_RIGHT { dz - 1 - mz } else { mz }
+                    var state = u32_le(states, usize.wrap((sy * dz + sz) * dx + sx) * 4)
+                    if over {
+                        let upright = state
+                        state = upended.get(upright) ?? f.upend(upright)
+                        upended.insert(upright, state)
+                    }
+                    put_u32_le(mut out, f.rotate(f.mirror(state, i32.wrap(across)), i32.wrap(rotation)))
                 }
             }
         }
@@ -12865,7 +13073,7 @@ impl HostV1 for CoreHost {
     // come from the connection's (CAL-2069). A net call's own player, logging in, is found too.
     fn player_connection(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
         if self.net_subject(player) == none {
-            if self.directory() == none { return STATUS_WRONG_PHASE }
+            if self.known_players() == none { return STATUS_WRONG_PHASE }
             let p = self.lookup(player) else return STATUS_STALE_HANDLE
             if p.departing { return STATUS_STALE_HANDLE }
         }

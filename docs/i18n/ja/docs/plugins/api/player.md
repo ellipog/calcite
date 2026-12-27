@@ -1235,13 +1235,50 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 
 成功時は 0 を返します。
 
+## player_set_suffix
+
+チャットの送信者名と Tab リストで、プレイヤーの名前の後ろに表示するマークアップをキューに入れます。チームが名前に付け加えるものより後ろに付きます。名前の上の独立した行である頭上ラベルでは、接頭辞の後に続きます。チームと署名付きメッセージはそのままです。表示される接尾辞は一度に 1 つのプラグインのものだけで、設定するとほかのプラグインのものと入れ替わります。プラグインをリロードしても残り、プレイヤーが切断するか、プラグインが無効になると消えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+| `suffix` | `str` | 制御文字を含まない最大 256 バイトのマークアップ。空ならこのプラグインの接尾辞を消去します。ほかのプラグインのものは残ります。 |
+
+成功時は 0 を返します。
+
+## player_suffix
+
+プレイヤーのスナップショットから、プラグインがプレイヤーに付けた接尾辞を読み取ります。チームが名前の後ろに付け加えるものや、保留中の変更は含みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+
+結果: `bytes`. NBT テキストコンポーネントの接尾辞。接尾辞がなければ空のテキストコンポーネント。
+
 ## players_known
 
 オンラインかどうかに関係なく、このサーバーにセーブデータがある全員。ファイル名を読むため、誰かが求めた一覧のためのもので、毎 tick 呼ぶものではありません。初めて来たプレイヤーは、保存されるまで含まれません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.30 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 514 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1255,7 +1292,7 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.30 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 520 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1274,7 +1311,7 @@ int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.30 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 521 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1295,7 +1332,7 @@ int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, cons
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.30 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 534 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1314,7 +1351,7 @@ int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slo
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.30 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 535 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1333,7 +1370,7 @@ int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.30 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 536 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1353,7 +1390,7 @@ int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.30 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 546 | 1.35 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1371,7 +1408,7 @@ int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.30 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 547 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1384,3 +1421,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | 加えるかどうか。 |
 
 結果: `i32`. 変わったレシピの数。
+
+## player_add
+
+クライアントのないプレイヤーを作ります。ほかのプレイヤーと同じようにプレイヤーリストとワールドに入り、退出時に保存されます。統計と進捗以外は保存されたものを引き継がず、毎回新しく始まります。`max-players` に数えられますが、満員のサーバーにも入れます。プレイヤーガイドのとおり、プラグインは `entity_act` でティック、移動、クリックをさせ、同じ関数で退出させます。プラグインがなくなるときと、ホットリスタートの前にも退出します。参加は全員に表示され、`player_join` は呼び出しが終わってから届きます。ログインがないので、BAN や許可リストは確認されません。同じ UUID のプレイヤーがオンラインのとき、またはエンティティがその UUID を持つときは `conflict`、1,000 人を超えると `budget_exceeded`、ほとんどのイベントのハンドラー内とネイティブプラグインには `wrong_phase` を返します。理由は `last_error` にあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.35 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プレイヤーが入るワールド。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+| `name` | `str` | プレイヤーの名前。1 から 16 文字です。 |
+| `with` | `bytes` | NBT コンパウンド。`at` は位置を表す 3 つの double です。必要なら float の `yaw` と `pitch`、Mojang が渡すとおりのスキンの `textures` と `signature`、操作 `options` が受け取る内容のコンパウンド `options`、`get_client` が接続元として返す `address` と `port` を入れます。 |
+
+結果: [`handle:player`](README.md#handles). プレイヤー。

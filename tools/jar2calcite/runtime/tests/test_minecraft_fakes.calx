@@ -1,0 +1,235 @@
+// A player that a plugin makes with `new ServerPlayer`, and what it does for them as their client would, against the
+// stand-in host.
+import code.{start}
+import jrt.authlib
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BLOCK_HIT_RESULT, COMMON_LISTENER_COOKIE, CRAFT_PLAYER, GAME_PROFILE, JAVA_PLUGIN, MINECRAFT_CONNECTION, MINECRAFT_INTERACTION_HAND, PLAYER_ACTION, SERVERBOUND_ATTACK_PACKET, SERVERBOUND_CLIENT_INFORMATION_PACKET, SERVERBOUND_INTERACT_PACKET, SERVERBOUND_PLAYER_ACTION_PACKET, SERVERBOUND_PLAYER_LOADED_PACKET, SERVERBOUND_PUNCH_PACKET, SERVERBOUND_USE_ITEM_ON_PACKET, SERVERBOUND_USE_ITEM_PACKET, SERVER_PLAYER}
+import jrt.entities.{get_entity_id, loaded_ref, set_rotation}
+import jrt.entity_host.{put_entity}
+import jrt.enums_bukkit.{constant_at}
+import jrt.ids.{new_uuid}
+import jrt.minecraft_boxes.{side_with}
+import jrt.minecraft_client_options as options
+import jrt.minecraft_fakes as fakes
+import jrt.minecraft_handles as handles
+import jrt.minecraft_hits.{new_hit}
+import jrt.minecraft_living.{set_place}
+import jrt.minecraft_network as network
+import jrt.minecraft_places.{new_block_pos, new_vec}
+import jrt.minecraft_player_packets as packets
+import jrt.minecraft_rest.{is_jumping_now, jumps, steer}
+import jrt.minecraft_moving.{steers}
+import jrt.outside.{Place, Uuid}
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.vm.{MESSAGE, Vm}
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag}
+
+const PLUGIN_YML: str = ##"
+    name: Fakes
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    var failed: usize = 0
+    // One run tells of all that's wrong in any of them.
+    let parts: List<(str, fn(mut List<String>))> = [
+        ("made_and_put_in", made_and_put_in),
+        ("ticked_and_clicked", ticked_and_clicked),
+        ("only_for_those_it_made", only_for_those_it_made),
+    ]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults { println("{name}: {f}") }
+        failed += faults.len()
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("minecraft_fakes: all passed")
+}
+
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return "{vm.class_name(vm.class_of(o)!)}: {vm.text(vm.peek_r(o, MESSAGE))!}"
+}
+
+fn no_properties(vm: mut Vm) -> Ref ! Thrown {
+    return vm.new_list([])
+}
+
+fn the_same(vm: mut Vm, all: Ref) -> Ref ! Thrown {
+    let held = try vm.items(all)
+    return vm.new_list(held)
+}
+
+const BOB: Uuid = Uuid { most: 77, least: 5 }
+
+fn server() -> Vm {
+    var vm = start()
+    vm.hooks.no_properties = no_properties
+    vm.hooks.copied_multimap = the_same
+    vm.hooks.multimap_values = the_same
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    return vm
+}
+
+// `new ServerPlayer(server, level, new GameProfile(id, "Bob"), ClientInformation.createDefault())`
+fn new_bob(vm: mut Vm, id: Uuid) -> Ref ! Thrown {
+    let profile = vm.new_object(GAME_PROFILE)
+    let name = vm.new_text("Bob")
+    let number = new_uuid(mut vm, id.most, id.least)
+    try authlib.new_profile(mut vm, profile, number, name)
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let level = try handles.handle_of(mut vm, world)
+    let bob = vm.new_object(SERVER_PLAYER)
+    let says = options.usual_options(mut vm)
+    try fakes.new_player(mut vm, bob, NULL, level, profile, says)
+    return bob
+}
+
+// What a plugin has to do to have them join, and the connection they have.
+fn put_in(vm: mut Vm, bob: Ref) -> Ref ! Thrown {
+    let connection = vm.new_object(MINECRAFT_CONNECTION)
+    try fakes.new_connection(vm, connection, NULL)
+    let cookie = vm.new_object(COMMON_LISTENER_COOKIE)
+    let list = vm.new_object(COMMON_LISTENER_COOKIE)
+    try fakes.place_new_player(mut vm, list, connection, bob, cookie)
+    return connection
+}
+
+fn try_made(vm: mut Vm, faults: mut List<String>) ! Thrown {
+    let bob = try new_bob(mut vm, BOB)
+    let craft = vm.peek_r(bob, handles.OF)
+    if not vm.is_a(craft, CRAFT_PLAYER) or craft != player_ref(mut vm, BOB) { faults.push("Bukkit's isn't theirs") }
+    if vm.host.is_online(BOB) { faults.push("online before they joined") }
+    // Before they join they only stand where they're put.
+    try set_place(mut vm, bob, 3.5, 70.0, -4.5)
+    if not vm.host.done.is_empty() { faults.push("before they joined: {vm.host.done}") }
+    let connection = try put_in(mut vm, bob)
+    let said = vm.host.done.join("; ")
+    if not said.starts_with("add player Bob at=[3.5d,70.0d,-4.5d] yaw=0.0f pitch=0.0f options=") or not said.contains("locale:\"en_us\"") { faults.push("on joining: {said}") }
+    if not vm.host.is_online(BOB) or not vm.host.unborn.is_empty() { faults.push("not in after they joined") }
+    let listener = try handles.connection(mut vm, bob)
+    if vm.peek_r(listener, network.NETWORK) != connection { faults.push("another connection") }
+    if (try fakes.player_heard(mut vm, listener)) != bob { faults.push("their listener's is another player") }
+    if (try handles.handle_of(mut vm, craft)) != bob { faults.push("another ServerPlayer than the plugin's") }
+    vm.host.done.clear()
+    try network.hang_up(mut vm, connection, NULL)
+    if vm.host.done.join("; ") != "leave Bob" { faults.push("on hanging up: {vm.host.done}") }
+}
+
+fn made_and_put_in(faults: mut List<String>) {
+    var vm = server()
+    if let err(e) = try_made(mut vm, mut faults) { faults.push(why(mut vm, e)) }
+    if let ok = put_twice(mut vm) { faults.push("somebody online was made again") }
+}
+
+fn put_twice(vm: mut Vm) ! Thrown {
+    _ = try new_bob(mut vm, BOB)
+}
+
+fn try_ticked(vm: mut Vm, faults: mut List<String>) ! Thrown {
+    let bob = try new_bob(mut vm, BOB)
+    try set_place(mut vm, bob, 1.0, 64.0, 2.0)
+    _ = try put_in(mut vm, bob)
+    let listener = try handles.connection(mut vm, bob)
+    vm.host.done.clear()
+
+    try steer(mut vm, "forwards", bob, 1.0)
+    try steer(mut vm, "sideways", bob, -0.5)
+    try jumps(mut vm, bob, true)
+    if not (try is_jumping_now(mut vm, bob)) or (try steers(mut vm, "forwards", bob)) != 1.0 { faults.push("the keys they hold aren't there") }
+    try fakes.do_tick(mut vm, bob)
+    try set_place(mut vm, bob, 1.0, 65.0, 2.0)
+    let ticked = vm.host.done.join("; ")
+    if ticked != "tick Bob forward=1.0f sideways=-0.5f jump=1b; place Bob at=[1.0d,65.0d,2.0d]" { faults.push("a tick: {ticked}") }
+    if (try steers(mut vm, "forwards", bob)) != 0.98 { faults.push("the keys don't wear off") }
+    vm.host.done.clear()
+    let craft = vm.peek_r(bob, handles.OF)
+    try set_rotation(mut vm, craft, 90.0, 10.0)
+    let turned = vm.host.done.join("; ")
+    if turned != "place Bob yaw=90.0 pitch=10.0" { faults.push("turning: {turned}") }
+
+    let hand = constant_at(mut vm, MINECRAFT_INTERACTION_HAND, 0)
+    let pig = put_entity(mut vm.host, "minecraft:pig", Place { world: "minecraft:overworld", x: 2.0, y: 64.0, z: 1.0, yaw: 0.0, pitch: 0.0 }, Tag.Compound(LinkedMap()))
+    let its = loaded_ref(mut vm, pig)
+    let number = try get_entity_id(mut vm, its)
+    let block = new_block_pos(mut vm, 1, 64, -3)
+    let up = side_with(mut vm, 1)
+    let spot = new_vec(mut vm, 1.5, 65.0, -2.75)
+
+    let loaded = vm.new_object(SERVERBOUND_PLAYER_LOADED_PACKET)
+    packets.new_loaded(mut vm, loaded)
+    let punch = packets.punch(mut vm, SERVERBOUND_PUNCH_PACKET)
+    let attack = vm.new_object(SERVERBOUND_ATTACK_PACKET)
+    packets.new_attack(mut vm, attack, number)
+    let interact = vm.new_object(SERVERBOUND_INTERACT_PACKET)
+    let near = new_vec(mut vm, 0.25, 0.5, 0.0)
+    try packets.new_interact(mut vm, interact, number, hand, near, false)
+    let uses = vm.new_object(SERVERBOUND_USE_ITEM_PACKET)
+    try packets.new_use(mut vm, uses, hand, 7, 90.0, 0.0)
+    let hit = vm.new_object(BLOCK_HIT_RESULT)
+    new_hit(mut vm, hit, spot, up, block, true)
+    let on = vm.new_object(SERVERBOUND_USE_ITEM_ON_PACKET)
+    try packets.new_use_on(mut vm, on, hand, hit, 8)
+    let digs = vm.new_object(SERVERBOUND_PLAYER_ACTION_PACKET)
+    let begins = constant_at(mut vm, PLAYER_ACTION, 0)
+    try packets.new_action(mut vm, digs, begins, block, up, 9)
+    let said = vm.new_object(SERVERBOUND_CLIENT_INFORMATION_PACKET)
+    let usual = options.usual_options(mut vm)
+    try options.new_information(mut vm, said, usual)
+    let want = [
+        (loaded, "click Bob do=\"loaded\""),
+        (punch, "click Bob do=\"punch\""),
+        (uses, "click Bob do=\"use_item\" hand=0"),
+        (on, "click Bob do=\"use_block\" pos=[I;1,64,-3] face=1 cursor=[0.5d,1.0d,0.25d] hand=0 inside=1b"),
+        (digs, "click Bob do=\"dig\" pos=[I;1,64,-3] face=1"),
+    ]
+    for (packet, words) in want {
+        vm.host.done.clear()
+        try packets.handle(mut vm, packet, listener)
+        if vm.host.done.join("; ") != words { faults.push("{vm.host.done} and not {words}") }
+    }
+    for (packet, word) in [(attack, "\"attack\""), (interact, "\"use_entity\""), (said, "locale")] {
+        vm.host.done.clear()
+        try packets.handle(mut vm, packet, listener)
+        if not vm.host.done.join("; ").contains(word) { faults.push("{vm.host.done} has no {word}") }
+    }
+    vm.host.done.clear()
+    let list = vm.new_object(COMMON_LISTENER_COOKIE)
+    try fakes.remove_player(mut vm, list, bob)
+    if vm.host.done.join("; ") != "leave Bob" { faults.push("on being removed: {vm.host.done}") }
+}
+
+fn ticked_and_clicked(faults: mut List<String>) {
+    var vm = server()
+    if let err(e) = try_ticked(mut vm, mut faults) { faults.push(why(mut vm, e)) }
+}
+
+// One with a client has their own ticks, and sends their own packets.
+fn only_for_those_it_made(faults: mut List<String>) {
+    var vm = server()
+    let who = vm.host.players[0].id
+    let ann = player_ref(mut vm, who)
+    let their_handle = handles.handle_of(mut vm, ann)!
+    match fakes.do_tick(mut vm, their_handle) {
+        ok => faults.push("a tick for one with a client"),
+        err(e) => {
+            let said = why(mut vm, e)
+            if not said.contains("only for a player that a plugin made") { faults.push(said) }
+        },
+    }
+    let punch = packets.punch(mut vm, SERVERBOUND_PUNCH_PACKET)
+    let listener = handles.connection(mut vm, their_handle)!
+    if let ok = packets.handle(mut vm, punch, listener) { faults.push("a click for one with a client") }
+    if not vm.host.done.is_empty() { faults.push("{vm.host.done}") }
+}

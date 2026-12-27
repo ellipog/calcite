@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Pluginen begär `events`, `player_admin` och `world_write` i `plugin.toml`, som beviljas på begäran.
 
-Ändringar ställs i kö och tillämpas i ordning när hanteraren returnerar. Senare läsningar i samma anrop ser redan de flesta av dem, så `player_game_mode` returnerar det nya läget direkt efter `player_set_game_mode`. Undantagen, som erfarenhet, prefix och skins, anges nedan.
+Ändringar ställs i kö och tillämpas i ordning när hanteraren returnerar. Senare läsningar i samma anrop ser redan de flesta av dem, så `player_game_mode` returnerar det nya läget direkt efter `player_set_game_mode`. Undantagen, som erfarenhet, prefix, suffix och skins, anges nedan.
 
 ## Regioner {#regions}
 
@@ -104,6 +104,30 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 
 En teleport utlöser `"player_teleport"` med sin `cause`: ett kommando, en enderpärla, en chorusfrukt, en portal eller en plugin.
 
+## Spelare utan klient {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` skapar en spelare som ingen spelar, för en plugin med `whole_world` och `world_write`. `with` är en NBT-compound: `at`, platsen som tre doubles, och om de finns `yaw`, `pitch`, skinnets `textures` och `signature`, `options`, en compound med det som handlingen med det namnet tar, samt `address` och `port`, som `get_client` sedan säger att spelaren kommer från.
+
+Det är en spelare som alla andra: i listan, i världen, ett mål för mobbar, och räknas för sömn och för `max-players`, även om en full server har plats för hen. Chunkarna runt spelaren förblir laddade. Det sker ingen inloggning, så varken bannlysningar eller vitlistan kontrolleras, och spelaren börjar om från början varje gång, utan annat sparat än statistik och framsteg. En riktig spelare kan ha samma namn. `player_by_name` och kommandon hittar då den som kom först.
+
+Alla ser spelaren komma in. `"player_join"` kommer när anropet är över. För att skilja dem från de andra, leta efter `made` i svaret från [uppslaget](entities.md#looks) `get_client`.
+
+Din plugin ger dem deras tickar, högst en per tick. Annars står de stilla, även i luften:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+De faller, simmar och knuffas i den ticken. Med `forward` går de. `click` låter dem använda, slå och gräva, `options` sätter det en klient skulle säga om sig själv, till exempel sin render distance, och `leave` låter dem gå. [Guiden om entiteter](entities.md#acts) visar vad var och en tar. De tar ingen fallskada om inte din plugin ger den, och de utlöser aldrig `"player_move"` eller `"player_slot_change"`, eftersom de kommer från en klient.
+
+De lämnar när din plugin stängs av eller laddas om, och före en hot restart. Det kan finnas 1 000 samtidigt.
 
 ## Spelarbannlysningar {#player-bans}
 
@@ -158,14 +182,59 @@ Dessa fungerar i en region eller den globala instansen, på alla inloggade spela
 | `player_set_prefix(player, prefix)` | Visar markering före spelarens namn i chatten, i tab-listan och i en etikett ovanför hens huvud, tills den rensas med `""`. Den ändrar varken lag eller signerad chatt. Kräver `virtual`. | `bad_argument` över 256 byte. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | Detsamma för ett tillfälligt prefix som `[AFK]`, hållet skilt från grundprefixet. Det nyaste lagret hamnar före äldre lager och grundprefixet. Att uppdatera ett lager behåller dess plats, och `""` rensar bara den här pluginens. Lager försvinner när spelaren kopplar från eller pluginen laddas ur eller laddas om. Kräver `virtual`. | `bad_argument` över 256 byte. `stale_handle`. |
 | `player_prefix(player)` | Prefixet som pluginer ger spelaren, lager inräknade, som en NBT-textkomponent. Lag och ändringar som fortfarande står i kö är inte med. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Visar markering efter spelarens namn i chatten och i tab-listan, efter det som spelarens lag lägger till. Etiketten ovanför huvudet är en egen rad över namnet, så där står det efter prefixet. Den ändrar varken lag eller signerad chatt. Bara en plugins suffix visas åt gången: den sista som sätter ett ersätter en annan plugins, och `""` rensar bara den här pluginens. Kräver `virtual`. | `bad_argument` över 256 byte, eller med ett kontrolltecken som en radbrytning. `stale_handle`. |
+| `player_suffix(player)` | Suffixet som pluginer har gett spelaren, som en NBT-textkomponent. Lag och ändringar som fortfarande är i kö ingår inte. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Ger spelaren en operatörsnivå från 0 till 4 tills den rensas, hen kopplar från eller pluginen laddas ur. `ops.json` ändras inte. Kräver `session_op`. | `bad_argument` utanför 0 till 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Tar bort pluginens operatörsnivå, tillbaka till spelarens sparade. Kräver `session_op`. | `stale_handle`. |
 
 `session_op` beviljas när manifestet ber om den, såvida inte operatören nekar den. Med `require-trusted-plugins=true` behöver den en `grant` i `plugins/capabilities.toml`, även för en plugin i `trusted-plugins`. Se [behörigheter](capabilities-and-budgets.md#capabilities).
 
+Ett prefix och ett suffix finns kvar tills de rensas, spelaren lämnar eller pluginen stängs av, och de överlever en omladdning av pluginen. En hot restart tar också bort dem, och `"player_join"` utlöses inte efter en. Sätt därför båda när en spelare ansluter, vid `"hot_restart_adopt"` och varje gång spelarens rang ändras. Att sätta det som redan finns skickar inget.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
+
 ## Poängtavlan, listorna och inställningarna {#the-scoreboard-the-lists-and-the-settings}
 
-De här kräver ett manifest med API 1.21. Ändringarna görs när anropet är klart, och läsningen har dem inte innan dess. Ändringarna hör till den globala instansen, och `access_read` och `server_settings` fungerar även i en region.
+De här kräver ett manifest med API 1.35. Ändringarna görs när anropet är klart, och läsningen har dem inte innan dess. Ändringarna hör till den globala instansen, och `access_read` och `server_settings` fungerar även i en region.
 
 | Anrop | Vad det gör | Möjliga fel |
 | --- | --- | --- |

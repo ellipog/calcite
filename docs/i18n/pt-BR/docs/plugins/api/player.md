@@ -1235,13 +1235,50 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 
 Retorna 0 se a operação for bem-sucedida.
 
+## player_set_suffix
+
+Enfileira um texto com marcação para mostrar depois do nome de um jogador como remetente do chat e na lista de jogadores, depois do que uma equipe acrescenta ao nome. No rótulo acima da cabeça, que é uma linha própria sobre o nome, ele vem depois do prefixo. Equipes e mensagens assinadas ficam como estão. Só o sufixo de um plugin aparece por vez: definir um substitui o de outro plugin. Ele permanece quando o plugin é recarregado e some quando o jogador se desconecta ou o plugin é desativado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador online. |
+| `suffix` | `str` | Marcação de até 256 bytes sem caracteres de controle, ou vazia para limpar o sufixo do plugin. O de outro plugin fica. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_suffix
+
+Lê o sufixo que os plugins deram a um jogador, do snapshot do jogador. Não inclui o que uma equipe acrescenta depois do nome nem alterações pendentes.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador online. |
+
+Resultado: `bytes`. O sufixo como componente de texto NBT, ou um componente vazio quando não houver sufixo.
+
 ## players_known
 
 Todos que têm dados salvos neste servidor, conectados ou não. Ela lê os nomes dos arquivos, então serve para uma lista que alguém pediu e não para cada tick. Um jogador que está aqui pela primeira vez não aparece até ser salvo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.30 | server | nenhuma | `core` | independente da versão do protocolo |
+| 514 | 1.35 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1255,7 +1292,7 @@ Até onde um jogador chegou em um progresso, contando o que esta chamada concede
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.30 | server | nenhuma | `core` | independente da versão do protocolo |
+| 520 | 1.35 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1274,7 +1311,7 @@ Concede a um jogador um critério de um progresso, ou o retira. O último que um
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.30 | server | `world_write` | `core` | independente da versão do protocolo |
+| 521 | 1.35 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1295,7 +1332,7 @@ Faz um jogador segurar outro espaço da barra rápida.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.30 | server | `world_write` | `core` | independente da versão do protocolo |
+| 534 | 1.35 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1314,7 +1351,7 @@ Quanto um jogador precisa esperar para usar um grupo de itens de novo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.30 | server | nenhuma | `core` | independente da versão do protocolo |
+| 535 | 1.35 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1333,7 +1370,7 @@ Define quanto um jogador precisa esperar para usar um grupo de itens de novo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.30 | server | `world_write` | `core` | independente da versão do protocolo |
+| 536 | 1.35 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1353,7 +1390,7 @@ As receitas no livro de receitas de um jogador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.30 | server | nenhuma | `core` | independente da versão do protocolo |
+| 546 | 1.35 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1371,7 +1408,7 @@ Coloca receitas no livro de receitas de um jogador, ou as tira dele. IDs que nã
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.30 | server | `world_write` | `core` | independente da versão do protocolo |
+| 547 | 1.35 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1384,3 +1421,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | Se elas devem ser colocadas. |
 
 Resultado: `i32`. Quantas receitas isso mudou.
+
+## player_add
+
+Cria um jogador sem cliente: na lista de jogadores e no mundo como qualquer outro, e salvo ao sair. Ele começa do zero a cada vez, sem nada do que foi salvo além de suas estatísticas e progressos. Conta para `max-players`, embora um servidor cheio tenha lugar para ele. O plugin dá a ele seus ticks, passos e cliques com `entity_act`, e com a mesma função o faz sair, como explica o guia de jogadores. Ele também sai com o plugin e antes de uma reinicialização a quente. Todos veem que ele entrou, e `player_join` vem quando a chamada termina. Não há login, então nenhum banimento nem a lista de permissões é consultado. Retorna `conflict` se um jogador com o UUID estiver online ou uma entidade o tiver, `budget_exceeded` depois de 1.000 deles, e `wrong_phase` nos manipuladores da maioria dos eventos e para um plugin nativo. `last_error` tem o motivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.35 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo em que ele entra. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID dele. |
+| `name` | `str` | O nome dele, de 1 a 16 caracteres. |
+| `with` | `bytes` | Um composto NBT: `at`, o lugar como três doubles, e, se houver, `yaw` e `pitch`, floats, e `textures` e `signature` da skin, como a Mojang os fornece, e `options`, um composto com o que a ação `options` recebe, e `address` e `port`, de onde `get_client` depois diz que ele vem. |
+
+Resultado: [`handle:player`](README.md#handles). O jogador.

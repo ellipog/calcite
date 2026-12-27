@@ -130,7 +130,7 @@ export const SERVER_ZH: ServerDict = {
 			statLostLabel: '最多回滚进度',
 			statLostNote: '任意崩溃下；按原版方式保存为 {offRolled}',
 			statDupLabel: '丢失或复制物品',
-			statDupNote: '按原版方式保存时复制了 {offDuplicated}',
+			statDupNote: '按原版方式保存时，{total} 件中复制了 {low} 至 {high} 件',
 		},
 		performance: {
 			title: '世界生成',
@@ -245,7 +245,7 @@ export const SERVER_ZH: ServerDict = {
 			title: '光照引擎',
 			p1: '对照测试平台在原版服务端与 Calcite 上对三组工作负载各预热后运行 15 次光照探针，并校验两者为每个方块算出的 0 至 15 光照等级是否完全一致。每一轮全部一致。',
 			p2Before: '关于测试平台如何逐方块、逐数据包校验其余原版行为，请参阅',
-			p2Link: '世界与原版',
+			p2Link: '从原版或 Paper 迁移',
 			p2After: '。',
 			p3: '超平坦世界只有天空光逐层衰减，双方工作量都很小；真正拉开差距的是复杂地形。',
 			figTitle: '光照耗时（毫秒，15 次中位数）',

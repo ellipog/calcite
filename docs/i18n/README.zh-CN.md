@@ -9,7 +9,7 @@ Calcite 是一个 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https
 
 [下载](https://calcitemc.com/zh/download) · [文档](https://calcitemc.com/zh/docs) · [插件](https://calcitemc.com/zh/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · 简体中文 · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md)
+[English](../../README.md) · 简体中文 · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## 已支持的功能
 
@@ -57,7 +57,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
 
 之后也可以[在两者之间切换](https://calcitemc.com/zh/docs/start#nightlies-and-stable-releases)。
 
-其他人如何加入见[与好友一起玩](zh-CN/docs/guide/friends.md)。以下是手动操作的步骤。
+其他人如何加入见[开 Minecraft 服务器与好友联机](zh-CN/docs/guide/friends.md)。以下是手动操作的步骤。
 
 以下命令中的 `eula=true` 表示你同意 [Minecraft 的 EULA](https://aka.ms/MinecraftEULA)。
 
@@ -178,7 +178,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 文档
 
-**运行服务端：** [快速开始](zh-CN/docs/guide/start.md) · [与好友一起玩](zh-CN/docs/guide/friends.md) · [配置](zh-CN/docs/guide/configuration.md) · [Docker 与托管面板](zh-CN/docs/guide/docker.md) · [重启、崩溃与托管](zh-CN/docs/hosting.md) · [预生成区块](zh-CN/docs/pregen.md) · [在代理后运行](zh-CN/docs/guide/proxies.md) · [控制台](zh-CN/docs/guide/console.md) · [性能分析](zh-CN/docs/guide/profiling.md) · [录制与回放](zh-CN/docs/guide/recording.md) · [世界与原版兼容性](zh-CN/docs/guide/vanilla.md) · [世界与生成器的地图](zh-CN/docs/guide/maps.md)
+**运行服务端：** [快速开始](zh-CN/docs/guide/start.md) · [开 Minecraft 服务器与好友联机](zh-CN/docs/guide/friends.md) · [从原版或 Paper 迁移](zh-CN/docs/guide/vanilla.md) · [配置](zh-CN/docs/guide/configuration.md) · [用 Docker 运行 Minecraft 服务器](zh-CN/docs/guide/docker.md) · [Pterodactyl 与 Pelican 的 egg](zh-CN/docs/guide/pterodactyl.md) · [重启、崩溃与托管](zh-CN/docs/hosting.md) · [如何解决服务器卡顿](zh-CN/docs/guide/lag.md) · [分析服务器卡顿](zh-CN/docs/guide/profiling.md) · [如何预生成区块](zh-CN/docs/pregen.md) · [在代理后运行](zh-CN/docs/guide/proxies.md) · [控制台](zh-CN/docs/guide/console.md) · [录制与回放](zh-CN/docs/guide/recording.md) · [世界与生成器的地图](zh-CN/docs/guide/maps.md)
 
 **编写插件：** [编写第一个插件](zh-CN/docs/plugins/first-plugin.md) · [插件 API（含全部指南）](zh-CN/plugins/api/HOST_API.md) · [API 参考](zh-CN/docs/plugins/api/README.md) · [打包](zh-CN/docs/plugins/packaging.md) · [WebAssembly](zh-CN/docs/plugins/wasm.md) · [测试](zh-CN/docs/plugins/testing.md) · [示例](zh-CN/plugins/samples/README.md)
 

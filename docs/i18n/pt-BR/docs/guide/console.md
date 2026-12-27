@@ -57,9 +57,9 @@ Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros a
 | `tps` | TPS ao vivo (5 s, 10 s, 1 min, 5 min e 15 min), MSPT em 10 s, CPU e RAM |
 | `mspt` | Percentis da duração dos ticks (média, p50, p95, p99 e máximo) em 10 s, 1 min e 5 min, e as fases que mais tomam tempo |
 | `health` | Estado do servidor: TPS, MSPT, CPU, RAM, contagens por dimensão, filas de trabalho e picos |
-| `profile ...` | Profiler embutido: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profiling](profiling.md)) |
+| `profile ...` | Profiler embutido: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Analisar o lag do servidor](profiling.md)) |
 | `diag [full]` | Grava um único arquivo com o necessário para investigar um problema: a versão, a máquina, as configurações, os ticks, os últimos crash reports, o fim do log e um perfil ([Um arquivo para entregar](profiling.md#a-file-to-hand-over)) |
-| `pregen ...` | Gera uma área com antecedência ([Pré-geração de chunks](../pregen.md)) |
+| `pregen ...` | Gera uma área com antecedência ([Como pré-gerar chunks](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Reinicia o servidor, mantendo os jogadores conectados quando dá. Só o console pode usar `restart into`, e o RCON com `restart-into-from-rcon=true` ([Reinícios sem queda](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Instala a build mais nova para a mesma versão do Minecraft, diz se há uma ou volta para a build anterior ([Atualizações e upgrades](configuration.md#updates-and-upgrades)) |
 | `update channel [release\|nightly]` | Diz se o servidor acompanha as nightlies ou as versões estáveis, ou troca isso |
@@ -68,7 +68,7 @@ Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros a
 | `plugin ...` | Encontra, instala, atualiza, remove e recarrega plugins ([Instalar plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | A velocidade de voo de um jogador, como múltiplo da do vanilla, até 1,000, para testes. Enquanto ele voa, a distância que um movimento pode percorrer antes de ser considerado rápido demais cresce junto, então um voo rápido não é puxado de volta |
 | `dimension <dimension> [<player>]` | Leva um jogador para outra dimensão, para testes |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Mostra ou troca o idioma dos comandos e avisos do Calcite (no console, muda também a interface do console e os logs do Calcite) |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Mostra ou troca o idioma dos comandos e avisos do Calcite (no console, muda também a interface do console e os logs do Calcite) |
 
 Um plugin feito para o Paper pode tomar o nome de um destes, como `/health`, assim como faria lá. O log avisa uma vez quando ele inicia. O do próprio Calcite passa a ser `/calcite:health`. Esse nome sempre funciona, então use-o em scripts.
 

@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 プラグインは `plugin.toml` で `events`、`player_admin`、`world_write` を要求します。これらの権限は要求すれば付与されます。
 
-変更はキューに入り、ハンドラーが戻ったときに順番に適用されます。同じ呼び出し内の後続の読み取りにはほとんどの変更がすでに反映されているため、`player_set_game_mode` の直後に `player_game_mode` を呼ぶと新しいモードが返ります。経験値、プレフィックス、スキンなどの例外は、以下のそれぞれの箇所に書いてあります。
+変更はキューに入り、ハンドラーが戻ったときに順番に適用されます。同じ呼び出し内の後続の読み取りにはほとんどの変更がすでに反映されているため、`player_set_game_mode` の直後に `player_game_mode` を呼ぶと新しいモードが返ります。経験値、プレフィックス、サフィックス、スキンなどの例外は、以下のそれぞれの箇所に書いてあります。
 
 ## リージョン {#regions}
 
@@ -104,6 +104,30 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 テレポートは `"player_teleport"` を発火し、`cause` にはその原因（コマンド、エンダーパール、コーラスフルーツ、ポータル、プラグイン）が入ります。
 
+## クライアントのないプレイヤー {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` は、誰も操作しないプレイヤーを作ります。プラグインには `whole_world` と `world_write` が必要です。`with` は NBT の compound で、位置を 3 つの double で表す `at` と、必要に応じて `yaw`、`pitch`、スキンの `textures` と `signature`、同じ名前のアクションが受け取るものを入れた compound の `options`、そして接続元として `get_client` が返す `address` と `port` が入ります。
+
+ほかのプレイヤーと同じように扱われます。リストとワールドに入り、モブに狙われ、睡眠と `max-players` に数えられます。ただし満員のサーバーにも入れます。周りのチャンクは読み込まれたままです。ログインはないので BAN もホワイトリストも確認されず、統計と進捗のほかは何も保存から戻さずに毎回新しく始まります。本物のプレイヤーが同じ名前を持つこともできます。その場合、`player_by_name` とコマンドは先に来たほうを見つけます。
+
+参加は全員に見えます。`"player_join"` は呼び出しが終わってから届きます。ほかのプレイヤーと見分けるには、[参照](entities.md#looks) `get_client` の答えに `made` があるかを確認します。
+
+ティックはプラグインが与えます。1 ティックに 1 回までで、与えないと空中でも止まったままです：
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+そのティックの中で落ち、泳ぎ、押されます。`forward` があると歩きます。`click` で使用、攻撃、採掘を行い、`options` で描画距離などクライアントが自分について伝える内容を設定し、`leave` で退出します。それぞれが受け取るものは[エンティティのガイド](entities.md#acts)にあります。落下ダメージはプラグインが与えない限り受けません。`"player_move"` と `"player_slot_change"` はクライアントから来るものなので、発火することはありません。
+
+プラグインが無効になるか再読み込みされたとき、そしてホットリスタートの前に退出します。同時に 1,000 人までです。
 
 ## プレイヤーの BAN {#player-bans}
 
@@ -158,14 +182,59 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 | `player_set_prefix(player, prefix)` | `""` で解除するまで、チャット、タブリスト、頭上のラベルでプレイヤーの名前の前にマークアップを表示します。チームも署名付きチャットも変更しません。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
 | `player_set_prefix_layer(player, prefix)` | `[AFK]` のような一時的なプレフィックスについて同じことをします。基本のプレフィックスとは別に保持されます。新しいレイヤーほど先に表示され、基本のプレフィックスが最後になります。レイヤーを更新しても順番は変わらず、`""` ではこのプラグインのレイヤーだけを解除します。レイヤーは、プレイヤーの切断時、またはプラグインのアンロード時かリロード時に消えます。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
 | `player_prefix(player)` | プラグインがプレイヤーに付けているプレフィックス（レイヤーを含む）を NBT テキストコンポーネントで返します。チームやキュー内の変更は含みません。 | `stale_handle`。 |
+| `player_set_suffix(player, suffix)` | チャットとタブ一覧で、プレイヤーの名前の後ろにマークアップを表示します。チームが付け加えるものより後ろに付きます。頭上のラベルは名前の上の独立した行なので、そこではプレフィックスの後に続きます。チームも署名付きチャットも変更しません。表示されるサフィックスは一度に 1 つのプラグインのものだけで、最後に設定したものがほかのプラグインのものと入れ替わり、`""` で消えるのはこのプラグインのものだけです。`virtual` が必要です。 | 256 バイトを超えるか、改行などの制御文字があると `bad_argument`。`stale_handle`。 |
+| `player_suffix(player)` | プラグインがプレイヤーに付けたサフィックス。NBT テキストコンポーネントです。チームのものと、まだキューにある変更は含みません。 | `stale_handle`。 |
 | `player_set_op_level(player, level)` | 解除されるか、プレイヤーが切断するか、プラグインがアンロードされるまで、プレイヤーに 0 から 4 の OP レベルを与えます。`ops.json` は変更されません。`session_op` が必要です。 | 0 から 4 の範囲外は `bad_argument`。`stale_handle`。 |
 | `player_clear_op_level(player)` | プラグインが与えた OP レベルを取り除き、プレイヤーの保存されたレベルに戻します。`session_op` が必要です。 | `stale_handle`。 |
 
 `session_op` は、サーバー管理者が拒否しない限り、マニフェストで要求すれば付与されます。`require-trusted-plugins=true` の場合は、`trusted-plugins` にあるプラグインでも `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
 
+プレフィックスとサフィックスは、消去するか、プレイヤーが退出するか、プラグインが無効になるまで続き、プラグインをリロードしても残ります。ホットリスタートでも消え、その後に `"player_join"` は発火しません。そのため、プレイヤーの参加時、`"hot_restart_adopt"`、ランクが変わるたびに、両方を設定してください。すでにあるものを設定しても、何も送られません。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
+
 ## スコアボード、リスト、設定 {#the-scoreboard-the-lists-and-the-settings}
 
-API 1.21 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
+API 1.35 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
 
 | 呼び出し | 内容 | 失敗する場合 |
 | --- | --- | --- |

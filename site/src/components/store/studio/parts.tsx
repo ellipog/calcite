@@ -2,7 +2,7 @@
 
 // Pieces the creator pages share: a project's state, its mark, and the bundle upload form.
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { fill } from '@/lib/i18n/store-en';
 import { size } from '@/lib/store/format';
@@ -14,7 +14,7 @@ import { SharpImage } from '../sharp-image';
 import { useStudio } from './shell';
 
 /** Asks one question before `onAct`, or `onKeep` when it's closed. */
-export function Prompt({ title, keep, act, onKeep, onAct }: { title: string; keep: string; act: string; onKeep: () => void; onAct: () => void }) {
+export function Prompt({ title, keep, act, onKeep, onAct, children }: { title: string; keep: string; act: string; onKeep: () => void; onAct: () => void; children?: ReactNode }) {
 	const ref = useRef<HTMLDialogElement>(null);
 	useEffect(() => {
 		const el = ref.current;
@@ -26,6 +26,7 @@ export function Prompt({ title, keep, act, onKeep, onAct }: { title: string; kee
 	return createPortal(
 		<dialog ref={ref} className="loss-prompt" aria-labelledby="loss-prompt" onClose={(e) => !e.currentTarget.open && onKeep()}>
 			<h3 id="loss-prompt">{title}</h3>
+			{children}
 			<div className="row-actions">
 				<button type="button" className="btn" onClick={() => ref.current?.close()}>
 					{keep}

@@ -190,6 +190,9 @@ struct Asker {
     function: usize?
 }
 
+/// How many classes from outside can use the head of a library that looks for classes in a jar.
+const MOST_CALLERS: i32 = 12
+
 /// The classes in the packages that some code knows of which goes over its jar.
 struct Walked {
     loader: i32
@@ -468,6 +471,11 @@ pub struct Flow {
     walked: SortedMap<String, Walked> = SortedMap()
     wanted_from_jars: List<Wanted> = []
     names_of: List<Set<String>> = []
+    /// The same by those at the top of their own, and the files with or that name the head of a library in several
+    /// packages, one of which goes over a jar and another looks for the classes.
+    names_by_top: Map<String, Set<String>> = Map()
+    tops_in: Map<String, List<String>> = Map()
+    told: Set<usize> = Set()
     /// Where that is, and whether that's in a library. Then the names that can't be told to be there or
     /// not, with where they're looked for.
     pub by_unknown_name: SortedMap<String, bool> = SortedMap()
@@ -2469,8 +2477,13 @@ impl Flow {
             waiting.push((n, FOR_TEXTS))
         }
         // What goes over a jar can be given the package to look for, by code that got it from somewhere else.
+        if not self.walkers.is_empty() {
+            var asking = Set<usize>()
+            for (_, asker) in self.asked_at { asking.insert(asker.file) }
+            for file in asking { _ = self.goes_over_with(p, file) }
+        }
         for (i, f) in p.functions.enumerate() {
-            if not self.walkers.contains(f.class) {
+            if not self.walkers.contains(f.class) and not self.told.contains(f.class) {
                 continue
             }
             for n in 0..f.body.params.len() {
@@ -3430,29 +3443,84 @@ impl Flow {
 
     // The class files that have to do with it if the code in `file` looks for the classes something found in a jar:
     // that and what goes over the jar, and those that call either. The two are one class, or in one package, or one
-    // calls the other, or something calls both. Nothing if it's none of these.
+    // calls the other, or something calls both. Or they're in one library, whose head has to do with both: then that
+    // and those that call it too. Nothing if it's none of these.
     fn goes_over_with(mut self, p: Program, file: usize) -> Set<usize> {
         if self.names_of.is_empty() {
             self.names_of = p.files.map(|f| classes_named(f))
+            for (k, named) in self.names_of.enumerate() {
+                let top = outermost(p.files[k].name)
+                if not self.names_by_top.contains(top) {
+                    self.names_by_top.insert(top.copy(), Set())
+                    let within = package_of(top)
+                    if not self.tops_in.contains(within) { self.tops_in.insert(within.copy(), []) }
+                    self.tops_in[within].push(top.copy())
+                }
+                for name in named { self.names_by_top[top].insert(name.copy()) }
+            }
         }
         let asks = outermost(p.files[file].name)
         var both: List<String> = []
+        var heads: List<String> = []
         for w in self.walkers {
             let walks = outermost(p.files[w].name)
             let is_one = walks == asks or package_of(walks) == package_of(asks) or self.names_of[w].contains(asks) or self.names_of[file].contains(walks)
             if is_one or self.names_of.any(|n| n.contains(asks) and n.contains(walks)) {
                 both.extend([asks.copy(), walks])
+                continue
+            }
+            let over_both = self.heads_of(asks, walks)
+            if not over_both.is_empty() {
+                both.extend([asks.copy(), walks])
+                heads.extend(over_both)
             }
         }
+        both.extend(heads.copy())
         var out = Set<usize>()
         if both.is_empty() {
             return out
         }
         for (k, named) in self.names_of.enumerate() {
-            if both.contains(outermost(p.files[k].name)) or both.any(|n| named.contains(n)) {
+            let top = outermost(p.files[k].name)
+            if both.contains(top) or both.any(|n| named.contains(n)) {
                 out.insert(k)
             }
+            if heads.contains(top) or heads.any(|n| named.contains(n)) { self.told.insert(k) }
         }
+        return out
+    }
+
+    // The classes a library in several packages is used by, if `asks` in one of them looks for classes and `walks` in
+    // another goes over a jar, as with `Reflections`, its `util.NameHelper` and its `vfs.ZipDir`: those right in the
+    // package that has both, that name the one and something else of the library that names the other. What many
+    // others call isn't one, as a plugin's own class with everything in it.
+    fn heads_of(self, asks: String, walks: String) -> List<String> {
+        var out: List<String> = []
+        let root = shared_package(asks, walks)
+        if not root.contains("/") {
+            return out
+        }
+        let within = "{root}/"
+        let there = self.tops_in.find(root) else return out
+        for head in there {
+            if head != asks and not self.names_by_top[head].contains(asks) {
+                continue
+            }
+            var is_over = false
+            for n in self.names_by_top[head] {
+                if n == head or not n.starts_with(within) { continue }
+                if let further = self.names_by_top.find(n) { is_over = is_over or further.contains(walks) }
+            }
+            if not is_over {
+                continue
+            }
+            var callers = 0
+            for (other, names) in self.names_by_top {
+                callers += if names.contains(head) and not other.starts_with(within) { 1 } else { 0 }
+            }
+            if callers > 0 and callers <= MOST_CALLERS { out.push(head.copy()) }
+        }
+        out.sort()
         return out
     }
 
@@ -3751,6 +3819,13 @@ fn outermost(name: String) -> String {
 
 fn package_of(name: String) -> String {
     return name[..name.find_last("/") ?? 0].copy()
+}
+
+// The package that has both classes, itself or in those below it.
+fn shared_package(a: String, b: String) -> String {
+    var at = package_of(a)
+    while not at.is_empty() and not b.starts_with("{at}/") { at = package_of(at) }
+    return at
 }
 
 // The classes whose names are in a class's file, by those at the top of their own.

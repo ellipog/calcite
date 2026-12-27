@@ -1,4 +1,5 @@
 import type { MetadataRoute } from 'next';
+import { COMPARE } from '@/lib/i18n/compare';
 import { DEFAULT_LOCALE, HREFLANG, localePath, LOCALES } from '@/lib/i18n/config';
 import { changed, docs, GUIDE } from '@/lib/repo';
 import { PLUGIN_DOCS, SITE } from '@/lib/site';
@@ -18,7 +19,7 @@ const store = async (): Promise<[string, string?][]> =>
 // Every public page, in every supported locale, with hreflang alternates. The Store's pages are
 // listed only once the deployment sets STORE_INDEXABLE=1 (lib/store/seo.ts).
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-	const site = [['/'], ['/docs', GUIDE], ['/benchmarks'], [PLUGIN_DOCS], ['/profile'], ['/download'], ...docs().map((d) => [`/docs/${d.slug}`, d.path])].map(([p, file]): [string, string?] => [p, file ? changed(file) : undefined]);
+	const site = [['/'], ['/docs', GUIDE], ['/benchmarks'], [COMPARE], [PLUGIN_DOCS], ['/profile'], ['/download'], ...docs().map((d) => [`/docs/${d.slug}`, d.path])].map(([p, file]): [string, string?] => [p, file ? changed(file) : undefined]);
 	const out: MetadataRoute.Sitemap = [];
 	for (const [p, at] of [...site, ...(await store())]) {
 		const languages: Record<string, string> = {};

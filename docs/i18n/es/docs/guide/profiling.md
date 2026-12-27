@@ -1,9 +1,11 @@
 ---
-title: Perfilado
-description: Profiler integrado del servidor, /tps, /mspt, /health, perfilado de reproducciones, calcitemc.com/profile y perf de Linux.
+title: Analizar el lag del servidor
+description: Mira qué causa el lag en un servidor de Minecraft con el profiler integrado de Calcite. Qué muestran /tps, /mspt, /health y /profile, el informe en el navegador y perf de Linux.
 ---
 
-# Perfilado
+# Analizar el lag del servidor
+
+Para encontrar y corregir el lag paso a paso, empieza por [Cómo quitar el lag del servidor](lag.md). Esta página tiene todos los comandos y explica qué contiene un informe.
 
 Calcite incluye un profiler integrado, un registro de picos de lag siempre activo, comandos de rendimiento en vivo y un visor web en [calcitemc.com/profile](https://calcitemc.com/es/profile). Funciona en Linux, Windows y macOS sin permisos adicionales ni acceso a una shell.
 

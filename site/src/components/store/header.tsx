@@ -26,7 +26,7 @@ export function StoreTabs({ current, inside = false }: { current?: StoreList; in
 	return (
 		<nav className="tabs" aria-label={d.tabs.label}>
 			{tabs.map(([key, path, label]) => (
-				<Link key={key} href={href(path)} prefetch={current !== key} aria-current={current === key ? (inside ? 'true' : 'page') : undefined} onNavigate={key === 'plugins' && current === key && !inside ? browseAll : undefined}>{label}</Link>
+				<Link key={key} href={href(path)} prefetch={current !== key} aria-current={current === key ? (inside ? 'true' : 'page') : undefined} onNavigate={key === 'plugins' && current === key && !inside ? browseAll : undefined}>{label} </Link>
 			))}
 		</nav>
 	);
@@ -60,7 +60,7 @@ export function StoreAccountActions({ current }: { current: Session }) {
 		<details className="store-account" ref={menu}>
 			<summary className="account"><Avatar account={current.account} /> <span>{d.studio.title}</span> <Icon name="down" size={12} /></summary>
 			<div>
-				<Link href={studio} onClick={close}>{d.studio.title}</Link>
+				<Link href={studio} onClick={close}>{d.studio.title}</Link>{' '}
 				<Link href={href(ADMIN)} onClick={close}>{d.admin.title}</Link>
 			</div>
 		</details>
@@ -93,7 +93,7 @@ export function StoreBar() {
 		<div className="store-bar">
 			<StoreTabs {...listAt(path)} />
 			<div className="store-bar-end">
-				<Link className="publish" href={href(`${STUDIO}/new`)}>{d.studio.publishPlugin}</Link>
+				<Link className="publish" href={href(`${STUDIO}/new`)}>{d.studio.publishPlugin}</Link>{' '}
 				{account ? <StoreAccountActions current={account} /> : <a className="account" href={signInTo(href(path))} data-pending={account === undefined ? '' : undefined}>{d.studio.signIn}</a>}
 			</div>
 		</div>

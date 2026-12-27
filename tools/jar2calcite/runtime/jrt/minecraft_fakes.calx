@@ -1,0 +1,362 @@
+module jrt.minecraft_fakes
+
+import jrt.addresses.{ip_text}
+import jrt.authlib.{profile_id, profile_name, properties_in}
+import jrt.bags.{Keeper}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{Unborn, place_tags, tag_of, merged}
+import jrt.classes.{ILLEGAL_STATE_EXCEPTION, INET_SOCKET_ADDRESS, SERVERBOUND_ACCEPT_TELEPORTATION_PACKET, SERVERBOUND_ATTACK_PACKET, SERVERBOUND_CLIENT_INFORMATION_PACKET, SERVERBOUND_INTERACT_PACKET, SERVERBOUND_PLAYER_ACTION_PACKET, SERVERBOUND_PLAYER_LOADED_PACKET, SERVERBOUND_PUNCH_PACKET, SERVERBOUND_USE_ITEM_ON_PACKET, SERVERBOUND_USE_ITEM_PACKET, SERVER_GAME_PACKET_LISTENER_IMPL, SERVER_PLAYER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entities.{get_entity_id, info, set_value}
+import jrt.entity_host.{act, act_on, add_player, entities_in}
+import jrt.minecraft_client_options.{options_of}
+import jrt.minecraft_entity_packets.{motion_in}
+import jrt.minecraft_handles.{CONNECTION, FORWARD, IS_MADE, JUMPS, OF, OPTIONS, PROFILE_OF, SIDEWAYS, connection as listener_of, craft_of, enter, handle_of}
+import jrt.minecraft_network.{ADDRESS, NETWORK, belongs_to}
+import jrt.minecraft_packets.{Reader, body_in}
+import jrt.minecraft_places.{long_x, long_y, long_z}
+import jrt.outside.{Place, Uuid}
+import jrt.player_client.{address as address_of_player, known_of}
+import jrt.entities.{NAME}
+import jrt.players.{forget, player_ref, uuid_of}
+import jrt.stack.{child}
+import jrt.traits.{born_with}
+import jrt.vm.{Vm, int}
+import jrt.world_entities.{ref_seen}
+import jrt.worlds.{id_of}
+import std.nbt.{Tag}
+
+// Players that a plugin makes with `new ServerPlayer` and puts among the others with `placeNewPlayer`: no client is
+// behind one, so the plugin gives them each of their ticks with `doTick`, and clicks for them by handling the packets
+// a client would send. The server has them as `player_add` of the plugin interface makes them.
+
+/// What `IS_MADE` is before they've joined, and from then on.
+const NOT_IN: i32 = 1
+const IN: i32 = 2
+
+/// The place of what an entity keeps for plugins in what it saves.
+const KEPT: str = "BukkitValues"
+
+//@ net/minecraft/server/level/ServerPlayer.<init>(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/server/level/ServerLevel;Lcom/mojang/authlib/GameProfile;Lnet/minecraft/server/level/ClientInformation;)V
+pub fn new_player(vm: mut Vm, this: Ref, _server: Ref, level: Ref, profile: Ref, options: Ref) ! Thrown {
+    let id = try profile_id(vm, profile)
+    let name = try profile_name(vm, profile)
+    let world = try id_of(vm, try craft_of(mut vm, level))
+    let who = Uuid { most: try vm.get_l(id, 0), least: vm.peek_l(id, 1) }
+    if vm.host.is_online(who) {
+        // Everything here goes by the UUID, so what's done to this one would be done to them.
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a plugin can't make a player with the UUID of somebody who's online")
+    }
+    if let had = vm.host.unborn.position(|u| u.id == who) { _ = vm.host.unborn.swap_remove(had) }
+    // An earlier one of theirs isn't this one.
+    let before = player_ref(mut vm, who)
+    forget(mut vm, before, none, 0)
+    let (pos, turn) = place_tags(Place { world: "", x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 })
+    vm.host.unborn.push(Unborn { id: who, kind: "minecraft:player", world: world, tag: merged(tag_of("Pos", pos), tag_of("Rotation", turn)) })
+    let craft = player_ref(mut vm, who)
+    vm.put_r(craft, NAME, name)
+    vm.put_r(this, OF, craft)
+    vm.put_r(this, PROFILE_OF, profile)
+    vm.put_r(this, OPTIONS, options)
+    vm.put_i(this, IS_MADE, NOT_IN)
+    try enter(mut vm, craft, this)
+}
+
+/// Whether `this` is a player that a plugin made.
+pub fn is_made(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.is_a(this, SERVER_PLAYER) and (try vm.get_i(this, IS_MADE)) != 0
+}
+
+// The same of Bukkit's player.
+fn is_of_made(vm: mut Vm, craft: Ref) -> bool ! Thrown {
+    if craft == NULL { return false }
+    let theirs = try handle_of(mut vm, craft)
+    return try is_made(vm, theirs)
+}
+
+// The UUID of one who's in, for something only the plugin that made them can do.
+fn made_one(vm: mut Vm, this: Ref, what: str) -> Uuid ! Thrown {
+    if not (try is_made(vm, this)) {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "{what} is only for a player that a plugin made, not for one with a client")
+    }
+    return try uuid_of(vm, vm.peek_r(this, OF))
+}
+
+fn placed(at: Place) -> Tag {
+    return Tag.List([Tag.Double(at.x), Tag.Double(at.y), Tag.Double(at.z)])
+}
+
+/// Has them join, in the world and at the place they've been given. Plugins hear of it once the plugin's own call is
+/// over, and not in the middle of this one.
+//@ net/minecraft/server/players/PlayerList.placeNewPlayer(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V
+pub fn place_new_player(vm: mut Vm, this: Ref, connection: Ref, player: Ref, _cookie: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(connection)
+    let who = try made_one(mut vm, player, "placeNewPlayer")
+    let craft = vm.peek_r(player, OF)
+    let at = vm.host.unborn.position(|u| u.id == who) else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "this player has joined already")
+    let there = (try info(mut vm, craft)) else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "this player is gone")
+    let now = vm.host.unborn.swap_remove(at)
+    let name = try vm.text(vm.peek_r(craft, NAME))
+    var with: List<(str, Tag)> = [("at", placed(there.place)), ("yaw", Tag.Float(there.place.yaw)), ("pitch", Tag.Float(there.place.pitch))]
+    let profile = vm.peek_r(player, PROFILE_OF)
+    for (key, value, signature) in try properties_in(mut vm, profile) {
+        if key != "textures" { continue }
+        with.push(("textures", Tag.String(value.copy())))
+        if let signed = signature { with.push(("signature", Tag.String(signed.copy()))) }
+        break
+    }
+    let options = vm.peek_r(player, OPTIONS)
+    if options != NULL { with.push(("options", Tag.Compound(try options_of(vm, options)))) }
+    let from = vm.peek_r(connection, ADDRESS)
+    if from != NULL and vm.is_a(from, INET_SOCKET_ADDRESS) and vm.peek_r(from, 0) != NULL {
+        if let ip = try ip_text(vm, vm.peek_r(from, 0)) {
+            with.push(("address", Tag.String(ip)))
+            with.push(("port", Tag.Int(vm.peek_i(from, 0))))
+        }
+    }
+    if not add_player(mut vm.host, now.world, who, name, with) {
+        forget(mut vm, craft, none, 0)
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "the server didn't take the player {name}")
+    }
+    vm.put_i(player, IS_MADE, IN)
+    belongs_to(mut vm, connection, craft)
+    let listener = try listener_of(mut vm, player)
+    vm.put_r(listener, NETWORK, connection)
+    born_with(mut vm, who, now.state)
+    // What they were given before they were there.
+    let Compound(rest) = now.tag else return
+    for (key, value) in rest {
+        if key == KEPT {
+            vm.host.bags.keep(Keeper.Entity(who), child(rest, KEPT))
+        } else if key != "Pos" and key != "Rotation" {
+            _ = try set_value(mut vm, craft, key, value.copy())
+        }
+    }
+}
+
+/// Has them leave. The server tells of it in its next tick.
+//@ net/minecraft/server/players/PlayerList.remove(Lnet/minecraft/server/level/ServerPlayer;)V
+pub fn remove_player(vm: mut Vm, _this: Ref, player: Ref) ! Thrown {
+    let who = try made_one(mut vm, player, "remove")
+    _ = act(mut vm.host, who, "leave", [])
+}
+
+/// A tick of theirs: they walk by the keys they hold, fall, swim, eat and all else a player does.
+//@ net/minecraft/server/level/ServerPlayer.doTick()V
+pub fn do_tick(vm: mut Vm, this: Ref) ! Thrown {
+    let who = try made_one(mut vm, this, "doTick")
+    if vm.peek_i(this, IS_MADE) != IN { return }
+    let (forward, sideways) = (vm.peek_f(this, FORWARD), vm.peek_f(this, SIDEWAYS))
+    _ = act(mut vm.host, who, "tick", [("forward", Tag.Float(forward)), ("sideways", Tag.Float(sideways)), ("jump", Tag.Byte(i8.wrap(vm.peek_i(this, JUMPS))))])
+    // They wear off a little each tick, as the game has it.
+    vm.put_f(this, FORWARD, forward * 0.98)
+    vm.put_f(this, SIDEWAYS, sideways * 0.98)
+}
+
+// Their connection.
+
+//@ net/minecraft/network/Connection.<init>(Lnet/minecraft/network/protocol/PacketFlow;)V
+pub fn new_connection(vm: Vm, this: Ref, _flow: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+/// Where a connection comes from.
+//@ net/minecraft/network/Connection.address:Ljava/net/SocketAddress;
+pub fn from_where(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, ADDRESS)
+    let player = vm.peek_r(this, OF)
+    return if given != NULL or player == NULL { given } else { try address_of_player(mut vm, player) }
+}
+
+//@ net/minecraft/network/Connection.address=:Ljava/net/SocketAddress;
+pub fn set_from_where(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, ADDRESS, to)
+}
+
+/// What makes bytes of packets. Nothing goes over a channel that a plugin made itself, so there it has nothing to do.
+//@ net/minecraft/network/Connection.configureSerialization(Lio/netty/channel/ChannelPipeline;Lnet/minecraft/network/protocol/PacketFlow;ZLnet/minecraft/network/BandwidthDebugMonitor;)V
+pub fn configure_serialization(_pipeline: Ref, _flow: Ref, _in_memory: bool, _monitor: Ref) {
+}
+
+//@ net/minecraft/server/network/ServerGamePacketListenerImpl.<init>(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V
+pub fn new_listener(vm: mut Vm, this: Ref, _server: Ref, connection: Ref, player: Ref, _cookie: Ref) ! Thrown {
+    try vm.not_null(connection)
+    _ = try made_one(mut vm, player, "a listener of a plugin's own")
+    let craft = vm.peek_r(player, OF)
+    vm.put_r(this, OF, craft)
+    vm.put_r(this, NETWORK, connection)
+    belongs_to(mut vm, connection, craft)
+    vm.put_r(player, CONNECTION, this)
+}
+
+//@ net/minecraft/server/level/ServerPlayer.connection=:Lnet/minecraft/server/network/ServerGamePacketListenerImpl;
+pub fn set_listener(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    _ = try made_one(mut vm, this, "a listener of a plugin's own")
+    vm.put_r(this, CONNECTION, to)
+}
+
+//@ net/minecraft/server/network/ServerGamePacketListenerImpl.player:Lnet/minecraft/server/level/ServerPlayer;
+pub fn player_heard(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    return if craft == NULL { NULL } else { try handle_of(mut vm, craft) }
+}
+
+/// Where a client still has to say it is, or null. One without a client is where they are.
+//@ net/minecraft/server/network/ServerGamePacketListenerImpl.awaitingPositionFromClient:Lnet/minecraft/world/phys/Vec3;
+pub fn awaited_place(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let player = try player_heard(mut vm, this)
+    _ = try made_one(mut vm, player, "awaitingPositionFromClient")
+    return NULL
+}
+
+/// Clears that, as it is already for one without a client. There's no place to wait for with nobody to say it.
+//@ net/minecraft/server/network/ServerGamePacketListenerImpl.awaitingPositionFromClient=:Lnet/minecraft/world/phys/Vec3;
+pub fn await_place(vm: mut Vm, this: Ref, place: Ref) ! Thrown {
+    let player = try player_heard(mut vm, this)
+    _ = try made_one(mut vm, player, "awaitingPositionFromClient")
+    if place != NULL { fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a player without a client can't wait for it to say where it is") }
+}
+
+//@ net/minecraft/server/network/ServerGamePacketListenerImpl.awaitingTeleport:I
+pub fn awaited_teleport(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let player = try player_heard(mut vm, this)
+    _ = try made_one(mut vm, player, "awaitingTeleport")
+    return 0
+}
+
+//@ net/minecraft/server/network/ServerGamePacketListenerImpl.hasClientLoaded()Z
+pub fn has_loaded(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try known_of(vm, try vm.get_r(this, OF), "loaded")).as_int() == some(1)
+}
+
+//@ net/minecraft/server/network/ServerGamePacketListenerImpl.onDisconnect(Lnet/minecraft/network/DisconnectionDetails;)V
+pub fn on_disconnect(vm: mut Vm, this: Ref, _details: Ref) ! Thrown {
+    let player = try player_heard(mut vm, this)
+    let who = try made_one(mut vm, player, "onDisconnect")
+    if vm.host.is_online(who) { _ = act(mut vm.host, who, "leave", []) }
+}
+
+//@ net/minecraft/network/DisconnectionDetails.<init>(Lnet/minecraft/network/chat/Component;)V
+pub fn new_details(vm: mut Vm, this: Ref, reason: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 0, reason)
+}
+
+//@ net/minecraft/network/DisconnectionDetails.reason()Lnet/minecraft/network/chat/Component;
+//@ net/minecraft/server/network/CommonListenerCookie.gameProfile()Lcom/mojang/authlib/GameProfile;
+pub fn first_part(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ net/minecraft/server/network/CommonListenerCookie.createInitial(Lcom/mojang/authlib/GameProfile;Z)Lnet/minecraft/server/network/CommonListenerCookie; = #
+pub fn new_cookie(vm: mut Vm, class: i32, profile: Ref, _transferred: bool) -> Ref {
+    let made = vm.new_object(class)
+    vm.put_r(made, 0, profile)
+    return made
+}
+
+// What their client would send.
+
+// The name of what a packet has them do to a block or with what they hold, by its number.
+const DEEDS: [str; 10] = ["dig", "", "stop_digging", "dug", "drop_all", "drop", "release", "stop_using", "swap_hands", "stab"]
+
+/// Does what `packet` says for the player that `listener` hears, where a plugin made them. Says whether it could.
+pub fn handled(vm: mut Vm, packet: Ref, listener: Ref) -> bool ! Thrown {
+    if not vm.is_a(listener, SERVER_GAME_PACKET_LISTENER_IMPL) { return false }
+    let craft = try vm.get_r(listener, OF)
+    if not (try is_of_made(mut vm, craft)) { return false }
+    let who = try uuid_of(vm, craft)
+    let class = vm.class_at(packet)
+    if class == SERVERBOUND_CLIENT_INFORMATION_PACKET {
+        let options = vm.peek_r(packet, 1)
+        if options == NULL { return false }
+        let fields = try options_of(vm, options)
+        var with: List<(str, Tag)> = []
+        for name in ["locale", "view_distance", "chat_visibility", "chat_colors", "skin_parts", "main_hand", "text_filtering", "server_listing", "particles"] {
+            if let value = fields.find(name) { with.push((name, value.copy())) }
+        }
+        let theirs = try handle_of(mut vm, craft)
+        vm.put_r(theirs, OPTIONS, options)
+        _ = act(mut vm.host, who, "options", with)
+        return true
+    }
+    // They wait for no teleport, so there's none to accept.
+    if class == SERVERBOUND_ACCEPT_TELEPORTATION_PACKET { return true }
+    if class == SERVERBOUND_PLAYER_LOADED_PACKET {
+        click(mut vm, who, "loaded", [])
+        return true
+    }
+    if class == SERVERBOUND_PUNCH_PACKET {
+        click(mut vm, who, "punch", [])
+        return true
+    }
+    var r = Reader { bytes: try body_in(vm, packet) }
+    if class == SERVERBOUND_ATTACK_PACKET or class == SERVERBOUND_INTERACT_PACKET {
+        // One that's gone since, or in another world, is no more there for a client.
+        let on = (try near_with(mut vm, craft, r.varint())) else return true
+        if class == SERVERBOUND_ATTACK_PACKET {
+            _ = act_on(mut vm.host, who, "click", on, [("do", Tag.String("attack"))])
+            return true
+        }
+        let hand = r.varint()
+        let (x, y, z) = motion_in(mut r)
+        _ = act_on(mut vm.host, who, "click", on, [("do", Tag.String("use_entity")), ("hand", Tag.Int(hand)), ("cursor", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))])
+        return true
+    }
+    if class == SERVERBOUND_USE_ITEM_PACKET {
+        click(mut vm, who, "use_item", [("hand", Tag.Int(r.varint()))])
+        return true
+    }
+    if class == SERVERBOUND_USE_ITEM_ON_PACKET {
+        let hand = r.varint()
+        let pos = i64.wrap(r.long())
+        let face = r.varint()
+        let (x, y, z) = (r.float(), r.float(), r.float())
+        let inside = r.byte() != 0
+        click(mut vm, who, "use_block", used_on(pos, face, (f64(x), f64(y), f64(z)), hand, inside))
+        return true
+    }
+    if class == SERVERBOUND_PLAYER_ACTION_PACKET {
+        let deed = r.varint()
+        let pos = i64.wrap(r.long())
+        let face = i32(r.byte())
+        if deed < 0 or deed >= i32.wrap(DEEDS.len()) or DEEDS[usize.wrap(deed)] == "" { return false }
+        click(mut vm, who, DEEDS[usize.wrap(deed)], [("pos", block_tag(pos)), ("face", Tag.Int(face))])
+        return true
+    }
+    return false
+}
+
+// The entity with a number, among those a player can get at.
+fn near_with(vm: mut Vm, craft: Ref, number: i32) -> Uuid? ! Thrown {
+    let there = (try info(mut vm, craft)) else return none
+    let p = there.place.copy()
+    for one in entities_in(vm.host, p.world, some((p.x - 32.0, p.y - 32.0, p.z - 32.0, p.x + 32.0, p.y + 32.0, p.z + 32.0))) {
+        // A player's number isn't in what's quick to ask for.
+        if one.info.number != number and one.info.number != 0 { continue }
+        let other = ref_seen(mut vm, one)
+        if (try get_entity_id(mut vm, other)) == number { return some(one.id) }
+    }
+    return none
+}
+
+fn click(vm: mut Vm, who: Uuid, what: str, more: List<(str, Tag)>) {
+    var with: List<(str, Tag)> = [("do", Tag.String(String(what)))]
+    with.extend(more)
+    _ = act(mut vm.host, who, "click", with)
+}
+
+fn block_tag(packed: i64) -> Tag {
+    return Tag.IntArray([long_x(packed), long_y(packed), long_z(packed)])
+}
+
+fn used_on(packed: i64, face: i32, cursor: (f64, f64, f64), hand: i32, inside: bool) -> List<(str, Tag)> {
+    return [("pos", block_tag(packed)), ("face", Tag.Int(face)), ("cursor", Tag.List([Tag.Double(cursor.0), Tag.Double(cursor.1), Tag.Double(cursor.2)])), ("hand", Tag.Int(hand)), ("inside", Tag.Byte(i8.wrap(int(inside))))]
+}
+
+/// Has them click a block with what they hold in a hand.
+pub fn use_block(vm: mut Vm, player: Ref, packed: i64, face: i32, cursor: (f64, f64, f64), hand: i32, inside: bool) ! Thrown {
+    let who = try made_one(mut vm, player, "useItemOn")
+    click(mut vm, who, "use_block", used_on(packed, face, cursor, hand, inside))
+}

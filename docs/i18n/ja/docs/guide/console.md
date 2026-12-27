@@ -57,9 +57,9 @@ Calcite 独自のコマンドはバニラのコマンドの後に並びます。
 | `tps` | 現在の TPS（5 秒、10 秒、1 分、5 分、15 分）、10 秒間の MSPT、CPU、RAM |
 | `mspt` | 10 秒、1 分、5 分間のティック時間（平均、p50、p95、p99、最大）と、時間のかかったティックフェーズ |
 | `health` | サーバーの状態の一覧：TPS、MSPT、CPU、RAM、ディメンションごとの数、ワーカーのキュー、ラグスパイク |
-| `profile ...` | 内蔵プロファイラー：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（[プロファイリング](profiling.md)） |
+| `profile ...` | 内蔵プロファイラー：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（[サーバーのラグを調べる](profiling.md)） |
 | `diag [full]` | 問題の調査に必要な情報を 1 つのファイルに書き出します：バージョン、マシン、設定、ティック、直近のクラッシュレポート、ログの末尾、プロファイル（[調査用のファイル](profiling.md#a-file-to-hand-over)） |
-| `pregen ...` | 指定範囲のチャンクを事前に生成します（[チャンクの事前生成](../pregen.md)） |
+| `pregen ...` | 指定範囲のチャンクを事前に生成します（[チャンクを事前生成する方法](../pregen.md)） |
 | `restart`, `restart transfer`, `restart into <path>` | サーバーを再起動します。可能な場合はプレイヤーの接続を維持します。`restart into` を使えるのはコンソールと、`restart-into-from-rcon=true` の場合の RCON だけです（[ホットリスタート](../hosting.md#hot-restarts)） |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | 同じ Minecraft バージョンの最新ビルドをインストールする、新しいビルドがあるかどうかを表示する、または 1 つ前のビルドに戻します（[アップデートとアップグレード](configuration.md#updates-and-upgrades)） |
 | `update channel [release\|nightly]` | サーバーがナイトリーと安定版のどちらに従っているかを表示する、または切り替えます |
@@ -68,7 +68,7 @@ Calcite 独自のコマンドはバニラのコマンドの後に並びます。
 | `plugin ...` | プラグインの検索、インストール、更新、削除、リロードを行います（[プラグインのインストール](installing-plugins.md)） |
 | `flyspeed [<speed>]` | テスト用にプレイヤーの飛行速度をバニラの倍率で指定します（最大 1,000）。飛行中は移動速度上限も合わせて引き上げられるため、高速飛行時に引き戻されません |
 | `dimension <dimension> [<player>]` | テスト用にプレイヤーを別のディメンションへ移動します |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Calcite のコマンドやゲーム内メッセージの言語を確認・変更します（コンソールから実行するとコンソール UI と Calcite サーバーログの言語も切り替わります） |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Calcite のコマンドやゲーム内メッセージの言語を確認・変更します（コンソールから実行するとコンソール UI と Calcite サーバーログの言語も切り替わります） |
 
 Paper 向けのプラグインは、Paper と同じように、`/health` などこれらのコマンドの名前を引き継ぐことがあります。プラグインの開始時に、ログに一度だけ記録されます。そのとき Calcite 自身のコマンドは `/calcite:health` になります。この名前はいつでも使えるので、スクリプトではこちらを使ってください。
 

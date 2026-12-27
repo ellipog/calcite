@@ -3472,6 +3472,22 @@ int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* pat
     return t->web_url(t->host, ctx, connection, path_ptr, path_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 429u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_suffix) + sizeof(t->player_set_suffix) || t->player_set_suffix == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_suffix(t->host, ctx, player, suffix_ptr, suffix_len);
+}
+
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 430u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_suffix) + sizeof(t->player_suffix) || t->player_suffix == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_suffix(t->host, ctx, player, out_ptr, out_cap);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {
@@ -4430,6 +4446,14 @@ int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t 
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->world_move_out(t->host, ctx, name_ptr, name_len, path_ptr, path_len);
+}
+
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 666u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_add) + sizeof(t->player_add) || t->player_add == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_add(t->host, ctx, world, uuid_ptr, uuid_len, name_ptr, name_len, with_ptr, with_len, out);
 }
 
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {

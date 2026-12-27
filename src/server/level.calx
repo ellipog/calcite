@@ -79,6 +79,7 @@ import server.pool_use.{TickWaits, WAIT_GENERATOR, WAIT_LIGHT, WAIT_READ, WAIT_R
 import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
+import server.holding.{PASSED}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
@@ -195,6 +196,7 @@ import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{AMBIENT, CREATURE, MONSTER}
 import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, StructureSpawns, raw_brightness}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
+import server.listener_index.{ENTITY_LISTENER_REACH, ListenerIndex}
 import server.listeners.{Listeners}
 import world.by_place.{ByPlace}
 import world.pos.{BlockPos, ChunkPos, pack_chunk}
@@ -225,7 +227,7 @@ import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
 import worldgen.interval.{Thrown}
-import worldgen.locate.{KnownStart, LevelStarts, Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, after_load, scan_known}
+import worldgen.locate.{BiomeAsk, KnownStart, LevelStarts, Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, after_load, scan_known}
 import worldgen.references.{ChunkBitset, StartsCame}
 import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, even_layers, light_value as region_light_value}
 import worldgen.pieces.{LateStarts, StartPatch, with_late_pieces, Start}
@@ -3902,6 +3904,10 @@ pub struct Level {
     // saved, or changed by a run since they were lit. Each is saved as it unloads, and as the
     // server stops, as vanilla saves a chunk it's marked unsaved (D258).
     unsaved: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The chunks with a comparator whose output changed since they were last saved, which alone has
+    // none saved, as in vanilla. Only a hot restart saves them for it, `save_all_kept`, as the world
+    // goes on there as it was (CAL-2937).
+    outputs_changed: OpenHashSet<i64> = OpenHashSet<i64>()
     // The blending data the generator worked out for old chunks, with their heights, which an
     // old chunk's save writes, as vanilla's chunk keeps the `BlendingData` its neighbours'
     // generation worked out (CAL-502).
@@ -4285,6 +4291,8 @@ pub struct Level {
     /// The listeners of the level's entities, as they were as its entities last ticked, which the
     /// server keeps, and what they heard since it last told them (CAL-275).
     pub listening: List<EntityListener> = List<EntityListener>()
+    // Where each of `listening` is in it, by its entity and by where it hears from.
+    listening_index: ListenerIndex = ListenerIndex()
     /// How often `listening` was made anew or added to, by which its entities know whether it's
     /// still what they followed; and those in it a move put elsewhere since, `listener_at`
     /// (CAL-2665).
@@ -4337,7 +4345,11 @@ pub struct Level {
     /// The item codecs as the network shares them, which a block entity's load reads (CAL-399).
     pub shared_items: Shared<ItemCodecs>? = none
     pub sequences: Sequences? = none
+    /// The server's seed, which the random sequences are made from.
     pub world_seed: i64 = 0
+    /// The seed the level is generated with, a plugin's world's own where it has one, which its
+    /// geysers go by (CAL-3268).
+    pub own_seed: i64 = 0
     /// With `seed-protection`, the keyed draws new random sequences are made from in place of
     /// the world's seed (D2491).
     pub sequence_keys: Keyed? = none
@@ -5065,6 +5077,7 @@ impl Level {
         v.shared_items = self.shared_items.copy()
         v.recipes = self.recipes.copy()
         v.world_seed = self.world_seed
+        v.own_seed = self.own_seed
         v.max_chained = self.max_chained
         v.experimental_redstone = self.experimental_redstone
         v.features = self.features
@@ -10390,8 +10403,12 @@ impl Level {
     // they are now. The search looks at the region files of the rest as it comes to them; and what
     // a look told of a chunk come to `STRUCTURE_STARTS` this run, its neighbour's generation
     // reading it for its starts, say, is what its load made of it, `after_load`.
-    fn starts_for_search(self) -> LevelStarts {
+    fn starts_for_search(self, wanted: Wanted) -> LevelStarts {
         var out = Map<i64, KnownStarts>()
+        // A biome search samples the biome source and never asks SavedLook for a start.
+        if let Wanted.Biomes(_) = wanted {
+            return LevelStarts { chunks: out, came: StartsCame(), structures: none }
+        }
         for k in self.no_starts_stored {
             out.insert(k, KnownStarts.Made)
         }
@@ -11017,6 +11034,11 @@ impl Level {
 
     pub fn take_full_changes(mut self) -> List<(ChunkPos, FullChange)> {
         return self.take_full_changes_with(false, |_here: u64, _pos: ChunkPos, _fresh: bool| {})
+    }
+
+    /// Whether `take_full_changes` has any chunk to look at.
+    pub fn may_tell_full(self) -> bool {
+        return not self.full_maybe.is_empty()
     }
 
     pub fn take_full_changes_with<F: FnMut(u64, ChunkPos, bool)>(mut self, listening: bool, notice: F) -> List<(ChunkPos, FullChange)> {
@@ -23506,24 +23528,25 @@ impl Level {
     pub fn listener_at(mut self, id: i32, place: ((f64, f64, f64), (i32, i32, i32)?)) {
         let (at, section) = place
         let (x, y, z) = at
-        var changed = false
-        for i in 0..self.listening.len() {
-            if self.listening[i].id == id {
-                self.listening_moved.push(i)
-                self.listening[i].x = x
-                self.listening[i].y = y
-                self.listening[i].z = z
-                self.listening[i].section = section
-                changed = true
-            }
-        }
-        if changed {
-            self.listening_rev += 1u64
-        }
+        let i = self.listening_index.place_of(id) else return
+        self.listening_moved.push(i)
+        self.listening[i].x = x
+        self.listening[i].y = y
+        self.listening[i].z = z
+        self.listening[i].section = section
+        self.listening_index.moved(i, self.listening[i])
+        self.listening_rev += 1u64
+    }
+
+    /// The listener at `place` in `listening` is `now`, the same entity's, as its mob now has it.
+    pub fn listener_now(mut self, place: usize, now: own EntityListener) {
+        self.listening_index.moved(place, now)
+        self.listening[place] = now
     }
 
     /// Its entities' listeners are `listening` from now on.
     pub fn set_listening(mut self, listening: own List<EntityListener>) {
+        self.listening_index.made(listening)
         self.listening = listening
         self.listening_edits += 1
         self.listening_rev += 1u64
@@ -23532,6 +23555,7 @@ impl Level {
 
     /// Its entities' listeners have `l` after them from now on.
     pub fn add_listener(mut self, l: own EntityListener) {
+        self.listening_index.added(l)
         self.listening.push(l)
         self.listening_edits += 1
         self.listening_rev += 1u64
@@ -23540,12 +23564,14 @@ impl Level {
     /// Where the listeners of the entity `id` hear from, as `listener_at` sets it; none where it
     /// has none kept.
     pub fn listener_place(self, id: i32) -> ((f64, f64, f64), (i32, i32, i32)?)? {
-        for l in self.listening {
-            if l.id == id {
-                return some(((l.x, l.y, l.z), l.section))
-            }
-        }
-        return none
+        let l = self.listener_of(id) else return none
+        return some(((l.x, l.y, l.z), l.section))
+    }
+
+    /// The listener of the entity `id`, none where it has none kept.
+    pub fn listener_of(self, id: i32) -> EntityListener? {
+        let i = self.listening_index.place_of(id) else return none
+        return some(self.listening[i])
     }
 
     /// The point of interest at `pos` as it is now sent the debug view `pois`, none where it's
@@ -23797,6 +23823,13 @@ impl Level {
         self.poi_checkpointed = true
     }
 
+    /// The world was saved past the rescue journal before this level was opened, and no chunk of it may have
+    /// a time before `second` (CAL-2984).
+    pub fn past_from(mut self, second: i32) {
+        if let jobs = mut self.poi_jobs { jobs.past_from(second) }
+        if let jobs = mut self.jobs { jobs.past_from(second) }
+    }
+
     pub fn poi_gate(mut self) -> EntityGate? {
         let jobs = mut self.poi_jobs else return none
         return some(jobs.gate())
@@ -23813,6 +23846,13 @@ impl Level {
             if probe_eviction { self.poi_evict_probe = jobs.flush_probe_at(seq) }
         }
         return snapshots
+    }
+
+    /// Asks the points of interest's thread whether it has written all it was handed, once it has heard that
+    /// nothing has to wait for the journal (CAL-2984).
+    pub fn poi_write_probe(mut self) -> Receiver<bool>? {
+        let jobs = mut self.poi_jobs else return none
+        return jobs.flush_probe_at(PASSED)
     }
 
     pub fn poi_prune_probe_at(mut self, seq: u64) -> Receiver<bool>? {
@@ -24221,6 +24261,7 @@ impl Level {
             }
             let whole = self.promoted_snapshot(k) else continue
             self.unsaved.remove(k)
+            self.outputs_changed.remove(k)
             self.touched_tick = -1
             self.eager.remove(k)
             _ = self.settled.remove(k)
@@ -24272,6 +24313,10 @@ impl Level {
     /// for its light first where the level is lit, `saves_lighting`.
     pub fn save_all_kept(mut self) {
         if self.opened {
+            for k in self.outputs_changed {
+                if self.saves_whole(k) { self.unsaved.insert(k) }
+            }
+            self.outputs_changed.clear()
             var keys = List<i64>()
             for k in self.unsaved {
                 keys.push(k)
@@ -24330,6 +24375,7 @@ impl Level {
                 self.flush_pois(k)
                 let whole = self.promoted_snapshot(k) else continue
                 self.unsaved.remove(k)
+                self.outputs_changed.remove(k)
                 self.touched_tick = -1
                 self.eager.remove(k)
                 _ = self.settled.remove(k)
@@ -25101,7 +25147,7 @@ impl Level {
     /// takes what the recording's looked at.
     /// A search that takes long is logged as `by`'s (CAL-2919).
     pub fn locate(mut self, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach, by: Searcher, lines: mut List<Entry>) -> Nearest {
-        let known = self.starts_for_search()
+        let known = self.starts_for_search(wanted)
         if let held = self.jobs.take() {
             var jobs = held
             let began = self.tick_waits.start()
@@ -26503,7 +26549,7 @@ impl Level {
         if self.jobs == none {
             return none
         }
-        let known = self.starts_for_search()
+        let known = self.starts_for_search(wanted)
         let held = self.jobs.take() else return none
         var jobs = held
         let back = jobs.locate_later(wanted, x, y, z, reach, known)
@@ -28098,6 +28144,7 @@ impl Level {
         self.inhabited_remove_k(k)
         _ = self.settled.remove(k)
         self.settled_saved.remove(k)
+        self.outputs_changed.remove(k)
         // Its block entities read again as it loads again (CAL-430).
         if let gone_made = self.block_entity_made_by_chunk.remove(k) {
             if not gone_made.is_empty() {
@@ -29032,6 +29079,7 @@ impl Level {
             _ = self.columns.save_orders.remove(k)
             let whole = snapped else continue
             self.unsaved.remove(k)
+            self.outputs_changed.remove(k)
             self.touched_tick = -1
             self.settled_saved.insert(k)
             cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_SETTLED_SAVED)
@@ -29114,6 +29162,7 @@ impl Level {
             // What waits in it promoted, as its save reads each place (CAL-913).
             let whole = self.promoted_snapshot(k) else continue
             self.unsaved.remove(k)
+            self.outputs_changed.remove(k)
             self.touched_tick = -1
             _ = self.settled.remove(k)
             self.settled_saved.remove(k)
@@ -29165,6 +29214,34 @@ impl Level {
     /// Keeps the chunks changed in play for the rescue journal from now on (CAL-1040).
     pub fn journal_chunks(mut self) {
         self.journaling = true
+    }
+
+    /// Keeps nothing for the rescue journal any more, till `journal_unsaved` (CAL-2984).
+    pub fn journal_none(mut self) {
+        self.journaling = false
+        self.journal_dirty.clear()
+        self.journal_order.clear()
+        self.journal_unloaded.clear()
+    }
+
+    /// Has a journal that begins as the server runs take every chunk that isn't saved as it is now.
+    pub fn journal_unsaved(mut self) {
+        for k in self.unsaved {
+            if self.journal_dirty.contains(k) { continue }
+            self.journal_dirty.insert(k)
+            self.journal_order.push_last(k)
+        }
+    }
+
+    /// The saves of `chunks` were let go of unwritten: those still loaded are saved again (CAL-2984).
+    pub fn save_again(mut self, chunks: List<ChunkPos>) {
+        for pos in chunks {
+            let k = pos.pack()
+            if not self.saves_whole(k) { continue }
+            self.unsaved.insert(k)
+            self.settled_saved.remove(k)
+            self.save_soon(k)
+        }
     }
 
     pub fn checkpoint_chunks(mut self) {
@@ -30601,7 +30678,7 @@ impl Level {
 
     pub fn prioritize_chunk_wait(mut self, keys: own List<i64>, generation: own List<i64>) -> (List<i64>, List<i64>) {
         if let j = mut self.jobs {
-            j.prioritize_chunk_wait(generation.copy())
+            j.prioritize_chunk_wait(generation.copy(), keys.copy())
         }
         if self.light_to != none {
             self.send_light(LightAsk.ChunkWait(keys.copy()))
@@ -32189,7 +32266,7 @@ fn starts_saved(starts: String) -> StartsScan {
 
 // What a search is told of the chunk at `pos`'s starts, `looked` what its region file saves.
 fn told_of_starts(level: Level, pos: ChunkPos, looked: StartsScan) -> String {
-    var look = SavedLook.of(level.starts_for_search(), GivenSaved { scans: [(pos, looked.copy())] })
+    var look = SavedLook.of(level.starts_for_search(Wanted.One(String("minecraft:mineshaft"))), GivenSaved { scans: [(pos, looked.copy())] })
     var logged = List<Entry>()
     let KnownStarts.Starts(list) = look.at(pos.x, pos.z, mut logged) else return String("made")
     var out = List<String>()
@@ -32230,6 +32307,12 @@ fn a_search_knows_the_starts_a_read_left() {
         assert(level.proto_read(left, [], Proto { started: true, starts: some(kept.copy()) }, []))
         assert(level.proto_read(again, [], Proto { started: true, fresh: true, starts: some(kept.copy()) }, []))
         assert(level.proto_read(bare, [], Proto { started: true, fresh: true }, []))
+        let biome = level.starts_for_search(Wanted.Biomes(BiomeAsk { biomes: [0], min_y: -64, height: 384 }))
+        assert(biome.chunks.is_empty() and not biome.came.contains(left.x, left.z))
+        for wanted in [Wanted.Tag(String("minecraft:eye_of_ender_located")), Wanted.Many([String("minecraft:mineshaft")])] {
+            let known = level.starts_for_search(wanted)
+            assert(known.chunks.contains(left.pack()) and known.came.contains(left.x, left.z))
+        }
         assert(told_of_starts(level, left, odd) == "[minecraft:mineshaft]")
         // Where no search had looked, the generator makes them for it as it made the chunk's.
         assert(told_of_starts(level, again, twice) == (if before { "[minecraft:mineshaft]" } else { "made" }))
@@ -36831,7 +36914,7 @@ impl BlockLevel for Level {
     }
 
     fn level_seed(self) -> i64 {
-        return self.world_seed
+        return self.own_seed
     }
 
     // `isToggledTooFrequently`: the toggle added now if `add`, then whether 8 are at the place.
@@ -36852,8 +36935,10 @@ impl BlockLevel for Level {
         return false
     }
 
-    // The toggles from the oldest on let go while each is more than 60 ticks old.
-    // The comparator's block entity, made where it has none, holding `output` (CAL-123).
+    // The comparator's block entity, made where it has none, holding `output` (CAL-123). Its chunk isn't
+    // marked unsaved for it, nor given to the rescue journal, as `setOutputSignal` marks none: it's saved
+    // where something else in it changes, such as the comparator turning on or off, or as a hot restart
+    // saves what's in play, `outputs_changed` (CAL-2937).
     fn set_comparator_output(mut self, x: i32, y: i32, z: i32, output: i32) {
         let some_env = self.env.copy()
         let shared = some_env else return
@@ -36872,11 +36957,14 @@ impl BlockLevel for Level {
         if not tags.contains("id") or tags["id"] != Tag.Str(String("minecraft:comparator")) {
             return
         }
+        if tags.contains("OutputSignal") and tags["OutputSignal"] == Tag.Int(output) { return }
         tags.insert("OutputSignal", Tag.Int(output))
         self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
-        self.touched(k)
+        self.mark_terrain_dirty(k)
+        self.outputs_changed.insert(k)
     }
 
+    // The toggles from the oldest on let go while each is more than 60 ticks old.
     fn forget_toggles(mut self) {
         var gone: usize = 0
         while gone < self.toggles.len() and self.game_time - self.toggles[gone].when > 60 {
@@ -37867,8 +37955,16 @@ impl BlockLevel for Level {
         try bloom(f, mut self, x, y, z)
     }
 
-    fn entity_listeners(self) -> List<EntityListener> {
-        return self.listening.copy()
+    fn entity_listeners_near(self, x: i32, y: i32, z: i32) -> List<EntityListener> {
+        var out = List<EntityListener>()
+        for i in self.listening_index.around(x, z) {
+            let l = self.listening[i]
+            let (dx, dy, dz) = (i64(mth_floor(l.x)) - i64(x), i64(mth_floor(l.y)) - i64(y), i64(mth_floor(l.z)) - i64(z))
+            if dx * dx + dy * dy + dz * dz <= i64(ENTITY_LISTENER_REACH * ENTITY_LISTENER_REACH) {
+                out.push(l)
+            }
+        }
+        return out
     }
 
     fn entity_heard(mut self, id: i32, heard: own Hearing) {
@@ -41130,19 +41226,27 @@ impl CollisionBlocks for Level {
 
     // `hasChunkAt`, which asks the chunk's holder alone (CAL-525).
     fn loaded_at(self, x: i32, y: i32, z: i32) -> bool {
-        return self.state_here(x, y, z) != none
+        let (cx, cz) = (x >> 4, z >> 4)
+        let k = pack_chunk(cx, cz)
+        // The first two cases of state_here_k always give a state. We don't need its value.
+        if self.terrain == none and self.in_height(y) {
+            if (self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k) or (self.columns.read_ok and self.columns.read_key == k) {
+                return true
+            }
+        }
+        return self.state_here_k(cx, cz, k, x, y, z) != none
     }
 
     // `getChunkNow`, which remembers a full chunk (CAL-525), and hands back what the cache
     // remembered (CAL-873).
     fn now_at(self, x: i32, y: i32, z: i32) -> bool {
-        return self.chunk_now(ChunkPos { x: x >> 4, z: z >> 4 }) and self.state_here(x, y, z) != none
+        return self.chunk_now(ChunkPos { x: x >> 4, z: z >> 4 }) and self.loaded_at(x, y, z)
     }
 
     // `hasFluidAndLoaded`'s `getChunk(x, z, FULL, false)`, which remembers it without a ticket
     // (CAL-525), and hands back what the cache remembered (CAL-873).
     fn peek_loaded(self, cx: i32, cz: i32, y: i32) -> bool {
-        return self.peek_chunk(ChunkPos { x: cx, z: cz }) and self.state_here(cx * 16, y, cz * 16) != none
+        return self.peek_chunk(ChunkPos { x: cx, z: cz }) and self.loaded_at(cx * 16, y, cz * 16)
     }
 
     // `hasFluidAndLoaded`'s look at the chunk's sections from `y0`'s to `y1`'s, those in the

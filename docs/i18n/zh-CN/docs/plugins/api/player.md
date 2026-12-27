@@ -1235,13 +1235,50 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 
 成功时返回 0。
 
+## player_set_suffix
+
+将显示在玩家名字之后的标记文本加入队列，用于聊天发送者姓名和 Tab 列表，位于队伍添加的内容之后。在头顶标签（名字上方独立的一行）中，它紧跟在前缀之后。队伍和已签名的消息保持不变。同一时间只显示一个插件的后缀：设置后会替换其他插件的后缀。它在插件重新加载后仍然保留，在玩家断开连接或插件被禁用时消失。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+| `suffix` | `str` | 最多 256 字节、不含控制字符的标记文本；为空则清除你的后缀。其他插件的后缀会保留。 |
+
+成功时返回 0。
+
+## player_suffix
+
+从玩家快照读取插件给玩家设置的后缀。不包含队伍加在名字之后的内容，也不读取尚未应用的写入。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+
+结果： `bytes`. 以 NBT 文本组件表示的后缀；没有后缀时为空文本组件。
+
 ## players_known
 
 在此服务器上有存档数据的所有人，不论是否在线。它会读取文件名，因此适合有人请求的列表，而不是每个 tick 都调用。第一次来的玩家在保存之前不会出现。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.30 | server | 无 | `core` | 不绑定协议版本 |
+| 514 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1255,7 +1292,7 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.30 | server | 无 | `core` | 不绑定协议版本 |
+| 520 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1274,7 +1311,7 @@ int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.30 | server | `world_write` | `core` | 不绑定协议版本 |
+| 521 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1295,7 +1332,7 @@ int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, cons
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.30 | server | `world_write` | `core` | 不绑定协议版本 |
+| 534 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1314,7 +1351,7 @@ int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slo
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.30 | server | 无 | `core` | 不绑定协议版本 |
+| 535 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1333,7 +1370,7 @@ int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.30 | server | `world_write` | `core` | 不绑定协议版本 |
+| 536 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1353,7 +1390,7 @@ int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.30 | server | 无 | `core` | 不绑定协议版本 |
+| 546 | 1.35 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1371,7 +1408,7 @@ int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.30 | server | `world_write` | `core` | 不绑定协议版本 |
+| 547 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1384,3 +1421,24 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 | `learn` | `bool` | 是否加入。 |
 
 结果： `i32`. 有多少个配方发生了变化。
+
+## player_add
+
+创建一个没有客户端的玩家：和其他玩家一样出现在玩家列表和世界中，离开时会保存。每次都重新开始，除统计信息和进度外不会读取任何已保存的内容。此玩家计入 `max-players`，但服务器满员时仍可加入。插件用 `entity_act` 让此玩家运行刻、移动和点击，并用同一函数让其离开，详见玩家指南。插件停用时以及热重启之前，此玩家也会离开。所有人都会看到此玩家加入，`player_join` 在调用结束后触发。由于没有登录过程，不会检查封禁或白名单。如果有相同 UUID 的玩家在线或某个实体使用了该 UUID，返回 `conflict`；超过 1,000 个时返回 `budget_exceeded`；在大多数事件的处理程序中以及对原生插件返回 `wrong_phase`。原因见 `last_error`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.35 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 玩家进入的世界。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家的 UUID。 |
+| `name` | `str` | 玩家的名称，1 到 16 个字符。 |
+| `with` | `bytes` | NBT 复合标签：`at` 是用三个 double 表示的位置；如有需要，还可包含 float 类型的 `yaw` 和 `pitch`，以及 Mojang 提供的皮肤 `textures` 和 `signature`，以及 `options`，即 `options` 操作所接受内容的复合标签，以及 `address` 和 `port`，即 `get_client` 之后报告的来源地址。 |
+
+结果： [`handle:player`](README.md#handles). 该玩家。

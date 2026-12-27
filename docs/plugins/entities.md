@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.30")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.35")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -249,6 +249,16 @@ These are for players:
 | `completions` | Changes what chat completes for them. | `action`, 0 add, 1 remove and 2 set, and `words`. |
 | `add_pack`, `remove_pack` | Offers a resource pack, or takes one away. | `id`, `url`, `hash`, `required` and `prompt`. Without an `id` all go. |
 
+These are for the players a plugin made with `player_add`, who have [no client](players.md#players-without-a-client). `bad_argument` for any other player. All but `leave` are done when the call has ended, in order with what else it asks of them, so plugins get the events of what comes of it.
+
+| Act | Does | Takes |
+| --- | --- | --- |
+| `tick` | A tick of theirs, which is what a client's connection gives the others: they move, breathe, eat and get hurt. They wait while the chunk they're in isn't loaded. | The keys they hold in it: `forward` and `sideways`, floats from -1 to 1, with left above 0, and `jump`, 0 or 1. |
+| `place` | They are somewhere else in their world, or turned another way, and move on as they did. No event. | `at`, three doubles, `yaw` and `pitch`. What's left out stays. |
+| `options` | What a client would say of itself. The chunks they keep loaded go by `view_distance`, 2 until you set it, and by the server's own. `"client_options"` comes of a change. | `locale`, `view_distance`, `chat_visibility`: `full`, `system` or `hidden`, `chat_colors`, `skin_parts`, a bit for each, `main_hand`: `left` or `right`, `text_filtering`, `server_listing` and `particles`: `all`, `decreased` or `minimal`. What's left out stays. |
+| `click` | A click or a key, as if it came from their client: the same rules and the same events. A client tries both hands on what it points at, and then alone, till one does something. Ask for all of them in that order, and those after the first that does something are left out. | `do`: `use_block`, `use_item`, `use_entity`, `attack`, `punch` for the swing that goes with it, `dig` to start on a block, `stop_digging`, `dug` once it's through, `release` to let go of the item they use, such as a bow, `stop_using`, `swap_hands`, `drop`, `drop_all`, `stab`, or `loaded`, as nothing else counts in their first three seconds without it. `pos` and `face` for a block, `cursor`, the point clicked, from the block's corner or the entity's feet, `entity`, and `hand`, 1 for the other one. |
+| `leave` | They leave and are saved. Nobody is told in chat, though `"player_quit"` has the message. The call no longer finds them, and the event comes in the next tick. | |
+
 And these only change what a player's client shows, until the server next sends the real thing:
 
 | Act | Shows | Takes |
@@ -291,7 +301,7 @@ An act whose name starts with `get_` only looks and answers with what it found, 
 | `get_viewers` | `viewers`, the UUIDs of the players whose clients have it, and `by_default`. | |
 | `get_guards` | `guards`, what each kind of protection would take off some damage. | `type` and `amount`. |
 | `get_sees` | 1, or 0 where a plugin hides something from the player. | `uuid`. |
-| `get_client` | What the server knows of the player's client, such as `brand`, `address`, `input` and `idle_ms`. | |
+| `get_client` | What the server knows of the player's client, such as `brand`, `address`, `input` and `idle_ms`. `loaded` is 1 once it has the world around them. `made` is there, as 1, for a player a plugin made, who has none. | |
 | `get_respawn` | Where the player's bed or anchor would have them respawn: `dimension`, `at`, `yaw` and `pitch`. | |
 | `get_stat`, `get_cooldown` | `count` or `ticks`. | `kind` and `value`, or `group`. |
 
@@ -307,6 +317,7 @@ And of a world, with `world_act`:
 | `get_poi` | The types of the points of interest around, `found`, and where each is, `at`. | `pos`, `of`, a list of type IDs, `radius` in blocks, at most 4096, and `taken`, 0 for those with room left and 1 for those somebody holds. |
 | `get_attributes` | `attributes`, the attributes that entities of a type start with, each with its base. | `of`, the type's ID. |
 | `get_burn` | How many `ticks` an item burns as a fuel, 0 for one that doesn't. A blast furnace or a smoker uses it up faster. | `item`, the item stack. |
+| `get_left` | What an entity was as it went out of the world: what it saved as `data`, its `box`, how high its `eyes` are and for how many `ticks` it was there. Nothing for one that is not kept: the server keeps the last few thousand that a plugin asked about, and only while a plugin that follows Paper runs. | `entity`, the handle it had. |
 | `get_synced_type` | `values`, what clients have of a mob of a type as it's made, as `get_synced` has them. | `of`, the type's ID. |
 | `get_path_type` | What a place is to a mob that walks, `type`: Minecraft's name for it in small letters, such as `walkable`. | `pos`. |
 | `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, left the time before, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
@@ -332,6 +343,8 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Wolves | `interested`, whether it tilts its head. Only to look at: `wet`. |
 | Foxes | `interested`, `pouncing`, `faceplanted` and `defending`. |
 | Cats | `lying` and `head_up`. |
+| Camels, camel husks | `sitting`, 1 to sit down and 0 to stand up, at once. |
+| Wolves, cats, parrots, nautiluses | `tame`, whoever owns it. Without an owner it isn't saved. |
 | Pandas | `sitting`, `on_back`, `rolling` and `sneezing`. `unhappy`, `sneeze` and `eating`, in ticks. Only to look at: `thunder`, whether it's afraid of a storm. |
 | Villagers, wandering traders | `unhappy`, how many ticks it shakes its head. |
 | Allays | `dancing` and `can_duplicate`. `keeps_dancing`, 1 to dance on without a jukebox. `jukebox`, where the one it dances to is, an int array of three. |
@@ -368,6 +381,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Armor stands | `moves`, 0 to keep it where it is. `ticks_itself`, 0 so that nothing happens to it. |
 | Items | `mob_pickup`, 0 to keep mobs from picking it up. |
 | Falling blocks | `expires`, 0 to let it fall for as long as it takes. |
+| Block, item and text displays | `start_interpolation`, the ticks until it starts to move, which are never saved. Only to look at: change it with `start_interpolation` in its data. |
 | Minecarts | `damage`, how far it is from breaking. `max_speed`, in blocks a tick. `slows_empty`, whether it slows down with nobody in it. `in_air` and `derailed`, three doubles its speed is multiplied by each tick in the air and off its rails. |
 | Boats | Only to look at: `status`: 0 on water, 1 under it, 2 under flowing water, 3 on land, 4 in the air. |
 | Fishing hooks | `hooked`, whom it has caught. `wait_ticks`, how long until a fish comes, and `bite_ticks`, until it bites. `least_wait`, `most_wait`, `least_bite` and `most_bite`, what those are drawn from. `least_angle` and `most_angle`, where the fish comes from. `lures`, `sky` and `rain`, 0 to leave out what Lure, a covered sky and rain do to the wait. Only to look at: `hook_state`, 0 flying, 1 hooked, 2 bobbing, and `bites` and `open_water`, and `angler`, the UUID of who cast it. |

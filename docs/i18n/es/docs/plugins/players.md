@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 El plugin solicita `events`, `player_admin` y `world_write` en `plugin.toml`, que se conceden al solicitarlas.
 
-Los cambios se ponen en cola y se aplican en orden cuando el manejador termina. Las lecturas posteriores en la misma llamada ya ven la mayoría de ellos, así que `player_game_mode` devuelve el nuevo modo justo después de `player_set_game_mode`. Las excepciones, como la experiencia, los prefijos y los aspectos, se indican más abajo.
+Los cambios se ponen en cola y se aplican en orden cuando el manejador termina. Las lecturas posteriores en la misma llamada ya ven la mayoría de ellos, así que `player_game_mode` devuelve el nuevo modo justo después de `player_set_game_mode`. Las excepciones, como la experiencia, los prefijos, los sufijos y los aspectos, se indican más abajo.
 
 ## Regiones {#regions}
 
@@ -104,6 +104,30 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 
 Un teletransporte dispara `"player_teleport"` con su `cause`: un comando, una perla de ender, una fruta coral, un portal o un plugin.
 
+## Jugadores sin cliente {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` crea un jugador con el que nadie juega, para un plugin con `whole_world` y `world_write`. `with` es un compound NBT: `at`, su lugar como tres doubles, y si los tiene `yaw`, `pitch`, `textures` y `signature` de la skin, `options`, un compound con lo que recibe la acción de ese nombre, y `address` y `port`, de donde `get_client` dirá después que viene.
+
+Es un jugador como cualquier otro: está en la lista y en el mundo, los mobs van a por él, y cuenta para dormir y para `max-players`, aunque un servidor lleno tiene sitio para él. Los chunks a su alrededor siguen cargados. No hay inicio de sesión, así que no se consulta ningún bloqueo ni la lista blanca, y empieza de cero cada vez, sin nada guardado salvo sus estadísticas y sus progresos. Un jugador real puede tener el mismo nombre. Entonces `player_by_name` y los comandos encuentran al que llegó primero.
+
+Todos lo ven entrar. `"player_join"` llega cuando termina la llamada. Para distinguirlos de los demás, busca `made` en lo que responde la [consulta](entities.md#looks) `get_client`.
+
+Tu plugin les da sus ticks, como mucho uno por tick. Si no, se quedan quietos, también en el aire:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+En ese tick caen, nadan y reciben empujones. Con `forward` caminan. `click` les hace usar, golpear y cavar, `options` fija lo que un cliente diría de sí mismo, como su distancia de visión, y `leave` hace que se vayan. La [guía de entidades](entities.md#acts) dice lo que recibe cada una. No reciben daño por caída a menos que tu plugin se lo haga, y nunca disparan `"player_move"` ni `"player_slot_change"`, porque esos vienen de un cliente.
+
+Se van cuando tu plugin se desactiva o se recarga, y antes de un reinicio en caliente. Puede haber 1000 a la vez.
 
 ## Bloqueos de jugadores {#player-bans}
 
@@ -158,14 +182,59 @@ Funcionan en una región o en la instancia global, con cualquier jugador conecta
 | `player_set_prefix(player, prefix)` | Muestra marcado antes del nombre del jugador en el chat, en la lista de jugadores y en una etiqueta sobre su cabeza, hasta que se borra con `""`. No cambia los equipos ni el chat firmado. Requiere `virtual`. | `bad_argument` por encima de 256 bytes. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | Lo mismo para un prefijo temporal como `[AFK]`, que se guarda aparte del prefijo base. La capa más nueva va antes que las anteriores y el prefijo base. Actualizar una capa conserva su posición, y `""` borra solo la de este plugin. Las capas se quitan cuando el jugador se desconecta o el plugin se descarga o se recarga. Requiere `virtual`. | `bad_argument` por encima de 256 bytes. `stale_handle`. |
 | `player_prefix(player)` | El prefijo que los plugins dan al jugador, capas incluidas, como componente de texto NBT. No incluye los equipos ni los cambios que siguen en cola. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Muestra marcado detrás del nombre del jugador en el chat y en la lista de jugadores, después de lo que añade su equipo. La etiqueta sobre la cabeza es una línea propia encima del nombre, así que ahí va después del prefijo. No cambia los equipos ni el chat firmado. Se muestra el sufijo de un solo plugin a la vez: el último que pone uno reemplaza el de otro plugin, y `""` solo quita el de este plugin. Requiere `virtual`. | `bad_argument` si pasa de 256 bytes o tiene un carácter de control, como un salto de línea. `stale_handle`. |
+| `player_suffix(player)` | El sufijo que los plugins dieron al jugador, como componente de texto NBT. No incluye los equipos ni los cambios que siguen en cola. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Da al jugador un nivel de operador de 0 a 4 hasta que se borra, se desconecta o el plugin se descarga. `ops.json` no cambia. Requiere `session_op`. | `bad_argument` fuera de 0 a 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Quita el nivel de operador del plugin y vuelve al guardado del jugador. Requiere `session_op`. | `stale_handle`. |
 
 `session_op` se concede cuando el manifiesto la pide, salvo que el operador la deniegue. Con `require-trusted-plugins=true` necesita un `grant` en `plugins/capabilities.toml`, incluso para un plugin que está en `trusted-plugins`. Consulta [capacidades](capabilities-and-budgets.md#capabilities).
 
+Un prefijo y un sufijo duran hasta que se quitan, el jugador se va o el plugin se desactiva, y se conservan al recargar el plugin. Un reinicio en caliente también los quita, y `"player_join"` no se dispara después de uno. Así que pon ambos cuando un jugador entra, en `"hot_restart_adopt"` y cada vez que cambie su rango. Poner lo que ya está no envía nada.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
+
 ## El marcador, las listas y los ajustes {#the-scoreboard-the-lists-and-the-settings}
 
-Necesitan un manifiesto con la API 1.21. Lo que cambian se cambia cuando termina la llamada, y las lecturas no lo tienen hasta entonces. Los cambios son para la instancia global, y `access_read` y `server_settings` funcionan también en una región.
+Necesitan un manifiesto con la API 1.35. Lo que cambian se cambia cuando termina la llamada, y las lecturas no lo tienen hasta entonces. Los cambios son para la instancia global, y `access_read` y `server_settings` funcionan también en una región.
 
 | Llamada | Qué hace | Errores posibles |
 | --- | --- | --- |

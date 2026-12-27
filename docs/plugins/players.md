@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 The plugin requests `events`, `player_admin` and `world_write` in `plugin.toml`, which are granted on request.
 
-Changes are queued and applied in order when the handler returns. Later reads in the same call already see most of them, so `player_game_mode` returns the new mode right after `player_set_game_mode`. The exceptions, such as experience, prefixes and skins, are noted below.
+Changes are queued and applied in order when the handler returns. Later reads in the same call already see most of them, so `player_game_mode` returns the new mode right after `player_set_game_mode`. The exceptions, such as experience, prefixes, suffixes and skins, are noted below.
 
 ## Regions
 
@@ -104,6 +104,30 @@ A handle for a player who is offline but has been seen before works only with `p
 
 A teleport fires `"player_teleport"` with its `cause`: a command, an ender pearl, a chorus fruit, a portal or a plugin.
 
+## Players without a client
+
+`player_add(world, uuid, name, with)` makes a player nobody plays, for a plugin with `whole_world` and `world_write`. `with` is an NBT compound: `at`, their place as three doubles, and where they have them `yaw`, `pitch`, the skin's `textures` and `signature`, `options`, a compound of what the act of that name takes, and `address` and `port`, which `get_client` then says they come from.
+
+They're a player like any other: in the list, in the world, a target for mobs, counted for sleeping and for `max-players`, though a full server has room for them. The chunks around them stay loaded. There's no login, so no ban or allowlist is asked, and they start anew each time, with nothing that was saved but their statistics and advancements. A real player can have the same name. `player_by_name` and commands then find the one who came first.
+
+Everyone sees them join. `"player_join"` comes once the call is over. To tell them from the others, look for `made` in what the `get_client` [look](entities.md#looks) answers.
+
+Your plugin gives them their ticks, at most once a tick, as otherwise they stand still, also in the air:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+They fall, swim and are pushed in that tick. With `forward` in it they walk. `click` has them use, hit and dig, `options` sets what a client would say of itself, such as its view distance, and `leave` has them go. The [entities guide](entities.md#acts) lists what each takes. They take no damage from a fall unless your plugin deals it, and they never fire `"player_move"` or `"player_slot_change"`, as those come from a client.
+
+They leave when your plugin is turned off or reloaded, and before a hot restart. There can be 1,000 at a time.
 
 ## Player bans
 
@@ -158,14 +182,59 @@ These work in a region or the global instance, on any online player.
 | `player_set_prefix(player, prefix)` | Shows markup before the player's name in chat, in the tab list and in a label above their head, until cleared with `""`. It changes neither teams nor signed chat. Needs `virtual`. | `bad_argument` over 256 bytes. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | The same for a temporary prefix such as `[AFK]`, kept apart from the base prefix. The newest layer goes before older ones and the base prefix. Updating a layer keeps its place, and `""` clears only this plugin's. Layers go when the player disconnects or the plugin unloads or reloads. Needs `virtual`. | `bad_argument` over 256 bytes. `stale_handle`. |
 | `player_prefix(player)` | The prefix plugins give the player, layers included, as an NBT text component. Teams and changes still queued aren't in it. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Shows markup after the player's name in chat and in the tab list, after what their team adds. The label above the head is a line of its own over the name, so there it follows the prefix. It changes neither teams nor signed chat. One plugin's suffix shows at a time: the last to set one replaces another plugin's, and `""` clears only this plugin's. Needs `virtual`. | `bad_argument` over 256 bytes, or with a control character such as a line break. `stale_handle`. |
+| `player_suffix(player)` | The suffix plugins gave the player, as an NBT text component. Teams and changes still queued aren't in it. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Gives the player an operator level from 0 to 4 until it's cleared, they disconnect or the plugin unloads. `ops.json` isn't changed. Needs `session_op`. | `bad_argument` outside 0 to 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Removes the plugin's operator level, back to the player's saved one. Needs `session_op`. | `stale_handle`. |
 
 `session_op` is granted when the manifest asks for it, unless the operator denies it. With `require-trusted-plugins=true` it needs a `grant` in `plugins/capabilities.toml`, even for a plugin in `trusted-plugins`. See [capabilities](capabilities-and-budgets.md#capabilities).
 
+A prefix and a suffix last until they're cleared, the player leaves or the plugin is disabled, and stay over a reload of the plugin. A hot restart ends them too, and `"player_join"` doesn't fire after one. So set both when a player joins, on `"hot_restart_adopt"` and whenever their rank changes. Setting what's already there sends nothing.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
+
 ## The scoreboard, the lists and the settings
 
-These need an API 1.21 manifest. What they change is changed once the call returns, and the reads don't have it before then. The changes are for the global instance, and `access_read` and `server_settings` work in a region too.
+These need an API 1.35 manifest. What they change is changed once the call returns, and the reads don't have it before then. The changes are for the global instance, and `access_read` and `server_settings` work in a region too.
 
 | Call | Does | Fails with |
 | --- | --- | --- |

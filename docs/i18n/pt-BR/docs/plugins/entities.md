@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.30")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.35")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -249,6 +249,16 @@ Estas são para jogadores:
 | `completions` | Muda o que o chat completa para ele. | `action`, 0 adicionar, 1 remover e 2 definir, e `words`. |
 | `add_pack`, `remove_pack` | Oferece um pacote de recursos ou remove um. | `id`, `url`, `hash`, `required` e `prompt`. Sem `id`, todos saem. |
 
+Estas são para os jogadores que um plugin criou com `player_add`, que [não têm cliente](players.md#players-without-a-client). `bad_argument` para qualquer outro jogador. Todas, menos `leave`, são feitas quando a chamada termina, na ordem com o que mais ela pede a eles, então os plugins recebem os eventos do que acontece.
+
+| Ação | Faz | Recebe |
+| --- | --- | --- |
+| `tick` | Um tick do jogador, o que a conexão de um cliente dá aos outros: ele se move, respira, come e sofre dano. Ele espera enquanto o chunk em que está não estiver carregado. | As teclas que ele segura: `forward` e `sideways`, floats de -1 a 1, com a esquerda acima de 0, e `jump`, 0 ou 1. |
+| `place` | O jogador está em outro lugar do seu mundo, ou virado para outro lado, e continua se movendo como antes. Sem evento. | `at`, três doubles, `yaw` e `pitch`. O que fica de fora não muda. |
+| `options` | O que um cliente diria de si mesmo. Os chunks que ele mantém carregados dependem de `view_distance`, 2 até você definir outro valor, e da distância do servidor. Uma mudança dispara `"client_options"`. | `locale`, `view_distance`, `chat_visibility`: `full`, `system` ou `hidden`, `chat_colors`, `skin_parts`, um bit para cada, `main_hand`: `left` ou `right`, `text_filtering`, `server_listing` e `particles`: `all`, `decreased` ou `minimal`. O que fica de fora não muda. |
+| `click` | Um clique ou uma tecla, como se viesse do cliente dele: as mesmas regras e os mesmos eventos. Um cliente tenta as duas mãos no que está apontando, e depois sem alvo, até que uma faça algo. Peça todas nessa ordem, e as que vêm depois da primeira que faz algo são deixadas de fora. | `do`: `use_block`, `use_item`, `use_entity`, `attack`, `punch` para o gesto que acompanha, `dig` para começar em um bloco, `stop_digging`, `dug` quando ele quebra, `release` para soltar o item em uso, como um arco, `stop_using`, `swap_hands`, `drop`, `drop_all`, `stab`, ou `loaded`, já que sem ele nada mais conta nos três primeiros segundos. `pos` e `face` para um bloco, `cursor`, o ponto clicado, a partir do canto do bloco ou dos pés da entidade, `entity`, e `hand`, 1 para a outra mão. |
+| `leave` | O jogador sai e é salvo. Nada é dito no chat, embora `"player_quit"` tenha a mensagem. A chamada não o encontra mais, e o evento vem no próximo tick. | |
+
 E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar de novo o que é real:
 
 | Ação | O que mostra | O que aceita |
@@ -291,7 +301,7 @@ Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou,
 | `get_viewers` | `viewers`, os UUIDs dos jogadores cujos clientes a têm, e `by_default`. | |
 | `get_guards` | `guards`, o que cada tipo de proteção tiraria de um dano. | `type` e `amount`. |
 | `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |
-| `get_client` | O que o servidor sabe do cliente do jogador, como `brand`, `address`, `input` e `idle_ms`. | |
+| `get_client` | O que o servidor sabe do cliente do jogador, como `brand`, `address`, `input` e `idle_ms`. `loaded` é 1 quando ele já tem o mundo ao redor. `made` está lá, como 1, para um jogador criado por um plugin, que não tem cliente. | |
 | `get_respawn` | Onde a cama ou a âncora fariam o jogador renascer: `dimension`, `at`, `yaw` e `pitch`. | |
 | `get_stat`, `get_cooldown` | `count` ou `ticks`. | `kind` e `value`, ou `group`. |
 
@@ -307,6 +317,7 @@ E de um mundo, com `world_act`:
 | `get_poi` | Os tipos dos pontos de interesse em volta, `found`, e onde está cada um, `at`. | `pos`, `of`, uma lista de IDs de tipos, `radius` em blocos, no máximo 4096, e `taken`, 0 para os que têm lugar e 1 para os que alguém ocupa. |
 | `get_attributes` | `attributes`, os atributos com que as entidades de um tipo começam, cada um com a sua base. | `of`, o ID do tipo. |
 | `get_burn` | Quantos `ticks` um item queima como combustível, 0 se não queima. Um alto-forno ou um defumador o gasta mais rápido. | `item`, o item. |
+| `get_left` | O que uma entidade era ao sair do mundo: o que salvava em `data`, sua `box`, a altura dos `eyes` e por quantos `ticks` esteve lá. Nada para uma que não foi guardada: o servidor guarda os últimos milhares sobre os quais um plugin perguntou, e só enquanto roda um plugin que segue o Paper. | `entity`, o identificador que ela tinha. |
 | `get_synced_type` | `values`, o que os clientes têm de um mob de um tipo assim que é criado, como em `get_synced`. | `of`, o ID do tipo. |
 | `get_path_type` | O que um lugar é para um mob que anda, `type`: o nome que o Minecraft lhe dá em minúsculas, como `walkable`. | `pos`. |
 | `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, saiu da vez anterior, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
@@ -332,6 +343,8 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Lobos | `interested`, se inclina a cabeça. Só para ler: `wet`. |
 | Raposas | `interested`, `pouncing`, `faceplanted` e `defending`. |
 | Gatos | `lying` e `head_up`. |
+| Camelos, camelos husk | `sitting`, 1 para sentar e 0 para levantar, na hora. |
+| Lobos, gatos, papagaios, náutilos | `tame`, seja quem for o dono. Sem dono, não é salvo. |
 | Pandas | `sitting`, `on_back`, `rolling` e `sneezing`. `unhappy`, `sneeze` e `eating`, em ticks. Só para ler: `thunder`, se tem medo de uma tempestade. |
 | Aldeões, vendedores ambulantes | `unhappy`, por quantos ticks balança a cabeça. |
 | Allays | `dancing` e `can_duplicate`. `keeps_dancing`, 1 para continuar dançando sem jukebox. `jukebox`, onde está a jukebox com a qual dança, um array de int de três. |
@@ -368,6 +381,7 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Suportes de armaduras | `moves`, 0 para mantê-lo onde está. `ticks_itself`, 0 para que nada aconteça com ele. |
 | Itens | `mob_pickup`, 0 para que mobs não o peguem. |
 | Blocos caindo | `expires`, 0 para que caia pelo tempo que for preciso. |
+| Displays de bloco, item e texto | `start_interpolation`, os ticks até começar a se mover, que nunca são salvos. Somente leitura: mude com `start_interpolation` nos dados. |
 | Carrinhos de mina | `damage`, quão perto está de quebrar. `max_speed`, em blocos por tick. `slows_empty`, se freia quando não leva ninguém. `in_air` e `derailed`, três double pelos quais a velocidade é multiplicada a cada tick no ar e fora dos trilhos. |
 | Barcos | Só para ler: `status`: 0 na água, 1 debaixo dela, 2 debaixo de água corrente, 3 em terra, 4 no ar. |
 | Anzóis | `hooked`, quem ele fisgou. `wait_ticks`, quanto falta para vir um peixe, e `bite_ticks`, para ele morder. `least_wait`, `most_wait`, `least_bite` e `most_bite`, de onde esses são sorteados. `least_angle` e `most_angle`, de onde o peixe vem. `lures`, `sky` e `rain`, 0 para não contar o que Isca, um céu coberto e a chuva fazem com a espera. Só para ler: `hook_state`, 0 voando, 1 fisgado, 2 boiando, e `bites` e `open_water` e `angler`, o UUID de quem o lançou. |

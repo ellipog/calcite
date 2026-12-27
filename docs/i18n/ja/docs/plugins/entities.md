@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.30")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.35")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -249,6 +249,16 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `completions` | チャットの補完候補を変更します。 | `action`（0 追加、1 削除、2 設定）と `words`。 |
 | `add_pack`、`remove_pack` | リソースパックを勧めるか、取り除きます。 | `id`、`url`、`hash`、`required`、`prompt`。`id` がなければすべて取り除きます。 |
 
+次のものは、プラグインが `player_add` で作った、[クライアントのない](players.md#players-without-a-client)プレイヤーのためのものです。ほかのプレイヤーには `bad_argument` を返します。`leave` 以外は呼び出しが終わるときに、その呼び出しがプレイヤーに求めたほかのことと同じ順番で行われるので、その結果のイベントがプラグインに届きます。
+
+| アクション | 動作 | 受け取るもの |
+| --- | --- | --- |
+| `tick` | プレイヤーの 1 ティック。ほかのプレイヤーにはクライアントの接続が与えるもので、動き、息をし、食べ、ダメージを受けます。いるチャンクが読み込まれていない間は待ちます。 | 押しているキー：`forward` と `sideways`（-1 から 1 の float、左は 0 より上）、`jump`（0 または 1）。 |
+| `place` | プレイヤーはワールド内の別の場所に移るか、別の方を向き、それまでの動きを続けます。イベントはありません。 | `at`（3 つの double）、`yaw`、`pitch`。省いたものは変わりません。 |
+| `options` | クライアントが自分について伝える内容。読み込んだままにするチャンクは `view_distance`（設定するまで 2）とサーバーの値で決まります。変わると `"client_options"` が発火します。 | `locale`、`view_distance`、`chat_visibility`（`full`、`system`、`hidden`）、`chat_colors`、`skin_parts`（部位ごとに 1 ビット）、`main_hand`（`left` または `right`）、`text_filtering`、`server_listing`、`particles`（`all`、`decreased`、`minimal`）。省いたものは変わりません。 |
+| `click` | プレイヤーのクライアントから来たのと同じクリックやキー。規則もイベントも同じです。クライアントは指しているものに両手を順に試し、次に対象なしで試し、どれかが何かをするまで続けます。すべてをその順番で求めてください。最初に何かをしたものより後のものは省かれます。 | `do`：`use_block`、`use_item`、`use_entity`、`attack`、それに伴う腕の振りの `punch`、ブロックを掘り始める `dig`、`stop_digging`、掘り終えたときの `dug`、弓など使用中のアイテムを放す `release`、`stop_using`、`swap_hands`、`drop`、`drop_all`、`stab`、または `loaded`。最初の 3 秒間は `loaded` がないとほかのものは効きません。ブロックには `pos` と `face`、クリックした点の `cursor`（ブロックの角またはエンティティの足元から）、`entity`、もう一方の手なら 1 の `hand`。 |
+| `leave` | プレイヤーは退出し、保存されます。チャットには何も出ませんが、`"player_quit"` にはメッセージがあります。その呼び出しからはもう見つからず、イベントは次のティックに届きます。 | |
+
 次のものはプレイヤーのクライアントの表示だけを変えます。サーバーが次に本来の内容を送るまで続きます：
 
 | アクション | 見せるもの | 受け取るもの |
@@ -291,7 +301,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_viewers` | クライアントがそれを持っているプレイヤーの UUID `viewers` と、`by_default`。 | |
 | `get_guards` | あるダメージを各種の防御がどれだけ減らすかを示す `guards`。 | `type` と `amount`。 |
 | `get_sees` | 1。プラグインがプレイヤーから隠しているものは 0。 | `uuid`。 |
-| `get_client` | `brand`、`address`、`input`、`idle_ms` など、プレイヤーのクライアントについてサーバーが知っていること。 | |
+| `get_client` | `brand`、`address`、`input`、`idle_ms` など、プレイヤーのクライアントについてサーバーが知っていること。周りのワールドが届くと `loaded` が 1 になります。プラグインが作った、クライアントのないプレイヤーには `made` が 1 として入ります。 | |
 | `get_respawn` | プレイヤーのベッドやアンカーでリスポーンする場所。`dimension`、`at`、`yaw`、`pitch`。 | |
 | `get_stat`、`get_cooldown` | `count` または `ticks`。 | `kind` と `value`、または `group`。 |
 
@@ -307,6 +317,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周りの目標地点の種類 `found` と、それぞれの場所 `at`。 | `pos`、種類の ID のリスト `of`、ブロック単位で最大 4096 の `radius`、空きのあるものなら 0、だれかが使っているものなら 1 の `taken`。 |
 | `get_attributes` | ある種類のエンティティが最初に持つ属性の `attributes`。それぞれの基本値つき。 | 種類の ID の `of`。 |
 | `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
+| `get_left` | ワールドから消えたときのエンティティの状態。保存されていた `data`、`box`、目の高さ `eyes`、存在していた `ticks`。残っていないものは空です。サーバーが残すのは、プラグインが問い合わせたもののうち最近の数千件で、Paper に従うプラグインが動いている間だけです。 | 持っていたハンドルの `entity`。 |
 | `get_synced_type` | ある種類のモブが作られた時点でクライアントが持つ値 `values`。形は `get_synced` と同じです。 | 種類の ID の `of`。 |
 | `get_path_type` | 歩くモブにとってその場所が何かを表す `type`。`walkable` のような、Minecraft での名前の小文字です。 | `pos`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、前回退出した時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
@@ -332,6 +343,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | オオカミ | `interested` は首をかしげているかどうか。読み取り専用は `wet`。 |
 | キツネ | `interested`、`pouncing`、`faceplanted`、`defending`。 |
 | ネコ | `lying` と `head_up`。 |
+| ラクダ、ラクダのハスク | `sitting`。1 ですぐに座り、0 ですぐに立ちます。 |
+| オオカミ、ネコ、オウム、オウムガイ | 飼い主が誰でも `tame`。飼い主がいないと保存されません。 |
 | パンダ | `sitting`、`on_back`、`rolling`、`sneezing`。ティック数の `unhappy`、`sneeze`、`eating`。読み取り専用は、嵐におびえているかどうかの `thunder`。 |
 | 村人、行商人 | `unhappy` は首を振るティック数。 |
 | アレイ | `dancing` と `can_duplicate`。`keeps_dancing` を 1 にすると、ジュークボックスがなくても踊り続けます。`jukebox` は、合わせて踊っているジュークボックスの場所で、3 つの int の配列。 |
@@ -368,6 +381,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 防具立て | `moves` を 0 にするとその場にとどまります。`ticks_itself` を 0 にすると何も起こりません。 |
 | アイテム | `mob_pickup` を 0 にするとモブに拾われません。 |
 | 落下中のブロック | `expires` を 0 にすると、時間の制限なく落ち続けます。 |
+| ブロック、アイテム、テキストのディスプレイ | `start_interpolation` は動き始めるまでの tick 数で、保存されません。読み取り専用です。変えるにはデータの `start_interpolation` を使います。 |
 | トロッコ | `damage` は壊れるまでの進み具合。`max_speed` は 1 ティックあたりのブロック数。`slows_empty` は誰も乗っていないときに減速するかどうか。`in_air` と `derailed` は、空中とレールの外で毎ティック速度に掛けられる 3 つの double。 |
 | ボート | 読み取り専用は `status`: 0 水上、1 水中、2 流れる水の中、3 陸上、4 空中。 |
 | 釣り針 | `hooked` は掛かった相手。`wait_ticks` は魚が来るまで、`bite_ticks` は食いつくまでの時間。`least_wait`、`most_wait`、`least_bite`、`most_bite` はそれらを決める範囲。`least_angle` と `most_angle` は魚が来る方向。`lures`、`sky`、`rain` を 0 にすると、入れ食い、空が覆われていること、雨が待ち時間に影響しません。読み取り専用は、0 飛行中、1 掛かった、2 浮いているの `hook_state` と、`bites`、`open_water`、投げた人の UUID の `angler`。 |

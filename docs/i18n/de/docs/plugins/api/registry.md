@@ -1,0 +1,333 @@
+---
+title: Eigene Registrys
+description: Eigene Blöcke, Gegenstände, Rezepte und andere Einträge hinzufügen, bevor die Welt geladen wird.
+---
+
+# Eigene Registrys
+
+Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
+
+Eigene Registry-Einträge werden beim Laden des Plugins vor dem Laden der Welt ausschließlich angehängt.
+
+## registry_register
+
+Fügt vor dem Laden der Welt einen Registry-Eintrag hinzu. Einträge werden nur angehängt und unter ihrer ID mit Namensraum gespeichert. So bleiben sie in der Welt auch bei Plugin-Updates erhalten.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 97 | 1.0 | global, nur in der Ladephase | `registries` | `custom_registries` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | Die Registry. |
+| `name` | `str` | Die ID des Eintrags im Namensraum des Plugins. |
+| `definition` | `bytes` | Der Eintrag als NBT-Compound gemäß dem Datenpaketformat der Registry oder der Referenzdokumentation. Bei Blöcken und Entitäten kann `display` auf die ID eines Gegenstandsmodells aus dem bereitgestellten Ressourcenpaket des Plugins verweisen. Entitäten benötigen zusätzlich `template`. |
+
+Ergebnis: [`handle:registry_entry`](README.md#handles). Der Eintrag.
+
+## block_states_register
+
+Legt die Eigenschaften eines benutzerdefinierten Blocks fest. Aus ihnen ergeben sich die fortlaufenden IDs der Blockzustände. Für jeden Zustand werden Formen, Licht und Geräusche festgelegt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 98 | 1.0 | global, nur in der Ladephase | `registries` | `custom_registries` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uint8_t* properties_ptr, size_t properties_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `block` | [`handle:registry_entry`](README.md#handles) | Der benutzerdefinierte Block. |
+| `properties` | `bytes` | Ein NBT-Compound mit Eigenschaften und Einstellungen je Zustand. |
+
+Ergebnis: `u32`. Die erste Zustands-ID des Blocks. Die weiteren IDs folgen der Reihenfolge eines Stellenwertsystems mit gemischten Basen.
+
+## recipe_register
+
+Registriert beim Laden ein Rezept. Verwende das Präfix `minecraft:` mit `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` oder `smithing_trim`. Datenpakete haben Vorrang. Änderungen erfordern einen Serverneustart. Zulässig sind 256 Rezepte pro Plugin und 1024 insgesamt. Setze bei formgebundenen, formlosen und Transmutationsrezepten `player_only` auf true, um automatisches Herstellen und das Mischen von Farbstoffen zu überspringen. Prüfe die Spielerberechtigungen in `craft_item`. Der Standardwert ist false. Gib für eine Rüstungsverzierung ein benanntes Muster unter `pattern` statt `result` an. Der Server überspringt Rezepte mit fehlenden Mustern.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 233 | 1.6 | global, nur in der Ladephase | `registries` | `custom_registries` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Rezept-ID im Namensraum dieses Plugins, höchstens 256 Bytes. |
+| `definition` | `str` | JSON im Datenpaketformat mit bis zu 8192 Bytes. Ergebnisse und Zutaten im Herstellungsraster können eingebaute Gegenstände oder bereits von diesem Plugin registrierte Gegenstände auf Vanilla-Basis sein. Im Raster prüft `{item, components}` jede aufgeführte Komponente vollständig, einschließlich der Standardwerte des Gegenstands. Diese Rezepte erscheinen nicht im Rezeptbuch. Ergebnisse und Rasterprüfungen unterstützen Namen, Beschreibungen, Gegenstandsmodelle, benutzerdefinierte Modelldaten, `minecraft:potion_contents` und `minecraft:potion_duration_scale` (Float, 0–64). Ein Trank kann eine eingebaute Basis mit bis zu 32 eigenen Effekten kombinieren (1–1000000 Ticks, Verstärker 0–255). Stationen akzeptieren als Eingaben Vanilla-IDs oder nicht leere ID-Listen. Koch- und Steinsägerezepte verwenden jeweils ein `ingredient`. Kochen erfordert `cookingtime` (1–32767 Ticks). Der optionale Wert `experience` liegt zwischen 0 und 32767 und muss für Lagerfeuer 0 sein. Braurezepte verwenden die Objekte `input` und `reagent` mit `item` und einem optionalen Filter `potion_contents.potions` für Basistränke. Jede passende Flasche ergibt einen Gegenstand gemäß `output`. Schmiederezepte erfordern `base`, akzeptieren optional `template` und `addition` und ergeben einen Gegenstand gemäß `result`. Transmutationen verwenden getrennte Vanilla-IDs oder Listen für `input` und `material`. Sie übertragen den Komponenten-Patch der Eingabe ohne Überschreibungen auf einen anderen Vanilla-Gegenstand unter `result`. `material_count` legt die Anzahl der Slots auf 1 bis 8 fest (Standard 1). Beim Brauen lässt sich auch `potion_contents.effects` mit `contains`, `count` und `size` filtern. Jede Prüfung ordnet Effekt-IDs optionale Bereiche für `duration` und `amplifier` sowie Wahrheitswerte für `ambient` und `visible` zu. Jede Liste und jede Prüfung akzeptiert 1 bis 32 Einträge. Sind `potions` und `effects` angegeben, müssen beide passen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## advancement_list
+
+Alle vorhandenen Fortschritte, auch solche, die nur Rezepte geben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.35 | server | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Eine NBT-Liste mit der ID jedes Fortschritts, in der Reihenfolge des Servers.
+
+## advancement_read
+
+Was ein Fortschritt ist: wie er angezeigt wird, wo er in seinem Baum steht und was er verlangt. `not_found`, wenn es keinen mit dieser ID gibt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.35 | server | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `id` | `str` | Seine ID. Ohne Angabe gilt der Namensraum `minecraft`. |
+
+Ergebnis: `bytes`. Ein NBT-Compound: `id`, `name`, wie der Chat ihn zeigt, `criteria`, eine Liste ihrer Namen, `requirements`, eine Liste von Listen davon, von denen je eines genügt, `parent`, falls vorhanden, `root` und `children` als IDs. Ein sichtbarer Fortschritt hat außerdem `display` mit `title`, `description`, `icon`, `frame` (`task`, `goal` oder `challenge`), `background`, falls vorhanden, `toast`, `announce`, `hidden`, `x` und `y`.
+
+## recipe_add
+
+Fügt im laufenden Betrieb ein Rezept hinzu. Es bleibt bis zu `/reload`, einem Neustart oder `recipe_remove`. `conflict`, wenn es eines mit dieser ID gibt, und `bad_argument`, wenn es kein Rezept ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Die ID des Rezepts, in einem beliebigen Namensraum. |
+| `recipe` | `bytes` | Ein NBT-Compound mit den Feldern eines Rezepts aus einem Datenpaket. Das Ergebnis ist ein ganzer Gegenstandsstapel mit beliebigen Komponenten. Eine Zutat kann ein Compound mit `calcite:exact` sein, einer Liste von Gegenstandsstapeln, um nur diese anzunehmen. Das Ergebnis eines Schmiederezepts übernimmt auch die Komponenten seiner Basis, außer `calcite:copies` ist false. |
+
+Gibt bei Erfolg 0 zurück.
+
+## recipe_remove
+
+Nimmt ein Rezept bis zu `/reload` oder einem Neustart weg, auch das eines Datenpakets. `not_found`, wenn es das Rezept nicht gibt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Die ID des Rezepts. |
+
+Gibt bei Erfolg 0 zurück.
+
+## recipe_reset
+
+Stellt die Rezepte so wieder her, wie die Datenpakete sie haben, oder nimmt alle weg.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `empty` | `bool` | Ob alle Rezepte weggenommen werden. |
+
+Gibt bei Erfolg 0 zurück.
+
+## recipe_names
+
+Die ID jedes Rezepts, in der Reihenfolge, in der der Server sie abgleicht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.35 | server | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Eine NBT-Liste von Strings.
+
+## recipe_read
+
+Ein Rezept, wie `recipe_add` es annimmt. `not_found`, wenn es das Rezept nicht gibt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.35 | server | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Die ID des Rezepts. |
+
+Ergebnis: `bytes`. Ein NBT-Compound mit den Feldern des Rezepts.
+
+## recipe_match
+
+Was ein Herstellungsraster ergäbe, ohne es herzustellen. Es gelten die Rezepte vom Beginn des Aufrufs. `not_found`, wenn es nichts ergibt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.35 | server | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `width` | `i32` | Die Breite des Rasters, 1 bis 3. |
+| `height` | `i32` | Die Höhe des Rasters, 1 bis 3. |
+| `items` | `bytes` | Ein NBT-Compound mit den Gegenstandsstapeln nach Slot, ab 0 Zeile für Zeile gezählt. Lass leere Slots weg. |
+
+Ergebnis: `bytes`. Ein NBT-Compound mit `recipe`, der ID, `result`, dem hergestellten Gegenstandsstapel, und `remaining`, den im Raster verbleibenden Stapeln nach Slot, etwa leeren Eimern.
+
+## advancement_load
+
+Fügt im laufenden Betrieb einen Fortschritt hinzu. Der Rest des Aufrufs kann ihn lesen und vergeben. Clients erfahren davon am Ende des Ticks, mit Einblendung, wenn er bis dahin vergeben ist. `keep` legt fest, ob die Welt ihn behält, wie bei Paper in ihrem Datenpaket `bukkit`. Wird er nicht behalten, gibt es ihn bis zu `/reload` oder einem Neustart. Liefert `conflict`, wenn es die ID schon gibt, und `bad_argument`, wenn es kein Fortschritt ist oder die ID mit `keep` kein Dateiname sein kann.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `id` | `str` | Seine ID. Ohne Angabe gilt der Namensraum `minecraft`. |
+| `json` | `str` | Der Fortschritt, wie er in der Datei eines Datenpakets steht. |
+| `keep` | `bool` | Ob die Welt ihn behält. |
+
+Gibt bei Erfolg 0 zurück.
+
+## advancement_remove
+
+Entfernt einen Fortschritt aus dem, was die Welt für `advancement_load` behält. Wie bei Paper bleibt er bis zu `/reload` oder einem Neustart und kann bis dahin noch vergeben werden.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `id` | `str` | Seine ID. Ohne Angabe gilt der Namensraum `minecraft`. |
+
+Ergebnis: `bool`. Ob die Welt ihn behalten hatte.
+
+## brew_mix_add
+
+Fügt im laufenden Betrieb eine Mischung für Braustände hinzu. Sie verbraucht eine Zutat und macht aus jeder angenommenen Flasche das Ergebnis. Mischungen gehen Rezepten vor, die zuletzt hinzugefügte zuerst. Sie stehen nicht in der Rezeptliste, aber `recipe_read` und `recipe_remove` nehmen ihre IDs an. Sie bleibt bis zu einem Neustart, `brew_mix_remove` oder dem Neuladen der Plugins. `conflict`, wenn es eine Mischung oder ein Rezept mit ihrer ID gibt, und `bad_argument`, wenn es keine Mischung ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 700 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Die ID der Mischung, in einem beliebigen Namensraum. |
+| `mix` | `bytes` | Ein NBT-Compound mit `input`, dem Inhalt der Flaschenslots, `ingredient` und `result`, einem ganzen Gegenstandsstapel mit beliebigen Komponenten. Die ersten beiden sind eine Zutat wie bei `recipe_add` oder `calcite:asks`, um zu jedem Stapel per `brew_mix` gefragt zu werden. Die Slots lassen Gegenstandstypen zu, nicht Stapel. Nenne bei `calcite:asks` also in `input_items` und `ingredient_items`, welche, jeweils ebenfalls als Zutat. Ohne das zweite braut eine Mischung nie, es sei denn, ein anderes Rezept nimmt den Gegenstand der Zutat an. |
+
+Gibt bei Erfolg 0 zurück.
+
+## brew_mix_remove
+
+Entfernt eine Mischung wieder. `not_found`, wenn es keine solche gibt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 701 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Die ID der zu entfernenden Mischung. |
+
+Gibt bei Erfolg 0 zurück.
+
+## brew_mix_reset
+
+Entfernt alle von Plugins hinzugefügten Mischungen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 702 | 1.35 | server | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+Gibt bei Erfolg 0 zurück.
+
+## data_pack_file
+
+Legt eine Datei in ein eigenes Datenpaket des Plugins, das nach den Paketen der Welt und dem Ordner `data` des Plugins geladen wird. Es kann jedes Register und jeden Tag in jedem Namensraum ergänzen und ändern, was das Spiel hat. Das Paket entsteht bei jedem Laden des Plugins neu. Gib also jedes Mal alle Dateien an. Im laufenden Betrieb lässt sich das Plugin nur neu laden, wenn es dieselben Dateien angibt. `bad_argument` bei falschem Pfad oder JSON, mit dem Grund in `last_error`. `denied` ohne die Berechtigung `console` für alles, was Befehle ausführen kann: `function`, `structure`, `worldgen`, `trial_spawner` und die Tags von Funktionen. Lässt sich das Paket beim Serverstart nicht lesen, deaktiviert der Server das Plugin und startet ohne es.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.35 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `path` | `str` | Der Pfad der Datei im Paket, etwa `data/my_plugin/enchantment/zap.json`. Vor `data` kann der Ordner eines Overlays stehen, und auch `pack.mcmeta` ist eine Datei. |
+| `contents` | `bytes` | Der Inhalt der Datei, höchstens 16 MiB. |
+
+Gibt bei Erfolg 0 zurück.
+
+## data_pack_read
+
+Liest vor dem Laden der Welt die JSON-Dateien in einem Ordner der geladenen Datenpakete: des Pakets von Minecraft, der Pakete der Welt und der Pakete zuvor geladener Plugins. Was dieses Plugin angibt, ist noch nicht dabei. `bad_argument`, wenn es kein Ordner ist, den ein Paket haben kann.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.35 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `folder` | `str` | Der Ordner in jedem Namensraum, etwa `tags/item` oder `enchantment`. Unterordner zählen mit. |
+
+Ergebnis: `bytes`. Ein NBT-Compound mit einer Liste für die ID jeder Datei: die Datei, wie jedes Paket sie hat, als Byte-Array, die des untersten Pakets zuerst.

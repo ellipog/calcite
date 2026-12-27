@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.30")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.35")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -249,6 +249,16 @@ Disse er for spillere:
 | `completions` | Endrer hva chatten foreslår for spilleren. | `action`, 0 legg til, 1 fjern og 2 sett, og `words`. |
 | `add_pack`, `remove_pack` | Tilbyr en ressurspakke eller tar en bort. | `id`, `url`, `hash`, `required` og `prompt`. Uten `id` fjernes alle. |
 
+Disse er for spillere en plugin har laget med `player_add`, og som [ikke har noen klient](players.md#players-without-a-client). `bad_argument` for alle andre spillere. Alle unntatt `leave` utføres når kallet er over, i samme rekkefølge som det andre kallet ber om for spilleren, så plugins får hendelsene for det som skjer.
+
+| Handling | Hva den gjør | Hva den tar |
+| --- | --- | --- |
+| `tick` | En tick for spilleren, det tilkoblingen til en klient gir de andre: spilleren beveger seg, puster, spiser og tar skade. Spilleren venter mens chunken hen er i, ikke er lastet. | Tastene som holdes nede: `forward` og `sideways`, flyttall fra -1 til 1, der venstre er over 0, og `jump`, 0 eller 1. |
+| `place` | Spilleren er et annet sted i verdenen sin, eller snudd en annen vei, og beveger seg videre som før. Ingen hendelse. | `at`, tre doubles, `yaw` og `pitch`. Det du utelater, blir som det er. |
+| `options` | Det en klient ville sagt om seg selv. Chunkene spilleren holder lastet, følger `view_distance`, som er 2 til du setter den, og serverens egen. En endring utløser `"client_options"`. | `locale`, `view_distance`, `chat_visibility`: `full`, `system` eller `hidden`, `chat_colors`, `skin_parts`, en bit for hver, `main_hand`: `left` eller `right`, `text_filtering`, `server_listing` og `particles`: `all`, `decreased` eller `minimal`. Det du utelater, blir som det er. |
+| `click` | Et klikk eller en tast, som om det kom fra klienten til spilleren: samme regler og samme hendelser. En klient prøver begge hendene på det den peker på, og så uten mål, til noe skjer. Be om alle i den rekkefølgen, så hoppes de som kommer etter den første som gjør noe, over. | `do`: `use_block`, `use_item`, `use_entity`, `attack`, `punch` for svingen som hører til, `dig` for å begynne på en blokk, `stop_digging`, `dug` når den er gjennom, `release` for å slippe gjenstanden som brukes, for eksempel en bue, `stop_using`, `swap_hands`, `drop`, `drop_all`, `stab`, eller `loaded`, siden ingenting annet teller de første tre sekundene uten den. `pos` og `face` for en blokk, `cursor`, punktet som klikkes, regnet fra hjørnet av blokken eller føttene til entiteten, `entity`, og `hand`, 1 for den andre hånden. |
+| `leave` | Spilleren går og lagres. Ingenting sies i chatten, men `"player_quit"` har meldingen. Kallet finner ikke spilleren lenger, og hendelsen kommer i neste tick. | |
+
 Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender det som er riktig:
 
 | Handling | Hva den viser | Hva den tar |
@@ -291,7 +301,7 @@ En handling som begynner med `get_`, ser bare etter og svarer med det den fant, 
 | `get_viewers` | `viewers`, UUID-ene til spillerne som har den i klienten, og `by_default`. | |
 | `get_guards` | `guards`, hva hver type beskyttelse ville tatt av for en skade. | `type` og `amount`. |
 | `get_sees` | 1, eller 0 der en plugin skjuler noe for spilleren. | `uuid`. |
-| `get_client` | Det serveren vet om klienten til spilleren, for eksempel `brand`, `address`, `input` og `idle_ms`. | |
+| `get_client` | Det serveren vet om klienten til spilleren, for eksempel `brand`, `address`, `input` og `idle_ms`. `loaded` er 1 når den har verdenen rundt spilleren. `made` finnes, som 1, for en spiller en plugin har laget, og som ikke har noen klient. | |
 | `get_respawn` | Hvor sengen eller ankeret til spilleren ville latt spilleren respawne: `dimension`, `at`, `yaw` og `pitch`. | |
 | `get_stat`, `get_cooldown` | `count` eller `ticks`. | `kind` og `value`, eller `group`. |
 
@@ -307,6 +317,7 @@ Og for en verden, med `world_act`:
 | `get_poi` | Typene til interessepunktene rundt, `found`, og hvor hvert av dem er, `at`. | `pos`, `of`, en liste med type-ID-er, `radius` i blokker, høyst 4096, og `taken`, 0 for dem med ledig plass og 1 for dem noen holder. |
 | `get_attributes` | `attributes`, attributtene entiteter av en type starter med, hver med grunnverdien sin. | `of`, typens ID. |
 | `get_burn` | Hvor mange `ticks` en gjenstand brenner som brensel, 0 for en som ikke brenner. En masovn eller en røykovn bruker den opp raskere. | `item`, gjenstanden. |
+| `get_left` | Hva en entitet var da den forsvant fra verdenen: det den lagret som `data`, `box`, hvor høyt `eyes` sitter, og hvor mange `ticks` den var der. Ingenting for en som ikke er tatt vare på: serveren tar vare på de siste få tusen som en plugin har spurt om, og bare mens en plugin som følger Paper kjører. | `entity`, håndtaket den hadde. |
 | `get_synced_type` | `values`, det klientene har av en mob av en type idet den lages, slik `get_synced` har dem. | `of`, typens ID. |
 | `get_path_type` | Hva et sted er for en mob som går, `type`: navnet Minecraft har på det, med små bokstaver, som `walkable`. | `pos`. |
 | `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, gikk forrige gang, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
@@ -332,6 +343,8 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Ulver | `interested`, om den legger hodet på skakke. Bare til å lese: `wet`. |
 | Rever | `interested`, `pouncing`, `faceplanted` og `defending`. |
 | Katter | `lying` og `head_up`. |
+| Kameler, kamelhusker | `sitting`, 1 for å sette seg og 0 for å reise seg, med en gang. |
+| Ulver, katter, papegøyer, nautiluser | `tame`, uansett hvem som eier den. Uten eier lagres det ikke. |
 | Pandaer | `sitting`, `on_back`, `rolling` og `sneezing`. `unhappy`, `sneeze` og `eating`, i tick. Bare til å lese: `thunder`, om den er redd for et uvær. |
 | Landsbyboere, omreisende handelsfolk | `unhappy`, hvor mange tick den rister på hodet. |
 | Allayer | `dancing` og `can_duplicate`. `keeps_dancing`, 1 for å danse videre uten platespiller. `jukebox`, hvor platespilleren den danser til står, en int-array på tre. |
@@ -368,6 +381,7 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Rustningsstativer | `moves`, 0 for å holde det der det er. `ticks_itself`, 0 for at ingenting skal skje med det. |
 | Gjenstander | `mob_pickup`, 0 for å hindre mobs i å plukke den opp. |
 | Fallende blokker | `expires`, 0 for å la den falle så lenge det tar. |
+| Blokk-, gjenstands- og tekstvisninger | `start_interpolation`, antall tick til den begynner å bevege seg, som aldri lagres. Kan bare leses: endre det med `start_interpolation` i dataene. |
 | Gruvevogner | `damage`, hvor nær den er å gå i stykker. `max_speed`, i blokker per tick. `slows_empty`, om den bremser når ingen sitter i den. `in_air` og `derailed`, tre doubler som farten ganges med hvert tick i lufta og utenfor skinnene. |
 | Båter | Bare til å lese: `status`: 0 på vann, 1 under vann, 2 under rennende vann, 3 på land, 4 i lufta. |
 | Fiskekroker | `hooked`, hvem den har fanget. `wait_ticks`, hvor lenge til det kommer en fisk, og `bite_ticks`, til den biter. `least_wait`, `most_wait`, `least_bite` og `most_bite`, det disse trekkes fra. `least_angle` og `most_angle`, hvor fisken kommer fra. `lures`, `sky` og `rain`, 0 for å se bort fra det Lokk, en dekket himmel og regn gjør med ventetiden. Bare til å lese: `hook_state`, 0 flyr, 1 fanget, 2 dupper, og `bites` og `open_water` og `angler`, UUID-en til den som kastet den ut. |

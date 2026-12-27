@@ -495,7 +495,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_edit
 
-Pone en cola una edición de cualquier número de bloques, biomas y entidades en cualquier parte de un mundo. Empieza en el tick siguiente, cambia los bloques en el orden dado, como máximo `rate` por tick, carga los chunks que necesita al llegar a ellos y sigue aunque el plugin se descargue. Los bloques sustituidos no sueltan nada, contengan lo que contengan. Un bloque que no es el esperado, o que rechaza la caja de otro plugin, se deja como está y cuenta como conflicto. Su avance y las filas que la deshacen se leen con `world_edit_read`. En los cambios del servidor aparecen el plugin y `actor` como causa. Una edición en curso cuando el servidor se detiene no se termina después, y una cuyas filas para deshacer ya no caben se detiene ahí. Devuelve `budget_exceeded` con 64 MiB de ediciones y filas para deshacer de este plugin retenidos en el mundo, y `bad_argument` para filas mal formadas, un estado de bloque desconocido o una altura fuera del mundo.
+Pone en cola una edición de cualquier número de bloques, biomas y entidades en cualquier parte de un mundo. Empieza en el tick siguiente, cambia los bloques en el orden dado, como máximo `rate` por tick, carga los chunks que necesita al llegar a ellos y sigue aunque el plugin se descargue. Los bloques sustituidos no sueltan nada, contengan lo que contengan. Un bloque que no es el esperado, o que rechaza la caja de otro plugin, se deja como está y cuenta como conflicto. Su avance y las filas que la deshacen se leen con `world_edit_read`. En los cambios del servidor aparecen el plugin y `actor` como causa. Una edición en curso cuando el servidor se detiene no se termina después, y una cuyas filas para deshacer ya no caben se detiene ahí. Activa el bit 30 de `flags` para poder deshacer cualquiera de las dos hasta donde llegó. Una edición con ese bit también se detiene si se desactiva su plugin. Si se guardan filas para deshacer y no se puede escribir el NBT de una entidad de bloque, el bloque queda intacto y se cuenta un fallo. Solo con el bit 30 se omite también el bloque o la entidad y se cuenta un fallo si la fila para deshacer y la cabecera de página de 64 bytes superarían 1 MiB. Devuelve `budget_exceeded` con 64 MiB de ediciones y filas para deshacer de este plugin retenidos en el mundo, y `bad_argument` para filas mal formadas, un estado de bloque desconocido o una altura fuera del mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,17 +508,17 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
-| `flags` | `u32` | Indicadores `BLOCK_UPDATE_*` para cada bloque, como en `block_set`. Con el bit 31 no se guardan filas para deshacer. |
+| `flags` | `u32` | Indicadores `BLOCK_UPDATE_*` para cada bloque, como en `block_set`. Con el bit 31 no se guardan filas para deshacer. El bit 30, desde la API 1.31, permite que `world_edit_read` las dé mientras la edición está en curso, y no puede ir con el bit 31. Un servidor anterior lo rechaza con `bad_argument`. |
 | `rate` | `i32` | El máximo de bloques que cambiar por tick, de 1 a 65.536. Las ediciones de un mundo comparten 65.536. |
 | `actor_most` | `i64` | La mitad más significativa del UUID del jugador para quien se hace, o 0. |
 | `actor_least` | `i64` | La mitad menos significativa, o 0. |
-| `rows` | `bytes` | Los bloques, en little-endian: x, y, z `i32`, el estado `u32` que se espera allí o 0xFFFFFFFF para cualquiera, el estado `u32` que poner y luego la longitud `i32` de los datos de su entidad de bloque y esos datos como compuesto NBT. Una longitud negativa indica otro tipo de fila: -1 pone una línea de bloques, cuyo número `i32` hacia el este va a continuación; -2 pone un bioma, cuyo ID de registro es el estado, en tantas celdas de 4 por 4 por 4 hacia arriba como indica el `i32` siguiente; -3 añade una entidad, seguida de la longitud `i32` de su NBT y el propio NBT; y -4 quita una entidad y todo lo que la monta salvo jugadores, seguida de su UUID en dos `i64`. |
+| `rows` | `bytes` | Los bloques, en little-endian: x, y, z `i32`, el estado `u32` que se espera allí o 0xFFFFFFFF para cualquiera, el estado `u32` que poner y luego la longitud `i32` de los datos de su entidad de bloque y esos datos como compuesto NBT. Una longitud negativa indica otro tipo de fila: -1 pone una línea de bloques, cuyo número `i32` hacia el este va a continuación; -2 pone un bioma, cuyo ID de registro es el estado, en tantas celdas de 4 por 4 por 4 hacia arriba como indica el `i32` siguiente; -3 añade una entidad, seguida de la longitud `i32` de su NBT y el propio NBT; y -4 quita una entidad y todo lo que la monta salvo jugadores, seguida de su UUID en dos `i64`. -6 pone una caja: 12 y después tres tamaños `i32`, hacia el este, hacia arriba y hacia el sur, de 268.435.456 bloques en total como máximo. Va chunk por chunk y, en cada uno, hacia el este, hacia el sur y luego hacia arriba. -7 nombra un conjunto de estados y -8 una mezcla de ellos, para las filas que van detrás en esta llamada: un número de 0 a 63 como x, 0 como y y z, la longitud `i32` del resto y después de 1 a 4.096 pares de `u32`. Los de un conjunto son el primer y el último estado de cada intervalo; su estado esperado es 0 para esos o 1 para todos menos esos, y su estado, 0. Los de una mezcla son un estado y cuánto pesa, 1 como mínimo y 2.147.483.647 en total, y su estado esperado y su estado son la mitad baja y la mitad alta de una semilla. Un bloque, una línea o una caja lleva entonces 0xC0000000 más el número de un conjunto como estado esperado, o más el de una mezcla como estado que poner, pero no con los datos de una entidad de bloque. Un bloque que un conjunto deja fuera se recorre y no es un conflicto. Una mezcla elige solo por el lugar del bloque y la semilla, igual en todas las versiones. Nombrar uno cuenta para `rate` tantos bloques como pares tiene. Desde la API 1.33, -9 pone ranuras del contenedor que hay ahí y deja las demás y el bloque, aunque una estantería tallada, un tocadiscos y un atril muestran entonces en su estado lo que contienen: 0 como estado que poner, la longitud `i32` del resto y, para cada una de entre 1 y 256 ranuras, ninguna repetida, su número `i32`, la longitud `i32` de la pila que se espera en ella o -1 para cualquiera, la longitud `i32` de la pila que poner ahí, y ambas como compuestos NBT sin ranura, tal como las da `world_changes_read`, o vacías si no hay nada. La ranura -1 es lo que la entidad de bloque guarda además de objetos, como el texto de un cartel o el disco de un tocadiscos. Cada ranura cuenta como un bloque. Una tabla de botín en la ranura -1 falla, porque el botín ocuparía el lugar de todo lo que tiene el contenedor. Una ranura que no contiene lo esperado es un conflicto, como lo son todas si ahí no hay una entidad de bloque o el botín aún no se ha generado, y una que no conservaría la pila falla. Una pila no es un objeto creado ni perdido, así que ningún evento pregunta por ella. -5 coloca las filas que van detrás, hasta el siguiente -5: 0 como longitud, y como estado esperado un `BlockMirror` y como estado un `BlockRotation`. Se reflejan, luego se giran alrededor del bloque en 0, 0, 0 y luego se desplazan según su x, y y z. Eso vale también para los estados de los bloques y para las entidades, y una entidad boca abajo sigue de pie, salvo los marcos y los cuadros. Los biomas van a la celda donde cae la esquina de la suya. Un estado esperado se compara tal como se dio, y -4 no cambia. Una fila así puede ir además de 1 MiB. Un servidor anterior rechaza con `bad_argument` una edición que tenga cualquiera de estas. |
 
 Resultado: `i64`. El número de la edición.
 
 ## world_edit_read
 
-Indica cuánto ha avanzado una edición de este plugin y, cuando termina, da las filas que la deshacen, empezando por el último bloque cambiado. Pasa esas filas a `world_edit` para deshacerla; cada una espera el bloque que dejó la edición, así que lo cambiado después se queda. Una edición terminada se conserva 12.000 ticks. Devuelve `not_found` para cualquier otra edición y en el tick en que se pone en cola. Para una copia de `world_copy` da lo copiado.
+Indica cuánto ha avanzado una edición de este plugin y, cuando termina, da las filas que la deshacen, empezando por el último bloque cambiado. Pasa esas filas a `world_edit` para deshacerla; cada una espera el bloque que dejó la edición, así que lo cambiado después se queda. Una edición puesta en cola con el bit 30 de sus `flags`, o una copia con 4 en sus `kinds`, da sus filas también mientras está en curso, en el orden en que las hizo, así que lo que la deshace son esas filas de la última a la primera. Una fila no cambia nunca una vez que se puede leer, y las de un tick se pueden leer desde la fase de paquetes de ese tick. Leer una edición así desde un número mayor que 0 dice que este plugin ya tiene las filas anteriores, que el servidor olvida si la llamada tiene éxito y que dejan de contar para los 64 MiB. Leer desde antes de la primera fila que aún se conserva no da filas, solo el número desde el que seguir. Mientras el servidor está en pausa sin jugadores, una edición así espera, porque no se llama a ningún plugin. Una edición terminada se conserva 12.000 ticks. Devuelve `not_found` para cualquier otra edición y en el tick en que se pone en cola. Para una copia de `world_copy` da lo copiado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -532,10 +532,10 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
 | `edit` | `i64` | El número de la edición. |
-| `from` | `i64` | Cuántas filas para deshacer saltar, tomado de la última página, o 0. |
-| `most` | `i32` | El máximo de filas para deshacer que leer, de 0 a 65.536. Una página ocupa como máximo 1 MiB, o una sola fila mayor. |
+| `from` | `i64` | Cuántas filas saltar, tomado de la última página, o 0. |
+| `most` | `i32` | El máximo de filas para deshacer que leer, de 0 a 65.536. Una página ocupa como máximo 1 MiB. Solo las ediciones y copias que se leen al terminar pueden devolver una fila mayor por separado. |
 
-Resultado: `bytes`. En little-endian: el estado `i32` (0 en espera, 1 en curso, 2 terminada, 3 detenida), 4 bytes a cero y, como `i64`, los bloques recorridos, el total, los cambiados, los conflictos, los fallidos, cuántas filas saltar la próxima vez y cuántas hay en total. Siguen las filas para deshacer, tal como las recibe `world_edit`.
+Resultado: `bytes`. En little-endian: el estado `i32` (0 en espera, 1 en curso, 2 terminada, 3 detenida), el número `u32` de conflictos que rechazó la caja de otro plugin, que se detiene en su máximo y vale 0 en los bytes 4 a 7 salvo que la edición active el bit 30 (API 1.31 o posterior), y, como `i64`, los bloques recorridos, el total, los cambiados, los conflictos, los fallidos, cuántas filas saltar la próxima vez y cuántas hay en total, contando las olvidadas. Siguen las filas para deshacer, tal como las recibe `world_edit`.
 
 ## world_edit_end
 
@@ -558,7 +558,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_copy
 
-Pone en cola la copia de una caja de cualquier parte de un mundo en filas que acepta `world_edit`. Empieza en el tick siguiente, lee como máximo `rate` bloques por tick y carga los chunks necesarios al llegar a ellos, uno tras otro. Síguela con `world_edit_read`, que da las filas cuando termina, empezando por lo primero copiado, y olvídala con `world_edit_end`. No incluye lo que cambie detrás de ella mientras avanza. Suma el mismo desplazamiento a la posición de cada fila para pegarlas en otro sitio. Una copia que ocuparía más de 64 MiB junto con las ediciones de este plugin se detiene ahí. Devuelve `budget_exceeded` para más de 268.435.456 bloques o si no queda sitio, y `bad_argument` para una caja con las esquinas invertidas o fuera del mundo.
+Pone en cola la copia de una caja de cualquier parte de un mundo en filas que acepta `world_edit`. Empieza en el tick siguiente, lee como máximo `rate` bloques por tick y carga los chunks necesarios al llegar a ellos, uno tras otro. Síguela con `world_edit_read`, que da las filas cuando termina, empezando por lo primero copiado, y olvídala con `world_edit_end`. No incluye lo que cambie detrás de ella mientras avanza. Para pegarlas en otro sitio, suma el mismo desplazamiento a la posición de cada fila o, desde la API 1.34, pon delante una fila -5, que también puede reflejarlas y girarlas. Una copia que ocuparía más de 64 MiB junto con las ediciones de este plugin se detiene ahí, así que lee una mayor mientras está en curso, con 4 en `kinds`. Con 4 en `kinds`, la copia se detiene antes de una fila que con la cabecera de página de 64 bytes superaría 1 MiB. Devuelve `budget_exceeded` para más de 268.435.456 bloques o si no queda sitio, y `bad_argument` para una caja con las esquinas invertidas o fuera del mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | La caja, con ambas esquinas dentro. |
-| `kinds` | `u32` | Qué copiar además de los bloques y los datos de entidades de bloque: 1 para biomas, 2 para entidades salvo jugadores. |
+| `kinds` | `u32` | Qué copiar además de los bloques y los datos de entidades de bloque: 1 para biomas, 2 para entidades salvo jugadores. Suma 4, desde la API 1.31, para leer las filas mientras está en curso, como explica `world_edit_read`. Un servidor anterior lo rechaza con `bad_argument`. |
 | `rate` | `i32` | El máximo de bloques que leer por tick, de 1 a 65.536. Las ediciones y copias de un mundo comparten 65.536. |
 
 Resultado: `i64`. El número de la copia, como el de una edición.
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
-| `particle` | `bytes` | Un compuesto NBT binario sin nombre: `type` y las opciones del tipo, como en `/particle`. Desde 1.30 también `speeds`, tres números de coma flotante para los ejes en lugar de `speed`, y `randomization`, que es `default`, `alternative` o `alternative_with_speed`. |
+| `particle` | `bytes` | Un compuesto NBT binario sin nombre: `type` y las opciones del tipo, como en `/particle`. Desde 1.35 también `speeds`, tres números de coma flotante para los ejes en lugar de `speed`, y `randomization`, que es `default`, `alternative` o `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | El centro. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | La dispersión a lo largo de cada eje. |
 | `count` | `i32` | La cantidad de partículas. Con 0, una sola partícula que se mueve en la dirección de `spread` a la velocidad `speed`. |
@@ -726,7 +726,7 @@ Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.30 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 585 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -745,7 +745,7 @@ Cambia algo de un mundo cargado en la barrera del tick, tras una llamada correct
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.30 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 586 | 1.35 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -764,7 +764,7 @@ Lo que una feature, como un árbol, colocaría en un lugar, sin colocarlo. Sale 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.30 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 587 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -785,7 +785,7 @@ Lee una parte de cómo está un chunk ahora mismo, sin cargarlo. `state` tiene `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.30 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 588 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -806,7 +806,7 @@ Los bloques, los biomas o la luz de todo un chunk cargado en una sola llamada. D
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.30 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 589 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -827,7 +827,7 @@ Abre un mundo mientras la llamada espera, y lo crea si no hay ninguno con ese no
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.30 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 591 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -846,7 +846,7 @@ Cierra un mundo que abrió un plugin mientras la llamada espera. Con `whole_worl
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.30 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 592 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -865,7 +865,7 @@ El siguiente chunk que espera a este plugin, de un mundo que abrió con `made`. 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.30 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 593 | 1.35 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -879,7 +879,7 @@ Da a un chunk de `terrain_next` sus bloques y biomas, y deja que siga su generac
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.30 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 594 | 1.35 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -900,7 +900,7 @@ Lo que da una tabla de botín, sacado de un azar del plugin, sin ponerlo en ning
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.30 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 595 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -919,7 +919,7 @@ Lee una plantilla de estructura como la tiene su archivo: una de los paquetes de
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.30 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 596 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +937,7 @@ Lo que una plantilla de estructura colocaría en un lugar, sin colocarlo. Los ch
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.30 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 597 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +956,7 @@ Lee una parte de un mapa. `view` tiene el centro, `x` y `z`, `scale`, de 0 a 4, 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.30 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 598 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +975,7 @@ Hace un mapa o cambia uno, al momento. Devuelve `not_found` para un mapa que no 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.30 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 599 | 1.35 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Lo que una estructura hecha en un lugar colocaría en un chunk, sin colocarlo. E
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.30 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 624 | 1.35 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1015,7 +1015,7 @@ Una pieza de un mundo que guardó una versión anterior de Minecraft, tal como l
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.30 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 625 | 1.35 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1035,7 +1035,7 @@ Carga varios chunks antes de volver, igual que `chunk_load` carga uno, y genera 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.30 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 626 | 1.35 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1054,7 +1054,7 @@ Mueve la carpeta de un mundo que no está abierto a la carpeta de datos del plug
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.30 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 665 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1073,7 +1073,7 @@ Elimina la carpeta de un mundo que no está abierto, mientras la llamada espera.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.30 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 682 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1091,7 +1091,7 @@ Copia la carpeta de un mundo con un nombre nuevo, mientras la llamada espera. Se
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.30 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 683 | 1.35 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

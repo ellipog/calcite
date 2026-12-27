@@ -274,7 +274,7 @@ Result: `u32`. The runtime block-state ID.
 
 ## blocks_transform
 
-Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
+Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement, which has no upside down. Turned over, a state swaps top and bottom, floor and ceiling, and up and down where the block has both, and others stay as they are. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | The reflection to apply first. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | The turn after reflection. |
 
-Result: `bytes`. The same layout for `blocks_write`, starting at the new minimum corner. A quarter turn swaps X and Z lengths. Y stays the same.
+Result: `bytes`. The same layout for `blocks_write`, starting at the new minimum corner. A quarter turn swaps X and Z lengths. The Y length stays the same.
 
 ## break_blocks_as_player
 
@@ -360,7 +360,7 @@ The biome, the light, the redstone signals and the climate of a block, and wheth
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.30 | region, server, live | none | `core` | version-resilient |
+| 582 | 1.35 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Does something to a block as the game does it, when the step that made the call 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.30 | region, server, live | `world_write` | `core` | version-resilient |
+| 583 | 1.35 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ What a block would drop if it were broken, without breaking it. What's left to c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.30 | region, server, live | none | `core` | version-resilient |
+| 584 | 1.35 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ The outline of a block state, as a player who looks at it sees it. `block_facts`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.30 | server | none | `core` | version-resilient |
+| 590 | 1.35 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Does what setting the block that's there with `flags` would do, without setting 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.30 | region, server, live | `world_write` | `core` | version-resilient |
+| 623 | 1.35 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
