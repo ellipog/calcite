@@ -386,6 +386,8 @@ Metoda `Edit.set_slot`, dostępna od wersji 1.33 API, ustawia jeden slot pojemni
 - Otwarte menu pokazuje nowy stos w tym samym ticku. Gracz, który wcześniej zabrał stos, zachowuje go, a edycja napotyka wtedy konflikt, więc nic się nie powiela.
 - Wiersze potrzebne do cofnięcia takiej edycji odczytujesz i dodajesz do kolejki tak jak przy każdej innej.
 
+Aby sprawdzić zmiany przed ich cofnięciem, wywołaj `row.slots()` dla każdego wiersza z `rows_in`. Każdy `SlotEdit` podaje numer slotu, stos do przywrócenia i oczekiwaną zawartość. Slot `-1` zawiera pozostałe dane encji bloku. Pusty `stack` opróżnia slot. W polu `expect` wartość `none` dopuszcza dowolną zawartość, a `some([])` wymaga pustego slotu. Wiersze innych typów zwracają pustą listę.
+
 Polecenie `/guard_chests` włącza rejestrowanie, a `/give_back` cofa późniejsze przeniesienia. Slot, który zmienił się kilka razy, jest ustawiany tylko raz, ponieważ części dużej edycji działają równolegle.
 
 ```calx

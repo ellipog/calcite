@@ -324,6 +324,36 @@ impl BiomeBits {
         return u32.wrap(self.data[cell] >>> shift) & self.mask
     }
 
+    // Check a loaded section without expanding its 4,096 indices. A full palette
+    // needs just the length check already made by BitStorage.from_longs.
+    fn first_invalid(self, count: usize) -> (usize, u32)? {
+        if count > usize(self.mask) {
+            return none
+        }
+        let width = self.bits()
+        let ones = (u64.MAX >> (64 % width)) / u64(self.mask)
+        let half = 1u64 << (width - 1)
+        let high = ones * half
+        // Add to the low bits of each index so reaching the limit sets its high
+        // bit. Clearing that bit first keeps carries inside each index. For a
+        // limit in the upper half, the original high bit must also have been set.
+        let upper = u64(count) > half
+        let bias = ones * ((if upper { half * 2 } else { half }) - u64(count))
+        for i in 0usize..self.data.len() {
+            let word = u64.wrap(self.data[i])
+            let sum = (word & ~high) + bias
+            let bad = (if upper { word & sum } else { word | sum }) & high
+            if bad != 0 {
+                let at = i * usize(self.per_long) + usize.wrap(bad.trailing_zeros()) / usize(self.width)
+                // Unused slots at the end of the last word may hold anything.
+                if at < BIOME_ENTRIES {
+                    return some((at, self.get(at)))
+                }
+            }
+        }
+        return none
+    }
+
     fn set(mut self, i: usize, v: u32) {
         if self.width == 0u8 {
             return
@@ -837,20 +867,12 @@ impl MultiBiomes {
             err(_) => fail String("invalid biome storage length"),
         }
         let storage = BiomeBits.of_longs(config.memory, storage_chk.into_longs())
-        let vals = storage.values()
-        if config.global {
-            for i in 0usize..BIOME_ENTRIES {
-                if vals[i] >= registry {
-                    fail "global biome id {vals[i]} out of range at {i}"
-                }
+        let limit = if config.global { usize(registry) } else { palette.entries.len() }
+        if let (i, v) = storage.first_invalid(limit) {
+            if config.global {
+                fail "global biome id {v} out of range at {i}"
             }
-        } else {
-            let count = palette.entries.len()
-            for i in 0usize..BIOME_ENTRIES {
-                if usize(vals[i]) >= count {
-                    fail "biome palette index {vals[i]} out of range at {i}"
-                }
-            }
+            fail "biome palette index {v} out of range at {i}"
         }
         return MultiBiomes {
             registry: registry,
@@ -966,13 +988,11 @@ impl MultiBiomes {
         }
         let data = p.data.take() else fail Error.MissingData
         let stored = try BitStorage.from_longs(config.stored, BIOME_ENTRIES, data)
-        let values = stored.values()
-        for i in 0usize..BIOME_ENTRIES {
-            if usize(values[i]) >= count {
-                fail Error.Index { at: i, index: values[i] }
-            }
-        }
         if not config.global {
+            let storage = BiomeBits.of_longs(config.memory, stored.into_longs())
+            if let (i, v) = storage.first_invalid(count) {
+                fail Error.Index { at: i, index: v }
+            }
             var palette = BiomePalette.new(config.memory)
             for v in p.palette {
                 _ = palette.add(v)
@@ -982,13 +1002,16 @@ impl MultiBiomes {
                 global_bits: u8.wrap(global_bits),
                 global: false,
                 palette: palette,
-                storage: BiomeBits.of_longs(config.memory, stored.into_longs()),
+                storage: storage,
             }
         }
-        var mapped = List<u32>()
-        mapped.reserve(BIOME_ENTRIES)
+        var mapped = stored.values()
         for i in 0usize..BIOME_ENTRIES {
-            mapped.push(p.palette[usize(values[i])])
+            let index = mapped[i]
+            if usize(index) >= count {
+                fail Error.Index { at: i, index: index }
+            }
+            mapped[i] = p.palette[usize(index)]
         }
         let storage = BiomeBits.of_longs(config.memory, packed_longs(config.memory, mapped))
         return MultiBiomes {
