@@ -189,6 +189,7 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `item_make(item, count, components)` | Tworzy stos zawierający `count` sztuk przedmiotu wskazanego przez wpis rejestru `item`. W parametrze `components` przekaż tag złożony ze zmianami komponentów danych w takim samym formacie jak w polu `components` stosu. Znak `!` przed identyfikatorem usuwa dany komponent. Jeśli nie ma zmian, przekaż pusty ciąg bajtów. Funkcja zwraca stos w formacie NBT akceptowanym przez `inventory_set`. Sprawdza go tak samo jak standardowy Minecraft sprawdza stos utworzony na podstawie argumentu polecenia. Każdy komponent musi być zgodny ze swoim kodekiem, a liczba sztuk musi mieścić się w zakresie od 1 do maksymalnego rozmiaru stosu danego przedmiotu. | `bad_handle`, jeśli wpis nie wskazuje przedmiotu. `bad_argument`, jeśli podano powietrze, liczbę sztuk spoza zakresu od 1 do maksymalnego rozmiaru stosu, nieistniejący typ komponentu, wartość odrzucaną przez kodek lub komponent wtyczki, który jest wysyłany, ale nigdy nie jest zapisywany. Ten sam błąd występuje, gdy `custom_data` ustawia `"calcite:item"`, stos zajmuje ponad 2 MiB w formacie NBT lub `components` nie jest tagiem złożonym. `bad_layout`, jeśli `components` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne, np. w `on_load`. |
 | `item_component(stack, component)` | Na podstawie wpisu typu komponentu w rejestrze zwraca jeden komponent danych stosu w formacie NBT. Zwraca wartość ze stosu, a jeśli jej nie ma, domyślną wartość przedmiotu. Jeśli brakuje obu wartości lub stos jest pusty, zwraca pusty ciąg bajtów. | `bad_handle`, jeśli wpis nie wskazuje typu komponentu. `bad_argument`, jeśli z danych nie można odczytać stosu. `bad_layout`, jeśli `stack` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne. |
+| `item_parse(text)` | Przedmiot zapisany tak jak w poleceniu, np. `minecraft:stick[max_stack_size=5]`, jako złożony tag NBT: `item`, czyli stos z jedną sztuką, i `read`, czyli liczba zajętych jednostek UTF-16 tekstu. To, co następuje po przedmiocie, nie jest odczytywane. Dla tekstu, który nie jest przedmiotem, tylko `error`, czyli opis błędu po angielsku. | `bad_argument` dla zbyt długiego tekstu. `wrong_phase`, zanim świat ma swoje rejestry. |
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -205,7 +206,7 @@ Wtyczka może otworzyć ekran pojemnika niepowiązanego z żadnym blokiem i uży
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Otwiera ekran po pomyślnym zakończeniu wywołania. Zwraca ekwipunek, który możesz wypełnić za pomocą `inventory_set` jeszcze w tym samym wywołaniu. Parametr `menu` przyjmuje wartości od `minecraft:generic_9x1` do `minecraft:generic_9x6` (od 9 do 54 slotów), `minecraft:anvil` (3) lub `minecraft:hopper` (5). Parametr `title` to komponent tekstowy. | `unsupported` dla innego menu. `bad_handle`, jeśli uchwyt nie wskazuje menu. `denied` podczas obsługi `"container_open"` lub `"container_close"`. `bad_layout` lub `bad_argument` w przypadku nieprawidłowego tytułu. |
+| `inventory_open_virtual(player, menu, title)` | Otwiera ekran po pomyślnym zakończeniu wywołania. Zwraca ekwipunek, który możesz wypełnić za pomocą `inventory_set` jeszcze w tym samym wywołaniu. Parametr `menu` przyjmuje wartości od `minecraft:generic_9x1` do `minecraft:generic_9x6` (od 9 do 54 slotów), `minecraft:anvil` (3) lub `minecraft:hopper` (5). Parametr `title` to komponent tekstowy. | `unsupported` dla innego menu. `bad_handle`, jeśli uchwyt nie wskazuje menu. `denied` podczas obsługi `"container_open"`, `"container_closing"` lub `"container_close"`. `bad_layout` lub `bad_argument` w przypadku nieprawidłowego tytułu. |
 | `inventory_track_virtual(inventory, key)` | W tym samym wywołaniu włącza odbieranie zdarzeń `"virtual_menu"` dotyczących tego ekranu i zwraca numer widoku. Parametr `key` to liczba, którą wtyczka wybiera, aby odróżniać swoje menu. | `bad_argument` dla klucza ujemnego. `conflict`, jeśli śledzenie ekranu jest już włączone. `denied` dla ekranu innej wtyczki. |
 | `inventory_set_virtual_interactive(inventory, put, take)` | Po włączeniu śledzenia, w tym samym wywołaniu, pozwala określić, do których slotów gracz może wkładać przedmioty i z których może je wyjmować. W parametrach `put` i `take` każdemu slotowi odpowiada jeden bit. Najmniej znaczący bit odpowiada slotowi 0. | `conflict`, jeśli nie włączono śledzenia. `unsupported` dla kowadła. `bad_argument`, jeśli ustawiono bit za ostatnim slotem. `denied` dla ekranu innej wtyczki lub ekranu, który jest już otwarty. |
 | `inventory_edit_virtual(player, view)` | Zwraca kopię zawartości slotów otwartego ekranu do edycji za pomocą `inventory_set`. Po pomyślnym zakończeniu wywołania wszystkie zmiany wchodzą w życie jednocześnie. | `stale_handle`, jeśli ekran nie jest już otwarty. `denied` dla ekranu innej wtyczki. `conflict`, jeśli w kolejce jest już edycja lub zamknięcie ekranu. |
@@ -266,6 +267,82 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 Wtyczka prosi o uprawnienia `commands`, `events`, `persistence`, `virtual` i `world_write`. W rozdziale [Zdarzenia](events.md#blocks-items-and-inventories) znajdziesz opis poszczególnych faz i dowiesz się, jak wcześniej przechwycić kliknięcie za pomocą `"inventory_click"`. Jeśli klient wyśle drugie kliknięcie, zanim otrzyma wynik pierwszego, serwer pominie drugie kliknięcie i ponownie wyśle zawartość ekranu.
 
 Aby gracze mogli przechowywać przedmioty w takim menu, wywołaj `inventory_set_virtual_interactive` po `inventory_track_virtual`. Jeśli chcesz udostępnić dwa pierwsze rzędy skrzyni, ustaw zarówno `put`, jak i `take` na `(1u64 << 18) - 1`. Pozostałe sloty nadal będą działać jak przyciski. W udostępnionych slotach gracz przenosi przedmioty tak jak w skrzyni. Po każdym kliknięciu wtyczka otrzymuje zdarzenie `"virtual_menu"` z aktualną zawartością slotów. Za te przedmioty odpowiada wtyczka, więc zapisuj je po każdym kliknięciu. Po zamknięciu ekranu gracz odzyskuje tylko to, co trzymał pod kursorem. W fazie `closed` wtyczka ponownie otrzymuje zawartość slotów.
+
+## Menu dowolnej zawartości {#menus-over-anything}
+
+Wywołanie w [zakresie serwera](calling-the-host.md) może otworzyć menu dowolnej rzeczy ze slotami: ekwipunku lub skrzyni Endu gracza, skrzyni w świecie albo slotów wymyślonych przez wtyczkę. Jest to zwykłe menu, więc kliknięcia przenoszą przedmioty, gracze otwierający to samo dzielą je, a funkcja obsługi `"container_open"` może je zatrzymać. `/bin` otwiera skrzynię, do której wszyscy wkładają rzeczy:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+Prosi o `commands`, `world_write` i `whole_world`. Zawartość znika, gdy zamknie je ostatni gracz. `"container_close"` zawiera sloty, dla wtyczki, która je zachowuje.
+
+| Wywołanie | Działanie |
+| --- | --- |
+| `menu_open`, `menu_close` | Otwiera menu po powrocie z wywołania i zamyka to, które ma gracz. Kowadło, stół rzemieślniczy i inne menu działające samodzielnie niczego więcej nie potrzebują, a menu handlarza przyjmuje `offers`. |
+| `menu_leave` | Zamyka menu bez informowania klienta, który pokazuje je do otwarcia następnego. Kursor myszy zostaje na miejscu. |
+| `menu_info` | Menu otwarte przez gracza. |
+| `menu_set_title`, `menu_refresh` | Zmienia tytuł i ponownie wysyła graczowi całą zawartość. |
+| `menu_property`, `menu_set_property` | Liczba, którą pokazuje, np. koszt w kowadle. |
+| `menu_set_offers` | Oferty w menu handlarza otwartym przez wtyczkę. |
+| `inventory_find`, `inventory_read` | Ekwipunek wszystkiego, co go ma, i wszystkie jego sloty w jednym wywołaniu. Można napełnić pojemnik postawiony w tym samym wywołaniu. |
+| `container_revision` | Czy pojemnik wtyczki zmienił się od ostatniego sprawdzenia. |
+| `player_select_slot` | Zmienia slot paska szybkiego dostępu trzymany przez gracza. |
+| `player_cooldown`, `player_set_cooldown` | Jak długo gracz nie może ponownie użyć przedmiotu. |
+| `item_upgrade` | Przedmiot zapisany przez starszą wersję gry w postaci zapisywanej przez obecną. |
+| `item_to_packet`, `item_from_packet` | Przedmiot w postaci z pakietu do klienta, dla wtyczek, które same piszą lub odczytują pakiety. |
+| `tag_entries` | Zawartość tagu, np. wszystkie pnie. |
+
+Te zdarzenia następują, zanim coś stanie się w menu lub z przedmiotem, a funkcja obsługi może to zatrzymać lub zmienić:
+
+| Zdarzenie | Kiedy |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | Gracz przeciąga po slotach, umieszcza przedmiot w slocie w trybie kreatywnym lub wybiera ofertę handlarza. |
+| `"menu_result"` | Siatka, kowadło, kamień szlifierski lub stół kowalski dały wynik. |
+| `"container_closing"` | Menu ma się zamknąć, a cała zawartość jest jeszcze w środku. Funkcja obsługi, która coś wyjmie, zachowuje to. |
+| `"inventory_close"`, `"swap_hands"` | Gracz zamyka własny ekwipunek lub zamienia przedmioty w rękach. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | Przedmiot się zużywa, psuje lub jest naprawiany doświadczeniem. |
+| `"item_move"`, `"hopper_pickup"` | Lej, podajnik lub wytwarzacz przenosi przedmiot albo lej podnosi go z ziemi. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | Piec zapala paliwo, zaczyna przetapiać przedmiot lub kończy, albo gracz zabiera wynik. |
+| `"brew_fuel"` | Statyw alchemiczny pobiera płomienny proszek. |
+| `"enchant_offers"`, `"enchant_item"` | Stół do zaklinania pokazuje oferty lub gracz wybiera jedną z nich. |
+
+## Receptury podczas działania serwera {#recipes-while-the-server-runs}
+
+[Rejestry](registries.md) dodają receptury podczas wczytywania wtyczki. Wywołanie w zakresie serwera może je zmieniać także później, a książka receptur każdego gracza to uwzględnia. Zmiany trwają do zatrzymania serwera lub przeładowania paczek danych.
+
+| Wywołanie | Działanie |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Dodaje recepturę zapisaną tak jak w paczce danych lub usuwa dowolną. |
+| `recipe_reset` | Przywraca receptury z paczek danych. |
+| `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` | Dodaje mieszankę do statywów alchemicznych, usuwa jedną lub wszystkie. Mieszanka może pytać wtyczkę o każdy stos za pomocą zdarzenia `brew_mix`. |
+| `recipe_names`, `recipe_read` | ID wszystkich receptur oraz jedna z nich. |
+| `recipe_match` | Co powstaje z siatki przedmiotów. |
+| `recipe_book_read`, `recipe_book_change` | Receptury znane graczowi. |
 
 ## Przekazywanie całego zestawu {#giving-a-whole-kit}
 

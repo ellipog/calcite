@@ -70,6 +70,9 @@ Ist ein bereits bekannter Spieler offline, kannst du sein Handle nur mit `player
 | `player_abilities(player)` | Ein `Abilities` mit `flags` (1 unverwundbar, 2 fliegt, 4 darf fliegen, 8 Kreativmodus mit sofortigem Blockabbau und ohne Gegenstandsverbrauch), `fly_speed` und `walk_speed`. | `out_of_region`, `stale_handle`. |
 | `player_experience(player)` | Ein `ExperienceStatus` mit den zu Beginn des Callbacks festgeschriebenen Werten für Level (`level`), Füllstand des Erfahrungsbalkens (`progress`) und gespeicherte Gesamtpunktzahl `total` (`XpTotal`). Vorgemerkte Änderungen durch `player_give_experience` sind noch nicht enthalten. | `wrong_phase`, wenn keine Momentaufnahme vorliegt. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Gibt an, ob der Spieler einen Fortschritt wie `minecraft:story/root` abgeschlossen hat. Nur bei einem bekannten, noch offenen Fortschritt erhältst du `false`. | `bad_argument` bei ungültiger ID, `not_found` bei unbekanntem Fortschritt. `wrong_phase`, wenn keine Momentaufnahme vorliegt. `out_of_region`, `stale_handle`. |
+| `advancement_list()`, `advancement_read(id)` | Die IDs aller Fortschritte und die Angaben zu einem davon: Name, Kriterien und Anforderungen, seine Stelle im Baum und wie er angezeigt wird. Server-Scope mit `whole_world`. | `not_found` für einen unbekannten Fortschritt, `wrong_phase` in jedem anderen Scope. |
+| `advancement_load(id, json, keep)`, `advancement_remove(id)` | Einen Fortschritt im laufenden Betrieb hinzufügen und ihn aus dem entfernen, was die Welt behält. Er ist sofort da. Ein Aufruf kann ihn also hinzufügen, vergeben und wieder entfernen, und der Spieler sieht die Einblendung. Nach `/reload` oder einem Neustart ist er weg, außer `keep` hat ihn in der Welt behalten. Server-Scope mit `whole_world` und `world_write`. | `conflict`, wenn die ID vergeben ist, `bad_argument`, wenn es kein Fortschritt ist, `wrong_phase` in jedem anderen Scope. |
+| `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | Wie weit der Spieler mit einem ist und wann er jedes Kriterium erhalten hat, sowie das Vergeben oder Entziehen eines Kriteriums. Server-Scope mit `whole_world`. | `not_found` für einen unbekannten Fortschritt, `stale_handle`, `wrong_phase` in jedem anderen Scope. |
 | `player_entity(player)` | Die `Entity` des Spielers für `entity_snapshot`. Das Handle verfällt beim Respawn, beim Weltwechsel und beim Verlassen des Servers. | `unsupported`, solange die Spielerentität noch nicht existiert. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | Das Inventar des Spielers für diesen Aufruf. Siehe [Inventare](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | Der Index des ausgewählten Slots in der Schnellzugriffsleiste von `0` bis `8` (wie in `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -92,7 +95,7 @@ Ist ein bereits bekannter Spieler offline, kannst du sein Handle nur mit `player
 | `player_show_experience(player, level, progress)` | Zeigt nur im Client dieses Spielers ein anderes Level und einen anderen Balken an, etwa für einen Countdown. Die tatsächliche Erfahrung bleibt unverändert. Die Anzeige gilt bis zur nächsten Übertragung der echten Werte. Um sie vorher wiederherzustellen, zeige die Werte aus `player_experience` an. | `bad_argument` bei negativem Level oder einem Füllstand außerhalb von 0 bis 1. |
 | `player_merchant_reset(player)` | Wählt für den Dorfbewohner im geöffneten Handelsmenü neue Angebote aus und zeigt sie samt Preisen an. Die Auswahl erfolgt wie bei den ersten Angeboten in Vanilla anhand von Beruf und Stufe. Nach der Rückkehr aus dem Aufruf muss das Menü noch geöffnet sein. Benötigt `world_write`. Dein Plugin entscheidet, welche Dorfbewohner infrage kommen. Frage dazu zuerst `player_merchant` ab. | `not_found`, wenn kein Handelsmenü geöffnet ist. `bad_argument` bei einem fahrenden Händler. |
 | `player_set_abilities(player, abilities)` | Ändert die Fähigkeiten und sendet sie an den Client. Benötigt `player_admin`. | `bad_argument` bei einem Flagwert über 15, bei aktivem Flug ohne Flugerlaubnis oder einer Geschwindigkeit außerhalb von 0 bis 1. |
-| `player_kick(player, reason)` | Trennt die Verbindung des Spielers unter Angabe eines Grundes. | `unsupported`. |
+| `player_kick(player, reason)` | Trennt die Verbindung des Spielers unter Angabe eines Grundes, wie `/kick`. Nach dem Aufruf wird `"player_kick"` ausgelöst. Ein Handler kann den Grund ändern oder den Spieler behalten. | `denied` in einem Handler dieses Ereignisses. |
 | `player_transfer(player, server, port)` | Leitet den Spieler wie `/transfer` an einen anderen Server weiter. Die Weiterleitung wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird wie bei `"player_transfer"` das Ereignis `/transfer` ausgelöst. Ein Abbruch verhindert die Weiterleitung. Das Ergebnis erfährst du im eigenen `"player_transfer"`-Handler. Benötigt `player_admin`. | `bad_argument`, wenn `server` leer oder länger als 32767 Byte ist oder der Port außerhalb von 1 bis 65535 liegt. `denied` in einem `"player_transfer"`-Handler. `stale_handle`, wenn der Spieler gerade den Server verlässt. |
 | `player_connection(player)` | Liefert die Verbindung des Spielers für [eigene Nutzdaten und Rohpakete](raw-packets.md). In Handlern für `player_login` und `configuration_start` funktioniert das auch für den Spieler des Ereignisses, der noch nicht online ist. | `stale_handle`, wenn der Spieler offline ist oder gerade den Server verlässt. |
 | `connection_player(connection)` | Liefert im Netzwerk-Thread umgekehrt den Spieler zur Verbindung des aktuellen Aufrufs, etwa den Absender eigener Nutzdaten. | `wrong_phase` außerhalb eines Netzwerkaufrufs oder bevor die Verbindung die Spielphase erreicht hat. |
@@ -100,8 +103,6 @@ Ist ein bereits bekannter Spieler offline, kannst du sein Handle nur mit `player
 Die Berechnungen übernimmt `calcite.experience`. Mit `spendable(xp)` ermittelst du die verfügbaren Punkte eines Spielers, mit `to_reach(level)` die für ein Level insgesamt nötigen Punkte und mit `needed(level)` die Punkte bis zum nächsten Level. `from_points(points)` liefert den zu einer Punktzahl gehörenden `ExperienceStatus`. `spend(ctx, player, points)` zieht die Punkte nur bei ausreichendem Guthaben ab und meldet, ob das gelungen ist. Verwende die Funktion pro Aufruf nur einmal je Spieler, da sie vorgemerkte Änderungen noch nicht sieht. `drop_points(ctx, world, at, points)` lässt Erfahrungskugeln im entsprechenden Wert fallen.
 
 Eine Teleportation löst `"player_teleport"` aus. Das Feld `cause` nennt den Auslöser: Befehl, Enderperle, Chorusfrucht, Portal oder Plugin.
-
-Im Host noch nicht verfügbar: `player_kick`. Der Aufruf liefert `unsupported`.
 
 ## Spielersperren {#player-bans}
 
@@ -205,6 +206,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Fordert das Manifest `session_op` an, erhält das Plugin diese Berechtigung, sofern der Serverbetreiber sie nicht verweigert. Bei `require-trusted-plugins=true` ist ein ausdrücklicher `grant`-Eintrag in `plugins/capabilities.toml` erforderlich, auch für Plugins aus `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
+
+## Scoreboard, Listen und Einstellungen {#the-scoreboard-the-lists-and-the-settings}
+
+Dafür muss das Manifest API 1.31 angeben. Änderungen gelten nach der Rückkehr des Aufrufs, und Lesezugriffe zeigen sie vorher nicht. Ändern kann nur die globale Instanz. `access_read` und `server_settings` funktionieren auch in einer Region.
+
+| Aufruf | Funktion | Fehler |
+| --- | --- | --- |
+| `scoreboard_read()` | Das Scoreboard der Welt als das NBT, das das Spiel speichert: `Objectives`, `PlayerScores`, `DisplaySlots` und `Teams`. Nur für ein Plugin mit `whole_world`. | `wrong_phase` für andere. |
+| `scoreboard_change(changes)` | Führt eine Liste von Änderungen der Reihe nach aus, ohne eine Meldung im Chat. Jede ist ein Compound mit einem `op` aus der Tabelle unten. Erfordert `world_write`. | `bad_layout` für alles außer einer Liste von Compounds. |
+| `access_read(list)` | Die Operatoren, die Whitelist, die gesperrten Spieler oder die gesperrten IP-Adressen, nach `AccessList`. Erfordert `moderation`. | `bad_argument` für eine andere Liste. |
+| `access_change(list, entry, add)` | Fügt einen Eintrag hinzu, auch über einen vorhandenen, oder entfernt ihn und speichert die Liste. `uuid` oder `ip` sagt, wem er gehört. Niemand wird benachrichtigt oder getrennt. Erfordert `moderation`. | `bad_argument` ohne gültige `uuid` oder `ip`. |
+| `server_settings()` | Die Einstellungen, mit denen der Server jetzt läuft, nach ihren Namen in `server.properties`. | |
+| `server_set_setting(name, value)` | Ändert eine Einstellung und schreibt sie in `server.properties`. Erfordert `console`. | `not_found` für eine, die einen Neustart braucht. `bad_argument` für einen unzulässigen Wert. |
+
+Was in einer Änderung fehlt, bleibt, wie es ist. Ein Ziel oder Team, das es noch nicht gibt, wird angelegt. Ein leeres Compound entfernt ein `format` oder den `display_name` eines Punktestands.
+
+| `op` | Felder |
+| --- | --- |
+| `objective` | `name`, `criteria` für ein neues, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, etwa `sidebar`, und `objective`, leer, um keines anzuzeigen |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format` und `locked`, 0, um einen Trigger freizugeben |
+| `reset` | `holder` und `objective`, leer für alle |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` von 0 bis 15 oder -1 für keine, `friendly_fire`, `see_friendly_invisibles` sowie `name_tags`, `death_messages` und `collision` mit den Nummern des Spiels, 0 für immer und 1 für nie |
+| `remove_team` | `name` |
+| `join` | `holder` und der `name` des Teams |
+| `leave` | `holder` |
 
 ## Titel, Nahrung und Bücher {#titles-food-and-books}
 

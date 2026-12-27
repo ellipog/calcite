@@ -136,6 +136,8 @@ Schreibst du ein Plugin direkt für Calcite, verwende am besten die oben beschri
 
 Der Name muss genau so geschrieben sein wie der Ordnername. Er darf 1 bis 64 Zeichen lang sein und aus Buchstaben, Ziffern sowie `_`, `-` und `.` bestehen. Belegt bereits ein anderes Plugin den Ordner oder enthält er den Quellcode eines Plugins, lädt der Server das Plugin nicht. Bei dieser Prüfung spielt die Groß- und Kleinschreibung keine Rolle. Geben zwei Plugins denselben Ordner an, lädt der Server keines von beiden. Entferne eines davon oder trage für eines der Plugins `data_folder` unter `deny` in `plugins/capabilities.toml` ein. Bei `require-trusted-plugins=true` muss der Serverbetreiber die Berechtigung ausdrücklich erteilen oder das Plugin als vertrauenswürdig einstufen.
 
+`data_folder` kann auch eine Liste sein, etwa `["Vault", "Shop"]`, für ein Plugin, das aus mehreren Java-Plugins besteht. Für jeden Namen gelten dieselben Regeln, und ein Pfad beginnt dann mit dem Namen seines Ordners: `Vault/config.yml`. `data_folder_rename` kann eine Datei von einem Ordner in einen anderen verschieben. Eine Logzeile, die mit `[Vault] ` beginnt, zeigt diesen Namen anstelle der Plugin-ID, und einem Befehl kann der Name eines Ordners vorangestellt sein: siehe [Befehle](commands-and-permissions.md).
+
 | Aufruf | Funktion |
 | --- | --- |
 | `data_folder_read(path)` | Liest eine Datei mit bis zu 16 MiB vollständig ein. |
@@ -146,21 +148,42 @@ Der Name muss genau so geschrieben sein wie der Ordnername. Er darf 1 bis 64 Zei
 | `data_folder_make(path)` | Erstellt einen Ordner samt fehlenden übergeordneten Ordnern. Gibt 1 zurück, wenn der Ordner neu ist, sonst 0. |
 | `data_folder_remove(path)` | Löscht eine Datei oder einen leeren Ordner. |
 | `data_folder_rename(from, to)` | Verschiebt eine Datei oder einen Ordner. Eine Datei ersetzt eine vorhandene Zieldatei. |
+| `data_folder_space(path)` | Ein `DataFolderSpace`: wie groß der Datenträger ist, wie viel davon frei ist und wie viel der Server belegen kann. |
+| `data_folder_set_modified(path, modified)` | Setzt, wann eine Datei oder ein Ordner zuletzt geändert wurde, in Millisekunden seit 1970. |
 
-Diese Aufrufe funktionieren in Regionen, in der globalen Instanz und in `NetCtx`. Pfade sind relativ zum Datenordner, verwenden `/` als Trennzeichen und dürfen höchstens 512 Bytes lang sein. Bei `stat`, `list` und `make` bezeichnet ein leerer Pfad den Datenordner selbst. `write`, `append` und `rename` legen fehlende Zielordner nicht an. Schlägt ein Aufruf fehl, findest du den Grund in `last_error`, etwa `plugins/SetHome/homes.yml: not found`.
+Diese Aufrufe funktionieren in Regionen, in der globalen Instanz und in `NetCtx`. Pfade sind relativ zum Datenordner, verwenden `/` als Trennzeichen und dürfen höchstens 512 Bytes lang sein. Bei `stat`, `list`, `make` und `space` bezeichnet ein leerer Pfad den Datenordner selbst. `write`, `append` und `rename` legen fehlende Zielordner nicht an. Schlägt ein Aufruf fehl, findest du den Grund in `last_error`, etwa `plugins/SetHome/homes.yml: not found`.
 
 | Status | Ursache |
 | --- | --- |
 | `not_found` | Die Datei oder einer der übergeordneten Ordner fehlt. |
 | `denied` | Der Pfad führt aus dem Datenordner heraus oder über einen Link, das System verweigert den Zugriff, die Datei ist schreibgeschützt oder der Zugriff gilt der Datei `plugin.toml` direkt im Datenordner. |
 | `io_error` | Sonstige Fehler, etwa ein voller Datenträger, ein Ordner anstelle einer Datei, ein nicht leerer Ordner oder eine Datei über 16 MiB. |
-| `budget_exceeded` | Das Plugin hat in diesem Tick bereits 4.096 Aufrufe ausgeführt oder 64 MiB übertragen. Der Status tritt auch auf, wenn der Server in diesem Tick für alle Plugins zusammen 15 Sekunden auf Dateien und [Chunks](calling-the-host.md) gewartet hat. Liegt `crash-hang-seconds` oder `max-tick-time` unter 25 Sekunden, verkürzt sich die zulässige Wartezeit. In `on_load` und `on_unload` gelten 65.536 Aufrufe und 1 GiB. Beim Starten und Herunterfahren des Servers entfällt das Zeitlimit. |
+| `budget_exceeded` | Das Plugin hat in diesem Tick bereits 4.096 Aufrufe ausgeführt oder 64 MiB übertragen. Der Status tritt auch auf, wenn der Server in diesem Tick für alle Plugins zusammen 15 Sekunden auf Dateien und [Chunks](calling-the-host.md) gewartet hat. Liegt `crash-hang-seconds` oder `max-tick-time` unter 25 Sekunden, verkürzt sich die zulässige Wartezeit. In `on_load` und `on_unload`, und für ein Plugin mit [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow) in jedem Tick, gelten 65.536 Aufrufe und 1 GiB. Für das Laden und Entladen entfällt beim Starten und Herunterfahren des Servers das Zeitlimit. |
+
+Seit 1.31 sagen `world_folder_stat(path)` und `world_folder_list(path)` dasselbe über den Weltordner des Servers, für ein Plugin, das dort nach Welten sucht: `dimensions/minecraft/the_nether` ist der Ordner des Nethers. Eine offene Welt hat ihre Ordner `region`, `entities`, `poi` und `data`, bevor darin etwas gespeichert ist. Die Aufrufe nennen Namen, Größen und Zeiten, nie den Inhalt einer Datei, und außerhalb von `dimensions` nur, was direkt im Weltordner liegt.
+
+Mit der Berechtigung `world_files` sieht ein Plugin, etwa eines für Sicherungen, den ganzen Weltordner und kann ihn lesen: `world_file_open(path)` liefert eine Nummer, `world_file_read(file, from, length, wait)` Teile der Datei, und `world_file_close(file)` gibt sie frei. Gelesen wird eine Kopie, die der Server anlegt. Eine Regionsdatei ist also vollständig, egal wie lange das Plugin braucht und was währenddessen gespeichert wird ([D3000](../../../../decisions/D3000.md)). Bis die Kopie da ist, liefert ein Lesevorgang `pending` oder wartet mit `wait` darauf, was den Tick aufhält. Jede Datei ist für sich vollständig. Sollen alle Dateien einer Sicherung vom selben Zeitpunkt stammen, verwende vorher `save-off` und `save-all flush` und danach `save-on`. Ein Plugin hat höchstens 16 Dateien offen. Die Kopien des Servers belegen zusammen höchstens 1 GiB, außer bei einer einzigen offenen Datei, und lassen immer 1 GiB des Datenträgers frei. Das Geheimnis der Welt für `seed-protection`, `worldgen_secret.dat`, wird nicht gezeigt: Wer es hat, kann berechnen, wo die Erze liegen. Bewahre selbst eine Kopie davon bei deinen Sicherungen auf. Eine Aufzeichnung behält, wie viele Bytes gelesen wurden, und ihre Prüfsumme, nicht ihren Inhalt. Eine Wiedergabe, die zu einem Lesevorgang kommt, stimmt also ab dort nicht mehr überein.
 
 Wie bei Paper wartet der Server auf den Datenträger. Ein langsamer Datenträger verlängert also den Tick. Die Wartezeit zählt nicht zu den [Budgets](capabilities-and-budgets.md#what-a-budget-measures) des Plugins und kann daher keinen Aufruffehler auslösen.
 
-Was ein Aufruf geschrieben hat, bleibt erhalten, selbst wenn er später fehlschlägt. Während der Server [eine neue Plugin-Version lädt](reloading.md) oder bei einem Neustart im laufenden Betrieb den neuen Prozess testet, bleiben Änderungen zunächst im Arbeitsspeicher. Das Plugin sieht sie bereits in seinen eigenen Aufrufen. Auf die Festplatte schreibt der Server sie erst bei der Übernahme durch die neue Version oder den neuen Prozess. Eine Aufzeichnung enthält die Ergebnisse aller Aufrufe einschließlich der Dateiinhalte. Bei der Wiedergabe liest und schreibt der Server keine Dateien.
+Was ein Aufruf geschrieben hat, bleibt erhalten, selbst wenn er später fehlschlägt. Während der Server [eine neue Plugin-Version lädt](reloading.md) oder bei einem Neustart im laufenden Betrieb den neuen Prozess testet, bleiben Änderungen zunächst im Arbeitsspeicher. Das Plugin sieht sie bereits in seinen eigenen Aufrufen. Auf die Festplatte schreibt der Server sie erst bei der Übernahme durch die neue Version oder den neuen Prozess. Eine Aufzeichnung enthält die Ergebnisse aller Aufrufe einschließlich der Dateiinhalte, außer denen einer Welt. Bei der Wiedergabe liest und schreibt der Server keine Dateien.
 
 Entspricht der Ordnername bis auf die Groß- und Kleinschreibung der Plugin-ID, liest der Server aus `plugins/<id>/data/` kein Datenpaket ein.
+
+Seit 1.21 gibt dieselbe Berechtigung einem Plugin SQLite-Datenbanken in seinem Datenordner, etwa die `homes.db`, die es unter Paper hatte, über die [Datenbankaufrufe](api/database.md). Sie sind für Code gedacht, der einen Datenbanktreiber mitbringt: Für ein Plugin, das für Calcite geschrieben ist, eignet sich [`async_sql`](async-io.md) besser. Für sie gelten die Pfadregeln des Ordners und seine Grenzen für Bytes und Zeit, sie zählen aber nicht zu seinen Aufrufen. Eine Anweisung, die noch läuft, wenn die Zeit des Ticks abgelaufen ist, endet mit `interrupted` von SQLite. In `on_load` oder `on_unload` hat sie beim Starten oder Stoppen des Servers 10 Minuten. Ein Aufruf mit `later` hält den Tick höchstens 5 ms auf, die sich alle Plugins teilen, und läuft dann außerhalb weiter. SQLite schreibt die Datei selbst. Was eine neue Version beim Laden oder im Test ändert, bleibt also nicht im Arbeitsspeicher, sondern steht sofort in der Datei, auch wenn diese Version nicht übernimmt. Die Datenbanken der alten Version schließen sich, wenn die neue übernimmt.
+
+| Aufruf | Funktion |
+| --- | --- |
+| `database_open(path, flags)` | Öffnet eine Datei oder bei leerem Pfad eine Datenbank im Speicher. |
+| `database_run(database, sql, later)` | Führt alle Anweisungen im Text aus, ohne ihre Zeilen zu liefern. |
+| `database_prepare(database, sql)` | Kompiliert eine Anweisung und sagt, welche Parameter und Spalten sie hat. |
+| `database_step(statement, start, values, most, later)` | Führt eine Anweisung weiter aus und liefert ihre nächsten Zeilen. |
+| `database_result(call, wait)` | Liefert die Antwort eines Aufrufs, der außerhalb des Ticks weiterlief. |
+| `database_columns(statement)` | Sagt, welche Tabelle und welchen Typ jede Spalte hat. |
+| `database_reset(statement, drop)` | Lässt eine Anweisung von vorn beginnen oder verwirft sie. |
+| `database_set(database, setting, value)` | Legt fest, wie lange sie auf eine Sperre wartet, oder eine der Grenzen von SQLite, oder stoppt, was gerade läuft. |
+| `database_copy(database, name, path, restore)` | Kopiert eine Datenbank in eine Datei oder eine Datei über sie. |
+| `database_close(database)` | Schließt eine Datenbank. |
 
 Plugin-Daten speichert der Server getrennt von den Chunks der Welt. Ein Plugin kann auch die Chunks von Welten speichern, die du mit `world_create` erstellt hast. Näheres findest du unter [Welten erstellen](worlds-and-blocks.md#storage) und in der [Schnittstellenbeschreibung für Weltspeicher](../../../../plugins/STORAGE.md).
 

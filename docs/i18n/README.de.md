@@ -25,7 +25,7 @@ Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Ca
 ## Einschränkungen
 
 - **Ein einziger Thread aktualisiert alle Entitäten pro Tick**, genau wie in Vanilla. Andere Threads generieren, beleuchten, laden und speichern Chunks und übernehmen das Kodieren und Komprimieren von Paketen. Stehen mindestens drei Prozessoren zur Verfügung und sind die Spieler weit genug voneinander entfernt, übernehmen andere Threads auch das natürliche Spawnen, zufällige Ticks, Regen und Schnee. Mit [`parallel-regions=false`](https://calcitemc.com/de/docs/configuration#multithreading) bleiben auch diese vier auf einem Thread.
-- **Plugins und Mods für andere Server laufen nicht auf Calcite.** Das gilt unter anderem für Plugins für Bukkit, Spigot und Paper sowie für Mods für Fabric, Forge und NeoForge.
+- **Plugins und Mods für andere Server laufen nicht unverändert auf Calcite.** Das gilt unter anderem für Plugins für Bukkit, Spigot und Paper sowie für Mods für Fabric, Forge und NeoForge. Ein [Konverter](../../tools/jar2calcite.calx) für Bukkit- und Paper-Plugins ist in Arbeit. Bisher funktionieren nur wenige Plugins damit. Mit `--inspect` zeigt er, was einem noch fehlt.
 - **Einige Ereignisse und Funktionen der Plugin-API [sind noch nicht verfügbar](https://calcitemc.com/de/docs/host-api#status).** Ein Plugin für Calcite 1.0 funktioniert in jeder Version 1.x weiter.
 - **Unter Windows** müssen sich alle Spieler nach einem Neustart erneut verbinden. Nach einem Absturz musst du den Server selbst wieder starten.
 

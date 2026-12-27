@@ -89,14 +89,14 @@ Für einen eigenen Argumenttyp implementierst du `Argument`. Mit `READS` legst d
 
 | SDK-Funktion | Aufgabe |
 | --- | --- |
-| `CommandInput.read(data)` | Liest die Eingaben des Befehlsaufrufs aus. `command` enthält den registrierten Namen, `path` alle Wörter des Befehlspfads, `sender` den Absender als `Source` und `args` die Argumente nach Namen. Bei einer Anfrage zur Vervollständigung enthält `suggest` das Argument und den bisher eingegebenen Text. |
+| `CommandInput.read(data)` | Liest die Eingaben des Befehlsaufrufs aus. `command` enthält den registrierten Namen, `label` den Namen wie eingegeben, etwa `shop:balance`, `path` alle Wörter des Befehlspfads, `sender` den Absender als `Source` und `args` die Argumente nach Namen. Bei einer Anfrage zur Vervollständigung enthält `suggest` das Argument und den bisher eingegebenen Text. |
 | `arg_text(cmd, name)` | Liefert ein `String`-Argument oder den unverarbeiteten Text eines eigenen Argumenttyps. |
 | `arg_value<T>(cmd, name)` | Liest ein Argument als `T` ein, etwa als `i32`, `BlockPos` oder `Greedy`. |
 | `arg_player(cmd, name)` | Liefert ein `Player`-Argument. |
 | `arg_parsed<T>(cmd, name)` | Liest ein eigenes Argument mit `T.parse_arg` ein. |
 | `need(value, name)` | Liefert den Wert oder meldet den Fehler „missing argument“, wenn ein Pflichtargument fehlt. |
 | `reply(ctx, text, failure)` | Sendet `text` an den Absender. Ist `failure` wahr, erscheint der Text in Rot. |
-| `suggest(ctx, options)` | Beantwortet eine Anfrage zur Vervollständigung. Der Server sendet die ersten 256 Vorschläge. Jeder ersetzt das gesamte Argument. Um bei einem `greedy`-Argument erst ab einem späteren Wort zu ergänzen, gib ein Compound mit `options` und `from` aus. Letzteres gibt die Anzahl der UTF-16-Codeeinheiten vor diesem Wort an. |
+| `suggest(ctx, options)` | Beantwortet eine Anfrage zur Vervollständigung. Der Server sendet die ersten 1000 Vorschläge. Jeder ersetzt das gesamte Argument. Um bei einem `greedy`-Argument erst ab einem späteren Wort zu ergänzen, gib ein Compound mit `options` und `from` aus. Letzteres gibt die Anzahl der UTF-16-Codeeinheiten vor diesem Wort an. Ein Vorschlag kann dort auch selbst ein Compound sein, mit seinem `text`, einem `tooltip` als Textkomponente und einer `number`, nach der er sortiert wird. |
 | `command_spec(path, args, optional_from, permission, scope)` | Erstellt die Spezifikation für `command_register`. Mit `arg_spec` beschreibst du die einzelnen Argumente. |
 
 Die `arg_`-Funktionen geben `none` zurück, wenn ein Argument fehlt. Passt die Eingabe nicht zum Typ, liefern sie einen Fehler vom Typ `Text`.
@@ -112,7 +112,10 @@ Mit einer Spezifikation kannst du mehr festlegen als mit `@command`, etwa einen 
 | `optional_from` | Index des ersten optionalen Arguments. Sind alle Argumente Pflicht, gib die Anzahl der Argumente an. |
 | `permission` | Erforderlicher Berechtigungsknoten oder eine leere Zeichenkette |
 | `scope` | Mit `"region"` läuft der Befehl nur für Spieler in ihrer jeweiligen Region. Mit `"global"` läuft er in der globalen Instanz und ist auch über Konsole und RCON verfügbar. Für `"live"` gilt dasselbe in der [Live-Instanz](live-instance.md#the-calls-it-gets) des Plugins. |
-| `replace` | Boolescher Wert. Hat dein Plugin die Berechtigung `whole_world`, kann es wie ein Bukkit-Plugin den Namen `/<name>` eines Vanilla-Befehls übernehmen. Der Vanilla-Befehl ist dann unter `/minecraft:<name>` erreichbar. In Funktionen bleibt er wie bisher verfügbar. Befehlsnamen von Calcite kannst du nicht übernehmen. |
+| `replace` | Boolescher Wert. Hat dein Plugin die Berechtigung `whole_world`, kann es wie ein Bukkit-Plugin den Namen `/<name>` eines Vanilla-Befehls übernehmen. Der Vanilla-Befehl ist dann unter `/minecraft:<name>` erreichbar. In Funktionen bleibt er wie bisher verfügbar. |
+| `replace_calcite` | Dasselbe für einen Namen von Calcite selbst, etwa `/health`. Der Befehl von Calcite heißt dann `/calcite:<name>`, und das Log meldet das einmal. |
+| `blocks` | Boolescher Wert. Auch Befehlsblöcke und Loren mit Befehlsblock führen den Befehl aus, mit dem Geltungsbereich `"global"`. `CommandInput.block` sagt, welcher es war, und `sender` ist `Source.Console`. Übernimmt der Befehl den Namen eines Spielbefehls, führen auch Befehlsblöcke unter diesem Namen den des Plugins aus und den des Spiels mit `minecraft:` davor. Ohne `blocks` gehört der Name dort weiter dem Spiel. `block.name` ist seine Bezeichnung: der eigene Name, `@` ohne einen solchen oder der Name der Entität, als die `execute as` den Befehl ausführt. |
+| `namespace` | Einer der [Datenordner](data-and-config.md) des Plugins in Kleinbuchstaben, etwa `shop`: Der Befehl heißt dann `/shop:<name>` statt `/<plugin>:<name>`. Befehle mit gleichem Pfad und verschiedenen Namensräumen sind verschiedene Befehle, und der erste bekommt den bloßen Namen. Erfordert die Berechtigung `data_folder`. Mit `whole_world` ist auch jedes andere Wort möglich, aber nicht `minecraft`, `calcite` oder die ID oder der Ordner eines anderen Plugins. |
 
 Gibt ein Befehlsaufruf `COMMAND_ANSWER_UNKNOWN` zurück, gilt der Befehl für den Absender als unbekannt. Er erhält die übliche Servermeldung für unbekannte Befehle.
 
@@ -151,6 +154,86 @@ Wie im Beispielplugin Homes verarbeitet anschließend `part_call` den Aufruf. `C
 
 Registrierst du einen Befehl mit dem Pfad `["/set"]` oder mit `@command("/set")`, lautet er im Chat `//set` und mit Plugin-ID `/<plugin>:/set`. Konsole und RCON entfernen am Zeilenanfang ein `/`, also gibst du auch dort `//set` ein. In einer Funktionsdatei darf eine Zeile nicht mit `/` beginnen. Schreibe dort `<plugin>:/set`. `command_run_console` übernimmt die Zeile unverändert und erwartet deshalb `/set`. Ältere Server lehnen solche Namen mit `bad_layout` ab.
 
+### Ein einzelnes Argument {#one-argument-by-itself}
+
+Ein Plugin mit `whole_world`, das seine Befehle mit eigenem Code liest, kann den Server ein einzelnes Argument auswerten lassen. Es registriert den Befehl mit einem `greedy_string` und fragt `argument_look` nach jedem Teil der Zeile. Der Server antwortet mit den Parsern und Vervollständigungen seiner eigenen Befehle. Ein Selektor, ein Block oder ein Gegenstand wird also wie bei Vanilla gelesen, mit denselben Fehlern. So findest du die Spieler, die ein Selektor bezeichnet:
+
+```calx
+import calcite.{AbiError, Entity, ServerCtx}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag, decode_any}
+
+pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<Entity> ! AbiError {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("players"), Tag.Byte(1))
+    var by = LinkedMap<String, Tag>()
+    by.insert(String("entity"), Tag.Long(i64.wrap(who.raw)))
+    by.insert(String("selectors"), Tag.Byte(1))
+    var ask = LinkedMap<String, Tag>()
+    ask.insert(String("do"), Tag.String(String("find")))
+    ask.insert(String("type"), Tag.String(String("entity")))
+    ask.insert(String("props"), Tag.Compound(props))
+    ask.insert(String("text"), Tag.String(line.copy()))
+    ask.insert(String("at"), Tag.Int(at))
+    ask.insert(String("by"), Tag.Compound(by))
+    let bytes = try ctx.argument_look(to_bytes(Tag.Compound(ask)))
+    var start: usize = 0
+    let ok(said) = decode_any(bytes, mut start) else return []
+    let Tag.LongArray(found) = said.get("found") ?? Tag.End else return []
+    return found.map(|raw| Entity { raw: u64.wrap(raw) })
+}
+```
+
+Die Frage ist ein NBT-Compound:
+
+| Schlüssel | Inhalt |
+| --- | --- |
+| `do` | `read`, `suggest`, `find` oder `test`. |
+| `type` | Der Typ des Arguments: jeder von Vanilla außer `score_holder`, etwa `entity` oder `block_predicate`. Die Texte von Brigadier sind `word`, `quoted_string` und `greedy_string`. |
+| `props` | Was der Typ annimmt, wie in einer Spezifikation. `vec3` und `vec2` nehmen auch das Byte `center` an, 0, um ganze Zahlen zu lassen, wie sie sind, und sie nicht in die Mitte des Blocks zu verschieben. `time` nimmt `min` an. |
+| `text` | Die Zeile, bis zu 32.767 UTF-16-Einheiten. |
+| `at` | Wo in `text` das Argument beginnt, ohne Angabe 0. |
+| `by` | Ein Compound mit dem Fragenden: `entity`, das Handle einer Entität, `world`, `pos` und `turn` (Drehung und Neigung), falls es nicht dort ist, wo diese Entität ist, und das Byte `selectors`, 1, wenn er Selektoren wie `@a` verwenden darf. Der Server prüft dafür keine Berechtigung, also prüfe sie vorher. Ohne `by` ist es die Konsole, ohne Selektoren. |
+| `world`, `pos` | Der Block, an dem ein `block_predicate` geprüft wird. |
+| `item` | Der Stapel, an dem ein `item_predicate` geprüft wird. |
+| `about` | Das Handle der Entität, die `*` in den Punkteständen einer `component` meint. |
+
+Auch die Antwort ist ein Compound:
+
+| `do` | Antwort |
+| --- | --- |
+| `read` | `end`, wo in `text` das Argument endet, und `value`, was es sagt. Ein Argument, das etwas zu Findendes nennt, hat kein `value`. |
+| `suggest` | `options`, jeweils mit `text`, einem `tooltip`, falls vorhanden, und einer `number`, falls es eine Zahl ist, sowie `start` und `end`, den Teil von `text`, den sie ersetzen. Die ersten 16.384 werden geliefert. Gibt es mehr, sagt `total`, wie viele. |
+| `find` | `found`: die Handles der Entitäten, die ein Selektor auswählt, `uuid` und `name` jedes Spielers eines `game_profile`, die Stelle, die Koordinaten nennen, Drehung und Neigung einer `rotation`, die Zahl eines `angle`, der Text einer `message` mit den Namen, die ihre Selektoren auswählen, oder eine `component`, in der Selektoren, Punktestände und NBT durch ihren Inhalt ersetzt sind. |
+| `test` | `passed`: 1, 0 oder -1 für einen Block in einem nicht geladenen Chunk. |
+
+Lässt sich das Argument nicht lesen oder gibt es die eine Entität nicht, die es nennen soll, hat die Antwort nur `error`, die Meldung von Vanilla als Textkomponente, und `cursor`, die Stelle in `text` oder -1 für keine. Stellen werden in UTF-16-Einheiten gezählt, wie bei Brigadier.
+
+### Was ein Spieler angezeigt bekommt {#what-a-player-is-shown}
+
+Ein Client vervollständigt und prüft einen Befehl anhand des Befehlsbaums, den der Server ihm sendet. Ein Plugin, das einen `greedy_string` annimmt und die Zeile selbst liest, kann dem Client trotzdem die echten Argumente seines Befehls zeigen. Jedes Mal, bevor der Client eines Spielers die Befehle erhält, wird `"commands_sent"` mit `trees` ausgelöst, einer anfangs leeren Liste. Füge für jeden Befehl, der anders erscheinen soll, ein Compound hinzu, und lass stehen, was andere Plugins hinzugefügt haben:
+
+| Schlüssel | Inhalt |
+| --- | --- |
+| `commands` | Eine Liste der Handles, die `command_register` für die Befehle geliefert hat. Ein Baum, dessen Knoten `names` haben, braucht keine. |
+| `nodes` | Eine Liste der Knoten des Baums, der Befehl selbst zuerst. Ist sie leer, wird dem Spieler der Befehl nicht angezeigt. |
+
+Ein Knoten ist ein Compound:
+
+| Schlüssel | Inhalt |
+| --- | --- |
+| `name` | Das Wort oder der Name des Arguments. |
+| `parser`, `props` | Typ eines Arguments und was er annimmt, wie bei `argument_look`. `pattern`, `score_holder` und die Typen für Beute, Slotquellen und Zahlenanbieter lassen sich nicht anzeigen. Ein Knoten ohne `parser` ist ein Wort. |
+| `suggest` | `ask_server`, damit das Plugin das Argument vervollständigt, wie in einer Spezifikation. |
+| `runs` | Das Byte 1, wenn der Befehl hier enden kann. |
+| `restricted` | Das Byte 1, wenn manche Spieler ihn nicht verwenden dürfen. Der Client fragt dann nach, bevor ein Klick im Chat ihn ausführt. |
+| `children` | Die Positionen in `nodes` der Knoten, die folgen können. |
+| `redirect` | Die Position des Knotens, dessen Kinder auf diesen folgen, oder -1 für alle vorhandenen Befehle, wie nach `execute run`. |
+| `names` | Die Namen der Befehle, als die ein Wort gezeigt wird, wie sie in `commands` des Ereignisses stehen. Sie können von jedem stammen. Auch ein Name, den niemand hat, wird gezeigt, lässt sich aber nicht ausführen. |
+| `adds` | Das Byte 1, um die `children` des Knotens neben das zu stellen, was diese Befehle schon haben, statt an dessen Stelle. |
+
+Der Server liest den Befehl weiterhin so, wie er registriert ist. Das hier entscheidet also nicht, wer ihn ausführen kann. Ein Baum, mit dem kein Client etwas anfangen könnte, etwa einer mit einem Kreis oder einem unbekannten Parser, wird mit einer Warnung im Log ausgelassen. Der Spieler sieht dann die Argumente, mit denen der Befehl registriert ist. Alle Bäume für einen Spieler zusammen können 8.192 Knoten haben.
+
 ## Berechtigungsknoten {#permission-nodes}
 
 Mit `@permission("node")` kennzeichnest du eine leere Struktur und registrierst den Berechtigungsknoten beim Laden. Die Struktur erhält die Methoden `node()` und `check(ctx, player)`. Letztere ruft `permission_check` auf. Der Name eines Knotens ist 1 bis 128 Byte lang und besteht aus durch Punkte getrennten Teilen. Jeder Teil darf Kleinbuchstaben, Ziffern, `_` und `-` enthalten. Beispiele sind `homes.use` und `homes.admin.reload`.
@@ -169,17 +252,41 @@ Befehle mit `requires` fehlen im Befehlsbaum von Spielern ohne die nötige Berec
 
 Jede Region speichert die Ergebnisse bis zum Ende des Ticks zwischen. Eine erneute Prüfung desselben Knotens für denselben Spieler kostet deshalb kaum Zeit.
 
+### Die Befehle von Minecraft {#minecrafts-commands}
+
+Mit `player_set_permissions` kann ein Plugin mit `player_admin` Spielern auch die Befehle von Minecraft selbst geben und ihnen die nehmen, die sonst alle haben. Ihre Knoten heißen wie bei Paper: `minecraft.command.` und der Befehl, etwa `minecraft.command.time`. Dazu gehört auch `minecraft.command.op`: Wer es erhält, kann `/op` ausführen und sich damit selbst zum Operator machen. Gib `player_admin` nur Plugins, denen du das zutraust. Standardmäßig reicht `player_admin` für jeden Befehl, wie bei Paper. Bei `require-trusted-plugins=true` zählt ein auf true gesetzter Knoten eines Minecraft-Befehls oder `minecraft.commandblock` nur, wenn das Plugin auch `session_op` hat. Zum Wegnehmen eines Befehls reicht auch dort `player_admin`. Das Log meldet einmal, welchem Plugin die Freigabe fehlt.
+
+- Ein Befehl, der eine Operatorstufe verlangt, steht Spielern mit der Stufe oder dem Knoten offen. Den Knoten wegzunehmen nimmt einem Operator nichts.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` und `/list` verlangen keine Stufe. Sobald ein Plugin etwas zu ihrem Knoten sagt, entscheidet er allein, auch bei Operatoren. Für `/tell` und `/w` gilt `minecraft.command.msg` und für `/help` `bukkit.command.help`.
+- Nach `execute run` braucht ein Befehl seinen eigenen Knoten. Selektoren wie `@a` brauchen `minecraft.command.selector`.
+- Für Spieler ohne die Stufe zählen noch einige weitere Knoten: `minecraft.commandblock` zum Ändern und Abbauen von Befehlsblöcken im Kreativmodus, `minecraft.debugstick` für den Debug-Stick dort, `minecraft.debugstick.always` für ihn in jedem Modus und `minecraft.nbt.place` zum Platzieren eines Spawners mit seinen Daten. `minecraft.nbt.copy` gilt für das Aufnehmen eines Blocks mit seinen Daten, was alle dürfen, bis es ihnen genommen wird. `minecraft.admin.command_feedback` entscheidet allein, wer von den Befehlen anderer erfährt.
+
+Ein Spieler, zu dem kein Plugin etwas sagt, hat die Befehle seiner Operatorstufe. Was ein Plugin sagt, gilt ab dem nächsten eingegebenen Befehl. Der Client erhält seine Befehle deswegen nicht erneut: Das erledigt die [Aktion](entities.md#acts) `commands`.
+
 ## API-Aufrufe {#calls}
 
 | Aufruf | Funktion | Mögliche Fehler |
 | --- | --- | --- |
-| `command_register(spec)` | Registriert einen Befehl anhand einer NBT-Spezifikation mit festem Befehlspfad, Argumenten und Parsern, erstem optionalem Argument, Berechtigungsknoten und Geltungsbereich. Gibt das Handle des Befehls zurück. `@command` nutzt diesen Aufruf. Nur in der globalen Instanz während des Ladens verfügbar. Erfordert `commands`. | `bad_layout` bei ungültiger Spezifikation. Den Grund findest du im Serverprotokoll. Der Pfad darf höchstens 8 Wörter enthalten. Jedes Wort muss aus 1 bis 64 Kleinbuchstaben, Ziffern oder den Zeichen `_`, `-` und `.` bestehen. Vor dem ersten Wort darf ein `/` stehen. Weitere Fehlerquellen sind mehr als 16 Argumente, doppelte Argumentnamen, ein `message`-Argument mit einem Namen von mehr als 16 Zeichen, unpassende Grenzwerte oder ein Parser, den Plugin-Befehle nicht nutzen dürfen. `conflict` bei einem vom Plugin bereits registrierten Pfad oder wenn ein festes Wort und ein Argument an derselben Stelle gleich heißen. `bad_argument` bei einer Plugin-ID mit `.`, da sie sich nicht als Befehlspräfix eignet. `wrong_phase` nach dem Laden. |
+| `command_register(spec)` | Registriert einen Befehl anhand einer NBT-Spezifikation mit festem Befehlspfad, Argumenten und Parsern, erstem optionalem Argument, Berechtigungsknoten und Geltungsbereich. Gibt das Handle des Befehls zurück. `@command` nutzt diesen Aufruf. Nur in der globalen Instanz während des Ladens verfügbar. Erfordert `commands`. | `bad_layout` bei ungültiger Spezifikation. Den Grund findest du im Serverprotokoll. Der Pfad darf höchstens 8 Wörter enthalten. Jedes Wort muss 1 bis 64 Bytes lang sein und darf weder Leerzeichen, Steuerzeichen oder `:` noch Buchstaben von `A` bis `Z` enthalten. Weitere Fehlerquellen sind mehr als 16 Argumente, doppelte Argumentnamen, ein `message`-Argument mit einem Namen von mehr als 16 Zeichen, unpassende Grenzwerte oder ein Parser, den Plugin-Befehle nicht nutzen dürfen. `conflict` bei einem vom Plugin bereits registrierten Pfad oder wenn ein festes Wort und ein Argument an derselben Stelle gleich heißen. `bad_argument` bei einer Plugin-ID mit `.`, da sie sich nicht als Befehlspräfix eignet. `wrong_phase` nach dem Laden. |
 | `command_reply(text, failure)` | Antwortet dem Absender des aktuellen Befehls. Ist `failure` wahr, erscheint die Antwort in Rot. `text` ist eine NBT-Textkomponente. Bei erfolgreicher Rückkehr sendet der Host die Antworten der Reihe nach, bei einem Fehler verwirft er sie. In der regionalen und der globalen Instanz verfügbar. | `bad_argument`, wenn `text` keine Textkomponente oder größer als 1 MiB ist. `budget_exceeded`, sobald die ausstehenden Änderungen des Aufrufs 8 MiB überschreiten. |
-| `command_run_console(line)` | Stellt einen Befehl ohne führendes `/` in die Warteschlange. An der nächsten Synchronisationsbarriere führt die Konsole ihn aus. Schlägt der Callback fehl, verwirft der Host die darin eingereihten Befehle. Nur in der globalen Instanz verfügbar. Erfordert `console`. Damit kann das Plugin jeden Befehl ausführen. Bei `require-trusted-plugins=true` muss ein Operator dem Plugin daher [diese Berechtigung erteilen](capabilities-and-budgets.md#capabilities) oder ihm vertrauen. | `bad_argument` bei einer leeren Zeile oder einem Zeilenumbruch in der Eingabe. `budget_exceeded`, wenn das Byte-Budget für die Auswirkungen des Aufrufs aufgebraucht ist. |
+| `command_run_console(line)` | Stellt einen Befehl ohne führendes `/` in die Warteschlange. An der nächsten Synchronisationsbarriere führt die Konsole ihn aus. Schlägt der Callback fehl, verwirft der Host die darin eingereihten Befehle. Wird er in `"player_quit"` angefordert, läuft er, solange der Spieler noch da ist, und was er an ihm ändert, wird gespeichert. Nur in der globalen Instanz verfügbar. Erfordert `console`. Damit kann das Plugin jeden Befehl ausführen. Bei `require-trusted-plugins=true` muss ein Operator dem Plugin daher [diese Berechtigung erteilen](capabilities-and-budgets.md#capabilities) oder ihm vertrauen. | `bad_argument` bei einer leeren Zeile oder einem Zeilenumbruch in der Eingabe. `budget_exceeded`, wenn das Byte-Budget für die Auswirkungen des Aufrufs aufgebraucht ist. |
+| `command_add(spec)` | Registriert einen Befehl nach dem Laden des Plugins, mit der Spezifikation von `command_register`. Spieler haben ihn spätestens im nächsten Tick. Ein fehlgeschlagener Callback registriert keinen. Globale Instanz. | Wie `command_register` und `budget_exceeded` bei mehr als 4096 Befehlen. |
+| `command_remove(command)` | Nimmt einen vom Plugin registrierten Befehl zurück. Globale Instanz. | `stale_handle` für einen, den es nicht hat. |
+| `argument_look(ask)` | Liest, vervollständigt, findet oder prüft [ein einzelnes Argument](#one-argument-by-itself), wie die Befehle des Servers selbst. Es ändert nichts. Nur im Server-Scope. | `bad_argument` für eine unbekannte Frage oder einen unbekannten Typ oder ein `at` außerhalb des Texts. `stale_handle` für eine Entität oder Welt, die es nicht mehr gibt. `budget_exceeded` für einen Text über 32.767 UTF-16-Einheiten oder einen Selektor, der mehr als 65.536 Entitäten auswählt. `wrong_phase`, wenn der Server mitten in etwas ist und nicht nachsehen kann. `unsupported` für ein natives Plugin, das mit `find` nach einem `game_profile` fragt, da dafür eventuell Mojang gefragt werden muss. |
+| `command_names()` | Die Namen aller Befehle, die des Servers selbst und die der Plugins, als NBT-Liste von Strings. Der eines Plugins steht dort auch mit seinem Namensraum, `<namespace>:<name>`. Region, globale Instanz und Netzwerk. | `wrong_phase` während des Ladens. |
+| `player_run_command(player, line)` | Stellt einen Befehl ohne führendes `/` in die Warteschlange, der an der Barriere als der Spieler läuft, als hätte er ihn eingetippt, aber ohne `"command_preprocess"`. Es gelten seine Berechtigungen zum Zeitpunkt der Anforderung, auch wenn derselbe Aufruf sie zurücknimmt. Region oder globale Instanz. Erfordert `player_admin`. | `bad_argument` bei einer leeren Zeile oder einem Zeilenumbruch. `stale_handle` für einen Spieler, der nicht mehr da ist. |
+| `command_run_now(from, line)` | Führt einen Befehl vor der Rückkehr aus, als Konsole, Entität oder Befehlsblock, und liefert sein Ergebnis. Läuft gerade ein Befehl, etwa in einem Handler von `@command` oder eines von ihm ausgelösten Ereignisses, kommt er wie im Spiel in dessen Warteschlange und läuft nach dem Aufruf: Die Antwort hat dann `later` mit `command`. Geht es nicht, etwa weil ein Plugin auf etwas hört, das der Befehl auslöst, wird er wie oben eingereiht, und die Antwort hat `later` mit dem Grund. Eine nicht lesbare Zeile wird nicht ausgeführt, und die Antwort hat `fault` mit dem Fehler. Nur im Server-Scope. | Wie `command_run_console` und `stale_handle`, wenn es den Ausführenden nicht mehr gibt. |
+| `player_run_command_now(player, line)` | Dasselbe als ein Spieler. | Wie `player_run_command`. |
+| `command_turn(number)` | Lässt, während ein Befehl läuft, dessen Warteschlange das Plugin zurückrufen, sobald sie dort ankommt: ein Aufruf für einen Befehl, dessen `CommandInput.turn` die Zahl ist. False, wenn kein Befehl läuft. Nur im Server-Scope. | |
+| `command_check(from, line)` | Ob der in `from` Genannte den Befehl hat, mit dem die Zeile beginnt, in `known`, und was an der Zeile falsch ist, in `fault`, wenn sie sich nicht lesen lässt. `from` ist wie bei `command_run_now` oder hat `player`. Nur im Server-Scope. | `stale_handle`, wenn es ihn nicht mehr gibt. |
 | `permission_register(node, granted_to)` | Registriert einen Knoten mit seinem `PermissionDefault`. Eine erneute Registrierung ändert den Standardwert. `@permission` nutzt diesen Aufruf. Nur in der globalen Instanz während des Ladens verfügbar. | `bad_argument` bei einem ungültigen Knoten oder einem Standardwert über 5. `conflict`, wenn ein anderes Plugin den Knoten registriert hat. `wrong_phase` nach dem Laden. |
+| `permission_set_default(node, granted_to)` | Dasselbe nach dem Laden des Plugins. Es gilt sofort, auch für die Befehle, die Spieler sehen, und wird bei einem Fehlschlag des Aufrufs zurückgenommen. Region, globale Instanz und Netzwerk. | Wie `permission_register`, aber nie `wrong_phase`. `budget_exceeded`, sobald der Server 65536 Knoten hat. |
 | `permission_register_namespace(prefix, granted_to)` | Legt den Standardwert für alle Knoten unterhalb von `prefix` fest, auch für später verwendete Knoten wie `homes.warp.spawn` unter `homes.warp`. Das Präfix selbst ist ausgenommen. Die Einstellung gilt, bis das Plugin entladen wird. Nur in der globalen Instanz während des Ladens verfügbar. | `bad_argument`, wenn das Präfix weder der Plugin-ID entspricht noch darunter liegt, länger als 126 Byte ist oder der Standardwert über 5 liegt. `wrong_phase` nach dem Laden. |
 | `permission_check(player, node)` | Prüft, ob der Spieler die Berechtigung hat (1 für ja, 0 für nein). Falls ein Berechtigungsanbieter registriert ist, fragt der Host ihn. Andernfalls entscheiden der Standardwert und die Operatorstufe des Spielers. In der regionalen und der globalen Instanz sowie im Netzwerkkontext verfügbar. | `bad_handle`, wenn das Handle nicht zu einem Spieler gehört. `stale_handle`, wenn der Server den Spieler nicht kennt. `denied` innerhalb der eigenen Prüfung eines Berechtigungsanbieters. |
+| `player_set_permissions(player, nodes)` | Gibt einem Spieler Knoten oder nimmt sie ihm, egal was sonst etwas anderes sagt. `nodes` ist ein NBT-Compound mit einem Byte je Knoten, 1 oder 0. Es ersetzt alles, was das Plugin zuvor zu dem Spieler gesagt hat. Ein leeres Compound nimmt es also zurück. Widersprechen sich Plugins, entscheidet das, das zuletzt aufgerufen hat. Es gilt, bis der Spieler geht oder das Plugin neu geladen wird. Region oder globale Instanz. Erfordert `player_admin`. | `bad_argument` für einen ungültigen Knoten. `budget_exceeded` bei mehr als 4096 Knoten. `stale_handle` für einen Spieler, der nicht mehr da ist. |
+| `permission_answers(on)` | Lässt den Server das Plugin nach Knoten fragen, zu denen es mit `player_set_permissions` nichts gesagt hat, oder beendet das. Das `permission_check` eines anderen Plugins im globalen Scope oder im Server-Scope wartet dann auf die Antwort. Das Plugin gibt sie in einem Aufruf der Art `provider` mit dem Ziel 0, so wie ein Berechtigungsanbieter seine gibt. Eine Prüfung in einer Region wartet nie. Die Antwort gilt, bis das Plugin wieder etwas zu diesem Spieler sagt. Rufen mehrere Plugins das auf, wird das letzte gefragt. Region oder globale Instanz. Erfordert `player_admin`. | |
+| `permission_nodes(seen)` | Die von Plugins registrierten und von ihren Befehlen verlangten Knoten, jeweils mit ihrem `PermissionDefault`, und eine `version`. Beim nächsten Mal als `seen` übergeben, lässt sie die Knoten weg, wenn sich nichts geändert hat. Region, globale Instanz und Netzwerk. | |
 
-Treffen mehrere Regeln zu, hat die Entscheidung des Berechtigungsanbieters Vorrang. Danach folgen die Registrierung des Knotens selbst und schließlich das längste passende Präfix.
+Treffen mehrere Regeln zu, hat Vorrang, was `player_set_permissions` zu dem Spieler sagt. Danach folgen die Antwort des Plugins, das `permission_answers` aufgerufen hat, die des Berechtigungsanbieters, die Registrierung des Knotens selbst und schließlich das längste passende Präfix.
 
 Die API-Referenz findest du unter [command](api/command.md) und [permission](api/permission.md).

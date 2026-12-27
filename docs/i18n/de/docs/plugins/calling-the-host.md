@@ -49,6 +49,7 @@ Der Host initialisiert den Zufallszahlengenerator für `random_u64` mit einem de
 | `plugin_limits` | Speicherlimit des Plugins und zulässiger Stackverbrauch pro Aufruf, jeweils in Byte. Für native Plugins beträgt der Stackwert 0. | |
 | `last_error` | Eine Beschreibung des letzten Fehlers bei einem Aufruf in diesem Handler oder eine leere Zeichenkette. | |
 | `log` | Schreibt unter der Plugin-ID eine Zeile mit der Protokollstufe `LOG_LEVEL_*` ins Serverlog. | `budget_exceeded` bei mehr als 128 Zeilen oder 64 KiB pro Handler. |
+| `console_send` | Schreibt eine Nachricht unverändert in die Konsole, auch mit Farben und ohne die ID des Plugins. Die Logdatei enthält ihren Text. Um auf einen Befehl zu antworten, verwende `command_reply`. | Wie `log` und `bad_argument`, wenn es keine Textkomponente ist. |
 | `plugin_id` | Die Plugin-ID aus `plugin.toml`. | |
 | `invocation_input` | Die Bytes, die der Host diesem Aufruf übergeben hat. Die Attribute lesen sie für dich aus. | |
 | `invocation_output` | Legt das Ergebnis des Aufrufs fest, etwa die Antwort auf eine Provider-Operation. Das übernehmen die Attribute für dich. | |
@@ -62,22 +63,28 @@ Der Host initialisiert den Zufallszahlengenerator für `random_u64` mit einem de
 | --- | --- | --- |
 | `server_tick` | Anzahl der Ticks seit Erstellung der Welt. Das entspricht der Spielzeit in Vanilla. | `unsupported` auf Worker-Threads der Weltgenerierung. |
 | `server_now_millis` | Millisekunden seit Beginn der Unix-Epoche. Der Host liest und speichert den Wert einmal zu Beginn jedes Ticks, damit alle Aufrufer im selben Tick dieselbe Zeit erhalten. Bei der Weltgenerierung nicht verfügbar. | |
+| `server_time_zone` | Der Name der Zeitzone, in der der Rechner des Servers steht, laut tz-Datenbank, etwa `Europe/Oslo`. `UTC`, wenn der Rechner keinen angibt. | |
 | `server_players` | Je ein `PlayerInfo` für alle Spieler, die zu Beginn des Ticks online waren, in fester Reihenfolge. Bei der Weltgenerierung nicht verfügbar. | `wrong_phase`, wenn dem Host kein Spielerverzeichnis vorliegt, etwa beim Laden. |
 | `server_broadcast` | Sendet eine Systemnachricht an die Konsole und alle Spieler, die online sind, oder nur an Spieler mit einer bestimmten Berechtigung. Nur im regionalen und globalen Scope verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden oder der Berechtigungsknoten ungültig ist. |
 | `server_protocol` | Die vom Server verwendete Protokollversion. | |
 | `server_game_version` | Die Minecraft-Version, etwa `26.4.1`. | |
+| `server_data_version` | Die Zahl, die das Spiel dem Format seiner gespeicherten Daten gibt. Sie steigt mit jeder Version: 5141 für 26.4.1. | |
+| `server_data_packs` | Die vom Server gefundenen Datenpakete und welche davon aktiviert sind, als NBT. Mit `refresh` sucht er vorher neu danach, was nur im Server-Scope geht. | `wrong_scope` für `refresh` in einem anderen Scope, `wrong_phase`, solange der Server nicht bereit dafür ist. |
 | `random_u64` | 64 Bit aus dem eigenen Zufallsdatenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Im Netzwerk-Scope nicht verfügbar. | |
 | `random_bytes` | `len` Bytes aus demselben Zufallsdatenstrom. Im Netzwerk-Scope nicht verfügbar. | `bad_argument` bei mehr als 65.536 Bytes. |
 
 ## IDs und Text {#ids-and-text}
 
-Die Konstanten `REGISTRY_*` bezeichnen die einzelnen Registries. Ein mit `id_resolve` abgerufenes Handle bleibt während der gesamten Serverlaufzeit gültig. Löse Namen daher beim Laden auf und bewahre die Handles auf.
+Die Konstanten `REGISTRY_*` bezeichnen die einzelnen Registries. Für die Aufrufe, die jede Registry des Servers erreichen, verwendest du ihre eigenen Namen, etwa `minecraft:enchantment`. Ein mit `id_resolve` abgerufenes Handle bleibt während der gesamten Serverlaufzeit gültig. Löse Namen daher beim Laden auf und bewahre die Handles auf.
 
 | Aufruf | Rückgabewert oder Wirkung | Mögliche Fehler |
 | --- | --- | --- |
 | `id_resolve` | Ein Handle für eine ID mit Namensraum in einer Registry, etwa `minecraft:stone`. | `not_found` |
 | `id_name` | Die zum Handle gehörende ID mit Namensraum. | `bad_handle` |
-| `id_in_tag` | Ob ein Eintrag laut den aktuellen Datenpaketen zu einem Tag gehört. | `unsupported`, außer bei der Abfrage eines Blocks während eines Aufrufs des [Providers `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Ob ein Eintrag laut den aktuellen Datenpaketen zu einem Tag gehört. | |
+| `registry_names` | Die IDs in einer beliebigen Registry oder die ihrer Tags. | `not_found` |
+| `registry_read` | Was die Datei eines Datenpakets über einen Eintrag sagt, etwa eine Verzauberung, als NBT. Enthalten sind die eigenen Einträge der Datenpakete und die von Minecraft. | `not_found`. `unsupported` für das, was das Spiel im Code definiert, etwa Gegenstände. |
+| `tag_entries` | Die IDs in einem Tag einer beliebigen Registry, wie die Datenpakete ihn jetzt definieren. | `not_found` |
 | `block_state_resolve` | Die Laufzeit-ID eines Blockzustands in Befehlssyntax, etwa `minecraft:oak_stairs[facing=east]`. Für fehlende Eigenschaften gelten die Standardwerte. | `not_found` bei unbekanntem Block. `bad_argument` bei ungültiger Syntax. `wrong_phase` beim Laden eines benutzerdefinierten Blocks, dessen Zustände noch nicht festgelegt sind. |
 | `block_state_name` | Der Blockzustand mit sämtlichen Eigenschaften, etwa `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` bei einer ID oberhalb der letzten gültigen Zustands-ID. |
 | `text_parse` | Eine Textkomponente im NBT-Format aus Markup wie `<green>Hi <bold>{name}`. `kit.Text.parse` kapselt diesen Aufruf. | `unsupported` auf Worker-Threads der Weltgenerierung. |
@@ -123,12 +130,14 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | `chunk_loaded` | Ob ein bestimmter Chunk in einer beliebigen Welt geladen ist. Auch im regionalen und globalen Scope verfügbar. Mit [`terrain_request`](worlds-and-blocks.md) kannst du einen fehlenden Chunk anfordern. Er steht einige Ticks später zur Verfügung. | `stale_handle`, wenn die Welt nicht geladen ist. |
 | `entity_world` | Die Welt, in der sich eine Entität befindet. Auch im regionalen Scope verfügbar. | `stale_handle` |
 | `entity_by_uuid` | Die geladene Entität oder die Entität eines angemeldeten Spielers zur angegebenen UUID. Nur im Server-Scope verfügbar. | `not_found` |
-| `player_has_played` | Ob ein Spieler schon einmal auf diesem Server war. Nur im Server-Scope verfügbar. | |
+| `player_has_played` | Ob ein Spieler schon einmal auf diesem Server war. Auch im Netzwerk-Scope verfügbar. | |
+| `players_known` | Alle mit gespeicherten Daten auf dem Server und wann sie zuletzt gespeichert wurden. Es werden die Dateinamen gelesen, also nicht in jedem Tick verwenden. Nur im Server-Scope verfügbar. | |
 | `chunk_load` | Lädt den Chunk vor der Rückkehr aus dem Aufruf und generiert ihn bei Bedarf. Die Wartezeit des Servers wird dem Plugin nicht angerechnet. Der Aufruf gibt 0 zurück, wenn der Server nicht warten kann, etwa mitten im Tick einer Entität, oder wenn er in diesem Tick bereits 15 Sekunden auf [Dateien](data-and-config.md) und Chunks für Plugins gewartet hat. Der Chunk kann in einem späteren Tick verfügbar sein. Erfordert `world_write`. Nur im Server-Scope verfügbar. | `stale_handle`, wenn die Welt nicht geladen ist. `bad_argument` außerhalb der Weltgrenze. `unsupported` in nativen Plugins, wenn der Chunk noch nicht geladen ist. |
+| `chunks_load` | Lädt bis zu 4096 Chunks so, wie `chunk_load` einen lädt, und erzeugt die neuen parallel. Gibt zurück, wie viele davon danach geladen sind. | Wie `chunk_load`, aber in einem nativen Plugin immer `unsupported`. `budget_exceeded` bei mehr Chunks. |
 | `world_uuid` | Die UUID der Welt bleibt bei einem Neustart erhalten. Ist Bukkits `uid.dat` im Weltordner vorhanden, stammt die UUID aus dieser Datei. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. `stale_handle` |
-| `player_op_level` | Die Operatorstufe zur angegebenen UUID, auch für abgemeldete Spieler. Für Spieler ohne Operatorrechte ist der Wert 0. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
+| `player_op_level` | Die Operatorstufe zur angegebenen UUID, auch für abgemeldete Spieler. Für Spieler ohne Operatorrechte ist der Wert 0. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `wrong_phase` beim Laden. |
 | `player_sound`, `world_sound` | Spielt einen Sound mit einem Namen wie bei `/playsound` ab. Die Lautstärke richtet sich nach dem Regler für die jeweilige Kategorie `SOUND_CATEGORY_*`. Auch im regionalen Scope verfügbar. | `bad_argument` bei einer ungültigen Sound-ID oder einem unbekannten Regler. |
-| `permission_check_default` | Wie `permission_check`, verwendet aber für Knoten, die kein Plugin registriert hat, den vom Aufrufer vorgegebenen Standardwert. Auch im regionalen und globalen Scope verfügbar. | `stale_handle` |
-| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` und `level-name`. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
+| `permission_check_default` | Wie `permission_check`, verwendet aber für Knoten, die kein Plugin registriert hat, den vom Aufrufer vorgegebenen Standardwert. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `stale_handle` |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` und `level-name`. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `wrong_phase` beim Laden. |
 
 Signaturen, Geltungsbereiche und Datenlayouts findest du in der Referenz unter [Grundfunktionen](api/core.md), [Server, Zeit und Zufallswerte](api/server.md), [IDs mit Namensraum](api/id.md) und [Text](api/text.md).

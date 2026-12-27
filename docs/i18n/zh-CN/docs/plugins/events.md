@@ -840,7 +840,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"loot_generate"`、`"crafter_craft"`、`"block_cook"`、`"block_destroy"` 和 `"block_ring"` 在事情发生之前触发，在方块所在区域内使用刻预算运行。`"block_destroy"` 用于自行损坏或被命令破坏的方块；玩家挖掘方块时触发 `"block_break"`。`"map_ready"` 和 `"map_wanted"` 在刻末于全局实例中运行。只有插件用 `map_change` 声明由自己绘制的地图才会触发 `"map_wanted"`。
 
-`"anvil_damage"`、`"beacon_change"`、`"beacon_effect"`、`"block_break_block"`、`"block_hears"`、`"block_loot"`、`"block_shear"`、`"dispenser_shear"`、`"egg_form"`、`"lock_check"`、`"target_hit"`、`"vault_change"`。
+`"beacon_effect"`、`"beacon_change"`、`"anvil_damage"`、`"target_hit"`、`"vault_change"`、`"block_loot"`、`"block_hears"`、`"lock_check"`、`"egg_form"`、`"block_break_block"`、`"dispenser_shear"` 和 `"block_shear"` 在方块所在的区域使用刻预算运行，在任何结果发生之前触发。`"block_hears"` 在感测体附近每刻可能触发很多次，因此请尽量少做处理。它一开始就带有该方块是否会听到事件，`hears` 可以双向更改，但羊毛墙仍会阻挡。`"beacon_effect"` 对范围内的每个玩家和每个效果各触发一次。插件打开的方块不会触发 `"lock_check"`。
 
 `"block_act"` 和 `"block_crack"` 在方块所在区域中运行，计入刻预算。每当有人尝试放置方块时，`"block_can_build"` 都会在 `"block_place"` 之前触发，处理函数可以用 `allowed` 让方块放在服务器认为放不下的地方，或者反过来。挖掘一个方块时 `"block_crack"` 会触发多次，因此其中应尽量少做事。`"spawn_change"` 在出生点移动之后于全局实例中运行。
 

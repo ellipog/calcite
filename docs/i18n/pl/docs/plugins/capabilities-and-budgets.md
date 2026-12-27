@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Domyślnie (`require-trusted-plugins=false`) serwer przyznaje każde znane uprawnienie wymienione w pliku `plugin.toml`, o ile nie figuruje ono na liście `deny` w pliku `plugins/capabilities.toml`. Jeśli wtyczka automatycznie otrzyma rozszerzone uprawnienia, których operator sam jej wcześniej nie przyznał, Calcite wypisze je w dzienniku przy starcie. Są to uprawnienia spoza grupy 9 podstawowych.
 
-Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 33 uprawnień. Pozostałe 24 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
+Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 35 uprawnień. Pozostałe 26 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,36 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-W trybie ścisłym wtyczka o identyfikatorze z listy `trusted-plugins` otrzymuje na żądanie wszystkie uprawnienia z ośmioma wyjątkami. Uprawnienia `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` i `protect_mining` nadal trzeba przyznać jawnie. System uprawnień nie izoluje kodu natywnego w piaskownicy. W [dokumentacji API](api/README.md#capabilities) sprawdzisz, które uprawnienia wtyczki otrzymują na żądanie. Przy ustawieniu `require-trusted-plugins=true` serwer uwzględnia zgodę dostawcy uprawnień na wykonanie wbudowanego polecenia Minecrafta tylko wtedy, gdy sama wtyczka ma uprawnienie `session_op`. Odmowa obowiązuje zawsze.
+W trybie ścisłym wtyczka o identyfikatorze z listy `trusted-plugins` otrzymuje na żądanie wszystkie uprawnienia z dziewięcioma wyjątkami. Uprawnienia `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` i `protect_mining` nadal trzeba przyznać jawnie. System uprawnień nie izoluje kodu natywnego w piaskownicy. W [dokumentacji API](api/README.md#capabilities) sprawdzisz, które uprawnienia wtyczki otrzymują na żądanie. Przy ustawieniu `require-trusted-plugins=true` serwer uwzględnia zgodę dostawcy uprawnień na wykonanie wbudowanego polecenia Minecrafta tylko wtedy, gdy sama wtyczka ma uprawnienie `session_op`. Odmowa obowiązuje zawsze.
 
 Serwer wczyta wtyczkę, nawet jeśli nie otrzymała wszystkich wymaganych uprawnień. W konsoli zobaczysz, których jej brakuje. Dla każdego z nich `has_capability` zwróci fałsz, a każda funkcja wymagająca tego uprawnienia zwróci `missing_capability`. Jeśli nowa wersja wtyczki miałaby otrzymać inny zestaw uprawnień, serwer odmówi [ponownego wczytania wtyczki](reloading.md). Aby zmiana weszła w życie, trzeba wtedy ponownie uruchomić serwer.
+
+### Które porty może otwierać wtyczka {#which-ports-a-plugin-may-open}
+
+Wtyczka z `tcp_listen` może otwierać porty TCP od 1024 wzwyż, na potrzeby strony internetowej lub własnego API. Konsola podaje każdy otwierany port, jego adres i to, czy mogą się z nim połączyć inne komputery. `listen` w `plugins/capabilities.toml` ogranicza wtyczkę do podanych portów:
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+Każdy wpis to adres i port. Z `127.0.0.1:8100` mogą się łączyć tylko programy na tym samym komputerze. `*:8100` otwiera port pod każdym adresem, więc inne komputery mogą się z nim połączyć, o ile nie zatrzyma ich zapora sieciowa. `listen = []` nie zezwala na żaden port. Port poniżej 1024 zawsze trzeba wymienić.
+
+`listen` nie przyznaje uprawnienia: przy `require-trusted-plugins=true` wtyczka potrzebuje też `tcp_listen` w `grant`. Gdy wtyczka prosi o port, którego nie może otworzyć, wywołanie zwraca `denied`, a konsola podaje, co dodać, aby na niego zezwolić.
+
+### Serwer, którego certyfikatu nikt nie podpisał {#a-server-whose-certificate-nobody-signed}
+
+Calcite sprawdza certyfikat każdego serwera, z którym wtyczka łączy się przez TLS. Baza danych często tworzy własny certyfikat podczas instalacji i nie podpisuje go nikt zaufany. Na tym samym komputerze lub w sieci prywatnej wtyczka może zrezygnować ze sprawdzania. W przypadku serwera w innym miejscu `certificates` zezwala na jeden certyfikat według jego sumy SHA-256:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+Calcite może ustalić sumę SHA-256 za ciebie. Wpisz tylko host, tak jak w ustawieniach wtyczki, i port: `certificates = ["db.example.net:3306"]`. Połączenie się wtedy nie powiedzie, a komunikat błędu będzie zawierał cały wiersz do skopiowania. Najpierw upewnij się, że to certyfikat twojego serwera. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` pokazuje jego sumę na samym serwerze.
+
+Od tej chwili wtyczka przyjmuje od tego hosta i portu ten certyfikat i żaden inny. Jeśli serwer przedstawi kiedyś inny, połączenie się nie powiedzie, a komunikat błędu poinformuje, że certyfikat się zmienił. Może to być atak. Zezwól na nowy dopiero wtedy, gdy sprawdzisz na samym serwerze, że jego suma się zgadza. Wtyczka nie może sama niczego z tego zmienić.
 
 ## Budżety czasu {#budgets}
 
@@ -45,18 +72,20 @@ Serwer wczyta wtyczkę, nawet jeśli nie otrzymała wszystkich wymaganych uprawn
 | Wywołanie [usługi](services.md#time) wtyczki przez inną wtyczkę lub obsługa [zdarzenia z innej wtyczki](events.md#a-plugins-own-events) | Osobny budżet na tick dla każdego wywołania, niezależny od pozostałych wywołań wtyczki w tym ticku. Górną granicą jest czas pozostały wywołującemu pomniejszony o 1 ms. |
 | [Warstwa](providers.md#wraps) `"mob_ai"` przejmuje wywołanie od poprzedniej warstwy. | Jak przy innych wywołaniach w tym ticku wtyczka ma do dyspozycji resztę swojego budżetu na tick, ale najwyżej tyle czasu, ile zostało wywołującemu po odjęciu 1 ms. Czas pracy warstwy nie obciąża budżetu wywołującego. |
 | Każde wywołanie wtyczki z [instancją live](live-instance.md#limits) z wyjątkiem dwóch powyższych przypadków, generowania świata, obsługi ramek surowych pakietów, `on_load` i `on_unload` | Niezależnie od budżetu na tick każde wywołanie ma do dyspozycji 5 s lub jedną piątą wartości `crash-hang-seconds` albo `max-tick-time`, jeśli daje to krótszy czas. Na wywołanie `start` instancja ma dwa razy tyle czasu. |
-| `on_load`, `on_unload`, `on_reload` oraz procedury obsługi zdarzeń `"server_started"` i `"server_stopping"` | 5 s |
+| `on_load`, `on_unload`, `on_reload` oraz procedury obsługi zdarzeń `"server_started"`, `"server_stopping"` i `"restart_handoff"` | 5 s lub `load-budget-ms` wtyczki |
+| Te same wywołania wtyczki z [`hold_tick`](#plugins-that-may-be-slow) | 60 s podczas uruchamiania i zatrzymywania serwera na każdą wtyczkę Javy w pliku, najwyżej 5 minut. Przy przeładowaniu mają wspólnie 15 s lub mniej, gdy gracze są online. |
 
 Gdy wtyczka wyczerpie budżet na dany tick, serwer pomija jej kolejne wywołania w tym ticku. Nie liczy tego jako awarii. Wiadomości i zadania jednorazowe nie przepadają, tylko [czekają do następnego ticka](tasks-and-messages.md#messages).
 
 Serwer ma własny limit czasu na zakończenie ticka, niezależny od budżetu wtyczki. Limit ten nie dotyczy poleceń wydanych z konsoli lub przez RCON. Serwer wykonuje je nawet wtedy, gdy tick już się opóźnia. Jeśli limit czasu serwera przerwie wywołanie, zanim wtyczka wyczerpie swój budżet, host odrzuci oczekujące zmiany z tego wywołania. Takie przerwanie nie liczy się jako awaria i nie powoduje wyłączenia wtyczki. Podczas odtwarzania serwer przerwie wywołanie w zarejestrowanym miejscu. Na serwerze, który nie nadąża, wtyczki nadal mają do dyspozycji pierwszą dziesiątą część każdego ticka, czyli 5 ms przy 20 tickach na sekundę. Limit nie dotyczy funkcji obsługi zdarzeń, które mogą anulować. Serwer wywołuje je nawet w spóźnionym ticku, ale nie robi tego z funkcjami `Observe`. Własny budżet wtyczki nadal obowiązuje. Po jego wyczerpaniu serwer pomija jej funkcje obsługi, a to, co mogłyby anulować, dochodzi do skutku, chyba że spowodował to pakiet gracza.
 
-Domyślne budżety operator ustawia za pomocą `plugin-tick-budget-ms` (od 1 do 1000) i `plugin-worldgen-budget-ms` (od 1 do 60000) w pliku `calcite.properties`. Dla poszczególnych wtyczek może je zmienić w pliku `plugins/capabilities.toml`. Tam `tick-budget-ms` może wynosić do 60000, a `worldgen-budget-ms` do 600000.
+Domyślne budżety operator ustawia za pomocą `plugin-tick-budget-ms` (od 1 do 1000) i `plugin-worldgen-budget-ms` (od 1 do 60000) w pliku `calcite.properties`. Dla poszczególnych wtyczek może je zmienić w pliku `plugins/capabilities.toml`. Tam `tick-budget-ms` może wynosić do 60000, a `worldgen-budget-ms` i `load-budget-ms` do 600000.
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -67,6 +96,12 @@ W przypadku translatora protokołu ustawienie `frame-budget-ms` określa osobny 
 Paper czeka na zakończenie działania kodu wtyczki i nie przerywa jego wykonania. Dlatego wtyczka przekonwertowana z Javy prosi o uprawnienie `hold_tick`. Serwer czeka wtedy do 5 sekund na jej wywołania w ticku, zamiast przerywać je po 10 ms. Nie przerywa ich też po upływie własnego limitu czasu na tick. Jeśli ustawisz `tick-budget-ms` dla konkretnej wtyczki, podana wartość zastąpi limit 5 sekund. Budżety pozostałych wtyczek się nie zmienią.
 
 Gdy taka wtyczka wstrzyma pracę serwera na co najmniej 50 ms w jednym ticku, w dzienniku pojawi się czas opóźnienia i nazwa odpowiedzialnej za nie procedury obsługi. Serwer zapisuje taki komunikat najwyżej raz na 10 sekund. Wywołanie, które się zawiesi, zostanie przerwane po 5 sekundach, na długo przed ponownym uruchomieniem serwera przez mechanizm `crash-hang-seconds`. Gdy wszystkie takie wtyczki łącznie opóźnią tick o sekundę, serwer pominie ich kolejne wywołania w tym ticku, tak jak po wyczerpaniu budżetu.
+
+Taka wtyczka ma minutę na wczytanie podczas uruchamiania serwera i minutę na zapis podczas zatrzymywania. Plik z kilkoma wtyczkami Javy ma po minucie na każdą z nich, ale najwyżej 5 minut. Po 5 sekundach dziennik podaje, na którą wtyczkę czeka serwer, a potem powtarza to co 15 sekund. Gdy przeładowujesz ją, a gracze są online, wszyscy stoją w miejscu, więc `on_unload`, `on_load` i `on_reload` mają wspólnie 15 sekund albo trzy piąte `crash-hang-seconds` lub `max-tick-time`, jeśli to mniej. Gdy nikogo nie ma, mają wspólnie minutę lub trzy piąte `max-tick-time`. Nadane wtyczce `load-budget-ms` obowiązuje zamiast minuty, ale nie wydłuża wspólnego czasu przeładowania.
+
+Wtyczki zatrzymują się przed zapisaniem światów. Jeśli kontener lub panel zabija serwer jakiś czas po poleceniu zatrzymania, tak jak Docker po `--stop-timeout`, ustaw ten czas na dłuższy, niż potrzebuje twoja najwolniejsza wtyczka. Przy [restarcie na gorąco](../hosting.md) wtyczki nowego procesu muszą się wczytać w czasie `restart-timeout`, w przeciwnym razie dalej działa stary serwer.
+
+Taka wtyczka może też za pomocą [`async_wait`](async-io.md#the-calls) czekać w środku wywołania na sieć, bazę danych lub inny serwer, tak jak główny wątek Paper. Cały serwer stoi w tym czasie w miejscu. Ten czas nie obciąża budżetu wtyczki. W jednym ticku każda wtyczka może czekać tak długo, jak mogą trwać jej wywołania, czyli 5 sekund, a wszystkie razem 15 sekund, wliczając pliki i chunki, na które czekają. Czas jest krótszy, jeśli `crash-hang-seconds` lub `max-tick-time` daje mniej niż 25 sekund. Podczas uruchamiania serwera, przed pierwszym tickiem, każda ma minutę.
 
 Przy ustawieniu `require-trusted-plugins=true` musisz przyznać uprawnienie `hold_tick` jawnie lub oznaczyć wtyczkę jako zaufaną. Bez tego uprawnienia wtyczka nadal się wczyta ze zwykłym budżetem 10 ms, a w konsoli pojawi się ostrzeżenie, że może przestać działać.
 
@@ -79,7 +114,11 @@ Wtyczka przechowująca świat ma co najmniej 10 sekund czasu rzeczywistego na ka
 ### Jak serwer przerywa wywołanie {#how-a-call-is-stopped}
 
 - **Kod natywny.** Kod skompilowany z opcją `--plugin` zlicza zużycie paliwa przy każdym przejściu do następnej iteracji pętli i przy wejściu do funkcji. Na każdą milisekundę budżetu przypada 1 000 000 jednostek paliwa. Gdy paliwo się skończy, wywołanie zatrzymuje się natychmiast. Wywołanie może też przekroczyć budżet, zanim wyczerpie paliwo, np. jeśli większość czasu spędza w kodzie hosta lub w uśpieniu. Zatrzyma się wtedy przy następnym wywołaniu funkcji hosta. Jeśli nie wywoła już żadnej, wykona się do końca. W obu przypadkach serwer odnotuje awarię.
-- **WebAssembly.** Zużycie paliwa odpowiada liczbie wykonanych instrukcji. Na każdą milisekundę budżetu przypada 2 000 000 instrukcji, więc nieskończona pętla zatrzyma się na tej samej instrukcji na każdej maszynie. Silnik sprawdza też czas co milisekundę i przerywa wywołanie około 1 ms po przekroczeniu pełnego budżetu lub limitu czasu rzeczywistego (w Windows po 16 ms). Jeśli w chwili zakończenia wywołania okaże się, że zajęło ono więcej czasu, niż pozostało w budżecie na ten tick, serwer odnotuje awarię.
+- **WebAssembly.** Zużycie paliwa odpowiada liczbie wykonanych instrukcji. Na każdą milisekundę budżetu przypada 2 000 000 instrukcji, więc nieskończona pętla zatrzyma się na tej samej instrukcji na każdej maszynie. Silnik sprawdza też czas co milisekundę i przerywa wywołanie około 1 ms po przekroczeniu pełnego budżetu lub limitu czasu rzeczywistego (w Windows po 16 ms). Jeśli w chwili zakończenia wywołania okaże się, że zajęło ono więcej czasu, niż pozostało w budżecie na ten tick, serwer odnotuje awarię. W przypadku wtyczki z [`hold_tick`](#plugins-that-may-be-slow) paliwo nie jest liczone, bo zajmuje to od jednej trzeciej do połowy jej czasu. Zatrzymuje ją tylko czas, a wszystkie jej wywołania `sense` dla `mob_ai` działają w swojej kolejności, a nie z wyprzedzeniem w wątku roboczym. Paliwo jest jednak liczone, gdy serwer nagrywa dane wejściowe (`record-inputs`) lub odtwarza dziennik.
+
+Wtyczka złożona z kilku, np. pakiet przekonwertowanych, może za pomocą `part_running(name)` powiedzieć, która z nich działa od tego miejsca w wywołaniu. Jeśli wywołanie zostanie zatrzymane lub się nie powiedzie, dziennik i raport podają nazwę tej części oraz tej, która zajęła najwięcej czasu wywołania, jeśli to inna.
+
+Wtyczka sprawdzająca, kto może grać, np. prosząca graczy o hasło, zgłasza to przez `guards_logins(name, on)`. Jeśli zostanie wyłączona z powodu błędów lub na własne żądanie, dziennik i operatorzy dowiadują się, że nikt nie sprawdza logowań albo która inna wtyczka nadal to robi. Bez serwera proxy, który przekazuje graczy, serwer w trybie offline wpuszcza wtedy każdego pod dowolną nazwą i o tym też mówi komunikat.
 
 ## Pamięć {#memory}
 
