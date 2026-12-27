@@ -213,10 +213,11 @@ pub struct Wisps {
 @entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
 pub struct Wisp {
     pub template: String = "minecraft:interaction"
-    pub width: f32 = 1.0f32
-    pub height: f32 = 1.0f32
-    pub eye_height: f32 = 0.85f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub eye_height: f32 = 0.0f32
     pub summonable: bool = true
+    pub data: String = #"[{name: 'width', index: 8, serializer: 3, codec: 'float', default: 1.0f}, {name: 'height', index: 9, serializer: 3, codec: 'float', default: 1.0f}]"#
 }
 
 fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {

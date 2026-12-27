@@ -1234,3 +1234,40 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | 沿每个轴移动的距离。 |
 
 成功时返回 0。
+
+## player_set_suffix
+
+将显示在玩家名字之后的标记文本加入队列，用于聊天发送者姓名和 Tab 列表，位于队伍添加的内容之后。在头顶标签（名字上方独立的一行）中，它紧跟在前缀之后。队伍和已签名的消息保持不变。同一时间只显示一个插件的后缀：设置后会替换其他插件的后缀。它在插件重新加载后仍然保留，在玩家断开连接或插件被禁用时消失。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+| `suffix` | `str` | 最多 256 字节、不含控制字符的标记文本；为空则清除你的后缀。其他插件的后缀会保留。 |
+
+成功时返回 0。
+
+## player_suffix
+
+从玩家快照读取插件给玩家设置的后缀。不包含队伍加在名字之后的内容，也不读取尚未应用的写入。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+
+结果： `bytes`. 以 NBT 文本组件表示的后缀；没有后缀时为空文本组件。

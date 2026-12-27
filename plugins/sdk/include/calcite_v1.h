@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 26u
-#define CALCITE_V1_ABI_VERSION 0x1001au
-#define CALCITE_V1_FN_COUNT 427u
+#define CALCITE_V1_ABI_MINOR 36u
+#define CALCITE_V1_ABI_VERSION 0x10024u
+#define CALCITE_V1_FN_COUNT 431u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -125,6 +125,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_LIVE 14u
 #define CALCITE_V1_FEATURE_FEATURE_TYPES 15u
 #define CALCITE_V1_FEATURE_DATA_FOLDER 13u
+#define CALCITE_V1_FEATURE_WEB 16u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -158,6 +159,7 @@ extern "C" {
 #define CALCITE_V1_CAP_LIVE 31u
 #define CALCITE_V1_CAP_HOLD_TICK 30u
 #define CALCITE_V1_CAP_DATA_FOLDER 29u
+#define CALCITE_V1_CAP_WEB 32u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -221,6 +223,9 @@ extern "C" {
 #define CALCITE_V1_BLOCK_MIRROR_NONE 0u
 #define CALCITE_V1_BLOCK_MIRROR_LEFT_RIGHT 1u
 #define CALCITE_V1_BLOCK_MIRROR_FRONT_BACK 2u
+#define CALCITE_V1_BLOCK_MIRROR_UPSIDE_DOWN 4u
+#define CALCITE_V1_BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT 5u
+#define CALCITE_V1_BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK 6u
 #define CALCITE_V1_BLOCK_ROTATION_NONE 0u
 #define CALCITE_V1_BLOCK_ROTATION_CLOCKWISE_90 1u
 #define CALCITE_V1_BLOCK_ROTATION_CLOCKWISE_180 2u
@@ -289,6 +294,7 @@ extern "C" {
 #define CALCITE_V1_PACK_SOURCE_FOLDER 1u
 #define CALCITE_V1_PACK_SOURCE_ZIP 2u
 #define CALCITE_V1_PACK_SOURCE_ENTRIES 3u
+#define CALCITE_V1_PACK_SOURCE_BUNDLE 4u
 #define CALCITE_V1_SOCKET_KIND_TCP 0u
 #define CALCITE_V1_SOCKET_KIND_UDP 1u
 #define CALCITE_V1_SOCKET_KIND_WEBSOCKET 2u
@@ -740,6 +746,9 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
 #define CALCITE_V1_EVENT_WORLD_STATE_CHANGE 80u
 #define CALCITE_V1_EVENT_GAME_RULE_CHANGE 81u
+#define CALCITE_V1_EVENT_PLAYER_ADVANCEMENT_AWARDED 82u
+#define CALCITE_V1_EVENT_PROJECTILE_LAUNCH 83u
+#define CALCITE_V1_EVENT_RECIPE_BOOK_PLACE 84u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2292,6 +2301,10 @@ typedef struct CalciteHostV1 {
     int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
     int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
     int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*web_route)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
+    int32_t (*web_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_suffix)(void* host, uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+    int32_t (*player_suffix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3360,10 +3373,12 @@ CALCITE_V1_IMPORT("player_grant_sequence") int32_t calcite_v1_player_grant_seque
  */
 CALCITE_V1_IMPORT("player_grant_items") int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
 /* Mirror a box of block states, then turn it. Positions and states follow vanilla structure
- * placement. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are
- * read or written. The buffer carries no block entity data or entities. Returns `wrong_phase`
- * without the region's live registry and `bad_argument` for an invalid box, buffer length, state
- * ID, mirror or rotation. (ID 239)
+ * placement, which has no upside down. Turned over, a state swaps top and bottom, floor and
+ * ceiling, and up and down where the block has both, and others stay as they are. A plugin's
+ * blocks turn as their definitions say, or stay as they are. No blocks are read or written. The
+ * buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live
+ * registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation. (ID
+ * 239)
  */
 CALCITE_V1_IMPORT("blocks_transform") int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
 /* Identifies the channel of the current custom payload. The numeric target and payload bytes stay
@@ -3516,16 +3531,27 @@ CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64
  * is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with
  * `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
  * still running when the server stops isn't finished later, and one whose undo rows find no more
- * room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows
- * held in the world, and `bad_argument` for malformed rows, an unknown block state or a height
- * outside the world. (ID 261)
+ * room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with
+ * that bit also stops if its plugin is turned off. An edit that keeps undo leaves a block in place
+ * and counts a failure if it can't write the block entity's NBT. Only with bit 30 does it also
+ * skip a block or entity and count a failure if the undo row and its 64-byte page header would
+ * exceed 1 MiB. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in
+ * the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the
+ * world. (ID 261)
  */
 CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
 /* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
  * last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit`
- * to undo it; each expects the block the edit left, so what changed since stays. An ended edit is
- * kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued. (ID
- * 262)
+ * to undo it; each expects the block the edit left, so what changed since stays. An edit queued
+ * with bit 30 of its `flags`, or a copy with 4 in its `kinds`, gives its rows while it runs too,
+ * in the order it made them, so what undoes it is those rows from the last to the first. A row
+ * never changes once it can be read, and a tick's rows can be read from the packet phase of that
+ * tick on. Reading such an edit from a number above 0 says this plugin has the rows before it,
+ * which the server forgets if the call succeeds, and they no longer count towards the 64 MiB. A
+ * read from before the first row still held gives no rows, only the number to go on from. While
+ * the server is paused with no players on it, such an edit waits, as no plugin is called. An ended
+ * edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's
+ * queued. (ID 262)
  */
 CALCITE_V1_IMPORT("world_edit_read") int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
 /* Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo
@@ -3536,10 +3562,12 @@ CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t c
  * tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them,
  * one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the
  * first copied first, and forget it with `world_edit_end`. What changes behind it while it runs
- * isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would
- * hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more
- * than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round
- * or outside the world. (ID 264)
+ * isn't in it. To paste them elsewhere, add the same offset to every row's place or, from API 1.34
+ * on, put a row -5 before them, which can mirror and turn them too. A copy that would hold more
+ * than 64 MiB with this plugin's edits stops there, so read a larger one while it runs, with 4 in
+ * `kinds`. With 4 in `kinds`, the copy stops before a row that would exceed 1 MiB with its 64-byte
+ * page header. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left,
+ * and `bad_argument` for a box the wrong way round or outside the world. (ID 264)
  */
 CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
 /* Shows one player their own time of day, on the default clock of whichever world they're in,
@@ -4255,6 +4283,37 @@ CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_invent
  * `stale_handle` for another connection. (ID 426)
  */
 CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+/* From now on, web requests under `path` go to the program at `address`, off the tick. The longest
+ * path that fits a request wins. The route is this plugin's until it gives it up, is disabled or
+ * unloads. A live reload's new version sets its own, as does every start. Calcite takes out what a
+ * client says about where it comes from, and adds `X-Forwarded-For`, `X-Forwarded-Host`,
+ * `X-Forwarded-Proto`, `X-Real-IP` and `Forwarded` of its own, so the program can tell outside
+ * requests from the plugin's. Visitors get a 503 while nothing answers at `address`. Setting the
+ * same path again changes its address. Returns `conflict` if another plugin has the path,
+ * `bad_argument` for a path or address that can't be one, and `budget_exceeded` past 32 routes.
+ * (ID 427)
+ */
+CALCITE_V1_IMPORT("web_route") int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
+/* The address where a player's browser finds one of this plugin's pages. It is `plugin-web-url`
+ * followed by `path` when the operator has set that. Otherwise it is `http://<host>:<port><path>`,
+ * with the host that player's client connected to and the port the pages are on. Returns
+ * `not_found` for a path under none of this plugin's routes. Returns `denied` without the setting
+ * when the address can't be known: behind Velocity forwarding, when the client sent a host that
+ * isn't a plain name or IP address, or when `plugin-web-bind` is an address only this machine
+ * reaches. (ID 428)
+ */
+CALCITE_V1_IMPORT("web_url") int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Queues markup to show after a player's name as chat's sender and in the tab list, after what a
+ * team adds to the name. In the label above the head, which is a line of its own over the name, it
+ * follows the prefix. Teams and signed messages stay as they are. One plugin's suffix shows at a
+ * time: setting one replaces another plugin's. It lasts through a reload of the plugin, and goes
+ * when the player disconnects or the plugin is disabled. (ID 429)
+ */
+CALCITE_V1_IMPORT("player_set_suffix") int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+/* Reads the suffix plugins gave a player, from the player snapshot. Does not include what a team
+ * adds after the name or look at queued writes. (ID 430)
+ */
+CALCITE_V1_IMPORT("player_suffix") int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

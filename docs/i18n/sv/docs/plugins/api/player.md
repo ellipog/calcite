@@ -1234,3 +1234,40 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | Hur långt längs varje axel. |
 
 Returnerar 0 vid framgång.
+
+## player_set_suffix
+
+Ställer markering i kö som visas efter en spelares namn, både som avsändare i chatten och i tab-listan, efter det som ett lag lägger till namnet. I etiketten ovanför huvudet, som är en egen rad över namnet, står den efter prefixet. Lag och signerade meddelanden förblir som de är. Bara en plugins suffix visas åt gången: att sätta ett ersätter en annan plugins. Det finns kvar när pluginen laddas om och försvinner när spelaren kopplar från eller pluginen stängs av.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Inloggad spelare. |
+| `suffix` | `str` | Markering på upp till 256 byte utan kontrolltecken, eller tom för att rensa ditt suffix. En annan plugins blir kvar. |
+
+Returnerar 0 vid framgång.
+
+## player_suffix
+
+Läser suffixet som pluginer har gett en spelare, från spelarens ögonblicksbild. Omfattar inte det som ett lag lägger till efter namnet och tittar inte på skrivningar i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Inloggad spelare. |
+
+Resultat: `bytes`. Suffixet som en NBT-textkomponent, eller en tom textkomponent om det inte finns något suffix.

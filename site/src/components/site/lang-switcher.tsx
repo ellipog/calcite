@@ -50,8 +50,7 @@ export function LangSwitcher() {
 			className="language-trigger flex min-h-11 max-w-full items-center gap-3 rule px-3 py-2 font-mono text-[13px] leading-none hover:bg-ink hover:text-paper hover:[border-style:solid]"
 		>
 			<PixelGlobe />
-			{native}
-			<span aria-hidden="true" className="text-[10px]">▾</span>
+			{native} <span aria-hidden="true" className="text-[10px]">▾</span>
 		</button>
 	);
 }

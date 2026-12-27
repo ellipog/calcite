@@ -130,7 +130,7 @@ export const SERVER_PT: ServerDict = {
 			statLostLabel: 'Maior tempo de jogo perdido',
 			statLostNote: 'em qualquer crash; {offRolled} salvando como o vanilla faz',
 			statDupLabel: 'Itens perdidos ou duplicados',
-			statDupNote: '{offDuplicated} duplicados salvando como o vanilla faz',
+			statDupNote: '{low} a {high} de {total} duplicados salvando como o vanilla faz',
 		},
 		performance: {
 			title: 'Geração de mundos',
@@ -245,7 +245,7 @@ export const SERVER_PT: ServerDict = {
 			title: 'Luz',
 			p1: 'O rig roda a sonda de luz no servidor vanilla e no Calcite, 15 vezes em cada um depois de um aquecimento, em três cargas, e confere se os dois motores dão a cada bloco o mesmo nível de luz, de 0 a 15. Deram, em todas as execuções.',
 			p2Before: 'Como o rig confere o resto do vanilla, bloco a bloco e pacote a pacote, está em ',
-			p2Link: 'Mundos e vanilla',
+			p2Link: 'Migrar do vanilla ou do Paper',
 			p2After: '.',
 			p3: 'A luz de um mundo plano é só a do céu, um nível por vez, então há pouco trabalho de qualquer jeito. É no terreno que a diferença aparece.',
 			figTitle: 'Milissegundos para iluminar, mediana de 15',

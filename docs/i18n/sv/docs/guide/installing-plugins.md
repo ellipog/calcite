@@ -11,7 +11,7 @@ description: Hitta, installera, uppdatera, ta bort och återställ pluginer med 
 
 | Kommando | Vad det gör |
 | --- | --- |
-| `/plugin list` eller `/plugin` | Listar de installerade pluginerna: deras versioner, vilka som har en uppdatering, vilka butiken har dragit tillbaka och vad som väntar på en omstart |
+| `/plugin list` eller `/plugin` | Listar de installerade pluginerna: deras versioner, vilka som har en uppdatering, vilka som inte längre finns i butiken och vad som väntar på en omstart |
 | `/plugin browse [<page>]` | Listar pluginerna i butiken |
 | `/plugin search <words>` | Söker i butiken. Skriv `--page 2` sist för nästa sida |
 | `/plugin info <id>` | Visar en plugins utvecklare och versioner, vad den fungerar med, vad den behöver och vad den ber om |

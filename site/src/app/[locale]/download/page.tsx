@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { DownloadSections } from '@/components/site/download-sections';
+import { ToolLinks } from '@/components/site/tools/tool-page';
 import { Disclosure } from '@/components/ui/feedback';
 import { DATA } from '@/lib/data';
 import { DEFAULT_RELEASE_LINE } from '@/lib/downloads';
@@ -49,6 +50,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 					<Link href={lp('/docs/start')} className="link">
 						{dl.gettingStarted}
 					</Link>
+					<ToolLinks locale={locale} />
 					<a href={`${SITE.blob}LICENSE`} className="link">
 						{dl.mitLicense}
 					</a>

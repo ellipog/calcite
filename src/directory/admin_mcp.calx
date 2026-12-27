@@ -6,9 +6,12 @@
 module directory.admin_mcp
 
 import directory.mcp.{failure, success, tool_error}
+import directory.webhooks.{LIST_MAX, NAME_MAX, URL_MAX, event_kinds}
 import plugin.directory_canonical.{parse_strict}
-import plugin.directory_mcp.{field}
+import plugin.directory_featured.{SHELF_ITEMS_MAX, SHELVES_MAX}
 import plugin.directory_handover.{Owner}
+import plugin.directory_mcp.{field}
+import plugin.directory_members.{github_login_ok}
 import plugin.manifest.{id_problem}
 import std.http.server.{Response}
 import std.json.{Json, parse}
@@ -29,9 +32,27 @@ pub enum Request {
     Work(Json, Call)
 }
 
-fn schema(name: str, description: str, properties: String, required: str = "[]") -> String {
-    return #"{"name":"#{name}","description":"#{description}","inputSchema":{"type":"object","additionalProperties":false,"properties":{#{properties}},"required":#{required}}}"#
+/// What a tool does to the store, which its hints tell the person's client.
+enum Does {
+    /// Changes nothing.
+    Reads
+    /// Adds something, or changes what another tool changes back.
+    Changes
+    /// Ends, replaces or removes something for good.
+    Destroys
 }
+
+fn schema(name: str, does: Does, description: str, properties: String, required: str = "[]") -> String {
+    let hints = match does {
+        Does.Reads => #"{"readOnlyHint":true,"destructiveHint":false}"#,
+        Does.Changes => #"{"readOnlyHint":false,"destructiveHint":false}"#,
+        Does.Destroys => #"{"readOnlyHint":false,"destructiveHint":true}"#,
+    }
+    return #"{"name":"#{name}","description":"#{description}","annotations":#{hints},"inputSchema":{"type":"object","additionalProperties":false,"properties":{#{properties}},"required":#{required}}}"#
+}
+
+// How many deliveries and events `list_webhooks` gives when it isn't told.
+const WEBHOOK_ROWS: i64 = 20
 
 pub fn tools() -> Json {
     let digest = #""sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}"#
@@ -40,21 +61,49 @@ pub fn tools() -> Json {
     let reason = #""reason":{"type":"string","minLength":1,"maxLength":1000}"#
     let project = #""project":{"type":"string","minLength":1,"maxLength":64}"#
     let account = #""account":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"GitHub numeric account ID"}"#
+    let who = #"#{account},"login":{"type":"string","minLength":1,"maxLength":39,"description":"GitHub login, in place of account"}"#
+    let title = #""title":{"description":"One title, or an object with one per language, where en is required and the others are optional","type":["string","object"]}"#
+    let ids = #"{"type":"array","minItems":1,"maxItems":#{SHELF_ITEMS_MAX},"uniqueItems":true,"items":{"type":"string"},"description":"Plugin IDs in order, as find_plugins gives them"}"#
+    let shelf = #"{"type":"object","additionalProperties":false,"properties":{#{title},"items":#{ids},"ranked":{"type":"boolean","description":"Whether the shelf numbers its plugins. false when left out"}},"required":["title","items"]}"#
+    let day = #"{"type":"string","description":"A UTC day as YYYY-MM-DD"}"#
+    let event = #"{"type":["object","null"],"additionalProperties":false,"properties":{#{title},"starts":#{day},"ends":#{day},"entries":#{ids},"art":{"type":["string","null"],"description":"The https address of an image"},"placement":{"enum":["feature","strip"],"description":"feature shows it large in place of the shelves, strip as a line above them. feature when left out"}},"required":["title","starts","ends","entries"]}"#
+    let featured = #""shelves":{"type":"array","maxItems":#{SHELVES_MAX},"items":#{shelf}},"event":#{event},"set_at":{"type":["integer","null"],"description":"The set_at get_featured gave"}"#
+    let staged = #""staged_at":{"type":"integer","minimum":0}"#
+    let webhook = #""webhook":{"type":"integer","minimum":1,"description":"The webhook's id, as list_webhooks gives it"}"#
+    var kinds: List<String> = []
+    for k in event_kinds() { kinds.push("\"{k.name()}\"") }
+    let new_hook = #""name":{"type":"string","minLength":1,"maxLength":#{NAME_MAX}},"url":{"type":"string","maxLength":#{URL_MAX},"description":"A public https address"},"events":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":[#{kinds.join(",")}]}}"#
+    let owners = #""from_account":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"The current owner's account_id, as get_plugin gives it"},"to_account":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"The new owner's GitHub numeric account ID"}"#
+    let why = #""reason":{"enum":["account_lost","account_compromised","bad_faith"]}"#
     let definitions = [
-        schema("list_pending", "List releases waiting for review, oldest first. Pass the last sha256 as after for the next page.", String(page)),
-        schema("list_decisions", "List the releases decided last.", String()),
-        schema("approve_release", "Approve a pending release and publish it. official confirms a port as official.", #"#{digest},"official":{"type":"boolean"},#{feedback}"#, #"["sha256"]"#),
-        schema("reject_release", "Reject a pending release, with feedback for its publisher.", "{digest},{feedback}", #"["sha256"]"#),
-        schema("publish_release", "Publish an approved release that isn't published yet.", String(digest), #"["sha256"]"#),
-        schema("revoke_release", "Withdraw a published release for good.", "{digest},{reason}", #"["sha256"]"#),
-        schema("take_down_release", "Withdraw a release and delete its bundle.", "{digest},{reason}", #"["sha256","reason"]"#),
-        schema("list_pending_media", "List listing images and trailers waiting for review. Pass the last sha256/project as after for the next page.", String(page)),
-        schema("approve_media", "Approve a pending image or trailer.", "{project},{digest}", #"["project","sha256"]"#),
-        schema("reject_media", "Reject a pending image or trailer.", "{project},{digest},{reason}", #"["project","sha256","reason"]"#),
-        schema("take_down_media", "Take an image or trailer down from every listing.", "{digest},{reason}", #"["sha256","reason"]"#),
-        schema("list_verified", "List verified publishers, whose uploads are approved and published without review.", String()),
-        schema("verify_creator", "Verify a publisher by GitHub account ID.", String(account), #"["account"]"#),
-        schema("unverify_creator", "End a publisher's verification.", String(account), #"["account"]"#),
+        schema("list_pending", Does.Reads, "List releases waiting for review, in order of sha256. Pass the last sha256 as after for the next page.", String(page)),
+        schema("list_decisions", Does.Reads, "List the releases decided or withdrawn last.", String()),
+        schema("get_upload", Does.Reads, "Read everything the store keeps about one upload, whatever its state: its entry, the inspection's notes, its publisher, who decided on it and why.", String(digest), #"["sha256"]"#),
+        schema("get_plugin", Does.Reads, "Read a plugin or mod port by its ID: its owner's account_id, login and whether they're verified, and its uploads, newest first, each with its state and when it was published, revoked or taken down. get_upload gives the rest of one.", String(project), #"["project"]"#),
+        schema("get_creator", Does.Reads, "Read a creator: their account_id, login, whether they're verified, and each plugin they own or have an upload in review for. Pass account, or login for the account that last signed in to the store with it.", who.copy()),
+        schema("approve_release", Does.Changes, "Approve a pending release and publish it. It can't be put back in review. revoke_release withdraws it. Pass its publisher's account_id as account and its staged_at, as list_pending gives them: it's refused when it was submitted again since. official confirms a port as official.", #"#{digest},#{account},#{staged},"official":{"type":"boolean"},#{feedback}"#, #"["sha256","account","staged_at"]"#),
+        schema("reject_release", Does.Destroys, "Reject a pending release, with feedback for its publisher. This can't be undone. Pass its publisher's account_id as account and its staged_at, as list_pending gives them: it's refused when it was submitted again since.", "{digest},{account},{staged},{feedback}", #"["sha256","account","staged_at"]"#),
+        schema("publish_release", Does.Changes, "Publish an approved release that isn't published yet. revoke_release or take_down_release withdraws it again.", String(digest), #"["sha256"]"#),
+        schema("revoke_release", Does.Destroys, "Withdraw a published release. This can't be undone. Its bundle is kept.", "{digest},{reason}", #"["sha256"]"#),
+        schema("take_down_release", Does.Destroys, "Withdraw a release, delete its bundle and block the same bundle from being uploaded again. This can't be undone.", "{digest},{reason}", #"["sha256","reason"]"#),
+        schema("force_handover", Does.Destroys, "Move a plugin to another account without its owner's agreement. Its owner loses it, and its CI repositories, its images and trailers waiting for review and any open offer of it are removed for good. Another force_handover moves the plugin back, but not those. Read get_plugin for the current owner and get_creator for the new one first, and tell the person the account number and login of both before you call this. It's refused with changed when the owner is no longer from_account. An account that never signed in to the store has no login there, and get_creator may say not_found: check its number with the person. The answer names the account number and login of both.", "{project},{owners},{why}", #"["project","from_account","to_account","reason"]"#),
+        schema("list_pending_media", Does.Reads, "List listing images and trailers waiting for review. Pass the last sha256/project as after for the next page.", String(page)),
+        schema("approve_media", Does.Destroys, "Approve a pending image or trailer, which shows it on the store. An icon or trailer replaces and removes the one before it, which can't be undone.", "{project},{digest}", #"["project","sha256"]"#),
+        schema("reject_media", Does.Destroys, "Reject a pending image or trailer. This can't be undone.", "{project},{digest},{reason}", #"["project","sha256","reason"]"#),
+        schema("take_down_media", Does.Destroys, "Take an image or trailer down from every listing, delete it and block it from being uploaded again. This can't be undone.", "{digest},{reason}", #"["sha256","reason"]"#),
+        schema("list_verified", Does.Reads, "List verified publishers, whose uploads are approved and published without review.", String()),
+        schema("verify_creator", Does.Changes, "Verify a publisher, so their uploads are approved and published without review, until unverify_creator. Pass account, or login for the account that last signed in to the store with it: a login can be renamed and taken by somebody else, so check the account and login in the answer.", who.copy()),
+        schema("unverify_creator", Does.Changes, "End a publisher's verification, so their next uploads wait for review. verify_creator verifies them again. Pass account, or login as for verify_creator.", who.copy()),
+        schema("find_plugins", Does.Reads, "Find published plugins and mod ports by name, creator or plugin ID. Every word of query has to match. Each one comes with its publisher's account_id, login and whether they're verified. An empty query gives the most downloaded.", #""query":{"type":"string","maxLength":200}"#, #"["query"]"#),
+        schema("get_featured", Does.Reads, "Read the shelves and the event the store shows, and set_at, which set_featured takes.", String()),
+        schema("set_featured", Does.Destroys, "Set the shelves and the event the store shows. This replaces everything, and what was there before isn't kept, so read get_featured first, change what it gave and pass it all back with its set_at. It's refused with changed when somebody set it since: read it again. A refusal says which plugin ID is wrong and why. A shelf takes plugins and mod ports together. Leave event out for none.", featured, #"["shelves","set_at"]"#),
+        schema("list_webhooks", Does.Reads, "List the webhooks, and the last deliveries and events, newest first. A delivery with retry true can be sent again with retry_webhook_delivery. Secrets are never listed.", #""limit":{"type":"integer","minimum":1,"maximum":#{LIST_MAX},"description":"How many deliveries and events. #{WEBHOOK_ROWS} when left out"}"#),
+        schema("add_webhook", Does.Changes, "Add a webhook, which sends the store's events to an address. The answer has its secret, which signs what it sends. The secret is given only this once, so pass it on to the person. delete_webhook removes the webhook.", new_hook, #"["name","url","events"]"#),
+        schema("delete_webhook", Does.Destroys, "Delete a webhook and its deliveries, sent or not. This can't be undone.", String(webhook), #"["webhook"]"#),
+        schema("pause_webhook", Does.Changes, "Pause a webhook. Its events are held until resume_webhook, and dropped when they get too old.", String(webhook), #"["webhook"]"#),
+        schema("resume_webhook", Does.Changes, "Resume a paused webhook, which sends what was held.", String(webhook), #"["webhook"]"#),
+        schema("rotate_webhook_secret", Does.Destroys, "Give a webhook a new secret. The old one stops signing at once, so its receiver refuses deliveries until it has the new one. This can't be undone. The secret is given only this once, so pass it on to the person.", String(webhook), #"["webhook"]"#),
+        schema("retry_webhook_delivery", Does.Changes, "Send a failed delivery once more. event is the delivery's event ID, as list_webhooks gives it. A delivery that was sent can't be taken back.", #"#{webhook},"event":{"type":"string","minLength":1,"maxLength":100}"#, #"["webhook","event"]"#),
     ]
     return parse("[{definitions.join(",")}]")!
 }
@@ -100,6 +149,32 @@ fn post(name: own String, path: own String, body: own List<u8>) -> Call {
     return Call { name: name, method: String("POST"), path: path, query: String(), body: body }
 }
 
+fn get(name: own String, path: own String, query: own String = String()) -> Call {
+    return Call { name: name, method: String("GET"), path: path, query: query, body: List<u8>() }
+}
+
+// The account `args` name as the end of a path: its number, or `@` and its login. One or the
+// other, since they may be two accounts.
+fn account_in(args: Json) -> String? {
+    if not only(args.copy(), ["account", "login"]) or (args.get(String("account")) == none) == (args.get(String("login")) == none) { return none }
+    let account = field(args.copy(), "account")
+    if account.is_empty() {
+        let login = field(args.copy(), "login")
+        return if github_login_ok(login.copy()) { some("@{login}") } else { none }
+    }
+    return if (Owner { provider: String("github"), account: account.copy() }).problem() == none { some(account) } else { none }
+}
+
+// The GitHub account whose number `args` have as `key`.
+fn owner_json(args: Json, key: str) -> Json? {
+    let who = Owner { provider: String("github"), account: field(args.copy(), key) }
+    if who.problem() != none { return none }
+    var m = LinkedMap<String, Json>()
+    m.insert(String("provider"), Json.Str(who.provider.copy()))
+    m.insert(String("account_id"), Json.Str(who.account.copy()))
+    return some(Json.Object(m))
+}
+
 // The query of a page: `after` as the admin API takes it for this kind of page, and `limit`.
 fn page_query(args: Json, media: bool) -> String? {
     if not only(args.copy(), ["after", "limit"], ["limit"]) { return none }
@@ -141,9 +216,16 @@ pub fn call(name: String, args: Json) -> Call? {
         },
         "approve_release" | "reject_release" => {
             let approve = name == "approve_release"
-            let allowed: List<str> = if approve { ["sha256", "official", "feedback"].to_list() } else { ["sha256", "feedback"].to_list() }
-            if not has_digest or not only(args.copy(), allowed, ["official"]) { return none }
-            var members: List<(str, Json)> = [("decision", Json.Str(String(if approve { "approve" } else { "reject" })))].to_list()
+            let allowed: List<str> = if approve { ["sha256", "account", "staged_at", "official", "feedback"].to_list() } else { ["sha256", "account", "staged_at", "feedback"].to_list() }
+            if not has_digest or not only(args.copy(), allowed, ["official", "staged_at"]) { return none }
+            // The upload as `list_pending` showed it (CAL-3356).
+            let publisher = Owner { provider: String("github"), account: field(args.copy(), "account") }
+            let Json.Int(staged_at) = args.get(String("staged_at")) ?? Json.Null else return none
+            if publisher.problem() != none { return none }
+            var shown = LinkedMap<String, Json>()
+            shown.insert(String("provider"), Json.Str(publisher.provider.copy()))
+            shown.insert(String("account_id"), Json.Str(publisher.account.copy()))
+            var members: List<(str, Json)> = [("decision", Json.Str(String(if approve { "approve" } else { "reject" }))), ("publisher", Json.Object(shown)), ("staged_at", Json.Int(staged_at))].to_list()
             if let official = args.get(String("official")) {
                 let Json.Bool(_) = official else return none
                 members.push(("official", official.copy()))
@@ -184,12 +266,68 @@ pub fn call(name: String, args: Json) -> Call? {
             return some(post(name.copy(), admin_path("media/{digest}"), body_of(members)))
         },
         "verify_creator" | "unverify_creator" => {
-            if not only(args.copy(), ["account"]) { return none }
-            let who = Owner { provider: String("github"), account: field(args.copy(), "account") }
-            if who.problem() != none { return none }
+            let who = account_in(args.copy()) else return none
             let method = String(if name == "verify_creator" { "PUT" } else { "DELETE" })
-            return some(Call { name: name.copy(), method: method, path: admin_path("verified/github/{who.account}"), query: String(), body: List<u8>() })
+            return some(Call { name: name.copy(), method: method, path: admin_path("verified/github/{who}"), query: String(), body: List<u8>() })
         },
+        "find_plugins" => {
+            if not only(args.copy(), ["query"]) or args.get(String("query")) == none { return none }
+            let query = form_encode([(String("q"), field(args.copy(), "query"))])
+            return some(Call { name: name.copy(), method: String("GET"), path: admin_path(String("plugins")), query: query, body: List<u8>() })
+        },
+        "get_featured" => {
+            if not only(args.copy(), []) { return none }
+            return some(Call { name: name.copy(), method: String("GET"), path: admin_path(String("featured")), query: String(), body: List<u8>() })
+        },
+        "get_upload" => {
+            if not has_digest or not only(args.copy(), ["sha256"]) { return none }
+            return some(get(name.copy(), admin_path("uploads/{digest}")))
+        },
+        "get_plugin" => {
+            let project = field(args.copy(), "project")
+            if id_problem(project.copy()) != none or not only(args.copy(), ["project"]) { return none }
+            return some(get(name.copy(), admin_path("ids/{project}")))
+        },
+        "get_creator" => {
+            let who = account_in(args.copy()) else return none
+            return some(get(name.copy(), admin_path("creators/github/{who}")))
+        },
+        "force_handover" => {
+            let project = field(args.copy(), "project")
+            if id_problem(project.copy()) != none or not only(args.copy(), ["project", "from_account", "to_account", "reason"]) { return none }
+            let from = owner_json(args.copy(), "from_account") else return none
+            let to = owner_json(args.copy(), "to_account") else return none
+            let members: List<(str, Json)> = [("from", from), ("to", to), ("reason", Json.Str(field(args.copy(), "reason")))].to_list()
+            return some(post(name.copy(), admin_path("ids/{project}/force-handover"), body_of(members)))
+        },
+        "list_webhooks" => {
+            if not only(args.copy(), ["limit"], ["limit"]) { return none }
+            let limit = (args.get(String("limit")) ?? Json.Int(WEBHOOK_ROWS)).as_i64() ?? 0
+            if limit < 1 or limit > i64.wrap(u64(LIST_MAX)) { return none }
+            return some(get(name.copy(), admin_path(String("webhooks")), form_encode([(String("limit"), "{limit}")])))
+        },
+        // The admin API says what's wrong with the rest.
+        "add_webhook" => {
+            if not only(args.copy(), ["name", "url", "events"], ["events"]) { return none }
+            return some(post(name.copy(), admin_path(String("webhooks")), "{args}".to_bytes()))
+        },
+        "delete_webhook" | "pause_webhook" | "resume_webhook" | "rotate_webhook_secret" | "retry_webhook_delivery" => {
+            let retry = name == "retry_webhook_delivery"
+            let allowed: List<str> = if retry { ["webhook", "event"].to_list() } else { ["webhook"].to_list() }
+            let Json.Int(id) = args.get(String("webhook")) ?? Json.Null else return none
+            let event = field(args.copy(), "event")
+            if id < 1 or not only(args.copy(), allowed, ["webhook"]) or retry == event.is_empty() { return none }
+            let path = admin_path("webhooks/{id}")
+            return some(match name {
+                "delete_webhook" => Call { name: name.copy(), method: String("DELETE"), path: path, query: String(), body: List<u8>() },
+                "pause_webhook" => post(name.copy(), "{path}/pause", List<u8>()),
+                "resume_webhook" => post(name.copy(), "{path}/resume", List<u8>()),
+                "rotate_webhook_secret" => post(name.copy(), "{path}/rotate", List<u8>()),
+                _ => post(name.copy(), "{path}/retry", body_of([("event", Json.Str(event))].to_list())),
+            })
+        },
+        // The admin API says what's wrong with these, so they go to it as they are.
+        "set_featured" => return some(Call { name: name.copy(), method: String("PUT"), path: admin_path(String("featured")), query: String(), body: "{args}".to_bytes() }),
         _ => return none,
     }
 }

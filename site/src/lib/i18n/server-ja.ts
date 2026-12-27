@@ -130,7 +130,7 @@ export const SERVER_JA: ServerDict = {
 			statLostLabel: '最大ロールバック',
 			statLostNote: 'どのクラッシュでも；バニラ式保存では {offRolled}',
 			statDupLabel: 'アイテム消失・増殖',
-			statDupNote: 'バニラ式保存では {offDuplicated} が増殖',
+			statDupNote: 'バニラ式保存では {total} 個中 {low}〜{high} 個が増殖',
 		},
 		performance: {
 			title: 'ワールド生成',
@@ -245,7 +245,7 @@ export const SERVER_JA: ServerDict = {
 			title: 'ライティング',
 			p1: '検証基盤がバニラサーバーと Calcite の両方で 3 種類のワークロードをウォームアップ後に各 15 回計測し、全ブロックの 0〜15 光量が完全に一致するか確認します。全試行で完全一致しました。',
 			p2Before: 'その他のバニラ挙動をブロック単位・パケット単位でどう検証しているかは',
-			p2Link: 'ワールドとバニラ',
+			p2Link: 'バニラや Paper からの移行',
 			p2After: 'に記載しています。',
 			p3: 'フラットワールドの光は空の光だけなのでどちらのエンジンでも負荷が小さく、地形があるワールドで差が現れます。',
 			figTitle: 'ライティング時間（ミリ秒、15 回中央値）',

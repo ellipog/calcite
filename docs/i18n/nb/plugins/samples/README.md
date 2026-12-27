@@ -1,11 +1,11 @@
 ---
 title: Eksempelplugins
-description: Bygg Homes, Chat filter, Teleport requests, Zombie heart og Supply drops med SDK-en for plugins.
+description: Bygg Homes, Chat filter, Teleport requests, Zombie heart, Supply drops og Keeper med SDK-en for plugins.
 ---
 
 # Eksempelplugins
 
-Du kan bygge disse fem pluginene som native biblioteker eller WebAssembly med SDK-en for plugins. Calcite tester begge variantene på en testserver. [Host-API for plugins](../api/HOST_API.md) og guidene der forklarer attributtene og kallene de bruker.
+Du kan bygge disse seks pluginene som native biblioteker eller WebAssembly med SDK-en for plugins. Calcite tester begge variantene på en testserver. [Host-API for plugins](../api/HOST_API.md) og guidene der forklarer attributtene og kallene de bruker.
 
 | Plugin | Hva den tester | Fil |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ Du kan bygge disse fem pluginene som native biblioteker eller WebAssembly med SD
 | Zombiehjerte (egen mob-drop) | Hendelser for entiteter og loot, lage et item | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
 | Teleportforespørsler (teleport mellom regioner) | Meldinger mellom regioninstanser, overlevere en spiller til en annen region | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
 | Supply drops (tidsstyrt hendelse i verdenen) | Planlegging, den globale instansen, kringkasting til alle regioner | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
+| Keeper (beskyttelse, logging og redigering) | Beskyttede områder, endringslogg og hvordan du legger verdensendringer i kø og angrer dem | [`keeper/keeper.calx`](../../../../../plugins/samples/keeper/keeper.calx) |
 
 Som standard får en plugin rettighetene manifestet ber om. Når det står nedenfor at et eksempel trenger en `grant`, gjelder det bare med `require-trusted-plugins=true`. Se [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md).
 
@@ -31,11 +32,21 @@ Zombie heart gir zombier som drepes av spillere, en sjanse til å slippe et spis
 
 Supply drops plasserer kister med loot i nærheten av påloggede spillere og fjerner uåpnede kister når tiden går ut. Kjør `calx build --plugin supplydrop.calx` eller `calx build --target wasm32 supplydrop.calx` i `supplydrop/`. [Pakk pluginen](../../docs/plugins/packaging.md) med [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) som `plugin.toml`. Legg den medfølgende `data/`-mappen i en native-pakke, eller kopier den til `plugins/supplydrop/data/`, som virker i begge kjøremiljøene. Med `require-trusted-plugins=true` lastes `data/` fra selve pakken bare inn hvis pluginen står i `trusted-plugins`. Sett `every` og `lifetime` i tick, `min_players`, `radius` i blokker og `loot` i `plugins/supplydrop/config.toml`. Hvis den valgte kolonnen er utilgjengelig, prøver pluginen kolonnen der spilleren står. En utløpt kiste blir stående til en spiller er i en region som kan endre den.
 
+## Keeper {#keeper}
+
+Keeper beskytter ett konfigurert område med `world_guards_set`. Med `world_changes_watch` og `world_changes_read` skriver den alle blokkendringer i verdenen til serverloggen, inkludert innholdet i beholdere og blokkentiteter. Den legger en endring av én blokk i kø med `world_edit`. Kommandoen `/keeper undo` bruker angredataene til å reversere endringen. Kjør `calx build --plugin keeper.calx` eller `calx build --target wasm32 keeper.calx` fra `keeper/`, installer binærfilen ved siden av [`keeper.toml`](../../../../../plugins/samples/keeper/keeper.toml) og angi området i `plugins/keeper/config.toml`. Med `require-trusted-plugins=true` må du gi tilgang til `action_audit` og `world_write` under `[plugins.keeper]` i `plugins/capabilities.toml`. Kommandoene bruker `keeper.admin`. Se [`keeper/README.md`](../../../../../plugins/samples/keeper/README.md) for området, logglinjen og hvilke handlinger beskyttelsen tillater og avviser.
+
 ## Pack links {#pack-links}
 
 Pack links publiserer resource packs og gir spillerne lenker til dem. `/pack` viser pakkene, og et klikk laster ned pakken i nettleseren. Kommandoen bruker `packlink.use`.
 
 Bygg [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) i `packlink/` med `calx build --plugin packlink.calx` eller `calx build --target wasm32 packlink.calx`. Legg programfilen ved siden av [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Legg ferdige zip-filer, eller mapper med en `pack.mcmeta`, i `plugins/packlink/files/`, og skriv navnene i `plugins/packlink/config.toml`, for eksempel `packs = ["blocks.zip", "sounds"]`. Spillerne laster ned fra porten spillet bruker. Se [Resource packs](../../docs/plugins/resource-packs.md).
+
+## Web link {#web-link}
+
+Web link legger ut sidene til et program på denne maskinen på adressen spillerne kobler til, og gir spillerne en lenke til dem. `/web` viser lenken, og et klikk åpner den i nettleseren. Kommandoen bruker `weblink.use`.
+
+Bygg [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) i `weblink/` med `calx build --plugin weblink.calx` eller `calx build --target wasm32 weblink.calx`. Legg programfilen ved siden av [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). I `plugins/weblink/config.toml` setter du `path`, for eksempel `"/"`, og adressen til programmet i `address`, for eksempel `"127.0.0.1:8000"`. Med `require-trusted-plugins=true` må den få rettigheten `web`. Se [Nettsider](../../docs/plugins/web-pages.md).
 
 ## Eksempel med moddet klient {#modded-client-showcase}
 

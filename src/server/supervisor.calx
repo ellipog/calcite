@@ -74,14 +74,14 @@ import server.config.{CRASH_LOOP_MESSAGE, CalciteConfig}
 import server.crash.{CrashReport, ReportKind, crash_file, file_time, frames_in}
 import server.doze.{Kept, Why, Woken, can_doze, doze, hold_signals}
 import server.stuck.{HangAnswer, doing}
-import server.i18n.{Locale, crash_loop, log_supervisor_asleep, log_supervisor_woken_console, log_supervisor_woken_join, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_port_change_failed, log_restart_port_changed, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stop_typed, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_ending_asleep, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_hung_stop_typed, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sleep_hung, log_supervisor_sleep_lingers, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
+import server.i18n.{Locale, crash_loop, log_supervisor_asleep, log_supervisor_woken_console, log_supervisor_woken_join, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_port_change_failed, log_restart_port_changed, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stop_typed, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_ending_asleep, log_supervisor_gate_listen_failed, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_hung_stop_typed, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sleep_hung, log_supervisor_sleep_lingers, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
 import server.suppressed.{Suppressed}
-import server.handoff.{Control, SwitchResult, cold_upgrade_program, gate_listen_line, listen_label, signal_line, switch_listener}
+import server.handoff.{Control, SwitchResult, cold_upgrade_program, gate_listen_line, listen_label, listen_why, signal_line, switch_listener}
 import server.log.{Entry, Level, Log, Look, Style}
 import server.options.{parse, split}
 import server.properties.{ServerProperties, load}
 import server.proxy.{Proxy, Said}
-import server.restart.{CONSOLE_CHANNEL, GATE_PARTS, GATE_SENDS, HANG_DIAG_CHANNEL, SUPERVISOR_COLD_UPGRADE, SUPERVISOR_SLEEP}
+import server.restart.{CONSOLE_CHANNEL, GATE_PAGES, GATE_PARTS, GATE_SENDS, HANG_DIAG_CHANNEL, SUPERVISOR_COLD_UPGRADE, SUPERVISOR_SLEEP}
 import server.sleep.{Slept, slept_of}
 import server.status.{ServerStatus}
 import std.c.{CLibrary}
@@ -401,13 +401,13 @@ pub fn supervise(program: String, all: List<String>, woken: own Woken?, limits: 
     // can't be played back from what came through a gate.
     if config.crash_keep_players and not config.record_inputs {
         let (host, port) = s.address()
-        match Proxy.open(net, host.copy(), port) {
+        match Proxy.open(net, host.copy(), port, loc) {
             ok(p) => {
                 s.say(Level.Info, "Players connect through the supervisor on port {p.port}, so a crash doesn't disconnect them")
                 s.proxy = some(p)
                 s.host = host
             },
-            err(e) => s.say(Level.Warn, "The gate can't listen on port {port} ({e}), so players aren't kept through a crash: the server listens itself"),
+            err(e) => s.say(Level.Warn, log_supervisor_gate_listen_failed(loc, port, e)),
         }
     }
     s.run()
@@ -726,7 +726,7 @@ impl Supervisor {
         }
         // Behind the gate, it listens on no port, and connects to the gate for each client.
         if let p = self.proxy {
-            command = command.args([String("--gate-socket"), p.local.copy(), String("--gate-port"), "{p.port}", String(GATE_SENDS), String(GATE_PARTS)])
+            command = command.args([String("--gate-socket"), p.local.copy(), String("--gate-port"), "{p.port}", String(GATE_SENDS), String(GATE_PARTS), String(GATE_PAGES)])
             // Without these it can't tell that a server is gone, nor that something's typed.
             if self.libc != none {
                 command = command.arg(SUPERVISOR_SLEEP)
@@ -952,6 +952,8 @@ impl Supervisor {
             // Its first tick: it reads its channel, so the gate offers it its clients (CAL-1041).
             let first = not self.ticked
             let pid = u32.parse(words[1]) ?? self.pid
+            // A server says what pages it has before it ticks. One of an older build never does.
+            if first or pid != self.pid { self.gate_pages_of(pid) }
             if pid != self.pid {
                 // A hot restart's new process: what it writes from here is its own, and the gate
                 // switches to any changed server-ip or server-port (CAL-964).
@@ -995,6 +997,8 @@ impl Supervisor {
             if self.quit_at == none and self.beat_at == none {
                 self.forget_probe()
             }
+        } else if what == "pages" and words.len() == 3 {
+            self.gate_pages(u32.parse(words[1]) ?? 0, words[2].copy())
         } else if what == "stopping" {
             self.stopping = true
         } else if what == "exit" and words.len() >= 2 {
@@ -1537,7 +1541,7 @@ impl Supervisor {
         var port = u16.try_from(props.server_port) ?? 0
         let parts = match split(self.arguments.copy()) {
             ok(p) => p,
-            err(_) => return (props.server_ip.copy(), port),
+            err(_) => return (props.listen_ip(), port),
         }
         if let ok(o) = parse(parts.vanilla) {
             if let ok(some(p)) = o.value("port") {
@@ -1548,7 +1552,7 @@ impl Supervisor {
                 }
             }
         }
-        return (props.server_ip.copy(), port)
+        return (props.listen_ip(), port)
     }
 
     // The gate's event, where there's a gate (CAL-1041).
@@ -1565,6 +1569,20 @@ impl Supervisor {
         let burst = g.take_large_burst()
         self.proxy = some(g)
         return burst
+    }
+
+    // The server `pid` says what web pages there are, for the gate to serve (CAL-2732).
+    fn gate_pages(mut self, pid: u32, line: String) {
+        var g = self.proxy.take() else return
+        g.tell_pages(pid, line)
+        self.proxy = some(g)
+    }
+
+    // The server is `pid` from now on: another's pages are gone.
+    fn gate_pages_of(mut self, pid: u32) {
+        var g = self.proxy.take() else return
+        g.pages_of(pid)
+        self.proxy = some(g)
     }
 
     // Whether the gate is sending any client a file.
@@ -1762,16 +1780,16 @@ impl Supervisor {
                 g.port = kept_port
                 let target_port = if port_changed { wanted } else { old_port }
                 if ip_changed and port_changed {
-                    self.say(Level.Warn, log_restart_ip_port_change_failed(loc, listen_label(new_host, target_port), "{e}", old_label))
+                    self.say(Level.Warn, log_restart_ip_port_change_failed(loc, listen_label(new_host.copy(), target_port), listen_why(loc, new_host, e), old_label))
                 } else if ip_changed {
-                    self.say(Level.Warn, log_restart_ip_change_failed(loc, listen_label(new_host, target_port), "{e}", old_label))
+                    self.say(Level.Warn, log_restart_ip_change_failed(loc, listen_label(new_host.copy(), target_port), listen_why(loc, new_host, e), old_label))
                 } else {
-                    self.say(Level.Warn, log_restart_port_change_failed(loc, wanted, "{e}", old_port))
+                    self.say(Level.Warn, log_restart_port_change_failed(loc, wanted, listen_why(loc, new_host, e), old_port))
                 }
             },
             SwitchResult.Lost { error: e, restore_error: e2 } => {
                 g.port = 0
-                self.say(Level.Error, log_restart_ip_change_lost(loc, listen_label(new_host, old_port), "{e}", old_label, "{e2}"))
+                self.say(Level.Error, log_restart_ip_change_lost(loc, listen_label(new_host.copy(), old_port), listen_why(loc, new_host, e), old_label, listen_why(loc, old_host, e2)))
             },
         }
         // Tell the new server process the gate's actual bound port and host so `restarter.port`
@@ -1992,9 +2010,9 @@ impl Supervisor {
             }
         }
         var listening = false
-        match self.net.listen(props.server_ip.copy(), port) {
+        match self.net.listen(props.listen_ip(), port) {
             ok(_) => listening = true,
-            err(e) => self.say(Level.Warn, log_supervisor_park_listen_failed(loc, port, "{e}")),
+            err(e) => self.say(Level.Warn, log_supervisor_park_listen_failed(loc, port, listen_why(loc, props.listen_ip(), e))),
         }
         let status = ServerStatus.starting(Component.literal(message.copy()), props.max_players, none).to_json()
         let refusal = Component.literal(message.copy()).to_json()

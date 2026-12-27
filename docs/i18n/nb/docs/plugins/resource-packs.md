@@ -53,12 +53,13 @@ Legg pakken i `plugins/lobby/files/textures/`, med `pack.mcmeta` rett i den mapp
 | `PackSource.Folder(path)` | En mappe samme sted, som Calcite zipper. Filer og mapper med navn som starter med punktum, tas ikke med |
 | `PackSource.Zip(bytes)` | En ferdig zip pluginen har i minnet |
 | `PackSource.Files(files)` | Filer pluginen har i minnet, hver med sti i pakken og innhold, som Calcite zipper |
+| `PackSource.Bundle(path)` | En ferdig zip som følger med pluginen: `PackSource.Bundle(String("lobby.zip"))` er `assets/lobby.zip` i `.calcite`-filen. Legg den rett i `assets/`: det som ligger i en mappe der, tilbys alle spillere. Krever Calcite 1.2 |
 
 Arbeidet gjøres utenfor tick-tråden, og [`@io`](async-io.md)-callbacken kjører når pakken er ute. Da har `r.pack` SHA-1-en, størrelsen og stien adressen slutter på. Gikk det galt, er `r.ok` false, og `r.error` sier hvorfor. `r.pack_name` er navnet på pakken i begge tilfeller.
 
 - Navnet er pluginens eget: 1 til 64 tegn av `a` til `z`, `0` til `9`, `_`, `-` og `.`. To plugins kan bruke samme navn.
 - Publiserer du et navn på nytt, byttes pakken ut når den nye er klar. Feiler den nye, blir den gamle stående.
-- En pakke kan være 250 MiB. En plugin kan ha 128 pakker, til sammen 1 GiB.
+- En pakke kan være 250 MiB (128 MiB fra pluginens egen `assets/`). En plugin kan ha 128 pakker, til sammen 1 GiB.
 - Nettleseren lagrer pakken som `<name>.zip`. Oppgi `file_name` for å velge et annet navn.
 - Pakkene består når pluginen lastes inn på nytt og ved hot restart. Etter en vanlig start må du publisere dem igjen.
 
