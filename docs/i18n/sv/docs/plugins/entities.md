@@ -188,6 +188,8 @@ Varje mål har en `priority` från 0 till 1 000, där den lägsta går först, o
 
 `target` är `minecraft:player` eller en av vanilla-mobbarna och gäller aldrig mobbens egen typ. Farterna multipliceras med dess rörelsefart och är högst 3. Målen körs utan anrop till din plugin, och `goal_add`, `goal_remove` och `goal_move` fungerar tillsammans med dem, med namnen här. `goals` kom med API 1.37.
 
+Gränserna: `distance` är 1 till 64, `interval` 0 till 1 200 tick och `chance` 0 till 1, och en typ kan ha högst 32 mål. En typ som går över någon av dem registreras inte: `bad_argument`.
+
 ### Medan pluginen inte är laddad {#while-the-plugin-isnt-loaded}
 
 Om din plugin inte är laddad, oavsett varför, ligger de sparade entiteterna av dess typer kvar i världens sparfiler. De finns inte i världen: spelarna ser dem inte, selektorer hittar dem inte och mobbgränserna räknar dem inte. De kommer tillbaka när pluginen gör det, med allt de hade.

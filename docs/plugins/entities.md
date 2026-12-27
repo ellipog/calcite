@@ -188,6 +188,8 @@ Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
 
 `target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.37.
 
+The limits: `distance` is 1 to 64, `interval` 0 to 1,200 ticks and `chance` 0 to 1, and a type lists at most 32 goals. A type that goes past one isn't registered: `bad_argument`.
+
 ### While the plugin isn't loaded
 
 If your plugin isn't loaded, for whatever reason, the saved entities of its types stay in the world's save. They aren't in the world: players don't see them, selectors don't find them and mob caps don't count them. They come back when the plugin does, with everything they had.

@@ -188,6 +188,8 @@ Cada una lleva una `priority` de 0 a 1000, la más baja primero, y estas claves:
 
 `target` es `minecraft:player` o una de las criaturas de vanilla, y nunca incluye el propio tipo. Las velocidades multiplican su velocidad de movimiento, por 3 como máximo. Las metas funcionan sin llamar a tu plugin, y `goal_add`, `goal_remove` y `goal_move` actúan junto a ellas, con los nombres de aquí. `goals` llegó con la API 1.37.
 
+Los límites: `distance` va de 1 a 64, `interval` de 0 a 1200 ticks y `chance` de 0 a 1, y un tipo lista 32 metas como máximo. Un tipo que se pasa de alguno no se registra: `bad_argument`.
+
 ### Mientras el plugin no está cargado {#while-the-plugin-isnt-loaded}
 
 Si tu plugin no está cargado, por el motivo que sea, las entidades guardadas de sus tipos siguen en la partida guardada del mundo. No están en el mundo: los jugadores no las ven, los selectores no las encuentran y los límites de criaturas no las cuentan. Vuelven cuando vuelve el plugin, con todo lo que tenían.

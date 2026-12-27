@@ -188,6 +188,8 @@ pub struct Bull {
 
 `target` 是 `minecraft:player` 或某种原版生物，绝不包括该生物自己的类型。速度是其移动速度的倍数，最大为 3。这些 goal 运行时不会调用你的插件，`goal_add`、`goal_remove` 和 `goal_move` 可以与它们一起使用，名称以此处为准。`goals` 自 API 1.37 起可用。
 
+限制：`distance` 为 1 到 64，`interval` 为 0 到 1,200 刻，`chance` 为 0 到 1，一个类型最多列出 32 个 goal。超出任何一项的类型都不会被注册，返回 `bad_argument`。
+
 ### 插件未加载时 {#while-the-plugin-isnt-loaded}
 
 无论出于什么原因，只要你的插件没有加载，其类型的已保存实体就会留在世界存档中。它们不在世界里：玩家看不到，选择器找不到，生物上限也不会计入。插件恢复后，它们会带着原有的一切回来。
