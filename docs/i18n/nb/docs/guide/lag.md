@@ -34,7 +34,7 @@ MSPT er hvor mange millisekunder en tick tar.
 
 Kommer og går lagget, kjører du `/profile spikes`. Den viser de siste trege tickene og hva som tok tid i hver av dem, og serveren tar dem alltid opp. `/profile monitor` viser trege ticks mens de skjer, til du kjører `/profile monitor stop`.
 
-Rapporten lastes opp til calcitemc.com og slettes etter at du lukker den. Klikk **Del i 24 timer** for å vise den til noen andre. Vil du ikke laste opp noe, bruker du `/profile start 60s --local` og slipper filen den oppgir på [calcitemc.com/profile](https://calcitemc.com/nb/profile). [Profilering](profiling.md#built-in-profiler) forklarer hva en rapport inneholder.
+Rapporten lastes opp til calcitemc.com og slettes etter at du lukker den. Klikk **Del i 24 timer** for å vise den til noen andre. Vil du ikke laste opp noe, bruker du `/profile start 60s --local` og slipper filen den oppgir på [calcitemc.com/profile](https://calcitemc.com/nb/profile). [Profilering av lag på serveren](profiling.md#built-in-profiler) forklarer hva en rapport inneholder.
 
 ## 3. Fiks det den fant {#3-fix-what-it-found}
 

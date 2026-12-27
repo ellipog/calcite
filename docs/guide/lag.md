@@ -34,7 +34,7 @@ MSPT is how many milliseconds a tick takes.
 
 If the lag comes and goes, run `/profile spikes`. It lists the latest slow ticks and what took the time in each, and the server always records them. `/profile monitor` shows slow ticks as they happen, until you run `/profile monitor stop`.
 
-The report is uploaded to calcitemc.com, and deleted after you close it. To show it to someone else, click **Share for 24h**. To upload nothing, use `/profile start 60s --local`, and drop the file it names on [calcitemc.com/profile](https://calcitemc.com/profile). [Profiling](profiling.md#built-in-profiler) says what's in a report.
+The report is uploaded to calcitemc.com, and deleted after you close it. To show it to someone else, click **Share for 24h**. To upload nothing, use `/profile start 60s --local`, and drop the file it names on [calcitemc.com/profile](https://calcitemc.com/profile). [Profiling server lag](profiling.md#built-in-profiler) says what's in a report.
 
 ## 3. Fix what it found
 
