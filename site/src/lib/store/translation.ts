@@ -73,6 +73,13 @@ async function words(text: string, from: Source, translate: Translate): Promise<
 	return LETTER.test(said) ? text.slice(0, at) + (await translate(said, from)) + text.slice(at + said.length) : text;
 }
 
+/** A text translated a stretch at a time, between the parts of it that stay as written. */
+async function stretches(text: string, from: Source, keep: RegExp, translate: Translate): Promise<string> {
+	const said = text.split(keep);
+	const held = text.match(keep) ?? [];
+	return (await Promise.all(said.map((v) => words(v, from, translate)))).map((v, n) => v + (held[n] ?? '')).join('');
+}
+
 /** A line of text translated whole, so its words can move around its code and links. When the
  *  translator loses one of those, each stretch of text between them is translated by itself. */
 async function line(list: Inline[], from: Source, keep: RegExp, translate: Translate): Promise<Inline[]> {
@@ -84,7 +91,7 @@ async function line(list: Inline[], from: Source, keep: RegExp, translate: Trans
 	return Promise.all(
 		list.map(async (i): Promise<Inline> => {
 			if (i.t === 'code') return i;
-			if (i.t === 'text') return { t: 'text', v: await words(i.v, from, translate) };
+			if (i.t === 'text') return { t: 'text', v: await stretches(i.v, from, keep, translate) };
 			return { ...i, c: await line(i.c, from, keep, translate) };
 		}),
 	);
@@ -176,7 +183,7 @@ const api = () => (globalThis as { Translator?: TranslatorApi }).Translator;
 const pairOf = (from: Source, to: Locale): Pair => ({ sourceLanguage: from, targetLanguage: to === 'nb' ? 'no' : to });
 
 const states = new Map<string, State>();
-const asked = new Set<string>();
+const asked = new Map<string, Promise<void>>();
 const translators = new Map<string, Translator>();
 const answers = new Map<string, Promise<string>>();
 const listeners = new Set<() => void>();
@@ -201,24 +208,29 @@ export const version = () => changes;
 export const stateOf = (from: Source, to: Locale): State | undefined => states.get(keyOf(from, to));
 
 /** Finds out once whether the browser can translate, and gets it ready when it has the language. */
-export async function look(from: Source, to: Locale): Promise<void> {
+export function look(from: Source, to: Locale): Promise<void> {
 	const key = keyOf(from, to);
-	if (asked.has(key)) return;
-	asked.add(key);
-	const can = await api()?.availability(pairOf(from, to)).catch(() => 'unavailable' as const);
-	if (states.has(key) || !can || can === 'unavailable') return;
-	if (can === 'available') await start(from, to);
-	else set(key, { is: 'ask' });
+	const before = asked.get(key);
+	if (before) return before;
+	const answer = (async () => {
+		const can = await api()?.availability(pairOf(from, to)).catch(() => 'unavailable' as const);
+		if (states.has(key) || !can || can === 'unavailable') return;
+		if (can === 'available') await make(from, to, false);
+		else set(key, { is: 'ask' });
+	})();
+	asked.set(key, answer);
+	return answer;
 }
 
-/** Gets the browser ready to translate. Called from a click, it downloads the language first when
- *  the browser hasn't got it. One click is good for one language. */
-export async function start(from: Source, to: Locale): Promise<void> {
+/** Downloads a language if the browser hasn't got it, and gets the browser ready to translate from
+ *  it. Call it from a click, as one click is good for one language. */
+export const start = (from: Source, to: Locale): Promise<void> => make(from, to, true);
+
+async function make(from: Source, to: Locale, clicked: boolean): Promise<void> {
 	const key = keyOf(from, to);
 	const translator = api();
 	const now = states.get(key);
 	if (!translator || now?.is === 'ready' || now?.is === 'loading') return;
-	asked.add(key);
 	set(key, { is: 'loading', done: 0 });
 	try {
 		const made = await translator.create({
@@ -228,7 +240,8 @@ export async function start(from: Source, to: Locale): Promise<void> {
 		translators.set(key, made);
 		set(key, { is: 'ready' });
 	} catch {
-		set(key, { is: 'ask', failed: true });
+		// Without a click behind it nobody asked for this, so the button is there and no error is.
+		set(key, clicked ? { is: 'ask', failed: true } : { is: 'ask' });
 	}
 }
 

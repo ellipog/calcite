@@ -62,6 +62,8 @@ test('a code or link the translator loses, doubles or tears is put back', async 
 		assert.deepEqual(p, { t: 'p', c: [{ t: 'text', v: 'SET ' }, { t: 'code', v: 'a' }, { t: 'text', v: ' AND ' }, { t: 'strong', c: [{ t: 'text', v: 'SEE ' }, { t: 'code', v: 'b' }] }, { t: 'text', v: ' NOW' }] }, how);
 		marks.lastIndex = 0;
 	}
+	const lost: Translate = async (t) => t.replace(marks, '').replaceAll('home', 'hjem').replaceAll('Bedrock', 'Berggrunn');
+	assert.equal(await translateText('Run /home set <home> on Bedrock, then go home', 'en', '', lost), 'Run /home set <home> on Bedrock, then go hjem');
 });
 
 test('a page translates only what is in another language, and search finds both texts', async () => {
@@ -120,9 +122,15 @@ test('the browser downloads a language after a click, and then translates each t
 		await pick('en');
 		await pick('sv');
 		assert.deepEqual(stateOf('en', 'sv'), { is: 'ready' }, 'picking a language is the click');
+		const page = look('en', 'es');
+		await Promise.all([pick('es'), page]);
+		assert.deepEqual(stateOf('en', 'es'), { is: 'ready' }, 'also while the page is finding out');
 		has = 'available';
 		await look('en', 'de');
 		assert.deepEqual(stateOf('en', 'de'), { is: 'ready' }, 'a language it has needs no click');
+		fails = true;
+		await look('en', 'pt');
+		assert.deepEqual(stateOf('en', 'pt'), { is: 'ask' }, 'no error for what nobody clicked');
 	} finally {
 		stop();
 		delete world.Translator;
