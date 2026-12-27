@@ -1377,7 +1377,7 @@ Este evento ocorre antes que um jogador lance uma flecha, um foguete com uma bes
 
 ## recipe_book_place
 
-Um jogador escolheu uma receita no livro de receitas, então o servidor está prestes a mover os itens dele para a grade de fabricação ou a fornalha aberta. Chega mesmo quando ele tem itens de menos e só veria o que falta. Cancelar não move nada. Nenhum `inventory_click` chega por isso.
+Um jogador escolheu uma receita no livro de receitas, então o servidor está prestes a mover os itens dele para a grade de fabricação ou a fornalha aberta. Chega mesmo quando ele tem itens de menos e só veria o que falta. Cancelar não move nada. Nenhum `inventory_click` chega por isso. Também chega com `crafting_transfer`, quando o jogador tem os itens e eles formam uma receita.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

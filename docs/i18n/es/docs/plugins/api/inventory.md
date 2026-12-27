@@ -278,6 +278,27 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
 
 Devuelve 0 si la operación se completa correctamente.
 
+## crafting_transfer
+
+Mueve los objetos del cliente a la mesa de trabajo abierta en una transacción atómica. Se llama desde un manejador de cargas en juego. Solo utiliza los nueve espacios de entrada y los 36 del inventario principal. Un traslado completo actualiza ambos inventarios y el resultado. Si se indica un canal de respuesta del plugin, la respuesta añade 1 si se aplicó o 0 si se rechazó. Antes llega `recipe_book_place`, y cancelarlo rechaza la transferencia.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `moves` | `bytes` | De 1 a 45 grupos de tres bytes: origen (1 a 45), destino (1 a 9) y cantidad positiva por conjunto. |
+| `use_max` | `bool` | Coloca el mayor número posible de conjuntos completos. |
+| `reply` | `str` | Canal de juego opcional para la respuesta. |
+| `reply_prefix` | `bytes` | Hasta 128 bytes antes del resultado. Vacío si no hay canal. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## item_parse
 
 Lee un objeto escrito como en un comando, por ejemplo `minecraft:stick[max_stack_size=5]`. Lo que viene después no se lee.

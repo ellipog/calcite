@@ -1377,7 +1377,7 @@ Este evento se dispara antes de que un jugador lance una flecha, un cohete con b
 
 ## recipe_book_place
 
-Un jugador eligió una receta en el libro de recetas, así que el servidor está a punto de mover sus objetos a la cuadrícula de fabricación o al horno que tiene abierto. Llega incluso cuando tiene muy pocos objetos y solo vería lo que falta. Cancelarlo no mueve nada. No llega ningún `inventory_click` por ello.
+Un jugador eligió una receta en el libro de recetas, así que el servidor está a punto de mover sus objetos a la cuadrícula de fabricación o al horno que tiene abierto. Llega incluso cuando tiene muy pocos objetos y solo vería lo que falta. Cancelarlo no mueve nada. No llega ningún `inventory_click` por ello. También llega con `crafting_transfer`, cuando el jugador tiene los objetos y forman una receta.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

@@ -1377,7 +1377,7 @@ Hendelsen utløses før en spiller skyter en pil, avfyrer en rakett med armbrøs
 
 ## recipe_book_place
 
-En spiller valgte en oppskrift i oppskriftsboken, så serveren skal til å flytte gjenstandene deres til craftingrutenettet eller ovnen de har åpen. Den kommer også når de har for få gjenstander og bare ville sett hva som mangler. Avbrytes den, flyttes ingenting. Det kommer ingen `inventory_click` for dette.
+En spiller valgte en oppskrift i oppskriftsboken, så serveren skal til å flytte gjenstandene deres til craftingrutenettet eller ovnen de har åpen. Den kommer også når de har for få gjenstander og bare ville sett hva som mangler. Avbrytes den, flyttes ingenting. Det kommer ingen `inventory_click` for dette. Den kommer også for `crafting_transfer`, når spilleren har gjenstandene og de gir en oppskrift.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

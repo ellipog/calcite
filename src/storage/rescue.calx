@@ -225,7 +225,7 @@ import std.time.{Instant, Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.pin.{pin_read}
 import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
-import storage.regions.{ChunkRead, RegionStorage, unpack_root}
+import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
 import storage.section_delta.{SectionEntry, decode_section_entry, validate_section_entry, wire_section_revision}
 import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
 import storage.world.{LEVEL_QUOTA, join, read_gzipped, replace_file}
@@ -3926,12 +3926,15 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     // What's told of them once it's done, as till then it may all be put back.
     var large_lines = List<Entry>()
     if preview == none {
-        // By the times in the chunks alone, so a start that goes on with an attempt finds the same.
-        match kept_as_saved(world, latest, large, older) {
-            ok(keys) => {
-                for key in keys { older.insert(key.copy()) }
-            },
-            err(why) => return waits(rescue, why, half_applied, loc, mut stuck),
+        // A start that goes on with an attempt has them from its marker. After a power cut, a chunk that one wrote may
+        // show what was in its place before, with any time (CAL-3290).
+        if begun == none {
+            match kept_as_saved(world, latest, large, older) {
+                ok(keys) => {
+                    for key in keys { older.insert(key.copy()) }
+                },
+                err(why) => return waits(rescue, why, half_applied, loc, mut stuck),
+            }
         }
         for key in large {
             large_lines.push(Entry.error(if goes_back(latest, older, key) { log_rescue_too_large_older(loc, key.copy()) } else { log_rescue_too_large(loc, key.copy()) }))
@@ -4110,7 +4113,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     if not held.is_empty() or half_applied or provider_journal or not dynamic_worlds.is_empty() {
         if not half_applied and not ordinary_journal and apply_order.is_empty() { return Recovery.Nothing }
         for (folder, kind) in anvil_folders {
-            held.push(FolderStore { folder: folder.copy(), kind: kind, store: RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, kind, join(world.copy(), folder.copy()), true) })
+            held.push(FolderStore { folder: folder.copy(), kind: kind, store: RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, kind, join(world.copy(), folder.copy()), false) })
         }
         var attempt = Attempt { level: level.copy(), id: hex(random_bytes(16)), journals: List<(String, u64, String)>(), plan: plan.copy(), world: world_id.copy(), stores: through.copy(), older: left_out }
         if let a = begun {
@@ -4338,7 +4341,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 break
             }
             stores.before_change()
-            var storage = RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, kind, join(world.copy(), folder.copy()), true)
+            var storage = RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, kind, join(world.copy(), folder.copy()), false)
             var logged = List<Entry>()
             let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
             for (_, which) in by_region {
@@ -4358,11 +4361,18 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                     }
                     written_now += together.len()
                     together.clear()
+                    // A region file is synced as it's closed, which may be long before the last one is. One that can't
+                    // be is put back from its copy and never synced again, as the system says no only once (CAL-3290).
+                    if not storage.is_whole() {
+                        failed = some(not_synced(folder, logged))
+                        break
+                    }
                 }
                 if failed != none { break }
             }
             stores.moved_on()
-            if let e = storage.close() {
+            // Nothing's let go of before each of them is on the disk.
+            if let e = close_whole(mut storage) {
                 if failed == none {
                     failed = some("{folder} can't be closed: {e}")
                 }
@@ -4538,8 +4548,8 @@ struct PlannedFile {
 // A record a restartable recovery puts in place, in the folder `at` of its stores: the journal's
 // bytes as a region file stores them, none for an entity chunk cleared; whether there's an old record to
 // keep, and its bytes, but where they're in a region file, which is read again as they're replaced, as all
-// of them at once would take several times the memory the journal does (CAL-2980); and whether the store
-// needs a write.
+// of them at once would take several times the memory the journal does (CAL-2980); whether the store
+// needs a write; and whether `write_shared` makes it.
 struct PlannedRecord {
     at: usize
     key: String
@@ -4550,6 +4560,7 @@ struct PlannedRecord {
     chain: List<JournalWrite> = []
     start: usize = 0
     corrupt: String? = none
+    shared: bool = false
 }
 
 // The journal applied through `held`, each region folder's store, restartably, as the module's
@@ -4590,6 +4601,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     if failed == none {
         failed = plan_records(world, latest, order, older, mut folders, mut planned, mut done, loc, mut stores, mut progress, mut lines)
     }
+    if failed == none and resumed { failed = find_shared(world, folders, mut planned, mut stores) }
     // What stays as it is may only seem to be on the disk, also as a start before this one may have written it and
     // failed. Writing it again changes nothing, so that needs no attempt (CAL-2953). A provider's store answers
     // for its own.
@@ -4634,7 +4646,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         // what it holds is on the disk through each store.
         var closed: String? = none
         for f in mut folders {
-            if let why = f.store.close() {
+            if let why = close_whole(mut f.store) {
                 if closed == none {
                     closed = some("the store of {f.folder} can't be closed: {why}")
                 }
@@ -4729,6 +4741,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             count_file(mut done, p.target)
         }
     }
+    if failed == none { failed = write_shared(world, replaced, latest, planned, mut folders, mut stores) }
     // The records, each that differs from the journal's written through its store, one a call,
     // what the store held copied first. Those a provider refuses are left out where the owner asked for that.
     let asked = not leave_out_files(rescue).is_empty()
@@ -4739,7 +4752,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         for p in planned {
             progress.at(WRITING, gone_by, planned.len(), mut stores)
             gone_by += 1
-            if not p.differs {
+            if not p.differs or p.shared {
                 continue
             }
             if p.keeps {
@@ -4849,7 +4862,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     for f in mut folders {
         if failed == none {
             stores.before_change()
-            if let why = f.store.close() {
+            if let why = close_whole(mut f.store) {
                 failed = some("the store of {f.folder} can't be closed: {why}")
             }
         } else {
@@ -5171,6 +5184,23 @@ fn add_again(again: mut Map<String, List<ChunkPos>>, folder: String, pos: ChunkP
     again[rel].push(pos)
 }
 
+// Closes `store`, whose region files are each synced as they're closed: none, or why one of them, also one closed
+// before, may not be on the disk.
+fn close_whole(store: mut RecordStore) -> String? {
+    if let why = store.close() { return some(why) }
+    if not store.is_whole() { return some(String("what was written to one of its files may not be on the disk")) }
+    return none
+}
+
+// Why a region file of `folder` that was closed may not be on the disk, as `logged` has it last.
+fn not_synced(folder: String, logged: List<Entry>) -> String {
+    for i in 0..logged.len() {
+        let said = logged[logged.len() - 1 - i].message.copy()
+        if said.starts_with(CLOSE_FAILED) { return said }
+    }
+    return "{folder} can't be written: one of its files can't be synced"
+}
+
 // The same as `write_again` for the places `again` names in each region file of the world.
 fn chunks_again<S: RecoveryStores>(world: String, again: Map<String, List<ChunkPos>>, stores: mut S) -> String? {
     var files = List<String>()
@@ -5181,6 +5211,102 @@ fn chunks_again<S: RecoveryStores>(world: String, again: Map<String, List<ChunkP
         if let err(e) = write_chunks_again(join(world.copy(), rel.copy()), again[rel]) { return some("{rel} can't be written: {e}") }
     }
     return none
+}
+
+// Has each record in `planned` whose place in its region file has sectors in common with another's written before the
+// rest, by `write_shared`. A power cut in the start that's gone on with may leave the header half as it was, and then
+// a chunk may still have a place that another was written to since. Writing the one by itself would free that place
+// while the other is there (CAL-3290). None, or why a header can't be read.
+fn find_shared<S: RecoveryStores>(world: String, folders: List<FolderStore>, planned: mut List<PlannedRecord>, stores: mut S) -> String? {
+    var places = Map<String, Set<usize>>()
+    for p in mut planned {
+        if not folders[p.at].store.is_anvil() or not p.chain.is_empty() { continue }
+        let rel = "{folders[p.at].folder}/{region_file(p.pos)}"
+        if not places.contains(rel) {
+            stores.moved_on()
+            match shared_places(join(world.copy(), rel.copy())) {
+                ok(s) => places.insert(rel.copy(), s),
+                err(e) => return some("{rel} can't be read: {e}"),
+            }
+        }
+        if places[rel].contains(index_of(p.pos)) {
+            p.shared = true
+            p.differs = true
+        }
+    }
+    return none
+}
+
+// Writes the records in `planned` that share sectors with another, those of each region file at once: only once all
+// have a place of their own are the old ones free. Then the file is closed, so that what else is there, such as a
+// chunk the journal doesn't have, is taken again as it's next opened. Before that, a copy of the file. None, or why
+// it can't be done.
+fn write_shared<S: RecoveryStores>(world: String, replaced: String, latest: Map<String, Latest>, planned: List<PlannedRecord>, folders: mut List<FolderStore>, stores: mut S) -> String? {
+    var by_region = LinkedMap<String, List<usize>>()
+    for i in 0..planned.len() {
+        if not planned[i].shared { continue }
+        let rel = "{folders[planned[i].at].folder}/{region_file(planned[i].pos)}"
+        if not by_region.contains(rel) { by_region.insert(rel.copy(), List<usize>()) }
+        by_region[rel].push(i)
+    }
+    let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
+    for (rel, which) in by_region {
+        let at = planned[which[0]].at
+        var keys: List<String> = [rel.copy()]
+        for i in which { keys.push("{folders[at].folder}/c.{planned[i].pos.x}.{planned[i].pos.z}.mcc") }
+        for key in keys {
+            match held_now(world, key) {
+                ok(some((b, _))) => {
+                    stores.before_change()
+                    if let why = keep_once(replaced, key, b, mut stores) { return some(why) }
+                },
+                ok(none) => {},
+                err(why) => return some(why),
+            }
+        }
+        // Those to clear go last, as each one's place is free at once.
+        for clears in [false, true] {
+            var together = List<(ChunkPos, List<u8>?)>()
+            for i in which {
+                let bytes = chunk_bytes_of(latest, planned[i].key)
+                if (bytes == none) == clears { together.push((planned[i].pos, bytes)) }
+            }
+            if together.is_empty() { continue }
+            stores.before_change()
+            var logged = List<Entry>()
+            let result = folders[at].store.write(together, now, mut logged)
+            if not result.all_written() { return some("{rel} can't be written: {result.failed[0].1}") }
+            if let why = folders[at].store.drain() { return some("{rel} can't be closed: {why}") }
+        }
+    }
+    return none
+}
+
+// The places in the header of the region file `file` whose sectors another place has too.
+fn shared_places(file: String) -> Set<usize> ! FsError {
+    var out = Set<usize>()
+    // What isn't a file has no places, and fails as it's written to.
+    let kind = match metadata(file.copy()) {
+        ok(m) => m.kind,
+        err(FsError.NotFound) => return out,
+        err(e) => fail e,
+    }
+    if kind != Kind.File { return out }
+    let header = try read_part(file, 0, 4096)
+    // Each sector's first place, by which the next one there knows it.
+    var taken = Map<usize, usize>()
+    for i in 0..header.len() / 4 {
+        let sector = (usize(header[i * 4]) << 16) | (usize(header[i * 4 + 1]) << 8) | usize(header[i * 4 + 2])
+        for s in sector..sector + usize(header[i * 4 + 3]) {
+            if let first = taken.get(s) {
+                out.insert(first)
+                out.insert(i)
+            } else {
+                taken.insert(s, i)
+            }
+        }
+    }
+    return out
 }
 
 // Each file the journal writes, in `order`, as `latest` has it and as the world holds it now, which

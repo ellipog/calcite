@@ -28,7 +28,8 @@ test('the Store is indexed only when STORE_INDEXABLE=1, and Studio and admin nev
 	assert.deepEqual(PRIVATE, { index: false, follow: false });
 });
 
-test('the sitemap lists every Store page, and leaves the Store out while it is noindex', async () => {
+test('the sitemap lists every Store page, and leaves the Store out while it is noindex', async (t) => {
+	t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
 	const projects = catalogueOf(NEWEST);
 	const pages = storePages(projects);
 	const paths = pages.map(([p]) => p);

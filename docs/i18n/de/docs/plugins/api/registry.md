@@ -50,7 +50,7 @@ Ergebnis: `u32`. Die erste Zustands-ID des Blocks. Die weiteren IDs folgen der R
 
 ## recipe_register
 
-Registriert beim Laden ein Rezept. Verwende das Präfix `minecraft:` mit `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` oder `smithing_trim`. Datenpakete haben Vorrang. Änderungen erfordern einen Serverneustart. Zulässig sind 256 Rezepte pro Plugin und 1024 insgesamt. Setze bei formgebundenen, formlosen und Transmutationsrezepten `player_only` auf true, um automatisches Herstellen und das Mischen von Farbstoffen zu überspringen. Prüfe die Spielerberechtigungen in `craft_item`. Der Standardwert ist false. Gib für eine Rüstungsverzierung ein benanntes Muster unter `pattern` statt `result` an. Der Server überspringt Rezepte mit fehlenden Mustern.
+Registriert beim Laden ein Rezept. Verwende das Präfix `minecraft:` mit `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` oder `smithing_trim`. Datenpakete haben Vorrang. Änderungen erfordern einen Serverneustart. Zulässig sind 256 Rezepte pro Plugin und 1024 insgesamt. Setze bei formgebundenen, formlosen und Transmutationsrezepten `player_only` auf true, um automatisches Herstellen und das Mischen von Farbstoffen zu überspringen. Prüfe die Spielerberechtigungen in `craft_item`. Der Standardwert ist false. Gib für eine Rüstungsverzierung ein benanntes Muster unter `pattern` statt `result` an. Der Server überspringt Rezepte mit fehlenden Mustern. Registriere das eigene Rezept mit seinem Beispiel `calcite:example` über `recipe_register` nach dem Serializer. Von Rezepten mit eigenem Serializer aus Datenpaketen bleibt nur der Typ erhalten, deshalb musst du Beispiele über diese API angeben.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -66,6 +66,43 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON im Datenpaketformat mit bis zu 8192 Bytes. Ergebnisse und Zutaten im Herstellungsraster können eingebaute Gegenstände oder bereits von diesem Plugin registrierte Gegenstände auf Vanilla-Basis sein. Im Raster prüft `{item, components}` jede aufgeführte Komponente vollständig, einschließlich der Standardwerte des Gegenstands. Diese Rezepte erscheinen nicht im Rezeptbuch. Ergebnisse und Rasterprüfungen unterstützen Namen, Beschreibungen, Gegenstandsmodelle, benutzerdefinierte Modelldaten, `minecraft:potion_contents` und `minecraft:potion_duration_scale` (Float, 0–64). Ein Trank kann eine eingebaute Basis mit bis zu 32 eigenen Effekten kombinieren (1–1000000 Ticks, Verstärker 0–255). Stationen akzeptieren als Eingaben Vanilla-IDs oder nicht leere ID-Listen. Koch- und Steinsägerezepte verwenden jeweils ein `ingredient`. Kochen erfordert `cookingtime` (1–32767 Ticks). Der optionale Wert `experience` liegt zwischen 0 und 32767 und muss für Lagerfeuer 0 sein. Braurezepte verwenden die Objekte `input` und `reagent` mit `item` und einem optionalen Filter `potion_contents.potions` für Basistränke. Jede passende Flasche ergibt einen Gegenstand gemäß `output`. Schmiederezepte erfordern `base`, akzeptieren optional `template` und `addition` und ergeben einen Gegenstand gemäß `result`. Transmutationen verwenden getrennte Vanilla-IDs oder Listen für `input` und `material`. Sie übertragen den Komponenten-Patch der Eingabe ohne Überschreibungen auf einen anderen Vanilla-Gegenstand unter `result`. `material_count` legt die Anzahl der Slots auf 1 bis 8 fest (Standard 1). Beim Brauen lässt sich auch `potion_contents.effects` mit `contains`, `count` und `size` filtern. Jede Prüfung ordnet Effekt-IDs optionale Bereiche für `duration` und `amplifier` sowie Wahrheitswerte für `ambient` und `visible` zu. Jede Liste und jede Prüfung akzeptiert 1 bis 32 Einträge. Sind `potions` und `effects` angegeben, müssen beide passen. |
 
 Gibt bei Erfolg 0 zurück.
+
+## recipe_stream
+
+Kodiert die aktiven Rezepte für Clients mit Mods. Enthalten sind Rezepte aus geladenen Datenpaketen und Plugin-Deklarationen, die ein unterstützter Vanilla-Stream-Codec abbilden kann, auch solche mit `player_only`. Eigene Crafting-Serializer können in `calcite:example` ein geprüftes geformtes oder formloses Beispiel angeben. Zutaten mit Komponentenbedingungen und eigene Matcher ohne Beispiel fehlen. Bevor die Rezepte bereit sind, folgt `wrong_phase`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `serializers` | `str` | Die IDs der Serializer, die der Client unterstützt, mit Namensraum und durch Leerzeichen getrennt. Höchstens 32 KiB. |
+| `offset` | `u64` | Das erste zu lesende Byte. Jeder Aufruf liefert höchstens 1 MiB. Erhöhe den Wert um die Länge des Ergebnisses, bis es leer ist, und lass die anderen Argumente gleich. Lies alles in einem einzigen Aufruf deines Handlers, da sich die Rezepte dazwischen ändern können. |
+
+Ergebnis: `bytes`. Die Anzahl der Gruppen als VarInt. Jede Gruppe enthält die ID eines Serializers und die Anzahl der Rezepte als VarInt, danach für jedes Rezept seine ID und die Daten des Vanilla-Stream-Codecs.
+
+## recipe_holders_stream
+
+Kodiert die aktiven Rezepte als Vanilla-Rezepteinträge, mit den vorhandenen Rezepttypen. Eigene Crafting-Serializer können in `calcite:example` ein geprüftes geformtes oder formloses Beispiel angeben. Rezepte mit `player_only` sind enthalten. Zutaten mit Komponentenbedingungen und eigene Matcher ohne Beispiel fehlen. Bevor die Rezepte bereit sind, folgt `wrong_phase`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `offset` | `u64` | Das erste zu lesende Byte. Jeder Aufruf liefert höchstens 1 MiB. Erhöhe den Wert um die Länge des Ergebnisses, bis es leer ist, und lass die anderen Argumente gleich. Lies alles in einem einzigen Aufruf deines Handlers, da sich die Rezepte dazwischen ändern können. |
+
+Ergebnis: `bytes`. Die Anzahl der Rezepttypen als VarInt und ihre Registry-IDs als VarInt, danach die Anzahl der Rezepte als VarInt. Jedes Rezept besteht aus seiner ID, der Registry-ID des Serializers als VarInt und den Daten des Vanilla-Stream-Codecs.
 
 ## advancement_list
 

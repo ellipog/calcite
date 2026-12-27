@@ -5,9 +5,11 @@ import { changed, docs, GUIDE } from '@/lib/repo';
 import { PLUGIN_DOCS, SITE, TOOLS } from '@/lib/site';
 import { catalogue } from '@/lib/store/api';
 import { STORE_INDEXED, storePages } from '@/lib/store/seo';
+import { versionPages } from '@/lib/versions';
 
 // Made on each visit: the directory can't be reached while the image is built, so a sitemap made
-// then would lack the Store's projects and creators.
+// then would lack the Store's projects and creators, and the page of a
+// Minecraft version that came out later.
 export const dynamic = 'force-dynamic';
 
 const abs = (p: string) => SITE.url + (p === '/' ? '' : p);
@@ -21,7 +23,7 @@ const store = async (): Promise<[string, string?][]> =>
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 	const site = [['/'], ['/docs', GUIDE], ['/benchmarks'], [COMPARE], [PLUGIN_DOCS], ['/profile'], ['/download'], ...Object.values(TOOLS).map((p) => [p]), ...docs().map((d) => [`/docs/${d.slug}`, d.path])].map(([p, file]): [string, string?] => [p, file ? changed(file) : undefined]);
 	const out: MetadataRoute.Sitemap = [];
-	for (const [p, at] of [...site, ...(await store())]) {
+	for (const [p, at] of [...site, ...(await versionPages()), ...(await store())]) {
 		const languages: Record<string, string> = {};
 		for (const l of LOCALES) languages[HREFLANG[l]] = abs(localePath(l, p));
 		languages['x-default'] = abs(localePath(DEFAULT_LOCALE, p));
