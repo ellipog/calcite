@@ -297,9 +297,9 @@ import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, d
 import server.player_save.{PlayerSaveSnap}
 import server.saving.{Kept, SETTLE_NANOS, Save, SaverFlush, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
 import storage.paper.{paper_ids}
-import storage.generators.{CLEAR_FILE, GENERATORS_FILE, PinnedDimension, clear_done, generators_path, save_generators, set_generators_aside}
+import storage.generators.{CLEAR_FILE, GENERATORS_FILE, PinnedDimension, clear_done, generators_bytes, generators_path, parse_generators, save_generators, set_generators_aside}
 import storage.pin.{pin_read}
-import storage.world_templates.{DELETE as WORLD_DELETE, ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template}
+import storage.world_templates.{DELETE as WORLD_DELETE, ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, drop_list, is_managed as managed_anvil, list_in, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, snapshot_list, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
 import server.wave_audit.{RegionAudit, WORK_AFTER, WORK_ALONE, WORK_MOBS, WORK_RANDOM, WORK_SCHEDULED, WORK_SPAWNING, WORK_TICK_THREAD, WaveAudit, WaveTiming}
 import server.waypoints.{Beacon, DimBounds, OddOne, PeerLookup, PeerView, Told, ToldBatch, Waypoints, odd_one, past_quick, receives, told_the_same, transmits}
@@ -10999,6 +10999,11 @@ pub struct Network {
     // being deleted.
     generators_unsaved: bool = false
     generators_leaving: List<String> = List<String>()
+    // The plugins' worlds that a rollback gave the generators of their snapshot, till each opens again,
+    // when a recording takes them down (CAL-3486).
+    generators_rolled: Set<String> = Set<String>()
+    // Why each of them last couldn't be rolled back, which the log has said.
+    rollbacks_refused: Map<String, String> = Map<String, String>()
     collisions: CollisionStates? = none
     // Whether each block state is a liquid, which players' poses pass through, made from the
     // block facts when a pose is first fitted (CAL-141).
@@ -12413,7 +12418,7 @@ enum PreparedAnvil {
 
 enum AnvilJob {
     Prepare(AnvilOpen)
-    Lifecycle(u64, u8, String, Identifier, Receiver<bool>?, WorldJournal?)
+    Lifecycle(u64, u8, String, Identifier, Receiver<bool>?, WorldJournal?, PinnedDimension?)
     Stop
 }
 
@@ -12475,8 +12480,8 @@ impl ThreadTask for AnvilOpenWorker {
         var worker = self
         while let next_job = worker.requests.wait() {
             let AnvilJob.Prepare(given) = next_job else {
-                if let AnvilJob.Lifecycle(raw, op, root, name, gate, journal) = next_job {
-                    let failed: (String, String)? = match AnvilOpenWorker.change_world(root, name, op, gate, journal) {
+                if let AnvilJob.Lifecycle(raw, op, root, name, gate, journal, made) = next_job {
+                    let failed: (String, String)? = match AnvilOpenWorker.change_world(root, name, op, gate, journal, made) {
                         ok => none,
                         err(why) => some((name.to_string(), why)),
                     }
@@ -12504,14 +12509,14 @@ impl ThreadTask for AnvilOpenWorker {
 }
 
 impl AnvilOpenWorker {
-    fn change_world(root: String, name: Identifier, op: u8, gate: own Receiver<bool>?, journal: own WorldJournal?) ! String {
+    fn change_world(root: String, name: Identifier, op: u8, gate: own Receiver<bool>?, journal: own WorldJournal?, made: PinnedDimension?) ! String {
         if let held = journal {
             var records = held
             // Nothing's let go of for an operation that can't be done.
             _ = try world_folder_ready(root.copy(), name.namespace.copy(), name.path.copy(), op)
             try records.forget()
         }
-        try world_folder_lifecycle(root, name.namespace, name.path, op, gate)
+        try world_folder_lifecycle(root, name.namespace, name.path, op, gate, made)
     }
 }
 
@@ -15835,6 +15840,7 @@ impl Network {
 
     // The dimension `key` is deleted with its chunks, so a new one with its name starts over (CAL-3447).
     fn unpin_dimension(mut self, key: String) {
+        self.generators_rolled.remove(key)
         self.generators_leaving = self.generators_leaving.filter(|one| one != key)
         if let driver = mut self.driver.value {
             if not driver.host.unpin_generators(key) { return }
@@ -15864,6 +15870,59 @@ impl Network {
         self.generators_leaving = self.generators_leaving.filter(|one| one != key)
         self.generators_unsaved = true
         if let err(why) = self.save_pins() { self.generators_not_saved(why) }
+    }
+
+    // What a rollback made generate the world `key`, which opens: a recording takes it down, and a replay
+    // has it from there, as it has no files.
+    fn take_down_rolled(mut self, key: String) {
+        var live: List<u8>? = none
+        if self.generators_rolled.contains(key) {
+            self.generators_rolled.remove(key)
+            if let driver = self.driver.value {
+                if let ok(bytes) = generators_bytes([driver.host.generators_of(key)]) { live = some(bytes) }
+            }
+        }
+        let bytes = self.link.world_generators(live) else return
+        if not self.link.replaying() { return }
+        match parse_generators(bytes) {
+            ok(all) => {
+                let at = all.position(|one| one.dimension == key) else return
+                if let driver = mut self.driver.value { driver.host.set_generators(key, all[at].pins) }
+            },
+            err(why) => self.link.bad_world_generators(why),
+        }
+    }
+
+    // Why the world `key` can't have its snapshot back: the plugins that made its chunks no longer fit
+    // them, or what they were can't be read (CAL-3486). None where it can.
+    fn rollback_refused(mut self, key: String) -> String? {
+        let root = self.dynamic_root.copy() else return none
+        let all = match snapshot_list(root, key) {
+            ok(some(a)) => a,
+            ok(none) => return none,
+            err(why) => return some(why),
+        }
+        let at = all.position(|one| one.dimension == key) else return none
+        let driver = mut self.driver.value else return none
+        var why = List<String>()
+        for n in driver.host.problems_with(key, all[at].pins) {
+            for e in notice_entries(n, Locale.En, 0) { why.push(e.message.copy()) }
+        }
+        return if why.is_empty() { none } else { some(why.join(" ")) }
+    }
+
+    // Takes in the list that a rollback put in the folder `folder` of the world `key`, which is closed: from
+    // now on it's what generates the world. The file goes once that's saved, so after a crash in between
+    // it's taken in as the world opens (CAL-3486).
+    fn take_rolled_back(mut self, folder: String, key: String) ! String {
+        let all = (try list_in(folder)) else return
+        if let at = all.position(|one| one.dimension == key) {
+            if let driver = mut self.driver.value { driver.host.set_generators(key, all[at].pins) }
+            self.generators_rolled.insert(key.copy())
+            self.generators_unsaved = true
+            try self.save_pins()
+        }
+        try drop_list(folder)
     }
 
     fn pinned_now(self) -> List<PinnedDimension> {
@@ -44103,6 +44162,7 @@ impl Network {
             if not self.world.mobs.is_empty() { self.world.extend_mob_settings() }
             let view = self.plugin_snapshot()
             self.publish_plugin_services(view)
+            self.take_down_rolled(dim.id.to_string())
             if let err(why) = self.pin_dimensions([dim.id.to_string()]) { self.generators_not_saved(why) }
             self.feature_types_to(d)
             dim.gen = self.world.dims[d].gen.copy()
@@ -44114,7 +44174,7 @@ impl Network {
                 if self.link.replaying() {
                     replay_targets = driver.host.replay_terrain(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height)
                 } else if let jobs = mut store_jobs {
-                    if let hook = driver.host.terrain_hook(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height) { jobs.bind_terrain(hook) }
+                    if let hook = driver.host.terrain_hook(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height) { jobs.bind_terrain(hook, self.link.recording()) }
                 }
             }
         }
@@ -45633,6 +45693,7 @@ impl Network {
     }
 
     fn open_dynamic_stores(mut self, world: Identifier, folder: String, storage: String?) -> (DimensionStores, WorldId) ! String {
+        if storage == none { try self.take_rolled_back(folder, world.to_string()) }
         if let driver = self.driver.value {
             // Only this world stays closed (CAL-3448).
             var why = List<String>()
@@ -45764,15 +45825,16 @@ impl Network {
             self.link.diverged("unknown dynamic world lifecycle handle {handle.index()}")
             return
         }
+        let key = self.world.dims[d].id.to_string()
         let live = if self.link.replaying() { self.replay_flush(d) }
         else if self.shared_provider_dimensions.contains(d) { STATUS_UNSUPPORTED }
         else if self.dynamic_root == none { STATUS_IO_ERROR }
         else if not managed_anvil(join_path(self.dynamic_root.copy()!, self.dim_folder(d))) { STATUS_CONFLICT }
         // Before the flush, as a replay takes a conflict for one that did nothing, `replay_flush`.
         else if op != WORLD_SNAPSHOT and not self.journal_alone() { STATUS_CONFLICT }
+        else if op == WORLD_ROLLBACK and not self.may_roll_back(key) { STATUS_CONFLICT }
         else {
             let flushed = self.flush_dynamic_world(d)
-            let key = self.world.dims[d].id.to_string()
             // Last, as nothing else can keep it from being deleted then.
             if flushed == STATUS_OK and op == WORLD_DELETE and not self.save_without(key) { STATUS_IO_ERROR } else { flushed }
         }
@@ -45793,10 +45855,24 @@ impl Network {
         if not self.link.replaying() {
             self.start_anvil_worker()
             let journal: WorldJournal? = if op == WORLD_SNAPSHOT { none } else { self.world_journal(d) }
+            let made = if let driver = self.driver.value { some(driver.host.generators_of(key)) } else { none }
             if let worker = mut self.anvil_worker {
-                worker.requests.send(AnvilJob.Lifecycle(raw, op, self.dynamic_root.copy()!, self.world.dims[d].id.copy(), self.anvil_copy_gate_for_test.take(), journal))
+                worker.requests.send(AnvilJob.Lifecycle(raw, op, self.dynamic_root.copy()!, self.world.dims[d].id.copy(), self.anvil_copy_gate_for_test.take(), journal, made))
             }
         }
+    }
+
+    // Whether the plugins still fit the snapshot of the world `key`. The log says why not, once where a
+    // plugin asks again and again.
+    fn may_roll_back(mut self, key: String) -> bool {
+        let why = self.rollback_refused(key) else {
+            _ = self.rollbacks_refused.remove(key)
+            return true
+        }
+        if let said = self.rollbacks_refused.find(key) { if said == why { return false } }
+        self.rollbacks_refused.insert(key.copy(), why.copy())
+        self.logs.push(Entry.error(log_world_rollback_failed(self.locale, key, why)).diagnostic())
+        return false
     }
 
     // Whether the rescue folder holds no saver's journal but this server's, where there's one.
@@ -45842,6 +45918,12 @@ impl Network {
                     // The plugin only gets a status. A replay changes no files, so it can't say this.
                     let line = if op == WORLD_SNAPSHOT { log_world_snapshot_failed(self.locale, folder, why) } else if op == WORLD_ROLLBACK { log_world_rollback_failed(self.locale, folder, why) } else { log_world_delete_failed(self.locale, folder, why) }
                     self.logs.push(Entry.error(line).diagnostic())
+                } else if op == WORLD_ROLLBACK {
+                    // Where this fails, opening the world tries it again.
+                    if let ok(id) = Identifier.parse(name) {
+                        let folder = join_path(self.dynamic_root.copy()!, "dimensions/{id.namespace}/{id.path}")
+                        if let err(why) = self.take_rolled_back(folder, name) { self.generators_not_saved(why) }
+                    }
                 }
             }
             let handle = AbiHandle { raw: raw }
@@ -177419,6 +177501,8 @@ impl Network {
             out.push(join_path(folder.copy(), String(name)))
         }
         out.push(self.users.file_path())
+        // Which a plugin's world that opens, is deleted or is rolled back meanwhile changes (CAL-3486).
+        if let world = self.generators_in { out.push(generators_path(world)) }
         return out
     }
 

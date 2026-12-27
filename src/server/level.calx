@@ -114,7 +114,7 @@ import world.change_log.{CHANGE_BLOCK, CHANGE_ENTITY_PUT, CHANGE_ITEM_GONE, Chan
 import world.edits.{Edits}
 import world.guards.{Doer, GuardBox, GuardSet, Guards}
 import world.world_causes.{ACT_BUILD, CAUSE_COMMAND, CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FLUID_FORM, CAUSE_FREEZE, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LAVA_FLOW, CAUSE_LIGHTNING, CAUSE_MELT, CAUSE_MOB, CAUSE_OTHER, CAUSE_PISTON, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_SOIL, CAUSE_SPREAD, CAUSE_WATER_FLOW, CAUSE_WEATHERING, cause_bit, refused_on_write}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, Section, TickBits, WORLD_SURFACE, WORLD_SURFACE_WG}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, Section, StripHit, TickBits, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, Rings, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
@@ -1502,13 +1502,13 @@ impl Columns {
         return none
     }
 
-    fn cached_air_rows(self, y0: i32, y1: i32) -> bool {
+    fn cached_air_rows(self, y0: i32, y1: i32, area: (i32, i32, i32, i32)? = none) -> bool {
         if self.rtick_kind == RTICK_SAVED {
             if let sc = self.rtick_saved {
-                return chunk_air_rows(sc.value, y0, y1)
+                return chunk_air_rows(sc.value, y0, y1, area)
             }
         } else if self.rtick_kind == RTICK_LIVE {
-            return chunk_air_rows(self.live_chunks[self.rtick_live_idx], y0, y1)
+            return chunk_air_rows(self.live_chunks[self.rtick_live_idx], y0, y1, area)
         } else if self.rtick_kind == RTICK_FLAT {
             if self.flat_uniform_blocks {
                 let n = self.flat_layer_states.len()
@@ -1522,7 +1522,7 @@ impl Columns {
                 return true
             }
             if let f = self.flat {
-                return chunk_air_rows(f.chunk, y0, y1)
+                return chunk_air_rows(f.chunk, y0, y1, area)
             }
         }
         return false
@@ -33043,6 +33043,20 @@ impl Level {
             _ = self.asked_chunks.wait(k, level)
         }
     }
+
+    // Only the block data of a full chunk. The caller handles the order of the tickets.
+    fn fluid_in_chunk(self, k: i64, x0: i32, x1: i32, y: i32, z0: i32, z1: i32, flags: List<u8>, mask: u8) -> StripHit? {
+        if not self.full_k(k) { return none }
+        if let idx = self.columns.live_idx.get(k) {
+            return some(self.columns.live_chunks[idx].fluid_in_strip(x0 & 15, x1 & 15, y, z0 & 15, z1 & 15, flags, mask))
+        }
+        if let slot = self.columns.slots.find(k) {
+            if let Body.Saved(saved) = slot {
+                return some(saved.chunk.value.fluid_in_strip(x0 & 15, x1 & 15, y, z0 & 15, z1 & 15, flags, mask))
+            }
+        }
+        return none
+    }
 }
 
 // Collisions see the full chunks, as `getChunkForCollisions` gives them.
@@ -33063,6 +33077,26 @@ impl SpawnLevel for Level {
 
     fn spawn_state(self, x: i32, y: i32, z: i32) -> u32 {
         return self.collision_state(x, y, z) ?? AIR_STATE
+    }
+
+    fn spawn_fluid_in_strip(self, x0: i32, x1: i32, y: i32, z0: i32, z1: i32, flags: List<u8>, mask: u8) -> bool? {
+        if y & 15 == 15 or self.region != none or self.post_center != none or self.terrain != none { return none }
+        let a = pack_chunk(x0 >> 4, z0 >> 4)
+        let end = (z0 | 15).min(z1)
+        let left = self.fluid_in_chunk(a, x0, x1, y, z0, end, flags, mask) else return none
+        if end == z1 or left == StripHit.FirstRow {
+            self.read_block_chunk_k(a, x0, y, z0)
+            return some(left != StripHit.Miss)
+        }
+        let b = pack_chunk(x0 >> 4, z1 >> 4)
+        let right = self.fluid_in_chunk(b, x0, x1, y, end + 1, z1, flags, mask) else return none
+
+        // The first row visits A then B. A hit doesn't move its cache slot, so a miss on B
+        // can still evict A. After the next read of A both are held and the rest all hit.
+        self.read_block_chunk_k(a, x0, y, z0)
+        self.read_block_chunk_k(b, x0, y, end + 1)
+        if right != StripHit.FirstRow { self.read_block_chunk_k(a, x0, y + 1, z0) }
+        return some(left != StripHit.Miss or right != StripHit.Miss)
     }
 
     fn is_flat_around_chunk(self, x: i32, z: i32) -> bool {
@@ -35223,6 +35257,44 @@ impl DropLevel for Level {
     }
 }
 
+fn empty_chest_half(tag: Tag) -> bool {
+    let Tag.Compound(fields) = tag else return false
+    let Tag.List(items) = fields.find("Items") else return false
+    return items.is_empty() and not fields.contains("LootTable")
+}
+
+// full_opening counts overstacked slots as full. hopper_full requires exact
+// counts (CAL-1108). repeated slot numbers leave gaps in either case
+fn packed_inventory(tag: Tag, loot: Loot, slots: usize, exact: bool) -> bool {
+    let Tag.Compound(fields) = tag else return false
+    if fields.contains("LootTable") { return false }
+    let Tag.List(items) = fields.find("Items") else return false
+    if items.len() != slots { return false }
+    // A sorted chest often repeats one plain item. Only reuse its limit
+    // within this scan, and never for a stack with component overrides.
+    var plain = String("")
+    var plain_limit = 0
+    for (index, item) in items.enumerate() {
+        let Tag.Compound(stack) = item else return false
+        let Tag.Byte(slot) = stack.find("Slot") else return false
+        let Tag.Int(count) = stack.find("count") else return false
+        if usize.wrap(slot) != index { return false }
+        var limit = 0
+        if not stack.contains("components") {
+            let Tag.Str(id) = stack.find("id") else return false
+            if plain_limit == 0 or id != plain {
+                plain = id.copy()
+                plain_limit = loot.items.max_stack_size(item)
+            }
+            limit = plain_limit
+        } else {
+            limit = loot.items.max_stack_size(item)
+        }
+        if count < limit or (exact and count > limit) { return false }
+    }
+    return true
+}
+
 // Only an ordered, already materialized inventory can be edited without
 // ContainerHelper's slot normalization. Leave pending loot and malformed saves
 // to the regular transfer path.
@@ -36041,6 +36113,33 @@ impl Level {
             }
         }
         self.mark_terrain_dirty(pos.chunk().pack())
+    }
+
+    // a large chest may expose either one or both halves. the answer must
+    // hold for either result of chest_parts, even for an unmatched neighbor
+    fn chest_matches<F: Fn(Tag) -> bool>(self, f: Facts, pos: BlockPos, state: u32, matches: F) -> bool {
+        if state >= STATE_COUNT or self.columns.hopper_batch != none or self.terrain != none or self.region != none or self.post_center != none or self.peeking {
+            return false
+        }
+        let block = f.block(state)
+        if not f.block_entity_kind_is(block, "minecraft:chest") and not f.block_entity_kind_is(block, "minecraft:trapped_chest") {
+            return false
+        }
+        let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return false
+        let here = chunk.find(pos) else return false
+        if not matches(here) { return false }
+
+        // leave reads that can ticket another chunk, promote a waiting block
+        // entity or open pending loot to the ordinary slot walk
+        let (x, y, z) = match chest_connected_pos(f, state, pos.x, pos.y, pos.z) {
+            ok(some(other)) => other,
+            ok(none) => return true,
+            err(_) => return false,
+        }
+        let other = BlockPos { x: x, y: y, z: z }
+        if other.chunk() != pos.chunk() { return false }
+        let there = chunk.find(other) else return false
+        return matches(there)
     }
 
     fn inspect_hopper_transfer(self, f: Facts, from: BlockPos, into: BlockPos, state: u32, into_ticked: bool) -> (i32, i32, String, i32)? {
@@ -38481,13 +38580,20 @@ impl BlockLevel for Level {
         return some(most.max(inc))
     }
 
-    fn merge_hopper_item(mut self, f: Facts, from: BlockPos, into: BlockPos, into_ticked: bool) -> bool ! Thrown {
+    fn try_hopper_push(mut self, f: Facts, from: BlockPos, into: BlockPos, into_ticked: bool) -> bool? ! Thrown {
         if from == into or not self.is_loaded(into.x, into.y, into.z) {
-            return false
+            return none
         }
         self.flush_hoppers()
         let state = try self.state(f, into.x, into.y, into.z)
-        let plan = self.inspect_hopper_transfer(f, from, into, state, into_ticked) else return false
+        let plan = self.inspect_hopper_transfer(f, from, into, state, into_ticked) else {
+            if let loot = self.loot {
+                if self.chest_matches(f, into, state, |tag: Tag| packed_inventory(tag, loot.value, 27, exact: false)) {
+                    return some(false)
+                }
+            }
+            return none
+        }
         if plan.0 == 0 {
             if plan.1 == 0 {
                 self.move_first_item(from, into, plan.3)
@@ -38495,11 +38601,28 @@ impl BlockLevel for Level {
                 self.set_first_count(from, plan.1)
                 self.insert_first_item(into, plan.2, plan.3)
             }
-            return true
+            return some(true)
         }
         self.set_first_count(from, plan.1)
         self.set_first_count(into, plan.3)
-        return true
+        return some(true)
+    }
+
+    fn hopper_pull_blocked(self, f: Facts, pos: BlockPos) -> bool ! Thrown {
+        let above = BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }
+        // keep the usual read of the block above even when the hopper is full
+        if not self.has_hopper_entities(pos.x, pos.y, pos.z) and self.is_loaded(above.x, above.y, above.z) {
+            let state = try self.state(f, above.x, above.y, above.z)
+            if state == f.ids.air_state or self.chest_matches(f, above, state, empty_chest_half) {
+                return true
+            }
+        }
+        // like container_items, leave a batched inventory to its live slot view
+        if self.columns.hopper_batch != none { return false }
+        let loot = self.loot else return false
+        let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return false
+        let here = chunk.find(pos) else return false
+        return packed_inventory(here, loot.value, 5, exact: true)
     }
 
     fn tick_hopper_cooldown(mut self, pos: BlockPos) -> bool? {
@@ -41038,7 +41161,7 @@ impl Level {
         self.asked_chunks.restore_slots(slots_from(saved, at))
     }
 
-    // Whether the blocks from x0, y0, z0 to x1, y1, z1 are all air in one chunk loaded full,
+    // Whether the blocks from x0, y0, z0 to x1, y1, z1 are all air in chunks loaded full,
     // in the world's height, read as `state_here` reads them.
     fn box_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
         if self.region != none or self.post_center != none or self.terrain != none {
@@ -41052,6 +41175,9 @@ impl Level {
         let cx1 = x1 >> 4
         let cz0 = z0 >> 4
         let cz1 = z1 >> 4
+        // Check the individual cells of a short stride where the row mask alone
+        // can't rule out a block. Wider differences can wrap in block coordinates.
+        let small = x0 <= x1 and z0 <= z1 and i64(x1) - i64(x0) <= 1 and i64(z1) - i64(z0) <= 1 and y1 - y0 <= 2
         if cx0 != cx1 or cz0 != cz1 {
             if self.columns.rtick_flat_around and cx0 >= self.columns.rtick_cx - 1 and cx1 <= self.columns.rtick_cx + 1 and cz0 >= self.columns.rtick_cz - 1 and cz1 <= self.columns.rtick_cz + 1 {
                 if not self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y) {
@@ -41066,20 +41192,35 @@ impl Level {
                 }
                 return true
             }
-            return false
+            if not small {
+                return false
+            }
+            // Across a boundary the box contains just the last and first columns.
+            // `read_air` still requires every chunk to be in the read cache.
+            for cz in cz0..=cz1 {
+                let lz = if cz == cz0 { z0 & 15 } else { 0 }
+                let hz = if cz == cz1 { z1 & 15 } else { 15 }
+                for cx in cx0..=cx1 {
+                    let lx = if cx == cx0 { x0 & 15 } else { 0 }
+                    let hx = if cx == cx1 { x1 & 15 } else { 15 }
+                    let k = pack_chunk(cx, cz)
+                    if not self.full_k(k) or not self.columns.air_rows(k, y0 - world_min_y, y1 - world_min_y, some((lx, lz, hx, hz))) {
+                        return false
+                    }
+                }
+            }
+            return true
         }
         let pos = ChunkPos { x: cx0, z: cz0 }
         let k = pos.pack()
+        let area = if small { some((x0 & 15, z0 & 15, x1 & 15, z1 & 15)) } else { none }
         if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
-            return self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y)
+            return self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y, area)
         }
         if self.columns.rtick_flat_around and (cx0 - self.columns.rtick_cx).abs() <= 1 and (cz0 - self.columns.rtick_cz).abs() <= 1 and self.full_k(k) {
             return self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y)
         }
-        if not self.full_k(k) or not self.columns.air_rows(k, y0 - world_min_y, y1 - world_min_y) {
-            return false
-        }
-        return true
+        return self.full_k(k) and self.columns.air_rows(k, y0 - world_min_y, y1 - world_min_y, area)
     }
 
     fn state_here_k(self, cx: i32, cz: i32, k: i64, x: i32, y: i32, z: i32) -> u32? {
@@ -41260,13 +41401,25 @@ impl Level {
     }
 }
 
-fn chunk_air_rows(chunk: Chunk, y0: i32, y1: i32) -> bool {
+// Whole rows unless a small area in this chunk is given. Leave the cache and tickets
+// to the caller so an unsuccessful check still reads the blocks in the walk's order.
+fn chunk_air_rows(chunk: Chunk, y0: i32, y1: i32, area: (i32, i32, i32, i32)?) -> bool {
     for sec in (y0 >> 4)..=(y1 >> 4) {
         let lo = if (y0 >> 4) == sec { y0 & 15 } else { 0 }
         let hi = if (y1 >> 4) == sec { y1 & 15 } else { 15 }
         let want = ((1u32 << u32.wrap(hi - lo + 1)) - 1u32) << u32.wrap(lo)
-        if (u32(chunk.section_y_mask(usize.wrap(sec))) & want) != 0u32 {
-            return false
+        var rows = u32(chunk.section_y_mask(usize.wrap(sec))) & want
+        while rows != 0u32 {
+            let (x0, z0, x1, z1) = area else return false
+            let y = rows.trailing_zeros()
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    if chunk.section_block(usize.wrap(sec), x, y, z) != AIR_STATE {
+                        return false
+                    }
+                }
+            }
+            rows &= rows - 1u32
         }
     }
     return true
@@ -41293,24 +41446,23 @@ fn flat_columns(columns: Columns, pos: ChunkPos) -> bool {
 }
 
 impl Columns {
-    // Whether the rows from `y0` to `y1`, from the bottom of the world, of the chunk at `k` are
-    // all air, as its sections' masks of rows that may hold a block tell; false where its
-    // blocks aren't here.
-    fn air_rows(self, k: i64, y0: i32, y1: i32) -> bool {
+    // Air in the chunk at `k`, from the bottom of the world, over `area` or the whole
+    // rows. False where its blocks aren't here.
+    fn air_rows(self, k: i64, y0: i32, y1: i32, area: (i32, i32, i32, i32)?) -> bool {
         if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
-            return self.cached_air_rows(y0, y1)
+            return self.cached_air_rows(y0, y1, area)
         }
         if not self.live_chunks.is_empty() {
             if let idx = self.live_idx.get(k) {
-                return chunk_air_rows(self.live_chunks[idx], y0, y1)
+                return chunk_air_rows(self.live_chunks[idx], y0, y1, area)
             }
         }
         let slot_body = self.slots.find(k) else return false
         match slot_body {
-            Body.Saved(s) => return chunk_air_rows(s.chunk.value, y0, y1),
+            Body.Saved(s) => return chunk_air_rows(s.chunk.value, y0, y1, area),
             Body.Flat => {
                 if let f = self.flat {
-                    return chunk_air_rows(f.chunk, y0, y1)
+                    return chunk_air_rows(f.chunk, y0, y1, area)
                 }
             },
             Body.Loading => {},

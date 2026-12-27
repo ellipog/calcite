@@ -46,6 +46,8 @@ Um wrapper de `initial_mobs` pode manter ou suprimir a geração de mobs do vani
 
 Na máscara de estágios, as regras de superfície e a escavação formam um único estágio, `surface_and_carvers`. O vanilla intercala as duas operações, então elas não podem ser reivindicadas separadamente. Um wrapper que apenas delega ao vanilla deve gerar um chunk idêntico ao do vanilla.
 
+Mundos superplanos e de depuração também executam esses estágios. Neles, um wrapper de `terrain` recebe as camadas planas, ou ar em um mundo de depuração, e o `surface_and_carvers` do vanilla não muda nada.
+
 Por enquanto, a escolha do ponto de nascimento e a busca de estruturas só aceitam substituições. Uma máscara de wrapper que inclua qualquer uma dessas operações retorna `bad_argument`.
 
 Para `structure_starts`, uma substituição retorna por `invocation_output` uma lista NBT de inícios de estruturas no formato de salvamento. Um início inválido descarta todo o resultado e gera um aviso. O vanilla só é usado se for solicitado explicitamente. A reprodução usa o resultado gravado sem chamar o provedor, e os inícios são recarregados sem alterações do mundo salvo.
