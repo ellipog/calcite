@@ -77,7 +77,7 @@ Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er 
 | --- | --- | --- |
 | `id_resolve` | Et handle for en ID med navnerom, for eksempel `minecraft:stone`, i et register. | `not_found` |
 | `id_name` | ID-en med navnerom som handlet viser til. | `bad_handle` |
-| `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. | `unsupported`, unntatt for en blokk i et kall til [leverandøren `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. Et [tilbakekall for `"feature"`](worldgen.md#feature-types) sjekker bare blokker i øyeblikksbildet av registeret på plasseringsstedet. En ukjent tagg gir `0`. | `bad_handle` for en ugyldig oppføring og `wrong_phase` under innlasting. I tilbakekallet gir andre oppføringer enn blokker `unsupported`. Ellers gir `loot_table` og `dimension` `unsupported`, ugyldig tagg-ID gir `bad_argument` og ukjent tagg gir `not_found`. |
 | `block_state_resolve` | Kjøretids-ID-en til en blokktilstand skrevet som i kommandoer, for eksempel `minecraft:oak_stairs[facing=east]`. Utelatte egenskaper får standardverdien. | `not_found` for en blokk som ikke finnes. `bad_argument` for uleselig tekst. `wrong_phase` ved innlasting av en egendefinert blokk som ennå ikke har fått tilstander. |
 | `block_state_name` | En blokktilstand med alle egenskapene skrevet ut, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` for en ID etter siste tilstand. |
 | `text_parse` | En tekstkomponent i NBT-format fra formatering som `<green>Hi <bold>{name}`. `kit.Text.parse` pakker inn kallet. | `unsupported` på arbeidstråder for verdensgenerering. |

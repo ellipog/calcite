@@ -484,7 +484,7 @@ Eine Explosion steht bevor, die Blöcke zerstört und Entitäten Schaden zufügt
 
 ## entity_target
 
-Ein Mob wählt ein neues Ziel. Der Server löst dieses Ereignis bisher nicht aus.
+Ein Mob wählt ein neues Ziel.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

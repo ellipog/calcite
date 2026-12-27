@@ -484,7 +484,7 @@ Wybuch ma zniszczyć bloki i zadać obrażenia bytom. Anulowanie zapobiega wszys
 
 ## entity_target
 
-Mob wybiera nowy cel. Serwer jeszcze nie wywołuje tego zdarzenia.
+Mob wybiera nowy cel.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
