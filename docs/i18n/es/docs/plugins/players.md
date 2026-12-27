@@ -7,6 +7,8 @@ description: Cómo encontrar jugadores, leer dónde están, y enviarles mensajes
 
 Un plugin identifica a un jugador con un handle `Player`. Los manejadores obtienen uno del evento (`e.player("player")`), y `server_players`, `player_by_name` y `player_by_uuid` buscan jugadores. Un handle representa una sesión: cuando el jugador se va, `player_online` dice que no y las demás llamadas fallan con `stale_handle`.
 
+Un jugador en la pantalla de muerte sigue conectado. Se pueden leer su inventario, comida, experiencia y progresos, pero las llamadas que los cambian o usan la entidad del jugador fallan con `stale_handle` hasta que reaparece. Las versiones anteriores de Calcite también rechazan las lecturas.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
