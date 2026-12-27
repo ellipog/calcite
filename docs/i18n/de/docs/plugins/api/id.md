@@ -48,7 +48,7 @@ Ergebnis: `str`. Die ID.
 
 ## id_in_tag
 
-Prüft anhand der aktuellen Datenpakete, ob ein Registry-Eintrag zu einem Tag gehört. In einem Tag, den es nicht gibt, ist kein Eintrag. Bei Live-Aufrufen liefert `live_tag` den Inhalt eines Tags.
+Prüft anhand der aktuellen Datenpakete, ob ein Registry-Eintrag zu einem Tag gehört. Registries ohne Tag-Tabelle (Beutetabellen und Dimensionen) liefern `unsupported`. Fehlt das Tag in der Registry, lautet das Ergebnis `not_found`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -195,7 +195,7 @@ Returns 0 on success.
 
 ## player_kick
 
-Disconnects a player with a reason, as `/kick` does. Once the call is over `player_kick` fires, and its handlers can change the reason or keep the player. `denied` in a handler of that event. In the net scope it takes any player who's online.
+Disconnects a player with a reason, as `/kick` does. The disconnect is queued: once the handler or callback that made the call returns, `player_kick` fires as it does for `/kick`, and a cancel keeps the player here. The caller sees the outcome in its own `player_kick` handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

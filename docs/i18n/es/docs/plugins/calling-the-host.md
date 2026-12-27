@@ -81,7 +81,7 @@ Los registros se identifican con constantes `REGISTRY_*`, o con su propio nombre
 | --- | --- | --- |
 | `id_resolve` | Un handle para un ID con espacio de nombres, como `minecraft:stone`, en un registro. | `not_found` |
 | `id_name` | El ID con espacio de nombres de un handle. | `bad_handle` |
-| `id_in_tag` | Si una entrada está en una etiqueta, tal como la definen los paquetes de datos en ese momento. | |
+| `id_in_tag` | Si una entrada está en una etiqueta, tal como la definen los paquetes de datos en ese momento. En un [callback de `"feature"`](worldgen.md#feature-types) solo se consultan bloques en la instantánea del registro del lugar de colocación. Si falta la etiqueta, devuelve `0`. | `bad_handle` para una entrada no válida y `wrong_phase` durante la carga. En el callback, `unsupported` para entradas que no sean bloques. Fuera de él, `unsupported` para `loot_table` y `dimension`, `bad_argument` para un ID de etiqueta no válido y `not_found` para una etiqueta desconocida. |
 | `registry_names` | Los ID de cualquier registro, o los de sus etiquetas. | `not_found` |
 | `registry_read` | Lo que dice el archivo de un paquete de datos sobre una entrada, como un encantamiento, en NBT. Están las entradas propias de los paquetes de datos y las de Minecraft. | `not_found`. `unsupported` para lo que el juego define en su código, como los objetos. |
 | `tag_entries` | Los ID de una etiqueta de cualquier registro, tal como la definen los paquetes de datos en ese momento. | `not_found` |

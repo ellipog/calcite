@@ -1822,14 +1822,10 @@ fn names_of(r: Registry, tags: bool) -> List<String> {
     return if tags { r.tags.map(|t| t.name.to_string()) } else { r.entries.map(|e| e.to_string()) }
 }
 
-// The entries of the tag `name`, written `tag`, of a registry by their names, or just the entry `id`.
-fn tag_names(r: Registry, name: Identifier, tag: String, id: u32?) -> List<String>? {
+// The entries of the tag `name` of a registry by their names.
+fn tag_names(r: Registry, name: Identifier) -> List<String>? {
     if not r.has_tag(name) { return none }
     var out = List<String>()
-    if let one = id {
-        if r.tag_has(tag, i32.wrap(one)) and usize(one) < r.entries.len() { out.push(r.entries[usize(one)].to_string()) }
-        return some(out)
-    }
     for n in r.tag_ids(name) {
         if usize.wrap(n) < r.entries.len() { out.push(r.entries[usize.wrap(n)].to_string()) }
     }
@@ -1860,6 +1856,8 @@ pub enum Post {
     FrameEmit(u32, u64, u32, List<u8>)
     ConnState(u32, u64, List<u8>)
     Disconnect(u32, u64, List<u8>)
+    // A net call's cancellable kick, by player handle, once the connection is back in its slot.
+    Kick(u32, u64, List<u8>)
     SetEncryption(u32, u64, List<u8>, List<u8>, List<u8>, List<u8>)
     SetCompression(u32, u64, i32)
     LoginComplete(u32, u64, List<u8>)
@@ -1893,6 +1891,10 @@ pub fn waits_for(post: Post, connection: u64) -> bool {
         Post.FrameEmit(_, to, _, _) => to == connection,
         Post.ConnState(_, to, _) => to == connection,
         Post.Disconnect(_, to, _) => to == connection,
+        Post.Kick(_, raw, _) => {
+            let player = AbiHandle { raw: raw }
+            AbiHandle.make(HANDLE_CONNECTION, player.index(), player.generation()).raw == connection
+        },
         Post.SetEncryption(_, to, _, _, _, _) => to == connection,
         Post.SetCompression(_, to, _) => to == connection,
         Post.LoginComplete(_, to, _) => to == connection,
@@ -1902,6 +1904,40 @@ pub fn waits_for(post: Post, connection: u64) -> bool {
         Post.GoOn(_, to) => to == connection,
         Post.Act(_, to, _, _) => to == connection,
     }
+}
+
+@test
+fn kick_checks_player_kind_even_for_the_current_connection() {
+    var native = HostBox.new(String("kick-test"), 0, 0)
+    let con = AbiHandle.make(HANDLE_CONNECTION, 7, 3)
+    var bindings = Bindings.empty(none)
+    bindings.net = NetCall { connection: con.raw, state: PROTOCOL_STATE_PLAY, kind: CALL_KIND_PACKET }
+    _ = native.attach(bindings)
+    let host = CoreHost { granted: 0, features: 0, limits: PluginLimits { memory_bytes: 0, stack_bytes: 0 }, state: native.state_addr() }
+    assert(host.net_kick_target(AbiHandle.make(HANDLE_PLAYER, 7, 3)) == STATUS_OK)
+    assert(host.net_kick_target(AbiHandle.make(HANDLE_PLAYER, 7, 2)) == STATUS_STALE_HANDLE)
+    assert(host.net_kick_target(con) == STATUS_BAD_HANDLE)
+}
+
+@test
+fn registry_tag_length_is_checked_before_lookup() {
+    var native = HostBox.new(String("tag-test"), 0, 0)
+    let ctx = native.begin(SCOPE_GLOBAL, false, [])
+    var host = native.wasm_host()
+    let entry = entry_handle(REGISTRY_BLOCK, 0)
+    // At the limit the name is valid, but no registries are bound.
+    let fits = "m:{"x".repeat(usize.wrap(MAX_STRING) - 2)}"
+    assert(host.id_in_tag(ctx, entry, fits) == STATUS_WRONG_PHASE)
+    assert(host.id_in_tag(ctx, entry, "{fits}x") == STATUS_BAD_ARGUMENT)
+    native.end()
+}
+
+@test
+fn queued_kick_only_blocks_its_own_connection() {
+    let kick = Post.Kick(1, AbiHandle.make(HANDLE_PLAYER, 7, 3).raw, [])
+    assert(waits_for(kick, AbiHandle.make(HANDLE_CONNECTION, 7, 3).raw))
+    assert(not waits_for(kick, AbiHandle.make(HANDLE_CONNECTION, 7, 4).raw))
+    assert(not waits_for(kick, AbiHandle.make(HANDLE_CONNECTION, 8, 3).raw))
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -4038,16 +4074,15 @@ impl CoreState {
         return b.custom.value.resolve(registry, name)
     }
 
-    // The entries of a tag of a registry by their names, none for one that isn't there; or, asked of
-    // the entry `id` alone, just that one if it's in it (CAL-2835).
-    fn tagged(self, registry: String, tag: String, id: u32?) -> List<String>? {
+    // The entries of a tag of a registry by their names, none for one that isn't there (CAL-2835).
+    fn tagged(self, registry: String, tag: String) -> List<String>? {
         let b = self.bindings else return none
         let v = b.vanilla else return none
         let ok(name) = Identifier.parse(tag) else return none
-        if let i = v.value.find_builtin(registry) { return tag_names(v.value.builtin[i], name, tag, id) }
-        if let i = v.value.find(registry) { return tag_names(v.value.synced[i], name, tag, id) }
+        if let i = v.value.find_builtin(registry) { return tag_names(v.value.builtin[i], name) }
+        if let i = v.value.find(registry) { return tag_names(v.value.synced[i], name) }
         let i = v.value.find_world(registry) else return none
-        return tag_names(v.value.world[i], name, tag, id)
+        return tag_names(v.value.world[i], name)
     }
 
     // The IDs of a registry's entries, the plugins' after the server's own, or of its tags (CAL-2835).
@@ -4134,6 +4169,48 @@ impl CoreState {
             2 => some(v.value.world[v.value.find_world(key)!].entries[n].to_string()),
             _ => none,
         }
+    }
+
+    // Whether the runtime ID `id` of `registry` is in the resolved tag `tag`: 1 or 0, or
+    // `not_found` where the registry has no such tag, `unsupported` where it has no tag table
+    // here (loot tables and dimensions, which `registry_name` marks 3), `bad_handle` where no
+    // entry has that ID, and `wrong_phase` where the registries aren't bound yet. The tags are
+    // read from the bindings this call sees, so a datapack reload's tags are the ones answered
+    // with, and an entry a plugin registered is in no vanilla tag (its ID is past every
+    // resolved tag's values).
+    fn tag_status(self, registry: u32, id: u32, tag: Identifier) -> i32 {
+        let b = self.bindings else return STATUS_WRONG_PHASE
+        let v = b.vanilla else return STATUS_WRONG_PHASE
+        let (key, kind) = registry_name(registry)
+        if kind > 2 { return STATUS_UNSUPPORTED }
+        let at: usize? = match kind {
+            0 => v.value.find_builtin(key),
+            1 => v.value.find(key),
+            _ => v.value.find_world(key),
+        }
+        let i = at else return STATUS_UNSUPPORTED
+        if id >= b.custom.value.base(registry) {
+            if b.custom.value.entry(registry, id) == none { return STATUS_BAD_HANDLE }
+        } else {
+            let size = match kind {
+                0 => v.value.builtin[i].entries.len(),
+                1 => v.value.synced[i].entries.len(),
+                _ => v.value.world[i].entries.len(),
+            }
+            if usize(id) >= size { return STATUS_BAD_HANDLE }
+        }
+        let present = match kind {
+            0 => v.value.builtin[i].has_tag(tag.copy()),
+            1 => v.value.synced[i].has_tag(tag.copy()),
+            _ => v.value.world[i].has_tag(tag.copy()),
+        }
+        if not present { return STATUS_NOT_FOUND }
+        let member = match kind {
+            0 => v.value.builtin[i].tag_has(tag.to_string(), i32.wrap(id)),
+            1 => v.value.synced[i].tag_has(tag.to_string(), i32.wrap(id)),
+            _ => v.value.world[i].tag_has(tag.to_string(), i32.wrap(id)),
+        }
+        return if member { 1 } else { 0 }
     }
 
     // The block states `block_state_resolve` and `block_state_name` read (CAL-2140): while
@@ -4394,6 +4471,7 @@ fn weigh(r: Routed) -> usize {
             Post.FrameEmit(_, _, _, raw) => raw.len(),
             Post.ConnState(_, _, data) => data.len(),
             Post.Disconnect(_, _, reason) => reason.len(),
+            Post.Kick(_, _, reason) => reason.len(),
             Post.SetEncryption(_, _, _, _, _, _) => 64,
             Post.SetCompression(_, _, _) => 0,
             Post.LoginComplete(_, _, profile) => profile.len(),
@@ -5262,6 +5340,33 @@ impl CoreHost {
         return epoch
     }
 
+    // A packet can name its own player in play before the next tick's directory includes them.
+    // Other players must be in that directory. Delivery checks the full handle again.
+    fn net_kick_target(self, player: AbiHandle) -> i32 {
+        if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let data = if let b = s.value.bindings {
+            let closing = if let info = b.net_info { info.handle == b.net.connection and info.disconnecting } else { false }
+            some((b.net, closing))
+        } else { none }
+        unsafe { _ = s.into_ptr() }
+        let (call, closing) = data else return STATUS_WRONG_PHASE
+        if call.is_closed_frame() or call.kind == CALL_KIND_PROVIDER { return STATUS_WRONG_PHASE }
+        if call.observe { return STATUS_DENIED }
+        let con = AbiHandle { raw: call.connection }
+        if call.connection != 0 and con.index() == player.index() {
+            if con.generation() != player.generation() or closing { return STATUS_STALE_HANDLE }
+            if call.state != PROTOCOL_STATE_PLAY { return STATUS_WRONG_PHASE }
+        } else {
+            let p = self.lookup(player) else return STATUS_STALE_HANDLE
+            if p.departing { return STATUS_STALE_HANDLE }
+        }
+        return STATUS_OK
+    }
+
+    // Someone on the death screen has no entity from a second after they died until they respawn,
+    // but is still online: only a call that changes them or uses their entity needs `require_entity`
+    // (CAL-3425).
     fn local_player(self, player: AbiHandle, require_entity: bool = false) -> OnlinePlayer ! i32 {
         let p = self.lookup(player) else fail STATUS_STALE_HANDLE
         if require_entity and p.removed { fail STATUS_STALE_HANDLE }
@@ -5460,12 +5565,12 @@ impl CoreHost {
         return self.queue_fx(player, world, at, PacketFx.Particles(name.copy(), Tag.End, spread, count, (speed, speed, speed), 0, false), name.len())
     }
 
-    fn inventory_player(self, inventory: AbiHandle) -> u64 ! i32 {
+    fn inventory_player(self, inventory: AbiHandle, to_change: bool = false) -> u64 ! i32 {
         let s = unsafe { state_at(self.state) }
         let owner = s.value.inventory_owner(inventory)
         unsafe { _ = s.into_ptr() }
         let player = owner else fail STATUS_STALE_HANDLE
-        _ = try self.own_player(AbiHandle { raw: player })
+        _ = try self.local_player(AbiHandle { raw: player }, to_change and not self.follows())
         return player
     }
 
@@ -8490,7 +8595,7 @@ impl HostV1 for CoreHost {
     }
 
     fn player_inventory(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
-        if let err(e) = self.own_player(player) { return e }
+        if let err(e) = self.local_player(player) { return e }
         var s = unsafe { state_at(self.state) }
         let status = match s.value.grant_inventory(player.raw) {
             ok(h) => {
@@ -8602,7 +8707,7 @@ impl HostV1 for CoreHost {
             }
             return leave(s, e, status)
         }
-        let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
+        let player = match self.inventory_player(inventory, true) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
         let codecs = if let b = s.value.bindings { b.items.copy() } else { none }
@@ -9183,25 +9288,38 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Transfer(player.raw, server.copy(), i32.wrap(port)), server.len())
     }
 
-    // Queued and asked about as a transfer is: `player_kick` fires as it does for `/kick`, and a
-    // handler of it can't ask for another. One in the net scope may ask for anybody, such as who's
-    // online under the name that logs in.
+    // Queued as the other player changes are: once the call's done, `player_kick` fires as it
+    // does for `/kick`, and a cancel keeps the player here. A transfer or kick handler's ask is
+    // refused, so no handler starts another. The `player_admin` capability is `player_kick`'s
+    // in `fn_info`, like `player_transfer`'s.
     fn player_kick(mut self, ctx: CtxToken, player: AbiHandle, reason: List<u8>) -> i32 {
         if reason.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
-        let found = if ctx.scope() == SCOPE_NET { self.lookup(player) } else {
-            match self.local_player(player) { ok(v) => some(v), err(e) => return e }
+        let net = ctx.scope() == SCOPE_NET
+        if net {
+            let status = self.net_kick_target(player)
+            if status != STATUS_OK { return status }
+        } else {
+            let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+            if p.departing { return STATUS_STALE_HANDLE }
         }
-        let p = found else return STATUS_STALE_HANDLE
-        if p.departing { return STATUS_STALE_HANDLE }
         let s = unsafe { state_at(self.state) }
-        let inside = if let call = s.value.event() { call.event == EVENT_PLAYER_KICK } else { false }
+        let inside = if let call = s.value.event() { call.event == EVENT_PLAYER_TRANSFER or call.event == EVENT_PLAYER_KICK } else { false }
         unsafe { _ = s.into_ptr() }
         if inside { return STATUS_DENIED }
         let (checked, bytes) = match checked_wire(reason, self.message_codecs()) {
             ok(c) => c,
             err(status) => return status,
         }
-        return self.queue_player(PlayerChange.Kick(player.raw, checked), bytes)
+        if net {
+            // An unrelated event can drain player changes while the packet still holds its
+            // connection. Posts wait until the network has all its connections back.
+            var state = unsafe { state_at(self.state) }
+            if not state.value.reserve(bytes) { return exhausted(state) }
+            var e = state.value.changes()
+            e.value.posts.push(Post.Kick(state.value.bindings!.plugin, player.raw, checked))
+            return leave(state, e, STATUS_OK)
+        }
+        return self.queue_player(PlayerChange.Kick(player.raw, checked), bytes, some(player))
     }
 
     fn player_set_game_mode(mut self, ctx: CtxToken, player: AbiHandle, mode: u32) -> i32 {
@@ -9276,7 +9394,7 @@ impl HostV1 for CoreHost {
     }
 
     fn player_experience(mut self, ctx: CtxToken, player: AbiHandle, out: mut ExperienceStatus) -> i32 {
-        let p = match self.own_player(player) { ok(v) => v, err(e) => return e }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         if p.departing and not self.follows() { return STATUS_STALE_HANDLE }
         let xp = p.experience else return STATUS_WRONG_PHASE
         out = xp
@@ -9284,7 +9402,7 @@ impl HostV1 for CoreHost {
     }
 
     fn player_advancement_done(mut self, ctx: CtxToken, player: AbiHandle, id: String, out: mut bool) -> i32 {
-        let p = match self.own_player(player) { ok(v) => v, err(e) => return e }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         if p.departing and not self.follows() { return STATUS_STALE_HANDLE }
         if id.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
         let ok(key) = Identifier.parse(id) else return STATUS_BAD_ARGUMENT
@@ -9402,7 +9520,7 @@ impl HostV1 for CoreHost {
     }
 
     fn player_food(mut self, ctx: CtxToken, player: AbiHandle, out: mut FoodStatus) -> i32 {
-        let p = match self.own_player(player) { ok(v) => v, err(e) => return e }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         out = p.food
         return STATUS_OK
     }
@@ -11960,22 +12078,6 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
-    fn id_in_tag(mut self, ctx: CtxToken, entry: AbiHandle, tag: String) -> i32 {
-        let (registry, index) = entry_of(entry) else return STATUS_BAD_HANDLE
-        // While a feature is placed, off the server's thread, there's only what it has at hand: blocks (CAL-2676).
-        if let site = self.feature_site() {
-            if registry != REGISTRY_BLOCK { return STATUS_UNSUPPORTED }
-            let held = site.in_tag(index, tag) else return STATUS_BAD_HANDLE
-            return if held { 1 } else { 0 }
-        }
-        // A plugin's own entry is in no tag of vanilla's registries by its own number.
-        if index & 0x80000000 != 0 { return 0 }
-        let s = unsafe { state_at(self.state) }
-        let found = s.value.tagged(registry_name(registry).0, tag, some(index)) ?? List<String>()
-        unsafe { _ = s.into_ptr() }
-        return if found.is_empty() { 0 } else { 1 }
-    }
-
     fn recipe_add(mut self, ctx: CtxToken, name: String, recipe: List<u8>) -> i32 {
         let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
         let ok(given) = component_tag(recipe) else return STATUS_BAD_LAYOUT
@@ -12212,7 +12314,7 @@ impl HostV1 for CoreHost {
 
     fn tag_entries(mut self, ctx: CtxToken, registry: String, tag: String, out: mut List<u8>) -> i32 {
         let s = unsafe { state_at(self.state) }
-        let found = s.value.tagged(registry, tag, none)
+        let found = s.value.tagged(registry, tag)
         unsafe { _ = s.into_ptr() }
         let names = found else return STATUS_NOT_FOUND
         out.clear()
@@ -12261,6 +12363,41 @@ impl HostV1 for CoreHost {
         let name = found else return STATUS_BAD_HANDLE
         out.push_str(name)
         return STATUS_OK
+    }
+
+    // Whether `entry` is in the tag `tag` of its registry, as data packs define it now, over
+    // the resolved tag tables bound for this call: 1 or 0, or `bad_argument` for a tag that
+    // isn't an ID (a `#` prefix included), `bad_handle` for a handle naming no entry,
+    // `not_found` for a tag the registry hasn't got, `unsupported` for loot tables and
+    // dimensions, which have no tag table here, and `wrong_phase` while loading or before the
+    // registries are bound, when pack selection can still move synced and world entries and
+    // their tags. A handle made before the packs were read is read as `id_name` reads it.
+    fn id_in_tag(mut self, ctx: CtxToken, entry: AbiHandle, tag: String) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let (registry, index) = entry_of(entry) else return STATUS_BAD_HANDLE
+        // Tag identifiers are ASCII. Bound the input before either lookup parses it.
+        if tag.len() > usize.wrap(MAX_STRING) { return STATUS_BAD_ARGUMENT }
+        // A feature uses the registry snapshot of its placement site.
+        if let site = self.feature_site() {
+            if registry != REGISTRY_BLOCK { return STATUS_UNSUPPORTED }
+            let held = site.in_tag(index, tag) else return STATUS_BAD_HANDLE
+            return if held { 1 } else { 0 }
+        }
+        let parsed = match Identifier.parse(tag) {
+            ok(id) => id,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        let s = unsafe { state_at(self.state) }
+        var id = index
+        if index & 0x80000000 != 0 {
+            let (_, kind) = registry_name(registry)
+            if (kind == 1 or kind == 2) and s.value.bindings != none {
+                id = s.value.bindings!.custom.value.base(registry) + (index & 0x7fffffff)
+            }
+        }
+        let status = s.value.tag_status(registry, id, parsed)
+        unsafe { _ = s.into_ptr() }
+        return status
     }
 
     // `BlockStateParser.parseForBlock` of `state` with no NBT, which must read all of it, over

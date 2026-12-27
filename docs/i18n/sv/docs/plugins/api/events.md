@@ -536,7 +536,7 @@ En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt,
 
 ## entity_target
 
-En mobb ska just välja ett mål, eller ger upp det den har. Att avbryta låter det vara som förut, och en hanterare kan ge den ett annat. Mobbar som styrs av minnen, till exempel piglins och bybor, meddelas inte.
+En mobb väljer ett nytt mål.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,6 @@ En mobb ska just välja ett mål, eller ger upp det den har. Att avbryta låter 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Det nya målet, utelämnat för inget. Valfritt. |
-| `was` | [`handle:entity`](README.md#handles) | nej | Målet den har, utelämnat för inget. Skickas av värdar från 1.35. Valfritt. |
-| `why` | `str` | nej | Varför: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` när den ger upp ett. Skickas av värdar från 1.35. Valfritt. |
 
 ## portal_use
 
@@ -4473,3 +4471,18 @@ En entitet försvann ur sin värld: dödad, kasserad, despawnad, utladdad eller 
 | `body` | `nbt` | nej | Vad den var: dess sparade data med `id` och `UUID`. Valfritt. |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen den var i. Valfritt. |
 | `at` | `vec3` | nej | Var den var. Valfritt. |
+
+## mob_target
+
+En mobb ska just välja ett mål, eller ger upp det den har. Att avbryta låter det vara som förut, och en hanterare kan ge den ett annat. Mobbar som styrs av minnen, till exempel piglins och bybor, meddelas inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 338 | 1.35 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
+| `target` | [`handle:entity`](README.md#handles) | ja | Det nya målet, utelämnat för inget. Valfritt. |
+| `was` | [`handle:entity`](README.md#handles) | nej | Målet den har, utelämnat för inget. Valfritt. |
+| `why` | `str` | nej | Varför: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` när den ger upp ett. Valfritt. |

@@ -536,7 +536,7 @@ Wybuch ma zniszczyć bloki i zadać obrażenia bytom. Anulowanie zapobiega wszys
 
 ## entity_target
 
-Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy.
+Mob wybiera nowy cel.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,6 @@ Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia,
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Mob. |
 | `target` | [`handle:entity`](README.md#handles) | tak | Nowy cel. Pole pomijane, jeśli celu nie ma. Opcjonalne. |
-| `was` | [`handle:entity`](README.md#handles) | nie | Dotychczasowy cel. Pole pomijane, jeśli go nie ma. Wysyłane przez hosty od wersji 1.21. Opcjonalne. |
-| `why` | `str` | nie | Powód: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` lub `reinforcement_target`, a przy porzuceniu celu `forgot_target` lub `target_died`. Wysyłane przez hosty od wersji 1.21. Opcjonalne. |
 
 ## portal_use
 
@@ -4473,3 +4471,18 @@ Byt opuścił swój świat: został zabity, usunięty, zniknął samoistnie, usu
 | `body` | `nbt` | nie | Czym był: jego zapisane dane z `id` i `UUID`. Wysyłane przez hosty od wersji 1.21. Opcjonalne. |
 | `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym się znajdował. Wysyłane przez hosty od wersji 1.21. Opcjonalne. |
 | `at` | `vec3` | nie | Gdzie się znajdował. Wysyłane przez hosty od wersji 1.21. Opcjonalne. |
+
+## mob_target
+
+Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 338 | 1.35 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob. |
+| `target` | [`handle:entity`](README.md#handles) | tak | Nowy cel. Pole pomijane, jeśli celu nie ma. Opcjonalne. |
+| `was` | [`handle:entity`](README.md#handles) | nie | Dotychczasowy cel. Pole pomijane, jeśli go nie ma. Opcjonalne. |
+| `why` | `str` | nie | Powód: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` lub `reinforcement_target`, a przy porzuceniu celu `forgot_target` lub `target_died`. Opcjonalne. |

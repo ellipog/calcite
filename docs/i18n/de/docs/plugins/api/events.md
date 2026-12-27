@@ -536,7 +536,7 @@ Eine Explosion steht bevor, die Blöcke zerstört und Entitäten Schaden zufügt
 
 ## entity_target
 
-Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet.
+Ein Mob wählt ein neues Ziel.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,6 @@ Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. B
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Das neue Ziel. Entfällt, wenn es kein Ziel gibt. Optional. |
-| `was` | [`handle:entity`](README.md#handles) | nein | Das bisherige Ziel, entfällt ohne Ziel. Hosts ab 1.21 senden es. Optional. |
-| `why` | `str` | nein | Der Grund: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` oder `reinforcement_target`. Lässt der Mob ab, `forgot_target` oder `target_died`. Hosts ab 1.21 senden es. Optional. |
 
 ## portal_use
 
@@ -4473,3 +4471,18 @@ Eine Entität hat ihre Welt verlassen: getötet, entfernt, despawnt, entladen od
 | `body` | `nbt` | nein | Was sie war: ihre gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sie war. Hosts ab 1.21 senden es. Optional. |
 | `at` | `vec3` | nein | Wo sie war. Hosts ab 1.21 senden es. Optional. |
+
+## mob_target
+
+Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 338 | 1.35 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `target` | [`handle:entity`](README.md#handles) | ja | Das neue Ziel. Entfällt, wenn es kein Ziel gibt. Optional. |
+| `was` | [`handle:entity`](README.md#handles) | nein | Das bisherige Ziel, entfällt ohne Ziel. Optional. |
+| `why` | `str` | nein | Der Grund: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` oder `reinforcement_target`. Lässt der Mob ab, `forgot_target` oder `target_died`. Optional. |

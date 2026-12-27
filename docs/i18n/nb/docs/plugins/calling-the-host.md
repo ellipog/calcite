@@ -81,7 +81,7 @@ Registrene har navn fra `REGISTRY_*`-konstantene. Kallene som når alle registre
 | --- | --- | --- |
 | `id_resolve` | Et handle for en ID med navnerom, for eksempel `minecraft:stone`, i et register. | `not_found` |
 | `id_name` | ID-en med navnerom som handlet viser til. | `bad_handle` |
-| `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. | |
+| `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. Et [tilbakekall for `"feature"`](worldgen.md#feature-types) sjekker bare blokker i øyeblikksbildet av registeret på plasseringsstedet. En ukjent tagg gir `0`. | `bad_handle` for en ugyldig oppføring og `wrong_phase` under innlasting. I tilbakekallet gir andre oppføringer enn blokker `unsupported`. Ellers gir `loot_table` og `dimension` `unsupported`, ugyldig tagg-ID gir `bad_argument` og ukjent tagg gir `not_found`. |
 | `registry_names` | ID-ene i et hvilket som helst register, eller ID-ene til taggene. | `not_found` |
 | `registry_read` | Det filen i en datapack sier om en oppføring, for eksempel en fortryllelse, som NBT. Både datapacks egne oppføringer og Minecrafts er med. | `not_found`. `unsupported` for det spillet definerer i kode, for eksempel gjenstander. |
 | `tag_entries` | ID-ene i en tagg i et hvilket som helst register, slik gjeldende datapacks definerer den. | `not_found` |

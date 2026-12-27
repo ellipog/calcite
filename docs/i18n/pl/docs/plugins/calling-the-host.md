@@ -81,7 +81,7 @@ Rejestry wskazujesz za pomocą stałych `REGISTRY_*`, a w wywołaniach obejmują
 | --- | --- | --- |
 | `id_resolve` | Uchwyt wpisu wyszukanego w rejestrze na podstawie identyfikatora z przestrzenią nazw, np. `minecraft:stone`. | `not_found` |
 | `id_name` | Identyfikator z przestrzenią nazw odpowiadający uchwytowi. | `bad_handle` |
-| `id_in_tag` | Czy wpis należy do danego tagu zgodnie z aktualnymi definicjami w paczkach danych. | |
+| `id_in_tag` | Czy wpis należy do danego tagu zgodnie z aktualnymi definicjami w paczkach danych. [Funkcja zwrotna `"feature"`](worldgen.md#feature-types) sprawdza tylko bloki, korzystając z migawki rejestru w miejscu rozmieszczenia. Jeśli tag tam nie istnieje, zwraca `0`. | `bad_handle` dla nieprawidłowego wpisu i `wrong_phase` podczas ładowania. W funkcji zwrotnej `"feature"` `unsupported` dla wpisów innych niż bloki. Poza nią `unsupported` dla `loot_table` i `dimension`, `bad_argument` dla nieprawidłowego identyfikatora tagu i `not_found` dla nieznanego tagu. |
 | `registry_names` | ID z dowolnego rejestru lub ID jego tagów. | `not_found` |
 | `registry_read` | Co plik paczki danych mówi o wpisie, np. zaklęciu, jako NBT. Obejmuje własne wpisy paczek danych i wpisy Minecrafta. | `not_found`. `unsupported` dla tego, co gra definiuje w kodzie, np. przedmiotów. |
 | `tag_entries` | ID z tagu dowolnego rejestru, zgodnie z bieżącymi definicjami w paczkach danych. | `not_found` |

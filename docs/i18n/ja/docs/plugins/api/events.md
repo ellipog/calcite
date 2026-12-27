@@ -536,7 +536,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_target
 
-モブがターゲットを決める直前か、今のターゲットをあきらめるときです。キャンセルすると元のままで、ハンドラーが別のターゲットを与えることもできます。ピグリンや村人のように記憶で動くモブは通知されません。
+モブが新しいターゲットを選んでいます。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,6 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
 | `target` | [`handle:entity`](README.md#handles) | はい | 新しいターゲット。ない場合は省略されます。 省略できます。 |
-| `was` | [`handle:entity`](README.md#handles) | いいえ | 今のターゲット。ない場合は省略されます。1.35 以降のホストが送ります。 省略できます。 |
-| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`。あきらめるときは `forgot_target` か `target_died`。1.35 以降のホストが送ります。 省略できます。 |
 
 ## portal_use
 
@@ -4473,3 +4471,18 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `body` | `nbt` | いいえ | 何だったか。`id` と `UUID` を含む保存データです。 省略できます。 |
 | `world` | [`handle:world`](README.md#handles) | いいえ | いたワールド。 省略できます。 |
 | `at` | `vec3` | いいえ | いた位置。 省略できます。 |
+
+## mob_target
+
+モブがターゲットを決める直前か、今のターゲットをあきらめるときです。キャンセルすると元のままで、ハンドラーが別のターゲットを与えることもできます。ピグリンや村人のように記憶で動くモブは通知されません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 338 | 1.35 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `target` | [`handle:entity`](README.md#handles) | はい | 新しいターゲット。ない場合は省略されます。 省略できます。 |
+| `was` | [`handle:entity`](README.md#handles) | いいえ | 今のターゲット。ない場合は省略されます。 省略できます。 |
+| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`。あきらめるときは `forgot_target` か `target_died`。 省略できます。 |

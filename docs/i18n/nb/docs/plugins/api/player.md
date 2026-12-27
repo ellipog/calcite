@@ -195,7 +195,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_kick
 
-Kobler fra en spiller med en begrunnelse, slik `/kick` gjør. Når kallet er over, utløses `player_kick`, og behandlerne kan endre begrunnelsen eller la spilleren bli. `denied` i en behandler for den hendelsen. I nettomfanget tar den en hvilken som helst spiller som er pålogget.
+Kobler fra en spiller med en grunn, som `/kick` gjør. Frakoblingen settes i kø: når håndtereren eller callbacken som gjorde kallet returnerer, fyrer `player_kick` som for `/kick`, og en avbrudd beholder spilleren her. Kalleren ser utfallet i sin egen `player_kick`-håndterer.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

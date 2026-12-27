@@ -536,7 +536,7 @@ Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede 
 
 ## entity_target
 
-Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões.
+Uma criatura está escolhendo um novo alvo.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,6 @@ Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
 | `target` | [`handle:entity`](README.md#handles) | sim | O novo alvo. É omitido se não houver nenhum. Opcional. |
-| `was` | [`handle:entity`](README.md#handles) | não | O alvo que ela tem. É omitido se não houver nenhum. Enviado por hosts a partir da 1.35. Opcional. |
-| `why` | `str` | não | Por quê: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` ou `reinforcement_target`, ou então `forgot_target` ou `target_died` quando ela desiste de um. Enviado por hosts a partir da 1.35. Opcional. |
 
 ## portal_use
 
@@ -4473,3 +4471,18 @@ Uma entidade saiu do mundo dela: morta, descartada, sumida, descarregada ou a ca
 | `body` | `nbt` | não | O que ela era: os dados salvos com `id` e `UUID`. Opcional. |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo em que ela estava. Opcional. |
 | `at` | `vec3` | não | Onde ela estava. Opcional. |
+
+## mob_target
+
+Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 338 | 1.35 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `target` | [`handle:entity`](README.md#handles) | sim | O novo alvo. É omitido se não houver nenhum. Opcional. |
+| `was` | [`handle:entity`](README.md#handles) | não | O alvo que ela tem. É omitido se não houver nenhum. Opcional. |
+| `why` | `str` | não | Por quê: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` ou `reinforcement_target`, ou então `forgot_target` ou `target_died` quando ela desiste de um. Opcional. |

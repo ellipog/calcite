@@ -81,7 +81,7 @@ Registries are named by `REGISTRY_*` constants, or by their own names, such as `
 | --- | --- | --- |
 | `id_resolve` | A handle for a namespaced ID, such as `minecraft:stone`, in a registry. | `not_found` |
 | `id_name` | The namespaced ID of a handle. | `bad_handle` |
-| `id_in_tag` | Whether an entry is in a tag, as data packs define it now. | |
+| `id_in_tag` | Whether an entry is in a tag, as data packs define it now. A [`"feature"` callback](worldgen.md#feature-types) checks only blocks against the placement site’s registry snapshot. A missing tag returns `0` there. | `bad_handle` for an invalid entry and `wrong_phase` while loading. `unsupported` for non-block entries in a feature callback. Outside that callback, `unsupported` for `loot_table` and `dimension`, `bad_argument` for an invalid tag ID and `not_found` for an unknown tag. |
 | `registry_names` | The IDs in any registry, or those of its tags. | `not_found` |
 | `registry_read` | What a data pack's file says of an entry, such as an enchantment, as NBT. It has data packs' own entries and Minecraft's. | `not_found`. `unsupported` for what the game defines in code, such as items. |
 | `tag_entries` | The IDs in a tag of any registry, as data packs define it now. | `not_found` |

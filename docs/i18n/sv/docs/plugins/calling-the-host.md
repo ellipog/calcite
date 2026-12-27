@@ -81,7 +81,7 @@ Register namnges med `REGISTRY_*`-konstanter, eller med sitt eget namn, som `min
 | --- | --- | --- |
 | `id_resolve` | Ett handtag för ett id med namnrymd, som `minecraft:stone`, i ett register. | `not_found` |
 | `id_name` | Ett handtags id med namnrymd. | `bad_handle` |
-| `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. | |
+| `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. Ett [återanrop för `"feature"`](worldgen.md#feature-types) kontrollerar bara block i ögonblicksbilden av registret på placeringsplatsen. En okänd tagg ger `0`. | `bad_handle` för en ogiltig post och `wrong_phase` under inläsning. I återanropet ger andra poster än block `unsupported`. Annars ger `loot_table` och `dimension` `unsupported`, ogiltigt tagg-ID ger `bad_argument` och okänd tagg ger `not_found`. |
 | `registry_names` | Id:na i vilket register som helst, eller id:na för dess taggar. | `not_found` |
 | `registry_read` | Det filen i ett datapaket säger om en post, som en förtrollning, i NBT. Både datapakets egna poster och Minecrafts finns med. | `not_found`. `unsupported` för det spelet definierar i kod, som föremål. |
 | `tag_entries` | Id:na i en tagg i vilket register som helst, som datapaket definierar den nu. | `not_found` |

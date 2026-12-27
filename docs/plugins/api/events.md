@@ -536,7 +536,7 @@ An explosion is about to break blocks and hurt entities. Cancelling stops all of
 
 ## entity_target
 
-A mob is about to take a target, or lets the one it has go. Cancelling leaves it as it was, and a handler can give it another one. Mobs that find their way by memories, such as piglins or villagers, aren't told of.
+A mob is choosing a new target.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,6 @@ A mob is about to take a target, or lets the one it has go. Cancelling leaves it
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
 | `target` | [`handle:entity`](README.md#handles) | yes | The new target, left out for none. Optional. |
-| `was` | [`handle:entity`](README.md#handles) | no | The target it has, left out for none. Hosts from 1.21 on send it. Optional. |
-| `why` | `str` | no | Why: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` or `reinforcement_target`, or `forgot_target` or `target_died` where it lets one go. Hosts from 1.21 on send it. Optional. |
 
 ## portal_use
 
@@ -4473,3 +4471,18 @@ An entity went out of its world: killed, discarded, despawned, unloaded or off t
 | `body` | `nbt` | no | What it was: its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
 | `world` | [`handle:world`](README.md#handles) | no | The world it was in. Hosts from 1.21 on send it. Optional. |
 | `at` | `vec3` | no | Where it was. Hosts from 1.21 on send it. Optional. |
+
+## mob_target
+
+A mob is about to take a target, or lets the one it has go. Cancelling leaves it as it was, and a handler can give it another one. Mobs that find their way by memories, such as piglins or villagers, aren't told of.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 338 | 1.35 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `target` | [`handle:entity`](README.md#handles) | yes | The new target, left out for none. Optional. |
+| `was` | [`handle:entity`](README.md#handles) | no | The target it has, left out for none. Optional. |
+| `why` | `str` | no | Why: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` or `reinforcement_target`, or `forgot_target` or `target_died` where it lets one go. Optional. |
