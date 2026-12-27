@@ -15,7 +15,7 @@ description: Progetto di una rete di server Calcite dietro una sola porta, dichi
 
 Come si usa lo dice la [guida](guide/network.md), in inglese come le altre.
 
-Mancano la sala d'attesa, le code, i modelli e le modifiche a rete accesa. I messaggi della rete sono solo in inglese.
+Mancano i modelli e le modifiche a rete accesa. I messaggi della rete sono solo in inglese.
 
 ## 1. Obiettivo
 
@@ -39,7 +39,6 @@ Senza `network.toml` Calcite deve comportarsi esattamente come oggi.
 | Rete | Il nuovo processo principale. Legge `network.toml`, tiene il gate e avvia i server |
 | Membro | Un server della rete, con un id fisso e una cartella `servers/<id>/` |
 | Profilo | Un insieme di impostazioni con un nome, scritto in `network.toml` da chi gestisce la rete. Più server possono usare lo stesso |
-| Sala d'attesa | Dove sta un giocatore quando non c'è un server che possa accoglierlo |
 
 ## 3. Il file
 
@@ -97,17 +96,9 @@ deep-sleep-after-seconds = 300
 Per le fasi dopo:
 
 ```toml
-[servers.survival]
-queue = true
-
 [templates.arena]
 from = "templates/arena"
 max = 4
-
-[waiting]
-title = "Il server è pieno"
-text = "Sei il numero {position} di {total}"
-max = 500
 ```
 
 ### Chiavi della rete
@@ -150,7 +141,6 @@ Un server ha in più:
 | --- | --- | --- |
 | `name` | l'id | Il nome che vedono i giocatori in `/server` |
 | `profile` | nessuno | Il profilo da cui parte ([sezione 6](#6-profili)) |
-| `queue` (da fare) | `false` | Se è pieno, mette in coda invece di rifiutare |
 
 ### Regole
 
@@ -216,7 +206,7 @@ Riusa ciò che il gate fa dopo un crash (D1813): rimette il client in configuraz
 2. `lobby` manda al gate un record `MOVE` con l'id di destinazione.
 3. Il gate chiede a `survival` se c'è posto: `admit`, con il profilo e l'indirizzo. Se `survival` dorme, prima lo sveglia.
 4. `survival` controlla ban, whitelist e posti, poi risponde. Se accetta, tiene il posto per 30 secondi.
-5. **Se rifiuta, il giocatore resta in `lobby`** e legge il motivo. Se il motivo è "pieno" e c'è `queue`, si va alla [sezione 7](#7-la-sala-dattesa).
+5. **Se rifiuta, il giocatore resta in `lobby`** e legge il motivo.
 6. Se accetta, il gate dice a `lobby` di lasciarlo andare: `release`. `lobby` chiude i suoi menu, lo toglie dal mondo, lo salva e manda `LET_GO`. Da lì il gate ignora tutto ciò che `lobby` dice di lui.
 7. Il gate manda `start_configuration` e aspetta la conferma. Poi toglie i pacchetti di risorse di `lobby`, aspetta che il client risponda e lo offre a `survival`.
 8. `survival` chiede ai plugin (`player_login`), lo configura e lo fa entrare con un normale messaggio di ingresso.
@@ -227,7 +217,6 @@ Riusa ciò che il gate fa dopo un crash (D1813): rimette il client in configuraz
 | --- | --- | --- | --- |
 | Server | Gate | `MOVE`, id di destinazione | Record sulla connessione del giocatore |
 | Server | Gate | `LET_GO`, col motivo se il server non vuole più il giocatore | Record sulla connessione del giocatore |
-| Server | Gate | `WAIT`: login riuscito, ma il server è pieno (fase 2, da fare) | Record sulla connessione del giocatore |
 | Gate | Server | `admit`, `release`, `refused`, e `waking` se il server scelto si sta avviando | Canale del supervisore |
 | Gate | Server | `elsewhere`: il giocatore ha rifatto l'accesso, e questa sua connessione va chiusa | Canale del supervisore |
 | Rete | `entry` | `crowd`: quanti giocatori ha la rete, quanti posti e alcuni nomi | Canale del supervisore |
@@ -345,40 +334,9 @@ Due principi:
 
 Una lobby conserva comunque il tick: movimento, chat e comandi passano da lì.
 
-## 7. La sala d'attesa
+## 7. Idea per dopo: la coda
 
-È il server "senza tick" per quando tutto è pieno. **La proposta è che non sia un server.**
-
-Tra il login e l'ingresso nel mondo c'è una fase chiamata configurazione. Il gate sa già tenere vivo un client lì, senza nessun server dietro: è ciò che fa durante un crash. In quella fase il protocollo 26.4.1 permette anche `show_dialog`, una finestra con testo e pulsanti.
-
-```text
-┌─────────────────────────────┐
-│     Il server è pieno       │
-│  Sei il numero 12 di 40     │
-│                             │
-│ [Torna alla lobby] [ Esci ] │
-└─────────────────────────────┘
-```
-
-Chi aspetta non ha mondo, chunk, entità o tick. Costa una connessione e un segnale di vita ogni 10 secondi.
-
-**Quando ci si entra:**
-
-- Il server scelto è pieno e ha `queue = true`.
-- `entry` è pieno al login. Oggi `verify` disconnette. In rete, per il solo motivo `CHECK_FULL`, finisce il login e manda `WAIT`. Ban e whitelist continuano a rifiutare subito.
-- Il server di destinazione è caduto e non c'è un altro posto.
-
-**Come se ne esce:** in ordine di arrivo. Quando un server ha un posto lo dice al gate, che fa `admit` per il primo della fila. Gli operatori che possono entrare a server pieno non fanno la coda.
-
-**Limiti:** `max` persone in attesa, poi si rifiuta come oggi. La finestra si aggiorna solo se la posizione cambia, al massimo una volta al secondo.
-
-**Visto con il client 26.4.1:** la finestra si apre in configurazione e i suoi pulsanti rispondono (`custom_click_action`). Lì il pacchetto `show_dialog` contiene la finestra da sola, senza il numero che la precede in gioco. `src/rig/network_play.calx` la mostra così a chi scrive `/server waiting`.
-
-**Da scrivere:** quel pacchetto, che in `ClientboundShowDialog` ha solo la forma usata in gioco, e la lettura della risposta, che oggi il gate ignora.
-
-### Se un giorno serve anche un mondo
-
-Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi pacchetti già pronti per tutti, senza tick e senza salvataggi. Costa molto più lavoro, perché bisogna mandare registri, login e chunk. Si decide dopo aver visto la versione con la finestra.
+Se un giorno i server si riempiono, chi non trova posto potrebbe aspettare in ordine di arrivo invece di essere rifiutato. Per ora non serve e non si fa: chi trova un server pieno resta dov'è, e chi entra nella rete con `entry` piena viene rifiutato, come in vanilla.
 
 ## 8. Sicurezza
 
@@ -387,7 +345,7 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 - **Connessioni legate al membro.** Il gate registra a chi ha offerto ogni client e rifiuta gli altri.
 - **Chiavi.** Il `Resume` contiene le chiavi di cifratura della connessione. Resta sui canali locali e non si scrive mai nei log.
 - **Permessi.** `/server` è per tutti. `server create`, `start`, `stop` e `network apply` sono per la console e gli operatori di livello 4.
-- **Doppio accesso.** Un UUID può stare su un solo membro. Un secondo login chiude il primo, come in vanilla. **Da fare:** oggi vale solo dentro uno stesso server, anche per chi ci arriva da un altro.
+- **Doppio accesso.** Un UUID può stare su un solo membro. Un secondo login chiude il primo, come in vanilla ([sezione 5](#lo-stesso-account-due-volte)).
 - **Plugin nativi.** Girano senza sandbox nel processo del loro server. Un membro con un plugin nativo ostile può mentire al gate, quindi i membri di una rete devono fidarsi l'uno dell'altro.
 
 ## 9. Modifiche e prove
@@ -399,7 +357,7 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 | `src/server/proxy.calx` | **Fatto:** lo stato di ogni membro e il cambio di server. `entry` dice chi riceve chi entra. Le pagine web dei plugin restano quelle di `entry` |
 | `src/server/supervisor.calx` | **Fatto:** passa al gate le risposte del server (`gate …`). Con un genitore non apre il gate e gli passa gli eventi. Senza, come prima |
 | `src/server/restart.calx` | **Fatto:** le risposte del server al gate |
-| `src/server/network.calx` | **Fatto:** `MOVE`, `LET_GO`, `admit` col posto riservato, `resume_held` per chi arriva da un altro server. **Da fare:** `WAIT` |
+| `src/server/network.calx` | **Fatto:** `MOVE`, `LET_GO`, `admit` col posto riservato, `resume_held` per chi arriva da un altro server |
 | `src/server/commands.calx`, `src/server/i18n.calx` | **Fatto:** `/server` e i messaggi nelle nove lingue. C'è solo per un server avviato con `--member` e `--network` |
 
 **Prove:**
@@ -415,7 +373,6 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 
 - Quanto dura la schermata di caricamento in un cambio.
 - Processore del gate con 1, 2 e 4 server.
-- Memoria e processore per ogni persona in sala d'attesa.
 - Tick e processore di una lobby con e senza `idle`, a 20 e a 10 tick al secondo.
 
 ## 10. Le fasi
@@ -423,20 +380,15 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 | Fase | Contenuto | È finita quando |
 | --- | --- | --- |
 | 1 | `network.toml`, membri fissi, `/server`, profili, `deep-sleep` | Due server, si passa dall'uno all'altro, un crash non tocca l'altro |
-| 2 | Sala d'attesa e code | Con tutto pieno si aspetta e si entra in ordine |
+| 2 | Rimandata: la coda per i server pieni ([sezione 7](#7-idea-per-dopo-la-coda)) | |
 | 3 | `network apply`, `server create` da modelli | Si cambia la rete senza fermarla |
 | 4 | Limiti dei profili, chat e lista giocatori comuni, API per i plugin | Una lobby si configura senza plugin |
 | 5 | Server su altre macchine | Il transfer con cookie firmato porta un giocatore su un altro indirizzo |
 
-## 11. Da verificare o decidere
+## 11. Da verificare
 
-**Da verificare con il client vero:**
+Con il client vero:
 
-- La finestra in configurazione: cosa succede con Esc e se aggiornarla disturba chi sta per premere un pulsante.
 - Cosa resta del server lasciato: i link nel menu di pausa, per esempio, il gate non li toglie.
 - Il menu dei server da Esc: il pulsante, la finestra e il passaggio da un server all'altro. Finora l'hanno letto solo i client delle prove.
 - Quanto a lungo un client accetta di restare in configurazione. Finora lo si è visto solo per la durata di un riavvio.
-
-**Da decidere:**
-
-1. Se la coda debba avere priorità, per esempio per chi ha un permesso. Proposta: non nella prima versione.
