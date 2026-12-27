@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
 
 结果： `bytes`. 以 NBT 文本组件表示的后缀；没有后缀时为空文本组件。
+
+## player_merchant_preview
+
+预留村民未来的交易。如果同一村民的交易界面仍然打开，且客户端已声明该频道，则发送预览。没有交易时载荷为 0，否则为 1 后接原版交易编码。预留的交易会随村民保存，在升级时解锁。重抽当前交易会保留未来交易。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | region, server, live | `world_write` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 打开交易界面的玩家。 |
+| `channel` | `str` | 此插件注册的游戏阶段频道。 |
+
+成功时返回 0。

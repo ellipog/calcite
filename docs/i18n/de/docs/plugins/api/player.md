@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Ein verbundener Spieler. |
 
 Ergebnis: `bytes`. Das Suffix als NBT-Textkomponente oder eine leere Textkomponente, wenn es kein Suffix gibt.
+
+## player_merchant_preview
+
+Reserviert spätere Handelsangebote und sendet eine Vorschau, solange das Menü desselben Dorfbewohners offen ist und der Client den Kanal angemeldet hat. Die Nutzlast beginnt mit 0 bei einer leeren Liste oder mit 1 gefolgt von der Vanilla-Kodierung der Angebote. Die Angebote bleiben gespeichert und werden beim Stufenaufstieg verfügbar. Ein Zurücksetzen der aktuellen Angebote ändert die Vorschau nicht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | region, server, live | `world_write` | `modded_clients` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spieler mit geöffnetem Handelsmenü. |
+| `channel` | `str` | Vom Plugin registrierter Spielkanal. |
+
+Gibt bei Erfolg 0 zurück.

@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Gracz online. |
 
 Wynik: `bytes`. Sufiks jako komponent tekstowy NBT lub pusty komponent tekstowy, jeśli nie ma sufiksu.
+
+## player_merchant_preview
+
+Rezerwuje przyszłe oferty i wysyła podgląd, jeśli menu tego samego osadnika jest nadal otwarte, a klient zgłosił kanał. Dane zawierają 0 dla pustej listy lub 1 i oferty zapisane w formacie podstawowej gry. Oferty są zapisywane i odblokowywane przy awansie. Ponowne losowanie bieżących ofert zachowuje przyszłe.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | region, server, live | `world_write` | `modded_clients` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz z otwartym menu handlu. |
+| `channel` | `str` | Kanał fazy gry zarejestrowany przez wtyczkę. |
+
+W razie powodzenia zwraca 0.

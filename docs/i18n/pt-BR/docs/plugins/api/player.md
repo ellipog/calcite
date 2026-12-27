@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | O jogador online. |
 
 Resultado: `bytes`. O sufixo como componente de texto NBT, ou um componente vazio quando não houver sufixo.
+
+## player_merchant_preview
+
+Reserva ofertas futuras e envia a prévia se o menu do mesmo aldeão continuar aberto e o cliente tiver anunciado o canal. A carga contém 0 se estiver vazia ou 1 seguido das ofertas no formato do jogo base. As ofertas ficam salvas e são liberadas quando o aldeão sobe de nível. Sortear novamente as ofertas atuais preserva as futuras.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | region, server, live | `world_write` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador com o menu de trocas aberto. |
+| `channel` | `str` | Canal de jogo registrado pelo plugin. |
+
+Retorna 0 se a operação for bem-sucedida.

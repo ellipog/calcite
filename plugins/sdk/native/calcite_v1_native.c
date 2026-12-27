@@ -3512,4 +3512,12 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
     return t->recipe_holders_stream(t->host, ctx, offset, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 434u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_merchant_preview) + sizeof(t->player_merchant_preview) || t->player_merchant_preview == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_merchant_preview(t->host, ctx, player, channel_ptr, channel_len);
+}
+
 #endif

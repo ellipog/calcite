@@ -1271,3 +1271,22 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 | `player` | [`handle:player`](README.md#handles) | Inloggad spelare. |
 
 Resultat: `bytes`. Suffixet som en NBT-textkomponent, eller en tom textkomponent om det inte finns något suffix.
+
+## player_merchant_preview
+
+Reserverar framtida erbjudanden och skickar en förhandsvisning om samma bybos meny är öppen och klienten har annonserat kanalen. Nyttolasten innehåller 0 för en tom lista, annars 1 följt av erbjudandena i vanilla-format. Erbjudandena sparas och blir tillgängliga vid nivåökning. En återställning av de nuvarande erbjudandena behåller de framtida.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 434 | 1.38 | region, server, live | `world_write` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren med en öppen handelsmeny. |
+| `channel` | `str` | Spelkanal som pluginen har registrerat. |
+
+Returnerar 0 vid framgång.

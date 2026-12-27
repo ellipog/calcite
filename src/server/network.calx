@@ -7,7 +7,7 @@
 module server.network
 
 import plugin.abi_v1.{CAP_MODDED_CLIENTS}
-import plugin.net_hooks.{CraftingTransfer}
+import plugin.net_hooks.{CraftingTransfer, MAX_PAYLOAD}
 import plugin.recipes.{prepare as prepare_recipe_stream}
 import world.menu.{transfer_crafting}
 
@@ -4778,12 +4778,11 @@ impl FluidCaller {
     }
 }
 
-fn plugin_trade_offers(host: mut PluginHost, chain: List<(usize, u64)>, vanilla: own List<Tag>, items: ItemCodecs, mob: Mob, target: usize, d: usize, seed: u64, time: i64) -> List<Tag> {
+fn plugin_trade_offers(host: mut PluginHost, chain: List<(usize, u64)>, vanilla: own List<Tag>, items: ItemCodecs, mob: Mob, level: i32, target: usize, d: usize, seed: u64, time: i64) -> List<Tag> {
     let (i, claim) = chain[0]
     var bytes = List<u8>()
     if let err(_) = Tag.List(vanilla.copy()).write_any(mut bytes) { return vanilla }
     var layers = List<MobLayer>()
-    let level = mob.villager_level()
     for (slot, handle) in chain {
         let mixed = seed_mix(seed, "{host.plugins[slot].manifest.id}\0trades.offers {d} {mob.living.body.id} {time} {level}")
         layers.push(MobLayer { slot: slot, claim: handle, seed: mixed })
@@ -46462,6 +46461,13 @@ impl Network {
                 let slot = self.plugin_slot(raw, leaving) else return
                 _ = self.change_mode(slot, mode, leaving == some(raw))
             },
+            PlayerChange.MerchantPreview(raw, entity, channel) => {
+                if leaving == some(raw) { return }
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                self.preview_merchant(mut c, entity, channel)
+                self.put_conn(slot, c)
+            },
             PlayerChange.MerchantReset(raw) => {
                 if leaving == some(raw) { return }
                 let slot = self.plugin_slot(raw) else return
@@ -55197,7 +55203,11 @@ impl Network {
         let reward = mob.notify_trade(index)
         var repriced = false
         if reward.leveled {
-            let more = self.draw_offers(d, mob, none)
+            let level = mob.villager_level()
+            let more = match mob.take_reserved_offers(level) {
+                some(offers) => offers,
+                none => self.draw_offers(d, mob, none),
+            }
             mob.add_offers(more)
             mob.tell_hero(con.player.entity_id, hero_of(con.player.effects))
             repriced = mob.reprice()
@@ -56207,6 +56217,47 @@ impl Network {
         let effects = self.resold(mut con)
         self.menu_effects(mut con, effects)
         self.send_offers(mut con, offers, level, xp, true)
+    }
+
+    // Reserve only for clients that can receive the preview, while their original menu is open.
+    fn preview_merchant(mut self, con: mut Connection, entity: u64, channel: String) {
+        if self.net_hooks.can_send(con.hooks, PROTOCOL_STATE_PLAY, channel) != STATUS_OK { return }
+        let ok(named) = Identifier.read_codec(channel) else return
+        let trader = trader_of(con) else return
+        if mob_handle(trader) != entity or not self.merchant_valid(con, trader) or not self.items_ready() { return }
+        let d = con.player.dim
+        var es = self.take_entities(d)
+        var mob = es.list.lend_mob(trader) else {
+            self.put_entities(d, es)
+            return
+        }
+        var preview = List<Tag>()
+        if mob.villager_merchant() {
+            for level in (mob.villager_level() + 1)..6 {
+                let offers = match mob.reserved_offers(level) {
+                    some(saved) => saved,
+                    none => {
+                        let drawn = self.draw_offers_at_level(d, mob, none, level)
+                        mob.reserve_offers(level, drawn.copy())
+                        drawn
+                    },
+                }
+                for offer in offers { preview.push(offer.copy()) }
+            }
+        }
+        es.list.give_back_mob(mob)
+        self.put_entities(d, es)
+        var w = Writer.new()
+        w.u8(if preview.is_empty() { 0 } else { 1 })
+        if not preview.is_empty() {
+            let streams = self.streams else return
+            let r = self.world.registries else return
+            SentOffers.of(preview, streams, r.value).write(mut w)
+        }
+        if w.problem() != none { return }
+        let payload = w.into_bytes()
+        if payload.len() > MAX_PAYLOAD { return }
+        self.send(mut con, ClientboundCustomPayload { channel: named, payload: payload }, State.Play)
     }
 
     // `AbstractVillager.stillValid` of the merchant `trader`'s menu the player has open (CAL-160):
@@ -126268,8 +126319,12 @@ impl Network {
     // `make_offers` draws them, from `at` where it's given, where the villager was as it asked
     // for them.
     fn draw_offers(mut self, d: usize, mob: Mob, at: (f64, f64, f64)?) -> List<Tag> {
+        return self.draw_offers_at_level(d, mob, at, mob.villager_level())
+    }
+
+    fn draw_offers_at_level(mut self, d: usize, mob: Mob, at: (f64, f64, f64)?, level: i32) -> List<Tag> {
         var offers = List<Tag>()
-        for name in mob.trade_sets() {
+        for name in mob.trade_sets(level) {
             let more = self.draw_set_offers(d, mob, at, name)
             for o in more {
                 offers.push(o.copy())
@@ -126280,7 +126335,7 @@ impl Network {
                 let target = if mob.species == VILLAGER { 0usize } else if mob.species == WANDERING_TRADER { 1usize } else { return offers }
                 if let chain = dr.host.trade_offer_chain(target) {
                     if let items = self.items.copy() {
-                        return plugin_trade_offers(mut dr.host, chain, offers, items, mob, target, d, u64.wrap(self.world.seed), self.world.game_time)
+                        return plugin_trade_offers(mut dr.host, chain, offers, items, mob, level, target, d, u64.wrap(self.world.seed), self.world.game_time)
                     }
                 }
             }

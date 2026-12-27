@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 37u
-#define CALCITE_V1_ABI_VERSION 0x10025u
-#define CALCITE_V1_FN_COUNT 434u
+#define CALCITE_V1_ABI_MINOR 38u
+#define CALCITE_V1_ABI_VERSION 0x10026u
+#define CALCITE_V1_FN_COUNT 435u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2308,6 +2308,7 @@ typedef struct CalciteHostV1 {
     int32_t (*recipe_stream)(void* host, uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
     int32_t (*crafting_transfer)(void* host, uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
     int32_t (*recipe_holders_stream)(void* host, uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_merchant_preview)(void* host, uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4340,6 +4341,14 @@ CALCITE_V1_IMPORT("crafting_transfer") int32_t calcite_v1_crafting_transfer(uint
  * an example are omitted. Returns `wrong_phase` before recipes are ready. (ID 433)
  */
 CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+/* Reserves a villager's future trade batches and sends a preview to the player after the callback
+ * if the same merchant is still open and the client announced the channel. The payload is a byte,
+ * 0 if empty or 1 followed by the vanilla MerchantOffers stream encoding. The reserved batches are
+ * saved with the villager and become its real offers on level-up. Resetting current trades leaves
+ * the future batches intact. Returns not_found for no merchant or unregistered channel,
+ * bad_argument for a wandering trader, and denied for a channel the plugin cannot use. (ID 434)
+ */
+CALCITE_V1_IMPORT("player_merchant_preview") int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
