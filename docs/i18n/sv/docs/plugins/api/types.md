@@ -89,6 +89,9 @@ Vanillas typer av höjdkartor.
 | `none` | 0 | Lämna urvalet som det är. |
 | `left_right` | 1 | Vänd Z, så att norr och söder byter plats. |
 | `front_back` | 2 | Vänd X, så att öster och väster byter plats. |
+| `upside_down` | 4 | Vänd Y, så att varje block som kan vara upp och ner vänds. |
+| `upside_down_left_right` | 5 | Vänd Y och Z, som `upside_down` och `left_right` tillsammans. |
+| `upside_down_front_back` | 6 | Vänd Y och X, som `upside_down` och `front_back` tillsammans. |
 
 ### BlockRotation
 

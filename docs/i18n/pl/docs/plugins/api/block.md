@@ -274,7 +274,7 @@ Wynik: `u32`. Identyfikator stanu bloku w czasie działania serwera.
 
 ## blocks_transform
 
-Wykonuje odbicie lustrzane prostopadłościanu ze stanami bloków, a następnie go obraca. Pozycje i stany zmieniają się tak jak przy umieszczaniu struktur w podstawowej wersji gry. Bloki wtyczki obracają się zgodnie ze swoimi definicjami lub pozostają bez zmian. Funkcja nie odczytuje ani nie zapisuje bloków w świecie. Bufor nie zawiera danych bytów blokowych ani samych bytów. Funkcja zwraca `wrong_phase` bez dostępu do aktywnego rejestru regionu oraz `bad_argument` w przypadku nieprawidłowego prostopadłościanu, długości bufora, ID stanu, odbicia lub obrotu.
+Wykonuje odbicie lustrzane prostopadłościanu ze stanami bloków, a następnie go obraca. Pozycje i stany zmieniają się tak jak przy umieszczaniu struktur w podstawowej wersji gry, która nie zna odwracania do góry nogami. Przy takim odwróceniu stan zamienia górę z dołem, podłogę z sufitem oraz kierunki w górę i w dół, jeśli blok ma oba warianty. Pozostałe stany się nie zmieniają. Bloki wtyczki obracają się zgodnie ze swoimi definicjami lub pozostają bez zmian. Funkcja nie odczytuje ani nie zapisuje bloków w świecie. Bufor nie zawiera danych bytów blokowych ani samych bytów. Funkcja zwraca `wrong_phase` bez dostępu do aktywnego rejestru regionu oraz `bad_argument` w przypadku nieprawidłowego prostopadłościanu, długości bufora, ID stanu, odbicia lub obrotu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Odbicie wykonywane w pierwszej kolejności. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Obrót po odbiciu. |
 
-Wynik: `bytes`. Taki sam układ danych dla `blocks_write`, począwszy od nowego narożnika o najmniejszych współrzędnych. Ćwierć obrotu zamienia miejscami wymiary X i Z. Wymiar Y pozostaje bez zmian.
+Wynik: `bytes`. Taki sam układ danych dla `blocks_write`, począwszy od nowego narożnika o najmniejszych współrzędnych. Ćwierć obrotu zamienia miejscami wymiary X i Z. Długość wzdłuż osi Y pozostaje bez zmian.
 
 ## break_blocks_as_player
 

@@ -440,6 +440,72 @@ pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
 
 Das Plugin fordert `action_audit`, `commands`, `permissions` und `world_write` an.
 
+### Eine Kopie gespiegelt oder gedreht einfügen {#paste-a-copy-mirrored-or-turned}
+
+Übergibst du `paste` ein `turn` (ab API 1.34), platziert der Server die Zeilen selbst. Er spiegelt sie, dreht sie um den Block `about` und verschiebt sie dann um `by`. Das Plugin reicht jede Seite so weiter, wie es sie gelesen hat, unabhängig von ihrem Inhalt.
+
+- Für `mirror` und `rotation` gelten dieselben Werte wie bei [`blocks_transform`](#mirror-and-rotate-a-selection), darunter `BLOCK_MIRROR_UPSIDE_DOWN`. Auch die Blöcke drehen sich wie dort. Truhen behalten ihre Gegenstände und Schilder ihren Text.
+- Rahmen und Gemälde drehen sich mit ihrer Wand, andere Entitäten zusammen mit ihren Passagieren. Beim Umdrehen auf den Kopf bleiben diese anderen Entitäten aufrecht und behalten ihre Höhe innerhalb ihres Blocks.
+- Verweise auf andere Orte in den Daten behalten ihre ursprünglichen Koordinaten, etwa `hive_pos` einer Biene oder `exit_portal` eines Endtransitportals.
+- `Turn {}` verschiebt die Zeilen nur. Das geht schneller als `paste` ohne `turn`, bei dem das Plugin jede Zeile einzeln durchläuft.
+- `Turn.place` gibt an, wohin ein Block gelangt. So findest du die Ecken des Bereichs, den die eingefügte Kopie einnehmen wird.
+- Biome liegen in Zellen mit einer Kantenlänge von 4 Blöcken. Sie passen genau, wenn die Ecke einer gedrehten Zelle auf die Ecke einer anderen fällt. Andernfalls kommen sie in die Zelle, in der die Ecke landet.
+- `Edit.turn` bewirkt dasselbe für die Zeilen, die du danach zu einem `Edit` hinzufügst. Ein darin erwarteter Zustand wird so verglichen, wie du ihn angegeben hast, und nicht gedreht.
+- Eine Bearbeitung, die einen Block oberhalb oder unterhalb der Welt setzen würde, wird vollständig mit `bad_argument` abgelehnt.
+
+`/copy_house` kopiert einen Bereich. `/paste_house` fügt ihn um eine Vierteldrehung gedreht mit seiner Ecke an der angegebenen Stelle ein:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Das Plugin fordert `commands`, `permissions`, `persistence` und `world_write` an.
+
 ### Blöcke in einem großen Bereich ersetzen und mischen {#replace-and-mix-blocks-in-a-large-area}
 
 `Edit.fill_box` (ab API 1.32) belegt unabhängig von der Größe nur eine Zeile einer Bearbeitung. Das Plugin hat also mit zehn Blöcken genauso viel Arbeit wie mit zehn Millionen. `states` nennt die Blöcke, die ersetzt werden dürfen, und `mix` die Blöcke, die an ihre Stelle treten. Der Server wählt für jeden Block einen davon aus.
@@ -606,6 +672,7 @@ Für den Zugriff auf Blockentitäten und Chunk-Daten brauchst du einen gewöhnli
 `blocks_transform(box, states, mirror, rotation)` übernimmt die Bytes, die `blocks_read` für einen Quader geliefert hat, spiegelt die Auswahl, dreht sie anschließend und gibt die Bytes für `blocks_write` zurück. Treppen, Türen und ähnliche Blöcke drehen sich wie bei Vanilla-Strukturen mit. Die Funktion selbst ändert keine Blöcke. Die Bytes enthalten weder Blockentitäten noch andere Entitäten. Eine kopierte Truhe ist daher leer.
 
 - Für `mirror` stehen `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` und `BLOCK_MIRROR_FRONT_BACK` zur Wahl, für `rotation` die Werte `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` und `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` stellt den Quader auf den Kopf. `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` und `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` spiegeln ihn zusätzlich seitlich. Stufen, Treppen, Falltüren, Türen und hohe Pflanzen, Tropfstein, Glocken, Laternen, Werker, Verbundblöcke, Knöpfe, Hebel, Schleifsteine und alles, was nach oben oder unten zeigt, wird mit umgedreht. Dasselbe gilt für die Ober- und Unterseiten von Pilzblöcken, Choruspflanzen und Blöcken wie Leuchtflechten. Ein Block ohne einen solchen Zustand, etwa eine Schiene, eine Ranke, eine Fackel oder ein Trichter, behält seinen Zustand. Kann ein Block an seiner neuen Stelle nicht bestehen, bricht er wie üblich, wenn du ihn mit Blockaktualisierungen schreibst. Die drei Werte gibt es ab API 1.34. Ein älterer Server liefert für sie `bad_argument`.
 - Bei `box` kommt es nur auf die Abmessungen an. Der Quader darf höchstens 4096 Blöcke enthalten. Eine Vierteldrehung vertauscht die Ausdehnungen entlang der X- und Z-Achse. Vertausche sie daher auch beim Zielquader.
 - Bei einem ungültigen Quader, einer falschen Byteanzahl, einem ungültigen Zustand oder einer unzulässigen Spiegelung oder Drehung erhältst du `bad_argument`, außerhalb einer Region `wrong_phase`.
 

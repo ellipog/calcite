@@ -89,6 +89,9 @@ Spiegelung einer Blockauswahl vor der Drehung.
 | `none` | 0 | Auswahl unverändert lassen. |
 | `left_right` | 1 | Z-Achse umkehren und so Norden und Süden vertauschen. |
 | `front_back` | 2 | X-Achse umkehren und so Osten und Westen vertauschen. |
+| `upside_down` | 4 | Y-Achse umkehren und jeden Block umdrehen, der auf dem Kopf stehen kann. |
+| `upside_down_left_right` | 5 | Y- und Z-Achse umkehren, wie `upside_down` und `left_right` zusammen. |
+| `upside_down_front_back` | 6 | Y- und X-Achse umkehren, wie `upside_down` und `front_back` zusammen. |
 
 ### BlockRotation
 
