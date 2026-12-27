@@ -77,7 +77,7 @@ export const COMPARE_EN: CompareDict = {
 			{
 				want: 'You want mods',
 				pick: '[Fabric](https://fabricmc.net/use/server/), [NeoForge](https://neoforged.net/) or [Calcite](/plugins/create)',
-				text: "For a modpack, take Fabric or NeoForge, whichever its mods are made for. Calcite doesn't load mods, but a mod can be ported to it as a plugin. The first big one is [Create Onward](/plugins/create), an unofficial port of Create with its trains and contraptions. Players need its mod for Fabric, and have to build that themselves.",
+				text: "For a modpack, take Fabric or NeoForge, whichever its mods are made for. Calcite doesn't load mods, but a mod can be ported to it as a plugin. The first big one is [Create Onward](/plugins/create), an unofficial port of Create with its trains and contraptions. Players need [its mod for Fabric](https://github.com/ellipog/create-onward/releases/latest).",
 			},
 			{
 				want: 'You have many players, spread far apart',
@@ -131,11 +131,11 @@ export const COMPARE_EN: CompareDict = {
 			},
 			{
 				q: 'Can a Minecraft server restart without kicking players?',
-				a: 'Calcite can, on Linux and macOS. The new process takes over the connections, so players stay in the world and notice a short freeze. [It took 0.14 seconds](/docs/hosting#how-long-it-takes) with two players in a small world, and takes longer when there is more to save. With other servers, a proxy such as [Velocity](https://papermc.io/software/velocity) can move players to another server while one restarts.',
+				a: 'Calcite can, on Linux and macOS. The new process takes over the connections, so players stay in the world and notice a short freeze. [It took 0.14 seconds](/docs/hosting#how-long-it-takes) with two players in a small world, and takes longer when there is more to save. With other servers, a proxy such as [Velocity](https://papermc.io/software/velocity) can move players to another server while one restarts. The guide has [the steps for each](/docs/restart-without-kicking).',
 			},
 			{
 				q: 'Can a server run the Create mod and plugins together?',
-				a: "On Calcite, Create runs as a plugin beside the others: [Create Onward](/plugins/create), an unofficial port. Players need its mod for Fabric, and have to build that themselves. Create itself is a mod for NeoForge, where Paper plugins don't load.",
+				a: "On Calcite, Create runs as a plugin beside the others: [Create Onward](/plugins/create), an unofficial port. Players need [its mod for Fabric](https://github.com/ellipog/create-onward/releases/latest). Create itself is a mod for NeoForge, where Paper plugins don't load. The guide has [the steps, and two other ways](/docs/create-server).",
 			},
 			{
 				q: 'Can I move my world from vanilla or Paper to Calcite?',

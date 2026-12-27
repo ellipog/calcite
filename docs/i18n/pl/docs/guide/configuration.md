@@ -13,6 +13,8 @@ Calcite odczytuje ten plik tak samo jak serwer Vanilla. Najpierw próbuje kodowa
 
 Przy uruchomieniu serwer zapisuje plik na nowo, tak jak w wersji Vanilla. Nowy serwer otrzymuje więc plik ze wszystkimi ustawieniami serwera Vanilla i ich wartościami domyślnymi. Jedynym wyjątkiem jest `white-list`. Na serwerze Vanilla ma wartość `true`, a w Calcite `false` ([dlaczego](../../../../../rig/differences/properties-whitelist-default.md)). Klucze, których serwer Vanilla nie odczytuje, pozostają bez zmian.
 
+[Generator server.properties](https://calcitemc.com/pl/server-properties-generator) tworzy plik dla nowego serwera, a [edytor MOTD](https://calcitemc.com/pl/minecraft-motd-editor) wiersz `motd` i ikonę.
+
 Poniższa tabela opisuje poszczególne ustawienia.
 
 | Ustawienie | Działanie |
@@ -291,6 +293,7 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | Co zmieniają `/time` i sen w świecie, któremu wtyczka nadała własny czas | Czas tego świata i ten wspólny dla wszystkich pozostałych światów | Tylko czas tego świata |
 | Jazda na graczu | Nic nie może tego robić | Wtyczka może posadzić na nim gracza lub byt |
 | Potwór przywołany przez taką wtyczkę w trybie pokojowym | Nie można go przywołać | Pojawia się i po jednym ticku znika |
+| Gdzie trafia gracz po zejściu z tego, na czym jedzie | Wtyczki się o tym nie dowiadują | Wtyczki dowiadują się o tym jako o teleportacji i mogą ją odrzucić lub wybrać inne miejsce |
 
 Wszystko inne pozostaje takie jak w grze, a na serwerze bez takiej wtyczki dotyczy to też powyższych rzeczy. Aby i one pozostały takie jak w grze, ustaw `follow-paper=false` w `calcite.properties`. Wartość domyślna to `true`. Przekonwertowana wtyczka, która na którejś z nich polega, może wtedy działać inaczej niż w Paper.
 

@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 35u
-#define CALCITE_V1_ABI_VERSION 0x10023u
+#define CALCITE_V1_ABI_MINOR 37u
+#define CALCITE_V1_ABI_VERSION 0x10025u
 #define CALCITE_V1_FN_COUNT 706u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -297,6 +297,7 @@ extern "C" {
 #define CALCITE_V1_PACK_SOURCE_FOLDER 1u
 #define CALCITE_V1_PACK_SOURCE_ZIP 2u
 #define CALCITE_V1_PACK_SOURCE_ENTRIES 3u
+#define CALCITE_V1_PACK_SOURCE_BUNDLE 4u
 #define CALCITE_V1_SOCKET_KIND_TCP 0u
 #define CALCITE_V1_SOCKET_KIND_UDP 1u
 #define CALCITE_V1_SOCKET_KIND_WEBSOCKET 2u
@@ -450,6 +451,7 @@ extern "C" {
 #define CALCITE_V1_TELEPORT_CAUSE_PORTAL 2u
 #define CALCITE_V1_TELEPORT_CAUSE_ENDER_PEARL 3u
 #define CALCITE_V1_TELEPORT_CAUSE_CHORUS_FRUIT 4u
+#define CALCITE_V1_TELEPORT_CAUSE_DISMOUNT 5u
 #define CALCITE_V1_ADOPTION_KEPT 0u
 #define CALCITE_V1_ADOPTION_RECONFIGURED 1u
 #define CALCITE_V1_ADOPTION_TRANSFERRED 2u
@@ -967,6 +969,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_DISPENSER_SHEAR 335u
 #define CALCITE_V1_EVENT_ENTITY_COMING 336u
 #define CALCITE_V1_EVENT_ENTITY_LEFT 337u
+#define CALCITE_V1_EVENT_MOB_TARGET 338u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2572,7 +2575,10 @@ typedef struct CalciteHostV1 {
     int32_t (*web_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_suffix)(void* host, uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
     int32_t (*player_suffix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_431[70];
+    int32_t (*recipe_stream)(void* host, uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*crafting_transfer)(void* host, uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+    int32_t (*recipe_holders_stream)(void* host, uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_434[67];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -2770,8 +2776,9 @@ CALCITE_V1_IMPORT("random_bytes") int32_t calcite_v1_random_bytes(uint64_t ctx, 
 CALCITE_V1_IMPORT("id_resolve") int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
 /* The namespaced ID of a registry entry. (ID 19) */
 CALCITE_V1_IMPORT("id_name") int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
-/* Whether a registry entry is in a tag, as data packs define it now. No entry is in a tag that
- * isn't there. In a live call, `live_tag` has what's in a tag. (ID 20)
+/* Whether a registry entry is in a tag, as data packs define it now. A registry with no tag table
+ * here (loot tables and dimensions) returns `unsupported`; a tag it hasn't got returns
+ * `not_found`. (ID 20)
  */
 CALCITE_V1_IMPORT("id_in_tag") int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
 /* Resolves a block state written as commands write one. (ID 21) */
@@ -2806,9 +2813,9 @@ CALCITE_V1_IMPORT("player_teleport") int32_t calcite_v1_player_teleport(uint64_t
 CALCITE_V1_IMPORT("player_game_mode") int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
 /* Changes a player's game mode, as `/gamemode` does. (ID 34) */
 CALCITE_V1_IMPORT("player_set_game_mode") int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
-/* Disconnects a player with a reason, as `/kick` does. Once the call is over `player_kick` fires,
- * and its handlers can change the reason or keep the player. `denied` in a handler of that event.
- * In the net scope it takes any player who's online. (ID 35)
+/* Disconnects a player with a reason, as `/kick` does. The disconnect is queued: once the handler
+ * or callback that made the call returns, `player_kick` fires as it does for `/kick`, and a cancel
+ * keeps the player here. The caller sees the outcome in its own `player_kick` handler. (ID 35)
  */
 CALCITE_V1_IMPORT("player_kick") int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* reason_ptr, size_t reason_len);
 /* The language a player's client is set to. (ID 36) */
@@ -3639,7 +3646,7 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
  * disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where
  * the client connected), `typed_host` (String, what the player typed, which differs from `host`
  * when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`),
- * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.35, `transferred` (Byte),
+ * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.37, `transferred` (Byte),
  * whether another server sent the client here, `brand` (String), what the client calls itself,
  * missing until it says so, `channels` (List of String), the custom payload channels the client
  * announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int),
@@ -3768,7 +3775,9 @@ CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64
  * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
  * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
  * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
- * missing patterns. (ID 233)
+ * missing patterns. Register the custom recipe and its calcite:example example through
+ * recipe_register after the serializer. Custom serializer recipes from data packs keep only their
+ * type, so examples must be declared through this API. (ID 233)
  */
 CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
 /* Reads the visible textures property of an online player at the last snapshot. Queued changes are
@@ -4740,6 +4749,27 @@ CALCITE_V1_IMPORT("player_set_suffix") int32_t calcite_v1_player_set_suffix(uint
  * adds after the name or look at queued writes. (ID 430)
  */
 CALCITE_V1_IMPORT("player_suffix") int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Encodes recipes from the active table for modded clients. It includes recipes from loaded packs
+ * and plugin declarations that a supported vanilla stream codec can represent. Custom crafting
+ * serializers may supply a validated shaped or shapeless example in calcite:example. Player-only
+ * recipes are included. Component-constrained ingredients and custom matchers without an example
+ * are omitted. Returns `wrong_phase` before recipes are ready. (ID 431)
+ */
+CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+/* Queues an atomic transfer of the current client's items into its open vanilla crafting table.
+ * Call from a play custom payload handler. Only the nine input slots and 36 main inventory slots
+ * participate. Only successful complete placements change the inventories. The server recomputes
+ * the result and sends the menu changes. When a reply channel is supplied, the server appends a
+ * byte to the reply prefix, 1 if committed or 0 if refused. An empty channel requests no reply.
+ * `recipe_book_place` comes first, and cancelling it refuses the transfer. (ID 432)
+ */
+CALCITE_V1_IMPORT("crafting_transfer") int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+/* Encodes the active recipes as vanilla recipe holders, including the recipe types present. Custom
+ * crafting serializers may supply a validated shaped or shapeless example in calcite:example.
+ * Player-only recipes are included. Component-constrained ingredients and custom matchers without
+ * an example are omitted. Returns `wrong_phase` before recipes are ready. (ID 433)
+ */
+CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)

@@ -127,6 +127,8 @@ En plugin som sjekker hvem som får spille, for eksempel en som ber spillerne om
 - **Native.** Hvert kall kjører med en egen heap for pluginen. Den rommer opptil minnegrensen og nullstilles når kallet returnerer. Fylles den opp, får kallet panikk. Det teller som en feil. Mellom kall lagrer pluginen det den trenger hos hosten, som [data og konfigurasjon](data-and-config.md), og i registreringshandlene den setter i `on_load`. En plugin med rettigheten `live` har også en [live-instans](live-instance.md), og minnet til den nullstilles ikke.
 - **WebAssembly.** Grensen gjelder det lineære minnet til hver instans. Minnet beholdes mellom kall og krymper aldri. Pluginens kall deler én instans. En terrengplugin har opptil 16 til for trinnene i verdensgenereringen. Modulen kan ikke utvide minnet utover grensen. En Calx-plugin får da panikk, som teller som en feil.
 
+En native plugin skrevet i et annet språk, som C eller Rust, har ingen av disse grensene. Kallene kjører i serverens eget minne: Ingen kvote telles ned, det finnes ingen minnegrense, og det et kall reserverer, frigis ikke når det returnerer eller feiler. Et kall som går over budsjettet, stopper fortsatt ved neste host-funksjon det kaller, men det lar alt det hadde åpnet eller låst, bli stående slik. Kaller det ingen, kjører det ferdig, så en løkke som aldri tar slutt, holder serveren igjen til `crash-hang-seconds` starter den på nytt. Installer en slik plugin bare hvis du stoler på den som har laget den, eller bygg den for WebAssembly, der grensene gjelder i alle språk.
+
 ## Feil {#faults}
 
 Et kall gir feil i disse tilfellene.

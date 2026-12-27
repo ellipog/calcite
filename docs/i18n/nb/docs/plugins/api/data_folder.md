@@ -162,7 +162,7 @@ Sier hvor stor disken en fil eller mappe ligger på, er, og hvor mye av den som 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 611 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Setter når en fil eller mappe sist ble endret, uten å endre innholdet. Stiene 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 612 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ Returnerer 0 når kallet lykkes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 658 | 1.35 | region, global, net, server, live | `world_files` | `data_folder` | versjonsuavhengig |
+| 658 | 1.37 | region, global, net, server, live | `world_files` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
@@ -217,7 +217,7 @@ Leser fra en åpen fil. Gir færre byte enn det ble bedt om bare ved slutten av 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 659 | 1.35 | region, global, net, server, live | `world_files` | `data_folder` | versjonsuavhengig |
+| 659 | 1.37 | region, global, net, server, live | `world_files` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
@@ -238,7 +238,7 @@ Gir slipp på en åpen fil. Alle filene til en plugin slippes når den avsluttes
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 662 | 1.35 | region, global, net, server, live | `world_files` | `data_folder` | versjonsuavhengig |
+| 662 | 1.37 | region, global, net, server, live | `world_files` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
@@ -256,7 +256,7 @@ Sier om en sti i serverens verdensmappe er en fil eller en mappe, hvor stor den 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 680 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 680 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -274,7 +274,7 @@ Lister navnene i en mappe i serverens verdensmappe, sortert etter bytene, etter 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 681 | 1.35 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 681 | 1.37 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

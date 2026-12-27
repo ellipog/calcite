@@ -7,6 +7,8 @@ description: Spieler finden, ihre Position abfragen, ihnen Nachrichten schicken,
 
 In deinem Plugin verweist ein `Player`-Handle auf einen Spieler. Im Handler erhältst du es aus dem Ereignis (`e.player("player")`). Mit `server_players`, `player_by_name` und `player_by_uuid` kannst du Spieler suchen. Ein Handle gilt für genau eine Sitzung. Sobald der Spieler den Server verlässt, meldet `player_online` ihn als offline und die übrigen Aufrufe schlagen mit `stale_handle` fehl.
 
+Ein Spieler auf dem Todesbildschirm ist weiterhin online. Sein Inventar, seine Nahrung, seine Erfahrung und seine Fortschritte lassen sich lesen. Aufrufe, die sie ändern oder die Entität des Spielers verwenden, schlagen bis zu seinem Respawn mit `stale_handle` fehl. Ältere Versionen von Calcite verweigern auch das Lesen.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -95,8 +97,8 @@ Ist ein bereits bekannter Spieler offline, kannst du sein Handle nur mit `player
 | `player_show_experience(player, level, progress)` | Zeigt nur im Client dieses Spielers ein anderes Level und einen anderen Balken an, etwa für einen Countdown. Die tatsächliche Erfahrung bleibt unverändert. Die Anzeige gilt bis zur nächsten Übertragung der echten Werte. Um sie vorher wiederherzustellen, zeige die Werte aus `player_experience` an. | `bad_argument` bei negativem Level oder einem Füllstand außerhalb von 0 bis 1. |
 | `player_merchant_reset(player)` | Wählt für den Dorfbewohner im geöffneten Handelsmenü neue Angebote aus und zeigt sie samt Preisen an. Die Auswahl erfolgt wie bei den ersten Angeboten in Vanilla anhand von Beruf und Stufe. Nach der Rückkehr aus dem Aufruf muss das Menü noch geöffnet sein. Benötigt `world_write`. Dein Plugin entscheidet, welche Dorfbewohner infrage kommen. Frage dazu zuerst `player_merchant` ab. | `not_found`, wenn kein Handelsmenü geöffnet ist. `bad_argument` bei einem fahrenden Händler. |
 | `player_set_abilities(player, abilities)` | Ändert die Fähigkeiten und sendet sie an den Client. Benötigt `player_admin`. | `bad_argument` bei einem Flagwert über 15, bei aktivem Flug ohne Flugerlaubnis oder einer Geschwindigkeit außerhalb von 0 bis 1. |
-| `player_kick(player, reason)` | Trennt die Verbindung des Spielers unter Angabe eines Grundes, wie `/kick`. Nach dem Aufruf wird `"player_kick"` ausgelöst. Ein Handler kann den Grund ändern oder den Spieler behalten. | `denied` in einem Handler dieses Ereignisses. |
-| `player_transfer(player, server, port)` | Leitet den Spieler wie `/transfer` an einen anderen Server weiter. Die Weiterleitung wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird wie bei `"player_transfer"` das Ereignis `/transfer` ausgelöst. Ein Abbruch verhindert die Weiterleitung. Das Ergebnis erfährst du im eigenen `"player_transfer"`-Handler. Benötigt `player_admin`. | `bad_argument`, wenn `server` leer oder länger als 32767 Byte ist oder der Port außerhalb von 1 bis 65535 liegt. `denied` in einem `"player_transfer"`-Handler. `stale_handle`, wenn der Spieler gerade den Server verlässt. |
+| `player_kick(player, reason)` | Trennt die Verbindung des Spielers wie `/kick` unter Angabe eines Grundes. Die Trennung wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird wie bei `/kick` das Ereignis `"player_kick"` ausgelöst. Bei einem Abbruch bleibt der Spieler hier. Das Ergebnis erfährst du im eigenen `"player_kick"`-Handler. Benötigt `player_admin`. | `bad_argument` oder `bad_layout`, wenn der Grund keine NBT-Textkomponente ist. `denied` in einem Handler für `"player_kick"` oder `"player_transfer"`. `stale_handle`, wenn der Spieler gerade den Server verlässt. |
+| `player_transfer(player, server, port)` | Leitet den Spieler wie `/transfer` an einen anderen Server weiter. Die Weiterleitung wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird wie bei `/transfer` das Ereignis `"player_transfer"` ausgelöst. Ein Abbruch verhindert die Weiterleitung. Das Ergebnis erfährst du im eigenen `"player_transfer"`-Handler. Benötigt `player_admin`. | `bad_argument`, wenn `server` leer oder länger als 32767 Byte ist oder der Port außerhalb von 1 bis 65535 liegt. `denied` in einem `"player_transfer"`-Handler. `stale_handle`, wenn der Spieler gerade den Server verlässt. |
 | `player_connection(player)` | Liefert die Verbindung des Spielers für [eigene Nutzdaten und Rohpakete](raw-packets.md). In Handlern für `player_login` und `configuration_start` funktioniert das auch für den Spieler des Ereignisses, der noch nicht online ist. | `stale_handle`, wenn der Spieler offline ist oder gerade den Server verlässt. |
 | `connection_player(connection)` | Liefert im Netzwerk-Thread umgekehrt den Spieler zur Verbindung des aktuellen Aufrufs, etwa den Absender eigener Nutzdaten. | `wrong_phase` außerhalb eines Netzwerkaufrufs oder bevor die Verbindung die Spielphase erreicht hat. |
 
@@ -234,7 +236,7 @@ Fordert das Manifest `session_op` an, erhält das Plugin diese Berechtigung, sof
 
 ## Scoreboard, Listen und Einstellungen {#the-scoreboard-the-lists-and-the-settings}
 
-Dafür muss das Manifest API 1.35 angeben. Änderungen gelten nach der Rückkehr des Aufrufs, und Lesezugriffe zeigen sie vorher nicht. Ändern kann nur die globale Instanz. `access_read` und `server_settings` funktionieren auch in einer Region.
+Dafür muss das Manifest API 1.37 angeben. Änderungen gelten nach der Rückkehr des Aufrufs, und Lesezugriffe zeigen sie vorher nicht. Ändern kann nur die globale Instanz. `access_read` und `server_settings` funktionieren auch in einer Region.
 
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |

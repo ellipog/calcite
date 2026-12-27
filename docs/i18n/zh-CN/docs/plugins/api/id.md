@@ -48,7 +48,7 @@ int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_
 
 ## id_in_tag
 
-注册表条目是否在某个标签中，以数据包当前的定义为准。不存在的标签中没有任何条目。在 live 调用中，可用 `live_tag` 获取标签的内容。
+根据当前数据包的定义，判断注册表条目是否属于指定标签。此处没有标签表的注册表（战利品表和维度）返回 `unsupported`；注册表没有该标签时返回 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -107,7 +107,7 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.35 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 524 | 1.37 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.35 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 539 | 1.37 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.35 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 549 | 1.37 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.35 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 580 | 1.37 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.35 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 581 | 1.37 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +192,7 @@ int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 664 | 1.35 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 664 | 1.37 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);

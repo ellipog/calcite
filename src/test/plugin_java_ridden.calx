@@ -9,6 +9,8 @@ import protocol.wire.{Reader, Writer}
 import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.path.{join}
 import std.pool.{set_workers, workers}
+import std.time.{Instant}
+import std.zip.{Writer as Archive, Zip}
 import test.support.hostile.{answer_fast, chunks_received, named, packet}
 import test.support.java_lines.{plugin_jar}
 import test.support.java_server.{Server, convert}
@@ -17,20 +19,30 @@ import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 const PLUGIN: str = #"
 field Boolean refuses
 field Boolean watches
+field Boolean keeps
 field ArmorStand stand
 enable
   refuses = Boolean.FALSE
   watches = Boolean.FALSE
+  keeps = Boolean.FALSE
 on EntityMountEvent
   log "mounts", e.getEntity().getName(), e.getMount().getName()
   e.setCancelled(refuses.booleanValue())
 on EntityDismountEvent
   log "leaves", e.getEntity().getName(), e.getDismounted().getName()
+  if e.getEntity().isInsideVehicle()
+    log "is still on it"
+  end
   e.setCancelled(refuses.booleanValue())
 on VehicleEnterEvent
   log "enters"
 on VehicleExitEvent
   log "exits"
+on PlayerTeleportEvent
+  if e.getCause().name().equals("DISMOUNT")
+    log "put", e.getPlayer().getName()
+    e.setCancelled(keeps.booleanValue())
+  end
 on PlayerDeathEvent
   log "dies", e.getEntity().getName(), e.getEntity().isInsideVehicle(), e.getEntity().getPassengers().size()
 on PlayerMoveEvent
@@ -39,6 +51,10 @@ on PlayerMoveEvent
   end
 on PlayerQuitEvent
   log "quits", e.getPlayer().getName(), e.getPlayer().isInsideVehicle(), e.getPlayer().getPassengers().size()
+command keep
+  keeps = Boolean.TRUE
+command unkeep
+  keeps = Boolean.FALSE
 command watch
   watches = Boolean.TRUE
 command unwatch
@@ -143,6 +159,65 @@ fn carries(s: mut Server, at: usize) -> List<(i32, List<i32>)> {
     return out
 }
 
+// What the player `at` was sent since of who sits where, by name.
+fn seating(s: mut Server, at: usize) -> String {
+    return s.sent(at).filter(|p| p.0 == "player_position" or p.0 == "set_passengers").map(|p| p.0.copy()).join(" ")
+}
+
+// Reloads the plugin as `bundle` has it, and waits for that.
+fn reloads(s: mut Server, dir: String, bundle: List<u8>) {
+    write(join(join(dir, "plugins"), "ridden.calcite"), bundle)!
+    s.log.clear()
+    s.rig.console("plugin reload ridden")
+    let began = unsafe { Instant.now() }
+    loop {
+        s.rig.tick_n(1)
+        s.listen()
+        if s.log.any(|l| l == "[ridden] Enabling Ridden v1") { break }
+        assert(unsafe { Instant.now() }.secs_since(began) < 120.0, "the reload took too long: {s.log}")
+    }
+    s.rig.tick_n(2)
+}
+
+// Who's on her stays through a reload, unless no plugin follows Paper after it.
+fn reloaded(dir: String, bundle: List<u8>) {
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    let bob = s.join("Bob")
+    s.rig.tick_n(5)
+    let ids = said(mut s, "ids")
+    let (a, b) = (id_of(ids, "Ann"), id_of(ids, "Bob"))
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "he's on as it's reloaded")
+    accept(mut s, [bob])
+    reloads(mut s, dir.copy(), bundle)
+    says(mut s, "who", ["who 1 true"], "he stays on")
+    for who in [ann, bob] { _ = s.sent(who) }
+
+    // The same without its mark.
+    let was = Zip.open(bundle.copy())!
+    var w = Archive.new()
+    for i in 0..was.len() {
+        let name = was.name(i)
+        var bytes = was.read(i)!
+        if name == "plugin.toml" {
+            let text = String.from_utf8(bytes)!
+            assert(text.contains("follows = \"paper\"\n"), text)
+            bytes = text.replace("follows = \"paper\"\n", "").to_bytes()
+        }
+        w.add(name, bytes)
+    }
+    reloads(mut s, dir.copy(), w.finish())
+    for who in [ann, bob] {
+        let told = carries(mut s, who)
+        s.want(told.contains((a, List<i32>())), "{who} is told that {b} is off {a}: {told}")
+    }
+    says(mut s, "who", ["who 0 false"], "he's off")
+    let anew = said(mut s, "mount")
+    s.want(anew.contains("mount false"), "and gets on no more: {anew}")
+    s.stop()
+    s.all_well()
+}
+
 fn id_of(lines: List<String>, name: str) -> i32 {
     for l in lines { if l.starts_with("id {name} ") { return i32.parse(l.trim_prefix("id {name} "))! } }
     panic("no {name} in {lines}")
@@ -202,10 +277,15 @@ fn plays(dir: String, side_by_side: bool) {
     _ = said(mut s, "allow")
 
     says(mut s, "mount", ["mounts Bob Ann", "mount true"], "Bob gets on")
+    let gets_on = seating(mut s, bob)
+    s.want(gets_on.starts_with("player_position set_passengers"), "his client's told in this order: {gets_on}")
     accept(mut s, [bob])
     says(mut s, "mount", ["mount false"], "he's on already")
     sits(mut s, "seat", 1.2, "Bob sits")
-    says(mut s, "set", ["leaves Bob Ann", "set false"], "set while he's on, he's off")
+    _ = s.sent(bob)
+    says(mut s, "set", ["leaves Bob Ann", "put Bob", "set false"], "set while he's on, he's off")
+    let gets_off = seating(mut s, bob)
+    s.want(gets_off.starts_with("set_passengers player_position"), "his client's told in this order: {gets_off}")
     accept(mut s, [bob])
     sits(mut s, "seat", 1.8, "he's on her head as he gets off")
     says(mut s, "set", ["set false"], "set with nobody on, he doesn't get on")
@@ -257,7 +337,7 @@ fn plays(dir: String, side_by_side: bool) {
     s.rig.send(ann, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
     s.rig.tick_n(3)
     sits(mut s, "seat", 1.2, "she's up again")
-    says(mut s, "eject", ["leaves Armor Stand Ann", "leaves Bob Ann", "eject true"], "the last goes first")
+    says(mut s, "eject", ["leaves Armor Stand Ann", "leaves Bob Ann", "put Bob", "eject true"], "the last goes first")
     accept(mut s, [bob])
 
     // He gets off by sneaking, unless that's refused.
@@ -276,10 +356,32 @@ fn plays(dir: String, side_by_side: bool) {
     says(mut s, "remove", ["leaves Bob Ann", "remove true"], "and so by the next")
     says(mut s, "leave", ["leaves Bob Ann", "leave true"], "and he's too")
     says(mut s, "who", ["who 1 true"], "he's still on")
+    // Not let off, he goes nowhere by himself either, though he's told he does.
+    says(mut s, "parts", ["leaves Bob Ann", "parts true true"], "he teleports and isn't let off")
+    accept(mut s, [bob])
+    says(mut s, "who", ["who 1 true"], "he's on all the same")
+    sits(mut s, "seat", 1.2, "he's in his seat")
     _ = said(mut s, "allow")
+    // Where the teleport of getting off is refused he's off, but stays where he sat.
+    _ = said(mut s, "keep")
+    says(mut s, "leave", ["leaves Bob Ann", "put Bob", "leave true"], "off, but not put elsewhere")
+    accept(mut s, [bob])
+    says(mut s, "who", ["who 0 false"], "he's off her")
+    sits(mut s, "seat", 1.2, "he stays where he sat")
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "on again after that")
+    accept(mut s, [bob])
+    s.rig.send(bob, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    let kept = hears(mut s, 4)
+    s.want(kept == ["leaves Bob Ann", "put Bob"], "the same as he sneaks: {kept}")
+    s.rig.send(bob, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    accept(mut s, [bob])
+    sits(mut s, "seat", 1.2, "he stays where he sat then too")
+    _ = said(mut s, "unkeep")
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "on once more")
+    accept(mut s, [bob])
     s.rig.send(bob, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
     let sneaks = hears(mut s, 4)
-    s.want(sneaks == ["leaves Bob Ann"], "he sneaks and gets off: {sneaks}")
+    s.want(sneaks == ["leaves Bob Ann", "put Bob"], "he sneaks and gets off: {sneaks}")
     s.rig.send(bob, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
     accept(mut s, [bob])
     s.rig.tick_n(2)
@@ -329,8 +431,8 @@ fn plays(dir: String, side_by_side: bool) {
     s.rig.console("gamemode spectator Bob")
     s.rig.tick_n(3)
     s.listen()
-    let off = s.log.filter(|l| l.contains("leaves"))
-    s.want(off == ["[ridden] leaves Bob Ann"], "he looks on, and is off: {off}")
+    let off = s.log.filter(|l| l.contains("leaves") or l.contains("put"))
+    s.want(off == ["[ridden] leaves Bob Ann", "[ridden] put Bob"], "he looks on, and is off: {off}")
     says(mut s, "who", ["who 0 false"], "nobody's on her now")
     s.rig.console("gamemode survival Bob")
     s.rig.console("tp Bob Ann")
@@ -367,7 +469,7 @@ fn plays(dir: String, side_by_side: bool) {
     s.log.clear()
     quits(mut s, bob)
     let went = hears_since(mut s)
-    s.want(went == ["leaves Bob Ann", "quits Bob false 0"], "off first, then he quits: {went}")
+    s.want(went == ["leaves Bob Ann", "put Bob", "quits Bob false 0"], "off first, then he quits: {went}")
     let again = s.join("Bob")
     s.rig.console("tp Bob Ann")
     accept(mut s, [again])
@@ -378,7 +480,7 @@ fn plays(dir: String, side_by_side: bool) {
     s.log.clear()
     quits(mut s, ann)
     let she_went = hears_since(mut s)
-    s.want(she_went == ["leaves Bob Ann", "quits Ann false 0"], "off first, then she quits: {she_went}")
+    s.want(she_went == ["leaves Bob Ann", "put Bob", "quits Ann false 0"], "off first, then she quits: {she_went}")
 
     if not s.wrong.is_empty() {
         // Why somebody was put off the server, where that's what went wrong.
@@ -420,6 +522,12 @@ pub fn main() {
         remove_dir_all(dir)!
     }
     set_workers(had)
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    write(join(plugins.copy(), "ridden.calcite"), read(bundle)!)!
+    reloaded(dir.copy(), read(bundle)!)
+    remove_dir_all(dir)!
     remove_dir_all(made_in)!
     println("ok")
 }

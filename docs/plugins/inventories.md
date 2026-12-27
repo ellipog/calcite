@@ -39,6 +39,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 The plugin requests `events` and `world_write` in `plugin.toml`, which are granted on request.
 
+A play custom payload handler can use `crafting_transfer` to place complete sets in the player's open vanilla crafting table. The server uses the player's existing stacks, commits the inventory and grid together, and can report whether it applied the transfer.
+
 ## Player inventories
 
 A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39 the feet, legs, chest and head, and 40 the off hand. The handle from `player_inventory` is good for the rest of the call. Writes are queued and applied in order when the handler returns, and later reads in the same call already see them.

@@ -64,6 +64,8 @@ Ein vorgenerierter Chunk ist der Chunk, der beim Erkunden durch einen Spieler en
 
 Auf unserem Testrechner generieren 32 Threads in der Oberwelt einer neuen Welt rund 2.000 Chunks pro Sekunde. Bei einem Radius von 2.000 Blöcken sind das 62.500 Chunks in 31 Sekunden. Der Server belegt dabei höchstens 764 MB. Die Vorgenerierung läuft so schnell, wie Calcite Chunks generieren kann. Mehr Kerne beschleunigen sie also. Mit `chunk-workers` in calcite.properties legst du die Anzahl der Threads für die Chunk-Generierung fest.
 
+Der [Rechner für die Vorgenerierung](https://calcitemc.com/de/pregeneration-calculator) zeigt Chunks, Dauer und Speicherplatz für einen Radius oder eine Weltgrenze.
+
 ## Mit einer Grafikkarte {#with-a-graphics-card}
 
 Eine Grafikkarte kann einen Großteil des Geländes jedes neuen Chunks berechnen, darunter Gestein, Höhlen sowie Wasser und Lava darin. Der Prozessor übernimmt weiterhin Biome, Oberfläche, Erze, Strukturen, Pflanzen und Licht. Als der Server auf vier Kernen eines Core i9-13900K lief, nahm eine RTX 4090 dem Prozessor bei der Vorgenerierung der Oberwelt 5 bis 10 % der Arbeit ab. Je größer der Anteil der Geländeberechnung, desto größer die Entlastung. Eine im Prozessor integrierte Grafikeinheit kann dafür zu langsam sein.

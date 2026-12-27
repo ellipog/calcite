@@ -28,7 +28,7 @@ export const COMPARE_JA: CompareDict = {
 			{
 				want: 'MOD を使いたい',
 				pick: '[Fabric](https://fabricmc.net/use/server/)、[NeoForge](https://neoforged.net/)、[Calcite](/plugins/create)',
-				text: 'MOD パックなら、収録された MOD の対応に合わせて Fabric か NeoForge を選びます。Calcite は MOD を読み込みませんが、MOD をプラグインとして移植できます。最初の大型移植は [Create Onward](/plugins/create) で、列車や動く機械も含む Create の非公式移植版です。プレイヤーには Fabric 用の専用 MOD が必要で、各自でビルドします。',
+				text: 'MOD パックなら、収録された MOD の対応に合わせて Fabric か NeoForge を選びます。Calcite は MOD を読み込みませんが、MOD をプラグインとして移植できます。最初の大型移植は [Create Onward](/plugins/create) で、列車や動く機械も含む Create の非公式移植版です。プレイヤーには [Fabric 用の専用 MOD](https://github.com/ellipog/create-onward/releases/latest) が必要です。',
 			},
 			{
 				want: '大勢のプレイヤーが離れた場所で遊ぶ',
@@ -82,11 +82,11 @@ export const COMPARE_JA: CompareDict = {
 			},
 			{
 				q: 'プレイヤーを切断せずに Minecraft サーバーを再起動できますか？',
-				a: 'Calcite なら、Linux と macOS でできます。新しいプロセスが接続を引き継ぐので、プレイヤーはワールドに残ったままで、短い停止を感じるだけです。小さなワールドにプレイヤー 2 人の場合で [0.14 秒](/docs/hosting#how-long-it-takes)でした。保存するデータが多いほど長くかかります。ほかのサーバーでは、[Velocity](https://papermc.io/software/velocity) のようなプロキシを使い、再起動の間だけプレイヤーを別のサーバーに移す方法があります。',
+				a: 'Calcite なら、Linux と macOS でできます。新しいプロセスが接続を引き継ぐので、プレイヤーはワールドに残ったままで、短い停止を感じるだけです。小さなワールドにプレイヤー 2 人の場合で [0.14 秒](/docs/hosting#how-long-it-takes)でした。保存するデータが多いほど長くかかります。ほかのサーバーでは、[Velocity](https://papermc.io/software/velocity) のようなプロキシを使い、再起動の間だけプレイヤーを別のサーバーに移す方法があります。[それぞれの手順](/docs/restart-without-kicking)はガイドにあります。',
 			},
 			{
 				q: 'Create とプラグインを同じサーバーで使えますか？',
-				a: 'Calcite では、Create はプラグインとして、ほかのプラグインと並んで動きます。それが非公式移植版の [Create Onward](/plugins/create) です。プレイヤーには Fabric 用の専用 MOD が必要で、各自でビルドします。本家の Create は NeoForge 用の MOD で、NeoForge では Paper のプラグインを読み込めません。',
+				a: 'Calcite では、Create はプラグインとして、ほかのプラグインと並んで動きます。それが非公式移植版の [Create Onward](/plugins/create) です。プレイヤーには [Fabric 用の専用 MOD](https://github.com/ellipog/create-onward/releases/latest) が必要です。本家の Create は NeoForge 用の MOD で、NeoForge では Paper のプラグインを読み込めません。[手順と、ほかの 2 つの方法](/docs/create-server)はガイドにあります。',
 			},
 			{
 				q: 'バニラや Paper のワールドを Calcite に移せますか？',

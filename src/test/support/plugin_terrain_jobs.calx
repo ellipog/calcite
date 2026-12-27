@@ -585,7 +585,7 @@ fn shared_levels(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext
         }
         // The completing dimension retries first, just like dimension_read.
         busy.dispatch()
-        older.retry_terrain()
+        older.send_terrain()
         if order == [0] and not older.terrain_pending() { panic("refill starved the older dimension") }
         if older.poll_terrain() {
             host.collect_terrain()
@@ -598,7 +598,7 @@ fn shared_levels(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext
                     order.push(-1)
                 }
             }
-            busy.retry_terrain()
+            busy.send_terrain()
         }
     }
     assert(order == [0, -1, 8, 16], "unfair dispatch: {order}")
@@ -922,12 +922,18 @@ impl TerrainProvider for Blocked {
     }
 }
 
+// Asks again for what couldn't be made, as the server does between its levels' reads.
+fn ask_again(level: mut Level) {
+    _ = level.retry_failed_terrain()
+    level.dispatch()
+}
+
 fn pressure_reads(level: mut Level, net: Net) {
     var events = List<Event>()
     let start = unsafe { Instant.now() }
     let center = ChunkPos { x: 0, z: 0 }
     var delivered = false
-    level.dispatch()
+    ask_again(mut level)
     while level.chunks_away() != 0 or (delivered and not level.full(center)) {
         assert(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "heap pressure stalled: away={level.chunks_away()}, delivered={delivered}, wave={level.terrain_pending()}, blocked={level.terrain_blocked(some(center))}")
         net.poll(100, mut events)
@@ -946,7 +952,7 @@ fn pressure_reads(level: mut Level, net: Net) {
         }
         while let step = level.take_light() { level.light_done(step) }
         level.pump()
-        level.dispatch()
+        ask_again(mut level)
     }
 }
 
@@ -1109,7 +1115,7 @@ fn read_before_retry(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut 
     host.collect_terrain()
     let before = host.plugins[0].guard.calls
     let start = unsafe { Instant.now() }
-    level.dispatch()
+    ask_again(mut level)
     assert(level.terrain_pending() and level.waiting_terrain(), "retry overtook read")
     var events = List<Event>()
     var read = false
@@ -1217,7 +1223,7 @@ fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plug
     level.sync_saves()
     assert(not level.full(center) and not edited and leaked == 0, "substitute full={level.full(center)}, edit={edited}, journal={leaked}")
     assert(level.terrain_blocked(some(center)) and not level.terrain_pending(), "failure did not release managed read")
-    for _ in 0..8 { level.dispatch() }
+    for _ in 0..8 { ask_again(mut level) }
     assert(level.chunks_away() == 0, "hot retry while exhausted")
     var far = far_level("{dir}/far", flat, ctx, net, 1, hook.copy())
     assert(far.next(center, false) == Next.Skip, "missing far request")
@@ -1227,10 +1233,10 @@ fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plug
     assert(not far.terrain_blocked(some(center)), "withdrawn far request still waiting")
     far.ask_spawn()
     assert(not spawn_result(mut far, net) and not far.terrain_pending(), "invented a spawn or kept its wave open")
-    far.dispatch()
+    ask_again(mut far)
     assert(far.chunks_away() == 0, "hot spawn retry")
     _ = occupied.pop()
-    far.dispatch()
+    ask_again(mut far)
     assert(far.terrain_pending() and spawn_result(mut far, net), "spawn did not resume on recovery")
     close_level(mut far, net)
     occupied.push(Heap.new(1048576))

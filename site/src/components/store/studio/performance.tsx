@@ -14,6 +14,7 @@ import {
 	dailyRate,
 	dates,
 	METRICS,
+	ownUploads,
 	PERIODS,
 	points,
 	rate,
@@ -61,7 +62,7 @@ export function Performance() {
 			live = false;
 		};
 	}, [fail]);
-	const list = useMemo(() => (uploads ?? []).filter((u) => !project || u.id === project), [uploads, project]);
+	const list = useMemo(() => ownUploads(uploads ?? [], project), [uploads, project]);
 	const days = useMemo(() => (rows ?? []).filter((r) => !project || r.id === project), [rows, project]);
 	const series = useMemo(() => {
 		const n = 2 * period;

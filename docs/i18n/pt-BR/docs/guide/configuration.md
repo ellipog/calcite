@@ -13,6 +13,8 @@ O arquivo do vanilla, lido como o vanilla lê: UTF-8, ou ISO-8859-1 se não for,
 
 Ao iniciar, o servidor reescreve o arquivo como o vanilla faz, então um servidor novo ganha um arquivo com todas as configurações que o vanilla tem, nos valores padrão do vanilla. A única exceção é `white-list`, que é `true` no do vanilla e `false` no do Calcite ([por quê](../../../../../rig/differences/properties-whitelist-default.md)). As chaves que o vanilla não lê são mantidas como estão.
 
+O [gerador de server.properties](https://calcitemc.com/pt/server-properties-generator) cria o arquivo para um servidor novo, e o [editor de MOTD](https://calcitemc.com/pt/minecraft-motd-editor) cria a linha `motd` e o ícone.
+
 O que cada configuração faz:
 
 | Configuração | O que faz |
@@ -291,6 +293,7 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | O que `/time` e dormir mudam em um mundo ao qual um plugin deu um horário próprio | O horário desse mundo e o que todos os outros compartilham | Só o horário desse mundo |
 | Montar em um jogador | Nada pode | Um plugin pode fazer um jogador ou uma entidade montar |
 | Um monstro que um plugin desses gera na dificuldade pacífica | Não pode ser gerado | É gerado e some um tick depois |
+| Onde um jogador fica ao desmontar | Os plugins não ficam sabendo | Os plugins recebem isso como um teletransporte e podem recusá-lo ou escolher outro lugar |
 
 Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
 

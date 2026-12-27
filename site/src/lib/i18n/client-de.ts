@@ -294,7 +294,7 @@ export const CLIENT_DE: ClientDict = {
 			motdPlaceholder2: 'Optional eine zweite Zeile',
 			motdHint: '{n} Zeichen, etwa 45 passen in eine Zeile',
 			coloursAndFormats: 'Farben und Formatierung',
-			coloursHelp: 'Ein & mit einem der obigen Codes ändert den nachfolgenden Text. Klicke auf einen Code, um ihn in die zuletzt bearbeitete Zeile einzufügen. Eine Farbe hebt die bisherige Formatierung auf. &r setzt beides zurück.',
+			coloursHelp: 'Ein & mit einem Code ändert den nachfolgenden Text. Klicke auf einen Code, um ihn in die zuletzt bearbeitete Zeile einzufügen. Eine Farbe hebt die bisherige Formatierung auf. &r setzt beides zurück.',
 			colours: {
 				'0': 'Schwarz',
 				'1': 'Dunkelblau',

@@ -266,6 +266,7 @@ Woraus `resource_pack_publish` das Ressourcenpaket erstellt.
 | `folder` | 1 | Ein Ordner unter `plugins/<id>/files/`, den Calcite als ZIP-Archiv verpackt. Namen mit führendem Punkt werden ausgelassen. |
 | `zip` | 2 | Die Bytes eines fertigen ZIP-Archivs, die unverändert ausgeliefert werden. |
 | `entries` | 3 | Dateien, die Calcite als ZIP-Archiv verpackt. Ein unbenanntes NBT-Compound ordnet jedem Pfad im Paket, etwa `assets/minecraft/lang/en_us.json`, den Dateiinhalt als Byte-Array zu. |
+| `bundle` | 4 | Ein fertiges ZIP-Archiv im eigenen `assets/`-Ordner des Plugins, das unverändert ausgeliefert wird. Es liegt in der `.calcite`-Datei oder, wenn der Server das Plugin kompiliert, in dessen Ordner. Ein Server vor 1.35 antwortet mit `bad_argument`. |
 
 ### SocketKind
 
@@ -566,6 +567,7 @@ Grund für eine Teleportation außerhalb des Respawns.
 | `portal` | 2 | Reise durch ein Portal. |
 | `ender_pearl` | 3 | Eine Enderperle landet. |
 | `chorus_fruit` | 4 | Verzehr einer Chorusfrucht. |
+| `dismount` | 5 | Absteigen von dem, worauf sie ritten, dorthin, wo sie dabei landen. Wird nur gesendet, solange ein Plugin mit `follows = "paper"` läuft. |
 
 ### Adoption
 

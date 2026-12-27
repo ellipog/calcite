@@ -7,6 +7,8 @@ description: Finn spillere, se hvor de er, send meldinger, teleporter dem og end
 
 En plugin viser til en spiller med et handle av typen `Player`. Håndterere får et slikt handle fra hendelsen (`e.player("player")`), og du kan slå opp spillere med `server_players`, `player_by_name` og `player_by_uuid`. Et handle gjelder én økt. Når spilleren logger ut, svarer `player_online` nei, og de andre kallene gir feilen `stale_handle`.
 
+En spiller på dødsskjermen er fortsatt pålogget. Du kan lese inventaret, maten, erfaringen og advancements, men kall som endrer dem eller bruker spillerens entitet, gir feilen `stale_handle` til spilleren gjenoppstår. Eldre versjoner av Calcite avviser også lesingen.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -95,7 +97,7 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 | `player_show_experience(player, level, progress)` | Viser et annet nivå og en annen linje bare i spillerens klient, for eksempel en nedtelling. Erfaringen endres ikke. Det blir stående til den virkelige erfaringen sendes neste gang. Vis det `player_experience` leser, for å sette den tilbake. | `bad_argument` for et negativt nivå eller en fremdrift utenfor 0 til 1. |
 | `player_merchant_reset(player)` | Trekker nye tilbud for landsbyboeren spilleren handler med, slik vanilla trekker de første tilbudene for yrket og nivået. Tilbudene og prisene vises når kallet returnerer hvis menyen fortsatt er åpen. Krever `world_write`. Pluginen bestemmer hvilke landsbyboere som kan nullstilles. Les `player_merchant` først. | `not_found` hvis ingen handelsmeny er åpen. `bad_argument` for menyen til en vandrende handelsmann. |
 | `player_set_abilities(player, abilities)` | Endrer evnene og sender dem til klienten. Krever `player_admin`. | `bad_argument` for flagg over 15, flyging uten flygetillatelse eller hastighet utenfor 0 til 1. |
-| `player_kick(player, reason)` | Kobler fra spilleren med en begrunnelse, slik `/kick` gjør. `"player_kick"` utløses når kallet er over, og kan endre begrunnelsen eller la spilleren bli. | `denied` i en behandler for den hendelsen. |
+| `player_kick(player, reason)` | Kobler fra en spiller med en grunn, som `/kick` gjør. Frakoblingen settes i kø: når håndtereren eller callbacken som gjorde kallet returnerer, fyrer `player_kick` som for `/kick`, og en avbrudd beholder spilleren her. Kalleren ser utfallet i sin egen `player_kick`-håndterer. | `bad_argument` eller `bad_layout` hvis grunnen ikke er en NBT-tekstkomponent. `denied` i en håndterer for `"player_kick"` eller `"player_transfer"`. `stale_handle` hvis spilleren er på vei ut. Krever `player_admin`. |
 | `player_transfer(player, server, port)` | Sender spilleren til en annen server som med `/transfer`. Overføringen legges i kø. Når håndtereren eller callbacken som ba om overføringen, returnerer, utløses `"player_transfer"` som ved `/transfer`. En avbrytelse stopper overføringen. Den som kaller, ser resultatet i sin egen håndterer for `"player_transfer"`. Krever `player_admin`. | `bad_argument` for tom `server`, lengde over 32 767 byte eller port utenfor 1 til 65 535. `denied` i en håndterer for `"player_transfer"`. `stale_handle` for en spiller på vei ut. |
 | `player_connection(player)` | Henter spillerens tilkobling for [egendefinerte nyttelaster og råpakker](raw-packets.md). I håndterere for `player_login` og `configuration_start` virker det også for spilleren hendelsen gjelder, selv om spilleren ennå ikke er pålogget. | `stale_handle` når spilleren er frakoblet eller på vei ut. |
 | `connection_player(connection)` | Det motsatte, på nettverkstråden: spilleren på tilkoblingen kallet gjelder, for eksempel den som sendte en egendefinert nyttelast. | `wrong_phase` utenfor et nettverkskall, eller før tilkoblingen er i spill. |
@@ -234,7 +236,7 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## Poengtavlen, listene og innstillingene {#the-scoreboard-the-lists-and-the-settings}
 
-Disse krever et manifest med API 1.35. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
+Disse krever et manifest med API 1.37. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |

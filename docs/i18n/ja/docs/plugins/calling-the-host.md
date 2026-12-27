@@ -81,7 +81,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `id_resolve` | レジストリ内の名前空間付き ID（`minecraft:stone` など）のハンドル。 | `not_found` |
 | `id_name` | ハンドルの名前空間付き ID。 | `bad_handle` |
-| `id_in_tag` | エントリがタグに含まれるかどうか（現在のデータパックの定義に基づく）。 | |
+| `id_in_tag` | エントリがタグに含まれるかどうか（現在のデータパックの定義に基づく）。[`"feature"` コールバック](worldgen.md#feature-types)では配置地点のレジストリのスナップショットを使い、ブロックのみを調べます。タグが存在しない場合は `0` を返します。 | 無効なエントリは `bad_handle`、ロード中は `wrong_phase`。コールバック内ではブロック以外は `unsupported`。それ以外では `loot_table` と `dimension` は `unsupported`、不正なタグ ID は `bad_argument`、未知のタグは `not_found`。 |
 | `entity_type_flags` | ある種類のエンティティを `/summon` でスポーンさせられるか、火に強いか、プレイヤーから離れてスポーンするか、ピースフルのワールドにいられるか。 | `not_found` |
 | `registry_names` | 任意のレジストリ内の ID、またはそのタグの ID。 | `not_found` |
 | `registry_read` | エンチャントなどのエントリについてデータパックのファイルに書かれている内容（NBT）。データパック独自のエントリも Minecraft のエントリも読めます。 | `not_found`。アイテムなど、ゲームがコードで定義しているものは `unsupported`。 |

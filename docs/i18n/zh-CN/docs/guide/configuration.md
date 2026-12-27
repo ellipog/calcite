@@ -13,6 +13,8 @@ Calcite 服务端目录结构与原版服务端一致，且按原版方式解析
 
 服务端启动时会按原版行为回写该文件，因此新建服务端会生成包含全部原版配置项的文件，各项均为原版默认值。唯一的例外是 `white-list`：原版默认为 `true`，Calcite 默认为 `false`（[原因](../../../../../rig/differences/properties-whitelist-default.md)）。原版不读取的自定义键会被原样保留。
 
+[server.properties 生成器](https://calcitemc.com/zh/server-properties-generator)可以为新服务器生成该文件，[MOTD 编辑器](https://calcitemc.com/zh/minecraft-motd-editor)可以生成 `motd` 行和图标。
+
 各配置项的作用如下：
 
 | 配置项 | 说明 |
@@ -291,6 +293,7 @@ Calcite 在 `cache/plugins/packs/` 中为每个由游戏端口提供的资源包
 | 在插件设置了独立时间的世界中，`/time` 和睡觉所改变的内容 | 该世界的时间，以及其他所有世界共用的时间 | 只改变该世界的时间 |
 | 骑乘玩家 | 任何东西都不能 | 插件可以让玩家或实体骑乘 |
 | 这类插件在和平难度下生成的怪物 | 无法生成 | 会生成，并在 1 刻后消失 |
+| 玩家离开坐骑后所在的位置 | 插件不会得知 | 插件会将其作为传送事件得知，并可以拒绝或选择其他位置 |
 
 其他一切都与游戏本来的方式相同；没有这类插件的服务器上，以上事项也是如此。如果希望以上事项也始终保持游戏本来的方式，请在 `calcite.properties` 中设置 `follow-paper=false`。默认值为 `true`。这样一来，依赖其中某一项的转换插件可能会与在 Paper 上的表现不同。
 

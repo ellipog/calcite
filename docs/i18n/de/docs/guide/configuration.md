@@ -13,6 +13,8 @@ Calcite liest die Vanilla-Datei wie Vanilla selbst als UTF-8 ein. Ist sie anders
 
 Beim Start schreibt der Server die Datei wie Vanilla zurück. Ein neuer Server erhält dadurch alle Vanilla-Einstellungen mit ihren Standardwerten. Die einzige Ausnahme ist `white-list`. Bei Vanilla steht sie auf `true`, bei Calcite auf `false` ([Grund dafür](../../../../../rig/differences/properties-whitelist-default.md)). Schlüssel, die Vanilla nicht ausliest, bleiben unverändert.
 
+Der [Generator für server.properties](https://calcitemc.com/de/server-properties-generator) erstellt die Datei für einen neuen Server, der [MOTD-Editor](https://calcitemc.com/de/minecraft-motd-editor) die Zeile `motd` und das Icon.
+
 Die folgende Tabelle erklärt die einzelnen Einstellungen.
 
 | Einstellung | Wirkung |
@@ -291,6 +293,7 @@ Ein Plugin, das aus einem Java-Plugin für Paper entstanden ist, hat `follows = 
 | Was `/time` und Schlafen in einer Welt ändern, der ein Plugin eine eigene Zeit gegeben hat | Die Zeit dieser Welt und die, die sich alle anderen Welten teilen | Nur die Zeit dieser Welt |
 | Auf einem Spieler reiten | Das kann nichts | Ein Plugin kann einen Spieler oder eine Entität darauf setzen |
 | Ein Monster, das ein solches Plugin im friedlichen Modus spawnt | Es lässt sich nicht spawnen | Es wird gespawnt und ist einen Tick später weg |
+| Wo ein Spieler landet, wenn er absteigt | Plugins erfahren nichts davon | Plugins erfahren davon als Teleport und können ihn ablehnen oder einen anderen Ort wählen |
 
 Alles andere bleibt wie im Spiel, und auf einem Server ohne ein solches Plugin auch das hier. Soll auch das mit einem solchen Plugin wie im Spiel bleiben, setze `follow-paper=false` in `calcite.properties`. Standard ist `true`. Ein konvertiertes Plugin, das sich auf etwas davon verlässt, kann dann anders funktionieren als auf Paper.
 

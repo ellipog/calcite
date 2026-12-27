@@ -81,7 +81,7 @@ Die Konstanten `REGISTRY_*` bezeichnen die einzelnen Registries. Für die Aufruf
 | --- | --- | --- |
 | `id_resolve` | Ein Handle für eine ID mit Namensraum in einer Registry, etwa `minecraft:stone`. | `not_found` |
 | `id_name` | Die zum Handle gehörende ID mit Namensraum. | `bad_handle` |
-| `id_in_tag` | Ob ein Eintrag laut den aktuellen Datenpaketen zu einem Tag gehört. | |
+| `id_in_tag` | Ob ein Eintrag laut den aktuellen Datenpaketen zu einem Tag gehört. Ein [`"feature"`-Callback](worldgen.md#feature-types) prüft nur Blöcke, und zwar anhand der Momentaufnahme der Registry am Platzierungsort. Fehlt das Tag dort, lautet das Ergebnis `0`. | `bad_handle` bei einem ungültigen Eintrag und `wrong_phase` während des Ladens. In einem `"feature"`-Callback `unsupported` für alles außer Blöcken. Sonst `unsupported` für `loot_table` und `dimension`, `bad_argument` bei einer ungültigen Tag-ID und `not_found` bei einem unbekannten Tag. |
 | `entity_type_flags` | Ob sich Entitäten eines Typs erzeugen lassen, ob sie Feuer aushalten, fern von Spielern spawnen und in einer friedlichen Welt sein können. | `not_found` |
 | `registry_names` | Die IDs in einer beliebigen Registry oder die ihrer Tags. | `not_found` |
 | `registry_read` | Was die Datei eines Datenpakets über einen Eintrag sagt, etwa eine Verzauberung, als NBT. Enthalten sind die eigenen Einträge der Datenpakete und die von Minecraft. | `not_found`. `unsupported` für das, was das Spiel im Code definiert, etwa Gegenstände. |

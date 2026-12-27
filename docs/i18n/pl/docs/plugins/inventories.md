@@ -39,6 +39,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Wtyczka prosi o uprawnienia `events` i `world_write` w pliku `plugin.toml`. Serwer przyznaje je na żądanie.
 
+Funkcja obsługi danych niestandardowych w fazie gry może za pomocą `crafting_transfer` umieścić pełne zestawy składników na otwartym stole rzemieślniczym gracza. Serwer używa stosów, które gracz już ma, zmienia ekwipunek i siatkę jednocześnie i może poinformować, czy wykonał przeniesienie.
+
 ## Ekwipunek gracza {#player-inventories}
 
 Ekwipunek gracza ma 41 slotów. Sloty od 0 do 8 tworzą pasek szybkiego dostępu, a od 9 do 35 mieszczą resztę przedmiotów. Sloty od 36 do 39 są przeznaczone kolejno na buty, nogawice, napierśnik i hełm. Slot 40 odpowiada drugiej ręce. Uchwyt zwracany przez `player_inventory` jest ważny do końca bieżącego wywołania. Serwer umieszcza zmiany w kolejce. Po zakończeniu obsługi zdarzenia wprowadza je w kolejności zgłoszeń. Kolejne odczyty w tym samym wywołaniu już je uwzględniają.

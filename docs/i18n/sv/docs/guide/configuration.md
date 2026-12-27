@@ -13,6 +13,8 @@ Vanillas fil, läst som vanilla läser den: UTF-8, eller ISO-8859-1 om den inte 
 
 När servern startar skriver den tillbaka filen som vanilla gör, så en ny server får en fil med alla inställningar som vanilla har, med vanillas standardvärden. Det enda undantaget är `white-list`, som är `true` i vanillas och `false` i Calcites ([varför](../../../../../rig/differences/properties-whitelist-default.md)). Nycklar som vanilla inte läser behålls som de är.
 
+[Generatorn för server.properties](https://calcitemc.com/sv/server-properties-generator) gör filen till en ny server, och [MOTD-redigeraren](https://calcitemc.com/sv/minecraft-motd-editor) gör raden `motd` och ikonen.
+
 Vad varje inställning gör:
 
 | Inställning | Vad den gör |
@@ -291,6 +293,7 @@ En plugin som gjorts av en Java-plugin för Paper har `follows = "paper"` i sin 
 | Vad `/time` och sömn ändrar i en värld som ett plugin har gett en egen tid | Tiden i den världen och den som alla andra världar delar | Bara tiden i den världen |
 | Rida på en spelare | Inget kan det | En plugin kan låta en spelare eller en entitet göra det |
 | Ett monster som ett sådant plugin skapar på svårighetsgraden Fridfull | Det kan inte skapas | Det skapas och är borta en tick senare |
+| Var en spelare hamnar när de kliver av det de rider på | Plugins får inte veta det | Plugins får veta det som en teleportering och kan neka den eller välja en annan plats |
 
 Allt annat är som i spelet, och på en server utan en sådan plugin är det här det också. Sätt `follow-paper=false` i `calcite.properties` för att behålla även det här som i spelet. Standard är `true`. En konverterad plugin som räknar med något av det kan då bete sig annorlunda än på Paper.
 

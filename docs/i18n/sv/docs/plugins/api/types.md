@@ -266,6 +266,7 @@ Vad `resource_pack_publish` gör paketet av.
 | `folder` | 1 | En mapp under `plugins/<id>/files/`, som Calcite zippar. Namn som börjar med en punkt utelämnas. |
 | `zip` | 2 | En färdig zips byte, som serveras precis som de är. |
 | `entries` | 3 | Filer som Calcite zippar: en namnlös NBT-compound från varje sökväg i paketet, till exempel `assets/minecraft/lang/en_us.json`, till dess innehåll som en bytearray. |
+| `bundle` | 4 | En färdig zip i pluginens egen `assets/`-mapp, som serveras precis som den är: i dess `.calcite`-fil, eller i mappen för en plugin som servern bygger. En server före 1.35 svarar `bad_argument`. |
 
 ### SocketKind
 
@@ -566,6 +567,7 @@ Varför en spelare teleporteras utanför återuppståndelse.
 | `portal` | 2 | Resa genom en portal. |
 | `ender_pearl` | 3 | En enderpärla som landar. |
 | `chorus_fruit` | 4 | Äter en chorusfrukt. |
+| `dismount` | 5 | Kliver av det de red på, dit de då hamnar. Skickas bara medan ett plugin med `follows = "paper"` körs. |
 
 ### Adoption
 

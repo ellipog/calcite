@@ -266,6 +266,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `folder` | 1 | `plugins/<id>/files/` 内のフォルダー。Calcite が zip にまとめます。ドットで始まる名前は含めません。 |
 | `zip` | 2 | 完成した zip のバイト列。そのまま配信します。 |
 | `entries` | 3 | Calcite が zip にまとめるファイル。`assets/minecraft/lang/en_us.json` のようなパック内のパスから、内容のバイト配列への名前なし NBT 複合タグです。 |
+| `bundle` | 4 | プラグイン自身の `assets/` フォルダーにある完成した zip。`.calcite` ファイルの中、またはサーバーがビルドするプラグインのフォルダーから、そのまま配信します。1.35 より前のサーバーは `bad_argument` を返します。 |
 
 ### SocketKind
 
@@ -566,6 +567,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `portal` | 2 | ポータルを通る移動。 |
 | `ender_pearl` | 3 | エンダーパールの着地。 |
 | `chorus_fruit` | 4 | コーラスフルーツを食べる。 |
+| `dismount` | 5 | 乗っていたものから降りて、降りた場所へ移る。`follows = "paper"` のプラグインが動いている間だけ送られる。 |
 
 ### Adoption
 

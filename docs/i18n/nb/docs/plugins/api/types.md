@@ -266,6 +266,7 @@ Hva `resource_pack_publish` lager pakken av.
 | `folder` | 1 | En mappe under `plugins/<id>/files/`, som Calcite zipper. Navn som starter med punktum, tas ikke med. |
 | `zip` | 2 | Bytene til en ferdig zip, som serveres akkurat som de er. |
 | `entries` | 3 | Filer Calcite zipper: en NBT-compound uten navn fra hver sti i pakken, som `assets/minecraft/lang/en_us.json`, til innholdet som en bytetabell. |
+| `bundle` | 4 | En ferdig zip i pluginens egen `assets/`-mappe, som serveres akkurat som den er: i `.calcite`-filen, eller i mappen til en plugin serveren bygger. En server før 1.35 svarer `bad_argument`. |
 
 ### SocketKind
 
@@ -566,6 +567,7 @@ Hvorfor spilleren teleporteres utenom respawn.
 | `portal` | 2 | Reise gjennom en portal. |
 | `ender_pearl` | 3 | En enderperle landet. |
 | `chorus_fruit` | 4 | Spilleren spiste en chorusfrukt. |
+| `dismount` | 5 | Spilleren gikk av det de red på, dit de da havner. Sendes bare mens en plugin med `follows = "paper"` kjører. |
 
 ### Adoption
 

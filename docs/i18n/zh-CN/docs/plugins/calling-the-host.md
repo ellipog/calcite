@@ -81,7 +81,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `id_resolve` | 注册表中某个命名空间 ID（如 `minecraft:stone`）的句柄。 | `not_found` |
 | `id_name` | 句柄对应的命名空间 ID。 | `bad_handle` |
-| `id_in_tag` | 某个条目是否属于某个标签（以数据包当前的定义为准）。 | |
+| `id_in_tag` | 某个条目是否属于某个标签（以数据包当前的定义为准）。在 [`"feature"` 回调](worldgen.md#feature-types)中，仅使用放置位置的注册表快照查询方块。标签不存在时返回 `0`。 | 条目无效时返回 `bad_handle`，加载期间返回 `wrong_phase`。回调中查询非方块条目会返回 `unsupported`。在回调之外，`loot_table` 和 `dimension` 返回 `unsupported`，标签 ID 无效时返回 `bad_argument`，标签不存在时返回 `not_found`。 |
 | `entity_type_flags` | 某个类型的实体能否用 `/summon` 生成、是否免疫火焰、能否在远离玩家处生成，以及能否存在于和平难度的世界中。 | `not_found` |
 | `registry_names` | 任意注册表中的 ID，或其标签的 ID。 | `not_found` |
 | `registry_read` | 数据包文件对某个条目（如附魔）的定义，以 NBT 表示。既有数据包自己的条目，也有 Minecraft 的条目。 | `not_found`。对游戏在代码中定义的内容（如物品）为 `unsupported`。 |

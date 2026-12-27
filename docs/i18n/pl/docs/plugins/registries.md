@@ -269,6 +269,12 @@ Klucz `"calcite:item"` w `custom_data` jest zastrzeżony dla serwera. Funkcja `r
 
 Wywołanie `recipe_register(name, definition)` dodaje recepturę podczas ładowania wtyczki. Argument `definition` to tekst JSON w formacie receptury z paczki danych, z pełnym identyfikatorem w polu `type`. Wywołanie wymaga uprawnienia `registries`.
 
+Wtyczka, która synchronizuje receptury z klientami z modami, może wywołać `recipe_stream`, gdy tabela receptur jest gotowa. Przekaż ID serializatorów, które ogłosił klient. Funkcja koduje aktywne receptury, w tym zgodne deklaracje wtyczek, sieciowymi kodekami vanilli. To wtyczka decyduje, kiedy i jakim kanałem wysłać bajty. Do danych z wpisami receptur vanilli użyj `recipe_holders_stream`.
+
+Własną recepturę z przykładem `calcite:example` zarejestruj przez `recipe_register` po zarejestrowaniu serializatora wytwarzania. Z receptur z paczek danych, które używają własnego serializatora, zostaje tylko typ, dlatego ich przykłady podaj przez to API.
+
+Receptury z własnym serializatorem wytwarzania mogą zawierać w JSON konkretny przykład: `"calcite:example": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}`. Zewnętrzne pole `type` nadal wskazuje serializator wtyczki, zarejestrowany z `crafting: 1b`. Serwer nadal dopasowuje recepturę przez instancję live wtyczki. Podczas synchronizacji sprawdza przykład i wysyła go pod pierwotnym ID receptury, używając standardowego serializatora z określonym układem składników lub bez niego. To autor musi zadbać, aby przykład odpowiadał temu, co wtyczka faktycznie wytwarza. Brakujące i nieprawidłowe przykłady są pomijane, podobnie jak składniki z warunkami dotyczącymi komponentów, których standardowy kodek klienta nie potrafi zapisać. Receptury z `player_only` są uwzględniane, bo gracze mogą je wytwarzać.
+
 ```calx
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{plugin}

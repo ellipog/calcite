@@ -156,7 +156,7 @@ Says at which of the six levels of `EventLevel` the plugin hears a built-in even
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.35 | region, global, net, server, live | `events` | `core` | version-resilient |
+| 657 | 1.37 | region, global, net, server, live | `events` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

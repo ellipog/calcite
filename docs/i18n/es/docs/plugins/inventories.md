@@ -39,6 +39,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 El plugin solicita `events` y `world_write` en `plugin.toml`, que se conceden al solicitarlas.
 
+Un manejador de cargas en juego puede usar `crafting_transfer` para colocar conjuntos completos en la mesa de trabajo abierta. El servidor usa los objetos del jugador, actualiza el inventario y la cuadrícula juntos y puede informar si se aplicó el traslado.
+
 ## Inventarios de jugadores {#player-inventories}
 
 El inventario de un jugador tiene 41 ranuras: de 0 a 8 la barra rápida, de 9 a 35 el resto, de 36 a 39 los pies, las piernas, el pecho y la cabeza, y 40 la mano secundaria. El handle de `player_inventory` sirve durante el resto de la llamada. Las escrituras se ponen en cola y se aplican en orden cuando el manejador termina, y las lecturas posteriores en la misma llamada ya las ven.

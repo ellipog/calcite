@@ -64,6 +64,8 @@ En förgenererad chunk är den chunk som en spelare som gick dit skulle ha gener
 
 På vår testdator, med 32 trådar, förgenereras Övervärlden i en ny värld med ungefär 2 000 chunkar per sekund: en radie på 2 000 block, 62 500 chunkar, tar 31 sekunder, och servern använder högst 764 MB. Det går lika snabbt som Calcite genererar chunkar, så det går snabbare med fler kärnor. `chunk-workers` i calcite.properties anger hur många trådar som genererar chunkar.
 
+[Kalkylatorn för förgenerering](https://calcitemc.com/sv/pregeneration-calculator) visar antal chunkar, tid och diskutrymme för en radie eller världsgräns.
+
 ## Med ett grafikkort {#with-a-graphics-card}
 
 Ett grafikkort kan räkna ut det mesta av terrängen i varje ny chunk: stenen, grottorna och vattnet och lavan i dem. Processorn sköter fortfarande biomer, markytan, malm, strukturer, växter och ljus. Med servern på fyra kärnor av en Core i9-13900K tog ett RTX 4090 över 5 till 10 % av processorns arbete med att förgenerera Övervärlden. Det tar över mer där terrängen är en större del av arbetet. Den lilla grafikdelen som är inbyggd i en processor kan vara för långsam för att hjälpa.
