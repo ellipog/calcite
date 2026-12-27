@@ -2,7 +2,7 @@
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.board_parts
-import jrt.classes.{ABSTRACT_CONTAINER_MENU, CLIENTBOUND_PLAYER_CHAT_PACKET, CLIENTBOUND_SET_PLAYER_TEAM_PACKET, ENTITY_TYPE, FIXED_SET, JAVA_PLUGIN, MINECRAFT_COLLISION_RULE, MINECRAFT_SCOREBOARD, MINECRAFT_TEAM, MINECRAFT_TEAM_VISIBILITY, TEAM_ACTION}
+import jrt.classes.{ABSTRACT_CONTAINER_MENU, CLIENTBOUND_PLAYER_CHAT_PACKET, CLIENTBOUND_SET_PLAYER_TEAM_PACKET, ENTITY_TYPE, JAVA_PLUGIN, MINECRAFT_COLLISION_RULE, MINECRAFT_DISPLAY_SLOT, MINECRAFT_FIXED_FORMAT, MINECRAFT_RENDER_TYPE, MINECRAFT_SCOREBOARD, MINECRAFT_TEAM, MINECRAFT_TEAM_VISIBILITY, OBJECT_ARRAY, TEAM_ACTION, TEAM_COLOR}
 import jrt.component.{each}
 import jrt.enums_bukkit.{constant_at, constant_name, known}
 import jrt.inventories
@@ -12,12 +12,13 @@ import jrt.minecraft_chat as chat
 import jrt.minecraft_handles.{get_handle}
 import jrt.minecraft_ids.{id_in}
 import jrt.minecraft_menus as mc_menus
+import jrt.minecraft_objectives as objectives
 import jrt.minecraft_packets.{Body, body_in, bytes_of, packet_from}
 import jrt.minecraft_registries as registries
 import jrt.minecraft_server.{the_server}
 import jrt.minecraft_teams as teams
 import jrt.minecraft_text as texts
-import jrt.optionals.{or_else}
+import jrt.optionals.{empty, of_nullable, or_else}
 import jrt.players.{player_ref}
 import jrt.plugins
 import jrt.scoreboards
@@ -39,6 +40,9 @@ fn main() {
         ("a_team_of_a_plugin", a_team_of_a_plugin),
         ("the_servers_scoreboard", the_servers_scoreboard),
         ("a_board_of_a_plugin", a_board_of_a_plugin),
+        ("a_team_on_no_board", a_team_on_no_board),
+        ("the_servers_objectives", the_servers_objectives),
+        ("what_an_objective_counts", what_an_objective_counts),
         ("what_a_team_packet_says", what_a_team_packet_says),
         ("a_message_of_a_player", a_message_of_a_player),
         ("the_menu_of_a_view", the_menu_of_a_view),
@@ -156,13 +160,155 @@ fn a_team_of_a_plugin(faults: mut List<String>) {
     let again = teams.add_or_change(mut vm, team, true)!
     want(mut faults, sent(mut vm, again).ends_with("030103416e6e"), "with its members: {sent(mut vm, again)}")
 
-    // It isn't on the server's scoreboard, which says so instead of taking someone into it.
-    match boards.join_team(mut vm, board, bo, team) {
-        ok(_) => faults.push("someone joins a team that's on no board"),
+    // And its color.
+    let red = known(mut vm, TEAM_COLOR, "RED")
+    let some_red = of_nullable(mut vm, red)
+    teams.set_color(mut vm, team, some_red)!
+    let colored = teams.add_or_change(mut vm, team, false)!
+    want(mut faults, sent(mut vm, colored) == "112 02616202{SHOWN}0800000800000103010c03", "colored: {sent(mut vm, colored)}")
+    want(mut faults, color(mut vm, team) == "RED", "its color is {color(mut vm, team)}")
+}
+
+fn color(vm: mut Vm, team: Ref) -> String {
+    let found = teams.color_of(mut vm, team)!
+    return named(vm, or_else(vm, found, NULL)!)
+}
+
+/// Someone can be put into a team that a plugin made with `new PlayerTeam`, which no board has. Clients hear of it.
+fn a_team_on_no_board(faults: mut List<String>) {
+    let (made_vm, player) = server()
+    var vm = made_vm
+    let of_server = the_server(mut vm)
+    let board = boards.server_board(mut vm, of_server)!
+    let team = new_team(mut vm, "ab")
+    let (ann, blue_name) = (vm.new_text("Ann"), vm.new_text("blue"))
+    let blue = boards.add_team(mut vm, board, blue_name)!
+    _ = boards.join_team(mut vm, board, ann, blue)!
+    want(mut faults, boards.join_team(mut vm, board, ann, team)! and listed(mut vm, team) == "Ann" and listed(mut vm, blue) == "", "she leaves the one for the other")
+    let handle = get_handle(mut vm, player)!
+    want(mut faults, boards.team_with(mut vm, board, ann)! == team and boards.team_of_entity(mut vm, handle)! == team, "it's her team")
+    let ab = vm_text(mut vm, "ab")
+    want(mut faults, boards.team_named(mut vm, board, ab)! == NULL, "the board has it by its name")
+    want(mut faults, team_packets(vm) == ["026162030103416e6e"], "clients hear who joins: {team_packets(vm)}")
+    vm.host.packets.sent.clear()
+    want(mut faults, boards.leave_any(mut vm, board, ann)! and listed(mut vm, team) == "" and boards.team_with(mut vm, board, ann)! == NULL, "she leaves")
+    want(mut faults, team_packets(vm) == ["026162040103416e6e"], "clients hear who leaves: {team_packets(vm)}")
+    match boards.leave_team(mut vm, board, ann, team) {
+        ok => faults.push("she leaves it twice"),
         err(e) => {
             let said_why = why(mut vm, e)
-            want(mut faults, said_why.starts_with("java.lang.UnsupportedOperationException: the team ab isn't on"), said_why)
+            want(mut faults, said_why.starts_with("java.lang.IllegalStateException"), said_why)
         },
+    }
+    // One of the board's takes her back.
+    _ = boards.join_team(mut vm, board, ann, team)!
+    _ = boards.join_team(mut vm, board, ann, blue)!
+    want(mut faults, listed(mut vm, team) == "" and boards.team_with(mut vm, board, ann)! == blue, "she's back")
+    _ = boards.join_team(mut vm, board, ann, team)!
+    vm.host.packets.sent.clear()
+    boards.remove_team(mut vm, board, team)!
+    want(mut faults, boards.team_with(mut vm, board, ann)! == NULL and team_packets(vm) == ["02616201"], "it's gone: {team_packets(vm)}")
+}
+
+fn team_packets(vm: Vm) -> List<String> {
+    return vm.host.packets.sent.filter(|p| p.1 == 112).map(|p| hex(p.2.copy()))
+}
+
+fn vm_text(vm: mut Vm, words: str) -> Ref {
+    return vm.new_text(String(words))
+}
+
+/// Making objectives, showing them and removing them, and scores of a holder that's a class of a plugin's own.
+fn the_servers_objectives(faults: mut List<String>) {
+    let (made_vm, _) = server()
+    var vm = made_vm
+    vm.hooks.holder_name = own_name
+    let of_server = the_server(mut vm)
+    let board = boards.server_board(mut vm, of_server)!
+    let main_one = scoreboards.main_board(mut vm, NULL)
+    want(mut faults, boards.board_handle(mut vm, main_one)! == board, "Bukkit's main one has another")
+    let (name, words, bo) = (vm_text(mut vm, "coins"), vm_text(mut vm, "Coins"), vm_text(mut vm, "Bo"))
+    let title = texts.literal(mut vm, words)!
+    let dummy = objectives.criteria_constant(mut vm, "dummy")
+    let hearts = known(mut vm, MINECRAFT_RENDER_TYPE, "HEARTS")
+    let blank = objectives.blank_format(mut vm)
+    let coins = objectives.add_objective(mut vm, board, name, dummy, title, hearts, true, blank)!
+    want(mut faults, boards.objective_named(mut vm, board, name)! == coins and objectives.objective_board(vm, coins)! == board, "it's one object")
+    let shown = boards.objective_shown(mut vm, coins)!
+    let kind = objectives.render_type(mut vm, coins)!
+    want(mut faults, said(mut vm, shown) == "Coins" and kind == hearts and objectives.updates_itself(mut vm, coins)!, "how it looks")
+    want(mut faults, objectives.criteria_of(mut vm, coins)! == dummy and objectives.number_format(mut vm, coins)! == blank, "what it counts, and as what")
+    match objectives.add_objective(mut vm, board, name, dummy, title, hearts, true, NULL) {
+        ok(_) => faults.push("a second one by that name"),
+        err(e) => {
+            let said_why = why(mut vm, e)
+            want(mut faults, said_why.starts_with("java.lang.IllegalArgumentException: An objective with the name 'coins'"), said_why)
+        },
+    }
+    let fixed = vm.new_object(MINECRAFT_FIXED_FORMAT)
+    objectives.init_fixed(mut vm, fixed, title)
+    objectives.set_number_format(mut vm, coins, fixed)!
+    let format = objectives.number_format(mut vm, coins)!
+    let fixed_as = objectives.fixed_text(vm, format)!
+    want(mut faults, said(mut vm, fixed_as) == "Coins", "a fixed text for the numbers")
+
+    // Where it's shown: in more than one place at once.
+    let sidebar = known(mut vm, MINECRAFT_DISPLAY_SLOT, "SIDEBAR")
+    let red_name = vm_text(mut vm, "red")
+    let red = teams.color_named(mut vm, red_name)!
+    let of_red = teams.color_slot(mut vm, red)!
+    want(mut faults, named(vm, of_red) == "TEAM_RED" and objectives.slot_number(vm, of_red)! == 15, "the sidebar of the red ones")
+    objectives.show_in(mut vm, board, sidebar, coins)!
+    objectives.show_in(mut vm, board, of_red, coins)!
+    want(mut faults, objectives.shown_in(mut vm, board, sidebar)! == coins and objectives.shown_in(mut vm, board, of_red)! == coins, "it's in both")
+    objectives.show_in(mut vm, board, sidebar, NULL)!
+    want(mut faults, objectives.shown_in(mut vm, board, sidebar)! == NULL and objectives.shown_in(mut vm, board, of_red)! == coins, "it's in one")
+    let done = vm.host.done.join("\n")
+    for part in ["op:objective,name:coins,criteria:dummy", "\{op:display,slot:sidebar,objective:coins\}", "slot:sidebar.team.red,objective:coins", "\{op:display,slot:sidebar,objective:"] {
+        want(mut faults, done.contains(part), "the server isn't told of {part}: {done}")
+    }
+
+    // The holder is an array here, for an object of a class of the plugin's.
+    let holder = vm.new_array_of(OBJECT_ARRAY, [bo])
+    let score = boards.score_of(mut vm, board, holder, coins)!
+    boards.set_value(mut vm, score, 5)!
+    let by_name = boards.named_holder(mut vm, bo)
+    let read = boards.score_info(mut vm, board, by_name, coins)!
+    want(mut faults, read != NULL and boards.value_of(mut vm, read)! == 5, "his score")
+    objectives.reset_one(mut vm, board, holder, coins)!
+    want(mut faults, boards.score_info(mut vm, board, by_name, coins)! == NULL, "his score is away")
+
+    let names = objectives.names_of_objectives(mut vm, board)!
+    let all = objectives.all_objectives(mut vm, board)!
+    want(mut faults, vm.items(names)!.map(|x| text(vm, x)).join(",") == "coins" and vm.items(all)! == [coins], "all there are")
+    objectives.remove_objective(mut vm, board, coins)!
+    objectives.remove_objective(mut vm, board, coins)!
+    want(mut faults, boards.objective_named(mut vm, board, name)! == NULL and objectives.shown_in(mut vm, board, of_red)! == NULL, "it's gone")
+    let removed = vm.host.done.filter(|l| l.contains("op:remove_objective")).len()
+    want(mut faults, removed == 1, "the server is told {removed} times that it's gone")
+}
+
+fn own_name(vm: mut Vm, holder: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try vm.load_r(holder, 0))
+    return vm.new_text(name)
+}
+
+fn what_an_objective_counts(faults: mut List<String>) {
+    let (made_vm, _) = server()
+    var vm = made_vm
+    vm.host.bags.tell("block", "minecraft:stone", "\{\}")
+    for (name, is_there) in [("dummy", true), ("health", true), ("teamkill.red", true), ("teamkill.pink", false), ("minecraft.mined:minecraft.stone", true), ("minecraft.mined:minecraft.gone", false), ("minecraft.custom:minecraft.jump", true), ("minecraft.custom:minecraft.mine_block", false), ("nothing", false), ("Dummy", false)] {
+        let word = vm.new_text(String(name))
+        let found = objectives.criteria_named(mut vm, word)!
+        let one = or_else(vm, found, NULL)!
+        want(mut faults, (one != NULL) == is_there, "{name} is there: {one != NULL}")
+        if one != NULL {
+            let called = objectives.criteria_name(vm, one)!
+            want(mut faults, text(vm, called) == name, "{name} is called {text(vm, called)}")
+            want(mut faults, objectives.is_read_only(vm, one)! == (name == "health"), "whether {name} is only to be read")
+            let kind = objectives.default_render_type(mut vm, one)!
+            want(mut faults, named(vm, kind) == (if name == "health" { "HEARTS" } else { "INTEGER" }), "{name} shows as {named(vm, kind)}")
+        }
     }
 }
 
@@ -193,10 +339,27 @@ fn the_servers_scoreboard(faults: mut List<String>) {
     let packet = teams.add_or_change(mut vm, red, true)!
     want(mut faults, sent(mut vm, packet).ends_with("0100010c020103416e6e"), "told of: {sent(mut vm, packet)}")
 
-    // Its members are the board's to change, not the list's.
-    let members = teams.members(mut vm, red)!
-    want(mut faults, vm.class_of(members)! == FIXED_SET, "a list of members that takes another and tells nobody")
+    want(mut faults, color(mut vm, red) == "RED", "its color is {color(mut vm, red)}")
     want(mut faults, vm.host.done.len() == 0, "reading changes nothing: {vm.host.done.join("; ")}")
+
+    // Its members are the board's: who's added to them joins the team, and who's taken out leaves it.
+    let members = teams.members(mut vm, red)!
+    want(mut faults, teams.add_member(mut vm, members, bo)! and not teams.add_member(mut vm, members, bo)!, "he joins once")
+    want(mut faults, teams.count(mut vm, members)! == 2 and boards.team_with(mut vm, board, bo)! == red, "he's in it")
+    let each_one = teams.each_member(mut vm, members)!
+    while teams.has_next_member(mut vm, each_one)! {
+        let next = teams.next_member(mut vm, each_one)!
+        if text(vm, next) == "Bo" {
+            teams.drop_last_member(mut vm, each_one)!
+        }
+    }
+    want(mut faults, not teams.has_member(mut vm, members, bo)! and not teams.drop_member(mut vm, members, bo)!, "he leaves")
+    let heard = vm.host.done.join("\n")
+    want(mut faults, vm.host.done.len() == 2 and heard.contains("\{op:join,holder:Bo,name:red\}") and heard.contains("\{op:leave,holder:Bo\}"), "the server hears: {heard}")
+    let nothing = empty(mut vm)
+    teams.set_color(mut vm, red, nothing)!
+    want(mut faults, color(mut vm, red) == "null" and vm.host.done.any(|l| l.contains("color:-1")), "no color: {vm.host.done.join("; ")}")
+    vm.host.done.clear()
 
     let blue = boards.add_team(mut vm, board, blue_name)!
     want(mut faults, boards.add_team(mut vm, board, blue_name)! == blue and boards.team_named(mut vm, board, blue_name)! == blue, "a new team is one team")

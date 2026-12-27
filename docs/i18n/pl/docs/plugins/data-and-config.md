@@ -136,6 +136,8 @@ Jeśli piszesz wtyczkę dla Calcite, lepiej skorzystaj z opisanych wyżej rekord
 
 Nazwa musi być zapisana tak samo jak nazwa katalogu i mieć od 1 do 64 znaków. Dozwolone są litery, cyfry oraz znaki `_`, `-` i `.`. Serwer nie wczyta wtyczki, jeśli wskazany katalog należy do innej wtyczki lub zawiera kod źródłowy którejś z wtyczek. Przy tym porównaniu wielkość liter nie ma znaczenia. Jeśli dwie wtyczki wskazują ten sam katalog, serwer nie wczyta żadnej z nich. Usuń jedną albo dodaj dla niej `data_folder` do listy `deny` w pliku `plugins/capabilities.toml`. Przy ustawieniu `require-trusted-plugins=true` operator musi przyznać wtyczce to uprawnienie lub oznaczyć ją jako zaufaną.
 
+`data_folder` może też być listą, np. `["Vault", "Shop"]`, dla wtyczki, która była kilkoma wtyczkami Javy. Każdej nazwy dotyczą te same zasady, a ścieżka zaczyna się wtedy od nazwy swojego folderu: `Vault/config.yml`. `data_folder_rename` może przenieść plik z jednego folderu do drugiego. Wiersz dziennika zaczynający się od `[Vault] ` pokazuje tę nazwę zamiast identyfikatora wtyczki, a polecenie może mieć przed sobą nazwę folderu: zobacz [polecenia](commands-and-permissions.md).
+
 | Wywołanie | Działanie |
 | --- | --- |
 | `data_folder_read(path)` | Odczytuje cały plik o rozmiarze do 16 MiB. |
@@ -146,21 +148,42 @@ Nazwa musi być zapisana tak samo jak nazwa katalogu i mieć od 1 do 64 znaków.
 | `data_folder_make(path)` | Tworzy katalog wraz z brakującymi katalogami nadrzędnymi. Zwraca 1, jeśli katalog powstał, lub 0, jeśli już istniał. |
 | `data_folder_remove(path)` | Usuwa plik lub pusty katalog. |
 | `data_folder_rename(from, to)` | Przenosi plik lub katalog. Przenoszony plik zastępuje istniejący plik docelowy. |
+| `data_folder_space(path)` | Wartość `DataFolderSpace`: rozmiar dysku, ilość wolnego miejsca i to, ile może zapełnić serwer. |
+| `data_folder_set_modified(path, modified)` | Ustawia czas ostatniej zmiany pliku lub folderu, w milisekundach od 1970 roku. |
 
-Funkcje te działają w regionie, w instancji globalnej i w kontekście `NetCtx`. Ścieżkę podajesz względem katalogu danych. Nazwy oddzielasz znakiem `/`. Cała ścieżka może mieć do 512 bajtów. Pusta ścieżka oznacza sam katalog danych w operacjach `stat`, `list` i `make`. Operacje `write`, `append` i `rename` nie tworzą katalogu docelowego pliku. Jeśli wywołanie się nie powiedzie, przyczynę znajdziesz w `last_error`, np. `plugins/SetHome/homes.yml: not found`.
+Funkcje te działają w regionie, w instancji globalnej i w kontekście `NetCtx`. Ścieżkę podajesz względem katalogu danych. Nazwy oddzielasz znakiem `/`. Cała ścieżka może mieć do 512 bajtów. Pusta ścieżka oznacza sam katalog danych w operacjach `stat`, `list`, `make` i `space`. Operacje `write`, `append` i `rename` nie tworzą katalogu docelowego pliku. Jeśli wywołanie się nie powiedzie, przyczynę znajdziesz w `last_error`, np. `plugins/SetHome/homes.yml: not found`.
 
 | Stan | Przyczyna |
 | --- | --- |
 | `not_found` | Brakuje pliku lub jednego z katalogów na ścieżce do niego. |
 | `denied` | Ścieżka wychodzi poza katalog danych lub prowadzi przez dowiązanie, system odmawia dostępu, plik jest tylko do odczytu lub ścieżka wskazuje na plik `plugin.toml` w głównym katalogu danych wtyczki. |
 | `io_error` | Inny błąd, np. brak miejsca na dysku, katalog zamiast pliku, niepusty katalog lub plik większy niż 16 MiB. |
-| `budget_exceeded` | W tym ticku wtyczka wykonała już 4096 wywołań lub przesłała 64 MiB danych albo serwer czekał łącznie 15 sekund na pliki i [chunki](calling-the-host.md) wszystkich wtyczek. Limit oczekiwania jest krótszy, jeśli ustawienie `crash-hang-seconds` lub `max-tick-time` odpowiada czasowi poniżej 25 sekund. W `on_load` i `on_unload` limity wynoszą 65 536 wywołań i 1 GiB. Przy uruchamianiu i zatrzymywaniu serwera nie ma limitu czasu. |
+| `budget_exceeded` | W tym ticku wtyczka wykonała już 4096 wywołań lub przesłała 64 MiB danych albo serwer czekał łącznie 15 sekund na pliki i [chunki](calling-the-host.md) wszystkich wtyczek. Limit oczekiwania jest krótszy, jeśli ustawienie `crash-hang-seconds` lub `max-tick-time` odpowiada czasowi poniżej 25 sekund. W `on_load` i `on_unload`, a dla wtyczki z [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow) w każdym ticku, limity wynoszą 65 536 wywołań i 1 GiB. Wczytywanie i wyładowywanie przy uruchamianiu i zatrzymywaniu serwera nie ma limitu czasu. |
+
+Od wersji 1.31 `world_folder_stat(path)` i `world_folder_list(path)` mówią to samo o folderze świata serwera, dla wtyczki, która szuka tam światów: `dimensions/minecraft/the_nether` to folder Netheru. Otwarty świat ma foldery `region`, `entities`, `poi` i `data`, zanim cokolwiek w nich zapisano. Wywołania podają nazwy, rozmiary i czasy, nigdy zawartość pliku, a poza `dimensions` tylko to, co leży bezpośrednio w folderze świata.
+
+Z uprawnieniem `world_files` wtyczka, np. tworząca kopie zapasowe, widzi cały folder świata i może go odczytywać: `world_file_open(path)` zwraca numer, `world_file_read(file, from, length, wait)` części pliku, a `world_file_close(file)` go zwalnia. Odczytywana jest kopia utworzona przez serwer, więc plik regionu jest kompletny niezależnie od tego, ile czasu zajmie to wtyczce i co zostanie w tym czasie zapisane ([D3000](../../../../decisions/D3000.md)). Dopóki kopii nie ma, odczyt zwraca `pending` lub z `wait` na nią czeka, co wstrzymuje tick. Każdy plik jest kompletny sam w sobie. Aby wszystkie pliki kopii zapasowej pochodziły z jednej chwili, użyj najpierw `save-off` i `save-all flush`, a potem `save-on`. Wtyczka ma otwartych najwyżej 16 plików. Kopie serwera zajmują razem najwyżej 1 GiB, z wyjątkiem jedynego otwartego pliku, i zawsze pozostawiają 1 GiB wolnego miejsca na dysku. Sekret świata dla `seed-protection`, `worldgen_secret.dat`, nie jest pokazywany: kto go ma, może obliczyć, gdzie są rudy. Przechowuj jego kopię samodzielnie razem z kopiami zapasowymi. Nagranie zachowuje liczbę odczytanych bajtów i ich sumę kontrolną, a nie zawartość, więc odtwarzanie, które dojdzie do odczytu, przestaje być od tego miejsca zgodne.
 
 Serwer czeka na zakończenie operacji dyskowych tak samo jak Paper, więc wolny dysk wydłuża tick. Czas oczekiwania nie wlicza się do [budżetów wtyczki](capabilities-and-budgets.md#what-a-budget-measures) i nie może spowodować błędu wywołania.
 
-Zapisane dane pozostają nawet wtedy, gdy wywołanie zakończy się później błędem. Podczas [wczytywania nowej wersji wtyczki](reloading.md) oraz w okresie próbnym nowego procesu przy restarcie bez rozłączania graczy serwer przechowuje zmiany w pamięci. Wtyczka widzi je już we własnych wywołaniach, ale na dysk trafiają dopiero po przejęciu pracy przez nową wersję lub nowy proces. Nagranie zawiera wyniki wszystkich wywołań, w tym zawartość plików. Podczas odtwarzania serwer nie odczytuje ani nie zapisuje plików.
+Zapisane dane pozostają nawet wtedy, gdy wywołanie zakończy się później błędem. Podczas [wczytywania nowej wersji wtyczki](reloading.md) oraz w okresie próbnym nowego procesu przy restarcie bez rozłączania graczy serwer przechowuje zmiany w pamięci. Wtyczka widzi je już we własnych wywołaniach, ale na dysk trafiają dopiero po przejęciu pracy przez nową wersję lub nowy proces. Nagranie zawiera wyniki wszystkich wywołań, w tym zawartość plików, z wyjątkiem plików świata. Podczas odtwarzania serwer nie odczytuje ani nie zapisuje plików.
 
 Jeśli nazwa katalogu jest taka sama jak identyfikator wtyczki, bez względu na wielkość liter, serwer nie wczytuje paczki danych z `plugins/<id>/data/`.
+
+Od wersji 1.21 to samo uprawnienie daje wtyczce bazy danych SQLite w jej folderze danych, np. `homes.db`, którą miała w Paper, przez [wywołania baz danych](api/database.md). Służą kodowi, który ma własny sterownik bazy danych: dla wtyczki napisanej dla Calcite lepsze jest [`async_sql`](async-io.md). Obowiązują je zasady ścieżek folderu oraz jego limity bajtów i czasu, ale nie wliczają się do jego wywołań. Instrukcja, która nadal trwa, gdy minie czas ticka, kończy się z `interrupted` z SQLite, a w `on_load` lub `on_unload` podczas uruchamiania lub zatrzymywania serwera ma 10 minut. Wywołanie z `later` wstrzymuje tick najwyżej na 5 ms, wspólnych dla wszystkich wtyczek, a potem trwa dalej poza nim. SQLite sam zapisuje plik, więc zmiany nowej wersji podczas wczytywania lub okresu próbnego nie pozostają w pamięci: są od razu w pliku, nawet jeśli ta wersja nie przejmie pracy. Bazy danych starej wersji zamykają się, gdy pracę przejmie nowa.
+
+| Wywołanie | Działanie |
+| --- | --- |
+| `database_open(path, flags)` | Otwiera plik lub, gdy ścieżka jest pusta, bazę danych w pamięci. |
+| `database_run(database, sql, later)` | Wykonuje wszystkie instrukcje w tekście, bez zwracania ich wierszy. |
+| `database_prepare(database, sql)` | Kompiluje instrukcję i podaje jej parametry i kolumny. |
+| `database_step(statement, start, values, most, later)` | Wykonuje instrukcję dalej i zwraca jej następne wiersze. |
+| `database_result(call, wait)` | Zwraca odpowiedź wywołania, które trwało dalej poza tickiem. |
+| `database_columns(statement)` | Podaje tabelę i typ każdej kolumny. |
+| `database_reset(statement, drop)` | Rozpoczyna instrukcję od nowa lub ją usuwa. |
+| `database_set(database, setting, value)` | Ustawia czas czekania na blokadę lub jeden z limitów SQLite albo zatrzymuje to, co trwa. |
+| `database_copy(database, name, path, restore)` | Kopiuje bazę danych do pliku lub plik do bazy danych. |
+| `database_close(database)` | Zamyka bazę danych. |
 
 Serwer przechowuje dane wtyczki oddzielnie od chunków świata. Wtyczka może też sama przechowywać chunki światów utworzonych za pomocą `world_create`. Więcej informacji znajdziesz w rozdziale o [tworzeniu światów](worlds-and-blocks.md#storage) i w [specyfikacji interfejsu dostawcy odpowiedzialnego za przechowywanie świata](../../../../plugins/STORAGE.md).
 

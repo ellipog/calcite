@@ -338,4 +338,37 @@ Der Server speichert jede Antwort und fragt nur bei einem anderen Handwerksfeld,
 
 Wie Blöcke und Entitäten ihren Zustand im Arbeitsspeicher halten und jeden Tick Aktionen ausführen, erfährst du unter [Live-Instanzen](live-instance.md).
 
+## Ein eigenes Datenpaket {#a-data-pack-of-its-own}
+
+Ein Plugin kann beim Laden auch ein Datenpaket erstellen, mit allem, was ein Datenpaket enthalten kann: Verzauberungen, Schadensarten, Tags, Rezepten, Beutetabellen und so weiter, in jedem Namensraum. Es wird nach den Paketen der Welt und dem `data`-Ordner des Plugins gelesen. `/datapack list` zeigt es als `plugin/<id>/made`. Es entsteht bei jedem Laden des Plugins neu und kann sich also nach dessen Einstellungen richten.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_file(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_file(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+In einem Tag bleibt, was andere Pakete haben, außer die Datei enthält `"replace": true`.
+
+| Aufruf | Funktion | Fehler |
+| --- | --- | --- |
+| `data_pack_file(path, contents)` | Legt eine Datei in das Paket oder ersetzt die für diesen Pfad angegebene. JSON muss gültiges JSON sein. Der Inhalt wird geprüft, wenn der Server seine Pakete liest. | `missing_capability` ohne `registries`. `denied` ohne `console` für Funktionen, Bauwerke, Weltgenerierung, Prüfungs-Spawner und die Tags von Funktionen, die Befehle ausführen können. `wrong_phase` nach dem Laden. `bad_argument` für einen in einem Paket unmöglichen Pfad, Text, der kein JSON ist, oder ein zu großes Paket, mit dem Grund in `last_error`. |
+| `data_pack_read(folder)` | Liefert die JSON-Dateien in einem Ordner wie `tags/item`, einschließlich der Ordner darin: ein NBT-Compound mit einer Liste für die ID jeder Datei, die sie so enthält, wie jedes Paket sie hat, das unterste zuerst. Dazu gehören die Pakete von Minecraft, die der Welt und die der vor diesem geladenen Plugins. | `missing_capability` ohne `registries`. `wrong_phase` nach dem Laden. `bad_argument` für einen in einem Paket unmöglichen Ordner. |
+
+Lässt sich das Paket beim Serverstart nicht lesen, protokolliert der Server den Grund, deaktiviert das Plugin und startet ohne es. Im laufenden Betrieb lässt sich das Plugin nur neu laden, wenn es dieselben Dateien liefert. Sonst ist ein Neustart nötig.
+
 Die vollständige Referenz findest du unter [Registries](api/registry.md).

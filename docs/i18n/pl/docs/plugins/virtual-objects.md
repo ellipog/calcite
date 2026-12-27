@@ -123,7 +123,7 @@ form.checkbox("gift", "Wrap it")
 
 ## Kamera i granica świata {#camera-and-border}
 
-Dla kamery podaj `world`, `pos` (trzy liczby typu Double) i opcjonalnie `rotation` (obrót w poziomie i w pionie, dwie liczby typu Float). Kamera musi się znajdować w świecie gracza, w jego zasięgu i w chunku, który klient już otrzymał. Dla granicy świata możesz podać `center` (dwie liczby typu Double), `size` (Double), `warning_blocks` i `warning_time` (nieujemne liczby całkowite, czas w sekundach). Pominięte pola przyjmują domyślne wartości z podstawowej wersji gry. Pierwszeństwo ma obiekt o najwyższym uchwycie. Po jego ukryciu serwer przywraca widok z kolejnego obiektu lub domyślny widok gry. Rzeczywista granica świata pozostaje bez zmian.
+Dla kamery podaj `world`, `pos` (trzy liczby typu Double) i opcjonalnie `rotation` (obrót w poziomie i w pionie, dwie liczby typu Float). Kamera musi się znajdować w świecie gracza, w jego zasięgu i w chunku, który klient już otrzymał. Dla granicy świata możesz podać `center` (dwie liczby typu Double), `size` (Double), `warning_blocks` i `warning_time` (nieujemne liczby całkowite, czas w tickach). Z `target` (Double) i `ticks` (nieujemna liczba całkowita) przesuwa się w tym czasie od `size` do `target`. Późniejsza zmiana bez nich zatrzymuje ją tam, dokąd zmierzała. Pominięte pola przyjmują domyślne wartości z podstawowej wersji gry. Pierwszeństwo ma obiekt o najwyższym uchwycie. Po jego ukryciu serwer przywraca widok z kolejnego obiektu lub domyślny widok gry. Rzeczywista granica świata pozostaje bez zmian.
 
 ## Wirtualny HUD {#virtual-hud}
 

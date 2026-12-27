@@ -104,7 +104,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 テレポートは `"player_teleport"` を発火し、`cause` にはその原因（コマンド、エンダーパール、コーラスフルーツ、ポータル、プラグイン）が入ります。
 
-
 ## クライアントのないプレイヤー {#players-without-a-client}
 
 `player_add(world, uuid, name, with)` は、誰も操作しないプレイヤーを作ります。プラグインには `whole_world` と `world_write` が必要です。`with` は NBT の compound で、位置を 3 つの double で表す `at` と、必要に応じて `yaw`、`pitch`、スキンの `textures` と `signature`、同じ名前のアクションが受け取るものを入れた compound の `options`、そして接続元として `get_client` が返す `address` と `port` が入ります。
@@ -129,7 +128,6 @@ pub fn tick_them(ctx: ServerCtx) ! AbiError {
 そのティックの中で落ち、泳ぎ、押されます。`forward` があると歩きます。`click` で使用、攻撃、採掘を行い、`options` で描画距離などクライアントが自分について伝える内容を設定し、`leave` で退出します。それぞれが受け取るものは[エンティティのガイド](entities.md#acts)にあります。落下ダメージはプラグインが与えない限り受けません。`"player_move"` と `"player_slot_change"` はクライアントから来るものなので、発火することはありません。
 
 プラグインが無効になるか再読み込みされたとき、そしてホットリスタートの前に退出します。同時に 1,000 人までです。
-
 
 ## プレイヤーの BAN {#player-bans}
 
@@ -191,33 +189,6 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 
 `session_op` は、サーバー管理者が拒否しない限り、マニフェストで要求すれば付与されます。`require-trusted-plugins=true` の場合は、`trusted-plugins` にあるプラグインでも `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
 
-## スコアボード、リスト、設定 {#the-scoreboard-the-lists-and-the-settings}
-
-API 1.31 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
-
-| 呼び出し | 内容 | 失敗する場合 |
-| --- | --- | --- |
-| `scoreboard_read()` | ワールドのスコアボードを、ゲームが保存する NBT（`Objectives`、`PlayerScores`、`DisplaySlots`、`Teams`）で返します。`whole_world` を持つプラグイン専用です。 | それ以外は `wrong_phase`。 |
-| `scoreboard_change(changes)` | 変更のリストを順に行います。チャットには何も出ません。各要素は、下の表の `op` を持つ compound です。`world_write` が必要です。 | compound のリスト以外は `bad_layout`。 |
-| `access_read(list)` | `AccessList` に応じて、オペレーター、ホワイトリスト、プレイヤーの BAN、IP の BAN を返します。`moderation` が必要です。 | ほかのリストは `bad_argument`。 |
-| `access_change(list, entry, add)` | すでにあるものを置き換えてエントリーを追加するか取り除き、リストを保存します。`uuid` または `ip` が誰のものかを示します。通知も切断もしません。`moderation` が必要です。 | 有効な `uuid` または `ip` がなければ `bad_argument`。 |
-| `server_settings()` | サーバーが今使っている設定を `server.properties` の名前で返します。 | |
-| `server_set_setting(name, value)` | 設定を変更し、`server.properties` に書き込みます。`console` が必要です。 | 再起動が必要なものは `not_found`。取れない値は `bad_argument`。 |
-
-変更に含まれないものはそのまま残り、存在しない目的やチームは作られます。空の compound を渡すと、`format` やスコアの `display_name` がなくなります。
-
-| `op` | フィールド |
-| --- | --- |
-| `objective` | `name`、新しいものには `criteria`、`display_name`、`hearts`、`auto_update`、`format` |
-| `remove_objective` | `name` |
-| `display` | `sidebar` などの `slot` と `objective`。空なら何も表示しません |
-| `score` | `holder`、`objective`、`value`、`display_name`、`format`、trigger のロックを外すには `locked` を 0 |
-| `reset` | `holder` と `objective`。空ならすべて |
-| `team` | `name`、`display_name`、`prefix`、`suffix`、0 から 15 またはなしの -1 の `color`、`friendly_fire`、`see_friendly_invisibles`、ゲームと同じ番号の `name_tags`、`death_messages`、`collision`（0 は常に、1 はなし） |
-| `remove_team` | `name` |
-| `join` | `holder` とチームの `name` |
-| `leave` | `holder` |
-
 プレフィックスとサフィックスは、消去するか、プレイヤーが退出するか、プラグインが無効になるまで続き、プラグインをリロードしても残ります。ホットリスタートでも消え、その後に `"player_join"` は発火しません。そのため、プレイヤーの参加時、`"hot_restart_adopt"`、ランクが変わるたびに、両方を設定してください。すでにあるものを設定しても、何も送られません。
 
 ```calx
@@ -260,6 +231,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## スコアボード、リスト、設定 {#the-scoreboard-the-lists-and-the-settings}
+
+API 1.31 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
+
+| 呼び出し | 内容 | 失敗する場合 |
+| --- | --- | --- |
+| `scoreboard_read()` | ワールドのスコアボードを、ゲームが保存する NBT（`Objectives`、`PlayerScores`、`DisplaySlots`、`Teams`）で返します。`whole_world` を持つプラグイン専用です。 | それ以外は `wrong_phase`。 |
+| `scoreboard_change(changes)` | 変更のリストを順に行います。チャットには何も出ません。各要素は、下の表の `op` を持つ compound です。`world_write` が必要です。 | compound のリスト以外は `bad_layout`。 |
+| `access_read(list)` | `AccessList` に応じて、オペレーター、ホワイトリスト、プレイヤーの BAN、IP の BAN を返します。`moderation` が必要です。 | ほかのリストは `bad_argument`。 |
+| `access_change(list, entry, add)` | すでにあるものを置き換えてエントリーを追加するか取り除き、リストを保存します。`uuid` または `ip` が誰のものかを示します。通知も切断もしません。`moderation` が必要です。 | 有効な `uuid` または `ip` がなければ `bad_argument`。 |
+| `server_settings()` | サーバーが今使っている設定を `server.properties` の名前で返します。 | |
+| `server_set_setting(name, value)` | 設定を変更し、`server.properties` に書き込みます。`console` が必要です。 | 再起動が必要なものは `not_found`。取れない値は `bad_argument`。 |
+
+変更に含まれないものはそのまま残り、存在しない目的やチームは作られます。空の compound を渡すと、`format` やスコアの `display_name` がなくなります。
+
+| `op` | フィールド |
+| --- | --- |
+| `objective` | `name`、新しいものには `criteria`、`display_name`、`hearts`、`auto_update`、`format` |
+| `remove_objective` | `name` |
+| `display` | `sidebar` などの `slot` と `objective`。空なら何も表示しません |
+| `score` | `holder`、`objective`、`value`、`display_name`、`format`、trigger のロックを外すには `locked` を 0 |
+| `reset` | `holder` と `objective`。空ならすべて |
+| `team` | `name`、`display_name`、`prefix`、`suffix`、0 から 15 またはなしの -1 の `color`、`friendly_fire`、`see_friendly_invisibles`、ゲームと同じ番号の `name_tags`、`death_messages`、`collision`（0 は常に、1 はなし） |
+| `remove_team` | `name` |
+| `join` | `holder` とチームの `name` |
+| `leave` | `holder` |
 
 ## タイトル、満腹度、本 {#titles-food-and-books}
 

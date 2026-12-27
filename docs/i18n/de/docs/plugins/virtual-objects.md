@@ -123,7 +123,7 @@ form.checkbox("gift", "Wrap it")
 
 ## Kamera und Weltgrenze {#camera-and-border}
 
-Für die Kamera gibst du `world`, `pos` (drei Double-Werte) und optional `rotation` (Drehung und Neigung als zwei Float-Werte) an. Die Kamera muss sich in der Welt und in Reichweite des Spielers befinden, und der Client muss den Chunk bereits erhalten haben. Für die Weltgrenze sind alle Angaben optional. Dazu gehören `center` (zwei Double-Werte), `size` (Double), `warning_blocks` und `warning_time` (nicht negative Ganzzahlen, Zeit in Sekunden). Für ausgelassene Felder gelten die Vanilla-Standardwerte. Das Objekt mit dem höchsten Handle hat Vorrang. Blendest du es aus, erscheint wieder die nächste Ansicht oder die des Spiels. Die tatsächliche Weltgrenze bleibt unverändert.
+Für die Kamera gibst du `world`, `pos` (drei Double-Werte) und optional `rotation` (Drehung und Neigung als zwei Float-Werte) an. Die Kamera muss sich in der Welt und in Reichweite des Spielers befinden, und der Client muss den Chunk bereits erhalten haben. Für die Weltgrenze sind alle Angaben optional. Dazu gehören `center` (zwei Double-Werte), `size` (Double), `warning_blocks` und `warning_time` (nicht negative Ganzzahlen, Zeit in Ticks). Mit `target` (Double) und `ticks` (nicht negative Ganzzahl) bewegt sie sich in dieser Zeit von `size` nach `target`. Eine spätere Änderung ohne die beiden hält sie am Ziel dieser Bewegung an. Für ausgelassene Felder gelten die Vanilla-Standardwerte. Das Objekt mit dem höchsten Handle hat Vorrang. Blendest du es aus, erscheint wieder die nächste Ansicht oder die des Spiels. Die tatsächliche Weltgrenze bleibt unverändert.
 
 ## Virtuelles HUD {#virtual-hud}
 

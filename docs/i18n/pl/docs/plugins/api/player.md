@@ -1424,7 +1424,7 @@ Wynik: `i32`. Ilu receptur dotyczyła zmiana.
 
 ## player_add
 
-Tworzy gracza bez klienta. Jest on na liście graczy i w świecie jak każdy inny, a przy wyjściu jego dane są zapisywane. Za każdym razem zaczyna od nowa, bez zapisanych danych poza statystykami i postępami. Wlicza się do `max-players`, ale zmieści się także na pełnym serwerze. Wtyczka przekazuje mu ticki, ruchy i kliknięcia przez `entity_act` i w ten sam sposób każe mu wyjść, jak opisuje poradnik o graczach. Gracz wychodzi też razem z wtyczką oraz przed restartem bez rozłączania graczy. Wszyscy widzą, że dołącza, a `player_join` następuje po zakończeniu wywołania. Nie ma logowania, więc nie są sprawdzane ani bany, ani biała lista. Zwraca `conflict`, gdy gracz o tym UUID jest online lub ma je jakiś byt, `budget_exceeded` powyżej 1000 takich graczy oraz `wrong_phase` w obsłudze większości zdarzeń i dla wtyczki natywnej. Powód podaje `last_error`.
+Tworzy gracza bez klienta. Jest on na liście graczy i w świecie jak każdy inny, a przy wyjściu jego dane są zapisywane. Za każdym razem zaczyna od nowa, bez zapisanych danych poza statystykami i postępami. Wlicza się do `max-players`, ale zmieści się także na pełnym serwerze. Wtyczka przekazuje mu ticki, ruchy i kliknięcia przez `entity_act` i w ten sam sposób każe mu wyjść, jak opisuje przewodnik o graczach. Gracz wychodzi też razem z wtyczką oraz przed restartem na gorąco. Wszyscy widzą, że dołącza, a `player_join` następuje po zakończeniu wywołania. Nie ma logowania, więc nie są sprawdzane ani bany, ani biała lista. Zwraca `conflict`, gdy gracz o tym UUID jest online lub ma je jakiś byt, `budget_exceeded` powyżej 1000 takich graczy oraz `wrong_phase` w obsłudze większości zdarzeń i dla wtyczki natywnej. Powód podaje `last_error`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1439,6 +1439,6 @@ int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_
 | `world` | [`handle:world`](README.md#handles) | Świat, w którym pojawi się gracz. |
 | `uuid` | [`layout:Uuid`](types.md#uuid) | UUID gracza. |
 | `name` | `str` | Nazwa gracza, od 1 do 16 znaków. |
-| `with` | `bytes` | Złożony tag NBT: `at`, czyli pozycja jako trzy liczby double, oraz w razie potrzeby `yaw` i `pitch` jako liczby float, `textures` i `signature` skina w postaci podawanej przez Mojang, `options`, czyli złożony tag z danymi czynności `options`, a także `address` i `port`, które `get_client` poda potem jako miejsce, z którego łączy się gracz. |
+| `with` | `bytes` | Złożony tag NBT: `at`, czyli pozycja jako trzy liczby double, oraz w razie potrzeby `yaw` i `pitch` jako liczby float, `textures` i `signature` skórki w postaci podawanej przez Mojang, `options`, czyli złożony tag z danymi czynności `options`, a także `address` i `port`, które `get_client` poda potem jako miejsce, z którego łączy się gracz. |
 
 Wynik: [`handle:player`](README.md#handles). Gracz.

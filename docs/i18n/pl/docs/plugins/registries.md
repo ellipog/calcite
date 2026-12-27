@@ -338,4 +338,37 @@ Serwer zapamiętuje każdą odpowiedź. Pyta ponownie tylko dla innej zawartośc
 
 Więcej o blokach i bytach, które przechowują stan w pamięci i działają w każdym ticku, przeczytasz w rozdziale [Instancje live](live-instance.md).
 
+## Własna paczka danych {#a-data-pack-of-its-own}
+
+Wtyczka może też podczas wczytywania utworzyć paczkę danych ze wszystkim, co może zawierać paczka danych: zaklęciami, typami obrażeń, tagami, recepturami, tabelami łupów i innymi, w dowolnej przestrzeni nazw. Jest odczytywana po paczkach świata i folderze `data` wtyczki. `/datapack list` pokazuje ją jako `plugin/<id>/made`. Powstaje od nowa przy każdym wczytaniu wtyczki, więc może zależeć od jej ustawień.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_file(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_file(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+W tagu pozostaje to, co mają inne paczki, chyba że plik zawiera `"replace": true`.
+
+| Wywołanie | Działanie | Błędy |
+| --- | --- | --- |
+| `data_pack_file(path, contents)` | Umieszcza plik w paczce lub zastępuje podany wcześniej dla tej ścieżki. JSON musi być poprawny. Zawartość jest sprawdzana, gdy serwer odczytuje paczki. | `missing_capability` bez `registries`. `denied` bez `console` dla funkcji, struktur, generowania świata, spawnerów prób i tagów funkcji, które mogą wykonywać polecenia. `wrong_phase` po wczytaniu. `bad_argument` dla ścieżki niemożliwej w paczce, tekstu, który nie jest JSON-em, lub zbyt dużej paczki, z powodem w `last_error`. |
+| `data_pack_read(folder)` | Zwraca pliki JSON z folderu takiego jak `tags/item`, wraz z folderami w nim: złożony tag NBT z listą dla ID każdego pliku, zawierającą jego wersję z każdej paczki, od najniższej. Obejmuje paczki Minecrafta, świata i wtyczek wczytanych przed tą. | `missing_capability` bez `registries`. `wrong_phase` po wczytaniu. `bad_argument` dla folderu niemożliwego w paczce. |
+
+Jeśli paczki nie można odczytać podczas uruchamiania serwera, serwer zapisuje powód w dzienniku, wyłącza wtyczkę i uruchamia się bez niej. Podczas działania serwera wtyczkę można przeładować tylko wtedy, gdy podaje te same pliki. W innym przypadku potrzebne jest ponowne uruchomienie.
+
 Zobacz też [opis funkcji API do obsługi rejestrów](api/registry.md).

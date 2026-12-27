@@ -188,7 +188,7 @@ Wynik: `bytes`. Złożony tag NBT. Według stanu: tablice bajtów `light`, `map_
 
 ## entity_type_flags
 
-Co dotyczy wszystkich bytów danego typu, z Vanilli lub z wtyczki. `not_found`, jeśli takiego typu nie ma.
+Co dotyczy wszystkich bytów danego typu, z podstawowej wersji gry lub z wtyczki. `not_found`, jeśli takiego typu nie ma.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

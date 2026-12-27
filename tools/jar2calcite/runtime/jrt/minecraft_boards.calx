@@ -3,21 +3,27 @@ module jrt.minecraft_boards
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.board_parts.{is_score_set, objective_title, score_value, set_objective_title, set_score}
 import jrt.boards.{Edit}
-import jrt.classes.{HASH_MAP, HELD_SCORE, ILLEGAL_STATE_EXCEPTION, MINECRAFT_ENTITY, MINECRAFT_OBJECTIVE, MINECRAFT_SERVER_SCOREBOARD, NAMED_HOLDER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{HASH_MAP, HELD_SCORE, ILLEGAL_STATE_EXCEPTION, MINECRAFT_ENTITY, MINECRAFT_OBJECTIVE, MINECRAFT_SCOREBOARD, MINECRAFT_SERVER_SCOREBOARD, NAMED_HOLDER, TEAM_ACTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.enums_bukkit.{constant_at}
 import jrt.game.{need_there}
-import jrt.minecraft_handles.{craft_of}
-import jrt.minecraft_teams.{board_now, team_name, team_on}
+import jrt.minecraft_handles.{connection, craft_of, get_handle, send}
+import jrt.minecraft_teams.{board_now, member_changed, own_members, removed, team_name, team_on}
 import jrt.minecraft_text.{adventure_text, minecraft_text}
-import jrt.object.{new_table, table_entries, table_get, table_put}
-import jrt.scoreboards.{edit, entry_of, fresh_board, get_objective, get_teams, main_board, refresh, register_team, score_ref, side, side_name}
+import jrt.object.{new_table, table_entries, table_get, table_put, table_remove}
+import jrt.players.{everyone}
+import jrt.scoreboards.{edit, entry_of, fresh_board, get_objective, get_teams, is_main_board, main_board, refresh, register_team, score_ref, side, side_name}
+import jrt.sets
 import jrt.vm.{Vm}
 
 // Minecraft's scoreboards. The server's is the one Bukkit calls the main one, and one that a plugin makes is only
 // the plugin's. Both are the same boards as Bukkit's, by Minecraft's names.
 
-/// The places of Bukkit's board for one, and of the teams that were given of it.
+/// The places of Bukkit's board for one, of the teams and the objectives that were given of it, and of who's in a
+/// team that's on no board.
 const BUKKIT: usize = 0
 const GIVEN: usize = 1
+const OBJECTIVES: usize = 2
+const OUTSIDE: usize = 3
 
 //@ net/minecraft/world/scores/Scoreboard.<init>()V
 pub fn init_board(_this: Ref) {
@@ -31,17 +37,40 @@ pub fn server_board(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.single(MINECRAFT_SERVER_SCOREBOARD)
 }
 
-// Bukkit's board for one of Minecraft's, up to date.
-fn board_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+// Makes these two each other's.
+fn join_boards(vm: mut Vm, this: Ref, board: Ref) {
+    vm.put_r(this, BUKKIT, board)
+    vm.put_r(board, 0, this)
+    for at in [GIVEN, OBJECTIVES, OUTSIDE] {
+        let table = new_table(mut vm, HASH_MAP, false)
+        vm.put_r(this, at, table)
+    }
+}
+
+/// Bukkit's board for one of Minecraft's, up to date.
+pub fn board_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     var board = try vm.get_r(this, BUKKIT)
     if board == NULL {
         board = if vm.is_a(this, MINECRAFT_SERVER_SCOREBOARD) { main_board(mut vm, NULL) } else { fresh_board(mut vm, NULL) }
-        vm.put_r(this, BUKKIT, board)
-        let teams = new_table(mut vm, HASH_MAP, false)
-        vm.put_r(this, GIVEN, teams)
+        join_boards(mut vm, this, board)
     }
     try refresh(mut vm, board)
     return board
+}
+
+/// And Minecraft's for one of Bukkit's.
+//@ org/bukkit/craftbukkit/scoreboard/CraftScoreboard.getHandle()Lnet/minecraft/world/scores/Scoreboard;
+pub fn board_handle(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 0)
+    if had != NULL {
+        return had
+    }
+    if is_main_board(vm, this) {
+        return vm.single(MINECRAFT_SERVER_SCOREBOARD)
+    }
+    let made = vm.new_object(MINECRAFT_SCOREBOARD)
+    join_boards(mut vm, made, this)
+    return made
 }
 
 // Teams.
@@ -76,8 +105,19 @@ pub fn team_with(vm: mut Vm, this: Ref, holder: Ref) -> Ref ! Thrown {
     if holder == NULL {
         return NULL
     }
-    let name = side_name(vm, board, try vm.text(holder)) else return NULL
+    let name = side_name(vm, board, try vm.text(holder)) else {
+        let teams = vm.peek_r(this, OUTSIDE)
+        return try table_get(mut vm, teams, holder)
+    }
     return try given(mut vm, this, board, name)
+}
+
+/// The team that something of the server's is in.
+//@ net/minecraft/world/entity/Entity.getTeam()Lnet/minecraft/world/scores/PlayerTeam;
+pub fn team_of_entity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try entity_name(mut vm, this)
+    let board = vm.single(MINECRAFT_SERVER_SCOREBOARD)
+    return try team_with(mut vm, board, name)
 }
 
 /// A new team, or the one there is by this name.
@@ -121,21 +161,63 @@ pub fn all_teams(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.new_list(all)
 }
 
-// The name of a team that's on this board. One that a plugin made with `new PlayerTeam` is on none.
-fn name_on(vm: mut Vm, board: Ref, team: Ref) -> String ! Thrown {
+// The name of a team that's on this board, or nothing for one that's on none, as `new PlayerTeam` makes them.
+fn name_on(vm: mut Vm, board: Ref, team: Ref) -> String? ! Thrown {
     let on = try board_now(mut vm, team)
+    if on == NULL {
+        return none
+    }
     let name = try vm.text(try team_name(vm, team))
     if on != board {
-        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the team {name} isn't on this scoreboard: Scoreboard.addPlayerTeam makes one that is")
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the team {name} is on another scoreboard")
     }
-    return name
+    return some(name)
+}
+
+// A team that's on no board. Who's in one is only known here: clients are told of who comes and goes, as of any
+// other's, and it isn't saved with the world.
+
+fn tell_all(vm: mut Vm, board: Ref, packet: Ref) ! Thrown {
+    if not is_main_board(vm, board) {
+        return
+    }
+    for player in everyone(mut vm) {
+        let handle = try get_handle(mut vm, player)
+        let to = try connection(mut vm, handle)
+        try send(mut vm, to, packet)
+    }
+}
+
+// Somebody leaves the team on no board that they're in, if there is one.
+fn leave_outside(vm: mut Vm, this: Ref, board: Ref, holder: Ref) -> bool ! Thrown {
+    let teams = vm.peek_r(this, OUTSIDE)
+    let team = try table_remove(mut vm, teams, holder)
+    if team == NULL {
+        return false
+    }
+    let names = own_members(vm, team)
+    _ = try sets.remove(mut vm, names, holder)
+    let leaves = constant_at(mut vm, TEAM_ACTION, 1)
+    let packet = try member_changed(mut vm, team, holder, leaves)
+    try tell_all(mut vm, board, packet)
+    return true
 }
 
 //@ net/minecraft/world/scores/Scoreboard.removePlayerTeam(Lnet/minecraft/world/scores/PlayerTeam;)V
 pub fn remove_team(vm: mut Vm, this: Ref, team: Ref) ! Thrown {
     let board = try board_of(mut vm, this)
-    let name = try name_on(mut vm, board, team)
-    edit(mut vm, board, Edit.DropSide(name))
+    if let name = try name_on(mut vm, board, team) {
+        edit(mut vm, board, Edit.DropSide(name))
+        return
+    }
+    let teams = vm.peek_r(this, OUTSIDE)
+    for (holder, one) in try table_entries(vm, teams) {
+        if one == team {
+            _ = try table_remove(mut vm, teams, holder)
+        }
+    }
+    let packet = try removed(mut vm, team)
+    try tell_all(mut vm, board, packet)
 }
 
 /// Somebody joins a team, and leaves the one they're in.
@@ -143,11 +225,28 @@ pub fn remove_team(vm: mut Vm, this: Ref, team: Ref) ! Thrown {
 pub fn join_team(vm: mut Vm, this: Ref, holder: Ref, team: Ref) -> bool ! Thrown {
     let board = try board_of(mut vm, this)
     let who = try vm.text(holder)
-    let name = try name_on(mut vm, board, team)
-    if side_name(vm, board, who) != some(name.copy()) {
-        edit(mut vm, board, Edit.Join(who, name))
+    let had = side_name(vm, board, who)
+    if let name = try name_on(mut vm, board, team) {
+        _ = try leave_outside(mut vm, this, board, holder)
+        if had != some(name.copy()) {
+            edit(mut vm, board, Edit.Join(who, name))
+        }
+        return true
     }
-    return true
+    if had != none {
+        edit(mut vm, board, Edit.Leave(who))
+    }
+    _ = try leave_outside(mut vm, this, board, holder)
+    let teams = vm.peek_r(this, OUTSIDE)
+    _ = try table_put(mut vm, teams, holder, team)
+    let names = own_members(vm, team)
+    let is_new = try sets.add(mut vm, names, holder)
+    if is_new {
+        let joins = constant_at(mut vm, TEAM_ACTION, 0)
+        let packet = try member_changed(mut vm, team, holder, joins)
+        try tell_all(mut vm, board, packet)
+    }
+    return is_new
 }
 
 //@ net/minecraft/world/scores/Scoreboard.removePlayerFromTeam(Ljava/lang/String;)Z
@@ -155,7 +254,7 @@ pub fn leave_any(vm: mut Vm, this: Ref, holder: Ref) -> bool ! Thrown {
     let board = try board_of(mut vm, this)
     let who = try vm.text(holder)
     if side_name(vm, board, who) == none {
-        return false
+        return try leave_outside(mut vm, this, board, holder)
     }
     edit(mut vm, board, Edit.Leave(who))
     return true
@@ -165,11 +264,19 @@ pub fn leave_any(vm: mut Vm, this: Ref, holder: Ref) -> bool ! Thrown {
 pub fn leave_team(vm: mut Vm, this: Ref, holder: Ref, team: Ref) ! Thrown {
     let board = try board_of(mut vm, this)
     let who = try vm.text(holder)
-    let name = try name_on(mut vm, board, team)
-    if side_name(vm, board, who) != some(name.copy()) {
-        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Player is either on another team or not on any team. Cannot remove from team '{name}'.")
+    let on = try name_on(mut vm, board, team)
+    let had = side_name(vm, board, who)
+    if on != none and had == on {
+        edit(mut vm, board, Edit.Leave(who))
+        return
     }
-    edit(mut vm, board, Edit.Leave(who))
+    let teams = vm.peek_r(this, OUTSIDE)
+    if on == none and had == none and (try table_get(mut vm, teams, holder)) == team {
+        _ = try leave_outside(mut vm, this, board, holder)
+        return
+    }
+    let name = try vm.text(try team_name(vm, team))
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Player is either on another team or not on any team. Cannot remove from team '{name}'.")
 }
 
 // Objectives and scores.
@@ -181,11 +288,20 @@ pub fn objective_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
         return NULL
     }
     let found = try get_objective(mut vm, board, name)
+    // The same object for as long as it's there.
+    let had = vm.peek_r(this, OBJECTIVES)
     if found == NULL {
+        _ = try table_remove(mut vm, had, name)
         return NULL
+    }
+    let known_one = try table_get(mut vm, had, name)
+    if known_one != NULL and vm.peek_i(vm.peek_r(known_one, 0), 0) == vm.peek_i(found, 0) {
+        return known_one
     }
     let made = vm.new_object(MINECRAFT_OBJECTIVE)
     vm.put_r(made, 0, found)
+    vm.put_r(made, 1, this)
+    _ = try table_put(mut vm, had, name, made)
     return made
 }
 
@@ -228,18 +344,22 @@ pub fn holder_name(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, 0)
 }
 
+/// Whose scores these are: a name of its own, an entity's, or what a class of a plugin's own says.
+pub fn name_held(vm: mut Vm, holder: Ref) -> String ! Thrown {
+    try vm.not_null(holder)
+    let name = if vm.is_a(holder, NAMED_HOLDER) {
+        try holder_name(vm, holder)
+    } else if vm.is_a(holder, MINECRAFT_ENTITY) {
+        try entity_name(mut vm, holder)
+    } else {
+        try (vm.hooks.holder_name)(mut vm, holder)
+    }
+    return try vm.text(name)
+}
+
 fn held_score(vm: mut Vm, this: Ref, holder: Ref, objective: Ref) -> Ref ! Thrown {
     _ = try board_of(mut vm, this)
-    try vm.not_null(holder)
-    var name = NULL
-    if vm.is_a(holder, NAMED_HOLDER) {
-        name = try holder_name(vm, holder)
-    } else if vm.is_a(holder, MINECRAFT_ENTITY) {
-        name = try entity_name(mut vm, holder)
-    } else {
-        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the score of a holder of a plugin's own class can't be looked up: ScoreHolder.forNameOnly makes one that can")
-    }
-    let who = try vm.text(name)
+    let who = try name_held(mut vm, holder)
     let bukkit = try vm.get_r(objective, 0)
     return score_ref(mut vm, bukkit, who)
 }

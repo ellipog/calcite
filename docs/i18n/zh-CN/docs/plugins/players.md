@@ -104,7 +104,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 传送会触发 `"player_teleport"`，并带有其 `cause`：命令、末影珍珠、紫颂果、传送门或插件。
 
-
 ## 没有客户端的玩家 {#players-without-a-client}
 
 `player_add(world, uuid, name, with)` 创建一个无人操作的玩家，插件需要 `whole_world` 和 `world_write`。`with` 是一个 NBT compound：`at` 是以三个 double 表示的位置，还可以有 `yaw`、`pitch`、皮肤的 `textures` 和 `signature`、`options`（一个 compound，内容与同名操作所接受的相同），以及 `address` 和 `port`，之后 `get_client` 会说玩家来自那里。
@@ -129,7 +128,6 @@ pub fn tick_them(ctx: ServerCtx) ! AbiError {
 玩家在该 tick 中下落、游泳和被推动。带有 `forward` 时会行走。`click` 让玩家使用、攻击和挖掘，`options` 设置客户端会自行说明的内容，例如视距，`leave` 让玩家离开。[实体指南](entities.md#acts)列出了每个操作接受的内容。除非你的插件造成摔落伤害，否则玩家不会受到这种伤害，也从不触发 `"player_move"` 或 `"player_slot_change"`，因为它们来自客户端。
 
 当你的插件被关闭或重新加载时，以及热重启之前，这些玩家会离开。同时最多可以有 1,000 个。
-
 
 ## 玩家封禁 {#player-bans}
 
@@ -191,33 +189,6 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 
 `session_op` 在清单申请后即授予，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，它需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
 
-## 记分板、名单与设置 {#the-scoreboard-the-lists-and-the-settings}
-
-这些调用需要 API 1.31 的清单。更改在调用结束后生效，在此之前读取不到。更改只能在全局实例中进行，`access_read` 和 `server_settings` 也可以在区域中使用。
-
-| 调用 | 作用 | 失败情况 |
-| --- | --- | --- |
-| `scoreboard_read()` | 以游戏保存的 NBT 返回世界的记分板：`Objectives`、`PlayerScores`、`DisplaySlots` 和 `Teams`。仅限拥有 `whole_world` 的插件。 | 其他插件返回 `wrong_phase`。 |
-| `scoreboard_change(changes)` | 按顺序执行一组更改，不在聊天中提示。每一项是带有下表中某个 `op` 的 compound。需要 `world_write`。 | 不是 compound 列表时返回 `bad_layout`。 |
-| `access_read(list)` | 按 `AccessList` 返回管理员、白名单、玩家封禁或 IP 封禁。需要 `moderation`。 | 其他名单返回 `bad_argument`。 |
-| `access_change(list, entry, add)` | 添加一项（已有则替换）或将其移除，并保存名单。`uuid` 或 `ip` 说明是谁的。不会通知或断开任何人。需要 `moderation`。 | 没有有效的 `uuid` 或 `ip` 时返回 `bad_argument`。 |
-| `server_settings()` | 服务器当前使用的设置，按 `server.properties` 中的名称。 | |
-| `server_set_setting(name, value)` | 更改一项设置并写入 `server.properties`。需要 `console`。 | 需要重启才能更改时返回 `not_found`。值不允许时返回 `bad_argument`。 |
-
-更改中没有写的内容保持不变，不存在的记分项或队伍会被创建。空 compound 会去掉 `format` 或分数的 `display_name`。
-
-| `op` | 字段 |
-| --- | --- |
-| `objective` | `name`、新建时的 `criteria`、`display_name`、`hearts`、`auto_update`、`format` |
-| `remove_objective` | `name` |
-| `display` | `slot`，例如 `sidebar`，以及 `objective`，为空则不显示 |
-| `score` | `holder`、`objective`、`value`、`display_name`、`format`，以及用 `locked` 0 解锁 trigger |
-| `reset` | `holder` 和 `objective`，为空则为全部 |
-| `team` | `name`、`display_name`、`prefix`、`suffix`、`color`（0 到 15，-1 表示无）、`friendly_fire`、`see_friendly_invisibles`，以及按游戏编号的 `name_tags`、`death_messages` 和 `collision`（0 为始终，1 为从不） |
-| `remove_team` | `name` |
-| `join` | `holder` 和队伍的 `name` |
-| `leave` | `holder` |
-
 前缀和后缀会一直保留，直到被清除、玩家离开或插件被禁用，插件重新加载后仍然保留。热重启也会使它们消失，而且之后不会触发 `"player_join"`。因此，请在玩家加入时、在 `"hot_restart_adopt"` 中以及每次玩家等级变化时设置这两项。设置与现有内容相同的值不会发送任何东西。
 
 ```calx
@@ -260,6 +231,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## 记分板、名单与设置 {#the-scoreboard-the-lists-and-the-settings}
+
+这些调用需要 API 1.31 的清单。更改在调用结束后生效，在此之前读取不到。更改只能在全局实例中进行，`access_read` 和 `server_settings` 也可以在区域中使用。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `scoreboard_read()` | 以游戏保存的 NBT 返回世界的记分板：`Objectives`、`PlayerScores`、`DisplaySlots` 和 `Teams`。仅限拥有 `whole_world` 的插件。 | 其他插件返回 `wrong_phase`。 |
+| `scoreboard_change(changes)` | 按顺序执行一组更改，不在聊天中提示。每一项是带有下表中某个 `op` 的 compound。需要 `world_write`。 | 不是 compound 列表时返回 `bad_layout`。 |
+| `access_read(list)` | 按 `AccessList` 返回管理员、白名单、玩家封禁或 IP 封禁。需要 `moderation`。 | 其他名单返回 `bad_argument`。 |
+| `access_change(list, entry, add)` | 添加一项（已有则替换）或将其移除，并保存名单。`uuid` 或 `ip` 说明是谁的。不会通知或断开任何人。需要 `moderation`。 | 没有有效的 `uuid` 或 `ip` 时返回 `bad_argument`。 |
+| `server_settings()` | 服务器当前使用的设置，按 `server.properties` 中的名称。 | |
+| `server_set_setting(name, value)` | 更改一项设置并写入 `server.properties`。需要 `console`。 | 需要重启才能更改时返回 `not_found`。值不允许时返回 `bad_argument`。 |
+
+更改中没有写的内容保持不变，不存在的记分项或队伍会被创建。空 compound 会去掉 `format` 或分数的 `display_name`。
+
+| `op` | 字段 |
+| --- | --- |
+| `objective` | `name`、新建时的 `criteria`、`display_name`、`hearts`、`auto_update`、`format` |
+| `remove_objective` | `name` |
+| `display` | `slot`，例如 `sidebar`，以及 `objective`，为空则不显示 |
+| `score` | `holder`、`objective`、`value`、`display_name`、`format`，以及用 `locked` 0 解锁 trigger |
+| `reset` | `holder` 和 `objective`，为空则为全部 |
+| `team` | `name`、`display_name`、`prefix`、`suffix`、`color`（0 到 15，-1 表示无）、`friendly_fire`、`see_friendly_invisibles`，以及按游戏编号的 `name_tags`、`death_messages` 和 `collision`（0 为始终，1 为从不） |
+| `remove_team` | `name` |
+| `join` | `holder` 和队伍的 `name` |
+| `leave` | `holder` |
 
 ## 标题、饥饿值与成书 {#titles-food-and-books}
 

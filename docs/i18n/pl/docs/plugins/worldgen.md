@@ -54,6 +54,21 @@ Kilka wątków roboczych wywołuje dostawcę jednocześnie, więc nie może on p
 
 Z poradnika [Mapy światów i generatorów](../guide/maps.md) dowiesz się, jak bez uruchamiania serwera narysować mapę wygenerowanego terenu i sprawdzić, czy generator za każdym razem tworzy takie same chunki.
 
+## W działającej wtyczce {#in-the-running-plugin}
+
+Dostawca działa w kopiach wtyczki, które nie wiedzą nic o tym, co wtyczka ma w pamięci. Jeśli generator jest obiektem w działającej wtyczce, tak jak w przekonwertowanej z Javy, wtyczka otwiera swój świat przez [`world_open`](worlds-and-blocks.md) i podaje w `made` etapy, które tworzy sama. Wątki robocze chunków czekają wtedy na wtyczkę.
+
+| Wywołanie | Zwraca | Zasady i błędy |
+| --- | --- | --- |
+| `terrain_next()` | Następny czekający chunk jako złożony tag NBT: jego `id`, `name` świata, `x`, `z`, `stage`, `min_y`, `height`, dotychczasowe `biomes`, a gdy podstawowa wersja gry już coś utworzyła, także `blocks`. | `not_found`, jeśli żaden nie czeka. |
+| `terrain_make(id, blocks, biomes, again)` | Nic. | Bloki i biomy podaje się sekcja po sekcji w postaci opisanej w [dokumentacji API](api/world.md), a puste pozostają bez zmian. Bez `again` wtyczka nie jest już pytana o ten etap dla pozostałych chunków świata. `bad_argument` dla bloków lub biomów, które nie pasują do świata. Chunk wtedy nadal czeka. |
+
+`"terrain_wanted"` informuje, że chunki czekają. Funkcja obsługi działa w wątku serwera i wstrzymuje tick, więc utwórz kilka i zakończ: serwer od razu pyta ponownie, dopóki czekają kolejne. `without` określa, co pomija podstawowa wersja gry: 1 to szum, 2 powierzchnia, 4 jaskinie, 8 elementy terenu i to, z czego zbudowane są struktury, a 16 moby, z którymi pojawia się chunk.
+
+`chunk_load` nie może czekać na chunk, który czeka na tę samą wtyczkę, i zwraca 0. Utwórz to, co czeka, a potem wczytaj go ponownie. Tworzenie też liczy się jako czekanie, poza limitami wtyczki, ale jeden chunk nie może trwać dłużej niż dozwolone wywołanie. Tick czeka łącznie 15 sekund. Przed pierwszym tickiem serwera ten limit nie obowiązuje.
+
+Mogą to robić tylko wtyczki WASM, a natywne otrzymują `unsupported`. Ani `made`, ani `without` nie jest zapisywane, więc podawaj je przy każdym otwarciu świata.
+
 ## Pamięć podręczna wątku roboczego {#worker-cache}
 
 Aby włączyć `init` (3), podczas wczytywania wtyczki wywołaj `provider_claim_ops(claim, 9)`. Aby włączyć zarówno `init`, jak i `shutdown` (4), użyj maski `25`. Ta opcja dotyczy wyłącznie etapów generowania chunka. Wyznaczanie punktu odrodzenia i wyszukiwanie struktur działają bez zmian. Funkcja `init` otrzymuje oryginalne ziarno, minimalną współrzędną Y, wysokość i identyfikator świata. Zwróć do 64 KiB danych przez `invocation_output`. Na każdym etapie generowania chunka możesz odczytać te bajty z `invocation_input` tuż za identyfikatorem operacji. W każdym wątku roboczym host zachowuje osobną kopię tych bajtów dla danej rejestracji. Bajty są dostępne tylko do odczytu.
