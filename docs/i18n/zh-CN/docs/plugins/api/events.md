@@ -536,7 +536,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## entity_target
 
-生物即将选定目标，或放弃现有目标。取消会让它保持原样，处理函数也可以给它换一个目标。猪灵、村民等依靠记忆行动的生物不会触发。
+生物正在选择新目标。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,6 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
 | `target` | [`handle:entity`](README.md#handles) | 是 | 新目标；没有目标时省略。 可选。 |
-| `was` | [`handle:entity`](README.md#handles) | 否 | 现有目标；没有时省略。1.35 起的宿主会发送。 可选。 |
-| `why` | `str` | 否 | 原因：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision` 或 `reinforcement_target`；放弃目标时为 `forgot_target` 或 `target_died`。1.35 起的宿主会发送。 可选。 |
 
 ## portal_use
 
@@ -4473,3 +4471,18 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `body` | `nbt` | 否 | 它原来是什么：带有 `id` 和 `UUID` 的保存数据。 可选。 |
 | `world` | [`handle:world`](README.md#handles) | 否 | 它原来所在的世界。 可选。 |
 | `at` | `vec3` | 否 | 它原来的位置。 可选。 |
+
+## mob_target
+
+生物即将选定目标，或放弃现有目标。取消会让它保持原样，处理函数也可以给它换一个目标。猪灵、村民等依靠记忆行动的生物不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 338 | 1.35 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `target` | [`handle:entity`](README.md#handles) | 是 | 新目标；没有目标时省略。 可选。 |
+| `was` | [`handle:entity`](README.md#handles) | 否 | 现有目标；没有时省略。 可选。 |
+| `why` | `str` | 否 | 原因：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision` 或 `reinforcement_target`；放弃目标时为 `forgot_target` 或 `target_died`。 可选。 |

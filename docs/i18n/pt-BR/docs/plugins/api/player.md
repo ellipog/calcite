@@ -195,7 +195,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## player_kick
 
-Desconecta um jogador informando o motivo, como faz `/kick`. Quando a chamada termina, `player_kick` é disparado, e seus manipuladores podem mudar o motivo ou manter o jogador. `denied` em um manipulador desse evento. No escopo de rede, aceita qualquer jogador conectado.
+Desconecta um jogador com um motivo, como o `/kick` faz. A desconexão é enfileirada: quando o manipulador ou callback que fez a chamada retorna, `player_kick` é disparado como no `/kick`, e um cancelamento mantém o jogador aqui. Quem chamou vê o resultado em seu próprio manipulador de `player_kick`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

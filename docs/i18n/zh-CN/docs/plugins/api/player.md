@@ -195,7 +195,7 @@ int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t 
 
 ## player_kick
 
-像 `/kick` 一样断开玩家连接并告知原因。调用结束后会触发 `player_kick`，其处理函数可以更改原因或让玩家留下。在该事件的处理函数中返回 `denied`。在网络作用域中可用于任何在线玩家。
+像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

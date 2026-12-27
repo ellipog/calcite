@@ -536,7 +536,7 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes a
 
 ## entity_target
 
-En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir det som før, og en behandler kan gi den et annet. Mober som styres av minner, som pigliner og landsbyboere, meldes det ikke om.
+En mob velger et nytt mål.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,6 @@ En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir d
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Det nye målet. Utelates hvis moben ikke har noe mål. Valgfritt. |
-| `was` | [`handle:entity`](README.md#handles) | nei | Målet den har. Utelates hvis den ikke har noe. Sendes av verter fra 1.35. Valgfritt. |
-| `why` | `str` | nei | Hvorfor: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` når den gir opp målet. Sendes av verter fra 1.35. Valgfritt. |
 
 ## portal_use
 
@@ -4473,3 +4471,18 @@ En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på
 | `body` | `nbt` | nei | Hva den var: de lagrede dataene med `id` og `UUID`. Valgfritt. |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. Valgfritt. |
 | `at` | `vec3` | nei | Hvor den var. Valgfritt. |
+
+## mob_target
+
+En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir det som før, og en behandler kan gi den et annet. Mober som styres av minner, som pigliner og landsbyboere, meldes det ikke om.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 338 | 1.35 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `target` | [`handle:entity`](README.md#handles) | ja | Det nye målet. Utelates hvis moben ikke har noe mål. Valgfritt. |
+| `was` | [`handle:entity`](README.md#handles) | nei | Målet den har. Utelates hvis den ikke har noe. Valgfritt. |
+| `why` | `str` | nei | Hvorfor: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` når den gir opp målet. Valgfritt. |

@@ -195,7 +195,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## player_kick
 
-Trennt die Verbindung eines Spielers mit einem Grund, wie `/kick`. Nach dem Aufruf kommt `player_kick`, dessen Handler den Grund ändern oder den Spieler behalten können. `denied` in einem Handler dieses Ereignisses. Im Netzwerkbereich gilt es für jeden verbundenen Spieler.
+Trennt die Verbindung eines Spielers wie `/kick` unter Angabe eines Grundes. Die Trennung wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird wie bei `/kick` das Ereignis `player_kick` ausgelöst. Bei einem Abbruch bleibt der Spieler hier. Das Ergebnis erfährt der Aufrufer im eigenen `player_kick`-Handler.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

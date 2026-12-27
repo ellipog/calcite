@@ -48,7 +48,7 @@ Wynik: `str`. ID wpisu.
 
 ## id_in_tag
 
-Sprawdza, czy wpis rejestru należy do tagu zgodnie z bieżącymi definicjami z paczek danych. Do tagu, który nie istnieje, nie należy żaden wpis. W wywołaniu aktywnej instancji zawartość tagu udostępnia `live_tag`.
+Sprawdza, czy wpis rejestru należy do tagu zgodnie z bieżącymi definicjami z paczek danych. Rejestry bez tabeli tagów (tabele łupów i wymiary) zwracają `unsupported`. Jeśli rejestr nie zawiera danego tagu, funkcja zwraca `not_found`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

@@ -536,7 +536,7 @@ Una explosión está a punto de romper bloques y dañar entidades. Cancelarla lo
 
 ## entity_target
 
-Una criatura está a punto de tomar un objetivo o suelta el que tiene. Cancelar la deja como estaba, y un manejador puede darle otro. No se avisa de las criaturas que se guían por recuerdos, como los piglins o los aldeanos.
+Una criatura está eligiendo un nuevo objetivo.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -546,8 +546,6 @@ Una criatura está a punto de tomar un objetivo o suelta el que tiene. Cancelar 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
 | `target` | [`handle:entity`](README.md#handles) | sí | El nuevo objetivo. Se omite si no hay ninguno. Opcional. |
-| `was` | [`handle:entity`](README.md#handles) | no | El objetivo que tiene. Se omite si no hay ninguno. Lo envían los servidores desde la 1.35. Opcional. |
-| `why` | `str` | no | Por qué: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` o `reinforcement_target`, o bien `forgot_target` o `target_died` si suelta el que tiene. Lo envían los servidores desde la 1.35. Opcional. |
 
 ## portal_use
 
@@ -4473,3 +4471,18 @@ Una entidad salió de su mundo: murió, se descartó, desapareció, se descargó
 | `body` | `nbt` | no | Lo que era: sus datos guardados con `id` y `UUID`. Opcional. |
 | `world` | [`handle:world`](README.md#handles) | no | El mundo en el que estaba. Opcional. |
 | `at` | `vec3` | no | Dónde estaba. Opcional. |
+
+## mob_target
+
+Una criatura está a punto de tomar un objetivo o suelta el que tiene. Cancelar la deja como estaba, y un manejador puede darle otro. No se avisa de las criaturas que se guían por recuerdos, como los piglins o los aldeanos.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 338 | 1.35 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
+| `target` | [`handle:entity`](README.md#handles) | sí | El nuevo objetivo. Se omite si no hay ninguno. Opcional. |
+| `was` | [`handle:entity`](README.md#handles) | no | El objetivo que tiene. Se omite si no hay ninguno. Opcional. |
+| `why` | `str` | no | Por qué: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` o `reinforcement_target`, o bien `forgot_target` o `target_died` si suelta el que tiene. Opcional. |

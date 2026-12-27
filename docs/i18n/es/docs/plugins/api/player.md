@@ -195,7 +195,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_kick
 
-Desconecta a un jugador indicando el motivo, como hace `/kick`. Al terminar la llamada se dispara `player_kick`, y sus manejadores pueden cambiar el motivo o dejar que el jugador se quede. `denied` en un manejador de ese evento. En el ámbito de red acepta a cualquier jugador conectado.
+Desconecta a un jugador indicando el motivo, como hace `/kick`. La desconexión se pone en cola: cuando el manejador o callback que hizo la llamada regresa, `player_kick` se dispara como en `/kick`, y una cancelación mantiene al jugador aquí. Quien llamó ve el resultado en su propio manejador de `player_kick`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

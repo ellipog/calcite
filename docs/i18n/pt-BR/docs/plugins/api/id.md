@@ -48,7 +48,7 @@ Resultado: `str`. O ID com namespace.
 
 ## id_in_tag
 
-Se uma entrada de um registro está em uma tag, como os pacotes de dados a definem agora. Nenhuma entrada está em uma tag que não existe. Em uma chamada live, `live_tag` tem o que há em uma tag.
+Verifica se uma entrada do registro pertence à tag conforme a definição atual dos pacotes de dados. Registros sem tabela de tags aqui (tabelas de saque e dimensões) retornam `unsupported`; uma tag que o registro não tem retorna `not_found`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

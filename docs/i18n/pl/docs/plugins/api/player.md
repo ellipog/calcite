@@ -195,7 +195,7 @@ W razie powodzenia zwraca 0.
 
 ## player_kick
 
-Rozłącza gracza z podaniem powodu, tak jak `/kick`. Po zakończeniu wywołania występuje `player_kick`, a jego funkcje obsługi mogą zmienić powód lub zatrzymać gracza. W funkcji obsługi tego zdarzenia zwraca `denied`. W zakresie net przyjmuje dowolnego gracza będącego na serwerze.
+Rozłącza gracza z podaniem powodu, tak jak `/kick`. Żądanie trafia do kolejki. Po zakończeniu procedury obsługi lub funkcji zwrotnej, która je zgłosiła, serwer wywołuje `player_kick` tak jak przy `/kick`. Po anulowaniu zdarzenia gracz pozostaje na serwerze. Wtyczka może sprawdzić wynik we własnej funkcji obsługi `player_kick`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

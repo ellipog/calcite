@@ -48,7 +48,7 @@ Resultat: `str`. Id:t.
 
 ## id_in_tag
 
-Om en registerpost är i en tagg, så som datapaketen definierar den nu. Ingen post är i en tagg som inte finns. I ett liveanrop har `live_tag` det som finns i en tagg.
+Kontrollerar om en registerpost finns i en tagg, som datapaketen definierar den nu. Register utan taggtabell här (loot-tabeller och dimensioner) returnerar `unsupported`; en tagg som registret inte har returnerar `not_found`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

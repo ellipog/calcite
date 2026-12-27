@@ -2589,6 +2589,12 @@ pub struct Entities {
     pub leaving: str = ""
     pub turned: i32 = -1
     pub lowest: f64 = -128.0
+    /// Whether the plugins' `entity_target` (31) is told of each mob whose target changed this
+    /// tick. Only changes are told, never re-sets of the target a mob already had.
+    pub telling_entity_targets: bool = false
+    /// The mob and its target before each stage that changed it. The barrier compares
+    /// the first such target with the final one, so intermediate choices stay private.
+    pub plugin_targets: List<(i32, i32?)> = List<(i32, i32?)>()
     /// Whether plugins hear of what goes for good, `entity_remove`, and what went since they last
     /// heard, in order (CAL-2896).
     pub tell_gone: bool = false
@@ -3137,7 +3143,7 @@ pub struct Entities {
     /// Whether plugins are to be asked about what goes through a portal, `portal_use`, as its level
     /// sets it each tick (CAL-2763).
     pub asks_trips: bool = false
-    /// Whether plugins are to be asked before a mob takes a target, `entity_target`, as its level sets
+    /// Whether plugins are to be asked before a mob takes a target, `mob_target`, as its level sets
     /// it each tick (CAL-2835).
     pub asks_targets: bool = false
     /// Whether plugins are to be asked as the sun or a block sets a mob, an item or an orb alight,
@@ -5008,6 +5014,7 @@ impl Entities {
         ctx.ticking = some((id, none))
         ctx.sensor_range = self.sensor_range
         ctx.crossbow_sounds = self.crossbow_sounds
+        ctx.telling_entity_targets = self.telling_entity_targets
         ctx.shown.clear()
         ctx.shown_after.clear()
         ctx.shown_by.clear()
@@ -5039,6 +5046,12 @@ impl Entities {
             }
         }
         self.stores[k].rows[self.offset[i]] = row
+        // The same worker list serves the owner's next mob. Drain each turn
+        // in publication order, before a resume can change the target again.
+        if not ctx.plugin_targets.is_empty() {
+            self.plugin_targets.extend(ctx.plugin_targets)
+            ctx.plugin_targets.clear()
+        }
         var effect = ctx.stores[0].yielded.take()!
         if settled(effect.value.pause) {
             self.refresh_hot_at(i)
@@ -29195,6 +29208,16 @@ impl Entities {
         return none
     }
 
+    /// Read a surviving mob's final choice without copying its AI or lending its row.
+    pub fn plugin_target_at(self, id: i32) -> (i32?, i32, i32)? {
+        let at = self.at.get(id) else return none
+        let row = self.stores[self.source(at)].rows[self.offset[at]] else return none
+        let Entity.Mob(boxed) = row.value else return none
+        let m = boxed.value else return none
+        if m.living.body.removed or not m.living.alive() { return none }
+        return some((m.target_unchecked(), i32.saturate(m.living.body.x.floor()), i32.saturate(m.living.body.z.floor())))
+    }
+
     // A mob's tick, at `i`: its look at whether it goes, `checkDespawn`, from the nearest of
     // `players` that isn't a spectator, then where it stays and `ticks`, in range, its tick, as an
     // armor stand's (D452). One that goes still ticks then, as `tickNonPassenger` doesn't look
@@ -29214,7 +29237,8 @@ impl Entities {
                     if a.species == CAT {
                         self.place_dirty = true
                     }
-                    some(match stage {
+                    let before = if self.telling_entity_targets { a.target_unchecked() } else { none }
+                    let stage_pause = match stage {
                         MobStage.Apply => self.apply_turn(i, mut sounds),
                         MobStage.AfterRest((entered, bred, stopped)) => self.after_rest(mut a, entered, bred, false, stopped, lf, f, m, blocks, min_y, players, sounds),
                         MobStage.Prepared => self.tick_prepared(mut a, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
@@ -29232,7 +29256,11 @@ impl Entities {
                         MobStage.FoxAfter((bred, villages, crossbows)) => self.tick_mob_fox_after_in(mut a, bred, villages, crossbows, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.Rest((entered, bred)) => self.tick_mob_rest_in(mut a, entered, bred, false, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.RestAfterSquid((entered, bred)) => self.tick_mob_rest_in(mut a, entered, bred, true, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
-                    })
+                    }
+                    if self.telling_entity_targets and before != a.target_unchecked() {
+                        self.plugin_targets.push((a.living.body.id, before))
+                    }
+                    some(stage_pause)
                 },
                 _ => none,
             }
