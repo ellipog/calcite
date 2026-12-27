@@ -58,6 +58,8 @@ En uppgift håller upp till 1 024 chunkar åt gången, eller, när ingen är inl
 
 Uppgifter överlever omstarter och krascher. Hur långt var och en har kommit sparas i världens `data/calcite/pregen.dat`: när den startar, pausas, fortsätter, avbryts eller blir klar, var 30:e sekund medan den körs, och varje gång världen sparas. När servern startar fortsätter varje uppgift där den var, pausad om den var pausad. De chunkar den arbetade med när den stoppades genereras igen eller läses in.
 
+Om en plugin som genererar en dimensions chunkar stängs av pausas uppgiften där, och du får veta det. Åtgärda felet i pluginen, starta om servern och kör `pregen continue`.
+
 Spelarna går först. Medan en spelares chunkar läses in i dimensionen, när spelaren ansluter eller reser in i ny terräng, startar en uppgift inga nya chunkar, och förloppsraden säger `viker för spelarna`. Den fortsätter när spelarens chunkar är på plats. På vår testdator hade en riktig klient som anslöt med renderingsavstånd 32 fått 90 % av sina chunkar efter 2,8 s utan förgenerering, och efter 3,5 till 3,7 s med en förgenerering igång.
 
 En förgenererad chunk är den chunk som en spelare som gick dit skulle ha genererat, bortsett från detaljer som malm och klumpar av granit. De beror på i vilken ordning chunkarna genereras, som i vanilla, och kan skilja sig där två förgenereringar möts eller där en startades om.

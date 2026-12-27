@@ -58,6 +58,8 @@ Uma tarefa segura até 1024 chunks ao mesmo tempo ou, sem ninguém online, 64 pa
 
 As tarefas sobrevivem a reinícios e crashes. O progresso de cada uma é salvo em `data/calcite/pregen.dat`, no mundo: quando ela começa, pausa, continua, é cancelada ou termina, a cada 30 segundos enquanto roda e a cada save do mundo. Quando o servidor inicia, cada tarefa continua de onde estava, pausada se estava pausada. Os chunks em que ela trabalhava quando parou são gerados de novo ou lidos.
 
+Se um plugin que gera os chunks de uma dimensão for desativado, a tarefa dela pausa e avisa. Corrija o plugin, reinicie o servidor e rode `pregen continue`.
+
 Os jogadores têm prioridade. Enquanto os chunks de um jogador estão carregando na dimensão, ao entrar ou ao viajar para terreno novo, a tarefa não inicia chunks novos, e a linha de progresso dela mostra `giving way to players`. Ela continua assim que os chunks dele chegam. Na nossa máquina de testes, um cliente real entrando com distância de renderização 32 tinha 90% dos chunks aos 2.8 s sem nenhuma pré-geração rodando e entre 3.5 e 3.7 s com uma rodando.
 
 Um chunk pré-gerado é o chunk que um jogador andando até lá teria gerado, exceto por detalhes como minérios e manchas de granito. Eles dependem da ordem em que os chunks são gerados, como no vanilla, e podem variar onde duas pré-gerações se encontram ou onde uma foi reiniciada.

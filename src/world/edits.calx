@@ -110,7 +110,10 @@ impl EditRow {
         let (x0, dx) = chunk_part(self.x, wide, i64(tall) * i64(dz), mut left)
         let at = i32.wrap(left)
         let layer = dx * dz
-        return Walk { x: x0 + at % layer % dx, y: self.y + at / layer, z: z0 + at % layer / dx, low: (x0, z0), high: (x0 + dx - 1, self.y + tall - 1, z0 + dz - 1) }
+        // The last coordinate fits in an i32, but the one past it needn't. Even a block
+        // outside the world is walked before the edit counts it as failed.
+        let high = (x0 + (dx - 1), self.y + (tall - 1), z0 + (dz - 1))
+        return Walk { x: x0 + at % layer % dx, y: self.y + at / layer, z: z0 + at % layer / dx, low: (x0, z0), high: high }
     }
 }
 
@@ -140,14 +143,18 @@ impl Walk {
             self.x += 1
             return true
         }
-        self.x = self.low.0
         if self.z < self.high.2 {
+            self.x = self.low.0
             self.z += 1
             return true
         }
-        self.z = self.low.1
-        self.y += 1
-        return self.y <= self.high.1
+        if self.y < self.high.1 {
+            self.x = self.low.0
+            self.z = self.low.1
+            self.y += 1
+            return true
+        }
+        return false
     }
 
     /// How many blocks of the chunk there are from this one on.
@@ -394,15 +401,19 @@ fn slot_shape(bytes: List<u8>, at: usize, end: usize) -> (i32, i32, i32, usize)?
 // How many slots `bytes` sets from `at` to `end`; none where one is cut short, comes twice or is
 // none a container has.
 fn count_slots(bytes: List<u8>, at: usize, end: usize) -> i32? {
-    var seen = Set<i32>()
+    // Index zero is the block entity itself. The other 256 are its possible slots.
+    var seen: [bool; 257] = [false; 257]
+    var count = 0
     var here = at
     while here < end {
         let (slot, _, _, next) = slot_shape(bytes, here, end) else return none
-        if seen.contains(slot) or i32.wrap(seen.len()) == MAX_SLOTS { return none }
-        seen.insert(slot)
+        let i = usize.wrap(slot + 1)
+        if seen[i] or count == MAX_SLOTS { return none }
+        seen[i] = true
+        count += 1
         here = next
     }
-    return some(i32.wrap(seen.len()))
+    return some(count)
 }
 
 /// The slots a `ROW_SLOTS` row's data sets.
@@ -1032,6 +1043,14 @@ fn slots_are_read_back_and_none_comes_twice() {
     assert(back[1].slot == 0 and back[1].expect == none and back[1].stack == [7u8], "any stack expected")
     assert(back[2].slot == -1 and back[2].expect == some(List<u8>()) and back[2].stack == [5u8, 6, 7], "none expected")
     assert(counted(data) == some(4i64), "three slots and a block")
+    var all = List<u8>()
+    for i in 0..256 { put_slot(mut all, SlotEdit { slot: i }) }
+    assert(counted(all) == some(257i64), "all slots and a block")
+    put_slot(mut all, SlotEdit { slot: -1 })
+    assert(counted(all) == none, "the block entity counts towards the slot limit")
+    var both = List<u8>()
+    for i in [-1, 255, -1] { put_slot(mut both, SlotEdit { slot: i }) }
+    assert(counted(both) == none, "block data given twice")
     var twice = data.copy()
     put_slot(mut twice, SlotEdit { slot: 3 })
     var past = List<u8>()
@@ -1087,6 +1106,30 @@ fn a_box_is_walked_chunk_by_chunk_once_each() {
     }
     let at = EditRow { x: 30, y: 1, z: 2, state: 1, kind: ROW_LINE, count: 9 }.walk(7)
     assert((at.x, at.y, at.z) == (37, 1, 2), "a line goes east")
+}
+
+@test
+fn a_walk_can_end_at_the_last_coordinate() {
+    let last = 2147483647
+    let box = payload(ROW_BOX, [last - 16, 0, last - 1, -1, 1], [17, 2, 2])
+    assert(count_rows(box, 2, 1, 0, 16) == some(68i64))
+    let (r, _) = row_at(box, 0)!
+    let first = r.walk(0)
+    assert(first.left() == 4)
+    var here = r.walk(first.left())
+    assert(here.left() == 64)
+    for _ in 0..63 { assert(here.step()) }
+    assert((here.x, here.y, here.z) == (last, 1, last) and here.left() == 1)
+    assert(not here.step() and not here.step(), "a finished walk stays at its last block")
+    assert(count_rows(payload(ROW_BOX, [last - 16, 0, last - 1, -1, 1], [18, 2, 2]), 2, 1, 0, 16) == none)
+
+    // Looking ahead for chunks walks entity rows too, at any height.
+    let entity = EditRow { x: 0, y: last, z: 0, state: 0, kind: ROW_ADD, data: [10, 0, 0, 0] }
+    var rows = List<u8>()
+    put_row(mut rows, entity)
+    var still = entity.walk(0)
+    assert(count_rows(rows, 2, 1, 0, 16) == some(1i64) and still.left() == 1)
+    assert(not still.step(), "no step past the last height")
 }
 
 @test

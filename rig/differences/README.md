@@ -80,6 +80,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`query-local-host.md`](query-local-host.md) | platform | Query `hostip` reads an IPv4-mapped name service answer as IPv4, doesn't look up a machine name outside ASCII, and on macOS skips interfaces that are up without a link, when `server-ip` is empty or `0.0.0.0` |
 | [`query-plugins.md`](query-plugins.md) | feature | With `enable-query` on, the full query lists the plugins enabled, where vanilla's list is always empty |
 | [`rcon-client-cap.md`](rcon-client-cap.md) | exploit | Open RCON client connections are capped at 32 instead of growing without bound |
+| [`refused-save-temp-file.md`](refused-save-temp-file.md) | feature | A player's save that's refused leaves no temporary file, as it's tried again |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |
 | [`split-hot-regions.md`](split-hot-regions.md) | feature | With `parallel-regions`, a crowded region's random ticks and precipitation run by cell while its dimension has players in others too |

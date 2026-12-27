@@ -212,17 +212,18 @@ import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_full, log_rescue_half_applied, log_rescue_held, log_rescue_left_out, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_progress, log_rescue_prune_unlisted, log_rescue_put_back, log_rescue_putting_back, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_too_large, log_rescue_too_large_older, log_rescue_unconfirmed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_waits, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_full, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry, Log}
 import server.start_pulse.{StartPulse}
-import server.i18n.{log_rescue_leave_out_stays, log_rescue_leave_out_unused, log_rescue_record_left_out, log_rescue_record_refused, rescue_why_changed_record, rescue_why_corrupt_revision, rescue_why_refused_many}
+import server.i18n.{log_rescue_leave_out_stays, log_rescue_leave_out_unused, log_rescue_no_world, log_rescue_record_left_out, log_rescue_record_refused, rescue_why_changed_record, rescue_why_corrupt_revision, rescue_why_no_world, rescue_why_refused_many}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.env.{os}
 import std.fs.{File, FsError, Kind, Metadata, create, disk_usage, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, open_read, read, read_part, read_parts, remove_dir, remove_dir_all, remove_file, rename, rename_synced, set_modified, temp_dir, walk, write as write_file, write_parts}
 import std.hash.{Algorithm, Digest, file_digest, sha256}
 import std.path
+import std.process.{processors}
 import std.thread.{Task, set_name as thread_name, sleep}
 import std.signal.{Signal, pending as signal_waits, raise, take}
 import std.time.{Instant, Timestamp}
-import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
+import storage.check.{Checked, RegionChecks, RegionToCheck, RegionKind, check_json, check_nbt, check_region}
 import storage.pin.{pin_read}
 import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
 import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
@@ -1856,6 +1857,15 @@ fn check_level(world: String, known: Set<String>) -> LevelCheck {
     return if damaged { LevelCheck.Other } else { LevelCheck.Missing }
 }
 
+// Whether nothing's in the world's folder `world` but the lock that a server puts there as it starts, or it isn't
+// there. One that can't be listed counts as having something in it.
+fn holds_nothing(world: String) -> bool {
+    return match listed(world) {
+        ok(names) => names.all(|name| name == "session.lock"),
+        err(_) => false,
+    }
+}
+
 /// Whether any journal in `rescue`, a level's rescue folder, holds a chunk of the region files in
 /// `folder`, a folder in the world's such as `dimensions/minecraft/overworld/region`. Those files
 /// may lack it, but needn't: a journal keeps what's been saved since until the next save of all
@@ -3317,6 +3327,9 @@ impl Progress {
     }
 }
 
+// How many region files a recovery reads back at once, at most.
+const CHECK_THREADS: usize = 4
+
 // How long a recovery the system said no to waits before it tries again.
 const PAUSE: u64 = 250000000
 
@@ -3834,6 +3847,8 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     // The saver's journal is ended, as the world was saved past it, and the next has nothing yet: the stores'
     // own don't know the `level.dat` saved since (CAL-2984).
     marked = marked or (not others and marks.any(|m| m.from == none))
+    // Whether there's no world at all, as its owner removed it or its disk isn't mounted (CAL-3151).
+    var no_world = false
     // The world must be the one the journal was written for: its level.dat one the journal saw, unless
     // it's written past it. Where that can't be read, the journal waits for a start that can.
     if problem == none and (ordinary_batches or not shared_provider_journal) {
@@ -3854,7 +3869,10 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 if let why = kept_unread { return waits(rescue, why, true, loc, mut stuck) }
                 problem = some(String("the world's level.dat isn't one the journal saw, so the world was replaced or restored from a backup"))
             },
-            LevelCheck.Missing => problem = some(String("the world has no level.dat")),
+            LevelCheck.Missing => {
+                no_world = holds_nothing(world)
+                problem = some(if no_world { rescue_why_no_world(loc, world.copy()) } else { String("the world has no level.dat") })
+            },
             LevelCheck.Unread(file, why) => {
                 stuck = some(Entry.error(log_rescue_level_unread(loc, rescue, file, why)))
                 return Recovery.Retry("{file} can't be read: {why}")
@@ -3881,7 +3899,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         if let why = retire(rescue.copy(), level.copy(), some(aside.copy()), files, sums, mut stores, loc, mut lines, mut wait) {
             return cant_let_go(rescue, rescue_why_also(loc, p.copy(), why), loc, mut lines)
         }
-        lines.push(Entry.error(log_rescue_refused(loc, join(rescue, aside), p.copy())))
+        lines.push(Entry.error(if no_world { log_rescue_no_world(loc, world, join(rescue.copy(), aside), rescue) } else { log_rescue_refused(loc, join(rescue, aside), p.copy()) }))
         return Recovery.Refused(p)
     }
     // What the start before this one wrote or put back has a time after the mark too, so its marker says
@@ -4409,11 +4427,15 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             }
             if failed != none { break }
         }
-        for (rel, kind) in regions_written {
+        // Several at once, as nearly all of it is unpacking chunks (CAL-3290).
+        let threads = usize(unsafe { processors() }).max(2) - 1
+        var checks = RegionChecks.start(regions_written.map(|r| RegionToCheck { file: join(world.copy(), r.0.copy()), rel: r.0.copy(), kind: r.1 }), threads.min(CHECK_THREADS))
+        loop {
             progress.at(CHECKING, checked_now, writes, mut stores)
-            check_region(join(world.copy(), rel.copy()), rel.copy(), kind, mut checked)
-            checked_now += made.chunks[rel].len()
+            let which = checks.next() else break
+            checked_now += made.chunks[regions_written[which].0].len()
         }
+        checks.finish(mut checked)
         // A chunk the journal doesn't write may have been damaged before the crash. That's neither its doing
         // nor its to put right, so it's no reason to lose what it has. One that only shared its sectors with
         // another read well all the same, so that alone doesn't count.

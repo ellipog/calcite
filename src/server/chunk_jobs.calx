@@ -89,7 +89,7 @@ import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_t
 import worldgen.generator.{BLOCK_SHIFT, DecorateJob, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, late_data, named_entities, parked_data, setup_shared_data, started_data}
 import worldgen.density.{DensitySource}
 import worldgen.custom_features.{FeatureHook}
-import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
+import worldgen.generator.{StartOutput, StartsResult, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
 import worldgen.worker_cache as terrain_cache
 import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, encode_recorded_chunk_stage, encode_recorded_starts, encode_terrain}
@@ -8667,11 +8667,11 @@ const STAGES_EVERY: u64 = 1000000000
 fn stage_of(made: Made) -> usize {
     return match made {
         Made.Ring(_, _, _, _, _) => 0,
-        Made.Starts(_, _, _, _, _) => 1,
-        Made.Biomes(_, _, _, _) => 2,
+        Made.Starts(_, _, _, _, _) | Made.NoStarts(_, _) => 1,
+        Made.Biomes(_, _, _, _) | Made.NoBiomes(_, _) => 2,
         Made.Terrain(_, _, _, _) | Made.Unavailable(_, _) => 3,
-        Made.Decorated(_, _) => 4,
-        Made.Finished(_, _, _, _, _) => 5,
+        Made.Decorated(_, _) | Made.Undecorated(_) => 4,
+        Made.Finished(_, _, _, _, _) | Made.Unfinished(_) => 5,
     }
 }
 
@@ -9668,31 +9668,7 @@ impl GenOut {
                 if let g = s.sched.take() {
                     var sched = g
                     let blocks = sched.unavailable_read(pos.x, pos.z, whole)
-                    if not blocks.is_empty() {
-                        var waiting = Deque<ProtoWork>()
-                        while let taken = s.protos.pop_first() {
-                            var w = taken
-                            if blocks.contains((w.pos.x >> BLOCK_SHIFT, w.pos.z >> BLOCK_SHIFT)) {
-                                w.proto.unavailable = true
-                                w.read = read.copy()
-                                self.hand_back_proto(mut s, w)
-                            } else {
-                                waiting.push_last(w)
-                            }
-                        }
-                        s.protos = waiting
-                        var synchronous = List<ProtoNowAsk>()
-                        while not s.protos_now.is_empty() {
-                            let w = s.protos_now.remove(0)
-                            if blocks.contains((w.pos.x >> BLOCK_SHIFT, w.pos.z >> BLOCK_SHIFT)) {
-                                var reply = w.reply
-                                reply.send(Proto { unavailable: true })
-                            } else {
-                                synchronous.push(w)
-                            }
-                        }
-                        s.protos_now = synchronous
-                    }
+                    self.starts_unavailable(mut s, blocks, read)
                     self.refs_dropped(s.record_terrain, mut sched)
                     while let (x, z) = sched.unavailable.pop() {
                         let key = chunk_key(x, z)
@@ -9821,6 +9797,35 @@ impl GenOut {
         self.finished(mut s, epoch, x, z, saved)
     }
 
+    // Hands back the reads that wait for the starts of `blocks`, which can't be made, as ones that
+    // failed as `read` did.
+    fn starts_unavailable(mut self, s: mut GenState, blocks: List<(i32, i32)>, read: ChunkRead) {
+        if blocks.is_empty() { return }
+        var waiting = Deque<ProtoWork>()
+        while let taken = s.protos.pop_first() {
+            var w = taken
+            if blocks.contains((w.pos.x >> BLOCK_SHIFT, w.pos.z >> BLOCK_SHIFT)) {
+                w.proto.unavailable = true
+                w.read = read.copy()
+                self.hand_back_proto(mut s, w)
+            } else {
+                waiting.push_last(w)
+            }
+        }
+        s.protos = waiting
+        var synchronous = List<ProtoNowAsk>()
+        while not s.protos_now.is_empty() {
+            let w = s.protos_now.remove(0)
+            if blocks.contains((w.pos.x >> BLOCK_SHIFT, w.pos.z >> BLOCK_SHIFT)) {
+                var reply = w.reply
+                reply.send(Proto { unavailable: true })
+            } else {
+                synchronous.push(w)
+            }
+        }
+        s.protos_now = synchronous
+    }
+
     fn take_made_batch(mut self, s: mut GenState, epoch: u32, batch: own List<(Made, u64)>) {
         if batch.is_empty() {
             return
@@ -9862,6 +9867,11 @@ impl GenOut {
             }
         }
         self.refs_dropped(s.record_terrain, mut sched)
+        if not sched.unavailable_starts.is_empty() {
+            let blocks = sched.unavailable_starts.copy()
+            sched.unavailable_starts.clear()
+            self.starts_unavailable(mut s, blocks, ChunkRead.Failed(ReadError.provider(String("a plugin's call for its structure starts failed"))))
+        }
         while let (x, z) = sched.unavailable.pop() {
             let key = chunk_key(x, z)
             s.sched_active.remove(key)
@@ -12370,7 +12380,7 @@ impl TerrainProvider for TerrainRecorder {
         return result
     }
 
-    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartOutput? {
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
         return self.inner.value.replace_starts(x, z, states, chunk, vanilla, registries, density)
     }
 
@@ -12380,6 +12390,7 @@ impl TerrainProvider for TerrainRecorder {
         back.send(GenIn.ProviderStage(x, z, bytes))
     }
     fn capacity(self) -> bool { return self.inner.value.capacity() }
+    fn frozen(self) -> bool { return self.inner.value.frozen() }
     fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
     fn draining(self) -> bool { return self.inner.value.draining() }
@@ -12435,6 +12446,7 @@ pub struct ChunkJobs {
     deterministic_saves: bool = false
     sealed_before_start: bool = false
     terrain: Shared<TerrainHook>? = none
+    features: Shared<FeatureHook>? = none
     wave: TerrainWave? = none
     turn: TerrainTurn? = none
     paused: bool = false
@@ -12629,6 +12641,7 @@ impl ChunkJobs {
 
     /// Has the generator place the feature types plugins add, before it's started (CAL-2676).
     pub fn bind_features(mut self, hook: Shared<FeatureHook>) {
+        self.features = some(hook.copy())
         if let held = self.gen.take() {
             var setup = held.value.copy()
             setup.features = some(hook.copy())
@@ -12669,6 +12682,14 @@ impl ChunkJobs {
 
     pub fn terrain_capacity(self) -> bool {
         return not self.paused and self.closing_away == 0 and (self.terrain == none or self.terrain!.value.capacity())
+    }
+
+    /// Whether a plugin that makes part of each new chunk is disabled, so no more can be made till
+    /// the server restarts (CAL-3446).
+    pub fn frozen(self) -> bool {
+        if let hook = self.terrain { if hook.value.frozen() { return true } }
+        if let hook = self.features { return hook.value.frozen() }
+        return false
     }
 
     /// Stop queue refill before taking any plugin permits. A failed handoff
@@ -12989,7 +13010,7 @@ impl ChunkJobs {
 
     /// Sends the leaving of pregeneration's order held back for the asks before it: the level
     /// calls it as its dispatch ends, with asks or none, never from a managed read's
-    /// `retry_terrain` (CAL-2564). Asks held for a read that waits go after, as they did.
+    /// `send_terrain` (CAL-2564). Asks held for a read that waits go after, as they did.
     pub fn flush_pregen_off(mut self) {
         if not self.pregen_off_due { return }
         self.pregen_off_due = false
@@ -14471,7 +14492,7 @@ pub fn check_pregen_off_after_refs_saved(jobs: own ChunkJobs, waker: Waker) -> S
     let pos = ChunkPos { x: -4, z: -3 }
     j.set_pregen_order(true)
     // The dispatch the pregeneration ends in: its let go's pushed before, and sent after. A
-    // managed read's `retry_terrain` sends asks without ending it.
+    // managed read's `send_terrain` sends asks without ending it.
     j.set_pregen_order(false)
     j.refs_saved(pos)
     j.queue_terrain(false)

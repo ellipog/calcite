@@ -166,7 +166,7 @@ Um aktive Calcite-Server zu zählen, ohne Messdaten zu sammeln, sendet jeder Ser
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-Weitere Daten werden nicht gesendet. Dazu gehören Angaben zu Betriebssystem und Hardware, Spielerzahl und Spielernamen, Weltname, MOTD, Port und Adresse. Der Empfänger hat die HTTP-Zugriffsprotokollierung deaktiviert, entfernt Header mit weitergeleiteten IP-Adressen und speichert nur `(id, last_seen)`. So zählt er jeden Server, der innerhalb von 90 Minuten aktiv war, nur einmal.
+Weitere Daten werden nicht gesendet. Dazu gehören Angaben zu Betriebssystem und Hardware, Spielerzahl und Spielernamen, Weltname, MOTD, Port und Adresse. Der Empfänger hat die HTTP-Zugriffsprotokollierung deaktiviert, entfernt Header mit weitergeleiteten IP-Adressen und speichert nur `(id, last_seen)`. So zählt er jeden Server, der innerhalb von 90 Minuten aktiv war, nur einmal. Außerdem speichert er den Höchststand jedes Tages. Die [Startseite](https://calcitemc.com/de) zeigt beide Zahlen.
 
 Der Heartbeat läuft mit kurzen Zeitlimits auf einem Hintergrundthread. Ist der Server offline, bleibt ein Fehlschlag ohne Meldung. Bei `--replay` und in der Testumgebung ist der Heartbeat immer deaktiviert. Um ihn ganz abzuschalten, setze `heartbeat=false` in `calcite.properties`.
 
