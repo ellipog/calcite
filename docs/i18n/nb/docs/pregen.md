@@ -64,6 +64,8 @@ En forhåndsgenerert chunk er den chunken en spiller som gikk dit, ville ha gene
 
 På testmaskinen vår, med 32 tråder, forhåndsgenereres Oververdenen i en ny verden med omtrent 2 000 chunker i sekundet: en radius på 2 000 blokker, 62 500 chunker, tar 31 sekunder, og serveren bruker høyst 764 MB. Det går like fort som Calcite genererer chunker, så det går raskere med flere kjerner. `chunk-workers` i calcite.properties bestemmer hvor mange tråder som genererer chunker.
 
+[Kalkulatoren for forhåndsgenerering](https://calcitemc.com/nb/pregeneration-calculator) viser antall chunker, tid og diskplass for en radius eller verdensgrense.
+
 ## Med et skjermkort {#with-a-graphics-card}
 
 Et skjermkort kan regne ut det meste av terrenget i hver nye chunk: steinen, hulene og vannet og lavaen i dem. Prosessoren tar seg fortsatt av biomer, overflaten, malm, strukturer, planter og lys. Med serveren på fire kjerner av en Core i9-13900K tok et RTX 4090 over 5 til 10 % av prosessorens arbeid med å forhåndsgenerere Oververdenen. Det tar over mer der terrenget er en større del av arbeidet. Den lille grafikken som er innebygd i en prosessor, kan være for treg til å hjelpe.

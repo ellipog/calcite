@@ -64,6 +64,8 @@ A pregenerated chunk is the chunk a player walking there would have generated, a
 
 On our test machine, with 32 threads, a new world's Overworld pregenerates at about 2,000 chunks a second: a 2000-block radius, 62,500 chunks, takes 31 seconds, with the server using at most 764 MB. It runs as fast as Calcite generates chunks, so it's faster on more cores. `chunk-workers` in calcite.properties sets how many threads generate chunks.
 
+The [pregeneration calculator](https://calcitemc.com/pregeneration-calculator) gives the chunks, time and disk space for a radius or world border.
+
 ## With a graphics card
 
 A graphics card can work out the bulk of each new chunk's terrain: the stone, the caves, and the water and lava in them. The processor still does the biomes, the surface, ores, structures, plants and light. With the server on four cores of a Core i9-13900K, an RTX 4090 took 5 to 10% of the processor's work off pregenerating the Overworld. It takes more off where terrain is a larger part of the work. The small graphics built into a processor can be too slow to help.
