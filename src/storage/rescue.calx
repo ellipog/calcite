@@ -53,8 +53,10 @@
 /// leaves of them, the last record of each key a recovery reads is the same. The files of one full
 /// save are merged apart from the next one's, so a prune has only whole files to remove. While a
 /// file it's done with can't be removed, the journal lets go of nothing, and a clean stop leaves the
-/// files after it, or that file's older records would be the last. A journal of 8 MiB or less, an
-/// entity thread's, and the saver's with a storage provider's records are written again whole instead, by
+/// files after it, or that file's older records would be the last. A stop that a storage provider still
+/// refuses saves removes all of the files or none, as those saves build on each other (CAL-3416). A
+/// journal of 8 MiB or less, an entity thread's, and the saver's with a storage provider's records
+/// are written again whole instead, by
 /// the thread that owns them: the last in the batches it had, as what was saved together stays together,
 /// and the others in batches of 8 MiB at most, but for one record that's bigger. That's read and written about
 /// 8 MiB at a time as well, beside the new file's place, so it takes little memory however big the journal is
@@ -8926,10 +8928,10 @@ impl Journal {
         return out
     }
 
-    /// A clean stop: every journal of its prefix removed, up to one that can't be. `provider_records` still reads
-    /// those that are left.
-    pub fn clean(mut self) {
-        self.drop_all()
+    /// A clean stop: every journal of its prefix removed, up to one that can't be, or with `whole` none where
+    /// one can't be. `provider_records` still reads those that are left.
+    pub fn clean(mut self, whole: bool = false) {
+        self.drop_all(whole)
     }
 
     /// The same, with every one gone even if the power's cut right after: whether it is.
@@ -8943,7 +8945,7 @@ impl Journal {
                 break
             }
         }
-        self.drop_all()
+        self.drop_all(false)
         let ok(left) = self.left_behind() else return false
         return gone and left.is_empty()
     }
@@ -8964,13 +8966,13 @@ impl Journal {
         self.close()
     }
 
-    // The journal files of its prefix removed, up to one that can't be, and what it held forgotten.
-    fn drop_all(mut self) {
+    // The journal files of its prefix removed, as `clean` says, and what it held forgotten.
+    fn drop_all(mut self, whole: bool) {
         self.note_before()
         self.close()
         self.publish()
         self.last_ok = false
-        remove_oldest_first(self.setup.folder.copy(), self.setup.prefix.copy())
+        _ = remove_files(self.setup.folder.copy(), self.setup.prefix.copy(), whole)
         self.know_held()
         self.before.retain(|file| exists(file.0.copy()))
         if self.before.is_empty() { self.keys_before = Set<String>() }
@@ -9102,15 +9104,15 @@ fn copy_part(from: File, to: File, size: u64, piece: u64) ! FsError {
 /// written all they were handed. The logs go only once no file of the saver's is left, as a
 /// recovery reading one without them would put a chunk's entities back to a snapshot older than
 /// their last write (CAL-1945), and where one of the saver's can't be removed, those after it stay as
-/// well (CAL-3004); a warning says why they're kept. With `running`, those that a storage provider's
-/// stores keep themselves stay, as they're still written (CAL-3265).
-pub fn remove_journals(folder: String, loc: Locale, lines: mut List<Entry>, running: bool = false) {
-    remove_oldest_first(folder.copy(), String(SAVER))
+/// well (CAL-3004), with `whole` those before it too (CAL-3416); a warning says why they're kept. With
+/// `running`, those that a storage provider's stores keep themselves stay, as they're still written (CAL-3265).
+pub fn remove_journals(folder: String, loc: Locale, lines: mut List<Entry>, running: bool = false, whole: bool = false) {
+    let stuck = remove_files(folder.copy(), String(SAVER), whole)
     match listed_journals(folder.copy()) {
         ok(left) => {
             for (prefix, _, file) in left {
                 if prefix == SAVER {
-                    lines.push(Entry.warn(log_rescue_prune_left(loc, file.copy())))
+                    lines.push(Entry.warn(log_rescue_prune_left(loc, stuck ?? file.copy())))
                     return
                 }
             }
@@ -9129,11 +9131,43 @@ fn of_store(prefix: String) -> bool {
 }
 
 // Removes the files of `prefix` in `folder`, up to the first that can't be: those after it have the
-// newer records of what's in it.
-fn remove_oldest_first(folder: String, prefix: String) {
-    for (_, file) in journal_files(folder, prefix) {
-        if let err(_) = remove_file(file.copy()) { return }
+// newer records of what's in it. With `whole` none goes then. Gives the one that can't be.
+fn remove_files(folder: String, prefix: String, whole: bool) -> String? {
+    if whole {
+        match move_all_away(folder, prefix) {
+            ok => return none,
+            // There may be room for a removal still, and it makes some.
+            err((file, why)) => if not no_room(why) { return some(file) },
+        }
     }
+    for (_, file) in journal_files(folder, prefix) {
+        if let err(_) = remove_file(file.copy()) { return some(file.copy()) }
+    }
+    return none
+}
+
+// Removes them all, or none where another program may have one, and says which and why: a storage provider's
+// saves in those after it build on what's in those before, and no start could put them back without (CAL-3416).
+// So each is moved first to a name that no recovery reads, and they're moved back the other way round. Whenever
+// that's cut off, what's left are the newest.
+fn move_all_away(folder: String, prefix: String) ! (String, FsError) {
+    var moved = List<String>()
+    for (_, file) in journal_files(folder, prefix) {
+        if let err(why) = rename(file.copy(), "{file}.gone") {
+            // A virus scanner may have one for a moment, as it looks at each new file.
+            while let back = moved.pop() { if not moved_back(back, "{back}.gone") { break } }
+            fail (file.copy(), why)
+        }
+        moved.push(file.copy())
+    }
+    // One that can't be removed now is left for the next start, which removes it.
+    for file in moved { forget("{file}.gone") }
+}
+
+// Whether `why` is that the disk is full, or what the user may have on it is.
+fn no_room(why: FsError) -> bool {
+    let FsError.Os(code) = why else return false
+    return if os() == "windows" { code == 39 or code == 112 or code == 1295 } else { code == 28 or code == 122 }
 }
 
 // What failed before matters more than these.
