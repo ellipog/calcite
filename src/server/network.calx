@@ -64,7 +64,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{Resource, Resources, folder_ids, templates_now}
 import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
-import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, Notice as PluginNotice, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
@@ -27245,7 +27245,7 @@ impl Network {
             }
         }
         var lf_opt = self.living_facts.take()
-        let fast_ent_ok = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty()
+        let fast_ent_ok = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty()
         let fast_threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         var fast_valid0 = 0u64
         var fast_valid1 = 0u64
@@ -34395,10 +34395,23 @@ impl Network {
         self.clear_player_hot(slot)
     }
 
+    // Takes the connections whose clients are now sent IDs that aren't the server's off the framed
+    // path, as the server's own remapping or block view changes under them. What they already
+    // queued goes first, as it was framed.
+    fn drop_mapped_fast_sends(mut self) {
+        for slot in 0..self.fast_send.len() {
+            if slot >= self.connections.len() { return }
+            let now_mapped = if let held = self.connections[slot] {
+                if let con = held.value { mapped(con.hooks, self.net_hooks) } else { false }
+            } else { false }
+            if now_mapped { self.drain_fast_send_slot(slot) }
+        }
+    }
+
     fn sync_fast_send(mut self, slot: usize, con: Connection) {
         self.ensure_fast_send(slot)
         let (can_raw, idle_raw, thr, is_gated) = con.out.is_fast_plain()
-        let can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
+        let can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and takes_framed(con)
         let no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
         self.fast_send[slot].entity_id = con.player.entity_id
         self.fast_send[slot].conn = some(con.conn)
@@ -34415,7 +34428,7 @@ impl Network {
     fn sync_fast_send_move(mut self, slot: usize, con: Connection) {
         if slot < self.fast_send.len() and slot < self.player_hot.len() and self.fast_send[slot].fast_play and self.fast_send[slot].entity_id == con.player.entity_id and self.player_hot[slot].valid and self.player_hot[slot].entity_id == con.player.entity_id {
             let (can_raw, idle_raw, thr, is_gated) = con.out.is_fast_plain()
-            if can_raw and not con.gone and not con.closing and not con.player.stats.has_scored() {
+            if can_raw and not con.gone and not con.closing and not con.player.stats.has_scored() and takes_framed(con) and not mapped(con.hooks, self.net_hooks) {
                 self.fast_send[slot].fast_only = idle_raw and not con.listed
                 self.fast_send[slot].gated = is_gated
                 self.fast_send[slot].listed = con.listed or (not self.fast_send[slot].raw_buf.is_empty() and self.fast_send[slot].listed)
@@ -34458,7 +34471,7 @@ impl Network {
             if let con = cx_cb.value {
                 present = true
                 let (can_raw, ir, t, g) = con.out.is_fast_plain()
-                can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
+                can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and takes_framed(con)
                 no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
                 idle_raw = ir
                 thr = t
@@ -35361,6 +35374,7 @@ impl Network {
                 none => false,
             }
             if not named { continue }
+            self.drain_fast_send_slot(slot)
             if let cx_cb_23449 = mut self.connections[slot] {
                 if let c = mut cx_cb_23449.value {
                     return c.hooks.remap.set(registry, mapping)
@@ -38711,6 +38725,7 @@ impl Network {
         h.follow(self.net_hooks)
         h.freeze()
         self.net_hooks = h
+        self.drop_mapped_fast_sends()
         if self.settings.online_mode and self.settings.velocity_secret == none and self.net_hooks.has_handshake() and self.legacy_key == none and self.legacy_keys == none {
             let keys = Receiver<RsaKey>()
             if not self.link.replaying() {
@@ -44440,6 +44455,7 @@ impl Network {
         let hooks = self.driver.value!.host.bindings.net_hooks()
         self.net_hooks.server_remap = hooks.server_remap
         self.net_hooks.block_view = hooks.block_view
+        self.drop_mapped_fast_sends()
         self.refresh_out_all()
     }
 
@@ -91951,11 +91967,11 @@ impl Network {
         let hooks_active = self.net_hooks.active()
         let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         let framed = if not global_slow and not self.sending.contain_test { preframe_plain(packet, threshold) } else { none }
-        return Fanout { pid: pid, is_boss: is_boss, is_gate_transition: is_gate_transition, fake_add: spawns_fake_id(pid, packet), global_slow: global_slow, link_live: link_live, hooks_active: hooks_active, threshold: threshold, framed: framed, compressed: none, shared: none, replay_check: replay_check }
+        return Fanout { pid: pid, is_boss: is_boss, is_gate_transition: is_gate_transition, fake_add: spawns_fake_id(pid, packet), global_slow: global_slow, link_live: link_live, hooks_active: hooks_active, intercepting: self.net_hooks.intercepts_sends(), threshold: threshold, framed: framed, compressed: none, shared: none, replay_check: replay_check }
     }
 
     fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
-        if not fan.global_slow and self.dry == none and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition and fan.link_live and self.world.scoreboard.objectives.is_empty() and slot < self.fast_send.len() {
+        if not fan.global_slow and self.dry == none and not fan.intercepting and not fan.is_boss and not fan.is_gate_transition and fan.link_live and self.world.scoreboard.objectives.is_empty() and slot < self.fast_send.len() {
             if self.fast_send[slot].fast_play and self.fast_send[slot].threshold == fan.threshold and (not packet_can_fake(fan.pid, fan.fake_add) or (not fan.fake_add and self.fast_send[slot].no_fakes)) {
                 if fan.framed == none and fan.compressed == none and not self.sending.contain_test and fan.threshold >= 0 and packet.len() >= usize.wrap(fan.threshold) {
                     if let (wire, body) = preframe_compressed(packet, fan.threshold) {
@@ -92270,7 +92286,7 @@ impl Network {
         if tr.seen_by.is_empty() {
             return
         }
-        if tr.seen_slots.len() == tr.seen_by.len() and self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() {
+        if tr.seen_slots.len() == tr.seen_by.len() and self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() {
             let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
             var f = self.fanout_buf.take() ?? List<u8>()
             f.clear()
@@ -92344,7 +92360,7 @@ impl Network {
         if tr.seen_by.is_empty() {
             return
         }
-        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test {
+        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test {
             let pid = leading_varint(packet)
             if (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
                 let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
@@ -92383,7 +92399,7 @@ impl Network {
                                     if c.player.entity_id == id and in_world(c) {
                                         if c.gone or c.closing {
                                             handled = true
-                                        } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
+                                        } else if takes_framed(c) and not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
                                             c.last_sent = (State.Play, pid)
                                             if c.out.push_preframed_wire(f, threshold) {
                                                 if not c.listed {
@@ -92435,7 +92451,7 @@ impl Network {
         if seen.is_empty() {
             return
         }
-        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test {
+        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test {
             let pid = leading_varint(packet)
             if (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
                 let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
@@ -92478,7 +92494,7 @@ impl Network {
                                                 if c.player.entity_id == p and in_world(c) {
                                                     if c.gone or c.closing {
                                                         handled = true
-                                                    } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
+                                                    } else if takes_framed(c) and not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
                                                         c.last_sent = (State.Play, pid)
                                                         if c.out.push_preframed_wire(f, threshold) {
                                                             if not c.listed {
@@ -92579,7 +92595,7 @@ impl Network {
 
     fn send_to_seen_with_fanout(mut self, seen: List<i32>, fan: mut Fanout, packet: List<u8>, con: mut Connection) {
         let me = con.player.entity_id
-        if self.dry == none and not fan.global_slow and fan.link_live and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition {
+        if self.dry == none and not fan.global_slow and fan.link_live and not fan.intercepting and not fan.is_boss and not fan.is_gate_transition {
             if let f = fan.framed.take() {
                 let threshold = fan.threshold
                 let pid = fan.pid
@@ -92592,7 +92608,7 @@ impl Network {
                 var fallbacks = List<i32>()
                 for p in seen {
                     if p == me {
-                        if not con.gone and not con.closing and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and (not can_fake or not faked_packet(con, pid, fake_add)) {
+                        if not con.gone and not con.closing and takes_framed(con) and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and (not can_fake or not faked_packet(con, pid, fake_add)) {
                             self.drain_fast_send(mut con)
                             con.last_sent = (State.Play, pid)
                             if con.out.push_preframed_wire(f, threshold) {
@@ -92631,7 +92647,7 @@ impl Network {
                                             if c.player.entity_id == p and in_world(c) {
                                                 if c.gone or c.closing {
                                                     handled = true
-                                                } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
+                                                } else if takes_framed(c) and not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
                                                     c.last_sent = (State.Play, pid)
                                                     if c.out.push_preframed_wire(f, threshold) {
                                                         if not c.listed {
@@ -148628,6 +148644,7 @@ impl Network {
     /// what the plugins' blocks give.
     pub fn set_block_view_for_test(mut self, view: own BlockView) {
         self.net_hooks.block_view = view
+        self.drop_mapped_fast_sends()
     }
 
     /// Shows object `id`'s fake entity, `spec`'s, to the player `who`, as a plugin's show does,
@@ -152099,7 +152116,7 @@ impl Network {
             // Zero-alloc direct wire framing when below compression threshold on plain `fast_play` connections.
             let chat_threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
             let chat_plain_cap = pid_len + 5usize + pass_tail.len()
-            let chat_fast_global = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.net_hooks.active() and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() and not filter_metadata(self.packet_items, State.Play, pid) and (chat_threshold < 0 or chat_plain_cap < usize.wrap(chat_threshold)) and chat_plain_cap + 16usize <= 2048usize
+            let chat_fast_global = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.net_hooks.intercepts_sends() and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() and not filter_metadata(self.packet_items, State.Play, pid) and (chat_threshold < 0 or chat_plain_cap < usize.wrap(chat_threshold)) and chat_plain_cap + 16usize <= 2048usize
             let fast_len_chat = self.fast_send.len()
             var fast_wire = List<u8>()
             if chat_fast_global {
@@ -179535,6 +179552,12 @@ fn removed_entity_ids(packet: List<u8>) -> List<i32> {
     return out
 }
 
+// Whether `con` can be sent a frame made for every client: no translator reads what it's sent, and
+// it isn't being configured again, when `send_bytes` sends it nothing.
+fn takes_framed(con: Connection) -> bool {
+    return con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
+}
+
 // Whether a plugin's interception on for `con` intercepts the packet `pid` it's sent now, which
 // `send_bytes` runs it on (CAL-2072). With no clientbound interception, one test.
 fn hooked_out(hooks: NetHooks, con: Connection, pid: i32) -> bool {
@@ -179696,6 +179719,8 @@ struct Fanout {
     global_slow: bool
     link_live: bool
     hooks_active: bool
+    // Whether a plugin intercepts packets the server sends, whichever they are.
+    intercepting: bool
     replay_check: bool
     threshold: i32
     framed: List<u8>?
@@ -181022,6 +181047,86 @@ fn encrypted_players_are_sent_framed_packets() {
         assert(server.connections[slot]!.value!.out.settled())
         end_server(server)
     }
+}
+
+// A plugin that only opens a channel leaves players on the framed path; one that intercepts what the
+// server sends doesn't, nor does a connection's translator, its being configured again or the
+// server's view of its blocks, however it's looked at next.
+@test
+fn plugin_channels_keep_framed_packets() {
+    let net = Net.new()!
+    let (network, slot, reader) = encrypted_server(net, false)
+    var server = network
+    var client = reader
+    var tr = Tracker.of_player(tracked_body(server.connections[slot]!.value!), 0.0f32, none)
+    tr.add_viewer(2, slot)
+    var hooks = NetHooks()
+    assert(hooks.register_channel(1, "test:channel", 1u32 << PROTOCOL_STATE_PLAY) == 0)
+    server.set_net_hooks(hooks)
+    assert(server.net_hooks.active() and not server.net_hooks.intercepts_sends())
+    server.send_to_viewers(tr, numbered_event(1))
+    server.send_to_viewers_batch(tr, [numbered_event(2), numbered_event(3)])
+    server.send_to_seen([2], numbered_event(4))
+    server.broadcast(numbered_event(5))
+    assert(server.fast_send[slot].fast_play and not server.fast_send[slot].raw_buf.is_empty(), "a plugin's channel took the player off the framed path")
+    server.flush()
+    client.read(mut server, 5)
+    assert(client.got == [numbered_event(1), numbered_event(2), numbered_event(3), numbered_event(4), numbered_event(5)], "the client read other packets")
+
+    server.sync_fast_send_slot(slot)
+    assert(server.fast_send[slot].fast_play)
+    var held = server.connections[slot].take()!
+    if let con = mut held.value { con.hooks.translator = some(1) }
+    if let con = held.value { server.sync_fast_send_move(slot, con) }
+    server.connections[slot] = some(held)
+    assert(not server.fast_send[slot].fast_play, "a translated client is still sent frames")
+    if let back = mut server.connections[slot] {
+        if let con = mut back.value { con.hooks.translator = none }
+    }
+    server.sync_fast_send_slot(slot)
+    assert(server.fast_send[slot].fast_play)
+
+    // One configured again is sent nothing, by whichever path, and what comes after it as before.
+    if let back = mut server.connections[slot] {
+        if let con = mut back.value { con.registry_configuring = true }
+    }
+    server.sync_fast_send_slot(slot)
+    assert(not server.fast_send[slot].fast_play, "one configured again is still sent frames")
+    server.send_to_viewers(tr, numbered_event(100))
+    server.send_to_viewers_batch(tr, [numbered_event(101), numbered_event(102)])
+    server.send_to_seen([2], numbered_event(103))
+    server.broadcast(numbered_event(104))
+    if let back = mut server.connections[slot] {
+        if let con = mut back.value { con.registry_configuring = false }
+    }
+    server.sync_fast_send_slot(slot)
+    assert(server.fast_send[slot].fast_play)
+
+    // Custom blocks come to a player with a frame waiting: it goes first, and no more are framed.
+    server.send_to_viewers(tr, numbered_event(6))
+    assert(not server.fast_send[slot].raw_buf.is_empty(), "nothing waits to be sent")
+    server.set_block_view_for_test(BlockView.of(4u32, [0u32], 1u32 << 20, [], 1u32 << 20, []))
+    assert(mapped(server.connections[slot]!.value!.hooks, server.net_hooks), "the view maps nothing")
+    assert(not server.fast_send[slot].fast_play and server.fast_send[slot].raw_buf.is_empty(), "a client with a view of its own is still sent frames")
+    server.send_to_viewers(tr, numbered_event(7))
+    server.flush()
+    client.read(mut server, 7)
+    assert(client.got.len() == 7 and client.got[5] == numbered_event(6) and client.got[6] == numbered_event(7), "the client read other packets as its view changed")
+    server.set_block_view_for_test(BlockView())
+    server.sync_fast_send_slot(slot)
+    assert(server.fast_send[slot].fast_play)
+
+    var intercepting = NetHooks()
+    let chat = u32.wrap(ClientboundSystemChat.id(State.Play))
+    assert(intercepting.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, chat, PRIORITY_NORMAL) == 0)
+    server.set_net_hooks(intercepting)
+    assert(server.net_hooks.intercepts_sends())
+    server.send_to_viewers(tr, numbered_event(8))
+    assert(server.fast_send[slot].raw_buf.is_empty(), "framed past an interception")
+    server.flush()
+    client.read(mut server, 8)
+    assert(client.got.len() == 8 and client.got[7] == numbered_event(8), "the packet after the interception")
+    end_server(server)
 }
 
 // CAL-1873: while an encrypted player's encoder is on a codec thread, for several ticks, what's
