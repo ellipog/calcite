@@ -42,16 +42,16 @@ const POI: u32 = 1073741824
 // when no comparator exists in the section(s) within 2 horizontal blocks.
 const COMPARATOR: u32 = 2147483648
 
-// What `CellGroups` go by of a state: whether it conducts redstone wherever it stands or nowhere,
-// neither where that isn't known, and whether it or its fluid may tick at random.
+// What a section can tell about its blocks as it groups them.
 const CONDUCTS: u8 = 1
 const MAY_TICK: u8 = 2
 const NEVER_CONDUCTS: u8 = 4
+const MAY_HOLD_FLUID: u8 = 8
 
 struct BlockStatesData {
     extra: List<StateRow> = List<StateRow>()
-    // Custom states can change when plugins reload. Their only flag is MAY_TICK,
-    // leaving whether they conduct unknown.
+    // Only vanilla states are fixed. A plugin reload can change whether a custom state
+    // conducts, ticks or holds a fluid, so `cell_flags` leaves all three possible.
     cell_flags: List<u8>
     // Each state's flags, with a bit for each heightmap that counts it from HEIGHTMAP_SHIFT up.
     entries: List<u32>
@@ -125,7 +125,8 @@ impl BlockStates {
             let fixed = flags[i] & BLOCK_ENTITY == 0 and i < facts.len()
             let conducts = if not fixed { 0u8 } else if facts[i] & REDSTONE_CONDUCTOR != 0 { CONDUCTS } else { NEVER_CONDUCTS }
             let ticks = flags[i] & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING) != 0
-            cell_flags.push(conducts | (if ticks { MAY_TICK } else { 0u8 }))
+            let wet = if flags[i] & FLUID != 0 { MAY_HOLD_FLUID } else { 0u8 }
+            cell_flags.push(conducts | (if ticks { MAY_TICK } else { 0u8 }) | wet)
         }
         let strategy = Strategy.block_states(u32.wrap(flags.len()))
         var empty_sections = List<Shared<Section>>()
@@ -251,7 +252,7 @@ impl BlockStates {
     }
 
     fn cell_flags(self, state: u32) -> u8 {
-        return if usize(state) < self.data.value.cell_flags.len() { self.data.value.cell_flags[usize(state)] } else { MAY_TICK }
+        return if usize(state) < self.data.value.cell_flags.len() { self.data.value.cell_flags[usize(state)] } else { MAY_TICK | MAY_HOLD_FLUID }
     }
 
     /// Whether the state conducts redstone, wherever it stands, which `Chunk.known_conductor` goes
@@ -430,6 +431,9 @@ pub struct Section {
     poi_count: i32 = 0
     comparator_count: i32 = 0
     y_mask: u16 = 0u16
+    // A bit for each local x where some block may hold a fluid. A section made from a
+    // palette starts with all bits set until the worker groups its cells.
+    fluid_x: u16 = 0xFFFFu16
     y_counts: List<u16> = List<u16>()
 }
 
@@ -468,7 +472,7 @@ impl Section {
 
     /// A section of air, with `biome` everywhere.
     pub fn new(table: BlockStates, biome: u32) -> Section {
-        return Section { block_container: BlockContainer.new(AIR_STATE, table.block_strategy()), block_registry_size: table.len(), biome_container: BiomeContainer.new(biome, table.biome_count()), non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
+        return Section { block_container: BlockContainer.new(AIR_STATE, table.block_strategy()), block_registry_size: table.len(), biome_container: BiomeContainer.new(biome, table.biome_count()), non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0, fluid_x: 0 }
     }
 
     /// A section of the given containers, counted as `recalcBlockCounts` counts them.
@@ -602,14 +606,15 @@ impl Section {
     }
 
     // Each group covers 64 consecutive entries in section order, low bit first.
-    fn cell_groups(self, table: BlockStates, cells: mut List<u8>, words: mut List<u64>) -> CellGroups {
+    fn cell_groups(self, table: BlockStates, cells: mut List<u8>, words: mut List<u64>) -> (CellGroups, u16) {
         // Custom states can count as air and still need random ticks.
         if self.only_uniform_air() {
-            return CellGroups()
+            return (CellGroups(), 0u16)
         }
         if self.block_container.bits() == 0 {
             let flags = table.cell_flags(self.block_container.get_index(0))
-            return CellGroups { conduct: if flags & CONDUCTS != 0 { ~0u64 } else { 0u64 }, clear: if flags & NEVER_CONDUCTS != 0 { ~0u64 } else { 0u64 }, ticking: if flags & MAY_TICK != 0 { ~0u64 } else { 0u64 } }
+            let uniform = CellGroups { conduct: if flags & CONDUCTS != 0 { ~0u64 } else { 0u64 }, clear: if flags & NEVER_CONDUCTS != 0 { ~0u64 } else { 0u64 }, ticking: if flags & MAY_TICK != 0 { ~0u64 } else { 0u64 } }
+            return (uniform, if flags & MAY_HOLD_FLUID != 0 { 0xFFFFu16 } else { 0u16 })
         }
         // Map each palette entry once. An older section can still name states
         // past the current table. Treat them like other unknown custom states.
@@ -624,9 +629,11 @@ impl Section {
         var out = CellGroups { clear: 0, first: u32.wrap(words.len()) }
         // The last pair of loads reads bytes 4032..4096 of the section.
         assert(cells.len() == 4096)
+        var columns = u8x32.splat(0u8)
         for g in 0..64usize {
             let a = unsafe { u8x32.load(cells.as_ptr().add(g * 64)) }
             let b = unsafe { u8x32.load(cells.as_ptr().add(g * 64 + 32)) }
+            columns = columns | a | b
             let bit = 1u64 << u64(g)
             let conduct = cell_mask(a, b, CONDUCTS)
             let clear = cell_mask(a, b, NEVER_CONDUCTS)
@@ -644,7 +651,10 @@ impl Section {
             }
         }
         out.told = out.mixed
-        return out
+        // Each lane covers the same x throughout the section. Fold the two rows together.
+        let wet = (columns & u8x32.splat(MAY_HOLD_FLUID)).ne(u8x32.splat(0u8)).movemask()
+        let fluid_x = u16.wrap(wet | (wet >> 16))
+        return (out, fluid_x)
     }
 
     /// Sets the state at `x`, `y`, `z`, and gives the one it replaced, keeping the counts as
@@ -660,6 +670,11 @@ impl Section {
         let old = self.block_container.get_and_set(x, y, z, state)
         if old == state {
             return old
+        }
+        // Even a switch between states with equal counts can put a custom block here.
+        // Removing a source leaves an extra column to check, never a cached match.
+        if table.cell_flags(state) & MAY_HOLD_FLUID != 0 {
+            self.fluid_x |= u16.wrap(1u32 << u32.wrap(x))
         }
         let old_flags = table.entry(old)
         let new_flags = if state == AIR_STATE { AIR } else { table.entry(state) }
@@ -897,6 +912,24 @@ impl Section {
     /// `BlockContainer.has_any_flag` of its blocks, including `Full` containers.
     pub fn has_any_flag(self, table: List<u8>, mask: u8) -> bool {
         return self.block_container.has_any_flag(table, mask)
+    }
+
+    fn fluid_in_strip(self, x0: i32, x1: i32, y: i32, z0: i32, z1: i32, flags: List<u8>, mask: u8) -> StripHit {
+        // A data pack can include the empty fluid in its tag.
+        let columns = if flags[usize(AIR_STATE)] & mask != 0 { 0xFFFFu16 } else { self.fluid_x }
+        for x in x0..=x1 {
+            if columns & u16.wrap(1u32 << u32.wrap(x)) == 0 { continue }
+            for yy in y..=y + 1 {
+                let base = usize.wrap((yy << 8) | x)
+                for z in z0..=z1 {
+                    let state = self.block_container.get_index(base | (usize.wrap(z) << 4))
+                    if flags[usize(state)] & mask != 0 {
+                        return if x == x0 and yy == y { StripHit.FirstRow } else { StripHit.Later }
+                    }
+                }
+            }
+        }
+        return StripHit.Miss
     }
 
     /// `BlockContainer.palette_all` of its blocks.
@@ -1194,6 +1227,10 @@ struct SharedHeights {
 fn cell_group(y: i32, z: i32) -> u64 {
     return 1u64 << u64.wrap((y << 2) | (z >> 2))
 }
+
+/// Where a strip's first match fell in x, y, z order. A match in the first row along z
+/// can stop a search before it asks for the adjacent chunk.
+pub enum StripHit { FirstRow, Later, Miss }
 
 /// A column of sections from the bottom of a dimension to its top, and its heightmaps, as
 /// vanilla's `LevelChunk` holds them. Positions in it are a block's `x` and `z` in the chunk,
@@ -2203,6 +2240,20 @@ impl Chunk {
         }
     }
 
+    /// Finds a fluid tagged by `flags` and `mask`, as `block` reads it. Both heights y and y+1
+    /// must be in one section. The inclusive x and z ranges are local to the chunk.
+    pub fn fluid_in_strip(self, x0: i32, x1: i32, y: i32, z0: i32, z1: i32, flags: List<u8>, mask: u8) -> StripHit {
+        let i = i64(y >> 4) - self.bottom_section
+        if i < 0 or usize.wrap(i) >= self.place.len() or self.section_only_air(usize.wrap(i)) {
+            return if flags[usize(AIR_STATE)] & mask != 0 { StripHit.FirstRow } else { StripHit.Miss }
+        }
+        let p = self.place[usize.wrap(i)]
+        if p != SHARED {
+            return self.mine[usize(p)].fluid_in_strip(x0, x1, y & 15, z0, z1, flags, mask)
+        }
+        return self.kept[usize.wrap(i)]!.value.fluid_in_strip(x0, x1, y & 15, z0, z1, flags, mask)
+    }
+
     /// The state at `x`, `y`, `z` in the section at `index`, from the bottom, each from 0 to 15,
     /// as `getSection(index).getBlockState`.
     @track_caller
@@ -2424,11 +2475,13 @@ impl Chunk {
             let p = self.place[i]
             if p == SHARED {
                 match self.kept[i] {
-                    some(s) => groups.push(s.value.cell_groups(table, mut cells, mut words)),
+                    some(s) => groups.push(s.value.cell_groups(table, mut cells, mut words).0),
                     none => panic("section {i} is neither a chunk's own nor shared"),
                 }
             } else {
-                groups.push(self.mine[usize(p)].cell_groups(table, mut cells, mut words))
+                let (group, fluid_x) = self.mine[usize(p)].cell_groups(table, mut cells, mut words)
+                self.mine[usize(p)].fluid_x = fluid_x
+                groups.push(group)
             }
         }
         self.groups = some(Shared(groups))
