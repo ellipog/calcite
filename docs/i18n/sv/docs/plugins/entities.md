@@ -190,7 +190,7 @@ De här är för alla entiteter:
 | `sight_range` | Gör att den syns från så långt håll, så långt spelarens synfält räcker, tills dess chunk laddas ur. Utan `blocks` gäller typens avstånd igen. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Visar dem som ser den en entitetshändelse, en animation eller det röda rycket vid skada. | `event`, `action` eller `yaw`. |
 | `by_default` | Om spelare ser den som ingen plugin har visat eller dolt den för, vilket sparas med den. Ger `changed`, UUID:n för spelarna som började eller slutade se den, i den ordning de gick med. | `on`, 0 eller 1. |
-| `target`, `attack` | Får en mobb att ge sig på något eller slå det en gång. | `to`. Utan den släpper mobben sitt mål vid `target`. |
+| `target`, `attack` | Får en mobb att ge sig på något eller slå det en gång. Med `attack` slår även en spelare till, enligt reglerna för ett eget klick men på vilket avstånd som helst. | `to`. Utan den släpper mobben sitt mål vid `target`. |
 | `shoot` | Får en mob som skjuter eller kastar att göra det mot någon i sin nästa tur. | `entity`, och `power`, hur långt en båge är spänd, 1 om den utelämnas. |
 | `blink` | Får en enderman att teleportera. Svarar med `moved`. | `entity`, för att komma nära någon, eller inget för någonstans inom 32 block. |
 | `burst` | Får en kastad brygd eller en vindladdning att spricka där den är, och sedan är den borta. | |

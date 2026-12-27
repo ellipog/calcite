@@ -395,6 +395,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - Un menú abierto muestra la pila nueva en el mismo tick. Un jugador que tomó la pila antes se la queda, y la edición encuentra entonces un conflicto, así que nada se duplica.
 - Lo necesario para deshacer una edición así se lee y se pone en cola como cualquier otro.
 
+Para revisar los cambios antes de deshacerlos, llama a `row.slots()` en cada fila de `rows_in`. Cada `SlotEdit` indica la ranura, la pila que se va a restaurar y el contenido esperado. La ranura `-1` contiene los demás datos de la entidad de bloque. Si `stack` está vacío, se vacía la ranura. En `expect`, `none` acepta cualquier contenido y `some([])` exige una ranura vacía. Las filas de otros tipos devuelven una lista vacía.
+
 `/guard_chests` empieza a registrar, y `/give_back` deshace lo que se movió desde entonces. Una ranura que cambió varias veces se pone una sola vez, porque las partes de una edición grande se ejecutan a la vez:
 
 ```calx

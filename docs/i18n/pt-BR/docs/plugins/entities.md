@@ -190,7 +190,7 @@ Estas são para qualquer entidade:
 | `sight_range` | Faz com que seja vista dessa distância, até onde vai a visão do jogador, até o chunk dela ser descarregado. Sem `blocks`, volta à distância do tipo. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Mostra a quem a vê um evento de entidade, uma animação ou o tranco vermelho do dano. | `event`, `action` ou `yaw`. |
 | `by_default` | Se ela é vista pelos jogadores a quem nenhum plugin a mostrou nem escondeu, o que é salvo com ela. Dá `changed`, os UUIDs dos jogadores que passaram a vê-la ou deixaram de vê-la, na ordem em que entraram. | `on`, 0 ou 1. |
-| `target`, `attack` | Faz um mob ir atrás de algo ou bater nele uma vez. | `to`. Sem ele, com `target` o mob larga o alvo. |
+| `target`, `attack` | Faz um mob ir atrás de algo ou bater nele uma vez. Com `attack`, um jogador também bate, pelas regras de um clique dele, mas de qualquer distância. | `to`. Sem ele, com `target` o mob larga o alvo. |
 | `shoot` | Faz um mob que atira ou arremessa fazer isso contra alguém no próximo turno. | `entity`, e `power`, o quanto o arco é puxado, 1 se omitido. |
 | `blink` | Faz um enderman se teletransportar. Responde `moved`. | `entity`, para chegar perto de alguém, ou nada para qualquer lugar a até 32 blocos. |
 | `burst` | Faz uma poção arremessada ou uma carga de vento estourar onde está, e depois ela some. | |

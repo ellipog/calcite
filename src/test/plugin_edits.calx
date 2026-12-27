@@ -11,7 +11,7 @@ import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ClientboundSystemChat}
 import protocol.state.{State}
 import protocol.wire.{Reader}
-import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND}
 import plugin.loader.{Notice}
 import resources.identifier.{Identifier}
 import server.link.{Link}
@@ -39,12 +39,12 @@ import world.random_sequences.{RandomSequences}
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\", \"files\", \"action_audit\""
 
 const SMITH: str = #"
-import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_KNOWN_SHAPE, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, RegionCtx, STATUS_NOT_FOUND, Uuid, World}
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_KNOWN_SHAPE, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, RegionCtx, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, Uuid, World}
 import calcite.abi
 import calcite.attrs.{Owner, command, every, io, plugin, save, session}
 import calcite.kit
 import calcite.kit.{FileOp, IoResult, Text, to_bytes}
-import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, Turn, copy_area, end_edit, forget_rows, last_first, paste, queue_rows, read_changes, read_edit, rows_in, save_rows, saved_rows, states_of, unwatch_changes, watch_changes}
+import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, ROW_SLOTS, Turn, copy_area, end_edit, forget_rows, last_first, paste, queue_rows, read_changes, read_edit, rows_in, save_rows, saved_rows, states_of, unwatch_changes, watch_changes}
 import std.nbt.{Tag}
 
 @plugin(id: "smith", api: "1.34")
@@ -658,7 +658,7 @@ pub fn unturn(ctx: GlobalCtx, number: i32) -> Text {
 }
 
 // A full page can be sent as it is with just the turn in front of it.
-fn full_page(ctx: GlobalCtx) -> String ! AbiError {
+fn full_page(ctx: GlobalCtx, way: i32) -> String ! AbiError {
     let world = try overworld(ctx)
     let gold = try state(ctx, "minecraft:gold_block")
     var rows = List<u8>()
@@ -670,12 +670,33 @@ fn full_page(ctx: GlobalCtx) -> String ! AbiError {
     let how = Turn { rotation: 1, about: at(1073741824, 0, 1073741824) }
     let moved = Turn { about: at(2147483647, 0, 0) }.place(at(-10, 0, 0))
     if moved.x != -10 { return "wrong place." }
-    let n = try paste(ctx, world, rows, at(-2147483646, 0, 0), turn: some(how))
+    let by = at(-2147483646, 0, 0)
+    if way != 0 {
+        var e = Edit.new()
+        if way == 2 {
+            // A turn fits beside a full row. A set doesn't, and nothing should start.
+            e.set(at(2, -30, 0), gold)
+            _ = try e.states([(1u32, 1u32)])
+        }
+        e.turn(Turn { rotation: 2 })
+        // Only the last turn puts the block inside the world.
+        e.turn(how, at(by.x, -430, by.z))
+        var row = (try rows_in(rows))[0].copy()
+        row.pos.y = 400
+        e.row(row)
+        // What comes before and after the only change mustn't queue an empty edit.
+        e.turn(Turn {})
+        _ = try e.states([(1u32, 1u32)])
+        let ids = try e.queue(ctx, world)
+        if ids.len() != 1 { return "queued {ids.len()} parts." }
+        return "page {ids[0]}."
+    }
+    let n = try paste(ctx, world, rows, by, turn: some(how))
     return "page {n}."
 }
 
 @command("turnedpage")
-pub fn turned_page(ctx: GlobalCtx) -> Text { return Text.plain(match full_page(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
+pub fn turned_page(ctx: GlobalCtx, way: i32) -> Text { return Text.plain(match full_page(ctx, way) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
 // With its feet on the edge of a block the stand ends up one chunk past the turned block.
 fn stand_turned(ctx: GlobalCtx) -> String ! AbiError {
@@ -723,7 +744,67 @@ fn item(word: String) -> List<u8> {
     return bytes
 }
 
+fn slot_row(words: List<i32>) -> List<u8> {
+    var bytes = List<u8>()
+    put_all(mut bytes, [0, -60, 40, -1, 0, -9, i32.wrap(words.len() * 4)])
+    put_all(mut bytes, words)
+    return bytes
+}
+
+// The SDK keeps a missing condition apart from one that asks for an empty slot.
+fn slot_layout() ! AbiError {
+    let block = EditRow { pos: at(0, -60, 40), state: 1 }
+    assert((try block.slots()).is_empty(), "a block has no slots")
+    let short = EditRow { pos: block.pos, state: 0, kind: ROW_SLOTS, data: [0] }
+    let err(problem) = short.slots() else panic("read a truncated slot")
+    assert(problem.code == STATUS_BAD_LAYOUT, "truncated slot layout")
+    let rows = try rows_in(slot_row([255, -1, 0, 0, 0, 4, 17, -1, 4, 0, 22, 3, 4, 4, 17, 22]))
+    let slots = try rows[0].slots()
+    assert(rows[0].count == 4 and slots.len() == 4, "the slot count")
+    assert(slots[0].slot == 255 and slots[0].expect == none and slots[0].stack.is_empty(), "any stack")
+    assert(slots[1].slot == 0 and slots[1].expect == some(List<u8>()) and slots[1].stack == [17u8, 0, 0, 0], "empty slot")
+    assert(slots[2].slot == -1 and slots[2].expect == some([22u8, 0, 0, 0]) and slots[2].stack.is_empty(), "block entity data")
+    assert(slots[3].slot == 3 and slots[3].expect == some([17u8, 0, 0, 0]) and slots[3].stack == [22u8, 0, 0, 0], "expected stack before replacement")
+    var all = List<i32>()
+    for n in 0..256 { all.extend([n, -1, 0]) }
+    assert((try rows_in(slot_row(all)))[0].count == 256, "the most slots")
+    all.extend([-1, -1, 0])
+    var stated = slot_row([0, -1, 0])
+    stated[16] = 1
+    if let ok(_) = rows_in(stated) { panic("accepted a slot row that also sets a block") }
+    for bad in [all, [], [0, 0], [-2, 0, 0], [256, 0, 0], [0, -2, 0], [0, 0, -1], [0, 1, 0], [0, -1, 1], [0, 0, 0, 0, 0, 0], [0, 2147483647, 2147483647]] {
+        let err(e) = rows_in(slot_row(bad)) else panic("accepted a malformed slot row")
+        assert(e.code == STATUS_BAD_LAYOUT, "bad slot layout")
+    }
+}
+
+// Inspect the actual undo of the rollback: two restored stacks and two changes to block data.
+fn inspect_slots(ctx: GlobalCtx, number: i64) -> String ! AbiError {
+    try slot_layout()
+    let page = try read_edit(ctx, try overworld(ctx), number, 0, 65536)
+    var items = List<i32>()
+    var data = 0
+    for row in try rows_in(page.undo) {
+        let slots = try row.slots()
+        assert(slots.len() == usize.wrap(row.count), "missing slots")
+        for s in slots {
+            let expected = s.expect else return "unguarded slot."
+            let Tag.Compound(_) = try kit.one_tag(expected) else return "missing expectation."
+            if s.slot == -1 {
+                let Tag.Compound(_) = try kit.one_tag(s.stack) else return "missing block data."
+                data += 1
+            } else {
+                if not s.stack.is_empty() { return "expected a removal." }
+                items.push(s.slot)
+            }
+        }
+    }
+    if not items.contains(0) or not items.contains(26) { return "wrong slots." }
+    return "{items.len()} stacks and {data} changes to block data."
+}
+
 fn slotted(ctx: GlobalCtx, pos: BlockPos, n: i32, stack: String, wanted: String) -> String ! AbiError {
+    if stack == "inspect" { return try inspect_slots(ctx, i64(n)) }
     var e = Edit.new()
     if stack == "all" {
         for slot in -1..256 { try e.set_slot(pos, slot, [], none) }
@@ -1231,6 +1312,7 @@ fn slots(rig: mut Rig) {
     assert(got.contains("minecraft:diamond\"") and got.contains("sharpness") and got.contains("damage\": 7") and got.contains("gold_ingot") and not got.contains("iron_ingot"), got.copy())
     assert(answer(mut rig, "data get block 8 -60 40 front_text") == sign, "the sign's text")
     assert(answer(mut rig, "data get block 9 -60 40 RecordItem").contains("music_disc_cat"), "the record")
+    _ = says(mut rig, "slot 0 40 {back} inspect any", "2 stacks and 2 changes to block data.")
     let undo = number_after(says(mut rig, "putback {back}", "queued "), "queued")
     got = until_ended(mut rig, undo)
     assert(got.contains("changed 4 conflicts 0"), got.copy())
@@ -1612,9 +1694,15 @@ fn turns(rig: mut Rig) {
     got = put_back(mut rig, far, "unturn")
     assert(got.contains("changed {changed} conflicts 0 refused 0 failed 0"), got.copy())
 
-    let page = number_after(says(mut rig, "turnedpage", "page "), "page")
-    got = until_ended(mut rig, page)
-    assert(got.contains("done 1 of 1 changed 0 conflicts 1 refused 0 failed 0"), got.copy())
+    for way in [0, 1] {
+        let page = number_after(says(mut rig, "turnedpage {way}", "page "), "page")
+        got = until_ended(mut rig, page)
+        assert(got.contains("done 1 of 1 changed 0 conflicts 1 refused 0 failed 0"), got.copy())
+    }
+
+    _ = says(mut rig, "turnedpage 2", "failed {STATUS_BUDGET_EXCEEDED}.")
+    rig.tick_n(4)
+    assert(not test_passes(mut rig, "execute if block 2 -30 0 gold_block"), "a rejected page left its first change behind")
 
     // Only an entity asks for these chunks. Its data puts it across the edge at x = 3024.
     assert(not test_passes(mut rig, "execute if loaded 3024 -23 3000"), "the stand's chunk was already loaded")

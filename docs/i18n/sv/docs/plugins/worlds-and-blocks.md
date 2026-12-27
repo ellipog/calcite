@@ -395,6 +395,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - En öppen meny visar den nya stapeln i samma tick. En spelare som tog stapeln först behåller den, och redigeringen hittar då en konflikt, så inget dubbleras.
 - Ångringen av en sådan redigering läses och köas som vilken annan som helst.
 
+Om du vill granska ändringarna innan du ångrar dem anropar du `row.slots()` för varje rad från `rows_in`. Varje `SlotEdit` anger platsen, stapeln som ska läggas tillbaka och det förväntade innehållet. Plats `-1` innehåller blockentitetens övriga data. En tom `stack` tömmer platsen. För `expect` tillåter `none` vilket innehåll som helst, medan `some([])` kräver en tom plats. Andra typer av rader ger en tom lista.
+
 `/guard_chests` börjar logga, och `/give_back` ångrar det som flyttats sedan dess. En plats som ändrades flera gånger sätts en gång, eftersom delarna av en stor redigering går sida vid sida:
 
 ```calx

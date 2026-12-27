@@ -50,7 +50,9 @@ Spawnposition och strukturuppslag går bara att ersätta än så länge. En omsl
 
 För `structure_starts` returnerar en ersättning en NBT-lista med strukturstarter i sparat format via `invocation_output`. En ogiltig start avvisar hela resultatet med en varning. Vanilla används bara om det uttryckligen begärs. Uppspelning använder den inspelade utdatan utan att anropa leverantören, och starter läses in oförändrade från den sparade världen.
 
-Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte behålla tillstånd mellan dem. Allt som en chunk behöver kommer från steget, seeden och chunkens egna sektioner. Ett anrop som misslyckas eller kraschar räknas mot pluginens kraschgräns, och när den har inaktiverats genererar nästa anspråk eller vanilla senare chunkar.
+Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte behålla tillstånd mellan dem. Allt som en chunk behöver kommer från steget, seeden och chunkens egna sektioner. Ett anrop som misslyckas eller kraschar räknas mot pluginens kraschgräns. Dess chunk varken skickas eller sparas, och servern ber om den igen. Det gäller även när en wrapper bortser från ett misslyckat anrop under sig.
+
+När pluginen har stängts av genereras inga nya chunkar i de dimensioner den genererar i förrän servern startas om med en plugin som fungerar. Varken nästa anspråk eller vanilla tar över, eftersom deras chunkar inte skulle passa resten av världen. Chunkar som redan är sparade laddas fortfarande.
 
 [Kartor över världar och generatorer](../guide/maps.md) visar hur du ritar det en generator gör utan en server, och hur du kontrollerar att den gör samma chunkar varje gång.
 
@@ -101,7 +103,7 @@ Indata är operationens id, ursprungets X, Y och Z, världens lägsta Y och dess
 
 Anropen är `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` och `worldgen_blocks_write`. De fungerar bara i de här anropen: i ett chunksteg misslyckas de med `wrong_phase`, och det gör också chunkstegets anrop här. Slumptalen är de som vanilla skulle ge featuren, så det som placeras efter den beror på hur många den drar. Dra lika många för samma indata. Flera chunkar placerar features samtidigt, var och en på sin egen tråd, så behåll inget tillstånd mellan anrop.
 
-Ett förbyggt native-bibliotek kan också lägga till featuretyper. Servern anropar det från flera trådar samtidigt, så dess kod måste vara redo för det. Om pluginen stängs av placerar nästa plugin med typen dess features, och utan en sådan placerar de ingenting.
+Ett förbyggt native-bibliotek kan också lägga till featuretyper. Servern anropar det från flera trådar samtidigt, så dess kod måste vara redo för det. När ett anrop misslyckas skapas inte dess chunk, precis som i ett chunksteg. Om en plugin med en featuretyp stängs av genereras inga nya chunkar i någon dimension, vare sig biomen där använder typen eller inte.
 
 En uppspelning av en inspelning anropar pluginen igen.
 

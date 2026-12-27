@@ -50,7 +50,9 @@ Spawn position and structure lookup are replace-only for now. A wrap mask that i
 
 For `structure_starts`, a replacement returns an NBT list of saved-format structure starts via `invocation_output`. An invalid start rejects the entire result with a warning. Vanilla is used only if explicitly requested. Replay uses the recorded output without calling the provider, and starts reload unchanged from the saved world.
 
-Calls run on several worker threads at once, so the provider must not keep state between them. Everything a chunk needs comes from the stage, the seed and the chunk's own sections. A call that fails or faults counts against the plugin's fault limit, and once it's disabled the next claim or vanilla generates later chunks.
+Calls run on several worker threads at once, so the provider must not keep state between them. Everything a chunk needs comes from the stage, the seed and the chunk's own sections. A call that fails or faults counts against the plugin's fault limit. Its chunk isn't sent or saved, and the server asks for it again. That holds for a wrapper that ignores a failed call below it too.
+
+Once the plugin is disabled, no new chunks are generated in the dimensions it generates in until the server restarts with a plugin that works. Neither the next claim nor vanilla takes over, as their chunks wouldn't fit the rest of the world. Chunks that are already saved still load.
 
 [Maps of worlds and generators](../guide/maps.md) shows how to draw what a generator makes without a server, and how to check that it makes the same chunks every time.
 
@@ -101,7 +103,7 @@ The input is the op ID, the origin's X, Y and Z, the world's lowest Y and its he
 
 The calls are `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` and `worldgen_blocks_write`. They only work in these calls: in a chunk stage they fail with `wrong_phase`, and so do the chunk stage's calls here. The random is the one vanilla would give the feature, so what's placed after it depends on how much it draws. Draw the same for the same input. Several chunks place features at once, each on its own thread, so keep no state between calls.
 
-A prebuilt native library can add feature types too. The server calls it from several threads at once, so its code has to be ready for that. If the plugin is disabled, the next plugin with the type places its features, and without one they place nothing.
+A prebuilt native library can add feature types too. The server calls it from several threads at once, so its code has to be ready for that. A failed call leaves its chunk unmade, as in a chunk stage. A plugin with a feature type that's disabled stops new chunks in every dimension, whether or not its biomes use the type.
 
 A replay of a recording calls the plugin again.
 

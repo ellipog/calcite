@@ -190,7 +190,7 @@ Te dotyczą każdego bytu:
 | `sight_range` | Sprawia, że byt jest widoczny z tej odległości, najwyżej tak daleko, jak sięga widok gracza, do wyładowania jego chunku. Bez `blocks` znów obowiązuje odległość jego typu. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Pokazuje widzącym byt zdarzenie bytu, animację lub czerwone przechylenie przy zranieniu. | `event`, `action` lub `yaw`. |
 | `by_default` | Czy widzą go gracze, którym żadna wtyczka go nie pokazała ani nie ukryła, co zostaje z nim zapisane. Zwraca `changed`, czyli UUID graczy, dla których widoczność się zmieniła, w kolejności dołączenia. | `on`, 0 lub 1. |
-| `target`, `attack` | Sprawia, że mob coś ściga lub raz to uderza. | `to`. Bez tego `target` sprawia, że mob odpuszcza. |
+| `target`, `attack` | Sprawia, że mob coś ściga lub raz to uderza. Przy `attack` uderza też gracz, według zasad własnego kliknięcia, ale z dowolnej odległości. | `to`. Bez tego `target` sprawia, że mob odpuszcza. |
 | `shoot` | Sprawia, że mob, który strzela lub rzuca, zrobi to w kogoś w swojej następnej turze. | `entity` i `power`, czyli naciągnięcie łuku, domyślnie 1. |
 | `blink` | Teleportuje endermana. Odpowiada `moved`. | `entity`, aby znalazł się blisko kogoś, lub nic dla dowolnego miejsca w promieniu 32 bloków. |
 | `burst` | Rozbija rzuconą miksturę lub rozrywa ładunek wiatru w jego miejscu, po czym on znika. | |

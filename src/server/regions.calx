@@ -47,6 +47,10 @@ pub const GLOBAL: u32 = 0
 // regions form.
 const LENT: u32 = 0x4000_0000
 
+// The first number `CallOwners` gives a region that's gone with all its players, above any that `lend`
+// gives.
+const LEFT: u32 = 0x6000_0000
+
 /// The ID of the one region that holds every chunk of every dimension in `Regions.whole`.
 pub const WHOLE: u32 = 1
 
@@ -419,6 +423,23 @@ impl Owners {
         }
     }
 
+    // These with every region `r` as `number(r)`, and the same chunks.
+    fn renumbered(self, number: Map<u32, u32>) -> Owners {
+        var o = self.copy()
+        for ids in mut o.dims {
+            for id in mut ids { id = number.get(id) ?? id }
+        }
+        for square in mut o.cells {
+            for claims in mut square.values() {
+                for c in mut claims { c.id = number.get(c.id) ?? c.id }
+            }
+        }
+        for claims in mut o.dim_claims {
+            for c in mut claims { c.id = number.get(c.id) ?? c.id }
+        }
+        return o
+    }
+
     fn grow(mut self, dim: usize) {
         while self.dims.len() <= dim {
             self.dims.push(List<u32>())
@@ -759,6 +780,64 @@ fn rect_dist_sqr(x: f64, z: f64, x0: f64, z0: f64, x1: f64, z1: f64) -> f64 {
     return dx * dx + dz * dz
 }
 
+/// Whose region a plugin's call about a chunk or a mob runs in, under the numbers players' callbacks
+/// have (CAL-2932).
+pub struct CallOwners {
+    // The regions of players' callbacks as the players are now, and those players.
+    now: Shared<Owners>
+    placed: List<Placed>
+    // The last barrier's, each under the number its first player's callbacks have, or its first ticket's
+    // if it has no player. A chunk or a mob that
+    // only these own, as its players have moved since, still has its calls.
+    before: Shared<Owners>
+}
+
+impl CallOwners {
+    /// `now` of the players `placed`, from `callbacks`, a layout that keeps them; and the barrier's
+    /// owners, `barrier`, from `layout`.
+    pub fn new(now: Shared<Owners>, placed: List<Placed>, callbacks: Layout, barrier: Owners, layout: Layout) -> CallOwners {
+        var numbers = Map<u32, u32>()
+        for (i, r) in layout.regions.enumerate() {
+            var number = LEFT + u32.wrap(i)
+            for p in r.players {
+                if let n = callbacks.last_region(p) {
+                    number = n
+                    break
+                }
+            }
+            if r.players.is_empty() {
+                for a in r.tickets {
+                    if let at = callbacks.region_of_ticket(a.dim, a.x, a.z) {
+                        number = callbacks.regions[at].id
+                        break
+                    }
+                }
+            }
+            numbers.insert(r.id, number)
+        }
+        return CallOwners { now: now.copy(), placed: placed.copy(), before: Shared(barrier.renumbered(numbers)) }
+    }
+
+    /// The region a call about the chunk `x`, `z` of the dimension `dim` runs in, `GLOBAL` for none,
+    /// and who owns each chunk for that call.
+    pub fn of(self, dim: usize, x: i32, z: i32) -> (u32, Shared<Owners>) {
+        let id = self.now.value.of(dim, x, z)
+        let was = self.before.value.of(dim, x, z)
+        if was == GLOBAL or was == id { return (id, self.now.copy()) }
+        if id == GLOBAL { return (was, self.before.copy()) }
+        // A region that has a dimension to itself owns all of it, also what another that just went from
+        // there had, which stays that one's until the barrier unless a player's there now. One with no
+        // number of its own had no callbacks since, so there's nothing of its own to find.
+        if was >= LEFT or self.now.value.has_multiple_regions_in(dim) or self.ticks(dim, x, z) { return (id, self.now.copy()) }
+        return (was, self.before.copy())
+    }
+
+    // Whether the chunk is in a player's simulation footprint now.
+    fn ticks(self, dim: usize, x: i32, z: i32) -> bool {
+        return self.placed.any(|p| p.dim == dim and x >= p.x - p.simulation and x <= p.x + p.simulation and z >= p.z - p.simulation and z <= p.z + p.simulation)
+    }
+}
+
 impl Places for Owners {
     fn chunk_owner(self, dim: usize, x: i32, z: i32) -> u32 {
         return self.of(dim, x, z)
@@ -808,6 +887,16 @@ pub struct Regions<C: Contents, M: Send> {
 impl<C: Contents, M: Send> Regions<C, M> {
     pub fn entity_owners_revision(self) -> u64 {
         return self.owner_revision
+    }
+
+    /// Whether the layout has been worked out at all, as the first barrier does.
+    pub fn is_laid(self) -> bool {
+        return self.laid
+    }
+
+    /// The players the layout was last worked out from, by entity ID.
+    pub fn last_placed(self) -> List<Placed> {
+        return self.placed.copy()
     }
 
     /// The revision of the chunk ticking wave's owners: a new one whenever they might have changed.

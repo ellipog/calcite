@@ -395,6 +395,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - An open menu shows the new stack in the same tick. A player who took the stack first keeps it, and the edit then finds a conflict, so nothing is doubled.
 - The undo of such an edit is read and queued like any other.
 
+To inspect an undo before queuing it, call `row.slots()` on each row from `rows_in`. Each `SlotEdit` gives the slot, the stack to restore and the expected contents. Slot `-1` holds the block entity's other data. An empty `stack` clears the slot. For `expect`, `none` accepts anything and `some([])` requires an empty slot. Rows of other kinds return an empty list.
+
 `/guard_chests` starts to log, and `/give_back` undoes what was moved since. A slot that changed several times is set once, as parts of a large edit run side by side:
 
 ```calx
