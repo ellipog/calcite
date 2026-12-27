@@ -1,8 +1,8 @@
-/// Real native and WASM storage provider tests for wire-v1 `OPEN_ZSTD_SECTIONS` (bit 2, API 1.37):
-/// capability negotiation (valid masks 5/7 and rejection of 4/6 without bit 0), op 9 & op 10
-/// mode-2 Zstandard-compressed canonical section snapshots, bulk re-save fast path, single-chunk
-/// edits staying on mode-0 section deltas, and crash recovery of `KIND_SECTION_SNAPSHOT_ZSTD`
-/// records from the rescue journal.
+/// Real native and WASM storage provider tests for wire-v1 `OPEN_ZSTD_SECTIONS` (bit 3, API 1.37):
+/// capability negotiation (valid masks 9/11 and rejection of 8/10 without bit 0), op 9 & op 10
+/// mode-2 Zstandard-compressed canonical section snapshots, pregen re-save fast path, normal
+/// autosave and single-chunk edits staying on mode-0 section deltas, cut-short frame refusal, and
+/// crash recovery of `KIND_SECTION_SNAPSHOT_ZSTD` records from the rescue journal.
 module test.storage_zstd
 
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
@@ -218,13 +218,13 @@ fn on_call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
         let dim = String.from_utf8(input[28..28 + dlen].copy()) else return -4
         var ver = 0u32
         if abi.abi_version(ctx, mut ver) != 0 { return -5 }
-        if dim == "minecraft:bad_mask_4" {
-            put_u32_le(mut out, 4)
-        } else if dim == "minecraft:bad_mask_6" {
-            put_u32_le(mut out, 6)
+        if dim == "minecraft:bad_mask_8" {
+            put_u32_le(mut out, 8)
+        } else if dim == "minecraft:bad_mask_10" {
+            put_u32_le(mut out, 10)
         } else if ver >= 0x10025u32 {
-            // Bit 0 (sections) | bit 1 (batch) | bit 2 (zstd sections) = 7.
-            put_u32_le(mut out, 7)
+            // Bit 0 (sections) | bit 1 (batch) | bit 3 (zstd sections) = 11.
+            put_u32_le(mut out, 11)
         } else {
             put_u32_le(mut out, 1)
         }
@@ -407,12 +407,12 @@ fn on_call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
         let dim = String.from_utf8(input[28..28 + dlen].copy()) else return -4
         var ver = 0u32
         if abi.abi_version(ctx, mut ver) != 0 { return -5 }
-        if dim == "minecraft:bad_mask_4" {
-            put_u32_le(mut out, 4)
-        } else if dim == "minecraft:bad_mask_6" {
-            put_u32_le(mut out, 6)
+        if dim == "minecraft:bad_mask_8" {
+            put_u32_le(mut out, 8)
+        } else if dim == "minecraft:bad_mask_10" {
+            put_u32_le(mut out, 10)
         } else if ver >= 0x10025u32 {
-            put_u32_le(mut out, 7)
+            put_u32_le(mut out, 11)
         } else {
             put_u32_le(mut out, 1)
         }
@@ -589,8 +589,8 @@ fn exercise(dir: String, wasm_lib: String?) {
     var host = host_got
     let world = WorldId.mint()
 
-    // 1. Invalid capability masks: bit 2 without bit 0 (4 and 6) must be rejected on Open.
-    for bad_dim in ["minecraft:bad_mask_4", "minecraft:bad_mask_6"] {
+    // 1. Invalid capability masks: bit 3 without bit 0 (8 and 10) must be rejected on Open.
+    for bad_dim in ["minecraft:bad_mask_8", "minecraft:bad_mask_10"] {
         var bad_factory = base_factory.in_dimension(join(dir.copy(), "bad-{label}"), String(bad_dim))!
         var bad_inst = bad_factory.make()
         let refused = bad_inst.open(StoreId { world: world.to_string(), dimension: String(bad_dim) })
@@ -638,37 +638,70 @@ fn exercise(dir: String, wasm_lib: String?) {
     check(counter(store_root.copy(), "op10-calls") >= 1, "{label}: bulk fresh save must use op 10")
     check(counter(store_root.copy(), "mode2-calls") == 11, "{label}: expected 11 mode-2 calls after bulk fresh, got {counter(store_root.copy(), "mode2-calls")}")
 
-    // 2c. Bulk re-save of the same 10 chunks (>= 8) uses the mode-2 bulk re-save fast path (rev 1 -> 2).
+    // 2c. Pregen re-save of the same 10 chunks (`pregen = true`) uses the mode-2 fast path (rev 1 -> 2).
     let mode0_before_bulk = counter(store_root.copy(), "mode0-calls")
     var resaved = List<(ChunkPos, List<u8>?)>()
     for x in 1i32..11 { resaved.push((ChunkPos { x: x, z: 0 }, some(zstd_snap(chunk_state(u8.wrap(40 + x), 3))))) }
-    check(chunks.write(resaved, 2, mut lines).all_written(), "{label}: bulk re-save: {lines}")
-    check(counter(store_root.copy(), "mode2-calls") == 21, "{label}: expected 21 mode-2 calls after bulk re-save, got {counter(store_root.copy(), "mode2-calls")}")
-    check(counter(store_root.copy(), "mode0-calls") == mode0_before_bulk, "{label}: bulk re-save should stay on mode 2")
+    check(chunks.write(resaved, 2, mut lines, [], true).all_written(), "{label}: pregen re-save: {lines}")
+    check(counter(store_root.copy(), "mode2-calls") == 21, "{label}: expected 21 mode-2 calls after pregen re-save, got {counter(store_root.copy(), "mode2-calls")}")
+    check(counter(store_root.copy(), "mode0-calls") == mode0_before_bulk, "{label}: pregen re-save should stay on mode 2")
     let want5 = chunk_state(45, 3)
     if wasm_lib != none {
         let zgot = read(join(store_root.copy(), "zstd.5.0"))!
         let zlen = usize(u32_le(zgot, 0))
         check(zgot[4..4 + zlen] == zstd_snap(want5.copy()), "{label}: WASM received zstd frame 5 mismatch")
     } else if let RevisionRead.Sections(_, got5) = chunks.read_revision(ChunkPos { x: 5, z: 0 }, mut lines) {
-        check(got5.revision == 2 and got5.sections == want5.sections and got5.metadata == want5.metadata, "{label}: read back bulk re-saved chunk 5 mismatch")
+        check(got5.revision == 2 and got5.sections == want5.sections and got5.metadata == want5.metadata, "{label}: read back pregen re-saved chunk 5 mismatch")
     } else {
         panic("storage_zstd: {label}: chunk 5 did not read back as sections")
     }
 
-    // 2d. Single-chunk interactive edit MUST still use mode-0 section delta (preserving Gate G7.9).
+    // 2d. Normal multi-chunk autosave (`pregen = false`, 10 chunks) MUST NOT send mode-2 whole
+    // chunks: changed chunks use mode-0 deltas and unchanged chunks write nothing.
     let edited1 = chunk_state(99, 3)
     if wasm_lib == none {
-        let mode2_before_edit = counter(store_root.copy(), "mode2-calls")
-        check(chunks.write([(ChunkPos { x: 1, z: 0 }, some(zstd_snap(edited1.copy())))], 3, mut lines).all_written(), "{label}: single edit save: {lines}")
-        check(counter(store_root.copy(), "mode0-calls") == mode0_before_bulk + 1, "{label}: single-chunk edit must use mode 0 delta")
-        check(counter(store_root.copy(), "mode2-calls") == mode2_before_edit, "{label}: single-chunk edit must not use mode 2")
+        let mode2_before_auto = counter(store_root.copy(), "mode2-calls")
+        let mode0_before_auto = counter(store_root.copy(), "mode0-calls")
+        var autosave = List<(ChunkPos, List<u8>?)>()
+        for x in 1i32..11 {
+            var st = chunk_state(u8.wrap(40 + x), 3)
+            if x == 1 {
+                st = edited1.copy()
+            } else if x <= 4 {
+                // Tiny metadata-only change (like InhabitedTime on autosave).
+                st.metadata.insert(String("InhabitedTime"), [u8.wrap(x)])
+            }
+            // x in 5..11 are completely unchanged.
+            autosave.push((ChunkPos { x: x, z: 0 }, some(zstd_snap(st))))
+        }
+        check(chunks.write(autosave, 3, mut lines).all_written(), "{label}: normal autosave: {lines}")
+        check(counter(store_root.copy(), "mode2-calls") == mode2_before_auto, "{label}: normal autosave must not use mode 2")
+        check(counter(store_root.copy(), "mode0-calls") == mode0_before_auto + 4, "{label}: expected 4 mode-0 deltas (6 unchanged skipped), got {counter(store_root.copy(), "mode0-calls") - mode0_before_auto}")
         if let RevisionRead.Sections(_, got1) = chunks.read_revision(ChunkPos { x: 1, z: 0 }, mut lines) {
-            check(got1.revision == 3 and got1.sections == edited1.sections and got1.metadata == edited1.metadata, "{label}: single-chunk delta edit read back mismatch")
+            check(got1.revision == 3 and got1.sections == edited1.sections and got1.metadata == edited1.metadata, "{label}: autosave delta edit read back mismatch")
         } else {
             panic("storage_zstd: {label}: chunk 1 did not read back as sections")
         }
+        if let RevisionRead.Sections(_, got6) = chunks.read_revision(ChunkPos { x: 6, z: 0 }, mut lines) {
+            check(got6.revision == 2, "{label}: unchanged chunk 6 should stay at revision 2, got {got6.revision}")
+        } else {
+            panic("storage_zstd: {label}: chunk 6 did not read back as sections")
+        }
     }
+
+    // 2e. A cut-short Zstd frame in a 3-chunk batch must refuse only that chunk while saving the
+    // other two cleanly and leaving the rescue journal recoverable.
+    let g1 = chunk_state(71, 4)
+    let g2 = chunk_state(72, 4)
+    let g3 = chunk_state(73, 4)
+    let z_cut_full = zstd_snap(g2)
+    let z_cut = z_cut_full[..z_cut_full.len() - 1].copy()
+    let cut_res = chunks.write([
+        (ChunkPos { x: 71, z: 0 }, some(zstd_snap(g1.copy()))),
+        (ChunkPos { x: 72, z: 0 }, some(z_cut)),
+        (ChunkPos { x: 73, z: 0 }, some(zstd_snap(g3.copy()))),
+    ], 4, mut lines)
+    check(cut_res.failed.len() == 1 and cut_res.failed[0].0 == ChunkPos { x: 72, z: 0 }, "{label}: expected only cut-short chunk 72 to fail, got {cut_res.failed}")
 
     // Snapshot the synced rescue journal BEFORE close (close flushes and prunes it) to verify
     // crash recovery of KIND_SECTION_SNAPSHOT_ZSTD records into a fresh empty store.
@@ -708,6 +741,17 @@ fn exercise(dir: String, wasm_lib: String?) {
         check(r5.revision == 2 and r5.sections == want5.sections and r5.metadata == want5.metadata, "{label}: recovered chunk 5 mismatch")
     } else {
         panic("storage_zstd: {label}: recovered chunk 5 missing")
+    }
+    if let RevisionRead.Sections(_, r71) = verify_inst.load_revision(RecordKind.Chunk, ChunkPos { x: 71, z: 0 }) {
+        check(r71.revision == 1 and r71.sections == g1.sections and r71.metadata == g1.metadata, "{label}: recovered chunk 71 mismatch")
+    } else {
+        panic("storage_zstd: {label}: recovered chunk 71 missing")
+    }
+    check(verify_inst.load_revision(RecordKind.Chunk, ChunkPos { x: 72, z: 0 }) == RevisionRead.Absent, "{label}: refused cut-short chunk 72 must remain absent after recovery")
+    if let RevisionRead.Sections(_, r73) = verify_inst.load_revision(RecordKind.Chunk, ChunkPos { x: 73, z: 0 }) {
+        check(r73.revision == 1 and r73.sections == g3.sections and r73.metadata == g3.metadata, "{label}: recovered chunk 73 mismatch")
+    } else {
+        panic("storage_zstd: {label}: recovered chunk 73 missing")
     }
     verify_inst.close()
     host.shutdown()

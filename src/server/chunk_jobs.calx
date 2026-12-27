@@ -67,7 +67,7 @@ import std.zstd
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, Retrogen, SaveCache, SaveTables, StructureIndex, Upgrade, join_chunk_sections, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode, encode_cached_level, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
-import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state}
+import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state, validate_section_snapshot, validate_zstd_frame}
 import storage.store.{MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, RecordKind, RecordStore, StoreId, WriteFailures, take_late}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag, saved_block_entities, saved_block_entities_in}
@@ -3192,13 +3192,13 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.update_save_pressure()
         },
         Ask.Bulk(active) => {
-            s.bulk = active
             if not active {
                 s.recent_full_keys.clear()
                 if not s.closed and not s.sealed and s.writes.ready_len() > 0 {
                     s.write_ready()
                 }
             }
+            s.bulk = active
         },
         Ask.Save(pos, whole, light) => {
             // The level hands its own saves of finished chunks over as `Ask.Unstored` where those are
@@ -4753,7 +4753,7 @@ impl IoState {
             }
         }
         var logged = List<Entry>()
-        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, self.past_from, times)
+        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, self.past_from, times, self.bulk)
         self.tell(logged)
         self.note_written(ok_keys, failed_keys)
     }
@@ -4768,7 +4768,7 @@ impl IoState {
         for (pos, _) in batch {
             if let when = self.write_times.get(chunk_key(pos.x, pos.z)) { times.push((pos, when)) }
         }
-        let result = self.storage.write(batch, now, mut logged, times)
+        let result = self.storage.write(batch, now, mut logged, times, self.bulk)
         var refused = Set<i64>()
         for (pos, why) in result.failed {
             refused.insert(chunk_key(pos.x, pos.z))
@@ -5565,14 +5565,14 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // Each entry carries its save generation so the generator never lets an older flush acknowledge a
 // newer parked save (CAL-1879), and its monotonic IO write generation so an older held write never
 // clears a newer unresolved write failure (CAL-1761).
-fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, from: i32 = 0, times: List<(ChunkPos, Instant)> = []) -> (List<(i64, u64)>, List<i64>) {
+fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, from: i32 = 0, times: List<(ChunkPos, Instant)> = [], pregen: bool = false) -> (List<(i64, u64)>, List<i64>) {
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(from) }
     var places = List<ChunkPos>()
     places.reserve(writes.len())
     for i in 0..writes.len() {
         places.push(writes[i].0)
     }
-    let result = storage.write_owned(writes, now, mut logged, times)
+    let result = storage.write_owned(writes, now, mut logged, times, pregen)
     return tell_written(mut storage, places, gens, io_gens, result, mut gen, report, mut failed_writes, mut logged, false)
 }
 
@@ -6425,7 +6425,16 @@ fn encoded_root(context: ChunkContext, root: own JavaHashMap<String, Tag>, secti
         state.metadata.insert(name.copy(), entry)
     }
     return match state.encode_snapshot() {
-        ok(b) => some(if zstd_sections { zstd.compress(b, 1, false) } else { b }),
+        ok(b) => {
+            if zstd_sections {
+                match validate_section_snapshot(b) {
+                    ok(1u64) => some(zstd.compress(b, 1, false)),
+                    _ => none,
+                }
+            } else {
+                some(b)
+            }
+        },
         err(_) => none,
     }
 }
@@ -6793,6 +6802,14 @@ fn encode_save(context: ChunkContext, data: own ChunkData, cache: mut SaveCache,
         return none
     }
     if zstd_sections {
+        let valid = match validate_section_snapshot(payload) {
+            ok(1u64) => true,
+            _ => false,
+        }
+        if not valid {
+            cache.put_payload(payload)
+            return none
+        }
         let compressed = zstd.compress(payload, 1, false)
         cache.put_payload(payload)
         return some(compressed)
@@ -12987,8 +13004,11 @@ impl ChunkJobs {
     }
 
     /// Has the IO thread hand what it's to write to `taker`, the rescue journal's saver, as the store
-    /// has only what the journal has (CAL-2890).
+    /// has only what the journal has (CAL-2890). Dynamic worlds routed through the shared saver
+    /// journal write decoded entries, so disable saver-side Zstd pre-compression to avoid a redundant
+    /// compress/decompress round trip.
     pub fn hand_to_saver<T: TakesChunks + Send>(mut self, taker: own T) {
+        self.zstd_section_saves = false
         self.to_asks.send(Ask.HandOver(some(ToSaver.of(taker))))
         self.saver_tie = some(SaverTie { to_asks: self.to_asks.copy() })
     }
@@ -16473,4 +16493,56 @@ fn order_made(gen: mut Receiver<GenIn>) -> String {
         }
     }
     return seen.join(", ")
+}
+
+struct DiscardChunks {}
+
+impl TakesChunks for DiscardChunks {
+    fn take_chunks(mut self, chunks: own List<HandedChunk>, now: bool) {}
+}
+
+/// For a test: verifies `encode_save`, `patch_starts_job` (`encoded_root`), `IoState.pending_stored`,
+/// and `ChunkJobs.hand_to_saver` with a Zstd-capable section store.
+pub fn check_zstd_section_jobs(context: ChunkContext, storage: own RecordStore, storage2: own RecordStore, waker: Waker) {
+    let pos = ChunkPos { x: 2, z: 3 }
+    var cache = SaveCache.new()
+    let d1 = started_data(context.format, context.table, pos.x, pos.z, context.min_section, context.sections, Tag.Compound(JavaHashMap<String, Tag>()))
+    let plain = encode_save(context, d1, mut cache, true, none, false) else panic("encode_save plain section snapshot failed")
+    let d2 = started_data(context.format, context.table, pos.x, pos.z, context.min_section, context.sections, Tag.Compound(JavaHashMap<String, Tag>()))
+    let compressed = encode_save(context, d2, mut cache, true, none, true) else panic("encode_save zstd section snapshot failed")
+    assert(zstd.is_zstd(compressed), "encode_save zstd output did not start with Zstd magic")
+    assert(validate_zstd_frame(compressed) == none, "encode_save zstd frame failed structural validation")
+    let dec = zstd.decompress(compressed.copy(), u64(MAX_SECTION_PAYLOAD))!
+    assert(dec == plain, "encode_save zstd output did not round-trip to plain section snapshot")
+
+    // `encoded_root` via `patch_starts_job` with `zstd_sections = true`.
+    var root_payload = List<u8>()
+    late_root(pos, "minecraft:full").write_unnamed(mut root_payload)
+    let read = ChunkRead.Stored(pending_read(encode(root_payload, Compression.Stored)))
+    let patched_plain = patch_starts_job(PatchStartsJob { context: Shared(context.copy()), pos: pos, read: read.copy(), pieces: Shared([late_corridor(1, pos)]), section_saves: true, zstd_sections: false }) else panic("patch_starts_job plain failed")
+    let patched_zstd = patch_starts_job(PatchStartsJob { context: Shared(context.copy()), pos: pos, read: read, pieces: Shared([late_corridor(1, pos)]), section_saves: true, zstd_sections: true }) else panic("patch_starts_job zstd failed")
+    assert(zstd.is_zstd(patched_zstd) and validate_zstd_frame(patched_zstd) == none, "patch_starts_job zstd frame invalid")
+    assert(zstd.decompress(patched_zstd, u64(MAX_SECTION_PAYLOAD))! == patched_plain, "patch_starts_job zstd round-trip mismatch")
+
+    // `IoState.pending_stored` must transparently decompress a pending Zstd snapshot.
+    let work_rx = Receiver<Work>()
+    let saves_rx = Receiver<Work>()
+    let done_rx = Receiver<Done>()
+    let gen_rx = Receiver<GenIn>()
+    var io = IoState { storage: storage, report: none, work: work_rx.sender(), saves: saves_rx.sender(), done: done_rx.sender(), gen: gen_rx.sender(), waker: waker, began: unsafe { Instant.now() } }
+    io.write(pos, some(compressed.copy()))
+    let pending = io.pending_stored(pos) else panic("pending_stored returned none for Zstd write")
+    let ChunkRead.Stored(stored) = pending else panic("pending_stored failed on Zstd write")
+    var lines = List<Entry>()
+    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)! ?? panic("pending_stored root empty") else panic("pending_stored root not compound")
+    assert(root["xPos"] == Tag.Int(pos.x) and root["zPos"] == Tag.Int(pos.z), "pending_stored unpacked wrong chunk coords")
+    _ = io.storage.close()
+
+    // `ChunkJobs.hand_to_saver` must disable Zstd pre-compression so dynamic worlds do not
+    // wastefully compress and decompress on the saver thread.
+    var jobs = ChunkJobs.with_store(storage2, context.copy(), none, waker, 1)
+    assert(jobs.zstd_section_saves, "ChunkJobs did not enable zstd_section_saves for zstd store")
+    jobs.hand_to_saver(DiscardChunks {})
+    assert(not jobs.zstd_section_saves, "ChunkJobs.hand_to_saver did not disable zstd_section_saves")
+    if let s = mut jobs.storage { _ = s.close() }
 }

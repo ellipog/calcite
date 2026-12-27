@@ -1,7 +1,8 @@
 /// Provider-independent revisions of a chunk split into ordered section slots and named metadata.
 module storage.section_delta
 
-import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
+import std.bytes.{put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
+import std.zstd
 
 /// Each value contains the section or field's bytes, including any opaque data. Section slots
 /// preserve order independently of height: two sections at the same height need distinct keys.
@@ -314,6 +315,71 @@ pub fn validate_section_snapshot(bytes: List<u8>) -> u64 ! String {
     return revision
 }
 
+/// Validates a single RFC 8878 Zstandard frame's header and block chain in O(blocks) time without
+/// decompressing: rejects truncated frames, trailing bytes, reserved bits/block types, dictionaries,
+/// and declared content sizes outside `[16, max_uncompressed]`.
+pub fn validate_zstd_frame(bytes: List<u8>, max_uncompressed: u64 = u64(MAX_SECTION_PAYLOAD)) -> String? {
+    if bytes.len() < 9 { return some(String("truncated compressed section snapshot")) }
+    if bytes[0] != 0x28u8 or bytes[1] != 0xB5u8 or bytes[2] != 0x2Fu8 or bytes[3] != 0xFDu8 {
+        return some(String("invalid compressed section snapshot"))
+    }
+    let fhd = bytes[4]
+    if (fhd & 0x08u8) != 0u8 { return some(String("unsupported Zstandard frame")) }
+    if (fhd & 0x03u8) != 0u8 { return some(String("unsupported Zstandard dictionary")) }
+    let single_segment = (fhd & 0x20u8) != 0u8
+    let has_checksum = (fhd & 0x04u8) != 0u8
+    let fcs_flag = (u32(fhd) >> 6) & 3u32
+    var at: usize = 5
+    if not single_segment { at += 1 }
+    let fcs_bytes: usize = match fcs_flag {
+        0u32 => if single_segment { 1usize } else { 0usize },
+        1u32 => 2usize,
+        2u32 => 4usize,
+        _ => 8usize,
+    }
+    if bytes.len() < at or bytes.len() - at < fcs_bytes {
+        return some(String("truncated compressed section snapshot"))
+    }
+    if fcs_bytes > 0 {
+        let fcs: u64 = match fcs_bytes {
+            1usize => u64(bytes[at]),
+            2usize => u64(u16_le(bytes, at)) + 256u64,
+            4usize => u64(u32_le(bytes, at)),
+            _ => u64_le(bytes, at),
+        }
+        if fcs < 16u64 or fcs > max_uncompressed {
+            return some(String("compressed section snapshot size out of range"))
+        }
+        at += fcs_bytes
+    }
+    var blocks: u64 = 0
+    loop {
+        if bytes.len() - at < 3 { return some(String("truncated compressed section snapshot")) }
+        let hdr = u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16)
+        at += 3
+        let last = (hdr & 1u32) != 0u32
+        let btype = (hdr >> 1) & 3u32
+        let bsize = usize(hdr >> 3)
+        if btype == 3u32 or bsize > 131072usize {
+            return some(String("corrupt compressed section snapshot"))
+        }
+        let stream_bytes = if btype == 1u32 { 1usize } else { bsize }
+        if bytes.len() - at < stream_bytes {
+            return some(String("truncated compressed section snapshot"))
+        }
+        at += stream_bytes
+        blocks += 1
+        if last { break }
+    }
+    if blocks == 0 { return some(String("truncated compressed section snapshot")) }
+    if has_checksum {
+        if bytes.len() - at < 4 { return some(String("truncated compressed section snapshot")) }
+        at += 4
+    }
+    if at != bytes.len() { return some(String("trailing bytes in compressed section snapshot")) }
+    return none
+}
+
 pub fn decode_section_entry(bytes: own List<u8>, snapshot: bool) -> SectionEntry ! String {
     if bytes.len() < 16 { fail "truncated section revisions" }
     var entry = SectionEntry { base: u64_le(bytes, 0), revision: u64_le(bytes, 8), snapshot: snapshot, sections: [], metadata: [] }
@@ -501,4 +567,24 @@ fn change_keeps_unedited_sections_out_of_the_delta() ! String {
     assert(loaded == before and metadata.matches(loaded) and snapshot.matches(loaded))
     assert(section_revision(wire_section_revision(0xfedcba9800000123)) == some(0xfedcba9800000123u64))
     assert(section_revision([0; 16]) == none and section_revision([7; 16]) == none)
+}
+
+@test
+fn validate_zstd_frame_rejects_truncation_and_trailing_bytes() ! String {
+    var state = SectionState { revision: 1 }
+    state.sections.insert(0, [7u8; 4096])
+    state.sections.insert(1, [3u8; 4096])
+    state.metadata.insert("Status", [1u8, 2, 3])
+    let raw = try state.encode_snapshot()
+    let frame = zstd.compress(raw, 1, false)
+    assert(validate_zstd_frame(frame) == none)
+    // Every truncated prefix must be refused.
+    for cut in 0usize..frame.len() {
+        assert(validate_zstd_frame(frame[..cut].copy()) != none, "cut at {cut} passed")
+    }
+    var with_trailing = frame.copy()
+    with_trailing.push(0u8)
+    assert(validate_zstd_frame(with_trailing) != none)
+    // Content size above the cap must be refused.
+    assert(validate_zstd_frame(frame, 1024u64) != none)
 }
