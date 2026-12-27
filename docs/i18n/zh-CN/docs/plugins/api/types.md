@@ -265,6 +265,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `folder` | 1 | `plugins/<id>/files/` 下的文件夹，由 Calcite 打包成 zip。以点开头的名称不会包含在内。 |
 | `zip` | 2 | 成品 zip 的字节，原样提供。 |
 | `entries` | 3 | 由 Calcite 打包成 zip 的文件：一个无名 NBT 复合标签，从包内的每个路径（例如 `assets/minecraft/lang/en_us.json`）映射到以字节数组表示的内容。 |
+| `bundle` | 4 | 插件自身 `assets/` 文件夹中的成品 zip，原样提供：位于其 `.calcite` 文件中，或位于由服务器构建的插件的文件夹中。1.35 之前的服务器返回 `bad_argument`。 |
 
 ### SocketKind
 
