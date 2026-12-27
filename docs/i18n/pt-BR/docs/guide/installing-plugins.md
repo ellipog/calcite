@@ -11,7 +11,7 @@ description: Encontrar, instalar, atualizar, remover e reverter plugins com /plu
 
 | Comando | O que faz |
 | --- | --- |
-| `/plugin list` ou `/plugin` | Mostra os plugins instalados: suas versões, quais têm atualização, quais a loja retirou e o que espera um reinício |
+| `/plugin list` ou `/plugin` | Mostra os plugins instalados: suas versões, quais têm atualização, quais não estão mais na loja e o que espera um reinício |
 | `/plugin browse [<page>]` | Mostra os plugins da loja |
 | `/plugin search <words>` | Pesquisa na loja. Coloque `--page 2` no fim para ver a próxima página |
 | `/plugin info <id>` | Mostra o criador e as versões de um plugin, com o que ele funciona, do que precisa e o que pede |

@@ -2019,6 +2019,7 @@ fn notice_texts() {
         Problem.Policy(String("e")), Problem.Protocol([1i64]), Problem.BundleChanged(String("a.calcite")),
         Problem.BundleTooLarge(String("a.calcite"), 536870912), Problem.DuplicateEntry(String("a.calcite"), String("plugin.toml")),
         Problem.FolderTaken(String("Homes"), String("other")), Problem.FolderBuilt(String("Homes")),
+        Problem.Newer(ABI_MINOR + 1, Box(Problem.OnLoad(-14))),
     ]
     var counted = f.copy()
     counted.limit = 0
@@ -2035,6 +2036,8 @@ fn notice_texts() {
         for p in problems {
             check(not why(p.copy(), loc).is_empty(), "{loc.code()}: why")
         }
+        let old = why(Problem.Newer(ABI_MINOR + 1, Box(Problem.OnLoad(-14))), loc)
+        check(old.contains("{ABI_MAJOR}.{ABI_MINOR + 1}") and old.contains("{ABI_MAJOR}.{ABI_MINOR}") and old.contains("Calcite") and old.ends_with(why(Problem.OnLoad(-14), loc)), "{loc.code()}: a plugin for a newer server: {old}")
         let radius = entries(Notice.BadMiningRadius(String("demo")), loc, 60)
         check(radius.len() == 1 and radius[0].level == Level.Warn, "{loc.code()}: one warning for a bad mining radius")
         for part in ["demo", "mining-origin-radius", "64", "16"] {
@@ -2542,7 +2545,7 @@ fn foreign_runtime(scratch: String) {
     check(not may_have_plugins(dir), "SDK alone permits prewarming")
     write(join(dir.copy(), "bad_load.wasm"), [0u8, 97, 115, 109])!
     check(may_have_plugins(dir), "even a plugin that fails on_load requires handoff first")
-    write_text(join(dir.copy(), "bad_load.toml"), String("id = \"bad_load\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    write_text(join(dir.copy(), "bad_load.toml"), String("id = \"bad_load\"\nversion = \"1.0.0\"\napi_version = \"1.NEWER\"\n").replace("NEWER", "{ABI_MINOR + 1}"))!
     write(join(dir.copy(), "wasmy.wasm"), [0u8, 97, 115, 109])!
     write_text(join(dir.copy(), "wasmy.toml"), "id = \"wasmy\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [1, {PROTOCOL_VERSION}]\n")!
     write(join(dir.copy(), "pinned.wasm"), [0u8])!
@@ -2570,7 +2573,7 @@ fn foreign_runtime(scratch: String) {
     check(found.packs.len() == 1 and found.packs[0].plugin == "wasmy", "failed loads have no packs")
     check(refusal(ns.copy(), "pinned") == some(Problem.Protocol([i64(PROTOCOL_VERSION - 1)])), "a protocol mismatch is refused before loading")
     check(refusal(ns.copy(), "broken") == some(Problem.LoadFailed(String("it won't instantiate"))), "a runtime's refusal")
-    check(refusal(ns.copy(), "bad_load") == some(Problem.OnLoad(-1)), "a foreign plugin whose on_load fails is refused")
+    check(refusal(ns.copy(), "bad_load") == some(Problem.Newer(ABI_MINOR + 1, Box(Problem.OnLoad(-1)))), "a foreign plugin whose on_load fails is refused, with the newer API it's made for")
     let start_events = drain_events(mut rx)
     check(start_events.contains(String("unload:1")), "a foreign plugin whose on_load fails is unloaded immediately: {start_events}")
     let i = host.find(String("wasmy"))!
@@ -3712,6 +3715,37 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     var promoted = host.terrain_slot(terrain, -17)!.start()!
     host.shutdown()
     if let ok(_) = promoted.stage(1, 0, states, mut fresh) { panic("unloaded provider ran") }
+    prebuilt_worldgen(calx, dir, scratch, states)
+}
+
+// Libraries built before the server started generate terrain on the chunk workers as one built from source does, once they're trusted
+// (CAL-3409). They're what a bundle's `native/` holds.
+fn prebuilt_worldgen(calx: String, dir: String, scratch: String, states: BlockStates) {
+    let prebuilt = join(scratch.copy(), "prebuilt_generation")
+    make_dir_all(prebuilt.copy())!
+    copy(join(dir.copy(), "capabilities.toml"), join(prebuilt.copy(), "capabilities.toml"))!
+    for id in ["terrain", "alpine"] {
+        let source = join(dir.copy(), id)
+        let built = run(calx.copy(), ["build", "--plugin", "--plugin-interrupt", "--safe-only", "{id}.calx", "-o", join(prebuilt.copy(), "{id}.{native_ext()}")], source.copy())
+        check(built.status.success(), "prebuilt {id}: {built.text()}{built.error_text()}")
+        copy(join(source, "plugin.toml"), join(prebuilt.copy(), "{id}.toml"))!
+    }
+    let settings = Settings { dir: prebuilt, cache: join(scratch.copy(), "prebuilt_cache"), reports: join(scratch.copy(), "prebuilt_reports"), live_terrain: true, require_trusted: true }
+    var untrusted = PluginHost.start(settings.copy(), [])
+    check(refusal(untrusted.take_notices(), "terrain") == some(Problem.UntrustedBinary), "a prebuilt provider still needs trust")
+    untrusted.shutdown()
+    var trusted = settings.copy()
+    trusted.trusted = ["terrain", "alpine"]
+    var host = terrain_host(trusted)
+    let info = StageInfo { world: terrain_world(0), dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32, stage: WORLDGEN_STAGE_TERRAIN }
+    let markers = terrain_threads(mut host, info, 1, -17)
+    check(markers == terrain_threads(mut host, info, 3, -17), "a prebuilt provider makes the same terrain on one worker and on three")
+    check(markers != terrain_threads(mut host, info, 1, 17), "the world seed reaches a prebuilt provider")
+    var worker = host.terrain_slot(info, -17)!.start()!
+    var chunk = Chunk.new(states, -32, 2, 0)
+    let (caught, _) = worker.stage(99, 0, states, mut chunk)!
+    check(caught.fault!.kind == FaultKind.Panicked and chunk.highest_filled_section() == -1, "a prebuilt provider's panic is contained and rolled back")
+    host.shutdown()
 }
 
 fn native_worldgen(calx: String, root: String, scratch: String) {

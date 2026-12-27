@@ -157,7 +157,7 @@ import std.process.{Command, current_exe, exit, processors}
 import std.signal.{Signal, handle, take}
 import std.stacks.{thread_id}
 import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
-import server.crash_keeper.{start_keeper}
+import server.crash_keeper.{CrashKeeper, Running}
 import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
 import storage.filefix.{UpgradeNote, fix_world, is_current, needs_file_fixing}
@@ -2289,6 +2289,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // world as the old server left it.
     let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
     let wasmtime = keep_old_wasmtime()
+    // The crash keeper, the server's panic hook on a thread of its own, which writes the crash
+    // report, lets the saving threads finish what they were handed and quarantines what crashed
+    // it (CAL-1044). Till the server runs it writes nothing, and a crash only ends the program, as a
+    // panic does. It's here as the hook has to be there before Wasmtime is, which loading a plugin
+    // starts (D2717). A replay has none, as it saves nothing.
+    var keeper = if replaying == none { some(unsafe { CrashKeeper.start() }) } else { none }
     // A plugin rollback waiting for this boot goes in once the old server has let go of the
     // world, so it takes the handoff first too (CAL-1732).
     let prewarming = warm_asked and not config.record_inputs and not restore_pending(String(BACKUPS))
@@ -3371,13 +3377,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             network.set_crash_test_entity(test[7..])
         }
     }
-    // The crash keeper, the server's panic hook on a thread of its own, which writes the crash
-    // report, lets the saving threads finish what they were handed and quarantines what crashed
-    // it (CAL-1044). This thread is the server's, as a report's `-- Head --` names it. A replay
-    // has none, as it saves nothing.
-    if replaying == none {
+    // A panic is the crash keeper's to report from here on. This thread is the server's, as a
+    // report's `-- Head --` names it.
+    if let k = keeper.take() {
         thread_name("Server thread")
-        network.keep_crashes(unsafe { start_keeper(out.share(), before_players.copy(), after_players.copy(), processors(), own_pid() ?? 0) })
+        network.keep_crashes(k.runs(Running { out: out.share(), before_players: before_players.copy(), after_players: after_players.copy(), processors: unsafe { processors() }, pid: own_pid() ?? 0 }))
         network.tell_keeper()
     }
     network.set_rejoin_message(config.restart_rejoin_message.copy())

@@ -310,9 +310,9 @@ Läs sidor med `read_changes` och spara varje sida innan du läser vidare från 
 
 Varje värld har sin egen ändringslogg med egna nummer, och den sparas inte på disk. En ny börjar när servern startar, även vid en hot restart, när världen laddas in igen och när en plugin börjar bevaka en värld som ingen bevakade. Ett `next` från en tidigare logg ger en sida från den äldsta ändringen som finns kvar, med `missed` satt till `MISSED_UNKNOWN`, även om pluginen hade läst allt. En omladdning av en plugin börjar inte en ny logg. `on_unload` kan inte läsa loggen, och `"server_stopping"` kan det bara för en plugin med `whole_world`. Om inget får gå förlorat läser du därför till slutet i `"tick_end"` och sparar med varje sida om dess `waiting` var 0. Efter en omstart visar det om pluginen låg efter. Det som ändrades efter den sista läsningen, medan spelarna lämnade servern och den stoppades, finns inte kvar för någon plugin.
 
-`Edit` samlar block för `queue`, som fördelar dem över ticks och laddar de chunkar som behövs. Sätt varje block en gång, för delarna av en stor redigering går sida vid sida. `read_edit` ger förloppet och till sist raderna som ångrar den. `queue_rows` använder dem och lämnar block som ändrats sedan dess. En redigering överlever inte att servern stoppas. En annan plugins boxar kan stoppa block i en redigering, och de räknas som konflikter. `set_line` och `fill` tar lika lite plats som ett block för varje rad österut, `set_biome` sätter biom, och `add_entity` och `remove_entity` lägger till och tar bort entiteter; allt detta kommer tillbaka när du ångrar.
+`Edit` samlar block för `queue`, som fördelar dem över ticks och laddar de chunkar som behövs. Sätt varje block en gång, för delarna av en stor redigering går sida vid sida. `read_edit` ger förloppet och till sist raderna som ångrar den. `queue_rows` använder dem och lämnar block som ändrats sedan dess. Om en redigering satte några block två gånger och ångringen tar mer än en sida, köar du varje sida när redigeringen för den förra är klar, annars blir några av de blocken kvar som de är. En redigering överlever inte att servern stoppas. Block som skyddas av en annan plugins box räknas som konflikter. Från API 1.31 räknar `refused` dessa konflikter bara med `stream: true` och är annars noll. `set_line` och `fill` tar lika lite plats som ett block för varje rad österut, `set_biome` sätter biom, och `add_entity` och `remove_entity` lägger till och tar bort entiteter; allt detta kommer tillbaka när du ångrar. En redigering som sparar ångerrader lämnar blocket kvar och räknar ett fel i `failed` om den inte kan skriva blockentitetens NBT. Bara med `stream: true` hoppar den också över ett block eller en entitet och räknar ett fel om ångerraden och sidhuvudet på 64 byte tillsammans skulle överskrida 1 MiB. Det som går sönder bredvid en redigering finns inte i dess ångring, som en fackla på en vägg som den tog bort eller den andra halvan av en dörr. Skicka med `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` så blir de kvar som de är.
 
-`copy_area` kopierar en box på upp till 268 435 456 block, nära eller långt bort, med blockentiteternas data och, om du ber om det, biomen och entiteterna. Läs raderna med `read_edit` när den är klar och klistra in varje sida med `paste`, flyttad så långt du vill, eller gå via `rows_in` för att vrida eller filtrera dem först. Medan en redigering eller kopiering pågår i en värld faller inte tavlor och ramar där ned om väggen saknas, så de kan klistras in före den. En plugins kopior, redigeringar och ångerrader tar högst 64 MiB i en värld, och en som inte hittar mer plats stannar där med `EDIT_STOPPED`. Att fråga boxarna tar långt under en mikrosekund hur många de än är, bevakning lägger lite till varje blockändring, och inget loggas i en värld som ingen plugin bevakar.
+`copy_area` kopierar en box på upp till 268 435 456 block, nära eller långt bort, med blockentiteternas data och, om du ber om det, biomen och entiteterna. Läs raderna med `read_edit` när den är klar och klistra in varje sida med `paste`, flyttad så långt du vill, eller gå via `rows_in` för att vrida eller filtrera dem först. Medan en redigering eller kopiering pågår i en värld faller inte tavlor och ramar där ned om väggen saknas, så de kan klistras in före den. En plugins kopior, redigeringar och ångerrader tar högst 64 MiB i en värld, och en som inte hittar mer plats stannar där med `EDIT_STOPPED`. Med `stream: true` stannar kopieringen före en rad som tillsammans med sidhuvudet på 64 byte skulle överskrida 1 MiB. Att fråga boxarna tar långt under en mikrosekund hur många de än är, bevakning lägger lite till varje blockändring, och inget loggas i en värld som ingen plugin bevakar.
 
 För att återställa ett område som det genererades öppnar du en tillfällig värld med `world_like`, som sätter `like` i inställningarna ovan, och använder `copy_area` på den med samma box. Klistra in raderna i den riktiga världen utan att flytta dem och ta bort den tillfälliga världen med `world_delete`. Det kräver behörigheten `dynamic_worlds`.
 
@@ -374,6 +374,288 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Lägg tillbaka föremål i en behållare {#put-items-back-into-a-container}
+
+`Edit.set_slot`, från API 1.33, sätter en plats i en behållare, nära eller långt bort, och låter resten vara. Ge den det som ska finnas på platsen vid det laget som `expect`, eller `none` för vad som helst, så blir en plats som någon har använt sedan dess kvar som den är och räknas som en konflikt. `undo_slot` gör detta för en ändring som `read_changes` gav: den lägger tillbaka det som fanns på platsen, eller texten på en skylt och skivan i en jukebox, om det som ersatte det fortfarande är där.
+
+- En stapel är NBT utan plats, som en loggad ändring har den, och tom för inget.
+- Platserna är blockentitetens egna, så varje halva av en dubbelkista har 0 till 26.
+- Servern läser och skriver allt som en behållare innehåller, även för en enda plats. Därför räknas varje rad mot `rate` som ett block för varje plats, och ett till för var åttonde byte av behållarens data. Det gör också att ta bort eller sätta ett helt block med data, eller en entitet. En kista full av fyllda shulkerlådor kan räknas som över 10 000 block.
+- Själva blocket blir kvar som det är, utom en mejslad bokhylla, en jukebox och en läspulpet, som visar i sitt tillstånd om något finns i dem.
+- En behållare vars loot inte har slumpats fram än nekar allt som konflikter. Ett föremål som servern inte kan läsa, en plats som behållaren inte har eller en loot-tabell räknas i `failed`, och det som fanns där blir kvar. Så en kista vars loot har slumpats fram kan tömmas igen, men inte återgå till hur den var före det.
+- En öppen meny visar den nya stapeln i samma tick. En spelare som tog stapeln först behåller den, och redigeringen hittar då en konflikt, så inget dubbleras.
+- Ångringen av en sådan redigering läses och köas som vilken annan som helst.
+
+`/guard_chests` börjar logga, och `/give_back` ångrar det som flyttats sedan dess. En plats som ändrades flera gånger sätts en gång, eftersom delarna av en stor redigering går sida vid sida:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{CHANGE_DATA, CHANGE_SLOT, Change, Edit, read_changes, watch_changes}
+
+@plugin(id: "give_back", name: "Give back", version: "0.1.0")
+pub struct GiveBack {
+    use_it: UseIt
+    guard_chests: GuardChests
+    give_back: GiveBackCommand
+}
+
+@permission("give_back.use", default: Access.Op, level: 2)
+pub struct UseIt {}
+
+@command("guard_chests", requires: "give_back.use")
+pub fn guard_chests(ctx: GlobalCtx) -> Text ! Text {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    return Text.plain("Logging.")
+}
+
+@command("give_back", requires: "give_back.use")
+pub fn give_back_command(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    // What each slot held before the first of its changes and after the last.
+    var slots = LinkedMap<String, Change>()
+    var from = 0i64
+    loop {
+        // Reading on lets the server forget the page before.
+        let page = try read_changes(ctx, world, from: from)
+        if page.changes.is_empty() { break }
+        for change in page.changes {
+            // Not what this command put back earlier, or it would take that out again.
+            if page.causes[change.cause].plugin == "give_back" { continue }
+            if change.kind != CHANGE_SLOT and change.kind != CHANGE_DATA { continue }
+            let key = "{change.pos.x} {change.pos.y} {change.pos.z} {change.slot}"
+            var whole = change.copy()
+            if let first = slots.find(key) { whole.before = first.before.copy() }
+            slots.insert(key, whole)
+        }
+        from = page.next
+    }
+    var edit = Edit.new()
+    for (_, change) in slots { _ = try edit.undo_slot(change) }
+    if edit.len() > 0 { _ = try edit.queue(ctx, world) }
+    return Text.plain("Putting back {edit.len()} changes.")
+}
+```
+
+Den begär `action_audit`, `commands`, `permissions` och `world_write`.
+
+### Klistra in en kopia speglad eller vriden {#paste-a-copy-mirrored-or-turned}
+
+Ge `paste` en `turn`, från API 1.34, så placerar servern raderna: speglade, sedan vridna runt blocket `about` och därefter flyttade med `by`. Pluginen skickar varje sida vidare så som den läste den, vad den än innehåller.
+
+- `mirror` och `rotation` är samma som i [`blocks_transform`](#mirror-and-rotate-a-selection), även `BLOCK_MIRROR_UPSIDE_DOWN`, och block vrids som de gör där. Kistor behåller sina föremål och skyltar sin text.
+- Ramar och tavlor vrids med sin vägg, och andra entiteter med det som rider på dem. Upp och ner förblir de senare upprätta, lika högt upp i sitt block som förut.
+- Hänvisningar till andra platser i data, som `hive_pos` för ett bi eller `exit_portal` för en Endport, behåller sina ursprungliga koordinater.
+- `Turn {}` flyttar bara raderna. Det är snabbare än `paste` utan den, som går igenom varje rad i pluginen.
+- `Turn.place` säger vart ett block hamnar, för att hitta hörnen på området som en inklistring kommer att täcka.
+- Biom kommer i celler på 4 block åt varje håll. De passar ihop där hörnet på en vriden cell hamnar på hörnet av en annan, och går annars till cellen som det hamnar i.
+- `Edit.turn` gör detsamma för raderna som du lägger till i en `Edit` efter den. Ett tillstånd som de förväntar sig jämförs så som du gav det, inte vridet.
+- En redigering som skulle sätta ett block ovanför eller under världen nekas i sin helhet, med `bad_argument`.
+
+`/copy_house` kopierar ett område, och `/paste_house` sätter ner det vridet ett kvarts varv med hörnet där du säger:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Den begär `commands`, `permissions`, `persistence` och `world_write`.
+
+### Ersätt och blanda block i ett stort område {#replace-and-mix-blocks-in-a-large-area}
+
+`Edit.fill_box`, från API 1.32, är en enda rad i en redigering oavsett storlek, så pluginen gör samma arbete för tio block som för tio miljoner. `states` nämner blocken som den får ersätta och `mix` dem som den sätter där, och servern väljer för varje block.
+
+- `states` tar intervall av tillstånds-ID:n. `states_of` ger ett blocks, hur det än är vridet. Med `except: true` är det alla tillstånd utom de.
+- Block som mängden utelämnar blir kvar och är inte konflikter, men de räknas mot `rate`, som är högst 65 536 block per tick för alla redigeringar i en värld. En låda på 100 gånger 100 gånger 100 block tar minst 16 tickar.
+- `mix` tar tillstånd med hur mycket vart och ett väger. Samma blandning och seed ger en plats samma block varje gång, så ett område kan göras i delar, eller på nytt.
+- Det som `states` och `mix` ger gäller bara i den `Edit` som de anropades på, för block, linjer och lådor som läggs till efter det. En redigering har högst 64 av varje.
+- En låda har högst 268 435 456 block i en rad, och `fill_box` delar upp en större.
+- Att ångra en blandning tar ungefär 24 byte per block, så en på mer än 2,8 miljoner block når de 64 MiB. Köa den med `stream: true` och läs dess rader medan den körs, som visas nedan, eller med `undo: false`.
+
+`/weather_walls` gör stenen i ett område till en blandning som ser gammal ut, och lämnar allt annat:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Den begär `commands`, `permissions` och `world_write`.
+
+### Behåll en redigerings ångring genom en krasch {#keep-an-edits-undo-through-a-crash}
+
+Rader som läses när en redigering är klar går förlorade om servern stannar eller kraschar före det, medan blocken som den hade ändrat blir kvar. Köa redigeringen med `stream: true`, från API 1.31, så ger `read_edit` raderna medan den körs. Läs dem varje tick och spara varje sida med `save_rows` i samma anrop. Block ändras innan `@every` och `tick_start` körs, och rescue-journalen sparar en ticks block och poster tillsammans, så en server som dödats kommer tillbaka med båda eller ingetdera. Ett vanligt stopp sparar också båda.
+
+- Strömmade rader kommer i den ordning som blocken ändrades. Ångra med den sista sidan först, varje sida vänd med `last_first` och köad när redigeringen före den är klar.
+- Att läsa vidare från `next` talar om för servern att du har raderna före den, som den då glömmer. Det frigör deras del av de 64 MiB, så en redigerings ångring kan vara hur stor som helst. Raderna som den köades med räknas fortfarande tills de är gjorda. En läsning från före dem som den fortfarande har ger inga rader, och `next` är då den första som den har.
+- Rader som en plugin inte har sparat går förlorade om servern stannar eller kraschar. Det gör också de från den sista ticken om dess anrop i den misslyckades, eller hoppades över eller stoppades för att [tiden tog slut](capabilities-and-budgets.md). Om ingen läser dem stannar redigeringen vid 64 MiB som alla andra, och den stannar när dess plugin stängs av.
+- Att läsa och spara en sida tar av din plugins tid, 10 ms per tick om inte serverns ägare ger den mer. En plugin som överskrider den fem gånger på en minut stängs av, och dess strömmade redigeringar stannar där de är. Block som skiljer sig från dem bredvid tar var sin rad, så håll en sådan redigering på en `rate` på 8192 eller mindre.
+- En strömmad redigering väntar medan servern är pausad utan någon online, eftersom ingen plugin körs då.
+- Ordningen på de två sparningarna håller med rescue-journalen, som är på som standard. Med `rescue-journal=false` kan en krasch lämna block utan deras rader.
+- Alla poster i en värld är en enda fil, som skrivs på nytt varje gång en av dem ändras. För mer än några få MiB med rader skriver du varje sida till en [fil](async-io.md) också, en i taget, och använder `forget_rows` när `@io` säger att den är skriven, aldrig före.
+
+En redigerings nummer gäller bara tills servern stannar. Spara det i en `@session`-post, och det som behövs för att ångra den i sparade poster.
+
+`/pave` lägger ett golv och sparar det som fanns där, och `/unpave` lägger tillbaka det, också efter en krasch mitt i `/pave`:
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+Den begär `commands`, `permissions`, `persistence` och `world_write`.
+
 ## Chunkar {#chunks}
 
 | Anrop | Gör | Misslyckas med |
@@ -390,6 +672,7 @@ Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en f
 `blocks_transform(box, states, mirror, rotation)` tar bytes som `blocks_read` gav för en låda, speglar dem, vrider dem sedan och ger tillbaka bytes för `blocks_write`. Trappor, dörrar och liknande vrids med lådan, som i vanillas strukturer. Anropet ändrar inga block. Blockentiteter och entiteter finns inte med i dessa bytes, så en kista blir tom.
 
 - `mirror` är `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` eller `BLOCK_MIRROR_FRONT_BACK`, och `rotation` är `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` eller `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` vänder lådan upp och ner, och `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` och `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` speglar den i sidled också. Plattor, trappor, falluckor, dörrar och höga växter, droppsten, ringklockor, lyktor, tillverkare, pusselbitsblock, knappar, spakar och slipstenar, och det som är vänt uppåt eller nedåt vänds med den, och det gör också över- och undersidorna på svampblock, körplantor och sådant som självlysande lav. Ett block utan ett sådant tillstånd, som en räls, en klätterväxt, en fackla eller en tratt, behåller sitt eget, och ett som inte kan sitta kvar där det hamnar går sönder som vanligt om du skriver det med blockuppdateringar. De tre är från API 1.34. En äldre server returnerar `bad_argument` för dem.
 - Bara storleken på `box` räknas, högst 4 096 block. Ett kvarts varv byter plats på dess storlek i X och Z, så lådan som du skriver måste också ha dem ombytta.
 - Det misslyckas med `bad_argument` för en låda, ett antal bytes, ett tillstånd, en spegling eller en vridning som inte stämmer, och med `wrong_phase` utanför en region.
 

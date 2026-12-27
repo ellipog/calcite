@@ -274,7 +274,7 @@ Resultado: `u32`. O ID de execução do estado do bloco.
 
 ## blocks_transform
 
-Espelha uma caixa de estados de bloco e depois a gira. As posições e os estados seguem a colocação de estruturas do vanilla. Os blocos de um plugin giram como dizem suas definições, ou ficam como estão. Nenhum bloco é lido nem gravado. O buffer não contém dados de entidades de bloco nem entidades. Retorna `wrong_phase` sem o registro ativo da região e `bad_argument` para uma caixa, um tamanho de buffer, um ID de estado, um espelhamento ou uma rotação inválidos.
+Espelha uma caixa de estados de bloco e depois a gira. As posições e os estados seguem as regras de posicionamento de estruturas do vanilla, que não tem nada de cabeça para baixo. Virado, um estado troca cima e baixo, chão e teto, e para cima e para baixo quando o bloco tem os dois, e os outros ficam como estão. Os blocos de um plugin giram como dizem suas definições, ou ficam como estão. Nenhum bloco é lido ou gravado. O buffer não contém dados de entidades de bloco nem entidades. Retorna `wrong_phase` se o registro ativo da região não estiver disponível e `bad_argument` se a caixa, o tamanho do buffer, um ID de estado, o espelhamento ou a rotação forem inválidos.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | O espelhamento aplicado primeiro. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | A rotação após o espelhamento. |
 
-Resultado: `bytes`. O mesmo formato para `blocks_write`, a partir do novo canto com as menores coordenadas. Um quarto de volta troca os comprimentos em X e Z. Y não muda.
+Resultado: `bytes`. O mesmo formato para `blocks_write`, a partir do novo canto com as menores coordenadas. Um quarto de volta troca os comprimentos em X e Z. O comprimento em Y não muda.
 
 ## break_blocks_as_player
 

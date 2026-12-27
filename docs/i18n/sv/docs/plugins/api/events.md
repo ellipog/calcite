@@ -1279,3 +1279,18 @@ Händelsen utlöses innan en spelare skjuter en pil, avfyrar en raket med armbor
 | `item` | `str` | nej | Register-id för projektilens föremål eller för stapeln den skapades från, till exempel `minecraft:arrow`. Saknas för fiskekrokar. Valfritt. |
 | `pos` | `vec3` | nej | Startpositionen i block. |
 | `velocity` | `vec3` | ja | Begynnelsehastigheten i block per tick. Varje ändrad komponent måste vara ett ändligt tal från och med -10 till och med 10. |
+
+## recipe_book_place
+
+En spelare valde ett recept i receptboken, så servern ska just flytta deras föremål till tillverkningsrutnätet eller ugnen de har öppen. Den kommer även när de har för få föremål och bara skulle se vad som saknas. Att avbryta flyttar ingenting. Inget `inventory_click` kommer för det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nej | Det öppna inventariet. |
+| `recipe` | `str` | nej | Receptets ID. |
+| `all` | `bool` | nej | Om de bad om så många som får plats, med skift-klick. |

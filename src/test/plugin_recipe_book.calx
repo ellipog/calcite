@@ -1,0 +1,210 @@
+/// The recipe book filling a grid, told to plugins as `recipe_book_place` before anything moves
+/// (CAL-3331): a plugin refuses it, in the inventory's own grid and in a furnace, and nothing moves;
+/// one it allows is placed as ever; and no `inventory_click` comes for either.
+module test.plugin_recipe_book
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundPlaceRecipe}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
+
+// Refuses a shift-click in the book, which asks for as many as fit.
+const LOCKER: str = #"
+import calcite.{AbiError, Inventory, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "locker", api: "1.30")
+pub struct Locker {
+    place: Place
+    click: Click
+}
+
+@on("recipe_book_place")
+pub fn place(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.player("player") == none { fail AbiError { code: -1 } }
+    let Tag.String(recipe) = e.fields["recipe"] else fail AbiError { code: -2 }
+    let all = e.get<bool>("all") else fail AbiError { code: -3 }
+    let Tag.Long(raw) = e.fields["inventory"] else fail AbiError { code: -4 }
+    let size = try ctx.inventory_size(Inventory { raw: u64.wrap(raw) })
+    try ctx.log(LOG_LEVEL_INFO, "place {recipe} all={all} size={size}")
+    if all { try Event.cancel(ctx, true) }
+}
+
+@on("inventory_click")
+pub fn click(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e.player("player")
+    try ctx.log(LOG_LEVEL_INFO, "click")
+}
+"#
+
+fn started(dir: String, runtime: String) -> Rig {
+    let vanilla = load_vanilla_data()
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("locker")] }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 1 and host.plugins[0].runtime == runtime)
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+// What the plugin logged since the last look.
+fn logged(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => out.push(text.copy()),
+                Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+    }
+    return out
+}
+
+// Gives the player the recipe `id`; its number in their book.
+fn given(rig: mut Rig, at: usize, id: str) -> i32 {
+    let from = rig.clients[at].play_bytes.copy()!.len()
+    rig.console("recipe give Steve {id}")
+    rig.tick()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy()!
+    for i in from..raw.len() {
+        let (number, payload) = raw[i].copy()
+        if names[usize.wrap(number)] == "recipe_book_add" {
+            var rd = Reader.new(payload)
+            assert(rd.varint()! == 1, "one recipe given")
+            return rd.varint()!
+        }
+    }
+    panic("{id} wasn't added to the book")
+}
+
+fn place(rig: mut Rig, at: usize, window: i32, recipe: i32, all: bool) {
+    rig.send(at, packet(ServerboundPlaceRecipe { container_id: window, recipe: recipe, use_max: all }, State.Play))
+    rig.tick_n(2)
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime)
+    let steve = rig.join("Steve")
+    rig.clients[steve].play_bytes = some([])
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.console("clear Steve")
+    let sticks = given(mut rig, steve, "minecraft:stick")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:oak_planks 4")
+    rig.tick()
+    _ = logged(mut rig)
+
+    // Refused in the inventory's own grid: all 4 planks stay.
+    place(mut rig, steve, 0, sticks, true)
+    let kept = answer(mut rig, "data get entity Steve Inventory")
+    assert(kept.contains("count: 4"), "a refused recipe moved planks: {kept}")
+    let first = logged(mut rig)
+    assert(first == ["place minecraft:stick all=true size=46"], "a refused recipe: {first}")
+
+    // Allowed: 2 of them go into the grid.
+    place(mut rig, steve, 0, sticks, false)
+    let moved = answer(mut rig, "data get entity Steve Inventory")
+    assert(moved.contains("count: 2") and not moved.contains("count: 4"), "an allowed recipe didn't move 2 planks: {moved}")
+    let second = logged(mut rig)
+    assert(second == ["place minecraft:stick all=false size=46"], "an allowed recipe: {second}")
+
+    // At a crafting table, whose slots come before the player's.
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:oak_planks 4")
+    rig.console("setblock 2 -60 0 minecraft:crafting_table")
+    rig.tick()
+    rig.send(steve, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    rig.tick()
+    let table = rig.clients[steve].container
+    assert(table != 0, "the crafting table didn't open")
+    _ = logged(mut rig)
+    place(mut rig, steve, table, sticks, true)
+    let still = answer(mut rig, "data get entity Steve Inventory")
+    assert(still.contains("count: 4"), "a refused recipe moved planks to the table: {still}")
+    place(mut rig, steve, table, sticks, false)
+    let taken = answer(mut rig, "data get entity Steve Inventory")
+    assert(taken.contains("count: 2") and not taken.contains("count: 4"), "an allowed recipe didn't move 2 planks to the table: {taken}")
+    let tabled = logged(mut rig)
+    assert(tabled == ["place minecraft:stick all=true size=46", "place minecraft:stick all=false size=46"], "the table's recipes: {tabled}")
+
+    // A furnace's, refused and allowed.
+    let glass = given(mut rig, steve, "minecraft:glass")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:sand 3")
+    rig.console("setblock 2 -60 0 minecraft:furnace")
+    rig.tick()
+    rig.send(steve, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    rig.tick()
+    let window = rig.clients[steve].container
+    assert(window != 0 and window != table, "the furnace didn't open")
+    _ = logged(mut rig)
+    place(mut rig, steve, window, glass, true)
+    let sand = answer(mut rig, "data get block 2 -60 0 Items")
+    assert(not sand.contains("minecraft:sand"), "a refused recipe filled the furnace: {sand}")
+    place(mut rig, steve, window, glass, false)
+    let filled = answer(mut rig, "data get block 2 -60 0 Items")
+    assert(filled.contains("minecraft:sand"), "an allowed recipe didn't fill the furnace: {filled}")
+    let third = logged(mut rig)
+    assert(third == ["place minecraft:glass all=true size=39", "place minecraft:glass all=false size=39"], "the furnace's recipes: {third}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_RECIPE_BOOK_DIR") {
+        let runtime = variable("CALCITE_RECIPE_BOOK_RUNTIME")!
+        exercise(dir, runtime.copy())
+        println("{runtime} recipe book")
+        return
+    }
+    let prebuilt = variable("CALCITE_RECIPE_BOOK_FIXTURES")
+    let publish = "CALCITE_BUILD_RECIPE_BOOK_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["locker"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "locker", String(LOCKER), "\"events\"", runtime == "wasm", "1.30"), "building locker needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            let child = Command.new(current_exe()).arg("plugin_recipe_book").env("CALCITE_RECIPE_BOOK_DIR", dir.copy()).env("CALCITE_RECIPE_BOOK_RUNTIME", String(runtime)).output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

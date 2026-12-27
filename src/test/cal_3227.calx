@@ -1,0 +1,235 @@
+/// Checks that a start after a crash takes little more memory than what it puts back, however large the rescue
+/// journal is (CAL-3227). That a journal read a piece at a time reads as one read whole is `read_in_pieces`' in
+/// `rescue.calx`.
+///
+/// - `often`: with ten records of each chunk, it takes less than the journal's size, where it took twice that.
+/// - `once`: with one of each, less than three times that, where it took four.
+/// - `undone`: a start that can't write one of the chunks puts back what the region files held, about half of which
+///   it only has on the disk by then. The next one puts everything back.
+/// - `copies`: so does one that has none of them in memory, chunks with a file of their own among them. Where the
+///   copies are gone by then, it leaves its attempt, and the next start puts everything back.
+module test.cal_3227
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.env.{os}
+import std.fs.{exists, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.hash.{Algorithm, file_digest}
+import std.memory.{trim}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{AnvilRecovery, Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, journal_files, recover_through, spatial_key}
+import storage.store.{RecordKind}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const REGION: str = "dimensions/minecraft/overworld/region"
+
+fn check(holds: bool, what: String) {
+    if not holds { panic("cal_3227: {what}") }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn status_of(name: str) -> i64 {
+    let status = read_text("/proc/self/status")! ?? String()
+    for l in status.split("\n") {
+        if l.starts_with(name) { return (i64.parse(l.split_whitespace()[1].copy()) ?? 0) * 1024 }
+    }
+    panic("no {name} in /proc/self/status")
+}
+
+fn at(i: usize) -> ChunkPos { return ChunkPos { x: i32.wrap(i % 64), z: i32.wrap(i / 64) } }
+
+// The chunk at `pos` with the number `n` in it, and `noise`, which doesn't compress.
+fn chunk_bytes(pos: ChunkPos, n: i32, noise: List<i8>) -> List<u8> {
+    return encode_tag(compound([("xPos", Tag.Int(pos.x)), ("zPos", Tag.Int(pos.z)), ("LastUpdate", Tag.Long(i64(n))), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n)), ("pad", Tag.ByteArray(noise.copy()))]), Compression.Deflate)
+}
+
+// The SHA-256 of each file in `folder`, in the order of their names.
+fn region_sums(folder: String) -> List<(String, List<u8>)> {
+    var names = list(folder.copy())!
+    names.sort()
+    return names.map(|n| (n.copy(), file_digest(Algorithm.Sha256, "{folder}/{n}")!))
+}
+
+// A world of `chunks` chunks is put back from a journal with `times` records of each. It takes less than `most`
+// percent of the journal's size. With `undo` that's not looked at, and it's after a start that can't write one more.
+fn takes_little(dir: String, chunks: usize, times: usize, most: i64, undo: bool) {
+    let world = "{dir}/world"
+    make_dir_all("{world}/{REGION}")!
+    write("{world}/level.dat", level())!
+    let noise = noise_of(8000)
+    var lines = List<Entry>()
+    // Each region file is there before, as large as after.
+    var store = RegionStorage.new("{world}/{REGION}", false)
+    for i in 0..chunks { store.write([(at(i), some(chunk_bytes(at(i), 1, noise)))], 100, mut lines)! }
+    store.close()!
+    let setup = JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: 1 << 40, id: String("3227"), started_ms: 5, prefix: String("journal"), merge_from: 1 << 40 }
+    var journal = Journal.open(setup, world.copy(), mut lines)
+    for t in 0..times {
+        var next: usize = 0
+        while next < chunks {
+            let tick = u64(t * chunks + next + 2)
+            var entries = List<(String, u64, List<u8>)>()
+            while next < chunks and entries.len() < 32 {
+                entries.push((spatial_key(String(REGION), at(next)), tick, chunk_bytes(at(next), i32.wrap(t) + 2, noise)))
+                next += 1
+            }
+            journal.add(tick, entries, mut lines)
+        }
+    }
+    // The last to be written, in a folder of its own.
+    let blocked = "{world}/dimensions/test/made/region/r.0.0.mca"
+    if undo { journal.add(u64(chunks * 2), [(spatial_key(String("dimensions/test/made/region"), at(0)), u64(chunks * 2), chunk_bytes(at(0), 2, noise))], mut lines) }
+    journal.close()
+    check(lines.is_empty(), "the journal logged {lines}")
+    let files = journal_files("{dir}/rescue", String("journal"))
+    check(files.len() == 1, "the journal is in {files.len()} files")
+    let size = i64.wrap(metadata(files[0].1.copy())!.size)
+
+    if undo {
+        let was = region_sums("{world}/{REGION}")
+        make_dir_all("{blocked}/in the way")!
+        var stopped = AnvilRecovery {}
+        let Recovery.Retry(_) = recover_through("{dir}/rescue", world.copy(), String("world"), String("world"), String("2026-12-26_13-00-00"), none, Locale.En, mut stopped, mut lines) else panic("cal_3227: a start that can't write a chunk goes on: {lines}")
+        check(region_sums("{world}/{REGION}") == was, "a start that can't write a chunk leaves other region files")
+        check(not list("{dir}/rescue")!.any(|n| n.starts_with("recovering-")), "it leaves its attempt: {list("{dir}/rescue")!}")
+        remove_dir_all(blocked.copy())!
+        lines.clear()
+    }
+
+    // The most it has had is counted from here.
+    trim()
+    var before = 0i64
+    if os() == "linux" {
+        write_text("/proc/self/clear_refs", "5")!
+        before = status_of("VmRSS:")
+    }
+    var stores = AnvilRecovery {}
+    let Recovery.Done(done) = recover_through("{dir}/rescue", world.copy(), String("world"), String("world"), String("2026-12-26_14-00-00"), none, Locale.En, mut stores, mut lines) else panic("cal_3227: it isn't put back: {lines}")
+    if os() == "linux" and not undo {
+        let more = status_of("VmHWM:") - before
+        println("putting {chunks} chunks back from a journal of {size / 1048576} MiB took {more / 1048576} MiB more")
+        check(more * 100 < size * most, "putting {chunks} chunks back from a journal of {size} bytes took {more} bytes more")
+    }
+    let due = if undo { chunks + 1 } else { chunks }
+    check(done.chunks == due, "{done.chunks} chunks are put back, not {due}")
+    store = RegionStorage.new("{world}/{REGION}", false)
+    for i in 0..chunks {
+        let Tag.Compound(m) = store.read(at(i), mut lines)! else panic("cal_3227: chunk {i} isn't there")
+        check(m["n"] == Tag.Int(i32.wrap(times) + 1), "chunk {i} is at {m["n"]}")
+    }
+    store.close()!
+}
+
+// A start that has no region file in memory, and with `lose` has their copies removed before each change it makes.
+struct Start {
+    rescue: String
+    lose: bool
+    lost: usize = 0
+}
+
+impl RecoveryStores for Start {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    fn before_change(mut self) {
+        if not self.lose { return }
+        for name in list(self.rescue.copy())! {
+            let folder = "{self.rescue}/{name}/replaced/{REGION}"
+            if not exists(folder.copy()) { continue }
+            for f in list(folder.copy())! {
+                if not f.ends_with(".mca") and not f.ends_with(".mcc") { continue }
+                remove_file("{folder}/{f}")!
+                self.lost += 1
+            }
+        }
+    }
+
+    fn copies_held(self) -> usize { return 0 }
+
+    fn patience(self, held: bool) -> u64 { return 0 }
+
+    fn tell(mut self, line: Entry) {}
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+// How much is in the chunk `i` before and after: 3 has a file of its own both times, 4 only before, 5 only after.
+fn pad_of(i: usize, after: bool, noise: List<i8>) -> List<i8> {
+    let large = i == 3 or (i == 4 and not after) or (i == 5 and after)
+    return if large { noise.copy() } else { noise[..900].copy() }
+}
+
+fn copies(dir: String, lose: bool) {
+    let (world, rescue) = ("{dir}/world", "{dir}/rescue")
+    make_dir_all("{world}/{REGION}")!
+    write("{world}/level.dat", level())!
+    let noise = noise_of(1300000)
+    var lines = List<Entry>()
+    var store = RegionStorage.new("{world}/{REGION}", false)
+    for x in 0usize..80 { store.write([(at(x), some(chunk_bytes(at(x), 1, pad_of(x, false, noise))))], 100, mut lines)! }
+    store.close()!
+    lines.clear()
+    var journal = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 40, id: String("3227"), started_ms: 5, prefix: String("journal"), merge_from: 1 << 40 }, world.copy(), mut lines)
+    for x in 0usize..80 { journal.add(u64(x) + 2, [(spatial_key(String(REGION), at(x)), u64(x) + 2, chunk_bytes(at(x), 2, pad_of(x, true, noise)))], mut lines) }
+    journal.add(5000, [(spatial_key(String("dimensions/test/made/region"), at(0)), 5000, chunk_bytes(at(0), 2, noise[..900].copy()))], mut lines)
+    journal.close()
+    check(lines.is_empty(), "the journal logged {lines}")
+    let was = region_sums("{world}/{REGION}")
+    check(was.map(|f| f.0.copy()) == [String("c.3.0.mcc"), String("c.4.0.mcc"), String("r.0.0.mca"), String("r.1.0.mca")], "the world has {was.map(|f| f.0.copy())}")
+    let blocked = "{world}/dimensions/test/made/region/r.0.0.mca"
+    make_dir_all("{blocked}/in the way")!
+    var stores = Start { rescue: rescue.copy(), lose: lose }
+    let Recovery.Retry(_) = recover_through(rescue.copy(), world.copy(), String("world"), String("world"), String("2026-12-26_13-00-00"), none, Locale.En, mut stores, mut lines) else panic("cal_3227: a start that can't write a chunk goes on: {lines}")
+    let left = list(rescue.copy())!.any(|n| n.starts_with("recovering-"))
+    if lose {
+        check(left and stores.lost > 0, "without the copies the attempt isn't there to go on with: {list(rescue.copy())!}, {stores.lost} lost")
+    } else {
+        check(not left and region_sums("{world}/{REGION}") == was, "a start that can't write a chunk leaves other files: {list(rescue.copy())!}")
+    }
+    check(journal_files(rescue.copy(), String("journal")).len() == 1, "the journal is gone")
+    remove_dir_all(blocked)!
+    lines.clear()
+    var next = AnvilRecovery {}
+    let Recovery.Done(_) = recover_through(rescue, world.copy(), String("world"), String("world"), String("2026-12-26_14-00-00"), none, Locale.En, mut next, mut lines) else panic("cal_3227: the next start doesn't put it back: {lines}")
+    store = RegionStorage.new("{world}/{REGION}", false)
+    for x in 0usize..80 {
+        let Tag.Compound(m) = store.read(at(x), mut lines)! else panic("cal_3227: chunk {x} isn't there")
+        check(m["n"] == Tag.Int(2), "chunk {x} is at {m["n"]}")
+    }
+    store.close()!
+}
+
+fn level() -> List<u8> {
+    return gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(0))]))]))
+}
+
+// `n` bytes that don't compress.
+fn noise_of(n: usize) -> List<i8> {
+    var noise: List<i8> = [0i8; n]
+    var seed: u32 = 1
+    for i in 0..n {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        noise[i] = i8.wrap(seed >> 24)
+    }
+    return noise
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    // In this order, as what one leaves in the heap would hide what the next one takes.
+    takes_little("{dir}/often", 1024, 10, 100, false)
+    takes_little("{dir}/once", 8192, 1, 300, false)
+    takes_little("{dir}/undone", 8192, 1, 0, true)
+    copies("{dir}/copies", false)
+    copies("{dir}/copies-lost", true)
+    remove_dir_all(dir)!
+    println("ok")
+}

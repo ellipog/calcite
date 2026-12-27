@@ -25,7 +25,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | --- | --- | --- |
 | `name` | `str` | Pluginens eget namn på paketet: 1 till 64 av `a` till `z`, `0` till `9`, `_`, `-` och `.`, annars `bad_argument`. |
 | `source` | [`enum:PackSource`](types.md#packsource) | Vad det ska göras av. |
-| `data` | `bytes` | För `file` och `folder`: sökvägen i UTF-8, relativ till `plugins/<id>/files/`. För `zip`: zippen. För `entries`: compounden. |
+| `data` | `bytes` | För `file` och `folder`: sökvägen i UTF-8, relativ till `plugins/<id>/files/`. För `bundle`: sökvägen relativ till `assets/`. För `zip`: zippen. För `entries`: compounden. |
 | `file_name` | `str` | Namnet en webbläsare sparar paketet under, eller tomt för `<name>.zip`. Andra tecken än ASCII-bokstäver, siffror, blanksteg och `._-()+` blir `_`. |
 | `callback` | `u32` | Återanropets nummer, som pluginens `on_call` får när åtgärden är klar. `async_result` ger då en namnlös NBT-compound: `ok` och `name`, sedan `sha1` (String, gemen hex), `size` (Long) och `path` (String, `/<sha1>.zip`), eller `error`. |
 

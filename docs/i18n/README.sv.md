@@ -9,7 +9,7 @@ Calcite är en server för Minecraft: Java Edition 26.4.1, skriven från grunden
 
 [Ladda ner](https://calcitemc.com/sv/download) · [Dokumentation](https://calcitemc.com/sv/docs) · [Pluginbutik](https://calcitemc.com/sv/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · Svenska
+[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · Svenska · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## Det här fungerar
 
@@ -57,7 +57,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
 
 Du kan [byta mellan de två](https://calcitemc.com/sv/docs/start#nightlies-and-stable-releases) senare.
 
-[Spela med vänner](sv/docs/guide/friends.md) förklarar hur andra ansluter. Stegen nedan gör samma sak för hand.
+[Minecraft-server för vänner](sv/docs/guide/friends.md) förklarar hur andra ansluter. Stegen nedan gör samma sak för hand.
 
 `eula=true` i de här kommandona betyder att du godkänner [Minecrafts EULA](https://aka.ms/MinecraftEULA).
 
@@ -178,7 +178,7 @@ Calcite ska göra det vanilla gör överallt där en spelare, en farm eller ett 
 
 ## Dokumentation
 
-**Kör en server:** [Kom igång](sv/docs/guide/start.md) · [Spela med vänner](sv/docs/guide/friends.md) · [Inställningar](sv/docs/guide/configuration.md) · [Docker och hostingpaneler](sv/docs/guide/docker.md) · [Omstarter, krascher och drift](sv/docs/hosting.md) · [Förgenerera chunkar](sv/docs/pregen.md) · [Bakom en proxy](sv/docs/guide/proxies.md) · [Konsolen](sv/docs/guide/console.md) · [Profilering](sv/docs/guide/profiling.md) · [Inspelning och uppspelning](sv/docs/guide/recording.md) · [Världar och vanilla](sv/docs/guide/vanilla.md) · [Kartor över världar och generatorer](sv/docs/guide/maps.md)
+**Kör en server:** [Kom igång](sv/docs/guide/start.md) · [Minecraft-server för vänner](sv/docs/guide/friends.md) · [Flytta från vanilla eller Paper](sv/docs/guide/vanilla.md) · [Inställningar](sv/docs/guide/configuration.md) · [Minecraft-server i Docker](sv/docs/guide/docker.md) · [Ägg för Pterodactyl och Pelican](sv/docs/guide/pterodactyl.md) · [Omstarter, krascher och drift](sv/docs/hosting.md) · [Så fixar du lagg på servern](sv/docs/guide/lag.md) · [Profilering av lagg på servern](sv/docs/guide/profiling.md) · [Så förgenererar du chunkar](sv/docs/pregen.md) · [Bakom en proxy](sv/docs/guide/proxies.md) · [Konsolen](sv/docs/guide/console.md) · [Inspelning och uppspelning](sv/docs/guide/recording.md) · [Kartor över världar och generatorer](sv/docs/guide/maps.md)
 
 **Skriv pluginer:** [Din första plugin](sv/docs/plugins/first-plugin.md) · [Plugin-API:t, med alla guider](sv/plugins/api/HOST_API.md) · [API-referens](sv/docs/plugins/api/README.md) · [Paketering](sv/docs/plugins/packaging.md) · [WebAssembly](sv/docs/plugins/wasm.md) · [Testning](sv/docs/plugins/testing.md) · [Exempel](sv/plugins/samples/README.md)
 

@@ -89,6 +89,9 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `none` | 0 | 不进行镜像。 |
 | `left_right` | 1 | 反转 Z 轴，交换南北方向。 |
 | `front_back` | 2 | 反转 X 轴，交换东西方向。 |
+| `upside_down` | 4 | 翻转 Y 轴方向，每个能上下颠倒的方块都会翻过来。 |
+| `upside_down_left_right` | 5 | 翻转 Y 轴和 Z 轴方向，相当于 `upside_down` 加 `left_right`。 |
+| `upside_down_front_back` | 6 | 翻转 Y 轴和 X 轴方向，相当于 `upside_down` 加 `front_back`。 |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `folder` | 1 | `plugins/<id>/files/` 下的文件夹，由 Calcite 打包成 zip。以点开头的名称不会包含在内。 |
 | `zip` | 2 | 成品 zip 的字节，原样提供。 |
 | `entries` | 3 | 由 Calcite 打包成 zip 的文件：一个无名 NBT 复合标签，从包内的每个路径（例如 `assets/minecraft/lang/en_us.json`）映射到以字节数组表示的内容。 |
+| `bundle` | 4 | 插件自身 `assets/` 文件夹中的成品 zip，原样提供：位于其 `.calcite` 文件中，或位于由服务器构建的插件的文件夹中。1.35 之前的服务器返回 `bad_argument`。 |
 
 ### SocketKind
 

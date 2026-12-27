@@ -89,6 +89,9 @@ Retningen et utvalg blokker speilvendes i før det roteres.
 | `none` | 0 | Ingen speilvending. |
 | `left_right` | 1 | Snu Z-aksen slik at nord og sør bytter plass. |
 | `front_back` | 2 | Snu X-aksen slik at øst og vest bytter plass. |
+| `upside_down` | 4 | Snu Y-aksen, slik at hver blokk som kan stå opp ned, snus. |
+| `upside_down_left_right` | 5 | Snu Y og Z, som `upside_down` og `left_right` sammen. |
+| `upside_down_front_back` | 6 | Snu Y og X, som `upside_down` og `front_back` sammen. |
 
 ### BlockRotation
 
@@ -262,6 +265,7 @@ Hva `resource_pack_publish` lager pakken av.
 | `folder` | 1 | En mappe under `plugins/<id>/files/`, som Calcite zipper. Navn som starter med punktum, tas ikke med. |
 | `zip` | 2 | Bytene til en ferdig zip, som serveres akkurat som de er. |
 | `entries` | 3 | Filer Calcite zipper: en NBT-compound uten navn fra hver sti i pakken, som `assets/minecraft/lang/en_us.json`, til innholdet som en bytetabell. |
+| `bundle` | 4 | En ferdig zip i pluginens egen `assets/`-mappe, som serveres akkurat som den er: i `.calcite`-filen, eller i mappen til en plugin serveren bygger. En server før 1.35 svarer `bad_argument`. |
 
 ### SocketKind
 

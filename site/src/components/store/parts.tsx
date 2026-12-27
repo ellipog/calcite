@@ -1,13 +1,14 @@
 'use client';
 
-// Pieces the browse page and the project page share.
+// Pieces the browse page and the project page share. What stands apart only by CSS has a space
+// between it here and on every store page, for whoever reads the text without the styles.
 
 import Link from 'next/link';
 import { useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
 import { projectPath, STORE_BASE } from '@/lib/store/config';
-import { tagLabel } from '@/lib/store/format';
+import { around, tagLabel } from '@/lib/store/format';
 import { tagsOf } from '@/lib/store/search';
 import { useStore } from './context';
 import { Icon } from './icons';
@@ -28,11 +29,11 @@ export function Select({
 			<select aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
 				{options.map(([v, text]) => (
 					<option key={v} value={v}>
-						{text}
+						{`${text} `}
 					</option>
 				))}
 			</select>
-			<Icon name="down" size={14} />
+			<Icon name="down" size={14} />{' '}
 		</label>
 	);
 }
@@ -54,6 +55,18 @@ export function SaveButton({ project, saved, onToggle, text = false }: { project
 	);
 }
 
+/** Shows only `shown` of a text, and gives screen readers and crawlers the rest of it too. */
+export function Worded({ text, shown }: { text: string; shown: string }) {
+	const [before, after] = around(text, shown);
+	return (
+		<>
+			{before && <span className="sr-only">{before}</span>}
+			{shown}
+			{after && <span className="sr-only">{after}</span>}
+		</>
+	);
+}
+
 export function StatusText({ project }: { project: Project }) {
 	const { d } = useStore();
 	const port = project.releases[0].entry.port;
@@ -69,11 +82,11 @@ export function Tags({ project, limit, onTag }: { project: Project; limit: numbe
 	const tag = (t: string) =>
 		onTag ? (
 			<button key={t} type="button" onClick={() => onTag(t)}>
-				{tagLabel(d, t)}
+				{tagLabel(d, t)}{' '}
 			</button>
 		) : (
 			<Link key={t} className="tag" href={`${href(STORE_BASE)}?tag=${encodeURIComponent(t)}`}>
-				{tagLabel(d, t)}
+				{tagLabel(d, t)}{' '}
 			</Link>
 		);
 	const more = all.length > limit && (all.length !== limit + 1 || all[limit] !== 'client:vanilla');
@@ -100,7 +113,7 @@ export function AllTags({ project }: { project: Project }) {
 		<div className="keywords">
 			{shown.map((t) => (
 				<Link key={t} className="tag" href={`${href(STORE_BASE)}?tag=${encodeURIComponent(t)}`}>
-					{tagLabel(d, t)}
+					{tagLabel(d, t)}{' '}
 				</Link>
 			))}
 			{fold && (

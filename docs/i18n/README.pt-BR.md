@@ -9,7 +9,7 @@ O Calcite é um servidor para Minecraft: Java Edition 26.4.1, escrito do zero em
 
 [Baixar](https://calcitemc.com/pt/download) · [Documentação](https://calcitemc.com/pt/docs) · [Plugins](https://calcitemc.com/pt/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · Português · [Norsk](README.nb.md) · [Svenska](README.sv.md)
+[English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · Português · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## O que funciona
 
@@ -57,7 +57,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
 
 Depois dá para [trocar de uma para a outra](https://calcitemc.com/pt/docs/start#nightlies-and-stable-releases).
 
-[Jogar com amigos](pt-BR/docs/guide/friends.md) explica como os outros entram. Os passos abaixo fazem o mesmo à mão.
+[Servidor de Minecraft para jogar com amigos](pt-BR/docs/guide/friends.md) explica como os outros entram. Os passos abaixo fazem o mesmo à mão.
 
 Nestes comandos, `eula=true` significa que você concorda com o [EULA do Minecraft](https://aka.ms/MinecraftEULA).
 
@@ -178,7 +178,7 @@ O Calcite deve fazer o mesmo que o vanilla em tudo o que um jogador, uma farm ou
 
 ## Documentação
 
-**Rode um servidor:** [Primeiros passos](pt-BR/docs/guide/start.md) · [Jogar com amigos](pt-BR/docs/guide/friends.md) · [Configuração](pt-BR/docs/guide/configuration.md) · [Docker e painéis de hospedagem](pt-BR/docs/guide/docker.md) · [Reinícios, crashes e hospedagem](pt-BR/docs/hosting.md) · [Pré-geração de chunks](pt-BR/docs/pregen.md) · [Atrás de um proxy](pt-BR/docs/guide/proxies.md) · [O console](pt-BR/docs/guide/console.md) · [Profiling](pt-BR/docs/guide/profiling.md) · [Gravação e replay](pt-BR/docs/guide/recording.md) · [Mundos e vanilla](pt-BR/docs/guide/vanilla.md) · [Mapas de mundos e geradores](pt-BR/docs/guide/maps.md)
+**Rode um servidor:** [Primeiros passos](pt-BR/docs/guide/start.md) · [Servidor de Minecraft para jogar com amigos](pt-BR/docs/guide/friends.md) · [Migrar do vanilla ou do Paper](pt-BR/docs/guide/vanilla.md) · [Configuração](pt-BR/docs/guide/configuration.md) · [Servidor de Minecraft no Docker](pt-BR/docs/guide/docker.md) · [Egg para Pterodactyl e Pelican](pt-BR/docs/guide/pterodactyl.md) · [Reinícios, crashes e hospedagem](pt-BR/docs/hosting.md) · [Como tirar o lag do servidor](pt-BR/docs/guide/lag.md) · [Analisar o lag do servidor](pt-BR/docs/guide/profiling.md) · [Como pré-gerar chunks](pt-BR/docs/pregen.md) · [Atrás de um proxy](pt-BR/docs/guide/proxies.md) · [O console](pt-BR/docs/guide/console.md) · [Gravação e replay](pt-BR/docs/guide/recording.md) · [Mapas de mundos e geradores](pt-BR/docs/guide/maps.md)
 
 **Escreva plugins:** [Seu primeiro plugin](pt-BR/docs/plugins/first-plugin.md) · [API de plugins, com todos os guias](pt-BR/plugins/api/HOST_API.md) · [Referência da API](pt-BR/docs/plugins/api/README.md) · [Empacotamento](pt-BR/docs/plugins/packaging.md) · [WebAssembly](pt-BR/docs/plugins/wasm.md) · [Testes](pt-BR/docs/plugins/testing.md) · [Exemplos](pt-BR/plugins/samples/README.md)
 

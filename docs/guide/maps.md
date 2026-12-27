@@ -52,7 +52,7 @@ That's everything saved of the Overworld, from above with north at the top. It n
 ./calcite --render-generator my_generator --seed 5 --area -512,-512,511,511
 ```
 
-It's copied before it's loaded, so nothing in its folder changes. A plugin without WebAssembly is built from its source. That needs Calx, and the SDK where the plugin's `calx.toml` says, beside its folder or in `plugins/sdk`. The plugin's code then runs on your machine without a sandbox, so only name one you trust. As on a server, a native library that's already built can't generate terrain: see [World generation](../plugins/worldgen.md#when-it-runs).
+It's copied before it's loaded, so nothing in its folder changes. A plugin without WebAssembly is built from its source. That needs Calx, and the SDK where the plugin's `calx.toml` says, beside its folder or in `plugins/sdk`. The plugin's code then runs on your machine without a sandbox, so only name one you trust. The same goes for a `.calcite` file with a native library and no WebAssembly, which runs that library.
 
 The chunks are made as `/pregen` makes them, in a temporary folder that's removed afterwards. The game's data comes from the folder's `cache`, where a server puts it. If it isn't there, `eula=true` in `eula.txt` agrees to [Minecraft's EULA](https://aka.ms/MinecraftEULA) and lets it be downloaded.
 

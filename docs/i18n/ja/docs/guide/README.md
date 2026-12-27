@@ -1,6 +1,6 @@
 ---
 title: Calcite の運用
-description: Calcite サーバーのビルドからプレイヤーの参加許可、チャンクの事前生成、プロキシ、コンソール、録画、プロファイリングまでの運用ガイドです。
+description: Calcite で Minecraft サーバーを動かすためのガイドです。インストール、フレンドの参加、バニラや Paper からの移行、Docker、Pterodactyl、ラグ、プラグイン、設定を扱います。
 ---
 
 # Calcite の運用
@@ -21,16 +21,18 @@ Linux と macOS では、新しいビルドへの再起動中でもプレイヤ�
 ## ページ一覧 {#pages}
 
 1. [はじめに](start.md)
-2. [フレンドと遊ぶ](friends.md)
-3. [設定](configuration.md)
-4. [再起動・クラッシュ・ホスティング](../hosting.md)
-5. [Docker とホスティングパネル](docker.md)
-6. [チャンクの事前生成](../pregen.md)
-7. [プロキシの背後での運用](proxies.md)
-8. [コンソール](console.md)
-9. [プラグインのインストール](installing-plugins.md)
-10. [録画とリプレイ](recording.md)
-11. [ワールドとバニラ互換性](vanilla.md)
-12. [ワールドとジェネレーターの地図](maps.md)
-13. [プロファイリング](profiling.md)
-14. [初めての Calx ネイティブプラグイン](../plugins/first-plugin.md)
+2. [フレンドと遊ぶマイクラサーバーの立て方](friends.md)
+3. [バニラや Paper からの移行](vanilla.md)
+4. [設定](configuration.md)
+5. [再起動・クラッシュ・ホスティング](../hosting.md)
+6. [Docker で Minecraft サーバーを動かす](docker.md)
+7. [Pterodactyl と Pelican の egg](pterodactyl.md)
+8. [サーバーのラグを直す方法](lag.md)
+9. [サーバーのラグを調べる](profiling.md)
+10. [チャンクを事前生成する方法](../pregen.md)
+11. [プロキシの背後での運用](proxies.md)
+12. [コンソール](console.md)
+13. [プラグインのインストール](installing-plugins.md)
+14. [録画とリプレイ](recording.md)
+15. [ワールドとジェネレーターの地図](maps.md)
+16. [初めての Calx ネイティブプラグイン](../plugins/first-plugin.md)
