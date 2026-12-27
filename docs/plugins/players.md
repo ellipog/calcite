@@ -209,7 +209,7 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## The scoreboard, the lists and the settings
 
-These need an API 1.31 manifest. What they change is changed once the call returns, and the reads don't have it before then. The changes are for the global instance, and `access_read` and `server_settings` work in a region too.
+These need an API 1.35 manifest. What they change is changed once the call returns, and the reads don't have it before then. The changes are for the global instance, and `access_read` and `server_settings` work in a region too.
 
 | Call | Does | Fails with |
 | --- | --- | --- |

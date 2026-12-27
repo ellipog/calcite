@@ -209,7 +209,7 @@ Fordert das Manifest `session_op` an, erhält das Plugin diese Berechtigung, sof
 
 ## Scoreboard, Listen und Einstellungen {#the-scoreboard-the-lists-and-the-settings}
 
-Dafür muss das Manifest API 1.31 angeben. Änderungen gelten nach der Rückkehr des Aufrufs, und Lesezugriffe zeigen sie vorher nicht. Ändern kann nur die globale Instanz. `access_read` und `server_settings` funktionieren auch in einer Region.
+Dafür muss das Manifest API 1.35 angeben. Änderungen gelten nach der Rückkehr des Aufrufs, und Lesezugriffe zeigen sie vorher nicht. Ändern kann nur die globale Instanz. `access_read` und `server_settings` funktionieren auch in einer Region.
 
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |

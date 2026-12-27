@@ -209,7 +209,7 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 记分板、名单与设置 {#the-scoreboard-the-lists-and-the-settings}
 
-这些调用需要 API 1.31 的清单。更改在调用结束后生效，在此之前读取不到。更改只能在全局实例中进行，`access_read` 和 `server_settings` 也可以在区域中使用。
+这些调用需要 API 1.35 的清单。更改在调用结束后生效，在此之前读取不到。更改只能在全局实例中进行，`access_read` 和 `server_settings` 也可以在区域中使用。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |

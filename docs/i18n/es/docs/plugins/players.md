@@ -209,7 +209,7 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## El marcador, las listas y los ajustes {#the-scoreboard-the-lists-and-the-settings}
 
-Necesitan un manifiesto con la API 1.31. Lo que cambian se cambia cuando termina la llamada, y las lecturas no lo tienen hasta entonces. Los cambios son para la instancia global, y `access_read` y `server_settings` funcionan también en una región.
+Necesitan un manifiesto con la API 1.35. Lo que cambian se cambia cuando termina la llamada, y las lecturas no lo tienen hasta entonces. Los cambios son para la instancia global, y `access_read` y `server_settings` funcionan también en una región.
 
 | Llamada | Qué hace | Errores posibles |
 | --- | --- | --- |

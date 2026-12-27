@@ -209,7 +209,7 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## Poängtavlan, listorna och inställningarna {#the-scoreboard-the-lists-and-the-settings}
 
-De här kräver ett manifest med API 1.31. Ändringarna görs när anropet är klart, och läsningen har dem inte innan dess. Ändringarna hör till den globala instansen, och `access_read` och `server_settings` fungerar även i en region.
+De här kräver ett manifest med API 1.35. Ändringarna görs när anropet är klart, och läsningen har dem inte innan dess. Ändringarna hör till den globala instansen, och `access_read` och `server_settings` fungerar även i en region.
 
 | Anrop | Vad det gör | Möjliga fel |
 | --- | --- | --- |
