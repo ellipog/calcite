@@ -234,7 +234,7 @@ Each line starts with the server it's from, such as `[survival]`. What you type 
 
 To make yourself an operator on `survival`, type `use survival`, then `op YourName`.
 
-Don't use `update` or `upgrade` in a network: they can replace the program with a release that can't run one.
+`update` and `upgrade` replace the program that every server runs, but restart only the server you type them to. Type `stop` and start the network again afterwards, so that all of it runs the new one.
 
 ## Changing the file
 

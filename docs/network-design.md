@@ -1,394 +1,159 @@
 ---
-title: Calcite network
-description: Progetto di una rete di server Calcite dietro una sola porta, dichiarata in network.toml.
+title: How a network of servers works
+description: How Calcite runs several servers behind one port. Its processes, how players move between servers, what happens when one fails, and what's left for later.
 ---
 
-# Calcite network
+# How a network of servers works
 
-**Stato:** bozza di progetto, scritta in parte. Funzionano:
+With a `network.toml` beside it, one `./calcite` runs several servers behind one port, and players go from one to another without disconnecting. The [guide](guide/network.md) says how to use it. This page says how it works, for whoever changes it. [D2743](decisions/D2743.md) has the choices behind it.
 
-- il file `network.toml` ([sezione 3](#3-il-file)), con i profili decisi da chi lo scrive ([sezione 6](#6-profili)). Lo prova `src/test/network_file.calx`;
-- il processo che avvia tutti i server e ne tiene la porta e la console ([sezione 4](#4-i-processi)). Lo prova `src/test/network_host.calx`;
-- il cambio di server ([sezione 5](#5-il-cambio-di-server)) e il comando `/server`. Li prova `src/test/server_switch.calx`;
-- il ritorno su `entry` di chi viene tolto da un altro server ([sezione 5](#chi-viene-tolto-da-un-server)). Lo provano `src/test/server_switch.calx` e, col programma vero, `src/rig/network_live.calx`;
-- lo spegnimento dei server vuoti, che ripartono quando ci va qualcuno ([sezione 4](#server-che-dormono)). Lo provano `src/test/network_host.calx`, `src/test/server_switch.calx` e `src/rig/network_live.calx`.
+Without `network.toml` nothing changes.
 
-Come si usa lo dice la [guida](guide/network.md), in inglese come le altre.
+It doesn't cover:
 
-Mancano i modelli e le modifiche a rete accesa. I messaggi della rete sono solo in inglese.
+- **Windows**, which has no gate.
+- **Servers on other machines.** All of a network's servers run on one.
+- **Shared inventories.** Each server has its own player files.
+- **Clients a plugin translates from another version.** The gate doesn't know their packets, so it can't move them.
 
-## 1. Obiettivo
-
-Un solo `./calcite` avvia più server Minecraft dietro una sola porta. I server si dichiarano in `network.toml`. I giocatori passano dall'uno all'altro senza disconnettersi.
-
-Fuori dalla prima versione:
-
-- **Windows**, che oggi non ha il gate.
-- **Server su altre macchine** (fase 5).
-- **Inventari condivisi.** Ogni server ha i suoi file dei giocatori.
-- **Client di altre versioni tradotti da un plugin.** Il gate non conosce i loro pacchetti e non può spostarli.
-
-Senza `network.toml` Calcite deve comportarsi esattamente come oggi.
-
-## 2. Parole usate
-
-| Parola | Significato |
+| Word | Meaning |
 | --- | --- |
-| Supervisore | Il processo che avvia un server, lo controlla e lo riavvia dopo un crash. Esiste oggi: `src/server/supervisor.calx` |
-| Gate | La parte che tiene la porta e le connessioni dei giocatori. Esiste oggi, per un server solo: `src/server/proxy.calx` |
-| Rete | Il nuovo processo principale. Legge `network.toml`, tiene il gate e avvia i server |
-| Membro | Un server della rete, con un id fisso e una cartella `servers/<id>/` |
-| Profilo | Un insieme di impostazioni con un nome, scritto in `network.toml` da chi gestisce la rete. Più server possono usare lo stesso |
+| Gate | What holds the port and the players' connections: `src/server/proxy.calx`. A server on its own has one too |
+| Supervisor | The process that starts a server and starts it again after a crash: `src/server/supervisor.calx` |
+| Network | The process that reads `network.toml`, holds the gate and starts the supervisors: `src/server/network_host.calx` |
+| Entry | The server that takes new players and those sent away from another |
 
-## 3. Il file
+## The file
 
-Il minimo:
+`src/server/network_file.calx` reads and checks `network.toml`.
 
-```toml
-entry = "lobby"
+1. **What wins:** a server over its profile, and a profile over `[defaults]`, setting by setting.
+2. **Only what the file says is written.** Before a server starts, its settings go to its `server.properties` and `calcite.properties`, each on its line. Nothing else there is touched, so taking a setting out leaves the last value. Game rules, `idle` and `tick-rate` go on the server's command line, and apply at each start but not at a hot restart.
+3. **Some settings are the network's**, and a mistake in a server: `server-port`, `server-ip`, `online-mode`, `velocity-forwarding`, `velocity-secret`, `crash-guard`, `crash-keep-players`, `record-inputs`, and `auto-update=apply`.
+4. **IDs** have 1 to 32 characters among `a-z`, `0-9`, `_` and `-`, as they're folder names.
+5. **Everything's checked before anything's touched**, and every mistake is said at once. A value that the server would read as another is a mistake: `difficulty = "brutal"` doesn't quietly become `easy`. So are two servers with the same RCON, query or management port.
+6. **A server's folder is never deleted.**
+7. **The EULA** is agreed to once, in the `eula.txt` beside `network.toml`.
+8. **Options of one server's**, such as `--world`, `--universe` and `--pidFile`, are a mistake with a `network.toml`.
 
-[servers.lobby]
-[servers.survival]
-```
+`settings` and `calcite` are another way to write the settings of the two files, as a table for each. The mistakes in the file are said in English.
 
-Un esempio completo di ciò che funziona oggi:
-
-```toml
-entry = "lobby"
-port = 25565
-online-mode = true
-motd = "La nostra rete"
-icon = "icona.png"
-
-[menu]
-icon = "compass"
-button = "Cambia server"
-title = "Dove vuoi andare?"
-
-[defaults]
-view-distance = 10
-
-[profiles.hub]
-idle = true
-tick-rate = 10
-gamemode = "adventure"
-difficulty = "peaceful"
-view-distance = 6
-
-[servers.lobby]
-name = "Lobby"
-profile = "hub"
-
-[servers.lobby2]
-profile = "hub"
-max-players = 50
-
-[servers.survival]
-name = "Survival"
-max-players = 100
-difficulty = "hard"
-rules = { keep_inventory = true }
-level-seed = "42"
-deep-sleep = true
-deep-sleep-after-seconds = 300
-```
-
-Per le fasi dopo:
-
-```toml
-[templates.arena]
-from = "templates/arena"
-max = 4
-```
-
-### Chiavi della rete
-
-| Chiave | Predefinito | Cosa fa |
-| --- | --- | --- |
-| `entry` | nessuno, va scritta | L'id del server che riceve chi entra |
-| `port` | `25565` | La porta dei giocatori. `--port` vince |
-| `ip` | tutti gli indirizzi | L'indirizzo su cui ascoltare |
-| `online-mode` | `true` | Vale per tutti i server |
-| `motd` | quello di `entry` | Il testo nella lista dei server. Vince su `[defaults]` e sul profilo di `entry` |
-| `icon` | `server-icon.png` nella cartella di `entry` | L'immagine nella lista dei server: un PNG di 64×64 pixel, col percorso a partire da `network.toml` |
-
-### Chiavi di `[menu]`
-
-| Chiave | Predefinito | Cosa fa |
-| --- | --- | --- |
-| `button` | "Server", nella lingua del client | Il testo del pulsante in Esc |
-| `title` | come sopra | Il titolo della finestra |
-| `icon` | nessuna | L'[icona](#le-icone-del-menu) davanti ai due testi |
-
-### Chiavi di `[defaults]`, di un profilo e di un server
-
-| Chiave | Cosa fa |
-| --- | --- |
-| `idle` | `true` tiene fermo il mondo, come `/tick freeze`: niente mob, crescita, tempo o meteo. I giocatori si muovono, parlano e usano i comandi |
-| `tick-rate` | Quanti tick al secondo, da 1 a 10000. Senza, 20 |
-| `menu` | `false` toglie il server dal menu di Esc ([sezione 5](#il-menu-dei-server)). `/server` ci va lo stesso. Senza, `true` |
-| `menu-icon` | L'[icona](#le-icone-del-menu) davanti al nome del server nel menu. `""` toglie quella del profilo |
-| Qualsiasi voce di `server.properties` | Per esempio `view-distance`, `gamemode`, `difficulty`, `max-players`, `motd`, `level-type` o `rcon.port`, col nome che ha in quel file |
-| Qualsiasi voce di `calcite.properties` | Come sopra, per esempio `heartbeat`. Nessuna ha lo stesso nome di una di `server.properties` |
-| `deep-sleep` | Una di queste: `true` spegne il server quando è vuoto e lo riaccende quando ci va qualcuno ([sezione 4](#server-che-dormono)). Senza, `false` |
-| `deep-sleep-after-seconds` | Dopo quanti secondi vuoto si spegne, da 1 in su. Senza, 60 |
-| `rules` | Game rule, coi nomi di vanilla. Stanno a parte perché sono regole salvate nel mondo, non impostazioni del server |
-| `settings`, `calcite` | Un altro modo di scrivere le voci dei due file, raccolte in una tabella per file. Vale lo stesso, ma ogni voce va scritta in un posto solo |
-
-Un server ha in più:
-
-| Chiave | Predefinito | Cosa fa |
-| --- | --- | --- |
-| `name` | l'id | Il nome che vedono i giocatori in `/server` |
-| `profile` | nessuno | Il profilo da cui parte ([sezione 6](#6-profili)) |
-
-### Regole
-
-1. **Ordine di precedenza:** `defaults`, poi il profilo, poi il server. Vince l'ultimo, voce per voce.
-2. **Il file vince solo su ciò che dichiara.** Le voci dichiarate si scrivono nei file del server prima di avviarlo. Le altre non si toccano. Togliere una voce da `network.toml` lascia nel file del server l'ultimo valore scritto. Regole, `idle` e `tick-rate` si applicano a ogni avvio del server, non dopo un riavvio a caldo.
-3. **Alcune voci sono della rete** e in un server sono un errore: `server-port`, `server-ip`, `online-mode`, `velocity-forwarding`, `velocity-secret`, `crash-guard`, `crash-keep-players`, `record-inputs`. Per ora anche `auto-update=apply`.
-4. **Gli id** hanno da 1 a 32 caratteri tra `a-z`, `0-9`, `_` e `-`. Diventano nomi di cartella, quindi non si accetta altro.
-5. **Togliere un server dal file non cancella mai la sua cartella.**
-6. **Il file si controlla tutto prima di toccare qualcosa.** Si dicono tutti gli errori insieme, ognuno con la voce che lo contiene. All'avvio la rete non parte, a rete accesa resta com'era. Un valore che il server leggerebbe in un altro modo è un errore: `difficulty = "brutal"` non diventa `easy` di nascosto.
-7. **Le porte di RCON, query e management** devono essere diverse tra i server.
-8. **L'EULA** si accetta una volta, nell'`eula.txt` accanto a `network.toml`.
-9. **Un solo processo per rete:** `--world`, `--universe`, `--serverId`, `--pidFile`, `--initSettings` e `--jfrProfile` sono di un server solo e con `network.toml` sono un errore.
-
-## 4. I processi
+## The processes
 
 ```text
-giocatori ──► rete (gate comune)
-                ├─ supervisore lobby ────► server lobby
-                ├─ supervisore survival ─► server survival
-                └─ supervisore arena1 ───► server arena1
+players ──► network (the gate)
+              ├─ supervisor of lobby ─────► server lobby
+              └─ supervisor of survival ──► server survival
 ```
 
-**Scelta: un supervisore per ogni membro, senza gate proprio.** Oggi `Supervisor.run` e `Supervisor.watch` seguono un solo server e aspettano in punti diversi: dopo troppi crash, mentre il server dorme, durante un cambio di versione. Con un supervisore ciascuno, questi casi restano separati e il codice che gestisce i crash cambia poco.
+Each supervisor is started with `--networked FD`, a channel to the network. When the network ends, however that comes, the channel closes, and each server saves and stops. The server gets the rest on its command line: `--member`, `--network`, `--network-names`, `--network-entry`, `--network-menu`, `--network-icon`, `--member-rules`, `--member-tick-rate` and `--member-idle`.
 
-**Alternativa scartata:** un solo supervisore che segue tutti. Risparmia un processo per server, circa 11 MB ciascuno secondo D2663, ma costringe a riscrivere proprio la parte che protegge dai crash.
+`restart` restarts the servers one after another, as a server that's restarting takes memory for two.
 
-Ogni supervisore nasce con `--networked FD`, un canale verso la rete. Se la rete finisce, in qualunque modo, il canale si chiude e ogni server salva e si ferma. Il server riceve il resto sulla riga di comando: `--member`, `--network`, `--network-names`, `--network-entry`, `--network-menu`, `--network-icon`, `--member-rules`, `--member-tick-rate`, `--member-idle`.
+### Servers that sleep
 
-### La console
+[Deep sleep](hosting.md#deep-sleep) is what it is for a server on its own, but for who wakes it. No supervisor stays for a server that's asleep, as the gate is there already.
 
-Ogni riga di un server comincia con il suo id: `[survival] ...`. Quello che si scrive va alla rete, finché non si sceglie un server.
+1. **At the start**, a server with `deep-sleep` stays off until it's needed. The entry always starts, as the server list shows what it says. It can fall asleep later, and the gate then answers with the last thing it said.
+2. **It wakes** when a player goes there, when one joins or is sent back to it as the entry, and with `start`. The server list wakes nothing.
+3. **A player who goes there** plays on where they are until it's ready. If they choose another server meanwhile, they go to that. After 60 seconds they're told it can't be reached.
+4. **If it doesn't start**, as when its world doesn't load, it stays off until `start`.
 
-| Comando | Cosa fa |
-| --- | --- |
-| `use survival` | Da qui in poi ciò che si scrive va a `survival` |
-| `use network` | Si torna alla rete |
-| `servers` | Elenca i server e come stanno |
-| `start survival`, `stop survival` | Avvia o ferma un server solo. Chi è su un server che si ferma va su `entry`. Uno fermato così non riparte da solo, nemmeno con `deep-sleep` |
-| `restart survival` | Riavvia un server a caldo, come il suo `restart`: chi ci gioca resta dov'è. Se è fermo, lo avvia |
-| `restart` | Riavvia tutti i server accesi, non quelli che dormono, uno alla volta: mentre si riavvia, un server occupa memoria per due |
-| `stop` | Ferma tutti |
+## How a player moves
 
-`restart` non rilegge `network.toml`: per ora le modifiche al file valgono quando si riavvia tutta la rete.
+It uses what the gate does after a crash (D1813): it puts the client back in the configuration phase, keeps it alive, and hands it to a server with a `Resume`.
 
-### Server che dormono
+1. The player types `/server survival` on `lobby`, which sends the gate a `MOVE` record.
+2. The gate wakes `survival` if it's asleep, and asks it for a place with `admit`, giving the player's profile and address.
+3. `survival` checks bans, the whitelist and places. If it says yes, it keeps the place for 30 seconds. If it says no, the player stays on `lobby` and is told why.
+4. The gate tells `lobby` to let the player go, with `release`. `lobby` closes their menus, takes them out of the world, saves them and sends `LET_GO`. From then on the gate ignores what `lobby` says of them.
+5. The gate sends `start_configuration`, waits for the client's answer, takes `lobby`'s resource packs off it, and offers the client to `survival`.
+6. `survival` asks its plugins (`player_login`), configures the client and lets the player in as one who joins.
 
-`deep-sleep` è quello di un server da solo (`docs/hosting.md`): dopo `deep-sleep-after-seconds` senza nessuno il server salva e il suo processo finisce. Nella rete cambia chi lo riaccende. Non resta un supervisore per ogni server spento: il gate della rete è già acceso e fa da portiere per tutti.
-
-1. **All'avvio** un server con `deep-sleep` resta spento finché non serve. `entry` parte sempre, perché la lista dei server mostra ciò che dice lei. Poi, se ha `deep-sleep`, si spegne anche lei, e il gate mostra l'ultima cosa che ha detto.
-2. **Si spegne** con le condizioni di sempre: nessuno dentro o in arrivo e niente in corso, come la generazione del mondo. RCON, query, management server e pagine web dei plugin accesi lo tengono sveglio, e lo dice nel suo log.
-3. **Si riaccende** quando qualcuno fa `/server survival`, quando qualcuno entra o viene rimandato su `entry`, e con `start survival`. Guardare la lista dei server non sveglia nessuno.
-4. **Chi va su un server che dorme** legge che si sta avviando e intanto gioca dov'è. Se nel frattempo sceglie un altro server, va lì. Se dopo 60 secondi il server non è pronto, resta dov'è e legge che non si raggiunge.
-5. **Se non riparte**, per esempio perché il mondo non si carica, resta fermo finché non si scrive `start survival`.
-6. **La rete resta accesa** anche quando dormono tutti.
-
-Il gate resta su un thread solo, come oggi. La misura di D1812 è circa lo 0,12% di un core per giocatore. Va rifatta con più server (sezione 9).
-
-## 5. Il cambio di server
-
-Riusa ciò che il gate fa dopo un crash (D1813): rimette il client in configurazione, lo tiene vivo e lo consegna a un server con un `Resume`.
-
-1. Il giocatore scrive `/server survival` in `lobby`.
-2. `lobby` manda al gate un record `MOVE` con l'id di destinazione.
-3. Il gate chiede a `survival` se c'è posto: `admit`, con il profilo e l'indirizzo. Se `survival` dorme, prima lo sveglia.
-4. `survival` controlla ban, whitelist e posti, poi risponde. Se accetta, tiene il posto per 30 secondi.
-5. **Se rifiuta, il giocatore resta in `lobby`** e legge il motivo.
-6. Se accetta, il gate dice a `lobby` di lasciarlo andare: `release`. `lobby` chiude i suoi menu, lo toglie dal mondo, lo salva e manda `LET_GO`. Da lì il gate ignora tutto ciò che `lobby` dice di lui.
-7. Il gate manda `start_configuration` e aspetta la conferma. Poi toglie i pacchetti di risorse di `lobby`, aspetta che il client risponda e lo offre a `survival`.
-8. `survival` chiede ai plugin (`player_login`), lo configura e lo fa entrare con un normale messaggio di ingresso.
-
-### Messaggi nuovi
-
-| Da | A | Messaggio | Dove passa |
+| From | To | Message | Where |
 | --- | --- | --- | --- |
-| Server | Gate | `MOVE`, id di destinazione | Record sulla connessione del giocatore |
-| Server | Gate | `LET_GO`, col motivo se il server non vuole più il giocatore | Record sulla connessione del giocatore |
-| Gate | Server | `admit`, `release`, `refused`, e `waking` se il server scelto si sta avviando | Canale del supervisore |
-| Gate | Server | `elsewhere`: il giocatore ha rifatto l'accesso, e questa sua connessione va chiusa | Canale del supervisore |
-| Rete | `entry` | `crowd`: quanti giocatori ha la rete, quanti posti e alcuni nomi | Canale del supervisore |
-| Server | Gate | `gate admitted`, `gate full`, `gate denied` | Canale del supervisore |
-| Supervisore | Rete | `up`, `died`, `sleeping` quando il server va a dormire, `asleep` con lo stato per la lista quando dorme, e le righe `gate`, `pages` e `pid` del server | Canale tra i due processi |
-| Rete | Supervisore | `tell`, una riga per il server, e `stop` | Canale tra i due processi |
+| Server | Gate | `MOVE`, `LET_GO` | Records on the player's connection |
+| Gate | Server | `admit`, `release`, `refused`, `waking`, `elsewhere` for a player who has joined again | The supervisor's channel |
+| Server | Gate | `gate admitted`, `gate full`, `gate denied` | The supervisor's channel |
+| Network | Entry | `crowd`: how many players and places the network has, and some names | The supervisor's channel |
+| Supervisor | Network | `up`, `died`, `sleeping`, `asleep`, and the server's `gate`, `pages` and `pid` lines | The channel between the two |
+| Network | Supervisor | `tell`, a line for the server, and `stop` | The channel between the two |
 
-Il `Resume` di chi cambia server ha il formato 2, e il server lo fa entrare come chi fa il login. Quello di chi rientra dopo un crash resta nel formato 1, che anche un server più vecchio sa leggere. Quello di chi viene tolto da un server ha il formato 3: in fondo ci sono l'id di quel server e il motivo.
+A `Resume` has format 1 after a crash, which an older server reads too, 2 for a player who moves, and 3 for one who's sent back, with the server they come from and why.
 
-### Il menu dei server
+### Being sent back
 
-Nel menu di Esc c'è un pulsante "Server", nella lingua del client. Apre una finestra con un pulsante per ogni server, tranne quello in cui si è già. Ognuno esegue `/server ID`. Lo stesso menu si apre col tasto delle azioni rapide. Non serve installare niente.
+The entry takes whoever another server is done with, for any reason: a kick, a ban, a stop, a crash. The server sends `LET_GO` with the reason in place of the disconnect packet, and the gate does the rest as for a move. After a crash the gate sends its players to the entry at once if it's up, and otherwise to the first of the two that comes back. The entry takes them even if it's full, but its own bans and whitelist hold.
 
-- È un dialogo di vanilla, `calcite:servers`, che ogni server aggiunge in fondo al registro dei dialoghi e nei tag `pause_screen_additions` e `quick_actions`. A ogni cambio il client rifà la configurazione, quindi riceve il menu del server nuovo.
-- **Con altri dialoghi nel menu di Esc**, da un datapack o dai link del server, il client mostra un solo pulsante che li elenca tutti.
-- **Un datapack** può mettere un suo dialogo `calcite:servers`, e si vede quello.
-- `menu = false` toglie un server. Se non ne resta nessuno, il pulsante non c'è.
+A player leaves the network only when they're kicked from the entry, join again with the same account, when the network stops or the entry is stopped with nothing to start it, or when their client can't be moved.
 
-#### Le icone del menu
+### When something goes wrong
 
-Un'icona è un pezzo di testo: il componente `object` di vanilla, che il client disegna con le sue immagini. Le forme sono tre.
-
-| Si scrive | Atlante | Controllo all'avvio |
-| --- | --- | --- |
-| `iron_sword` | `minecraft:items`, `item/iron_sword` | L'oggetto esiste e ha un'immagine piatta |
-| `block/…`, `item/…` | `minecraft:blocks`, `minecraft:items` | Nessuno: le immagini le ha solo il client |
-| `player:NOME` | la testa di quel giocatore | Il nome può essere di un giocatore |
-
-Pochi oggetti hanno un'immagine con un altro nome, per esempio `compass` usa `item/compass_16`. Quell'elenco e quello dei blocchi con un'immagine piatta sono in `src/server/server_menu.calx`, presi dal client 26.4.1. A ogni nuova versione di Minecraft vanno riguardati: un blocco nuovo che manca viene rifiutato, ma si può scrivere `item/NOME`.
-
-### Quanti giocatori ci sono
-
-La lista dei server mostra i giocatori di tutta la rete e la somma dei `max-players` di tutti i server, anche di quelli spenti o che dormono. Li conta il gate, che ha tutte le connessioni, e li dice a `entry` quando cambiano, al massimo una volta al secondo. Se `entry` dorme, li mette lui nell'ultima risposta che lei ha dato. `hide-online-players` di `entry` nasconde i nomi. `/list` resta di un server solo.
-
-### Lo stesso account due volte
-
-Un secondo accesso riuscito chiude il primo, ovunque sia nella rete, col messaggio di vanilla. Lo chiude il server che ha il giocatore, così lo salva. Se quel server non risponde a tre richieste, o se in quel momento nessun server ha il giocatore, lo chiude il gate. Vale solo dopo il login: chi non supera il controllo di Mojang non può buttare fuori nessuno. Con `online-mode = false` quel controllo non c'è.
-
-### Chi viene tolto da un server
-
-`entry` fa da riserva. Chi viene tolto da un altro server, per qualsiasi motivo, ci torna e legge in chat da dove arriva e perché: kick, ban, server fermato, troppi pacchetti, crash.
-
-1. Il server non manda il pacchetto di disconnessione. Manda `LET_GO` con il motivo, e il gate fa il resto come in un cambio.
-2. Dopo un crash decide il gate: se `entry` è accesa ci manda subito i giocatori, senza aspettare che il server riparta. Se è spenta, li accoglie il primo dei due che torna.
-3. `entry` li prende anche se è piena. Ban e whitelist di `entry` valgono sempre.
-
-Si esce dalla rete solo così:
-
-- un kick da `entry`;
-- un secondo accesso con lo stesso account, che chiude il primo;
-- la rete che si ferma, o `entry` ferma e nessuno che la stia riavviando;
-- un client tradotto da un plugin, o a metà configurazione, che il gate non può spostare.
-
-### Quando qualcosa va storto
-
-| Caso | Cosa succede |
+| What happens | What the player gets |
 | --- | --- |
-| `survival` non esiste, è giù, rifiuta o non risponde entro 10 secondi | Il giocatore resta in `lobby` e legge il motivo |
-| `survival` dorme | Si avvia. Il giocatore legge che sta partendo e gioca in `lobby` finché è pronto, 60 secondi al massimo |
-| `survival` crasha prima del passo 6 | Il giocatore resta in `lobby` e legge il motivo |
-| `survival` crasha dopo il passo 6 | Il gate tiene il giocatore e lo offre a `entry` |
-| `survival` crasha con lui dentro | Va su `entry`. Se anche `entry` è giù, aspetta il primo dei due che torna |
-| `survival` non lo prende dopo tre offerte, una ogni 5 secondi | Come sopra |
-| `survival` crasha mentre lo sta configurando (passo 8) | Il giocatore legge di rientrare. Un client a metà configurazione non può ricominciarla con un altro server |
-| Un plugin di `survival` lo rifiuta al passo 8 | Torna su `entry`, con il motivo del plugin |
-| `lobby` crasha prima del passo 6 | Il cambio si annulla. Se `lobby` è `entry` il giocatore la aspetta, come dopo ogni crash. Se no va su `entry` |
-| `lobby` crasha durante il passo 6 | Il gate completa il cambio. Vale l'ultimo salvataggio di `lobby` |
-| `lobby` non lo lascia andare | Il gate glielo ripete tre volte, poi rinuncia. Il giocatore resta in `lobby` |
-| Anche `entry` è giù | Il giocatore aspetta in configurazione finché `entry` torna su. Se dorme, si sveglia. Se è stata fermata, si disconnette e legge il motivo |
-| `stop survival` | I giocatori vanno su `entry`, poi il server si ferma |
-| Kick da `survival` | Va su `entry` e legge il motivo |
-| Kick da `entry` | Disconnessione dalla rete, come in vanilla |
-| `stop` di tutta la rete | Tutti si disconnettono e leggono che il server è chiuso |
+| `survival` isn't there, is down, says no, or doesn't answer in 10 seconds | They stay on `lobby` and are told why |
+| `survival` crashes before step 4 | The same |
+| `survival` crashes after step 4 | The gate holds them and offers them to the entry |
+| `survival` doesn't take them in three offers, 5 seconds apart | The same |
+| `survival` crashes while it configures them | They're told to join again: a client halfway through configuration can't start it over with another server |
+| A plugin of `survival` turns them away in step 6 | They go back to the entry, with the plugin's reason |
+| `lobby` crashes before step 4 | The move is off. They go to the entry, or wait for it if that's `lobby` |
+| `lobby` crashes during step 4 | The move goes on. `lobby`'s last save of them counts |
+| `lobby` doesn't let them go | The gate asks three times, then gives up. They stay |
+| The entry is down too | They wait in configuration until it's back, or are disconnected if it was stopped |
 
-## 6. Profili
+### The same account twice
 
-Un profilo è un pacchetto di impostazioni con un nome. **Non ce ne sono di pronti:** li scrive chi gestisce la rete, in `network.toml`, e li usa per quanti server vuole. Un server ne prende uno solo e può cambiarne qualche voce. Un server senza profilo è vanilla.
+A login that succeeds closes the player's first connection, wherever on the network it is, with vanilla's message. The server that has the player closes it, so that it saves them. If it doesn't answer three times, or no server has them at that moment, the gate does. It's only after Mojang's check, so nobody can throw out someone else, but with `online-mode = false` there's no such check.
 
-Questo è adatto a un punto di ritrovo:
+### How many players there are
 
-```toml
-[profiles.hub]
-idle = true
-tick-rate = 10
-gamemode = "adventure"
-difficulty = "peaceful"
-view-distance = 6
-simulation-distance = 3
-force-gamemode = true
-spawn-protection = 0
-generate-structures = false
-rules = { pvp = false, fall_damage = false, fire_damage = false, show_advancement_messages = false }
-```
+The gate counts them and tells the entry when that changes, at most once a second. The places are every server's `max-players` added together, also those of servers that are off. While the entry sleeps, the gate puts the numbers in the last answer it gave. The entry's `hide-online-players` hides the names. `/list` is still of one server.
 
-**Tick più lenti, con e senza `idle`.** Il client rallenta insieme al server solo se il mondo si muove. Con `idle = true` chi gioca cammina a velocità normale anche a 10 tick al secondo, e vede gli altri un po' meno fluidi. Senza `idle`, a 10 tick al secondo tutto va a metà velocità, anche chi cammina. Sotto 4 il server riceve più movimenti per tick di quanti ne accetta. Letto nel client 26.4.1 (`Minecraft.getTickTargetMillis`), da provare in gioco.
+## The menu
 
-**Un server vuoto** è già in pausa dopo un minuto, senza scrivere niente: `pause-when-empty-seconds`. Il conto è in tick, quindi a 10 al secondo i minuti sono due.
+The menu is a dialog of vanilla's, `calcite:servers`, in `src/server/server_menu.calx`. Each server adds it to the dialogs' registry and to the tags `pause_screen_additions` and `quick_actions`, with a button for each other server that runs `/server ID`. A client that moves goes through configuration again, so it gets the new server's menu. A data pack can have its own `calcite:servers`, which wins.
 
-**Lo spawn in avventura.** In un mondo che nasce in avventura vanilla mette chi entra la prima volta sul fondo, se il chunk dello spawn non è ancora caricato (`PlayerSpawnFinder`). In una rete Calcite carica prima quel chunk. Fuori da una rete resta come vanilla.
+An icon is vanilla's `object` text component, drawn from the client's own pictures:
 
-**Da scrivere.** Limiti che oggi non ci sono come impostazione:
-
-```toml
-[profiles.hub.limits]
-edit-blocks = false          # niente blocchi rotti, piazzati o usati
-drop-items = false
-commands = ["server", "msg"] # gli altri comandi non esistono per chi non è operatore
-save-world = false           # il mondo torna com'era a ogni avvio
-```
-
-Due principi:
-
-- **Niente di nascosto.** `server show lobby` elenca ogni valore effettivo e da dove arriva.
-- **Prima si misura, poi si ottimizza.** `idle` toglie già mob, crescita, tempo e meteo. Saltare altri pezzi del tick ha senso solo se il profiler (`/profile`) li mostra costosi in una lobby vera.
-
-Una lobby conserva comunque il tick: movimento, chat e comandi passano da lì.
-
-## 7. Idea per dopo: la coda
-
-Se un giorno i server si riempiono, chi non trova posto potrebbe aspettare in ordine di arrivo invece di essere rifiutato. Per ora non serve e non si fa: chi trova un server pieno resta dov'è, e chi entra nella rete con `entry` piena viene rifiutato, come in vanilla.
-
-## 8. Sicurezza
-
-- **Identità.** Il server di arrivo si fida del profilo che riceve. È sicuro solo se tutti seguono lo stesso `online-mode`, quindi è una voce della rete.
-- **Gettone nuovo a ogni cambio.** Ogni offerta usa un gettone casuale mai usato. Il server lasciato conosce solo il vecchio e non può riprendersi la connessione.
-- **Connessioni legate al membro.** Il gate registra a chi ha offerto ogni client e rifiuta gli altri.
-- **Chiavi.** Il `Resume` contiene le chiavi di cifratura della connessione. Resta sui canali locali e non si scrive mai nei log.
-- **Permessi.** `/server` è per tutti. `server create`, `start`, `stop` e `network apply` sono per la console e gli operatori di livello 4.
-- **Doppio accesso.** Un UUID può stare su un solo membro. Un secondo login chiude il primo, come in vanilla ([sezione 5](#lo-stesso-account-due-volte)).
-- **Plugin nativi.** Girano senza sandbox nel processo del loro server. Un membro con un plugin nativo ostile può mentire al gate, quindi i membri di una rete devono fidarsi l'uno dell'altro.
-
-## 9. Modifiche e prove
-
-| File | Cosa cambia |
-| --- | --- |
-| `src/server/network_file.calx` | **Fatto:** legge e controlla `network.toml` con `std.toml`, calcola i valori effettivi |
-| `src/server/network_host.calx` | **Fatto:** processo principale: gate, membri, console, comandi. **Da fare:** le nove lingue |
-| `src/server/proxy.calx` | **Fatto:** lo stato di ogni membro e il cambio di server. `entry` dice chi riceve chi entra. Le pagine web dei plugin restano quelle di `entry` |
-| `src/server/supervisor.calx` | **Fatto:** passa al gate le risposte del server (`gate …`). Con un genitore non apre il gate e gli passa gli eventi. Senza, come prima |
-| `src/server/restart.calx` | **Fatto:** le risposte del server al gate |
-| `src/server/network.calx` | **Fatto:** `MOVE`, `LET_GO`, `admit` col posto riservato, `resume_held` per chi arriva da un altro server |
-| `src/server/commands.calx`, `src/server/i18n.calx` | **Fatto:** `/server` e i messaggi nelle nove lingue. C'è solo per un server avviato con `--member` e `--network` |
-
-**Prove:**
-
-- Tutte le prove di oggi su gate, riavvio a caldo e crash passano senza modifiche.
-- Un client passa da un server all'altro 100 volte, cifrato e compresso, senza disconnettersi.
-- Ogni riga della tabella "Quando qualcosa va storto" ha la sua prova.
-- Un secondo accesso chiude il primo in ogni momento di un cambio, e nella lista dei server il giocatore conta una volta.
-- Un crash di un membro non interrompe chi sta sugli altri.
-- Oggetti: dopo un cambio con crash in ogni punto, nessun oggetto è doppio in uno stesso server.
-
-**Misure, da fare e non da supporre:**
-
-- Quanto dura la schermata di caricamento in un cambio.
-- Processore del gate con 1, 2 e 4 server.
-- Tick e processore di una lobby con e senza `idle`, a 20 e a 10 tick al secondo.
-
-## 10. Le fasi
-
-| Fase | Contenuto | È finita quando |
+| Written as | What the client draws | What's checked |
 | --- | --- | --- |
-| 1 | `network.toml`, membri fissi, `/server`, profili, `deep-sleep` | Due server, si passa dall'uno all'altro, un crash non tocca l'altro |
-| 2 | Rimandata: la coda per i server pieni ([sezione 7](#7-idea-per-dopo-la-coda)) | |
-| 3 | `network apply`, `server create` da modelli | Si cambia la rete senza fermarla |
-| 4 | Limiti dei profili, chat e lista giocatori comuni, API per i plugin | Una lobby si configura senza plugin |
-| 5 | Server su altre macchine | Il transfer con cookie firmato porta un giocatore su un altro indirizzo |
+| `iron_sword` | `item/iron_sword` of the atlas `minecraft:items` | That there's such an item, with a flat picture |
+| `block/…`, `item/…` | That picture of `minecraft:blocks` or `minecraft:items` | Nothing, as only the client has the pictures |
+| `player:NAME` | The player's head | That a player can be called that |
 
-## 11. Da verificare
+A few items' pictures have another name, such as `item/compass_16` for `compass`. Those, and the blocks with a flat picture, are tables in the same file, checked against 26.4.1's client. A new version needs them checked again: a new block that's missing there is refused, though `item/NAME` still works.
 
-Con il client vero:
+## Slower ticks
 
-- Cosa resta del server lasciato: i link nel menu di pausa, per esempio, il gate non li toglie.
-- Il menu dei server da Esc: il pulsante, la finestra e il passaggio da un server all'altro. Finora l'hanno letto solo i client delle prove.
-- Quanto a lungo un client accetta di restare in configurazione. Finora lo si è visto solo per la durata di un riavvio.
+A client slows down with the server only while the world moves (`Minecraft.getTickTargetMillis`). With `idle`, players walk at their usual speed at 10 ticks a second, and see others a little less smoothly. Without it, everything goes at half speed, walking too. Below 4 ticks a second the server gets more movements a tick than it accepts. This is from reading 26.4.1's client.
+
+In a world made in adventure mode, vanilla puts a new player at the bottom of the world when the spawn's chunk isn't loaded yet (`PlayerSpawnFinder`). A network's server loads that chunk first. A server on its own does as vanilla.
+
+## Security
+
+- **Who a player is.** A server trusts the profile the gate hands it. That's safe only if every server checks accounts alike, which is why `online-mode` is the network's.
+- **A new token for each offer.** The server a player left knows only the old one, so it can't take the connection back. The gate also keeps which server it offered each client to, and refuses the others.
+- **Keys.** A `Resume` has the connection's encryption keys. It stays on local channels and is never logged.
+- **Native plugins** run in their server's process with no sandbox. One that's hostile can lie to the gate, so a network's servers have to trust each other.
+
+## Tests
+
+| Test | What it checks |
+| --- | --- |
+| `src/test/network_file.calx` | Reading the file, and its mistakes |
+| `src/test/network_host.calx` | The process, its console, sleep and restarts |
+| `src/test/server_switch.calx` | Moves, being sent back, crashes at each step, the same account twice |
+| `src/rig/network_live.calx` | The same with the real program and a client of the rig's |
+
+Not measured yet: the gate's processor time with several servers, and how long a move's loading screen lasts. D1812's measure of the gate, about 0.12% of a core for each player, was with one.
+
+Not checked with vanilla's own client: what's left of the server a player came from, such as its links on the pause screen, which the gate doesn't take away.
+
+## Later
+
+- Reading `network.toml` again without stopping the network.
+- Servers made from a template while it runs.
+- A queue for a server that's full. Now a player who finds one full stays where they are, and one who finds the entry full is refused, as in vanilla.
+- Limits for a lobby, such as no block changes and fewer commands, as settings.
+- Servers on other machines.

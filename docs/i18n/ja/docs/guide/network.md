@@ -1,0 +1,262 @@
+---
+title: 1 つのポートで複数のサーバーを動かす
+description: network.toml を使い、1 つの Calcite でロビーとほかの Minecraft サーバーを動かす方法。プロファイル、誰もいないと止まるサーバー、サーバーメニュー、コンソール、うまくいかないときの対処を説明します。
+---
+
+# 1 つのポートで複数のサーバーを動かす
+
+1 つの Calcite で、ロビーとサバイバルワールドなど、複数のサーバーを 1 つのポートで動かせます。`network.toml` というファイルにサーバーの名前を書いておけば、コマンド 1 つですべて起動します。プレイヤーは接続したままサーバーを行き来でき、MOD もプロキシも必要ありません。
+
+Linux と macOS で使えます。
+
+## ネットワークを作る {#make-a-network}
+
+1. 新しい空のフォルダに `calcite` のプログラムを置きます。
+2. その隣に `network.toml` という名前のファイルを作ります。
+
+   ```toml
+   entry = "lobby"
+
+   [servers.lobby]
+   [servers.survival]
+   ```
+
+3. `./calcite nogui` で起動します。初回は停止して、Minecraft の EULA への同意を求めます。内容を読んで `eula.txt` に `eula=true` を設定し、もう一度起動してください。
+4. サーバーを動かしているコンピューターのアドレスで参加すると、`lobby` に入ります。`/server survival` と入力するか、Esc を押して**サーバー**を選びます。
+
+サーバーごとに専用のフォルダができ、ワールド、プレイヤー、設定がその中に入ります。
+
+```text
+calcite
+eula.txt
+network.toml
+servers/
+  lobby/
+  survival/
+```
+
+すでにサーバーがある場合は、そのファイルを `servers/survival/` に移します。フォルダは、自分で付けた別の名前でもかまいません。
+
+## ファイルの構成 {#how-the-file-works}
+
+| 部分 | 役割 |
+| --- | --- |
+| ファイルの先頭 | ネットワーク全体の設定。ポート、新しいプレイヤーを受け入れるサーバー、サーバーリストの表示 |
+| `[menu]` | プレイヤーが Esc から開くサーバーメニューの見た目 |
+| `[defaults]` | すべてのサーバーの設定 |
+| `[profiles.NAME]` | これを使うと指定したサーバーの設定。名前は自由に決められ、いくつのサーバーからでも使えます |
+| `[servers.ID]` | 1 つのサーバー。ID はフォルダの名前で、プレイヤーが `/server` のあとに入力する名前にもなります |
+
+サーバーの設定はプロファイルの設定より優先され、プロファイルの設定は `[defaults]` より優先されます。どれを使うかは設定ごとに決まるので、プロファイルの設定を 1 つだけ変えて、残りはそのまま使えます。
+
+ID は 1～32 文字で、使えるのは `a-z`、`0-9`、`_`、`-` です。`network` という ID は使えません。
+
+## 設定例 {#an-example}
+
+```toml
+entry = "lobby"
+motd = "みんなのサーバー"
+icon = "icon.png"
+
+[menu]
+icon = "compass"
+button = "サーバーを移動"
+title = "どこへ行く？"
+
+[defaults]
+view-distance = 10
+
+[profiles.hub]
+idle = true
+tick-rate = 10
+gamemode = "adventure"
+difficulty = "peaceful"
+menu-icon = "nether_star"
+rules = { pvp = false, fall_damage = false }
+
+[servers.lobby]
+name = "ロビー"
+profile = "hub"
+
+[servers.lobby2]
+name = "第 2 ロビー"
+profile = "hub"
+max-players = 50
+menu = false
+
+[servers.survival]
+name = "サバイバル"
+difficulty = "hard"
+menu-icon = "iron_sword"
+rules = { keep_inventory = true }
+deep-sleep = true
+deep-sleep-after-seconds = 300
+```
+
+## ネットワークの設定 {#the-networks-settings}
+
+ファイルの先頭、`[角かっこ]` の付いた最初の行より前に書きます。
+
+| 設定 | 内容 |
+| --- | --- |
+| `entry` | 入口のサーバー。新しいプレイヤーと、ほかのサーバーから出されたプレイヤーを受け入れます。必ず指定してください |
+| `port` | プレイヤーが参加するポート。デフォルトは 25565 |
+| `ip` | 待ち受けるアドレス。デフォルトはすべてのアドレス |
+| `online-mode` | すべてのサーバーについて、Mojang でプレイヤーのアカウントを検証します。デフォルトは有効 |
+| `motd` | サーバーリストに表示する文。デフォルトは入口のサーバーの `motd` |
+| `icon` | サーバーリストに表示する画像。64 × 64 ピクセルの PNG を、`network.toml` からのパスで指定します。デフォルトは入口のサーバーの `server-icon.png` |
+
+## サーバーの設定 {#a-servers-settings}
+
+次の設定は、`[defaults]`、プロファイル、サーバーのどこにでも書けます。
+
+| 設定 | 内容 |
+| --- | --- |
+| `server.properties` の設定（どれでも） | `gamemode`、`difficulty`、`max-players`、`level-seed` など。名前は同じです。[設定の一覧](configuration.md#serverproperties)を参照してください |
+| `calcite.properties` の設定（どれでも） | `heartbeat` や `hide-ores` など。名前は同じです。[ファイルの内容](configuration.md#calciteproperties)を参照してください |
+| `rules` | ゲームルール。例: `rules = { keep_inventory = true, random_tick_speed = 3 }` |
+| `idle` | `true` にすると、`/tick freeze` と同じようにワールドが止まります。モブ、成長、時刻、天候は動きません。プレイヤーは移動もチャットもコマンドの使用もできます |
+| `tick-rate` | サーバーの 1 秒あたりのティック数。1～10000 で、デフォルトは 20 |
+| `menu` | `false` にすると、サーバーがメニューに表示されません。`/server` では移動できます |
+| `menu-icon` | メニューでサーバーの名前の前に付く[アイコン](#icons)。デフォルトはなし |
+
+次の設定は、個々のサーバーにだけ書けます。
+
+| 設定 | 内容 |
+| --- | --- |
+| `name` | プレイヤーに表示される名前。デフォルトは ID |
+| `profile` | 使うプロファイル |
+
+`server-port`、`server-ip`、`online-mode` はネットワーク全体のものなので、サーバーごとには設定できません。`velocity-forwarding`、`velocity-secret`、`crash-guard`、`crash-keep-players`、`record-inputs` も、サーバーには設定できません。
+
+## メニュー {#the-menu}
+
+プレイヤーは Esc からメニューを開きます。今いるサーバーを除いて、サーバーごとにボタンがあります。次の設定は `[menu]` の下に書きます。どれも省略できます。
+
+| 設定 | 内容 |
+| --- | --- |
+| `button` | Esc で開く画面のボタンの文字 |
+| `title` | メニューの一番上の文字 |
+| `icon` | その両方の文字の前に付く[アイコン](#icons) |
+
+`button` や `title` を省略すると、プレイヤーには自分の言語で**サーバー**と表示されます。自分で書いた文字は、誰にでも同じように表示されます。
+
+データパックや `bug-report-link` によって、Esc で開く画面に同じ種類のボタンがほかにもある場合、ゲームはボタンを 1 つだけ表示し、そこから全部の一覧を開くようにします。
+
+### アイコン {#icons}
+
+アイコンの高さは、隣の文字と同じです。ゲームにもともと入っている画像を使うので、プレイヤーは何もダウンロードしません。`[menu]` の `icon` にも `menu-icon` にも、次のように書けます。
+
+| 書き方 | プレイヤーに見えるもの |
+| --- | --- |
+| `"iron_sword"` | アイテム。`/give` などのコマンドで使う名前で書きます |
+| `"block/grass_block_side"` | ブロックの面の 1 つ。その画像の名前で書きます |
+| `"player:Notch"` | プレイヤーの頭 |
+| `""` | アイコンなし。プロファイルにアイコンがあるサーバーで使います |
+
+- **ほとんどのブロックには平面の画像がなく**、インベントリに表示される 3D のものしかありません。その場合は Calcite が起動時に知らせるので、代わりにブロックの面を使えます。
+- **`block/` や `item/` のあとの名前は確認されません。** 画像を持っているのはゲームだけだからです。紫と黒の四角が見えたら、名前が間違っています。
+
+ファイルの先頭の `icon` は別のものです。こちらは、サーバーリストに表示する自分の画像です。
+
+## よくある構成 {#common-setups}
+
+### 負荷の軽いロビー {#a-lobby-that-costs-little}
+
+`idle` でワールドを止め、`tick-rate` と `simulation-distance` を下げると、処理がさらに減ります。
+
+```toml
+[profiles.hub]
+idle = true
+tick-rate = 10
+view-distance = 6
+simulation-distance = 3
+gamemode = "adventure"
+spawn-protection = 0
+
+[servers.lobby]
+profile = "hub"
+```
+
+### 誰もいないと止まるサーバー {#servers-that-stop-while-empty}
+
+`deep-sleep` を有効にすると、しばらく誰もいないサーバーは保存して停止し、メモリを解放します。
+
+```toml
+[servers.survival]
+deep-sleep = true
+deep-sleep-after-seconds = 300
+```
+
+プレイヤーが移動しようとすると、再び起動します。プレイヤーには起動中だと知らされ、準備ができるまで今いるサーバーで遊び続けられます。入口のサーバーは、必ずネットワークと一緒に起動します。RCON、クエリ、管理サーバーを使っているサーバーは、起動したままになります。[ディープスリープ](../hosting.md#deep-sleep)を参照してください。
+
+### 自分のワールドを使う {#your-own-world}
+
+ネットワークを停止し、ワールドを `servers/ID/world/` に置きます。`level.dat` が `world` のすぐ下に来るようにしてください。`level.dat` がないと、Calcite はそこに新しいワールドを作ります。ほかのサーバーのワールドについては、[バニラや Paper からの移行](vanilla.md)で詳しく説明しています。
+
+### 複数のサーバーで RCON を使う {#rcon-on-more-than-one-server}
+
+サーバーごとに別のポートが必要です。
+
+```toml
+[defaults]
+enable-rcon = true
+rcon.password = "長いパスワードにしてください"
+
+[servers.lobby]
+rcon.port = 25575
+
+[servers.survival]
+rcon.port = 25576
+```
+
+## プレイヤーからの見え方 {#what-players-see}
+
+- **サーバーの移動。** `/server survival` と入力するか、Esc からメニューを開きます。`/server` だけを入力すると、今いるサーバーと、サーバーの一覧が表示されます。
+- **入口に戻されるとき。** サーバーからキックまたは BAN されたプレイヤーや、いたサーバーが停止またはクラッシュしたプレイヤーは、入口のサーバーに移り、理由が表示されます。入口のサーバーからキックされたプレイヤーは切断されます。
+- **サーバーリスト。** すべてのサーバーのプレイヤーが表示されます。最大人数は、各サーバーの `max-players` の合計です。
+- **ログインは 1 アカウントにつき 1 つ。** 同じアカウントでもう一度参加すると、どのサーバーにいても、先の接続が閉じられます。
+
+サーバー間で共有するものは、ほかにはありません。インベントリ、オペレーター、BAN、ホワイトリストは、サーバーごとに別々です。
+
+## コンソール {#the-console}
+
+各行は、`[survival]` のように、どのサーバーのものかを示す表示で始まります。サーバーを選ぶまで、入力した内容はネットワークに送られます。
+
+| コマンド | 内容 |
+| --- | --- |
+| `servers` | サーバーの一覧と、それぞれの状態を表示します |
+| `use survival` | それ以降の入力を `survival` に送ります |
+| `use network` | 入力先をネットワークに戻します |
+| `start survival`, `stop survival` | サーバーを 1 つ起動または停止します。停止したサーバーは、自分で起動するまで止まったままです |
+| `restart survival`, `restart` | サーバーを 1 つ、またはすべてを順番に再起動します。プレイヤーはサーバーに残ります |
+| `stop` | すべて停止します |
+
+自分を `survival` のオペレーターにするには、`use survival` と入力し、続けて `op <自分のプレイヤー名>` と入力します。
+
+`update` と `upgrade` は、全サーバーが使っているプログラムを置き換えますが、再起動するのはコマンドを入力したサーバーだけです。そのあと `stop` と入力し、ネットワークを起動し直して、すべてが新しいプログラムで動くようにしてください。
+
+## ファイルを変更する {#changing-the-file}
+
+Calcite が `network.toml` を読み込むのは、ネットワークの起動時です。変更したら `stop` と入力し、起動し直してください。`restart` では読み込まれません。
+
+- **設定をファイルから消しても**、元には戻りません。サーバーは最後の値を使い続けます。消す代わりに、使いたい値を書いてください。
+- **サーバーをファイルから消しても**、そのフォルダが削除されることはありません。
+
+## 起動しないとき {#when-it-doesnt-start}
+
+Calcite は、最初にファイル全体を確認します。間違いがあれば、何も変更せず、何も起動せずに、すべての間違いを場所と一緒に表示します。
+
+```text
+network.toml: servers.lobby.idel: there's no such setting here.
+```
+
+| メッセージ | 対処 |
+| --- | --- |
+| `there's no such setting here` | つづりを確認します。同じ行の続きに、使える設定が並んでいます |
+| `it's a game rule. Put it in rules` | `rules = { pvp = false }` のように書きます |
+| `it's the network's` | メッセージにある名前で、ファイルの先頭に移します |
+| `there's no [servers.lobby]` | `entry` で指定したサーバーがファイルにありません |
+| `port 25575 is lobby's rcon.port already` | サーバーごとに別のポートを指定します |
+| `icon.png has to be a PNG of 64 by 64 pixels` | 画像のサイズを変えるか、PNG で保存します |
+| `stone is a block, which has no flat picture` | `block/stone` のようなブロックの面か、アイテムを使います |

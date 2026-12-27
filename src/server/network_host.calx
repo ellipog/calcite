@@ -25,6 +25,7 @@ import nbt.tag.{Tag}
 import server.config.{CalciteConfig, with_setting}
 import server.console.{ConsoleInput, ConsoleReader, StopNote}
 import server.eula.{EULA_LINK, agreed, read_eula}
+import server.i18n.{NetworkState, log_network_all_stopped, log_network_crashed, log_network_ended, log_network_entry_down, log_network_help, log_network_no_server, log_network_not_restarted, log_network_not_running, log_network_not_started, log_network_not_told, log_network_own_server, log_network_ready, log_network_restarted, log_network_running_already, log_network_slept, log_network_starting, log_network_stays_stopped, log_network_stopped, log_network_typing_back, log_network_typing_here, log_network_typing_to, log_network_up, log_network_waking, network_state}
 import server.log.{Level, Log, Look}
 import server.network_file.{NETWORK_FILE, NETWORK_ITSELF, NetworkPlan, Planned, read_plan}
 import server.options.{parse, split}
@@ -260,6 +261,8 @@ struct Hosted {
     slept: Slept? = none
     // The server's process, which a restart changes, or 0 till it's said.
     pid: u32 = 0
+    // Since when its supervisor has ended, while its last lines may still come.
+    over_at: Instant? = none
 }
 
 struct Host {
@@ -300,6 +303,10 @@ const IDLE_MS: i64 = 1000
 
 // How often the entry's told who's on the network, in ms.
 const CROWD_MS: u64 = 1000
+
+// How long the last lines of a supervisor that has ended are waited for, in ms, where something it
+// started keeps its channel open.
+const LAST_LINES_MS: u64 = 2000
 
 // How long one server's restart is waited for before the next one's, in ms.
 const RESTART_MS: u64 = 90000
@@ -367,24 +374,26 @@ impl Host {
 
     // Starts the servers that are asleep and somebody's going to.
     fn wake(mut self) {
+        let loc = self.gate.locale
         if self.stopping { return }
         for i in 0..self.servers.len() {
             if self.servers[i].doing != Doing.Asleep or not self.gate.joining(i) { continue }
             let id = self.servers[i].plan.id.copy()
-            self.say(Level.Info, "A player is going to {id}, so it starts")
+            self.say(Level.Info, log_network_waking(loc, id.copy()))
             self.start(i)
         }
     }
 
     // Starts the server `i`'s supervisor, which starts it.
     fn start(mut self, i: usize) {
+        let loc = self.gate.locale
         self.servers[i].doing = Doing.Down
         self.servers[i].slept = none
         let id = self.servers[i].plan.id.copy()
         let (channel, theirs) = match self.net.pair() {
             ok(p) => p,
             err(e) => {
-                self.say(Level.Error, "{id} couldn't be started: a channel to it: {e}")
+                self.say(Level.Error, log_network_not_started(loc, id.copy(), "a channel to it: {e}"))
                 self.gate.server_gone(i)
                 return
             },
@@ -416,7 +425,7 @@ impl Host {
         let spawned: Child? = match command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
             ok(c) => some(c),
             err(e) => {
-                failed = "{id} couldn't be started: {self.program}: {e}"
+                failed = log_network_not_started(loc, id.copy(), "{self.program}: {e}")
                 none
             },
         }
@@ -454,18 +463,19 @@ impl Host {
     }
 
     fn heard(mut self, i: usize, line: String) {
+        let loc = self.gate.locale
         let id = self.servers[i].plan.id.copy()
         if line == "up" {
             self.servers[i].doing = Doing.Up
             self.gate.server_up(i)
-            self.say(Level.Info, "{id} is up")
+            self.say(Level.Info, log_network_up(loc, id.copy()))
             var all = true
             for s in self.servers { all = all and (s.doing == Doing.Up or s.doing == Doing.Asleep) }
             if all and not self.told_up {
                 self.told_up = true
                 let off = self.asleep()
-                let how = if off.is_empty() { String("Every server is up") } else { "Every server is up but {off.join(", ")}, asleep till a player goes there" }
-                let ready = "{how}. Players join on port {self.gate.port} and arrive on {self.plan.entry}"
+                let asleep: String? = if off.is_empty() { none } else { some(off.join(", ")) }
+                let ready = log_network_ready(loc, self.gate.port, self.plan.entry.copy(), asleep)
                 self.say(Level.Info, ready)
             }
         } else if line == "died" {
@@ -474,7 +484,7 @@ impl Host {
             self.servers[i].doing = Doing.Starting
             self.gate_words()
             self.gate.server_died(i)
-            if ran { self.say(Level.Warn, "{id} crashed. The other servers go on") }
+            if ran { self.say(Level.Warn, log_network_crashed(loc, id.copy())) }
         } else if line == "sleeping" {
             // Nobody's on it: it saves and stops.
             self.gate.server_dozing(i)
@@ -488,7 +498,7 @@ impl Host {
             if let (at, had, since) = self.restarting {
                 if at == i and pid != had {
                     self.restarting = none
-                    self.say(Level.Info, "{id} has restarted, in {ms_since(since)} ms")
+                    self.say(Level.Info, log_network_restarted(loc, id.copy(), ms_since(since)))
                 }
             }
             if i == self.gate.entry {
@@ -515,6 +525,7 @@ impl Host {
 
     // The server `i`'s supervisor has ended, and the server with it.
     fn ended(mut self, i: usize, status: Status) {
+        let loc = self.gate.locale
         self.read_channel(i)
         if let c = self.servers[i].channel.take() { self.net.close(c, 0) }
         // The last it wrote, which can come after its end.
@@ -530,20 +541,20 @@ impl Host {
         if slept == none { self.gate.server_gone(i) }
         if let s = slept {
             self.gate.server_asleep(s.status.copy(), i)
-            self.say(Level.Info, "{id} has stopped, as nobody was on it. It starts again when a player goes there")
+            self.say(Level.Info, log_network_slept(loc, id.copy()))
         } else if self.stopping or code == 0 {
             if code > self.code { self.code = code }
-            self.say(Level.Info, "{id} has stopped")
+            self.say(Level.Info, log_network_stopped(loc, id.copy()))
         } else {
             self.code = code
-            self.say(Level.Error, "{id} has ended with status {code}: its lines above say why. The other servers go on, and `start {id}` starts it again")
+            self.say(Level.Error, log_network_ended(loc, id.copy(), code))
         }
         if self.talking == some(i) {
             self.talking = none
-            if not self.stopping { self.say(Level.Info, "What you type goes to the network again") }
+            if not self.stopping { self.say(Level.Info, log_network_typing_back(loc)) }
         }
         if i == self.gate.entry and not self.stopping and self.servers[i].doing == Doing.Down and self.goes_on() {
-            self.say(Level.Warn, "Nobody can join until {id}, the entry, is up again")
+            self.say(Level.Warn, log_network_entry_down(loc, id.copy()))
         }
     }
 
@@ -562,16 +573,15 @@ impl Host {
 
     // Writes `line` to the server `i`'s console.
     fn type_to(mut self, i: usize, line: String) {
+        let loc = self.gate.locale
+        let id = self.servers[i].plan.id.copy()
         var failed: String? = none
         if let c = self.servers[i].child {
             if let err(e) = c.write_text("{line}\n") { failed = some("{e}") }
         } else {
-            failed = some(String("it isn't running"))
+            self.say(Level.Warn, log_network_not_running(loc, id.copy()))
         }
-        if let why = failed {
-            let id = self.servers[i].plan.id.copy()
-            self.say(Level.Warn, "{id} wasn't told: {why}")
-        }
+        if let why = failed { self.say(Level.Warn, log_network_not_told(loc, id, why)) }
     }
 
     // Told to stop: from here on what counts is how each server stops, not how one ended before.
@@ -591,11 +601,12 @@ impl Host {
 
     // Restarts the next server there is to, once the one before has.
     fn restart_next(mut self) {
+        let loc = self.gate.locale
         if let (i, _, since) = self.restarting {
             let waited = ms_since(since) >= RESTART_MS
             if not waited and self.servers[i].child != none { return }
             let id = self.servers[i].plan.id.copy()
-            if waited { self.say(Level.Warn, "{id} hasn't restarted in {RESTART_MS / 1000} seconds: its lines above say why") }
+            if waited { self.say(Level.Warn, log_network_not_restarted(loc, id.copy(), RESTART_MS / 1000)) }
             self.restarting = none
         }
         if self.to_restart.is_empty() { return }
@@ -618,6 +629,7 @@ impl Host {
 
     // A line typed into the console.
     fn command(mut self, line: String) {
+        let loc = self.gate.locale
         var words = List<String>()
         for w in line.split(" ") {
             if not w.trim().is_empty() { words.push(w.trim()) }
@@ -637,26 +649,26 @@ impl Host {
         if words.len() > 2 or (words.len() == 2 and of == none and not (first == "use" and itself)) {
             if first == "use" or first == "start" or first == "stop" or first == "restart" {
                 let there = self.all(false).join(", ")
-                self.say(Level.Warn, "There's no server called {words[1..].join(" ")}. There are {there}")
+                self.say(Level.Warn, log_network_no_server(loc, words[1..].join(" "), there))
                 return
             }
         }
         if first == "use" and itself {
             self.talking = none
-            self.say(Level.Info, "What you type goes to the network")
+            self.say(Level.Info, log_network_typing_here(loc))
         } else if first == "use" and of != none {
             self.talking = of
-            self.say(Level.Info, "What you type goes to {words[1]}, till `use {NETWORK_ITSELF}`")
+            self.say(Level.Info, log_network_typing_to(loc, words[1].copy(), String(NETWORK_ITSELF)))
         } else if first == "servers" and words.len() == 1 {
             var each = List<String>()
             for s in self.servers {
                 let how = match s.doing {
-                    Doing.Starting => "starting",
-                    Doing.Up => "up",
-                    Doing.Down => "stopped",
-                    Doing.Asleep => "asleep",
+                    Doing.Starting => NetworkState.Starting,
+                    Doing.Up => NetworkState.Up,
+                    Doing.Down => NetworkState.Stopped,
+                    Doing.Asleep => NetworkState.Asleep,
                 }
-                each.push("{s.plan.id} ({how})")
+                each.push("{s.plan.id} ({network_state(loc, how)})")
             }
             self.say(Level.Info, each.join(", "))
         } else if first == "stop" and words.len() == 1 {
@@ -666,7 +678,7 @@ impl Host {
             if self.servers[i].doing == Doing.Asleep {
                 self.servers[i].doing = Doing.Down
                 self.gate.server_gone(i)
-                self.say(Level.Info, "{words[1]} stays stopped, whoever goes there. `start {words[1]}` starts it")
+                self.say(Level.Info, log_network_stays_stopped(loc, words[1].copy()))
             } else {
                 self.type_to(i, String("stop"))
             }
@@ -682,12 +694,12 @@ impl Host {
         } else if first == "start" and of != none {
             let i = of ?? 0
             if self.servers[i].child != none {
-                self.say(Level.Warn, "{words[1]} is running already")
+                self.say(Level.Warn, log_network_running_already(loc, words[1].copy()))
             } else {
                 self.start(i)
             }
         } else {
-            self.say(Level.Info, "There are `use SERVER`, to have what you type go to a server, `use {NETWORK_ITSELF}`, to have it come back here, `servers`, `start SERVER`, `stop SERVER`, `restart SERVER`, whose players stay on it, `restart`, which restarts them all, one after another, and `stop`, which stops them all")
+            self.say(Level.Info, log_network_help(loc, String(NETWORK_ITSELF)))
         }
     }
 
@@ -718,7 +730,16 @@ impl Host {
             self.show(i)
             var over: Status? = none
             if let c = self.servers[i].child { over = c.try_wait() }
-            if let status = over { self.ended(i, status) }
+            let status = over else continue
+            // Its last lines, such as that it's asleep, can still be on their way. The channel closes
+            // after them.
+            if self.servers[i].channel != none {
+                let since = self.servers[i].over_at ?? unsafe { Instant.now() }
+                self.servers[i].over_at = some(since)
+                if ms_since(since) < LAST_LINES_MS { continue }
+            }
+            self.servers[i].over_at = none
+            self.ended(i, status)
         }
         while let input = self.typed.next() {
             match input {
@@ -843,8 +864,9 @@ pub fn host_network(program: String, all: List<String>) -> never {
     host.gate.places = some(places)
     host.gate.hides_names = folders[host.gate.entry].hides_names
     host.gate_words()
+    let loc = host.gate.locale
     if is_file(String("server.properties")) {
-        host.say(Level.Info, "The server in this folder itself isn't one of the network's. To make it one, move its files to {SERVERS}/ID/ and add [servers.ID]")
+        host.say(Level.Info, log_network_own_server(loc, String(SERVERS)))
     }
     // The entry starts in any case: what it says of itself is what the server list shows.
     var first = List<usize>()
@@ -858,10 +880,10 @@ pub fn host_network(program: String, all: List<String>) -> never {
             ids.push(host.servers[i].plan.id.copy())
         }
     }
-    host.say(Level.Info, "Starting {ids.join(", ")}")
+    host.say(Level.Info, log_network_starting(loc, ids.join(", ")))
     for i in first { host.start(i) }
     while host.goes_on() { host.turn() }
     _ = host.net.drain(2000)
-    host.say(Level.Info, String("Every server has stopped"))
+    host.say(Level.Info, log_network_all_stopped(loc))
     exit(host.code)
 }
