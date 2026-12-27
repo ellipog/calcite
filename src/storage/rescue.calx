@@ -219,10 +219,11 @@ import std.env.{os}
 import std.fs.{File, FsError, Kind, Metadata, create, disk_usage, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, open_read, read, read_part, read_parts, remove_dir, remove_dir_all, remove_file, rename, rename_synced, set_modified, temp_dir, walk, write as write_file, write_parts}
 import std.hash.{Algorithm, Digest, file_digest, sha256}
 import std.path
+import std.process.{processors}
 import std.thread.{Task, set_name as thread_name, sleep}
 import std.signal.{Signal, pending as signal_waits, raise, take}
 import std.time.{Instant, Timestamp}
-import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
+import storage.check.{Checked, RegionChecks, RegionToCheck, RegionKind, check_json, check_nbt, check_region}
 import storage.pin.{pin_read}
 import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
 import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
@@ -3317,6 +3318,9 @@ impl Progress {
     }
 }
 
+// How many region files a recovery reads back at once, at most.
+const CHECK_THREADS: usize = 4
+
 // How long a recovery the system said no to waits before it tries again.
 const PAUSE: u64 = 250000000
 
@@ -4409,11 +4413,15 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             }
             if failed != none { break }
         }
-        for (rel, kind) in regions_written {
+        // Several at once, as nearly all of it is unpacking chunks (CAL-3290).
+        let threads = usize(unsafe { processors() }).max(2) - 1
+        var checks = RegionChecks.start(regions_written.map(|r| RegionToCheck { file: join(world.copy(), r.0.copy()), rel: r.0.copy(), kind: r.1 }), threads.min(CHECK_THREADS))
+        loop {
             progress.at(CHECKING, checked_now, writes, mut stores)
-            check_region(join(world.copy(), rel.copy()), rel.copy(), kind, mut checked)
-            checked_now += made.chunks[rel].len()
+            let which = checks.next() else break
+            checked_now += made.chunks[regions_written[which].0].len()
         }
+        checks.finish(mut checked)
         // A chunk the journal doesn't write may have been damaged before the crash. That's neither its doing
         // nor its to put right, so it's no reason to lose what it has. One that only shared its sectors with
         // another read well all the same, so that alone doesn't count.
