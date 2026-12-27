@@ -11571,6 +11571,8 @@ pub struct Network {
     // `sendAllPlayerInfoIn` counts them.
     pause_when_empty: i32 = 0
     empty_ticks: i32 = 0
+    // Whether the pause that's on has had a batch of the rescue journal since the last save (CAL-3520).
+    pause_batched: bool = false
     player_info_in: i32 = 0
     fill_unoptimized_for_test: bool = false
     fill_nav_calls_for_test: u32 = 0
@@ -18021,8 +18023,11 @@ impl Network {
         self.save_level()
         // The entity chunks wait for the batch after the one the players' save made. A paused server makes
         // none by itself, and may not even tick, so this save makes it (CAL-3507, CAL-3512).
-        if (flush or self.pausing()) and self.journal_every > 0 {
-            self.journal_now()
+        if flush or self.pausing() {
+            if self.journal_every > 0 { self.journal_now() }
+        } else {
+            // Something may pause it before its next tick, or have it paused again (CAL-3520).
+            self.pause_batched = false
         }
         self.journal_base(complete)
         if held { self.release_saves() }
@@ -20006,6 +20011,8 @@ impl Network {
         if threshold <= 0 or self.empty_ticks <= threshold {
             return false
         }
+        // The next tick makes a batch of the rescue journal, which the last save waits for (CAL-3520).
+        if not self.pause_batched { return false }
         if self.stopping() or self.stop_queued() or self.restart_in_progress() or self.link.replaying() or not self.downloads.is_empty() {
             return false
         }
@@ -22871,6 +22878,7 @@ impl Network {
         // `pauseWhenEmptySeconds() * 20` and `emptyTicks++`, in Java's ints, which wrap.
         let threshold = self.pause_when_empty.wrapping_mul(20)
         if threshold <= 0 {
+            self.pause_batched = false
             return false
         }
         if self.nobody_here() {
@@ -22879,6 +22887,7 @@ impl Network {
             self.empty_ticks = 0
         }
         if self.empty_ticks < threshold {
+            self.pause_batched = false
             return false
         }
         if self.empty_ticks == threshold {
@@ -22896,7 +22905,18 @@ impl Network {
             self.trim_alloc_now()
             self.profiler.part(STEP_ALLOC_TRIM)
             self.profiler.add_phase_since(PHASE_PERSISTENCE, save_0)
+        } else if not self.pause_batched {
+            // The time was set to less than the server's been empty for, which pauses it with no autosave, as
+            // in vanilla. What the last save handed over still waits for a batch, and none follows (CAL-3520).
+            // A replay has no journal, but has to read the same (CAL-3074).
+            let batch_0 = self.profiler.clock_ns()
+            self.profiler.parts()
+            self.read_before_pause()
+            self.journal_now()
+            self.profiler.part(STEP_JOURNAL)
+            self.profiler.add_phase_since(PHASE_PERSISTENCE, batch_0)
         }
+        self.pause_batched = true
         return true
     }
 
