@@ -25,7 +25,7 @@ Calcite to serwer Minecraft: Java Edition 26.4.1 napisany od podstaw w języku [
 ## Ograniczenia
 
 - **Jeden wątek aktualizuje wszystkie byty w każdym ticku**, tak jak w Vanilla. Inne wątki generują, oświetlają, wczytują i zapisują chunki oraz kodują i kompresują pakiety. Gdy serwer ma do dyspozycji co najmniej trzy procesory, a gracze są daleko od siebie, inne wątki obsługują też naturalne pojawianie się mobów, losowe ticki, deszcz i śnieg. Przy ustawieniu [`parallel-regions=false`](https://calcitemc.com/pl/docs/configuration#multithreading) również to wykonuje jeden wątek.
-- **Wtyczki i mody do innych serwerów nie działają w Calcite.** Dotyczy to m.in. wtyczek do Bukkit, Spigot i Paper oraz modów do Fabric, Forge i NeoForge.
+- **Wtyczki i mody do innych serwerów nie działają w Calcite bez zmian.** Dotyczy to m.in. wtyczek do Bukkit, Spigot i Paper oraz modów do Fabric, Forge i NeoForge. Powstaje [konwerter](../../tools/jar2calcite.calx) wtyczek do Bukkit i Paper. Na razie działa z nim niewiele wtyczek, a z opcją `--inspect` pokazuje, czego jeszcze brakuje danej wtyczce.
 - **Niektóre zdarzenia i funkcje API wtyczek [jeszcze nie działają](https://calcitemc.com/pl/docs/host-api#status).** Wtyczka stworzona dla Calcite 1.0 działa dalej w każdej wersji 1.x.
 - **W systemie Windows** po restarcie wszyscy gracze muszą połączyć się ponownie. Po awarii serwer pozostaje wyłączony, dopóki go nie uruchomisz.
 

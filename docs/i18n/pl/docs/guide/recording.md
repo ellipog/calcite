@@ -19,6 +19,8 @@ Od tej pory przy każdym uruchomieniu serwera w folderze `recordings/` powstaje 
 
 Jeśli korzystasz z wtyczek, Calcite rejestruje też, jak upływ czasu wpływał na ich wywołania w trakcie ticków oraz przy wczytywaniu wtyczek i usuwaniu ich z pamięci. Zapisuje, które wywołania przekroczyły limit czasu, które serwer pominął z powodu wyczerpania budżetu wtyczki na dany tick i kiedy wystąpił każdy błąd. Podczas odtwarzania serwer kieruje się tymi zapisami zamiast bieżącymi wskazaniami zegara. Dzięki temu nawet na szybszym lub wolniejszym komputerze serwer przerywa wywołania, pomija je i wyłącza wtyczki dokładnie w tych samych momentach co podczas nagrywania. W trakcie nagrywania nie możesz przeładowywać wtyczek bez restartu serwera.
 
+Wtyczka z uprawnieniem `world_files`, np. tworząca kopie zapasowe, odczytuje całe światy. Dziennik zawiera tylko liczbę bajtów z każdego takiego odczytu i ich sumę kontrolną. Odtwarzanie nie może przekazać wtyczce ich zawartości, więc informuje o tym, gdy do niego dojdzie, i od tego miejsca przestaje być zgodne.
+
 Po każdej iteracji pętli dziennik zapisuje osobny wątek, więc wątek ticków nigdy nie czeka na dysk. Obliczenie skrótu każdego wysłanego chunka o rozmiarze 7 KB zajmuje około mikrosekundy. Po wyłączeniu nagrywania ten koszt znika.
 
 Dziennik zawiera dane przesłane przez graczy i klucz prywatny serwera. Nie udostępniaj go nikomu.

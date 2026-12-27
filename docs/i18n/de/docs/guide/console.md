@@ -70,6 +70,8 @@ Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und
 | `dimension <dimension> [<player>]` | Versetzt einen Spieler zu Testzwecken in eine andere Dimension |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Zeigt die Sprache der Calcite-Befehle und Spielmeldungen an oder ändert sie. In der Konsole gilt die Auswahl auch für die Calcite-Konsolenansicht und die Serverlogs |
 
+Ein für Paper gemachtes Plugin kann den Namen eines dieser Befehle übernehmen, etwa `/health`, wie es das auch dort könnte. Das Log meldet das beim Start einmal. Der Befehl von Calcite heißt dann `/calcite:health`. Dieser Name funktioniert immer. Verwende also ihn in Skripten.
+
 ## Logs {#logs}
 
 Jede Zeile erscheint in der Konsole und in `logs/latest.log` im Format von Mojang, etwa `[12:04:31] [Server thread/INFO]: ...`. Wie Vanilla archiviert Calcite die Logdatei beim Start und bei der ersten Zeile jedes neuen Tages unter `logs/<day>-<N>.log.gz`. Pro Tag bleiben höchstens sieben Archive erhalten. Das Schreiben, Archivieren und Komprimieren läuft außerhalb des Server-Threads. So verzögert eine langsame Festplatte keinen Tick.
