@@ -16,11 +16,15 @@ module storage.regions
 import nbt.tag.{Accounter, Tag, read_unnamed}
 import server.log.{Entry}
 import std.fs.{FsError, is_file, list, make_dir_all}
+import std.pool.{Pool}
 import storage.region.{Compression, ReadError, RegionFile, Stored, encode, encode_cached, unpack_cut}
 import world.pos.{ChunkPos}
 
 /// How many region files are kept in the LRU cache.
 pub const KEPT: usize = 64
+
+// How many region files are written, or synced, at the same time.
+const SYNCS_AT_ONCE: usize = 8
 
 /// What the line begins with that a region file couldn't be closed or synced as another took its place.
 pub const CLOSE_FAILED: str = "Failed to close region file"
@@ -216,30 +220,8 @@ impl RegionStorage {
     /// `RegionFile.write` takes them (D166). A chunk whose bytes can't be written still reads as it
     /// was saved before, whatever's written to its region after, as vanilla's does (CAL-2963).
     pub fn write(mut self, chunks: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) ! FsError {
-        self.may_write()
-        var regions = LinkedMap<i64, List<usize>>()
-        for i in 0..chunks.len() {
-            let key = region_of(chunks[i].0).pack()
-            if regions.contains(key) {
-                regions[key].push(i)
-            } else {
-                regions.insert(key, [i])
-            }
-        }
-        for (key, which) in regions {
-            let made = try self.find(key, chunks[which[0]].0, true, mut lines)
-            var file = made else continue
-            var failed: FsError? = none
-            match write_region(mut file, chunks, which, now, self.sync, mut lines) {
-                ok => {},
-                err(e) => failed = some(e),
-            }
-            if let e = failed {
-                self.gave_up(key, file, mut lines)
-                fail e
-            }
-            self.kept.insert_first(key, Kept.Open(file))
-        }
+        var owned = chunks.copy()
+        try self.write_taking(mut owned, now, mut lines)
     }
 
     /// As `write`, taking each payload from `chunks` in place so callers retain positions
@@ -262,24 +244,59 @@ impl RegionStorage {
                 regions.insert(key, group)
             }
         }
-        loop {
-            let entry = regions.pop_first() else break
-            let (key, items) = entry
-            let made = try self.find(key, items[0].0, true, mut lines)
-            var file = made else continue
-            var failed: FsError? = none
-            file.set_staging(self.staging.take())
-            match write_region_owned(mut file, items, now, self.sync, mut lines) {
-                ok => {},
-                err(e) => failed = some(e),
+        while not regions.is_empty() {
+            var batch = List<RegionWrite>()
+            while batch.len() < SYNCS_AT_ONCE {
+                let (key, items) = regions.pop_first() else break
+                match self.find(key, items[0].0, true, mut lines) {
+                    ok(some(f)) => {
+                        var file = f
+                        // One buffer goes round. A second region's own is let go of after.
+                        file.set_staging(self.staging.take())
+                        batch.push(RegionWrite { key: key, file: file, items: some(items) })
+                    },
+                    ok(none) => {},
+                    // What was found before it goes to its file first, as when they were written one by one.
+                    err(e) => {
+                        try self.write_batch(mut batch, now, mut lines)
+                        fail e
+                    },
+                }
             }
-            self.staging = file.take_staging()
-            if let e = failed {
-                self.gave_up(key, file, mut lines)
-                fail e
-            }
-            self.kept.insert_first(key, Kept.Open(file))
+            try self.write_batch(mut batch, now, mut lines)
         }
+    }
+
+    // Writes each region's chunks of `batch`, at the same time where each is synced, as nearly all of it
+    // is waiting for the disk, which takes several syncs in about the time of one. Within a file the order
+    // stays: the chunks, a sync, the header that points at them, a sync. No file's says anything of
+    // another's. The first that fails is what fails it, once the others are written.
+    fn write_batch(mut self, batch: mut List<RegionWrite>, now: i32, lines: mut List<Entry>) ! FsError {
+        let sync = self.sync
+        if sync and batch.len() > 1 {
+            let pool = Pool.new(batch.len())
+            parallel(pool) for one in mut batch { one.write(now, sync) }
+            pool.close()
+        } else {
+            for one in mut batch { one.write(now, sync) }
+        }
+        var failed: FsError? = none
+        batch.reverse()
+        while let done = batch.pop() {
+            let key = done.key
+            var file = done.file
+            if let buffer = file.take_staging() {
+                if self.staging == none { self.staging = some(buffer) }
+            }
+            for line in done.lines { lines.push(line.copy()) }
+            if let e = done.failed {
+                self.gave_up(key, file, mut lines)
+                if failed == none { failed = some(e) }
+            } else {
+                self.kept.insert_first(key, Kept.Open(file))
+            }
+        }
+        if let e = failed { fail e }
     }
 
     pub fn watch_syncs(mut self, observer: own Sender<i64>) {
@@ -287,16 +304,36 @@ impl RegionStorage {
     }
 
     /// Forces every region file kept open to the disk, as `RegionFileStorage.flush` does
-    /// (CAL-1130): the first that fails is what fails it, after the rest are synced. It fails too
+    /// (CAL-1130), several at the same time: one that fails is what fails it, after the rest are synced. It fails too
     /// where something written may never reach the disk, `lost`.
     pub fn sync_all(mut self) ! FsError {
-        var keys = List<i64>()
-        for (key, _) in self.kept { keys.push(key) }
+        // Each goes back to its place among those kept, the one used last first.
+        var rest = List<(i64, Kept)>()
+        while let entry = self.kept.pop_last() { rest.push(entry) }
         var failed: FsError? = none
-        for key in keys {
-            match self.sync_region(key) {
-                ok => {},
-                err(e) => if failed == none { failed = some(e) },
+        rest.reverse()
+        while not rest.is_empty() {
+            var batch = List<RegionSync>()
+            while batch.len() < SYNCS_AT_ONCE {
+                let (key, kept) = rest.pop() else break
+                match kept {
+                    Kept.Open(file) => {
+                        if let observer = mut self.sync_observer { observer.send(key) }
+                        batch.push(RegionSync { key: key, file: some(file) })
+                    },
+                    Kept.Missing => batch.push(RegionSync { key: key, file: none }),
+                }
+            }
+            sync_batch(mut batch)
+            batch.reverse()
+            while let popped = batch.pop() {
+                var done = popped
+                if let e = done.failed {
+                    self.lose(e)
+                    failed = some(e)
+                }
+                let kept = if let file = done.file.take() { Kept.Open(file) } else { Kept.Missing }
+                self.kept.insert_first(done.key, kept)
             }
         }
         if let e = self.lost { fail e }
@@ -525,22 +562,48 @@ impl RegionStorage {
     }
 }
 
-// Writes one region's chunks, `which` of `chunks`, in their order, those between clears together.
-fn write_region(file: mut RegionFile, chunks: List<(ChunkPos, List<u8>?)>, which: List<usize>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
-    var batch: List<(ChunkPos, List<u8>)> = []
-    for i in which {
-        let pos = chunks[i].0
-        match chunks[i].1 {
-            some(bytes) => batch.push((pos, bytes.copy())),
-            none => {
-                try flush_batch(mut file, mut batch, now, sync, mut lines)
-                try file.clear(pos, now, sync)
-            },
-        }
-    }
-    try flush_batch(mut file, mut batch, now, sync, mut lines)
+// A region file taken out of those kept, with what's to be written to it, and what came of that.
+struct RegionWrite {
+    key: i64
+    file: RegionFile
+    items: List<(ChunkPos, List<u8>?)>?
+    lines: List<Entry> = []
+    failed: FsError? = none
 }
 
+impl RegionWrite {
+    fn write(mut self, now: i32, sync: bool) {
+        let items = self.items.take() else return
+        if let err(e) = write_region_owned(mut self.file, items, now, sync, mut self.lines) { self.failed = some(e) }
+    }
+}
+
+// A region of those kept, taken out to have its file synced, if it has one, and what came of that.
+struct RegionSync {
+    key: i64
+    file: RegionFile?
+    failed: FsError? = none
+}
+
+impl RegionSync {
+    fn sync(mut self) {
+        if let file = mut self.file {
+            if let err(e) = file.sync() { self.failed = some(e) }
+        }
+    }
+}
+
+fn sync_batch(batch: mut List<RegionSync>) {
+    if batch.len() < 2 {
+        for one in mut batch { one.sync() }
+        return
+    }
+    let pool = Pool.new(batch.len())
+    parallel(pool) for one in mut batch { one.sync() }
+    pool.close()
+}
+
+// Writes one region's chunks in their order, those between clears together.
 fn write_region_owned(file: mut RegionFile, entries: own List<(ChunkPos, List<u8>?)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
     var pending = entries
     pending.reverse()
