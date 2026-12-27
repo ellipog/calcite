@@ -1274,7 +1274,7 @@ Resultado: `bytes`. El sufijo como componente de texto NBT, o un componente vac�
 
 ## player_merchant_preview
 
-Reserva ofertas futuras y envía la vista previa si sigue abierto el menú del mismo aldeano y el cliente anunció el canal. La carga contiene 0 si está vacía o 1 seguido de las ofertas en formato vanilla. Las ofertas se guardan y se desbloquean al subir de nivel. Reiniciar las ofertas actuales conserva las futuras.
+Reserva ofertas futuras y envía la vista previa si sigue abierto el menú del mismo aldeano y el cliente anunció el canal. La carga contiene 0 si está vacía o 1 seguido de las ofertas en formato vanilla. Las ofertas se guardan y se desbloquean al subir de nivel. Al reiniciar las ofertas también se vuelven a sortear las reservadas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

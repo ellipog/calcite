@@ -1274,7 +1274,7 @@ Wynik: `bytes`. Sufiks jako komponent tekstowy NBT lub pusty komponent tekstowy,
 
 ## player_merchant_preview
 
-Rezerwuje przyszłe oferty i wysyła podgląd, jeśli menu tego samego osadnika jest nadal otwarte, a klient zgłosił kanał. Dane zawierają 0 dla pustej listy lub 1 i oferty zapisane w formacie podstawowej gry. Oferty są zapisywane i odblokowywane przy awansie. Ponowne losowanie bieżących ofert zachowuje przyszłe.
+Rezerwuje przyszłe oferty i wysyła podgląd, jeśli menu tego samego osadnika jest nadal otwarte, a klient zgłosił kanał. Dane zawierają 0 dla pustej listy lub 1 i oferty zapisane w formacie podstawowej gry. Oferty są zapisywane i odblokowywane przy awansie. Ponowne losowanie obejmuje również zarezerwowane oferty.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

@@ -1274,7 +1274,7 @@ Resultat: `bytes`. Suffikset som en NBT-tekstkomponent, eller en tom tekstkompon
 
 ## player_merchant_preview
 
-Reserverer framtidige tilbud og sender en forhåndsvisning hvis menyen til samme landsbyboer fortsatt er åpen og klienten har meldt inn kanalen. Nyttelasten er 0 hvis listen er tom, ellers 1 etterfulgt av tilbudene i vanilla-format. Tilbudene lagres og blir tilgjengelige ved nivåopprykk. Nullstilling av dagens tilbud beholder de framtidige.
+Reserverer framtidige tilbud og sender en forhåndsvisning hvis menyen til samme landsbyboer fortsatt er åpen og klienten har meldt inn kanalen. Nyttelasten er 0 hvis listen er tom, ellers 1 etterfulgt av tilbudene i vanilla-format. Tilbudene lagres og blir tilgjengelige ved nivåopprykk. Nullstilling av tilbudene trekker også de reserverte tilbudene på nytt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

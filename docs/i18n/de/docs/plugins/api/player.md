@@ -1274,7 +1274,7 @@ Ergebnis: `bytes`. Das Suffix als NBT-Textkomponente oder eine leere Textkompone
 
 ## player_merchant_preview
 
-Reserviert spätere Handelsangebote und sendet eine Vorschau, solange das Menü desselben Dorfbewohners offen ist und der Client den Kanal angemeldet hat. Die Nutzlast beginnt mit 0 bei einer leeren Liste oder mit 1 gefolgt von der Vanilla-Kodierung der Angebote. Die Angebote bleiben gespeichert und werden beim Stufenaufstieg verfügbar. Ein Zurücksetzen der aktuellen Angebote ändert die Vorschau nicht.
+Reserviert spätere Handelsangebote und sendet eine Vorschau, solange das Menü desselben Dorfbewohners offen ist und der Client den Kanal angemeldet hat. Die Nutzlast beginnt mit 0 bei einer leeren Liste oder mit 1 gefolgt von der Vanilla-Kodierung der Angebote. Die Angebote bleiben gespeichert und werden beim Stufenaufstieg verfügbar. Beim Zurücksetzen werden auch die reservierten Angebote neu ausgewählt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

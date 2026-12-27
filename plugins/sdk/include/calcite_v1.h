@@ -4344,9 +4344,9 @@ CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_str
 /* Reserves a villager's future trade batches and sends a preview to the player after the callback
  * if the same merchant is still open and the client announced the channel. The payload is a byte,
  * 0 if empty or 1 followed by the vanilla MerchantOffers stream encoding. The reserved batches are
- * saved with the villager and become its real offers on level-up. Resetting current trades leaves
- * the future batches intact. Returns not_found for no merchant or unregistered channel,
- * bad_argument for a wandering trader, and denied for a channel the plugin cannot use. (ID 434)
+ * saved with the villager and become its real offers on level-up. Resetting trades also redraws
+ * the reserved batches. Returns not_found for no merchant or unregistered channel, bad_argument
+ * for a wandering trader, and denied for a channel the plugin cannot use. (ID 434)
  */
 CALCITE_V1_IMPORT("player_merchant_preview") int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
 
