@@ -37,6 +37,7 @@ export const STORE_SV: StoreDict = {
 		browseAll: 'Visa alla',
 	},
 	card: { downloads: 'Nedladdningar', updated: 'Uppdaterad {when}', save: 'Spara', saved: 'Sparad', unsave: 'Ta bort från sparade', saveNamed: 'Spara {name}', more: '+{n} till', less: 'Visa färre' },
+	translation: { start: 'Översätt till svenska', rest: 'Översätt resten', loading: 'Förbereder språket: {n}', done: 'Översatt av webbläsaren', original: 'Visa originalet', again: 'Visa översättningen', failed: 'Texterna kunde inte översättas.' },
 	clients: { vanilla: 'Vanilla-klient' },
 	port: { tag: 'Porterad modd', unofficial: 'Inofficiell', confirmed: 'Bekräftat officiell' },
 	byline: 'Pluginer och porterade moddar från {name}.',

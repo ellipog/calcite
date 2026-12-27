@@ -14,6 +14,7 @@ import { CAPABILITIES, listedCapabilities, loadedBadges, mcVersions, runsOn, typ
 import { date, downloadCount, size } from '@/lib/store/format';
 import { hostOf, httpsUrl } from '@/lib/store/safe';
 import { tagsOf } from '@/lib/store/search';
+import { pageSources, translateProject } from '@/lib/store/translation';
 import { Emblem, Picture } from './art';
 import { Avatar } from './avatar';
 import { useStore } from './context';
@@ -23,6 +24,7 @@ import { Icon } from './icons';
 import { AllTags, SaveButton, Select, StatusText } from './parts';
 import { TrailerButton } from './player';
 import { browseUrl, useSaved } from './prefs';
+import { TranslationBar, useTranslated } from './translated';
 import { arrivedFrom, countView } from '@/lib/store/visits';
 
 /** An outside link from publisher text: https only, else just the text. */
@@ -274,8 +276,10 @@ function Capabilities({ entry }: { entry: Entry }) {
 	);
 }
 
-export function ProjectPage({ project, publisher, description }: { project: Project; publisher: Publisher | null; description: ReactNode }) {
-	const { d, intl, href } = useStore();
+export function ProjectPage({ project: written, publisher, description }: { project: Project; publisher: Publisher | null; description: ReactNode }) {
+	const { d, locale, intl, href } = useStore();
+	const sources = pageSources(written, locale);
+	const project = useTranslated(written, sources, translateProject);
 	const router = useRouter();
 	const [saved, toggleSaved] = useSaved();
 	const [version, setVersion] = useState(project.releases[0].version);
@@ -307,6 +311,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 				>
 					<Icon name="back" /> {d.tabs.plugins}
 				</Link>{' '}
+				<TranslationBar sources={sources} />{' '}
 				<SaveButton project={project} saved={saved.has(project.id)} onToggle={() => toggleSaved(project.id)} text />
 			</div>{' '}
 			<header className="identity">

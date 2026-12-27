@@ -12,6 +12,7 @@ import { STUDIO, type Tab } from '@/lib/store/config';
 import { CREATORS, creatorPath, displayName, type Creator, type Publisher } from '@/lib/store/creators';
 import { downloadCount } from '@/lib/store/format';
 import { hostOf } from '@/lib/store/safe';
+import { summarySources, translateSummaries } from '@/lib/store/translation';
 import { Emblem } from './art';
 import { Avatar } from './avatar';
 import { Card } from './card';
@@ -20,6 +21,7 @@ import { CreatorName } from './creator-name';
 import { DetailLink } from './detail-link';
 import { Icon } from './icons';
 import { useSaved } from './prefs';
+import { TranslationBar, useTranslated } from './translated';
 import { Gate } from './workspace';
 
 function Out({ href, children }: { href: string; children: React.ReactNode }) {
@@ -65,8 +67,10 @@ export function CreatorList({ creators }: { creators: (Creator & { publisher: Pu
 
 type Kind = 'all' | Tab;
 
-export function CreatorPage({ publisher, projects }: { publisher: Publisher; projects: Project[] }) {
+export function CreatorPage({ publisher, projects: written }: { publisher: Publisher; projects: Project[] }) {
 	const { d, intl, href } = useStore();
+	const sources = summarySources(written);
+	const projects = useTranslated(written, sources, translateSummaries);
 	const [saved, toggleSaved] = useSaved();
 	const [kind, setKind] = useState<Kind>('all');
 	const { account, login, profile } = publisher;
@@ -111,6 +115,7 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 				<Link className="back" href={href(CREATORS)}>
 					<Icon name="back" /> {d.creators.title}
 				</Link>{' '}
+				<TranslationBar sources={sources} />{' '}
 			</div>
 			<header className="creator-header">
 				<Avatar account={account} />

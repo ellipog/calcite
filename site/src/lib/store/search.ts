@@ -69,7 +69,7 @@ export function relevance(p: Project, query: string, words: (p: Project) => stri
 		[names, 8],
 		[people.map(normalize), 6],
 		[words(p).map(normalize), 5],
-		[[normalize(p.listing.directory.summary)], 2],
+		[[p.listing.directory.summary, p.listing.original ?? ''].map(normalize), 2],
 	];
 	const terms = query.split(' ');
 	let score = names.some((n) => n.startsWith(query)) ? 20 : 0;

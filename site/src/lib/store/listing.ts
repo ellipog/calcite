@@ -95,6 +95,10 @@ export interface Listing {
 	/** The plugin's own license as an SPDX expression. A port's is in its port table. */
 	license?: string;
 	description?: string;
+	/** The languages of the texts above that aren't in the reader's. */
+	from?: Partial<Record<'summary' | 'description', Source>>;
+	/** The summary as its creator wrote it, where the page shows a translation the browser made. */
+	original?: string;
 	commands?: string[];
 	trailer?: string;
 }
@@ -248,19 +252,52 @@ export function eventOf(v: unknown): StoreEvent | null {
 	};
 }
 
+/** The languages a creator's text is taken to be in when they haven't said, as far as its script tells. */
+export type Source = 'en' | 'zh' | 'ja';
+
+/** The language of a text: Chinese or Japanese when it has more of their characters than words in
+ *  other scripts, so an English text that names one of them stays English. */
+export function sourceOf(text: string): Source {
+	const characters = text.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+	const words = text.match(/[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]+/gu)?.length ?? 0;
+	if (characters <= words) return 'en';
+	return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text) ? 'ja' : 'zh';
+}
+
+/** A creator's text, and the language it's in when that isn't the reader's. */
+export interface Written {
+	text: string;
+	from?: Source;
+}
+
+/** A field for a reader of `locale`: its translation, else the default when that's in their
+ *  language, else the creator's English one, else the default. */
+export function localized(l: ApiListing, field: 'name' | 'summary', locale: Locale): Written;
+export function localized(l: ApiListing, field: 'description', locale: Locale): Written | null;
+export function localized(l: ApiListing, field: 'name' | 'summary' | 'description', locale: Locale): Written | null {
+	const own = l.translations?.[locale]?.[field];
+	if (own) return { text: own };
+	const given = field === 'description' ? l.description : l.entry[field];
+	if (given && sourceOf(given) === locale) return { text: given };
+	const en = l.translations?.en?.[field];
+	if (en) return { text: en, from: 'en' };
+	return given === null ? null : { text: given, from: sourceOf(given) };
+}
+
 const linkOf = (v: unknown) => httpsUrl(text(v)) ?? undefined;
 
 /** What a project's page shows from its newest release. */
 export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 	const e = l.entry;
-	const translation = l.translations?.[locale];
-	const description = translation?.description ?? l.description;
+	const summary = localized(l, 'summary', locale);
+	const description = localized(l, 'description', locale);
+	const from = { ...(summary.from ? { summary: summary.from } : {}), ...(description?.from ? { description: description.from } : {}) };
 	const links = isObject(e.links) ? e.links : {};
 	const tags = Array.isArray(e.tags) ? e.tags.filter((t): t is string => typeof t === 'string') : [];
 	return {
 		id: l.id,
 		directory: {
-			summary: translation?.summary ?? e.summary,
+			summary: summary.text,
 			category: CATEGORIES.some((c) => c.id === e.category) ? e.category : 'other',
 			...(tags.length ? { tags } : {}),
 			...(linkOf(links.homepage) ? { homepage: linkOf(links.homepage) } : {}),
@@ -272,7 +309,8 @@ export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 		gallery: l.gallery,
 		...(l.video ? { video: l.video } : {}),
 		...(e.license ? { license: e.license } : {}),
-		...(description ? { description } : {}),
+		...(description?.text ? { description: description.text } : {}),
+		...(from.summary || from.description ? { from } : {}),
 		...(l.commands.length ? { commands: l.commands } : {}),
 		...(l.trailer ? { trailer: l.trailer } : {}),
 	};

@@ -12,6 +12,7 @@ import { BADGES, mcVersions, TARGETS } from '@/lib/store/directory';
 import { tagLabel } from '@/lib/store/format';
 import type { Shelf, StoreEvent } from '@/lib/store/listing';
 import { FACETS, matches, rank, SORTS, tagsOf, withEvent, type FacetKey, type Filters, type Sort } from '@/lib/store/search';
+import { summarySources, translateSummaries } from '@/lib/store/translation';
 import { Card } from './card';
 import { useStore } from './context';
 import { EventBanner } from './event';
@@ -19,6 +20,7 @@ import { Featured } from './featured';
 import { GridIcon, Icon, ListIcon } from './icons';
 import { Select } from './parts';
 import { LAYOUTS, onBrowseAll, rememberBrowse, useLayout, useSaved } from './prefs';
+import { TranslationBar, useTranslated } from './translated';
 import { Gate } from './workspace';
 
 type Chosen = Partial<Record<FacetKey, string>>;
@@ -54,8 +56,10 @@ function Facet({ label, options, value, onPick }: { label: string; options: Opti
 }
 
 /** `tab` is `ports` at the address that opens with the filter on mod ports. */
-export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; projects: Project[]; shelves: Shelf[]; event: StoreEvent | null }) {
+export function Shop({ tab, projects: written, shelves, event }: { tab: Tab; projects: Project[]; shelves: Shelf[]; event: StoreEvent | null }) {
 	const { d, href, locale, categories } = useStore();
+	const sources = summarySources(written);
+	const listed = useTranslated(written, sources, translateSummaries);
 	const projects = useMemo(() => (event ? withEvent(listed, event.entries, event.title[locale] ?? event.title.en) : listed), [listed, event, locale]);
 	const [query, setQuery] = useState('');
 	const [sort, setSort] = useState<Sort>('auto');
@@ -239,6 +243,7 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 				<output aria-live="polite">{searching ? fill(list.length === 1 ? d.search.one : d.search.many, { n: list.length }) : ''}</output>{' '}
 				<kbd aria-hidden="true">/</kbd>
 			</label>{' '}
+			<TranslationBar sources={sources} />{' '}
 			{front && banner && <EventBanner event={banner} entries={entered} onTag={onTag} />}{' '}
 			{front && banner?.placement !== 'feature' && (
 				<Featured label={ports ? d.featured.ports : d.featured.plugins} shelves={shelves} projects={typed} />

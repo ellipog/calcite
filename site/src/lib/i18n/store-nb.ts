@@ -37,6 +37,7 @@ export const STORE_NB: StoreDict = {
 		browseAll: 'Vis alle',
 	},
 	card: { downloads: 'Nedlastinger', updated: 'Oppdatert {when}', save: 'Lagre', saved: 'Lagret', unsave: 'Fjern fra lagrede', saveNamed: 'Lagre {name}', more: '+{n} til', less: 'Vis færre' },
+	translation: { start: 'Oversett til norsk', rest: 'Oversett resten', loading: 'Gjør språket klart: {n}', done: 'Oversatt av nettleseren', original: 'Vis originalen', again: 'Vis oversettelsen', failed: 'Tekstene kunne ikke oversettes.' },
 	clients: { vanilla: 'Vanilla-klient' },
 	port: { tag: 'Portert mod', unofficial: 'Uoffisiell', confirmed: 'Bekreftet offisiell' },
 	byline: 'Plugins og porterte mods fra {name}.',

@@ -14,8 +14,9 @@ import { CREATORS, creatorPath, creatorsOf, displayName, isAccount, sameAccount 
 import { StoreCatalogueData } from './context';
 import { CreatorList, CreatorPage } from './creators';
 import { ProjectPage } from './project';
-import { Rich } from './rich';
+import { Rich, richBlocks } from './rich';
 import { Shop } from './shop';
+import { Description } from './translated';
 
 type LocaleParams = { params: Promise<{ locale: string }> };
 type ProjectParams = { params: Promise<{ locale: string; id: string }> };
@@ -59,9 +60,10 @@ export async function projectPage({ params }: ProjectParams) {
 	if (!p) notFound();
 	const [publisher, { projects }] = await Promise.all([findPublisher(p.listing.publisher).catch(() => null), catalogue(undefined, locale)]);
 	const names = Object.fromEntries(projects.map(({ id, name }) => [id, name]));
+	const { description, from } = p.listing;
 	return (
 		<StoreCatalogueData names={names}>
-			<ProjectPage project={p} publisher={publisher} description={p.listing.description ? <Rich markdown={p.listing.description} /> : null} />
+			<ProjectPage project={p} publisher={publisher} description={description ? from?.description ? <Description list={richBlocks(description)} from={from.description} name={p.name} /> : <Rich markdown={description} /> : null} />
 		</StoreCatalogueData>
 	);
 }
