@@ -5,7 +5,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useLocale } from '@/components/locale-provider';
 import { cn } from '@/lib/cn';
 import { HTML_LANG, LOCALE_COOKIE, LOCALE_LABELS, localePath, LOCALES, preferredLocale, stripLocale, type Locale } from '@/lib/i18n/config';
-import { STORE_BASE } from '@/lib/store/config';
+import { LANGUAGE_PICKED } from '@/lib/store/config';
 
 const OpenPicker = createContext<() => void>(() => {});
 
@@ -128,8 +128,8 @@ function useSwitchLocale() {
 		if (next === locale) return;
 		const { path } = stripLocale(pathname);
 		router.push(localePath(next, path) + window.location.search + window.location.hash);
-		// The browser can translate the creators' texts there, but may need a click such as this one first.
-		if (path === STORE_BASE || path.startsWith(`${STORE_BASE}/`)) void import('@/lib/store/translation').then((t) => t.pick(next)).catch(() => {});
+		// The store's pages use this click to get the browser's translator ready.
+		window.dispatchEvent(new CustomEvent<Locale>(LANGUAGE_PICKED, { detail: next }));
 	};
 }
 

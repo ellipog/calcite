@@ -11,14 +11,38 @@ import { foreign } from './listing';
 /** Translates a text, or gives it back as it is when the browser can't from that language yet. */
 export type Translate = (text: string, from: Locale) => Promise<string>;
 
-// What a translator would get wrong or break: values in braces or angle brackets, addresses,
-// commands, and names that are also words.
-const KEPT = String.raw`\{[^{}]*\}|<[^<>\s]+>|https?:\/\/[\x21-\x7e]+|(?<![\p{Script=Latin}\p{N}_\/.:>}-])\/{1,2}[a-z][\w:-]*|\b(?:Calcite|Calx|Bedrock|Geyser|Floodgate|Paper|Spigot|Bukkit|Fabric|Forge|Velocity|Discord|Vault)\b`;
+// Text readers may copy verbatim. In summaries and notes backticks are plain characters.
+const KEPT = [
+	/`[^`\n]+`/.source,
+	String.raw`\{[^{}]*\}|<[^<>\n]+>|https?:\/\/[\x21-\x7e]+|%[\w.:<>-]+%`,
+	// Files, permissions, IDs and versions, including plugins/homes/config.toml and minecraft:oak_log.
+	String.raw`(?<![\w./%-])\/?(?:[\w-]+\/)*[\w-]+(?:[.:](?:[\w*-]+|<[^<>\s]+>))+(?:\/[\w-]+)*`,
+	String.raw`\b(?:plugins(?:-data)?|config|assets|data|build)(?:\/[\w.-]+)+`,
+	// Settings, command flags and player selectors.
+	String.raw`(?<![\w-])[A-Za-z\d-]+(?:_[A-Za-z\d-]+)+|--[A-Za-z][\w-]*|@[\w-]+`,
+	// Names that are also words.
+	String.raw`\b(?:Calcite|Calx|Bedrock|Geyser|Floodgate|Paper|Spigot|Bukkit|Fabric|Forge|Velocity|Discord|Vault)\b`,
+].join('|');
 const literal = (s: string) => s.replace(/[\\^$.*+?()[\]{}|]/g, String.raw`\$&`);
 
-/** Matches what stays as written in the texts of the plugin called `name`. */
-function kept(name: string): RegExp {
-	return new RegExp(name ? `${KEPT}|(?<![\\p{Script=Latin}\\p{N}])${literal(name)}(?![\\p{Script=Latin}\\p{N}])` : KEPT, 'gu');
+/** Commands can have several words, including ordinary words like "in" in /nowhere in.
+ *  Prefer the literal subcommands in the listing. Older releases and commands beyond the
+ *  listing's limit can be missing, so keep uncertain arguments up to punctuation or prose. */
+function commandPattern(commands: string[]): string {
+	const usages = commands.flatMap((usage) => usage.split(/\s+\|\s+/));
+	const prefixes = usages.flatMap((usage) => usage.match(/^\/{1,2}[\w:-]+(?:[ \t]+[\w-]+)+/)?.[0] ?? []);
+	const known = [...new Set(prefixes)].sort((a, b) => b.length - a.length).map(literal);
+	const command = String.raw`\/{1,2}[A-Za-z][\w-]*(?::[\w-]+)?`;
+	const prose = String.raw`(?:and|or|on|in|to|for|from|with|without|after|before|then|now|when|is|are|the|a|an|can|could|will|was|were|do|does)\b`;
+	const arg = String.raw`(?:<[^<>\n]+>|\[[^\]\n]+\]|(?!${prose})[\w-]+)`;
+	return String.raw`(?<![\p{Script=Latin}\p{N}_/.:>}-])(?:${[...known, command].join('|')})(?![\w-]|\.[\w<])(?:[ \t]+${arg})*`;
+}
+
+/** The full plugin name goes before names like Bedrock that may be part of it. */
+function kept(names: string | string[], commands: string[]): RegExp {
+	const labels = [...new Set((typeof names === 'string' ? [names] : names).filter(Boolean))].sort((a, b) => b.length - a.length).map(literal);
+	const plugin = labels.length ? String.raw`(?<![\p{Script=Latin}\p{N}_])(?:${labels.join('|')})(?![\p{Script=Latin}\p{N}_]|[.:]\w)|` : '';
+	return new RegExp(`${plugin}${commandPattern(commands)}|${KEPT}`, 'gu');
 }
 
 const LETTER = /\p{L}/u;
@@ -96,8 +120,8 @@ async function line(list: Inline[], from: Locale, keep: RegExp, translate: Trans
 }
 
 /** A description's blocks translated. Code blocks stay as they are. */
-export async function translateBlocks(blocks: Block[], from: Locale, name: string, translate: Translate): Promise<Block[]> {
-	const keep = kept(name);
+export async function translateBlocks(blocks: Block[], from: Locale, names: string | string[], translate: Translate, commands: string[] = []): Promise<Block[]> {
+	const keep = kept(names, commands);
 	const text = (c: Inline[]) => line(c, from, keep, translate);
 	const all = (list: Block[]): Promise<Block[]> =>
 		Promise.all(
@@ -122,30 +146,42 @@ export async function translateBlocks(blocks: Block[], from: Locale, name: strin
 }
 
 /** A plain text translated a line at a time. */
-export async function translateText(text: string, from: Locale, name: string, translate: Translate): Promise<string> {
-	const keep = kept(name);
+export async function translateText(text: string, from: Locale, names: string | string[], translate: Translate, commands: string[] = []): Promise<string> {
+	const keep = kept(names, commands);
 	const flat = (c: Inline[]): string => c.map((i) => ('v' in i ? i.v : flat(i.c))).join('');
 	return (await Promise.all(text.split('\n').map(async (v) => flat(await line([{ t: 'text', v }], from, keep, translate))))).join('\n');
 }
 
 /** The project with its summary translated, when that isn't in the reader's language. */
-export async function translateSummary(p: Project, translate: Translate): Promise<Project> {
+export async function translateSummary(p: Project, translate: Translate, names: string[] = [p.name]): Promise<Project> {
 	const from = p.listing.from?.summary;
 	if (!from) return p;
 	const original = p.listing.directory.summary;
-	const summary = await translateText(original, from, p.name, translate);
+	const summary = await translateText(original, from, names.filter((name) => original.includes(name)), translate, p.listing.commands);
 	return { ...p, listing: { ...p.listing, original, directory: { ...p.listing.directory, summary } } };
 }
 
-export const translateSummaries = (projects: Project[], _: Locale, translate: Translate): Promise<Project[]> => Promise.all(projects.map((p) => translateSummary(p, translate)));
+export function translateSummaries(projects: Project[], _: Locale, translate: Translate): Promise<Project[]> {
+	const names = projects.map((p) => p.name);
+	return Promise.all(projects.map((p) => translateSummary(p, translate, names)));
+}
 
-/** The project with its summary and its releases' notes translated for a reader of `locale`. */
-export async function translateProject(p: Project, locale: Locale, translate: Translate): Promise<Project> {
+/** The server parses a description that needs translating, so the browser only handles its text. */
+export type ProjectText = Project & { blocks?: Block[] };
+
+/** Show the summary, description and notes together, once every part is ready. */
+export async function translateProject(p: ProjectText, locale: Locale, translate: Translate, catalogue: Record<string, string> = {}): Promise<ProjectText> {
+	// Plugins often name one another in setup instructions. Only build patterns for names on this page.
+	const text = [p.listing.description, p.listing.directory.summary, ...p.releases.map((r) => r.notes)].join('\n');
+	const names = [p.name, ...Object.values(catalogue).filter((name) => text.includes(name))];
 	const releases = p.releases.map(async (r) => {
 		const from = r.notes && foreign(r.notes, locale);
-		return r.notes && from ? { ...r, notes: await translateText(r.notes, from, p.name, translate) } : r;
+		return r.notes && from ? { ...r, notes: await translateText(r.notes, from, names, translate, p.listing.commands) } : r;
 	});
-	return { ...(await translateSummary(p, translate)), releases: await Promise.all(releases) };
+	const from = p.listing.from?.description;
+	const description = p.blocks && from ? translateBlocks(p.blocks, from, names, translate, p.listing.commands) : p.blocks;
+	const [project, blocks, notes] = await Promise.all([translateSummary(p, translate, names), description, Promise.all(releases)]);
+	return { ...project, ...(blocks && { blocks }), releases: notes };
 }
 
 /** The languages other than the reader's that a list's summaries are in. */
@@ -166,7 +202,7 @@ interface Pair {
 }
 interface TranslatorApi {
 	availability(pair: Pair): Promise<'unavailable' | 'downloadable' | 'downloading' | 'available'>;
-	create(options: Pair & { monitor?: (m: EventTarget) => void }): Promise<Translator>;
+	create(options: Pair & { monitor?: (m: EventTarget) => void; signal?: AbortSignal }): Promise<Translator>;
 }
 
 /** What the browser can do from one language to the reader's. */
@@ -225,25 +261,39 @@ export function look(from: Locale, to: Locale): Promise<void> {
  *  it. Call it from a click, as one click is good for one language. */
 export const start = (from: Locale, to: Locale): Promise<void> => make(from, to, true);
 
+/** How long a download may stand still, in milliseconds. Chrome waits forever when the network goes. */
+const STALLED = 30_000;
+
 async function make(from: Locale, to: Locale, clicked: boolean): Promise<void> {
 	const key = keyOf(from, to);
-	const translator = api();
+	const browser = api();
 	const now = states.get(key);
-	if (!translator || now?.is === 'ready' || now?.is === 'loading') return;
-	set(key, { is: 'loading', done: 0 });
-	try {
-		const made = await translator.create({
-			...pairOf(from, to),
-			monitor: (m) =>
-				m.addEventListener('downloadprogress', (e) => {
-					if (states.get(key)?.is === 'loading') set(key, { is: 'loading', done: (e as ProgressEvent).loaded });
-				}),
+	if (!browser || now?.is === 'ready' || now?.is === 'loading') return;
+	if (clicked) set(key, { is: 'loading', done: 0 });
+	const stop = new AbortController();
+	const stopped = new Promise<never>((_, no) => stop.signal.addEventListener('abort', () => no(stop.signal.reason)));
+	const wait = () => setTimeout(() => stop.abort(), STALLED);
+	let stalled = wait();
+	const monitor = (m: EventTarget) =>
+		m.addEventListener('downloadprogress', (e) => {
+			const state = states.get(key);
+			const done = (e as ProgressEvent).loaded;
+			if (stop.signal.aborted || state?.is !== 'loading' || done <= state.done) return;
+			clearTimeout(stalled);
+			stalled = wait();
+			set(key, { is: 'loading', done });
 		});
+	try {
+		const made = await Promise.race([browser.create({ ...pairOf(from, to), monitor, signal: stop.signal }), stopped]);
+		// The first text takes a second or more, so it isn't one a reader waits for.
+		await Promise.race([made.translate('Hi'), stopped]);
 		translators.set(key, made);
 		set(key, { is: 'ready' });
 	} catch {
 		// Without a click behind it nobody asked for this, so the button is there and no error is.
 		set(key, clicked ? { is: 'ask', failed: true } : { is: 'ask' });
+	} finally {
+		clearTimeout(stalled);
 	}
 }
 
@@ -265,9 +315,10 @@ export const translateTo =
 		const id = `${key}\n${text}`;
 		const known = answers.get(id);
 		if (known) return known;
-		const answer = translator.translate(text).catch(() => {
+		const answer = translator.translate(text).catch((error) => {
+			// The page keeps its originals and offers a retry. Never cache a failed answer.
 			answers.delete(id);
-			return text;
+			throw error;
 		});
 		answers.set(id, answer);
 		return answer;

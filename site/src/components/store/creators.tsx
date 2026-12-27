@@ -21,7 +21,7 @@ import { CreatorName } from './creator-name';
 import { DetailLink } from './detail-link';
 import { Icon } from './icons';
 import { useSaved } from './prefs';
-import { TranslationBar, useTranslated } from './translated';
+import { useTranslated } from './translated';
 import { Gate } from './workspace';
 
 function Out({ href, children }: { href: string; children: React.ReactNode }) {
@@ -70,7 +70,7 @@ type Kind = 'all' | Tab;
 export function CreatorPage({ publisher, projects: written }: { publisher: Publisher; projects: Project[] }) {
 	const { d, intl, href } = useStore();
 	const sources = summarySources(written);
-	const projects = useTranslated(written, sources, translateSummaries);
+	const [projects, translation] = useTranslated(written, sources, translateSummaries);
 	const [saved, toggleSaved] = useSaved();
 	const [kind, setKind] = useState<Kind>('all');
 	const { account, login, profile } = publisher;
@@ -115,7 +115,7 @@ export function CreatorPage({ publisher, projects: written }: { publisher: Publi
 				<Link className="back" href={href(CREATORS)}>
 					<Icon name="back" /> {d.creators.title}
 				</Link>{' '}
-				<TranslationBar sources={sources} />{' '}
+				{translation}{' '}
 			</div>
 			<header className="creator-header">
 				<Avatar account={account} />

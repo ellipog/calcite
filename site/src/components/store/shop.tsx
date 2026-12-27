@@ -20,7 +20,7 @@ import { Featured } from './featured';
 import { GridIcon, Icon, ListIcon } from './icons';
 import { Select } from './parts';
 import { LAYOUTS, onBrowseAll, rememberBrowse, useLayout, useSaved } from './prefs';
-import { TranslationBar, useTranslated } from './translated';
+import { useTranslated } from './translated';
 import { Gate } from './workspace';
 
 type Chosen = Partial<Record<FacetKey, string>>;
@@ -59,7 +59,7 @@ function Facet({ label, options, value, onPick }: { label: string; options: Opti
 export function Shop({ tab, projects: written, shelves, event }: { tab: Tab; projects: Project[]; shelves: Shelf[]; event: StoreEvent | null }) {
 	const { d, href, locale, categories } = useStore();
 	const sources = summarySources(written);
-	const listed = useTranslated(written, sources, translateSummaries);
+	const [listed, translation] = useTranslated(written, sources, translateSummaries);
 	const projects = useMemo(() => (event ? withEvent(listed, event.entries, event.title[locale] ?? event.title.en) : listed), [listed, event, locale]);
 	const [query, setQuery] = useState('');
 	const [sort, setSort] = useState<Sort>('auto');
@@ -243,7 +243,7 @@ export function Shop({ tab, projects: written, shelves, event }: { tab: Tab; pro
 				<output aria-live="polite">{searching ? fill(list.length === 1 ? d.search.one : d.search.many, { n: list.length }) : ''}</output>{' '}
 				<kbd aria-hidden="true">/</kbd>
 			</label>{' '}
-			<TranslationBar sources={sources} />{' '}
+			{translation}{' '}
 			{front && banner && <EventBanner event={banner} entries={entered} onTag={onTag} />}{' '}
 			{front && banner?.placement !== 'feature' && (
 				<Featured label={ports ? d.featured.ports : d.featured.plugins} shelves={shelves} projects={typed} />

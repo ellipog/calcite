@@ -37,7 +37,7 @@ export const STORE_PT: StoreDict = {
 		browseAll: 'Ver tudo',
 	},
 	card: { downloads: 'Downloads', updated: 'Atualizado {when}', save: 'Salvar', saved: 'Salvo', unsave: 'Remover dos salvos', saveNamed: 'Salvar {name}', more: '+{n} mais', less: 'Menos' },
-	translation: { start: 'Traduzir para o português', rest: 'Traduzir o restante', loading: 'Preparando o idioma: {n}', done: 'Traduzido pelo navegador', original: 'Ver o original', again: 'Ver a tradução', failed: 'Não foi possível traduzir os textos.' },
+	translation: { start: 'Traduzir para o português', rest: 'Traduzir o restante', loading: 'Preparando o idioma: {n}', translating: 'Traduzindo…', done: 'Traduzido pelo navegador', original: 'Ver o original', again: 'Ver a tradução', failed: 'Não foi possível traduzir os textos.' },
 	clients: { vanilla: 'Cliente vanilla' },
 	port: { tag: 'Port de mod', unofficial: 'Não oficial', confirmed: 'Oficial confirmado' },
 	byline: 'Plugins e ports de mods de {name}.',

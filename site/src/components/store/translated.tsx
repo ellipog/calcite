@@ -3,14 +3,13 @@
 // Creators' texts in the reader's language, where their browser can translate them
 // (lib/store/translation.ts), and the line that says so and gives the originals back.
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import type { Locale } from '@/lib/i18n/config';
 import { fill } from '@/lib/i18n/store-en';
-import type { Block } from '@/lib/markdown';
-import { look, start, stateOf, subscribe, translateBlocks, translateTo, version, type State, type Translate } from '@/lib/store/translation';
+import { LANGUAGE_PICKED } from '@/lib/store/config';
+import { look, pick, start, stateOf, subscribe, translateTo, version, type State, type Translate } from '@/lib/store/translation';
 import { useStore } from './context';
 import { useOriginals } from './prefs';
-import { RichBlocks } from './rich';
 
 const first = () => 0;
 
@@ -25,67 +24,109 @@ function useStates(sources: Locale[]): (State | undefined)[] {
 	return sources.map((from) => (changes ? stateOf(from, locale) : undefined));
 }
 
-/** `value` once `work` has translated it, and as written until then or when the reader wants that. */
-export function useTranslated<T>(value: T, sources: Locale[], work: (value: T, locale: Locale, translate: Translate) => Promise<T>): T {
-	const { locale } = useStore();
+type Result<T> = { of: T; locale: Locale; ready: string } & ({ failed: false; value: T } | { failed: true });
+
+/** The text and its status change in the same render. A ready translator can still take several
+ *  seconds to finish a page, or fail partway through it. */
+export function useTranslated<T>(value: T, sources: Locale[], work: (value: T, locale: Locale, translate: Translate, names: Record<string, string>) => Promise<T>) {
+	const { locale, names } = useStore();
 	const [originals] = useOriginals();
 	const states = useStates(sources);
 	const ready = originals ? '' : sources.filter((_, i) => states[i]?.is === 'ready').join();
-	const [done, setDone] = useState<{ of: T; to: T } | null>(null);
+	const [done, setDone] = useState<Result<T> | null>(null);
+	const [attempt, retry] = useState(0);
 	useEffect(() => {
 		if (!ready) return;
 		let live = true;
-		void work(value, locale, translateTo(locale)).then((to) => live && setDone({ of: value, to }));
+		const page = { of: value, locale, ready };
+		void work(value, locale, translateTo(locale), names).then(
+			(value) => live && setDone({ ...page, failed: false, value }),
+			() => live && setDone({ ...page, failed: true }),
+		);
 		return () => {
 			live = false;
 		};
-	}, [ready, value, locale, work]);
-	return ready && done?.of === value ? done.to : value;
+	}, [ready, value, locale, work, attempt, names]);
+	const result = ready && done?.of === value && done.locale === locale ? done : null;
+	const working = !!ready && result?.ready !== ready;
+	const again = () => {
+		setDone(null);
+		retry((n) => n + 1);
+	};
+	const bar = <TranslationBar sources={sources} states={states} working={working} retry={result?.failed && !working ? again : undefined} />;
+	return [result && !result.failed ? result.value : value, bar] as const;
 }
 
-/** A description that isn't in the reader's language. */
-export function Description({ list, from, name }: { list: Block[]; from: Locale; name: string }) {
-	const work = useCallback((blocks: Block[], _: Locale, translate: Translate) => translateBlocks(blocks, from, name, translate), [from, name]);
-	return <RichBlocks list={useTranslated(list, [from], work)} />;
+/** The way back to the originals beside another button. When it goes, the button that takes its place
+ *  takes the keyboard's focus too. */
+function Second({ children, onClick, next }: { children: string; onClick: () => void; next: RefObject<HTMLButtonElement | null> }) {
+	const button = useRef<HTMLButtonElement>(null);
+	useLayoutEffect(() => {
+		const own = button.current;
+		const first = next.current;
+		return () => {
+			if (document.activeElement === own) first?.focus();
+		};
+	}, [next]);
+	return (
+		<button type="button" className="link" ref={button} onClick={onClick}>
+			{children}
+		</button>
+	);
 }
 
 /** Says that the browser translated the page's texts, with a way back to the originals, or offers to
  *  when it has to download the language first. Nothing where it can't translate. */
-export function TranslationBar({ sources }: { sources: Locale[] }) {
+function TranslationBar({ sources, states, working, retry }: { sources: Locale[]; states: (State | undefined)[]; working: boolean; retry?: () => void }) {
 	const { d, locale, intl } = useStore();
 	const t = d.translation;
 	const [originals, setOriginals] = useOriginals();
-	const states = useStates(sources);
+	const main = useRef<HTMLButtonElement>(null);
+	useEffect(() => {
+		const picked = (e: Event) => {
+			if (!originals) void pick((e as CustomEvent<Locale>).detail);
+		};
+		window.addEventListener(LANGUAGE_PICKED, picked);
+		return () => window.removeEventListener(LANGUAGE_PICKED, picked);
+	}, [originals]);
 	const asks = sources.find((_, i) => states[i]?.is === 'ask');
-	const ask = states.find((s) => s?.is === 'ask');
+	const failed = !!retry || states.some((s) => s?.is === 'ask' && s.failed);
 	const loading = states.find((s) => s?.is === 'loading');
 	const ready = states.some((s) => s?.is === 'ready');
 	if (!asks && !loading && !ready) return null;
 	const toggle = () => setOriginals(!originals);
 	const again = originals ? t.again : t.original;
+	const offer = ready && !retry ? t.rest : t.start;
+	const progress = (done: number) => fill(t.loading, { n: new Intl.NumberFormat(intl, { style: 'percent' }).format(done) });
 	return (
 		<p className="translation">
-			<span role="status">{ask?.failed ? t.failed : ready && !originals && !loading ? t.done : ''}</span>{' '}
+			<span role="status">
+				{/* Read out at every quarter, where the button shows every percent. */}
+				{loading ? <span className="sr-only">{progress(Math.floor(loading.done * 4) / 4)}</span> : working ? t.translating : failed ? t.failed : ready && !originals ? t.done : ''}
+			</span>{' '}
 			{/* One button through every step, so it keeps the keyboard's focus. */}
 			<button
 				type="button"
 				className="link"
+				ref={main}
 				aria-disabled={loading ? true : undefined}
+				aria-label={loading ? offer : undefined}
 				onClick={() => {
 					if (loading) return;
+					if (retry) return retry();
 					if (!asks) return toggle();
 					setOriginals(false);
 					void start(asks, locale);
 				}}
 			>
-				{loading ? fill(t.loading, { n: new Intl.NumberFormat(intl, { style: 'percent' }).format(loading.done) }) : asks ? (ready ? t.rest : t.start) : again}
+				{loading ? progress(loading.done) : asks || retry ? offer : again}
 			</button>
-			{ready && (asks || loading) && (
+			{ready && !retry && (asks || loading) && (
 				<>
 					{' '}
-					<button type="button" className="link" onClick={toggle}>
+					<Second onClick={toggle} next={main}>
 						{again}
-					</button>
+					</Second>
 				</>
 			)}
 		</p>

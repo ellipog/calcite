@@ -92,7 +92,7 @@ export const STORE_DE: StoreDict = {
 		more: '+{n} weitere',
 		less: 'Weniger',
 	},
-	translation: { start: 'Ins Deutsche übersetzen', rest: 'Den Rest übersetzen', loading: 'Sprache wird vorbereitet: {n}', done: 'Vom Browser übersetzt', original: 'Original anzeigen', again: 'Übersetzung anzeigen', failed: 'Die Texte konnten nicht übersetzt werden.' },
+	translation: { start: 'Ins Deutsche übersetzen', rest: 'Den Rest übersetzen', loading: 'Sprache wird vorbereitet: {n}', translating: 'Wird übersetzt…', done: 'Vom Browser übersetzt', original: 'Original anzeigen', again: 'Übersetzung anzeigen', failed: 'Die Texte konnten nicht übersetzt werden.' },
 	clients: {
 		vanilla: 'Vanilla-Client',
 	},

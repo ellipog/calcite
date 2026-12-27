@@ -7,7 +7,7 @@ import { projectOf } from './catalogue';
 import { NEWEST } from './fixtures/listings';
 import { localized, sourceOf, type ApiListing } from './listing';
 import { rank } from './search';
-import { look, pageSources, pick, start, stateOf, subscribe, summarySources, translateBlocks, translateProject, translateSummary, translateText, translateTo, type Translate } from './translation';
+import { look, pageSources, pick, start, stateOf, subscribe, summarySources, translateBlocks, translateProject, translateSummaries, translateSummary, translateText, translateTo, type Translate } from './translation';
 
 /** Turns the words around, as another language's order can, and leaves the numbered marks whole. */
 const turned: Translate = async (text) => (/\{\/\d+\}/.test(text) ? text.replace(/[a-z]+/gi, (w) => w.toUpperCase()) : text.split(' ').reverse().join(' ').toUpperCase());
@@ -47,14 +47,58 @@ test('a reader gets their own language, then English, then the default, with the
 });
 
 test('names, commands, addresses and values stay as written in a translated text', async () => {
-	assert.equal(await translateText('Homes for Calcite and Bedrock: run /home set <name> or see https://example.com/a {n}', 'en', 'Homes', turned), '{n} https://example.com/a SEE OR <name> SET /home RUN Bedrock: AND Calcite FOR Homes');
+	assert.equal(await translateText('Homes for Calcite and Bedrock: run /home set <name> or see https://example.com/a {n}', 'en', 'Homes', turned), '{n} https://example.com/a SEE OR /home set <name> RUN Bedrock: AND Calcite FOR Homes');
+	assert.equal(await translateText('Ask at discord.gg/the_place today', 'en', '', turned), 'TODAY discord.gg/the_place AT ASK');
 	assert.equal(await translateText('Fly and/or reach', 'en', 'Homes', turned), 'REACH AND/OR FLY');
 	assert.equal(await translateText('one two\n\n1.2.3\nthree four', 'en', '', turned), 'TWO ONE\n\n1.2.3\nFOUR THREE');
+	assert.equal(await translateText('Run Bedrock Bridge from 0.1.3', 'en', 'Bedrock Bridge', turned), '0.1.3 FROM Bedrock Bridge RUN');
 	assert.equal(await translateText('Homestead beats Homes', 'en', 'Homes', turned), 'Homes BEATS HOMESTEAD');
 	// No spaces around them in Chinese and Japanese.
 	const marked: Translate = async (t) => t.replace(/[^\p{Script=Han}，。{}/\d]/gu, '?');
 	assert.equal(await translateText('安装Homes后输入/home回家，或//wand，详见https://example.com/a，然后重启。', 'zh', 'Homes', marked), '安装Homes后输入/home回家，或//wand，详见https://example.com/a，然后重启。');
+	assert.equal(await translateText('Set max_homes in plugins/homes/config.toml for homes.admin.set or %player_name% with minecraft:oak_log', 'en', '', turned), 'minecraft:oak_log WITH %player_name% OR homes.admin.set FOR plugins/homes/config.toml IN max_homes SET');
 	assert.equal(await translateText('Costs $1 and $& more', 'en', 'C++ (tools)', turned), 'MORE $& AND $1 COSTS');
+});
+
+test('commands and settings stay usable in summaries, descriptions and release notes', async () => {
+	const summary = 'Use /skin refresh and /map show all or /nowhere in, then `/skin set Steve`.';
+	const notes = '/sell hand, /worth and /repair hand now work with the item in your hand.';
+	const listing = {
+		...NEWEST[0],
+		entry: { ...NEWEST[0].entry, summary, notes },
+		commands: ['/sell <hand|all|item> [amount]', '/skin refresh [player]', '/map show all [dimension]', '/nowhere in [player]'],
+		translations: {},
+	};
+	const upper: Translate = async (t) => t.toUpperCase();
+	const translated = await translateProject(projectOf([listing], 'nb'), 'nb', upper);
+	assert.equal(translated.listing.directory.summary, 'USE /skin refresh AND /map show all OR /nowhere in, THEN `/skin set Steve`.');
+	assert.equal(translated.releases[0].notes, '/sell hand, /worth AND /repair hand NOW WORK WITH THE ITEM IN YOUR HAND.');
+	const settings = 'Set motd_interval, utc_offset_minutes and `some option` in config.toml for %player%, %player_name% and x.y.';
+	const protectedText = 'SET motd_interval, utc_offset_minutes AND `some option` IN config.toml FOR %player%, %player_name% AND x.y.';
+	assert.equal(await translateText(settings, 'en', '', upper), protectedText);
+	const lost: Translate = async (t) => t.replace(/\{\d+\}/g, '').toUpperCase();
+	assert.equal(await translateText(settings, 'en', '', lost), protectedText);
+	assert.equal(await translateText('更改 /time set 和 /npc create。', 'zh', '', upper), '更改 /time set 和 /npc create。');
+	assert.equal(await translateText('Run /repair hand now', 'en', '', lost), 'RUN /repair hand NOW');
+	const paths = 'See plugins/tabmotd-data and config/counts/online. Check fancynpcs.npc.<名字>.see or 世界/fancynpcs.npc.<名字>.see。';
+	for (const translate of [upper, lost]) {
+		assert.equal(await translateText(paths, 'zh', '', translate), 'SEE plugins/tabmotd-data AND config/counts/online. CHECK fancynpcs.npc.<名字>.see OR 世界/fancynpcs.npc.<名字>.see。');
+	}
+});
+
+test('a plugin can name another plugin in its summary, notes and setup instructions', async () => {
+	const summary = 'Install with Bedrock Bridge and Refract.';
+	const notes = 'Run with --location, --world and @none.';
+	const listing = { ...NEWEST[0], entry: { ...NEWEST[0].entry, name: 'Bedrock Identity', summary, notes }, description: summary, translations: {} };
+	const project = projectOf([listing], 'nb');
+	const upper: Translate = async (t) => t.toUpperCase();
+	const other = ['Bedrock Bridge', 'Refract'].map((name) => ({ ...project, name }));
+	const [card] = await translateSummaries([project, ...other], 'nb', upper);
+	const shown = await translateProject({ ...project, blocks: parse(summary) }, 'nb', upper, { bedrock: 'Bedrock Bridge', refract: 'Refract' });
+	assert.equal(card.listing.directory.summary, 'INSTALL WITH Bedrock Bridge AND Refract.');
+	assert.equal(shown.listing.directory.summary, card.listing.directory.summary);
+	assert.equal(shown.releases[0].notes, 'RUN WITH --location, --world AND @none.');
+	assert.deepEqual(shown.blocks, [{ t: 'p', c: ['INSTALL WITH ', 'Bedrock Bridge', ' AND ', 'Refract', '.'].map((v) => ({ t: 'text', v })) }]);
 });
 
 test('a description keeps its code, links and shape, wherever the words around them move', async () => {
@@ -117,6 +161,28 @@ test('a page translates only what is in another language, and search finds both 
 	assert.equal(await translateSummary(zh, turned), zh);
 });
 
+test('a project waits for the last language in its description and notes, and reports translation errors', async () => {
+	const listing = chinese({ description: 'Run /nowhere in for more details.', commands: ['/nowhere in [player]'] });
+	const entry = { ...listing.entry, notes: '修复错误。' };
+	const page = { ...projectOf([{ ...listing, entry }], 'nb'), blocks: parse(listing.description!) };
+	let finish!: (s: string) => void;
+	const pending = new Promise<string>((resolve) => (finish = resolve));
+	const waiting = translateProject(page, 'nb', async (t, from) => from === 'zh' ? pending : t.toUpperCase());
+	const first = await Promise.race([waiting, new Promise((resolve) => setTimeout(() => resolve('pending'), 0))]);
+	assert.equal(first, 'pending');
+	finish('Rettet feil.');
+	const shown = await waiting;
+	assert.equal(shown.listing.directory.summary, 'ADDS HOLOGRAMS.');
+	assert.deepEqual(shown.blocks, [{ t: 'p', c: [{ t: 'text', v: 'RUN ' }, { t: 'text', v: '/nowhere in' }, { t: 'text', v: ' FOR MORE DETAILS.' }] }]);
+	assert.equal(shown.releases[0].notes, 'Rettet feil.');
+	await assert.rejects(translateProject(page, 'nb', async (text) => {
+		if (text.includes('details')) throw new Error('translation failed');
+		return text;
+	}), /translation failed/);
+	assert.equal(page.releases[0].notes, entry.notes);
+	assert.equal(page.listing.directory.summary, 'Adds holograms.');
+});
+
 test('the browser downloads a language after a click, and then translates each text once', async () => {
 	const world = globalThis as { Translator?: unknown };
 	const asked: string[] = [];
@@ -160,9 +226,9 @@ test('the browser downloads a language after a click, and then translates each t
 		assert.deepEqual(asked, ['en>no', 'en>no'], 'a second click while it downloads does nothing');
 		assert.deepEqual(seen.slice(-3), [{ is: 'loading', done: 0 }, { is: 'loading', done: 0.5 }, { is: 'ready' }]);
 		assert.deepEqual(await Promise.all([translateTo('nb')('Hi', 'en'), translateTo('nb')('Hi', 'en')]), ['no:Hi', 'no:Hi']);
-		assert.deepEqual(said, ['Hi']);
+		assert.deepEqual(said, ['Hi', 'Hi'], 'once to warm up, and once for the page');
 		breaks = true;
-		assert.equal(await translateTo('nb')('Bye', 'en'), 'Bye', 'the original when it can’t');
+		await assert.rejects(translateTo('nb')('Bye', 'en'), /out of memory/, 'the page must know a translation failed');
 		breaks = false;
 		assert.equal(await translateTo('nb')('Bye', 'en'), 'no:Bye', 'and it tries again');
 		progress(1);
@@ -181,6 +247,37 @@ test('the browser downloads a language after a click, and then translates each t
 		fails = true;
 		await look('en', 'pt');
 		assert.deepEqual(stateOf('en', 'pt'), { is: 'ask' }, 'no error for what nobody clicked');
+		// A download that stands still, with the timers in the test's hands.
+		const { setTimeout: later, clearTimeout: never } = globalThis;
+		let due: (() => void) | undefined;
+		globalThis.setTimeout = ((f: () => void) => ((due = f), 1)) as unknown as typeof setTimeout;
+		globalThis.clearTimeout = (() => (due = undefined)) as typeof clearTimeout;
+		try {
+			const api = world.Translator as { create: (o: { monitor: (m: EventTarget) => void; signal: AbortSignal }) => Promise<unknown> };
+			const { create } = api;
+			has = 'downloadable';
+			await look('zh', 'nb');
+			const m = new EventTarget();
+			let signal: AbortSignal | undefined;
+			api.create = (o) => ((signal = o.signal), o.monitor(m), new Promise(() => {}));
+			const waiting = start('zh', 'nb');
+			m.dispatchEvent(Object.assign(new Event('downloadprogress'), { loaded: 0.1 }));
+			assert.deepEqual(stateOf('zh', 'nb'), { is: 'loading', done: 0.1 });
+			assert.ok(due, 'it still waits');
+			due();
+			await waiting;
+			assert.deepEqual([stateOf('zh', 'nb'), signal?.aborted], [{ is: 'ask', failed: true }, true]);
+			m.dispatchEvent(Object.assign(new Event('downloadprogress'), { loaded: 0.2 }));
+			assert.deepEqual(stateOf('zh', 'nb'), { is: 'ask', failed: true }, 'the old download says nothing more');
+			fails = false;
+			api.create = create;
+			await start('zh', 'nb');
+			assert.deepEqual(stateOf('zh', 'nb'), { is: 'ready' }, 'a second click works');
+			assert.equal(due, undefined, 'nothing is left waiting');
+		} finally {
+			globalThis.setTimeout = later;
+			globalThis.clearTimeout = never;
+		}
 	} finally {
 		stop();
 		delete world.Translator;
