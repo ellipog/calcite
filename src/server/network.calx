@@ -402,7 +402,7 @@ import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, KEEPS_DELAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
 import world.custom_entity.{CustomEntity, CustomFacts, CustomSpawn, body_key}
-import world.dispenser.{dispense_loose, finish_loose, finish_tool, shot_of}
+import world.dispenser.{dispense_loose, finish_egg, finish_loose, finish_tool, shot_of}
 import world.leash.{Held, LeashStep, center as box_middle, lead_stack, leash_area}
 import world.arrow.{ALLOWED, Arrow, ArrowAttack, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALLOWED, block_reacts_itself, trident_item}
 import math.joml.{Quatf, Vec3f}
@@ -45508,6 +45508,7 @@ impl Network {
         }
         for d in 0..self.levels.len() {
             self.levels[d].hears = hears
+            self.levels[d].eggs_wait = self.dry == none and self.plugins_listen(EVENT_ENTITY_COMING)
             if d < self.entities.len() {
                 if let cx_bx = mut self.entities[d] {
                     if let es = mut cx_bx.value {
@@ -69603,11 +69604,22 @@ impl Network {
                 return none
             },
             Dropped.Egg(name, held, x, y, z, move_down) => {
-                self.dispensed_egg(d, name, held, x, y, z, move_down, false)
+                _ = self.dispensed_egg(d, name, held, x, y, z, move_down, false)
+                return none
+            },
+            Dropped.WaitingEgg(name, pending) => {
+                let env = self.levels[d].shared_env() else return none
+                let (x, y, z) = (pending.pos.x + step_x(pending.front), pending.pos.y + step_y(pending.front), pending.pos.z + step_z(pending.front))
+                let came = self.dispensed_egg(d, name, pending.tool, x, y, z, pending.front != UP, false)
+                let is_loose = self.live_dispensing
+                match finish_egg(env.value.facts, mut self.levels[d], pending, came, is_loose) {
+                    ok(left) => if is_loose { self.live_dispensed = left },
+                    err(thrown) => self.levels[d].unimplemented(thrown.message),
+                }
                 return none
             },
             Dropped.Bucketed(name, held, x, y, z) => {
-                self.dispensed_egg(d, name, held, x, y, z, true, true)
+                _ = self.dispensed_egg(d, name, held, x, y, z, true, true)
                 return none
             },
             // A sulfur cube a dispenser gave a block to, `equipItem`, the block it held dropped
@@ -178377,16 +178389,17 @@ impl Network {
     // where the dispenser doesn't face up, `move_down`, as `mobs_from_item` spawns it, seen by
     // the level's players, its ambient sound played; or a fish bucket's fish, `bucket`, as
     // `MobBucketItem.spawn` spawns it.
-    fn dispensed_egg(mut self, d: usize, name: String, held: Tag, x: i32, y: i32, z: i32, move_down: bool, bucket: bool) {
-        let shared = self.levels[d].shared_env() else return
+    // False where plugins refused it, as Paper has it (CAL-2839).
+    fn dispensed_egg(mut self, d: usize, name: String, held: Tag, x: i32, y: i32, z: i32, move_down: bool, bucket: bool) -> bool {
+        let shared = self.levels[d].shared_env() else return true
         let Env { facts: f, .. } = shared.value
         // A type that isn't a mob, by no one, `other_from_item` (CAL-528).
         if not bucket and species_named(name.copy()) == none {
             _ = self.other_from_item(d, f, name, held, x, y, z, move_down, false, false)
             self.send_level_events(d)
-            return
+            return true
         }
-        let (made, sounds) = self.mobs_from_item(d, f, name, held, x, y, z, move_down, false, bucket, none) else return
+        let (made, sounds) = self.mobs_from_item(d, f, name, held, x, y, z, move_down, false, bucket, none) else return true
         let why = self.spawning_for(some(if bucket { SPAWN_REASON_OTHER } else { SPAWN_REASON_SPAWN_EGG }))
         for one in made {
             // A tadpole grown up before it's added, as `spawn_from_item` has it (CAL-1254).
@@ -178401,10 +178414,19 @@ impl Network {
             self.add_mob_as(d, one.copy(), "dispense_egg")
         }
         self.spawn_why = why
+        // The egg's own mob is the last, after what it rides.
+        if not made.is_empty() {
+            let egg_one = made[made.len() - 1].copy()
+            if not egg_one.grows_as_loaded() and self.coming_refused(d, egg_one.living.body.id) {
+                self.send_level_events(d)
+                return false
+            }
+        }
         for s in sounds {
             self.play_item_sound(d, s)
         }
         self.send_level_events(d)
+        return true
     }
 
     // What `spawn_from_item` and `dispensed_egg` spawn, the mobs made and their sounds, as below.
@@ -190979,6 +191001,7 @@ fn heard_at_once(d: Dropped) -> bool {
         Dropped.Swallow(_, _) => true,
         Dropped.Prime(_) => true,
         Dropped.DispensedTool(_, _) => true,
+        Dropped.WaitingEgg(_, _) => true,
         Dropped.Warden(_, _, _, _) => true,
         _ => lit_tnt(d),
     }
