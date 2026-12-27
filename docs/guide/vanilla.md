@@ -52,7 +52,7 @@ Plugins for Bukkit, Spigot and Paper don't run on Calcite. The ones here do the 
 | EssentialsX | [`calcentials`](https://calcitemc.com/plugins/calcentials) | Homes, warps, spawn, `/back`, teleport requests, mail, money, kits, jails, mutes and AFK |
 | WorldEdit | [`caledit`](https://calcitemc.com/plugins/caledit) | Selects, sets, replaces, copies, pastes and undoes, with brushes and WorldEdit's `.schem` files. Commands have one slash: `/set`, not `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/plugins/refract) | Lets players with Java Edition 1.8 and newer join |
-| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/plugins/bedrock_identity) | Lets Bedrock players join. The server needs Java 21 for it, on Windows or Linux with an x86-64 processor |
+| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/plugins/bedrock_identity) | Lets Bedrock players join. The server needs Java 21 for it, on Windows or Linux with an x86-64 processor. It's a preview, and needs `hot-restart=false` in `calcite.properties` |
 | dynmap, BlueMap, squaremap | [`atlas`](https://calcitemc.com/plugins/atlas) | A map of the world with the players on it, in a browser on the server's own computer |
 | dynmap, BlueMap, squaremap | [`sunstone`](https://calcitemc.com/plugins/sunstone) | A 3D map in the browser, at the address players join by. It needs Calcite 1.2 |
 | AuctionHouse, QuickShop | [`mercato`](https://calcitemc.com/plugins/mercato) | Auctions, chest shops and trades between players |
@@ -66,6 +66,8 @@ Plugins for Bukkit, Spigot and Paper don't run on Calcite. The ones here do the 
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/plugins/tabmotd) | Text above and below the player list, and the server's text in the server list. Windows only |
 
 The store has no plugin for permission groups (as LuckPerms has), protected regions (WorldGuard), a log of block changes to roll back (CoreProtect) or more worlds (Multiverse).
+
+[Minecraft server software](https://calcitemc.com/minecraft-server-software) compares Calcite with Paper and other servers.
 
 ## How it's checked
 

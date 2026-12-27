@@ -52,7 +52,7 @@ Bukkit、Spigot、Paper のプラグインは Calcite では動きません。�
 | EssentialsX | [`calcentials`](https://calcitemc.com/ja/plugins/calcentials) | ホーム、ワープ、スポーン、`/back`、テレポート申請、メール、お金、キット、牢屋、ミュート、AFK |
 | WorldEdit | [`caledit`](https://calcitemc.com/ja/plugins/caledit) | 選択、設置、置換、コピー、貼り付け、取り消し。ブラシがあり、WorldEdit の `.schem` ファイルも使えます。コマンドのスラッシュは 1 つで、`//set` ではなく `/set` です |
 | ViaVersion、ViaBackwards | [`refract`](https://calcitemc.com/ja/plugins/refract) | Java Edition 1.8 以降のプレイヤーが参加できるようにします |
-| Geyser、Floodgate | [`bedrock`](https://calcitemc.com/ja/plugins/bedrock)、[`bedrock_identity`](https://calcitemc.com/ja/plugins/bedrock_identity) | 統合版（Bedrock）のプレイヤーが参加できるようにします。サーバーには Java 21 と、x86-64 プロセッサーの Windows または Linux が必要です |
+| Geyser、Floodgate | [`bedrock`](https://calcitemc.com/ja/plugins/bedrock)、[`bedrock_identity`](https://calcitemc.com/ja/plugins/bedrock_identity) | 統合版（Bedrock）のプレイヤーが参加できるようにします。サーバーには Java 21 と、x86-64 プロセッサーの Windows または Linux が必要です。プレビュー版で、`calcite.properties` に `hot-restart=false` の設定が必要です |
 | dynmap、BlueMap、squaremap | [`atlas`](https://calcitemc.com/ja/plugins/atlas) | プレイヤーの位置を示すワールドの地図を、サーバーを動かしているパソコンのブラウザーに表示します |
 | dynmap、BlueMap、squaremap | [`sunstone`](https://calcitemc.com/ja/plugins/sunstone) | プレイヤーが参加するアドレスで開ける、ブラウザーの 3D 地図です。Calcite 1.2 が必要です |
 | AuctionHouse、QuickShop | [`mercato`](https://calcitemc.com/ja/plugins/mercato) | オークション、チェストショップ、プレイヤー同士の取引 |
@@ -66,6 +66,8 @@ Bukkit、Spigot、Paper のプラグインは Calcite では動きません。�
 | TAB、MiniMOTD | [`tabmotd`](https://calcitemc.com/ja/plugins/tabmotd) | プレイヤーリストの上下のテキストと、サーバーリストに出るサーバーのテキスト。Windows のみ |
 
 権限グループ（LuckPerms など）、保護領域（WorldGuard）、元に戻せるブロック変更の記録（CoreProtect）、複数のワールド（Multiverse）のためのプラグインは、ストアにありません。
+
+[Minecraft サーバーソフト](https://calcitemc.com/ja/minecraft-server-software)では、Calcite を Paper やほかのサーバーと比較しています。
 
 ## 検証方法 {#how-its-checked}
 

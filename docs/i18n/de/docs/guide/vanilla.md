@@ -52,7 +52,7 @@ Plugins für Bukkit, Spigot und Paper laufen nicht auf Calcite. Die Plugins in d
 | EssentialsX | [`calcentials`](https://calcitemc.com/de/plugins/calcentials) | Homes, Warps, Spawn, `/back`, Teleportanfragen, Post, Geld, Kits, Gefängnisse, Stummschalten und AFK |
 | WorldEdit | [`caledit`](https://calcitemc.com/de/plugins/caledit) | Auswählen, Setzen, Ersetzen, Kopieren, Einfügen und Rückgängigmachen, mit Pinseln und den `.schem`-Dateien von WorldEdit. Befehle haben nur einen Schrägstrich: `/set` statt `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/de/plugins/refract) | Lässt Spieler mit Java Edition 1.8 und neuer beitreten |
-| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/de/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/de/plugins/bedrock_identity) | Lässt Bedrock-Spieler beitreten. Der Server braucht dafür Java 21 und muss unter Windows oder Linux mit einem x86-64-Prozessor laufen |
+| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/de/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/de/plugins/bedrock_identity) | Lässt Bedrock-Spieler beitreten. Der Server braucht dafür Java 21 und muss unter Windows oder Linux mit einem x86-64-Prozessor laufen. Es ist eine Vorabversion und benötigt `hot-restart=false` in `calcite.properties` |
 | dynmap, BlueMap, squaremap | [`atlas`](https://calcitemc.com/de/plugins/atlas) | Eine Karte der Welt mit den Spielern, in einem Browser auf dem Rechner des Servers |
 | dynmap, BlueMap, squaremap | [`sunstone`](https://calcitemc.com/de/plugins/sunstone) | Eine 3D-Karte im Browser unter der Adresse, über die Spieler beitreten. Benötigt Calcite 1.2 |
 | AuctionHouse, QuickShop | [`mercato`](https://calcitemc.com/de/plugins/mercato) | Auktionen, Truhenläden und Handel zwischen Spielern |
@@ -66,6 +66,8 @@ Plugins für Bukkit, Spigot und Paper laufen nicht auf Calcite. Die Plugins in d
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/de/plugins/tabmotd) | Text über und unter der Spielerliste und der Text des Servers in der Serverliste. Nur Windows |
 
 Im Store gibt es kein Plugin für Berechtigungsgruppen (wie LuckPerms), geschützte Gebiete (WorldGuard), ein Protokoll der Blockänderungen zum Zurücksetzen (CoreProtect) oder weitere Welten (Multiverse).
+
+[Minecraft-Server-Software](https://calcitemc.com/de/minecraft-server-software) vergleicht Calcite mit Paper und anderen Servern.
 
 ## So prüft Calcite die Übereinstimmung {#how-its-checked}
 

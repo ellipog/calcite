@@ -52,7 +52,7 @@ Pluginer för Bukkit, Spigot och Paper körs inte på Calcite. Pluginerna i tabe
 | EssentialsX | [`calcentials`](https://calcitemc.com/sv/plugins/calcentials) | Hem, warps, spawn, `/back`, teleportförfrågningar, post, pengar, kits, fängelser, mutning och AFK |
 | WorldEdit | [`caledit`](https://calcitemc.com/sv/plugins/caledit) | Markerar, sätter, ersätter, kopierar, klistrar in och ångrar, med penslar och WorldEdits `.schem`-filer. Kommandona har ett snedstreck: `/set`, inte `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/sv/plugins/refract) | Låter spelare med Java Edition 1.8 och senare ansluta |
-| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/sv/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/sv/plugins/bedrock_identity) | Låter Bedrock-spelare ansluta. Servern behöver Java 21 för det, på Windows eller Linux med en x86-64-processor |
+| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/sv/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/sv/plugins/bedrock_identity) | Låter Bedrock-spelare ansluta. Servern behöver Java 21 för det, på Windows eller Linux med en x86-64-processor. Den är en förhandsversion och kräver `hot-restart=false` i `calcite.properties` |
 | dynmap, BlueMap, squaremap | [`atlas`](https://calcitemc.com/sv/plugins/atlas) | En karta över världen med spelarna på, i en webbläsare på serverns egen dator |
 | dynmap, BlueMap, squaremap | [`sunstone`](https://calcitemc.com/sv/plugins/sunstone) | En 3D-karta i webbläsaren, på adressen spelarna ansluter till. Kräver Calcite 1.2 |
 | AuctionHouse, QuickShop | [`mercato`](https://calcitemc.com/sv/plugins/mercato) | Auktioner, kistbutiker och byten mellan spelare |
@@ -66,6 +66,8 @@ Pluginer för Bukkit, Spigot och Paper körs inte på Calcite. Pluginerna i tabe
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/sv/plugins/tabmotd) | Text ovanför och under spelarlistan och serverns text i serverlistan. Bara Windows |
 
 Butiken har ingen plugin för behörighetsgrupper (som LuckPerms), skyddade områden (WorldGuard), en logg över blockändringar som kan rullas tillbaka (CoreProtect) eller fler världar (Multiverse).
+
+[Programvara för Minecraft-servrar](https://calcitemc.com/sv/minecraft-server-software) jämför Calcite med Paper och andra servrar.
 
 ## Hur det kontrolleras {#how-its-checked}
 

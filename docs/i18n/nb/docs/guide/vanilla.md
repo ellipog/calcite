@@ -52,7 +52,7 @@ Plugins for Bukkit, Spigot og Paper kjører ikke på Calcite. Pluginene i tabell
 | EssentialsX | [`calcentials`](https://calcitemc.com/nb/plugins/calcentials) | Hjem, warps, spawn, `/back`, teleportforespørsler, post, penger, kits, fengsler, muting og AFK |
 | WorldEdit | [`caledit`](https://calcitemc.com/nb/plugins/caledit) | Markerer, setter, erstatter, kopierer, limer inn og angrer, med pensler og `.schem`-filer fra WorldEdit. Kommandoene har én skråstrek: `/set`, ikke `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/nb/plugins/refract) | Lar spillere med Java Edition 1.8 og nyere koble til |
-| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/nb/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/nb/plugins/bedrock_identity) | Lar Bedrock-spillere koble til. Serveren må ha Java 21 og kjøre på Windows eller Linux med en x86-64-prosessor |
+| Geyser, Floodgate | [`bedrock`](https://calcitemc.com/nb/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/nb/plugins/bedrock_identity) | Lar Bedrock-spillere koble til. Serveren må ha Java 21 og kjøre på Windows eller Linux med en x86-64-prosessor. Den er en forhåndsversjon og krever `hot-restart=false` i `calcite.properties` |
 | dynmap, BlueMap, squaremap | [`atlas`](https://calcitemc.com/nb/plugins/atlas) | Et kart over verdenen med spillerne på, i en nettleser på maskinen serveren kjører på |
 | dynmap, BlueMap, squaremap | [`sunstone`](https://calcitemc.com/nb/plugins/sunstone) | Et 3D-kart i nettleseren, på adressen spillerne kobler til med. Krever Calcite 1.2 |
 | AuctionHouse, QuickShop | [`mercato`](https://calcitemc.com/nb/plugins/mercato) | Auksjoner, kistebutikker og bytte mellom spillere |
@@ -66,6 +66,8 @@ Plugins for Bukkit, Spigot og Paper kjører ikke på Calcite. Pluginene i tabell
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/nb/plugins/tabmotd) | Tekst over og under spillerlisten og teksten til serveren i serverlisten. Bare på Windows |
 
 Butikken har ingen plugin for tillatelsesgrupper (som LuckPerms), beskyttede områder (WorldGuard), logg over blokkendringer som kan rulles tilbake (CoreProtect), eller flere verdener (Multiverse).
+
+[Programvare for Minecraft-servere](https://calcitemc.com/nb/minecraft-server-software) sammenligner Calcite med Paper og andre servere.
 
 ## Slik blir det sjekket {#how-its-checked}
 
