@@ -1,0 +1,260 @@
+/// Which plugins generate a world (CAL-3447), `data/calcite/generators.dat` in its folder: per
+/// dimension, each claim that makes part of its chunks, in the order they run, with the plugin's
+/// version and the config it was given. Gzipped NBT, `{data:{format:1,dimensions:[...]},DataVersion:...}`,
+/// like Calcite's other saved data. A world no plugin generates in has no such file.
+///
+/// Every read of it is bounded: the file's size, what it unpacks to, the memory its tags take, how
+/// deep they nest and how much of each there is. What's damaged, too large or of a later format is an
+/// error, never a world with nothing pinned.
+module storage.generators
+
+import nbt.tag.{Accounter, Tag, read_unnamed}
+import protocol.ids.{DATA_VERSION}
+import std.fs.{exists, make_dir_all, metadata, read_part, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.zlib.{Format, decompress}
+import storage.world.{gzipped, replace_file}
+
+const FORMAT: i32 = 1
+/// The most config a plugin has for a dimension.
+pub const CONFIG_MAX: usize = 65536
+// The most the file is, and unpacks to.
+const FILE_MAX: usize = 16777216
+const UNPACKED_MAX: usize = 33554432
+// What reading its tags may take, and how deep they nest: root, data, dimensions, one, pins, one.
+const TAGS_MAX: i64 = 134217728
+const DEPTH_MAX: i32 = 16
+const DIMENSIONS_MAX: usize = 4096
+// Of one dimension.
+const PINS_MAX: usize = 1024
+const TEXT_MAX: usize = 1024
+
+/// What a claim makes of each chunk.
+pub enum PinKind {
+    /// The chunk stages of these bits, as `provider_claim_stages` has them.
+    Stages(u32)
+    /// The feature type with this ID.
+    Feature(String)
+}
+
+pub struct Pin {
+    pub plugin: String
+    pub version: String
+    /// The target it claimed: the dimension or `*`.
+    pub target: String
+    pub kind: PinKind
+    /// Whether it wraps what's under it, rather than replacing it.
+    pub wrap: bool = false
+    pub config: List<u8> = []
+}
+
+pub struct Pinned {
+    pub dimension: String
+    /// In the order they run.
+    pub pins: List<Pin>
+}
+
+/// Where the file is in the world folder `world`.
+pub fn generators_path(world: String) -> String {
+    return join(join(join(world, "data"), "calcite"), "generators.dat")
+}
+
+/// What's pinned in the world folder `world`, none where it has no such file, or why that can't be
+/// read.
+pub fn load_generators(world: String) -> List<Pinned>? ! String {
+    let path = generators_path(world)
+    if not exists(path) { return none }
+    let size = match metadata(path) {
+        ok(m) => m.size,
+        err(e) => fail "{e}",
+    }
+    if size > u64(FILE_MAX) { fail "it's {size} bytes, more than {FILE_MAX}" }
+    // A byte past its end, as it may have grown since.
+    let bytes = match read_part(path, 0, usize.wrap(size) + 1) {
+        ok(b) => b,
+        err(e) => fail "{e}",
+    }
+    if u64(bytes.len()) != size { fail String("it changed as it was read") }
+    return some(try parse(bytes))
+}
+
+/// Puts `all` in the world folder `world`, so that after a crash the file is as it was or holds all
+/// of it. Fails without touching it where it couldn't be read again.
+pub fn save_generators(world: String, all: List<Pinned>) ! String {
+    let bytes = gzipped(tag_of(all))
+    _ = try parse(bytes)
+    let path = generators_path(world)
+    if let err(e) = make_dir_all(join(join(world, "data"), "calcite")) { fail "{e}" }
+    if let err(e) = replace_file(path, bytes) { fail "{e}" }
+}
+
+fn text(s: String) -> Tag { return Tag.Str(s.copy()) }
+
+fn tag_of(all: List<Pinned>) -> Tag {
+    var dimensions = List<Tag>()
+    for one in all {
+        var pins = List<Tag>()
+        for pin in one.pins {
+            var t = JavaHashMap<String, Tag>()
+            t.insert(String("plugin"), text(pin.plugin))
+            t.insert(String("version"), text(pin.version))
+            t.insert(String("target"), text(pin.target))
+            match pin.kind {
+                PinKind.Stages(bits) => t.insert(String("stages"), Tag.Int(i32.wrap(bits))),
+                PinKind.Feature(id) => t.insert(String("feature"), text(id)),
+            }
+            t.insert(String("wrap"), Tag.Byte(if pin.wrap { 1 } else { 0 }))
+            var config = List<i8>()
+            for b in pin.config { config.push(i8.wrap(b)) }
+            t.insert(String("config"), Tag.ByteArray(config))
+            pins.push(Tag.Compound(t))
+        }
+        var d = JavaHashMap<String, Tag>()
+        d.insert(String("dimension"), text(one.dimension))
+        d.insert(String("pins"), Tag.List(pins))
+        dimensions.push(Tag.Compound(d))
+    }
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("format"), Tag.Int(FORMAT))
+    data.insert(String("dimensions"), Tag.List(dimensions))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), Tag.Compound(data))
+    root.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    return Tag.Compound(root)
+}
+
+fn parse(bytes: List<u8>) -> List<Pinned> ! String {
+    if bytes.len() > FILE_MAX { fail "it's {bytes.len()} bytes, more than {FILE_MAX}" }
+    let raw = match decompress(bytes, Format.Gzip, UNPACKED_MAX) {
+        ok(b) => b,
+        err(e) => fail "it can't be unpacked: {e}",
+    }
+    var at = 0usize
+    var limit = Accounter.new(TAGS_MAX, DEPTH_MAX)
+    let root = match read_unnamed(raw, mut at, mut limit) {
+        ok(t) => t,
+        err(e) => fail "it isn't NBT: {e.exception} {e.message}",
+    }
+    let Tag.Compound(top) = root else fail String("it isn't a compound")
+    let held = top.find("data") else fail String("it has no data")
+    let Tag.Compound(data) = held else fail String("its data isn't a compound")
+    let numbered = data.find("format") else fail String("it has no format")
+    let Tag.Int(format) = numbered else fail String("its format isn't a number")
+    if format != FORMAT { fail "its format is {format}, and this server reads {FORMAT}" }
+    let listed = data.find("dimensions") else fail String("it has no dimensions")
+    let Tag.List(dimensions) = listed else fail String("its dimensions aren't a list")
+    if dimensions.len() > DIMENSIONS_MAX { fail "it has {dimensions.len()} dimensions, more than {DIMENSIONS_MAX}" }
+    var out = List<Pinned>()
+    var seen = Set<String>()
+    for d in dimensions {
+        let Tag.Compound(one) = d else fail String("a dimension isn't a compound")
+        let dimension = try text_in(one, "dimension")
+        if seen.contains(dimension) { fail "it has {dimension} twice" }
+        seen.insert(dimension.copy())
+        let inside = one.find("pins") else fail "{dimension} has no pins"
+        let Tag.List(pins) = inside else fail "{dimension}'s pins aren't a list"
+        if pins.len() > PINS_MAX { fail "{dimension} has {pins.len()} pins, more than {PINS_MAX}" }
+        var kept = List<Pin>()
+        for p in pins {
+            let Tag.Compound(t) = p else fail "a pin of {dimension} isn't a compound"
+            kept.push(try pin_of(t))
+        }
+        out.push(Pinned { dimension: dimension, pins: kept })
+    }
+    return out
+}
+
+fn pin_of(t: JavaHashMap<String, Tag>) -> Pin ! String {
+    let plugin = try text_in(t, "plugin")
+    let kind = if t.contains("feature") {
+        if t.contains("stages") { fail "{plugin}'s pin has both stages and a feature type" }
+        PinKind.Feature(try text_in(t, "feature"))
+    } else {
+        let held = t.find("stages") else fail "{plugin}'s pin has no stages"
+        let Tag.Int(bits) = held else fail "{plugin}'s stages aren't a number"
+        if bits == 0 { fail "{plugin}'s pin has no stages" }
+        PinKind.Stages(u32.wrap(bits))
+    }
+    let wrapping = t.find("wrap") else fail "{plugin}'s pin doesn't say if it wraps"
+    let Tag.Byte(wrap) = wrapping else fail "{plugin}'s pin doesn't say if it wraps"
+    let given = t.find("config") else fail "{plugin}'s pin has no config"
+    let Tag.ByteArray(raw) = given else fail "{plugin}'s config isn't bytes"
+    if raw.len() > CONFIG_MAX { fail "{plugin}'s config is {raw.len()} bytes, more than {CONFIG_MAX}" }
+    var config = List<u8>()
+    config.reserve(raw.len())
+    for b in raw { config.push(u8.wrap(b)) }
+    return Pin { plugin: plugin, version: try text_in(t, "version"), target: try text_in(t, "target"), kind: kind, wrap: wrap != 0, config: config }
+}
+
+fn text_in(t: JavaHashMap<String, Tag>, key: str) -> String ! String {
+    let held = t.find(key) else fail "it has no {key}"
+    let Tag.Str(s) = held else fail "its {key} isn't text"
+    if s.is_empty() or s.len() > TEXT_MAX { fail "its {key} is {s.len()} bytes long" }
+    return s.copy()
+}
+
+fn example() -> List<Pinned> {
+    let terrain = Pin { plugin: String("islands"), version: String("1.2.0"), target: String("minecraft:overworld"), kind: PinKind.Stages(5), config: [1, 2, 255] }
+    let around = Pin { plugin: String("ores"), version: String("3.0.1"), target: String("*"), kind: PinKind.Stages(16), wrap: true }
+    let tree = Pin { plugin: String("trees"), version: String("0.1.0"), target: String("minecraft:overworld"), kind: PinKind.Feature(String("trees:oak")) }
+    return [Pinned { dimension: String("minecraft:overworld"), pins: [around, terrain, tree] }]
+}
+
+fn refused(bytes: List<u8>) -> String {
+    return match parse(bytes) {
+        ok(_) => panic("a bad file was taken"),
+        err(e) => e,
+    }
+}
+
+@test
+fn pins_come_back_as_saved() {
+    let world = temp_dir()!
+    assert(load_generators(world)! == none, "a new world has pins")
+    save_generators(world, example())!
+    let back = load_generators(world)! ?? panic("nothing saved")
+    assert(gzipped(tag_of(back)) == gzipped(tag_of(example())), "the pins changed")
+    // Over a file that's there.
+    var more = example()
+    more[0].pins[1].config = [7; CONFIG_MAX]
+    save_generators(world, more)!
+    let again = load_generators(world)! ?? panic("nothing saved")
+    assert(again[0].pins[1].config.len() == CONFIG_MAX, "the second save wasn't kept")
+    // One too large to read back is refused, and what's there stays.
+    more[0].pins[1].config.push(7)
+    match save_generators(world, more) {
+        ok => panic("config over the limit was saved"),
+        err(_) => {},
+    }
+    let still = load_generators(world)! ?? panic("nothing saved")
+    assert(still[0].pins[1].config.len() == CONFIG_MAX, "a refused save changed the file")
+    remove_dir_all(world)!
+}
+
+@test
+fn damaged_pins_are_refused() {
+    let whole = gzipped(tag_of(example()))
+    for n in 0..whole.len() { _ = refused(whole[..n].copy()) }
+    _ = refused([0; 64])
+    // Unpacks to more than it may, from a small file.
+    let bomb = refused(gzipped(Tag.ByteArray([0; UNPACKED_MAX + 1])))
+    assert(bomb.contains("unpacked"), "{bomb}")
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("format"), Tag.Int(FORMAT + 1))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), Tag.Compound(data))
+    let later = refused(gzipped(Tag.Compound(root)))
+    assert(later.contains("format is 2"), "{later}")
+    var twice = example()
+    twice.push(example()[0].copy())
+    let double = refused(gzipped(tag_of(twice)))
+    assert(double.contains("twice"), "{double}")
+    let world = temp_dir()!
+    make_dir_all(join(join(world, "data"), "calcite"))!
+    write(generators_path(world), whole[..20].copy())!
+    match load_generators(world) {
+        ok(_) => panic("a cut file counts as none"),
+        err(_) => {},
+    }
+    remove_dir_all(world)!
+}
