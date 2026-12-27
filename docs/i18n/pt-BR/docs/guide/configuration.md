@@ -298,6 +298,7 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | As sugestões para um comando quando não há nenhuma | Uma resposta vazia | Nenhuma resposta |
 | Um jogador morto que ainda não renasceu | Pode usar o chat e executar comandos | Não pode |
 | O que surge primeiro no mundo quando um mob morre | Os itens dele | A experiência dele |
+| O dano de um tridente arremessado que tem um `damage` próprio salvo | 8, antes dos encantamentos | O valor salvo, antes dos encantamentos |
 
 Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
 

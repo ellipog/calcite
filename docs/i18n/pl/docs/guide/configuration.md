@@ -298,6 +298,7 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | Podpowiedzi do polecenia, gdy żadnych nie ma | Pusta odpowiedź | Brak odpowiedzi |
 | Gracz, który zginął i jeszcze się nie odrodził | Może pisać na czacie i używać poleceń | Nie może |
 | Co najpierw pojawia się w świecie, gdy ginie mob | Jego przedmioty | Jego doświadczenie |
+| Obrażenia rzuconego trójzębu z zapisaną własną wartością `damage` | 8, przed zaklęciami | Zapisana wartość, przed zaklęciami |
 
 Wszystko inne pozostaje takie jak w grze, a na serwerze bez takiej wtyczki dotyczy to też powyższych rzeczy. Aby i one pozostały takie jak w grze, ustaw `follow-paper=false` w `calcite.properties`. Wartość domyślna to `true`. Przekonwertowana wtyczka, która na którejś z nich polega, może wtedy działać inaczej niż w Paper.
 
