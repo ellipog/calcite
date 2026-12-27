@@ -52,6 +52,8 @@ permissions = "ranks"
 
 Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en plugin som ikke har registrert seg, logges og ignoreres valget.
 
+En `"worldgen"`-registrering som alt har erstattet en del av chunkene i en verden, går foran en med høyere prioritet. Bare et valg i `plugins/overrides.toml` endrer det. Se [Verdensgenerering](worldgen.md).
+
 ## Kall {#calls}
 
 | Kall | Returnerer | Mulige feil |

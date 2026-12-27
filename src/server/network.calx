@@ -297,9 +297,9 @@ import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, d
 import server.player_save.{PlayerSaveSnap}
 import server.saving.{Kept, SETTLE_NANOS, Save, SaverFlush, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
 import storage.paper.{paper_ids}
-import storage.generators.{GENERATORS_FILE, save_generators}
+import storage.generators.{GENERATORS_FILE, PinnedDimension, save_generators}
 import storage.pin.{pin_read}
-import storage.world_templates.{ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template}
+import storage.world_templates.{DELETE as WORLD_DELETE, ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
 import server.wave_audit.{RegionAudit, WORK_AFTER, WORK_ALONE, WORK_MOBS, WORK_RANDOM, WORK_SCHEDULED, WORK_SPAWNING, WORK_TICK_THREAD, WaveAudit, WaveTiming}
 import server.waypoints.{Beacon, DimBounds, OddOne, PeerLookup, PeerView, Told, ToldBatch, Waypoints, odd_one, past_quick, receives, told_the_same, transmits}
@@ -11457,7 +11457,8 @@ pub struct Network {
     refused_world_opens: List<u64> = []
     anvil_opens: List<OpenRequest> = []
     anvil_worker: AnvilOpens? = none
-    anvil_lifecycle: Deque<(u64, u8)> = Deque<(u64, u8)>()
+    // By the world's handle, what's done to it, and its name, which the handle no longer gives.
+    anvil_lifecycle: Deque<(u64, u8, String)> = Deque<(u64, u8, String)>()
     anvil_lifecycle_ready: Deque<(u64, u8, (String, String)?)> = Deque<(u64, u8, (String, String)?)>()
     anvil_ready: Deque<(u64, u64, PreparedAnvil)> = Deque<(u64, u64, PreparedAnvil)>()
     anvil_registry: u64 = 0
@@ -15759,6 +15760,22 @@ impl Network {
         if not driver.host.pin_generators(keys) { return }
         let folder = self.generators_in.copy() else return
         try save_generators(folder, driver.host.settings.generators)
+    }
+
+    // A replay saves nothing, so it can't say this.
+    fn generators_not_saved(mut self, why: String) {
+        self.logs.push(Entry.error(log_generators_not_saved(Locale.En, GENERATORS_FILE, why)).calcite(Look.Words(log_generators_not_saved(self.locale, GENERATORS_FILE, why))).diagnostic())
+    }
+
+    // The dimension `key` is deleted with its chunks, so a new one with its name starts over (CAL-3447).
+    fn unpin_dimension(mut self, key: String) {
+        var left: List<PinnedDimension>? = none
+        if let driver = mut self.driver.value {
+            if driver.host.unpin_generators(key) { left = some(driver.host.settings.generators.copy()) }
+        }
+        let all = left else return
+        let folder = self.generators_in.copy() else return
+        if let err(why) = save_generators(folder, all) { self.generators_not_saved(why) }
     }
 
     pub fn defer_worlds(mut self, reasons: own Map<String, String>) {
@@ -43973,9 +43990,7 @@ impl Network {
             if not self.world.mobs.is_empty() { self.world.extend_mob_settings() }
             let view = self.plugin_snapshot()
             self.publish_plugin_services(view)
-            if let err(why) = self.pin_dimensions([dim.id.to_string()]) {
-                self.logs.push(Entry.error(log_generators_not_saved(Locale.En, GENERATORS_FILE, why)))
-            }
+            if let err(why) = self.pin_dimensions([dim.id.to_string()]) { self.generators_not_saved(why) }
             self.feature_types_to(d)
             dim.gen = self.world.dims[d].gen.copy()
             if let hook = dim.gen!.features {
@@ -45648,7 +45663,7 @@ impl Network {
         self.close_dynamic_world(d)
         assert(opens.closing(handle))
         if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(opens)) }
-        self.anvil_lifecycle.push_last((raw, op))
+        self.anvil_lifecycle.push_last((raw, op, self.world.dims[d].id.to_string()))
         if not self.link.replaying() {
             self.start_anvil_worker()
             let journal: WorldJournal? = if op == WORLD_SNAPSHOT { none } else { self.world_journal(d) }
@@ -45688,17 +45703,17 @@ impl Network {
             while let result = worker.lifecycle.next() { self.anvil_lifecycle_ready.push_last(result) }
         }
         while not self.anvil_lifecycle.is_empty() {
-            let (raw, op) = self.anvil_lifecycle[0]
+            let (raw, op, name) = self.anvil_lifecycle[0].copy()
             var outcome = 0u8
             if self.link.replaying() {
                 if not self.link.next_world_lifecycle() { return }
             } else {
                 let (done, kind, failed) = self.anvil_lifecycle_ready.pop_first() else return
                 assert(done == raw and kind == op)
-                if let (name, why) = failed {
+                if let (folder, why) = failed {
                     outcome = 2
                     // The plugin only gets a status. A replay changes no files, so it can't say this.
-                    let line = if op == WORLD_SNAPSHOT { log_world_snapshot_failed(self.locale, name, why) } else if op == WORLD_ROLLBACK { log_world_rollback_failed(self.locale, name, why) } else { log_world_delete_failed(self.locale, name, why) }
+                    let line = if op == WORLD_SNAPSHOT { log_world_snapshot_failed(self.locale, folder, why) } else if op == WORLD_ROLLBACK { log_world_rollback_failed(self.locale, folder, why) } else { log_world_delete_failed(self.locale, folder, why) }
                     self.logs.push(Entry.error(line).diagnostic())
                 }
             }
@@ -45706,6 +45721,7 @@ impl Network {
             let recorded = self.link.world_lifecycle(u64(handle.index()), op, outcome, done: true) else return
             _ = self.anvil_lifecycle.pop_first()
             var opens = self.driver.value!.host.bindings.world_opens!.value.copy()
+            if recorded == 0 and op == WORLD_DELETE { self.unpin_dimension(name) }
             assert(opens.retire(handle))
             if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(opens)) }
             self.world_lifecycle_status(raw, op, if recorded == 0 { STATUS_OK } else { STATUS_IO_ERROR })

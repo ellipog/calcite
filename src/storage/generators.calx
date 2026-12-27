@@ -10,10 +10,11 @@ module storage.generators
 
 import nbt.tag.{Accounter, Tag, read_unnamed}
 import protocol.ids.{DATA_VERSION}
+import std.env.{os}
 import std.fs.{exists, make_dir_all, metadata, read_part, remove_dir_all, temp_dir, write}
 import std.path.{join}
 import std.zlib.{Format, decompress}
-import storage.world.{gzipped, replace_file}
+import storage.world.{gzipped, put_whole}
 
 /// Where it is in the world's folder, as people are told of it.
 pub const GENERATORS_FILE: str = "data/calcite/generators.dat"
@@ -29,7 +30,8 @@ const DEPTH_MAX: i32 = 16
 const DIMENSIONS_MAX: usize = 4096
 // Of one dimension.
 const PINS_MAX: usize = 16384
-const TEXT_MAX: usize = 1024
+// The longest ID the server takes from anywhere.
+const TEXT_MAX: usize = 32767
 
 /// What a claim makes of each chunk.
 pub enum PinPart {
@@ -76,10 +78,12 @@ pub struct PinnedDimension {
 /// version.
 pub struct PinChange {
     /// What it's pinned with, in the order they run: those that generate it now, and each that no
-    /// longer does, in its old place.
+    /// longer does, in its old place, but for one whose replacement another took over.
     pub pins: List<GeneratorPin> = []
     pub added: List<(String, String)> = []
     pub gone: List<(String, String)> = []
+    /// What replaced a part before, and the plugin that does now.
+    pub replaced: List<(String, String, String)> = []
     /// The version it was pinned with, and its version now.
     pub changed: List<(String, String, String)> = []
     pub reordered: bool = false
@@ -104,9 +108,18 @@ pub fn compare_pins(was: List<GeneratorPin>, now: List<GeneratorPin>) -> PinChan
         for i in 0..stay.len() {
             if i < still.len() and not stay[i].same(still[i]) { out.reordered = true }
         }
+        let taker = after.position(|a| not a.wrap)
+        let maker = if let t = taker { some(after[t].plugin.copy()) } else { none }
         for i in 0..before.len() {
             let pin = before[i].copy()
             if stay.any(|s| s.same(pin)) { continue }
+            // The latest chunks are the other's then, so it's the one to go on.
+            if not pin.wrap {
+                if let by = maker {
+                    if not out.replaced.any(|r| r.0 == pin.plugin and r.2 == by) { out.replaced.push((pin.plugin.copy(), pin.version.copy(), by.copy())) }
+                    continue
+                }
+            }
             if not out.gone.any(|g| g.0 == pin.plugin) { out.gone.push((pin.plugin.copy(), pin.version.copy())) }
             after.insert(i.min(after.len()), pin)
         }
@@ -165,7 +178,7 @@ pub fn save_generators(world: String, all: List<PinnedDimension>) ! String {
     _ = try parse_generators(bytes)
     let path = generators_path(world)
     if let err(e) = make_dir_all(join(join(world, "data"), "calcite")) { fail "{e}" }
-    if let err(e) = replace_file(path, bytes) { fail "{e}" }
+    if let err(e) = put_whole(path, bytes) { fail "{e}" }
 }
 
 fn text(s: String) -> Tag { return Tag.Str(s.copy()) }
@@ -339,6 +352,35 @@ fn a_dimension_s_changes_are_found() {
     assert(less.gone.len() == 1 and less.gone[0].0 == "islands" and less.pins.len() == 4, "islands makes less")
     let turned = compare_pins(was, [was[1].copy(), was[0].copy(), was[2].copy(), was[3].copy()])
     assert(turned.reordered and turned.save, "the wrappers swapped")
+    // Another took over a replacement, so it's the one that's pinned, and that's told of once.
+    let taken = compare_pins(was, [was[0].copy(), was[1].copy(), made("rival", "3.0.0", 2), was[3].copy()])
+    assert(taken.replaced.len() == 1 and taken.replaced[0].0 == "islands" and taken.replaced[0].2 == "rival" and taken.gone.is_empty(), "rival took over from islands")
+    let since = taken.pins.map(|p| p.plugin.copy()).join(" ")
+    assert(since == "ores caves rival islands", "{since}")
+    assert(not compare_pins(taken.pins, taken.pins).save, "nothing changed since")
+}
+
+// A failed save in a world with no file yet leaves none, as an empty one would stop each later start
+// (CAL-3447). Linux takes a path of 4095 bytes at most, which the file's is within and that of the one
+// it's written to first isn't.
+@test
+fn a_failed_first_save_leaves_no_file() {
+    if os() != "linux" { return }
+    let root = temp_dir()!
+    var world = root.copy()
+    while generators_path(world.copy()).len() < 4090 {
+        let left = 4090 - generators_path(world.copy()).len()
+        world = join(world, "d".repeat(if left > 202 { 200 } else { left.max(2) - 1 }))
+    }
+    assert(generators_path(world.copy()).len() <= 4095, "the path is too long itself")
+    match save_generators(world, example()) {
+        ok => panic("the save went through"),
+        err(_) => {},
+    }
+    assert(exists(join(join(world.copy(), "data"), "calcite")), "it failed before it got to the file")
+    assert(not exists(generators_path(world.copy())), "a failed save left a file")
+    assert(load_generators(world)! == none, "the next start finds something")
+    remove_dir_all(root)!
 }
 
 @test

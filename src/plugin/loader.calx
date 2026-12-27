@@ -452,6 +452,8 @@ pub enum Notice {
     /// The plugin generated part of these dimensions' chunks with this version, and doesn't any more, or
     /// less of them (CAL-3447).
     GeneratorGone(String, String, List<String>)
+    /// Another plugin replaces what it generated of them: its ID and version, and the other's ID.
+    GeneratorReplaced(String, String, String, List<String>)
     /// It generates them with another version than before: its ID, that one and the one it has now.
     GeneratorChanged(String, String, String, List<String>)
     /// It generates part of these dimensions' chunks from now on: its ID and version.
@@ -5095,29 +5097,33 @@ impl PluginHost {
 
     // Has each stage's replacement in chunks the world has go on before another plugin's.
     fn keep_makers(mut self) {
-        var kept = List<Kept>()
+        var kept = Kept()
         for one in self.settings.generators {
             for pin in one.pins {
                 let PinPart.Stage(stage) = pin.kind else continue
-                if not pin.wrap and not kept.any(|k| k.stage == stage and k.key == one.dimension) {
-                    kept.push(Kept { stage: stage, key: one.dimension.copy(), id: pin.plugin.copy() })
-                }
+                if not pin.wrap { kept.keep(stage, one.dimension, pin.plugin) }
             }
         }
-        self.generation_policy.kept = kept
+        self.generation_policy.kept = some(Shared(kept))
     }
 
     // The same of each feature type in the dimension `key`.
-    fn kept_types(self, key: String) -> List<Kept> {
-        var kept = List<Kept>()
+    fn kept_types(self, key: String) -> Shared<Kept>? {
+        var kept = Kept()
         for one in self.settings.generators {
             if one.dimension != key { continue }
             for pin in one.pins {
                 let PinPart.Feature(kind) = pin.kind else continue
-                kept.push(Kept { stage: WORLDGEN_STAGE_FEATURES, key: kind.copy(), id: pin.plugin.copy() })
+                kept.keep(WORLDGEN_STAGE_FEATURES, kind, pin.plugin)
             }
         }
-        return kept
+        return some(Shared(kept))
+    }
+
+    // The version its manifest gives, with what `Version` leaves out of it.
+    fn version_of(self, i: usize) -> String {
+        let text = self.plugins[i].manifest.version_text.copy()
+        return if text.is_empty() { "{self.plugins[i].manifest.version}" } else { text }
     }
 
     // What makes part of each new chunk of the dimension `key`, in the order they run: for each stage,
@@ -5138,7 +5144,7 @@ impl PluginHost {
             }
             for i in chain {
                 let (target, wrap) = policy.claimed(i, key.copy()) else continue
-                out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: "{self.plugins[i].manifest.version}", target: target, kind: PinPart.Stage(stage), wrap: wrap })
+                out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: self.version_of(i), target: target, kind: PinPart.Stage(stage), wrap: wrap })
             }
         }
         var types = Selection { kept: self.kept_types(key), stage: WORLDGEN_STAGE_FEATURES }
@@ -5155,7 +5161,7 @@ impl PluginHost {
             let chain = types.op_chain(kind.copy(), 0, all)
             if chain.is_empty() { continue }
             let i = chain[0].0
-            out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: "{self.plugins[i].manifest.version}", target: kind.copy(), kind: PinPart.Feature(kind.copy()) })
+            out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: self.version_of(i), target: kind.copy(), kind: PinPart.Feature(kind.copy()) })
         }
         return out
     }
@@ -5165,19 +5171,24 @@ impl PluginHost {
     /// where nothing changed, and never for a world no plugin generates in.
     pub fn pin_generators(mut self, keys: List<String>) -> bool {
         var gone = List<(String, String, List<String>)>()
+        var replaced = List<(String, String, String, List<String>)>()
         var changed = List<(String, String, String, List<String>)>()
         var added = List<(String, String, List<String>)>()
         var reordered = List<String>()
         var save = false
         for key in keys {
-            // Nothing's generated there, and what would is still pinned.
-            if self.generation_stopped(key) { continue }
+            // Nothing's generated there, or won't be once it opens, as a plugin that would is disabled.
+            // What was pinned is still, and the next plugin's claim isn't pinned in its place.
+            if self.generation_stopped(key) or not self.lost_makers(key).is_empty() { continue }
             let at = self.settings.generators.position(|one| one.dimension == key)
             let now = self.makers(key)
             if at == none and now.is_empty() { continue }
             let found = compare_pins(if let i = at { self.settings.generators[i].pins.copy() } else { [] }, now)
             for (id, version) in found.gone {
                 if let i = gone.position(|g| g.0 == id and g.1 == version) { gone[i].2.push(key.copy()) } else { gone.push((id.copy(), version.copy(), [key.copy()])) }
+            }
+            for (id, version, by) in found.replaced {
+                if let i = replaced.position(|r| r.0 == id and r.1 == version and r.2 == by) { replaced[i].3.push(key.copy()) } else { replaced.push((id.copy(), version.copy(), by.copy(), [key.copy()])) }
             }
             for (id, was, version) in found.changed {
                 if let i = changed.position(|c| c.0 == id and c.1 == was) { changed[i].3.push(key.copy()) } else { changed.push((id.copy(), was.copy(), version.copy(), [key.copy()])) }
@@ -5191,6 +5202,7 @@ impl PluginHost {
             if let i = at { self.settings.generators[i].pins = found.pins.copy() } else { self.settings.generators.push(PinnedDimension { dimension: key.copy(), pins: found.pins.copy() }) }
         }
         for (id, version, dims) in gone { self.notices.push(Notice.GeneratorGone(id.copy(), version.copy(), dims.copy())) }
+        for (id, version, by, dims) in replaced { self.notices.push(Notice.GeneratorReplaced(id.copy(), version.copy(), by.copy(), dims.copy())) }
         for (id, was, version, dims) in changed { self.notices.push(Notice.GeneratorChanged(id.copy(), was.copy(), version.copy(), dims.copy())) }
         for (id, version, dims) in added { self.notices.push(Notice.GeneratorAdded(id.copy(), version.copy(), dims.copy())) }
         if not reordered.is_empty() { self.notices.push(Notice.GeneratorsReordered(reordered)) }
@@ -5199,6 +5211,16 @@ impl PluginHost {
             _ = self.generation_policy.resolve()
         }
         return save
+    }
+
+    /// Forgets what generated the dimension `key`, which is deleted with its chunks. Whether anything
+    /// was pinned there.
+    pub fn unpin_generators(mut self, key: String) -> bool {
+        let at = self.settings.generators.position(|one| one.dimension == key) else return false
+        _ = self.settings.generators.remove(at)
+        self.keep_makers()
+        _ = self.generation_policy.resolve()
+        return true
     }
 
     fn resolve_worldgen(mut self, valid: bool) {
