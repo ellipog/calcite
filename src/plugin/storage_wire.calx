@@ -6,14 +6,16 @@ import world.pos.{ChunkPos}
 
 pub type Revision = [u8; 16]
 
-const OPEN_SECTIONS: u32 = 1
-const OPEN_BATCH: u32 = 2
-const OPEN_BOTH: u32 = OPEN_SECTIONS | OPEN_BATCH
+pub const OPEN_SECTIONS: u32 = 1
+pub const OPEN_BATCH: u32 = 2
+pub const OPEN_ZSTD_SECTIONS: u32 = 4
+const OPEN_KNOWN: u32 = OPEN_SECTIONS | OPEN_BATCH | OPEN_ZSTD_SECTIONS
 
 pub enum BatchMutation {
     Save(RecordKind, ChunkPos, u64, Revision?, Revision, List<u8>)
     Delete(RecordKind, ChunkPos, u64, Revision?, Revision)
     SaveSections(ChunkPos, u64, Revision?, Revision, bool, List<u8>)
+    SaveSectionsZstd(ChunkPos, u64, Revision?, Revision, List<u8>)
 }
 
 pub enum BatchReply {
@@ -34,14 +36,13 @@ pub enum StorageRequest {
     Scan(RecordKind)
     ReadSections(ChunkPos)
     SaveSections(ChunkPos, u64, Revision?, Revision, bool, List<u8>)
+    SaveSectionsZstd(ChunkPos, u64, Revision?, Revision, List<u8>)
     SaveBatch(List<BatchMutation>)
 }
 
 pub enum StorageReply {
     Ok
-    SectionDeltas
-    BatchMutations
-    SectionDeltasAndBatch
+    OpenCaps(u32)
     Found(Revision, List<u8>)
     Absent
     Corrupt(String)
@@ -140,6 +141,13 @@ pub fn encode_request(request: StorageRequest) -> List<u8> {
             out.push(if snapshot { 1 } else { 0 })
             put_blob(mut out, sections)
         },
+        StorageRequest.SaveSectionsZstd(pos, sequence, base, next, sections) => {
+            out.reserve(63 + sections.len())
+            put_u32_le(mut out, 9)
+            put_mutation(mut out, RecordKind.Chunk, pos, sequence, base, next)
+            out.push(2)
+            put_blob(mut out, sections)
+        },
         StorageRequest.SaveBatch(items) => {
             var total = 0usize
             for item in items {
@@ -147,6 +155,7 @@ pub fn encode_request(request: StorageRequest) -> List<u8> {
                     BatchMutation.Save(_, _, _, base, _, nbt) => 39 + (if base != none { 16 } else { 0 }) + nbt.len(),
                     BatchMutation.Delete(_, _, _, base, _) => 35 + (if base != none { 16 } else { 0 }),
                     BatchMutation.SaveSections(_, _, base, _, _, sections) => 40 + (if base != none { 16 } else { 0 }) + sections.len(),
+                    BatchMutation.SaveSectionsZstd(_, _, base, _, sections) => 40 + (if base != none { 16 } else { 0 }) + sections.len(),
                 }
             }
             out = begin_save_batch(total, items.len())
@@ -160,6 +169,9 @@ pub fn encode_request(request: StorageRequest) -> List<u8> {
                     },
                     BatchMutation.SaveSections(pos, sequence, base, next, snapshot, sections) => {
                         push_batch_save_sections(mut out, pos, sequence, base, next, snapshot, sections)
+                    },
+                    BatchMutation.SaveSectionsZstd(pos, sequence, base, next, sections) => {
+                        push_batch_save_sections_zstd(mut out, pos, sequence, base, next, sections)
                     },
                 }
             }
@@ -195,6 +207,7 @@ fn expected_batch_revision(item: BatchMutation) -> Revision {
         BatchMutation.Save(_, _, _, _, next, _) => next,
         BatchMutation.Delete(_, _, _, _, next) => next,
         BatchMutation.SaveSections(_, _, _, next, _, _) => next,
+        BatchMutation.SaveSectionsZstd(_, _, _, next, _) => next,
     }
 }
 
@@ -222,6 +235,13 @@ pub fn push_batch_save_sections(out: mut List<u8>, pos: ChunkPos, sequence: u64,
     out.push(9)
     put_mutation(mut out, RecordKind.Chunk, pos, sequence, base, next)
     out.push(if snapshot { 1 } else { 0 })
+    put_blob(mut out, sections)
+}
+
+pub fn push_batch_save_sections_zstd(out: mut List<u8>, pos: ChunkPos, sequence: u64, base: Revision?, next: Revision, sections: List<u8>) {
+    out.push(9)
+    put_mutation(mut out, RecordKind.Chunk, pos, sequence, base, next)
+    out.push(2)
     put_blob(mut out, sections)
 }
 
@@ -302,13 +322,11 @@ fn decode_ok(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
         StorageRequest.Open(_, _, _, _) => {
             if bytes.len() == 1 { return some(StorageReply.Ok) }
             if bytes.len() != 5 { return none }
-            match u32_le(bytes, 1) {
-                0 => return some(StorageReply.Ok),
-                OPEN_SECTIONS => return some(StorageReply.SectionDeltas),
-                OPEN_BATCH => return some(StorageReply.BatchMutations),
-                OPEN_BOTH => return some(StorageReply.SectionDeltasAndBatch),
-                _ => {},
-            }
+            let mask = u32_le(bytes, 1)
+            if mask == 0 { return some(StorageReply.Ok) }
+            if (mask & ~OPEN_KNOWN) != 0 { return none }
+            if (mask & OPEN_ZSTD_SECTIONS) != 0 and (mask & OPEN_SECTIONS) == 0 { return none }
+            return some(StorageReply.OpenCaps(mask))
         },
         StorageRequest.Close => {
             if bytes.len() == 1 { return some(StorageReply.Ok) }
@@ -319,6 +337,7 @@ fn decode_ok(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
         },
         StorageRequest.Save(_, _, _, _, revision, _) => return accepted_revision(bytes, revision),
         StorageRequest.SaveSections(_, _, _, revision, _, _) => return accepted_revision(bytes, revision),
+        StorageRequest.SaveSectionsZstd(_, _, _, revision, _) => return accepted_revision(bytes, revision),
         StorageRequest.SaveBatch(items) => return decode_batch_results(items, bytes),
         StorageRequest.Delete(_, _, _, _, revision) => return accepted_revision(bytes, revision),
         StorageRequest.Flush(_) => {
@@ -373,7 +392,7 @@ pub fn decode_reply(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
         4 => {
             if bytes.len() != 1 { return none }
             match request {
-                StorageRequest.Save(_, _, _, _, _, _) | StorageRequest.SaveSections(_, _, _, _, _, _) | StorageRequest.Delete(_, _, _, _, _) => return some(StorageReply.Conflict),
+                StorageRequest.Save(_, _, _, _, _, _) | StorageRequest.SaveSections(_, _, _, _, _, _) | StorageRequest.SaveSectionsZstd(_, _, _, _, _) | StorageRequest.Delete(_, _, _, _, _) => return some(StorageReply.Conflict),
                 _ => {},
             }
         },
@@ -389,12 +408,38 @@ fn open_can_offer_section_deltas_without_changing_legacy_open() {
     assert(bytes.len() == 41 and u64_le(bytes, 33) == 42)
     assert(decode_reply(open, [0]) == some(StorageReply.Ok))
     assert(decode_reply(open, [0, 0, 0, 0, 0]) == some(StorageReply.Ok))
-    assert(decode_reply(open, [0, 1, 0, 0, 0]) == some(StorageReply.SectionDeltas))
-    assert(decode_reply(open, [0, 2, 0, 0, 0]) == some(StorageReply.BatchMutations))
-    assert(decode_reply(open, [0, 3, 0, 0, 0]) == some(StorageReply.SectionDeltasAndBatch))
+    assert(decode_reply(open, [0, 1, 0, 0, 0]) == some(StorageReply.OpenCaps(OPEN_SECTIONS)))
+    assert(decode_reply(open, [0, 2, 0, 0, 0]) == some(StorageReply.OpenCaps(OPEN_BATCH)))
+    assert(decode_reply(open, [0, 3, 0, 0, 0]) == some(StorageReply.OpenCaps(OPEN_SECTIONS | OPEN_BATCH)))
+    assert(decode_reply(open, [0, 5, 0, 0, 0]) == some(StorageReply.OpenCaps(OPEN_SECTIONS | OPEN_ZSTD_SECTIONS)))
+    assert(decode_reply(open, [0, 7, 0, 0, 0]) == some(StorageReply.OpenCaps(OPEN_SECTIONS | OPEN_BATCH | OPEN_ZSTD_SECTIONS)))
     assert(decode_reply(open, [0, 1]) == none)
+    // Bit 2 (`OPEN_ZSTD_SECTIONS`) requires bit 0 (`OPEN_SECTIONS`); unknown bits are rejected.
     assert(decode_reply(open, [0, 4, 0, 0, 0]) == none)
+    assert(decode_reply(open, [0, 6, 0, 0, 0]) == none)
+    assert(decode_reply(open, [0, 8, 0, 0, 0]) == none)
     assert(decode_reply(StorageRequest.Close, [0, 1, 0, 0, 0]) == none)
+}
+
+@test
+fn zstd_section_snapshot_uses_mode_two_in_single_and_batch_requests() {
+    let pos = ChunkPos { x: -3, z: 19 }
+    let base: Revision = [2; 16]
+    let next: Revision = [3; 16]
+    let payload: List<u8> = [0x28, 0xB5, 0x2F, 0xFD, 0x00]
+    let single = StorageRequest.SaveSectionsZstd(pos, 7, some(base), next, payload.copy())
+    let wire = encode_request(single)
+    assert(u32_le(wire, 4) == 9 and u64_le(wire, 17) == 7 and wire[25] == 1)
+    assert(revision_at(wire, 26) == base and revision_at(wire, 42) == next)
+    assert(wire[58..] == [2, 5, 0, 0, 0, 0x28, 0xB5, 0x2F, 0xFD, 0x00])
+    assert(decode_reply(single, [4]) == some(StorageReply.Conflict))
+    var ack: List<u8> = [0]
+    put_revision(mut ack, next)
+    assert(decode_reply(single, ack) == some(StorageReply.Accepted(next)))
+    let batch = StorageRequest.SaveBatch([BatchMutation.SaveSectionsZstd(pos, 7, some(base), next, payload.copy())])
+    var streamed = begin_save_batch(64, 1)
+    push_batch_save_sections_zstd(mut streamed, pos, 7, some(base), next, payload)
+    assert(streamed == encode_request(batch))
 }
 
 @test

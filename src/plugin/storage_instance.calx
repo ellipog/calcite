@@ -8,7 +8,7 @@ import plugin.isolation.{Budget, DeadlineWatch, Guard, Outcome, StageAccount, Wo
 import plugin.native.{run_call}
 import plugin.native_v1.{table as native_table}
 import plugin.storage_files.{StorageFiles}
-import plugin.storage_wire.{BatchReply, Revision, StorageReply, StorageRequest, begin_save_batch, decode_reply, decode_save_batch_reply, encode_request, push_batch_delete, push_batch_save, push_batch_save_sections}
+import plugin.storage_wire.{BatchReply, OPEN_BATCH, OPEN_SECTIONS, OPEN_ZSTD_SECTIONS, Revision, StorageReply, StorageRequest, begin_save_batch, decode_reply, decode_save_batch_reply, encode_request, push_batch_delete, push_batch_save, push_batch_save_sections, push_batch_save_sections_zstd}
 import plugin.wasm.{WasmInstance, WasmStores}
 import server.i18n.{Locale}
 import server.log.{Entry, Log}
@@ -198,6 +198,7 @@ struct ProviderInstance {
     opened: bool = false
     sections: bool = false
     batch_mutations: bool = false
+    zstd_sections: bool = false
     batch_item_cap: usize = BATCH_CALL_MAX_ITEMS
     callback_fault: String? = none
     // What the last load read of its record's revision.
@@ -322,6 +323,7 @@ impl ProviderInstance {
         if mutation.provider == none { fail String("the provider requires a synced revision") }
         if let raw = mutation.section_bytes {
             if not self.sections { fail String("the provider did not negotiate section saves") }
+            if mutation.section_zstd and not self.zstd_sections { fail String("the provider did not negotiate compressed section saves") }
             if raw.len() > MAX_BYTES - 72 { fail String("section mutation is too large") }
             return 64 + raw.len()
         }
@@ -355,8 +357,12 @@ impl ProviderInstance {
             let revision = mutations[idx].provider!
             let seq = self.sequence + 1 + u64(encoded_idx.len())
             if let raw = mutations[idx].section_bytes {
-                let snapshot = if let entry = mutations[idx].sections { entry.snapshot } else { true }
-                push_batch_save_sections(mut wire, mutations[idx].pos, seq, revision.base, revision.next, snapshot, raw)
+                if mutations[idx].section_zstd {
+                    push_batch_save_sections_zstd(mut wire, mutations[idx].pos, seq, revision.base, revision.next, raw)
+                } else {
+                    let snapshot = if let entry = mutations[idx].sections { entry.snapshot } else { true }
+                    push_batch_save_sections(mut wire, mutations[idx].pos, seq, revision.base, revision.next, snapshot, raw)
+                }
             } else if let entry = mutations[idx].sections {
                 match entry.encode() {
                     ok(payload) => push_batch_save_sections(mut wire, mutations[idx].pos, seq, revision.base, revision.next, entry.snapshot, payload),
@@ -428,6 +434,7 @@ fn problem(reply: StorageReply) -> String {
 
 impl StorageInstance for ProviderInstance {
     fn takes_sections(self) -> bool { return self.sections }
+    fn takes_zstd_sections(self) -> bool { return self.sections and self.zstd_sections }
     fn open(mut self, id: StoreId) -> String? {
         let world = from_hex(id.world) else return some(String("invalid provider world ID"))
         if world.len() != 16 { return some(String("invalid provider world ID")) }
@@ -463,6 +470,7 @@ impl StorageInstance for ProviderInstance {
         self.sequence = 0
         self.sections = false
         self.batch_mutations = false
+        self.zstd_sections = false
         self.batch_item_cap = BATCH_CALL_MAX_ITEMS
         self.callback_fault = none
         let request = StorageRequest.Open(revision, id.dimension.copy(), self.factory.format, handle)
@@ -471,19 +479,10 @@ impl StorageInstance for ProviderInstance {
                 self.opened = true
                 return none
             },
-            ok(StorageReply.SectionDeltas) => {
-                self.sections = true
-                self.opened = true
-                return none
-            },
-            ok(StorageReply.BatchMutations) => {
-                self.batch_mutations = true
-                self.opened = true
-                return none
-            },
-            ok(StorageReply.SectionDeltasAndBatch) => {
-                self.sections = true
-                self.batch_mutations = true
+            ok(StorageReply.OpenCaps(caps)) => {
+                self.sections = (caps & OPEN_SECTIONS) != 0
+                self.batch_mutations = (caps & OPEN_BATCH) != 0
+                self.zstd_sections = (caps & OPEN_ZSTD_SECTIONS) != 0
                 self.opened = true
                 return none
             },
@@ -573,9 +572,14 @@ impl StorageInstance for ProviderInstance {
         let seq = self.sequence + 1
         let request = if let raw = mutation.section_bytes {
             if not self.sections { return RevisionWrite.Failed(String("the provider did not negotiate section saves")) }
+            if mutation.section_zstd and not self.zstd_sections { return RevisionWrite.Failed(String("the provider did not negotiate compressed section saves")) }
             if raw.len() > MAX_BYTES - 63 { return RevisionWrite.Failed(String("section mutation is too large")) }
-            let snapshot = if let entry = mutation.sections { entry.snapshot } else { true }
-            StorageRequest.SaveSections(mutation.pos, seq, revision.base, revision.next, snapshot, raw.copy())
+            if mutation.section_zstd {
+                StorageRequest.SaveSectionsZstd(mutation.pos, seq, revision.base, revision.next, raw.copy())
+            } else {
+                let snapshot = if let entry = mutation.sections { entry.snapshot } else { true }
+                StorageRequest.SaveSections(mutation.pos, seq, revision.base, revision.next, snapshot, raw.copy())
+            }
         } else if let entry = mutation.sections {
             if not self.sections { return RevisionWrite.Failed(String("the provider did not negotiate section saves")) }
             if entry.encoded_size() > MAX_BYTES - 63 { return RevisionWrite.Failed(String("section mutation is too large")) }

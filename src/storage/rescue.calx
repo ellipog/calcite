@@ -213,7 +213,7 @@ import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log
 import server.log.{Entry, Log}
 import server.start_pulse.{StartPulse}
 import server.i18n.{log_rescue_leave_out_stays, log_rescue_leave_out_unused, log_rescue_record_left_out, log_rescue_record_refused, rescue_why_changed_record, rescue_why_corrupt_revision, rescue_why_refused_many}
-import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
+import std.bytes.{from_hex, hex, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.env.{os}
 import std.fs.{File, FsError, Kind, Metadata, create, disk_usage, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, open_read, read, read_part, read_parts, remove_dir, remove_dir_all, remove_file, rename, rename_synced, set_modified, temp_dir, walk, write as write_file, write_parts}
@@ -222,11 +222,12 @@ import std.path
 import std.thread.{Task, set_name as thread_name, sleep}
 import std.signal.{Signal, pending as signal_waits, raise, take}
 import std.time.{Instant, Timestamp}
+import std.zstd
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.pin.{pin_read}
 import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
-import storage.section_delta.{SectionEntry, decode_section_entry, validate_section_entry, wire_section_revision}
+import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, decode_section_entry, validate_section_entry, wire_section_revision}
 import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
 import storage.world.{LEVEL_QUOTA, join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
@@ -751,6 +752,7 @@ const KIND_SECTION_SNAPSHOT: u8 = 2
 const KIND_SECTION_DELTA: u8 = 3
 const KIND_POI: u8 = 4
 const KIND_PROVIDER: u8 = 5
+const KIND_SECTION_SNAPSHOT_ZSTD: u8 = 6
 
 /// The saver's journals' prefix.
 pub const SAVER: str = "journal"
@@ -972,6 +974,23 @@ pub fn section_record(key: String, tick: u64, entry: SectionEntry) -> Record ! S
 
 pub fn read_section_record(record: own Record) -> SectionEntry ! String {
     if not section_key(record.key) { fail "a section entry needs a chunk record key" }
+    if record.kind == KIND_SECTION_SNAPSHOT_ZSTD {
+        if record.payload.len() < 20 { fail "truncated compressed section snapshot" }
+        let base = u64_le(record.payload, 0)
+        let rev = u64_le(record.payload, 8)
+        var raw = List<u8>()
+        if let err(_) = zstd.decompress_into(record.payload, 16, record.payload.len(), u64(MAX_SECTION_PAYLOAD), mut raw) {
+            fail "corrupt compressed section snapshot"
+        }
+        if raw.len() < 16 { fail "truncated section snapshot" }
+        if u64_le(raw, 0) != 0 or u64_le(raw, 8) != 1 { fail "non-canonical compressed section snapshot" }
+        unsafe {
+            let p = raw.as_mut_ptr()
+            write_u64_le_at(p, base)
+            write_u64_le_at(p.add(8), rev)
+        }
+        return try decode_section_entry(raw, true)
+    }
     if record.kind != KIND_SECTION_SNAPSHOT and record.kind != KIND_SECTION_DELTA {
         fail "not a section entry"
     }
@@ -1051,7 +1070,7 @@ fn shared_record(world: String, given: own Record) -> Record ! String {
 }
 
 fn shared_kind(kind: u8) -> bool {
-    return kind == KIND_PROVIDER or kind == KIND_SECTION_SNAPSHOT or kind == KIND_SECTION_DELTA
+    return kind == KIND_PROVIDER or kind == KIND_SECTION_SNAPSHOT or kind == KIND_SECTION_DELTA or kind == KIND_SECTION_SNAPSHOT_ZSTD
 }
 
 fn decode_provider_record(record: own Record, shared: bool, sections: bool) -> (String?, ProviderMutation, SectionEntry?) ! String {
@@ -6861,6 +6880,98 @@ impl JournalReplay for LiveProviderJournal {
         return out
     }
 
+    fn sync_sections_zstd_batch_or_restore(mut self, id: StoreId, items: mut List<(ChunkPos, u64, u64, List<u8>)>) -> List<JournalWrite> ! String {
+        if items.is_empty() { return List<JournalWrite>() }
+        if id.world != self.live.world or id.dimension != self.dimension { fail "the journal belongs to another store" }
+        let names = id.dimension.split(":")
+        if names.len() != 2 { fail "invalid provider dimension" }
+        let folder = "dimensions/{names[0]}/{names[1]}/region"
+        let count = items.len()
+        // Validate every item before taking payloads out of `items` so a mid-batch failure leaves
+        // `items` completely intact in its original order.
+        var keys = List<String>()
+        keys.reserve(count)
+        for (pos, base_n, next_n, zbytes) in items {
+            let key = spatial_key(folder.copy(), pos)
+            if not section_key(key) { fail "a section entry needs a chunk record key" }
+            if next_n == 0 or next_n <= base_n { fail "the section journal has mismatched revisions" }
+            if not zstd.is_zstd(zbytes) or zbytes.len() > MAX_SECTION_PAYLOAD { fail "invalid compressed section snapshot" }
+            if 16 + zbytes.len() > usize(4294967295u32) - key.len() - RECORD_HEAD - BATCH_HEAD {
+                fail "section record is too large for a journal batch"
+            }
+            keys.push(key)
+        }
+        var meta = List<(ChunkPos, u64, u64, List<u8>)>()
+        var entries = List<(String, u64, List<u8>)>()
+        var force = List<bool>()
+        var kinds = List<u8>()
+        meta.reserve(count)
+        entries.reserve(count)
+        force.reserve(count)
+        kinds.reserve(count)
+        items.reverse()
+        var k = 0usize
+        while let (pos, base_n, next_n, zbytes) = items.pop() {
+            var jpayload = List<u8>()
+            jpayload.reserve(16 + zbytes.len())
+            put_u64_le(mut jpayload, base_n)
+            put_u64_le(mut jpayload, next_n)
+            jpayload.extend(zbytes)
+            meta.push((pos, base_n, next_n, zbytes))
+            entries.push((keys[k].copy(), 0u64, jpayload))
+            force.push(true)
+            kinds.push(KIND_SECTION_SNAPSHOT_ZSTD)
+            k += 1
+        }
+        var lines = List<Entry>()
+        var section_queue = self.sections.value.share()
+        var send_section = section_queue.sender()
+        var section = section_queue.wait()!
+        if section == none {
+            var from = self.journal.value.share()
+            var put = from.sender()
+            let journal = from.wait()!
+            var setup = journal.setup.copy()
+            let world = journal.world.copy()
+            put.send(journal)
+            setup.provider_records = false
+            setup.prefix = "{SECTION_PREFIX}{hex(id.dimension.to_bytes())}"
+            var section_log = Journal.open(setup, world, mut lines)
+            if not section_log.active() {
+                send_section.send(none)
+                meta.reverse()
+                while let m = meta.pop() { items.push(m) }
+                fail "the section journal could not be opened"
+            }
+            section_log.publish_to(self.live.copy())
+            section = some(section_log)
+        }
+        var section_log = section else panic("missing section journal")
+        section_log.add(0, entries, mut lines, force, [], kinds, validated: true)
+        let synced = section_log.took()
+        let prefix = section_log.setup.prefix.copy()
+        let file = section_log.number
+        let batch = section_log.seq
+        send_section.send(some(section_log))
+        if not synced {
+            meta.reverse()
+            while let m = meta.pop() { items.push(m) }
+            fail "the provider section mutation could not be synced"
+        }
+        var out = List<JournalWrite>()
+        out.reserve(count)
+        meta.reverse()
+        var i = 0usize
+        while let (pos, base_n, next_n, zbytes) = meta.pop() {
+            let order = JournalRevision { tick: 0, saver: false, prefix: prefix.copy(), file: file, batch: batch, index: i }
+            let base: [u8; 16]? = if base_n == 0 { none } else { some(wire_section_revision(base_n)) }
+            let provider = ProviderRevision { base: base, next: wire_section_revision(next_n) }
+            out.push(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, sections: none, section_bytes: some(zbytes), section_zstd: true, revision: order, provider: some(provider) })
+            i += 1
+        }
+        return out
+    }
+
     fn flushed(mut self, held: List<(RecordKind, ChunkPos)>) -> bool {
         let names = self.dimension.split(":")
         if names.len() != 2 { return true }
@@ -9354,4 +9465,39 @@ fn same_in_pieces(file: String, bytes: List<u8>, format: i32, piece: usize, what
     var batches = List<Batch>()
     while let b = pieces.next()! { batches.push(b) }
     assert(batches == whole.batches, "{what}, {piece} at once: {batches.len()} batches, not {whole.batches.len()}")
+}
+
+@test
+fn section_snapshot_zstd_record_roundtrip() ! String {
+    let key = spatial_key("dimensions/minecraft/overworld/region", ChunkPos { x: -2, z: 5 })
+    let base_entry = SectionEntry {
+        base: 0,
+        revision: 1,
+        snapshot: true,
+        sections: [(0u32, some([1u8, 2, 3, 4])), (2u32, some([9u8; 64]))],
+        metadata: [(String("DataVersion"), some([0u8, 0, 16, 1]))],
+    }
+    let raw = try base_entry.encode()
+    let zbytes = zstd.compress(raw, 1, false)
+    for (b, r) in [(0u64, 1u64), (3u64, 4u64)] {
+        var payload = List<u8>()
+        put_u64_le(mut payload, b)
+        put_u64_le(mut payload, r)
+        payload.extend(zbytes)
+        let rec = Record { kind: KIND_SECTION_SNAPSHOT_ZSTD, tick: 0, key: key.copy(), payload: payload }
+        assert(shared_kind(rec.kind))
+        let decoded = try read_section_record(rec)
+        assert(decoded.base == b and decoded.revision == r and decoded.snapshot)
+        assert(decoded.sections == base_entry.sections and decoded.metadata == base_entry.metadata)
+    }
+    // Non-canonical inner header (base != 0 or rev != 1) must fail.
+    let non_canon = SectionEntry { base: 1, revision: 2, snapshot: true, sections: base_entry.sections.copy(), metadata: base_entry.metadata.copy() }
+    var bad_canon = List<u8>()
+    put_u64_le(mut bad_canon, 1u64)
+    put_u64_le(mut bad_canon, 2u64)
+    bad_canon.extend(zstd.compress(try non_canon.encode(), 1, false))
+    assert(match read_section_record(Record { kind: KIND_SECTION_SNAPSHOT_ZSTD, tick: 0, key: key.copy(), payload: bad_canon }) { ok(_) => false, err(_) => true })
+    // Truncated / corrupt compressed payload must fail.
+    let bad = Record { kind: KIND_SECTION_SNAPSHOT_ZSTD, tick: 0, key: key.copy(), payload: [0u8; 24] }
+    assert(match read_section_record(bad) { ok(_) => false, err(_) => true })
 }
