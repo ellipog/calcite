@@ -407,6 +407,7 @@ import world.mob.{MobOrder, OMINOUS_LAYERS, raiders_tagged, ominous_patterns, bo
 import world.sulfur.{Archetype, matching as sulfur_matching}
 import world.variants.{MobFacts, SpawnAt}
 import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, ItemKey, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, located_entries_of, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
+import world.light_again.{LightAgain, add_light}
 import world.item_tracker.{PathStep, TNT_TRACKING_RANGE, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.clip.{border_shape}
 import world.movement.{AXIS_Y, MovementStates, Mover, WHO_PLAYER, collide_along, collide_with, lit_campfire, meets, swept as swept_box}
@@ -14107,10 +14108,10 @@ impl Network {
     fn handed_hooks(self, con: Connection) -> HandedHooks {
         let h = con.hooks.copy()
         var out = HandedHooks { remaps: h.remap.pairs(), server_steers: h.server_steers, clicks_by_item: h.clicks_by_item, use_once: h.use_once, resend: h.resend }
-        // A chunk still to go once more holds what its client wasn't told of. The new server sends all of them again.
+        // A chunk still to go once more, or its light, holds what its client wasn't told of. The new server sends all of them again.
         // Only for a client a plugin translates for: another's go again for anti-xray, which the new server sees
         // to itself, and it still restarts into an older build.
-        if h.translator != none and (not h.resend_chunks.is_empty() or con.player.sender.to_send_again() != 0) { out.resend = true }
+        if h.translator != none and (not h.resend_chunks.is_empty() or con.player.sender.to_send_again() != 0 or not h.resend_light.is_empty() or con.player.sender.owes_light()) { out.resend = true }
         let loaded = if let dr = self.driver.value { not dr.host.plugins.is_empty() } else { false }
         if loaded or self.net_hooks.active() { out.channels = h.client_channel_list() }
         for (plugin, data) in h.plugin_state {
@@ -23283,7 +23284,7 @@ impl Network {
                         } else if self.levels[c.player.dim].reveal_reach() == none and c.player.near_at == none and c.player.near_sent.is_empty() and c.player.near_owed.is_empty() and not ray_watching(c) and not c.player.ray_away {
                             if c.registry_configuring {
                                 fast_done = true
-                            } else if not c.hooks.resend and c.hooks.resend_chunks.is_empty() and not self.levels[c.player.dim].has_ready_chunks(c.player.entity_id) and c.player.sender.idle_tick_no_chunks() {
+                            } else if not c.hooks.resend and c.hooks.resend_chunks.is_empty() and c.hooks.resend_light.is_empty() and not c.player.sender.owes_light() and not self.levels[c.player.dim].has_ready_chunks(c.player.entity_id) and c.player.sender.idle_tick_no_chunks() {
                                 self.levels[c.player.dim].serve(c.player.entity_id)
                                 fast_done = true
                             }
@@ -35229,6 +35230,15 @@ impl Network {
         let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
         var con = self.take_conn(slot) ?? panic("no connection {slot}")
         for k in keys { con.hooks.resend_chunks.push(AskedChunk { key: k }) }
+        self.put_conn(slot, con)
+    }
+
+    /// Has the player `entity_id` sent the light of the chunk at `pos` once more, in its sections from
+    /// `lowest` to `highest`, as a plugin's `connection_resend_light` does.
+    pub fn resend_light_for_test(mut self, entity_id: i32, pos: ChunkPos, lowest: i32, highest: i32) {
+        let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
+        var con = self.take_conn(slot) ?? panic("no connection {slot}")
+        if not add_light(mut con.hooks.resend_light, LightAgain { chunk: pos.pack(), lowest: lowest, highest: highest }) { con.hooks.resend = true }
         self.put_conn(slot, con)
     }
 
@@ -119794,6 +119804,19 @@ impl Network {
         self.levels[d].light_to_wait_lost.clear()
     }
 
+    // Sends the client the light a plugin asked for, `connection_resend_light` (D2745), that light has
+    // by now, and asks light for the rest.
+    fn send_light_again(mut self, con: mut Connection, d: usize) {
+        if not con.player.sender.light_again(con.hooks.resend_light) { con.hooks.resend = true }
+        con.hooks.resend_light.clear()
+        for l in con.player.sender.next_light(mut self.levels[d]) {
+            let pos = l.pos()
+            if let light = self.levels[d].light_of_sections(pos, l.lowest, l.highest) {
+                self.send(mut con, ClientboundLightUpdate { x: pos.x, z: pos.z, light: light }, State.Play)
+            }
+        }
+    }
+
     // Has the player's sender take in the single chunks a plugin asked for once light has been
     // through what had changed by then, so each goes with the light of it (D2675). One whose client
     // is in another dimension than `d` since, or no longer has it, is asked for no more.
@@ -119848,6 +119871,9 @@ impl Network {
         if not con.hooks.resend_chunks.is_empty() {
             // And the single chunks a plugin asked for go first (D2675).
             self.lit_chunks_again(mut con, d)
+        }
+        if not con.hooks.resend_light.is_empty() or con.player.sender.owes_light() {
+            self.send_light_again(mut con, d)
         }
         let batch = con.player.sender.next_batch_at(mut self.spiral, mut self.levels[d], player_chunk, self.rig_trace != none)
         let (waited, lost) = self.levels[d].take_light_waited()
