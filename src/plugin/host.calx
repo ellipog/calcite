@@ -1565,6 +1565,8 @@ pub struct Effects {
     // of a call in the server scope (CAL-2839).
     placed: Map<(u64, i32, i32, i32), u32> = Map<(u64, i32, i32, i32), u32>()
     placed_to: usize = 0
+    // Filled only if a whole-world call asks for the height of a column.
+    placed_tops: PlacedTops? = none
     pub terrain_requests: List<TerrainRequest> = []
     terrain_request_set: Set<TerrainRequest>? = none
     pub mines: List<MineRequest> = []
@@ -2569,6 +2571,8 @@ pub struct CoreState {
     stage_random: Random? = none
     // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
+    // An upper bound from earlier calls, computed on the first height query.
+    earlier_tops: PlacedTops? = none
     effect_left: usize = 0
     // What `effect_left` started the invocation at.
     effect_most: usize = 0
@@ -2753,6 +2757,7 @@ impl CoreState {
     /// `end`, but for its bindings.
     fn end_lent(mut self) {
         self.effects = 0
+        if self.earlier_tops != none { self.earlier_tops = none }
         if self.stage_random != none { self.stage_random = none }
         self.live = 0
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
@@ -3196,8 +3201,125 @@ fn spawned_as(orders: List<EntityOrder>, id: ProfileId) -> u64? {
 fn read_placed(e: mut Effects) {
     while e.placed_to < e.blocks.len() {
         let w = e.blocks[e.placed_to].copy()
+        if let tops = mut e.placed_tops { tops.note(w.world, w.x, w.y, w.z) }
         e.placed_to += 1
         if w.loot == none and w.nbt == none and w.biomes == none { e.placed.insert((w.world, w.x, w.y, w.z), w.state) }
+    }
+}
+
+// A box holds little-endian states. A chunk section already has them as words.
+interface PlacedStates {
+    fn put_placed(mut self, i: usize, state: u32)
+}
+
+impl PlacedStates for List<u8> {
+    fn put_placed(mut self, i: usize, state: u32) {
+        for k in 0usize..4 { self[i * 4 + k] = u8.wrap(state >> u32.wrap(k * 8)) }
+    }
+}
+
+impl PlacedStates for List<u32> {
+    fn put_placed(mut self, i: usize, state: u32) {
+        self[i] = state
+    }
+}
+
+// The highest block a call needs to check in each column. Even a write of air
+// can lower the old top. Later writes to the same block still win in placed_state.
+struct PlacedTops {
+    // When many writes cover one chunk, its 256 column heights fit in one array.
+    chunk: (u64, i32, i32)? = none
+    columns: List<i32> = []
+    highest: Map<(u64, i32, i32), i32> = Map<(u64, i32, i32), i32>()
+}
+
+impl PlacedTops {
+    fn earlier(mut self, layer: Map<(u64, i32, i32, i32), u32>) {
+        for ((w, x, y, z), _) in layer {
+            if layer.len() >= 256 {
+                let pos = (w, x >> 4, z >> 4)
+                if self.chunk == none {
+                    self.chunk = some(pos)
+                    self.columns = [i32.MIN; 256]
+                }
+                if self.chunk == some(pos) {
+                    let i = usize.wrap((z & 15) * 16 + (x & 15))
+                    if self.columns[i] < y { self.columns[i] = y }
+                    continue
+                }
+            }
+            self.note(w, x, y, z)
+        }
+    }
+
+    fn top(self, world: u64, x: i32, z: i32) -> i32? {
+        if self.chunk == some((world, x >> 4, z >> 4)) {
+            let y = self.columns[usize.wrap((z & 15) * 16 + (x & 15))]
+            if y == i32.MIN { return none }
+            return some(y)
+        }
+        return self.highest.get((world, x, z))
+    }
+
+    fn note(mut self, world: u64, x: i32, y: i32, z: i32) {
+        let key = (world, x, z)
+        if (self.highest.get(key) ?? i32.MIN) < y { self.highest.insert(key, y) }
+    }
+}
+
+@test
+fn pending_columns() {
+    var column = Map<(u64, i32, i32, i32), u32>()
+    for y in -64..192 { column.insert((1u64, -2, y, -5), 1u32) }
+    var single = PlacedTops {}
+    single.earlier(column)
+    assert(single.top(1, -2, -5) == some(191))
+    assert(single.top(1, -1, -5) == none and single.top(1, -2, -6) == none)
+    for n in [255, 256, 4096] {
+        var layer = Map<(u64, i32, i32, i32), u32>()
+        for i in 0..n {
+            layer.insert((1u64, (i & 15) - 16, i / 256 - 40, (i >> 4 & 15) - 32), 3u32)
+        }
+        var tops = PlacedTops {}
+        tops.earlier(layer)
+        for i in 0..256 {
+            let found = tops.top(1, (i & 15) - 16, i / 16 - 32)
+            assert(found == (if i >= n { none } else { some((n - 1 - i) / 256 - 40) }))
+        }
+        assert(tops.top(1, 0, -32) == none and tops.top(2, -16, -32) == none)
+        layer.insert((1u64, 0, 5, -32), 1u32)
+        layer.insert((2u64, -16, 6, -32), 0u32)
+        var mixed = PlacedTops {}
+        mixed.earlier(layer)
+        assert(mixed.top(1, 0, -32) == some(5) and mixed.top(2, -16, -32) == some(6))
+        assert(mixed.top(1, -16, -32) == some((n - 1) / 256 - 40))
+    }
+}
+
+// Visit the smaller of the pending writes and the checked box, in Y, Z, X storage order.
+fn lay_layer<T: PlacedStates>(world: u64, box: BlockBox, layer: Map<(u64, i32, i32, i32), u32>, states: mut T) {
+    if layer.is_empty() { return }
+    let dx = box.max_x - box.min_x + 1
+    let dz = box.max_z - box.min_z + 1
+    let dy = box.max_y - box.min_y + 1
+    if layer.len() <= usize.wrap(dx * dy * dz) {
+        for ((w, x, y, z), state) in layer {
+            if w != world or x < box.min_x or x > box.max_x or y < box.min_y or y > box.max_y or z < box.min_z or z > box.max_z { continue }
+            let row = (y - box.min_y) * dz + (z - box.min_z)
+            states.put_placed(usize.wrap(row * dx + (x - box.min_x)), state)
+        }
+        return
+    }
+    var i: usize = 0
+    for y in 0..dy {
+        for z in 0..dz {
+            for x in 0..dx {
+                if let state = layer.get((world, box.min_x + x, box.min_y + y, box.min_z + z)) {
+                    states.put_placed(i, state)
+                }
+                i += 1
+            }
+        }
     }
 }
 
@@ -4512,33 +4634,80 @@ impl CoreHost {
 
     // The same for every block of `box`, over `states`, their little-endian states in Y, then Z,
     // then X order.
-    fn lay_placed(self, world: AbiHandle, box: BlockBox, states: mut List<u8>) {
+    fn lay_placed<T: PlacedStates>(self, world: AbiHandle, box: BlockBox, states: mut T) {
         var s = unsafe { state_at(self.state) }
+        let layers = CoreHost.placed_layers(mut s, false)
+        unsafe { _ = s.into_ptr() }
+        for layer in layers { lay_layer(world.raw, box, layer, mut states) }
+    }
+
+    fn placed_layers(s: mut Box<CoreState>, earlier_only: bool) -> List<Map<(u64, i32, i32, i32), u32>> {
         var layers = List<Map<(u64, i32, i32, i32), u32>>()
         if let b = s.value.bindings {
             if let waiting = b.placed { layers.push(waiting.value.copy()) }
         }
-        if s.value.effects != 0 {
+        if not earlier_only and s.value.effects != 0 {
             var e = s.value.changes()
             read_placed(mut e.value)
             if not e.value.placed.is_empty() { layers.push(e.value.placed.copy()) }
             unsafe { _ = e.into_ptr() }
         }
-        unsafe { _ = s.into_ptr() }
-        if layers.is_empty() { return }
-        var i: usize = 0
-        for y in box.min_y..=box.max_y {
-            for z in box.min_z..=box.max_z {
-                for x in box.min_x..=box.max_x {
-                    for layer in layers {
-                        if let state = layer.get((world.raw, x, y, z)) {
-                            for k in 0usize..4 { states[i + k] = u8.wrap(state >> u32.wrap(k * 8)) }
-                        }
-                    }
-                    i += 4
+        return layers
+    }
+
+    // The earlier calls are fixed. This call's index grows with the same cursor
+    // as its block reads. Only the actual state can make a block count.
+    fn highest_placed(self, world: AbiHandle, x: i32, z: i32) -> i32? {
+        var s = unsafe { state_at(self.state) }
+        let key = (world.raw, x, z)
+        var highest: i32? = none
+        let earlier = if let b = s.value.bindings { b.placed != none } else { false }
+        if earlier {
+            if s.value.earlier_tops == none {
+                var tops = PlacedTops {}
+                for layer in CoreHost.placed_layers(mut s, true) { tops.earlier(layer) }
+                s.value.earlier_tops = some(tops)
+            }
+            if let tops = s.value.earlier_tops { highest = tops.top(world.raw, x, z) }
+        }
+        if s.value.effects != 0 {
+            var e = s.value.changes()
+            read_placed(mut e.value)
+            if e.value.placed_tops == none {
+                var tops = PlacedTops {}
+                for w in e.value.blocks { tops.note(w.world, w.x, w.y, w.z) }
+                e.value.placed_tops = some(tops)
+            }
+            if let tops = e.value.placed_tops {
+                if let y = tops.highest.get(key) {
+                    if y > (highest ?? i32.MIN) { highest = some(y) }
                 }
             }
+            unsafe { _ = e.into_ptr() }
         }
+        unsafe { _ = s.into_ptr() }
+        return highest
+    }
+
+    // Only replacing the old top can make us look below it.
+    fn placed_top(self, levels: dyn LentWorlds, dim: usize, world: AbiHandle, x: i32, z: i32, kind: i32, top: i32) -> i32 {
+        let highest = self.highest_placed(world, x, z) else return top
+        if highest < top - 1 { return top }
+        let (low, high) = levels.height(dim) else return top
+        let f = levels.state_facts(dim) else return top
+        var y = highest.min(high - 1)
+        while y >= low {
+            if let state = self.placed_state(world, x, y, z) {
+                if f.table.counts_in(kind, state) { return y + 1 }
+            } else if y == top - 1 {
+                return top
+            } else if y < top {
+                let state = levels.state(dim, x, y, z) else return top
+                if f.table.counts_in(kind, state) { return y + 1 }
+            }
+            y -= 1
+        }
+        return low
     }
 
     // Whether `call` is `command_preprocess` for the console, whose `command` only a plugin with
@@ -7792,15 +7961,11 @@ impl HostV1 for CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         if status == STATUS_OK and b.whole {
-            var states = List<u8>()
-            states.reserve(out.states.len() * 4)
-            for state in out.states { put_u32_le(mut states, state) }
-            self.lay_placed(world, box, mut states)
+            self.lay_placed(world, box, mut out.states)
             let f = clipboard_facts(b) else return STATUS_WRONG_PHASE
             out.non_air = 0
-            for i in 0..out.states.len() {
-                out.states[i] = u32_le(states, i * 4)
-                if not f.is_air(out.states[i]) { out.non_air += 1 }
+            for state in out.states {
+                if not f.is_air(state) { out.non_air += 1 }
             }
         }
         return status
@@ -7863,6 +8028,7 @@ impl HostV1 for CoreHost {
     fn world_top_y(mut self, ctx: CtxToken, world: AbiHandle, x: i32, z: i32, heightmap: u32, out: mut i32) -> i32 {
         let s = unsafe { state_at(self.state) }
         var status = STATUS_UNSUPPORTED
+        var pending: (dyn LentWorlds, usize)? = none
         if let b = s.value.bindings {
             status = block_status(b, world, BlockBox { min_x: x, min_y: 0, min_z: z, max_x: x, max_y: 0, max_z: z })
             if status == STATUS_OK and (heightmap == HEIGHTMAP_WORLD_SURFACE_WG or heightmap == HEIGHTMAP_OCEAN_FLOOR_WG) {
@@ -7873,7 +8039,9 @@ impl HostV1 for CoreHost {
                 if let blocks = own_level(b) {
                     found = blocks.top(i32.wrap(heightmap), x, z)
                 } else if let levels = b.levels {
-                    found = levels.top(world_slot(b.worlds!.value, world)!, i32.wrap(heightmap), x, z)
+                    let dim = world_slot(b.worlds!.value, world)!
+                    found = levels.top(dim, i32.wrap(heightmap), x, z)
+                    if b.whole and (b.placed != none or s.value.effects != 0) { pending = some((levels.copy(), dim)) }
                 }
                 match found {
                     some(top) => out = top,
@@ -7882,6 +8050,9 @@ impl HostV1 for CoreHost {
             }
         }
         unsafe { _ = s.into_ptr() }
+        if status == STATUS_OK {
+            if let (levels, dim) = pending { out = self.placed_top(levels, dim, world, x, z, i32.wrap(heightmap), out) }
+        }
         return status
     }
 
@@ -7906,6 +8077,7 @@ impl HostV1 for CoreHost {
         if heightmap == HEIGHTMAP_WORLD_SURFACE_WG or heightmap == HEIGHTMAP_OCEAN_FLOOR_WG { return STATUS_BAD_ARGUMENT }
         let s = unsafe { state_at(self.state) }
         let b = s.value.bindings.copy()
+        let changed = s.value.effects != 0
         unsafe { _ = s.into_ptr() }
         let frame = b else return STATUS_UNSUPPORTED
         let (levels, dim) = match terrain_destination(frame, world, x, z) {
@@ -7914,7 +8086,7 @@ impl HostV1 for CoreHost {
         }
         if not levels.full(dim, x >> 4, z >> 4) { return STATUS_PENDING }
         let top = levels.top(dim, i32.wrap(heightmap), x, z) else return STATUS_PENDING
-        out = top
+        out = if frame.whole and (frame.placed != none or changed) { self.placed_top(levels, dim, world, x, z, i32.wrap(heightmap), top) } else { top }
         return STATUS_OK
     }
 
