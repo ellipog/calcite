@@ -863,9 +863,28 @@ pub enum Stage {
     Closing
 }
 
+/// A server behind the gate, and what the gate knows of it. A gate has one, or in a network one for
+/// each server.
+pub struct Member {
+    /// Its ID in the network, empty for a gate's only server.
+    pub id: String = String()
+    /// Whether it's up to take clients, and the lines to tell it.
+    pub up: bool = false
+    pub lines: List<String> = List<String>()
+    // The server list's last status, which the gate answers with while it isn't up.
+    status: String? = none
+    // Whether it isn't up because it sleeps (`server.sleep`), which can last for days.
+    asleep: bool = false
+    /// How many of its clients the gate held through its last crash, and when the crash was.
+    pub held_count: usize = 0
+    pub crashed_at: Instant? = none
+}
+
 /// A client's connection, as the gate holds it.
 pub struct Gated {
     pub client: Conn
+    /// The server it's with or goes to, its place in `Proxy.members`.
+    pub member: usize = 0
     pub token: List<u8>
     pub peer: String
     pub stage: Stage = Stage.Waiting
@@ -919,15 +938,12 @@ pub struct Proxy {
     // The server's connections, by their slot: the client's ID each said in its `Hello`, or none
     // till it's said one, and its records till then.
     locals: List<(Conn, u32?, Records)?> = List<(Conn, u32?, Records)?>()
-    /// Whether a server is up to take clients, and the lines to tell it.
-    pub up: bool = false
-    pub lines: List<String> = List<String>()
+    /// The servers behind it, and which of them takes the clients that come and answers the server
+    /// list.
+    pub members: List<Member> = [Member()]
+    pub entry: usize = 0
     /// What the gate logs.
     pub said: List<Said> = List<Said>()
-    /// The server list's last status, which the gate answers with while no server's up.
-    status: String? = none
-    /// Whether no server's up because it sleeps (`server.sleep`), which can last for days.
-    asleep: bool = false
     /// What clients are told: in the hotbar as they're held, where that's on, and as they're sent
     /// away because they can't be held.
     pub held_message: String? = none
@@ -935,9 +951,6 @@ pub struct Proxy {
     /// Server locale and whether per-player client language auto-detection is active.
     pub locale: Locale = Locale.En
     pub locale_auto: bool = true
-    /// How many it held through the last crash, and when the crash was.
-    pub held_count: usize = 0
-    pub crashed_at: Instant? = none
     // The clients' connections the gate closed that are still sending, and when it did.
     ending: List<(Conn, Instant)> = List<(Conn, Instant)>()
     /// How long each has for that, in ms.
@@ -1065,8 +1078,9 @@ impl Proxy {
             },
         }
         var gate = try Proxy.behind(net, bound, local)
-        gate.keep_status(status)
-        gate.asleep = true
+        let entry = gate.entry
+        gate.keep_status(entry, status)
+        gate.members[entry].asleep = true
         return gate
     }
 
@@ -1094,7 +1108,7 @@ impl Proxy {
     /// The status it answers the server list with while no server's up, as the packet it sends, framed,
     /// or nothing where it has none.
     pub fn status_frame(self) -> List<u8> {
-        let json = self.status.copy() else return List<u8>()
+        let json = self.members[self.entry].status.copy() else return List<u8>()
         return match frame(packet_bytes(ClientboundStatusResponse { json: json }, State.Status)) {
             ok(bytes) => bytes,
             err(_) => List<u8>(),
@@ -1181,18 +1195,15 @@ impl Proxy {
             some(a) => "{a.ip.to_string()} {a.port}",
             none => String("-"),
         }
-        self.gated[slot] = some(Gated { client: c, token: random_bytes(16), peer: peer, records: Records.new(), inbound: Inbound.new(), since: unsafe { Instant.now() } })
+        self.gated[slot] = some(Gated { client: c, member: self.entry, token: random_bytes(16), peer: peer, records: Records.new(), inbound: Inbound.new(), since: unsafe { Instant.now() } })
         self.offer(slot)
     }
 
-    // Offers the client at `slot` to the server, where one is up.
+    // Offers the client at `slot` to its server, where that's up.
     fn offer(mut self, slot: usize) {
-        if not self.up {
-            return
-        }
         var g = self.gated[slot].take() else return
-        if g.stage == Stage.Waiting {
-            self.lines.push("client {g.client.id()} {hex(g.token)} {g.peer}")
+        if g.stage == Stage.Waiting and self.members[g.member].up {
+            self.members[g.member].lines.push("client {g.client.id()} {hex(g.token)} {g.peer}")
             g.asked_at = some(unsafe { Instant.now() })
         }
         self.gated[slot] = some(g)
@@ -1290,7 +1301,7 @@ impl Proxy {
             Stage.Waiting => {
                 g.waiting.extend(self.read_buf.buf)
                 // The server list's status, answered here while no server's up.
-                if not self.up and g.inbound.state == State.Status {
+                if not self.members[g.member].up and g.inbound.state == State.Status {
                     g.stage = Stage.Answering
                 }
             },
@@ -1386,7 +1397,7 @@ impl Proxy {
                 var ends = asked > 1 or (asked > 0 and g.listed)
                 g.inbound.status_requests = 0
                 if asked > 0 and not g.listed {
-                    match self.status.copy() {
+                    match self.members[g.member].status.copy() {
                         some(json) => {
                             self.write_packet(mut g, packet_bytes(ClientboundStatusResponse { json: json }, State.Status))
                             g.listed = true
@@ -1532,14 +1543,14 @@ impl Proxy {
         if slot >= self.gated.len() {
             return
         }
-        var keep_status = false
+        var status_of: usize? = none
         var write_client: Conn? = none
         if let g = mut self.gated[slot] {
             if g.client != client {
                 return
             }
             if g.inbound.state == State.Status and not g.inbound.translated {
-                keep_status = true
+                status_of = some(g.member)
             }
             g.out.wrote(self.data_buf.buf)
             write_client = some(g.client)
@@ -1549,9 +1560,9 @@ impl Proxy {
             }
             g.clean = false
         }
-        if keep_status {
+        if let member = status_of {
             let copy = self.data_buf.buf.copy()
-            self.keep_status(copy)
+            self.keep_status(member, copy)
         }
         if let wc = write_client {
             self.net.write(wc, self.data_buf.buf)
@@ -1572,7 +1583,7 @@ impl Proxy {
         }
         if kind == DATA {
             if g.inbound.state == State.Status and not g.inbound.translated {
-                self.keep_status(body.copy())
+                self.keep_status(g.member, body.copy())
             }
             g.out.wrote(body)
             self.net.write(g.client, body)
@@ -1628,15 +1639,15 @@ impl Proxy {
         self.gated[slot] = some(g)
     }
 
-    // The status a server sent, kept to answer with while none is up.
-    fn keep_status(mut self, data: List<u8>) {
+    // The status the server `member` sent, kept to answer with while it isn't up.
+    fn keep_status(mut self, member: usize, data: List<u8>) {
         var frames = FrameReader.new()
         frames.push(data)
         while let ok(some(body)) = frames.next() {
             var r = Reader.new(body)
             if let ok(0) = r.varint() {
                 if let ok(p) = ClientboundStatusResponse.read(mut r) {
-                    self.status = some(p.json)
+                    self.members[member].status = some(p.json)
                 }
             }
         }
@@ -1699,33 +1710,41 @@ impl Proxy {
         self.gated[cs] = some(g)
     }
 
-    /// A server is up and reading its channel: the clients waiting are offered to it.
-    pub fn server_up(mut self) {
-        self.up = true
-        self.asleep = false
+    // Whether the client at `slot` is with the server `member`, or goes to it.
+    fn is_with(self, slot: usize, member: usize) -> bool {
+        let g = self.gated[slot] else return false
+        return g.member == member
+    }
+
+    /// The server `member` is up and reading its channel: the clients waiting for it are offered.
+    pub fn server_up(mut self, member: usize = 0) {
+        self.members[member].up = true
+        self.members[member].asleep = false
         for slot in 0..self.gated.len() {
-            self.offer(slot)
+            if self.is_with(slot, member) {
+                self.offer(slot)
+            }
         }
     }
 
     /// The server stopped to sleep (`server.sleep`): it had no players, so none are held, and the
     /// server list is answered with `status` till one's up again, or not at all for none.
-    pub fn server_asleep(mut self, status: own String?) {
+    pub fn server_asleep(mut self, status: own String?, member: usize = 0) {
         // It stays awake while a plugin has web pages, so these are what's left of a page that's gone. This
         // process may end its threads to wait.
-        self.stop_pages()
-        self.status = status
-        self.server_died()
-        self.crashed_at = none
-        self.asleep = true
+        if member == self.entry { self.stop_pages() }
+        self.members[member].status = status
+        self.server_died(member)
+        self.members[member].crashed_at = none
+        self.members[member].asleep = true
     }
 
-    /// Whether a client waits for a server to play on, which wakes one that sleeps. One that asks for
-    /// the server list's status, or hasn't said what it wants, doesn't.
-    pub fn joining(self) -> bool {
+    /// Whether a client waits for the server `member` to play on, which wakes it if it sleeps. One that
+    /// asks for the server list's status, or hasn't said what it wants, doesn't.
+    pub fn joining(self, member: usize = 0) -> bool {
         for c in self.gated {
             let g = c else continue
-            if g.stage == Stage.Waiting and came_to_join(g) {
+            if g.member == member and g.stage == Stage.Waiting and came_to_join(g) {
                 return true
             }
         }
@@ -1734,8 +1753,10 @@ impl Proxy {
 
     pub fn server_cold(mut self) {
         self.stop_pages()
-        self.up = false
-        self.status = none
+        for i in 0..self.members.len() {
+            self.members[i].up = false
+            self.members[i].status = none
+        }
         for slot in 0..self.locals.len() {
             if let (c, _, _) = self.locals[slot] {
                 self.net.close(c)
@@ -1748,27 +1769,45 @@ impl Proxy {
         self.forget_all()
     }
 
-    /// The server's gone, crashed: each client in play is asked back to configuration and held;
-    /// one that never heard from it is kept for the next; one a plugin translates for is closed; the
-    /// rest are told to join again.
-    pub fn server_died(mut self) {
-        self.up = false
-        self.crashed_at = some(unsafe { Instant.now() })
+    // Closes and forgets the connections of the server `member`, which has gone. One that hasn't said
+    // which client it's for is only known to be its where there's no other server: in a network it's
+    // left to close with its process, and its client has a new token by then.
+    fn drop_locals(mut self, member: usize) {
+        for slot in 0..self.locals.len() {
+            let (c, id, _) = self.locals[slot] else continue
+            let its = match id {
+                some(cid) => {
+                    let at = Conn.from_id(cid).slot()
+                    at >= self.gated.len() or self.gated[at] == none or self.is_with(at, member)
+                },
+                none => self.members.len() == 1,
+            }
+            if its {
+                self.net.close(c)
+                self.locals[slot] = none
+            }
+        }
+    }
+
+    /// The server `member` has gone, crashed: each of its clients in play is asked back to
+    /// configuration and held; one that never heard from it is kept for the next; one a plugin
+    /// translates for is closed; the rest are told to join again.
+    pub fn server_died(mut self, member: usize = 0) {
+        self.members[member].up = false
+        self.members[member].crashed_at = some(unsafe { Instant.now() })
         var held: usize = 0
         var sent_away: usize = 0
         var translated: usize = 0
-        // Whatever's still to come from a server's connections is the dead server's.
-        for slot in 0..self.locals.len() {
-            if let (c, _, _) = self.locals[slot] {
-                self.net.close(c)
-            }
-            self.locals[slot] = none
-        }
+        // Whatever's still to come from its connections is the dead server's.
+        self.drop_locals(member)
         for slot in 0..self.gated.len() {
+            if not self.is_with(slot, member) { continue }
             var g = self.gated[slot].take() else continue
             g.server = none
             g.records.clear()
             g.asked_at = none
+            // The dead server may have been about to say the old one.
+            g.token = random_bytes(16)
             match g.stage {
                 Stage.Waiting => {},
                 Stage.Resuming => {
@@ -1798,6 +1837,7 @@ impl Proxy {
         }
         // The server list's status, answered here till a server's up.
         for slot in 0..self.gated.len() {
+            if not self.is_with(slot, member) { continue }
             var g = self.gated[slot].take() else continue
             if g.stage == Stage.Waiting and g.inbound.state == State.Status {
                 g.stage = Stage.Answering
@@ -1805,7 +1845,7 @@ impl Proxy {
             self.gated[slot] = some(g)
             self.look(slot)
         }
-        self.held_count = held
+        self.members[member].held_count = held
         if held > 0 or sent_away > 0 {
             self.said.push(Said.Info(log_proxy_holding(self.locale, held, sent_away)))
         }
@@ -1973,7 +2013,7 @@ impl Proxy {
                         some(at) => ms_since(at) >= KEEP_ALIVE_WAIT_MS,
                         none => true,
                     }
-                    if self.up and (g.keep_alive == none or waited) {
+                    if self.members[g.member].up and (g.keep_alive == none or waited) {
                         if g.resumes >= MOST_TRIES {
                             // Offered and not taken, over and over: sent away.
                             self.send_away(mut g)
@@ -1997,17 +2037,17 @@ impl Proxy {
                     }
                 },
                 Stage.Answering => {
-                    if self.asleep and ms_since(g.since) >= STRAY_MS {
+                    if self.members[g.member].asleep and ms_since(g.since) >= STRAY_MS {
                         self.end_client(g.client)
                         g.stage = Stage.Closing
                     }
                 },
                 Stage.Waiting => {
                     // An old ping, or no client's bytes: nothing here answers those.
-                    if self.asleep and not came_to_join(g) and (g.inbound.legacy or g.inbound.broken or ms_since(g.since) >= STRAY_MS) {
+                    if self.members[g.member].asleep and not came_to_join(g) and (g.inbound.legacy or g.inbound.broken or ms_since(g.since) >= STRAY_MS) {
                         self.end_client(g.client)
                         g.stage = Stage.Closing
-                    } else if self.up {
+                    } else if self.members[g.member].up {
                         let again = match g.asked_at {
                             some(at) => ms_since(at) >= ASK_AGAIN_MS,
                             none => true,
@@ -2020,7 +2060,7 @@ impl Proxy {
                     }
                 },
                 Stage.Resuming => {
-                    if self.up {
+                    if self.members[g.member].up {
                         if let at = g.asked_at {
                             if ms_since(at) >= RESUME_AGAIN_MS {
                                 // Not taken: offered again as it is now.
@@ -2034,7 +2074,7 @@ impl Proxy {
                     // Its server connection closed without a word, and a server's still up: as
                     // when a hot restart's new process that had it died, and the old server took
                     // the server back. Held as through a crash, for the server that's up.
-                    if g.server == none and self.up and ms_since(g.since) >= ORPHAN_MS {
+                    if g.server == none and self.members[g.member].up and ms_since(g.since) >= ORPHAN_MS {
                         if self.lost_server(mut g) {
                             self.said.push(Said.Info(log_proxy_holding_one(self.locale)))
                         } else if g.inbound.translated and to_play(g) {
@@ -2052,14 +2092,16 @@ impl Proxy {
             }
             self.gated[slot] = some(g)
         }
-        // Once every client held through a crash is the new server's, it's said how long it took.
-        if let at = self.crashed_at {
-            let (_, held) = self.counts()
-            if held == 0 and self.up {
-                if self.held_count > 0 {
-                    self.said.push(Said.Info(log_proxy_resumed(self.locale, self.held_count, ms_since(at))))
+        // Once every client held through a server's crash is the new server's, it's said how long it
+        // took.
+        for i in 0..self.members.len() {
+            let at = self.members[i].crashed_at else continue
+            if self.members[i].up and self.held(some(i)) == 0 {
+                let count = self.members[i].held_count
+                if count > 0 {
+                    self.said.push(Said.Info(log_proxy_resumed(self.locale, count, ms_since(at))))
                 }
-                self.crashed_at = none
+                self.members[i].crashed_at = none
             }
         }
         // Periodically release idle oversized buffers whose quiet window has elapsed even if no
@@ -2113,7 +2155,7 @@ impl Proxy {
         }
         let resume = Resume { decoder: g.inbound.decoder.handed(), encoder: g.out.handed(), profile: g.profile.copy(), information: g.information.copy(), protocol: protocol, host: host, port: port, transferred: transferred, peer: g.peer.copy() }
         g.token = random_bytes(16)
-        self.lines.push("resume {g.client.id()} {hex(g.token)} {hex(resume.to_blob())}")
+        self.members[g.member].lines.push("resume {g.client.id()} {hex(g.token)} {hex(resume.to_blob())}")
         g.stage = Stage.Resuming
         g.asked_at = some(unsafe { Instant.now() })
         g.keep_alive = none
@@ -2179,15 +2221,25 @@ impl Proxy {
     /// How many clients the gate has, and how many of those it's holding.
     pub fn counts(self) -> (usize, usize) {
         var all: usize = 0
+        for c in self.gated {
+            if c != none { all += 1 }
+        }
+        return (all, self.held(none))
+    }
+
+    // How many clients it's holding, all of them or those of one server.
+    fn held(self, member: usize?) -> usize {
         var held: usize = 0
         for c in self.gated {
             let g = c else continue
-            all += 1
+            if let m = member {
+                if g.member != m { continue }
+            }
             if g.stage == Stage.Held or g.stage == Stage.Acking or g.stage == Stage.Resuming {
                 held += 1
             }
         }
-        return (all, held)
+        return held
     }
 
     /// Whether any client or local server connection is currently open in the gate.
@@ -2227,8 +2279,10 @@ impl Proxy {
         self.has_oversized_records = false
         self.last_shrink_check = none
         self.large_burst = false
-        self.held_count = 0
-        self.crashed_at = none
+        for i in 0..self.members.len() {
+            self.members[i].held_count = 0
+            self.members[i].crashed_at = none
+        }
     }
 
     /// Stops listening on its port, as a crash loop leaves the server stopped.
