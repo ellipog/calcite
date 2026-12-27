@@ -7,6 +7,8 @@ description: Hitta spelare, läsa var de är, och skicka meddelanden till, telep
 
 En plugin namnger en spelare med ett `Player`-handtag. Hanterare får ett från händelsen (`e.player("player")`), och `server_players`, `player_by_name` och `player_by_uuid` slår upp spelare. Ett handtag står för en session: när spelaren lämnar säger `player_online` nej och de andra anropen misslyckas med `stale_handle`.
 
+En spelare på dödsskärmen är fortfarande online. Inventariet, maten, erfarenheten och framstegen går att läsa, men anrop som ändrar dem eller använder spelarens entitet misslyckas med `stale_handle` tills spelaren återuppstår. Äldre versioner av Calcite nekar även läsningarna.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}

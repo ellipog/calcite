@@ -7,6 +7,8 @@ description: Finn spillere, se hvor de er, send meldinger, teleporter dem og end
 
 En plugin viser til en spiller med et handle av typen `Player`. Håndterere får et slikt handle fra hendelsen (`e.player("player")`), og du kan slå opp spillere med `server_players`, `player_by_name` og `player_by_uuid`. Et handle gjelder én økt. Når spilleren logger ut, svarer `player_online` nei, og de andre kallene gir feilen `stale_handle`.
 
+En spiller på dødsskjermen er fortsatt pålogget. Du kan lese inventaret, maten, erfaringen og advancements, men kall som endrer dem eller bruker spillerens entitet, gir feilen `stale_handle` til spilleren gjenoppstår. Eldre versjoner av Calcite avviser også lesingen.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
