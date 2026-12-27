@@ -25,7 +25,7 @@ O Calcite é um servidor para Minecraft: Java Edition 26.4.1, escrito do zero em
 ## Limites
 
 - **Ainda não há versão estável**, só builds nightly. Faça backup do mundo antes de abri-lo com uma delas.
-- **Uma única thread executa o tick do mundo inteiro**, como no vanilla. Gerar, iluminar, carregar e salvar chunks, e codificar e comprimir pacotes, acontece em outras threads. Executar várias regiões do mundo em paralelo está em desenvolvimento e vem desativado por padrão.
+- **Uma única thread executa o tick de todas as entidades**, como no vanilla. Gerar, iluminar, carregar e salvar chunks, e codificar e comprimir pacotes, acontece em outras threads. Com três processadores ou mais, também a geração natural de mobs, os ticks aleatórios, a chuva e a neve, se os jogadores estiverem longe uns dos outros.
 - **Plugins e mods de outros servidores não funcionam no Calcite.** Isso inclui plugins de Bukkit, Spigot e Paper, e mods de Fabric, Forge e NeoForge.
 - **A API de plugins não está pronta.** Alguns dos eventos e funções [ainda não funcionam](https://calcitemc.com/pt/docs/host-api#status), e outros podem ser adicionados antes da primeira versão.
 - **No Windows**, um reinício faz todos os jogadores se reconectarem, e um servidor que sofre um crash fica fora do ar até você iniciá-lo de novo.

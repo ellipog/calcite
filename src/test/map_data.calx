@@ -4,7 +4,8 @@
 /// default; the booleans as `NbtOps.getBooleanValue` reads them and the scale as `Codec.BYTE`
 /// does; no map where the dimension, the center or the colors can't be read; and the errors
 /// joined the last first, a record's fields and a list's entries, as `DataResult.ap` joins them.
-/// And the plugins' marks (CAL-2676): where they go by the arithmetic of Create's
+/// That a frame's map ticked by many players is the same where a pass that has nothing to look for is
+/// left out. And the plugins' marks (CAL-2676): where they go by the arithmetic of Create's
 /// `create$addStationMarker`, what they count, two plugins' apart, and kept through a save and
 /// while a plugin is away.
 module test.map_data
@@ -13,7 +14,7 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import registry.builtin.{builtin_entries, builtin_names}
 import server.log.{Entry}
-import world.maps.{Carrier, DECORATION_TYPES, MapData, Maps, decoration_type}
+import world.maps.{Carrier, Carriers, DECORATION_TYPES, MapData, MapSent, Maps, decoration_type}
 
 fn check(got: String, want: str, what: str) {
     if got != String(want) {
@@ -193,6 +194,82 @@ fn marks() {
     check("{errors[0].contains("Not a mark of a: 5")} {errors[0].contains(#"Not a mark of a: {key:"x"}"#)} {errors[0].contains("Not a list: 7")}", "true true true", "their errors")
 }
 
+// The next of `n` numbers.
+fn roll(seed: mut u64, n: u64) -> usize {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    return usize.wrap((seed >> 33) % n)
+}
+
+// What a player's sent of a map: its patch and its decorations.
+fn sent_of(s: MapSent?) -> String {
+    let m = s else return String("none")
+    var out = String("sent")
+    if let p = m.patch {
+        out.push_str(" patch {p.x} {p.y} {p.width} {p.height}")
+    }
+    if let placed = m.decorations {
+        for d in placed {
+            out.push_str(" [{d.kind} {d.x} {d.y} {d.rot}]")
+        }
+    }
+    return out
+}
+
+// A framed map ticked by one player after another, as they come and go, die, hide and pick the map
+// up: each is sent the same where the passes after one that found everyone are left out, `settled`,
+// and where each looks for everyone again.
+fn settles() {
+    let stack = match parse(String(#"{id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":7}}"#)) {
+        ok(t) => t,
+        err(_) => panic("bad snbt"),
+    }
+    var seed: u64 = 7
+    var left_out = 0
+    for round in 0..100 {
+        var short = MapData.fresh(0.0, 0.0, 0, true, false, String("minecraft:overworld"))
+        var long = short.copy()
+        var players = List<Carrier>()
+        for i in 0..8 {
+            players.push(Carrier { entity: i, serial: 1, name: "P{i}", dimension: String("minecraft:overworld"), x: 1.0, z: 1.0, y_rot: 0.0f32, maps: [], hidden: false })
+        }
+        // Some rounds are calm and some aren't.
+        let calm: u64 = if round % 2 == 0 { 60 } else { 6 }
+        for time in 0..40 {
+            var everyone = Carriers()
+            for i in 0..players.len() {
+                if roll(mut seed, calm) == 0 {
+                    players[i].hidden = not players[i].hidden
+                }
+                if roll(mut seed, calm) == 0 {
+                    players[i].maps = if players[i].maps.is_empty() { [(String("minecraft:filled_map"), 7)] } else { [] }
+                }
+                if roll(mut seed, calm) == 0 {
+                    players[i].serial += 1
+                }
+                // The dead are ticked by the frame too, and aren't in play for the others.
+                if roll(mut seed, calm) != 0 {
+                    everyone.add(players[i].copy())
+                }
+            }
+            let at = i32.wrap(roll(mut seed, 3))
+            let frame = some((100 + at, (at * 9, 64, 3), 90))
+            var settled = false
+            for p in players {
+                if settled {
+                    left_out += 1
+                }
+                settled = short.tick_carried_by(p, stack, 7, everyone, i64(time), frame, settled)
+                _ = long.tick_carried_by(p, stack, 7, everyone, i64(time), frame)
+                let (a, b) = (sent_of(short.update_for(p.entity, p.serial)), sent_of(long.update_for(p.entity, p.serial)))
+                if a != b {
+                    panic("round {round}, time {time}, {p.name}: sent {a}, want {b}")
+                }
+            }
+        }
+    }
+    assert(left_out > 1000, "{left_out} passes were left out")
+}
+
 pub fn main() {
     marks()
     // A bad banner or frame is left out, and the rest kept.
@@ -239,7 +316,7 @@ pub fn main() {
     var shared = MapData.fresh(0.0, 0.0, 0, true, false, String("minecraft:overworld"))
     let filled = Carrier { entity: 1, serial: 1, name: String("A"), dimension: String("minecraft:overworld"), x: 1.0, z: 1.0, y_rot: 0.0f32, maps: [(String("minecraft:filled_map"), 7)], hidden: false }
     let explorer = Carrier { entity: 2, serial: 1, name: String("B"), dimension: String("minecraft:overworld"), x: 9.0, z: 9.0, y_rot: 0.0f32, maps: [(String("minecraft:ocean_monument_map"), 7)], hidden: false }
-    let carriers: List<Carrier> = [filled.copy(), explorer.copy()]
+    let carriers = Carriers.of([filled.copy(), explorer.copy()])
     let monument_stack = match parse(String(#"{id:"minecraft:ocean_monument_map",count:1,components:{"minecraft:map_id":7}}"#)) {
         ok(t) => t,
         err(_) => panic("bad snbt"),
@@ -248,13 +325,14 @@ pub fn main() {
         ok(t) => t,
         err(_) => panic("bad snbt"),
     }
-    shared.tick_carried_by(explorer.copy(), monument_stack, 7, carriers.copy(), 0, none)
-    shared.tick_carried_by(filled.copy(), filled_stack.copy(), 7, carriers.copy(), 0, none)
+    _ = shared.tick_carried_by(explorer, monument_stack, 7, carriers, 0, none)
+    _ = shared.tick_carried_by(filled, filled_stack, 7, carriers, 0, none)
     // Their own skipped that tick, the next after one let go, as vanilla's loop skips it.
-    shared.tick_carried_by(filled.copy(), filled_stack, 7, carriers.copy(), 1, none)
+    _ = shared.tick_carried_by(filled, filled_stack, 7, carriers, 1, none)
     check("{shared.update_for(2, 1) == none}", "true", "explorer map let go")
     let sent = shared.update_for(1, 1) ?? panic("filled map carried")
     let decorations = sent.decorations ?? panic("decorations sent")
     check("{decorations.len()}", "1", "explorer map's decoration gone")
+    settles()
     println("ok")
 }

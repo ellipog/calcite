@@ -9,6 +9,7 @@
 /// known, so only their IDs are suggested, as in vanilla.
 module world.command_storage
 
+import nbt.path.{NbtPath, PathFailure}
 import nbt.tag.{Tag, copied_map}
 import resources.identifier.{Identifier, valid_path}
 import server.log.{Entry}
@@ -32,6 +33,26 @@ struct Container {
     storage: JavaHashMap<String, Tag>
     dirty: bool = false
     stamp: u64 = 0
+}
+
+/// What a change at a path does to a stored compound, as `NbtPath`'s functions of the same names.
+pub enum StorageEdit {
+    Insert(i32, List<Tag>)
+    Set(Tag)
+    Merge(JavaHashMap<String, Tag>)
+    Remove
+}
+
+impl StorageEdit {
+    /// It done to `tag` at `path`, and how many tags that changed.
+    pub fn done(self, path: NbtPath, tag: mut Tag) -> i32 ! PathFailure {
+        return match self {
+            StorageEdit.Insert(index, values) => try path.insert(index, mut tag, values),
+            StorageEdit.Set(value) => try path.set(mut tag, value),
+            StorageEdit.Merge(from) => try path.merge(mut tag, from),
+            StorageEdit.Remove => try path.remove(mut tag),
+        }
+    }
 }
 
 /// The saved data's name for `namespace`'s storage, `<namespace>:command_storage`.
@@ -120,39 +141,61 @@ impl CommandStorage {
         return self.namespaces.contains(id.namespace) and self.namespaces[id.namespace].storage.contains(id.path)
     }
 
-    /// Puts back the stored compound `id` as it's been changed in place, as vanilla's changes
-    /// to the compound `get` gave stay even where the command fails. Not marked as changed.
-    pub fn changed_in_place(mut self, id: Identifier, contents: own Tag) {
+    /// What `path` finds in the compound stored as `id`, or in an empty one, looked at where it is.
+    pub fn found(self, id: Identifier, path: NbtPath) -> List<Tag> ! PathFailure {
         if self.holds(id) {
-            var c = self.namespaces[id.namespace].copy()
-            c.storage.insert(id.path.copy(), contents)
-            self.stamps += 1
-            c.stamp = self.stamps
-            self.namespaces.insert(id.namespace.copy(), c)
+            return try path.get(self.namespaces[id.namespace].storage[id.path])
         }
+        return try path.get(Tag.Compound(JavaHashMap<String, Tag>()))
+    }
+
+    /// How many tags `path` finds in the compound stored as `id`, or in an empty one.
+    pub fn count_matching(self, id: Identifier, path: NbtPath) -> usize {
+        if self.holds(id) {
+            return path.count_matching(self.namespaces[id.namespace].storage[id.path])
+        }
+        return path.count_matching(Tag.Compound(JavaHashMap<String, Tag>()))
+    }
+
+    /// The compound stored as `id` changed at `path`, where it is, and how many tags that changed.
+    /// As vanilla's changes to the compound `get` gave, what it changed stays even where it fails,
+    /// or changes nothing, not marked as changed; else it's stored, as `set` does, and, with
+    /// `always`, even where it changed nothing, as `execute store` stores it.
+    pub fn change(mut self, id: Identifier, path: NbtPath, edit: StorageEdit, always: bool = false) -> i32 ! PathFailure {
+        if not self.holds(id) {
+            var made = Tag.Compound(JavaHashMap<String, Tag>())
+            let count = try edit.done(path, mut made)
+            if count != 0 or always {
+                self.set(id, made)
+            }
+            return count
+        }
+        self.stamps += 1
+        self.namespaces[id.namespace].stamp = self.stamps
+        let count = try edit.done(path, mut self.namespaces[id.namespace].storage[id.path])
+        if count != 0 or always {
+            self.namespaces[id.namespace].dirty = true
+            if is_empty(self.namespaces[id.namespace].storage[id.path]) {
+                _ = self.namespaces[id.namespace].storage.remove(id.path)
+            }
+        }
+        return count
     }
 
     /// `set`: `contents` stored as `id`, or, where it's empty, `id` taken away, with the
     /// namespace made if it wasn't, and marked to be saved.
     pub fn set(mut self, id: Identifier, contents: own Tag) {
-        var c = if self.namespaces.contains(id.namespace) {
-            self.namespaces[id.namespace].copy()
+        if not self.namespaces.contains(id.namespace) {
+            self.namespaces.insert(id.namespace.copy(), Container { storage: JavaHashMap<String, Tag>() })
+        }
+        if is_empty(contents) {
+            _ = self.namespaces[id.namespace].storage.remove(id.path)
         } else {
-            Container { storage: JavaHashMap<String, Tag>() }
+            self.namespaces[id.namespace].storage.insert(id.path.copy(), contents)
         }
-        let empty = match contents {
-            Tag.Compound(m) => m.is_empty(),
-            _ => false,
-        }
-        if empty {
-            _ = c.storage.remove(id.path)
-        } else {
-            c.storage.insert(id.path.copy(), contents)
-        }
-        c.dirty = true
         self.stamps += 1
-        c.stamp = self.stamps
-        self.namespaces.insert(id.namespace.copy(), c)
+        self.namespaces[id.namespace].dirty = true
+        self.namespaces[id.namespace].stamp = self.stamps
     }
 
     /// How many times a namespace has been read or changed so far (CAL-802): the same where none
@@ -240,5 +283,13 @@ impl CommandStorage {
             out.push((storage_id(namespace), Tag.Compound(data)))
         }
         return out
+    }
+}
+
+// Whether `contents` is a compound with nothing in it.
+fn is_empty(contents: Tag) -> bool {
+    return match contents {
+        Tag.Compound(m) => m.is_empty(),
+        _ => false,
     }
 }

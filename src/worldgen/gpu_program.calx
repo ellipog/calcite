@@ -1,0 +1,1498 @@
+/// A dimension's terrain density as a program for the graphics card, written from the compiled
+/// samplers the processor runs, so a data pack's own functions go the same way (D2619). The card
+/// works out the corners of a chunk's cells, which is where the noise is, then its aquifer and
+/// every block. Where only the blocks can't be written, or a structure shapes the ground, the
+/// processor goes on from the corners. Every step is written as the samplers do it, in the same
+/// order and at the same widths, so the values are the same to the bit. What can't be is refused,
+/// with the reason, and the processor does that dimension. So is whatever isn't known to be a
+/// number everywhere: the samplers have one rule for what's infinite or NaN at a point and another
+/// over a volume, and leave parts out by their bounds.
+module worldgen.gpu_program
+
+import gpu.plan.{Pass, Plan}
+import worldgen.sampler.{Axis, Program, point_matches_volume, same_at_points}
+
+/// The most statements a program may have: functions that share a lot of parts between branches
+/// would otherwise write them out over and over.
+const MOST_LINES: usize = 40000
+
+/// A program, and what its results are.
+pub struct GridProgram {
+    pub plan: Plan
+    /// The interpolated samplers whose corners it gives, in the order it gives them.
+    pub ids: List<usize>
+    pub xz: i32
+    pub ys: i32
+    /// The corners along x and z, and up.
+    pub across: i32
+    pub up: i32
+    pub low: i32
+    pub height: i32
+    /// Where the blocks it fills are among a chunk's values, or none where it gives corners alone,
+    /// and why.
+    pub fill: FillLayout?
+    pub no_fill: String = String()
+}
+
+/// Where a program's values go, without the program.
+pub struct GridLayout {
+    pub ids: List<usize>
+    pub xz: i32
+    pub ys: i32
+    pub low: i32
+    pub height: i32
+    pub fill: FillLayout?
+}
+
+/// Where in a chunk's values its filled blocks are, in 32-bit words.
+pub struct FillLayout {
+    /// Two bits a block, 16 blocks along `x` a word, `z` next and then `y`: `FILL_AIR` and so on.
+    pub states: usize
+    /// A bit a block that a fluid flows from, a column at a time by `x` and then `z`, each from
+    /// the bottom.
+    pub marks: usize
+    pub mark_words: usize
+    /// Two words a column, by `z` and then `x`: one more than the highest solid block's height
+    /// over the bottom in 16 bits, the default fluid's in 16, and lava's in 16.
+    pub heights: usize
+    /// An aquifer's highest surface level, then each of its cells' fluid level and which it is.
+    pub cells: usize
+    pub cell_count: usize
+}
+
+/// What a filled block is: air, the default block, the default fluid or lava.
+pub const FILL_AIR: u32 = 0
+pub const FILL_SOLID: u32 = 1
+pub const FILL_FLUID: u32 = 2
+pub const FILL_LAVA: u32 = 3
+
+/// What filling a chunk's blocks takes besides its density.
+pub struct FillFacts {
+    pub sea_level: i32
+    /// Which the default fluid and lava's state are: a state that's another's has its number.
+    pub fluid: u32
+    pub lava: u32
+    /// Whether the default fluid is a lava, a water or an air.
+    pub fluid_lava: bool
+    pub fluid_water: bool
+    pub fluid_air: bool
+    /// Whether each is a fluid that can flow.
+    pub fluid_flows: bool
+    pub lava_flows: bool
+    pub aquifer: AquiferFacts?
+}
+
+/// An aquifer's compiled samplers, and the seeds its cells' places are picked with.
+pub struct AquiferFacts {
+    pub barrier: usize
+    pub floodedness: usize
+    pub spread: usize
+    pub lava: usize
+    pub exclusion: usize
+    pub surface: usize
+    pub legacy: bool
+    pub low: i64
+    pub high: i64
+}
+
+impl GridProgram {
+    pub fn copy_layout(self) -> GridLayout {
+        return GridLayout { ids: self.ids.copy(), xz: self.xz, ys: self.ys, low: self.low, height: self.height, fill: self.fill }
+    }
+}
+
+const HEAD: str = #"
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+#pragma OPENCL FP_CONTRACT OFF
+/* What's called from many places is kept a call: writing it out in each takes a driver ten times as long. */
+#define CALLED __attribute__((__noinline__))
+constant float GX[16]={1,-1,1,-1,1,-1,1,-1,0,0,0,0,1,0,-1,0};
+constant float GY[16]={1,1,-1,-1,0,0,0,0,1,-1,1,-1,1,-1,1,-1};
+constant float GZ[16]={0,0,0,0,1,1,-1,-1,1,1,-1,-1,0,1,0,-1};
+float sm5(float x){ return x*x*x*(x*(x*6.0f-15.0f)+10.0f); }
+float lp(float a,float p,float q){ return p+a*(q-p); }
+float jmin(float a,float b){ return isnan(a)?a:(isnan(b)?b:(a<b?a:(b<a?b:(a==0.0f?as_float(as_uint(a)|as_uint(b)):a)))); }
+float jmax(float a,float b){ return isnan(a)?a:(isnan(b)?b:(a>b?a:(b>a?b:(a==0.0f?as_float(as_uint(a)&as_uint(b)):a)))); }
+float jclamp(float v,float l,float h){ return v<l?l:jmin(v,h); }
+float squeeze(float x){ float c=jclamp(x,-1.0f,1.0f); return c/2.0f-c*c*c/24.0f; }
+int fmodi(int a,int b){ int r=a%b; return (r!=0&&((r<0)!=(b<0)))?r+b:r; }
+float cell(global const uchar*p,int x,int y,int z,float rx,float ry,float rz,float sy){
+  int x0=p[x&255],x1=p[(x+1)&255],a=p[(x0+y)&255],b=p[(x0+y+1)&255],e=p[(x1+y)&255],f=p[(x1+y+1)&255];
+  int g0=p[(a+z)&255]&15,g1=p[(e+z)&255]&15,g2=p[(b+z)&255]&15,g3=p[(f+z)&255]&15;
+  int g4=p[(a+z+1)&255]&15,g5=p[(e+z+1)&255]&15,g6=p[(b+z+1)&255]&15,g7=p[(f+z+1)&255]&15;
+  float X=rx-1.0f,Y=ry-1.0f,Z=rz-1.0f;
+  float d0=(GX[g0]*rx+GY[g0]*ry)+GZ[g0]*rz,d1=(GX[g1]*X+GY[g1]*ry)+GZ[g1]*rz;
+  float d2=(GX[g2]*rx+GY[g2]*Y)+GZ[g2]*rz,d3=(GX[g3]*X+GY[g3]*Y)+GZ[g3]*rz;
+  float d4=(GX[g4]*rx+GY[g4]*ry)+GZ[g4]*Z,d5=(GX[g5]*X+GY[g5]*ry)+GZ[g5]*Z;
+  float d6=(GX[g6]*rx+GY[g6]*Y)+GZ[g6]*Z,d7=(GX[g7]*X+GY[g7]*Y)+GZ[g7]*Z;
+  float ax=sm5(rx),ay=sm5(sy),az=sm5(rz);
+  return lp(az,lp(ay,lp(ax,d0,d1),lp(ax,d2,d3)),lp(ay,lp(ax,d4,d5),lp(ax,d6,d7)));
+}
+double wr(double x){ return (x>=-16777215.999999998&&x<16777215.999999998)?x:x-floor(x/33554432.0+0.5)*33554432.0; }
+double smear(double o,double r,double fudge){
+  if(fudge==0.0) return r;
+  double lim=(o>=0.0&&o<r)?o:r; return r-floor(lim/fudge+(double)1.0e-7f)*fudge; }
+float layer(global const uchar*perm,global const double*q,double px,double py,double pz){
+  double x=wr(px)+q[0],y=wr(py)+q[1],z=wr(pz)+q[2],fx=floor(x),fy=floor(y),fz=floor(z),r=y-fy;
+  return cell(perm,(int)fx,(int)fy,(int)fz,convert_float_rte(x-fx),convert_float_rte(smear(py,r,q[5])),convert_float_rte(z-fz),convert_float_rte(r)); }
+/* A noise at a point given in doubles, and at a block with its scales, which rounds otherwise. */
+CALLED float npt(global const uchar*perm,global const double*lay,int s,int n,double px,double py,double pz){
+  float v=0.0f;
+  for(int l=s;l<s+n;l++){ global const double*q=lay+l*8; v+=(float)q[4]*layer(perm+l*256,q,px*q[3],py*q[3],pz*q[3]); }
+  return v; }
+CALLED float nbl(global const uchar*perm,global const double*lay,int s,int n,int bx,int by,int bz,double xz,double ys){
+  float v=0.0f;
+  for(int l=s;l<s+n;l++){ global const double*q=lay+l*8; double k=xz*q[3]; v+=(float)q[4]*layer(perm+l*256,q,(double)bx*k,(double)by*(ys*q[3]),(double)bz*k); }
+  return v; }
+"#
+
+// `EndIslandFunction`, over simplex noise at whole places.
+const ISLANDS: str = #"
+constant double SX[12]={1,-1,1,-1,1,-1,1,-1,0,0,0,0};
+constant double SY[12]={1,1,-1,-1,0,0,0,0,1,-1,1,-1};
+double corner2(double a,double b,int g){ double t=0.5-a*a-b*b; if(t<0.0) return 0.0; t=t*t; return t*t*(SX[g]*a+SY[g]*b); }
+float simplex2(global const uchar*p,double ox,double oy,double x,double y){
+  double g2=0.21132486540518713,u=x+ox,v=y+oy,s=(u+v)*0.3660254037844386;
+  int i=(int)floor(u+s),j=(int)floor(v+s);
+  double t=(double)(i+j)*g2,x0=u-((double)i-t),y0=v-((double)j-t);
+  int i1=x0>y0?1:0,j1=1-i1,ii=i&255,jj=j&255;
+  double x1=x0-(double)i1+g2,y1=y0-(double)j1+g2,x2=x0-1.0+2.0*g2,y2=y0-1.0+2.0*g2;
+  int a=p[(ii+p[jj])&255]%12,b=p[(ii+i1+p[(jj+j1)&255])&255]%12,c=p[(ii+1+p[(jj+1)&255])&255]%12;
+  return convert_float_rte(70.0*(corner2(x0,y0,a)+corner2(x1,y1,b)+corner2(x2,y2,c))); }
+float islands(global const uchar*p,global const double*q,int bx,int bz){
+  int sx=bx/8,sz=bz/8,cx=sx/2,cz=sz/2,ux=sx%2,uz=sz%2; float most=-100.0f;
+  for(int xo=-12;xo<13;xo++) for(int zo=-12;zo<13;zo++){
+    long tx=cx+xo,tz=cz+zo;
+    if(tx*tx+tz*tz>4096L&&simplex2(p,q[0],q[1],(double)tx,(double)tz)<-0.9f){
+      float size=fmod(fabs((float)tx)*3439.0f+fabs((float)tz)*147.0f,13.0f)+9.0f,xd=(float)(ux-xo*2),zd=(float)(uz-zo*2);
+      float nd=jclamp(100.0f-convert_float_rte(sqrt((double)(xd*xd+zd*zd)))*size,-100.0f,80.0f); most=jmax(most,nd); } }
+  return (most-8.0f)/128.0f; }
+"#
+
+const TABLES: str = #"
+/* A noise over the box of corners: each axis's cells and fractions were worked out before. */
+CALLED float nv(global const uchar*perm,global const float*amp,global const int*pl,global const int*cxz,global const float*fxz,global const int*cy,global const float2*fy,int s,int n,int ix,int iy,int iz){
+  float v=0.0f;
+  for(int l=s;l<s+n;l++){ int k=l*2*NX,m=l*NY+iy; v+=amp[l]*cell(perm+pl[l]*256,cxz[k+ix],cy[m],cxz[k+NX+iz],fxz[k+ix],fy[m].x,fxz[k+NX+iz],fy[m].y); }
+  return v; }
+kernel void axes(global const double*lay,global const int*pl,global const double2*sc,global const int*chunks,global int*cxz,global float*fxz){
+  int l=get_global_id(0),c=get_global_id(1),k=(c*NVL+l)*2*NX; global const double*q=lay+pl[l]*8;
+  for(int a=0;a<2;a++) for(int i=0;i<NX;i++){ double v=wr((double)(chunks[c*2+a]*16+i*STEP)*sc[l].x)+q[a*2],f=floor(v); cxz[k+a*NX+i]=(int)f; fxz[k+a*NX+i]=convert_float_rte(v-f); }
+}
+kernel void axisy(global const double*lay,global const int*pl,global const double2*sc,global int*cy,global float2*fy){
+  int l=get_global_id(0),i=get_global_id(1); global const double*q=lay+pl[l]*8; double o=(double)(MINY+i*RISE)*sc[l].y,y=wr(o)+q[1],f=floor(y),r=y-f;
+  cy[l*NY+i]=(int)f; fy[l*NY+i]=(float2)(convert_float_rte(smear(o,r,q[5])),convert_float_rte(r));
+}
+"#
+
+/// Where what a writer writes is worked out: at each corner, with what a column has one value of
+/// in `col` and the noises' places in the tables; anywhere, all of it there; or up a column of
+/// blocks, with what the column has one value of worked out before.
+const AT_CORNERS: u8 = 0
+const ANYWHERE: u8 = 1
+const UP_A_COLUMN: u8 = 2
+
+// Rounding down to a whole number, as `floor` and `i32.saturate` do.
+const DOWN: str = #"
+int down(double v){ double f=floor(v); return isnan(f)?0:(f>=2147483647.0?2147483647:(f<=-2147483648.0?(-2147483647-1):(int)f)); }
+"#
+
+// The fluid the generator has at a height, and what a fluid's level and kind make of one.
+const FLUIDS: str = #"
+int2 everywhere(int y){ return y<min(-54,SEA)?(int2)(-54,LAVA):(int2)(SEA,FLUID); }
+int fluid_at(int2 s,int y){ return y<s.x?s.y:0; }
+"#
+
+// `NoiseBasedAquifer`: where each cell's point is and its fluid, then a block between them.
+const AQUIFER: str = #"
+ulong place_seed(int x,int y,int z){ ulong s=(ulong)(long)(int)((uint)x*3129871u)^((ulong)(long)z*116129781UL)^(ulong)(long)y; s=s*s*42317861UL+s*11UL; return (ulong)((long)s>>16); }
+/* A height as `BlockPos.asLong` keeps it, in 12 bits: 2048 is -2048. */
+int packed(int y){ return (int)((uint)y<<20)>>20; }
+#if LEGACY
+int below(ulong*s,int n){ for(;;){ *s=(*s*0x5DEECE66DUL+11UL)&0xFFFFFFFFFFFFUL; int v=(int)(*s>>17),r=v%n; if((uint)v-(uint)r+(uint)(n-1)<0x80000000u) return r; } }
+int4 cell_place(global const ulong*seed,int gx,int gy,int gz){ ulong s=((place_seed(gx,gy,gz)^seed[0])^0x5DEECE66DUL)&0xFFFFFFFFFFFFUL; int a=below(&s,10),b=below(&s,9),c=below(&s,10); return (int4)(gx*16+a,packed(gy*12+b),gz*16+c,0); }
+#else
+ulong step2(ulong*s){ ulong a=s[0],b=s[1],r=rotate(a+b,17UL)+a; b^=a; s[0]=rotate(a,49UL)^b^(b<<21); s[1]=rotate(b,28UL); return r; }
+int below(ulong*s,uint n){ ulong v=(ulong)(uint)step2(s)*n; uint l=(uint)v; if(l<n){ uint from=(0u-n)%n; while(l<from){ v=(ulong)(uint)step2(s)*n; l=(uint)v; } } return (int)(v>>32); }
+int4 cell_place(global const ulong*seed,int gx,int gy,int gz){ ulong s[2]={place_seed(gx,gy,gz)^seed[0],seed[1]}; if((s[0]|s[1])==0UL){ s[0]=0x9E3779B97F4A7C15UL; s[1]=0x6A09E667F3BCC909UL; }
+  int a=below(s,10u),b=below(s,9u),c=below(s,10u); return (int4)(gx*16+a,packed(gy*12+b),gz*16+c,0); }
+#endif
+int is_lava(int c){ return c==LAVA||(FLUID_LAVA&&c==FLUID); }
+int is_water(int c){ return FLUID_WATER&&c==FLUID; }
+int is_air(int c){ return c==0||(FLUID_AIR&&c==FLUID); }
+constant int NEAR[26]={0,0,-2,-1,-1,-1,0,-1,1,-1,-3,0,-2,0,-1,0,1,0,-2,1,-1,1,0,1,1,1};
+kernel void levels(global const uchar*perm,global const double*lay,global const int*chunks,global int*lv){
+  int i=get_global_id(0),c=get_global_id(1); lv[c*LX*LZ+i]=surface_level(perm,lay,chunks[c*2]*16-64+(i%LX)*4,chunks[c*2+1]*16-32+(i/LX)*4); }
+/* What's `level` below is the least surface about the cell, from which its own is found. */
+int2 cell_fluid(global const uchar*perm,global const double*lay,global const int*lv,int qx,int qz,int x,int y,int z){
+  int2 g=everywhere(y); int least=2147483647,top=y+12,bottom=y-12,under=0;
+  for(int i=0;i<13;i++){
+    int ox=NEAR[i*2],oz=NEAR[i*2+1],level=lv[(((z+oz*16)>>2)-qz)*LX+((x+ox*16)>>2)-qx],over=level+8,start=ox==0&&oz==0;
+    if(start&&bottom>over) return g;
+    if(top>over||start){ int2 s=everywhere(over); if(!is_air(fluid_at(s,over))){ if(start) under=1; if(top>over) return s; } }
+    least=min(least,level);
+  }
+  double part=-1.0,full=-1.0;
+  if(!((double)exclusion(perm,lay,x,y,z)>0.0)){
+    double k=0.0; if(under){ double t=(double)(least+8-y)/64.0; k=t<0.0?1.0:(t>1.0?0.0:1.0+t*-1.0); }
+    double n=(double)flooded(perm,lay,x,y,z); n=n<-1.0?-1.0:(n>1.0?1.0:n);
+    double t=(k-1.0)/(0.0-1.0); part=n-(-0.8+t*(0.4- -0.8)); full=n-(-0.3+t*(0.8- -0.3));
+  }
+  int level=NOWHERE;
+  if(full>0.0) level=g.x;
+  else if(part>0.0){ double s=(double)(spread(perm,lay,x>>4,fdiv(y,40),z>>4)*10.0f); level=min(least,fdiv(y,40)*40+20+down(s/3.0)*3); }
+  if(level<=-10&&level!=NOWHERE&&g.y!=LAVA&&fabs((double)lavas(perm,lay,x>>6,fdiv(y,40),z>>6))>0.3) return (int2)(level,LAVA);
+  return (int2)(level,g.y);
+}
+kernel void cells(global const uchar*perm,global const double*lay,global const int*chunks,global const int*lv_,global int*places,global uint*res){
+  int i=get_global_id(0),c=get_global_id(1),cx=chunks[c*2],cz=chunks[c*2+1]; global const int*lv=lv_+c*LX*LZ; global int*o=(global int*)(res+c*STRIDE+CELLS_AT);
+  if(i==0){ int most=-2147483647-1; for(int z=4;z<15;z++) for(int x=12;x<23;x++) most=max(most,lv[z*LX+x]); o[0]=most; }
+  int4 p=cell_place((global const ulong*)lay+6,cx-1+i%3,GYMIN+i/9,cz-1+(i/3)%3); int2 s=cell_fluid(perm,lay,lv,cx*4-16,cz*4-8,p.x,p.y,p.z);
+  global int*q=places+(c*CELLS+i)*8; q[0]=p.x; q[1]=p.y; q[2]=p.z; q[3]=s.x; q[4]=s.y; o[1+i*2]=s.x; o[2+i*2]=s.y;
+}
+double pressure(global const uchar*perm,global const double*lay,int x,int y,int z,double*held,int2 a,int2 b){
+  int t=fluid_at(a,y),u=fluid_at(b,y); if((is_lava(t)&&is_water(u))||(is_water(t)&&is_lava(u))) return 2.0;
+  int d=abs(a.x-b.x); if(d==0) return 0.0;
+  double over=(double)y+0.5-0.5*(double)(a.x+b.x),to=(double)d/2.0-fabs(over),g; if(over>0.0){ double m=0.0+to; g=m>0.0?m/1.5:m/2.5; } else { double m=3.0+to; g=m>0.0?m/3.0:m/10.0; }
+  double n=0.0; if(!(g<-2.0)&&!(g>2.0)){ if(isnan(*held)) *held=(double)wall(perm,lay,x,y,z); n=*held; }
+  return 2.0*(n+g);
+}
+double alike(int d){ return 1.0-(double)d/25.0; }
+/* The block where the density leaves none, and in `flows` whether a fluid there is at an edge. */
+int between(global const uchar*perm,global const double*lay,global const int*cl,int over,int cx,int cz,int x,int y,int z,double density,int*flows){
+  if(y>over) return fluid_at(everywhere(y),y);
+  if(y<GUARD) return LAVA;
+  int xa=((x-5)>>4)-cx+1,za=((z-5)>>4)-cz+1,ya=fdiv(y+1,12)-GYMIN,k1=2147483647,k2=k1,k3=k1,k4=k1;
+  for(int k=0;k<12;k++){
+    global const int*q=cl+(((ya+(k>>1)%3-1)*3+za+(k&1))*3+xa+k/6)*8; int dx=q[0]-x,dy=q[1]-y,dz=q[2]-z,v=((dx*dx+dy*dy+dz*dz)<<4)|(15-k);
+    if(v<k1){ k4=k3; k3=k2; k2=k1; k1=v; } else if(v<k2){ k4=k3; k3=k2; k2=v; } else if(v<k3){ k4=k3; k3=v; } else if(v<k4) k4=v;
+  }
+#define CELL(v) cl+(((ya+((15-(v&15))>>1)%3-1)*3+za+((15-(v&15))&1))*3+xa+(15-(v&15))/6)*8+3
+  int d1=k1>>4,d2=k2>>4,d3=k3>>4,d4=k4>>4; int2 s1=vload2(0,CELL(k1)); int here=fluid_at(s1,y);
+  if(d2-d1>=45) return here;
+  int2 s2=vload2(0,CELL(k2)); int same12=all(s1==s2);
+  if(d2-d1>=25){ *flows=!same12; return here; }
+  if(is_water(here)&&is_lava(fluid_at(everywhere(y-1),y-1))){ *flows=1; return here; }
+  double w=alike(d2-d1),held=NAN; int2 s3=vload2(0,CELL(k3)); int same13=all(s1==s3),same23=all(s2==s3);
+  if(!same12&&density+w*pressure(perm,lay,x,y,z,&held,s1,s2)>0.0) return 1;
+  if(d3-d1<25&&!same13&&density+w*alike(d3-d1)*pressure(perm,lay,x,y,z,&held,s1,s3)>0.0) return 1;
+  if(d3-d2<25&&!same23&&density+w*alike(d3-d2)*pressure(perm,lay,x,y,z,&held,s2,s3)>0.0) return 1;
+  if(!same12||(d3-d2<45&&!same23)||(d3-d1<45&&!same13)) *flows=1;
+  else if(d3-d1<45&&d4-d1<45){ int2 s4=vload2(0,CELL(k4)); *flows=!all(s1==s4); }
+  return here;
+}
+"#
+
+// Two bits a block, from a word of each 16 blocks up a column to a word of each 16 along `x`.
+const ACROSS: str = #"
+kernel void across(global const uint*up,global uint*res){
+  int i=get_global_id(0),c=get_global_id(1),z=i&15,y=i>>4,s=(y&15)*2; global const uint*u=up+(c*16+z)*16*UPS+(y>>4); uint v=0;
+  for(int x=0;x<16;x++) v|=((u[x*UPS]>>s)&3u)<<(x*2);
+  res[c*STRIDE+STATES_AT+i]=v;
+}
+"#
+
+struct Writer {
+    place: u8 = AT_CORNERS
+    /// Whether a noise is rounded as at a point rather than over a volume.
+    points: bool = false
+    /// The interpolated samplers whose values up a column are `g0`, `g1` and so on.
+    grids: List<usize> = List<usize>()
+    /// Where each noise's layers start, and how many it has.
+    starts: List<usize> = List<usize>()
+    counts: List<usize> = List<usize>()
+    /// Each corner noise's first place in the tables, by sampler; -1 where it has none.
+    tables: List<i32>
+    table_layers: List<usize> = List<usize>()
+    table_scales: List<(f64, f64)> = List<(f64, f64)>()
+    /// The values worked out once a column, in their order.
+    columns: List<usize> = List<usize>()
+    curves: List<String> = List<String>()
+    curve_names: Map<String, usize> = Map<String, usize>()
+    out: List<String> = List<String>()
+    indent: usize = 1
+    names: usize = 0
+    /// What each sampler's value is called where the writer is, and which were named, in order,
+    /// so what a branch named is forgotten after it.
+    known: List<String>
+    named: List<usize> = List<usize>()
+    flat: List<u8>
+    noisy: List<u8>
+    /// How far from 0 each sampler's values are at most, or below 0 where that isn't known yet.
+    reaches: List<f64>
+    /// The block Y it's at, as it's written.
+    y: String
+    lines: usize = 0
+    islands: bool = false
+}
+
+/// `root`'s program for chunks of `height` blocks from `low`, or why there's none. With `facts`
+/// it fills the chunk's blocks too where it can.
+pub fn translate(p: Program, root: usize, low: i32, height: i32, facts: FillFacts?) -> GridProgram ! String {
+    let ids = try grids_of(p, root)
+    var xz = 0
+    var ys = 0
+    for id in ids {
+        if let Interpolated { xz: a, ys: b, .. } = p.samplers[id] {
+            if xz == 0 {
+                xz = a
+                ys = b
+            }
+            if a != xz or b != ys {
+                fail "it interpolates over cells of more than one size"
+            }
+        }
+    }
+    if ids.is_empty() {
+        fail "it interpolates nothing"
+    }
+    // Vanilla's zeros between corners have a sign, which the card's don't always have. Nothing's told
+    // by it but which side of 0 a divisor is on, and that may be a block and not only a corner, or
+    // worked out by the processor from the card's corners. So then there are no corners either.
+    if divides_by_corners(p, ids) {
+        fail "it divides by what it interpolates where that may be 0"
+    }
+    // The processor keeps no corners past the chunk for cells a block wide, and this always does.
+    if xz <= 1 or ys <= 0 or 16 % xz != 0 or height <= 0 {
+        fail "its cells are {xz} by {ys} blocks"
+    }
+    let across = 16 / xz + 1
+    let min_y = low.floor_div(ys) * ys
+    let top = low + height - 1
+    let up = top.floor_div(ys) - low.floor_div(ys) + 1 + (if top.floor_mod(ys) == 0 { 0 } else { 1 })
+    let ns = p.samplers.len()
+    var w = Writer { y: String("by"), tables: [-1; ns], known: blanks(ns), flat: [0u8; ns], noisy: [0u8; ns], reaches: [-1.0; ns] }
+    var perms = List<u8>()
+    var lx = List<f64>()
+    var ly = List<f64>()
+    var lz = List<f64>()
+    var freq = List<f64>()
+    var amp = List<f32>()
+    var fudge = List<f64>()
+    for n in p.noises {
+        let (kind, off, len) = n.export_flat_pt(mut perms, mut lx, mut ly, mut lz, mut freq, mut amp, mut fudge)
+        if let (shuffled, x, y) = n.simplex_parts() {
+            // Only the End's islands take these, by where they are.
+            w.starts.push(lx.len())
+            w.counts.push(0)
+            perms.extend(shuffled)
+            lx.push(x)
+            ly.push(y)
+            lz.push(0.0)
+            freq.push(1.0)
+            amp.push(1.0f32)
+            fudge.push(0.0)
+            continue
+        }
+        w.starts.push(usize(off))
+        // A noise that isn't Perlin's has no layers here, and whatever uses it is refused.
+        w.counts.push(if kind == 0 { 0 } else { usize(len) })
+    }
+    var corner = List<String>()
+    var values = List<String>()
+    for id in ids {
+        if let Interpolated { input, .. } = p.samplers[id] {
+            values.push(try w.value(p, input))
+        }
+    }
+    corner = w.take()
+    w.go(ANYWHERE, String("(0)"))
+    var kept = List<String>()
+    let flat = w.columns.copy()
+    w.columns.clear()
+    for s in flat {
+        kept.push(try w.value(p, s))
+    }
+    let column = w.take()
+    let layers = w.table_layers.len()
+    let nx = usize.wrap(across)
+    let ny = usize.wrap(up)
+    let flat_points = nx * nx
+    let points = flat_points * ny
+    // What fills the blocks, where it can be written.
+    var seeds: [i64; 2] = [0; 2]
+    if let f = facts {
+        if let a = f.aquifer {
+            seeds = [a.low, a.high]
+        }
+    }
+    let corner_words = ids.len() * points
+    var fill: FillLayout? = none
+    var no_fill = String()
+    var filling = List<String>()
+    if let f = facts {
+        match filler(p, mut w, root, ids, ys, low, height, corner_words, f) {
+            ok(made) => {
+                let (lines, layout) = made
+                filling = lines
+                fill = some(layout)
+            },
+            err(e) => no_fill = e,
+        }
+    } else {
+        no_fill = String("its blocks or its aquifers aren't ones the card can place")
+    }
+    let stride = if let l = fill { l.cells + 1 + l.cell_count * 2 } else { corner_words }
+    var text = List<String>()
+    text.push("#define NX {across}\n#define NY {up}\n#define NVL {layers}\n#define STEP {xz}\n#define RISE {ys}\n#define MINY ({min_y})\n#define STRIDE {stride}")
+    text.push(String(HEAD))
+    if w.islands {
+        text.push(String(ISLANDS))
+    }
+    text.push(String(TABLES))
+    for c in w.curves {
+        text.push(c.copy())
+    }
+    text.push("kernel void columns(global const uchar*perm,global const double*lay,global const int*chunks,global float*out)\{")
+    text.push("  int i=get_global_id(0),c=get_global_id(1),bx=chunks[c*2]*16+(i%NX)*STEP,bz=chunks[c*2+1]*16+(i/NX)*STEP; global float*o=out+c*{kept.len() * flat_points};")
+    text.extend(column)
+    for k in 0..kept.len() {
+        text.push("  o[{k * flat_points}+i]={kept[k]};")
+    }
+    text.push(String(#"}"#))
+    text.push(String(#"kernel void corners(global const uchar*perm,global const double*lay,global const float*amp,global const int*pl,global const int*chunks,global const int*cx_,global const float*fx_,global const int*cy,global const float2*fy,global const float*col_,global float*out){"#))
+    text.push("  int i=get_global_id(0),c=get_global_id(1),iy=i%NY,ix=(i/NY)%NX,iz=i/(NX*NY),bx=chunks[c*2]*16+ix*STEP,by=MINY+iy*RISE,bz=chunks[c*2+1]*16+iz*STEP;")
+    text.push("  global const int*cxz=cx_+c*NVL*2*NX; global const float*fxz=fx_+c*NVL*2*NX; global const float*col=col_+c*{kept.len() * flat_points}; global float*o=out+c*STRIDE;")
+    text.extend(corner)
+    for k in 0..values.len() {
+        text.push("  o[{k * points}+i]={values[k]};")
+    }
+    text.push(String(#"}"#))
+    text.extend(filling)
+    var plan = Plan()
+    plan.source = text.join("\n")
+    plan.options = String("-cl-fp32-correctly-rounded-divide-sqrt")
+    plan.doubles = true
+    plan.constants.push(perms)
+    var lay = List<u8>()
+    // The aquifer's seeds are beside the first layer, as a driver keeps what it's compiled by its
+    // source: one that's the same for every world is compiled once. So there's always a first.
+    for i in 0..lx.len().max(1) {
+        let layer = if i < lx.len() { [lx[i], ly[i], lz[i], freq[i], f64(amp[i]), fudge[i]] } else { [0.0; 6] }
+        for v in layer {
+            put_f64(mut lay, v)
+        }
+        put_f64(mut lay, f64.from_bits(if i == 0 { u64.wrap(seeds[0]) } else { 0 }))
+        put_f64(mut lay, f64.from_bits(if i == 0 { u64.wrap(seeds[1]) } else { 0 }))
+    }
+    plan.constants.push(lay)
+    var amps = List<u8>()
+    var places = List<u8>()
+    var scales = List<u8>()
+    for i in 0..layers {
+        put_bits(mut amps, amp[w.table_layers[i]].to_bits())
+        put_bits(mut places, u32.wrap(w.table_layers[i]))
+        let (a, b) = w.table_scales[i]
+        let f = freq[w.table_layers[i]]
+        put_f64(mut scales, a * f)
+        put_f64(mut scales, b * f)
+    }
+    plan.constants.push(amps)
+    plan.constants.push(places)
+    plan.constants.push(scales)
+    // 0 is where the chunks are; 1 to 5 the noises' numbers, their layers, and the tables' ones.
+    plan.once = [layers * ny * 4, layers * ny * 8]
+    plan.each = [layers * 2 * nx * 4, layers * 2 * nx * 4, kept.len() * flat_points * 4, stride * 4]
+    if layers > 0 {
+        plan.passes.push(Pass { kernel: String("axisy"), items: layers, once: ny, args: [2, 4, 5, 6, 7] })
+        plan.passes.push(Pass { kernel: String("axes"), items: layers, args: [2, 4, 5, 0, 8, 9] })
+    }
+    if not kept.is_empty() {
+        plan.passes.push(Pass { kernel: String("columns"), items: flat_points, args: [1, 2, 0, 10] })
+    }
+    plan.passes.push(Pass { kernel: String("corners"), items: points, args: [1, 2, 3, 4, 0, 8, 9, 6, 7, 10, 11] })
+    plan.outputs = [11]
+    // A world as tall as they come has most of a megabyte a chunk.
+    plan.most = plan.most.min(MOST_TOGETHER / (stride * 4)).max(1)
+    if let l = fill {
+        // 12 is the blocks up each column, then the surface levels and the cells.
+        let ups = (usize.wrap(height) + 15) / 16
+        plan.each.push(ups * 256 * 4)
+        plan.each.push(LEVELS_X * LEVELS_Z * 4)
+        plan.each.push(l.cell_count.max(1) * 32)
+        if l.cell_count > 0 {
+            plan.passes.push(Pass { kernel: String("levels"), items: LEVELS_X * LEVELS_Z, args: [1, 2, 0, 13] })
+            plan.passes.push(Pass { kernel: String("cells"), items: l.cell_count, args: [1, 2, 0, 13, 14, 11] })
+        }
+        plan.passes.push(Pass { kernel: String("blocks"), items: 256, args: [1, 2, 0, 11, 14, 12, 11] })
+        plan.passes.push(Pass { kernel: String("across"), items: usize.wrap(height) * 16, args: [12, 11] })
+    }
+    return GridProgram { plan: plan, ids: ids, xz: xz, ys: ys, across: across, up: up, low: low, height: height, fill: fill, no_fill: no_fill }
+}
+
+// The quarts a chunk's aquifer may ask the surface of: 16 before the chunk along `x` and 8 along
+// `z`, to 10 after its first.
+const LEVELS_X: usize = 27
+const LEVELS_Z: usize = 19
+
+// The most bytes the chunks worked out together may come to.
+const MOST_TOGETHER: usize = 67108864
+
+// The kernels that fill a chunk's blocks from its corners, and where what they give goes.
+fn filler(p: Program, w: mut Writer, root: usize, ids: List<usize>, ys: i32, low: i32, height: i32, corner_words: usize, f: FillFacts) -> (List<String>, FillLayout) ! String {
+    if ys < 2 {
+        fail "its cells are a block high"
+    }
+    if height > 65535 or f.sea_level.abs() > 1000000 {
+        fail "its heights are out of reach"
+    }
+    var y_inv: f32 = 0.0
+    if let Interpolated { y_inv: q, .. } = p.samplers[ids[0]] {
+        y_inv = q
+    }
+    let ups = (usize.wrap(height) + 15) / 16
+    let mark_words = (usize.wrap(height) + 31) / 32
+    var layout = FillLayout { states: corner_words, marks: 0, mark_words: mark_words, heights: 0, cells: 0, cell_count: 0 }
+    layout.marks = layout.states + usize.wrap(height) * 16
+    layout.heights = layout.marks + 256 * mark_words
+    layout.cells = layout.heights + 512
+    let gy = (low + 1).floor_div(12) - 1
+    var text = List<String>()
+    var functions = List<String>()
+    text.push("#define UPS {ups}\n#define SEA ({f.sea_level})\n#define FLUID {f.fluid}\n#define LAVA {f.lava}\n#define STATES_AT {layout.states}")
+    text.push(String(DOWN))
+    text.push(String(FLUIDS))
+    if let a = f.aquifer {
+        layout.cell_count = usize.wrap((low + height).floor_div(12) + 1 - gy + 1) * 9
+        let guard = if f.fluid_lava { (-54).min(f.sea_level).max(f.sea_level) } else { (-54).min(f.sea_level) }
+        text.push("#define FLUID_LAVA {bit(f.fluid_lava)}\n#define FLUID_WATER {bit(f.fluid_water)}\n#define FLUID_AIR {bit(f.fluid_air)}\n#define GUARD ({guard})\n#define NOWHERE (-32512)")
+        text.push("#define LX {LEVELS_X}\n#define LZ {LEVELS_Z}\n#define GYMIN ({gy})\n#define CELLS {layout.cell_count}\n#define CELLS_AT {layout.cells}")
+        text.push("#define LEGACY {bit(a.legacy)}")
+        text.push(String(#"int fdiv(int a,int b){ int q=a/b; return (a%b!=0&&((a<0)!=(b<0)))?q-1:q; }"#))
+        functions.push(try w.function(p, "wall", a.barrier))
+        functions.push(try w.function(p, "flooded", a.floodedness))
+        functions.push(try w.function(p, "spread", a.spread))
+        functions.push(try w.function(p, "lavas", a.lava))
+        functions.push(try w.function(p, "exclusion", a.exclusion))
+        functions.push(try w.surface(p, a.surface))
+        functions.push(String(AQUIFER))
+    }
+    // A column of blocks: each interpolated value goes up from `p` to `q` by `d` a block.
+    w.grids = ids.copy()
+    w.indent = 3
+    w.go(UP_A_COLUMN, String("by"))
+    let density = try w.value(p, root)
+    let body = w.take()
+    w.indent = 1
+    let first = try w.columns_first(p, none, 0)
+    text.extend(functions)
+    text.push(String(#"float edge(global const float*g,int y,float ux,float ax,float uz,float az){ float a=ux*g[y]+ax*g[NY+y],b=ux*g[NX*NY+y]+ax*g[(NX+1)*NY+y]; return uz*a+az*b; }"#))
+    text.push(String(#"kernel void blocks(global const uchar*perm,global const double*lay,global const int*chunks,global const float*from,global const int*places,global uint*up,global uint*res){"#))
+    text.push("  int i=get_global_id(0),c=get_global_id(1),lx=i&15,lz=i>>4,bx=chunks[c*2]*16+lx,bz=chunks[c*2+1]*16+lz; global uint*o=res+c*STRIDE,*u=up+(c*256+i)*UPS;")
+    text.push("  float ax=(float)(lx%STEP)/(float)STEP,az=(float)(lz%STEP)/(float)STEP,ux=1.0f-ax,uz=1.0f-az; global const float*g=from+c*STRIDE+((lz/STEP)*NX+lx/STEP)*NY;")
+    text.extend(first)
+    for k in 0..ids.len() {
+        text.push("  global const float*e{k}=g+{k}*NX*NX*NY; float p{k}=edge(e{k},0,ux,ax,uz,az);")
+    }
+    let layered = f.aquifer != none
+    if layered {
+        text.push("  int over=(fdiv(as_int(o[CELLS_AT])+20,12)+1)*12+10; global const int*cl=places+c*CELLS*8;")
+    }
+    let top = low + height
+    let cells = (top - 1).floor_div(ys) - low.floor_div(ys) + 1
+    text.push("  uint held=0,marks=0; int solid=0,fluid=0,lava=0;")
+    text.push("  for(int cy=0;cy<{cells};cy++)\{ int n=min(cy+1,NY-1);")
+    for k in 0..ids.len() {
+        text.push("    float q{k}=edge(e{k},n,ux,ax,uz,az),d{k}=(q{k}-p{k})*{f32_text(y_inv)};")
+    }
+    text.push("    for(int r=0;r<RISE;r++)\{ int by=MINY+cy*RISE+r,y=by-({low}); if(y<0||y>={height}) continue;")
+    for k in 0..ids.len() {
+        text.push("      float g{k}=p{k}+d{k}*(float)r;")
+    }
+    text.extend(body)
+    let otherwise = if layered { "between(perm,lay,cl,over,chunks[c*2],chunks[c*2+1],bx,by,bz,(double){density},&flows)" } else { "fluid_at(everywhere(by),by)" }
+    text.push("      int flows=0,what={density}>0.0f?1:{otherwise};")
+    text.push("      held|=(uint)what<<((y&15)*2); if((y&15)==15||y=={height - 1})\{ u[y>>4]=held; held=0; \}")
+    text.push("      if(what==1) solid=y+1; else if(what==2) fluid=y+1; else if(what==3) lava=y+1;")
+    text.push("      if(flows&&((what==2&&{bit(f.fluid_flows)})||(what==3&&{bit(f.lava_flows)}))) marks|=1u<<(y&31);")
+    text.push("      if((y&31)==31||y=={height - 1})\{ o[{layout.marks}+(lx*16+lz)*{mark_words}+(y>>5)]=marks; marks=0; \}")
+    text.push("    \}")
+    for k in 0..ids.len() {
+        text.push("    p{k}=q{k};")
+    }
+    text.push("  \}\n  o[{layout.heights}+i*2]=(uint)solid|((uint)fluid<<16); o[{layout.heights}+i*2+1]=(uint)lava;\n\}")
+    text.push(String(ACROSS))
+    return (text, layout)
+}
+
+fn bit(b: bool) -> i32 {
+    return if b { 1 } else { 0 }
+}
+
+// The interpolated samplers under `root`, none of them under another, in order.
+fn grids_of(p: Program, root: usize) -> List<usize> ! String {
+    var seen: List<bool> = [false; p.samplers.len()]
+    var ids = List<usize>()
+    var work: List<usize> = [root]
+    while let s = work.pop() {
+        if seen[s] {
+            continue
+        }
+        seen[s] = true
+        if let Interpolated { .. } = p.samplers[s] {
+            ids.push(s)
+            continue
+        }
+        work.extend(p.inputs_of(s))
+    }
+    ids.sort()
+    return ids
+}
+
+// Whether anything in the program divides by one of `ids`, or by what's worked out of one, where that
+// may be 0. A power may be a division.
+fn divides_by_corners(p: Program, ids: List<usize>) -> bool {
+    for s in 0..p.samplers.len() {
+        let by: usize? = match p.samplers[s] {
+            Div { right, .. } => some(right),
+            Const { op, input, .. } => match op { Div => some(input), _ => none },
+            Unary { op, input } => match op { Reciprocal => some(input), _ => none },
+            ConstExponentPow { base, .. } => some(base),
+            Pow { base, .. } => some(base),
+            _ => none,
+        }
+        if let d = by {
+            if least(p, d) == 0.0 and reads_any(p, d, ids) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Whether `s` is one of `ids`, or has one under it.
+fn reads_any(p: Program, s: usize, ids: List<usize>) -> bool {
+    var seen: List<bool> = [false; p.samplers.len()]
+    var work: List<usize> = [s]
+    while let at = work.pop() {
+        if seen[at] {
+            continue
+        }
+        seen[at] = true
+        if ids.contains(at) {
+            return true
+        }
+        work.extend(p.inputs_of(at))
+    }
+    return false
+}
+
+fn blanks(n: usize) -> List<String> {
+    var out = List<String>()
+    for _ in 0..n {
+        out.push(String())
+    }
+    return out
+}
+
+fn put_bits(out: mut List<u8>, v: u32) {
+    for i in 0..4u32 {
+        out.push(u8.wrap(v >> (i * 8)))
+    }
+}
+
+fn put_f64(out: mut List<u8>, v: f64) {
+    let b = v.to_bits()
+    for i in 0..8u64 {
+        out.push(u8.wrap(b >> (i * 8)))
+    }
+}
+
+// Numbers as C writes them to the bit.
+fn f32_text(v: f32) -> String {
+    if v.is_nan() {
+        return String("NAN")
+    }
+    let b = v.to_bits()
+    let sign = if (b >> 31) != 0 { "-" } else { "" }
+    let e = i32.wrap((b >> 23) & 0xFFu32)
+    let m = (b & 0x7FFFFFu32) << 1
+    if e == 255 {
+        return "({sign}INFINITY)"
+    }
+    if e == 0 {
+        return "({sign}0x0.{m:06x}p-126f)"
+    }
+    return "({sign}0x1.{m:06x}p{e - 127}f)"
+}
+
+fn f64_text(v: f64) -> String {
+    let b = v.to_bits()
+    let sign = if (b >> 63) != 0 { "-" } else { "" }
+    let e = i32.wrap((b >> 52) & 0x7FFu64)
+    let m = b & 0xFFFFFFFFFFFFFu64
+    if e == 0 {
+        return "({sign}0x0.{m:013x}p-1022)"
+    }
+    return "({sign}0x1.{m:013x}p{e - 1023})"
+}
+
+impl Writer {
+    fn take(mut self) -> List<String> {
+        let out = self.out.copy()
+        self.out.clear()
+        self.forget(0)
+        self.names = 0
+        return out
+    }
+
+    // From here on it writes for `place`, at the block Y `y`.
+    fn go(mut self, place: u8, y: String) {
+        self.place = place
+        self.y = y.copy()
+        for i in 0..self.noisy.len() {
+            self.noisy[i] = 0u8
+        }
+    }
+
+    // What the last pass wants once a column, as `f0`, `f1` and so on, and `also` at the block Y
+    // `y`, as `first`.
+    fn columns_first(mut self, p: Program, also: usize?, y: i32) -> List<String> ! String {
+        let flat = self.columns.copy()
+        self.columns.clear()
+        self.go(ANYWHERE, "({y})")
+        for i in 0..flat.len() {
+            let v = try self.value(p, flat[i])
+            try self.line("float f{i}={v};")
+        }
+        if let s = also {
+            let v = try self.value(p, s)
+            try self.line("float first={v};")
+        }
+        return self.take()
+    }
+
+    // A function of a block's position that gives `s` there, as `sample` does.
+    fn function(mut self, p: Program, name: str, s: usize) -> String ! String {
+        if not same_at_points(p, s) {
+            fail "what a cache holds of its aquifers depends on what's asked before"
+        }
+        self.points = true
+        self.indent = 1
+        self.go(ANYWHERE, String("by"))
+        let v = try self.value(p, s)
+        let body = self.take()
+        self.points = false
+        return "float {name}(global const uchar*perm,global const double*lay,int bx,int by,int bz)\{\n{body.join("\n")}\n  return {v};\n\}"
+    }
+
+    // The highest surface under a block, as `surfaceLevel` has it, for the quart at `bx`, `bz`.
+    fn surface(mut self, p: Program, root: usize) -> String ! String {
+        var s = root
+        var at = 0
+        loop {
+            match p.samplers[s] {
+                Caching { input, .. } => s = input,
+                SliceY { input, at: y } => {
+                    s = input
+                    at = y
+                },
+                _ => break,
+            }
+        }
+        var text = List<String>()
+        if let FindTop { density, upper, lower, cell } = p.samplers[s] {
+            let (_, most) = p.range_of(upper)
+            if cell <= 0 or lower.abs() > 1000000 or not (most.abs() < 1000000.0f32) or f64(most) - f64(lower) > 4096.0 * f64(cell) {
+                fail "it looks for a surface over too much"
+            }
+            if not point_matches_volume(p, upper) or not same_at_points(p, density) {
+                fail "its surface depends on how it's asked for"
+            }
+            self.points = true
+            self.indent = 2
+            self.go(UP_A_COLUMN, String("by"))
+            let v = try self.value(p, density)
+            let body = self.take()
+            self.indent = 1
+            let first = try self.columns_first(p, some(upper), at)
+            self.points = false
+            text.push("int surface_level(global const uchar*perm,global const double*lay,int bx,int bz)\{")
+            text.extend(first)
+            text.push("  int top=down((double)(first/{f32_text(f32.nearest(cell))}))*({cell});")
+            text.push("  for(int by=top;by>=({lower});by-=({cell}))\{")
+            text.extend(body)
+            text.push("    if({v}>0.0f) return by;")
+            text.push("  \}\n  return ({lower});\n\}")
+        } else {
+            if not point_matches_volume(p, s) {
+                fail "its surface depends on how it's asked for"
+            }
+            text.push(try self.function(p, "surface_at", s))
+            text.push("int surface_level(global const uchar*perm,global const double*lay,int bx,int bz)\{ return down((double)surface_at(perm,lay,bx,({at}),bz)); \}")
+        }
+        return text.join("\n")
+    }
+
+    fn forget(mut self, to: usize) {
+        while self.named.len() > to {
+            self.known[self.named.pop()!] = String()
+        }
+    }
+
+    fn line(mut self, text: String) ! String {
+        self.lines += 1
+        if self.lines > MOST_LINES {
+            fail "its functions share too much between their branches"
+        }
+        self.out.push("{String("  ").repeat(self.indent)}{text}")
+    }
+
+    fn name(mut self) -> String {
+        self.names += 1
+        return "v{self.names}"
+    }
+
+    fn let_be(mut self, text: String) -> String ! String {
+        let v = self.name()
+        try self.line("float {v}={text};")
+        return v
+    }
+
+    // Whether `s` is the same all the way up a column.
+    fn is_flat(mut self, p: Program, s: usize) -> bool {
+        if self.flat[s] != 0u8 {
+            return self.flat[s] == 1u8
+        }
+        let r = match p.samplers[s] {
+            Constant(_) | SliceY { .. } | ShiftB { .. } | EndIslands { .. } | BlendAlpha | BlendOffset => true,
+            Beard | Interpolated { .. } => false,
+            Noise { ys, .. } => ys == 0.0,
+            Gradient { axis, .. } => match axis { Axis.Y => false, _ => true },
+            Distance { .. } => false,
+            ShiftedXz { ys, .. } => ys == 0.0 and self.all_flat(p, s),
+            ShiftedXyz { ys, .. } => ys == 0.0 and self.all_flat(p, s),
+            _ => self.all_flat(p, s),
+        }
+        self.flat[s] = if r { 1u8 } else { 2u8 }
+        return r
+    }
+
+    fn all_flat(mut self, p: Program, s: usize) -> bool {
+        for c in p.inputs_of(s) {
+            if not self.is_flat(p, c) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // Whether working out `s` samples noise, so a branch that doesn't need it is worth keeping.
+    fn is_noisy(mut self, p: Program, s: usize) -> bool {
+        if self.place != ANYWHERE and self.is_flat(p, s) {
+            return false
+        }
+        if self.noisy[s] != 0u8 {
+            return self.noisy[s] == 1u8
+        }
+        var r = match p.samplers[s] {
+            Noise { .. } | ShiftedXz { .. } | ShiftedXyz { .. } | ShiftB { .. } | EndIslands { .. } => true,
+            _ => false,
+        }
+        let done = match p.samplers[s] { Interpolated { .. } => self.place == UP_A_COLUMN, _ => false }
+        if not r and not done {
+            for c in p.inputs_of(s) {
+                if self.is_noisy(p, c) {
+                    r = true
+                    break
+                }
+            }
+        }
+        self.noisy[s] = if r { 1u8 } else { 2u8 }
+        return r
+    }
+
+    // How far from 0 `s` is at most, or infinite where it isn't known to be a number everywhere.
+    // What it reads is looked at for itself, so a choice says nothing of what it chooses by. The
+    // program's own ranges come first: they know no blender, nor a beard, which no chunk here has.
+    fn reach(mut self, p: Program, s: usize) -> f64 {
+        if self.reaches[s] >= 0.0 {
+            return self.reaches[s]
+        }
+        let (lo, hi) = p.range_of(s)
+        let far = if p.always_finite(s) and lo.is_finite() and hi.is_finite() {
+            f64(lo.abs().max(hi.abs()))
+        } else {
+            self.reach_of(p, s)
+        }
+        // Each step's rounding, and room for what's worked out on the way to a sum or a curve.
+        let r = if far < 1e30 { far * 1.00001 } else { f64.INFINITY }
+        self.reaches[s] = r
+        return r
+    }
+
+    fn reach_of(mut self, p: Program, s: usize) -> f64 {
+        return match p.samplers[s] {
+            BlendAlpha => 1.0,
+            BlendOffset | Beard => 0.0,
+            BlendDensity { input } => self.reach(p, input),
+            Caching { input, .. } => self.reach(p, input),
+            SliceY { input, .. } => self.reach(p, input),
+            Interpolated { input, .. } => self.reach(p, input),
+            // A place is 30 million blocks from the middle at most, and a point any whole number.
+            Distance { metric, .. } => match metric { Squared => 2e19, _ => 1e10 },
+            Gradient { span, from_value, factor, .. } => f64(from_value.abs()) + f64(span).abs() * f64(factor.abs()),
+            Unary { op, input } => {
+                let x = self.reach(p, input)
+                match op {
+                    Abs | Negate | HalfNegative | QuarterNegative => x,
+                    Square => x * x,
+                    Cube => x * x * x,
+                    Squeeze | Sign => if x.is_finite() { 1.0 } else { x },
+                    Sqrt => if p.always_finite(input) and p.range_of(input).0 >= 0.0f32 { x.max(1.0) } else { f64.INFINITY },
+                    Reciprocal => 1.0 / least(p, input),
+                    Log => 0.0,
+                }
+            },
+            // These aren't written, nor is a logarithm, and `work_out` says why for each.
+            ConstBasePow { .. } | ConstExponentPow { .. } | Pow { .. } | RoundInteger { .. } | Round { .. } | SliceX { .. } | SliceZ { .. } | SliceXz { .. } | FindTop { .. } | UpscaleNearest { .. } | Upscale { .. } | DomainWarpConst { .. } | DomainWarpFlatXz { .. } | DomainWarp { .. } => 0.0,
+            Add { left, right } => self.reach(p, left) + self.reach(p, right),
+            Sub { left, right } => self.reach(p, left) + self.reach(p, right),
+            Mul { left, right } => times(self.reach(p, left), self.reach(p, right)),
+            Div { left, right } => times(self.reach(p, left), 1.0 / least(p, right)),
+            Min { left, right, .. } => self.reach(p, left).max(self.reach(p, right)),
+            Max { left, right, .. } => self.reach(p, left).max(self.reach(p, right)),
+            Const { op, input, value } => {
+                let x = self.reach(p, input)
+                let c = f64(value.abs())
+                match op {
+                    Add | Sub => x + c,
+                    Mul => times(x, c),
+                    Div => c / least(p, input),
+                    Min | Max => x.max(c),
+                }
+            },
+            Clamp { input, low, high } => if self.reach(p, input).is_finite() { f64(low.abs().max(high.abs())) } else { f64.INFINITY },
+            Lerp { alpha, first, second } => {
+                let (f, l) = (self.reach(p, first), self.reach(p, second))
+                f + times(self.reach(p, alpha), f + l)
+            },
+            LerpConstFirst { alpha, first, second } => {
+                let f = f64(first.abs())
+                f + times(self.reach(p, alpha), f + self.reach(p, second))
+            },
+            LerpConstSecond { alpha, first, second } => {
+                let f = self.reach(p, first)
+                f + times(self.reach(p, alpha), f + f64(second.abs()))
+            },
+            Choice { inside, outside, .. } => self.reach(p, inside).max(self.reach(p, outside)),
+            SelectOne { below, above, .. } => self.reach(p, below).max(self.reach(p, above)),
+            Select { functions, .. } => {
+                var most = 0.0
+                for f in p.lists[functions] {
+                    most = most.max(self.reach(p, f))
+                }
+                most
+            },
+            _ => f64.INFINITY,
+        }
+    }
+
+    /// The name of `s`'s value, writing what works it out where it isn't yet.
+    fn value(mut self, p: Program, s: usize) -> String ! String {
+        if not self.known[s].is_empty() {
+            return self.known[s].copy()
+        }
+        if not self.reach(p, s).is_finite() {
+            fail "one of its functions may not come to a number"
+        }
+        if let Constant(c) = p.samplers[s] {
+            return f32_text(c)
+        }
+        let v = if self.place != ANYWHERE and self.is_flat(p, s) {
+            var at = self.columns.len()
+            for i in 0..self.columns.len() {
+                if self.columns[i] == s {
+                    at = i
+                    break
+                }
+            }
+            if at == self.columns.len() {
+                self.columns.push(s)
+            }
+            if self.place == AT_CORNERS { try self.let_be("col[{at}*NX*NX+iz*NX+ix]") } else { "f{at}" }
+        } else {
+            try self.work_out(p, s)
+        }
+        self.known[s] = v.copy()
+        self.named.push(s)
+        return v
+    }
+
+    // `v` set to `s`'s value, inside a branch.
+    fn arm(mut self, p: Program, v: String, s: usize) ! String {
+        let mark = self.named.len()
+        self.indent += 1
+        let x = try self.value(p, s)
+        try self.line("{v}={x};")
+        self.indent -= 1
+        self.forget(mark)
+    }
+
+    fn noise_of(self, noise: usize) -> (usize, usize) ! String {
+        if self.counts[noise] == 0 {
+            fail "one of its noises isn't Perlin noise"
+        }
+        return (self.starts[noise], self.counts[noise])
+    }
+
+    fn work_out(mut self, p: Program, s: usize) -> String ! String {
+        match p.samplers[s] {
+            Constant(c) => return f32_text(c),
+            Caching { input, .. } => return try self.value(p, input),
+            // Without a blender or a beard, as a chunk with either isn't given to the card.
+            BlendAlpha => return f32_text(1.0f32),
+            BlendOffset => return f32_text(0.0f32),
+            BlendDensity { input } => return try self.value(p, input),
+            Beard => {
+                if self.place == UP_A_COLUMN {
+                    return f32_text(0.0f32)
+                }
+                fail "it interpolates the structures' part"
+            },
+            SliceY { input, at } => {
+                let there = "({at})"
+                if self.is_flat(p, input) or self.y == there {
+                    return try self.value(p, input)
+                }
+                // The same samplers at another Y are other values.
+                let known = self.known.copy()
+                let named = self.named.copy()
+                self.forget(0)
+                let before = self.y.copy()
+                self.y = there
+                let v = try self.value(p, input)
+                self.y = before
+                self.known = known
+                self.named = named
+                return v
+            },
+            Noise { noise, xz, ys } => {
+                let (start, count) = try self.noise_of(noise)
+                if self.points {
+                    let y = self.y.copy()
+                    return try self.let_be("npt(perm,lay,{start},{count},(double)bx*{f64_text(xz)},(double){y}*{f64_text(ys)},(double)bz*{f64_text(xz)})")
+                }
+                if self.place != AT_CORNERS {
+                    let y = self.y.copy()
+                    return try self.let_be("nbl(perm,lay,{start},{count},bx,{y},bz,{f64_text(xz)},{f64_text(ys)})")
+                }
+                if self.tables[s] < 0 {
+                    self.tables[s] = i32.wrap(self.table_layers.len())
+                    for i in 0..count {
+                        self.table_layers.push(start + i)
+                        self.table_scales.push((xz, ys))
+                    }
+                }
+                let at = self.tables[s]
+                return try self.let_be("nv(perm,amp,pl,cxz,fxz,cy,fy,{at},{count},ix,iy,iz)")
+            },
+            ShiftB { noise } => {
+                let (start, count) = try self.noise_of(noise)
+                return try self.let_be("npt(perm,lay,{start},{count},(double)bz*0.25,(double)bx*0.25,0.0)*4.0f")
+            },
+            ShiftedXz { sx, sz, noise, xz, ys } => {
+                let (start, count) = try self.noise_of(noise)
+                let a = try self.value(p, sx)
+                let b = try self.value(p, sz)
+                let q = f64_text(xz)
+                let y = self.y.copy()
+                return try self.let_be("npt(perm,lay,{start},{count},(double)bx*{q}+(double){a},(double){y}*{f64_text(ys)},(double)bz*{q}+(double){b})")
+            },
+            ShiftedXyz { sx, sy, sz, noise, xz, ys } => {
+                let (start, count) = try self.noise_of(noise)
+                let a = try self.value(p, sx)
+                let m = try self.value(p, sy)
+                let b = try self.value(p, sz)
+                let q = f64_text(xz)
+                let y = self.y.copy()
+                return try self.let_be("npt(perm,lay,{start},{count},(double)bx*{q}+(double){a},(double){y}*{f64_text(ys)}+(double){m},(double)bz*{q}+(double){b})")
+            },
+            Distance { px, py, pz, metric } => {
+                let v = self.name()
+                let y = self.y.copy()
+                try self.line("float {v}x=(float)(({px})-bx),{v}y=(float)(({py})-{y}),{v}z=(float)(({pz})-bz);")
+                let square = "{v}x*{v}x+{v}y*{v}y+{v}z*{v}z"
+                return try self.let_be(match metric {
+                    Euclidean => "convert_float_rte(sqrt((double)({square})))",
+                    Squared => square,
+                    Manhattan => "fabs({v}x)+fabs({v}y)+fabs({v}z)",
+                    Chebyshev => "jmax(jmax(fabs({v}x),fabs({v}y)),fabs({v}z))",
+                })
+            },
+            Gradient { axis, tiling, from, low, high, span, from_value, factor } => {
+                let c = match axis { X => String("bx"), Y => self.y.copy(), Z => String("bz") }
+                let start = f32_text(from_value)
+                let k = f32_text(factor)
+                match tiling {
+                    Clamp => return try self.let_be("{start}+(float)(({c}<({low})?({low}):min({c},({high})))-({from}))*{k}"),
+                    _ => {
+                        if span == 0 {
+                            fail "it has a gradient that repeats every 0 blocks"
+                        }
+                        let v = self.name()
+                        try self.line("int {v}r=fmodi({c}-({from}),({span}));")
+                        if let Mirrored = tiling {
+                            try self.line("if(((({c}-({from})-{v}r)/({span}))&1)!=0) {v}r=({span})-{v}r;")
+                        }
+                        return try self.let_be("{start}+(float){v}r*{k}")
+                    },
+                }
+            },
+            Unary { op, input } => {
+                let x = try self.value(p, input)
+                return try self.let_be(match op {
+                    Abs => "fabs({x})",
+                    Square => "{x}*{x}",
+                    Cube => "{x}*{x}*{x}",
+                    Sqrt => "convert_float_rte(sqrt((double){x}))",
+                    HalfNegative => "{x}>0.0f?{x}:{x}*0.5f",
+                    QuarterNegative => "{x}>0.0f?{x}:{x}*0.25f",
+                    Reciprocal => "1.0f/{x}",
+                    Negate => "-{x}",
+                    Squeeze => "squeeze({x})",
+                    Sign => "({x}==0.0f||isnan({x}))?{x}:({x}>0.0f?1.0f:-1.0f)",
+                    // Its last digit is up to the driver.
+                    Log => fail "it takes a logarithm",
+                })
+            },
+            Add { left, right } => {
+                let a = try self.value(p, left)
+                let b = try self.value(p, right)
+                return try self.let_be("{a}+{b}")
+            },
+            Sub { left, right } => {
+                let a = try self.value(p, left)
+                let b = try self.value(p, right)
+                return try self.let_be("{a}-{b}")
+            },
+            Mul { left, right } => return try self.product(p, left, right, "*"),
+            Div { left, right } => return try self.product(p, left, right, "/"),
+            Min { left, right, bound } => return try self.least(p, left, right, bound, "jmin", "<="),
+            Max { left, right, bound } => return try self.least(p, left, right, bound, "jmax", ">="),
+            Const { op, input, value: c } => {
+                let x = try self.value(p, input)
+                let q = f32_text(c)
+                return try self.let_be(match op {
+                    Add => "{x}+{q}",
+                    Sub => "{q}-{x}",
+                    Mul => "{x}*{q}",
+                    Div => "{q}/{x}",
+                    Min => "jmin({x},{q})",
+                    Max => "jmax({x},{q})",
+                })
+            },
+            Clamp { input, low, high } => {
+                let x = try self.value(p, input)
+                return try self.let_be("jclamp({x},{f32_text(low)},{f32_text(high)})")
+            },
+            Lerp { alpha, first, second } => {
+                let a = try self.value(p, alpha)
+                if a == f32_text(1.0f32) {
+                    return try self.value(p, second)
+                }
+                if a == f32_text(0.0f32) {
+                    return try self.value(p, first)
+                }
+                let v = self.name()
+                try self.line("float {v},{v}a=0.0f,{v}b=0.0f;")
+                try self.line("if({a}!=1.0f)\{")
+                try self.arm(p, "{v}a", first)
+                try self.line("\}")
+                try self.line("if({a}!=0.0f)\{")
+                try self.arm(p, "{v}b", second)
+                try self.line("\}")
+                try self.line("{v}={a}==0.0f?{v}a:({a}==1.0f?{v}b:lp({a},{v}a,{v}b));")
+                return v
+            },
+            LerpConstFirst { alpha, first, second } => {
+                let a = try self.value(p, alpha)
+                if a == f32_text(1.0f32) {
+                    return try self.value(p, second)
+                }
+                let v = try self.let_be(f32_text(first))
+                try self.line("if({a}!=0.0f)\{")
+                try self.arm(p, v, second)
+                try self.line("  {v}={a}==1.0f?{v}:lp({a},{f32_text(first)},{v});")
+                try self.line("\}")
+                return v
+            },
+            LerpConstSecond { alpha, first, second } => {
+                let a = try self.value(p, alpha)
+                if a == f32_text(0.0f32) {
+                    return try self.value(p, first)
+                }
+                let v = try self.let_be(f32_text(second))
+                try self.line("if({a}!=1.0f)\{")
+                try self.arm(p, v, first)
+                try self.line("  {v}={a}==0.0f?{v}:lp({a},{v},{f32_text(second)});")
+                try self.line("\}")
+                return v
+            },
+            ChoiceConst { input, low, high, inside, outside } => {
+                let x = try self.value(p, input)
+                return try self.let_be("({x}>={f32_text(low)}&&{x}<{f32_text(high)})?{f32_text(inside)}:{f32_text(outside)}")
+            },
+            Choice { input, low, high, inside, outside } => {
+                let x = try self.value(p, input)
+                return try self.either(p, "{x}>={f32_text(low)}&&{x}<{f32_text(high)}", inside, outside)
+            },
+            SelectOne { input, threshold, below, above } => {
+                let x = try self.value(p, input)
+                return try self.either(p, "{x}<{f32_text(threshold)}", below, above)
+            },
+            Select { input, thresholds, functions } => {
+                let x = try self.value(p, input)
+                let v = self.name()
+                try self.line("float {v};")
+                let n = p.lists[functions].len()
+                for i in 0..n {
+                    let before = if i == 0 { "" } else { "else " }
+                    if i + 1 < n {
+                        try self.line("{before}if({x}<{f32_text(p.floats[thresholds][i])})\{")
+                    } else {
+                        try self.line("{before}\{")
+                    }
+                    try self.arm(p, v, p.lists[functions][i])
+                    try self.line("\}")
+                }
+                return v
+            },
+            Spline { curve, count } => {
+                var from: List<usize?> = [none; count]
+                coordinates(p, curve, mut from)
+                var parts = List<String>()
+                for f in from {
+                    parts.push(if let c = f { try self.value(p, c) } else { String("0.0f") })
+                }
+                let v = self.name()
+                try self.line("float {v}c[{count.max(1)}]=\{{parts.join(",")}\};")
+                let of = try self.curve(p, curve)
+                return try self.let_be("{of}({v}c)")
+            },
+            Interpolated { .. } => {
+                for i in 0..self.grids.len() {
+                    if self.place == UP_A_COLUMN and self.grids[i] == s {
+                        return "g{i}"
+                    }
+                }
+                fail "it interpolates what's interpolated"
+            },
+            EndIslands { noise } => {
+                if p.noises[noise].simplex_parts() == none {
+                    fail "its islands aren't of simplex noise"
+                }
+                self.islands = true
+                let at = self.starts[noise]
+                return try self.let_be("islands(perm+{at * 256},lay+{at * 8},bx,bz)")
+            },
+            ConstBasePow { .. } | ConstExponentPow { .. } | Pow { .. } => fail "it raises to a power",
+            RoundInteger { .. } | Round { .. } => fail "it rounds",
+            SliceX { .. } | SliceZ { .. } | SliceXz { .. } => fail "it takes a slice across",
+            FindTop { .. } => fail "it looks for a surface",
+            UpscaleNearest { .. } | Upscale { .. } => fail "it scales up",
+            DomainWarpConst { .. } | DomainWarpFlatXz { .. } | DomainWarp { .. } => fail "it warps",
+        }
+    }
+
+    // A product or quotient: 0 where the left side is, whatever the right one is. Over a volume the
+    // samplers may give that 0 a sign, which nothing's told by: whatever divides by one is refused.
+    fn product(mut self, p: Program, left: usize, right: usize, op: str) -> String ! String {
+        let a = try self.value(p, left)
+        if not self.is_noisy(p, right) {
+            let b = try self.value(p, right)
+            return try self.let_be("{a}==0.0f?0.0f:{a}{op}{b}")
+        }
+        let v = try self.let_be(String("0.0f"))
+        try self.line("if({a}!=0.0f)\{")
+        try self.arm(p, v, right)
+        try self.line("  {v}={a}{op}{v};")
+        try self.line("\}")
+        return v
+    }
+
+    // A minimum or maximum, whose right side isn't worked out where the left is past its bound.
+    fn least(mut self, p: Program, left: usize, right: usize, bound: f32, of: str, past: str) -> String ! String {
+        let a = try self.value(p, left)
+        if not self.is_noisy(p, right) {
+            let b = try self.value(p, right)
+            return try self.let_be("{a}{past}{f32_text(bound)}?{a}:{of}({a},{b})")
+        }
+        let v = try self.let_be(a)
+        try self.line("if(!({a}{past}{f32_text(bound)}))\{")
+        try self.arm(p, v, right)
+        try self.line("  {v}={of}({a},{v});")
+        try self.line("\}")
+        return v
+    }
+
+    fn either(mut self, p: Program, when: String, then: usize, other: usize) -> String ! String {
+        let v = self.name()
+        try self.line("float {v};")
+        try self.line("if({when})\{")
+        try self.arm(p, v, then)
+        try self.line("\} else \{")
+        try self.arm(p, v, other)
+        try self.line("\}")
+        return v
+    }
+
+    // The name of a curve's function, one for all the curves alike.
+    fn curve(mut self, p: Program, c: usize) -> String ! String {
+        let Points { coordinate, locations, derivatives, values, .. } = p.curves[c] else {
+            fail "it has a spline of nothing"
+        }
+        let kids = p.lists[values].copy()
+        let n = kids.len()
+        if n == 0 or p.floats[locations].len() != n or p.floats[derivatives].len() != n {
+            fail "it has a spline of nothing"
+        }
+        var of = List<String>()
+        var steady = true
+        for k in kids {
+            if let Constant(v) = p.curves[k] {
+                of.push(f32_text(v))
+            } else {
+                steady = false
+                of.push("{try self.curve(p, k)}(co)")
+            }
+        }
+        var at = List<String>()
+        for v in p.floats[locations] {
+            at.push(f32_text(v))
+        }
+        var slope = List<String>()
+        for v in p.floats[derivatives] {
+            slope.push(f32_text(v))
+        }
+        let key = "{coordinate}|{at.join(",")}|{slope.join(",")}|{of.join(",")}"
+        if let k = self.curve_names.get(key) {
+            return "cv{k}"
+        }
+        self.lines += n
+        if self.lines > MOST_LINES {
+            fail "its splines are too large"
+        }
+        let id = self.curve_names.len()
+        self.curve_names.insert(key, id)
+        let f = "cv{id}"
+        self.curves.push("constant float {f}l[{n}]=\{{at.join(",")}\},{f}d[{n}]=\{{slope.join(",")}\};")
+        let value = if steady {
+            self.curves.push("constant float {f}v[{n}]=\{{of.join(",")}\};")
+            "{f}v[#]"
+        } else {
+            var cases = List<String>()
+            for i in 0..n - 1 {
+                cases.push("case {i}: return {of[i]};")
+            }
+            self.curves.push("CALLED float {f}s(int i,const float*co)\{ switch(i)\{ {cases.join(" ")} default: return {of[n - 1]}; \} \}")
+            "{f}s(#,co)"
+        }
+        let first = value.replace("#", "0")
+        let last = value.replace("#", "{n - 1}")
+        self.curves.push("CALLED float {f}(const float*co)\{ float x=co[{coordinate}];")
+        if n == 1 {
+            self.curves.push("  float y={first},d={f}d[0]; return d==0.0f?y:y+d*(x-{f}l[0]); \}")
+            return f
+        }
+        self.curves.push("  if(x<={f}l[0])\{ float y={first},d={f}d[0]; return d==0.0f?y:y+d*(x-{f}l[0]); \}")
+        self.curves.push("  if(!(x<{f}l[{n - 1}]))\{ float y={last},d={f}d[{n - 1}]; return d==0.0f?y:y+d*(x-{f}l[{n - 1}]); \}")
+        self.curves.push("  int s=0; while(s<{n - 2}&&!(x<{f}l[s+1])) s++;")
+        self.curves.push("  float x1={f}l[s],y1={value.replace("#", "s")},y2={value.replace("#", "s+1")},dx={f}l[s+1]-x1,dy=y2-y1,t=(x-x1)/dx,a={f}d[s]*dx-dy,b=-{f}d[s+1]*dx+dy,l1=y1+t*dy,l2=a+t*(b-a);")
+        self.curves.push("  return l1+t*(1.0f-t)*l2; \}")
+        return f
+    }
+}
+
+// The least `s` is from 0, or 0 where it may be that or isn't known.
+fn least(p: Program, s: usize) -> f64 {
+    if not p.always_finite(s) {
+        return 0.0
+    }
+    let (lo, hi) = extent(p, s, 0)
+    return if lo > 0.0 { lo } else if hi < 0.0 { -hi } else { 0.0 }
+}
+
+// What `s` is between, nearer than the program's own range where it's a spline, however it's kept
+// and whatever it's blended with: vanilla's Overworld divides by one that's never near 0, though its
+// range, worked out as if each step were for itself, goes to both sides. `s` is a number everywhere.
+fn extent(p: Program, s: usize, deep: usize) -> (f64, f64) {
+    let (lo, hi) = p.range_of(s)
+    let (a, b) = (f64(lo), f64(hi))
+    if a > 0.0 or b < 0.0 or deep > 8 {
+        return (a, b)
+    }
+    let (c, d) = match p.samplers[s] {
+        Caching { input, .. } => extent(p, input, deep + 1),
+        SliceY { input, .. } => extent(p, input, deep + 1),
+        Lerp { alpha, first, second } => blended(p, alpha, extent(p, first, deep + 1), extent(p, second, deep + 1)) ?? (a, b),
+        LerpConstFirst { alpha, first, second } => blended(p, alpha, (f64(first), f64(first)), extent(p, second, deep + 1)) ?? (a, b),
+        LerpConstSecond { alpha, first, second } => blended(p, alpha, extent(p, first, deep + 1), (f64(second), f64(second))) ?? (a, b),
+        Spline { curve, .. } => curve_extent(p, curve) ?? (a, b),
+        _ => (a, b),
+    }
+    return (a.max(c), b.min(d))
+}
+
+// What's between `f` and `l`, by a part of the way that's from 0 to 1.
+fn blended(p: Program, alpha: usize, f: (f64, f64), l: (f64, f64)) -> (f64, f64)? {
+    let (lo, hi) = p.range_of(alpha)
+    if lo < 0.0f32 or hi > 1.0f32 {
+        return none
+    }
+    return some(with_room(f.0.min(l.0), f.1.max(l.1)))
+}
+
+// Room for each step's rounding.
+fn with_room(lo: f64, hi: f64) -> (f64, f64) {
+    let room = (lo.abs() + hi.abs()) * 0.00001
+    return (lo - room, hi + room)
+}
+
+// What a curve is between: its points' values, as it goes from one to the next without passing
+// either where it's level at both; as far past them as its slopes there take it, 4/27 of the way
+// between the two at most; and on from its ends as far as what it's of goes.
+fn curve_extent(p: Program, c: usize) -> (f64, f64)? {
+    let Points { sampler, locations, derivatives, values, .. } = p.curves[c] else {
+        if let Constant(v) = p.curves[c] {
+            return some((f64(v), f64(v)))
+        }
+        return none
+    }
+    let at = p.floats[locations].copy()
+    let slopes = p.floats[derivatives].copy()
+    let kids = p.lists[values].copy()
+    if kids.is_empty() or at.len() != kids.len() or slopes.len() != kids.len() or not p.always_finite(sampler) {
+        return none
+    }
+    var lo = f64.INFINITY
+    var hi = -f64.INFINITY
+    for k in kids {
+        let (a, b) = curve_extent(p, k) ?? { return none }
+        lo = lo.min(a)
+        hi = hi.max(b)
+    }
+    let (from, to) = p.range_of(sampler)
+    let last = kids.len() - 1
+    var past = f64(slopes[0].abs()) * f64(at[0] - from).max(0.0) + f64(slopes[last].abs()) * f64(to - at[last]).max(0.0)
+    for i in 0..last {
+        past = past.max(f64(slopes[i].abs() + slopes[i + 1].abs()) * f64((at[i + 1] - at[i]).abs()) * 4.0 / 27.0)
+    }
+    let (a, b) = with_room(lo - past, hi + past)
+    return if a.is_finite() and b.is_finite() { some((a, b)) } else { none }
+}
+
+// A product where one side may be infinite and the other 0.
+fn times(a: f64, b: f64) -> f64 {
+    return if a.is_finite() and b.is_finite() { a * b } else { f64.INFINITY }
+}
+
+// The sampler of each coordinate a curve or one under it reads.
+fn coordinates(p: Program, c: usize, into: mut List<usize?>) {
+    if let Points { coordinate, sampler, values, .. } = p.curves[c] {
+        into[coordinate] = some(sampler)
+        for v in p.lists[values] {
+            coordinates(p, v, mut into)
+        }
+    }
+}

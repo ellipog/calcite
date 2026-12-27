@@ -1,0 +1,439 @@
+/// The process that has the graphics card. The server starts it as `--internal-gpu` and talks to
+/// it over its standard input and output, so whatever a driver does, crashing included, happens
+/// here and the server carries on with the processor (D2619).
+module gpu.helper
+
+import gpu.opencl.{Card, Device, open_driver}
+import gpu.plan.{Plan, Reader, put_count, put_fault, put_text, put_u32, u32_of}
+import gpu.proof
+import gpu.system.{Answers, fine_timer, keep_to_the_system, prompt}
+import server.i18n.{CardFault}
+import std.build_info.{build_info}
+import std.io.{is_terminal, read_exact}
+import std.signal.{handle}
+import std.thread.{sleep}
+
+/// Starts each message either way.
+pub const MARK: u32 = 0x47435543
+pub const SAY_READY: u32 = 1
+pub const SAY_FAILED: u32 = 2
+pub const SAY_DONE: u32 = 3
+/// It's running and reads what it's sent.
+pub const SAY_HERE: u32 = 4
+/// The most bytes a plan may be: a guard against a length read wrong. Vanilla's are under one
+/// megabyte.
+const MOST_PLAN: usize = 33554432
+/// How many times the card works each chunk out.
+pub const TIMES: u32 = 2
+/// How many sums there are of what it gave for a chunk.
+const SUMS: usize = 64
+/// The sums of a chunk's numbers, each of every 64th from another one on, as `sums_of` does them:
+/// where one number differs, so does its sum.
+const SUMS_SOURCE: str = #"
+kernel void sums(global const uint*all,global uint*to){
+  uint i=get_global_id(0),sum=0x811C9DC5u^i; global const uint*of=all+get_global_id(1)*STRIDE;
+  for(uint k=i;k<STRIDE;k+=64) sum=(sum^of[k])*0x01000193u;
+  to[get_global_id(1)*64+i]=sum; }
+"#
+
+struct Built {
+    card: Card
+    plan: Plan
+    buffers: List<usize>
+    kernels: List<usize>
+    // The kernel that sums each output, and the buffer it sums it to.
+    sums: List<(usize, usize)>
+}
+
+/// What this program was built from and when, which is the server's own only where it's the same
+/// file: one that's been put in its place since may speak otherwise.
+pub fn this_build() -> String {
+    let b = build_info()
+    return "{b.commit} {b.built_ms} {b.calx_commit}"
+}
+
+/// Runs until its input ends. `want` picks the card by part of its name, or the best where empty.
+/// Started by hand, at a terminal, there's nothing for it to do and it ends.
+pub fn run_helper(want: String) {
+    if is_terminal() {
+        return
+    }
+    // Asked to stop with the server, as systemd asks every process of a service, it goes on till
+    // the server's done with it: it ends as its input does.
+    handle()
+    let to = Answers.take() ?? { return }
+    keep_to_the_system()
+    fine_timer()
+    say(to, SAY_HERE, this_build())
+    var head = List<u8>()
+    if not read_exact(mut head, 8) or u32_of(head, 0) != MARK or usize(u32_of(head, 4)) > MOST_PLAN {
+        say_failed(to, CardFault.Other("the plan didn't arrive"))
+        return
+    }
+    var body = List<u8>()
+    if not read_exact(mut body, usize(u32_of(head, 4))) {
+        return
+    }
+    var reader = Reader.new(body)
+    let plan = Plan.read(mut reader) else {
+        say_failed(to, CardFault.Other("the plan can't be read"))
+        return
+    }
+    let (built, about) = match start(plan, want) {
+        ok(b) => b,
+        err(e) => {
+            say_failed(to, e)
+            return
+        },
+    }
+    // The driver has threads of its own the card's as idle without, but what it compiles can wait.
+    prompt(true)
+    say(to, SAY_READY, about)
+    serve(built, to)
+}
+
+fn say_failed(to: Answers, why: CardFault) {
+    var body = List<u8>()
+    put_fault(mut body, why)
+    send(to, SAY_FAILED, body)
+}
+
+fn say(to: Answers, what: u32, words: String) {
+    var body = List<u8>()
+    put_text(mut body, words)
+    send(to, what, body)
+}
+
+fn send(to: Answers, what: u32, body: List<u8>) {
+    var out = List<u8>()
+    put_u32(mut out, MARK)
+    put_u32(mut out, what)
+    put_count(mut out, body.len())
+    out.extend(body)
+    to.send(out)
+}
+
+// The card's named by the server's owner, or it's the first there is that can do the plan.
+fn start(plan: own Plan, want: String) -> (Built, String) ! CardFault {
+    let driver = open_driver() else fail CardFault.NoDriver
+    let devices = driver.devices()
+    var why = CardFault.NoCard
+    for d in devices {
+        if not want.is_empty() and not d.name.to_lower_root().contains(want.to_lower_root()) and not d.vendor.to_lower_root().contains(want.to_lower_root()) {
+            if let CardFault.NoCard = why {
+                why = CardFault.NoneCalled(want.copy(), names(devices))
+            }
+            continue
+        }
+        if not d.exact {
+            why = CardFault.Inexact(d.name.copy())
+            continue
+        }
+        if plan.doubles and not d.doubles {
+            why = CardFault.NoDoubles(d.name.copy())
+            continue
+        }
+        let card = match driver.start(d) {
+            ok(c) => c,
+            err(e) => {
+                why = CardFault.Other(e)
+                continue
+            },
+        }
+        match prove(card, plan.options) {
+            ok(right) => {
+                if not right {
+                    why = CardFault.Inexact(d.name.copy())
+                    continue
+                }
+            },
+            err(e) => {
+                why = CardFault.Other(e)
+                continue
+            },
+        }
+        match set_up(card, plan) {
+            ok(built) => return (built, "{d.name} (driver {d.driver})"),
+            err(e) => fail CardFault.Other(e),
+        }
+    }
+    fail why
+}
+
+// Whether the card's sums, built as the plan's program is, come out as the processor's do.
+fn prove(card: Card, options: String) -> bool ! String {
+    let asked = proof.questions()
+    let right = proof.answers(asked)
+    let kernel = try card.kernel(try card.build(String(proof.SOURCE), options), String("prove"))
+    let from = try card.buffer(0, asked)
+    let to = try card.buffer(right.len(), [])
+    try card.set_arg(kernel, 0, from)
+    try card.set_arg(kernel, 1, to)
+    let e = try card.run(kernel, proof.count(), 0, 1)
+    try card.flush()
+    try finish(card, e)
+    var given = List<u8>()
+    try fetch(card, to, mut given, right.len())
+    return given == right
+}
+
+// Adds the first `len` bytes of `buffer` to `out`.
+fn fetch(card: Card, buffer: usize, out: mut List<u8>, len: usize) ! String {
+    let at = out.len()
+    out.reserve(len)
+    unsafe {
+        let e = try card.read(buffer, out.as_mut_ptr().add(at), len)
+        try card.flush()
+        try finish(card, e)
+        out.set_len(at + len)
+    }
+}
+
+fn set_up(card: own Card, plan: own Plan) -> Built ! String {
+    let program = try card.build(plan.source, plan.options)
+    var buffers = List<usize>()
+    buffers.push(try card.buffer(plan.most * 8, []))
+    for c in plan.constants {
+        buffers.push(try card.buffer(0, c))
+    }
+    for n in plan.once {
+        buffers.push(try card.buffer(n, []))
+    }
+    for n in plan.each {
+        buffers.push(try card.buffer(n * plan.most, []))
+    }
+    var kernels = List<usize>()
+    for p in plan.passes {
+        let k = try card.kernel(program, p.kernel)
+        for i in 0..p.args.len() {
+            try card.set_arg(k, i, buffers[p.args[i]])
+        }
+        kernels.push(k)
+        if p.once != 0 {
+            let e = try card.run(k, p.items, 0, p.once)
+            try card.flush()
+            try finish(card, e)
+        }
+    }
+    var sums = List<(usize, usize)>()
+    for o in plan.outputs {
+        let words = plan.each[o - (buffers.len() - plan.each.len())] / 4
+        let k = try card.kernel(try card.build("#define STRIDE {words}\n{SUMS_SOURCE}", plan.options), String("sums"))
+        let to = try card.buffer(plan.most * SUMS * 4, [])
+        try card.set_arg(k, 0, buffers[o])
+        try card.set_arg(k, 1, to)
+        sums.push((k, to))
+    }
+    return Built { card: card, plan: plan, buffers: buffers, kernels: kernels, sums: sums }
+}
+
+fn names(devices: List<Device>) -> String {
+    var out = List<String>()
+    for d in devices {
+        out.push(d.name.copy())
+    }
+    return out.join(", ")
+}
+
+// Waits for `event` by looking now and then: the drivers' own waits keep a processor busy.
+fn wait(card: Card, event: usize) ! String {
+    while not try card.done(event) {
+        unsafe { sleep(1000000) }
+    }
+    try card.settle(event)
+}
+
+fn finish(card: Card, event: usize) ! String {
+    try wait(card, event)
+    card.release(event)
+}
+
+// Each request is the mark, its number, how many chunks, how many of them the card's given at a
+// time, and their positions. Each answer is the mark, `SAY_DONE`, how long its bytes are, the
+// number, how long the card took in microseconds, and the results, one output after another.
+fn serve(b: Built, to: Answers) {
+    let per = b.plan.result_bytes()
+    let first = 1 + b.plan.constants.len() + b.plan.once.len()
+    var head = List<u8>()
+    var spots = List<u8>()
+    var out = List<u8>()
+    loop {
+        head.clear()
+        if not read_exact(mut head, 16) or u32_of(head, 0) != MARK {
+            return
+        }
+        let n = usize(u32_of(head, 8))
+        if n == 0 or n > b.plan.most {
+            return
+        }
+        spots.clear()
+        if not read_exact(mut spots, n * 8) {
+            return
+        }
+        out.clear()
+        put_u32(mut out, MARK)
+        put_u32(mut out, SAY_DONE)
+        put_count(mut out, 8 + per * n)
+        put_u32(mut out, u32_of(head, 4))
+        put_u32(mut out, 0u32)
+        out.reserve(per * n)
+        let took = match answer(b, first, spots, n, usize(u32_of(head, 12)).max(1), mut out) {
+            ok(some(t)) => t,
+            ok(none) => {
+                say_failed(to, CardFault.TwoAnswers)
+                return
+            },
+            err(e) => {
+                say_failed(to, CardFault.Other(e))
+                return
+            },
+        }
+        for i in 0..4u32 {
+            out[16 + usize(i)] = u8.wrap(took >> (i * 8))
+        }
+        to.send(out)
+    }
+}
+
+// Adds what the card gives for `n` chunks at `spots` to `out`, and says how long it took in
+// microseconds, or none where it gave two answers for one of them. A card that's faulty, or short
+// of power, gets one now and then wrong, so it works each out twice: the first time in the other
+// order and at the other end of its memory, and of that only sums come back. The numbers it keeps for
+// all chunks, not the program, are made anew in between.
+fn answer(b: Built, first: usize, spots: List<u8>, n: usize, slice: usize, out: mut List<u8>) -> u32? ! String {
+    let most = b.plan.most
+    try b.card.write(b.buffers[0], turned(spots, n, most), most * 8)
+    var took = try work_out(b, most - n, most, slice)
+    var before = List<List<u8>>()
+    for (k, to) in b.sums {
+        let e = try b.card.run(k, SUMS, most - n, n)
+        try b.card.flush()
+        try wait(b.card, e)
+        took += b.card.took(e, e)
+        b.card.release(e)
+        var sums = List<u8>()
+        try fetch(b.card, to, mut sums, most * SUMS * 4)
+        before.push(sums)
+    }
+    try make_anew(b)
+    try b.card.write(b.buffers[0], spots, n * 8)
+    took += try work_out(b, 0, n, slice)
+    var same = true
+    for i in 0..b.plan.outputs.len() {
+        let o = b.plan.outputs[i]
+        let per = b.plan.each[o - first]
+        let at = out.len()
+        try fetch(b.card, b.buffers[o], mut out, per * n)
+        same = same and as_before(out, at, per, n, before[i], most)
+    }
+    return if same { some(u32.wrap((took / 1000).min(0xFFFFFFFFu64))) } else { none }
+}
+
+// Sends the card the plan's constants again, and has it work out what's the same for every chunk.
+fn make_anew(b: Built) ! String {
+    for i in 0..b.plan.constants.len() {
+        if not b.plan.constants[i].is_empty() {
+            try b.card.write(b.buffers[1 + i], b.plan.constants[i], b.plan.constants[i].len())
+        }
+    }
+    for i in 0..b.kernels.len() {
+        let once = b.plan.passes[i].once
+        if once != 0 {
+            b.card.release(try b.card.run(b.kernels[i], b.plan.passes[i].items, 0, once))
+        }
+    }
+}
+
+// The first `n` positions of `spots` from the last of `most` places back.
+fn turned(spots: List<u8>, n: usize, most: usize) -> List<u8> {
+    var out: List<u8> = [0u8; most * 8]
+    for i in 0..n {
+        for k in 0..8usize {
+            out[(most - 1 - i) * 8 + k] = spots[i * 8 + k]
+        }
+    }
+    return out
+}
+
+// Whether the `n` chunks of `per` bytes at `at` of `out` have the sums they had the first time,
+// when they were the last of `most`, the other way round.
+fn as_before(out: List<u8>, at: usize, per: usize, n: usize, sums: List<u8>, most: usize) -> bool {
+    for i in 0..n {
+        let now = sums_of(out, at + i * per, per / 4)
+        for k in 0..SUMS {
+            if now[k] != u32_of(sums, ((most - 1 - i) * SUMS + k) * 4) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// The sums of the `words` numbers at `at` of `b`, which has them.
+fn sums_of(b: List<u8>, at: usize, words: usize) -> List<u32> {
+    assert(at + words * 4 <= b.len(), "sums past the end")
+    var out = List<u32>()
+    for i in 0..SUMS {
+        out.push(0x811C9DC5u32 ^ u32.wrap(i))
+    }
+    unsafe {
+        let from = b.as_ptr().add(at).addr().to_ptr<u32>()
+        for k in 0..words {
+            let i = k % SUMS
+            out[i] = (out[i] ^ from.add(k).read()).wrapping_mul(0x01000193u32)
+        }
+    }
+    return out
+}
+
+@test
+fn a_chunk_that_differs_is_found() {
+    let per: usize = 4 * 200
+    let most: usize = 7
+    let n: usize = 5
+    var out: List<u8> = [9u8; 20]
+    for i in 0..n * per {
+        out.push(u8.wrap(i * 31 + i / per))
+    }
+    var sums: List<u8> = [0u8; most * SUMS * 4]
+    for i in 0..n {
+        let of = sums_of(out, 20 + i * per, per / 4)
+        for k in 0..SUMS {
+            for b in 0..4usize {
+                sums[((most - 1 - i) * SUMS + k) * 4 + b] = u8.wrap(of[k] >> u32.wrap(b * 8))
+            }
+        }
+    }
+    assert(as_before(out, 20, per, n, sums, most), "the same chunks aren't the same")
+    for at in 20..out.len() {
+        out[at] = out[at] ^ 4
+        assert(not as_before(out, 20, per, n, sums, most), "another byte at {at} isn't found")
+        out[at] = out[at] ^ 4
+    }
+    let spots = turned([1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18], 2, 3)
+    assert(spots == [0, 0, 0, 0, 0, 0, 0, 0, 11, 12, 13, 14, 15, 16, 17, 18, 1, 2, 3, 4, 5, 6, 7, 8], "{spots}")
+}
+
+// Works out the chunks from `begin` to `end`, `slice` of them at a time, and says how long it took
+// in nanoseconds.
+fn work_out(b: Built, begin: usize, end: usize, slice: usize) -> u64 ! String {
+    var took = 0u64
+    var from = begin
+    while from < end {
+        let some_of = slice.min(end - from)
+        var events = List<usize>()
+        for i in 0..b.kernels.len() {
+            if b.plan.passes[i].once == 0 {
+                events.push(try b.card.run(b.kernels[i], b.plan.passes[i].items, from, some_of))
+            }
+        }
+        try b.card.flush()
+        try wait(b.card, events[events.len() - 1])
+        took += b.card.took(events[0], events[events.len() - 1])
+        for e in events {
+            b.card.release(e)
+        }
+        from += some_of
+    }
+    return took
+}

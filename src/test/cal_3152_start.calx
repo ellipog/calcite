@@ -1,0 +1,79 @@
+/// A real server whose start can't write `level.dat`, which its saver does (CAL-3152): it runs on, and
+/// says what a start that writes it itself says, and so does one that then can't start.
+module test.cal_3152_start
+
+import calcite.{main as server_main}
+import nbt.tag.{Tag}
+import server.log.{Entry, Level}
+import std.env.{variable}
+import std.fs.{make_dir_all, read, remove_dir_all, remove_file, separator, temp_dir}
+import std.path.{join}
+import std.process.{Child, Command, Stdio, current_exe, exit}
+import storage.world.{save_level_in}
+import test.support.server_console.{Console, QUIET_MS, clear_folder, give_program, give_settings, give_vanilla}
+
+fn spawn(exe: String, startup: String, port: str) -> Child {
+    let command = Command.new(exe).args(["--port", String(port)]).dir(startup).env("CALCITE_CI_ROLE", "server")
+    return command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+}
+
+fn hear_all(console: mut Console, expected: List<String>) {
+    for text in expected {
+        while not console.lines.any(|line| line.contains(text)) {
+            let line = console.server.read_line(QUIET_MS) else console.give_up("the server never said {text}")
+            console.lines.push(line)
+        }
+    }
+}
+
+fn run() {
+    let startup = temp_dir()!
+    give_vanilla(startup)
+    give_settings(startup, String("crash-guard=false\n"))
+    let exe = give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())
+    var console = Console { server: spawn(exe, startup, "0") }
+    console.hear(0, "Done (")
+    console.stop()
+
+    // The one before can't be put where a folder is.
+    let level = join(startup.copy(), "world/level.dat")
+    let old = "{level}_old"
+    let saved = read(level.copy())!
+    remove_file(old.copy())!
+    make_dir_all(join(old.copy(), "kept"))!
+    let blocked = join(startup.copy(), "blocked")
+    make_dir_all(join(blocked.copy(), "level.dat_old/kept"))!
+    var lines = List<Entry>()
+    save_level_in(blocked, Tag.Byte(1), mut lines)
+    lines.clear()
+    save_level_in(blocked, Tag.Byte(1), mut lines)
+    let expected = lines.map(|e| "[ServerMain/{if e.level == Level.Error { "ERROR" } else { "WARN" }}]: {e.message.replace(blocked, ".{separator()}world")}")
+    assert(not expected.is_empty(), "level.dat was written where the one before can't be kept")
+
+    // No port has this number, which a start finds out after its world is loaded.
+    console = Console { server: spawn(exe, startup, "70000") }
+    _ = console.end()
+    if console.heard(0, "Done (") or not console.heard(0, "Failed to initialize server") { console.give_up("the server started, or failed at something else") }
+    hear_all(mut console, expected)
+    assert(read(level.copy())! == saved, "a start that couldn't write level.dat changed it")
+
+    console = Console { server: spawn(exe, startup, "0") }
+    console.hear(0, "Done (")
+    hear_all(mut console, expected)
+    remove_dir_all(old)!
+    console.stop()
+    assert(read(level)! != saved, "the server that ran on never saved level.dat")
+    clear_folder(startup)
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    run()
+    println("ok")
+}

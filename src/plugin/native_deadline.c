@@ -27,7 +27,8 @@ enum { TRACE_EVENTS = 256, TRACE_HEADER = 6 };
 // How long the machine has held one thread back while it could run, in nanoseconds: `held`, what's
 // been taken off the clock its plugin calls are timed on, and `wait`, all of it when that was last
 // read, just after the real clock said `wall` and the thread's CPU time was `cpu`. `looked` is when it
-// last looked whether to read it. Only the thread writes them.
+// last looked whether to read it. Only the thread writes them. Windows has no such total, so `wait`
+// stays 0 there, `calcite_waits_switches`.
 typedef struct Waits {
     uint64_t held, wait, wall, cpu, looked;
 } Waits;
@@ -49,6 +50,12 @@ typedef struct Deadline {
 #if defined(_WIN32)
     HANDLE thread;
     double ns_per_cycle;
+    // The ticker's last look at the thread, on the real clock and its CPU clock, and how long it found
+    // it asleep or waiting on something so far. `switched` is how often the thread had left its processor
+    // by then, where `seen` says a look has asked.
+    uint64_t looked, looked_cpu, asleep;
+    uint32_t switched;
+    int seen;
 #elif defined(__APPLE__)
     mach_port_t thread;
 #else
@@ -287,6 +294,73 @@ int calcite_waits_read(uint64_t cpu, uint64_t wait) {
     return more != 0;
 }
 
+#ifdef _WIN32
+// The reasons for a context switch, KWAIT_REASON's, of a thread that could have run on: its time slice
+// was over, another thread or an interrupt came first, or it let others go. A CPU limit on the process's
+// job shows as these too, or as its own, WrCpuRateControl, 24.
+static const uint64_t HELD_BACK_REASONS =
+    1ull << 24 | 1ull << 30 | 1ull << 31 | 1ull << 32 | 1ull << 33 | 1ull << 38;
+
+static _Thread_local HANDLE switches;
+static _Thread_local int switches_asked;
+static DWORD switches_slot = FLS_OUT_OF_INDEXES;
+static INIT_ONCE switches_once = INIT_ONCE_STATIC_INIT;
+
+static void WINAPI end_switches(void *handle) {
+    if (handle) DisableThreadProfiling(handle);
+    switches = NULL;
+}
+
+static BOOL CALLBACK make_switches_slot(INIT_ONCE *once, void *arg, void **out) {
+    (void)once, (void)arg, (void)out;
+    switches_slot = FlsAlloc(end_switches);
+    return TRUE;
+}
+
+// The reasons for the calling thread's context switches since this was last asked, a bit each, and 0
+// where there were none or Windows doesn't say. The first time, it only begins to keep them.
+static uint64_t switch_reasons(void) {
+    if (!switches_asked) {
+        switches_asked = 1;
+        if (EnableThreadProfiling(GetCurrentThread(), THREAD_PROFILING_FLAG_DISPATCH, 0, &switches) != ERROR_SUCCESS)
+            switches = NULL;
+        InitOnceExecuteOnce(&switches_once, make_switches_slot, NULL, NULL);
+        // Let go of as the thread ends.
+        if (switches && switches_slot != FLS_OUT_OF_INDEXES) FlsSetValue(switches_slot, switches);
+        return 0;
+    }
+    PERFORMANCE_DATA data = { .Size = sizeof data, .Version = PERFORMANCE_DATA_VERSION };
+    if (!switches || ReadThreadProfilingData(switches, READ_THREAD_PROFILING_FLAG_DISPATCHING, &data) != ERROR_SUCCESS)
+        return 0;
+    return data.ContextSwitchCount ? data.WaitReasonBitMap : 0;
+}
+#endif
+
+// On Windows, takes the time the calling thread was off its processor since this was last asked off its
+// clock, if it could have run all along: whether that moved the clock (CAL-3090). Windows says why a
+// thread was off, not for how long each time, so with a sleep or a wait among the reasons nothing comes
+// off.
+int calcite_waits_switches(void) {
+#ifdef _WIN32
+    uint64_t wall, cpu, why = 0;
+    int tries = 0;
+    // The three belong together, so they're read again where the thread was held back between them.
+    do {
+        wall = cx_clock_ns();
+        cpu = cx_clock_thread_cpu_ns();
+        why |= switch_reasons();
+    } while (cx_clock_ns() - wall > 100000 && ++tries < 8);
+    int64_t off = (int64_t)(wall - waits.wall - (cpu - waits.cpu));
+    int held = waits.wall && off > 0 && why && !(why & ~HELD_BACK_REASONS);
+    waits.wall = waits.looked = wall;
+    waits.cpu = cpu;
+    if (held) __atomic_store_n(&waits.held, waits.held + (uint64_t)off, __ATOMIC_RELAXED);
+    return held;
+#else
+    return 0;
+#endif
+}
+
 static uint64_t cpu_ns(const Deadline *d) {
     if (!d->cpu_clock) return 0;
 #if defined(_WIN32)
@@ -343,6 +417,46 @@ static void begin_cpu(Deadline *d, uint64_t reading, uint64_t limit) {
     d->began_cpu = RUNTIME_READINGS ? reading : cpu_ns(d);
     d->cpu_limit = RUNTIME_READINGS ? limit : d->limit;
 }
+
+#ifdef _WIN32
+// Whether the call's thread sleeps or waits on something now, and not for a processor, or did so last if
+// it left its processor since the last look. 1 where Windows doesn't say, as all of a call's time is its
+// own then.
+static int thread_asleep(Deadline *d) {
+    typedef LONG(WINAPI * Query)(HANDLE, int, void *, ULONG, ULONG *);
+    // Only the tickers ask, and each would find the same.
+    static Query query;
+    Query ask = __atomic_load_n(&query, __ATOMIC_RELAXED);
+    if (!ask) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        ask = nt ? (Query)(void *)GetProcAddress(nt, "NtQueryInformationThread") : NULL;
+        if (!ask) return 1;
+        __atomic_store_n(&query, ask, __ATOMIC_RELAXED);
+    }
+    // ThreadSystemThreadInformation, a SYSTEM_THREAD_INFORMATION: its ContextSwitches are at byte 64, its
+    // ThreadState at 68, where 5 is Waiting, and its WaitReason at 72, which stays once the wait is over.
+    uint64_t info[10] = { 0 };
+    if (ask(d->thread, 40, info, sizeof info, NULL) < 0) return 1;
+    uint32_t switched = (uint32_t)info[8], state = (uint32_t)(info[8] >> 32), why = (uint32_t)info[9];
+    // Before the first look, what it waited for last may be from before the call.
+    int left = d->seen && switched != d->switched;
+    d->seen = 1;
+    d->switched = switched;
+    return (state == 5 || left) && !(why < 64 && HELD_BACK_REASONS >> why & 1);
+}
+
+// Looks at the call's thread, another one, each millisecond: if it sleeps, or did last, all its time off
+// its processor since the last look was the call's own.
+static void look(Deadline *d, uint64_t now) {
+    if (d->cpu_clock <= 0 || now < d->looked + 1000000) return;
+    uint64_t cpu = cpu_ns(d);
+    uint64_t ran = cpu > d->looked_cpu ? cpu - d->looked_cpu : 0;
+    uint64_t went = now - d->looked;
+    if (thread_asleep(d) && went > ran) d->asleep += went - ran;
+    d->looked = now;
+    d->looked_cpu = cpu;
+}
+#endif
 
 // The calling thread's ID on Linux, asked for once a thread, and 0 elsewhere, where nothing says what
 // a thread waited.
@@ -415,16 +529,32 @@ static enum Expiry budget_expiry(const Deadline *d, uint64_t wall) {
 }
 
 // `now` on the clock the call is timed on. With `fresh`, what its thread waited for a processor since
-// it last read that is off it too, which reads a file, so only a call that's over asks for it.
+// it last read that is off it too, which reads a file, so only a call that's over asks for it. On
+// Windows that's what's left once the thread's CPU time and the time it was found asleep are taken away.
+// The call's own thread asks for its reasons there instead.
 static uint64_t call_time(const Deadline *d, uint64_t now, int fresh) {
     uint64_t seen = __atomic_load_n(&d->waits->wait, __ATOMIC_ACQUIRE);
     uint64_t wall = now - __atomic_load_n(&d->waits->held, __ATOMIC_RELAXED);
     if (wall < d->began_wall) wall = d->began_wall;
     if (!fresh) return wall;
+    uint64_t took = wall - d->began_wall;
+#ifdef _WIN32
+    (void)seen;
+    if (d->waits == &waits) {
+        calcite_waits_switches();
+        wall = now - waits.held;
+        return wall < d->began_wall ? d->began_wall : wall;
+    }
+    if (d->cpu_clock <= 0) return wall;
+    uint64_t cpu = cpu_ns(d);
+    if (cpu < d->began_cpu) return wall;
+    uint64_t own = cpu - d->began_cpu + d->asleep;
+    return own < took ? d->began_wall + own : wall;
+#else
     uint64_t waited = d->watch->waited(d->tid);
     uint64_t more = waited > seen ? waited - seen : 0;
-    uint64_t took = wall - d->began_wall;
     return wall - (more < took ? more : took);
+#endif
 }
 
 static int over_on_the_wall(enum Expiry why) {
@@ -578,6 +708,9 @@ void calcite_deadline_watch_poll(uint64_t watch, uint64_t due) {
     if (w->head) {
         uint64_t wall = cx_clock_ns();
         for (Deadline *d = w->head; d; d = d->next) {
+#ifdef _WIN32
+            look(d, wall);
+#endif
             enum Expiry why = expired(d, wall);
             if (d->timing) {
                 uint64_t gap = wall - d->last_poll;
@@ -639,6 +772,10 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t began_cpu
     if (!wall) {
         begin_cpu(d, began_cpu, cpu_limit);
         if (!d->cpu_clock) d->cpu_clock = -1;
+#ifdef _WIN32
+        d->looked = cx_clock_ns();
+        d->looked_cpu = d->began_cpu;
+#endif
     }
     lock(w);
     if (timing) {

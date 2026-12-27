@@ -1,0 +1,154 @@
+/// The supervisor of a server that sleeps (`server.sleep`), waiting in as little memory as a process
+/// can have (D2663). The program is some 100 MB, and what the loader writes into it as it starts is a
+/// megabyte that can't be given back, so the supervisor puts itself in its own place with `execveat`:
+/// `doze.c`, in the same process, with the same ID, streams and port, unmaps all but its own loop and
+/// waits. It answers the server list with the status it was given. When somebody joins, something's
+/// typed or a signal comes, it puts the whole program in its place again, whose `main` finds here why
+/// it woke and what it takes on.
+///
+/// Nothing is lost in between: the port listens throughout, signals are held back till they're heard
+/// again, and what a client that came to play has sent, and what was typed, stay where they are till
+/// they're read. Linux only, on x86-64 and arm64.
+module server.doze
+
+import protocol.wire.{DecodeError, Reader, Writer}
+
+extern "C" {
+    fn calcite_doze_can() -> i32
+    fn calcite_doze_hold(on: i32)
+    fn calcite_doze_enter(listener: i64, status: *const u8, status_len: u64, kept: *const u8, kept_len: u64)
+    fn calcite_doze_stage()
+    fn calcite_doze_woken(why: *i32, listener: *i64, sockets: *i64, listing: *u8, room: u32, clients: *u32, status_len: *u64, kept_len: *u64) -> i32
+    fn calcite_doze_kept(to: *u8) -> i32
+}
+
+/// The most connections it has at once, as `doze.c`'s `MOST`.
+const MOST: usize = 48
+
+/// The longest path it keeps, in bytes.
+const MAX_PATH: usize = 65536
+
+/// Why it woke.
+pub enum Why {
+    /// A client came to play.
+    Join
+    /// Something was typed into the console.
+    Input
+    /// A signal came, by its number on Linux.
+    Signal(i32)
+    /// It couldn't go on waiting.
+    Lost
+}
+
+/// What the supervisor wants to know again once it wakes: the program it starts the server as, the
+/// address it was told to listen on, the name of its gate's local socket, which it takes again so none
+/// is left behind each time it sleeps, and the crashes that still count toward the guard, when each was
+/// and its report.
+pub struct Kept {
+    pub program: String
+    pub host: String
+    pub local: String
+    pub crashes: List<(u64, String)>
+}
+
+impl Kept {
+    pub fn to_bytes(self) -> List<u8> {
+        var w = Writer.new()
+        w.raw_string(self.program)
+        w.raw_string(self.host)
+        w.raw_string(self.local)
+        w.count(self.crashes.len())
+        for (at, path) in self.crashes {
+            w.i64(i64.wrap(at))
+            w.raw_string(path)
+        }
+        return w.into_bytes()
+    }
+
+    pub fn from_bytes(bytes: own List<u8>) -> Kept ! DecodeError {
+        var r = Reader.new(bytes)
+        let program = try r.raw_string(MAX_PATH)
+        let host = try r.raw_string(MAX_PATH)
+        let local = try r.raw_string(MAX_PATH)
+        var crashes = List<(u64, String)>()
+        for _ in 0..try r.count(MAX_PATH) {
+            let at = u64.wrap(try r.i64())
+            crashes.push((at, try r.raw_string(MAX_PATH)))
+        }
+        return Kept { program: program, host: host, local: local, crashes: crashes }
+    }
+}
+
+/// What a supervisor that waited wakes with: why, the socket listening on the server's port, the
+/// connections it had, each with whether it came for the server list and whether it's been answered it,
+/// the status it answered with, and what was kept.
+pub struct Woken {
+    pub why: Why
+    pub listener: i64
+    pub clients: List<(i64, bool, bool)>
+    pub status: List<u8>
+    pub kept: List<u8>
+}
+
+/// Whether the supervisor can wait this way here.
+pub fn can_doze() -> bool {
+    return unsafe { calcite_doze_can() } != 0
+}
+
+/// Holds back the signals the supervisor hears, or lets them through again. One that comes meanwhile
+/// is there for whoever has this process then.
+pub fn hold_signals(on: bool) {
+    unsafe { calcite_doze_hold(if on { 1 } else { 0 }) }
+}
+
+/// Waits for the server to be wanted on the listening socket `listener`, answering the server list with
+/// the packet `status`, or not at all where it's empty, and keeps `kept`. It returns only if it can't.
+pub fn doze(listener: i64, status: List<u8>, kept: Kept) {
+    let bytes = kept.to_bytes()
+    unsafe { calcite_doze_enter(listener, status.as_ptr(), u64(status.len()), bytes.as_ptr(), u64(bytes.len())) }
+}
+
+/// The first thing the program does: where it was started to wait, it waits, and returns only if it
+/// can't, as the one that woke.
+pub fn doze_stage() {
+    unsafe { calcite_doze_stage() }
+}
+
+/// What this start of the program takes on from the one that waited, or none for any other.
+pub fn woken() -> Woken? {
+    var why: List<i32> = [0]
+    var listener: List<i64> = [-1]
+    var count: List<u32> = [0]
+    var lengths: List<u64> = [0, 0]
+    var sockets: List<i64> = [-1; MOST]
+    var listing: List<u8> = [0; MOST]
+    let is = unsafe {
+        let status_len = lengths.as_mut_ptr()
+        calcite_doze_woken(why.as_mut_ptr(), listener.as_mut_ptr(), sockets.as_mut_ptr(), listing.as_mut_ptr(), u32.wrap(MOST), count.as_mut_ptr(), status_len, status_len.add(1))
+    }
+    if is == 0 {
+        return none
+    }
+    let status_len = usize.wrap(lengths[0])
+    let whole = status_len + usize.wrap(lengths[1])
+    var both = List<u8>()
+    both.reserve(whole)
+    unsafe {
+        if calcite_doze_kept(both.as_mut_ptr()) != 0 {
+            both.set_len(whole)
+        }
+    }
+    let kept = if both.is_empty() { List<u8>() } else { both[status_len..].copy() }
+    both.truncate(status_len)
+    var clients = List<(i64, bool, bool)>()
+    for i in 0..usize(count[0]) {
+        clients.push((sockets[i], listing[i] != 0, listing[i] == 2))
+    }
+    let reason = match why[0] {
+        0 => Why.Lost,
+        100 => Why.Join,
+        101 => Why.Input,
+        n => Why.Signal(n),
+    }
+    return some(Woken { why: reason, listener: listener[0], clients: clients, status: both, kept: kept })
+}

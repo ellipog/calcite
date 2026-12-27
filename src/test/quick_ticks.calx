@@ -15,7 +15,7 @@ import registry.builtin.{builtin_entries}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
 import server.level.{Level, SPAWN_RADIUS}
-import test.cal_2849.{ask_before, asked, flat_level, kinds, make_level, state}
+import test.cal_2849.{ask_before, asked, flat_level, flat_level_over, kinds, make_level, state}
 import world.attributes.{Wearing}
 import world.block_flags.{state_flags}
 import world.block_level.{MovingPiston, Openers, SHULKER_CLOSED, SHULKER_CLOSING, SHULKER_OPENED, SHULKER_OPENING}
@@ -704,41 +704,76 @@ fn asks_in_order(w: World, r: Registries) {
 }
 
 // Slimes on the ground of a flat world nobody has built in, near the edges of chunks and in the middle, in the
-// dry and in the rain: where they go, and what the chunk cache holds after each tick.
+// dry and in the rain: where they go, and what the chunk cache holds after each tick. Then very large ones,
+// some beside a chunk that's been built in, and some over water under the ground (CAL-3225).
 fn slimes(w: World, r: Registries) {
+    var level = ticking(flat_level(w.f, r, 3053))
+    let (quick, ticks, dry, wet) = slimes_in(w, mut level, "flat", 150, [1, 2, 4], false)
+    // All but those that land or step, near an edge too.
+    check(quick * 10u64 > ticks * 9u64 and dry > 2500 and wet == dry, "{quick} quick ticks of {ticks}, and {dry} and {wet} that ask for a biome")
+    let (large, _, _, _) = slimes_in(w, mut level, "large", 45, [40, 90], false)
+    check(large > 0u64, String("no large slime ticks quickly"))
+    // Where the blocks they go through are shown to someone, the whole tick tells of them.
+    level.debug_views.ready()
+    level.debug_views.server_enabled[usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS)] = true
+    let (shown, _, _, _) = slimes_in(w, mut level, "shown", 3, [1, 2, 4], false)
+    check(shown == 0u64, "{shown} quick ticks with the debug view on")
+    level.debug_views.server_enabled[usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS)] = false
+    _ = level.set_block(24, -60, 24, state(w.f, "stone"), UPDATE_ALL)
+    let (beside, _, _, _) = slimes_in(w, mut level, "built", 90, [1, 2, 4], true)
+    check(beside > 0u64, String("no slime ticks quickly beside a built chunk"))
+    var over = ticking(flat_level_over(w.f, r, 3053, state(w.f, "water")))
+    _ = slimes_in(w, mut over, "water", 90, [1, 2, 4], true)
+    println("ok slimes")
+}
+
+// How many ticks of slimes of the `sizes` were quick, of how many, and how many asked for a biome step by step
+// and quickly, each checked against its own step by step. At a `corner` they start in the air over
+// one of 4 chunks, and 3 of those, in any order, and one more were asked for before each tick.
+fn slimes_in(w: World, level: mut Level, name: str, rounds: i64, sizes: List<i32>, corner: bool) -> (u64, u64, i32, i32) {
     let lf = LivingFacts.new(w.f)
     let facts = MobFacts.vanilla(4, [1], [2])
     var kind = 0u32
-    for (i, name) in builtin_entries(7).enumerate() {
-        if name == "slime" {
+    for (i, entry) in builtin_entries(7).enumerate() {
+        if entry == "slime" {
             kind = u32.wrap(i64.wrap(i))
         }
     }
-    var level = ticking(flat_level(w.f, r, 3053))
     var random = LegacyRandom.new(3053i64)
     var quick = 0u64
     var ticks = 0u64
     var biomes = [0, 0]
-    for round in 0i64..150 {
+    for round in 0i64..rounds {
         let rains = round % 3 == 2
         if rains {
             rain_on(mut level)
         } else {
             level.place = TickPlace {}
         }
-        let (x, z) = (random.next_double() * 36.0 - 10.0, random.next_double() * 36.0 - 10.0)
-        let size = [1, 2, 4][usize.wrap(random.next_int_below(3))]
+        let (spread, least) = if corner { (2.0, 1.0) } else { (36.0, 10.0) }
+        let y = if corner { -58.0 } else { -60.0 }
+        let (x, z) = (random.next_double() * spread - least, random.next_double() * spread - least)
+        let size = sizes[usize.wrap(random.next_int_below(i32.wrap(sizes.len())))]
         var ran = List<List<String>>()
         for fast in [false, true] {
             var es = Entities.new()
             es.fast_slime_enabled = fast
-            var slime = Mob.made(lf, facts, SLIME, kind, 1, round + 1, x, -60.0, z)
+            var slime = Mob.made(lf, facts, SLIME, kind, 1, round + 1, x, y, z)
             slime.set_slime_size(size, true)
-            slime.living.snap_to(x, -60.0, z, 0.0f32, 0.0f32)
+            slime.living.snap_to(x, y, z, 0.0f32, 0.0f32)
             es.add_mob(slime)
             var lines = List<String>()
             for i in 0i64..60 {
                 ask_before(level, round * 100 + i)
+                if corner {
+                    var asks = LegacyRandom.new(round * 100 + i)
+                    var about = [(-1, -1), (0, -1), (-1, 0), (0, 0)].to_list()
+                    for _ in 0..3 {
+                        let (cx, cz) = about.remove(usize.wrap(asks.next_int_below(i32.wrap(about.len()))))
+                        _ = level.collision_state(cx * 16, -60, cz * 16)
+                    }
+                    _ = level.collision_state(-32, -60, -32)
+                }
                 var sounds = List<EntitySound>()
                 es.begin_tick()
                 while es.tick_next_live(u64.MAX, w.f, w.m, w.t, lf, Plain {}, mut level, -64, false, List<Follower>(), mut sounds, none) {}
@@ -755,12 +790,11 @@ fn slimes(w: World, r: Registries) {
             ran.push(lines)
         }
         for (i, line) in ran[1].enumerate() {
-            check(line == ran[0][i], "a slime of size {size} from {x}, {z}, in the rain: {rains}, tick {i}:\n{line}\nand step by step\n{ran[0][i]}")
+            check(line == ran[0][i], "{name}: a slime of size {size} from {x}, {z}, in the rain: {rains}, tick {i}:\n{line}\nand step by step\n{ran[0][i]}")
         }
     }
-    println("slimes: {quick} quick ticks of {ticks}, {biomes[0]} ask for a biome")
-    check(quick * 2u64 > ticks and biomes[0] > 2500 and biomes[1] == biomes[0], "{quick} quick ticks of {ticks}, and {biomes[0]} and {biomes[1]} that ask for a biome")
-    println("ok slimes")
+    println("slimes, {name}: {quick} quick ticks of {ticks}, {biomes[0]} ask for a biome")
+    return (quick, ticks, biomes[0], biomes[1])
 }
 
 // Sand that falls onto the ground at `x`, `z`, ticked by its `way`, step by step, by itself, or among many

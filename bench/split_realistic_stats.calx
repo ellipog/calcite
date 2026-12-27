@@ -58,7 +58,9 @@ pub fn read_profile(dir: String) -> Profile {
 
 // When each of the server's ticks began, in ms, the first tick's first, and whether that's by the wall
 // clock. `times` has them by the server's own clock, a line each. The profile has the wall clock's
-// time for its slow ticks alone, those over 50 ms, which sets the two clocks by each other.
+// time for its slow ticks alone, those over 50 ms, which sets the two clocks by each other. The
+// server reads one just after the other, so on a busy machine a tick can be off by more than 10 ms
+// now and then. More than 1 in 20 of them off means the times are another run's.
 fn tick_starts(data: Json, times: String) -> (List<f64>, bool) {
     var starts = List<f64>()
     for line in times.lines() {
@@ -69,9 +71,21 @@ fn tick_starts(data: Json, times: String) -> (List<f64>, bool) {
         ahead.push(number(field(row, "at_ms")) - starts[usize.wrap(i64.saturate(number(field(row, "t")))) - 1])
     }
     if ahead.is_empty() { return (starts, false) }
-    let offset = median_f64(ahead)
-    for value in ahead { assert((value - offset).abs() < 10.0, "the profile's ticks aren't the ones in {TICK_TIMES}") }
+    let offset = match clocks_apart(ahead) {
+        ok(ms) => ms,
+        err(message) => panic(message),
+    }
     return (starts.map(|at| at + offset), true)
+}
+
+// How far the wall clock is ahead of the server's own, by how far each slow tick has it.
+fn clocks_apart(ahead: List<f64>) -> f64 ! String {
+    let offset = median_f64(ahead)
+    let off = ahead.filter(|value| (value - offset).abs() >= 10.0).len()
+    if off * 20 > ahead.len() {
+        fail "the profile's ticks aren't the ones in {TICK_TIMES}: {off} of {ahead.len()} are off"
+    }
+    return offset
 }
 
 fn parse_profile(raw: String, times: String) -> Profile {
@@ -264,6 +278,28 @@ fn a_profile_gives_its_ticks_phases_and_chunk_parts() {
     assert(profile.on_wall_clock)
     let quick = parse_profile(String(raw).replace("\{\"t\":3,\"at_ms\":90101\}", ""), "1000000 9\n51000000 9\n101000000 9\n")
     assert(not quick.on_wall_clock and quick.ticks[1].at == 101)
+}
+
+// Twenty slow ticks, one read 40 ms late, still set the clocks by each other. Those of another
+// run, each off by its own time, don't.
+@test
+fn one_late_tick_doesnt_stop_a_run_and_another_runs_do() {
+    var ahead = List<f64>()
+    for i in 0..19 { ahead.push(90000.0 + f64(i % 3)) }
+    ahead.push(90041.0)
+    assert(clocks_apart(ahead)! == 90001.0)
+    ahead[0] = 90041.0
+    assert(refused(ahead).ends_with("2 of 20 are off"))
+    var other = List<f64>()
+    for i in 0..20 { other.push(90000.0 + 35.0 * f64(i)) }
+    assert(refused(other).contains("aren't the ones in {TICK_TIMES}"))
+}
+
+fn refused(ahead: List<f64>) -> String {
+    return match clocks_apart(ahead) {
+        ok(ms) => "{ms}",
+        err(message) => message,
+    }
 }
 
 fn slower_by(deltas: List<f64>) -> List<(f64, f64)> {

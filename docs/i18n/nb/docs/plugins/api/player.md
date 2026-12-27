@@ -1215,3 +1215,22 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Tonehøyde, 1 for normal. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_move_by
+
+Flytter en spiller et stykke i verdenen de er i, slik `/tp @s ~100 ~ ~` gjør. Klienten legger det til der den er akkurat da, og fortsetter å gå og se seg rundt som før, noe `player_teleport` stopper. Ellers virker den som `player_teleport`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `by` | [`layout:Vec3`](types.md#vec3) | Hvor langt langs hver akse. |
+
+Returnerer 0 når kallet lykkes.

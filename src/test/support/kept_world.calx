@@ -2,11 +2,18 @@
 /// it stops first and comes back by itself, with everything in the world that was there.
 module test.support.kept_world
 
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
+import plugin.loader.{PluginHost, Settings}
+import plugin.storage_instance.{StorageFactory}
 import std.fs.{Kind, copy_dir_all, is_file, make_dir_all, walk, write_text}
 import std.http.server.{Server}
 import std.path.{join}
 import std.process.{Command, Stdio}
+import std.time.{Instant}
 import storage.pin.{pin_first}
+import storage.store.{WorldId}
+import test.cal_2890.{open_kept, stop}
+import test.support.hostile.{Rig, load_vanilla_data}
 import test.support.plugin_fixture.{build_plugin}
 import test.support.server_console.{Console, give_program, give_settings, give_vanilla}
 
@@ -25,7 +32,13 @@ fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
     if abi.storage_current_handle(ctx, mut store) != 0 { return none }
     let op = u32_le(input, 4)
     var out: List<u8> = [0]
-    if op == 5 { out.extend(input[8..16].copy()) }
+    if op == 5 {
+        if abi.storage_file_remove(ctx, store, "hang-once") == 0 {
+            if abi.storage_file_write_at(ctx, store, "hanging", 0, [0]) != 0 { return none }
+            while abi.storage_file_sync(ctx, store, "hanging") == 0 {}
+        }
+        out.extend(input[8..16].copy())
+    }
     if op == 7 { put_u32_le(mut out, 0) }
     if op != 2 and op != 3 and op != 4 and op != 6 { return some(out) }
     let kind = input[8]
@@ -88,6 +101,72 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 pub fn build_keeper(dir: String) {
     assert(build_plugin(dir.copy(), "keeper", String(KEEPER), "\"providers\", \"dynamic_worlds\"", api: "1.7"), "the keeper fixture needs calx")
     write_text(join(dir, "plugins/capabilities.toml"), "[plugins.keeper]\ngrant = [\"providers\", \"dynamic_worlds\"]\n")!
+}
+
+/// The plugin in `plugins`, loaded here, and what makes its instances for the Overworld in `dir`, whose disk
+/// fails or waits as the files in the folder `faults` there say.
+pub fn load_keeper(dir: String, plugins: String) -> (PluginHost, StorageFactory) {
+    var settings = Settings { dir: plugins.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["keeper"] }
+    settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+    var host = PluginHost.before_packs(settings)
+    let made = match host.pinned_storage_factory("keeper", 1) {
+        ok(factory) => factory,
+        err(why) => panic("the keeper fixture: {why}, {host.take_notices()}"),
+    }
+    var factory = made.in_dimension(join(dir.copy(), "world"), "minecraft:overworld")!
+    let faults = join(dir.copy(), "faults")
+    make_dir_all(faults.copy())!
+    factory.faults = some(faults)
+    return (host, factory)
+}
+
+// Loads the chunk at 0 0, and ticks on till a command can place a block there.
+fn load_chunk(rig: mut Rig) {
+    rig.console("forceload add 0 0")
+    let began = unsafe { Instant.now() }
+    while not rig.server.chunk_full_for_test(0, 0, 0) {
+        assert(unsafe { Instant.now() }.secs_since(began) < 300.0, "the chunk was never loaded")
+        rig.tick()
+    }
+    for _ in 0..20 { rig.tick() }
+}
+
+/// A server in this process whose Overworld the plugin in `plugins` keeps, on a disk that hangs once in a
+/// `save-all flush`, for which the tick thread waits (CAL-3188). That call is stopped, whether the flush
+/// then says it saved everything or not, the server goes on and the next flush works. A block placed before
+/// the hang and one placed after it are there once the server has started again.
+pub fn flushed_through_a_hang(dir: String, plugins: String) {
+    let v = load_vanilla_data()
+    let id = WorldId.mint()
+    let faults = join(dir.copy(), "faults")
+    var (host, factory) = load_keeper(dir, plugins)
+    // Four times the budget is 2 seconds.
+    factory.clock_ns = 3000000000
+    let hang = join(factory.root.copy(), "hang-once")
+    var rig = open_kept(v, dir, factory.copy(), id)
+    load_chunk(mut rig)
+    rig.console("setblock 0 100 0 minecraft:stone")
+    let stone = rig.server.block_state_for_test(0, 0, 100, 0)
+    write_text(join(faults.copy(), "slow-hanging"), "50")!
+    write_text(join(faults, "stays"), "")!
+    write_text(hang.copy(), "")!
+    let began = unsafe { Instant.now() }
+    rig.server.rcon("save-all flush")
+    let said = rig.server.rcon_reply()
+    let took = unsafe { Instant.now() }.secs_since(began)
+    assert(not is_file(hang) and took >= 3.0 and took < 20.0, "a flush that hangs took {took} seconds: {said}")
+    for _ in 0..20 { rig.tick() }
+    rig.server.rcon("save-all flush")
+    let then = rig.server.rcon_reply()
+    assert(then.contains("Saved the game"), "the flush after one that hung said: {then}")
+    rig.console("setblock 1 100 0 minecraft:stone")
+    assert(stone != 0 and rig.server.block_state_for_test(0, 1, 100, 0) == stone, "the blocks weren't placed")
+    stop(mut rig, "a flush that hung")
+    rig = open_kept(v, dir, factory, id)
+    load_chunk(mut rig)
+    for x in 0..2 { assert(rig.server.block_state_for_test(0, x, 100, 0) == stone, "the block at {x} 100 0 is gone") }
+    stop(mut rig, "the start after it")
+    host.shutdown()
 }
 
 /// Runs `program` in `startup` on a world that the plugin in `plugins` keeps. A block placed just

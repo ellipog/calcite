@@ -34,7 +34,7 @@ Calcite 服务端目录结构与原版服务端一致，且按原版方式解析
 | `player-idle-timeout` | 踢出连续这么多分钟没有任何操作的玩家。默认 0，即从不踢出 |
 | `op-permission-level`, `function-permission-level` | 新管理员的权限等级（默认 4）与数据包函数的权限等级（默认 2） |
 | `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | 向管理员告知控制台和 RCON 命令的执行结果，默认开启 |
-| `pause-when-empty-seconds` | 无人在线达到该秒数后暂停世界，默认 60，设为 0 或更小则从不暂停 |
+| `pause-when-empty-seconds` | 无人在线达到该秒数后暂停世界，默认 60，设为 0 或更小则从不暂停。[深度休眠](../hosting.md#deep-sleep)则会关闭服务端 |
 | `max-chained-neighbor-updates` | 一次变更最多可引发多少次方块更新，默认 1000000，小于 0 则不限制 |
 | `view-distance`, `simulation-distance` | 玩家的视距与世界模拟距离（单位：区块） |
 | `network-compression-threshold`, `rate-limit` | 超过阈值的网络包会被压缩；每秒发包数超过 `rate-limit` 的玩家会被踢出 |

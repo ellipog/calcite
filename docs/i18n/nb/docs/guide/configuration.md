@@ -34,7 +34,7 @@ Dette gjør hver innstilling:
 | `player-idle-timeout` | Kicker spillere som ikke har gjort noe på så mange minutter. Med 0, som er standard, skjer det aldri |
 | `op-permission-level`, `function-permission-level` | Tillatelsesnivået til nye operatører, 4 som standard, og til funksjoner i datapacks, 2 som standard |
 | `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | Forteller operatørene hva kommandoer fra konsollen og RCON gjorde. På som standard |
-| `pause-when-empty-seconds` | Setter verdenen på pause når ingen har vært pålogget på så mange sekunder. 60 som standard. Med 0 eller lavere skjer det aldri |
+| `pause-when-empty-seconds` | Setter verdenen på pause når ingen har vært pålogget på så mange sekunder. 60 som standard. Med 0 eller lavere skjer det aldri. [Dvale](../hosting.md#deep-sleep) slår av serveren i stedet |
 | `max-chained-neighbor-updates` | Hvor mange blokkoppdateringer én endring kan utløse. 1 000 000 som standard. Under 0 er det ingen grense |
 | `view-distance`, `simulation-distance` | Hvor langt spillerne ser, og hvor langt unna verdenen kjører, i chunker |
 | `network-compression-threshold`, `rate-limit` | Pakker som er større enn dette, komprimeres. En spiller som sender flere pakker i sekundet enn `rate-limit`, blir kicket |

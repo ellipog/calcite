@@ -1,0 +1,95 @@
+/// Checks a live instance reads the worlds' state as it is, in the middle of the call that changed it
+/// too: an advancement it grants there rewards a data pack's function, which runs at once and sets
+/// the time, the difficulty and a game rule. The rest of the call reads the new ones, and so do the
+/// plugin's handlers told of them after it.
+module test.plugin_live_state
+
+import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const MCMETA: str = #"{"pack":{"description":"state","min_format":129,"max_format":129}}"#
+
+const REWARD: str = #"{"criteria":{"done":{"trigger":"minecraft:impossible"}},"requirements":[["done"]],"rewards":{"function":"state:turn"}}"#
+
+const TURN: str = "time set 13000\ndifficulty hard\ngamerule keep_inventory true\n"
+
+const IMPORTS: str = "AbiError, EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, PRIORITY_NORMAL, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_TIME"
+
+const CODE: str = #"
+struct Probe {
+    world: World = World { raw: 0 }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.event_subscribe(EVENT_WORLD_STATE_CHANGE, PRIORITY_NORMAL)
+    _ = try ctx.event_subscribe(EVENT_GAME_RULE_CHANGE, PRIORITY_NORMAL)
+}
+
+fn state(ctx: LiveCtx, world: World) -> String ! AbiError {
+    let now = try ctx.world_state(world)
+    return "past noon {now.time >= 13000} difficulty {now.difficulty} keep {try ctx.world_game_rule(world, "keep_inventory")}"
+}
+
+impl Probe {
+    fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what != 2000 or self.world.raw == 0 { return false }
+        let event = text(input)
+        let changed = if event.contains("rule:") { "rule" } else if event.contains("what:{WORLD_STATE_FIELD_TIME},") { "time" } else if event.contains("what:{WORLD_STATE_FIELD_DIFFICULTY},") { "difficulty" } else { "more" }
+        let place = if changed == "rule" or event.contains("world:{i64.wrap(self.world.raw)}L") { "" } else { " elsewhere" }
+        say(ctx, "told of {changed}{place}: {try state(ctx, self.world)}")
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        self.world = world
+        say(ctx, "before: {try state(ctx, world)}")
+        if n == 0 {
+            say(ctx, "granted {try ctx.live_player_grant(player, "state:turn", "")}")
+            say(ctx, "after: {try state(ctx, world)}")
+        }
+    }
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_LIVE_STATE") == none {
+        let built = live_fixture("state", ID, probe(IMPORTS, CODE), "\"live\", \"events\"") else return
+        run_child("plugin_live_state", "CALCITE_LIVE_STATE", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_LIVE_STATE")!
+    let pack = join(dir.copy(), "datapacks/state")
+    make_dir_all(join(pack.copy(), "data/state/function"))!
+    make_dir_all(join(pack.copy(), "data/state/advancement"))!
+    write_text(join(pack.copy(), "pack.mcmeta"), MCMETA)!
+    write_text(join(pack.copy(), "data/state/function/turn.mcfunction"), TURN)!
+    write_text(join(pack, "data/state/advancement/turn.json"), REWARD)!
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    for command in ["reload", "time set 0", "difficulty easy", "gamerule keep_inventory false"] { rig.console(String(command)) }
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    var got = step(mut rig, steve, 0)
+    rig.tick_n(2)
+    got.extend(lines(mut rig))
+    got.extend(step(mut rig, steve, 1))
+    stopped(mut rig)
+    let old = "past noon false difficulty 1 keep false"
+    let new = "past noon true difficulty 3 keep true"
+    // The difficulty is every world's, and the clock this one's alone.
+    let told: List<String> = [
+        "told of time: {new}", "told of difficulty: {new}", "told of difficulty elsewhere: {new}", "told of difficulty elsewhere: {new}",
+        "told of rule: {new}",
+    ]
+    var want: List<String> = ["before: {old}", String("granted true"), "after: {new}"]
+    want.extend(told)
+    want.push("before: {new}")
+    assert(got == want, "went:\n{got.join("\n")}")
+}

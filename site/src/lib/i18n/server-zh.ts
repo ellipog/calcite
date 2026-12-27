@@ -92,7 +92,7 @@ export const SERVER_ZH: ServerDict = {
 		start: '安装指南',
 		warning: '目前仅提供每夜构建版。打开世界前请先备份。',
 		worlds: { title: '迁移原版世界', text: '请使用世界文件夹的副本。数据包、白名单和 server.properties 无需转换。' },
-		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。游戏模拟仍在单个线程上运行。' },
+		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。玩家相距较远时，生物生成、作物生长和天气也是如此。实体在单个线程上运行。' },
 		plugins: { title: '插件支持', text: 'Calcite 加载 Calx 原生插件和 WebAssembly 插件，不支持 Bukkit 插件。可试用带权限检查的玩家命令。' },
 		uptime: {
 			lead: '在 Linux 和 macOS 上，重启或崩溃时玩家仍保持连接。在 Windows 上，重启后玩家会自动重连，但崩溃会导致服务器停止运行。',
@@ -280,7 +280,7 @@ export const SERVER_ZH: ServerDict = {
 		coversTitle: 'API 覆盖范围',
 		coversLead: 'API 的每个部分都有对应的指南页面。原生插件与 WASM 插件调用相同的函数。',
 		whereTitle: '代码运行位置',
-		whereLead: 'API 将区域内的工作与全服任务分开。世界模拟目前仍在单个线程上运行。',
+		whereLead: 'API 将区域内的工作与全服任务分开。实体目前仍在单个线程上运行。',
 		samplesTitle: '五个示例插件',
 		samplesLead: '这五个示例最初起草时 Calx 与 API 都还不存在，用来弄清两者需要哪些能力。现在它们都能用 SDK 构建，既可编译为原生库，也可编译为 WebAssembly，Calcite 会在测试服务器上测试这两种构建。',
 		samplesTabLabel: '示例插件',

@@ -19,7 +19,7 @@ import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientboundResourcePackPop, ClientboundResourcePackPush}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundContainerClose, ClientboundSetExperience, ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundInteract, ServerboundPlaceRecipe, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
+import protocol.play.{ClientboundContainerClose, ClientboundSetExperience, ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundInteract, ServerboundPlaceRecipe, ServerboundPlayerAction, ServerboundSelectBundleItem, ServerboundSetCarriedItem, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -52,7 +52,7 @@ import storage.regions.{RegionStorage, unpack_root}
 import storage.symlinks.{AllowList}
 import storage.world.{read_gzipped}
 import test.cal_1580.{before_delivery, player_owner, tagged as tagged_entity}
-import test.support.hostile.{Rig, Vanilla as VanillaData, answer, click_slot, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, use_on, with_registries}
+import test.support.hostile.{Rig, Vanilla as VanillaData, answer, answer_fast, click_slot, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, use_on, with_registries}
 import test.support.plugin_fixture.{build_plugin, closed as close_client, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.digging.{DROP_ALL_ITEMS, DROP_ITEM}
@@ -4212,8 +4212,12 @@ fn build_panels(dir: String, wasm: bool) {
     let caps = "\"commands\", \"events\", \"world_write\", \"virtual\""
     assert(build_plugin(fixture.copy(), "panel", String(PANEL), caps, wasm, "1.6"))
     assert(build_plugin(fixture.copy(), "turnstile", String(TURNSTILE), "\"commands\", \"events\", \"world_write\", \"virtual\", \"persistence\"", wasm, "1.6"))
-    copy_dir_all(join(fixture.copy(), "plugins"), join(dir, "plugins/tracked-fixture/plugins"))!
+    copy_dir_all(join(fixture.copy(), "plugins"), join(dir.copy(), "plugins/tracked-fixture/plugins"))!
     remove_dir_all(fixture)!
+    let vault = temp_dir()!
+    assert(build_plugin(vault.copy(), "vault", String(VAULT), "\"commands\", \"events\", \"world_write\", \"virtual\", \"persistence\"", wasm, "1.25"))
+    copy_dir_all(join(vault.copy(), "plugins"), join(dir, "plugins/vault-fixture/plugins"))!
+    remove_dir_all(vault)!
 }
 
 fn panel_host(dir: String, runtime: String, replay: bool, solo: bool) -> (PluginHost, VanillaData) {
@@ -5030,6 +5034,579 @@ fn tracked_menus(dir: String, runtime: String, step: String) {
     let trace = texts(driver.host.take_notices())
     assert(trace.join("\n") == read_text(expected)!!, "tracked menu replay: {trace}")
     println("{runtime} tracked menus {variant}, {workers} workers: {report.to_string()}")
+    driver.host.shutdown()
+}
+
+// A menu players move items in. Of a chest's, slots 0 to 8 take items in and give them out, 9 to 11
+// only take them in and 12 to 14 only give them out. The others are buttons: 25 edits the menu and
+// 26 closes it. Its other handlers get in the way of a click before it, and as it throws something.
+const VAULT: str = #"
+import calcite.{AbiError, Inventory, LOG_LEVEL_INFO, Player, REGISTRY_MENU, RegionCtx, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED}
+import calcite.attrs.{Owner, command, on, plugin, session}
+import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "vault", api: "1.25")
+pub struct Vault {
+    view: VaultView
+    show: ShowVault
+    clicking: VaultClick
+    dropping: VaultDrop
+    changed: VaultChanged
+}
+
+const PUT: u64 = 4095
+const TAKE: u64 = 29183
+
+@session(per: Owner.Player)
+pub struct VaultView {
+    pub view: i64 = 0
+}
+
+fn stack(id: str, count: i32) -> List<u8> {
+    return to_bytes(parse_snbt("\{id:'minecraft:{id}',count:{count}\}")!)
+}
+
+fn named(tag: Tag) -> String {
+    let Tag.Compound(m) = tag else return String("?")
+    let Tag.String(id) = m["id"] else return String("?")
+    var count = 1
+    if m.contains("count") { if let Tag.Int(n) = m["count"] { count = n } }
+    var inside = String()
+    if m.contains("components") {
+        if let Tag.Compound(parts) = m["components"] {
+            if parts.contains("minecraft:bundle_contents") {
+                if let Tag.List(held) = parts["minecraft:bundle_contents"] {
+                    var each = List<String>()
+                    for one in held { each.push(named(one)) }
+                    inside = "({each.join(",")})"
+                }
+            }
+        }
+    }
+    return "{id["minecraft:".len()..]}*{count}{inside}"
+}
+
+// What's in the slots from `first` to before `end`, each numbered from the first of them.
+fn shown(ctx: RegionCtx, inventory: Inventory, first: u32, end: u32) -> String ! AbiError {
+    var out = List<String>()
+    for slot in first..end {
+        let bytes = try ctx.inventory_get(inventory, slot)
+        if not bytes.is_empty() { out.push("{slot - first}={named(try from_bytes(bytes))}") }
+    }
+    return if out.is_empty() { String("nothing") } else { out.join(" ") }
+}
+
+fn present(ctx: RegionCtx, player: Player, which: i32) ! AbiError {
+    let name = if which == 1 or which == 3 { "minecraft:hopper" } else if which == 2 { "minecraft:anvil" } else { "minecraft:generic_9x3" }
+    let menu = try ctx.id_resolve(REGISTRY_MENU, String(name))
+    let top = try ctx.inventory_open_virtual(player, menu, to_bytes(Tag.String(String("Vault"))))
+    let err(early) = ctx.inventory_set_virtual_interactive(top, 1, 1) else fail AbiError { code: -1 }
+    try (VaultView { view: try ctx.inventory_track_virtual(top, i64(which)) }).put(ctx, player)
+    if which == 2 {
+        let err(anvil) = ctx.inventory_set_virtual_interactive(top, 1, 1) else fail AbiError { code: -1 }
+        try ctx.inventory_set(top, 0, stack("stone", 1))
+        try ctx.log(LOG_LEVEL_INFO, "refused {early.name()} {anvil.name()}")
+        return
+    }
+    let past = 1u64 << u64.wrap(try ctx.inventory_size(top))
+    let err(put) = ctx.inventory_set_virtual_interactive(top, past, 0) else fail AbiError { code: -1 }
+    let err(take) = ctx.inventory_set_virtual_interactive(top, 1, past | 1) else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "refused {early.name()} {put.name()} {take.name()}")
+    if which == 1 {
+        try ctx.inventory_set_virtual_interactive(top, 3, 3)
+        return
+    }
+    if which == 3 {
+        // Open, shut with a bundle in it, one that only gives with another, one that only takes, and shut.
+        try ctx.inventory_set_virtual_interactive(top, 9, 5)
+        try ctx.inventory_set(top, 1, to_bytes(parse_snbt("\{id:'minecraft:bundle',count:1,components:\{'minecraft:bundle_contents':[\{id:'minecraft:stone',count:5\},\{id:'minecraft:dirt',count:1\}]\}\}")!))
+        try ctx.inventory_set(top, 2, to_bytes(parse_snbt("\{id:'minecraft:bundle',count:1,components:\{'minecraft:bundle_contents':[\{id:'minecraft:stone',count:5\}]\}\}")!))
+        return
+    }
+    try ctx.inventory_set_virtual_interactive(top, PUT, TAKE)
+    try ctx.inventory_set(top, 12, stack("emerald", 5))
+    try ctx.inventory_set(top, 13, stack("iron_ingot", 3))
+    try ctx.inventory_set(top, 15, stack("stone", 10))
+}
+
+@command("vault")
+pub fn show_vault(ctx: RegionCtx, src: Source, which: i32) ! Text {
+    let player = src.player() else fail Text.plain("Player required")
+    if let err(e) = present(ctx, player, which) { fail Text.plain("Open failed {e.code}") }
+}
+
+@on("inventory_click")
+pub fn vault_click(ctx: RegionCtx, event: Event) ! AbiError {
+    let slot = event.get<i32>("slot") ?? -1
+    if event.get<i32>("button") != some(1) or event.get<i32>("action") != some(0) { return }
+    if slot == 8 {
+        try Event.cancel(ctx, true)
+        try ctx.log(LOG_LEVEL_INFO, "cancelled")
+    } else if slot == 7 {
+        let player = event.player("player") else fail AbiError { code: -1 }
+        let top = try ctx.inventory_edit_virtual(player, (try VaultView.of(ctx, player)).view)
+        try ctx.inventory_set(top, 6, stack("gold_ingot", 1))
+        try ctx.log(LOG_LEVEL_INFO, "edited before")
+    }
+}
+
+@on("item_drop")
+pub fn vault_drop(ctx: RegionCtx, event: Event) ! AbiError {
+    let player = event.player("player") else fail AbiError { code: -1 }
+    let item = event.fields["item"].copy()
+    let what = named(item)
+    if what.starts_with("emerald*") {
+        let top = try ctx.inventory_edit_virtual(player, (try VaultView.of(ctx, player)).view)
+        try ctx.inventory_set(top, 5, stack("gold_ingot", 1))
+    } else if what.starts_with("bone*") {
+        try ctx.inventory_close_virtual(player, (try VaultView.of(ctx, player)).view)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "dropping {what}")
+}
+
+@on("virtual_menu")
+pub fn vault_changed(ctx: RegionCtx, event: Event) ! AbiError {
+    let phase = event.get<u32>("phase") ?? 99
+    let size = u32.wrap(event.get<i32>("size") ?? 0)
+    let here = if event.player("player") != none { "here" } else { "gone" }
+    if phase == VIRTUAL_MENU_PHASE_CLOSED {
+        let raw = event.get<u64>("inventory") else {
+            try ctx.log(LOG_LEVEL_INFO, "closed {here}")
+            return
+        }
+        let left = Inventory { raw: raw }
+        let held = try shown(ctx, left, 0, size)
+        let slots = try ctx.inventory_size(left)
+        try ctx.log(LOG_LEVEL_INFO, "closed {here} {slots}: {held}")
+        return
+    }
+    if phase != VIRTUAL_MENU_PHASE_CLICK {
+        try ctx.log(LOG_LEVEL_INFO, "phase {phase} {event.get<u64>("inventory") != none}")
+        return
+    }
+    let player = event.player("player") else fail AbiError { code: -1 }
+    let raw = event.get<u64>("inventory") else fail AbiError { code: -1 }
+    let all = Inventory { raw: raw }
+    let slot = event.get<i32>("slot") ?? -1
+    let top = try shown(ctx, all, 0, size)
+    let bag = try shown(ctx, all, size, size + 36)
+    let cursor = if event.fields.contains("carried") { named(event.fields["carried"].copy()) } else { String("nothing") }
+    try ctx.log(LOG_LEVEL_INFO, "{slot} {event.get<i32>("button") ?? -1} {event.get<i32>("action") ?? -1}: {top} | {bag} | {cursor}")
+    let view = event.get<i64>("view") ?? 0
+    if slot == 25 {
+        let edit = try ctx.inventory_edit_virtual(player, view)
+        let err(late) = ctx.inventory_set_virtual_interactive(edit, 1, 1) else fail AbiError { code: -1 }
+        try ctx.inventory_set(edit, 5, stack("gold_ingot", 9))
+        try ctx.log(LOG_LEVEL_INFO, "edited after {late.name()}")
+    } else if slot == 26 {
+        try ctx.inventory_close_virtual(player, view)
+    }
+}
+"#
+
+fn vault_host(dir: String, runtime: String, replay: bool) -> (PluginHost, VanillaData) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir, "reports") }
+    settings.replays = replay
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) } else { settings.trusted = [String("vault")] }
+    let v = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(v.registries.copy()))
+    let startup = host.take_notices()
+    assert(host.load_order.len() == 1 and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    return (host, v)
+}
+
+// Has `frames` arrive in one tick, and checks what the plugin says of them.
+fn vault_sends(rig: mut Rig, at: usize, frames: List<List<u8>>, want: List<String>, trace: mut List<String>) {
+    for frame in frames { rig.send(at, frame.copy()) }
+    rig.tick()
+    rig.tick()
+    let got = lines(mut rig)
+    trace.extend(got.copy())
+    assert(got == want, "the plugin said {got}, not {want}")
+}
+
+// One click by a client that shows none of what it does, which the server puts right each time.
+fn vault_click(rig: mut Rig, at: usize, press: (i16, i8, i32), left: String, trace: mut List<String>) {
+    let (slot, button, action) = press
+    let frame = click_slot(rig.clients[at].container, rig.clients[at].state_id, slot, button, action)
+    vault_sends(mut rig, at, [frame], ["{slot} {button} {action}: {left}"], mut trace)
+}
+
+fn vault_open(rig: mut Rig, at: usize, which: i32, want: str, trace: mut List<String>) {
+    var got = gems_command(mut rig, at, "vault {which}")
+    rig.tick()
+    got.extend(lines(mut rig))
+    trace.extend(got.copy())
+    let waits = rig.server.player_awaiting_teleport(rig.clients[at].name)
+    assert(got == ["refused {want}", "phase 0 false"] and rig.clients[at].container > 0, "opening {which} for {rig.clients[at].name}, waiting for teleport {waits}: {got}")
+}
+
+// What the client has of the menu it has open now, by the last of each slot sent since `from`, and
+// on the cursor, as the plugin says it.
+fn vault_shown(c: mut Vanilla, rig: Rig, at: usize, from: usize) -> String {
+    let told = seen(mut c, rig, at, from, "the vault", rig.clients[at].container)
+    var out = List<String>()
+    for slot in 0..63 {
+        if not told.slots.contains(slot) { continue }
+        if let item = told.slots[slot] { out.push("{slot}={vault_stack(item)}") }
+    }
+    let cursor = if let item = told.cursor { vault_stack(item) } else { String("nothing") }
+    return "{out.join(" ")} | {cursor}"
+}
+
+fn vault_stack(item: Tag) -> String {
+    let Tag.Str(id) = field(item, "id") ?? Tag.End else panic("no item")
+    let Tag.Int(count) = field(item, "count") ?? Tag.End else panic("no count")
+    return "{id["minecraft:".len()..]}*{count}"
+}
+
+// How many of `item` lie on the ground.
+fn vault_ground(rig: mut Rig, item: str) -> i32 {
+    var total = 0
+    for count in 1..65 {
+        let reply = answer_fast(mut rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:{item}\",count:{count}\}\}]")
+        if reply.contains("Count: ") { total += count * (i32.parse(reply.split("Count: ")[1].trim()) ?? panic(reply)) }
+    }
+    return total
+}
+
+// Every way items move in the menu and past its shut slots, what the plugin's told each time, and
+// each way it closes.
+fn vault_play(rig: mut Rig, trace: mut List<String>) {
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.console("gamemode survival Steve")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:stone 20")
+    rig.console("item replace entity Steve hotbar.1 with minecraft:diamond 2")
+    rig.console("item replace entity Steve hotbar.2 with minecraft:bone 3")
+    rig.tick()
+    var c = vanilla_client()
+    let checked = "conflict bad_argument bad_argument"
+    vault_open(mut rig, at, 0, checked, mut trace)
+
+    // By hand: into an open slot, and not into one that's shut or only gives.
+    let given = "12=emerald*5 13=iron_ingot*3 15=stone*10"
+    vault_click(mut rig, at, (54i16, 0i8, 0), "{given} | 28=diamond*2 29=bone*3 | stone*20", mut trace)
+    vault_click(mut rig, at, (0i16, 1i8, 0), "0=stone*1 {given} | 28=diamond*2 29=bone*3 | stone*19", mut trace)
+    vault_click(mut rig, at, (15i16, 0i8, 0), "0=stone*1 {given} | 28=diamond*2 29=bone*3 | stone*19", mut trace)
+    vault_click(mut rig, at, (12i16, 0i8, 0), "0=stone*1 {given} | 28=diamond*2 29=bone*3 | stone*19", mut trace)
+    // A slot that only takes items in gives none back, and takes more of them.
+    vault_click(mut rig, at, (9i16, 0i8, 0), "0=stone*1 9=stone*19 {given} | 28=diamond*2 29=bone*3 | nothing", mut trace)
+    vault_click(mut rig, at, (9i16, 0i8, 0), "0=stone*1 9=stone*19 {given} | 28=diamond*2 29=bone*3 | nothing", mut trace)
+    vault_click(mut rig, at, (0i16, 0i8, 0), "9=stone*19 {given} | 28=diamond*2 29=bone*3 | stone*1", mut trace)
+    vault_click(mut rig, at, (9i16, 0i8, 0), "9=stone*20 {given} | 28=diamond*2 29=bone*3 | nothing", mut trace)
+    // One that only gives them doesn't take them back.
+    vault_click(mut rig, at, (12i16, 0i8, 0), "9=stone*20 13=iron_ingot*3 15=stone*10 | 28=diamond*2 29=bone*3 | emerald*5", mut trace)
+    vault_click(mut rig, at, (12i16, 0i8, 0), "9=stone*20 13=iron_ingot*3 15=stone*10 | 28=diamond*2 29=bone*3 | emerald*5", mut trace)
+    vault_click(mut rig, at, (1i16, 0i8, 0), "1=emerald*5 9=stone*20 13=iron_ingot*3 15=stone*10 | 28=diamond*2 29=bone*3 | nothing", mut trace)
+
+    // With shift, both ways, and not out of a shut slot, nor onto the stone in one.
+    vault_click(mut rig, at, (55i16, 0i8, 1), "0=diamond*2 1=emerald*5 9=stone*20 13=iron_ingot*3 15=stone*10 | 29=bone*3 | nothing", mut trace)
+    vault_click(mut rig, at, (13i16, 0i8, 1), "0=diamond*2 1=emerald*5 9=stone*20 15=stone*10 | 29=bone*3 35=iron_ingot*3 | nothing", mut trace)
+    vault_click(mut rig, at, (15i16, 0i8, 1), "0=diamond*2 1=emerald*5 9=stone*20 15=stone*10 | 29=bone*3 35=iron_ingot*3 | nothing", mut trace)
+    rig.console("item replace entity Steve hotbar.4 with minecraft:stone 60")
+    rig.tick()
+    vault_click(mut rig, at, (58i16, 0i8, 1), "0=diamond*2 1=emerald*5 2=stone*16 9=stone*64 15=stone*10 | 29=bone*3 35=iron_ingot*3 | nothing", mut trace)
+
+    // By number key, to an empty place and in exchange, and by F.
+    let kept = "0=diamond*2 1=emerald*5 2=stone*16 9=stone*64 15=stone*10 | 29=bone*3 35=iron_ingot*3 | nothing"
+    vault_click(mut rig, at, (15i16, 0i8, 2), kept, mut trace)
+    vault_click(mut rig, at, (15i16, 2i8, 2), kept, mut trace)
+    vault_click(mut rig, at, (9i16, 8i8, 2), kept, mut trace)
+    vault_click(mut rig, at, (9i16, 0i8, 2), kept, mut trace)
+    vault_click(mut rig, at, (15i16, 40i8, 2), kept, mut trace)
+    vault_click(mut rig, at, (2i16, 0i8, 2), "0=diamond*2 1=emerald*5 9=stone*64 15=stone*10 | 27=stone*16 29=bone*3 35=iron_ingot*3 | nothing", mut trace)
+    vault_click(mut rig, at, (1i16, 40i8, 2), "0=diamond*2 9=stone*64 15=stone*10 | 27=stone*16 29=bone*3 35=iron_ingot*3 | nothing", mut trace)
+    assert(answer(mut rig, "data get entity Steve equipment.offhand").contains("minecraft:emerald"), "F left the off hand empty")
+    vault_click(mut rig, at, (1i16, 40i8, 2), "0=diamond*2 1=emerald*5 9=stone*64 15=stone*10 | 27=stone*16 29=bone*3 35=iron_ingot*3 | nothing", mut trace)
+
+    // Dragged over two open slots, a shut one and one that only gives.
+    let dragged = "0=diamond*2 1=emerald*5 9=stone*64 15=stone*10 | 29=bone*3 35=iron_ingot*3 | stone*16"
+    vault_click(mut rig, at, (54i16, 0i8, 0), dragged, mut trace)
+    vault_click(mut rig, at, (-999i16, 0i8, 5), dragged, mut trace)
+    for slot in [2i16, 15i16, 14i16, 3i16] { vault_click(mut rig, at, (slot, 1i8, 5), dragged, mut trace) }
+    vault_click(mut rig, at, (-999i16, 2i8, 5), "0=diamond*2 1=emerald*5 2=stone*8 3=stone*8 9=stone*64 15=stone*10 | 29=bone*3 35=iron_ingot*3 | nothing", mut trace)
+    // A double click gathers them again, with none of what's in the two shut ones.
+    vault_click(mut rig, at, (2i16, 0i8, 0), "0=diamond*2 1=emerald*5 3=stone*8 9=stone*64 15=stone*10 | 29=bone*3 35=iron_ingot*3 | stone*8", mut trace)
+    vault_click(mut rig, at, (2i16, 0i8, 6), "0=diamond*2 1=emerald*5 9=stone*64 15=stone*10 | 29=bone*3 35=iron_ingot*3 | stone*16", mut trace)
+    vault_click(mut rig, at, (2i16, 0i8, 0), kept, mut trace)
+
+    // Thrown out by Q: one of an open slot's, none of a shut one's.
+    vault_click(mut rig, at, (15i16, 0i8, 4), kept, mut trace)
+    vault_click(mut rig, at, (62i16, 0i8, 1), "0=diamond*2 1=emerald*5 2=stone*16 3=iron_ingot*3 9=stone*64 15=stone*10 | 29=bone*3 | nothing", mut trace)
+    let id = rig.clients[at].container
+    let thrown = click_slot(id, rig.clients[at].state_id, 3i16, 0i8, 4)
+    vault_sends(mut rig, at, [thrown], [
+        "dropping iron_ingot*1",
+        "3 0 4: 0=diamond*2 1=emerald*5 2=stone*16 3=iron_ingot*2 9=stone*64 15=stone*10 | 29=bone*3 | nothing",
+    ], mut trace)
+    assert(vault_ground(mut rig, "iron_ingot") == 1, "one ingot thrown")
+    rig.console("kill @e[type=minecraft:item]")
+    rig.tick()
+    // A handler that edits the menu then, or before a click, has the click come to nothing.
+    let refused = click_slot(id, rig.clients[at].state_id, 1i16, 0i8, 4)
+    vault_sends(mut rig, at, [refused], ["dropping emerald*1"], mut trace)
+    assert(vault_ground(mut rig, "emerald") == 0, "thrown from a menu edited meanwhile")
+    let edited = "0=diamond*2 1=emerald*5 2=stone*16 3=iron_ingot*2 5=gold_ingot*1 9=stone*64 15=stone*10"
+    vault_click(mut rig, at, (56i16, 0i8, 0), "{edited} | nothing | bone*3", mut trace)
+    let before = click_slot(id, rig.clients[at].state_id, 7i16, 1i8, 0)
+    vault_sends(mut rig, at, [before], ["edited before"], mut trace)
+    let cancelled = click_slot(id, rig.clients[at].state_id, 8i16, 1i8, 0)
+    vault_sends(mut rig, at, [cancelled], ["cancelled"], mut trace)
+    let twice = "0=diamond*2 1=emerald*5 2=stone*16 3=iron_ingot*2 4=bone*3 5=gold_ingot*1 6=gold_ingot*1 9=stone*64 15=stone*10"
+    vault_click(mut rig, at, (4i16, 0i8, 0), "{twice} | nothing | nothing", mut trace)
+
+    // By a client whose menu is behind, nothing, and it's sent the menu again.
+    let from = kept_count(rig, at)
+    let late = click_slot(id, rig.clients[at].state_id - 1, 2i16, 0i8, 0)
+    vault_sends(mut rig, at, [late.copy(), late], [], mut trace)
+    assert(vault_shown(mut c, rig, at, from) == "{twice} | nothing", "after a late click: {vault_shown(mut c, rig, at, from)}")
+    // Two in one tick by one that shows what they do, with nothing to put right.
+    let state = rig.clients[at].state_id
+    let stone = parse(#"{id:"minecraft:stone",count:16}"#)!
+    let took = click(c, state, 2i16, none, some(stone.copy()), menu: id)
+    let left = click(c, state, 7i16, some(stone.copy()), none, menu: id)
+    vault_sends(mut rig, at, [took, left], [
+        "2 0 0: 0=diamond*2 1=emerald*5 3=iron_ingot*2 4=bone*3 5=gold_ingot*1 6=gold_ingot*1 9=stone*64 15=stone*10 | nothing | stone*16",
+        "7 0 0: 0=diamond*2 1=emerald*5 3=iron_ingot*2 4=bone*3 5=gold_ingot*1 6=gold_ingot*1 7=stone*16 9=stone*64 15=stone*10 | nothing | nothing",
+    ], mut trace)
+    assert(rig.clients[at].state_id == state, "the client was right both times")
+    // The first has the plugin edit the menu, so the second was a click on what it held before.
+    let button = click_slot(id, state, 25i16, 0i8, 0)
+    let taken = click(c, state, 7i16, none, some(stone.copy()), menu: id)
+    let ready = "0=diamond*2 1=emerald*5 3=iron_ingot*2 4=bone*3 5=gold_ingot*1 6=gold_ingot*1 7=stone*16 9=stone*64 15=stone*10"
+    vault_sends(mut rig, at, [button, taken], ["25 0 0: {ready} | nothing | nothing", "edited after denied"], mut trace)
+    let last = "0=diamond*2 1=emerald*5 3=iron_ingot*2 4=bone*3 5=gold_ingot*9 6=gold_ingot*1 7=stone*16 9=stone*64 15=stone*10"
+    vault_click(mut rig, at, (24i16, 0i8, 0), "{last} | nothing | nothing", mut trace)
+
+    // Closed by its player with stone on the cursor, which they get back. The rest is the plugin's.
+    let rest = "0=diamond*2 1=emerald*5 3=iron_ingot*2 4=bone*3 5=gold_ingot*9 6=gold_ingot*1 9=stone*64 15=stone*10"
+    vault_click(mut rig, at, (7i16, 0i8, 0), "{rest} | nothing | stone*16", mut trace)
+    send_close(mut rig, at, id)
+    vault_sends(mut rig, at, [], ["closed here 27: {rest}"], mut trace)
+    vault_open(mut rig, at, 0, checked, mut trace)
+    vault_click(mut rig, at, (24i16, 0i8, 0), "{given} | 27=stone*16 | nothing", mut trace)
+    // By the plugin, for its button, and as something's thrown, which isn't then.
+    vault_click(mut rig, at, (54i16, 0i8, 0), "{given} | nothing | stone*16", mut trace)
+    let second = rig.clients[at].container
+    let exit = click_slot(second, rig.clients[at].state_id, 26i16, 0i8, 0)
+    let shut = kept_count(rig, at)
+    vault_sends(mut rig, at, [exit], ["26 0 0: {given} | nothing | stone*16", "closed here 27: {given}"], mut trace)
+    assert("{closes(rig, at, shut)}" == "[{second}]", "the button closed {closes(rig, at, shut)}")
+    rig.console("item replace entity Steve hotbar.2 with minecraft:bone 3")
+    rig.tick()
+    vault_open(mut rig, at, 0, checked, mut trace)
+    vault_click(mut rig, at, (56i16, 0i8, 1), "0=bone*3 {given} | 27=stone*16 | nothing", mut trace)
+    let leaving = click_slot(rig.clients[at].container, rig.clients[at].state_id, 0i16, 0i8, 4)
+    vault_sends(mut rig, at, [leaving], ["dropping bone*1", "closed here 27: 0=bone*3 {given}"], mut trace)
+    assert(vault_ground(mut rig, "bone") == 0, "thrown from a menu closed meanwhile")
+
+    // A hopper's five, and an anvil, which is only ever buttons.
+    vault_open(mut rig, at, 1, checked, mut trace)
+    vault_click(mut rig, at, (32i16, 0i8, 1), "0=stone*16 | nothing | nothing", mut trace)
+    vault_click(mut rig, at, (0i16, 1i8, 0), "0=stone*8 | nothing | stone*8", mut trace)
+    vault_click(mut rig, at, (2i16, 0i8, 0), "0=stone*8 | nothing | stone*8", mut trace)
+    vault_open_over(mut rig, at, "closed here 5: 0=stone*8", mut trace)
+    vault_click(mut rig, at, (0i16, 0i8, 0), "0=stone*1 | 27=stone*8 | nothing", mut trace)
+    let anvil = rig.clients[at].container
+    send_close(mut rig, at, anvil)
+    vault_sends(mut rig, at, [], ["closed here"], mut trace)
+
+    vault_bundles(mut rig, at, mut trace)
+    // In creative, a copy of what a slot gives, and none of a button.
+    rig.console("gamemode creative Steve")
+    rig.console("clear Steve")
+    rig.tick()
+    vault_open(mut rig, at, 0, checked, mut trace)
+    vault_click(mut rig, at, (15i16, 2i8, 3), "{given} | nothing | nothing", mut trace)
+    vault_click(mut rig, at, (13i16, 2i8, 3), "{given} | nothing | iron_ingot*64", mut trace)
+    vault_click(mut rig, at, (0i16, 0i8, 0), "0=iron_ingot*64 {given} | nothing | nothing", mut trace)
+    let copying = rig.clients[at].container
+    send_close(mut rig, at, copying)
+    vault_sends(mut rig, at, [], ["closed here 27: 0=iron_ingot*64 {given}"], mut trace)
+    rig.console("gamemode survival Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:stone 8")
+    rig.tick()
+
+    // They die with stone on the cursor, which drops with the rest of theirs, once. What's dropped
+    // stays to be counted once nobody is there.
+    rig.console("forceload add -16 -16 63 63")
+    rig.tick()
+    vault_open(mut rig, at, 0, checked, mut trace)
+    vault_click(mut rig, at, (54i16, 1i8, 0), "{given} | 27=stone*4 | stone*4", mut trace)
+    vault_click(mut rig, at, (0i16, 1i8, 0), "0=stone*1 {given} | 27=stone*4 | stone*3", mut trace)
+    rig.console("kill Steve")
+    rig.tick_n(40)
+    vault_sends(mut rig, at, [], ["closed gone 27: 0=stone*1 {given}"], mut trace)
+    let dropped = vault_ground(mut rig, "stone")
+    assert(dropped == 7, "a dead player dropped {dropped} stone")
+
+    // They leave with some there.
+    let other = rig.configure(String("Alex"))
+    rig.clients[other].play_bytes = some([])
+    rig.finish_join(other)
+    rig.console("gamemode survival Alex")
+    rig.console("tp Alex 40.5 -60 40.5")
+    rig.console("clear Alex")
+    rig.console("item replace entity Alex hotbar.0 with minecraft:dirt 5")
+    rig.tick()
+    rig.accept_pending(other)
+    rig.tick()
+    rig.accept_pending(other)
+    rig.tick()
+    vault_open(mut rig, other, 0, checked, mut trace)
+    vault_click(mut rig, other, (54i16, 0i8, 0), "{given} | nothing | dirt*5", mut trace)
+    vault_click(mut rig, other, (0i16, 1i8, 0), "0=dirt*1 {given} | nothing | dirt*4", mut trace)
+    let conn = rig.clients[other].conn
+    rig.net.close(conn)
+    rig.clients[other].closed = true
+    rig.settle()
+    vault_sends(mut rig, at, [], ["closed gone 27: 0=dirt*1 {given}"], mut trace)
+    let behind = vault_ground(mut rig, "dirt")
+    assert(behind == 4, "a leaving player dropped {behind} dirt")
+}
+
+// Bundles in and over such slots: their own gives what they selected in it, and one in a slot that
+// isn't open both ways is moved whole, or not at all.
+fn vault_bundles(rig: mut Rig, at: usize, trace: mut List<String>) {
+    rig.console("clear Steve")
+    rig.console(#"item replace entity Steve hotbar.0 with minecraft:bundle[minecraft:bundle_contents=[{id:"minecraft:stone",count:4},{id:"minecraft:dirt",count:1}]]"#)
+    rig.tick()
+    vault_open(mut rig, at, 3, "conflict bad_argument bad_argument", mut trace)
+    let locked = "1=bundle*1(stone*5,dirt*1)"
+    let gives = "2=bundle*1(stone*5)"
+    rig.send(at, packet(ServerboundSelectBundleItem { slot_id: 32, selected_item_index: 1 }, State.Play))
+    vault_click(mut rig, at, (32i16, 1i8, 0), "{locked} {gives} | 27=bundle*1(stone*4) | dirt*1", mut trace)
+    for slot in [1i16, 2, 4] { vault_click(mut rig, at, (slot, 0i8, 0), "{locked} {gives} | 27=bundle*1(stone*4) | dirt*1", mut trace) }
+    vault_click(mut rig, at, (0i16, 0i8, 0), "0=dirt*1 {locked} {gives} | 27=bundle*1(stone*4) | nothing", mut trace)
+    vault_click(mut rig, at, (32i16, 0i8, 0), "0=dirt*1 {locked} {gives} | nothing | bundle*1(stone*4)", mut trace)
+    vault_click(mut rig, at, (4i16, 1i8, 0), "0=dirt*1 {locked} {gives} | nothing | bundle*1(stone*4)", mut trace)
+    let only = "3=bundle*1(stone*4)"
+    vault_click(mut rig, at, (3i16, 0i8, 0), "0=dirt*1 {locked} {gives} {only} | nothing | nothing", mut trace)
+    for slot in [1i16, 3] { vault_click(mut rig, at, (slot, 1i8, 0), "0=dirt*1 {locked} {gives} {only} | nothing | nothing", mut trace) }
+    vault_click(mut rig, at, (2i16, 1i8, 0), "0=dirt*1 {locked} {only} | nothing | bundle*1(stone*5)", mut trace)
+    vault_click(mut rig, at, (32i16, 0i8, 0), "0=dirt*1 {locked} {only} | 27=bundle*1(stone*5) | nothing", mut trace)
+    vault_click(mut rig, at, (0i16, 0i8, 0), "{locked} {only} | 27=bundle*1(stone*5) | dirt*1", mut trace)
+    vault_click(mut rig, at, (3i16, 0i8, 0), "{locked} {only} | 27=bundle*1(stone*5) | dirt*1", mut trace)
+    let open = rig.clients[at].container
+    send_close(mut rig, at, open)
+    vault_sends(mut rig, at, [], ["closed here 5: {locked} {only}"], mut trace)
+}
+
+// Opens the anvil while another vault is open, whose closing the plugin's told as `closed`.
+fn vault_open_over(rig: mut Rig, at: usize, closed: str, trace: mut List<String>) {
+    var got = gems_command(mut rig, at, "vault 2")
+    rig.tick()
+    got.extend(lines(mut rig))
+    trace.extend(got.copy())
+    assert(got == ["refused conflict unsupported", String(closed), "phase 0 false"], "opening over another: {got}")
+}
+
+// Its plugin is reloaded, the server restarts in place and it stops, each with the menu open.
+fn vault_ends(rig: mut Rig, folder: String) {
+    make_dir_all("{folder}/players/data")!
+    rig.server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.console("gamemode survival Steve")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:stone 9")
+    rig.tick()
+    var trace = List<String>()
+    let given = "12=emerald*5 13=iron_ingot*3 15=stone*10"
+    var held = 9
+    for how in ["reload", "restart", "stop"] {
+        vault_open(mut rig, at, 0, "conflict bad_argument bad_argument", mut trace)
+        vault_click(mut rig, at, (54i16, 0i8, 0), "{given} | nothing | stone*{held}", mut trace)
+        held -= 1
+        vault_click(mut rig, at, (0i16, 1i8, 0), "0=stone*1 {given} | nothing | stone*{held}", mut trace)
+        let from = kept_count(rig, at)
+        let id = rig.clients[at].container
+        var said = List<String>()
+        if how == "reload" {
+            let swapped = reload_plugin(mut rig, "vault")
+            assert(swapped.any(reloaded), "{swapped}")
+            said = texts(swapped)
+        } else if how == "restart" {
+            rig.server.close_screens_for_restart()
+            said = lines(mut rig)
+        } else {
+            stopped(mut rig)
+            said = lines(mut rig)
+        }
+        let left = if how == "stop" { "gone" } else { "here" }
+        assert(said == ["closed {left} 27: 0=stone*1 {given}"], "{how}: {said}")
+        if how == "stop" { continue }
+        // The save also has the client read what it was sent.
+        assert(answer(mut rig, "save-all flush").contains("Saved the game"))
+        assert("{closes(rig, at, from)}" == "[{id}]", "{how} closed {closes(rig, at, from)}")
+        assert(vault_saved(folder.copy()) == ["0=stone*{held}"], "{how} saved {vault_saved(folder.copy())}")
+        assert(vault_ground(mut rig, "stone") == 0, "{how} dropped the cursor too")
+    }
+}
+
+// What's in Steve's saved inventory.
+fn vault_saved(folder: String) -> List<String> {
+    let id = GameProfile.offline(String("Steve")).id.to_string()
+    var acc = Accounter.unlimited()
+    let root = read_gzipped(read("{folder}/players/data/{id}.dat")!, mut acc)!
+    let Tag.List(contents) = root["Inventory"] else panic("no saved inventory")
+    var out = List<String>()
+    for entry in contents {
+        let Tag.Byte(slot) = field(entry, "Slot") ?? Tag.End else panic("no slot")
+        out.push("{slot}={vault_stack(entry)}")
+    }
+    return out
+}
+
+fn vault_menus(dir: String, runtime: String, step: String) {
+    let scene = join(dir.copy(), "vault-scene")
+    let tape = join(scene.copy(), "vault.inputs")
+    let expected = join(scene.copy(), "vault.events")
+    if step == "vault" {
+        copy_dir_all(join(dir, "plugins/vault-fixture/plugins"), join(scene.copy(), "plugins"))!
+        write_text(join(scene.copy(), "plugins/capabilities.toml"), "[plugins.vault]\ngrant = [\"virtual\"]\n")!
+    }
+    if step == "vault" or step == "vault-ends" {
+        let (host, v) = vault_host(scene.copy(), runtime.copy(), false)
+        let net = Net.new()!
+        let link = if step == "vault" { Link.record(net) } else { Link.live(net) }
+        var server = open_server_on(v, link, join(scene.copy(), step.copy()), true)
+        server.install_plugins(host)
+        let port = server.listen("127.0.0.1", 0)!
+        var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+        _ = rig.server.take_logs()
+        if step == "vault-ends" {
+            vault_ends(mut rig, join(scene, step))
+            println("{runtime} vault menus: reload, restart and stop")
+            return
+        }
+        var trace = List<String>()
+        vault_play(mut rig, mut trace)
+        write_text(expected, trace.join("\n"))!
+        _ = rig.server.take_logs()
+        write(tape, rig.server.take_log())!
+        stopped(mut rig)
+        println("{runtime} vault menus: {trace.len()} events")
+        return
+    }
+    let workers = if step == "vault4" { 4usize } else { 1usize }
+    set_workers(workers)
+    let (host, v) = vault_host(scene.copy(), runtime.copy(), true)
+    var replay = open_server_on(v, Link.replay(read(tape)!)!, join(scene, "replay-{workers}"), true, false)
+    replay.install_plugins(host)
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same(), report.to_string())
+    let driver = mut replay.driver.value else panic("no replay plugins")
+    let trace = texts(driver.host.take_notices())
+    assert(trace.join("\n") == read_text(expected)!!, "vault replay: {trace}")
+    println("{runtime} vault menus, {workers} workers: {report.to_string()}")
     driver.host.shutdown()
 }
 
@@ -6008,7 +6585,7 @@ pub fn run_items(part: ItemSteps) {
     if let dir = variable("CALCITE_VANILLA_ITEMS_DIR") {
         let runtime = variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native")
         if let step = variable("CALCITE_TRACKED_MENUS") {
-            tracked_menus(dir, runtime, step)
+            if step.starts_with("vault") { vault_menus(dir, runtime, step) } else { tracked_menus(dir, runtime, step) }
             return
         }
         if let step = variable("CALCITE_PLAYER_HUD") {
@@ -6070,7 +6647,7 @@ pub fn run_items(part: ItemSteps) {
             println("{runtime} ok")
             continue
         }
-        for step in ["record", "1", "4", "solo", "solo1", "solo4", "reload"] {
+        for step in ["record", "1", "4", "solo", "solo1", "solo4", "reload", "vault", "vault1", "vault4", "vault-ends"] {
             let menus = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_TRACKED_MENUS", String(step)).output()!
             assert(menus.status.success(), "{runtime} tracked menus {step}: {menus.text()}{menus.error_text()}")
             print(menus.text())

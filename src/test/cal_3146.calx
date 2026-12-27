@@ -1,0 +1,84 @@
+/// A start whose `cache` folder can't be made gets vanilla's data once, here from an installed game, and
+/// says so once (CAL-3146). The files the world reads are then in memory, and the boot cache has none of
+/// them.
+module test.cal_3146
+
+import calcite.{main as server_main}
+import chat.language.{Language}
+import pack.pin.{DATA_OFFSET, jar_version}
+import pack.vanilla.{data_path, vanilla_data, vanilla_data_both, vanilla_data_disk}
+import registry.registries.{Registries}
+import server.boot.{Boot, load_boot, save_boot}
+import server.log.{Entry}
+import std.env.{variable}
+import std.fs.{is_file, make_dir_all, read, temp_dir, write_parts, write_text}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import test.support.server_console.{Console, clear_folder, give_settings}
+
+const FROM_GAME: str = "Reading the vanilla data from the game's"
+
+// What a start in `folder` gets, run by this test as a process of its own, which finds the game that `run`
+// makes.
+fn kept_nowhere(folder: String) {
+    var lines = List<Entry>()
+    let (zip, files) = vanilla_data_both(join(folder.copy(), data_path()), mut lines)!
+    assert(lines.len() == 2 and lines[0].message.starts_with(FROM_GAME) and lines[1].message.starts_with("Couldn't make "), "{lines.map(|e| e.message.copy())}")
+    assert(not files.is_on_disk() and zip.len() > 1000, "{zip.len()} files, on the disk: {files.is_on_disk()}")
+    let disk = vanilla_data_disk(data_path(), mut lines)!
+    assert(files.len() == disk.len(), "{files.len()} files, not {disk.len()}")
+    for i in 0..disk.len() {
+        assert(files.name(i) == disk.name(i), "{files.name(i)}, not {disk.name(i)}")
+        if i % 97 == 0 { assert(files.read(i)! == disk.read(i)!, disk.name(i)) }
+    }
+    let boot = Boot { language: Language.empty(), registries: Registries { synced: [], builtin: [] }, chat_types: [], packs: [], selected: DataPacks { enabled: ["vanilla"], disabled: [] }, features: VANILLA_FEATURES, logs: [], files: some(files) }
+    let cache = join(folder, "boot.bin")
+    save_boot(cache.copy(), String("this build's"), boot)!
+    let warm = load_boot(cache, String("this build's")) else panic("the cache wasn't read")
+    assert(warm.files == none and warm.features == VANILLA_FEATURES, "the cache has files that aren't on the disk")
+}
+
+fn run() {
+    var lines = List<Entry>()
+    _ = vanilla_data(data_path(), mut lines)!
+    let folder = temp_dir()!
+    let home = join(folder.copy(), "home")
+    let versions = join(home.copy(), ".minecraft/versions/{jar_version()}")
+    make_dir_all(versions.copy())!
+    write_parts(join(versions, "{jar_version()}.jar"), [(DATA_OFFSET, read(data_path())!)], false)!
+    let startup = join(folder.copy(), "server")
+    make_dir_all(startup.copy())!
+    // No folder can be made where a file is.
+    write_text(join(startup.copy(), "cache"), "")!
+    give_settings(startup, String("crash-guard=false\n"))
+
+    let alone = Command.new(current_exe()).arg("cal_3146").env("HOME", home.copy()).env("APPDATA", home.copy()).env("CAL_3146_FOLDER", startup.copy()).output()!
+    assert(alone.status.success(), "{alone.text()}{alone.error_text()}")
+
+    let exe = variable("CALCITE_TEST_SERVER") ?? current_exe()
+    let command = Command.new(exe).dir(startup.copy()).env("CALCITE_CI_ROLE", "server").env("HOME", home.copy()).env("APPDATA", home)
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    console.stop()
+    let times = console.lines.filter(|line| line.contains(FROM_GAME)).len()
+    if times != 1 { console.give_up("the server got vanilla's data {times} times") }
+    assert(is_file(join(startup, "cache")), "the file in the way of the cache is gone")
+    clear_folder(folder)
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    if let folder = variable("CAL_3146_FOLDER") {
+        kept_nowhere(folder)
+        return
+    }
+    run()
+    println("ok")
+}

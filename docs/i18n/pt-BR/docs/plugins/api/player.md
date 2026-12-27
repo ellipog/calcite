@@ -1215,3 +1215,22 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Tom, 1 para o normal. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_move_by
+
+Move um jogador por uma distância no mundo em que ele está, como faz `/tp @s ~100 ~ ~`. O cliente soma a distância ao ponto em que estiver naquele momento e continua andando e olhando como antes, o que `player_teleport` interrompe. No resto funciona como `player_teleport`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `by` | [`layout:Vec3`](types.md#vec3) | Quanto em cada eixo. |
+
+Retorna 0 se a operação for bem-sucedida.

@@ -34,7 +34,7 @@ O que cada configuração faz:
 | `player-idle-timeout` | Expulsa quem fica sem fazer nada por esse número de minutos. 0, o padrão, nunca expulsa |
 | `op-permission-level`, `function-permission-level` | O nível de permissão de operadores novos, 4 por padrão, e o das funções de datapacks, 2 por padrão |
 | `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | Avisa os operadores do que os comandos do console e do RCON fizeram. Ligado por padrão |
-| `pause-when-empty-seconds` | Pausa o mundo depois desse número de segundos sem ninguém online. 60 por padrão, 0 ou menos nunca pausa |
+| `pause-when-empty-seconds` | Pausa o mundo depois desse número de segundos sem ninguém online. 60 por padrão, 0 ou menos nunca pausa. O [sono profundo](../hosting.md#deep-sleep) desliga o servidor em vez disso |
 | `max-chained-neighbor-updates` | Quantas atualizações de bloco uma única mudança pode provocar. 1000000 por padrão, abaixo de 0 não há limite |
 | `view-distance`, `simulation-distance` | Até onde os jogadores enxergam e até onde o mundo roda, em chunks |
 | `network-compression-threshold`, `rate-limit` | Pacotes maiores que esse valor são comprimidos; o jogador que envia mais pacotes por segundo que `rate-limit` é expulso |

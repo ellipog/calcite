@@ -43,7 +43,8 @@ fn check(good: bool, what: String) {
 }
 
 // A file server on this machine for a directory's files, as its CDN serves them. It logs each
-// path asked for.
+// path asked for. While its folder has a file `busy`, it answers 503 with what's in it as the
+// `Retry-After`, or none when it's empty.
 struct Files {
     root: String
     ready: Sender<u16>
@@ -64,7 +65,11 @@ impl Task for Files {
             if let req = server.next(20) {
                 task.log.send(req.path.copy())
                 let path = "{task.root}{req.path}"
-                if req.method == "GET" and not req.path.contains("..") and is_file(path.copy()) {
+                if is_file("{task.root}/busy") {
+                    let wait = String.from_utf8(read("{task.root}/busy")!) ?? String()
+                    let busy = Response.error(503)
+                    server.respond(req, if wait.is_empty() { busy } else { busy.with_header("Retry-After", wait) })
+                } else if req.method == "GET" and not req.path.contains("..") and is_file(path.copy()) {
                     server.respond(req, Response.new(200, String("application/octet-stream"), read(path)!))
                 } else {
                     server.respond(req, Response.error(404))
@@ -363,6 +368,16 @@ fn fetching() {
     put(h, String("index.json"), String("\{").to_bytes())
     check(checked(state.copy(), h, NOW, 0).starts_with("not trusted: "), "a broken index")
     check(INDEX_BYTES_MAX > KEYS_BYTES_MAX, "the index's cap is the larger")
+
+    // A busy directory says when to ask again. One that doesn't, or says never, is told as is.
+    for (wait, says) in [("7", "the directory is too busy for keys.json: try again in 7 s"), ("", "keys.json was answered with HTTP 503"), ("999999", "keys.json was answered with HTTP 503"), ("Fri, 01 Jan 2100 00:00:00 GMT", "keys.json was answered with HTTP 503")] {
+        put(h, String("busy"), String(wait).to_bytes())
+        let got = checked(state.copy(), h, NOW, 0)
+        check(got == says, "busy with '{wait}': {got}")
+    }
+    put(h, String("busy"), String("3").to_bytes())
+    check(fetched(h, index, r1.copy()) == "the directory is too busy for blobs/{r1.sha256}.calcite: try again in 3 s", "a busy directory's bundle")
+    remove_file("{h.root}/busy")!
 
     // A damaged saved state is refused, never read as nothing seen.
     publish(h, 12, [r1.copy()])
@@ -858,6 +873,8 @@ fn words() {
         FetchProblem.BadSource(String("why")),
         FetchProblem.Unreachable(String("keys.json"), String("why")),
         FetchProblem.Status(String("keys.json"), 503),
+        FetchProblem.Busy(String("keys.json"), 1),
+        FetchProblem.Busy(String("keys.json"), 10),
         FetchProblem.TooLong(String("keys.json"), 65536),
         FetchProblem.NotText(String("index.json")),
         FetchProblem.Refused(Refusal.Untrusted(IndexProblem.NoRoots)),

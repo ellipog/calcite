@@ -1,11 +1,11 @@
 ---
-title: Random ticks and precipitation differ between opted-in split worlds and WHOLE
+title: Random ticks and precipitation differ between worlds split by region and WHOLE
 kind: feature
 cases:
   - world:split-random-ticks
 ---
 
-# Random ticks and precipitation differ between opted-in split worlds and WHOLE
+# Random ticks and precipitation differ between worlds split by region and WHOLE
 
 **Vanilla:** The dimension ticks chunks in order using its level and block-position
 random streams. Later chunks see terrain effects from earlier chunks.

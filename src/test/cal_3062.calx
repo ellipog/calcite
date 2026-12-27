@@ -86,6 +86,13 @@ fn garden_bits_right(chunk: Chunk, table: BlockStates, when: String) {
     }
 }
 
+// The big-endian `i32` at `at` in `bytes`.
+fn be_i32(bytes: List<u8>, at: usize) -> i32 {
+    var n = 0u32
+    for i in at..at + 4 { n = n << 8 | u32(bytes[i]) }
+    return i32.wrap(n)
+}
+
 // What random ticks from `seed` hit in the chunk, by the bits it holds or by `bits`, going on after each
 // hit as a level does, then the generator's value.
 fn hits(chunk: Chunk, bits: TickBits?, table: BlockStates, speed: i32, seed: i32) -> String {
@@ -262,10 +269,10 @@ fn copies_keep_their_bits(table: BlockStates) {
     check(moved.tick_bits_held() == none and moved.wants_tick_bits(), String("it took another chunk's bits"))
 }
 
-// What a run gave: a hash for each tick, of what the client was sent in it, then the blocks and the
-// saved world.
+// What a run gave: each packet a client was sent in each tick, by its name, size and hash, then the
+// blocks and the saved world.
 struct Run {
-    ticks: List<String>
+    ticks: List<List<String>>
     blocks: List<String>
     saves: List<(String, String)>
 }
@@ -282,8 +289,8 @@ struct Garden {
     rig: Rig
     table: BlockStates
     way: Way
-    keep_alive: i32
-    ticks: List<String>
+    names: List<String>
+    ticks: List<List<String>>
 }
 
 impl Garden {
@@ -297,14 +304,15 @@ impl Garden {
             self.rig.tick()
             for c in 0..self.rig.clients.len() {
                 if self.rig.clients[c].pending { self.rig.accept_pending(c) }
-                var bytes = List<u8>()
+                var sent = List<String>()
                 for (id, body) in self.rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? List<(i32, List<u8>)>() {
                     // Its value is the wall clock's.
-                    if id == self.keep_alive { continue }
-                    bytes.push(u8.wrap(id))
-                    bytes.extend(body)
+                    let name = self.names[usize.wrap(id)].copy()
+                    if name == "keep_alive" { continue }
+                    let place = if name == "level_chunk_with_light" { " {be_i32(body, 0)}, {be_i32(body, 4)}" } else { "" }
+                    sent.push("{name}{place} ({body.len()} bytes, {hex(sha256(body))})")
                 }
-                self.ticks.push("{bytes.len()} {hex(sha256(bytes))}")
+                self.ticks.push(sent)
             }
         }
     }
@@ -379,6 +387,10 @@ fn server_of(v: Vanilla, folder: String, way: Way, now: u64, wipe: bool) -> Rig 
     if way.apart { check(server.use_parallel_regions(true), String("regions aren't on")) }
     server.set_clock(Timestamp { unix_ms: 1700000000000 })
     server.seed_entities(3062)
+    // Only for this test, which compares two servers to the byte, and not how a server runs. Chunks as
+    // near a player as each other go in an order that depends on when each came to be ready, which the
+    // threads that make and read them decide. While it's traced, a server sends them by place (CAL-3254).
+    server.start_live_rig_trace()
     let players = "{folder}/players/data"
     make_dir_all(players)!
     server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players.copy() }))
@@ -483,8 +495,8 @@ fn run(v: Vanilla, way: Way) -> Run {
     var rig = server_of(v, folder.copy(), way, 0, true)
     rig.server.reseed_levels(0, 3062)
     join_all(mut rig, apart)
-    let keep_alive = i32.wrap(packet_names(State.Play, Bound.Clientbound).position(|n| n == "keep_alive")!)
-    var g = Garden { rig: rig, table: block_states(v.registries.value)!, way: way, keep_alive: keep_alive, ticks: List<String>() }
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var g = Garden { rig: rig, table: block_states(v.registries.value)!, way: way, names: names, ticks: List<List<String>>() }
     for line in ["gamemode creative Gardener", "gamerule random_tick_speed 0", "gamerule advance_time false", "time set noon"] { g.rig.console(line) }
     plant(mut g)
     g.tick(5)
@@ -586,7 +598,12 @@ fn run(v: Vanilla, way: Way) -> Run {
 fn agree(with: Run, without: Run, what: str) {
     check(with.ticks.len() == without.ticks.len(), "{what}: {with.ticks.len()} ticks against {without.ticks.len()}")
     for i in 0..with.ticks.len() {
-        check(with.ticks[i] == without.ticks[i], "{what}: look {i} of {with.ticks.len()} at what a tick sent a client has {with.ticks[i]} with the bits and {without.ticks[i]} without")
+        let a = with.ticks[i].copy()
+        let b = without.ticks[i].copy()
+        for k in 0..a.len().min(b.len()) {
+            check(a[k] == b[k], "{what}: look {i} of {with.ticks.len()} at what a tick sent a client: packet {k} of {a.len()} is {a[k]} with the bits and {b[k]} without")
+        }
+        check(a.len() == b.len(), "{what}: look {i} of {with.ticks.len()} at what a tick sent a client has {a.len()} packets with the bits and {b.len()} without")
     }
     for i in 0..with.blocks.len() { check(with.blocks[i] == without.blocks[i], "{what}: the blocks differ at look {i}") }
     check(with.saves == without.saves and with.saves.len() >= 100, "{what}: the saved worlds differ, or have few chunks: {with.saves.len()} and {without.saves.len()}")

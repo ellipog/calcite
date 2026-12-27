@@ -641,6 +641,8 @@ fn settings_at(dir: String, name: String, library: String) -> Settings {
     var s = Settings { dir: join(home, "plugins"), cache: join(home, "cache"), reports: join(home, "reports"), universe: join(home, "world") }
     make_dir_all(s.dir)!
     s.wasm = some(WasmConfig { library: some(library.copy()) })
+    // Only `slow_disk` is about how long a call takes, and sets its own.
+    s.budgets.tick_ms = 5000
     return s
 }
 
@@ -704,12 +706,13 @@ fn restarted(dir: String, library: String, wasm: bool) {
     println("ok what survives a restart on {runs_on(wasm)}")
 }
 
-// A disk slower than every budget faults nothing and stops nothing in the tick: each call to it
-// takes 150 ms, where the plugin has 10 ms, 50 on the wall clock, and what's left of the tick is
+// A disk slower than every budget faults nothing and stops nothing in the tick: four calls to it take
+// 600 ms or more, where the plugin has 100 ms, 400 on the wall clock, and what's left of the tick is
 // 400, which the plugin's own work never nears.
 fn slow_disk(dir: String, builds: Builds, library: String, wasm: bool) {
     var settings = settings_at(dir, if wasm { "slow-wasm" } else { "slow-native" }, library)
     settings.fault_limit = 1
+    settings.budgets.tick_ms = 100
     package(settings.dir, "converted", "SetHome", builds, wasm)
     package(settings.dir, "peer", "Peer", builds, wasm)
     var host = PluginHost.start(settings, [])
@@ -730,12 +733,18 @@ fn slow_disk(dir: String, builds: Builds, library: String, wasm: bool) {
         }
         check(host.plugins[host.find("converted")!].enabled, "a slow disk disabled the plugin")
     }
-    // A tick waits no longer than it may, for all of them, and none is stopped for asking.
+    // A tick waits no longer than it may, for all of them, and none is stopped for asking. The third
+    // read uses that up at the latest, and a busy machine's sleeps can be so long that an earlier one
+    // does: `waiting` has the numbers without a clock.
     host.limit_waits(350000000)
     host.new_tick()
     host.start_service_tick(1, 1, 1)
     let some_of = asks(mut host, "converted", "read|a|\nread|a|\nread|a|\nread|a|")
-    check(some_of.starts_with("12\n12\n12\n-") and some_of.contains("the tick its time to wait"), "a call past the tick's time: {some_of}")
+    let each = some_of.split("\n")
+    var came = 0usize
+    while came < each.len() and each[came] == "12" { came += 1 }
+    check(each.len() == 4 and came >= 1 and came <= 3 and host.wait_left_ns() == 0, "the calls of a tick, with {host.wait_left_ns()} ns left to wait: {some_of}")
+    for late in each[came..] { check(late.starts_with("-15 ") and late.contains("the tick its time to wait"), "a call past the tick's time: {some_of}") }
     check(asks(mut host, "peer", "list||").contains("the tick its time to wait"), "another plugin's call past it")
     for n in host.take_notices() {
         if let Notice.Faulted(f) = n { panic("a tick with no time left faulted {f.plugin}: {f.message}") }
