@@ -7,6 +7,8 @@ description: Spieler finden, ihre Position abfragen, ihnen Nachrichten schicken,
 
 In deinem Plugin verweist ein `Player`-Handle auf einen Spieler. Im Handler erhältst du es aus dem Ereignis (`e.player("player")`). Mit `server_players`, `player_by_name` und `player_by_uuid` kannst du Spieler suchen. Ein Handle gilt für genau eine Sitzung. Sobald der Spieler den Server verlässt, meldet `player_online` ihn als offline und die übrigen Aufrufe schlagen mit `stale_handle` fehl.
 
+Ein Spieler auf dem Todesbildschirm ist weiterhin online. Sein Inventar, seine Nahrung, seine Erfahrung und seine Fortschritte lassen sich lesen. Aufrufe, die sie ändern oder die Entität des Spielers verwenden, schlagen bis zu seinem Respawn mit `stale_handle` fehl. Ältere Versionen von Calcite verweigern auch das Lesen.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
