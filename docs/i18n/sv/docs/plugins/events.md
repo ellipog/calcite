@@ -377,7 +377,7 @@ Skicka in 1 till 1024 distinkta `BreakTarget`-poster med en position `pos` och e
 
 Servern kan ställa totalt 4096 omgångsmål i kö. En ogiltig lista ställer ingenting i kö. En giltig lista kan ta flera tickar och lyckas bara delvis. Det ursprungliga fönstret på 200 tickar, inlästa chunkar, region, räckvidd, verktyg och skyddskontroller gäller fortfarande för varje mål.
 
-Omgångsplatser delas mellan pluginer. Varje spelare kan ställa upp till 2048 mål i kö åt gången. Servern roterar mellan spelare ett block i taget och håller varje spelares biljetter i ordning. Flera biljetter ger inga extra turer. Om kön är full väntar du innan du skickar en mindre lista. En avvisad inskickning returnerar `budget_exceeded` utan biljett. Att vänta förlänger inte den ursprungliga tidsfristen.
+Omgångsplatser delas mellan pluginer. Varje spelare kan ställa upp till 2048 mål i kö åt gången. Servern roterar mellan spelare ett block i taget och håller varje spelares biljetter i ordning. Flera biljetter ger inga extra turer. Om kön är full väntar du innan du skickar en mindre lista. En avvisad inskickning returnerar `budget_exceeded` utan biljett. Att vänta förlänger inte den ursprungliga tidsfristen. En spelares omgångar väntar också medan spelaren gräver på ett annat block, och avslutas om spelaren själv bryter ett block. Enskilda förfrågningar väntar inte.
 
 Servern hanterar upp till 32 begärda brytningar per tick över alla spelare, inklusive upp till 16 enskilda begäranden. Dela upp större jobb över flera biljetter. Föräldraindex är lokala för en biljett, så vänta på ett bekräftat `mined`-resultat innan du fortsätter en gren på en annan biljett. Att skicka in mer arbete startar inte om fönstret på 200 tickar. Pluginer väljer vilka grannar som ska tas med.
 
