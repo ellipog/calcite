@@ -5,7 +5,13 @@ description: Progetto di una rete di server Calcite dietro una sola porta, dichi
 
 # Calcite network
 
-**Stato:** bozza di progetto. Di quanto segue sono scritti il gate che conosce più server e il cambio di server ([sezione 5](#5-il-cambio-di-server)), provato in `src/test/server_switch.calx`, e il comando `/server`. Manca chi avvia più server: per ora lo fa solo il programma di prova `src/rig/network_play.calx`, quindi per chi usa Calcite non cambia ancora niente.
+**Stato:** bozza di progetto, scritta in parte. Funzionano:
+
+- il file `network.toml` ([sezione 3](#3-il-file)), con i profili decisi da chi lo scrive ([sezione 6](#6-profili)). Lo prova `src/test/network_file.calx`;
+- il processo che avvia tutti i server e ne tiene la porta e la console ([sezione 4](#4-i-processi)). Lo prova `src/test/network_host.calx`;
+- il cambio di server ([sezione 5](#5-il-cambio-di-server)) e il comando `/server`. Li prova `src/test/server_switch.calx`.
+
+Mancano la sala d'attesa, le code, `sleep`, i modelli e le modifiche a rete accesa. I messaggi della rete sono solo in inglese.
 
 ## 1. Obiettivo
 
@@ -28,7 +34,7 @@ Senza `network.toml` Calcite deve comportarsi esattamente come oggi.
 | Gate | La parte che tiene la porta e le connessioni dei giocatori. Esiste oggi, per un server solo: `src/server/proxy.calx` |
 | Rete | Il nuovo processo principale. Legge `network.toml`, tiene il gate e avvia i server |
 | Membro | Un server della rete, con un id fisso e una cartella `servers/<id>/` |
-| Profilo | Un insieme di impostazioni con un nome, per esempio `lobby` |
+| Profilo | Un insieme di impostazioni con un nome, scritto in `network.toml` da chi gestisce la rete. Più server possono usare lo stesso |
 | Sala d'attesa | Dove sta un giocatore quando non c'è un server che possa accoglierlo |
 
 ## 3. Il file
@@ -42,7 +48,7 @@ entry = "lobby"
 [servers.survival]
 ```
 
-Un esempio completo:
+Un esempio completo di ciò che funziona oggi:
 
 ```toml
 entry = "lobby"
@@ -50,23 +56,38 @@ port = 25565
 online-mode = true
 
 [defaults]
-settings = { view-distance = 10 }
+view-distance = 10
+
+[profiles.hub]
+idle = true
+tick-rate = 10
+gamemode = "adventure"
+difficulty = "peaceful"
+view-distance = 6
 
 [servers.lobby]
 name = "Lobby"
-profile = "lobby"
+profile = "hub"
+
+[servers.lobby2]
+profile = "hub"
+max-players = 50
 
 [servers.survival]
 name = "Survival"
 max-players = 100
+difficulty = "hard"
+rules = { keep_inventory = true }
+settings = { level-seed = "42" }
+calcite = { deep-sleep = false }
+```
+
+Per le fasi dopo:
+
+```toml
+[servers.survival]
 queue = true
 sleep = true
-settings = { difficulty = "hard" }
-rules = { keep_inventory = true }
-
-[profiles.hub-natale]
-extends = "lobby"
-rules = { advance_weather = true }
 
 [templates.arena]
 from = "templates/arena"
@@ -78,29 +99,46 @@ text = "Sei il numero {position} di {total}"
 max = 500
 ```
 
-### Chiavi di un server
+### Chiavi della rete
 
 | Chiave | Predefinito | Cosa fa |
 | --- | --- | --- |
-| `name` | l'id | Il nome che vedono i giocatori |
-| `profile` | `full` | Il profilo di partenza ([sezione 6](#6-profili)) |
-| `max-players` | quello di `server.properties` | Quanti giocatori accetta questo server |
-| `queue` | `false` | Se è pieno, mette in coda invece di rifiutare |
-| `sleep` | `false` | Si spegne quando è vuoto e riparte quando arriva qualcuno |
-| `settings` | vuoto | Voci di `server.properties` |
-| `calcite` | vuoto | Voci di `calcite.properties` |
-| `rules` | vuoto | Game rule, coi nomi di vanilla |
+| `entry` | nessuno, va scritta | L'id del server che riceve chi entra |
+| `port` | `25565` | La porta dei giocatori. `--port` vince |
+| `ip` | tutti gli indirizzi | L'indirizzo su cui ascoltare |
+| `online-mode` | `true` | Vale per tutti i server |
+
+### Chiavi di `[defaults]`, di un profilo e di un server
+
+| Chiave | Cosa fa |
+| --- | --- |
+| `idle` | `true` tiene fermo il mondo, come `/tick freeze`: niente mob, crescita, tempo o meteo. I giocatori si muovono, parlano e usano i comandi |
+| `tick-rate` | Quanti tick al secondo, da 1 a 10000. Senza, 20 |
+| `max-players`, `view-distance`, `simulation-distance`, `gamemode`, `difficulty`, `motd` | Le voci di `server.properties` che si usano di più, senza scrivere `settings` |
+| `settings` | Tutte le altre voci di `server.properties` |
+| `calcite` | Voci di `calcite.properties` |
+| `rules` | Game rule, coi nomi di vanilla |
+
+Un server ha in più:
+
+| Chiave | Predefinito | Cosa fa |
+| --- | --- | --- |
+| `name` | l'id | Il nome che vedono i giocatori in `/server` |
+| `profile` | nessuno | Il profilo da cui parte ([sezione 6](#6-profili)) |
+| `queue` (da fare) | `false` | Se è pieno, mette in coda invece di rifiutare |
+| `sleep` (da fare) | `false` | Si spegne quando è vuoto e riparte quando arriva qualcuno |
 
 ### Regole
 
-1. **Ordine di precedenza:** `defaults`, poi il profilo, poi il server. Vince l'ultimo.
-2. **Il file vince solo su ciò che dichiara.** Le voci dichiarate si scrivono nei file del server prima di avviarlo. Le altre non si toccano.
-3. **Alcune voci sono della rete** e in un server sono un errore: `server-port`, `server-ip`, `online-mode`, `velocity-forwarding`, `velocity-secret`.
+1. **Ordine di precedenza:** `defaults`, poi il profilo, poi il server. Vince l'ultimo, voce per voce.
+2. **Il file vince solo su ciò che dichiara.** Le voci dichiarate si scrivono nei file del server prima di avviarlo. Le altre non si toccano. Togliere una voce da `network.toml` lascia nel file del server l'ultimo valore scritto. Regole, `idle` e `tick-rate` si applicano a ogni avvio del server, non dopo un riavvio a caldo.
+3. **Alcune voci sono della rete** e in un server sono un errore: `server-port`, `server-ip`, `online-mode`, `velocity-forwarding`, `velocity-secret`, `crash-guard`, `crash-keep-players`, `record-inputs`. Per ora anche `deep-sleep` e `auto-update=apply` accesi.
 4. **Gli id** hanno da 1 a 32 caratteri tra `a-z`, `0-9`, `_` e `-`. Diventano nomi di cartella, quindi non si accetta altro.
 5. **Togliere un server dal file non cancella mai la sua cartella.**
-6. **Il file si controlla tutto prima di toccare qualcosa.** Con un errore si dice riga e motivo. All'avvio la rete non parte, a rete accesa resta com'era.
+6. **Il file si controlla tutto prima di toccare qualcosa.** Si dicono tutti gli errori insieme, ognuno con la voce che lo contiene. All'avvio la rete non parte, a rete accesa resta com'era. Un valore che il server leggerebbe in un altro modo è un errore: `difficulty = "brutal"` non diventa `easy` di nascosto.
 7. **Le porte di RCON, query e management** devono essere diverse tra i server.
 8. **L'EULA** si accetta una volta, nell'`eula.txt` accanto a `network.toml`.
+9. **Un solo processo per rete:** `--world`, `--universe`, `--serverId`, `--pidFile`, `--initSettings` e `--jfrProfile` sono di un server solo e con `network.toml` sono un errore.
 
 ## 4. I processi
 
@@ -114,6 +152,20 @@ giocatori ──► rete (gate comune)
 **Scelta: un supervisore per ogni membro, senza gate proprio.** Oggi `Supervisor.run` e `Supervisor.watch` seguono un solo server e aspettano in punti diversi: dopo troppi crash, mentre il server dorme, durante un cambio di versione. Con un supervisore ciascuno, questi casi restano separati e il codice che gestisce i crash cambia poco.
 
 **Alternativa scartata:** un solo supervisore che segue tutti. Risparmia un processo per server, circa 11 MB ciascuno secondo D2663, ma costringe a riscrivere proprio la parte che protegge dai crash.
+
+Ogni supervisore nasce con `--networked FD`, un canale verso la rete. Se la rete finisce, in qualunque modo, il canale si chiude e ogni server salva e si ferma. Il server riceve il resto sulla riga di comando: `--member`, `--network`, `--network-names`, `--member-rules`, `--member-tick-rate`, `--member-idle`.
+
+### La console
+
+Ogni riga di un server comincia con il suo id: `[survival] ...`. Quello che si scrive va alla rete, finché non si sceglie un server.
+
+| Comando | Cosa fa |
+| --- | --- |
+| `use survival` | Da qui in poi ciò che si scrive va a `survival` |
+| `use network` | Si torna alla rete |
+| `servers` | Elenca i server e come stanno |
+| `start survival`, `stop survival` | Avvia o ferma un server solo |
+| `stop` | Ferma tutti |
 
 Il gate resta su un thread solo, come oggi. La misura di D1812 è circa lo 0,12% di un core per giocatore. Va rifatta con più server (sezione 9).
 
@@ -139,7 +191,8 @@ Riusa ciò che il gate fa dopo un crash (D1813): rimette il client in configuraz
 | Server | Gate | `WAIT`: login riuscito, ma il server è pieno (fase 2, da fare) | Record sulla connessione del giocatore |
 | Gate | Server | `admit`, `release`, `refused` | Canale del supervisore |
 | Server | Gate | `gate admitted`, `gate full`, `gate denied` | Canale del supervisore |
-| Supervisore | Rete | `up`, `died`, `asleep`, `exit` (da fare) | Canale nuovo tra i due processi |
+| Supervisore | Rete | `up`, `died`, e le righe `gate`, `pages` e `pid` del server | Canale tra i due processi |
+| Rete | Supervisore | `tell`, una riga per il server, e `stop` | Canale tra i due processi |
 
 Il `Resume` di chi cambia server ha il formato 2, e il server lo fa entrare come chi fa il login. Quello di chi rientra dopo un crash resta nel formato 1, che anche un server più vecchio sa leggere.
 
@@ -162,26 +215,32 @@ Il `Resume` di chi cambia server ha il formato 2, e il server lo fa entrare come
 
 ## 6. Profili
 
-Un profilo è un pacchetto di impostazioni. Si può usare quello pronto, cambiarne qualche voce nel server o crearne uno con `extends`.
+Un profilo è un pacchetto di impostazioni con un nome. **Non ce ne sono di pronti:** li scrive chi gestisce la rete, in `network.toml`, e li usa per quanti server vuole. Un server ne prende uno solo e può cambiarne qualche voce. Un server senza profilo è vanilla.
 
-| Profilo | Per cosa | Cosa imposta |
-| --- | --- | --- |
-| `full` | Un server normale | Niente: è vanilla |
-| `lobby` | Un punto di ritrovo | Le voci qui sotto |
-
-Il profilo `lobby` ha due parti.
-
-**Parte A, con ciò che esiste oggi.** Nessuna modifica al gioco:
-
-- `gamemode=adventure`, `force-gamemode=true`, `difficulty=peaceful`. **Da risolvere:** in un mondo che nasce in avventura, chi entra la prima volta finisce sul fondo se il chunk dello spawn non è ancora caricato. Lo fa anche vanilla (`PlayerSpawnFinder`), quindi il profilo deve caricare prima quel chunk
-- `simulation-distance=3`, `view-distance=8`
-- `spawn_mobs`, `advance_time`, `advance_weather`, `pvp`, `fall_damage`, `fire_damage`, `mob_griefing` a `false`
-- `random_tick_speed=0`
-
-**Parte B, da scrivere.** Limiti che oggi non ci sono come impostazione:
+Questo è adatto a un punto di ritrovo:
 
 ```toml
-[servers.lobby.limits]
+[profiles.hub]
+idle = true
+tick-rate = 10
+gamemode = "adventure"
+difficulty = "peaceful"
+view-distance = 6
+simulation-distance = 3
+settings = { force-gamemode = true, spawn-protection = 0, generate-structures = false }
+rules = { pvp = false, fall_damage = false, fire_damage = false, show_advancement_messages = false }
+```
+
+**Tick più lenti, con e senza `idle`.** Il client rallenta insieme al server solo se il mondo si muove. Con `idle = true` chi gioca cammina a velocità normale anche a 10 tick al secondo, e vede gli altri un po' meno fluidi. Senza `idle`, a 10 tick al secondo tutto va a metà velocità, anche chi cammina. Sotto 4 il server riceve più movimenti per tick di quanti ne accetta. Letto nel client 26.4.1 (`Minecraft.getTickTargetMillis`), da provare in gioco.
+
+**Un server vuoto** è già in pausa dopo un minuto, senza scrivere niente: `pause-when-empty-seconds`. Il conto è in tick, quindi a 10 al secondo i minuti sono due.
+
+**Lo spawn in avventura.** In un mondo che nasce in avventura vanilla mette chi entra la prima volta sul fondo, se il chunk dello spawn non è ancora caricato (`PlayerSpawnFinder`). In una rete Calcite carica prima quel chunk. Fuori da una rete resta come vanilla.
+
+**Da scrivere.** Limiti che oggi non ci sono come impostazione:
+
+```toml
+[profiles.hub.limits]
 edit-blocks = false          # niente blocchi rotti, piazzati o usati
 drop-items = false
 commands = ["server", "msg"] # gli altri comandi non esistono per chi non è operatore
@@ -191,7 +250,7 @@ save-world = false           # il mondo torna com'era a ogni avvio
 Due principi:
 
 - **Niente di nascosto.** `server show lobby` elenca ogni valore effettivo e da dove arriva.
-- **Prima si misura, poi si ottimizza.** La parte A toglie già mob, crescita, tempo e meteo. Saltare altri pezzi del tick ha senso solo se il profiler (`/profile`) li mostra costosi in una lobby vera.
+- **Prima si misura, poi si ottimizza.** `idle` toglie già mob, crescita, tempo e meteo. Saltare altri pezzi del tick ha senso solo se il profiler (`/profile`) li mostra costosi in una lobby vera.
 
 Una lobby conserva comunque il tick: movimento, chat e comandi passano da lì.
 
@@ -244,10 +303,10 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 
 | File | Cosa cambia |
 | --- | --- |
-| Nuovo modulo per il file | Legge e controlla `network.toml` con `std.toml`, calcola i valori effettivi |
-| Nuovo modulo per la rete | Processo principale: gate, membri, console, comandi |
+| `src/server/network_file.calx` | **Fatto:** legge e controlla `network.toml` con `std.toml`, calcola i valori effettivi |
+| `src/server/network_host.calx` | **Fatto:** processo principale: gate, membri, console, comandi. **Da fare:** le nove lingue |
 | `src/server/proxy.calx` | **Fatto:** lo stato di ogni membro e il cambio di server. `entry` dice chi riceve chi entra. Le pagine web dei plugin restano quelle di `entry` |
-| `src/server/supervisor.calx` | **Fatto:** passa al gate le risposte del server (`gate …`). **Da fare:** con un genitore non apre il gate e gli passa gli eventi. Senza, come oggi |
+| `src/server/supervisor.calx` | **Fatto:** passa al gate le risposte del server (`gate …`). Con un genitore non apre il gate e gli passa gli eventi. Senza, come prima |
 | `src/server/restart.calx` | **Fatto:** le risposte del server al gate |
 | `src/server/network.calx` | **Fatto:** `MOVE`, `LET_GO`, `admit` col posto riservato, `resume_held` per chi arriva da un altro server. **Da fare:** `WAIT` |
 | `src/server/commands.calx`, `src/server/i18n.calx` | **Fatto:** `/server` e i messaggi nelle nove lingue. C'è solo per un server avviato con `--member` e `--network` |
@@ -265,16 +324,16 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 - Quanto dura la schermata di caricamento in un cambio.
 - Processore del gate con 1, 2 e 4 server.
 - Memoria e processore per ogni persona in sala d'attesa.
-- Tick di una lobby con profilo `full` e con profilo `lobby`.
+- Tick e processore di una lobby con e senza `idle`, a 20 e a 10 tick al secondo.
 
 ## 10. Le fasi
 
 | Fase | Contenuto | È finita quando |
 | --- | --- | --- |
-| 1 | `network.toml`, membri fissi, `/server`, profilo `lobby` parte A | Due server, si passa dall'uno all'altro, un crash non tocca l'altro |
+| 1 | `network.toml`, membri fissi, `/server`, profili | Due server, si passa dall'uno all'altro, un crash non tocca l'altro |
 | 2 | Sala d'attesa e code | Con tutto pieno si aspetta e si entra in ordine |
 | 3 | `network apply`, `server create` da modelli, `sleep` | Si cambia la rete senza fermarla |
-| 4 | Limiti dei profili (parte B), chat e lista giocatori comuni, API per i plugin | Una lobby si configura senza plugin |
+| 4 | Limiti dei profili, chat e lista giocatori comuni, API per i plugin | Una lobby si configura senza plugin |
 | 5 | Server su altre macchine | Il transfer con cookie firmato porta un giocatore su un altro indirizzo |
 
 ## 11. Da verificare o decidere
@@ -288,5 +347,4 @@ Un'isola nel vuoto dove aspettare sarebbe un secondo tipo di attesa: gli stessi 
 **Da decidere:**
 
 1. Da quale server prendere MOTD e icona per la lista dei server. Proposta: da `entry`, con la somma dei giocatori di tutta la rete.
-2. Come parlare a un solo server dalla console. Proposta: `use lobby`, e `use network` per tornare.
-3. Se la coda debba avere priorità, per esempio per chi ha un permesso. Proposta: non nella prima versione.
+2. Se la coda debba avere priorità, per esempio per chi ha un permesso. Proposta: non nella prima versione.

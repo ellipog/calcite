@@ -1,0 +1,672 @@
+/// The process of a network (`docs/network-design.md`): where the folder Calcite's started in has a
+/// `network.toml`, this process starts every server the file has, and holds their one port.
+///
+/// - **Each server** has a folder of its own, `servers/ID/`, made where it isn't there and never
+///   removed, and a supervisor of its own, which starts it again after a crash (`server.supervisor`).
+/// - **The gate** (`server.proxy`) is this process's, for all of them, so a player goes from one to
+///   another with their connection as it is.
+/// - **Before anything's started** the file is read and checked, and with it what the servers' own files
+///   say, and every problem is said. Then what the file says of a server is written to its
+///   `server.properties` and `calcite.properties`, each setting on its line and nothing else touched.
+///   Its game rules and how it ticks go on its command line.
+/// - **The EULA** is agreed to once, in the `eula.txt` beside `network.toml`.
+/// - **The console** has every server's lines, each after `[ID]`. What's typed is for the network, `help`
+///   says what there is, until `use ID` has it go to a server.
+/// - **It ends** once every server has. SIGTERM, SIGINT and SIGHUP stop them all, and so does this
+///   process's own end, however it comes.
+module server.network_host
+
+import java.date.{to_string, zone_name}
+import java.properties.{Properties}
+import nbt.tag.{Tag}
+import server.config.{CalciteConfig, with_setting}
+import server.console.{ConsoleInput, ConsoleReader, StopNote}
+import server.eula.{EULA_LINK, agreed, read_eula}
+import server.log.{Level, Log, Look}
+import server.network_file.{NETWORK_FILE, NETWORK_ITSELF, NetworkPlan, Planned, read_plan}
+import server.options.{parse, split}
+import server.properties.{boolean, int}
+import server.proxy.{Member, Proxy, Said}
+import server.restart.{GATE_PAGES, GATE_PARTS, GATE_SENDS}
+import server.supervisor.{NETWORKED, supervisor_locale}
+import world.game_rule_map.{rule_is_number}
+import std.env.{os}
+import std.fs.{is_file, make_dir_all, read, write}
+import std.io.{flush}
+import std.net.{Conn, Event, Net, close_socket}
+import std.process.{Child, Command, Status, Stdio, exit}
+import std.signal.{Signal, handle, take}
+import std.time.{Timestamp}
+
+/// The folder the servers' own are in, beside `network.toml`.
+pub const SERVERS: str = "servers"
+
+// The name this process's lines are logged under.
+const THREAD: str = "Network"
+
+// Vanilla's options that are of one server's folder or process, which a network has many of.
+const ONE_SERVERS: [str; 6] = ["universe", "world", "serverId", "pidFile", "initSettings", "jfrProfile"]
+
+// What the names of `--network-names` have between them, which no name has in it.
+const BETWEEN: str = "\u{1F}"
+
+/// Whether this start is a network's: there's a `network.toml` here, and it isn't one of the network's
+/// own servers, a hot restart's, a replay or a world check, nor only asks for `--help`. `calcite` holds
+/// Calcite's own options and `vanilla` the rest.
+pub fn hosts_network(calcite: List<String>, vanilla: List<String>) -> bool {
+    for a in calcite {
+        for own_start in ["--replay", "--hold", "--holder", "--handoff", "--gated", "--check-world", NETWORKED] {
+            if a == String(own_start) { return false }
+        }
+    }
+    if not is_file(String(NETWORK_FILE)) { return false }
+    if let ok(o) = parse(vanilla.copy()) { return not o.has("help") }
+    return true
+}
+
+/// The names `--network-names` gives.
+pub fn names_in(given: String?) -> List<String> {
+    let text = given else return List<String>()
+    return text.split(BETWEEN)
+}
+
+// The game rules `rules` as `--member-rules` gives them.
+fn rules_line(rules: List<(String, i32)>) -> String {
+    var each = List<String>()
+    for (name, value) in rules { each.push("{name}={value}") }
+    return each.join(",")
+}
+
+/// The game rules `--member-rules` gives, each with its value, true as 1 and false as 0.
+pub fn rules_in(given: String?) -> List<(String, i32)> {
+    var out = List<(String, i32)>()
+    let text = given else return out
+    for each in text.split(",") {
+        let parts = each.split("=")
+        if parts.len() != 2 { continue }
+        if let value = i32.parse(parts[1]) { out.push((parts[0].copy(), value)) }
+    }
+    return out
+}
+
+/// `file`, what a world's `game_rules.dat` has, or none, with the rules `declared` as they say.
+pub fn with_rules(file: JavaHashMap<String, Tag>?, declared: List<(String, i32)>) -> JavaHashMap<String, Tag> {
+    var root = file.copy() ?? JavaHashMap<String, Tag>()
+    var rules = JavaHashMap<String, Tag>()
+    if root.contains("data") {
+        if let Tag.Compound(had) = root["data"] { rules = had.copy() }
+    }
+    for (name, value) in declared {
+        // A world can have a rule's bare name too, which reads as the same.
+        _ = rules.remove(name.copy())
+        let number = rule_is_number(name.copy()) ?? false
+        rules.insert("minecraft:{name}", if number { Tag.Int(value) } else { Tag.Byte(if value != 0 { 1i8 } else { 0i8 }) })
+    }
+    root.insert(String("data"), Tag.Compound(rules))
+    return root
+}
+
+/// A server's folder, with what its two files are to say.
+pub struct Folder {
+    pub path: String
+    pub properties: String
+    pub calcite: String
+}
+
+// The text of the file at `path`, empty where there's none.
+fn text_at(path: String) -> String ! String {
+    if not is_file(path.copy()) { return String() }
+    let bytes = match read(path.copy()) {
+        ok(b) => b,
+        err(e) => fail "{path}: {e}",
+    }
+    let text = String.from_utf8(bytes) else fail "{path}: it isn't UTF-8 text"
+    return text
+}
+
+// `value` as a properties file has it, what has a meaning there escaped.
+fn escaped(value: String) -> String {
+    var p = Properties.new()
+    p.set(String("v"), value.copy())
+    let stored = p.store(none, String())
+    let at = stored.find("v=") else return value.copy()
+    return stored[at + 2..].trim_suffix("\n")
+}
+
+fn with_all(text: String, settings: List<(String, String)>) -> String {
+    var out = text.copy()
+    let ok(had) = Properties.parse(text) else return out
+    for (key, value) in settings {
+        // One that says so already keeps its line as it is.
+        if had.get(key) != some(value.copy()) { out = with_setting(out, key, escaped(value)) }
+    }
+    return out
+}
+
+/// The folder of each server of `plan`, in `base`, with what its files are to say: what they say now,
+/// and what the plan says over it. Fails, nothing written, with every reason the servers couldn't run
+/// together or in a network, a line each.
+pub fn folders_of(plan: NetworkPlan, base: String) -> List<Folder> ! String {
+    var out = List<Folder>()
+    var wrong = List<String>()
+    // The ports the servers' own services listen on, each with whose it is: a server's own for UDP.
+    var tcp: List<(i32, String)> = [(i32(plan.port), String("the network's own"))]
+    var udp = List<(i32, String)>()
+    for s in plan.servers {
+        let path = "{base}{SERVERS}/{s.id}"
+        var settings = s.setup.settings.copy()
+        settings.push((String("online-mode"), "{plan.online}"))
+        var texts = List<String>()
+        for (file, over) in [("server.properties", settings), ("calcite.properties", s.setup.calcite.copy())] {
+            match text_at("{path}/{file}") {
+                ok(text) => {
+                    if let err(e) = Properties.parse(text) { wrong.push("{path}/{file}: {e}") }
+                    texts.push(with_all(text, over))
+                },
+                err(e) => {
+                    wrong.push(e)
+                    texts.push(String())
+                },
+            }
+        }
+        let folder = Folder { path: path.copy(), properties: texts[0].copy(), calcite: texts[1].copy() }
+        if let ok(p) = Properties.parse(folder.properties) {
+            var takes = List<(String, i32, bool)>()
+            if boolean(p, "enable-rcon", false) { takes.push((String("rcon.port"), int(p, "rcon.port", 25575), true)) }
+            if boolean(p, "management-server-enabled", false) { takes.push((String("management-server-port"), int(p, "management-server-port", 0), true)) }
+            if boolean(p, "enable-query", false) { takes.push((String("query.port"), int(p, "query.port", 25565), false)) }
+            for (key, port, over_tcp) in takes {
+                // Port 0 is any that's free.
+                if port == 0 { continue }
+                let mine = "{s.id}'s {key}"
+                for (had, whose) in if over_tcp { tcp.copy() } else { udp.copy() } {
+                    if had == port { wrong.push("servers.{s.id}.settings.\"{key}\": port {port} is {whose} already. Give it another") }
+                }
+                if over_tcp { tcp.push((port, mine)) } else { udp.push((port, mine)) }
+            }
+        }
+        if let ok(p) = Properties.parse(folder.calcite) {
+            let c = CalciteConfig.from(p)
+            let at = "{path}/calcite.properties"
+            if c.record_inputs { wrong.push("{at}: record-inputs can't be on in a network") }
+            if c.velocity_forwarding { wrong.push("{at}: velocity-forwarding can't be on in a network, which needs no proxy") }
+            if c.deep_sleep { wrong.push("{at}: deep-sleep can't be on in a network yet") }
+            if c.auto_update == "apply" { wrong.push("{at}: auto-update can't be apply in a network, whose servers share one program") }
+        }
+        out.push(folder)
+    }
+    if not wrong.is_empty() { fail wrong.join("\n") }
+    return out
+}
+
+/// Makes each folder where it isn't there, and writes its files where they say something new.
+/// `eula` is the network's eula.txt, which a server that hasn't agreed is given.
+pub fn write_folders(folders: List<Folder>, eula: List<u8>) ! String {
+    for f in folders {
+        if let err(e) = make_dir_all(f.path.copy()) { fail "{f.path}: {e}" }
+        for (name, text) in [("server.properties", f.properties.copy()), ("calcite.properties", f.calcite.copy())] {
+            let file = "{f.path}/{name}"
+            // An empty one is left to the server, which writes it whole as it first starts.
+            if text.is_empty() or text == try text_at(file.copy()) { continue }
+            if let err(e) = write(file.copy(), text.to_bytes()) { fail "{file}: {e}" }
+        }
+        let theirs = "{f.path}/eula.txt"
+        if agreed(theirs.copy()) { continue }
+        if let err(e) = write(theirs.copy(), eula.copy()) { fail "{theirs}: {e}" }
+    }
+}
+
+// How a server is doing.
+enum Doing {
+    Starting
+    Up
+    Down
+}
+
+// A server of the network: its supervisor's process, and the channel between them.
+struct Hosted {
+    plan: Planned
+    folder: String
+    child: Child? = none
+    channel: Conn? = none
+    said: List<u8> = List<u8>()
+    doing: Doing = Doing.Down
+}
+
+struct Host {
+    program: String
+    // What the network was started with, which each server is too.
+    arguments: List<String>
+    net: Net
+    out: Log
+    gate: Proxy
+    plan: NetworkPlan
+    servers: List<Hosted> = List<Hosted>()
+    typed: Receiver<ConsoleInput>
+    // The server what's typed goes to, or none for the network itself.
+    talking: usize? = none
+    // Told to stop, and the worst any server ended with since.
+    stopping: bool = false
+    code: u8 = 0
+    // Whether it was said that all of them are up.
+    told_up: bool = false
+}
+
+// How often the gate's looked after while it has connections, while it sends a file, and with none, in ms.
+const TURN_MS: i64 = 250
+const SENDING_MS: i64 = 20
+const IDLE_MS: i64 = 1000
+
+impl Host {
+    fn say(mut self, level: Level, message: String) {
+        self.out.write(String(THREAD), level, message, Look.Plain)
+        self.out.flush()
+    }
+
+    // The IDs of the servers, or their names, in the order of `gate.members`.
+    fn all(self, names: bool) -> List<String> {
+        var out = List<String>()
+        for s in self.plan.servers { out.push(if names { s.name.copy() } else { s.id.copy() }) }
+        return out
+    }
+
+    fn place_of(self, id: String) -> usize? {
+        for i in 0..self.servers.len() {
+            if self.servers[i].plan.id == id { return some(i) }
+        }
+        return none
+    }
+
+    // What clients are told while they're held, and in which language: as the entry's calcite.properties
+    // has it now.
+    fn gate_words(mut self) {
+        var config = CalciteConfig.defaults()
+        if let ok(text) = text_at("{self.servers[self.gate.entry].folder}/calcite.properties") {
+            if let ok(p) = Properties.parse(text) { config = CalciteConfig.from(p) }
+        }
+        let (loc, auto) = supervisor_locale(config.copy())
+        self.out.set_locale(loc)
+        self.gate.locale = loc
+        self.gate.locale_auto = auto
+        self.gate.held_message = if config.crash_messages { some(config.crash_message_held.copy()) } else { none }
+        self.gate.rejoin_message = config.crash_message_rejoin.copy()
+    }
+
+    // Starts the server `i`'s supervisor, which starts it.
+    fn start(mut self, i: usize) {
+        let id = self.servers[i].plan.id.copy()
+        let (channel, theirs) = match self.net.pair() {
+            ok(p) => p,
+            err(e) => {
+                self.say(Level.Error, "{id} couldn't be started: a channel to it: {e}")
+                return
+            },
+        }
+        let setup = self.servers[i].plan.setup.copy()
+        // Before what the network was given, where a `--` may end the options.
+        var arguments: List<String> = [String(NETWORKED), "{theirs}", String("--gate-socket"), self.gate.local.copy(), String("--gate-port"), "{self.gate.port}", String(GATE_SENDS), String(GATE_PARTS), String("--member"), id.copy(), String("--network"), self.all(false).join(","), String("--network-names"), self.all(true).join(BETWEEN)]
+        // The plugins' web pages are the entry's.
+        if i == self.gate.entry { arguments.push(String(GATE_PAGES)) }
+        if not setup.rules.is_empty() { arguments.extend([String("--member-rules"), rules_line(setup.rules)]) }
+        if let rate = setup.tick_rate { arguments.extend([String("--member-tick-rate"), "{rate}"]) }
+        if setup.idle ?? false { arguments.push(String("--member-idle")) }
+        arguments.extend(self.arguments.copy())
+        let command = Command.new(self.program.copy()).dir(self.servers[i].folder.copy()).args(arguments).pass(theirs)
+        var failed = String()
+        let spawned: Child? = match command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
+            ok(c) => some(c),
+            err(e) => {
+                failed = "{id} couldn't be started: {self.program}: {e}"
+                none
+            },
+        }
+        close_socket(theirs)
+        let child = spawned else {
+            self.net.close(channel, 0)
+            self.say(Level.Error, failed)
+            return
+        }
+        if let ok(waker) = self.net.waker() { child.wake_on(waker) }
+        self.servers[i].child = some(child)
+        self.servers[i].channel = some(channel)
+        self.servers[i].said.clear()
+        self.servers[i].doing = Doing.Starting
+    }
+
+    // What the server `i`'s supervisor said, a line at a time.
+    fn read_channel(mut self, i: usize) {
+        let c = self.servers[i].channel else return
+        _ = self.net.read(c, mut self.servers[i].said)
+        var at: usize = 0
+        while at < self.servers[i].said.len() {
+            if self.servers[i].said[at] != 10 {
+                at += 1
+                continue
+            }
+            let line = String.from_utf8(self.servers[i].said[..at]) ?? String()
+            self.servers[i].said = self.servers[i].said[at + 1..]
+            at = 0
+            self.heard(i, line)
+        }
+    }
+
+    fn heard(mut self, i: usize, line: String) {
+        let id = self.servers[i].plan.id.copy()
+        if line == "up" {
+            self.servers[i].doing = Doing.Up
+            self.gate.server_up(i)
+            self.say(Level.Info, "{id} is up")
+            var all = true
+            for s in self.servers { all = all and s.doing == Doing.Up }
+            if all and not self.told_up {
+                self.told_up = true
+                let ready = "Every server is up. Players join on port {self.gate.port} and arrive on {self.plan.entry}"
+                self.say(Level.Info, ready)
+            }
+        } else if line == "died" {
+            // One that ended before it ran, as one whose world doesn't load, says why itself.
+            let ran = self.servers[i].doing == Doing.Up
+            self.servers[i].doing = Doing.Starting
+            self.gate_words()
+            self.gate.server_died(i)
+            if ran { self.say(Level.Warn, "{id} crashed. The other servers go on") }
+        } else if line.starts_with("gate ") {
+            self.gate.heard(line[5..], i)
+        } else if i == self.gate.entry and line.starts_with("pid ") {
+            self.gate.pages_of(u32.parse(line[4..]) ?? 0)
+        } else if i == self.gate.entry and line.starts_with("pages ") {
+            let words = line.split(" ")
+            if words.len() == 3 { self.gate.tell_pages(u32.parse(words[1]) ?? 0, words[2].copy()) }
+        }
+    }
+
+    // What the server `i` wrote, each line after its ID.
+    fn show(self, i: usize) {
+        var lines = List<String>()
+        if let c = self.servers[i].child {
+            while let line = c.read_line(0) { lines.push(line) }
+        }
+        if lines.is_empty() { return }
+        for line in lines { println("[{self.servers[i].plan.id}] {line}") }
+        // Where it isn't a terminal that's read, as in a container, it's read as it comes too.
+        flush()
+    }
+
+    // The server `i`'s supervisor has ended, and the server with it.
+    fn ended(mut self, i: usize, status: Status) {
+        self.read_channel(i)
+        if let c = self.servers[i].channel.take() { self.net.close(c, 0) }
+        // The last it wrote, which can come after its end.
+        if let c = self.servers[i].child.take() {
+            let id = self.servers[i].plan.id.copy()
+            while let line = c.read_line(200) { println("[{id}] {line}") }
+        }
+        self.servers[i].doing = Doing.Down
+        self.gate.server_died(i)
+        let id = self.servers[i].plan.id.copy()
+        let code = u8.try_from(status.code ?? 1) ?? 1
+        if self.stopping or code == 0 {
+            if code > self.code { self.code = code }
+            self.say(Level.Info, "{id} has stopped")
+        } else {
+            self.code = code
+            self.say(Level.Error, "{id} has ended with status {code}: its lines above say why. The other servers go on, and `start {id}` starts it again")
+        }
+        if self.talking == some(i) {
+            self.talking = none
+            if not self.stopping { self.say(Level.Info, "What you type goes to the network again") }
+        }
+        if i == self.gate.entry and not self.stopping and self.running() {
+            self.say(Level.Warn, "Nobody can join until {id}, the entry, is up again")
+        }
+    }
+
+    // Whether any server is.
+    fn running(self) -> bool {
+        for s in self.servers {
+            if s.child != none { return true }
+        }
+        return false
+    }
+
+    // Writes `line` to the server `i`'s console.
+    fn type_to(mut self, i: usize, line: String) {
+        var failed: String? = none
+        if let c = self.servers[i].child {
+            if let err(e) = c.write_text("{line}\n") { failed = some("{e}") }
+        } else {
+            failed = some(String("it isn't running"))
+        }
+        if let why = failed {
+            let id = self.servers[i].plan.id.copy()
+            self.say(Level.Warn, "{id} wasn't told: {why}")
+        }
+    }
+
+    // Told to stop: from here on what counts is how each server stops, not how one ended before.
+    fn begin_stop(mut self) {
+        if not self.stopping { self.code = 0 }
+        self.stopping = true
+    }
+
+    fn stop_all(mut self) {
+        self.begin_stop()
+        for i in 0..self.servers.len() {
+            if self.servers[i].child != none { self.type_to(i, String("stop")) }
+        }
+    }
+
+    // A line typed into the console.
+    fn command(mut self, line: String) {
+        var words = List<String>()
+        for w in line.split(" ") {
+            if not w.trim().is_empty() { words.push(w.trim()) }
+        }
+        let first = if words.is_empty() { String() } else { words[0].copy() }
+        if first != "use" {
+            if let i = self.talking {
+                self.type_to(i, line)
+                return
+            }
+        }
+        if first.is_empty() { return }
+        // `use`, `start` and `stop` are of a server.
+        var of: usize? = none
+        if words.len() == 2 { of = self.place_of(words[1]) }
+        let itself = words.len() == 2 and words[1] == NETWORK_ITSELF
+        if words.len() > 2 or (words.len() == 2 and of == none and not (first == "use" and itself)) {
+            if first == "use" or first == "start" or first == "stop" {
+                let there = self.all(false).join(", ")
+                self.say(Level.Warn, "There's no server called {words[1..].join(" ")}. There are {there}")
+                return
+            }
+        }
+        if first == "use" and itself {
+            self.talking = none
+            self.say(Level.Info, "What you type goes to the network")
+        } else if first == "use" and of != none {
+            self.talking = of
+            self.say(Level.Info, "What you type goes to {words[1]}, till `use {NETWORK_ITSELF}`")
+        } else if first == "servers" and words.len() == 1 {
+            var each = List<String>()
+            for s in self.servers {
+                let how = match s.doing {
+                    Doing.Starting => "starting",
+                    Doing.Up => "up",
+                    Doing.Down => "stopped",
+                }
+                each.push("{s.plan.id} ({how})")
+            }
+            self.say(Level.Info, each.join(", "))
+        } else if first == "stop" and words.len() == 1 {
+            self.stop_all()
+        } else if first == "stop" and of != none {
+            self.type_to(of ?? 0, String("stop"))
+        } else if first == "start" and of != none {
+            let i = of ?? 0
+            if self.servers[i].child != none {
+                self.say(Level.Warn, "{words[1]} is running already")
+            } else {
+                self.start(i)
+            }
+        } else {
+            self.say(Level.Info, "There are `use SERVER`, to have what you type go to a server, `use {NETWORK_ITSELF}`, to have it come back here, `servers`, `start SERVER`, `stop SERVER` and `stop`, which stops them all")
+        }
+    }
+
+    fn wait_ms(self) -> i64 {
+        if self.gate.sending() { return SENDING_MS }
+        return if self.gate.has_connections() { TURN_MS } else { IDLE_MS }
+    }
+
+    fn turn(mut self) {
+        var events = List<Event>()
+        self.net.poll(self.wait_ms(), mut events)
+        for e in events {
+            var its = false
+            for i in 0..self.servers.len() {
+                let c = self.servers[i].channel else continue
+                if e != Event.Received(c) and e != Event.Closed(c) { continue }
+                its = true
+                self.read_channel(i)
+                if e == Event.Closed(c) {
+                    self.net.close(c, 0)
+                    self.servers[i].channel = none
+                }
+                break
+            }
+            if not its { _ = self.gate.handle(e) }
+        }
+        for i in 0..self.servers.len() {
+            self.show(i)
+            var over: Status? = none
+            if let c = self.servers[i].child { over = c.try_wait() }
+            if let status = over { self.ended(i, status) }
+        }
+        while let input = self.typed.next() {
+            match input {
+                ConsoleInput.Line(line) => self.command(line),
+                ConsoleInput.Halt => self.stop_all(),
+            }
+        }
+        while let s = take() {
+            if s != Signal.Interrupt and s != Signal.Terminate and s != Signal.Hangup { continue }
+            self.begin_stop()
+            for i in 0..self.servers.len() {
+                if let c = self.servers[i].channel { self.net.write(c, "stop\n".to_bytes()) }
+            }
+        }
+        self.gate.tick()
+        for i in 0..self.servers.len() {
+            let lines = self.gate.members[i].lines.copy()
+            self.gate.members[i].lines.clear()
+            let c = self.servers[i].channel else continue
+            for line in lines { self.net.write(c, "tell {line}\n".to_bytes()) }
+        }
+        let said = self.gate.said.copy()
+        self.gate.said.clear()
+        for s in said {
+            match s {
+                Said.Info(m) => self.say(Level.Info, m.copy()),
+                Said.Warn(m) => self.say(Level.Warn, m.copy()),
+            }
+        }
+        self.net.flush()
+    }
+}
+
+// Says why the network can't start, before anything was, and ends.
+fn refuse(why: String) -> never {
+    for line in why.split("\n") { eprintln("{NETWORK_FILE}: {line}") }
+    eprintln("The network wasn't started, and nothing was changed")
+    exit(1)
+}
+
+/// Starts the servers of the `network.toml` in this folder, each as `program` with what this program was
+/// started with, `all`, and is their gate and their console till every one has ended. It never returns.
+pub fn host_network(program: String, all: List<String>) -> never {
+    var out = Log.console()
+    if os() != "macos" and os() != "linux" { refuse(String("a network needs Linux or macOS")) }
+    let text = match text_at(String(NETWORK_FILE)) {
+        ok(t) => t,
+        err(e) => refuse(e),
+    }
+    var plan = match read_plan(text) {
+        ok(p) => p,
+        err(e) => refuse(e),
+    }
+    let parts = match split(all.copy()) {
+        ok(p) => p,
+        err(e) => refuse(e),
+    }
+    let options = match parse(parts.vanilla) {
+        ok(o) => o,
+        err(e) => refuse(e),
+    }
+    for name in ONE_SERVERS {
+        var given = options.has(name)
+        for (k, _) in options.values { given = given or k == String(name) }
+        if given { refuse("--{name} is for one server, and can't be used with this file") }
+    }
+    match options.port() {
+        ok(p) => {
+            if p >= 0 and p <= 65535 { plan.port = u16.wrap(p) }
+        },
+        err(e) => refuse(e),
+    }
+    let folders = match folders_of(plan, String()) {
+        ok(f) => f,
+        err(e) => refuse(e),
+    }
+    let now = unsafe { Timestamp.now() }
+    let offset = unsafe { now.local_offset() }
+    let eula = read_eula(String("eula.txt"), to_string(now, offset, zone_name(unsafe { now.zone_abbreviation() }, offset)))
+    if not eula.agreed {
+        out.write(String(THREAD), Level.Info, "You need to agree to the EULA in order to run the servers. Go to eula.txt for more info: {EULA_LINK}", Look.Plain)
+        out.flush()
+        exit(0)
+    }
+    handle()
+    let net = match Net.new() {
+        ok(n) => n,
+        err(e) => refuse("the network's sockets: {e}"),
+    }
+    if let err(e) = net.wake_on_signal() { refuse("the signals: {e}") }
+    let gate = match Proxy.open(net, plan.ip.copy(), plan.port) {
+        ok(g) => g,
+        err(e) => refuse("port {plan.port}: {e}"),
+    }
+    let agreement = match read(String("eula.txt")) {
+        ok(b) => b,
+        err(e) => refuse("eula.txt: {e}"),
+    }
+    if let err(e) = write_folders(folders, agreement) {
+        eprintln("The network wasn't started: {e}")
+        exit(1)
+    }
+    let typed = Receiver<ConsoleInput>()
+    match net.waker() {
+        ok(waker) => _ = unsafe { Thread.spawn(ConsoleReader { to: typed.sender(), waker: waker, note: StopNote.new(-1) }) },
+        err(e) => refuse("the console: {e}"),
+    }
+    var host = Host { program: program.copy(), arguments: all.copy(), net: net, out: out, gate: gate, plan: plan.copy(), typed: typed }
+    var members = List<Member>()
+    for i in 0..plan.servers.len() {
+        let s = plan.servers[i].copy()
+        members.push(Member { id: s.id.copy() })
+        if s.id == plan.entry { host.gate.entry = i }
+        host.servers.push(Hosted { plan: s, folder: folders[i].path.copy() })
+    }
+    host.gate.members = members
+    host.gate_words()
+    if is_file(String("server.properties")) {
+        host.say(Level.Info, "The server in this folder itself isn't one of the network's. To make it one, move its files to {SERVERS}/ID/ and add [servers.ID]")
+    }
+    let ids = host.all(false).join(", ")
+    host.say(Level.Info, "Starting {ids}")
+    for i in 0..host.servers.len() { host.start(i) }
+    while host.running() { host.turn() }
+    _ = host.net.drain(2000)
+    host.say(Level.Info, String("Every server has stopped"))
+    exit(host.code)
+}

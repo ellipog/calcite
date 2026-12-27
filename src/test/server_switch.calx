@@ -22,7 +22,7 @@ import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
+import protocol.play.{ClientboundPlayerPosition, ClientboundStartConfiguration, ClientboundSystemChat, ClientboundTickingState, ServerboundConfigurationAcknowledged}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import registry.registries.{Registries}
@@ -32,6 +32,7 @@ import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.proxy.{CIPHER, Enveloped, LET_GO, MOVE, Member, Offer, PHASE, PROFILE, Proxy, Resume, THRESHOLD, TRANSLATED, gate_hello, offer_of, packet_bytes, phase_byte, record, threshold_body}
 import server.status.{ServerStatus}
+import world.modes.{GameType}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
@@ -66,6 +67,9 @@ struct Player {
     owes: bool = false
     // Whether only what the test's servers and the gate send is expected.
     strict: bool = true
+    // How high it was last put, and what it was last told of how the world ticks.
+    height: f64 = -1000.0
+    ticks: String = String()
 }
 
 impl Player {
@@ -126,6 +130,11 @@ impl Player {
                             self.resets += 1
                             self.hears = String()
                             if self.slow { self.owes = true } else { self.acknowledge(net) }
+                        } else if id == ClientboundPlayerPosition.id(State.Play) {
+                            self.height = ClientboundPlayerPosition.read(mut r)!.y
+                        } else if id == ClientboundTickingState.id(State.Play) {
+                            let ticking = ClientboundTickingState.read(mut r)!
+                            self.ticks = "{ticking.tick_rate} {ticking.frozen}"
                         } else if self.strict {
                             panic("server_switch: the client was sent {id} in play")
                         }
@@ -700,12 +709,13 @@ struct Real {
 }
 
 // The server at `here` among the gate's, or, told of one that isn't there, `arena`.
-fn calcite(net: Net, gate: Proxy, here: usize, threshold: i32, places: i32) -> Network {
+fn calcite(net: Net, gate: Proxy, here: usize, threshold: i32, places: i32, mode: GameType = GameType.Survival) -> Network {
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("switch"), 20, none), motd: "switch" }
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: threshold, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
     let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
     var world = World.defaults()
     world.settings.max_players = places
+    world.settings.game_type = mode
     var server = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, world)
     server.set_gate(gate.local.copy())
     server.set_members(gate.members[here].id.copy(), ["lobby", "survival", "arena"])
@@ -841,6 +851,34 @@ fn between_calcites() {
     check("{real.player.resets - resets}", "0", String("how many times Alice was asked back as she was refused"))
 }
 
+// A lobby as `network.toml` can have it: in adventure mode, its world standing still at 10 ticks a
+// second, and with a name. Who comes to it first stands on the ground, and isn't under the world as they'd
+// be in vanilla while the spawn's chunk isn't loaded; and who leaves it is told how the next world ticks.
+fn as_declared() {
+    var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+    gate.members = [Member { id: "lobby", up: true }, Member { id: "survival", up: true }]
+    let net = Net.new()!
+    let conn = net.connect("127.0.0.1", gate.port)!
+    var real = Real { gate: gate, net: net, player: Player { conn: conn, codec: Codec.new(), strict: false } }
+    real.servers.push(calcite(net, real.gate, 0, 256, 20, GameType.Adventure))
+    real.servers.push(calcite(net, real.gate, 1, 256, 20))
+    real.servers[0].set_members(String("lobby"), ["lobby", "survival"], ["The lobby", "survival"])
+    real.servers[0].set_ticking(some(10.0f32), true)
+    real.player.send(net, packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    real.player.send(net, packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(0, 0) }, State.Login))
+    real.until(1, 0, "Alice logs in to the lobby")
+    real.run("server")
+    real.until_told("You're on The lobby (lobby). Servers: The lobby (lobby), survival")
+    check("{real.player.height} {real.player.ticks}", "-60.0 10.0 true", String("how high the lobby puts Alice, and how it ticks"))
+    real.run("server lobby")
+    real.until_told("You're already on The lobby (lobby)")
+    real.run("server survival")
+    real.until(0, 1, "Alice goes from the lobby")
+    real.run("server")
+    real.until_told("You're on survival. Servers: lobby, survival, arena")
+    check("{real.player.height} {real.player.ticks}", "-60.0 20.0 false", String("how high survival puts Alice, and how it ticks"))
+}
+
 pub fn main() {
     a_hundred_times()
     refused()
@@ -848,5 +886,6 @@ pub fn main() {
     its_own_server_fails()
     asleep_and_gone()
     between_calcites()
+    as_declared()
     println("ok")
 }
