@@ -233,7 +233,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`*, `cause`, `gateway`?, `yaw`*?, `pitch`*? |
 | `"player_change_world"` | não | `player`, `from`, `to` |
 | `"player_respawn"` | não | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
-| `"player_death"` | sim | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
+| `"player_death"` | sim | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
 | `"player_chat"` | sim | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
 | `"command_preprocess"` | sim | `player`?, `command`*, `rcon`? |
 | `"block_command"` | sim | `world`, `pos`?, `minecart`?, `name`, `command`* |
@@ -243,7 +243,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand`, `at` |
 | `"player_attack_entity"` | sim | `player`, `entity`, `aimed`? |
 | `"player_boxes_changed"` | não | `player`, `world`, `change` |
-| `"player_experience_gain"` | sim | `player`, `amount`*, `reason` |
+| `"player_experience_gain"` | sim | `player`, `amount`*, `reason`, `entity`? |
 | `"player_level_change"` | não | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | não | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `block`?, `face`?, `at`? |
@@ -523,8 +523,8 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"entity_change_block"` | sim | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | não | `entity`, `reason` |
 | `"entity_left"` | não | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
-| `"entity_damage"` | sim | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`?, `guards`?, `final`*?, `critical`? |
-| `"entity_death"` | sim | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
+| `"entity_damage"` | sim | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`?, `guards`?, `final`*?, `critical`?, `sweep`? |
+| `"entity_death"` | sim | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
 | `"entity_heal"` | sim | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | sim | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | não | `player`, `effect`, `active_again` |

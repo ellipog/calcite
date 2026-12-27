@@ -275,6 +275,7 @@ Och de här ändrar bara vad spelarens klient visar, tills servern nästa gång 
 | `compass` | En annan plats för kompasser att peka mot. | `pos`, `dimension` och `yaw`. |
 | `show_effect` | En effekt, eller med `gone` ingen. | `entity`, `id`, `amplifier`, `duration` och `flags`. |
 | `show_event`, `show_hurt` | En entitetshändelse eller rycket vid skada. | `entity`, och `event` eller `yaw`. |
+| `show_sound` | Ett ljud som följer en entitet. | `entity`, `sound`, dess ID, och om du vill `category`, numrerad som i `player_sound`, `volume`, `pitch` och `seed`. |
 | `show_equipment` | Vad en entitet håller och har på sig. | `entity` och `slots`, ett compound med föremål. |
 | `stop_sound` | Stoppar ljud. | `sound` och `category`. |
 | `game_event` | En spelhändelse, som regn. | `event` och `param`. |

@@ -275,6 +275,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `compass` | 指南针指向的另一个位置。 | `pos`、`dimension` 和 `yaw`。 |
 | `show_effect` | 一个效果，带 `gone` 时则没有效果。 | `entity`、`id`、`amplifier`、`duration` 和 `flags`。 |
 | `show_event`、`show_hurt` | 实体事件，或受伤时的晃动。 | `entity`，以及 `event` 或 `yaw`。 |
+| `show_sound` | 跟随实体的声音。 | `entity`、`sound`（其 ID），以及可选的 `category`（编号与 `player_sound` 相同）、`volume`、`pitch` 和 `seed`。 |
 | `show_equipment` | 实体手持和穿戴的物品。 | `entity` 和 `slots`，物品的复合标签。 |
 | `stop_sound` | 停止声音。 | `sound` 和 `category`。 |
 | `game_event` | 游戏事件，例如下雨。 | `event` 和 `param`。 |

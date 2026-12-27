@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `particle` | `bytes` | A nameless binary NBT compound: `type`, and the type's options, as in `/particle`. Since 1.21 also `speeds`, three floats for the axes in place of `speed`, and `randomization`, which is `default`, `alternative` or `alternative_with_speed`. |
+| `particle` | `bytes` | A nameless binary NBT compound: `type`, and the type's options, as in `/particle`. Since 1.37 also `speeds`, three floats for the axes in place of `speed`, and `randomization`, which is `default`, `alternative` or `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | The center. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
 | `count` | `i32` | How many. With 0, one particle that moves along `spread` at `speed`. |

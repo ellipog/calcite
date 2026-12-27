@@ -15,7 +15,7 @@ Feldtypen entsprechen NBT-Tags. Ganzzahlen, Gleitkommazahlen und boolesche Werte
 
 ## status_ping
 
-Ein Client hat den Serverstatus für die Serverliste abgefragt. Änderungen an den Feldern ändern die Antwort. Seit 1.21 schließt ein Abbruch die Verbindung ohne Antwort.
+Ein Client hat den Serverstatus für die Serverliste abgefragt. Änderungen an den Feldern ändern die Antwort. Seit 1.37 schließt ein Abbruch die Verbindung ohne Antwort.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -428,11 +428,12 @@ Ein Spieler oder Mob erleidet gleich Schaden. Ein Abbruch macht den Treffer voll
 | `attacker` | [`handle:entity`](README.md#handles) | nein | Die angreifende Entität, sofern vorhanden. Optional. |
 | `amount` | `f32` | ja | Schaden vor Berücksichtigung von Schild und Rüstung. Während der Unverwundbarkeitszeit zählt nur der Schaden, der den des letzten Treffers übersteigt. Der Wert muss endlich und mindestens 0 sein. |
 | `knockback` | `f64` | ja | Stärke des mit dem Schaden verbundenen Rückstoßes. Der Wert muss endlich und mindestens 0 sein. |
-| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.37 senden es. Optional. |
 | `guards` | `nbt` | nein | Was die Entität schützt, jeweils als Double und ausgelassen, wenn es nichts bewirkt. Noch von `amount` abzuziehen sind in dieser Reihenfolge: `shield`, der Anteil eines erhobenen Schilds, `armor` und `toughness`, jeweils in Punkten, `resistance` und `enchantments`, jeweils als Anteil, und `absorption` in Punkten. In `amount` schon enthalten sind `last`, was der letzte Treffer abdeckt, `cold`, wie viel stärker Kälte schadet, und `hat`, der Anteil des Helms. Neu in Calcite 1.37. Optional. |
 | `final` | `f32` | ja | Wird nie gesendet. Setze es, damit genau so viel Schaden abgezogen wird, egal was die Entität schützt. Nur Absorption nimmt weiterhin zuerst ihren Teil. Endlich und mindestens 0. Neu in Calcite 1.37. Optional. |
 | `critical` | `bool` | nein | Ob es ein kritischer Treffer eines Spielers ist. Neu in Calcite 1.37. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | nein | Was die Entität getroffen hat, wenn das nicht `attacker` ist, etwa der Pfeil. Hosts ab 1.21 senden es. Optional. |
+| `sweep` | `bool` | nein | Ob der Rundumschlag eines Spielers es neben dem Getroffenen erreicht. Neu in Calcite 1.37. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | nein | Was die Entität getroffen hat, wenn das nicht `attacker` ist, etwa der Pfeil. Hosts ab 1.37 senden es. Optional. |
 
 ## entity_death
 
@@ -457,6 +458,9 @@ Ein Mob stirbt gerade. Bei einem Abbruch bleibt er mit `revive` Gesundheit am Le
 | `sound_category` | `str` | ja | Als was das Geräusch abgespielt wird, mit dem Namen aus `/playsound`, etwa `hostile`. Neu in Calcite 1.37. Optional. |
 | `sound_volume` | `f32` | ja | Seine Lautstärke, 1 ist normal. Neu in Calcite 1.37. Optional. |
 | `sound_pitch` | `f32` | ja | Seine Tonhöhe, 1 ist normal. Neu in Calcite 1.37. Optional. |
+| `by` | [`handle:entity`](README.md#handles) | nein | Wer den tödlichen Schaden verursacht hat, ob Spieler oder nicht, sofern bekannt. Neu in Calcite 1.37. Optional. |
+| `dealt_by` | [`handle:entity`](README.md#handles) | nein | Was ihn zugefügt hat, etwa der Pfeil oder das TNT, sofern bekannt. Dasselbe wie `by`, wenn der Verursacher es selbst war. Neu in Calcite 1.37. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.37 senden es. Optional. |
 
 ## entity_heal
 
@@ -530,10 +534,10 @@ Eine Explosion steht bevor, die Blöcke zerstört und Entitäten Schaden zufügt
 | `cause` | `i32` | nein | Explosionsursache nach der Nummerierung von `world_guards_set`. 4 steht für TNT, 5 für einen Creeper, 6 für einen Feuerball, 7 für den Wither und 8 für alle anderen Ursachen. Hosts ab 1.11 senden dieses Feld. Optional. |
 | `source` | `str` | nein | Typ der explodierten Entität, etwa `minecraft:tnt`. Das Feld bleibt leer, wenn keine Entität explodiert ist, etwa bei einem Bett. Hosts ab 1.11 senden dieses Feld. Optional. |
 | `actor` | `nbt` | nein | Wer die Explosion ausgelöst hat, sofern dem Server bekannt. Der Compound enthält die `uuid` als vier Ganzzahlen. Hosts ab 1.11 senden dieses Feld. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Die explodierte Entität, wenn sie noch in der Welt ist. Gezündetes TNT und Enderkristalle sind dann schon verschwunden. Hosts ab 1.21 senden es. Optional. |
-| `uuid` | `str` | nein | Die UUID der explodierten Entität, verschwunden oder nicht, sofern der Server sie kennt. Hosts ab 1.21 senden es. Optional. |
-| `fire` | `bool` | ja | Ob sie dort Feuer hinterlässt, wo sie Blöcke zerstört. Hosts ab 1.21 senden es. Optional. |
-| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die explodierte Entität, wenn sie noch in der Welt ist. Gezündetes TNT und Enderkristalle sind dann schon verschwunden. Hosts ab 1.37 senden es. Optional. |
+| `uuid` | `str` | nein | Die UUID der explodierten Entität, verschwunden oder nicht, sofern der Server sie kennt. Hosts ab 1.37 senden es. Optional. |
+| `fire` | `bool` | ja | Ob sie dort Feuer hinterlässt, wo sie Blöcke zerstört. Hosts ab 1.37 senden es. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.37 senden es. Optional. |
 
 ## entity_target
 
@@ -561,8 +565,8 @@ Ein Spieler oder eine andere Entität steht kurz vor dem Durchqueren eines Porta
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
 | `to` | [`handle:world`](README.md#handles) | ja | Die Zielwelt der Entität. Änderbar bei einem Netherportal und wenn ein Spieler durch ein Endportal geht. Sonst liefert die Änderung `denied`. Nur ein Spieler kann innerhalb seiner jetzigen Welt versetzt werden, eine andere Entität bleibt, wo sie ist. |
-| `kind` | `str` | nein | Welche Art: `nether`, `end` oder `gateway`. Hosts ab 1.21 senden es. Optional. |
-| `at` | `vec3` | ja | Wohin es führt, bevor dort nach einem Ausgang gesucht wird. Änderbar bei einem Netherportal und wenn ein Spieler durch ein Endportal geht, das dann genau an diese Stelle führt. Hosts ab 1.21 senden es. Optional. |
+| `kind` | `str` | nein | Welche Art: `nether`, `end` oder `gateway`. Hosts ab 1.37 senden es. Optional. |
+| `at` | `vec3` | ja | Wohin es führt, bevor dort nach einem Ausgang gesucht wird. Änderbar bei einem Netherportal und wenn ein Spieler durch ein Endportal geht, das dann genau an diese Stelle führt. Hosts ab 1.37 senden es. Optional. |
 | `search_radius` | `i32` | ja | Wie weit dort nach einem Portal gesucht wird, in Blöcken, höchstens 256. Nur bei einem Netherportal, seit 1.21. Optional. |
 | `creates` | `bool` | ja | Ob ein Portal gebaut wird, wenn dort keines ist. Ohne Portal geht es nirgendwohin. Nur bei einem Netherportal, seit 1.21. Optional. |
 | `creation_radius` | `i32` | ja | Wie weit nach Platz für einen Bau gesucht wird, höchstens 64. Nur bei einem Netherportal, seit 1.21. Optional. |
@@ -580,8 +584,8 @@ Ein Chunk wurde in die Region geladen.
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nein | Der Chunk. |
 | `generated` | `bool` | nein | Ob der Chunk gerade erst generiert wurde. |
-| `x` | `i32` | nein | Sein X, in Chunks. Hosts ab 1.21 senden es. Optional. |
-| `z` | `i32` | nein | Sein Z, in Chunks. Hosts ab 1.21 senden es. Optional. |
+| `x` | `i32` | nein | Sein X, in Chunks. Hosts ab 1.37 senden es. Optional. |
+| `z` | `i32` | nein | Sein Z, in Chunks. Hosts ab 1.37 senden es. Optional. |
 
 ## chunk_unload
 
@@ -595,8 +599,8 @@ Ein Chunk wird gleich entladen.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nein | Der Chunk. |
-| `x` | `i32` | nein | Sein X, in Chunks. Hosts ab 1.21 senden es. Optional. |
-| `z` | `i32` | nein | Sein Z, in Chunks. Hosts ab 1.21 senden es. Optional. |
+| `x` | `i32` | nein | Sein X, in Chunks. Hosts ab 1.37 senden es. Optional. |
+| `z` | `i32` | nein | Sein Z, in Chunks. Hosts ab 1.37 senden es. Optional. |
 
 ## block_physics
 
@@ -658,9 +662,9 @@ Das Wetter der Welt ändert sich.
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `raining` | `bool` | ja | Ob es regnet. |
 | `thundering` | `bool` | ja | Ob es donnert. |
-| `was_raining` | `bool` | nein | Ob es vorher geregnet hat. Hosts ab 1.21 senden es. Optional. |
-| `was_thundering` | `bool` | nein | Ob es vorher gewittert hat. Hosts ab 1.21 senden es. Optional. |
-| `cause` | `i32` | nein | Was es ändert: 0 das Wetter selbst, 1 eine durchschlafene Nacht, 2 ein Plugin und 3 ein Befehl. Hosts ab 1.21 senden es. Optional. |
+| `was_raining` | `bool` | nein | Ob es vorher geregnet hat. Hosts ab 1.37 senden es. Optional. |
+| `was_thundering` | `bool` | nein | Ob es vorher gewittert hat. Hosts ab 1.37 senden es. Optional. |
+| `cause` | `i32` | nein | Was es ändert: 0 das Wetter selbst, 1 eine durchschlafene Nacht, 2 ein Plugin und 3 ein Befehl. Hosts ab 1.37 senden es. Optional. |
 
 ## tick_start
 
@@ -880,6 +884,9 @@ Ein Spieler stirbt gerade. Noch hat es niemand erfahren, und nichts ist gefallen
 | `sound_category` | `str` | ja | Als was das Geräusch abgespielt wird, mit dem Namen aus `/playsound`, etwa `player`. Neu in Calcite 1.37. Optional. |
 | `sound_volume` | `f32` | ja | Seine Lautstärke, 1 ist normal. Neu in Calcite 1.37. Optional. |
 | `sound_pitch` | `f32` | ja | Seine Tonhöhe, 1 ist normal. Neu in Calcite 1.37. Optional. |
+| `by` | [`handle:entity`](README.md#handles) | nein | Wer den tödlichen Schaden verursacht hat, ob Spieler oder nicht, sofern bekannt. Neu in Calcite 1.37. Optional. |
+| `dealt_by` | [`handle:entity`](README.md#handles) | nein | Was ihn zugefügt hat, etwa der Pfeil oder das TNT, sofern bekannt. Dasselbe wie `by`, wenn der Verursacher es selbst war. Neu in Calcite 1.37. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.37 senden es. Optional. |
 
 ## player_swing
 
@@ -1298,6 +1305,7 @@ Ein Spieler erhält gleich Erfahrung aus einer Erfahrungskugel oder beim Abbau m
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `amount` | `i32` | ja | Erfahrungspunkte, mindestens 0. |
 | `reason` | `str` | nein | Herkunft der Erfahrungspunkte, entweder `orb` oder `mining`. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Erfahrungskugel, falls sie aus einer stammen. Neu in Calcite 1.37. Optional. |
 
 ## player_level_change
 
@@ -4439,22 +4447,22 @@ Eine Entität kommt gleich in ihre Welt. Ein Abbruch verhindert das, das Entfern
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nein | Warum die Entität spawnt. |
-| `why` | `str` | nein | Warum sie spawnt, genauer als `reason`: ein Wort wie `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` bei einem Plugin oder `default`, wenn nichts davon zutrifft. Weitere können hinzukommen. Hosts ab 1.21 senden es. Optional. |
-| `kind` | `str` | nein | Ihr Typ, etwa `minecraft:zombie`. Hosts ab 1.21 senden es. Optional. |
-| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. Hosts ab 1.21 senden es. Optional. |
-| `at` | `vec3` | nein | Wo sie erscheint. Hosts ab 1.21 senden es. Optional. |
-| `placer` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sie platziert, bei allem, was aus einem Gegenstand entsteht: ein Gemälde, ein Rahmen, ein Boot, eine Lore, ein Rüstungsständer, ein Enderkristall oder ein Kissen. Hosts ab 1.21 senden es. Optional. |
-| `on` | `block_pos` | nein | Der Block, an dem `placer` sie platziert. Hosts ab 1.21 senden es. Optional. |
-| `face` | [`enum:Face`](types.md#face) | nein | Die Seite dieses Blocks. Hosts ab 1.21 senden es. Optional. |
-| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die `placer` benutzt. Hosts ab 1.21 senden es. Optional. |
-| `stack` | `item` | nein | Der Gegenstand, den `placer` hält. Hosts ab 1.21 senden es. Optional. |
-| `made_of` | [`handle:entity`](README.md#handles) | nein | Die Entität, die sich in sie verwandelt. `why` sagt, wie: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` oder `sheared`. Sie ist noch da und bleibt bei einem Abbruch. Hosts ab 1.21 senden es. Optional. |
-| `dropper` | [`handle:entity`](README.md#handles) | nein | Die Entität, die ihn fallen lässt, bei einem Gegenstand. Hosts ab 1.21 senden es. Optional. |
-| `bolt` | [`handle:entity`](README.md#handles) | nein | Der Blitz, durch den sich `made_of` in sie verwandelt. Hosts ab 1.21 senden es. Optional. |
-| `spawner` | `block_pos` | nein | Der Spawner oder Prüfungsspawner, aus dem sie kommt, sofern das ein Block ist. Hosts ab 1.21 senden es. Optional. |
-| `thrower` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sie wirft, bei allem, was aus einem Gegenstand geworfen wird: ein Schneeball, ein Ei, eine Enderperle, ein Trank, ein Erfahrungsfläschchen, eine Windkugel, ein Dreizack oder eine Feuerwerksrakete. `hand` und `stack` gehören dann diesem Spieler. Hosts ab 1.21 senden es. Optional. |
-| `spends` | `bool` | ja | Ob das Werfen einen Gegenstand aus `stack` verbraucht. Hosts ab 1.21 senden es. Optional. |
-| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
+| `why` | `str` | nein | Warum sie spawnt, genauer als `reason`: ein Wort wie `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` bei einem Plugin oder `default`, wenn nichts davon zutrifft. Weitere können hinzukommen. Hosts ab 1.37 senden es. Optional. |
+| `kind` | `str` | nein | Ihr Typ, etwa `minecraft:zombie`. Hosts ab 1.37 senden es. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. Hosts ab 1.37 senden es. Optional. |
+| `at` | `vec3` | nein | Wo sie erscheint. Hosts ab 1.37 senden es. Optional. |
+| `placer` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sie platziert, bei allem, was aus einem Gegenstand entsteht: ein Gemälde, ein Rahmen, ein Boot, eine Lore, ein Rüstungsständer, ein Enderkristall oder ein Kissen. Hosts ab 1.37 senden es. Optional. |
+| `on` | `block_pos` | nein | Der Block, an dem `placer` sie platziert. Hosts ab 1.37 senden es. Optional. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die Seite dieses Blocks. Hosts ab 1.37 senden es. Optional. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die `placer` benutzt. Hosts ab 1.37 senden es. Optional. |
+| `stack` | `item` | nein | Der Gegenstand, den `placer` hält. Hosts ab 1.37 senden es. Optional. |
+| `made_of` | [`handle:entity`](README.md#handles) | nein | Die Entität, die sich in sie verwandelt. `why` sagt, wie: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` oder `sheared`. Sie ist noch da und bleibt bei einem Abbruch. Hosts ab 1.37 senden es. Optional. |
+| `dropper` | [`handle:entity`](README.md#handles) | nein | Die Entität, die ihn fallen lässt, bei einem Gegenstand. Hosts ab 1.37 senden es. Optional. |
+| `bolt` | [`handle:entity`](README.md#handles) | nein | Der Blitz, durch den sich `made_of` in sie verwandelt. Hosts ab 1.37 senden es. Optional. |
+| `spawner` | `block_pos` | nein | Der Spawner oder Prüfungsspawner, aus dem sie kommt, sofern das ein Block ist. Hosts ab 1.37 senden es. Optional. |
+| `thrower` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sie wirft, bei allem, was aus einem Gegenstand geworfen wird: ein Schneeball, ein Ei, eine Enderperle, ein Trank, ein Erfahrungsfläschchen, eine Windkugel, ein Dreizack oder eine Feuerwerksrakete. `hand` und `stack` gehören dann diesem Spieler. Hosts ab 1.37 senden es. Optional. |
+| `spends` | `bool` | ja | Ob das Werfen einen Gegenstand aus `stack` verbraucht. Hosts ab 1.37 senden es. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.37 senden es. Optional. |
 
 ## entity_left
 
@@ -4468,10 +4476,10 @@ Eine Entität hat ihre Welt verlassen: getötet, entfernt, despawnt, entladen od
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. Sie ist verschwunden. Was sie war, sagt nur noch `body`. |
 | `reason` | `str` | nein | Der Entfernungsgrund aus Vanilla: `killed`, `discarded`, `unloaded_to_chunk` oder `changed_dimension`. |
-| `why` | `str` | nein | Warum sie verschwunden ist, genauer als `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` oder `discard`. Hosts ab 1.21 senden es. Optional. |
-| `body` | `nbt` | nein | Was sie war: ihre gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.21 senden es. Optional. |
-| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sie war. Hosts ab 1.21 senden es. Optional. |
-| `at` | `vec3` | nein | Wo sie war. Hosts ab 1.21 senden es. Optional. |
+| `why` | `str` | nein | Warum sie verschwunden ist, genauer als `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` oder `discard`. Hosts ab 1.37 senden es. Optional. |
+| `body` | `nbt` | nein | Was sie war: ihre gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.37 senden es. Optional. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sie war. Hosts ab 1.37 senden es. Optional. |
+| `at` | `vec3` | nein | Wo sie war. Hosts ab 1.37 senden es. Optional. |
 
 ## mob_target
 

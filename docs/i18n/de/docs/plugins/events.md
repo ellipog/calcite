@@ -233,7 +233,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_teleport"` | Ja | `player`, `from`, `to`*, `to_world`*, `cause`, `gateway`?, `yaw`*?, `pitch`*? |
 | `"player_change_world"` | Nein | `player`, `from`, `to` |
 | `"player_respawn"` | Nein | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
-| `"player_death"` | Ja | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
+| `"player_death"` | Ja | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
 | `"player_chat"` | Ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
 | `"command_preprocess"` | Ja | `player`?, `command`*, `rcon`? |
 | `"block_command"` | Ja | `world`, `pos`?, `minecart`?, `name`, `command`* |
@@ -244,7 +244,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_attack_entity"` | Ja | `player`, `entity`, `aimed`? |
 | `"player_boxes_changed"` | Nein | `player`, `world`, `change` |
 | `"player_advancement_awarded"` | Nein | `player`, `advancement`, `criterion` |
-| `"player_experience_gain"` | Ja | `player`, `amount`*, `reason` |
+| `"player_experience_gain"` | Ja | `player`, `amount`*, `reason`, `entity`? |
 | `"player_level_change"` | Nein | `player`, `old_level`, `new_level` |
 | `"player_use_item"` | Ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `block`?, `face`?, `at`? |
 | `"bucket_use"` | Ja | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
@@ -523,8 +523,8 @@ Schließe das Menü mit `inventory_close_virtual(player, view)`. Verwirf die Ans
 | `"entity_change_block"` | Ja | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | Nein | `entity`, `reason` |
 | `"entity_left"` | Nein | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
-| `"entity_damage"` | Ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`?, `guards`?, `final`*?, `critical`? |
-| `"entity_death"` | Ja | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
+| `"entity_damage"` | Ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`?, `guards`?, `final`*?, `critical`?, `sweep`? |
+| `"entity_death"` | Ja | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
 | `"entity_heal"` | Ja | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | Ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | Nein | `player`, `effect`, `active_again` |

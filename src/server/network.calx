@@ -4876,6 +4876,7 @@ impl CombatCalls for CombatCaller {
             fields.insert(String("knockback"), Tag.Double(push))
             fields.insert(String("guards"), guards.copy())
             if d.critical { fields.insert(String("critical"), Tag.Byte(1i8)) }
+            if d.sweep { fields.insert(String("sweep"), Tag.Byte(1i8)) }
             if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_DAMAGE, fields, attacker) { left = hurt_left(outcome, amount, push) }
         }
         unsafe { _ = turn.into_ptr() }
@@ -4984,7 +4985,7 @@ fn note_direct(fields: mut JavaHashMap<String, Tag>, direct: i32, cause: i32) {
 }
 
 // The events that may name what went as it did what they tell of (CAL-2835).
-const TELLS_PASSED: [u32; 11] = [EVENT_ENTITY_DAMAGE, EVENT_OBJECT_DAMAGE, EVENT_ARMOR_STAND_DEATH, EVENT_ENTITY_KNOCKBACK, EVENT_ENTITY_COMBUST, EVENT_POTION_SPLASH, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS, EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE, EVENT_XP_BOTTLE]
+const TELLS_PASSED: [u32; 13] = [EVENT_ENTITY_DEATH, EVENT_PLAYER_DEATH, EVENT_ENTITY_DAMAGE, EVENT_OBJECT_DAMAGE, EVENT_ARMOR_STAND_DEATH, EVENT_ENTITY_KNOCKBACK, EVENT_ENTITY_COMBUST, EVENT_POTION_SPLASH, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS, EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE, EVENT_XP_BOTTLE]
 
 // Puts those that the event's `fields` name and that went as they did what it tells of among them,
 // `gone`, as `list` kept them: a snowball that hit, a potion that broke, TNT that went off (CAL-2835).
@@ -47198,7 +47199,7 @@ impl Network {
 
     // Kill credit may survive a later environmental killing blow. Report
     // the damage source independently, without guessing a projectile's owner.
-    fn death_fields(self, credit: (i64, i64)?, kind: i32, cause: i32, direct: i32, by_player: (i64, i64)?) -> JavaHashMap<String, Tag> {
+    fn death_fields(self, d: usize, credit: (i64, i64)?, kind: i32, cause: i32, direct: i32, by_player: (i64, i64)?) -> JavaHashMap<String, Tag> {
         var fields = JavaHashMap<String, Tag>()
         if kind >= 0 {
             fields.insert(String("source"), Tag.Long(i64.wrap(entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(kind)).raw)))
@@ -47206,6 +47207,8 @@ impl Network {
         if cause >= 0 and direct >= 0 {
             fields.insert(String("direct"), Tag.Byte(if direct == cause { 1i8 } else { 0i8 }))
         }
+        if let by = self.party_of_death(d, cause) { fields.insert(String("by"), Tag.Long(i64.wrap(by))) }
+        if let with = self.party_of_death(d, direct) { fields.insert(String("dealt_by"), Tag.Long(i64.wrap(with))) }
         if let who = by_player {
             if let slot = self.connected_slot_of_uuid_anywhere(who) {
                 if let connection = self.connections[slot] {
@@ -47230,6 +47233,20 @@ impl Network {
         return fields
     }
 
+    // The handle of the entity `id`, which had a part in a death in the level `d`: a player's own, or that of what's
+    // there still or went as it did it.
+    fn party_of_death(self, d: usize, id: i32) -> u64? {
+        if id < 0 { return none }
+        if let slot = self.slot_of_entity(id) {
+            let bx = self.connections[slot] else return none
+            let c = bx.value else return none
+            return if c.player.plugin_entity == 0 { none } else { some(c.player.plugin_entity) }
+        }
+        if d >= self.entities.len() { return none }
+        let held = self.entities[d] else return none
+        let es = held.value else return none
+        return if es.list.place(id) != none or es.list.passed.contains(id) { some(mob_handle(id)) } else { none }
+    }
     fn player_death_credit(self, con: Connection) -> (i64, i64)? {
         if let who = con.player.hurt_by_player {
             return if self.player_entity(con, who) != none { some(who) } else { none }
@@ -47245,7 +47262,7 @@ impl Network {
 
     fn entity_death_event(mut self, d: usize, sight: MobSight, credit: (i64, i64)?, stacks: List<Tag>, reward: i32, star: bool, kind: i32, cause: i32, direct: i32, by_player: (i64, i64)?, cry: EntitySound?) -> EventOutcome {
         let entity = mob_snapshot(sight, entry_handle(REGISTRY_ENTITY_TYPE, sight.kind).raw)
-        var fields = self.death_fields(credit, kind, cause, direct, by_player)
+        var fields = self.death_fields(d, credit, kind, cause, direct, by_player)
         fields.insert(String("entity"), Tag.Long(i64.wrap(entity.entity)))
         var drops = stacks.copy()
         if star { drops.push(item_stack(String("minecraft:nether_star"))) }
@@ -47785,8 +47802,9 @@ impl Network {
         self.lend_players()
         var outcome = EventOutcome()
         let conn_snaps = Shared(self.all_conn_snapshots())
-        var fields = self.death_fields(self.player_death_credit(con), source.kind, source.cause, source.direct, source.player)
+        var fields = self.death_fields(con.player.dim, self.player_death_credit(con), source.kind, source.cause, source.direct, source.player)
         for (key, value) in more { fields.insert(key.copy(), value.copy()) }
+        self.note_gone_in(mut fields, con.player.dim)
         // Who killed themselves has their weapon among what falls.
         let by_self = if let who = fields.find("killer") { who.java_equals(Tag.Long(i64.wrap(plugin_player(con)))) } else { false }
         if self.dying != none and by_self { _ = fields.remove("weapon") }
@@ -55567,6 +55585,29 @@ impl Network {
             "show_event" => {
                 if let other = self.shown_id(slot, con, m) {
                     self.send(mut con, ClientboundEntityEvent { entity_id: other, event: i8.wrap(int_or(m, "event", 0)) }, State.Play)
+                }
+            },
+            // A sound that goes along with the entity (CAL-2839).
+            "show_sound" => {
+                let name = text_field(m, "sound") ?? String()
+                if let other = self.shown_id(slot, con, m) {
+                    let id = self.sound_id(name)
+                    let holder = if id < 0 { SoundHolder { id: 0, name: name.copy() } } else { SoundHolder { id: id + 1 } }
+                    let (volume, pitch) = (float_field(m, "volume", 1.0f32), float_field(m, "pitch", 1.0f32))
+                    var seed = 0i64
+                    if m.contains("seed") {
+                        seed = m["seed"].number_long() ?? 0
+                    } else {
+                        let d = con.player.dim
+                        var random = self.levels[d].lend_level_random()
+                        seed = random.next_long()
+                        self.levels[d].give_back_level_random(random)
+                    }
+                    if let ok(_) = Identifier.parse(name) {
+                        if volume.is_finite() and pitch.is_finite() {
+                            self.send(mut con, ClientboundSoundEntity { sound: holder, source: int_or(m, "category", 0).max(0).min(10), entity: other, volume: volume.max(0.0f32), pitch: pitch, seed: seed }, State.Play)
+                        }
+                    }
                 }
             },
             "show_hurt" => {
@@ -71370,6 +71411,18 @@ impl Network {
         return self.world.dims[d].id.namespace == "minecraft" and self.world.dims[d].id.path == String(path)
     }
 
+    // What the dimension at `d` is to `CHANGED_DIMENSION`: itself. On Paper any nether counts as the Nether, and so
+    // with the other two, by the dimension's type (CAL-2839).
+    fn criterion_dimension(self, d: usize) -> String {
+        let itself = self.world.dims[d].id.to_string()
+        if not self.follows_paper() { return itself }
+        for name in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] {
+            if itself == name { return itself }
+            if self.world.dims.any(|dim| dim.id.to_string() == name and dim.type_id == self.world.dims[d].type_id) { return String(name) }
+        }
+        return itself
+    }
+
     // `triggerDimensionChangeTriggers` of the player, come from the dimension at `from` (D577):
     // each criterion of `CHANGED_DIMENSION` listening whose `from` and `to` are where they came
     // from and are, where they're given, and whose player's condition holds, awarded; then, from
@@ -71378,8 +71431,8 @@ impl Network {
     // then, out of the Nether, where they went in's forgotten.
     fn dimension_changed(mut self, con: mut Connection, from: usize) {
         let to = con.player.dim
-        let came = self.world.dims[from].id.to_string()
-        let now = self.world.dims[to].id.to_string()
+        let came = self.criterion_dimension(from)
+        let now = self.criterion_dimension(to)
         self.dimension_criteria(mut con, came, now)
         if self.dim_is(from, "the_nether") and self.dim_is(to, "overworld") {
             if let (sx, sy, sz) = con.player.entered_nether {
@@ -95777,7 +95830,27 @@ impl Network {
                 }
             }
         }
-        if let (most, least) = uuid { fields.insert(String("uuid"), Tag.Str(Uuid.new(most, least).to_string())) }
+        if let (most, least) = uuid {
+            fields.insert(String("uuid"), Tag.Str(Uuid.new(most, least).to_string()))
+            if not fields.contains("entity") {
+                // What it was as it went off.
+                if let box = self.entities[d] {
+                    if let es = box.value {
+                        let theirs = Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)])
+                        for (id, saved) in es.list.passed {
+                            let Tag.Compound(m) = saved else continue
+                            if not m.contains("UUID") or m["UUID"] != theirs { continue }
+                            var one = JavaHashMap<String, Tag>()
+                            one.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+                            one.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+                            one.insert(String("body"), saved.copy())
+                            fields.insert(String("gone"), Tag.List([Tag.Compound(one)]))
+                            break
+                        }
+                    }
+                }
+            }
+        }
         return fields
     }
 
@@ -98029,14 +98102,17 @@ impl Network {
             return
         }
         if self.plugins_listen(EVENT_MOB_TOTEM) { self.stays_dead(d, id) }
-        if not late { self.emit_death_items(d, (x, y, z), stacks, star, outcome) }
         if outcome.changed("xp") {
             if let Tag.Int(xp) = outcome.field("xp") ?? Tag.End { reward = xp }
         }
+        // On Paper the items come into the world only once everything else of the death is done.
+        let orbs_first = self.follows_paper()
+        if not late and not orbs_first { self.emit_death_items(d, (x, y, z), stacks, star, outcome) }
         for value in orb_values(reward) {
             let pick = self.levels[d].next_int_below(40)
             self.levels[d].add_orb(x, y, z, value, pick)
         }
+        if not late and orbs_first { self.emit_death_items(d, (x, y, z), stacks, star, outcome) }
         // Then `createWitherRose` of its kill credit, `getKillCredit`: the player who hurt it
         // lately, else what last hurt it, where that's a wither in any loaded dimension (CAL-578, CAL-1457).
         if death.killed_by == none {
@@ -121305,7 +121381,7 @@ impl Network {
         self.broadcast_menu(mut con)
         let left = self.repair_with_xp(mut con, value, id)
         if left > 0 {
-            self.gain_experience(mut con, left, "orb")
+            self.gain_experience(mut con, left, "orb", some(id))
         }
         self.send_level_events_with(d, mut con)
         var after = self.take_entities(d)
@@ -121445,13 +121521,14 @@ impl Network {
 
     // `points` the player earned, `reason` how, first offered to the plugins'
     // `player_experience_gain`. What a command, an advancement or a plugin gives isn't offered.
-    fn gain_experience(mut self, con: mut Connection, points: i32, reason: str) {
+    fn gain_experience(mut self, con: mut Connection, points: i32, reason: str, orb: i32? = none) {
         var gained = points
         if self.dry == none and self.plugins_listen(EVENT_PLAYER_EXPERIENCE_GAIN) and self.lend_player(con) {
             var fields = JavaHashMap<String, Tag>()
             fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
             fields.insert(String("amount"), Tag.Int(points))
             fields.insert(String("reason"), Tag.Str(String(reason)))
+            if let id = orb { fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id)))) }
             let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_EXPERIENCE_GAIN, fields)
             self.take_lent(mut con, true)
             if outcome.cancelled { return }
@@ -138930,7 +139007,9 @@ impl Network {
                 return
             }
             self.armor_pending = armor
-            let hurt = self.hurt_player_by(mut victim, lf, s.source, amount, blame)
+            var beside = s.source
+            beside.sweep = true
+            let hurt = self.hurt_player_by(mut victim, lf, beside, amount, blame)
             self.armor_pending = none
             self.living_facts = some(lf)
             if hurt {
@@ -143001,6 +143080,8 @@ impl Network {
         let held = weapon_of(con)
         let turn = con.player.y_rot * 0.017453292f32
         let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
+        var swept = s.source
+        swept.sweep = true
         var es = self.take_entities(d)
         if es.list.is_stand(id) {
             var a = es.list.lend_stand(id) ?? panic("an armor stand swept went missing")
@@ -143056,7 +143137,7 @@ impl Network {
         }
         amount = amount * s.strength
         var missing = List<String>()
-        let (es_back, m_back, h) = self.hurt_mob(mut con, d, es, m, s.source, amount, none, mut missing)
+        let (es_back, m_back, h) = self.hurt_mob(mut con, d, es, m, swept, amount, none, mut missing)
         es = es_back
         m = m_back
         // Reinforcements a zombie called on a sweep hit, inside `Zombie.hurtServer` (CAL-1419).
@@ -143425,9 +143506,12 @@ impl Network {
         }
         let earns_xp = not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed and not self.live_acting
         let listens = self.plugins_listen(EVENT_ENTITY_DEATH)
+        // On Paper the items come into the world only once everything else of the death is done.
+        let orbs_first = self.follows_paper()
+        var said = EventOutcome()
         if not listens {
             if let s = cry { self.play_cry(d, s, -1) }
-            if not late { self.emit_death_items(d, (x, y, z), stacks, star, EventOutcome()) }
+            if not late and not orbs_first { self.emit_death_items(d, (x, y, z), stacks, star, said) }
         }
         var reward = 0
         if earns_xp {
@@ -143447,15 +143531,17 @@ impl Network {
                     return (in_raid, true, es)
                 }
             }
-            if not late { self.emit_death_items(d, (x, y, z), stacks, star, outcome) }
+            if not late and not orbs_first { self.emit_death_items(d, (x, y, z), stacks, star, outcome) }
             if outcome.changed("xp") {
                 if let Tag.Int(xp) = outcome.field("xp") ?? Tag.End { reward = xp }
             }
+            said = outcome
         }
         for value in orb_values(reward) {
             let pick = self.levels[d].next_int_below(40)
             self.levels[d].add_orb(x, y, z, value, pick)
         }
+        if not late and orbs_first { self.emit_death_items(d, (x, y, z), stacks, star, said) }
         mob.stay_dead()
         mob.lie_dying()
         // `AbstractVillager.die`: `stopTrading()` immediately on death (CAL-1440).
@@ -170839,6 +170925,16 @@ impl Network {
         return some(((outcome.field("allowed") ?? Tag.Byte(0)) != Tag.Byte(0), logged and (outcome.field("logged") ?? Tag.Byte(1)) != Tag.Byte(0)))
     }
 
+    // Where in their world a plugin has the player `con` go once what they did is over, and which plugin, taken from what
+    // waits, on a server that does as Paper.
+    fn sent_elsewhere(mut self, con: Connection) -> (usize, PluginLocation)? {
+        if not self.follows_paper() { return none }
+        let raw = plugin_player(con)
+        let world = self.plugin_world_handle(con.player.dim)
+        let d = mut self.driver.value else return none
+        return d.host.take_trip(raw, world)
+    }
+
     // Apply listener writes to the final player, so a plugin teleport isn't overwritten
     // by the walk or its correction.
     fn finish_walk(mut self, con: mut Connection) {
@@ -170982,6 +171078,23 @@ impl Network {
             let leap = if may_leap and jumped { some((y_rot, x_rot)) } else { none }
             if let by = self.cancel_walk(mut con, was, (tx, ty, tz), turn, crossed, leap) {
                 let (ry, rx) = if by == EVENT_PLAYER_MOVE or by == EVENT_PLAYER_JUMP { faced } else { (y_rot, x_rot) }
+                // On Paper a walk that ends elsewhere, as a handler has it, is one teleport there (CAL-2839).
+                if let (owner, to) = self.sent_elsewhere(con) {
+                    let teleport = con.player.teleport_id
+                    con.player.x = sx
+                    con.player.y = sy
+                    con.player.z = sz
+                    con.player.y_rot = wrap_degrees(ry)
+                    con.player.x_rot = wrap_degrees(rx)
+                    self.finish_walk(mut con)
+                    let raw = plugin_player(con)
+                    let lent = self.lend_player(con)
+                    let whose = self.plugin_named(owner)
+                    self.plugin_teleport(raw, to, plugin: whose)
+                    self.take_lent(mut con, lent)
+                    if con.player.teleport_id == teleport and not con.closing and not con.gone and not con.player.removed { self.reject_move(mut con, (sx, sy, sz), ry, rx, ground) }
+                    return true
+                }
                 self.reject_move(mut con, (sx, sy, sz), ry, rx, ground)
                 self.finish_walk(mut con)
                 return true
@@ -175983,6 +176096,7 @@ impl Network {
         fields.insert(String("knockback"), Tag.Double(push))
         fields.insert(String("guards"), Tag.Compound(guards))
         if source.critical { fields.insert(String("critical"), Tag.Byte(1i8)) }
+        if source.sweep { fields.insert(String("sweep"), Tag.Byte(1i8)) }
         let queued = self.levels[con.player.dim].queue.len()
         let outcome = self.slot_event_apart(con.conn.slot(), EVENT_ENTITY_DAMAGE, fields, striker)
         self.take_lent(mut con, true)

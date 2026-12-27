@@ -15,7 +15,7 @@ Field types map to NBT tags: integers, floats and bools to their tags (a bool as
 
 ## status_ping
 
-A client pinged the server list. Changing the fields changes the reply, and since 1.21 cancelling closes the connection without one.
+A client pinged the server list. Changing the fields changes the reply, and since 1.37 cancelling closes the connection without one.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -428,11 +428,12 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
-| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.37 on send it. Optional. |
 | `guards` | `nbt` | no | What protects it, each a double and left out where it does nothing. Still to be taken off `amount`, in this order: `shield`, the part a raised shield takes, `armor` and `toughness`, its points, `resistance` and `enchantments`, the part each takes, and `absorption`, its points. In `amount` already: `last`, what the last hit covers, `cold`, how much more cold hurts it, and `hat`, the part its helmet takes. Added in Calcite 1.37. Optional. |
 | `final` | `f32` | yes | Never sent. Set it to have exactly that much taken, whatever protects it, though absorption still takes its part first. Finite and at least 0. Added in Calcite 1.37. Optional. |
 | `critical` | `bool` | no | Whether it's a player's critical hit. Added in Calcite 1.37. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `attacker`, such as the arrow. Hosts from 1.21 on send it. Optional. |
+| `sweep` | `bool` | no | Whether a player's sweep attack reaches it beside the one they hit. Added in Calcite 1.37. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `attacker`, such as the arrow. Hosts from 1.37 on send it. Optional. |
 
 ## entity_death
 
@@ -457,6 +458,9 @@ A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drop
 | `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `hostile`. Added in Calcite 1.37. Optional. |
 | `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.37. Optional. |
 | `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.37. Optional. |
+| `by` | [`handle:entity`](README.md#handles) | no | Whoever caused the lethal damage, a player or not, if known. Added in Calcite 1.37. Optional. |
+| `dealt_by` | [`handle:entity`](README.md#handles) | no | What dealt it, such as the arrow or the TNT, if known. The same as `by` where they did so themselves. Added in Calcite 1.37. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Added in Calcite 1.37. Optional. |
 
 ## entity_heal
 
@@ -530,10 +534,10 @@ An explosion is about to break blocks and hurt entities. Cancelling stops all of
 | `cause` | `i32` | no | What kind of explosion it is, as `world_guards_set` numbers causes: 4 for TNT, 5 for a creeper, 6 for a fireball, 7 for the wither and 8 for any other. Hosts from 1.11 on send it. Optional. |
 | `source` | `str` | no | The type of the entity that exploded, such as `minecraft:tnt`, or empty for none, as with a bed. Hosts from 1.11 on send it. Optional. |
 | `actor` | `nbt` | no | Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Hosts from 1.11 on send it. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | no | The entity that exploded, where it's still in the world. Primed TNT and end crystals are gone by then. Hosts from 1.21 on send it. Optional. |
-| `uuid` | `str` | no | The UUID of the entity that exploded, gone or not, where the server knows it. Hosts from 1.21 on send it. Optional. |
-| `fire` | `bool` | yes | Whether it leaves fire where it breaks blocks. Hosts from 1.21 on send it. Optional. |
-| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity that exploded, where it's still in the world. Primed TNT and end crystals are gone by then. Hosts from 1.37 on send it. Optional. |
+| `uuid` | `str` | no | The UUID of the entity that exploded, gone or not, where the server knows it. Hosts from 1.37 on send it. Optional. |
+| `fire` | `bool` | yes | Whether it leaves fire where it breaks blocks. Hosts from 1.37 on send it. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.37 on send it. Optional. |
 
 ## entity_target
 
@@ -561,8 +565,8 @@ A player or another entity is about to go through a portal, before the way out i
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
 | `to` | [`handle:world`](README.md#handles) | yes | The world it goes to. It can be changed for a Nether portal, and where a player goes through an end portal. Elsewhere the change gives `denied`. Only a player can be led within the world they're in: another entity stays where it is. |
-| `kind` | `str` | no | Which kind: `nether`, `end` or `gateway`. Hosts from 1.21 on send it. Optional. |
-| `at` | `vec3` | yes | Where it takes them, before a way out is looked for there. It can be changed for a Nether portal, and where a player goes through an end portal, which then takes them to that very place. Hosts from 1.21 on send it. Optional. |
+| `kind` | `str` | no | Which kind: `nether`, `end` or `gateway`. Hosts from 1.37 on send it. Optional. |
+| `at` | `vec3` | yes | Where it takes them, before a way out is looked for there. It can be changed for a Nether portal, and where a player goes through an end portal, which then takes them to that very place. Hosts from 1.37 on send it. Optional. |
 | `search_radius` | `i32` | yes | How far it looks for a portal there, in blocks, 256 at most. Only for a Nether portal, since 1.21. Optional. |
 | `creates` | `bool` | yes | Whether a portal is built where there's none. Without one they go nowhere. Only for a Nether portal, since 1.21. Optional. |
 | `creation_radius` | `i32` | yes | How far it looks for room to build one, 64 at most. Only for a Nether portal, since 1.21. Optional. |
@@ -580,8 +584,8 @@ A chunk loaded into the region.
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `chunk` | [`handle:chunk`](README.md#handles) | no | The chunk. |
 | `generated` | `bool` | no | Whether it was generated just now. |
-| `x` | `i32` | no | Its X, in chunks. Hosts from 1.21 on send it. Optional. |
-| `z` | `i32` | no | Its Z, in chunks. Hosts from 1.21 on send it. Optional. |
+| `x` | `i32` | no | Its X, in chunks. Hosts from 1.37 on send it. Optional. |
+| `z` | `i32` | no | Its Z, in chunks. Hosts from 1.37 on send it. Optional. |
 
 ## chunk_unload
 
@@ -595,8 +599,8 @@ A chunk is about to unload.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `chunk` | [`handle:chunk`](README.md#handles) | no | The chunk. |
-| `x` | `i32` | no | Its X, in chunks. Hosts from 1.21 on send it. Optional. |
-| `z` | `i32` | no | Its Z, in chunks. Hosts from 1.21 on send it. Optional. |
+| `x` | `i32` | no | Its X, in chunks. Hosts from 1.37 on send it. Optional. |
+| `z` | `i32` | no | Its Z, in chunks. Hosts from 1.37 on send it. Optional. |
 
 ## block_physics
 
@@ -658,9 +662,9 @@ A world's weather is changing.
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `raining` | `bool` | yes | Whether it rains. |
 | `thundering` | `bool` | yes | Whether it thunders. |
-| `was_raining` | `bool` | no | Whether it rained before. Hosts from 1.21 on send it. Optional. |
-| `was_thundering` | `bool` | no | Whether it thundered before. Hosts from 1.21 on send it. Optional. |
-| `cause` | `i32` | no | What changes it: 0 for the weather itself, 1 for a night slept through, 2 for a plugin and 3 for a command. Hosts from 1.21 on send it. Optional. |
+| `was_raining` | `bool` | no | Whether it rained before. Hosts from 1.37 on send it. Optional. |
+| `was_thundering` | `bool` | no | Whether it thundered before. Hosts from 1.37 on send it. Optional. |
+| `cause` | `i32` | no | What changes it: 0 for the weather itself, 1 for a night slept through, 2 for a plugin and 3 for a command. Hosts from 1.37 on send it. Optional. |
 
 ## tick_start
 
@@ -880,6 +884,9 @@ A player is dying, before anybody's told and before anything drops. Cancelling k
 | `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `player`. Added in Calcite 1.37. Optional. |
 | `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.37. Optional. |
 | `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.37. Optional. |
+| `by` | [`handle:entity`](README.md#handles) | no | Whoever caused the lethal damage, a player or not, if known. Added in Calcite 1.37. Optional. |
+| `dealt_by` | [`handle:entity`](README.md#handles) | no | What dealt it, such as the arrow or the TNT, if known. The same as `by` where they did so themselves. Added in Calcite 1.37. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Added in Calcite 1.37. Optional. |
 
 ## player_swing
 
@@ -1298,6 +1305,7 @@ A player is about to gain experience from an orb or from a harvest collected wit
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `amount` | `i32` | yes | Experience points, at least 0. |
 | `reason` | `str` | no | Where they come from: `orb` or `mining`. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The orb, where they come from one. Added in Calcite 1.37. Optional. |
 
 ## player_level_change
 
@@ -4439,22 +4447,22 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
-| `why` | `str` | no | Why it spawns, in more detail than `reason`: a word such as `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for a plugin's, or `default` for none of them. More may come. Hosts from 1.21 on send it. Optional. |
-| `kind` | `str` | no | Its type, such as `minecraft:zombie`. Hosts from 1.21 on send it. Optional. |
-| `world` | [`handle:world`](README.md#handles) | no | Its world. Hosts from 1.21 on send it. Optional. |
-| `at` | `vec3` | no | Where it comes. Hosts from 1.21 on send it. Optional. |
-| `placer` | [`handle:player`](README.md#handles) | no | The player who puts it down, for what's put down from an item: a painting, a frame, a boat, a minecart, an armor stand, an end crystal or a cushion. Hosts from 1.21 on send it. Optional. |
-| `on` | `block_pos` | no | The block `placer` puts it down at. Hosts from 1.21 on send it. Optional. |
-| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Hosts from 1.21 on send it. Optional. |
-| `hand` | [`enum:Hand`](types.md#hand) | no | The hand `placer` uses. Hosts from 1.21 on send it. Optional. |
-| `stack` | `item` | no | The item `placer` holds. Hosts from 1.21 on send it. Optional. |
-| `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.21 on send it. Optional. |
-| `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.21 on send it. Optional. |
-| `bolt` | [`handle:entity`](README.md#handles) | no | The lightning that makes `made_of` turn into it. Hosts from 1.21 on send it. Optional. |
-| `spawner` | `block_pos` | no | The spawner or trial spawner it comes from, where that's a block. Hosts from 1.21 on send it. Optional. |
-| `thrower` | [`handle:player`](README.md#handles) | no | The player who throws it, for what's thrown from an item: a snowball, an egg, an ender pearl, a potion, a bottle o' enchanting, a wind charge, a trident or a firework rocket. `hand` and `stack` are theirs then. Hosts from 1.21 on send it. Optional. |
-| `spends` | `bool` | yes | Whether throwing it uses up one of `stack`. Hosts from 1.21 on send it. Optional. |
-| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
+| `why` | `str` | no | Why it spawns, in more detail than `reason`: a word such as `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for a plugin's, or `default` for none of them. More may come. Hosts from 1.37 on send it. Optional. |
+| `kind` | `str` | no | Its type, such as `minecraft:zombie`. Hosts from 1.37 on send it. Optional. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. Hosts from 1.37 on send it. Optional. |
+| `at` | `vec3` | no | Where it comes. Hosts from 1.37 on send it. Optional. |
+| `placer` | [`handle:player`](README.md#handles) | no | The player who puts it down, for what's put down from an item: a painting, a frame, a boat, a minecart, an armor stand, an end crystal or a cushion. Hosts from 1.37 on send it. Optional. |
+| `on` | `block_pos` | no | The block `placer` puts it down at. Hosts from 1.37 on send it. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Hosts from 1.37 on send it. Optional. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand `placer` uses. Hosts from 1.37 on send it. Optional. |
+| `stack` | `item` | no | The item `placer` holds. Hosts from 1.37 on send it. Optional. |
+| `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.37 on send it. Optional. |
+| `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.37 on send it. Optional. |
+| `bolt` | [`handle:entity`](README.md#handles) | no | The lightning that makes `made_of` turn into it. Hosts from 1.37 on send it. Optional. |
+| `spawner` | `block_pos` | no | The spawner or trial spawner it comes from, where that's a block. Hosts from 1.37 on send it. Optional. |
+| `thrower` | [`handle:player`](README.md#handles) | no | The player who throws it, for what's thrown from an item: a snowball, an egg, an ender pearl, a potion, a bottle o' enchanting, a wind charge, a trident or a firework rocket. `hand` and `stack` are theirs then. Hosts from 1.37 on send it. Optional. |
+| `spends` | `bool` | yes | Whether throwing it uses up one of `stack`. Hosts from 1.37 on send it. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.37 on send it. Optional. |
 
 ## entity_left
 
@@ -4468,10 +4476,10 @@ An entity went out of its world: killed, discarded, despawned, unloaded or off t
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. It's gone, so only `body` says what it was. |
 | `reason` | `str` | no | Vanilla's removal reason: `killed`, `discarded`, `unloaded_to_chunk` or `changed_dimension`. |
-| `why` | `str` | no | Why it went, in more detail than `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` or `discard`. Hosts from 1.21 on send it. Optional. |
-| `body` | `nbt` | no | What it was: its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
-| `world` | [`handle:world`](README.md#handles) | no | The world it was in. Hosts from 1.21 on send it. Optional. |
-| `at` | `vec3` | no | Where it was. Hosts from 1.21 on send it. Optional. |
+| `why` | `str` | no | Why it went, in more detail than `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` or `discard`. Hosts from 1.37 on send it. Optional. |
+| `body` | `nbt` | no | What it was: its saved data with `id` and `UUID`. Hosts from 1.37 on send it. Optional. |
+| `world` | [`handle:world`](README.md#handles) | no | The world it was in. Hosts from 1.37 on send it. Optional. |
+| `at` | `vec3` | no | Where it was. Hosts from 1.37 on send it. Optional. |
 
 ## mob_target
 
