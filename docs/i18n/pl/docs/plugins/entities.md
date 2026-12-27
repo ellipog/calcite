@@ -189,6 +189,8 @@ Każdy ma `priority` od 0 do 1000 (najniższy idzie pierwszy) oraz te klucze:
 
 `target` to `minecraft:player` lub jeden z mobów z vanilla i nigdy nie obejmuje własnego typu moba. Prędkości mnożą jego szybkość ruchu, najwyżej przez 3. Cele działają bez wywoływania wtyczki, a `goal_add`, `goal_remove` i `goal_move` działają obok nich, z nazwami podanymi tutaj. `goals` jest dostępne od API 1.37.
 
+Ograniczenia: `distance` wynosi od 1 do 64, `interval` od 0 do 1200 ticków, a `chance` od 0 do 1. Typ może mieć najwyżej 32 cele. Typ, który przekracza któreś z nich, nie zostanie zarejestrowany: `bad_argument`.
+
 ### Jaja przywołujące i spawnery {#spawn-eggs-and-spawners}
 
 Od Calcite 1.2 jaja przywołujące, spawnery i spawnery prób przyjmują ID typów twojej wtyczki z ustawioną flagą `summonable` tak samo jak ID typów z vanilli. Pozostałe typy się nie pojawiają.

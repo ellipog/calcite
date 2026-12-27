@@ -189,6 +189,8 @@ Jedes hat eine `priority` von 0 bis 1.000, wobei die niedrigste zuerst kommt, un
 
 `target` ist `minecraft:player` oder einer der Vanilla-Mobs und schließt nie den eigenen Typ ein. Die Tempowerte werden mit seinem Bewegungstempo multipliziert und betragen höchstens 3. Die KI-Ziele laufen ohne Aufruf deines Plugins, und `goal_add`, `goal_remove` und `goal_move` wirken zusätzlich, mit den Namen von hier. `goals` ist ab API 1.37 verfügbar.
 
+Die Grenzen: `distance` liegt bei 1 bis 64, `interval` bei 0 bis 1.200 Ticks und `chance` bei 0 bis 1, und ein Typ führt höchstens 32 KI-Ziele auf. Überschreitet ein Typ eine davon, wird er nicht registriert: `bad_argument`.
+
 ### Spawn-Eier und Spawner {#spawn-eggs-and-spawners}
 
 Spawn-Eier, Spawner und Prüfungsspawner nehmen ab Calcite 1.2 die ID eines Typs deines Plugins wie die eines Vanilla-Typs an, wenn für ihn `summonable` gesetzt ist. Andere Typen erscheinen nicht.

@@ -189,6 +189,8 @@ Cada una lleva una `priority` de 0 a 1000, la más baja primero, y estas claves:
 
 `target` es `minecraft:player` o una de las criaturas de vanilla, y nunca incluye el propio tipo. Las velocidades multiplican su velocidad de movimiento, por 3 como máximo. Las metas funcionan sin llamar a tu plugin, y `goal_add`, `goal_remove` y `goal_move` actúan junto a ellas, con los nombres de aquí. `goals` llegó con la API 1.37.
 
+Los límites: `distance` va de 1 a 64, `interval` de 0 a 1200 ticks y `chance` de 0 a 1, y un tipo lista 32 metas como máximo. Un tipo que se pasa de alguno no se registra: `bad_argument`.
+
 ### Huevos generadores y generadores {#spawn-eggs-and-spawners}
 
 Los huevos generadores, los generadores y los generadores de desafíos aceptan el ID de los tipos `summonable` de tu plugin igual que el de uno de vanilla, desde Calcite 1.2. Uno que no es `summonable` no aparece.

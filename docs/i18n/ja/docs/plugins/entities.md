@@ -189,6 +189,8 @@ pub struct Bull {
 
 `target` は `minecraft:player` かバニラのモブで、自分と同じ種類は対象になりません。速さは移動速度に掛ける倍率で、最大 3 です。これらのゴールはプラグインを呼び出さずに動きます。`goal_add`、`goal_remove`、`goal_move` も、ここにある名前で併用できます。`goals` は API 1.37 で追加されました。
 
+制限：`distance` は 1 から 64、`interval` は 0 から 1,200 ティック、`chance` は 0 から 1 で、1 つのタイプに指定できるゴールは最大 32 個です。どれかを超えたタイプは登録されず、`bad_argument` になります。
+
 ### スポーンエッグとスポナー {#spawn-eggs-and-spawners}
 
 Calcite 1.2 以降、スポーンエッグ、スポナー、トライアルスポナーは、プラグインの `summonable` なタイプの ID をバニラのタイプと同じように受け取ります。`summonable` でないタイプは現れません。
