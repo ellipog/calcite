@@ -386,6 +386,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - Ein geöffnetes Menü zeigt den neuen Stapel noch im selben Tick. Hat ein Spieler den Stapel vorher genommen, behält er ihn. Die Bearbeitung stößt dann auf einen Konflikt, sodass nichts verdoppelt wird.
 - Die Rückgängig-Zeilen einer solchen Bearbeitung liest du und merkst sie vor wie alle anderen.
 
+Um die Änderungen vor dem Rückgängigmachen zu prüfen, ruf für jede Zeile aus `rows_in` die Methode `row.slots()` auf. Jeder `SlotEdit` enthält den Slot, den wiederherzustellenden Stapel und den erwarteten Inhalt. Slot `-1` enthält die übrigen Daten der Blockentität. Ein leerer `stack` leert den Slot. Bei `expect` lässt `none` jeden Inhalt zu, während `some([])` einen leeren Slot voraussetzt. Zeilen anderer Art liefern eine leere Liste.
+
 `/guard_chests` startet die Protokollierung und `/give_back` macht rückgängig, was seither bewegt wurde. Ein mehrfach geänderter Slot wird nur einmal gesetzt, da Teile einer großen Bearbeitung parallel laufen:
 
 ```calx
