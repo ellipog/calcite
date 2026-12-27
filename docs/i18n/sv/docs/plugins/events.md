@@ -361,7 +361,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"item_pickup_committed"` | nej | `player`, `record` |
 | `"world_restore_result"` | nej | `request`, `world`, `record` |
 | `"item_consumed"` | ja | `player`, `item`*, `hand`?, `replacement`*? |
-| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`? |
+| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`?, `info`? |
 | `"recipe_book_place"` | ja | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | nej | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | ja | `player`, `pos`?, `inventory`, `info`?, `title`*? |

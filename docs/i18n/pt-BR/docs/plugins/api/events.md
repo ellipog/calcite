@@ -337,6 +337,7 @@ Um jogador clicou em um contêiner aberto ou no próprio inventário, inclusive 
 | `gives` | `bool` | não | Se o jogador pode pegar o que está no espaço. Opcional. |
 | `most` | `i32` | não | Quantos do que o clique poria ali cabem no espaço. Opcional. |
 | `clicked` | `item` | não | O que estava no espaço no momento do clique, omitido se estava vazio. Um manipulador anterior pode ter posto outra coisa ali desde então. Adicionado no Calcite 1.37. Opcional. |
+| `info` | `nbt` | não | O que `menu_info` dizia do menu no momento do clique. Um manipulador anterior pode tê-lo fechado desde então. Adicionado no Calcite 1.37. Opcional. |
 
 ## container_open
 

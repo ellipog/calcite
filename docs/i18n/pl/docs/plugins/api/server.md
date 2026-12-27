@@ -100,7 +100,7 @@ Wynik: `str`. Nazwa wersji.
 
 ## random_u64
 
-Kolejna wartość z własnego strumienia liczb losowych wtyczki w tym regionie, w instancji globalnej lub na tym etapie generowania chunka. Ziarno strumienia jest wyznaczane deterministycznie (D44).
+Kolejna wartość z własnego strumienia liczb losowych wtyczki w tym regionie, w instancji globalnej lub na tym etapie generowania chunka. Ziarno strumienia jest wyznaczane deterministycznie (D44). Dla wtyczki z `follows = "paper"` pochodzi ona zamiast tego z tajnej wartości systemu, której nikt nie może odgadnąć.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

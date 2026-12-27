@@ -337,6 +337,7 @@ En spiller klikket i en åpen beholder eller i inventaret sitt. Dette omfatter o
 | `gives` | `bool` | nei | Om spilleren kan ta det som ligger i plassen. Valgfritt. |
 | `most` | `i32` | nei | Hvor mange av det klikket ville lagt der, plassen har rom til. Valgfritt. |
 | `clicked` | `item` | nei | Det som lå i plassen ved klikket. Utelates hvis den var tom. En håndterer som kjørte tidligere, kan ha lagt noe annet der siden. Lagt til i Calcite 1.37. Valgfritt. |
+| `info` | `nbt` | nei | Det `menu_info` sa om menyen ved klikket. En håndterer som kjørte tidligere, kan ha lukket den siden. Lagt til i Calcite 1.37. Valgfritt. |
 
 ## container_open
 

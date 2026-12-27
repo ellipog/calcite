@@ -337,6 +337,7 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `gives` | `bool` | nie | Czy gracz może zabrać zawartość slotu. Opcjonalne. |
 | `most` | `i32` | nie | Ile sztuk tego, co umieściłoby kliknięcie, mieści slot. Opcjonalne. |
 | `clicked` | `item` | nie | Zawartość slotu w chwili kliknięcia. Pole pomijane, gdy slot był pusty. Wcześniejsza funkcja obsługi mogła od tego czasu włożyć tam coś innego. Dodano w Calcite 1.37. Opcjonalne. |
+| `info` | `nbt` | nie | Informacje o menu, które `menu_info` zwracało w chwili kliknięcia. Wcześniejsza funkcja obsługi mogła je od tego czasu zamknąć. Dodano w Calcite 1.37. Opcjonalne. |
 
 ## container_open
 

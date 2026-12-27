@@ -100,7 +100,7 @@ Ergebnis: `str`. Der Name der Version.
 
 ## random_u64
 
-Der nächste Wert aus dem eigenen Zufallszahlenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Der Startwert wird deterministisch festgelegt (D44).
+Der nächste Wert aus dem eigenen Zufallszahlenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Der Startwert wird deterministisch festgelegt (D44). Bei einem Plugin mit `follows = "paper"` stammt er stattdessen aus einem Geheimnis des Systems, das niemand vorhersagen kann.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

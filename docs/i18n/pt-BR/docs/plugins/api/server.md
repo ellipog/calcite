@@ -100,7 +100,7 @@ Resultado: `str`. O nome da versão.
 
 ## random_u64
 
-O próximo valor do fluxo aleatório do plugin nesta região, na instância global ou nesta etapa do chunk, com semente determinística (D44).
+O próximo valor do fluxo aleatório do plugin nesta região, na instância global ou nesta etapa do chunk, com semente determinística (D44). Em um plugin com `follows = "paper"`, vem de um segredo do sistema que ninguém consegue deduzir.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

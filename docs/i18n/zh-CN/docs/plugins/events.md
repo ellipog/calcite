@@ -361,7 +361,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"item_pickup_committed"` | 否 | `player`、`record` |
 | `"world_restore_result"` | 否 | `request`、`world`、`record` |
 | `"item_consumed"` | 是 | `player`、`item`*、`hand`?、`replacement`*? |
-| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`menu`?、`accepts`?、`gives`?、`most`?、`clicked`? |
+| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`menu`?、`accepts`?、`gives`?、`most`?、`clicked`?、`info`? |
 | `"recipe_book_place"` | 是 | `player`、`inventory`、`recipe`、`all` |
 | `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`?、`slot`?、`button`?、`action`?、`carried`?、`inventory`? |
 | `"container_open"` | 是 | `player`、`pos`?、`inventory`、`info`?、`title`*? |

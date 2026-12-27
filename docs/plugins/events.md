@@ -361,7 +361,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"item_pickup_committed"` | no | `player`, `record` |
 | `"world_restore_result"` | no | `request`, `world`, `record` |
 | `"item_consumed"` | yes | `player`, `item`*, `hand`?, `replacement`*? |
-| `"inventory_click"` | yes | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`? |
+| `"inventory_click"` | yes | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`?, `info`? |
 | `"recipe_book_place"` | yes | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | no | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
 | `"container_open"` | yes | `player`, `pos`?, `inventory`, `info`?, `title`*? |

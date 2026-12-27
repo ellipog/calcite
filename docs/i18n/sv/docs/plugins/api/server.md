@@ -100,7 +100,7 @@ Resultat: `str`. Versionsnamnet.
 
 ## random_u64
 
-Nästa värde från pluginens egen slumpström i den här regionen, den globala instansen eller det här chunksteget, deterministiskt seedad (D44).
+Nästa värde från pluginens egen slumpström i den här regionen, den globala instansen eller det här chunksteget, deterministiskt seedad (D44). För en plugin med `follows = "paper"` kommer det i stället från en hemlighet från systemet, som ingen kan räkna ut.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

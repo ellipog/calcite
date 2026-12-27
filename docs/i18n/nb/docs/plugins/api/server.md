@@ -100,7 +100,7 @@ Resultat: `str`. Versjonsnavnet.
 
 ## random_u64
 
-Neste verdi fra pluginens egen strøm av tilfeldige tall i denne regionen, den globale instansen eller dette trinnet i chunkgenereringen. Strømmen har deterministisk seed (D44).
+Neste verdi fra pluginens egen strøm av tilfeldige tall i denne regionen, den globale instansen eller dette trinnet i chunkgenereringen. Strømmen har deterministisk seed (D44). For en plugin med `follows = "paper"` kommer den i stedet fra en hemmelighet fra systemet, som ingen kan regne ut.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

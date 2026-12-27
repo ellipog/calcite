@@ -2767,7 +2767,8 @@ CALCITE_V1_IMPORT("server_protocol") int32_t calcite_v1_server_protocol(uint64_t
 /* The Minecraft version this server runs, such as `26.4`. (ID 15) */
 CALCITE_V1_IMPORT("server_game_version") int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* The next value from the plugin's own random stream in this region, the global instance, or this
- * chunk stage, seeded deterministically (D44). (ID 16)
+ * chunk stage, seeded deterministically (D44). For a plugin with `follows = "paper"` it comes from
+ * a secret of the system's instead, which nobody can work out. (ID 16)
  */
 CALCITE_V1_IMPORT("random_u64") int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
 /* Bytes from the same stream as `random_u64`. (ID 17) */

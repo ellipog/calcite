@@ -299,6 +299,8 @@ En plugin som gjorts av en Java-plugin för Paper har `follows = "paper"` i sin 
 | En spelare som är död och inte har återuppstått | Kan chatta och köra kommandon | Kan inte |
 | Det som först kommer ut i världen när en mobb dör | Dess föremål | Dess erfarenhet |
 | Skadan från en kastad treudd som har en egen `damage` sparad | 8, före förtrollningar | Det som är sparat, före förtrollningar |
+| Vem som får rättigheterna när `/op` nämner någon som inte har varit inne än, på en server som inte kontrollerar konton | Den som har namnet med små bokstäver | Den som har namnet precis som det skrivs |
+| Var andra hör att ett block placeras | Vid det nya blocket | Vid blocket som klickades |
 
 Allt annat är som i spelet, och på en server utan en sådan plugin är det här det också. Sätt `follow-paper=false` i `calcite.properties` för att behålla även det här som i spelet. Standard är `true`. En konverterad plugin som räknar med något av det kan då bete sig annorlunda än på Paper.
 

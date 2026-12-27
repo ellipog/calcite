@@ -100,7 +100,7 @@ Result: `str`. The version name.
 
 ## random_u64
 
-The next value from the plugin's own random stream in this region, the global instance, or this chunk stage, seeded deterministically (D44).
+The next value from the plugin's own random stream in this region, the global instance, or this chunk stage, seeded deterministically (D44). For a plugin with `follows = "paper"` it comes from a secret of the system's instead, which nobody can work out.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

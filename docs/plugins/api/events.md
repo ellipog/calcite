@@ -337,6 +337,7 @@ A player clicked in an open container or their inventory, a virtual container in
 | `gives` | `bool` | no | Whether the player may take what's in the slot. Optional. |
 | `most` | `i32` | no | How many of what the click would put there the slot can hold. Optional. |
 | `clicked` | `item` | no | What was in the slot as they clicked, left out if nothing was. A handler that ran earlier may have put something else there since. Added in Calcite 1.37. Optional. |
+| `info` | `nbt` | no | What `menu_info` said of the menu as they clicked. A handler that ran earlier may have closed it since. Added in Calcite 1.37. Optional. |
 
 ## container_open
 
